@@ -68,6 +68,19 @@ pub const AT_REFRESH: f64 = 0.95;
 /// GAME.display: the largest frame-rate ratio the GPU's idle time may claim (H1-11): the processor's time per frame
 /// is not measured, so the gain beyond twice the frame rate is not claimed [P].
 pub const DISPLAY_GAIN_MAX: f64 = 2.0;
+/// GAME.gpu (247, DEC-204): GPU-bound frames at this share of the display's refresh or more run at the refresh: the
+/// GPU is busy, as designed, drawing every frame the display shows [P].
+pub const GPU_AT_REFRESH: f64 = 0.9;
+/// GAME.display (247, DEC-204): the monitor's highest advertised refresh is above the current mode when it exceeds it
+/// by this factor (a rate such as 59.94 against 60 is the same mode) [P].
+pub const REFRESH_ABOVE_MODE: f64 = 1.05;
+/// X.cooling (247, DEC-204): on a processor that boosts to its temperature limit by design, the lost clock (against
+/// the first seconds of the run, or the cool-start clock) from which the item is advice rather than information [P].
+pub const COOLING_DEFICIT_ADVISED: f64 = 0.15;
+/// AI.bandwidth (247, DEC-204): `vram_bw` on at least this share of the generation seconds [P].
+pub const VRAM_BW_GENERATE_SHARE: f64 = 0.5;
+/// AI.bandwidth (247): `offload` below this share of AI time counts as no offload [P].
+pub const OFFLOAD_NONE_SHARE: f64 = 0.01;
 /// GAME: `vsync_quantised` share (§6.2).
 pub const VSYNC_SHARE: f64 = 0.10;
 /// GAME and AI: VRAM ON share before the spill rules fire [P].
@@ -116,6 +129,21 @@ pub const AIR_LINK_NET_SHARE: f64 = 0.05;
 pub const DEFENDER_SHARE: f64 = 0.10;
 /// BUILD: CPU_ALL dominant share for the compiler-cache advice [P].
 pub const BUILD_CPU_SHARE: f64 = 0.50;
+/// BUILD.cpu (247, AR-06): compilers whose repeated work a compiler cache saves, as session image names.
+pub const COMPILERS: [&str; 10] = [
+    "cc1.exe",
+    "cc1plus.exe",
+    "cl.exe",
+    "clang++.exe",
+    "clang-cl.exe",
+    "clang.exe",
+    "g++.exe",
+    "gcc.exe",
+    "nvcc.exe",
+    "rustc.exe",
+];
+/// BUILD.cpu (247): compiler caches, as session image names.
+pub const COMPILER_CACHES: [&str; 3] = ["buildcache.exe", "ccache.exe", "sccache.exe"];
 /// BUILD: seconds tagged `vm_at_cap` (§6 tag condition: ≥ 60 s).
 pub const VM_AT_CAP_SECONDS: u64 = 60;
 /// AI: MEM_BW ON share [P].
@@ -382,6 +410,10 @@ pub struct WorkloadTelemetry {
     /// The measured clocks of the `thermal_limit` seconds with `clock_deficit` (COOLING-REF, DEC-152), read with the
     /// cross scan; `None` when none of those seconds had a clock and an episode reference.
     pub cooling: Option<CoolingClocks>,
+    /// 247 (AR-05): whether the graphics driver's board power limit (`gpu.power.limit`) has a sample in the window:
+    /// without it the GPU `power` tag rests on the card model's typical limit (#79), so GAME.gpupower and
+    /// VR.gpupower are at most Medium. `None`: not checked.
+    pub gpu_power_limit_read: Option<bool>,
 }
 
 /// The clocks of the `thermal_limit` seconds that also had `clock_deficit`, without the stress-tool seconds
@@ -479,6 +511,7 @@ impl WorkloadTelemetry {
             game_vram: Vec::new(),
             game_vram_holders: None,
             cooling: None,
+            gpu_power_limit_read: None,
         }
     }
 }
@@ -560,6 +593,8 @@ pub enum Phase {
     Ok,
     /// Before the workload's minimum: free fixes only, confidence Low.
     EarlySignal,
+    /// 247: an input the rule needs to conclude was not measured (GAME.display without the GPU's idle share).
+    InsufficientEvidence,
 }
 
 /// The state of an item's purchase part.
@@ -1439,9 +1474,21 @@ fn finish_info(
     inferred: bool,
     met: bool,
 ) -> TelemetryItem {
+    let mut item = item;
+    purchase_as_option(&mut item);
     let mut item = finish_as(item, severity, confidence, cap_medium, inferred, met);
     item.phase = Phase::Ok;
     item
+}
+
+/// DEC-204: an information item gives no purchase; a purchase it would name is kept as an option in a note.
+fn purchase_as_option(item: &mut TelemetryItem) {
+    if let Some(p) = item.purchase.take() {
+        item.notes.push(format!(
+            "An option, not advice: {}.",
+            p.text.trim_end_matches('.')
+        ));
+    }
 }
 
 /// DEC-203: the note of an early signal, with the dates of its data (its data period line).
@@ -1529,6 +1576,95 @@ fn display(inv: Inv<'_>) -> (Option<f64>, Option<String>, Option<bool>) {
     // the classifier's `MachineFacts` reads it the same way.
     let vrr = inv.get("display.0.vrr").map(|v| v.trim().ends_with(" Hz"));
     (hz, res, vrr)
+}
+
+/// A refresh rate from an inventory value: finite, positive and at most 1000 Hz (EDID values are external input).
+fn plausible_hz(h: f64) -> Option<f64> {
+    (h.is_finite() && h > 0.0 && h <= 1000.0).then_some(h)
+}
+
+/// 247 (DEC-204, AR-06): the highest refresh rate the monitor advertises in its EDID: the largest of its detailed
+/// timings (`display.0.refresh_rates`, "60.00, 144.00 Hz") and the upper bound of its VRR range (`display.0.vrr`,
+/// "48-144 Hz"); `None` when neither was read. The vertical range limits are not used: they bound the timings, they
+/// are not a mode.
+fn display_max_hz(inv: Inv<'_>) -> Option<f64> {
+    let rates = inv
+        .get("display.0.refresh_rates")
+        .into_iter()
+        .flat_map(|v| {
+            v.trim()
+                .trim_end_matches("Hz")
+                .split(',')
+                .filter_map(|r| r.trim().parse::<f64>().ok().and_then(plausible_hz))
+        });
+    let vrr = inv
+        .get("display.0.vrr")
+        .and_then(|v| v.trim().strip_suffix(" Hz"))
+        .and_then(|r| r.split_once('-'))
+        .and_then(|(_, hi)| hi.trim().parse::<f64>().ok())
+        .and_then(plausible_hz);
+    rates.chain(vrr).reduce(f64::max)
+}
+
+/// The median of the sessions' median frame rates (`fps_p50`), with the number of sessions that have one.
+fn median_fps(sessions: &[&SessionSummary]) -> Option<(f64, usize)> {
+    let mut p50: Vec<f64> = sessions
+        .iter()
+        .filter_map(|s| s.fps_p50)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    p50.sort_by(f64::total_cmp);
+    p50.get(p50.len() / 2).copied().map(|f| (f, p50.len()))
+}
+
+/// The main program of a session: the image with the largest share of its CPU time (as the collector names a game,
+/// `workload_cmd::main_image`), sanitised.
+fn main_program(s: &SessionSummary) -> Option<String> {
+    s.top
+        .iter()
+        .filter(|(_, v)| v.is_finite())
+        .max_by(|x, y| x.1.total_cmp(&y.1).then_with(|| y.0.cmp(&x.0)))
+        .map(|(i, _)| sanitize_image(i))
+}
+
+/// 247 (AR-05): the main programs of the sessions that `keep` selects, at most [`GAMES_LISTED_SHOWN`], by name.
+fn session_programs(
+    sessions: &[&SessionSummary],
+    keep: impl Fn(&SessionSummary) -> bool,
+) -> Vec<String> {
+    let names: BTreeSet<String> = sessions
+        .iter()
+        .filter(|s| keep(s))
+        .filter_map(|s| main_program(s))
+        .collect();
+    names.into_iter().take(GAMES_LISTED_SHOWN).collect()
+}
+
+/// 247 (AR-05): the workloads whose seconds hold a condition, largest share first: "compiling 70 %, gaming 30 %";
+/// `None` without one. `of` gives the condition's seconds in a workload's aggregate.
+fn workloads_text(aggs: &[(Workload, Agg)], of: impl Fn(&Agg) -> u64) -> Option<String> {
+    let mut v: Vec<(Workload, u64)> = aggs
+        .iter()
+        .map(|(w, a)| (*w, of(a)))
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    let total = v.iter().fold(0u64, |s, (_, n)| s.saturating_add(*n));
+    if total == 0 {
+        return None;
+    }
+    v.sort_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(&y.0)));
+    Some(
+        v.iter()
+            .map(|(w, n)| {
+                format!(
+                    "{} {}",
+                    words::activity(*w),
+                    words::pct(*n as f64 / total as f64)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
 }
 
 fn display_purchase(res: Option<&str>) -> String {
@@ -1812,7 +1948,57 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 }
                 let no_gpu =
                     "No GPU purchase is advised: the GPU is not what limits the frame rate.";
-                let mut at_refresh_vrr = false;
+                // 247 (DEC-204, AR-06): the monitor's highest advertised refresh, when it is above the current mode:
+                // the step is a setting, not a purchase.
+                let edid_max = display_max_hz(inv);
+                if let Some(m) = inv.get("display.0.refresh_rates") {
+                    item.evidence
+                        .push(Evidence::inventory("display.0.refresh_rates", m));
+                }
+                let higher = edid_max
+                    .zip(refresh)
+                    .filter(|(m, hz)| *m >= REFRESH_ABOVE_MODE * hz);
+                let set_refresh = |item: &mut TelemetryItem, m: f64, hz: f64| {
+                    item.actions.push(format!(
+                        "Set the refresh rate to {m:.0} Hz in Windows (Settings, System, Display, Advanced display), \
+                         if it is offered at your resolution: the monitor advertises up to {m:.0} Hz and runs at \
+                         {hz:.0} Hz."
+                    ));
+                    item.notes.push(
+                        "At the higher refresh rate, raise the game's frame cap to it, or turn the cap off with VRR: \
+                         the cap holds the frame rate otherwise."
+                            .to_owned(),
+                    );
+                    let r = gpu_gain.min(m / hz).max(1.0);
+                    item.ceiling = Some(format!(
+                        "At {m:.0} Hz: {}, before the graphics card limits (an upper bound from the GPU's idle time \
+                         in each frame); the processor may limit sooner.",
+                        words::gain(r, r, "frames per second")
+                    ));
+                };
+                // The display purchase is an option of an information item, never advice (DEC-204).
+                let display_option = |item: &mut TelemetryItem, f: Option<f64>| {
+                    if refresh.is_some_and(|hz| hz >= 120.0) {
+                        return;
+                    }
+                    let rate = f.map_or(String::new(), |f| {
+                        format!(", about {:.0} instead of {f:.0}", f * gpu_gain)
+                    });
+                    item.notes.push(format!(
+                        "An option, not advice: {}; with it the graphics card could deliver {}{rate} (an upper bound \
+                         from the GPU's idle time in each frame; the processor may limit sooner).",
+                        display_purchase(res.as_deref()),
+                        words::gain(gpu_gain, gpu_gain, "frames per second")
+                    ));
+                    if edid_max.is_none() {
+                        item.notes.push(
+                            "Perfy did not read the highest refresh rate the monitor supports: check whether Windows \
+                             offers a higher one (Settings, System, Display, Advanced display)."
+                                .to_owned(),
+                        );
+                    }
+                };
+                let mut information = false;
                 match (at_refresh, fps, refresh) {
                     (Some(true), Some(f), Some(hz)) if fast_vrr => {
                         // The recommended VRR setup: nothing to change, nothing to buy.
@@ -1821,31 +2007,22 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                              {hz:.0} Hz display with VRR): nothing to change."
                         ));
                         item.notes.push(no_gpu.to_owned());
-                        at_refresh_vrr = true;
+                        information = true;
                     }
-                    (Some(true), _, _) => {
-                        item.purchase = Some(Purchase {
-                            text: format!(
-                                "{}; the GPU has time to spare, so a GPU purchase is not advised while this holds",
-                                display_purchase(res.as_deref())
-                            ),
-                            cost: Cost::Medium,
-                            status: PurchaseStatus::AfterFreeFixes,
-                        });
+                    (Some(true), Some(f), Some(hz)) => {
                         item.notes.push(no_gpu.to_owned());
-                        item.notes.push(
-                            "With a higher-refresh display, raise the game's frame cap to the new refresh rate, \
-                             or turn the cap off with VRR: the cap holds the frame rate otherwise."
-                                .to_owned(),
-                        );
-                        let rate = fps.map_or(String::new(), |f| {
-                            format!(", about {:.0} instead of {f:.0}", f * gpu_gain)
-                        });
-                        item.ceiling = Some(format!(
-                            "With a higher-refresh display: {}{rate}, before the graphics card limits; the \
-                             processor may limit sooner.",
-                            words::gain(gpu_gain, gpu_gain, "frames per second")
-                        ));
+                        match higher {
+                            Some((m, _)) => set_refresh(&mut item, m, hz),
+                            None => {
+                                // 247 (DEC-204): vsync at the display's refresh is designed behaviour.
+                                item.notes.push(format!(
+                                    "The game runs at the display's refresh ({f:.0} frames per second on a {hz:.0} \
+                                     Hz display): this is how a frame cap or vsync is meant to work."
+                                ));
+                                display_option(&mut item, Some(f));
+                                information = true;
+                            }
+                        }
                     }
                     (Some(false), Some(f), Some(hz)) => {
                         item.actions.push(format!(
@@ -1861,41 +2038,45 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     }
                     _ => {
                         // The frame rate or the refresh rate is not known: the steps are worded as conditions.
-                        if fast_vrr {
-                            item.actions.push(
-                                "If the game or the graphics driver caps the frame rate below the display's \
-                                 refresh, raise or remove that cap."
-                                    .to_owned(),
-                            );
-                        } else {
-                            item.purchase = Some(Purchase {
-                                text: format!(
-                                    "{}; the GPU has time to spare, so a GPU purchase is not advised while this \
-                                     holds",
-                                    display_purchase(res.as_deref())
-                                ),
-                                cost: Cost::Medium,
-                                status: PurchaseStatus::AfterFreeFixes,
-                            });
-                        }
                         item.notes.push(no_gpu.to_owned());
-                        item.ceiling = Some(format!(
-                            "Without the cap: {}, the most the GPU's idle time allows; the processor may limit \
-                             sooner.",
-                            words::gain(gpu_gain, gpu_gain, "frames per second")
-                        ));
+                        match higher {
+                            Some((m, hz)) => set_refresh(&mut item, m, hz),
+                            None => {
+                                item.actions.push(
+                                    "If the game or the graphics driver caps the frame rate below the display's \
+                                     refresh, raise or remove that cap."
+                                        .to_owned(),
+                                );
+                                item.ceiling = Some(format!(
+                                    "Without the cap: {}, the most the GPU's idle time allows; the processor may \
+                                     limit sooner.",
+                                    words::gain(gpu_gain, gpu_gain, "frames per second")
+                                ));
+                                if !fast_vrr {
+                                    display_option(&mut item, fps);
+                                }
+                            }
+                        }
                     }
                 }
-                let mut item = finish(
-                    item,
-                    ctx.severity(Some(w), ResourceKind::Gpu).max(h),
-                    conf,
-                    false,
-                    met,
-                );
-                if at_refresh_vrr {
-                    item.phase = Phase::Ok;
-                }
+                let item = if information {
+                    finish_info(
+                        item,
+                        ctx.severity(Some(w), ResourceKind::Gpu).max(h),
+                        conf,
+                        false,
+                        false,
+                        met,
+                    )
+                } else {
+                    finish(
+                        item,
+                        ctx.severity(Some(w), ResourceKind::Gpu).max(h),
+                        conf,
+                        false,
+                        met,
+                    )
+                };
                 out.push(item);
             }
             None => {
@@ -1916,7 +2097,16 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 ));
                 item.missing
                     .push("telemetry label.headroom (frame timing)".to_owned());
-                out.push(finish(item, DEFAULT_SEVERITY, conf, false, false));
+                // 247: a missing input is insufficient evidence, not an early signal that can never mature.
+                let mut item = finish(item, DEFAULT_SEVERITY, conf, false, false);
+                item.phase = Phase::InsufficientEvidence;
+                item.notes
+                    .retain(|n| n != "Purchase advice waits for the evidence minimum.");
+                item.summary = item.summary.replace(
+                    words::certainty(false, false, ConfidenceClass::Low),
+                    "Perfy cannot conclude without that measurement.",
+                );
+                out.push(item);
             }
         }
     }
@@ -2054,13 +2244,43 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     }
     let gpu = a.share(a.dominant_seconds(kind(ResourceKind::Gpu)));
     if gpu >= GPU_SHARE && !display_holds && capped < DISPLAY_CAPPED_SHARE {
+        let sessions = ctx.sessions(w);
+        // 247 (AR-05): the games of the GPU-bound sessions, by their busiest program.
+        let games = session_programs(&sessions, |s| {
+            s.limiters
+                .iter()
+                .any(|(r, n)| r.kind == ResourceKind::Gpu && *n > 0)
+        });
+        let fps = median_fps(&sessions);
+        // The display's refresh: its current mode, else the top of its VRR range.
+        let refresh = hz.or_else(|| display_max_hz(inv).filter(|_| vrr == Some(true)));
+        let rate = fps.map(|(f, _)| f).zip(refresh);
+        let at_refresh = rate.is_some_and(|(f, hz)| f >= GPU_AT_REFRESH * hz);
+        let named = if games.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", games.join(", "))
+        };
+        let outside = if capped > 0.0 {
+            format!(", outside the {} of capped time", words::pct(capped))
+        } else {
+            String::new()
+        };
+        let pace = rate.map_or(String::new(), |(f, hz)| {
+            format!(", at a median {f:.0} frames per second on the {hz:.0} Hz display")
+        });
+        let what = if at_refresh {
+            "the frame rate is at the display's refresh, so a faster graphics card would add frames the display \
+             cannot show"
+        } else {
+            "it was busy all of each frame, so the frame rate is what the GPU can draw at these settings"
+        };
         let mut item = TelemetryItem::new(
             RuleKey::GameGpu,
             Some(w),
             gpu,
             format!(
-                "The GPU limited the game in {} of {}, with no frame cap: it was busy all of each frame, so the \
-                 frame rate is what the GPU can draw at these settings.",
+                "The GPU limited the game{named} in {} of {}{outside}{pace}: {what}.",
                 words::pct(gpu),
                 words::time_of(w, a.seconds, a.days.len())
             ),
@@ -2073,32 +2293,93 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             "label.state",
             format!("frame rate capped {} of gaming time", words::pct(capped)),
         ));
-        item.actions
-            .push(upscaling_step(super::rules::gpu_vendor(inv)).to_owned());
-        item.actions
-            .push("Lower the most expensive graphics settings.".to_owned());
-        item.purchase = Some(Purchase {
-            text: "a higher GPU tier".to_owned(),
-            cost: Cost::High,
-            status: PurchaseStatus::AfterFreeFixes,
-        });
-        item.ceiling = Some(format!(
-            "With a GPU about {GPU_TIER_SPEEDUP} times as fast: {}, since the GPU limited {} of the time and the \
-             rest does not speed up.",
-            words::gain(
-                amdahl(gpu, GPU_TIER_SPEEDUP),
-                amdahl(gpu, GPU_TIER_SPEEDUP),
-                "frames per second"
-            ),
-            words::pct(gpu)
-        ));
-        out.push(finish(
-            item,
-            ctx.severity(Some(w), ResourceKind::Gpu),
-            conf,
-            false,
-            met,
-        ));
+        if let Some((f, n)) = fps {
+            item.evidence.push(ev(
+                "workload_session.fps_p50",
+                format!(
+                    "median {f:.0} frames per second over {}",
+                    words::count(n, "session", "sessions")
+                ),
+            ));
+        }
+        if let Some(m) = inv.get("display.0.mode") {
+            item.evidence.push(Evidence::inventory("display.0.mode", m));
+        }
+        if !games.is_empty() {
+            item.evidence.push(ev(
+                "workload_session.top",
+                format!(
+                    "busiest program of the GPU-bound sessions: {}",
+                    games.join(", ")
+                ),
+            ));
+        }
+        let item = if at_refresh {
+            // 247 (DEC-204): a GPU-bound game at the display's refresh is the GPU working as designed.
+            item.notes.push(
+                "Nothing to change: the graphics card already draws every frame the display shows."
+                    .to_owned(),
+            );
+            finish_info(
+                item,
+                ctx.severity(Some(w), ResourceKind::Gpu),
+                conf,
+                false,
+                false,
+                met,
+            )
+        } else {
+            item.actions
+                .push(upscaling_step(super::rules::gpu_vendor(inv)).to_owned());
+            item.actions
+                .push("Lower the most expensive graphics settings.".to_owned());
+            // 247 (DEC-204): any faster card speeds up only the GPU-bound share of the time, and the display shows at
+            // most its refresh rate: the gain is bounded by both, from measured data only.
+            match rate {
+                Some((f, hz)) => {
+                    let bound = (1.0 / (1.0 - gpu.clamp(0.0, 0.99))).min(hz / f).max(1.0);
+                    item.ceiling = Some(format!(
+                        "With any faster graphics card: {}, an upper bound: the GPU limited {} of the time and the \
+                         rest does not speed up, and the {hz:.0} Hz display shows at most {hz:.0} frames per second; \
+                         the processor may limit sooner.",
+                        words::gain(bound, bound, "frames per second"),
+                        words::pct(gpu)
+                    ));
+                    if bound >= DISPLAY_GAIN_MIN {
+                        item.purchase = Some(Purchase {
+                            text: "a higher GPU tier".to_owned(),
+                            cost: Cost::High,
+                            status: PurchaseStatus::AfterFreeFixes,
+                        });
+                    } else {
+                        item.notes.push(format!(
+                            "No GPU purchase: a faster graphics card would give less than {} more frames per second.",
+                            words::pct(DISPLAY_GAIN_MIN - 1.0)
+                        ));
+                    }
+                }
+                None => {
+                    item.notes.push(
+                        "No GPU purchase: without the games' frame rate and the display's refresh rate, Perfy \
+                         cannot estimate the gain of a faster graphics card."
+                            .to_owned(),
+                    );
+                    item.missing.push(
+                        "the sessions' frame rate (frame timing) or the display's refresh rate (inventory \
+                         display.0.mode)"
+                            .to_owned(),
+                    );
+                }
+            }
+            finish(
+                item,
+                ctx.severity(Some(w), ResourceKind::Gpu),
+                conf,
+                false,
+                met,
+            )
+        };
+        out.push(item);
     }
     let cpu1t = a.share(a.dominant_seconds(kind(ResourceKind::Cpu1T)));
     if cpu1t >= CPU_1T_SHARE {
@@ -2487,7 +2768,7 @@ fn image_share(sessions: &[&SessionSummary], image: &str) -> f64 {
 
 /// The CPU purchase of an all-core item (BUILD.cpu, RENDER.cpu): the CPU line-up fact when it is valid, else the
 /// purchase category of the processor's family (CS-F03, N3A-F04).
-fn cpu_line_up(ctx: &Ctx<'_>, item: &mut TelemetryItem) {
+fn cpu_line_up(ctx: &Ctx<'_>, item: &mut TelemetryItem, x: f64, limited: bool) {
     let name = ctx.inv().get("cpu.name").unwrap_or("");
     match ctx
         .inputs
@@ -2517,7 +2798,7 @@ fn cpu_line_up(ctx: &Ctx<'_>, item: &mut TelemetryItem) {
                 .push("fact: CPU line-up for this CPU".to_owned());
             // CS-F03, N3A-F04: the purchase category of the processor's family, never a model, and only when a
             // processor with more cores fits the same socket.
-            cpu::build_purchase(ctx, item);
+            cpu::build_purchase(ctx, item, x, limited);
         }
     }
 }
@@ -2639,7 +2920,8 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             Some(w),
             cpu,
             format!(
-                "All CPU cores were busy and limited compiling in {} of {}: the build used the whole processor.",
+                "All CPU cores were busy and limited compiling in {} of {}: the build used the whole processor, as \
+                 a parallel build is designed to.",
                 words::pct(cpu),
                 words::time_of(w, a.seconds, a.days.len())
             ),
@@ -2648,16 +2930,71 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             "label.role.cpu_all",
             format!("all cores limited {} of compiling time", words::pct(cpu)),
         ));
-        item.actions
-            .push("Use a compiler cache (sccache) for repeated builds.".to_owned());
-        cpu_line_up(ctx, &mut item);
-        out.push(finish(
-            item,
-            ctx.severity(Some(w), ResourceKind::CpuAll),
-            conf,
-            false,
-            met,
-        ));
+        // 247 (DEC-204, AR-06): the compiler-cache step only when a compiler and no cache are among the busiest
+        // programs of the builds; otherwise an all-core build is designed behaviour, information.
+        let top: BTreeSet<String> = sessions
+            .iter()
+            .flat_map(|s| s.top.iter())
+            .map(|(i, _)| sanitize_image(&i.to_ascii_lowercase()))
+            .collect();
+        let compilers: Vec<&str> = COMPILERS
+            .iter()
+            .copied()
+            .filter(|c| top.contains(*c))
+            .collect();
+        let caches: Vec<&str> = COMPILER_CACHES
+            .iter()
+            .copied()
+            .filter(|c| top.contains(*c))
+            .collect();
+        if !caches.is_empty() {
+            item.notes.push(format!(
+                "A compiler cache already runs during the builds: {}.",
+                caches.join(", ")
+            ));
+        } else if !compilers.is_empty() {
+            item.evidence.push(ev(
+                "workload_session.top",
+                format!(
+                    "compilers among the busiest programs, without a compiler cache: {}",
+                    compilers.join(", ")
+                ),
+            ));
+            item.actions.push(format!(
+                "Use a compiler cache (sccache, ccache or buildcache) for repeated builds: {} ran without one.",
+                compilers.join(", ")
+            ));
+        }
+        // The processor's own limits in the build time reduce what more cores give.
+        let limited = [
+            Tag::ThermalLimit,
+            Tag::Pl1Limit,
+            Tag::Pl2Limit,
+            Tag::PptLimit,
+            Tag::ProbablePowerLimit,
+        ]
+        .iter()
+        .any(|t| a.tag_seconds(*t) > 0);
+        cpu_line_up(ctx, &mut item, cpu, limited);
+        let item = if item.actions.is_empty() {
+            finish_info(
+                item,
+                ctx.severity(Some(w), ResourceKind::CpuAll),
+                conf,
+                false,
+                false,
+                met,
+            )
+        } else {
+            finish(
+                item,
+                ctx.severity(Some(w), ResourceKind::CpuAll),
+                conf,
+                false,
+                met,
+            )
+        };
+        out.push(item);
     }
     let vm_cap = a.tag_seconds(Tag::VmAtCap);
     if vm_cap >= VM_AT_CAP_SECONDS {
@@ -2896,14 +3233,26 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             met,
         ));
     }
-    if gpu >= GPU_SHARE && membw < MEM_BW_FITS && vram_on < VRAM_SHARE {
+    // 247 (DEC-204, AR-05; ai-inference.md §4): generation bound by the graphics memory's bandwidth is how token
+    // generation works: information, only when `vram_bw` holds in half of the generation seconds and nothing is
+    // offloaded.
+    let generate = a.tag_seconds(Tag::Generate);
+    let vram_bw = a.tag_seconds(Tag::VramBw);
+    if gpu >= GPU_SHARE
+        && membw < MEM_BW_FITS
+        && vram_on < VRAM_SHARE
+        && offload < OFFLOAD_NONE_SHARE
+        && generate > 0
+        && vram_bw as f64 >= VRAM_BW_GENERATE_SHARE * generate as f64
+    {
         let mut item = TelemetryItem::new(
             RuleKey::AiBandwidth,
             Some(w),
             gpu,
             format!(
                 "The GPU limited the local AI model in {} of {} with the whole model in graphics memory: each \
-                 token reads the model from graphics memory, so its speed sets the token rate.",
+                 token reads the model from graphics memory, so its speed sets the token rate. This is how token \
+                 generation works on a graphics card: nothing to change.",
                 words::pct(gpu),
                 words::time_of(w, a.seconds, a.days.len())
             ),
@@ -2911,6 +3260,13 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         item.evidence.push(ev(
             "label.role.gpu",
             format!("GPU limited {} of local AI time", words::pct(gpu)),
+        ));
+        item.evidence.push(ev(
+            "label.tags",
+            format!(
+                "graphics memory bandwidth-bound in {} of the generation time",
+                words::pct(vram_bw as f64 / generate as f64)
+            ),
         ));
         item.evidence.push(ev(
             "label.role.mem_bw",
@@ -2921,18 +3277,6 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         ));
         let bw = ctx.gpu_fact();
         let current = bw.map(|f| f.value.vram_bandwidth_gbps);
-        item.purchase = Some(Purchase {
-            text: match current {
-                Some(gbps) => format!(
-                    "a GPU with faster graphics memory (now {gbps} GB/s), not more of it; {AI_GPU_CRITERION}"
-                ),
-                None => {
-                    format!("a GPU with faster graphics memory, not more of it; {AI_GPU_CRITERION}")
-                }
-            },
-            cost: Cost::High,
-            status: PurchaseStatus::AfterFreeFixes,
-        });
         item.ceiling = Some(
             match (
                 current,
@@ -2962,10 +3306,11 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             item.missing
                 .push("fact: VRAM bandwidth of the discrete GPU".to_owned());
         }
-        out.push(finish(
+        out.push(finish_info(
             item,
             ctx.severity(Some(w), ResourceKind::Gpu),
             conf,
+            false,
             false,
             met,
         ));
@@ -3146,10 +3491,11 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             RuleKey::AiCpuSplit,
             Tag::CpuSplit,
             ResourceKind::MemBw,
-            "Every physical core ran the model while part of it was in system memory",
-            "the cores then wait for system memory together, and more threads do not make it faster",
-            "Fewer CPU threads may help when the part in system memory dominates: try the runtime's thread \
-             setting below the number of physical cores.",
+            "The model's threads kept at least half of the logical processors busy while part of the model was in \
+             system memory",
+            "the threads then wait for system memory together, as a runtime's threads do when that part sets the pace",
+            "Compare the runtime's tokens per second with fewer threads (its thread setting): when the part in \
+             system memory sets the pace, fewer threads can be as fast.",
         ),
     ];
     for (rule, tag, kind, what, why, action) in rules {
@@ -3171,6 +3517,29 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             "label.tags",
             format!("{} {} of local AI time", tag.name(), words::pct(share)),
         ));
+        if rule == RuleKey::AiCpuSplit {
+            // 247 (DEC-204, AR-05): the tag tests half of the logical processors, which is the physical core count
+            // only on an SMT processor without E-cores; a runtime's default thread count can set it. Information,
+            // with the comparison as a note, and the core count only when the processor table gives it.
+            item.notes.push(action.to_owned());
+            if let Some(m) = super::rules::cpu_row(ctx.inv()) {
+                item.notes.push(format!(
+                    "The {} has {} physical cores and {} hardware threads.",
+                    m.name(),
+                    u32::from(m.spec.p_cores).saturating_add(u32::from(m.spec.e_cores)),
+                    m.spec.threads
+                ));
+            }
+            out.push(finish_info(
+                item,
+                ctx.severity(Some(w), kind),
+                conf,
+                true,
+                true,
+                met,
+            ));
+            continue;
+        }
         item.actions.push(action.to_owned());
         if rule == RuleKey::AiVramTaken {
             // DEC-206 (AR-01): the programs that held the graphics memory in the tagged episodes, the model's
@@ -3834,17 +4203,52 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                     }
                 }
             });
-            let mut item = TelemetryItem::new(
-                RuleKey::CrossCooling,
-                None,
-                share.min(1.0),
+            // 247 (DEC-204, AR-05): the clock lost against the first seconds of the runs (or the cool-start clock when
+            // higher), measured; on a processor that boosts to its temperature limit by design, a loss under
+            // COOLING_DEFICIT_ADVISED is information.
+            let deficit = clocks.map(|c| {
+                let reference = learned.map_or(c.reference_mhz, |l| l.mhz.max(c.reference_mhz));
+                if reference > 0.0 {
+                    (1.0 - c.clock_mhz / reference).clamp(0.0, 0.99)
+                } else {
+                    0.0
+                }
+            });
+            let designed = cpu::boosts_to_limit(ctx);
+            let information = designed && deficit.is_none_or(|d| d < COOLING_DEFICIT_ADVISED);
+            let during = workloads_text(&clean, |a| a.tag_seconds(Tag::ThermalLimit))
+                .map_or(String::new(), |t| format!(" (by workload: {t})"));
+            let summary = if information {
+                format!(
+                    "The CPU reached its temperature limit and ran below the clock of its first seconds in {} of the \
+                     {} during which all its cores were busy{during}.{held} This processor boosts until that limit \
+                     by design; Perfy advises on cooling only when the clock falls {} or more below that{}.",
+                    words::pct(share.min(1.0)),
+                    words::duration(cpu_on),
+                    words::pct(COOLING_DEFICIT_ADVISED),
+                    deficit.map_or(String::new(), |d| format!(
+                        ", and it fell {}",
+                        words::pct(d)
+                    ))
+                )
+            } else {
                 format!(
                     "The CPU reached its temperature limit and lost clock speed in {} of the {} during which all \
-                     its cores were busy: the cooler could not remove the heat fast enough.{held}",
+                     its cores were busy{during}: the cooler could not remove the heat fast enough.{held}",
                     words::pct(share.min(1.0)),
                     words::duration(cpu_on)
-                ),
-            );
+                )
+            };
+            let mut item = TelemetryItem::new(RuleKey::CrossCooling, None, share.min(1.0), summary);
+            // DEC-204: the gain of a better cooler, bounded by the measured loss.
+            if let Some(d) = deficit {
+                let r = 1.0 / (1.0 - d);
+                item.ceiling = Some(format!(
+                    "A cooler that removes more heat raises the all-core clock by at most the loss measured against \
+                     the first seconds: {}, an upper bound; long all-core work speeds up less than the clock.",
+                    words::gain(r, r, "clock speed")
+                ));
+            }
             if let Some(c) = clocks {
                 let temp = c
                     .temp_c
@@ -3898,7 +4302,9 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             );
             item.notes.extend(cpu::cooling_notes(ctx));
             item.notes.extend(note.clone());
-            if cpu::laptop_row(ctx).is_some() {
+            if information {
+                // Designed behaviour: no step; the ceiling tells what a better cooler could give at most.
+            } else if cpu::laptop_row(ctx).is_some() {
                 // 221c (cpu-support.md §1.2): a laptop's cooler is part of the laptop; no cooler purchase.
                 item.actions.push(
                     "Clean dust from the air vents and fans, and keep the vents free: use the laptop on a hard, \
@@ -3914,11 +4320,20 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                     .push("Check the cooler mounting and the thermal paste.".to_owned());
                 item.actions
                     .push("Check the fan curves and the case airflow.".to_owned());
-                item.purchase = Some(Purchase {
-                    text: "a cooler of a higher heat-dissipation class".to_owned(),
-                    cost: Cost::Medium,
-                    status: PurchaseStatus::AfterFreeFixes,
-                });
+                // DEC-204: a cooler purchase only with its measured bound.
+                if deficit.is_some() {
+                    item.purchase = Some(Purchase {
+                        text: "a cooler of a higher heat-dissipation class".to_owned(),
+                        cost: Cost::Medium,
+                        status: PurchaseStatus::AfterFreeFixes,
+                    });
+                } else {
+                    item.notes.push(
+                        "No cooler purchase: the clocks at the limit were not read, so Perfy cannot estimate the gain \
+                         of a better cooler."
+                            .to_owned(),
+                    );
+                }
             }
             let unsure = settle_unchecked(
                 &mut item,
@@ -3929,13 +4344,24 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                     "at the temperature limit with lost clock speed",
                 ),
             );
-            let mut item = finish(
-                item,
-                ctx.severity(None, ResourceKind::CpuAll),
-                mean_conf,
-                false,
-                met && !unsure,
-            );
+            let mut item = if information {
+                finish_info(
+                    item,
+                    ctx.severity(None, ResourceKind::CpuAll),
+                    mean_conf,
+                    false,
+                    false,
+                    met && !unsure,
+                )
+            } else {
+                finish(
+                    item,
+                    ctx.severity(None, ResourceKind::CpuAll),
+                    mean_conf,
+                    false,
+                    met && !unsure,
+                )
+            };
             let reason = format!(
                 "{} with at least 10 min at the limit{}",
                 words::count(days, "day", "days"),
@@ -4326,6 +4752,7 @@ impl Phase {
             Phase::Advised => "advised",
             Phase::Ok => "ok",
             Phase::EarlySignal => "early signal",
+            Phase::InsufficientEvidence => "insufficient evidence",
         }
     }
 }

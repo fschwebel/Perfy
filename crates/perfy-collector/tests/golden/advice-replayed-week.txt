@@ -22,12 +22,13 @@ BUILD: 10 sessions, 0.8 h on 5 days, mean confidence 0.99 (High)
   States: LIMITED 98.7 %, UNCONSTRAINED 1.3 %
   Limiters (dominant share): CPU_ALL 98.7 %
   BUILD.cpu All-core CPU-bound builds: advised (cost free, score 0.973, confidence High)
-    All CPU cores were busy and limited compiling in 99 % of 50 min of compiling over 5 days: the build used the whole processor. Perfy is confident: the readings behind this were clear.
+    All CPU cores were busy and limited compiling in 99 % of 50 min of compiling over 5 days: the build used the whole processor, as a parallel build is designed to. Perfy is confident: the readings behind this were clear.
     Evidence:
       - telemetry label.role.cpu_all: all cores limited 99 % of compiling time
+      - telemetry workload_session.top: compilers among the busiest programs, without a compiler cache: cl.exe
       - telemetry data period: 50 min of compiling in 10 sessions on 5 days, 2026-10-04 to 2026-10-08
     Free fixes:
-      1. Use a compiler cache (sccache) for repeated builds.
+      1. Use a compiler cache (sccache, ccache or buildcache) for repeated builds: cl.exe ran without one.
     Sources:
       - fact cpu line-up: AMD product pages; AMD (Computex 2026); press, as of 2026-10-03, valid until 2027-01-01
     Notes:

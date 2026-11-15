@@ -41,7 +41,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
       1. Move the games installed on the hard disk to an SSD.
     Notes:
       - Trend: hard disk limit 6 % of gaming time from 2026-10-01 to 2026-10-02, 6 % from 2026-10-03 to 2026-10-04: steady.
-  GAME.display Frame rate is capped: advised (cost medium, score 0.094, confidence High)
+  GAME.display Frame rate is capped: ok (cost -, score 0.282, confidence High)
     The frame rate was capped in 40 % of 16 h of gaming over 4 days, while the GPU was idle about 45 % of each frame: the game is held at about 60 frames per second by a frame cap or vsync and the 60 Hz display, and the graphics card could deliver about 109 frames per second. Perfy is confident: the readings behind this were clear.
     Evidence:
       - telemetry label.state: frame rate capped 40 % of gaming time
@@ -49,12 +49,12 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
       - telemetry workload_session.fps_p50: median 60 frames per second over 4 sessions
       - inventory display.0.mode: 3840x2160 60.00 Hz
       - inventory display.0.vrr: not advertised
+      - inventory display.0.refresh_rates: 60.00 Hz
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
-    Purchase (advised, cost medium): a display of ≥ 120 Hz with VRR at 3840x2160; the GPU has time to spare, so a GPU purchase is not advised while this holds
-    Ceiling: With a higher-refresh display: at most about 82 % more frames per second (1.82 ×), about 109 instead of 60, before the graphics card limits; the processor may limit sooner.
     Notes:
       - No GPU purchase is advised: the GPU is not what limits the frame rate.
-      - With a higher-refresh display, raise the game's frame cap to the new refresh rate, or turn the cap off with VRR: the cap holds the frame rate otherwise.
+      - The game runs at the display's refresh (60 frames per second on a 60 Hz display): this is how a frame cap or vsync is meant to work.
+      - An option, not advice: a display of ≥ 120 Hz with VRR at 3840x2160; with it the graphics card could deliver at most about 82 % more frames per second (1.82 ×), about 109 instead of 60 (an upper bound from the GPU's idle time in each frame; the processor may limit sooner).
       - Trend: capped frame rate 40 % of gaming time from 2026-10-01 to 2026-10-02, 40 % from 2026-10-03 to 2026-10-04: steady.
 
 BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
@@ -62,12 +62,13 @@ BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
   States: LIMITED 92.2 %, UNCONSTRAINED 7.8 %
   Limiters (dominant share): CPU_ALL 70.0 %, CPU_1T 22.2 %
   BUILD.cpu All-core CPU-bound builds: advised (cost free, score 0.402, confidence High)
-    All CPU cores were busy and limited compiling in 70 % of 3.0 h of compiling over 6 days: the build used the whole processor. Perfy is confident: the readings behind this were clear.
+    All CPU cores were busy and limited compiling in 70 % of 3.0 h of compiling over 6 days: the build used the whole processor, as a parallel build is designed to. Perfy is confident: the readings behind this were clear.
     Evidence:
       - telemetry label.role.cpu_all: all cores limited 70 % of compiling time
+      - telemetry workload_session.top: compilers among the busiest programs, without a compiler cache: cl.exe
       - telemetry data period: 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04
     Free fixes:
-      1. Use a compiler cache (sccache) for repeated builds.
+      1. Use a compiler cache (sccache, ccache or buildcache) for repeated builds: cl.exe ran without one.
     Sources:
       - fact cpu line-up: AMD product pages; AMD (Computex 2026); press, as of 2026-10-03, valid until 2027-01-01
     Notes:
@@ -139,20 +140,6 @@ OTHER: 0 sessions, 2.0 h on 1 day, mean confidence 0.82 (High)
   Limiters (dominant share): DISK WD_BLACK SN850X 2000GB 1.7 %
 
 Cross-workload:
-  X.cooling CPU thermal limit: advised (cost free, score 0.155, confidence High)
-    The CPU reached its temperature limit and lost clock speed in 27 % of the 2.2 h during which all its cores were busy: the cooler could not remove the heat fast enough. Confidence high: 3 days with at least 10 min at the limit.
-    Evidence:
-      - cause: not attributed: no stored episode covers these seconds
-      - when: no episode stored
-      - telemetry label.tags: at the temperature limit with lost clock speed 35 min of 2.2 h with all cores busy
-      - telemetry data period: 22 h of use on 6 days, 2026-09-29 to 2026-10-04
-    Free fixes:
-      1. Check the cooler mounting and the thermal paste.
-      2. Check the fan curves and the case airflow.
-    Purchase (only if the limit remains after the free fixes, cost medium): a cooler of a higher heat-dissipation class
-    Notes:
-      - Only seconds with a clock deficit count: a CPU at its temperature limit under all-core load is normal on CPUs that boost to it.
-      - The lost clock speed is measured against the first 10 s of each all-core run: a run that starts with the CPU already hot shows a smaller loss.
   X.network Weak Wi-Fi link: advised (cost free, score 0.007, confidence High)
     The Wi-Fi link was weak 4 times (a low signal, or a link speed under half its usual value) while the network limited the PC: transfers waited for the radio link. Confidence high: 4 episodes on 4 days.
     Evidence:
@@ -184,6 +171,16 @@ Cross-workload:
     Purchase (only if the limit remains after the free fixes, cost medium): an SSD, or a CMR hard disk, for data written in long runs
     Sources:
       - fact SMR drive: Western Digital SMR disclosure (2020), as of 2026-10-03, valid until 2027-01-01
+  X.cooling CPU thermal limit: ok (cost -, score 0.155, confidence High)
+    The CPU reached its temperature limit and ran below the clock of its first seconds in 27 % of the 2.2 h during which all its cores were busy (by workload: compiling 100 %). This processor boosts until that limit by design; Perfy advises on cooling only when the clock falls 15 % or more below that. Confidence high: 3 days with at least 10 min at the limit.
+    Evidence:
+      - cause: not attributed: no stored episode covers these seconds
+      - when: no episode stored
+      - telemetry label.tags: at the temperature limit with lost clock speed 35 min of 2.2 h with all cores busy
+      - telemetry data period: 22 h of use on 6 days, 2026-09-29 to 2026-10-04
+    Notes:
+      - Only seconds with a clock deficit count: a CPU at its temperature limit under all-core load is normal on CPUs that boost to it.
+      - The lost clock speed is measured against the first 10 s of each all-core run: a run that starts with the CPU already hot shows a smaller loss.
   X.commit Commit pressure without physical pressure: ok (cost -, score 0.059, confidence Low)
     Windows' commit limit (RAM plus the page file) was nearly reached in 20 % of 1.3 h of local AI use over 4 days from 2026-09-30 to 2026-10-03; during that time memory itself did not run short. When the limit is reached, programs can fail to get memory although the RAM is not full. Confidence low: 0 days with at least 10 min near the limit, fewer than the 3 needed.
     Evidence:

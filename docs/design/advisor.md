@@ -712,6 +712,65 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   no step and never chains to D4's information; its sentence is scoped to its data and dates ("in 20 % of 1.3 h of
   local AI use over 4 days from 2026-09-30 to 2026-10-03; during that time memory itself did not run short").
 
+**Designed behaviour and bounded estimates** (247, DEC-204, AR-05, AR-06). These rules supersede the bullets above
+where they differ. An information item has state ok, no step and no purchase; a purchase it would name becomes the
+note "An option, not advice: ...". Every gain or size figure is an upper bound with its assumption, or the item says
+that Perfy cannot estimate the gain.
+
+- GAME.gpu: the games are named from the busiest program of the GPU-bound sessions; the summary says "outside the
+  N % of capped time" (no clause when nothing was capped). With the sessions' median frame rate at ≥ 90 % [P]
+  (`GPU_AT_REFRESH`) of the display's refresh (the current mode, else the top of the VRR range): information, "the
+  frame rate is at the display's refresh, so a faster graphics card would add frames the display cannot show", no
+  ceiling. Below it: the upscaling and settings steps, and the ceiling of any faster card, `min(1 / (1 − x), refresh
+  / fps)` with x the GPU-bound share (an upper bound: the rest does not speed up and the display shows at most its
+  refresh); the GPU-tier purchase only when that bound reaches 1.10 [P]; without the frame rate or the refresh, no
+  ceiling and no purchase ("Perfy cannot estimate the gain"), with the missing input named. The 1.5 × example tier
+  is gone.
+- GAME.gpupower (and VR.gpupower): information without the trend note (a "rising" trend read as a warning); in GAME,
+  with the sessions' frame rate at ≥ 90 % of the refresh, the ceiling says that a higher power limit adds frames
+  the display cannot show, without the 1-3 % figure. Confidence at most Medium when the driver's board power limit
+  (`gpu.power.limit`) has no sample in the window (`WorkloadTelemetry::gpu_power_limit_read`, from the catalogue's
+  last tick): the tag then used the card model's typical limit, which a note says. Kept as its own item rather
+  than a note of GAME.gpu, which fires on different seconds.
+- GAME.display: the monitor's highest advertised refresh is the largest of `display.0.refresh_rates` (EDID
+  detailed timings) and the top of `display.0.vrr`, values outside 0-1000 Hz ignored. At the refresh without a
+  fast VRR display: when that maximum is ≥ 1.05 [P] × the current mode, the step "Set the refresh rate to 144 Hz in
+  Windows (Settings, System, Display, Advanced display), if it is offered at your resolution", free, with its
+  ceiling `min(1 / (1 − H), max / refresh)`; otherwise information ("this is how a frame cap or vsync is meant to
+  work"), the ≥ 120 Hz VRR display an option in a note (none on a display of 120 Hz or more), and, without EDID
+  rates, a note to check whether Windows offers a higher rate. Frame rate or refresh unknown: the refresh step when
+  the maximum is above the mode, else the conditional cap step; no purchase. Without the headroom series the item
+  is insufficient evidence (`Phase::InsufficientEvidence`, wire state `InsufficientEvidence`), not an early signal.
+- BUILD.cpu: "as a parallel build is designed to"; information unless a compiler (`cl.exe`, `clang.exe`,
+  `clang++.exe`, `clang-cl.exe`, `rustc.exe`, `gcc.exe`, `g++.exe`, `cc1.exe`, `cc1plus.exe`, `nvcc.exe`) is
+  among the busiest programs of the builds and no compiler cache (`sccache.exe`, `ccache.exe`, `buildcache.exe`)
+  is: then the step "Use a compiler cache (sccache, ccache or buildcache) for repeated builds: rustc.exe ran without
+  one." and the item is advice; with a cache, the note "A compiler cache already runs during the builds". The CPU
+  purchase (also RENDER.cpu's) states its bound `1 / ((1 − x) + x / k)` with x the all-core share and k the ratio
+  of hardware threads of the largest processor of the socket in the table to this one's (the work scales at most
+  with the threads at the same clocks; the rest does not speed up); no purchase below 1.10 or without a larger
+  processor; when the workload's seconds reached a power or temperature limit, a note says a processor with more
+  cores within the same limits gains less. An information item keeps the purchase as an option note.
+- RENDER.gpu: information, only with `render_gpu` on ≥ 50 % [P] of the rendering time (`RENDER_GPU_SHARE`; one
+  second used to gate it); no purchase: "Perfy cannot estimate the gain of a faster graphics card", and the card
+  must be one the renderer supports.
+- AI.bandwidth: information ("This is how token generation works on a graphics card: nothing to change"), only with
+  `vram_bw` on ≥ 50 % [P] of the `generate` seconds and `offload` under 1 % [P] of AI time; the token ceiling stays,
+  no purchase.
+- AI.cpusplit: information. The summary says the threads kept at least half of the logical processors busy (the
+  tag's test), never "every physical core"; the note "Compare the runtime's tokens per second with fewer threads
+  (its thread setting)"; the physical core and thread counts only from the CPU facts table.
+- X.cooling: on a processor that boosts to its temperature limit by design (`workload_cpu::boosts_to_limit`: AMD
+  Zen 4 and Zen 5, Intel processors of the table), information unless the measured loss, `1 − clock / max(first
+  seconds, cool-start clock)`, is ≥ 15 % [P] (`COOLING_DEFICIT_ADVISED`); an unmeasured loss counts as below. The
+  held clock against the base clock is not tested: the base clock is not among the inputs. The ceiling of a better
+  cooler is `1 / (1 − loss)`, the measured clock difference, an upper bound (the work speeds up less than the
+  clock); the cooler purchase only with it ("No cooler purchase: the clocks at the limit were not read" otherwise).
+  The summary names the workloads of the seconds at the limit ("by workload: compiling 70 %, gaming 30 %"); the cause
+  line names the programs (DEC-206).
+- X.power: information, with "This is how the processor is designed to run long all-core work: it holds its power
+  at the limit set for it." and the workloads of the seconds at a power limit.
+
 ### 6.3 Scoring and ceilings
 
 - Per workload and resource the advisor computes: time share as dominant, severity (mean S̃), recurrence (days with

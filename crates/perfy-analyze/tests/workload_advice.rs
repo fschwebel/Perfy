@@ -282,6 +282,7 @@ fn this_machine_week() -> WorkloadTelemetry {
         game_vram: Vec::new(),
         game_vram_holders: None,
         cooling: None,
+        gpu_power_limit_read: None,
     }
 }
 
@@ -334,8 +335,9 @@ fn a_week_of_this_machine_gives_free_fixes_first_and_queued_purchases() {
     let cross: Vec<&str> = a.cross.iter().map(|i| i.rule.id()).collect();
     assert_eq!(
         cross,
-        ["X.cooling", "X.network", "X.nvme", "X.hdd", "X.commit"],
-        "245: commit pressure with a page file Windows manages and enlarges is information, ranked last"
+        ["X.network", "X.nvme", "X.hdd", "X.cooling", "X.commit"],
+        "245: commit pressure with a page file Windows manages and enlarges is information, ranked last; 247: the \
+         9950X3D boosts to its temperature limit by design and its loss is not measured, so X.cooling is information"
     );
     golden("this-machine-week", &a);
 }
@@ -349,10 +351,16 @@ fn a_few_sessions_give_early_signals_only() {
     let a = run(&t, Some(&inventory()), None);
     for s in &a.sections {
         assert!(!s.minimum_met || s.minimum.is_none(), "{:?}", s.workload);
+        // DEC-203: advice items are early signals; information items (247: BUILD.cpu without a compiler step) stay
+        // information; none has a purchase.
         assert!(
             s.items
                 .iter()
-                .all(|i| i.phase == Phase::EarlySignal && i.purchase.is_none())
+                .all(|i| matches!(i.phase, Phase::EarlySignal | Phase::Ok)
+                    && i.purchase.is_none()
+                    && i.confidence == ConfidenceClass::Low),
+            "{:?}",
+            s.items
         );
     }
     golden("early-signals", &a);
@@ -401,14 +409,40 @@ fn ai_tags_give_free_fixes_without_purchases() {
             "AI.membw",
             "AI.vram",
             "AI.vramtaken",
-            "AI.cpusplit",
-            "AI.kvgrowth"
+            "AI.kvgrowth",
+            "AI.cpusplit"
         ],
-        "every item has a free fix, ranked by score; wrong_gpu at 2.5 % of AI seconds is below 5 %"
+        "items with a free fix ranked by score, then AI.cpusplit, information (247); wrong_gpu at 2.5 % of AI \
+         seconds is below 5 %"
+    );
+    let split = items
+        .iter()
+        .find(|i| i.rule.id() == "AI.cpusplit")
+        .expect("cpu_split");
+    assert_eq!(
+        (
+            split.phase,
+            split.actions.is_empty(),
+            split.purchase.is_none()
+        ),
+        (Phase::Ok, true, true)
+    );
+    assert!(
+        split
+            .notes
+            .iter()
+            .any(|n| n.starts_with("Compare the runtime's tokens per second with fewer threads")),
+        "{:?}",
+        split.notes
+    );
+    assert!(
+        !split.summary.contains("physical core"),
+        "{}",
+        split.summary
     );
     for i in items
         .iter()
-        .filter(|i| ["AI.vramtaken", "AI.kvgrowth", "AI.cpusplit"].contains(&i.rule.id()))
+        .filter(|i| ["AI.vramtaken", "AI.kvgrowth"].contains(&i.rule.id()))
     {
         assert!(
             i.purchase.is_none() && !i.actions.is_empty(),
@@ -554,9 +588,18 @@ fn a_card_at_its_power_limit_gets_an_information_item_in_game_and_vr() {
 /// and a generic step for another vendor or without an inventory; the texts pass the writing rules.
 #[test]
 fn the_upscaling_step_follows_the_gpu_vendor() {
+    // 247 (DEC-204): below the display's refresh, so that GAME.gpu gives its steps (at the refresh it is information).
+    let mut t = gpu_power_week();
+    for s in t
+        .sessions
+        .iter_mut()
+        .filter(|s| s.workload == Workload::Game)
+    {
+        s.fps_p50 = Some(40.0);
+    }
     let step = |device: Option<&str>| {
         let inv = device.map(|d| cpu_inventory("this-machine", &[("gpu.1.device", d)]));
-        let a = run(&gpu_power_week(), inv.as_ref(), None);
+        let a = run(&t, inv.as_ref(), None);
         assert_eq!(a.wording_problems(), Vec::<String>::new(), "{device:?}");
         item(&a, "GAME.gpu").and_then(|i| i.actions.first().cloned())
     };
@@ -705,6 +748,7 @@ fn random_telemetry(rng: &mut Rng) -> WorkloadTelemetry {
                 ),
             }
         }),
+        gpu_power_limit_read: rng.chance(0.5).then(|| rng.chance(0.5)),
     }
 }
 
@@ -1015,7 +1059,16 @@ fn a_laptop_week_names_the_pc_makers_limits_and_the_laptops_cooling() {
             ("cpu.model", "0x9A"),
         ],
     );
-    let a = run(&intel_week(), Some(&inv), Some(&day0(&inv)));
+    // 247 (DEC-204): the clocks at the limit read, 20 % below the first seconds: cooling advice, not information.
+    let mut t = intel_week();
+    t.cooling = Some(CoolingClocks {
+        seconds: 3600,
+        clock_mhz: 3600.0,
+        reference_mhz: 4500.0,
+        temp_c: Some(100.0),
+        learned: None,
+    });
+    let a = run(&t, Some(&inv), Some(&day0(&inv)));
     assert_eq!(a.wording_problems(), Vec::<String>::new());
     let power = item(&a, "X.power").expect("X.power");
     assert_eq!(

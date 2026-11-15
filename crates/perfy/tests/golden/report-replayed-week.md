@@ -16,11 +16,12 @@ As of: 2026-10-11 (data window 2026-09-11T12:00:00Z to 2026-10-11T12:00:00Z UTC)
 ### BUILD.cpu All-core CPU-bound builds (Compiling)
 
 - State: advised \(cost free, confidence high, score 0.972\)
-- Finding: All CPU cores were busy and limited compiling in 99 % of 50 min of compiling over 5 days: the build used the whole processor. Perfy is confident: the readings behind this were clear.
+- Finding: All CPU cores were busy and limited compiling in 99 % of 50 min of compiling over 5 days: the build used the whole processor, as a parallel build is designed to. Perfy is confident: the readings behind this were clear.
 - Free fixes:
-  1. Use a compiler cache \(sccache\) for repeated builds.
+  1. Use a compiler cache \(sccache, ccache or buildcache\) for repeated builds: cl.exe ran without one.
 - Evidence:
   - telemetry label.role.cpu\_all: all cores limited 99 % of compiling time
+  - telemetry workload\_session.top: compilers among the busiest programs, without a compiler cache: cl.exe
   - telemetry data period: 50 min of compiling in 10 sessions on 5 days, 2026-10-04 to 2026-10-08
 - Missing inputs:
   - fact: CPU line-up for this CPU

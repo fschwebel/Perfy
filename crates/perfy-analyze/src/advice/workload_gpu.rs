@@ -86,11 +86,33 @@ pub(super) fn gpu_power(
     } else {
         "frames per second"
     };
-    item.ceiling = Some(format!(
-        "A higher power limit lets the card hold higher clocks under load: at most about 1-3 % more {frames} \
-         (estimated from published tests of similar cards, not measured on this PC), with more power draw, heat and \
-         fan noise."
-    ));
+    // 247 (DEC-204): a game already at the display's refresh gains nothing the display can show, so no figure then.
+    let at_refresh = (w == Workload::Game)
+        .then(|| median_fps(&ctx.sessions(w)).map(|(f, _)| f))
+        .flatten()
+        .zip(display(ctx.inv()).0)
+        .filter(|(f, hz)| *f >= GPU_AT_REFRESH * hz);
+    item.ceiling = Some(match at_refresh {
+        Some((f, hz)) => format!(
+            "The game already runs at about the display's refresh ({f:.0} frames per second on the {hz:.0} Hz \
+             display): a higher power limit would add frames the display cannot show, with more power draw, heat and \
+             fan noise."
+        ),
+        None => format!(
+            "A higher power limit lets the card hold higher clocks under load: at most about 1-3 % more {frames} \
+             (estimated from published tests of similar cards, not measured on this PC), with more power draw, heat \
+             and fan noise."
+        ),
+    });
+    // 247: without the driver's reading in the window, the tag used the card model's typical limit.
+    let prior = ctx.inputs.telemetry.gpu_power_limit_read != Some(true);
+    if prior {
+        item.notes.push(
+            "The graphics driver's power limit was not read in this period: Perfy compared the board power with the \
+             typical limit of the card model, so it is fairly sure at most."
+                .to_owned(),
+        );
+    }
     // The setting's place by the vendor of the primary GPU (the window's order: discrete, then the most VRAM).
     if gpu_vendor(ctx.inv()) == Some(GpuVendor::Amd) {
         item.notes.push(
@@ -123,7 +145,7 @@ pub(super) fn gpu_power(
         item,
         ctx.severity(Some(w), ResourceKind::Gpu),
         a.confidence(),
-        w == Workload::Vr,
+        w == Workload::Vr || prior,
         false,
         met,
     ));

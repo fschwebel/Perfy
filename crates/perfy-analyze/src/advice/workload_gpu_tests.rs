@@ -54,6 +54,7 @@ fn week(w: Workload, n: i64, power: f64, thermal: f64) -> WorkloadTelemetry {
         days,
         sessions,
         versions: vec![8],
+        gpu_power_limit_read: Some(true),
         ..WorkloadTelemetry::empty(
             Timestamp::from_secs(NOW - 7 * DAY),
             Timestamp::from_secs(NOW),

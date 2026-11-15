@@ -2367,13 +2367,11 @@ fn p1d_checks(view: &StoreView, now: Timestamp) {
     let (bounded, refused) = cooling(crate::advice_cmd::STRESS_BLOCKS_MAX);
     assert_eq!(refused, 3, "the three OCCT hours");
     let item = bounded.expect("X.cooling from the seconds not checked");
+    // 247 (DEC-204): the replay's processor boosts to its temperature limit by design and its loss is under 15 %, so
+    // the item is information; it stays at confidence Low without a purchase.
     assert_eq!(
         (&item.purchase, item.confidence, item.phase),
-        (
-            &None,
-            perfy_analyze::label::ConfidenceClass::Low,
-            Phase::EarlySignal
-        ),
+        (&None, perfy_analyze::label::ConfidenceClass::Low, Phase::Ok),
         "{item:?}"
     );
     assert!(
@@ -2469,9 +2467,10 @@ fn hours_refused_without_lost_clock_seconds_keep_the_cooling_verdict() {
     let (all, refused, _) = advice(usize::MAX);
     assert_eq!(refused, 0);
     let cooling = verdict(&all, "X.cooling");
+    // 247 (DEC-204): information on this processor, which boosts to its limit by design; the verdict is compared.
     assert!(
-        cooling.as_ref().is_some_and(|c| c.2.is_some()),
-        "a cooling purchase from the read seconds: {cooling:?}"
+        cooling.is_some(),
+        "a cooling item from the read seconds: {cooling:?}"
     );
     let (bounded, refused, unchecked) = advice(6);
     assert_eq!(refused, 3, "the 18:00 hours");
@@ -2737,4 +2736,40 @@ fn the_clock_of_a_second_is_the_busiest_packages() {
             None
         ]
     );
+}
+
+/// 247 (AR-05): the driver's board power limit counts as read only with a sample in the window; an old series or a
+/// series never committed leaves GAME.gpupower on the card model's typical limit.
+#[test]
+fn the_gpu_power_limit_is_read_only_with_a_sample_in_the_window() {
+    let entry = |metric: &str, last: Option<i64>| SeriesEntry {
+        id: perfy_model::identity::SeriesId(1),
+        metric: metric.to_owned(),
+        entity: "gpu/1002:7550/0".to_owned(),
+        source: "adlx".to_owned(),
+        unit: 0,
+        kind: 0,
+        scale: 1.0,
+        counter_bits: None,
+        group: perfy_model::frame::GroupId(1),
+        first_ts: None,
+        last_ts: last.map(Timestamp::from_secs),
+    };
+    let from = Timestamp::from_secs(1_000);
+    assert!(gpu_power_limit_read(
+        &[entry("gpu.power.limit", Some(1_000))],
+        from
+    ));
+    assert!(!gpu_power_limit_read(
+        &[entry("gpu.power.limit", Some(999))],
+        from
+    ));
+    assert!(!gpu_power_limit_read(
+        &[entry("gpu.power.limit", None)],
+        from
+    ));
+    assert!(!gpu_power_limit_read(
+        &[entry("gpu.power.board", Some(2_000))],
+        from
+    ));
 }

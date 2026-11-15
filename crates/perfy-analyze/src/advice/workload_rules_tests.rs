@@ -135,7 +135,26 @@ fn below_the_minimum_items_are_low_early_signals_without_purchase() {
 
 #[test]
 fn a_gpu_bound_game_gets_free_fixes_then_a_gpu_tier_with_its_ceiling() {
-    let a = run(&gpu_bound_games(3, 0.8), None);
+    // 247 (DEC-204): 45 fps on a 60 Hz display, the GPU limiting 80 % of the time: any faster card gives at most
+    // 60 / 45 = 1.33 times the frame rate (the GPU's share alone would allow 5 times).
+    let mut t = gpu_bound_games(3, 0.8);
+    for s in &mut t.sessions {
+        s.fps_p50 = Some(45.0);
+    }
+    let inv = perfy_model::inventory::Snapshot::new(
+        Timestamp::from_secs(NOW),
+        vec![perfy_model::inventory::Item::new("display.0.mode", "1920x1080 60.00 Hz").unwrap()],
+    )
+    .unwrap();
+    let a = evaluate(&WorkloadInputs {
+        now: Timestamp::from_secs(NOW),
+        telemetry: &t,
+        day0: None,
+        inventory: Some(&inv),
+        facts: &PlatformFacts::builtin(),
+        history: None,
+        power_limits: None,
+    });
     let s = section(&a, Workload::Game);
     assert!(s.minimum_met);
     let i = item(&s.items, RuleKey::GameGpu).expect("GPU item");
@@ -146,7 +165,7 @@ fn a_gpu_bound_game_gets_free_fixes_then_a_gpu_tier_with_its_ceiling() {
     assert_eq!(p.status, PurchaseStatus::AfterFreeFixes);
     assert_eq!(p.text, "a higher GPU tier");
     assert!(
-        i.ceiling.as_deref().unwrap().contains("1.36 ×"),
+        i.ceiling.as_deref().unwrap().contains("(1.33 ×)"),
         "{:?}",
         i.ceiling
     );
@@ -163,12 +182,14 @@ fn the_display_rule_suppresses_gpu_tier_advice_and_states_the_headroom_ceiling()
     let s = section(&a, Workload::Game);
     let d = item(&s.items, RuleKey::GameDisplay).expect("display item");
     assert!(d.ceiling.as_deref().unwrap().contains("1.82 ×"));
+    // 247 (DEC-204): the display is an option, never the advice.
+    assert_eq!(d.purchase, None);
     assert!(
-        d.purchase
-            .as_ref()
-            .unwrap()
-            .text
-            .contains("≥ 120 Hz with VRR")
+        d.notes
+            .iter()
+            .any(|n| n.starts_with("An option, not advice: a display of ≥ 120 Hz with VRR")),
+        "{:?}",
+        d.notes
     );
     assert!(item(&s.items, RuleKey::GameGpu).is_none());
 }
@@ -623,14 +644,17 @@ fn free_fixes_rank_before_purchase_only_items() {
         // GPU-bound with the model in VRAM (purchase only) and a VRAM spill item (free fixes first).
         a.dominant.push((gpu(), 3000));
         a.on.push((ResourceRef::new(ResourceKind::Vram, "1002:7550"), 100));
+        a.tags.push((Tag::Generate, 3000));
+        a.tags.push((Tag::VramBw, 2500));
         days.push(a);
         sessions.push(session(Workload::Ai, d, 3600));
     }
     let a = run(&telemetry(days, sessions), None);
     let items = &section(&a, Workload::Ai).items;
+    // 247 (DEC-204): bandwidth-bound generation is information, without a purchase.
     let bw = item(items, RuleKey::AiBandwidth).expect("bandwidth item");
     assert!(bw.actions.is_empty());
-    assert_eq!(bw.cost(), Some(Cost::High));
+    assert_eq!((bw.phase, bw.cost()), (Phase::Ok, None));
     let costs: Vec<u8> = items.iter().map(|i| i.cost_rank()).collect();
     let mut sorted = costs.clone();
     sorted.sort_unstable();
@@ -743,7 +767,7 @@ fn rendering_escapes_strings_from_the_data() {
 }
 
 #[test]
-fn a_vrr_display_of_120_hz_gets_the_frame_cap_fix_instead_of_a_display_purchase() {
+fn a_display_of_120_hz_gets_the_frame_cap_fix_and_no_display_purchase() {
     let mut t = gpu_bound_games(3, 0.1);
     for d in &mut t.days {
         d.states = vec![(State::Capped, 2000), (State::Limited, 1600)];
@@ -778,10 +802,21 @@ fn a_vrr_display_of_120_hz_gets_the_frame_cap_fix_instead_of_a_display_purchase(
         "{:?}",
         d.actions
     );
+    // 247 (DEC-204): a 144 Hz display without VRR is not advised a display either: the frame rate is unknown, so the
+    // step is the same condition, and no display of 120 Hz or more is offered.
     let fixed = eval(&snapshot("not advertised"));
     let d = item(&section(&fixed, Workload::Game).items, RuleKey::GameDisplay).unwrap();
-    assert!(d.purchase.as_ref().unwrap().text.contains("at 2560x1440"));
-    assert_eq!(d.purchase.as_ref().unwrap().status, PurchaseStatus::Advised);
+    assert_eq!(d.purchase, None);
+    assert!(
+        d.actions[0].contains("raise or remove that cap"),
+        "{:?}",
+        d.actions
+    );
+    assert!(
+        d.notes.iter().all(|n| !n.starts_with("An option")),
+        "{:?}",
+        d.notes
+    );
 }
 
 /// GAME.display of three capped sessions at a median `fps` with headroom `h`, on a 144 Hz VRR display.
@@ -855,9 +890,10 @@ fn a_game_below_the_refresh_gets_the_cap_step_bounded_by_the_refresh() {
 }
 
 /// SPIN-CAP (DEC-150, the 2026-10-14 evidence): a game held at 60 fps by its cap on a 60 Hz display, with the GPU
-/// idle 14 % of each frame, is advised a higher-refresh display, with the frame rate the card could deliver.
+/// idle 14 % of each frame. 247 (DEC-204, AR-05): vsync at the refresh is designed behaviour: information, with a
+/// higher-refresh display as an option and the frame rate the card could deliver.
 #[test]
-fn a_game_at_the_refresh_with_a_little_headroom_is_advised_a_higher_refresh_display() {
+fn a_game_at_the_refresh_with_a_little_headroom_is_information_with_a_display_option() {
     let i = display_item_on("3840x2160 60.00 Hz", "not advertised", Some(60.0), 0.14);
     assert!(
         i.summary.contains(
@@ -867,22 +903,23 @@ fn a_game_at_the_refresh_with_a_little_headroom_is_advised_a_higher_refresh_disp
         "{}",
         i.summary
     );
-    let p = i.purchase.as_ref().expect("a display purchase");
-    assert!(
-        p.text.contains("≥ 120 Hz with VRR at 3840x2160"),
-        "{}",
-        p.text
+    assert_eq!(
+        (i.phase, i.purchase.is_none(), i.actions.is_empty()),
+        (Phase::Ok, true, true),
+        "{i:?}"
     );
-    let c = i.ceiling.as_deref().expect("ceiling");
     assert!(
-        c.contains("at most about 16 % more frames per second (1.16 ×), about 70 instead of 60")
-            && c.contains("before the graphics card limits"),
-        "{c}"
+        i.notes.iter().any(|n| n.starts_with(
+            "An option, not advice: a display of ≥ 120 Hz with VRR at 3840x2160; with it the graphics card could \
+             deliver at most about 16 % more frames per second (1.16 ×), about 70 instead of 60"
+        )),
+        "{:?}",
+        i.notes
     );
     assert!(
         i.notes
             .iter()
-            .any(|n| n.contains("raise the game's frame cap")),
+            .any(|n| n.starts_with("Perfy did not read the highest refresh rate")),
         "{:?}",
         i.notes
     );
@@ -1620,6 +1657,19 @@ fn hot_days(deficit: u64) -> WorkloadTelemetry {
     telemetry(days, Vec::new())
 }
 
+/// 247 (DEC-204): `t` with the clocks of its lost-clock seconds read, 4.0 GHz against 5.0 GHz in the first seconds
+/// (a 20 % loss): a cooler purchase needs the measured bound.
+fn with_clocks(mut t: WorkloadTelemetry) -> WorkloadTelemetry {
+    t.cooling = Some(CoolingClocks {
+        seconds: 9000,
+        clock_mhz: 4000.0,
+        reference_mhz: 5000.0,
+        temp_c: Some(95.0),
+        learned: None,
+    });
+    t
+}
+
 /// COOLING-REF (DEC-152): the item states the measured clocks when the cross scan read them, and keeps its text
 /// without them.
 #[test]
@@ -1715,7 +1765,7 @@ fn the_cooling_item_states_the_cool_start_clock() {
 #[test]
 fn the_thermal_limit_without_a_clock_deficit_is_not_a_cooling_item() {
     assert!(item(&run(&hot_days(0), None).cross, RuleKey::CrossCooling).is_none());
-    let a = run(&hot_days(3000), None);
+    let a = run(&with_clocks(hot_days(3000)), None);
     let c = item(&a.cross, RuleKey::CrossCooling).expect("cooling item");
     assert_eq!(c.phase, Phase::Advised);
     assert!(c.purchase.is_some());
@@ -2395,7 +2445,7 @@ fn hot_row(n: i64, read: u64) -> CrossDay {
 /// keeps the purchase. Before the fix the hours not read counted as normal use.
 #[test]
 fn lost_clock_seconds_not_checked_for_a_stress_tool_give_no_cooling_purchase() {
-    let mut t = hot_days(3000);
+    let mut t = with_clocks(hot_days(3000));
     let checked = run(&t, None);
     let c = item(&checked.cross, RuleKey::CrossCooling).expect("cooling item");
     assert!(c.purchase.is_some() && c.phase == Phase::Advised, "{c:?}");
@@ -2580,7 +2630,7 @@ fn thermal_seconds_of_hours_read_count_from_their_labels() {
         });
         rows.push(cross_day(d, Workload::Other));
     }
-    let mut t = telemetry(days, Vec::new());
+    let mut t = with_clocks(telemetry(days, Vec::new()));
     t.cross_days = rows;
     let a = run(&t, None);
     let c = item(&a.cross, RuleKey::CrossCooling).expect("cooling item");
@@ -2601,7 +2651,7 @@ fn thermal_seconds_of_hours_read_count_from_their_labels() {
 /// "0 hours", and still name the time not checked.
 #[test]
 fn time_not_checked_without_its_hours_names_no_zero_hours() {
-    let mut t = hot_days(3000);
+    let mut t = with_clocks(hot_days(3000));
     t.cross_days = (0..3)
         .map(|n| CrossDay {
             unchecked: Unchecked {

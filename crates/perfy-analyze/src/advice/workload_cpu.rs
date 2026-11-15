@@ -178,8 +178,10 @@ pub(super) fn cpu1t_family(ctx: &Ctx<'_>, a: &Agg, item: &mut TelemetryItem) {
 /// model, and only when the CPU facts table lists a processor of the same vendor with more cores for the same
 /// socket. Otherwise a note says that the processor has the most cores of its socket, that the table does not list
 /// it (its socket is then unknown), or that it is a server processor (cpu-support.md §1.1), and no CPU purchase is
-/// given. Nothing without a vendor.
-pub(super) fn build_purchase(ctx: &Ctx<'_>, item: &mut TelemetryItem) {
+/// given. Nothing without a vendor. 247 (DEC-204): `x` is the all-core share of the workload's time, whose Amdahl
+/// bound with the ratio of hardware threads is the ceiling; `limited`: the processor reached a power or temperature
+/// limit in the workload's time, which the ceiling says reduces the bound. No purchase below a 10 % bound.
+pub(super) fn build_purchase(ctx: &Ctx<'_>, item: &mut TelemetryItem, x: f64, limited: bool) {
     let inv = ctx.inv();
     let Some(vendor) = cpu_vendor(inv) else {
         return;
@@ -225,6 +227,45 @@ pub(super) fn build_purchase(ctx: &Ctx<'_>, item: &mut TelemetryItem) {
             "Perfy's table of processors lists none with more cores than the {} for its socket ({socket}), so no CPU \
              purchase is advised.",
             m.name()
+        ));
+        return;
+    }
+    // 247 (DEC-204): the gain is bounded from measured data: only the all-core share x of the time speeds up, at most
+    // by the ratio of hardware threads at the same clocks; the rest (one-thread phases, I/O) does not.
+    let current = u32::from(m.spec.threads);
+    let most = larger
+        .iter()
+        .map(|s| u32::from(s.threads))
+        .max()
+        .unwrap_or(0);
+    if current == 0 || most <= current {
+        item.notes.push(
+            "Perfy cannot estimate the gain of a processor with more cores: the table gives none with more hardware \
+             threads for this socket."
+                .to_owned(),
+        );
+        return;
+    }
+    let k = f64::from(most) / f64::from(current);
+    let bound = amdahl(x, k);
+    item.ceiling = Some(format!(
+        "With a processor of {most} hardware threads instead of {current}: {}, an upper bound: only the {} of the time \
+         in which every core was busy speeds up, at most with the number of threads at the same clocks, and the rest \
+         does not speed up.",
+        words::gain(bound, bound, "speed"),
+        words::pct(x)
+    ));
+    if limited {
+        item.notes.push(
+            "The processor reached a power or temperature limit during this work (see the cross-workload items): a \
+             processor with more cores within the same limits gains less than this bound."
+                .to_owned(),
+        );
+    }
+    if bound < DISPLAY_GAIN_MIN {
+        item.notes.push(format!(
+            "No CPU purchase: a processor with more cores would give less than {} more speed.",
+            words::pct(DISPLAY_GAIN_MIN - 1.0)
         ));
         return;
     }
@@ -291,6 +332,20 @@ pub(super) fn cooling_notes(ctx: &Ctx<'_>) -> Vec<String> {
         None => {}
     }
     out
+}
+
+/// 247 (DEC-204, AR-05): whether the processor boosts until its temperature limit by design, from the CPU facts
+/// table: AMD Zen 4 and Zen 5 (Precision Boost runs to Tctl's limit when the cooling allows, V-Cache parts to their
+/// lower limit) and Intel processors (Turbo Boost runs to TjMax). Unknown processors are not assumed to.
+pub(super) fn boosts_to_limit(ctx: &Ctx<'_>) -> bool {
+    let inv = ctx.inv();
+    match (cpu_vendor(inv), cpu_row(inv)) {
+        (Some(CpuVendor::Amd), Some(m)) => {
+            m.spec.generation.starts_with("Zen 4") || m.spec.generation.starts_with("Zen 5")
+        }
+        (Some(CpuVendor::Intel), Some(_)) => true,
+        _ => false,
+    }
 }
 
 // --- X.power ----------------------------------------------------------------------------------------------
@@ -418,12 +473,22 @@ pub(super) fn cross_power(
     } else {
         "the processor ran at its power allowance (PPT): the power limit, not the cooling, set the clock".to_owned()
     };
+    // 247 (DEC-204, AR-05): designed behaviour, with the workloads whose seconds held the limit.
+    let during = workloads_text(clean, |a| {
+        POWER_TAGS
+            .iter()
+            .map(|t| a.tag_seconds(*t))
+            .max()
+            .unwrap_or(0)
+    })
+    .map_or(String::new(), |t| format!(" (by workload: {t})"));
     let mut item = TelemetryItem::new(
         RuleKey::CrossPower,
         None,
         share,
         format!(
-            "In {} of the {} during which all its cores were busy, {what}.",
+            "In {} of the {} during which all its cores were busy{during}, {what}. This is how the processor is \
+             designed to run long all-core work: it holds its power at the limit set for it.",
             words::pct(share),
             words::duration(cpu_on)
         ),

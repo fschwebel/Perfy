@@ -203,3 +203,342 @@ fn an_information_item_never_becomes_an_early_signal() {
         "{i:?}"
     );
 }
+
+// --- DEC-204: designed behaviour and bounded estimates -------------------------------------------------------
+
+/// GAME on 3 days, GPU-bound in 80 % of each hour, the sessions of `game.exe` at a median `fps`, on a display whose
+/// inventory values are `display`.
+fn gpu_games(fps: f64, display: &[(&str, &str)]) -> WorkloadAdvice {
+    let mut t = games_on(&[0, 1, 2], 0.8);
+    for s in &mut t.sessions {
+        s.fps_p50 = Some(fps);
+        s.top = vec![
+            ("game.exe".to_owned(), 0.8),
+            ("launcher.exe".to_owned(), 0.1),
+        ];
+        s.limiters = vec![(gpu(), 2880)];
+    }
+    run_with(&t, Some(&inventory(display)))
+}
+
+/// AR-05 (GAME.gpu advised a GPU purchase for up to 30 % more frames at 60 fps on a 60 Hz display): GPU-bound frames
+/// at the refresh are information, with no purchase and no figure.
+#[test]
+fn a_gpu_bound_game_at_the_refresh_is_information_without_a_purchase() {
+    let a = gpu_games(59.0, &[("display.0.mode", "3840x2160 60.00 Hz")]);
+    let i = find(&a, RuleKey::GameGpu).expect("GAME.gpu");
+    assert_eq!(
+        (
+            i.phase,
+            i.purchase.is_none(),
+            i.actions.is_empty(),
+            i.ceiling.is_none()
+        ),
+        (Phase::Ok, true, true, true),
+        "{i:?}"
+    );
+    assert!(
+        i.summary
+            .contains("The GPU limited the game (game.exe) in 80 %")
+            && i.summary
+                .contains("the frame rate is at the display's refresh"),
+        "{}",
+        i.summary
+    );
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
+}
+
+/// Below the refresh, the steps and a purchase bounded by the refresh (60 / 40 = 1.5) and the GPU share (5 here).
+#[test]
+fn a_gpu_bound_game_below_the_refresh_gets_a_bounded_purchase() {
+    let a = gpu_games(40.0, &[("display.0.mode", "3840x2160 60.00 Hz")]);
+    let i = find(&a, RuleKey::GameGpu).expect("GAME.gpu");
+    assert_eq!(i.phase, Phase::Advised);
+    assert_eq!(i.actions.len(), 2, "{:?}", i.actions);
+    assert_eq!(
+        i.purchase.as_ref().map(|p| p.text.as_str()),
+        Some("a higher GPU tier")
+    );
+    let c = i.ceiling.as_deref().expect("ceiling");
+    assert!(
+        c.contains("(1.50 ×)") && c.contains("an upper bound"),
+        "{c}"
+    );
+    // Without the display's refresh the gain cannot be bounded: no purchase.
+    let unknown = gpu_games(40.0, &[]);
+    let u = find(&unknown, RuleKey::GameGpu).expect("GAME.gpu");
+    assert!(u.purchase.is_none() && u.ceiling.is_none(), "{u:?}");
+    assert!(
+        u.notes
+            .iter()
+            .any(|n| n.contains("Perfy cannot estimate the gain")),
+        "{:?}",
+        u.notes
+    );
+}
+
+/// GAME.display (AR-06): a 144 Hz monitor left at 60 Hz gets the free setting, not a display purchase.
+#[test]
+fn a_144_hz_monitor_at_60_hz_gets_the_refresh_setting_not_a_display() {
+    let mut t = games_on(&[0, 1, 2], 0.1);
+    for d in &mut t.days {
+        d.states = vec![(State::Capped, 2000), (State::Limited, 1600)];
+    }
+    for s in &mut t.sessions {
+        s.fps_p50 = Some(60.0);
+    }
+    t.headroom.push((Workload::Game, 0.45));
+    let a = run_with(
+        &t,
+        Some(&inventory(&[
+            ("display.0.mode", "2560x1440 60.00 Hz"),
+            ("display.0.refresh_rates", "60.00, 144.00 Hz"),
+            ("display.0.vrr", "not advertised"),
+        ])),
+    );
+    let i = find(&a, RuleKey::GameDisplay).expect("GAME.display");
+    assert_eq!(
+        (i.phase, i.purchase.is_none()),
+        (Phase::Advised, true),
+        "{i:?}"
+    );
+    assert!(
+        i.actions
+            .first()
+            .is_some_and(|s| s.starts_with("Set the refresh rate to 144 Hz in Windows")),
+        "{:?}",
+        i.actions
+    );
+    assert!(
+        i.notes.iter().all(|n| !n.starts_with("An option")),
+        "{:?}",
+        i.notes
+    );
+    // A VRR range above the mode counts as the monitor's maximum as well.
+    assert_eq!(
+        display_max_hz(Inv(Some(&inventory(&[("display.0.vrr", "48-165 Hz")])))),
+        Some(165.0)
+    );
+    // Absurd EDID values are ignored.
+    assert_eq!(
+        display_max_hz(Inv(Some(&inventory(&[(
+            "display.0.refresh_rates",
+            "NaN, -5, 1e9, 75.00 Hz"
+        )])))),
+        Some(75.0)
+    );
+}
+
+/// GAME.display without the GPU's idle share is insufficient evidence, never an early signal that cannot mature.
+#[test]
+fn a_display_item_without_headroom_is_insufficient_evidence() {
+    let mut t = games_on(&[0, 1, 2], 0.1);
+    for d in &mut t.days {
+        d.states = vec![(State::Capped, 2000), (State::Limited, 1600)];
+    }
+    let a = run(&t);
+    let i = find(&a, RuleKey::GameDisplay).expect("GAME.display");
+    assert_eq!(i.phase, Phase::InsufficientEvidence, "{i:?}");
+    assert!(
+        i.notes
+            .iter()
+            .all(|n| !n.starts_with("Purchase advice waits")),
+        "{:?}",
+        i.notes
+    );
+}
+
+/// GAME.gpupower: with the card model's typical limit (no driver reading) the item is at most Medium, and at the
+/// display's refresh it gives no gain figure.
+#[test]
+fn a_board_power_item_from_the_model_prior_is_medium_and_at_the_refresh_has_no_figure() {
+    let mut t = games_on(&[0, 1, 2, 3], 0.6);
+    for d in &mut t.days {
+        d.tags.push((Tag::Power, 2000));
+        d.confidence_sum = 0.9 * d.seconds as f64;
+    }
+    for s in &mut t.sessions {
+        s.fps_p50 = Some(60.0);
+    }
+    let inv = inventory(&[
+        ("gpu.count", "1"),
+        ("gpu.0.device", "1002:7550"),
+        ("gpu.0.kind", "discrete"),
+        ("display.0.mode", "3840x2160 60.00 Hz"),
+    ]);
+    let a = run_with(&t, Some(&inv));
+    let i = find(&a, RuleKey::GameGpuPower).expect("GAME.gpupower");
+    assert_eq!(i.confidence, ConfidenceClass::Medium, "{i:?}");
+    let c = i.ceiling.as_deref().unwrap_or("");
+    assert!(
+        !c.contains("1-3 %") && c.contains("frames the display cannot show"),
+        "{c}"
+    );
+    assert!(
+        i.notes
+            .iter()
+            .any(|n| n.contains("typical limit of the card model"))
+    );
+    t.gpu_power_limit_read = Some(true);
+    let read = run_with(&t, Some(&inv));
+    let r = find(&read, RuleKey::GameGpuPower).expect("GAME.gpupower");
+    assert_eq!(r.confidence, ConfidenceClass::High, "{r:?}");
+}
+
+/// BUILD on 3 days, all-core-bound in 70 % of each hour, with `top` as the sessions' busiest programs.
+fn builds(top: &[&str], inv: &[(&str, &str)]) -> WorkloadAdvice {
+    let mut days = Vec::new();
+    let mut sessions = Vec::new();
+    for d in 0..3 {
+        let mut a = agg(Workload::Build, d, 3600);
+        a.dominant
+            .push((ResourceRef::new(ResourceKind::CpuAll, ""), 2520));
+        days.push(a);
+        for k in 0..4 {
+            let mut s = session(Workload::Build, d, 900);
+            s.start = Timestamp::from_secs(NOW - d * DAY + k * 900);
+            s.end = Timestamp::from_secs(NOW - d * DAY + (k + 1) * 900);
+            s.top = top.iter().map(|i| ((*i).to_owned(), 0.3)).collect();
+            sessions.push(s);
+        }
+    }
+    let t = telemetry(days, sessions);
+    run_with(&t, Some(&inventory(inv)))
+}
+
+/// BUILD.cpu (AR-05, AR-06): an all-core build is designed behaviour; with a compiler cache already running there is
+/// no step, and the item is information.
+#[test]
+fn an_all_core_build_with_sccache_running_is_information() {
+    let a = builds(&["rustc.exe", "sccache.exe"], &[]);
+    let i = find(&a, RuleKey::BuildCpu).expect("BUILD.cpu");
+    assert_eq!((i.phase, i.actions.is_empty()), (Phase::Ok, true), "{i:?}");
+    assert!(
+        i.notes
+            .iter()
+            .any(|n| n == "A compiler cache already runs during the builds: sccache.exe."),
+        "{:?}",
+        i.notes
+    );
+    // No compiler among the busiest programs (a test runner, a packer): no cache step either.
+    let other = builds(&["node.exe"], &[]);
+    let o = find(&other, RuleKey::BuildCpu).expect("BUILD.cpu");
+    assert_eq!((o.phase, o.actions.is_empty()), (Phase::Ok, true), "{o:?}");
+}
+
+/// BUILD.cpu: a compiler without a cache gets the cache step; the CPU purchase states its Amdahl bound (70 % of the
+/// time at all cores, 16 threads against the 32 of the largest processor of the socket: at most 1.54 times).
+#[test]
+fn a_compiler_without_a_cache_gets_the_step_and_a_bounded_cpu_purchase() {
+    let a = builds(
+        &["rustc.exe"],
+        &[
+            ("cpu.name", "AMD Ryzen 7 7700X 8-Core Processor"),
+            ("cpu.vendor", "AuthenticAMD"),
+        ],
+    );
+    let i = find(&a, RuleKey::BuildCpu).expect("BUILD.cpu");
+    assert_eq!(i.phase, Phase::Advised, "{i:?}");
+    assert!(
+        i.actions[0].starts_with("Use a compiler cache (sccache, ccache or buildcache)")
+            && i.actions[0].contains("rustc.exe"),
+        "{:?}",
+        i.actions
+    );
+    assert!(i.purchase.is_some(), "{i:?}");
+    let c = i.ceiling.as_deref().expect("ceiling");
+    assert!(
+        c.contains("32 hardware threads instead of 16") && c.contains("(1.54 ×)"),
+        "{c}"
+    );
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
+}
+
+/// AI.bandwidth (AR-05; ai-inference.md calls it normal): information, no purchase, and only with `vram_bw` on half of
+/// the generation seconds and no offload.
+#[test]
+fn bandwidth_bound_generation_is_information_without_a_purchase() {
+    let ai = |vram_bw: u64, offload: u64| {
+        let mut days = Vec::new();
+        let mut sessions = Vec::new();
+        for d in 0..3 {
+            let mut a = agg(Workload::Ai, d, 1800);
+            a.dominant.push((gpu(), 1500));
+            a.tags = vec![
+                (Tag::Generate, 1400),
+                (Tag::VramBw, vram_bw),
+                (Tag::Offload, offload),
+            ];
+            days.push(a);
+            sessions.push(session(Workload::Ai, d, 1800));
+        }
+        run(&telemetry(days, sessions))
+    };
+    let a = ai(1200, 0);
+    let i = find(&a, RuleKey::AiBandwidth).expect("AI.bandwidth");
+    assert_eq!((i.phase, i.purchase.is_none()), (Phase::Ok, true), "{i:?}");
+    assert!(i.summary.contains("nothing to change"), "{}", i.summary);
+    assert!(
+        find(&ai(600, 0), RuleKey::AiBandwidth).is_none(),
+        "vram_bw below half"
+    );
+    assert!(
+        find(&ai(1200, 200), RuleKey::AiBandwidth).is_none(),
+        "offloaded"
+    );
+}
+
+/// X.cooling (AR-05): a processor that boosts to its temperature limit by design, losing less than 15 % of its clock,
+/// is information; at 20 % it is advice, with the cooler purchase bounded by the measured loss.
+#[test]
+fn boost_to_the_temperature_limit_within_15_percent_is_information() {
+    let hot = |clock: f64| {
+        let days = (0..3)
+            .map(|d| {
+                let mut a = agg(Workload::Build, d, 3600);
+                a.on.push((ResourceRef::new(ResourceKind::CpuAll, ""), 3600));
+                a.tags.push((Tag::ThermalLimit, 3000));
+                a.tags.push((Tag::ClockDeficit, 3000));
+                a
+            })
+            .collect();
+        let mut t = telemetry(days, Vec::new());
+        t.cooling = Some(CoolingClocks {
+            seconds: 9000,
+            clock_mhz: clock,
+            reference_mhz: 5000.0,
+            temp_c: Some(95.0),
+            learned: None,
+        });
+        run_with(
+            &t,
+            Some(&inventory(&[
+                ("cpu.name", "AMD Ryzen 9 7950X 16-Core Processor"),
+                ("cpu.vendor", "AuthenticAMD"),
+            ])),
+        )
+    };
+    let a = hot(4600.0);
+    let i = find(&a, RuleKey::CrossCooling).expect("X.cooling");
+    assert_eq!(
+        (i.phase, i.actions.is_empty(), i.purchase.is_none()),
+        (Phase::Ok, true, true),
+        "{i:?}"
+    );
+    assert!(
+        i.summary.contains("boosts until that limit by design")
+            && i.summary.contains("(by workload: compiling 100 %)"),
+        "{}",
+        i.summary
+    );
+    let a = hot(4000.0);
+    let i = find(&a, RuleKey::CrossCooling).expect("X.cooling");
+    assert_eq!(i.phase, Phase::Advised, "{i:?}");
+    assert!(i.purchase.is_some());
+    assert!(
+        i.ceiling.as_deref().is_some_and(|c| c.contains("(1.25 ×)")),
+        "{:?}",
+        i.ceiling
+    );
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
+}

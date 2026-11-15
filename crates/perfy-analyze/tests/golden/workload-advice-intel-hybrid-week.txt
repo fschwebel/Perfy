@@ -40,14 +40,15 @@ BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
   States: LIMITED 70.0 %, UNCONSTRAINED 30.0 %
   Limiters (dominant share): CPU_ALL 70.0 %
   BUILD.cpu All-core CPU-bound builds: advised (cost free, score 0.402, confidence High)
-    All CPU cores were busy and limited compiling in 70 % of 3.0 h of compiling over 6 days: the build used the whole processor. Perfy is confident: the readings behind this were clear.
+    All CPU cores were busy and limited compiling in 70 % of 3.0 h of compiling over 6 days: the build used the whole processor, as a parallel build is designed to. Perfy is confident: the readings behind this were clear.
     Evidence:
       - telemetry label.role.cpu_all: all cores limited 70 % of compiling time
+      - telemetry workload_session.top: compilers among the busiest programs, without a compiler cache: cl.exe
       - telemetry data period: 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04
     Missing:
       - fact: CPU line-up for this CPU
     Free fixes:
-      1. Use a compiler cache (sccache) for repeated builds.
+      1. Use a compiler cache (sccache, ccache or buildcache) for repeated builds: cl.exe ran without one.
     Sources:
       - fact cpu Core i9-13900K: AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page
     Notes:
@@ -55,21 +56,6 @@ BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
       - Trend: all-core limit 70 % of compiling time from 2026-09-29 to 2026-10-01, 70 % from 2026-10-02 to 2026-10-04: steady.
 
 Cross-workload:
-  X.cooling CPU thermal limit: advised (cost free, score 0.155, confidence High)
-    The CPU reached its temperature limit and lost clock speed in 27 % of the 2.2 h during which all its cores were busy: the cooler could not remove the heat fast enough. Confidence high: 3 days with at least 10 min at the limit.
-    Evidence:
-      - cause: not attributed: no stored episode covers these seconds
-      - when: no episode stored
-      - telemetry label.tags: at the temperature limit with lost clock speed 35 min of 2.2 h with all cores busy
-      - telemetry data period: 19 h of use on 6 days, 2026-09-29 to 2026-10-04
-    Free fixes:
-      1. Check the cooler mounting and the thermal paste.
-      2. Check the fan curves and the case airflow.
-    Purchase (only if the limit remains after the free fixes, cost medium): a cooler of a higher heat-dissipation class
-    Notes:
-      - Only seconds with a clock deficit count: a CPU at its temperature limit under all-core load is normal on CPUs that boost to it.
-      - The lost clock speed is measured against the first 10 s of each all-core run: a run that starts with the CPU already hot shows a smaller loss.
-      - The Core i9-13900K slows itself at its maximum temperature (TjMax 100 °C); the one or two clock steps that Thermal Velocity Boost removes above 70 °C are by design and do not count here.
   X.vrm The board slowed the processor: advised (cost free, score 0.001, confidence High)
     On 2 days, for 1 min in all, the board told the processor to slow down (PROCHOT) while the processor itself was below its maximum temperature: this usually means the voltage regulators around the socket were too hot, or the board reached its own current limit. Confidence high: the processor reported the signal on 2 days.
     Evidence:
@@ -78,8 +64,19 @@ Cross-workload:
     Free fixes:
       1. Check the airflow over the heatsinks next to the processor socket (the voltage regulators).
       2. A BIOS update can change the board's limits (see BIOS update).
+  X.cooling CPU thermal limit: ok (cost -, score 0.155, confidence High)
+    The CPU reached its temperature limit and ran below the clock of its first seconds in 27 % of the 2.2 h during which all its cores were busy (by workload: compiling 100 %). This processor boosts until that limit by design; Perfy advises on cooling only when the clock falls 15 % or more below that. Confidence high: 3 days with at least 10 min at the limit.
+    Evidence:
+      - cause: not attributed: no stored episode covers these seconds
+      - when: no episode stored
+      - telemetry label.tags: at the temperature limit with lost clock speed 35 min of 2.2 h with all cores busy
+      - telemetry data period: 19 h of use on 6 days, 2026-09-29 to 2026-10-04
+    Notes:
+      - Only seconds with a clock deficit count: a CPU at its temperature limit under all-core load is normal on CPUs that boost to it.
+      - The lost clock speed is measured against the first 10 s of each all-core run: a run that starts with the CPU already hot shows a smaller loss.
+      - The Core i9-13900K slows itself at its maximum temperature (TjMax 100 °C); the one or two clock steps that Thermal Velocity Boost removes above 70 °C are by design and do not count here.
   X.power Power limit sets the all-core clock: ok (cost -, score 0.155, confidence High)
-    In 27 % of the 2.2 h during which all its cores were busy, the processor held its package power at its long-term limit (PL1): the power limit, not the cooling, set the clock. Confidence high: the processor reported the limit; 3 days with at least 10 min at a power limit.
+    In 27 % of the 2.2 h during which all its cores were busy (by workload: compiling 100 %), the processor held its package power at its long-term limit (PL1): the power limit, not the cooling, set the clock. This is how the processor is designed to run long all-core work: it holds its power at the limit set for it. Confidence high: the processor reported the limit; 3 days with at least 10 min at a power limit.
     Evidence:
       - cause: not attributed: no stored episode covers these seconds
       - when: no episode stored

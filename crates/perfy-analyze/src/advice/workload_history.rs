@@ -160,9 +160,7 @@ fn condition(rule: RuleKey) -> Option<(Cond, &'static str)> {
         RuleKey::AiMemBw => (Cond::On(ResourceKind::MemBw), "memory bandwidth limit"),
         RuleKey::AiVram => (Cond::On(ResourceKind::Vram), "graphics memory full"),
         RuleKey::GameEcores => (Cond::Tag(Tag::EcoreMisplaced), "game on the E-cores"),
-        RuleKey::GameGpuPower | RuleKey::VrGpuPower => {
-            (Cond::Tag(Tag::Power), "graphics card at its power limit")
-        }
+        // 247 (AR-05): GAME.gpupower and VR.gpupower are information; a "rising" trend note would read as a warning.
         RuleKey::RenderCpu => (Cond::Dominant(ResourceKind::CpuAll), "all-core limit"),
         RuleKey::RenderGpu => (Cond::Dominant(ResourceKind::Gpu), "GPU limit"),
         RuleKey::RenderVram => (Cond::On(ResourceKind::Vram), "graphics memory full"),

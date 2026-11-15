@@ -1490,6 +1490,14 @@ fn find<'a>(entries: &'a [SeriesEntry], metric: &str, entity: &str) -> Option<&'
         .find(|e| e.metric == metric && e.entity == entity)
 }
 
+/// 247 (AR-05): whether a graphics driver's board power limit (`gpu.power.limit`, #79) has a sample at or after
+/// `from`, from the catalogue's last committed tick (no sample read).
+pub(crate) fn gpu_power_limit_read(entries: &[SeriesEntry], from: Timestamp) -> bool {
+    entries
+        .iter()
+        .any(|e| e.metric == "gpu.power.limit" && e.last_ts.is_some_and(|t| t >= from))
+}
+
 /// The median headroom over the CAPPED seconds of each workload, and the same median per UTC day (D25, DEC-135).
 type Headroom = (Vec<(Workload, f64)>, Vec<HeadroomDay>);
 
@@ -2441,6 +2449,7 @@ pub(crate) fn telemetry_read(
         game_vram,
         game_vram_holders,
         cooling,
+        gpu_power_limit_read: Some(gpu_power_limit_read(&entries, from)),
     };
     mark("AI placement");
     Ok((telemetry, notes))

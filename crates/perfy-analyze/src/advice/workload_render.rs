@@ -12,6 +12,8 @@ use super::*;
 /// RENDER: a kind of render (`render_gpu`, `render_hwenc`) on less than this share of the rendering time counts as
 /// not used, so its step is offered [P].
 pub const RENDER_KIND_UNUSED: f64 = 0.05;
+/// RENDER.gpu (247): GPU rendering (`render_gpu`) on at least this share of the rendering time [P].
+pub const RENDER_GPU_SHARE: f64 = 0.5;
 
 /// 3D renderers that can also render on a graphics card (RENDER.cpu's GPU step), as session image names.
 const GPU_CAPABLE_RENDERERS: [&str; 14] = [
@@ -133,7 +135,16 @@ pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryI
             item.actions
                 .push(video_encoder_step(gpu_vendor(ctx.inv())).to_owned());
         }
-        cpu_line_up(ctx, &mut item);
+        let limited = [
+            Tag::ThermalLimit,
+            Tag::Pl1Limit,
+            Tag::Pl2Limit,
+            Tag::PptLimit,
+            Tag::ProbablePowerLimit,
+        ]
+        .iter()
+        .any(|t| a.tag_seconds(*t) > 0);
+        cpu_line_up(ctx, &mut item, cpu, limited);
         out.push(finish(
             item,
             ctx.severity(Some(w), ResourceKind::CpuAll),
@@ -144,14 +155,16 @@ pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryI
     }
 
     let gpu = a.share(a.dominant_seconds(kind(ResourceKind::Gpu)));
-    if gpu >= GPU_SHARE && a.tag_seconds(Tag::RenderGpu) > 0 {
+    // 247 (DEC-204, AR-05): a render on the card that the card limits is designed behaviour: information, and only when
+    // GPU rendering is at least half of the rendering time (one `render_gpu` second used to gate it).
+    if gpu >= GPU_SHARE && gpu_render >= RENDER_GPU_SHARE {
         let mut item = TelemetryItem::new(
             RuleKey::RenderGpu,
             Some(w),
             gpu,
             format!(
                 "The graphics card limited rendering in {} of {}: the render ran on the card, so its speed is what \
-                 the card can do.",
+                 the card can do; this is how a GPU render is meant to run.",
                 words::pct(gpu),
                 words::time_of(w, a.seconds, a.days.len())
             ),
@@ -161,17 +174,17 @@ pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryI
             format!("GPU limited {} of rendering time", words::pct(gpu)),
         ));
         item.evidence.push(kinds_evidence(a));
-        item.purchase = Some(Purchase {
-            text: "A faster graphics card: choose one that the renderer you use supports (some renderers run on \
-                   one vendor's cards only)."
+        item.notes.push(
+            "Perfy cannot estimate the gain of a faster graphics card: how fast the render runs on another card is \
+             not measured. A faster card must be one that the renderer you use supports (some renderers run on one \
+             vendor's cards only)."
                 .to_owned(),
-            cost: Cost::High,
-            status: PurchaseStatus::Advised,
-        });
-        out.push(finish(
+        );
+        out.push(finish_info(
             item,
             ctx.severity(Some(w), ResourceKind::Gpu),
             conf,
+            false,
             false,
             met,
         ));

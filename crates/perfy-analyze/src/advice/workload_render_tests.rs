@@ -199,20 +199,41 @@ fn a_cpu_export_names_the_vendors_video_encoder() {
     }
 }
 
-/// A GPU-bound render gives a GPU purchase worded for the renderer's support, and no CPU item.
+/// 247 (DEC-204, AR-05): a GPU-bound render on the card is designed behaviour: information without a purchase, since
+/// Perfy cannot bound the gain of another card; the card must suit the renderer. No CPU item.
 #[test]
-fn a_gpu_render_gives_a_card_the_renderer_supports() {
+fn a_gpu_render_is_information_without_a_purchase() {
     let t = renders(3, true, &["blender.exe"], &[Tag::RenderGpu]);
     let a = with_gpu_inventory(&t, "AMD");
     let s = section(&a, Workload::Render);
     let i = item(&s.items, RuleKey::RenderGpu).expect("RENDER.gpu");
-    let p = i.purchase.as_ref().expect("purchase");
+    assert_eq!((i.phase, i.purchase.is_none()), (Phase::Ok, true), "{i:?}");
     assert!(
-        p.text.contains("the renderer you use supports"),
-        "{}",
-        p.text
+        i.notes
+            .iter()
+            .any(|n| n.starts_with("Perfy cannot estimate the gain")
+                && n.contains("the renderer you use supports")),
+        "{:?}",
+        i.notes
     );
     assert!(item(&s.items, RuleKey::RenderCpu).is_none());
+}
+
+/// 247 (AR-05): one second of GPU rendering no longer gates the item: GPU rendering must be half of the rendering
+/// time.
+#[test]
+fn a_gpu_render_needs_half_of_the_rendering_time() {
+    let mut t = renders(3, true, &["blender.exe"], &[]);
+    for d in &mut t.days {
+        d.tags = vec![(Tag::RenderGpu, 1700)];
+    }
+    let a = with_gpu_inventory(&t, "AMD");
+    assert!(item(&section(&a, Workload::Render).items, RuleKey::RenderGpu).is_none());
+    for d in &mut t.days {
+        d.tags = vec![(Tag::RenderGpu, 1800)];
+    }
+    let a = with_gpu_inventory(&t, "AMD");
+    assert!(item(&section(&a, Workload::Render).items, RuleKey::RenderGpu).is_some());
 }
 
 /// Graphics memory full with a spill: free steps first, then more memory than the current card's.

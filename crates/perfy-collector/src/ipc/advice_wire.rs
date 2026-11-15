@@ -123,6 +123,7 @@ pub fn telemetry_item(i: &TelemetryItem) -> AdviceItem {
             Phase::Advised => ItemState::Advised,
             Phase::Ok => ItemState::Ok,
             Phase::EarlySignal => ItemState::EarlySignal,
+            Phase::InsufficientEvidence => ItemState::InsufficientEvidence,
         },
         state_text: line(i.phase.text()),
         severity: None,

@@ -11058,9 +11058,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   development PC, whose system-managed page file Windows had enlarged twice with nothing failing, and called the RAM
   short from 7 s below 10 % available; X.commit chained to it.
 - **Search**: the rules of `crates/perfy-analyze/src/advice` that decide `State::Advised` or `Phase::Advised` from
-  seconds or a ratio (`rg -n "State::Advised|Phase::Advised|COMMIT_HIGH_MIN_SECONDS|RECURRENCE_DAYS"`). Fixed: D4,
-  X.commit. Open, recorded in the review for their own items: GAME.gpu and GAME.display at the refresh rate,
-  BUILD.cpu, AI.bandwidth, AI.cpusplit, X.cooling (designed behaviour), the single-event triggers of D2 SoC voltage
+  seconds or a ratio (`rg -n "State::Advised|Phase::Advised|COMMIT_HIGH_MIN_SECONDS|RECURRENCE_DAYS"`), and the items
+  that name a purchase or a gain (`rg -n "Purchase \{|ceiling = Some"`). Fixed: D4, X.commit (245); GAME.gpu,
+  GAME.gpupower, GAME.display, BUILD.cpu, RENDER.cpu's purchase, RENDER.gpu, AI.bandwidth, AI.cpusplit, X.cooling,
+  X.power (247). Open, recorded in the review for their own items: the single-event triggers of D2 SoC voltage
   (DEC-209), D6 and X.vrm.
 - **Prevention**: a rule reads the setting that explains its condition and reports designed behaviour as
   information (DEC-204); advice needs recurrence on 3 days or one sustained episode, with the thresholds named in
@@ -11068,9 +11069,17 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `perfy-analyze` `advice::rules::tests::d4_with_a_system_managed_page_file_that_grew_is_information`,
   `d4_is_not_advised_for_a_minute_of_bursts_and_a_one_second_spike`,
   `d4_says_the_ram_ran_short_only_with_a_minute_on_two_days`,
-  `advice::workload_rules::tests::x_commit_with_a_page_file_windows_manages_is_information_scoped_to_its_dates`.
+  `advice::workload_rules::tests::x_commit_with_a_page_file_windows_manages_is_information_scoped_to_its_dates`;
+  `advice::workload_rules::policy_tests::a_gpu_bound_game_at_the_refresh_is_information_without_a_purchase`,
+  `a_144_hz_monitor_at_60_hz_gets_the_refresh_setting_not_a_display`,
+  `an_all_core_build_with_sccache_running_is_information`, `bandwidth_bound_generation_is_information_without_a_purchase`,
+  `boost_to_the_temperature_limit_within_15_percent_is_information`,
+  `a_board_power_item_from_the_model_prior_is_medium_and_at_the_refresh_has_no_figure`;
+  `advice::workload_rules::render::tests::a_gpu_render_is_information_without_a_purchase`.
 - **Instances**:
   - 2026-11-15: D4 and X.commit (fixed, item 245).
+  - 2026-11-15: GAME.gpu and GAME.display at the refresh rate, GAME.gpupower, BUILD.cpu, RENDER.gpu, AI.bandwidth,
+    AI.cpusplit, X.cooling and X.power as advice or with unbounded purchases (fixed, item 247).
 
 ### BC-2944 A queue between threads emptied only by a step that does not always run
 
