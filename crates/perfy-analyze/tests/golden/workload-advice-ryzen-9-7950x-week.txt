@@ -67,4 +67,3 @@ Cross-workload:
     Notes:
       - Nothing to change if the all-core speed is acceptable.
       - Precision Boost Overdrive raises this allowance; it is a BIOS or Ryzen Master option whose stability you check, and Perfy does not change it.
-      - Perfy found no step to offer for this finding, so it is shown as information, not as advice.

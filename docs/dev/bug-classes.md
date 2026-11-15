@@ -11128,3 +11128,25 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-15: `MsiStep.Tests.ps1` (N4-PS-07) and `ProbeBatch.Tests.ps1` (SG5-F02) (fixed, item 268). The exits
     "under load" recorded for `ProbeBatch.Tests.ps1` in BC-1170 may have had this cause (not verified).
+### BC-2946 Weaker evidence makes an advice item more prominent
+
+- **Class**: below its evidence minimum an item keeps or gains prominence: it is scored with the raw label
+  confidence (so an early signal ranks above an advised item), an information item turns into an early signal (which
+  counted in "To act on"), or data weeks old still gives advice.
+- **Seen in**: advice review of 0.2.4 (AR-03; 2026-11-14): on the development PC early signals made 2 of 6 items to
+  act on, one scored 0.622 above an advised item, from 48 min of local AI data 26 days old; X.power became an early
+  signal exactly when its evidence was weaker, while GAME.gpupower gave nothing below its minimum.
+- **Search**: the calls of `finish`, `finish_as` and `Phase::Ok` in `crates/perfy-analyze/src/advice/workload_*.rs`
+  (`rg -n "finish\(|finish_as\(|Phase::Ok|Phase::EarlySignal"`): every item set to `ok` only when advised (GAME.display
+  at the card's limit and at a VRR display's refresh, GAME.cpu1t placed, X.commit with a page file Windows manages),
+  X.power, GAME.gpupower and VR.gpupower; the score of `finish_as`; the recency of a workload's data in `evaluate`.
+- **Prevention**: `finish_as` scores an item below its minimum with at most `LOW_SCORE_CAP`; information items use
+  `finish_info`, which keeps them information at any evidence; a workload whose last session is older than
+  `STALE_DAYS` ages out to "last seen" information (DEC-203).
+- **Regression test**: `perfy-analyze` `advice::workload_rules::policy_tests::an_early_signal_is_scored_as_a_low_item`,
+  `an_early_signal_states_the_dates_of_its_data`, `a_workload_last_seen_over_two_weeks_ago_gives_information_only`,
+  `an_information_item_never_becomes_an_early_signal`;
+  `advice::workload_rules::gpu::tests::below_the_minimum_the_item_stays_information_with_confidence_low`.
+- **Instances**:
+  - 2026-11-15: early-signal score, X.power, GAME.gpupower, VR.gpupower, the information states of GAME.display,
+    GAME.cpu1t and X.commit, stale workload data (fixed, item 246).

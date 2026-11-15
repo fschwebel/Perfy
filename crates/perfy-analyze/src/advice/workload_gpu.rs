@@ -27,7 +27,8 @@ pub const GPU_POWER_THERMAL_MAX: f64 = 0.10;
 
 /// GAME.gpupower and VR.gpupower (#80): the graphics card held its board power at its limit in at least
 /// [`GPU_POWER_SHARE`] of the workload's seconds, while the hotspot limit held in less than [`GPU_POWER_THERMAL_MAX`]
-/// of those seconds. Only with the evidence minimum met (an early signal would count in "To act on").
+/// of those seconds. DEC-203: below the evidence minimum it stays information, with confidence Low, as every
+/// information item does (never an early signal).
 pub(super) fn gpu_power(
     ctx: &Ctx<'_>,
     a: &Agg,
@@ -35,9 +36,6 @@ pub(super) fn gpu_power(
     met: bool,
     out: &mut Vec<TelemetryItem>,
 ) {
-    if !met {
-        return;
-    }
     let power = a.tag_seconds(Tag::Power);
     let share = a.share(power);
     if share < GPU_POWER_SHARE {
@@ -120,16 +118,15 @@ pub(super) fn gpu_power(
     // Decision 5 of the spec: the classifier's confidence class, not capped in GAME; VR items stay at Medium at most,
     // as every VR item. Either way without the "inferred from other readings" sentence (N4-ANL-06): the limit is the
     // driver's reading or the card model's prior.
-    let mut item = finish_as(
+    // DEC-203: one policy for information items: below the evidence minimum it stays information, confidence Low.
+    out.push(finish_info(
         item,
         ctx.severity(Some(w), ResourceKind::Gpu),
         a.confidence(),
         w == Workload::Vr,
         false,
         met,
-    );
-    item.phase = Phase::Ok;
-    out.push(item);
+    ));
 }
 
 #[cfg(test)]

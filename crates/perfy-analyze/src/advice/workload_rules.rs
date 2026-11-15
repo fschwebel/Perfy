@@ -51,6 +51,12 @@ pub const RECURRENCE_SECONDS: u64 = 600;
 pub const RECURRENCE_DAYS: usize = 3;
 /// Severity when no session recorded a mean or a peak S̃ for the resource: the ON onset [P].
 pub const DEFAULT_SEVERITY: f64 = 0.6;
+/// DEC-203 (AR-03): the confidence an item below its evidence minimum is scored with at most: just below the Medium
+/// threshold, so that its class and its score are a Low item's.
+pub const LOW_SCORE_CAP: f64 = crate::label::MEDIUM - 0.01;
+/// DEC-203 (AR-03): a workload whose last session ended more than this many days before the evaluation gives
+/// information only ("last seen"), never advice [P].
+pub const STALE_DAYS: i64 = 14;
 
 /// GAME: CAPPED share for the display rule (§6.2).
 pub const DISPLAY_CAPPED_SHARE: f64 = 0.30;
@@ -1395,6 +1401,11 @@ fn finish_as(
     if cap_medium {
         c = c.min(crate::label::MEDIUM_CAP);
     }
+    // DEC-203 (AR-03): an item below its evidence minimum is scored as a Low item, never above an advised one with
+    // the same share for the confidence of its few readings.
+    if !met {
+        c = c.min(LOW_SCORE_CAP);
+    }
     if met {
         item.confidence = crate::label::class(c);
     } else {
@@ -1415,6 +1426,68 @@ fn finish_as(
     let cost = f64::from(item.cost().map_or(0, |c| c as u8));
     item.score = item.share * severity * c / (1.0 + cost);
     item
+}
+
+/// DEC-203, DEC-204: [`finish_as`] for an information item (designed behaviour, or a measured state with nothing to
+/// change): it stays information whatever its evidence, never an early signal, since weaker evidence never makes an
+/// item more prominent; below its evidence minimum its confidence and score are a Low item's.
+fn finish_info(
+    item: TelemetryItem,
+    severity: f64,
+    confidence: Option<f64>,
+    cap_medium: bool,
+    inferred: bool,
+    met: bool,
+) -> TelemetryItem {
+    let mut item = finish_as(item, severity, confidence, cap_medium, inferred, met);
+    item.phase = Phase::Ok;
+    item
+}
+
+/// DEC-203: the note of an early signal, with the dates of its data (its data period line).
+fn early_signal_note(item: &mut TelemetryItem, minimum: Option<String>) {
+    if item.phase != Phase::EarlySignal {
+        return;
+    }
+    let period = item
+        .evidence
+        .iter()
+        .find(|e| {
+            matches!(&e.source, super::Source::Telemetry(s) if s == super::workload_history::DATA_PERIOD)
+        })
+        .map(|e| e.value.clone());
+    let from = period.map_or_else(String::new, |p| format!(" from {p}"));
+    item.notes.push(match minimum {
+        Some(m) => format!(
+            "Early signal{from}: shown as information until the evidence minimum ({m}) is met."
+        ),
+        None => format!("Early signal{from}: shown as information until it recurs."),
+    });
+}
+
+/// DEC-203 (AR-03): the items of a workload whose last session ended on `last`, more than [`STALE_DAYS`] days before
+/// the evaluation: information only, without steps or purchase, "last seen" with the date. The rules ran with the
+/// minimum taken as not met, so their confidence and score are already a Low item's.
+fn age_out(items: &mut [TelemetryItem], last: Date) {
+    let waits = "Purchase advice waits for the evidence minimum.";
+    let unsure = words::certainty(false, false, ConfidenceClass::Low);
+    for i in items {
+        // The rules ran as below the minimum; the reason here is the age of the data, not its amount.
+        i.summary = i.summary.replace(
+            unsure,
+            "Perfy no longer advises on it: its data is older than two weeks.",
+        );
+        i.phase = Phase::Ok;
+        i.confidence = ConfidenceClass::Low;
+        i.actions.clear();
+        i.after.clear();
+        i.purchase = None;
+        i.notes.retain(|n| n != waits);
+        i.notes.push(format!(
+            "Last seen on {last}, more than {STALE_DAYS} days ago: shown as information only; Perfy advises again \
+             when it recurs."
+        ));
+    }
 }
 
 fn ev(series: &str, value: String) -> Evidence {
@@ -1521,17 +1594,15 @@ fn display_near_card_limit(
         "Nothing to change: the frame cap and the display already match what the graphics card can deliver."
             .to_owned(),
     );
-    let mut item = finish(
+    // DEC-203: information, whatever the evidence.
+    finish_info(
         item,
         ctx.severity(Some(w), ResourceKind::Gpu).max(h),
         conf,
         false,
+        false,
         met,
-    );
-    if item.phase == Phase::Advised {
-        item.phase = Phase::Ok;
-    }
-    item
+    )
 }
 
 /// H1-02 (BC-950, BC-991): the GAME.vram purchase from the game that needs the most GPU memory in a typical
@@ -1822,7 +1893,7 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     false,
                     met,
                 );
-                if at_refresh_vrr && item.phase == Phase::Advised {
+                if at_refresh_vrr {
                     item.phase = Phase::Ok;
                 }
                 out.push(item);
@@ -2173,7 +2244,7 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             false,
             met,
         );
-        if placed.is_some() && item.phase == Phase::Advised {
+        if placed.is_some() {
             item.phase = Phase::Ok;
         }
         // DEC-206: the main-thread episodes of the game.
@@ -3664,7 +3735,7 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             false,
             met && !unsure,
         );
-        if information && item.phase == Phase::Advised {
+        if information {
             item.phase = Phase::Ok;
         }
         let reason = format!(
@@ -4156,13 +4227,22 @@ pub fn evaluate(inputs: &WorkloadInputs<'_>) -> WorkloadAdvice {
             .fold(0u64, |s, x| s.saturating_add(u64::from(x.seconds)));
         let seconds = a.seconds.max(session_seconds);
         let met = minimum.is_some_and(|m| m.met(sessions.len(), seconds));
+        // DEC-203 (AR-03): the last day of the workload's data, its last session's end, else its last labelled day.
+        let last = sessions
+            .iter()
+            .map(|s| Date::of(s.end.max(s.start)))
+            .max()
+            .or_else(|| a.days.last().copied());
+        let stale = last.filter(|l| ctx.today.days_since(*l) > STALE_DAYS);
+        // A stale workload's rules run as below the minimum: their confidence and score are a Low item's.
+        let rules_met = met && stale.is_none();
         let mut items = Vec::new();
         match w {
-            Workload::Game => game(&ctx, &a, met, &mut items),
-            Workload::Vr => vr(&ctx, &a, met, &mut items),
-            Workload::Build => build(&ctx, &a, met, &mut items),
-            Workload::Ai => ai(&ctx, &a, met, &mut items),
-            Workload::Render => render::render(&ctx, &a, met, &mut items),
+            Workload::Game => game(&ctx, &a, rules_met, &mut items),
+            Workload::Vr => vr(&ctx, &a, rules_met, &mut items),
+            Workload::Build => build(&ctx, &a, rules_met, &mut items),
+            Workload::Ai => ai(&ctx, &a, rules_met, &mut items),
+            Workload::Render => render::render(&ctx, &a, rules_met, &mut items),
             Workload::Vm | Workload::Media | Workload::Other => {}
         }
         settle_steps(&mut items);
@@ -4176,6 +4256,12 @@ pub fn evaluate(inputs: &WorkloadInputs<'_>) -> WorkloadAdvice {
             seconds,
             inputs.history,
         );
+        if let Some(l) = stale {
+            age_out(&mut items, l);
+        }
+        for i in &mut items {
+            early_signal_note(i, minimum.filter(|_| !met).map(|m| m.text(w)));
+        }
         let mut states: Vec<(State, f64)> = [State::Limited, State::Unconstrained, State::Capped]
             .into_iter()
             .map(|s| (s, a.share(a.state_seconds(s))))
@@ -4218,6 +4304,9 @@ pub fn evaluate(inputs: &WorkloadInputs<'_>) -> WorkloadAdvice {
     settle_steps(&mut cross_items);
     rank(&mut cross_items);
     super::workload_history::annotate_cross(&mut cross_items, &t.days);
+    for i in &mut cross_items {
+        early_signal_note(i, None);
+    }
     let mut versions = t.versions.clone();
     versions.sort_unstable();
     versions.dedup();
@@ -4493,3 +4582,7 @@ mod render;
 #[cfg(test)]
 #[path = "workload_rules_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "workload_policy_tests.rs"]
+mod policy_tests;

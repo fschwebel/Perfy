@@ -6,7 +6,7 @@ GAME: 2 sessions, 8.0 h on 2 days, mean confidence 0.82 (High)
   States: LIMITED 40.6 %, CAPPED 40.0 %, UNCONSTRAINED 19.4 %
   Limiters (dominant share): GPU 1002:7550 30.0 %, DISK WDC WD60EZAZ-00SF3B0 5.6 %, CPU_1T 5.0 %
   Frame rate: median session p50 59.0 fps, lowest p1 41.0 fps
-  GAME.vsync Frame times quantised by vsync: early signal (cost free, score 0.078, confidence Low)
+  GAME.vsync Frame times quantised by vsync: early signal (cost free, score 0.047, confidence Low)
     Frames missed the display refresh and waited for the next one in 11 % of 8.0 h of gaming over 2 days: with vsync on, a frame that is a little late is shown a whole refresh later, so the frame rate drops in steps. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - telemetry label.tags: frames held to the next refresh 11 % of gaming time
@@ -15,7 +15,8 @@ GAME: 2 sessions, 8.0 h on 2 days, mean confidence 0.82 (High)
       1. Lower the graphics settings until frames stay within one refresh period.
     Notes:
       - Purchase advice waits for the evidence minimum.
-  GAME.vram VRAM spill: early signal (cost free, score 0.031, confidence Low)
+      - Early signal from 8.0 h of gaming in 2 sessions on 2 days, 2026-10-03 to 2026-10-04: shown as information until the evidence minimum (≥ 3 sessions and ≥ 3 h) is met.
+  GAME.vram VRAM spill: early signal (cost free, score 0.018, confidence Low)
     Graphics memory (VRAM) was full in 6.2 % of 8.0 h of gaming over 2 days, and the game's data spilled to system memory in 2.1 %: the GPU then waits for the slower system memory, which shows as stutter. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - telemetry label.role.vram: graphics memory full 6.2 % of gaming time
@@ -26,7 +27,9 @@ GAME: 2 sessions, 8.0 h on 2 days, mean confidence 0.82 (High)
     Free fixes:
       1. Close programs that hold graphics memory before playing (a browser with many tabs, a second game or launcher overlay, a local AI model).
       2. Lower the texture quality or the resolution.
-  GAME.disk Game data on a hard disk: early signal (cost free, score 0.027, confidence Low)
+    Notes:
+      - Early signal from 8.0 h of gaming in 2 sessions on 2 days, 2026-10-03 to 2026-10-04: shown as information until the evidence minimum (≥ 3 sessions and ≥ 3 h) is met.
+  GAME.disk Game data on a hard disk: early signal (cost free, score 0.016, confidence Low)
     The hard disk WDC WD60EZAZ-00SF3B0 limited the game in 5.6 % of 8.0 h of gaming over 2 days, with 1 min of stutter while it loaded data: the game waited for the disk. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - cause: not attributed: no stored episode covers these seconds
@@ -36,7 +39,9 @@ GAME: 2 sessions, 8.0 h on 2 days, mean confidence 0.82 (High)
       - telemetry data period: 8.0 h of gaming in 2 sessions on 2 days, 2026-10-03 to 2026-10-04
     Free fixes:
       1. Move the games installed on the hard disk to an SSD.
-  GAME.display Frame rate is capped: early signal (cost -, score 0.282, confidence Low)
+    Notes:
+      - Early signal from 8.0 h of gaming in 2 sessions on 2 days, 2026-10-03 to 2026-10-04: shown as information until the evidence minimum (≥ 3 sessions and ≥ 3 h) is met.
+  GAME.display Frame rate is capped: early signal (cost -, score 0.169, confidence Low)
     The frame rate was capped in 40 % of 8.0 h of gaming over 2 days, while the GPU was idle about 45 % of each frame: the game is held at about 59 frames per second by a frame cap or vsync and the 60 Hz display, and the graphics card could deliver about 107 frames per second. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - telemetry label.state: frame rate capped 40 % of gaming time
@@ -50,12 +55,13 @@ GAME: 2 sessions, 8.0 h on 2 days, mean confidence 0.82 (High)
       - No GPU purchase is advised: the GPU is not what limits the frame rate.
       - With a higher-refresh display, raise the game's frame cap to the new refresh rate, or turn the cap off with VRR: the cap holds the frame rate otherwise.
       - Purchase advice waits for the evidence minimum.
+      - Early signal from 8.0 h of gaming in 2 sessions on 2 days, 2026-10-03 to 2026-10-04: shown as information until the evidence minimum (≥ 3 sessions and ≥ 3 h) is met.
 
 BUILD: 4 sessions, 1.0 h on 2 days, mean confidence 0.82 (High)
   Evidence minimum ≥ 10 builds or ≥ 2 h: not met; early signals (Low, 4 sessions)
   States: LIMITED 92.2 %, UNCONSTRAINED 7.8 %
   Limiters (dominant share): CPU_ALL 70.0 %, CPU_1T 22.2 %
-  BUILD.cpu All-core CPU-bound builds: early signal (cost free, score 0.402, confidence Low)
+  BUILD.cpu All-core CPU-bound builds: early signal (cost free, score 0.240, confidence Low)
     All CPU cores were busy and limited compiling in 70 % of 1.0 h of compiling over 2 days: the build used the whole processor. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - telemetry label.role.cpu_all: all cores limited 70 % of compiling time
@@ -67,7 +73,8 @@ BUILD: 4 sessions, 1.0 h on 2 days, mean confidence 0.82 (High)
     Notes:
       - The 9950X3D is the top Zen 5 AM5 part; the 9950X3D2 (192 MB L3, 200 W, launched 2026-04-22) has the same memory specification and is a sidegrade. AMD supports AM5 through 2029.
       - No CPU purchase is advised: wait for the next generation on the same socket.
-  BUILD.link Single-threaded link phase: early signal (cost free, score 0.109, confidence Low)
+      - Early signal from 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04: shown as information until the evidence minimum (≥ 10 builds or ≥ 2 h) is met.
+  BUILD.link Single-threaded link phase: early signal (cost free, score 0.065, confidence Low)
     One CPU thread limited compiling in 22 % of 1.0 h of compiling over 2 days: the link step or another serial step ran on one core while the others waited. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - telemetry label.role.cpu_1t: one thread limited 22 % of compiling time
@@ -77,7 +84,8 @@ BUILD: 4 sessions, 1.0 h on 2 days, mean confidence 0.82 (High)
       1. Review LTO and the number of codegen units for development builds.
     Notes:
       - The builds already link with lld-link.exe: the linker is already a fast one.
-  BUILD.defender Defender scanning during builds: early signal (cost free, score 0.072, confidence Low)
+      - Early signal from 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04: shown as information until the evidence minimum (≥ 10 builds or ≥ 2 h) is met.
+  BUILD.defender Defender scanning during builds: early signal (cost free, score 0.043, confidence Low)
     Defender (MsMpEng.exe) used 12 % of the CPU time during 1.0 h of compiling over 2 days: it scans each file the compiler reads or writes, so the build waits for the scans. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - telemetry workload_session.top: MsMpEng.exe 12 % of CPU time over 4 build sessions
@@ -87,7 +95,8 @@ BUILD: 4 sessions, 1.0 h on 2 days, mean confidence 0.82 (High)
       2. Or add Defender exclusions for the build output folders.
     Notes:
       - Perfy never advises disabling Defender: it protects the PC.
-  BUILD.vmcap WSL memory cap reached: early signal (cost free, score 0.008, confidence Low)
+      - Early signal from 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04: shown as information until the evidence minimum (≥ 10 builds or ≥ 2 h) is met.
+  BUILD.vmcap WSL memory cap reached: early signal (cost free, score 0.005, confidence Low)
     The WSL virtual machine reached its memory cap for 1 min while compiling: it then frees memory or swaps inside the virtual machine, which slows the build. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - telemetry label.tags: WSL virtual machine at its memory cap 1 min while compiling
@@ -95,12 +104,14 @@ BUILD: 4 sessions, 1.0 h on 2 days, mean confidence 0.82 (High)
       - telemetry data period: 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04
     Free fixes:
       1. Create %USERPROFILE%\.wslconfig with a [wsl2] section and the line memory=48GB: without the file the cap is half of the RAM (32 GiB); this raises it and leaves a quarter of the RAM to Windows.
+    Notes:
+      - Early signal from 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04: shown as information until the evidence minimum (≥ 10 builds or ≥ 2 h) is met.
 
 AI: 1 session, 0.3 h on 1 day, mean confidence 0.82 (High)
   Evidence minimum ≥ 3 sessions and ≥ 1 h: not met; early signals (Low, 1 session)
   States: LIMITED 75.0 %, UNCONSTRAINED 25.0 %
   Limiters (dominant share): MEM_BW 50.0 %, GPU 1002:7550 25.0 %
-  AI.membw Memory bandwidth-bound inference (inferred): early signal (cost free, score 0.370, confidence Low)
+  AI.membw Memory bandwidth-bound inference (inferred): early signal (cost free, score 0.245, confidence Low)
     System memory speed limited the local AI model in 50 % of 20 min of local AI use over 1 day: part of the model runs from system memory, which is several times slower than graphics memory, so each token waits for it. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - telemetry label.role.mem_bw: memory speed limited 50 % of local AI time (inferred)
@@ -111,7 +122,8 @@ AI: 1 session, 0.3 h on 1 day, mean confidence 0.82 (High)
     Notes:
       - The Memory profile check has no conclusion yet; check it first.
       - Purchase advice waits for the evidence minimum.
-  AI.vram Model larger than VRAM: early signal (cost free, score 0.148, confidence Low)
+      - Early signal from 20 min of local AI use in 1 session on 1 day, 2026-10-03: shown as information until the evidence minimum (≥ 3 sessions and ≥ 1 h) is met.
+  AI.vram Model larger than VRAM: early signal (cost free, score 0.098, confidence Low)
     Graphics memory (VRAM) was full in 33 % of 20 min of local AI use over 1 day: the model or its context does not fit, so part of it waits in the slower system memory. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - telemetry label.role.vram: graphics memory full 33 % of local AI time
@@ -121,9 +133,10 @@ AI: 1 session, 0.3 h on 1 day, mean confidence 0.82 (High)
       1. Use a smaller quantisation or a shorter context.
     Notes:
       - No GPU size: the adapter's dedicated memory cannot exceed the installed VRAM, so it is a lower bound of the model's need; the size needs the AI process's own GPU memory (per-process series), which these sessions do not have.
+      - Early signal from 20 min of local AI use in 1 session on 1 day, 2026-10-03: shown as information until the evidence minimum (≥ 3 sessions and ≥ 1 h) is met.
 
 Cross-workload:
-  X.cooling CPU thermal limit: early signal (cost free, score 0.309, confidence Low)
+  X.cooling CPU thermal limit: early signal (cost free, score 0.185, confidence Low)
     The CPU reached its temperature limit and lost clock speed in 54 % of the 43 min during which all its cores were busy: the cooler could not remove the heat fast enough. Confidence low: 2 days with at least 10 min at the limit, fewer than the 3 needed.
     Evidence:
       - cause: not attributed: no stored episode covers these seconds
@@ -137,7 +150,8 @@ Cross-workload:
       - Only seconds with a clock deficit count: a CPU at its temperature limit under all-core load is normal on CPUs that boost to it.
       - The lost clock speed is measured against the first 10 s of each all-core run: a run that starts with the CPU already hot shows a smaller loss.
       - Purchase advice waits for the evidence minimum.
-  X.commit Commit pressure without physical pressure: early signal (cost -, score 0.098, confidence Low)
+      - Early signal from 9.3 h of use on 2 days, 2026-10-03 to 2026-10-04: shown as information until it recurs.
+  X.commit Commit pressure without physical pressure: ok (cost -, score 0.059, confidence Low)
     Windows' commit limit (RAM plus the page file) was nearly reached in 20 % of 20 min of local AI use over 1 day on 2026-10-03; during that time memory itself did not run short. When the limit is reached, programs can fail to get memory although the RAM is not full. Confidence low: 0 days with at least 10 min near the limit, fewer than the 3 needed.
     Evidence:
       - cause: not attributed: no stored episode covers these seconds

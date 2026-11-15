@@ -1532,9 +1532,10 @@ fn power_limits_and_prochot_below_their_thresholds_give_no_item_or_an_early_sign
     }
     let a = run(&t, Some(&inv), None);
     let power = item(&a, "X.power").expect("X.power");
+    // DEC-203: two days of the three needed: information at confidence Low, never an early signal.
     assert_eq!(
-        power.phase,
-        Phase::EarlySignal,
+        (power.phase, power.confidence),
+        (Phase::Ok, ConfidenceClass::Low),
         "two days of the three needed"
     );
     let vrm = item(&a, "X.vrm").expect("X.vrm");

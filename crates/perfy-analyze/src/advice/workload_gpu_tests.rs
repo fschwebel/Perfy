@@ -149,15 +149,32 @@ fn a_vr_week_at_the_power_limit_gives_the_vr_item_at_medium_at_most() {
     );
 }
 
+/// DEC-203 (AR-03): below the evidence minimum the item stays information with confidence Low, as every information
+/// item does: never an early signal, which weaker evidence would make more prominent.
 #[test]
-fn no_item_below_the_minimum_the_share_or_with_the_hotspot_limit() {
+fn below_the_minimum_the_item_stays_information_with_confidence_low() {
+    let inv = inventory("1002:7550");
+    let a = run(&week(Workload::Game, 2, 0.5, 0.0), Some(&inv));
+    let i = items(&a, RuleKey::GameGpuPower);
+    let i = i.first().expect("information item");
+    assert_eq!(
+        (i.phase, i.confidence),
+        (Phase::Ok, ConfidenceClass::Low),
+        "{i:?}"
+    );
+    let met = run(&week(Workload::Game, 4, 0.5, 0.0), Some(&inv));
+    let m = items(&met, RuleKey::GameGpuPower);
+    let m = m.first().expect("information item");
+    assert!(i.score < m.score, "{} {}", i.score, m.score);
+}
+
+#[test]
+fn no_item_below_the_share_or_with_the_hotspot_limit() {
     let inv = inventory("1002:7550");
     let none = |t: WorkloadTelemetry| {
         let a = run(&t, Some(&inv));
         items(&a, RuleKey::GameGpuPower).is_empty() && items(&a, RuleKey::VrGpuPower).is_empty()
     };
-    // Below the evidence minimum: no item, and no early signal either (it would count in "To act on").
-    assert!(none(week(Workload::Game, 2, 0.5, 0.0)));
     // A power share of 19 %.
     assert!(none(week(Workload::Game, 4, 0.19, 0.0)));
     // The hotspot limit in 10 % of the power seconds or more.

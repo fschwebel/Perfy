@@ -88,4 +88,3 @@ Cross-workload:
     Notes:
       - Nothing to change if the all-core speed is acceptable.
       - PL1 and PL2 are BIOS settings: Intel's default profile for the Core i9-13900K (253 W for PL1, 253 W for PL2) is the upper bound Perfy describes, and on 13th and 14th generation processors staying within it is Intel's advice for stability. Perfy does not change them.
-      - Perfy found no step to offer for this finding, so it is shown as information, not as advice.

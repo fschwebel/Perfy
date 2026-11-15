@@ -42,7 +42,7 @@ As of: 2026-10-11 (data window 2026-09-11T12:00:00Z to 2026-10-11T12:00:00Z UTC)
 
 ### AI.membw Memory bandwidth-bound inference \(inferred\) (Local AI)
 
-- State: early signal \(cost free, confidence low, score 0.740\)
+- State: early signal \(cost free, confidence low, score 0.490\)
 - Finding: System memory speed limited the local AI model in 100 % of 6 min of local AI use over 3 days: part of the model runs from system memory, which is several times slower than graphics memory, so each token waits for it. Perfy is not sure yet: there is too little data for advice so far.
 - Free fixes:
   1. Use a smaller quantisation or a shorter context so that the model fits in VRAM.
@@ -52,6 +52,7 @@ As of: 2026-10-11 (data window 2026-09-11T12:00:00Z to 2026-10-11T12:00:00Z UTC)
 - Notes:
   - The Memory profile check has no conclusion yet; check it first.
   - Purchase advice waits for the evidence minimum.
+  - Early signal from 6 min of local AI use in 3 sessions on 3 days, 2026-10-05 to 2026-10-09: shown as information until the evidence minimum \(≥ 3 sessions and ≥ 1 h\) is met.
 
 ## All good
 

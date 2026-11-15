@@ -38,7 +38,7 @@ AI: 3 sessions, 0.1 h on 3 days, mean confidence 0.74 (Medium)
   Evidence minimum ≥ 3 sessions and ≥ 1 h: not met; early signals (Low, 3 sessions)
   States: LIMITED 100.0 %
   Limiters (dominant share): MEM_BW 100.0 %
-  AI.membw Memory bandwidth-bound inference (inferred): early signal (cost free, score 0.740, confidence Low)
+  AI.membw Memory bandwidth-bound inference (inferred): early signal (cost free, score 0.490, confidence Low)
     System memory speed limited the local AI model in 100 % of 6 min of local AI use over 3 days: part of the model runs from system memory, which is several times slower than graphics memory, so each token waits for it. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - telemetry label.role.mem_bw: memory speed limited 100 % of local AI time (inferred)
@@ -48,6 +48,7 @@ AI: 3 sessions, 0.1 h on 3 days, mean confidence 0.74 (Medium)
     Notes:
       - The Memory profile check has no conclusion yet; check it first.
       - Purchase advice waits for the evidence minimum.
+      - Early signal from 6 min of local AI use in 3 sessions on 3 days, 2026-10-05 to 2026-10-09: shown as information until the evidence minimum (≥ 3 sessions and ≥ 1 h) is met.
 
 OTHER: 0 sessions, 0.3 h on 5 days, mean confidence 0.86 (High)
   No workload-specific rules in v1; the time counts in the cross-workload rules.
@@ -55,7 +56,7 @@ OTHER: 0 sessions, 0.3 h on 5 days, mean confidence 0.86 (High)
   Limiters (dominant share): DISK B Fixture HDD 55.4 %, COMMIT 43.7 %
 
 Cross-workload:
-  X.commit Commit pressure without physical pressure: early signal (cost free, score 0.245, confidence Low)
+  X.commit Commit pressure without physical pressure: early signal (cost free, score 0.128, confidence Low)
     Windows' commit limit (RAM plus the page file) was nearly reached in 44 % of 18 min of general use over 5 days from 2026-10-04 to 2026-10-11; during that time memory itself did not run short. When the limit is reached, programs can fail to get memory although the RAM is not full. Confidence low: 0 days with at least 10 min near the limit, fewer than the 3 needed.
     Evidence:
       - cause: System 33 % of commit, dwm.exe 33 %, explorer.exe 33 %; General use 100 %
@@ -68,3 +69,4 @@ Cross-workload:
       1. Apply the page file fix of the Commit pressure check: it sizes the page file from the last 7 days.
     Notes:
       - No RAM purchase: a full commit limit with free RAM is fixed by the pagefile, not by more RAM.
+      - Early signal from 18 min of general use on 5 days, 2026-10-04 to 2026-10-11 (of 1.2 h of use on 8 days, 2026-10-04 to 2026-10-11): shown as information until it recurs.

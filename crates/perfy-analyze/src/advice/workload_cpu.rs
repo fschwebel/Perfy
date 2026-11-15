@@ -19,9 +19,6 @@ pub const POWER_SHARE: f64 = 0.20;
 /// X.power: share of its inferred seconds with a temperature reading for the inferred limit to be named a power limit
 /// (N3A-F03) [P].
 pub const TEMPERATURE_READ_SHARE: f64 = 0.9;
-/// N3V-F06: the confidence of an X.power item whose cause Perfy cannot tell (power or temperature) at most: just below
-/// the Medium threshold, so its class and its score are a Low item's.
-const LOW_CAP: f64 = crate::label::MEDIUM - 0.01;
 /// X.vrm: `prochot` seconds over the window (§7.3: ≥ 60 s) [P].
 pub const PROCHOT_SECONDS: u64 = 60;
 /// X.vrm: days with `prochot` seconds for normal advice (§7.3: ≥ 2) [P].
@@ -550,14 +547,18 @@ pub(super) fn cross_power(
     // Decided 2026-10-15: kept, at low confidence. N3V-F06: the confidence is capped before `finish`, so the
     // item's score is that of a Low item too (it was the Medium-capped one's).
     let conf = if unknown_cause {
-        mean_conf.map(|c| c.min(LOW_CAP))
+        // N3V-F06: the cause is unknown, so the item's class and score are a Low item's.
+        mean_conf.map(|c| c.min(LOW_SCORE_CAP))
     } else {
         mean_conf
     };
-    let mut item = finish(
+    // DEC-203: an information item stays information with weaker evidence (Low below its recurrence), never an early
+    // signal.
+    let mut item = finish_info(
         item,
         ctx.severity(None, ResourceKind::CpuAll),
         conf,
+        inferred,
         inferred,
         met && !unsure,
     );

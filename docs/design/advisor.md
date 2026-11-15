@@ -502,6 +502,26 @@ Before the minimum is met, the Advice page shows "Early signals (Low, n sessions
 session. MEDIA, VM and OTHER have no workload-specific rules in v1; their time counts in the cross-workload rules of
 §6.2 (proposed).
 
+One early-signal policy for every workload and cross-workload rule (246, DEC-203, AR-03):
+
+- An advice item below its evidence minimum is an early signal: information, outside "To act on" and the badge,
+  confidence Low, no purchase, and scored as a Low item: its confidence counts at most `LOW_SCORE_CAP` (0.49, just
+  below the Medium threshold) in `share × severity × confidence / (1 + cost)`, never the raw label confidence (an
+  early signal scored 0.622 above an advised item on the development PC). A note gives the dates of its data, from
+  its data period line: "Early signal from 8.0 h of gaming in 2 sessions on 2 days, 2026-10-03 to 2026-10-04: shown
+  as information until the evidence minimum (≥ 3 sessions and ≥ 3 h) is met." (cross-workload items: "... until it
+  recurs").
+- An information item (designed behaviour or a measured state with nothing to change: GAME.gpupower, VR.gpupower,
+  X.power, GAME.display at the card's limit or at the refresh of a VRR display, GAME.cpu1t placed, X.commit with a
+  page file Windows manages) stays information with weaker evidence, at confidence Low: weaker evidence never makes
+  an item more prominent. GAME.gpupower and VR.gpupower are therefore given below the minimum too.
+- A workload whose last session ended more than `STALE_DAYS` (14) days before the evaluation (without a stored
+  session, its last labelled day) ages out: its rules run as below the minimum, and each item becomes information
+  with no step, purchase or "after" item, its certainty sentence "Perfy no longer advises on it: its data is older
+  than two weeks.", and the note "Last seen on 2026-09-19, more than 14 days ago: shown as information only; Perfy
+  advises again when it recurs." Information rather than no item, so that the section keeps what was found and
+  when.
+
 ### 6.2 Rules (free fixes listed before purchases)
 
 **GAME**
@@ -544,7 +564,8 @@ session. MEDIA, VM and OTHER have no workload-specific rules in v1; their time c
   slider back to its default, also when the fans become too loud. No value to type. The ceiling: the one review that gave a figure measured about +100 MHz of clock at +10 % power on a 330 W partner RX 9070 XT, about 3-4 % of a 2600 MHz clock, and frame rates scale less than clock; no source measured fps for the slider alone, so 1-3 % is inferred, not measured (sources retrieved 2026-10-16, third-party, unverified: [ocinside.de, ASRock RX 9070 XT Taichi OC](https://www.ocinside.de/review/asrock_rx_9070_xt_taichi/5/), [hwcooling.net, tuning a Gigabyte RX 9070 XT in AMD Software](https://www.hwcooling.net/en/tuning-gigabyte-radeon-rx-9070-xt-performance-in-amd-software/7/)). The confidence is the
   classifier's class without a Medium cap (the cap is the driver's reading or the model's prior, so "inferred" would
   be false). The tags are counted in the label rollups, so the item reads the stored labels, whether the live
-  classifier stored them or the relabel (DEC-153) recomputed them. No early signal: it would count in "To act on".
+  classifier stored them or the relabel (DEC-153) recomputed them. Below the evidence minimum it stays information at
+  confidence Low (246, DEC-203; it was not given then, since an early signal counted in "To act on").
   AI is left out: token generation is mostly bound by VRAM bandwidth, and the estimate comes from game tests.
 - CPU_1T → only the step that applies (X3D-PLACEMENT). Placed: the V-Cache CCD ran the game (`x3d_misplaced` on no
   second, and the CCD without V-Cache parked during ≥ 50 % of the measured GAME seconds [P]) → "The V-Cache CCD
@@ -648,8 +669,8 @@ session. MEDIA, VM and OTHER have no workload-specific rules in v1; their time c
   Intel's figure (see Power limits): the processor reaches its maximum temperature before a power limit applies."
   X3D parts (this machine) get no note.
 - Power (X.power, CS-C5, "Power limit sets the all-core clock"): `pl1_limit`, `pl2_limit`, `ppt_limit` and
-  `probable_power_limit` together on ≥ 20 % of CPU-bound time [P], normal advice with ≥ 3 days of ≥ 10 min, else an
-  early signal. A second at several of them counts once (N3A-F01): the cross scan counts the seconds it read, and
+  `probable_power_limit` together on ≥ 20 % of CPU-bound time [P], information (it describes designed behaviour); with ≥ 3 days of ≥ 10 min its
+  confidence is the label class, else Low (246, DEC-203: never an early signal). A second at several of them counts once (N3A-F01): the cross scan counts the seconds it read, and
   the hours it did not read count per minute bucket the larger of PL1 and PL2 plus PPT and the inferred limit (a
   lower bound: PPT and the inferred limit never hold with another of them); without the scan, the same bound of the
   day's tags. The summary names the limit that held most (PL1 long-term, PL2 short-term, PPT power allowance), or

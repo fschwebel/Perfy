@@ -2503,10 +2503,10 @@ fn memory_and_commit_seconds_not_checked_for_a_stress_tool_leave_an_early_signal
 }
 
 /// N4-DSR-F-01 (BC-2730): X.power treats the power-limit seconds of the hours not read (`power_unread`) as not
-/// checked for a stress tool (a stress test reaches the limit by design): when the item rests on them, an early
-/// signal at confidence Low that names them.
+/// checked for a stress tool (a stress test reaches the limit by design): when the item rests on them, information at
+/// confidence Low that names them (DEC-203: an information item never becomes an early signal).
 #[test]
-fn power_limit_seconds_not_checked_for_a_stress_tool_leave_an_early_signal() {
+fn power_limit_seconds_not_checked_for_a_stress_tool_leave_low_information() {
     let days: Vec<DayAggregate> = (0..3)
         .map(|d| {
             let mut a = agg(Workload::Build, d, 3000);
@@ -2539,7 +2539,7 @@ fn power_limit_seconds_not_checked_for_a_stress_tool_leave_an_early_signal() {
     let p = item(&a.cross, RuleKey::CrossPower).expect("power item");
     assert_eq!(
         (p.phase, p.confidence),
-        (Phase::EarlySignal, ConfidenceClass::Low),
+        (Phase::Ok, ConfidenceClass::Low),
         "{p:?}"
     );
     assert!(
