@@ -432,17 +432,18 @@ pub(super) fn cross_power(
     if share < POWER_SHARE {
         return;
     }
-    let days = clean_days
-        .iter()
-        .zip(power_days)
-        .filter(|(_, n)| **n >= RECURRENCE_SECONDS)
-        .map(|(d, _)| d.day)
-        .collect::<BTreeSet<Date>>()
-        .len();
+    // DEC-213 (BC-2956): a day sums the seconds of the workloads the share counts (`days_reaching`), as the share does.
+    let in_clean = |d: &DayAggregate| clean.iter().any(|(w, _)| *w == d.workload);
+    let days = days_reaching(
+        clean_days
+            .iter()
+            .zip(power_days)
+            .filter(|(d, _)| in_clean(d))
+            .map(|(d, n)| (d.day, *n)),
+    );
     let met = days >= RECURRENCE_DAYS;
     // N4-DSR-F-01 (BC-2730): the verdict with the power-limit seconds not checked for a stress tool left out of the
     // share's two sides and out of their days, as a stress tool's are (a stress test reaches the limit by design).
-    let in_clean = |d: &DayAggregate| clean.iter().any(|(w, _)| *w == d.workload);
     let not_checked = NotChecked {
         seconds: clean_days
             .iter()
@@ -459,15 +460,14 @@ pub(super) fn cross_power(
         holds: cpu_on_left > 0
             && limited_left > 0
             && limited_left as f64 >= POWER_SHARE * cpu_on_left as f64,
-        met: clean_days
-            .iter()
-            .zip(power_days)
-            .zip(unchecked)
-            .filter(|((_, n), u)| n.saturating_sub(u.power) >= RECURRENCE_SECONDS)
-            .map(|((d, _), _)| d.day)
-            .collect::<BTreeSet<Date>>()
-            .len()
-            >= RECURRENCE_DAYS,
+        met: days_reaching(
+            clean_days
+                .iter()
+                .zip(power_days)
+                .zip(unchecked)
+                .filter(|((d, _), _)| in_clean(d))
+                .map(|((d, n), u)| (d.day, n.saturating_sub(u.power))),
+        ) >= RECURRENCE_DAYS,
     };
     let measured = power_union_bound(pl1, pl2, ppt, 0);
     let inferred = probable > measured;
@@ -711,9 +711,9 @@ pub(super) fn cross_power(
             reason
         },
     );
-    // DEC-206: the all-core episodes at one of the power limits.
+    // DEC-206: the all-core episodes at one of the power limits, of the workloads the share counts (DEC-213).
     with_cause(&mut item, ctx.inputs.telemetry, ResourceKind::CpuAll, |e| {
-        POWER_TAGS.iter().any(|t| e.tags.contains(*t))
+        POWER_TAGS.iter().any(|t| e.tags.contains(*t)) && of_workloads(clean, e.workload)
     });
     out.push(item);
 }

@@ -8502,7 +8502,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `workload_history::tests::the_data_period_counts_the_days_of_the_sessions`,
   `workload_rules::tests::a_section_s_days_are_the_days_of_its_sessions`,
   `an_item_s_share_and_its_data_period_name_the_same_days` and
-  `the_commit_item_counts_the_days_of_the_workload_s_sessions`.
+  `the_commit_item_counts_the_days_its_data_period_names` (X.commit counts the days of the whole use since
+  DEC-213).
 - **Instances**:
   - LE-27 2026-11-01: the data period of every workload item, `WorkloadSection::days` (advice text, Advice page,
     report) and the "over N days" of the shares (`words::time_of`).
@@ -9926,13 +9927,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: cross-workload items (`RuleKey::Cross*` in `advice/workload_rules.rs`) whose summary quotes
   `words::time_of` of one workload, against the period `workload_history::annotate_cross` gives every cross item.
   Fine: X.power (own denominator), X.cooling, X.nvme, X.hdd, X.network, X.vrm (counts or durations).
-- **Prevention**: an item whose share is of one workload's time carries that time as its data period
-  (`workload_history::focus_period` first, then `annotate_cross` adds the whole use in brackets).
+- **Prevention**: an item whose share is of another time than the window's whole use carries that time as its
+  data period (`workload_history::use_period` first, then `annotate_cross` adds the window's whole use in
+  brackets when it differs). The wider form, a finding and its cause or recurrence over different seconds, is
+  BC-2956.
 - **Regression test**: `perfy-analyze`
-  `advice::workload_rules::tests::the_commit_items_data_period_names_the_workload_its_share_is_of`; goldens
+  `advice::workload_rules::tests::the_commit_items_share_and_data_period_are_of_the_whole_use`,
+  `a_day_of_stress_tool_sessions_only_is_no_day_of_the_cross_items`; goldens
   `workload-advice-early-signals.txt`, `workload-advice-this-machine-week.txt`.
 - **Instances**:
   - 2026-11-03 (LV-12): X.commit and X.memory data periods (fixed).
+  - 2026-11-15 (278, DEC-213): X.commit and X.memory became whole-PC rules; their data period is the whole use
+    without the stress-tool seconds, with the window's whole use in brackets when that differs (fixed).
 
 ### BC-2890 A wall-clock interval of product work in a replay at maximum speed
 
@@ -11427,3 +11433,42 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     drag), the rename field (`compose::rename_key(index)`, follows the place while a chart is moved during a
     rename), Advice's evidence folds (`("advice-list", section, index, title)`, the place in the answer: a fold left
     open may open on another item after a new answer).
+
+### BC-2956 A finding, its recurrence and its cause counted over different seconds
+
+- **Class**: one advice item reads its parts from different sets of seconds: the finding is the share of one workload
+  (picked as the one with the highest share) while its cause and when lines (DEC-206) take the episodes of every
+  workload, or the reverse (a workload rule whose cause takes every workload's episodes); or the share counts some
+  workloads while the recurrence days or the cause count others (all rows, unlabelled episodes, a workload below the
+  share's minimum); or a whole-PC rule tests each workload's row of a day against the day minimum instead of the PC's
+  day. The item then states a headline that its own evidence does not support.
+- **Seen in**: 2026-11-15, the development PC: X.commit headed "nearly reached in 12 % of 48 min of local AI use over
+  1 day" from a stale session while its cause and when lines showed 19 episodes over 10 days, mostly compiling and
+  gaming (DEC-213).
+- **Search**: every `with_cause`, `with_cause_if_any` and `cause::of_episodes` call in `crates/perfy-analyze/src/advice`
+  (`rg -n "with_cause|of_episodes" crates/perfy-analyze/src/advice --glob '!*tests*'`): does its `keep` select the
+  workloads the item's share counts? Every rule that picks one workload by its share (`rg -n "reduce\(\|a, b\| if
+  b|max_by" crates/perfy-analyze/src/advice`), and every recurrence of a cross item (`recurrence`, `days_reaching`,
+  `power_days`): does it count the same workloads as the share, and sum a day's rows?
+- **Prevention**: X.memory and X.commit are whole-PC rules (`WholeUse`: share, sentence, data period, recurrence and
+  cause over every workload's seconds without the stress-tool seconds); a cross item's day sums its rows
+  (`days_reaching`); a cross item's cause keeps the episodes of the workloads its share counts (`of_workloads`); a
+  workload rule's cause keeps `e.workload == Some(w)`.
+- **Regression test**: `perfy-analyze` `advice::workload_rules::tests::`
+  `x_commit_spread_over_three_workloads_names_them_and_the_whole_use`,
+  `a_single_commit_burst_stays_an_early_signal_of_the_whole_use`,
+  `x_commit_cause_covers_the_workloads_its_finding_counts`,
+  `x_commit_leaves_the_stress_tool_seconds_out_of_the_whole_use`, `a_power_limit_day_sums_the_workloads_of_the_day`,
+  `whole_pc_memory_and_commit_items_survive_garbage`; `tests/workload_advice.rs`
+  `ai_vramtaken_takes_the_episodes_of_the_ai_workload_only`. The first four, the X.power day test and the AI test
+  failed before the fix.
+- **Instances**:
+  - 2026-11-15 (278, DEC-213): X.commit and X.memory (fixed: whole-PC; X.commit's recurrence had counted the picked
+    workload's days only); the recurrence of X.memory, X.commit, X.cooling and X.power tested each workload's row of
+    a day alone (fixed: `days_reaching`); X.cooling and X.power counted days and cause episodes of workloads their
+    share leaves out (under 10 min, unlabelled; fixed: `in_clean`, `of_workloads`); AI.vramtaken's cause and its
+    holders note under AI.vram took `vram_taken` episodes of every workload (fixed: the AI workload's). Checked, fine:
+    the workload rules' causes (`e.workload == Some(w)`), X.nvme, X.hdd and X.network (count, share and cause from the
+    same episodes), X.vrm (share, days and cause over every workload's `prochot` seconds), D4 (whole-PC, its own
+    attribution of the same high seconds). Not changed: the cause lines of X.memory and X.commit include an episode
+    in which a stress tool ran, as episodes carry no stress-tool mark; the tool is then named in the cause.

@@ -64,17 +64,18 @@ OTHER: 0 sessions, 0.3 h on 5 days, mean confidence 0.86 (High)
   Limiters (dominant share): DISK B Fixture HDD 55.4 %, COMMIT 43.7 %
 
 Cross-workload:
-  X.commit Commit pressure without physical pressure: early signal (cost free, score 0.128, confidence Low)
-    Windows' commit limit (RAM plus the page file) was nearly reached in 44 % of 18 min of general use over 5 days from 2026-10-04 to 2026-10-11; during that time memory itself did not run short. When the limit is reached, programs can fail to get memory although the RAM is not full. Confidence low: 0 days with at least 10 min near the limit, fewer than the 3 needed.
+  X.commit Commit pressure without physical pressure: early signal (cost free, score 0.031, confidence Low)
+    Windows' commit limit (RAM plus the page file) was nearly reached in 7 min of 1.2 h of use over 8 days from 2026-10-04 to 2026-10-11 (by workload: general use 100 %); during that time memory itself did not run short. When the limit is reached, programs can fail to get memory although the RAM is not full. Confidence low: 0 days with at least 10 min near the limit, fewer than the 3 needed.
     Evidence:
       - cause: System 33 % of commit, dwm.exe 33 %, explorer.exe 33 %; General use 100 %
       - when: 4 times on 4 days, 8 min in all; longest 2 min on 2026-10-04 16:00 UTC, 2 min on 2026-10-06 16:00, 2 min on 2026-10-08 16:00
+      - telemetry label.role.commit: commit near its limit 7 min of 1.2 h of use (11 %)
       - telemetry label.role.commit: commit near its limit 44 % of general use time
       - telemetry label.role.mem: memory short 0 % of general use time
-      - telemetry data period: 18 min of general use on 5 days, 2026-10-04 to 2026-10-11 (of 1.2 h of use on 8 days, 2026-10-04 to 2026-10-11)
+      - telemetry data period: 1.2 h of use on 8 days, 2026-10-04 to 2026-10-11
     After: D4
     Free fixes:
       1. Apply the page file fix of the Commit pressure check: it sizes the page file from the last 7 days.
     Notes:
       - No RAM purchase: a full commit limit with free RAM is fixed by the pagefile, not by more RAM.
-      - Early signal from 18 min of general use on 5 days, 2026-10-04 to 2026-10-11 (of 1.2 h of use on 8 days, 2026-10-04 to 2026-10-11): shown as information until it recurs.
+      - Early signal from 1.2 h of use on 8 days, 2026-10-04 to 2026-10-11: shown as information until it recurs.

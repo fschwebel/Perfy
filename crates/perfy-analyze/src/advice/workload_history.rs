@@ -465,51 +465,45 @@ pub fn annotate(
     }
 }
 
-/// The data period of a cross-workload item whose finding is a share of one workload's time (X.commit, X.memory):
-/// "47 min of local AI use on 1 day, 2026-10-16", over `dates`, the days its share is counted on; `None` without a
-/// day. [`annotate_cross`] adds the whole use after it, so the period line names the time the finding's share is of
-/// (LV-12, BC-2883).
-pub fn focus_period(w: Workload, seconds: u64, dates: &BTreeSet<Date>) -> Option<Evidence> {
-    let range = range_text(*dates.first()?, *dates.last()?);
-    Some(Evidence::telemetry(
-        DATA_PERIOD,
-        format!(
-            "{} of {} on {}, {range}",
-            words::duration(seconds),
-            words::activity(w),
-            plural(dates.len(), "day", "days"),
-        ),
+/// "150 h of use on 19 days, 2026-10-04 to 2026-11-03": `seconds` of use over `dates`; `None` without a day.
+fn use_text(seconds: u64, dates: &BTreeSet<Date>) -> Option<String> {
+    Some(format!(
+        "{} of use on {}, {}",
+        words::duration(seconds),
+        plural(dates.len(), "day", "days"),
+        range_text(*dates.first()?, *dates.last()?),
     ))
 }
 
+/// The data period of a cross-workload item whose finding is a share of the whole use without the stress-tool seconds
+/// (X.commit, X.memory, DEC-213): "126 h of use on 19 days, 2026-10-04 to 2026-11-03", `seconds` over `dates`;
+/// `None` without a day. [`annotate_cross`] adds the window's whole use after it when that differs (stress-tool
+/// seconds left out), so the period line names the time the finding's share is of (LV-12, BC-2883).
+pub fn use_period(seconds: u64, dates: &BTreeSet<Date>) -> Option<Evidence> {
+    Some(Evidence::telemetry(DATA_PERIOD, use_text(seconds, dates)?))
+}
+
 /// Adds the data period to the cross-workload items: every workload's hours over the window's days. An item that
-/// already has one ([`focus_period`]) keeps it, followed by the whole use: "47 min of local AI use on 1 day,
-/// 2026-10-16 (of 150 h of use on 19 days, 2026-10-04 to 2026-11-03)".
+/// already has one ([`use_period`]) keeps it, followed by the whole use when it differs: "126 h of use on 19 days,
+/// 2026-10-04 to 2026-11-03 (of 128 h of use on 19 days, 2026-10-04 to 2026-11-03)".
 pub fn annotate_cross(items: &mut [TelemetryItem], days: &[DayAggregate]) {
     let set: BTreeSet<Date> = days
         .iter()
         .filter(|d| d.seconds > 0)
         .map(|d| d.day)
         .collect();
-    let (Some(first), Some(last)) = (set.first(), set.last()) else {
+    let seconds = days.iter().fold(0u64, |s, d| s.saturating_add(d.seconds));
+    let Some(text) = use_text(seconds, &set) else {
         return;
     };
-    let seconds = days.iter().fold(0u64, |s, d| s.saturating_add(d.seconds));
-    let line = Evidence::telemetry(
-        DATA_PERIOD,
-        format!(
-            "{} of use on {}, {}",
-            words::duration(seconds),
-            plural(set.len(), "day", "days"),
-            range_text(*first, *last),
-        ),
-    );
+    let line = Evidence::telemetry(DATA_PERIOD, text);
     for item in items {
         match item
             .evidence
             .iter_mut()
             .find(|e| matches!(&e.source, Source::Telemetry(s) if s == DATA_PERIOD))
         {
+            Some(own) if own.value == line.value => {}
             Some(own) => own.value = format!("{} (of {})", own.value, line.value),
             None => item.evidence.push(line.clone()),
         }

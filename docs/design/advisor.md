@@ -814,9 +814,31 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
 **Cross-workload**
 
 - Memory: COMMIT ON while MEM is OFF → free fixes only (D4). Recommend 2×64 GB only when MEM (physical pressure:
-  available < 10 %, pages input, compression growth) is ON for ≥ 5 % of a workload's time on ≥ 3 days, after the free
-  fixes. Buy 2×64 GB dual-rank (128 GB, keeps two-DIMM speeds) rather than adding 2×32 GB (four dual-rank DIMMs:
-  official DDR5-3600); maximum 256 GB.
+  available < 10 %, pages input, compression growth) is ON for ≥ 5 % of a workload's time (or of the whole use) and
+  on ≥ 3 days, after the free fixes. Buy 2×64 GB dual-rank (128 GB, keeps two-DIMM speeds) rather than adding 2×32 GB
+  (four dual-rank DIMMs: official DDR5-3600); maximum 256 GB.
+- Whole-PC memory and commit (278, DEC-213): X.memory and X.commit are whole-PC rules, as X.power is. Their share,
+  sentence, recurrence, cause and data period all count the same seconds: every workload's labelled seconds of the
+  window without the stress-tool seconds (H1-04), the unlabelled seconds excluded. The sentence states the condition's
+  time, the whole use and the split by workload: "Windows' commit limit (RAM plus the page file) was nearly reached in
+  1.3 h of 28 h of use over 7 days from 2026-09-28 to 2026-10-04 (by workload: compiling 46 %, gaming 31 %, general
+  use 23 %); during that time memory itself did not run short." and "Memory ran short in 45 min of 5.0 h of use over 5
+  days (by workload: local AI use 100 %): ...". Before, each took the one workload with the highest share and phrased
+  the finding over its time, while the cause lines described every workload's episodes: a stale 48-minute session
+  could head an item whose cause showed 19 episodes over 10 days of compiling and gaming.
+  - Thresholds: `MEM_SHARE` and `COMMIT_SHARE` (5 %) were set as shares of one workload's time; a share of the whole
+    use is a weighted mean of the workloads' shares, so 5 % of it would hide a condition confined to one workload
+    behind long hours of other use. They keep their meaning as the item's gate: the condition reaches 5 % of the time
+    of one workload with ≥ 10 min (H1-05) or of the whole use (`reaches`). The recurrence then decides advice
+    (DEC-205): ≥ 3 UTC days with ≥ 10 min of the condition, a day summing every workload's seconds of it (6 min while
+    compiling and 6 min while gaming make a day). Below, the item is an early signal (X.commit with a page file
+    Windows manages: information).
+  - X.commit's "commit only" test (`MEM_OFF_SHARE`, 1 %) reads MEM over the time of the workloads in which commit
+    neared its limit, not over the whole use: memory short in another workload says nothing of the seconds near the
+    limit. With MEM ON in that time the sentence says "memory itself ran short in only 0.4 % of the time of those
+    workloads".
+  - N4-DSR-F-01 is unchanged in substance: the seconds not checked for a stress tool are left out of both sides of the
+    whole share and of each workload's share and out of the days, over every workload.
 - CPU cooling: `thermal_limit` on ≥ 20 % of CPU-bound time on ≥ 3 days → check cooler mount, paste, fan curves and
   airflow, then consider a better cooler. Family notes (CS-C5, `advice::workload_cpu::cooling_notes`; notes only, the
   summary is shared): a Zen 4 or Zen 5 part without V-Cache "boosts until 95 °C by design (AMD): ... the loss is clock
@@ -878,14 +900,16 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   episode tagged `wan_bound` is not counted as a weak link; the free steps come before the cable: the router's
   place, the 5 GHz or 6 GHz band if the adapter and the router support it (Perfy does not read which bands the
   adapter supports, so the step is a condition), and the adapter's driver.
-- Evidence minima of the cross items (bug hunt H1-05, BC-1010): a workload counts for the memory and commit shares
-  only with ≥ 10 min of seconds (as DEC-143); X.memory, X.commit and X.cooling need ≥ 3 days with ≥ 10 min of their
-  condition, the episode items (X.nvme, X.hdd, X.network) episodes on ≥ 2 days; below, the item is an early signal
+- Evidence minima of the cross items (bug hunt H1-05, BC-1010): a workload's own share counts for the memory and
+  commit gate only with ≥ 10 min of seconds (as DEC-143; the whole use counts every workload, DEC-213); X.memory,
+  X.commit, X.cooling and X.power need ≥ 3 days with ≥ 10 min of their condition, a day summing the seconds of the
+  workloads their share counts (DEC-213, BC-2956), the episode items (X.nvme, X.hdd, X.network) episodes on ≥ 2 days; below, the item is an early signal
   with confidence Low. X.commit refers to the D4 pagefile fix only while D4 is advised; otherwise it gives its own
   check of the pagefile settings and says why no size is given (H1-06, BC-1011). 245 (DEC-204): with a page file
   Windows manages (`pagefile.mode` `automatic` or `system managed`) and D4 not advised, X.commit is information with
-  no step and never chains to D4's information; its sentence is scoped to its data and dates ("in 20 % of 1.3 h of
-  local AI use over 4 days from 2026-09-30 to 2026-10-03; during that time memory itself did not run short").
+  no step and never chains to D4's information; its sentence is scoped to its data and dates ("in 2.0 h of 4.0 h of
+  use over 4 days from 2026-09-30 to 2026-10-03 (by workload: local AI use 100 %); during that time memory itself did
+  not run short").
 
 **Recurrence before advice** (248, DEC-205, AR-04). Every remaining workload rule is advised only when its condition
 recurs; below, it is an early signal (information, confidence Low, no purchase) with the note "Not advised yet: <the
@@ -906,7 +930,8 @@ pattern.", and every such item has the evidence line "recurrence" with the same 
 | X.nvme, X.hdd, X.network | 60 s of the item's episodes | 3 | one episode of 10 min |
 | X.vrm | 30 s of `prochot` while busy | 2 | |
 
-X.memory, X.commit, X.cooling and X.power already needed 3 days with 10 min (§6.2). GAME's evidence minimum also needs
+X.memory, X.commit, X.cooling and X.power already needed 3 days with 10 min (§6.2), a day summing the seconds of the
+workloads their share counts (DEC-213). GAME's evidence minimum also needs
 2 days (`Minimum::days`, "≥ 3 sessions and ≥ 3 h on ≥ 2 days"), so one evening of three sessions cannot meet it.
 Information items (GAME.gpupower, AI.bandwidth, AI.cpusplit, RENDER.gpu and the information states) have no
 recurrence test: their evidence only sets their confidence (§6.1). Advised items whose resource has stored episodes of
@@ -1200,9 +1225,12 @@ D14, X.power, X.cooling, X.vrm, BUILD.cpu, D12 and D1's flash step use laptop te
   11:43, 21 s on 2026-11-08 16:23` (one episode: `once: 77 s on ...`; none: `no episode stored`). The episodes per
   rule (30-day window): X.commit COMMIT, X.memory MEM, X.cooling CPU_ALL with `thermal_limit`, X.power CPU_ALL at a
   power limit, X.nvme and X.hdd the DISK episodes of their tag, GAME.disk the game's DISK episodes on a hard disk or
-  with `stutter_disk`, GAME.cpu1t the game's CPU_1T episodes, AI.vramtaken the VRAM episodes with `vram_taken` (the
-  model's runtime among the holders: the cause lists, the step does not name a program to close). D4 builds its own
-  from the process rows it reads (§3, D4).
+  with `stutter_disk`, GAME.cpu1t the game's CPU_1T episodes, AI.vramtaken the AI workload's VRAM episodes with
+  `vram_taken` (the model's runtime among the holders: the cause lists, the step does not name a program to close).
+  D4 builds its own from the process rows it reads (§3, D4). The cause covers the seconds the finding counts (DEC-213,
+  BC-2956): X.commit, X.memory, X.cooling and X.power take the episodes labelled with a workload their share counts
+  (every workload with seconds for X.commit and X.memory, those with ≥ 10 min for X.cooling and X.power; an episode
+  without a workload label is none of them); a workload rule takes its workload's episodes.
 - **Session summary**: when a GAME, VR, BUILD or AI session ends: duration, limiter shares, peaks, top processes, fps
   p50 / p1 for games. Shown in Sessions & events; optional agent toast (opt-in).
 - **Annotations and marks**: `Annotate{from, to, kind, text ≤ 120 chars}` and `Mark{start|stop, label}` (≤ 10/min per
@@ -1487,22 +1515,19 @@ request).
 `perfy_analyze::advice::workload_history` adds, with no wire or store change, to the items of `workload_rules`:
 
 - Every workload item cites a `telemetry data period` evidence line ("GAME 16.0 h in 4 sessions on 4 days,
-  2026-09-27 to 2026-10-04"); cross-workload items cite "all workloads 22.3 h on 6 days, ...", and those whose
-  share is of one workload's time (X.commit, X.memory) name that time first, as their finding does: "47 min of
-  local AI use on 1 day, 2026-10-16 (of 150 h of use on 19 days, 2026-10-04 to 2026-11-03)" (LV-12, BC-2883; the
-  share over the whole use was not chosen, as it would hide where the condition occurs). The days and the range
-  are the days the workload's sessions ran on (a session over midnight counts both days), the labelled days only
-  when no session is stored (LE-27, BC-2641); the workload section's day count and the "over N days" of a share in
-  the workload items ("in 50 % of 47 min of local AI use over 1 day") are the same days. A cross-workload item that
-  names a workload's time leaves out the stress-tool seconds, so its "over N days" keeps only the session days with
-  seconds left (a day whose sessions ran only a stress tool is no day of it, N4-ANL-04), and takes the days with
-  seconds left when no session day has any (every session ran a stress tool only, or the workload's seconds left
-  lie on other days than its sessions, N4-DSR-D-04): a time is never "over 0 days", but these days can differ from
-  the section's ("of 40 min of gaming over 3 days" beside a GAME section of 2 sessions on 2 days). The recurrence
-  of X.memory and X.commit counts the days with at least 10 min of the condition (X.memory in any workload,
-  X.commit in the workload named), with or without a session, so it can count other days than the "over N days"
-  beside it (N4-AFX-03, N4-AFX-04: which records give a cross item's days is open). One day is named once
-  ("on 1 day, 2026-10-16"). The Advice page shows it as "Based on ..." under the item's summary.
+  2026-09-27 to 2026-10-04"); cross-workload items cite "all workloads 22.3 h on 6 days, ...". X.commit and X.memory,
+  whose share is of the whole use without the stress-tool seconds (DEC-213), name that use as their finding does:
+  "5.0 h of use on 5 days, 2026-09-29 to 2026-10-03", followed by the window's whole use in brackets when stress-tool
+  seconds were left out ("(of 6.0 h of use on 6 days, 2026-09-28 to 2026-10-03)"; LV-12, BC-2883). Their days are
+  the labelled days with seconds left, as the whole use counts them: a day whose seconds all ran a stress tool is no
+  day of it (N4-ANL-04), and a time is never "over 0 days" (N4-DSR-D-04). Before DEC-213 they named one workload's
+  time ("47 min of local AI use on 1 day, 2026-10-16 (of 150 h of use ...)"). In the workload items the days and the
+  range are the days the workload's sessions ran on (a session over midnight counts both days), the labelled days
+  only when no session is stored (LE-27, BC-2641); the workload section's day count and the "over N days" of a share
+  in the workload items ("in 50 % of 47 min of local AI use over 1 day") are the same days. The recurrence of
+  X.memory and X.commit counts the days with at least 10 min of the condition summed over the workloads (DEC-213),
+  so it can count fewer days than the "over N days" beside it. One day is named once ("on 1 day, 2026-10-16"). The
+  Advice page shows it as "Based on ..." under the item's summary.
 - A trend note for the rules whose condition is a share of the workload's seconds (state, tag, ON or dominant
   resource: `GAME.display`, `.vsync`, `.vram`, `.gpu`, `.cpu1t`, `.disk`, `VR.encoder`, `VR.gpu`, `BUILD.cpu`, `.link`,
   `.vmcap`, `AI.membw`, `AI.vram`): the share over the first and over the second half of the workload's days with

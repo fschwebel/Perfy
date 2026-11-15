@@ -1085,14 +1085,24 @@ fn is_nvme(r: &ResourceRef) -> bool {
     r.kind == ResourceKind::Disk && r.media == Some(Media::Nvme)
 }
 
-/// Days on which `seconds_of(day)` reached [`RECURRENCE_SECONDS`].
+/// The UTC days whose seconds, summed over the day's rows, reached [`RECURRENCE_SECONDS`]. DEC-213 (278, BC-2956): a
+/// cross item's day is the PC's day, so 6 min of compiling and 6 min of gaming make a day with 12 min; before, each
+/// workload's row had to reach the minimum alone.
+fn days_reaching(rows: impl IntoIterator<Item = (Date, u64)>) -> usize {
+    let mut per_day: std::collections::BTreeMap<Date, u64> = std::collections::BTreeMap::new();
+    for (day, n) in rows {
+        let e = per_day.entry(day).or_default();
+        *e = e.saturating_add(n);
+    }
+    per_day
+        .values()
+        .filter(|n| **n >= RECURRENCE_SECONDS)
+        .count()
+}
+
+/// Days on which `f(row)`, summed over the day's rows, reached [`RECURRENCE_SECONDS`] ([`days_reaching`]).
 fn recurrence(days: &[DayAggregate], f: impl Fn(&DayAggregate) -> u64) -> usize {
-    let set: BTreeSet<Date> = days
-        .iter()
-        .filter(|d| f(d) >= RECURRENCE_SECONDS)
-        .map(|d| d.day)
-        .collect();
-    set.len()
+    days_reaching(days.iter().map(|d| (d.day, f(d))))
 }
 
 /// [`recurrence`] of the day aggregates with what of each no stress-tool check covered (in the order of `days`).
@@ -1101,13 +1111,104 @@ fn recurrence_with(
     unchecked: &[UncheckedDay],
     f: impl Fn(&DayAggregate, &UncheckedDay) -> u64,
 ) -> usize {
-    let set: BTreeSet<Date> = days
-        .iter()
-        .zip(unchecked)
-        .filter(|(d, u)| f(d, u) >= RECURRENCE_SECONDS)
-        .map(|(d, _)| d.day)
-        .collect();
-    set.len()
+    days_reaching(days.iter().zip(unchecked).map(|(d, u)| (d.day, f(d, u))))
+}
+
+/// DEC-213 (278, BC-2956): whether an episode's workload label is one of the workloads whose seconds a cross item's
+/// finding counts, so that its cause and when lines cover the same seconds as the finding; an episode without a label
+/// (seconds no workload holds) is none of them.
+fn of_workloads(aggs: &[(Workload, Agg)], w: Option<Workload>) -> bool {
+    w.is_some_and(|w| aggs.iter().any(|(x, _)| *x == w))
+}
+
+/// DEC-213 (278): the use that X.memory and X.commit count: every workload's labelled seconds without the stress-tool
+/// seconds (H1-04), whatever its length; the days with seconds left are the labelled days, as the whole use of the
+/// data period (`workload_history::annotate_cross`) counts them.
+struct WholeUse {
+    /// Every workload with seconds left, in the order of the sections.
+    workloads: Vec<(Workload, Agg)>,
+    seconds: u64,
+    days: BTreeSet<Date>,
+}
+
+impl WholeUse {
+    fn of(days: &[DayAggregate], aggs: &[(Workload, Agg)]) -> WholeUse {
+        let workloads: Vec<(Workload, Agg)> = aggs
+            .iter()
+            .map(|(w, _)| (*w, Agg::of(days, *w)))
+            .filter(|(_, a)| a.seconds > 0)
+            .collect();
+        let seconds = workloads
+            .iter()
+            .fold(0u64, |s, (_, a)| s.saturating_add(a.seconds));
+        let days = workloads
+            .iter()
+            .flat_map(|(_, a)| a.days.iter().copied())
+            .collect();
+        WholeUse {
+            workloads,
+            seconds,
+            days,
+        }
+    }
+
+    /// ON-seconds of `k` over the whole use.
+    fn on(&self, k: ResourceKind) -> u64 {
+        self.workloads
+            .iter()
+            .fold(0u64, |s, (_, a)| s.saturating_add(a.on_seconds(kind(k))))
+    }
+
+    /// `n` seconds as a share (0-1) of `of` seconds: 0 without seconds.
+    fn share_of(n: u64, of: u64) -> f64 {
+        if of == 0 {
+            0.0
+        } else {
+            (n as f64 / of as f64).clamp(0.0, 1.0)
+        }
+    }
+
+    /// "128 h of use over 20 days".
+    fn text(&self) -> String {
+        words::use_of(self.seconds, self.days.len())
+    }
+
+    /// " from 2026-10-04 to 2026-11-03", " on 2026-10-19", or nothing without a day.
+    fn range(&self) -> String {
+        match (self.days.first(), self.days.last()) {
+            (Some(first), Some(last)) if first == last => format!(" on {first}"),
+            (Some(first), Some(last)) => format!(" from {first} to {last}"),
+            _ => String::new(),
+        }
+    }
+}
+
+/// DEC-213 (278): whether the ON-seconds of `k` reach `threshold` of the whole use, or of the time of one workload of
+/// `clean` (each with [`CROSS_MIN_SECONDS`] or more, H1-05): the thresholds keep their meaning (§6.2: a share of a
+/// workload's time), so a condition confined to one workload is not hidden by long hours of other use, while the item
+/// states the whole use and the recurrence over the PC's days decides advice (DEC-205). N4-DSR-F-01: `not_checked(w)`
+/// gives a workload's seconds of `k` to leave out of both sides of its share, `whole_not_checked` those of the whole
+/// use.
+fn reaches(
+    whole: &WholeUse,
+    clean: &[(Workload, Agg)],
+    (k, threshold): (ResourceKind, f64),
+    not_checked: impl Fn(Workload) -> u64,
+    whole_not_checked: u64,
+) -> bool {
+    let at = |on: u64, seconds: u64| {
+        seconds >= CROSS_MIN_SECONDS && on > 0 && on as f64 >= threshold * seconds as f64
+    };
+    at(
+        whole.on(k).saturating_sub(whole_not_checked),
+        whole.seconds.saturating_sub(whole_not_checked),
+    ) || clean.iter().any(|(w, a)| {
+        let u = not_checked(*w);
+        at(
+            a.on_seconds(kind(k)).saturating_sub(u),
+            a.seconds.saturating_sub(u),
+        )
+    })
 }
 
 /// Subtracts up to `n` seconds from the ON-seconds of the resources of `k`.
@@ -4384,9 +4485,12 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 _ => false,
             };
             if !fits {
+                // DEC-213 (BC-2956): the AI workload's episodes, as the share counts its seconds.
                 let holders = super::cause::of_episodes(
                     ctx.inputs.telemetry.episodes.iter().filter(|e| {
-                        e.resource.kind == ResourceKind::Vram && e.tags.contains(Tag::VramTaken)
+                        e.resource.kind == ResourceKind::Vram
+                            && e.tags.contains(Tag::VramTaken)
+                            && e.workload == Some(w)
                     }),
                     super::cause::Quantity::of(ResourceKind::Vram),
                     (ctx.inputs.telemetry.from, ctx.inputs.telemetry.to),
@@ -4465,9 +4569,9 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         item.actions.push(action.to_owned());
         if rule == RuleKey::AiVramTaken {
             // DEC-206 (AR-01): the programs that held the graphics memory in the tagged episodes, the model's
-            // runtime among them.
+            // runtime among them; DEC-213 (BC-2956): the AI workload's episodes, as the finding counts its seconds.
             with_cause(&mut item, ctx.inputs.telemetry, ResourceKind::Vram, |e| {
-                e.tags.contains(Tag::VramTaken)
+                e.tags.contains(Tag::VramTaken) && e.workload == Some(w)
             });
         }
         // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
@@ -4705,70 +4809,71 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
     let in_clean = |d: &DayAggregate| clean.iter().any(|(w, _)| *w == d.workload);
     let note = stress_note(t, stress);
     let d4 = ctx.day0(RuleId::D4);
-    // Memory: MEM ON ≥ 5 % of a workload's time on ≥ 3 days.
-    let mem: Vec<(Workload, f64)> = clean
-        .iter()
-        .map(|(w, a)| (*w, a.share(a.on_seconds(kind(ResourceKind::Mem)))))
-        .filter(|(_, s)| *s > 0.0)
-        .collect();
-    let mem_of = |d: &DayAggregate| {
-        d.on.iter()
-            .filter(|(r, _)| r.kind == ResourceKind::Mem)
-            .fold(0u64, |a, (_, n)| a.saturating_add(*n))
-    };
-    let mem_days = recurrence(&clean_days, mem_of);
-    let top_mem = mem
-        .iter()
-        .copied()
-        .reduce(|a, b| if b.1 > a.1 { b } else { a });
-    if let Some((w, share)) = top_mem.filter(|(_, s)| *s >= MEM_SHARE) {
+    // DEC-213 (278, BC-2956): X.memory and X.commit are whole-PC rules, as X.power is: their share is of the whole use
+    // (every workload's seconds without the stress-tool seconds), the sentence splits the condition by workload, the
+    // recurrence counts the PC's days, and the cause and when lines take the episodes of the same workloads.
+    let whole = WholeUse::of(&clean_days, aggs);
+    let whole_unchecked =
+        |f: fn(&UncheckedDay) -> u64| unchecked.iter().fold(0u64, |a, u| a.saturating_add(f(u)));
+    // Memory: MEM ON ≥ 5 % of the whole use or of one workload's time, advised on ≥ 3 days with ≥ 10 min.
+    let mem_of = |d: &DayAggregate| day_on(d, ResourceKind::Mem);
+    let mem_on = whole.on(ResourceKind::Mem);
+    if mem_on > 0 && reaches(&whole, &clean, (ResourceKind::Mem, MEM_SHARE), |_| 0, 0) {
+        let share = WholeUse::share_of(mem_on, whole.seconds);
+        let mem_days = recurrence(&clean_days, mem_of);
         let met = mem_days >= RECURRENCE_DAYS;
+        let mem_not_checked = NotChecked {
+            seconds: whole_unchecked(|u| u.mem),
+            hours: unchecked_hours(&clean_days, &unchecked, |_| true, |r| r.mem_hours),
+        };
         // N4-DSR-F-01: the verdict with the MEM ON seconds not checked for a stress tool left out of both sides of
         // the share and out of their days, as a stress tool's seconds are.
         let without = Verdict {
-            holds: clean.iter().any(|(w, a)| {
-                let u = unchecked_of(*w, |u| u.mem);
-                let seconds = a.seconds.saturating_sub(u);
-                seconds >= CROSS_MIN_SECONDS
-                    && a.on_seconds(kind(ResourceKind::Mem)).saturating_sub(u) as f64
-                        >= MEM_SHARE * seconds as f64
-            }),
+            holds: reaches(
+                &whole,
+                &clean,
+                (ResourceKind::Mem, MEM_SHARE),
+                |w| unchecked_of(w, |u| u.mem),
+                mem_not_checked.seconds,
+            ),
             met: recurrence_with(&clean_days, &unchecked, |d, u| {
                 mem_of(d).saturating_sub(u.mem)
             }) >= RECURRENCE_DAYS,
         };
-        let mem_not_checked = NotChecked {
-            seconds: clean_days
-                .iter()
-                .zip(&unchecked)
-                .fold(0u64, |a, (_, u)| a.saturating_add(u.mem)),
-            hours: unchecked_hours(&clean_days, &unchecked, |_| true, |r| r.mem_hours),
-        };
-        let of = clean
-            .iter()
-            .find(|(x, _)| *x == w)
-            .map_or(String::new(), |(_, a)| {
-                words::time_of(w, a.seconds, a.days.len())
-            });
+        let during = workloads_text(&whole.workloads, |a| a.on_seconds(kind(ResourceKind::Mem)))
+            .map_or(String::new(), |t| format!(" (by workload: {t})"));
         let mut item = TelemetryItem::new(
             RuleKey::CrossMemory,
             None,
             share,
             format!(
-                "Memory ran short in {} of {of}: Windows had to page or compress memory, so programs waited for \
-                 the disk.",
-                words::pct(share)
+                "Memory ran short in {} of {}{during}: Windows had to page or compress memory, so programs waited \
+                 for the disk.",
+                words::duration(mem_on),
+                whole.text()
             ),
         );
-        for (w, s) in &mem {
-            item.evidence.push(ev(
-                "label.role.mem",
-                format!(
-                    "memory short {} of {} time",
-                    words::pct(*s),
-                    words::activity(*w)
-                ),
-            ));
+        item.evidence.push(ev(
+            "label.role.mem",
+            format!(
+                "memory short {} of {} of use ({})",
+                words::duration(mem_on),
+                words::duration(whole.seconds),
+                words::pct(share)
+            ),
+        ));
+        for (w, a) in &whole.workloads {
+            let s = a.share(a.on_seconds(kind(ResourceKind::Mem)));
+            if s > 0.0 {
+                item.evidence.push(ev(
+                    "label.role.mem",
+                    format!(
+                        "memory short {} of {} time",
+                        words::pct(s),
+                        words::activity(*w)
+                    ),
+                ));
+            }
         }
         item.evidence.push(ev(
             "label.role.mem",
@@ -4777,11 +4882,11 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 words::count(mem_days, "day", "days")
             ),
         ));
-        // LV-12 (BC-2883): the data period names the workload the share is of, as the finding does.
-        if let Some((_, a)) = clean.iter().find(|(x, _)| *x == w) {
-            item.evidence
-                .extend(super::workload_history::focus_period(w, a.seconds, &a.days));
-        }
+        // LV-12 (BC-2883): the data period is the whole use the share is of.
+        item.evidence.extend(super::workload_history::use_period(
+            whole.seconds,
+            &whole.days,
+        ));
         item.actions
             .push("Close or limit the largest memory users while the workload runs.".to_owned());
         item.notes.extend(note.clone());
@@ -4828,7 +4933,10 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
         }
         if let (Some((_, m)), true) = (
             ctx.memory_speed(),
-            mem.iter().any(|(w, _)| *w == Workload::Ai),
+            whole
+                .workloads
+                .iter()
+                .any(|(w, a)| *w == Workload::Ai && a.on_seconds(kind(ResourceKind::Mem)) > 0),
         ) {
             item.ceiling = Some(format!(
                 "For a model that runs from system memory, each token reads the part of the model held there once: \
@@ -4887,110 +4995,122 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 reason
             },
         );
-        // DEC-206: the memory episodes of the window.
-        with_cause(&mut item, t, ResourceKind::Mem, |_| true);
+        // DEC-206, DEC-213: the memory episodes of the workloads the finding counts.
+        with_cause(&mut item, t, ResourceKind::Mem, |e| {
+            of_workloads(&whole.workloads, e.workload)
+        });
         out.push(item);
     }
-    // Commit only: COMMIT ON while MEM is (nearly) OFF → the pagefile (D4), never a RAM purchase.
-    let commit = clean
+    // Commit only: COMMIT ON while MEM is (nearly) OFF → the pagefile (D4), never a RAM purchase. MEM is read over the
+    // time of the workloads in which commit neared its limit: memory short in other workloads says nothing of the
+    // seconds near the limit.
+    let commit_of = |d: &DayAggregate| day_on(d, ResourceKind::Commit);
+    let commit_on = whole.on(ResourceKind::Commit);
+    let with_commit: Vec<&(Workload, Agg)> = whole
+        .workloads
         .iter()
-        .map(|(w, a)| {
-            (
-                *w,
-                a.share(a.on_seconds(kind(ResourceKind::Commit))),
-                a.share(a.on_seconds(kind(ResourceKind::Mem))),
-                a.seconds,
-                a.days.len(),
-            )
-        })
-        .filter(|(_, c, m, _, _)| *c >= COMMIT_SHARE && *m < MEM_OFF_SHARE)
-        .reduce(|a, b| if b.1 > a.1 { b } else { a });
-    if let Some((w, c, m, seconds, days)) = commit {
-        let commit_of = |d: &DayAggregate| {
-            if d.workload != w {
-                return 0;
-            }
-            d.on.iter()
-                .filter(|(r, _)| r.kind == ResourceKind::Commit)
-                .fold(0u64, |a, (_, n)| a.saturating_add(*n))
-        };
+        .filter(|(_, a)| a.on_seconds(kind(ResourceKind::Commit)) > 0)
+        .collect();
+    let (their_seconds, their_mem) = with_commit.iter().fold((0u64, 0u64), |(s, m), (_, a)| {
+        (
+            s.saturating_add(a.seconds),
+            m.saturating_add(a.on_seconds(kind(ResourceKind::Mem))),
+        )
+    });
+    let m = WholeUse::share_of(their_mem, their_seconds);
+    if commit_on > 0
+        && m < MEM_OFF_SHARE
+        && reaches(
+            &whole,
+            &clean,
+            (ResourceKind::Commit, COMMIT_SHARE),
+            |_| 0,
+            0,
+        )
+    {
+        let c = WholeUse::share_of(commit_on, whole.seconds);
         let commit_days = recurrence(&clean_days, commit_of);
         let met = commit_days >= RECURRENCE_DAYS;
+        let commit_not_checked = NotChecked {
+            seconds: whole_unchecked(|u| u.commit),
+            hours: unchecked_hours(&clean_days, &unchecked, |_| true, |r| r.commit_hours),
+        };
         // N4-DSR-F-01: the verdict with the COMMIT ON seconds not checked for a stress tool left out, as a stress
         // tool's seconds are.
         let without = Verdict {
-            holds: clean.iter().any(|(x, a)| {
-                let u = unchecked_of(*x, |u| u.commit);
-                let left = a.seconds.saturating_sub(u);
-                left >= CROSS_MIN_SECONDS
-                    && a.on_seconds(kind(ResourceKind::Commit)).saturating_sub(u) as f64
-                        >= COMMIT_SHARE * left as f64
-                    && a.share(a.on_seconds(kind(ResourceKind::Mem))) < MEM_OFF_SHARE
-            }),
+            holds: reaches(
+                &whole,
+                &clean,
+                (ResourceKind::Commit, COMMIT_SHARE),
+                |w| unchecked_of(w, |u| u.commit),
+                commit_not_checked.seconds,
+            ),
             met: recurrence_with(&clean_days, &unchecked, |d, u| {
                 commit_of(d).saturating_sub(u.commit)
             }) >= RECURRENCE_DAYS,
         };
-        let commit_not_checked = NotChecked {
-            seconds: unchecked_of(w, |u| u.commit),
-            hours: unchecked_hours(
-                &clean_days,
-                &unchecked,
-                |d| d.workload == w,
-                |r| r.commit_hours,
-            ),
-        };
-        // 245: the sentence is scoped to its data and dates: what the workload's seconds show, not the whole PC.
-        let range = clean
-            .iter()
-            .find(|(x, _)| *x == w)
-            .and_then(|(_, a)| Some((*a.days.first()?, *a.days.last()?)))
-            .map_or_else(String::new, |(first, last)| {
-                if first == last {
-                    format!(" on {first}")
-                } else {
-                    format!(" from {first} to {last}")
-                }
-            });
+        let during = workloads_text(&whole.workloads, |a| {
+            a.on_seconds(kind(ResourceKind::Commit))
+        })
+        .map_or(String::new(), |t| format!(" (by workload: {t})"));
+        // 245: the sentence is scoped to its data and dates.
         let mut item = TelemetryItem::new(
             RuleKey::CrossCommit,
             None,
             c,
             format!(
-                "Windows' commit limit (RAM plus the page file) was nearly reached in {} of {}{range}; during that \
-                 time memory itself {}. When the limit is reached, programs can fail to get memory although the \
-                 RAM is not full.",
-                words::pct(c),
-                words::time_of(w, seconds, days),
-                if m < 0.001 {
-                    "did not run short".to_owned()
+                "Windows' commit limit (RAM plus the page file) was nearly reached in {} of {}{}{during}; {}. When \
+                 the limit is reached, programs can fail to get memory although the RAM is not full.",
+                words::duration(commit_on),
+                whole.text(),
+                whole.range(),
+                if their_mem == 0 {
+                    "during that time memory itself did not run short".to_owned()
                 } else {
-                    format!("ran short in only {}", words::pct(m))
+                    format!(
+                        "memory itself ran short in only {} of the time of {}",
+                        words::pct(m),
+                        if with_commit.len() == 1 {
+                            "that workload"
+                        } else {
+                            "those workloads"
+                        }
+                    )
                 }
             ),
         );
         item.evidence.push(ev(
             "label.role.commit",
             format!(
-                "commit near its limit {} of {} time",
-                words::pct(c),
-                words::activity(w)
+                "commit near its limit {} of {} of use ({})",
+                words::duration(commit_on),
+                words::duration(whole.seconds),
+                words::pct(c)
             ),
         ));
-        item.evidence.push(ev(
-            "label.role.mem",
-            format!(
-                "memory short {} of {} time",
-                words::pct(m),
-                words::activity(w)
-            ),
-        ));
-        // LV-12 (BC-2883): the data period names the workload the share is of, as the finding does ("12 % of 47 min
-        // of local AI use"), and the whole use after it.
-        if let Some((_, a)) = clean.iter().find(|(x, _)| *x == w) {
-            item.evidence
-                .extend(super::workload_history::focus_period(w, seconds, &a.days));
+        for (w, a) in &with_commit {
+            item.evidence.push(ev(
+                "label.role.commit",
+                format!(
+                    "commit near its limit {} of {} time",
+                    words::pct(a.share(a.on_seconds(kind(ResourceKind::Commit)))),
+                    words::activity(*w)
+                ),
+            ));
+            item.evidence.push(ev(
+                "label.role.mem",
+                format!(
+                    "memory short {} of {} time",
+                    words::pct(a.share(a.on_seconds(kind(ResourceKind::Mem)))),
+                    words::activity(*w)
+                ),
+            ));
         }
+        // LV-12 (BC-2883): the data period is the whole use the share is of.
+        item.evidence.extend(super::workload_history::use_period(
+            whole.seconds,
+            &whole.days,
+        ));
         // H1-06 (BC-1011): the fix depends on what the Commit pressure check found over its own 7 days. 245 (DEC-204):
         // a page file Windows manages grows when commit nears the limit, designed behaviour: information, unless the
         // check advises a change; its information is never chained to.
@@ -5064,8 +5184,10 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 reason
             },
         );
-        // DEC-206: the commit episodes of the window.
-        with_cause(&mut item, t, ResourceKind::Commit, |_| true);
+        // DEC-206, DEC-213: the commit episodes of the workloads the finding counts.
+        with_cause(&mut item, t, ResourceKind::Commit, |e| {
+            of_workloads(&whole.workloads, e.workload)
+        });
         out.push(item);
     }
     // CPU cooling: thermal_limit with clock_deficit ≥ 20 % of CPU-bound time on ≥ 3 days.
@@ -5077,7 +5199,11 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
     });
     if cpu_on > 0 {
         let share = thermal as f64 / cpu_on as f64;
+        // DEC-213 (BC-2956): the days of the workloads the share counts, as its seconds.
         let thermal_of = |d: &DayAggregate| {
+            if !in_clean(d) {
+                return 0;
+            }
             d.tags
                 .iter()
                 .filter(|(tag, _)| *tag == Tag::ThermalLimit)
@@ -5336,9 +5462,9 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                     reason
                 },
             );
-            // DEC-206: the all-core episodes at the temperature limit.
+            // DEC-206: the all-core episodes at the temperature limit, of the workloads the share counts (DEC-213).
             with_cause(&mut item, t, ResourceKind::CpuAll, |e| {
-                e.tags.contains(Tag::ThermalLimit)
+                e.tags.contains(Tag::ThermalLimit) && of_workloads(&clean, e.workload)
             });
             out.push(item);
         }

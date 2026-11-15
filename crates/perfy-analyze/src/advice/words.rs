@@ -84,6 +84,15 @@ pub fn time_of(w: Workload, seconds: u64, days: usize) -> String {
     )
 }
 
+/// The whole use of the PC (DEC-213: X.memory and X.commit): "128 h of use over 20 days".
+pub fn use_of(seconds: u64, days: usize) -> String {
+    format!(
+        "{} of use over {}",
+        duration(seconds),
+        count(days, "day", "days")
+    )
+}
+
 /// The confidence class as a word.
 pub fn confidence(c: crate::label::ConfidenceClass) -> &'static str {
     match c {

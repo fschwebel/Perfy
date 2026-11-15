@@ -208,14 +208,15 @@ Cross-workload:
     Notes:
       - Only seconds with a clock deficit count: a CPU at its temperature limit under all-core load is normal on CPUs that boost to it.
       - The lost clock speed is measured against the first 10 s of each all-core run: a run that starts with the CPU already hot shows a smaller loss.
-  X.commit Commit pressure without physical pressure: ok (cost -, score 0.059, confidence Low)
-    Windows' commit limit (RAM plus the page file) was nearly reached in 20 % of 1.3 h of local AI use over 4 days from 2026-09-30 to 2026-10-03; during that time memory itself did not run short. When the limit is reached, programs can fail to get memory although the RAM is not full. Confidence low: 0 days with at least 10 min near the limit, fewer than the 3 needed.
+  X.commit Commit pressure without physical pressure: ok (cost -, score 0.004, confidence Low)
+    Windows' commit limit (RAM plus the page file) was nearly reached in 16 min of 22 h of use over 6 days from 2026-09-29 to 2026-10-04 (by workload: local AI use 100 %); during that time memory itself did not run short. When the limit is reached, programs can fail to get memory although the RAM is not full. Confidence low: 0 days with at least 10 min near the limit, fewer than the 3 needed.
     Evidence:
       - cause: ollama.exe 62 % of commit, firefox.exe 11 %, other 27 %; Local AI 100 %
       - when: 2 times on 2 days, 10 min in all; longest 5 min on 2026-10-03 10:00 UTC, 5 min on 2026-10-04 10:00
+      - telemetry label.role.commit: commit near its limit 16 min of 22 h of use (1.2 %)
       - telemetry label.role.commit: commit near its limit 20 % of local AI use time
       - telemetry label.role.mem: memory short 0 % of local AI use time
-      - telemetry data period: 1.3 h of local AI use on 4 days, 2026-09-30 to 2026-10-03 (of 22 h of use on 6 days, 2026-09-29 to 2026-10-04)
+      - telemetry data period: 22 h of use on 6 days, 2026-09-29 to 2026-10-04
     Notes:
       - Windows manages the page file and enlarges it when commit nears the limit; the Commit pressure check advises a change only when the limit stayed unchanged with commit at it.
       - No RAM purchase: a full commit limit with free RAM is fixed by the pagefile, not by more RAM.

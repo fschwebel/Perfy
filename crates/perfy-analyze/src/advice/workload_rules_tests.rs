@@ -335,11 +335,20 @@ fn commit_pressure_alone_never_leads_to_a_memory_purchase() {
     assert_eq!(c.phase, Phase::Advised, "5 days with 30 min near the limit");
 }
 
-/// LV-12 (BC-2883): the commit item's share is of one workload's time ("50 % of 5.0 h of compiling over 5 days"), so
-/// its data period names that time first and the whole use after it, not the whole use alone (live audit of
-/// 0.1.798, frame `r1-adv-04`: "12 % of 47 min of local AI use" above "Based on 150 h of use on 19 days").
+/// The data period lines of an item.
+fn periods(i: &TelemetryItem) -> Vec<&str> {
+    i.evidence
+        .iter()
+        .filter(|e| matches!(&e.source, crate::advice::Source::Telemetry(s) if s == "data period"))
+        .map(|e| e.value.as_str())
+        .collect()
+}
+
+/// LV-12 (BC-2883), DEC-213 (BC-2956): the commit item's share is of the whole use ("2.5 h of 15 h of use over 5
+/// days"), as its data period names it, once; before, the share was of one workload's time while the period named
+/// the whole use (live audit of 0.1.798, frame `r1-adv-04`).
 #[test]
-fn the_commit_items_data_period_names_the_workload_its_share_is_of() {
+fn the_commit_items_share_and_data_period_are_of_the_whole_use() {
     let mut days = Vec::new();
     for d in 0..5 {
         let mut a = agg(Workload::Build, d, 3600);
@@ -349,17 +358,12 @@ fn the_commit_items_data_period_names_the_workload_its_share_is_of() {
     }
     let a = run(&telemetry(days, Vec::new()), None);
     let c = item(&a.cross, RuleKey::CrossCommit).expect("commit item");
-    let period: Vec<&str> = c
-        .evidence
-        .iter()
-        .filter(|e| matches!(&e.source, crate::advice::Source::Telemetry(s) if s == "data period"))
-        .map(|e| e.value.as_str())
-        .collect();
+    let period = periods(c);
     assert!(
-        c.summary.contains("of 5.0 h of compiling over 5 days")
+        c.summary
+            .contains("in 2.5 h of 15 h of use over 5 days from 2026-09-30 to 2026-10-04 (by workload: compiling 100 %)")
             && period.len() == 1
-            && period[0].starts_with("5.0 h of compiling on 5 days, ")
-            && period[0].contains("(of 15 h of use on 5 days, "),
+            && period[0] == "15 h of use on 5 days, 2026-09-30 to 2026-10-04",
         "{} {period:?}",
         c.summary
     );
@@ -1222,10 +1226,11 @@ fn an_item_s_share_and_its_data_period_name_the_same_days() {
     );
 }
 
-/// LE-27 (BC-2641, BC-322): the commit item's "of compiling over N days" counts the days of the builds, as the BUILD
-/// section does; BUILD-labelled seconds on two days without a build do not add to it.
+/// LE-27 (BC-2641, BC-322), DEC-213: the commit item's "of use over N days" counts the days of the whole use its data
+/// period names (the labelled days), not those of one workload's sessions: BUILD-labelled seconds on two days without
+/// a build count in both.
 #[test]
-fn the_commit_item_counts_the_days_of_the_workload_s_sessions() {
+fn the_commit_item_counts_the_days_its_data_period_names() {
     let mut days = Vec::new();
     let mut sessions = Vec::new();
     for d in 0..5 {
@@ -1238,17 +1243,20 @@ fn the_commit_item_counts_the_days_of_the_workload_s_sessions() {
     days.push(agg(Workload::Build, 7, 2));
     let a = run(&telemetry(days, sessions), None);
     let c = item(&a.cross, RuleKey::CrossCommit).expect("commit item");
+    let period = periods(c);
     assert!(
-        c.summary.contains("of compiling over 5 days") && section(&a, Workload::Build).days == 5,
-        "{}",
+        c.summary.contains("of 5.0 h of use over 7 days")
+            && period.len() == 1
+            && period[0].starts_with("5.0 h of use on 7 days, "),
+        "{} {period:?}",
         c.summary
     );
 }
 
-/// N4-ANL-04 (review probe P7, BC-2641): the cross items count a workload's time without the stress-tool seconds
-/// (H1-04), and so its days: five GAME days of 1 h with COMMIT on half of the time, and a sixth day with one GAME
-/// session of FurMark only, read "5.0 h of gaming over 5 days", as the recurrence beside it does; the GAME section
-/// still counts the six days of its sessions.
+/// N4-ANL-04 (review probe P7, BC-2641): the cross items count the use without the stress-tool seconds (H1-04), and
+/// so its days: five GAME days of 1 h with COMMIT on half of the time, and a sixth day with one GAME session of
+/// FurMark only, read "5.0 h of use over 5 days", as the recurrence beside it does, and the data period names that
+/// use before the window's; the GAME section still counts the six days of its sessions.
 #[test]
 fn a_day_of_stress_tool_sessions_only_is_no_day_of_the_cross_items() {
     let mut days = Vec::new();
@@ -1269,10 +1277,16 @@ fn a_day_of_stress_tool_sessions_only_is_no_day_of_the_cross_items() {
     let a = run(&t, None);
     let c = item(&a.cross, RuleKey::CrossCommit).expect("commit item");
     assert!(
-        c.summary.contains("of 5.0 h of gaming over 5 days")
-            && c.summary.contains("5 days with at least 10 min"),
-        "{}",
-        c.summary
+        c.summary.contains("of 5.0 h of use over 5 days")
+            && c.summary.contains("5 days with at least 10 min")
+            && periods(c)
+                == [
+                    "5.0 h of use on 5 days, 2026-09-29 to 2026-10-03 (of 6.0 h of use on 6 days, 2026-09-28 to \
+                     2026-10-03)"
+                ],
+        "{} {:?}",
+        c.summary,
+        periods(c)
     );
     assert_eq!(section(&a, Workload::Game).days, 6);
 }
@@ -1280,7 +1294,7 @@ fn a_day_of_stress_tool_sessions_only_is_no_day_of_the_cross_items() {
 /// N4-DSR-D-04 (delta review probe `workload_probe.rs`, BC-2641): GAME sessions of FurMark only on days 1-3, and 800 s
 /// of GAME seconds outside any session on each of days 4-6, half of them with COMMIT on. No session day has seconds
 /// left without the stress-tool seconds, so the cross items take the days with seconds left, as without a stored
-/// session: "40 min of gaming over 3 days". Before the fix the set was empty: "over 0 days".
+/// session: "40 min of use over 3 days". Before the fix the set was empty: "over 0 days".
 #[test]
 fn the_cross_items_keep_the_clean_days_when_no_session_day_has_clean_seconds() {
     let mut days = Vec::new();
@@ -1308,7 +1322,7 @@ fn the_cross_items_keep_the_clean_days_when_no_session_day_has_clean_seconds() {
     let a = run(&t, None);
     let c = item(&a.cross, RuleKey::CrossCommit).expect("commit item");
     assert!(
-        c.summary.contains("of 40 min of gaming over 3 days"),
+        c.summary.contains("of 40 min of use over 3 days"),
         "{}",
         c.summary
     );
@@ -2843,7 +2857,7 @@ fn x_memory_names_the_programs_and_dates_of_its_episodes() {
 }
 
 /// 245 (DEC-204): with a page file Windows manages, X.commit is information unless the Commit pressure check advises
-/// a change, and it never chains to that check's information; its sentence names the workload's dates.
+/// a change, and it never chains to that check's information; its sentence names the dates of the use it counts.
 #[test]
 fn x_commit_with_a_page_file_windows_manages_is_information_scoped_to_its_dates() {
     let mut days = Vec::new();
@@ -2877,8 +2891,8 @@ fn x_commit_with_a_page_file_windows_manages_is_information_scoped_to_its_dates(
         assert_eq!(c.after == ["D4"], chained, "{d4:?}: {:?}", c.after);
         assert!(
             c.summary.contains(
-                "of 4.0 h of local AI use over 4 days from 2026-09-30 to 2026-10-03; during that time memory itself \
-                 did not run short"
+                "in 2.0 h of 4.0 h of use over 4 days from 2026-09-30 to 2026-10-03 (by workload: local AI use \
+                 100 %); during that time memory itself did not run short"
             ),
             "{}",
             c.summary
@@ -2894,6 +2908,223 @@ fn x_commit_with_a_page_file_windows_manages_is_information_scoped_to_its_dates(
             );
         }
     }
+}
+
+// --- DEC-213 (278 XMEM-WHOLE-PC): X.memory and X.commit are whole-PC rules -------------------------------------------
+
+/// Seven days of compiling (1 h), gaming (2 h) and general use (1 h) with COMMIT on 300, 200 and 150 s a day: no
+/// workload's row reaches 10 min on any day, the PC's day does (650 s).
+fn spread_commit_week() -> WorkloadTelemetry {
+    let mut days = Vec::new();
+    for d in 0..7 {
+        for (w, seconds, commit) in [
+            (Workload::Build, 3600, 300),
+            (Workload::Game, 7200, 200),
+            (Workload::Other, 3600, 150),
+        ] {
+            let mut a = agg(w, d, seconds);
+            a.on.push((ResourceRef::new(ResourceKind::Commit, ""), commit));
+            days.push(a);
+        }
+    }
+    telemetry(days, Vec::new())
+}
+
+/// DEC-213: commit pressure spread over compiling, gaming and general use is one finding over the whole use, split by
+/// workload, and its days sum the workloads of the day (BC-2956: before, the item was the compiling share alone and
+/// counted no day, as no workload reached 10 min on its own).
+#[test]
+fn x_commit_spread_over_three_workloads_names_them_and_the_whole_use() {
+    let a = run(&spread_commit_week(), None);
+    let c = item(&a.cross, RuleKey::CrossCommit).expect("commit item");
+    assert!(
+        c.phase == Phase::Advised
+            && c.summary.contains(
+                "nearly reached in 1.3 h of 28 h of use over 7 days from 2026-09-28 to 2026-10-04 (by workload: \
+                 compiling 46 %, gaming 31 %, general use 23 %); during that time memory itself did not run short."
+            )
+            && c.summary.contains("7 days with at least 10 min near the limit."),
+        "{:?} {}",
+        c.phase,
+        c.summary
+    );
+}
+
+/// DEC-213, DEC-205: a 48-minute local AI session on one day, half of it near the commit limit, in a week of general
+/// use: an early signal over the whole use, not advice headed by the session's share.
+#[test]
+fn a_single_commit_burst_stays_an_early_signal_of_the_whole_use() {
+    let mut days: Vec<DayAggregate> = (0..7).map(|d| agg(Workload::Other, d, 3600)).collect();
+    let mut ai = agg(Workload::Ai, 2, 2880);
+    ai.on
+        .push((ResourceRef::new(ResourceKind::Commit, ""), 1440));
+    days.push(ai);
+    let a = run(&telemetry(days, Vec::new()), None);
+    let c = item(&a.cross, RuleKey::CrossCommit).expect("commit item");
+    assert!(
+        c.phase == Phase::EarlySignal
+            && c.summary.contains(
+                "nearly reached in 24 min of 7.8 h of use over 7 days from 2026-09-28 to 2026-10-04 (by workload: \
+                 local AI use 100 %)"
+            )
+            && c.summary
+                .contains("1 day with at least 10 min near the limit, fewer than the 3 needed."),
+        "{:?} {}",
+        c.phase,
+        c.summary
+    );
+}
+
+/// DEC-213, DEC-206 (BC-2956): the cause and when lines of X.commit take the episodes of the workloads its finding
+/// counts: not an episode without a workload label, nor one of a workload with no seconds in the window.
+#[test]
+fn x_commit_cause_covers_the_workloads_its_finding_counts() {
+    let mut t = spread_commit_week();
+    let mut eps = episodes(ResourceKind::Commit, "", Tag::Offload, &[1, 2, 3, 4, 5]);
+    for (e, (w, image)) in eps.iter_mut().zip([
+        (Some(Workload::Build), "cargo.exe"),
+        (Some(Workload::Game), "game.exe"),
+        (Some(Workload::Other), "firefox.exe"),
+        (None, "unlabelled.exe"),
+        (Some(Workload::Vr), "vrapp.exe"),
+    ]) {
+        e.workload = w;
+        e.top = vec![(image.to_owned(), 1.0)];
+    }
+    t.episodes = eps;
+    let a = run(&t, None);
+    let c = item(&a.cross, RuleKey::CrossCommit).expect("commit item");
+    let (cause, when) = (&c.evidence[0], &c.evidence[1]);
+    assert!(
+        cause.source == super::super::Source::Cause
+            && [
+                "cargo.exe",
+                "game.exe",
+                "firefox.exe",
+                "Compiling",
+                "Gaming",
+                "General use"
+            ]
+            .iter()
+            .all(|s| cause.value.contains(s))
+            && ["unlabelled.exe", "vrapp.exe", "no workload", "VR"]
+                .iter()
+                .all(|s| !cause.value.contains(s))
+            && when.value.starts_with("3 times on 3 days"),
+        "{} / {}",
+        cause.value,
+        when.value
+    );
+}
+
+/// DEC-213, H1-04: the stress-tool seconds stay out of the whole use and of the split: general use under a stress
+/// tool leaves only its seconds without it, and none of its commit pressure.
+#[test]
+fn x_commit_leaves_the_stress_tool_seconds_out_of_the_whole_use() {
+    let mut days = Vec::new();
+    for d in 0..5 {
+        let mut b = agg(Workload::Build, d, 3600);
+        b.on.push((ResourceRef::new(ResourceKind::Commit, ""), 600));
+        days.push(b);
+        let mut o = agg(Workload::Other, d, 3600);
+        o.on.push((ResourceRef::new(ResourceKind::Commit, ""), 1800));
+        days.push(o);
+    }
+    let mut t = telemetry(days, Vec::new());
+    t.stress_tools = vec!["prime95.exe".to_owned()];
+    t.cross_days = (0..5)
+        .map(|n| CrossDay {
+            stress_seconds: 1800,
+            stress_commit_on: 1800,
+            ..cross_day(n, Workload::Other)
+        })
+        .collect();
+    let a = run(&t, None);
+    let c = item(&a.cross, RuleKey::CrossCommit).expect("commit item");
+    assert!(
+        c.summary
+            .contains("in 50 min of 7.5 h of use over 5 days from 2026-09-30 to 2026-10-04 (by workload: compiling 100 %)")
+            && c.notes
+                .iter()
+                .any(|n| n.contains("with a stress tool running (prime95.exe) left out")),
+        "{} {:?}",
+        c.summary,
+        c.notes
+    );
+}
+
+/// DEC-213 (BC-2956): X.power's day sums the workloads of the day, as its share does: 400 s at the power limit while
+/// compiling and 400 s in general use make three days of 10 min or more.
+#[test]
+fn a_power_limit_day_sums_the_workloads_of_the_day() {
+    let mut days = Vec::new();
+    for d in 0..3 {
+        for w in [Workload::Build, Workload::Other] {
+            let mut a = agg(w, d, 3000);
+            a.on.push((ResourceRef::new(ResourceKind::CpuAll, ""), 1000));
+            a.tags.push((Tag::PptLimit, 400));
+            days.push(a);
+        }
+    }
+    let a = run(&telemetry(days, Vec::new()), None);
+    let p = item(&a.cross, RuleKey::CrossPower).expect("power item");
+    assert!(
+        p.confidence == ConfidenceClass::High
+            && p.summary
+                .contains("3 days with at least 10 min at a power limit."),
+        "{:?} {}",
+        p.confidence,
+        p.summary
+    );
+}
+
+/// AGENTS.md section 15: garbage day aggregates and episodes (no seconds with ON-seconds, the largest counts, a NaN
+/// confidence, NaN and negative shares, an episode that ends before it starts) give whole-PC items without a panic
+/// and without "NaN" in their texts.
+#[test]
+fn whole_pc_memory_and_commit_items_survive_garbage() {
+    let mut days = Vec::new();
+    let mut empty = agg(Workload::Build, 1, 0);
+    empty
+        .on
+        .push((ResourceRef::new(ResourceKind::Commit, ""), u64::MAX));
+    empty.confidence_sum = f64::NAN;
+    days.push(empty);
+    let mut huge = agg(Workload::Other, 2, u64::MAX);
+    huge.on
+        .push((ResourceRef::new(ResourceKind::Commit, ""), u64::MAX));
+    huge.on
+        .push((ResourceRef::new(ResourceKind::Mem, ""), u64::MAX / 2));
+    days.push(huge);
+    let mut game = agg(Workload::Game, 3, 3600);
+    game.on
+        .push((ResourceRef::new(ResourceKind::Commit, ""), 1800));
+    game.on.push((ResourceRef::new(ResourceKind::Mem, ""), 900));
+    days.push(game);
+    let mut t = telemetry(days, Vec::new());
+    let mut eps = episodes(ResourceKind::Commit, "", Tag::Offload, &[1, 2]);
+    eps.extend(episodes(ResourceKind::Mem, "", Tag::Offload, &[3]));
+    for e in &mut eps {
+        e.workload = Some(Workload::Game);
+        e.top = vec![("a.exe".to_owned(), f64::NAN), ("b.exe".to_owned(), -1.0)];
+    }
+    eps[0].end = Timestamp::from_secs(NOW - 3 * DAY);
+    t.episodes = eps;
+    let a = run(&t, None);
+    let texts: Vec<&str> = a
+        .cross
+        .iter()
+        .filter(|i| matches!(i.rule, RuleKey::CrossMemory | RuleKey::CrossCommit))
+        .flat_map(|i| {
+            i.user_texts()
+                .into_iter()
+                .chain(i.evidence.iter().map(|e| e.value.as_str()))
+        })
+        .collect();
+    assert!(
+        !texts.is_empty() && texts.iter().all(|s| !s.contains("NaN")),
+        "{texts:?}"
+    );
 }
 
 /// GAME-TARGET (274): the game of a session from garbage: an empty stored game falls back to the CPU shares, shares

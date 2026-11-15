@@ -2269,6 +2269,38 @@ fn ai_vramtaken_names_the_holders_of_the_graphics_memory() {
     );
 }
 
+/// DEC-213 (BC-2956): AI.vramtaken's share counts the AI workload's seconds, so its cause takes the AI workload's
+/// episodes only: a `vram_taken` episode labelled with gaming is not one of them.
+#[test]
+fn ai_vramtaken_takes_the_episodes_of_the_ai_workload_only() {
+    let inv = inventory();
+    let mut t = ai_week();
+    if let Some(p) = t.ai_placement.as_mut() {
+        p.offload = Some((11_000_000_000, 2_000_000_000));
+    }
+    t.episodes.push(cause_episode(
+        r(ResourceKind::Vram, "1002:7550"),
+        1,
+        &[Tag::VramTaken],
+        Workload::Ai,
+        &[("ollama.exe", 0.7), ("game.exe", 0.2)],
+    ));
+    t.episodes.push(cause_episode(
+        r(ResourceKind::Vram, "1002:7550"),
+        2,
+        &[Tag::VramTaken],
+        Workload::Game,
+        &[("game.exe", 0.9)],
+    ));
+    let a = run(&t, Some(&inv), Some(&day0(&inv)));
+    assert_cause(
+        &a,
+        "AI.vramtaken",
+        "ollama.exe 70 % of graphics memory, game.exe 20 %, other 10 %; Local AI 100 %",
+        "once: 5 min on 2026-10-03 10:00 UTC",
+    );
+}
+
 /// An item whose seconds no stored episode covers says so, and guesses no program.
 #[test]
 fn an_item_without_episodes_says_not_attributed() {
