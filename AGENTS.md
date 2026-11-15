@@ -106,6 +106,9 @@ Details: [docs/dev/testing.md](docs/dev/testing.md). Summary:
   `cargo xtask snapshot --replay`, so the public branch is ready to push
   ([publishing.md](docs/dev/publishing.md#5-replaying-mains-commits---replay), "Cadence"); a check that fails is
   reported, never skipped. The orchestrator alone runs it.
+- A change with a visual impact on the window (layout, on-screen wording, colours, widgets) is followed, in the same
+  series, by `cargo xtask screenshots`, a review of the images by eye, and their commit (with the README text they
+  illustrate, when it changed); never left as a later step.
 - Use the git identity already configured; do not change git configuration.
 - Update the item's row in [docs/dev/PROGRESS.md](docs/dev/PROGRESS.md) in the same commit (status, verification and
   result, next step); the commit hash is added by the next commit that edits that file. Full commit rules:
