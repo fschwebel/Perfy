@@ -533,6 +533,174 @@ fn the_headroom_is_summarised_per_day_from_the_capped_seconds() {
     );
 }
 
+/// The headroom of a window as it was read before item 254: each of the three series over the whole window at
+/// once, kept by tick. The reference of the day-by-day read.
+fn headroom_of_the_whole_window(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    from: Timestamp,
+    to: Timestamp,
+) -> Headroom {
+    let sys = EntityKey::system();
+    let (Some(h), Some(s), Some(w)) = (
+        find(entries, "label.headroom", sys.as_str()),
+        find(entries, "label.state", sys.as_str()),
+        find(entries, "label.workload", sys.as_str()),
+    ) else {
+        return (Vec::new(), Vec::new());
+    };
+    let h = values(view, h, from, to).expect("headroom");
+    let (s, w) = (
+        values(view, s, from, to).expect("state"),
+        values(view, w, from, to).expect("workload"),
+    );
+    let capped = f64::from(State::Capped.code());
+    let mut by: BTreeMap<u8, Vec<f64>> = BTreeMap::new();
+    let mut by_day: BTreeMap<(u8, Date), Vec<f64>> = BTreeMap::new();
+    for (t, v) in h {
+        if s.get(&t) == Some(&capped)
+            && let Some(code) = w
+                .get(&t)
+                .filter(|c| c.fract() == 0.0 && (0.0..=255.0).contains(*c))
+            && v.is_finite()
+        {
+            let code = *code as u8;
+            by.entry(code).or_default().push(v);
+            by_day
+                .entry((code, Date::of(Timestamp::from_micros(t))))
+                .or_default()
+                .push(v);
+        }
+    }
+    let overall = by
+        .into_iter()
+        .filter_map(|(code, v)| Some((Workload::from_code(code)?, upper_median(v)?)))
+        .collect();
+    let days = by_day
+        .into_iter()
+        .filter_map(|((code, day), v)| {
+            let seconds = u64::try_from(v.len()).unwrap_or(u64::MAX);
+            Some(HeadroomDay {
+                workload: Workload::from_code(code)?,
+                day,
+                median: upper_median(v)?,
+                seconds,
+            })
+        })
+        .collect();
+    (overall, days)
+}
+
+/// Item 254 (P-F01): the headroom read one UTC day at a time gives the figures of the read of the whole window, on
+/// 6 seeded stores of three days of labels every 30 s: capped runs that cross a midnight, other states, seconds
+/// without a state, a workload or a headroom sample, workload values that are no code (a fraction, a code no
+/// workload has), and windows that start and end inside a day, on a midnight, before the data and after it.
+#[test]
+fn the_headroom_read_day_by_day_equals_the_read_of_the_window() {
+    use perfy_collect::groups::LABEL_GROUP;
+    use perfy_model::frame::{GroupFrame, Sample, SampleFlags};
+    use perfy_model::metrics;
+    const STEP: i64 = 30;
+    let mut capped_seconds = 0usize;
+    perfy_testkit::check("headroom-day-by-day", 6, |rng, case| {
+        let dir = TestDir::new(&format!("workload-headroom-day-by-day-{case}"));
+        let db = dir.join("perfy.db");
+        // Few stage commits: the test is about the reads.
+        let policy = StagePolicy {
+            interval_us: 6 * 3_600_000_000,
+            max_pending_samples: 1 << 18,
+            ..StagePolicy::default()
+        };
+        let mut w = Writer::new(open(&db, Access::ReadWrite).expect("open"), policy);
+        let since = Timestamp::from_secs(T0);
+        w.register_group(LABEL_GROUP.id, LABEL_GROUP.name, LABEL_GROUP.period_us)
+            .expect("group");
+        let ids: Vec<_> = ["label.headroom", "label.state", "label.workload"]
+            .iter()
+            .map(|m| {
+                let d = metrics::desc(m, EntityKey::system(), "analytics").expect("series");
+                w.register_series(&d, LABEL_GROUP.id, since)
+                    .expect("register")
+            })
+            .collect();
+        let (headroom_id, state_id, workload_id) = (ids[0], ids[1], ids[2]);
+        let codes = [
+            f64::from(Workload::Game.code()),
+            f64::from(Workload::Ai.code()),
+            f64::from(Workload::Build.code()),
+            // No workload has this code, and a fraction is no code.
+            250.0,
+            1.5,
+        ];
+        // A run of one state lasts 1 to 40 samples, so that some capped runs cross a midnight.
+        let (mut left, mut capped, mut code) = (0u64, false, codes[0]);
+        for k in 0..(3 * DAY / STEP) {
+            if left == 0 {
+                left = 1 + rng.below(40);
+                capped = rng.chance(0.6);
+                code = codes[usize::try_from(rng.below(5)).unwrap_or(0)];
+            }
+            left -= 1;
+            let state_code = if capped {
+                State::Capped.code()
+            } else {
+                State::Limited.code()
+            };
+            let value = |v: f64, present: bool| Sample {
+                value: present.then_some(v),
+                flags: SampleFlags::NONE,
+            };
+            let mut samples = vec![
+                (headroom_id, value(rng.unit_f64(), rng.chance(0.9))),
+                (state_id, value(f64::from(state_code), rng.chance(0.95))),
+                (workload_id, value(code, rng.chance(0.95))),
+            ];
+            samples.sort_by_key(|(id, _)| *id);
+            w.accept(&GroupFrame {
+                group: LABEL_GROUP.id,
+                tick: Timestamp::from_secs(T0 + k * STEP),
+                samples,
+            })
+            .map_err(|e| e.to_string())?;
+        }
+        w.stage().map_err(|e| e.to_string())?;
+        drop(w);
+        let view = StoreView::open(&db).map_err(|e| e.to_string())?;
+        let entries = view.series().map_err(|e| e.to_string())?;
+        // The whole data, windows inside it, one over a midnight, one that ends on a midnight, one after the data.
+        let windows = [
+            (T0 - DAY, T0 + 4 * DAY),
+            (
+                T0 + rng.range_i64(1, DAY),
+                T0 + 2 * DAY + rng.range_i64(1, DAY),
+            ),
+            (T0 + DAY - 600, T0 + DAY + 600),
+            (T0 + rng.range_i64(1, DAY), T0 + 2 * DAY),
+            (T0 + 5 * DAY, T0 + 6 * DAY),
+        ];
+        for (from, to) in windows {
+            let (from, to) = (Timestamp::from_secs(from), Timestamp::from_secs(to));
+            let whole = headroom_of_the_whole_window(&view, &entries, from, to);
+            let by_day = headroom(&view, &entries, from, to)?;
+            if whole != by_day {
+                return Err(format!(
+                    "{from:?}..{to:?}: day by day {by_day:?}, the whole window {whole:?}"
+                ));
+            }
+            capped_seconds += whole
+                .1
+                .iter()
+                .map(|d| usize::try_from(d.seconds).unwrap_or(0))
+                .sum::<usize>();
+        }
+        Ok(())
+    });
+    assert!(
+        capped_seconds > 10_000,
+        "the stores hold capped seconds: {capped_seconds}"
+    );
+}
+
 /// `n` seconds of `template` on each of `days` days from 10:00 UTC, with the process `image` added.
 fn daily(template: &SecondInput, days: i64, n: i64, image: &str) -> Vec<SecondInput> {
     let mut t = template.clone();

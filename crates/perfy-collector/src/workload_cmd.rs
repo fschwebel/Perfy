@@ -1520,7 +1520,47 @@ fn upper_median(mut v: Vec<f64>) -> Option<f64> {
     v.get(v.len() / 2).copied()
 }
 
-fn headroom(
+/// The valid samples of a series over `[from, to)` into `out`, in time order with one sample per tick (the last
+/// one read, as a map by tick keeps).
+fn day_values(
+    view: &StoreView,
+    e: &SeriesEntry,
+    from: Timestamp,
+    to: Timestamp,
+    out: &mut Vec<(i64, f64)>,
+) -> Result<(), String> {
+    out.clear();
+    let read = view.read_series(e.id, from, to).map_err(ctx("read"))?;
+    out.extend(
+        read.points
+            .iter()
+            .filter_map(|p| p.usable().map(|v| (p.ts.micros(), v))),
+    );
+    out.sort_by_key(|p| p.0);
+    out.dedup_by(|later, kept| {
+        let same = later.0 == kept.0;
+        if same {
+            *kept = *later;
+        }
+        same
+    });
+    Ok(())
+}
+
+/// The value of the sample of `series` (in time order) at the tick `t`, looked for from `*at` on, which moves up to
+/// it: for ticks asked in rising order.
+fn value_at(series: &[(i64, f64)], at: &mut usize, t: i64) -> Option<f64> {
+    while series.get(*at).is_some_and(|p| p.0 < t) {
+        *at = at.saturating_add(1);
+    }
+    series.get(*at).filter(|p| p.0 == t).map(|p| p.1)
+}
+
+/// Item 254 (P-F01): the three label series are read one UTC day at a time into buffers used again for the next
+/// day, and only the headroom of the CAPPED seconds is kept for the window's medians. Before, each series of the 30
+/// days was read whole (2.6 million points of 32 bytes on a PC that is always on) and kept as a map by tick. The
+/// figures are those of the whole window: the same seconds, the same medians, in the same order.
+pub(crate) fn headroom(
     view: &StoreView,
     entries: &[SeriesEntry],
     from: Timestamp,
@@ -1534,46 +1574,53 @@ fn headroom(
     ) else {
         return Ok((Vec::new(), Vec::new()));
     };
-    let h = values(view, h, from, to)?;
-    if h.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let (s, w) = (values(view, s, from, to)?, values(view, w, from, to)?);
     let capped = f64::from(State::Capped.code());
     let mut by: BTreeMap<u8, Vec<f64>> = BTreeMap::new();
-    let mut by_day: BTreeMap<(u8, Date), Vec<f64>> = BTreeMap::new();
-    for (t, v) in h {
-        if s.get(&t) == Some(&capped)
-            && let Some(code) = w
-                .get(&t)
-                .filter(|c| c.fract() == 0.0 && (0.0..=255.0).contains(*c))
-            && v.is_finite()
-        {
-            let code = *code as u8;
-            by.entry(code).or_default().push(v);
-            by_day
-                .entry((code, Date::of(Timestamp::from_micros(t))))
-                .or_default()
-                .push(v);
+    let mut days: BTreeMap<(u8, Date), HeadroomDay> = BTreeMap::new();
+    let (mut hs, mut ss, mut ws) = (Vec::new(), Vec::new(), Vec::new());
+    for (a, b) in crate::advice_cmd::utc_days(from, to) {
+        day_values(view, h, a, b, &mut hs)?;
+        if hs.is_empty() {
+            continue;
+        }
+        day_values(view, s, a, b, &mut ss)?;
+        day_values(view, w, a, b, &mut ws)?;
+        // The capped seconds of this day, by workload code.
+        let mut of_day: BTreeMap<u8, Vec<f64>> = BTreeMap::new();
+        let (mut si, mut wi) = (0usize, 0usize);
+        for &(t, v) in &hs {
+            let state = value_at(&ss, &mut si, t);
+            let code = value_at(&ws, &mut wi, t);
+            if state == Some(capped)
+                && let Some(code) = code.filter(|c| c.fract() == 0.0 && (0.0..=255.0).contains(c))
+                && v.is_finite()
+            {
+                let code = code as u8;
+                by.entry(code).or_default().push(v);
+                of_day.entry(code).or_default().push(v);
+            }
+        }
+        let day = Date::of(a);
+        for (code, v) in of_day {
+            let seconds = u64::try_from(v.len()).unwrap_or(u64::MAX);
+            if let (Some(workload), Some(median)) = (Workload::from_code(code), upper_median(v)) {
+                days.insert(
+                    (code, day),
+                    HeadroomDay {
+                        workload,
+                        day,
+                        median,
+                        seconds,
+                    },
+                );
+            }
         }
     }
     let overall = by
         .into_iter()
         .filter_map(|(code, v)| Some((Workload::from_code(code)?, upper_median(v)?)))
         .collect();
-    let days = by_day
-        .into_iter()
-        .filter_map(|((code, day), v)| {
-            let seconds = u64::try_from(v.len()).unwrap_or(u64::MAX);
-            Some(HeadroomDay {
-                workload: Workload::from_code(code)?,
-                day,
-                median: upper_median(v)?,
-                seconds,
-            })
-        })
-        .collect();
-    Ok((overall, days))
+    Ok((overall, days.into_values().collect()))
 }
 
 /// The series of `metric` on the discrete GPUs (inventory `gpu.N.kind`; every GPU when the inventory names none).

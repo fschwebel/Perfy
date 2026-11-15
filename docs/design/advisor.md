@@ -1750,6 +1750,19 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
     machine PATH), which each evaluation read again and handed to the store when they differed, are read every 10
     minutes by the worker's control thread without an evaluation (`FactsWatch`): the store records their changes
     at the pace it did, and nothing is read while recording is stopped.
+- Reads by day (item 254, 2026-11-15; recommendation 2 of the audit): the headroom (three label series over 30
+  days), the SoC voltage (30 days) and D4's memory series (7 days) are read one UTC day at a time
+  (`advice_cmd::utc_days`); a day of a 1 Hz series is 86 400 points, 2.6 MiB in the store's read, where the window
+  of 30 days was 79 MiB per series. The headroom keeps the values of the CAPPED seconds only; D4 keeps the joined
+  commit seconds of its window (24 bytes each: the peak walk and the high seconds need them in order), folds the
+  available memory and the pagefile use as they are read, takes the RAM from the newest day that has it, and
+  keeps the workload labels of the high seconds only. The figures are those of the reads of the whole window
+  (differential tests against the former reads on seeded stores, with runs that cross midnights). Private bytes
+  gained during each read, debug build, stores of a PC that is always on (`advice_measure_tests`, `slow_` tier):
+  headroom +343 MiB before and +18 MiB after (4.1 s and 2.1 s); SoC voltage +193 MiB and +6 MiB; D4 under seven
+  days of constant commit pressure +155 MiB and +97 MiB, what is left being the process rows of the four-hour
+  blocks it reads for the stress tools and the holders (its series reads alone took 1.18 to 1.25 s before and 1.15
+  to 1.22 s after, by turns on one store).
 - `Advice` without a time answers at once from the kept result; its `at` is when it was computed, which the window
   shows as the result's age. It is refused with "the advice is being prepared; retry later"
   (`perfy_wire::ui::ADVICE_PREPARING`, a busy refusal) and starts an evaluation before the first result, and for

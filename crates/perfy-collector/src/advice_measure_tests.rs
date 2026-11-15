@@ -373,12 +373,15 @@ fn slow_the_advice_of_14_days_of_games_and_ai_ends_within_the_worker_deadline() 
     let built = std::time::Instant::now();
     let view = build(&root.join("data"), now);
     let built = built.elapsed();
-    let (e, timings) = advice_timing::record(|| {
-        crate::advice_cmd::evaluate(&view, Timestamp::from_secs(now)).expect("advice")
+    let ((e, timings), peak) = peak_private_bytes(|| {
+        advice_timing::record(|| {
+            crate::advice_cmd::evaluate(&view, Timestamp::from_secs(now)).expect("advice")
+        })
     });
     eprintln!(
-        "store written in {built:?}; Advice evaluation {}\n{}",
+        "store written in {built:?}; Advice evaluation {}, +{} MiB of private bytes at most\n{}",
         timings.line(),
+        peak / MIB,
         e.inputs
     );
     assert!(
@@ -408,6 +411,159 @@ fn slow_the_advice_of_14_days_of_games_and_ai_ends_within_the_worker_deadline() 
         ),
         "{:?}",
         notes.cool
+    );
+}
+
+/// The private bytes this process gained at most while `f` ran (item 254, P-F01): `PrivateUsage` read every
+/// millisecond by a thread of its own, the highest reading minus the one taken just before `f`. Nextest runs each
+/// test in a process of its own, so nothing else allocates meanwhile. The large vectors of a read come from the
+/// system and go back to it, so they show in full; small blocks that the heap kept from the store's writer are
+/// used first, which makes the figure a lower bound.
+fn peak_private_bytes<T>(f: impl FnOnce() -> T) -> (T, u64) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let private = || perfy_win::sched::process_memory().map_or(0, |m| m.private_bytes);
+    let before = private();
+    let done = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let mut peak = private();
+            while !done.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                peak = peak.max(private());
+            }
+            peak
+        })
+    };
+    let out = f();
+    done.store(true, Ordering::Release);
+    let peak = sampler.join().unwrap_or(before).max(private());
+    (out, peak.saturating_sub(before))
+}
+
+const MIB: u64 = 1 << 20;
+
+/// Days of the label and SoC voltage store: the window of the headroom and of D2's SoC voltage.
+const LABEL_DAYS: i64 = 30;
+
+/// A store of [`LABEL_DAYS`] days of a PC that is always on: `label.headroom`, `label.state` and `label.workload`
+/// each second in the label group (a CAPPED game from 19:00 to 23:00 UTC, IDLE otherwise) and `cpu.voltage.soc` of
+/// the `rmsdk` source each second: what the headroom read and the SoC voltage read take.
+fn build_labels(data: &Path, now: i64) -> StoreView {
+    std::fs::create_dir_all(data).expect("data directory");
+    let db = data.join(crate::datadir::DB_FILE);
+    let conn = open(&db, Access::ReadWrite).expect("open");
+    let policy = StagePolicy {
+        interval_us: 600_000_000,
+        max_pending_samples: 1 << 18,
+        ..StagePolicy::default()
+    };
+    let mut w = Writer::new(conn, policy);
+    let first = now - LABEL_DAYS * DAY;
+    let since = Timestamp::from_secs(first);
+    let g = crate::analytics::ANALYSED_GROUP;
+    w.register_group(g, "fast", 1_000_000).expect("group");
+    let gl = LABEL_GROUP.id;
+    w.register_group(gl, LABEL_GROUP.name, LABEL_GROUP.period_us)
+        .expect("label group");
+    let soc = {
+        let d = metrics::desc("cpu.voltage.soc", EntityKey::cpu_package(0), "rmsdk").expect("soc");
+        w.register_series(&d, g, since).expect("register")
+    };
+    let labels: Vec<_> = ["label.headroom", "label.state", "label.workload"]
+        .iter()
+        .map(|m| {
+            let d = metrics::desc(m, EntityKey::system(), "analytics").expect("label series");
+            w.register_series(&d, gl, since).expect("register")
+        })
+        .collect();
+    let sample = |v: f64| Sample {
+        value: Some(v),
+        flags: SampleFlags::NONE,
+    };
+    for t in first..now {
+        let game = workload_at(t) == Workload::Game;
+        let state = if game { State::Capped } else { State::Idle };
+        let workload = if game {
+            Workload::Game
+        } else {
+            Workload::Other
+        };
+        // In the order of the registration: headroom, state, workload.
+        let values = [0.25, f64::from(state.code()), f64::from(workload.code())];
+        let mut samples: Vec<(perfy_model::identity::SeriesId, Sample)> = labels
+            .iter()
+            .zip(values)
+            .map(|(id, v)| (*id, sample(v)))
+            .collect();
+        samples.sort_by_key(|(id, _)| *id);
+        w.accept(&GroupFrame {
+            group: gl,
+            tick: Timestamp::from_secs(t),
+            samples,
+        })
+        .expect("accept");
+        w.accept(&GroupFrame {
+            group: g,
+            tick: Timestamp::from_secs(t),
+            samples: vec![(soc, sample(1.25))],
+        })
+        .expect("accept");
+    }
+    w.stage().expect("stage");
+    drop(w);
+    StoreView::open(&db).expect("view")
+}
+
+/// What a read of one UTC day at a time may gain in private bytes on 30 days of 1 Hz series: a day of a series is
+/// 86 400 points of 32 bytes (2.6 MiB), the headroom reads three series of the day and keeps the capped seconds.
+const DAY_READ_MAX: u64 = 32 * MIB;
+
+/// Item 254 (P-F01): the headroom and the SoC voltage are read one UTC day at a time. On 30 days of 1 Hz labels and
+/// SoC voltage each read holds a day of points, not the window, and gains less than [`DAY_READ_MAX`] of private
+/// bytes; the figures of both are those of the whole window. The test prints the time and the gain of each read
+/// (docs/dev/overhead.md has the measured values).
+#[test]
+fn slow_the_headroom_and_soc_voltage_reads_hold_one_day_at_a_time() {
+    let temp = perfy_testkit::TestDir::new("advice-measure-labels");
+    let built = std::time::Instant::now();
+    let view = build_labels(&temp.join("data"), END);
+    let built = built.elapsed();
+    let entries = view.series().expect("catalogue");
+    let now = Timestamp::from_secs(END);
+    let from = Timestamp::from_secs(END - LABEL_DAYS * DAY);
+    let to = Timestamp::from_micros(now.micros() + 1);
+    let read = std::time::Instant::now();
+    let ((overall, days), headroom_peak) = peak_private_bytes(|| {
+        crate::workload_cmd::headroom(&view, &entries, from, to).expect("headroom")
+    });
+    let headroom_time = read.elapsed();
+    let read = std::time::Instant::now();
+    let (soc, soc_peak) = peak_private_bytes(|| {
+        crate::advice_cmd::soc_voltage(&view, &entries, now).expect("SoC voltage")
+    });
+    let soc_time = read.elapsed();
+    eprintln!(
+        "store written in {built:?}; headroom read {headroom_time:?}, +{} MiB of private bytes at most; SoC voltage \
+         read {soc_time:?}, +{} MiB at most",
+        headroom_peak / MIB,
+        soc_peak / MIB
+    );
+    // The reads give the window's figures: the median of the capped seconds, and one day per game evening.
+    assert_eq!(overall, [(Workload::Game, 0.25)]);
+    assert_eq!(days.len(), usize::try_from(LABEL_DAYS).unwrap_or(0));
+    assert!(
+        days.iter()
+            .all(|d| d.seconds == 4 * 3600 && d.median == 0.25),
+        "{days:?}"
+    );
+    let soc = soc.expect("a SoC voltage summary");
+    assert_eq!(soc.seconds, u64::try_from(LABEL_DAYS * DAY).unwrap_or(0));
+    assert!(
+        headroom_peak < DAY_READ_MAX && soc_peak < DAY_READ_MAX,
+        "headroom +{} MiB, SoC voltage +{} MiB",
+        headroom_peak / MIB,
+        soc_peak / MIB
     );
 }
 
@@ -521,12 +677,15 @@ fn slow_d4_under_seven_days_of_constant_commit_pressure_reads_its_holders_in_bou
     let built = built.elapsed();
     let hours = crate::advice_cmd::StressHours::default();
     let read = std::time::Instant::now();
-    let m =
-        crate::advice_cmd::memory_read(&view, Timestamp::from_secs(END), &hours).expect("memory");
+    let (m, peak) = peak_private_bytes(|| {
+        crate::advice_cmd::memory_read(&view, Timestamp::from_secs(END), &hours).expect("memory")
+    });
     let read = read.elapsed();
     let s = m.expect("a summary");
     eprintln!(
-        "store written in {built:?}; D4 memory read {read:?}; {} high seconds, holders of {} ({} images)",
+        "store written in {built:?}; D4 memory read {read:?}, +{} MiB of private bytes at most; {} high seconds, \
+         holders of {} ({} images)",
+        peak / MIB,
         s.commit_high_seconds,
         s.detail.holder_seconds,
         s.detail.holders.len()

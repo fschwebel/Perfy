@@ -71,6 +71,27 @@ fn before(now: Timestamp, us: i64) -> Timestamp {
     Timestamp::from_micros(now.micros().saturating_sub(us))
 }
 
+/// The UTC days of `[from, to)` in time order: each `[a, b)` starts at `from` or a midnight and ends at the next
+/// midnight or `to`. Item 254 (P-F01): the evaluation reads its long windows through it, one day at a time, so that
+/// it holds a day of a series (86 400 points at 1 Hz) and not the 7 or 30 days of the window.
+pub(crate) fn utc_days(
+    from: Timestamp,
+    to: Timestamp,
+) -> impl Iterator<Item = (Timestamp, Timestamp)> {
+    let end = to.micros();
+    let mut a = from.micros();
+    std::iter::from_fn(move || {
+        let midnight = a.div_euclid(DAY_US).checked_add(1)?.checked_mul(DAY_US)?;
+        let b = midnight.min(end);
+        if b <= a {
+            return None;
+        }
+        let day = (Timestamp::from_micros(a), Timestamp::from_micros(b));
+        a = b;
+        Some(day)
+    })
+}
+
 /// The valid samples of a series over `[from, to)`, in time order.
 fn values(
     view: &StoreView,
@@ -110,9 +131,10 @@ fn at_ticks(ticks: &[(i64, f64)], series: &[(i64, f64)]) -> Vec<Option<f64>> {
 /// The highest usable `cpu.voltage.soc` sample of the `rmsdk` source over the last [`SOC_DAYS`] days, and the
 /// highest of the last [`SOC_RECENT_HOURS`] hours (BC-591: an IMPLAUSIBLE sample is not used; BC-590: the last day
 /// tells whether a peak is still current; SOC-SANE, DEC-181: an hour with an impossible reading is left out whole,
-/// `SocFold`). `None` without such a series or a usable sample. The samples are folded as they are read: 30 days
-/// at 1 Hz is 2.6 million points.
-fn soc_voltage(
+/// `SocFold`). `None` without such a series or a usable sample. The samples are folded as they are read, one UTC
+/// day at a time (item 254, P-F01): 30 days at 1 Hz are 2.6 million points, 83 MB in one read, and a day is 2.8 MB.
+/// The fold gets the same samples in the same order as from one read of the window.
+pub(crate) fn soc_voltage(
     view: &StoreView,
     entries: &[SeriesEntry],
     now: Timestamp,
@@ -124,9 +146,11 @@ fn soc_voltage(
         .iter()
         .filter(|e| e.metric == "cpu.voltage.soc" && e.source == "rmsdk")
     {
-        let read = view.read_series(e.id, from, to).map_err(ctx("read"))?;
-        for p in &read.points {
-            fold.push(p.ts, p.value, p.usable());
+        for (a, b) in utc_days(from, to) {
+            let read = view.read_series(e.id, a, b).map_err(ctx("read"))?;
+            for p in &read.points {
+                fold.push(p.ts, p.value, p.usable());
+            }
         }
     }
     Ok(fold.finish())
@@ -747,7 +771,7 @@ impl<F: FnMut(i64) -> Result<Option<HourRows>, String>> StressSeconds<F> {
 }
 
 /// D4's memory summary and what its stress-tool check covered.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 struct MemoryRead {
     summary: Option<MemorySummary>,
     /// Hours of process rows read for the stress-tool check.
@@ -1155,45 +1179,72 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
 ) -> Result<MemoryRead, String> {
     let from = before(now, MEMORY_DAYS * DAY_US);
     let to = Timestamp::from_micros(now.micros().saturating_add(1));
-    let read = |metric: &str| -> Result<Vec<(i64, f64)>, String> {
+    // Item 254 (P-F01): the window is read one UTC day at a time. Only the joined commit seconds stay for the whole
+    // window (24 bytes each): the peak walk and the high seconds need them in their order. The available memory
+    // and the pagefile use are folded as they are read, the RAM comes from the newest day that has it, and the
+    // labels are kept for the high seconds only. Before, six series of the window were held at once (16 bytes per
+    // point each: 58 MB for 7 days at 1 Hz) besides the store's read of each (32 bytes per point).
+    let day = |metric: &str, a: Timestamp, b: Timestamp| -> Result<Vec<(i64, f64)>, String> {
         match find(entries, metric, "mem") {
-            Some(e) => values(view, e, from, to),
+            Some(e) => values(view, e, a, b),
             None => Ok(Vec::new()),
         }
     };
-    let commit = read("mem.commit")?;
-    let limit = at_ticks(&commit, &read("mem.commit.limit")?);
-    let total = read("mem.total")?;
-    let available = read("mem.available")?;
-    let pagefile = read("mem.pagefile.usage")?;
-    // DEC-206: the workload labels of the high seconds, an optional input (a read that fails leaves them out).
-    // I3: a read that fails is named in the Inputs paragraph and in D4's missing inputs.
-    let (labels, labels_error): (Vec<(i64, f64)>, Option<String>) =
-        match find(entries, "label.workload", "sys") {
-            Some(e) => match optional(values(view, e, from, to))? {
-                Ok(v) => (v, None),
-                Err(e) => (Vec::new(), Some(e)),
-            },
-            None => (Vec::new(), None),
-        };
+    let days: Vec<(Timestamp, Timestamp)> = utc_days(from, to).collect();
     // LC-07: the RAM Windows sees now, the latest usable reading of the window, as the Now tile and Components show
     // it. The largest of the 30 days would state a size the machine had before a firmware or integrated-graphics
     // change took memory away.
-    let ram = total
-        .iter()
-        .rev()
-        .map(|p| p.1)
-        .find(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(0.0);
+    let mut ram = 0.0;
+    for &(a, b) in days.iter().rev() {
+        let latest = day("mem.total", a, b)?
+            .iter()
+            .rev()
+            .map(|p| p.1)
+            .find(|v| v.is_finite() && *v > 0.0);
+        if let Some(v) = latest {
+            ram = v;
+            break;
+        }
+    }
     // Seconds with a commit value, a positive limit and finite numbers: (tick in µs, commit, limit).
-    let seconds_in: Vec<(i64, f64, f64)> = commit
-        .iter()
-        .zip(&limit)
-        .filter_map(|(&(t, c), l)| {
+    let mut seconds_in: Vec<(i64, f64, f64)> = Vec::new();
+    // The first and the last tick with a commit value.
+    let mut span: Option<(i64, i64)> = None;
+    // 245: the seconds with available memory below 10 % of the RAM, per day and as runs of consecutive seconds.
+    let mut low_days: BTreeMap<Date, u64> = BTreeMap::new();
+    let mut low_runs = Runs::new(RUN_GAP_SECONDS);
+    let mut available_min: Option<f64> = None;
+    let mut pressure_seconds = 0u64;
+    let mut pagefile_peak: Option<f64> = None;
+    for &(a, b) in &days {
+        let commit = day("mem.commit", a, b)?;
+        let limit = at_ticks(&commit, &day("mem.commit.limit", a, b)?);
+        if let (Some(first), Some(last)) = (commit.first(), commit.last()) {
+            span = Some((span.map_or(first.0, |s| s.0), last.0));
+        }
+        seconds_in.extend(commit.iter().zip(&limit).filter_map(|(&(t, c), l)| {
             let l = (*l)?;
             (l > 0.0 && l.is_finite() && c.is_finite()).then_some((t, c, l))
-        })
-        .collect();
+        }));
+        for &(t, v) in &day("mem.available", a, b)? {
+            if v.is_finite() {
+                available_min = Some(available_min.map_or(v, |m| f64::min(m, v)));
+            }
+            if ram > 0.0 && v < 0.1 * ram {
+                pressure_seconds = pressure_seconds.saturating_add(1);
+            }
+            if ram > 0.0 && v.is_finite() && v < 0.1 * ram {
+                let n = low_days
+                    .entry(Date::of(Timestamp::from_micros(t)))
+                    .or_insert(0);
+                *n = n.saturating_add(1);
+                low_runs.second(t.div_euclid(1_000_000));
+            }
+        }
+        for &(_, v) in &day("mem.pagefile.usage", a, b)? {
+            pagefile_peak = Some(pagefile_peak.map_or(v, |p| f64::max(p, v)));
+        }
+    }
     if seconds_in.is_empty() {
         return Ok(MemoryRead::default());
     }
@@ -1202,9 +1253,39 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
         from.micros().div_euclid(1_000_000),
         to.micros().div_euclid(1_000_000).saturating_add(1),
     );
+    let mut high_days: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
     for &(t, c, l) in &seconds_in {
         if c / l >= HIGH_RATIO {
             wanted.insert(t.div_euclid(1_000_000));
+            high_days.insert(t.div_euclid(DAY_US));
+        }
+    }
+    // DEC-206: the workload labels of the high seconds, an optional input (a read that fails leaves them out).
+    // I3: a read that fails is named in the Inputs paragraph and in D4's missing inputs. Item 254: read one day at
+    // a time and kept for the high seconds only; a day without a high second is read only until the series is
+    // known to have a sample in the window (`labelled`: a high second without one then counts as not labelled).
+    let (mut labels, mut labelled, mut labels_error): (Vec<(i64, f64)>, bool, Option<String>) =
+        (Vec::new(), false, None);
+    if let Some(e) = find(entries, "label.workload", "sys") {
+        for &(a, b) in &days {
+            if labelled && !high_days.contains(&a.micros().div_euclid(DAY_US)) {
+                continue;
+            }
+            match optional(values(view, e, a, b))? {
+                Ok(v) => {
+                    labelled |= !v.is_empty();
+                    labels.extend(
+                        v.into_iter()
+                            .filter(|p| wanted.contains(p.0.div_euclid(1_000_000))),
+                    );
+                }
+                Err(e) => {
+                    labels.clear();
+                    labelled = false;
+                    labels_error = Some(e);
+                    break;
+                }
+            }
         }
     }
     holders.want(wanted);
@@ -1278,7 +1359,7 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
         }
         high += 1;
         // The label of the second, when the label series was read (both in time order).
-        let label = (!labels.is_empty()).then(|| {
+        let label = labelled.then(|| {
             while labels.get(label_at).is_some_and(|p| p.0 < t) {
                 label_at = label_at.saturating_add(1);
             }
@@ -1295,18 +1376,6 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
     for h in &fold.hours {
         if let Some(x) = holders.of_hour(*h) {
             held.add(&x);
-        }
-    }
-    // 245: the seconds with available memory below 10 % of the RAM, per day and as runs of consecutive seconds.
-    let mut low_days: BTreeMap<Date, u64> = BTreeMap::new();
-    let mut low_runs = Runs::new(RUN_GAP_SECONDS);
-    for &(t, a) in &available {
-        if ram > 0.0 && a.is_finite() && a < 0.1 * ram {
-            let n = low_days
-                .entry(Date::of(Timestamp::from_micros(t)))
-                .or_insert(0);
-            *n = n.saturating_add(1);
-            low_runs.second(t.div_euclid(1_000_000));
         }
     }
     let detail = CommitDetail {
@@ -1327,8 +1396,7 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
     // DEC-142: the second-highest daily peak, the highest when one day only has data. N4-DSR-F-02: with days not
     // checked, D4 concludes nothing from one checked day's peak (`MemorySummary::peak_days_not_checked`).
     let typical = peaks.get(1).or(peaks.first()).copied();
-    let first = commit.first().map_or(from.micros(), |p| p.0);
-    let last = commit.last().map_or(now.micros(), |p| p.0);
+    let (first, last) = span.unwrap_or((from.micros(), now.micros()));
     // Every second had a stress tool: no typical peak (0), the last limit keeps the ratio defined.
     let (peak_t, peak_commit, peak_limit) =
         typical.unwrap_or((last, 0.0, seconds_in.last().map_or(0.0, |s| s.2)));
@@ -1350,17 +1418,9 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
             tool,
         }),
         // H1-15: no usable sample is "not measured", never the size of the RAM.
-        available_min_bytes: available
-            .iter()
-            .map(|p| p.1)
-            .filter(|v| v.is_finite())
-            .reduce(f64::min)
-            .map(|v| v.clamp(0.0, ram.max(0.0)) as u64),
-        physical_pressure_seconds: available
-            .iter()
-            .filter(|p| ram > 0.0 && p.1 < 0.1 * ram)
-            .count() as u64,
-        pagefile_usage_peak: pagefile.iter().map(|p| p.1).reduce(f64::max),
+        available_min_bytes: available_min.map(|v| v.clamp(0.0, ram.max(0.0)) as u64),
+        physical_pressure_seconds: pressure_seconds,
+        pagefile_usage_peak: pagefile_peak,
         detail,
     });
     Ok(MemoryRead {
@@ -2969,6 +3029,546 @@ mod tests {
         let ticks = [(1, 0.0), (2, 0.0), (4, 0.0)];
         let series = [(0, 9.0), (2, 2.0), (3, 3.0), (4, 4.0)];
         assert_eq!(at_ticks(&ticks, &series), [None, Some(2.0), Some(4.0)]);
+    }
+
+    /// Item 254: the UTC days of a window cover it exactly and in order, cut at the midnights between its ends; a
+    /// window that is empty or reversed has none, and a time before 1970 is cut at midnights as well.
+    #[test]
+    fn the_utc_days_of_a_window_cover_it_exactly() {
+        let at = Timestamp::from_micros;
+        let days = |from: i64, to: i64| -> Vec<(i64, i64)> {
+            utc_days(at(from), at(to))
+                .map(|(a, b)| (a.micros(), b.micros()))
+                .collect()
+        };
+        let d0 = 20_000 * DAY_US;
+        assert_eq!(
+            days(d0 + 18 * HOUR_US, d0 + 3 * DAY_US + 6 * HOUR_US),
+            [
+                (d0 + 18 * HOUR_US, d0 + DAY_US),
+                (d0 + DAY_US, d0 + 2 * DAY_US),
+                (d0 + 2 * DAY_US, d0 + 3 * DAY_US),
+                (d0 + 3 * DAY_US, d0 + 3 * DAY_US + 6 * HOUR_US),
+            ]
+        );
+        assert_eq!(days(d0 + 1, d0 + 2), [(d0 + 1, d0 + 2)], "inside one day");
+        assert_eq!(days(d0, d0 + DAY_US), [(d0, d0 + DAY_US)], "a whole day");
+        assert_eq!(days(d0, d0), [], "an empty window");
+        assert_eq!(days(d0 + 5, d0), [], "a reversed window");
+        assert_eq!(
+            days(-DAY_US - 1, 1),
+            [(-DAY_US - 1, -DAY_US), (-DAY_US, 0), (0, 1)],
+            "before 1970"
+        );
+        // A window of 30 days and one microsecond, as the readers ask: 31 parts that join without a gap.
+        let window = days(d0 + 7 * HOUR_US, d0 + 7 * HOUR_US + 30 * DAY_US + 1);
+        assert_eq!(window.len(), 31);
+        assert!(window.windows(2).all(|p| p[0].1 == p[1].0), "{window:?}");
+        assert_eq!(
+            (window.first().map(|p| p.0), window.last().map(|p| p.1)),
+            (
+                Some(d0 + 7 * HOUR_US),
+                Some(d0 + 7 * HOUR_US + 30 * DAY_US + 1)
+            )
+        );
+    }
+
+    /// D4's memory read as it was before item 254: every series over the whole window at once. The reference of
+    /// the day-by-day read ([`memory_with`]).
+    fn memory_with_whole_window<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
+        view: &StoreView,
+        entries: &[SeriesEntry],
+        now: Timestamp,
+        mut stress: StressSeconds<F>,
+        holders: &dyn Holders,
+    ) -> Result<MemoryRead, String> {
+        let from = before(now, MEMORY_DAYS * DAY_US);
+        let to = Timestamp::from_micros(now.micros().saturating_add(1));
+        let read = |metric: &str| -> Result<Vec<(i64, f64)>, String> {
+            match find(entries, metric, "mem") {
+                Some(e) => values(view, e, from, to),
+                None => Ok(Vec::new()),
+            }
+        };
+        let commit = read("mem.commit")?;
+        let limit = at_ticks(&commit, &read("mem.commit.limit")?);
+        let total = read("mem.total")?;
+        let available = read("mem.available")?;
+        let pagefile = read("mem.pagefile.usage")?;
+        // DEC-206: the workload labels of the high seconds, an optional input (a read that fails leaves them out).
+        // I3: a read that fails is named in the Inputs paragraph and in D4's missing inputs.
+        let (labels, labels_error): (Vec<(i64, f64)>, Option<String>) =
+            match find(entries, "label.workload", "sys") {
+                Some(e) => match optional(values(view, e, from, to))? {
+                    Ok(v) => (v, None),
+                    Err(e) => (Vec::new(), Some(e)),
+                },
+                None => (Vec::new(), None),
+            };
+        // LC-07: the RAM Windows sees now, the latest usable reading of the window, as the Now tile and Components show
+        // it. The largest of the 30 days would state a size the machine had before a firmware or integrated-graphics
+        // change took memory away.
+        let ram = total
+            .iter()
+            .rev()
+            .map(|p| p.1)
+            .find(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        // Seconds with a commit value, a positive limit and finite numbers: (tick in µs, commit, limit).
+        let seconds_in: Vec<(i64, f64, f64)> = commit
+            .iter()
+            .zip(&limit)
+            .filter_map(|(&(t, c), l)| {
+                let l = (*l)?;
+                (l > 0.0 && l.is_finite() && c.is_finite()).then_some((t, c, l))
+            })
+            .collect();
+        if seconds_in.is_empty() {
+            return Ok(MemoryRead::default());
+        }
+        // DEC-206: the high seconds whose holders the reads of process rows keep, told before the first read.
+        let mut wanted = SecondSet::new(
+            from.micros().div_euclid(1_000_000),
+            to.micros().div_euclid(1_000_000).saturating_add(1),
+        );
+        for &(t, c, l) in &seconds_in {
+            if c / l >= HIGH_RATIO {
+                wanted.insert(t.div_euclid(1_000_000));
+            }
+        }
+        holders.want(wanted);
+        let seconds = seconds_in.len() as u64;
+        let mut stress_best: Option<(f64, CommitHolder)> = None;
+        let (mut not_checked, mut unreadable) = (0u64, 0u64);
+        // N4-COL-01 (BC-2686): days whose walk met a candidate a bound left unchecked.
+        let mut days_not_checked = 0u32;
+        // The peak of each UTC day without the stress-tool seconds: walk the day's seconds from the highest commit
+        // down to the first second without a stress tool. A candidate not checked ends the walk with no peak: a lower
+        // second of the day would understate it.
+        let mut by_day: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+        for (i, s) in seconds_in.iter().enumerate() {
+            by_day.entry(s.0.div_euclid(DAY_US)).or_default().push(i);
+        }
+        let full_days = by_day.values().any(|d| d.len() as u64 >= DAY_MIN_SECONDS);
+        let mut peaks: Vec<(i64, f64, f64)> = Vec::new();
+        for mut day in by_day.into_values() {
+            if full_days && (day.len() as u64) < DAY_MIN_SECONDS {
+                continue;
+            }
+            day.sort_by(|&a, &b| seconds_in[b].1.total_cmp(&seconds_in[a].1));
+            for i in day {
+                let (t, c, l) = seconds_in[i];
+                match stress.at(t)? {
+                    Stress::Tool(tool) => note_stress(&mut stress_best, c, tool),
+                    Stress::None => {
+                        peaks.push((t, c, l));
+                        break;
+                    }
+                    // Whether a stress tool ran is not known: the day's peak is not known either.
+                    Stress::NotChecked => {
+                        not_checked += 1;
+                        days_not_checked = days_not_checked.saturating_add(1);
+                        break;
+                    }
+                    // L3: not a peak candidate; the day's peak falls to the next second of a readable hour.
+                    Stress::Unreadable => unreadable += 1,
+                }
+            }
+        }
+        // The high seconds, after the peak walk: the peaks have the first claim on the hours of process rows. N4-DSR-F-01
+        // (BC-2730): a high second whose hour was not checked or did not read counts as high, and apart.
+        let (mut high, mut stress_high, mut high_not_checked) = (0u64, 0u64, 0u64);
+        let mut fold = DetailFold::default();
+        let mut label_at = 0usize;
+        for &(t, c, l) in &seconds_in {
+            if c / l < HIGH_RATIO {
+                continue;
+            }
+            let counted = match stress.at(t)? {
+                Stress::Tool(tool) => {
+                    stress_high += 1;
+                    note_stress(&mut stress_best, c, tool);
+                    false
+                }
+                Stress::None => true,
+                Stress::NotChecked => {
+                    high_not_checked += 1;
+                    not_checked += 1;
+                    true
+                }
+                Stress::Unreadable => {
+                    high_not_checked += 1;
+                    unreadable += 1;
+                    true
+                }
+            };
+            if !counted {
+                continue;
+            }
+            high += 1;
+            // The label of the second, when the label series was read (both in time order).
+            let label = (!labels.is_empty()).then(|| {
+                while labels.get(label_at).is_some_and(|p| p.0 < t) {
+                    label_at = label_at.saturating_add(1);
+                }
+                labels
+                    .get(label_at)
+                    .filter(|p| p.0 == t)
+                    .and_then(|p| u8::try_from(p.1 as i64).ok())
+                    .and_then(Workload::from_code)
+            });
+            fold.second(t, c, l, label);
+        }
+        // DEC-206: the holders kept for the hours of the high seconds (the stress-tool seconds are not among them).
+        let mut held = HourHolders::default();
+        for h in &fold.hours {
+            if let Some(x) = holders.of_hour(*h) {
+                held.add(&x);
+            }
+        }
+        // 245: the seconds with available memory below 10 % of the RAM, per day and as runs of consecutive seconds.
+        let mut low_days: BTreeMap<Date, u64> = BTreeMap::new();
+        let mut low_runs = Runs::new(RUN_GAP_SECONDS);
+        for &(t, a) in &available {
+            if ram > 0.0 && a.is_finite() && a < 0.1 * ram {
+                let n = low_days
+                    .entry(Date::of(Timestamp::from_micros(t)))
+                    .or_insert(0);
+                *n = n.saturating_add(1);
+                low_runs.second(t.div_euclid(1_000_000));
+            }
+        }
+        let detail = CommitDetail {
+            high_days: fold.days.into_iter().collect(),
+            episodes: fold.runs.map(Runs::finish).unwrap_or_default(),
+            holders: held.images.into_values().collect(),
+            holder_seconds: held.seconds,
+            labels: fold.labels.into_iter().collect(),
+            labels_unread: labels_error.is_some(),
+            fallback: Vec::new(),
+            limit_growths: limit_growths(&seconds_in),
+            limit_high_max_bytes: fold.limit_max as u64,
+            flat_at_limit_seconds: fold.flat_max,
+            low_available_days: low_days.into_iter().collect(),
+            low_available: low_runs.finish(),
+        };
+        peaks.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // DEC-142: the second-highest daily peak, the highest when one day only has data. N4-DSR-F-02: with days not
+        // checked, D4 concludes nothing from one checked day's peak (`MemorySummary::peak_days_not_checked`).
+        let typical = peaks.get(1).or(peaks.first()).copied();
+        let first = commit.first().map_or(from.micros(), |p| p.0);
+        let last = commit.last().map_or(now.micros(), |p| p.0);
+        // Every second had a stress tool: no typical peak (0), the last limit keeps the ratio defined.
+        let (peak_t, peak_commit, peak_limit) =
+            typical.unwrap_or((last, 0.0, seconds_in.last().map_or(0.0, |s| s.2)));
+        let summary = Some(MemorySummary {
+            from: Timestamp::from_micros(first),
+            to: Timestamp::from_micros(last),
+            seconds,
+            ram_bytes: ram as u64,
+            commit_peak_bytes: peak_commit as u64,
+            commit_limit_at_peak_bytes: peak_limit as u64,
+            peak_days: u32::try_from(peaks.len()).unwrap_or(u32::MAX),
+            peak_days_not_checked: days_not_checked,
+            peak_holder: typical.and_then(|_| holder_at(view, peak_t)),
+            commit_high_seconds: high,
+            commit_high_not_checked: high_not_checked,
+            stress: stress_best.map(|(c, tool)| StressCommit {
+                commit_bytes: c as u64,
+                high_seconds: stress_high,
+                tool,
+            }),
+            // H1-15: no usable sample is "not measured", never the size of the RAM.
+            available_min_bytes: available
+                .iter()
+                .map(|p| p.1)
+                .filter(|v| v.is_finite())
+                .reduce(f64::min)
+                .map(|v| v.clamp(0.0, ram.max(0.0)) as u64),
+            physical_pressure_seconds: available
+                .iter()
+                .filter(|p| ram > 0.0 && p.1 < 0.1 * ram)
+                .count() as u64,
+            pagefile_usage_peak: pagefile.iter().map(|p| p.1).reduce(f64::max),
+            detail,
+        });
+        Ok(MemoryRead {
+            summary,
+            stress_hours: stress.hours_read(),
+            not_checked,
+            unreadable,
+            read_error: stress.error().map(str::to_owned),
+            labels_error,
+        })
+    }
+
+    /// Item 254 (P-F01): D4's memory read one UTC day at a time gives the summary of the read of the whole window,
+    /// on 6 seeded stores of nine days sampled every minute: commit runs at 90 % and more that cross midnights, a
+    /// commit limit that rises under them, low available memory, the RAM that changes, pagefile use, labels on part
+    /// of the samples, samples missing in every series, and process rows that name a stress tool, do not read or
+    /// are beyond the bound in some hours. The window starts and ends inside a day.
+    #[test]
+    fn the_memory_read_day_by_day_equals_the_read_of_the_window() {
+        use perfy_model::frame::{GroupFrame, Sample, SampleFlags};
+        use perfy_model::metrics;
+        use perfy_store::db::{Access, open};
+        use perfy_store::writer::{StagePolicy, Writer};
+        const GIB: f64 = (1u64 << 30) as f64;
+        const STEP: i64 = 60;
+        const DAYS: i64 = 9;
+        let day0: i64 = 1_791_072_000;
+        // The process rows of an hour: a stress tool in the minutes divisible by 4 of every third hour, a read
+        // error every seventh hour, beyond the evaluation's bound every eleventh.
+        fn rows(hour: i64) -> Result<Option<HourRows>, String> {
+            if hour.rem_euclid(7) == 0 {
+                return Err("process rows: injected fault".to_owned());
+            }
+            if hour.rem_euclid(11) == 0 {
+                return Ok(None);
+            }
+            let mut rows = HourRows::new();
+            if hour.rem_euclid(3) == 0 {
+                for minute in (0..60i64).step_by(4) {
+                    rows.insert(
+                        hour * 3600 + minute * 60,
+                        CommitHolder {
+                            image: "prime95.exe".to_owned(),
+                            bytes: 1 << 30,
+                        },
+                    );
+                }
+            }
+            Ok(Some(rows))
+        }
+        let mut high_seconds = 0u64;
+        perfy_testkit::check("d4-day-by-day", 6, |rng, case| {
+            let dir = perfy_testkit::TestDir::new(&format!("advice-cmd-d4-day-by-day-{case}"));
+            // Few stage commits: the test is about the reads.
+            let policy = StagePolicy {
+                interval_us: 6 * HOUR_US,
+                max_pending_samples: 1 << 18,
+                ..StagePolicy::default()
+            };
+            let mut w = Writer::new(
+                open(&dir.join("perfy.db"), Access::ReadWrite).expect("open"),
+                policy,
+            );
+            let g = crate::analytics::ANALYSED_GROUP;
+            w.register_group(g, "fast", 1_000_000).expect("group");
+            let mut reg = |metric: &str, entity: EntityKey, source: &str| {
+                let d = metrics::desc(metric, entity, source).expect("series");
+                w.register_series(&d, g, Timestamp::from_secs(day0))
+                    .expect("series")
+            };
+            let commit = reg("mem.commit", EntityKey::memory(), "pdh-mem");
+            let limit = reg("mem.commit.limit", EntityKey::memory(), "pdh-mem");
+            let total = reg("mem.total", EntityKey::memory(), "pdh-mem");
+            let available = reg("mem.available", EntityKey::memory(), "pdh-mem");
+            let pagefile = reg("mem.pagefile.usage", EntityKey::memory(), "pdh-mem");
+            let label = reg("label.workload", EntityKey::system(), "analytics");
+            // A run of one kind lasts 1 to 30 samples, so that high runs cross midnights.
+            let (mut left, mut high, mut low, mut l) = (0u64, false, false, 100.0);
+            for k in 0..(DAYS * 86_400 / STEP) {
+                if left == 0 {
+                    left = 1 + rng.below(30);
+                    high = rng.chance(0.3);
+                    low = rng.chance(0.2);
+                    if rng.chance(0.1) {
+                        l += 4.0;
+                    }
+                }
+                left -= 1;
+                let c = if high {
+                    (0.9 + 0.1 * rng.unit_f64()) * l
+                } else {
+                    (0.3 + 0.5 * rng.unit_f64()) * l
+                };
+                let a = if low {
+                    4.0 * rng.unit_f64()
+                } else {
+                    20.0 + 30.0 * rng.unit_f64()
+                };
+                let ram = if k < DAYS * 86_400 / STEP / 2 {
+                    64.0
+                } else {
+                    60.0
+                };
+                let mut value = |v: f64, p: f64| Sample {
+                    value: rng.chance(p).then_some(v),
+                    flags: SampleFlags::NONE,
+                };
+                let mut samples = vec![
+                    (commit, value(c * GIB, 0.97)),
+                    (limit, value(l * GIB, 0.97)),
+                    (total, value(ram * GIB, 0.5)),
+                    (available, value(a * GIB, 0.95)),
+                    (pagefile, value(c / (2.0 * l), 0.9)),
+                ];
+                // GAME, AI, a code no workload has, or no label sample.
+                let code = [
+                    f64::from(Workload::Game.code()),
+                    f64::from(Workload::Ai.code()),
+                    250.0,
+                ][usize::try_from(k.rem_euclid(3)).unwrap_or(0)];
+                samples.push((label, value(code, 0.5)));
+                samples.sort_by_key(|(id, _)| *id);
+                w.accept(&GroupFrame {
+                    group: g,
+                    tick: Timestamp::from_secs(day0 + k * STEP),
+                    samples,
+                })
+                .map_err(|e| e.to_string())?;
+            }
+            w.stage().map_err(|e| e.to_string())?;
+            drop(w);
+            let view = StoreView::open(&dir.join("perfy.db")).map_err(|e| e.to_string())?;
+            let entries = view.series().map_err(|e| e.to_string())?;
+            // The window of seven days starts and ends inside a day of the nine.
+            let now = Timestamp::from_secs(day0 + 8 * 86_400 + rng.range_i64(1, 86_399));
+            let by_day = memory_with(&view, &entries, now, StressSeconds::new(rows), &NoHolders)?;
+            let whole = memory_with_whole_window(
+                &view,
+                &entries,
+                now,
+                StressSeconds::new(rows),
+                &NoHolders,
+            )?;
+            if by_day != whole {
+                return Err(format!("day by day {by_day:?}\nthe whole window {whole:?}"));
+            }
+            let s = whole.summary.ok_or("no summary")?;
+            if s.detail.labels.len() < 3 || s.stress.is_none() || whole.not_checked == 0 {
+                return Err(format!(
+                    "the store does not cover the cases: {:?}, {:?}, {} not checked",
+                    s.detail.labels, s.stress, whole.not_checked
+                ));
+            }
+            high_seconds += s.commit_high_seconds;
+            Ok(())
+        });
+        assert!(high_seconds > 3_000, "{high_seconds} high seconds");
+    }
+
+    /// Item 254 (P-F01): D4 reads its window one UTC day at a time and still sees what crosses a midnight as one:
+    /// an episode of high seconds from 23:59:45 to 00:00:14 is one episode of 30 s on two days, the run at the
+    /// limit goes on over midnight, the commit limit that rises at 00:00:00 is one growth, the low available
+    /// memory is one run, the labels of both days are joined, and the RAM is the newest day's.
+    #[test]
+    fn the_memory_read_joins_what_crosses_a_midnight() {
+        use perfy_model::frame::{GroupFrame, Sample, SampleFlags};
+        use perfy_model::metrics;
+        use perfy_store::db::{Access, open};
+        use perfy_store::writer::{StagePolicy, Writer};
+        const GIB: f64 = (1u64 << 30) as f64;
+        // 23:00 UTC of a day; two hours of seconds, so that second 3600 is the midnight.
+        let day0: i64 = 1_791_072_000;
+        let t0 = day0 + 23 * 3600;
+        let dir = perfy_testkit::TestDir::new("advice-cmd-commit-midnight");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut w = Writer::new(conn, StagePolicy::default());
+        let g = crate::analytics::ANALYSED_GROUP;
+        w.register_group(g, "fast", 1_000_000).expect("group");
+        let mut reg = |metric: &str, entity: EntityKey, source: &str| {
+            let d = metrics::desc(metric, entity, source).expect("series");
+            w.register_series(&d, g, Timestamp::from_secs(t0))
+                .expect("series")
+        };
+        let commit = reg("mem.commit", EntityKey::memory(), "pdh-mem");
+        let limit = reg("mem.commit.limit", EntityKey::memory(), "pdh-mem");
+        let total = reg("mem.total", EntityKey::memory(), "pdh-mem");
+        let available = reg("mem.available", EntityKey::memory(), "pdh-mem");
+        let pagefile = reg("mem.pagefile.usage", EntityKey::memory(), "pdh-mem");
+        let label = reg("label.workload", EntityKey::system(), "analytics");
+        let sample = |v: f64| Sample {
+            value: Some(v),
+            flags: SampleFlags::NONE,
+        };
+        for i in 0..7200i64 {
+            // 3585-3614 (23:59:45 to 00:00:14) at 99 % of the limit, which rises from 100 to 110 GiB at 3600.
+            let high = (3585..3615).contains(&i);
+            let l = if i < 3600 { 100.0 } else { 110.0 };
+            let c = if high { 0.99 * l } else { 40.0 };
+            // Low available memory from 23:59:50 to 00:00:09.
+            let a = if (3590..3610).contains(&i) { 5.0 } else { 50.0 };
+            // 64 GiB of RAM before midnight, 60 GiB after (the newest day's is the RAM).
+            let ram = if i < 3600 { 64.0 } else { 60.0 };
+            let mut samples = vec![
+                (commit, sample(c * GIB)),
+                (limit, sample(l * GIB)),
+                (total, sample(ram * GIB)),
+                (available, sample(a * GIB)),
+                // The pagefile use peaks at 0.75 one second before midnight.
+                (pagefile, sample(if i == 3599 { 0.75 } else { 0.25 })),
+            ];
+            // GAME until midnight, AI after it; no label in the first ten high seconds.
+            if (3595..3615).contains(&i) {
+                let w = if i < 3600 {
+                    Workload::Game
+                } else {
+                    Workload::Ai
+                };
+                samples.push((label, sample(f64::from(w.code()))));
+            }
+            samples.sort_by_key(|(id, _)| *id);
+            w.accept(&GroupFrame {
+                group: g,
+                tick: Timestamp::from_secs(t0 + i),
+                samples,
+            })
+            .expect("accept");
+        }
+        w.stage().expect("stage");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let entries = view.series().expect("catalogue");
+        let now = Timestamp::from_secs(t0 + 7200);
+        let stress = StressSeconds::new(|_| Ok(Some(HourRows::new())));
+        let s = memory_with(&view, &entries, now, stress, &NoHolders)
+            .expect("memory")
+            .summary
+            .expect("a summary");
+        let d = &s.detail;
+        let (before, after) = (
+            Date::of(Timestamp::from_secs(t0)),
+            Date::of(Timestamp::from_secs(t0 + 3600)),
+        );
+        assert_eq!((s.seconds, s.commit_high_seconds), (7200, 30));
+        assert_eq!(
+            (s.from, s.to),
+            (Timestamp::from_secs(t0), Timestamp::from_secs(t0 + 7199))
+        );
+        assert_eq!(d.high_days, [(before, 15), (after, 15)]);
+        assert_eq!(
+            (d.episodes.count(), d.episodes.total(), d.episodes.longest()),
+            (1, 30, Some((Timestamp::from_secs(t0 + 3585), 30))),
+            "one episode over the midnight"
+        );
+        assert_eq!(
+            (d.limit_growths, d.limit_high_max_bytes),
+            (1, (110.0 * GIB) as u64),
+            "the rise at 00:00:00"
+        );
+        // The limit changes at midnight, so the longest run at one limit is the 15 s on either side.
+        assert_eq!(d.flat_at_limit_seconds, 15);
+        assert_eq!(
+            d.labels,
+            [
+                (None, 10),
+                (Some(Workload::Game), 5),
+                (Some(Workload::Ai), 15)
+            ]
+        );
+        assert_eq!(d.low_available_days, [(before, 10), (after, 10)]);
+        assert_eq!(
+            (d.low_available.count(), d.low_available.total()),
+            (1, 20),
+            "one run of low available memory over the midnight"
+        );
+        assert_eq!(s.ram_bytes, (60.0 * GIB) as u64, "the newest day's RAM");
+        assert_eq!(s.available_min_bytes, Some((5.0 * GIB) as u64));
+        assert_eq!(s.physical_pressure_seconds, 20);
+        assert_eq!(s.pagefile_usage_peak, Some(0.75));
+        // Each day holds an hour of seconds, enough for a daily peak.
+        assert_eq!(s.peak_days, 2);
     }
 
     /// ADVICE-PARTS (BC-1110): the stress-tool seconds tested once per instance are those of [`holder`] over the
