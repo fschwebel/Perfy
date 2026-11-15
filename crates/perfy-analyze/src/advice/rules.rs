@@ -259,6 +259,36 @@ pub fn smart_access_memory(inv: Inv<'_>) -> bool {
     cpu_vendor(inv) == Some(CpuVendor::Amd) && gpu_vendor(inv) == Some(GpuVendor::Amd)
 }
 
+/// Whether the PC is a laptop (249, AR-07): the inventory's lid, battery and chassis facts ([`super::chassis::
+/// is_laptop`]), or a laptop processor of the CPU facts table (soldered to its board).
+pub fn is_laptop(inv: Inv<'_>) -> bool {
+    super::chassis::is_laptop(|k| inv.get(k)) || cpu_row(inv).is_some_and(|m| m.spec.mobile())
+}
+
+/// Records why the PC is taken for a laptop: the lid, battery and chassis facts read, else the CPU facts row.
+pub(super) fn note_laptop(g: &mut Gather<'_>, inv: Inv<'_>) {
+    let mut any = false;
+    for key in super::chassis::LAPTOP_KEYS {
+        any |= g.note(key).is_some();
+    }
+    if !super::chassis::is_laptop(|k| inv.get(k))
+        && let Some(m) = cpu_row(inv).filter(|m| m.spec.mobile())
+    {
+        g.evidence
+            .push(Evidence::fact("CPU facts table", m.summary()));
+    } else if !any {
+        g.note("cpu.name");
+    }
+}
+
+/// D2 and D3 on a laptop (249, AR-07): the step that comes first, since a laptop's firmware may not have the setting.
+fn laptop_setting_step(setting: &str) -> String {
+    format!(
+        "This PC is a laptop: its firmware may not offer {setting}. Check the laptop maker's manual first; without \
+         the setting there is nothing to change."
+    )
+}
+
 /// The row of the CPU facts table for `cpu.name`; `None` when `cpu.vendor` names another vendor than the row's.
 pub(super) fn cpu_row(inv: Inv<'_>) -> Option<CpuMatch> {
     let m = cpus::find(inv.get("cpu.name")?)?;
@@ -497,7 +527,11 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
             _ => Severity::Info,
         };
         let intel = cpu_vendor(inv) == Some(CpuVendor::Intel);
-        let laptop = intel && cpu_row(inv).is_some_and(|m| m.spec.mobile());
+        // 249 (AR-07): the shared laptop test, on every vendor (an AMD laptop got the desktop steps before).
+        let laptop = is_laptop(inv);
+        if laptop {
+            note_laptop(&mut g, inv);
+        }
         item.confidence = Some(confidence_of(caveats));
         item.why = Some(facts_why(D1_COMPARED, caveats));
         item.summary = format!("Update the BIOS: {}.", found.join(", and "));
@@ -506,6 +540,15 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
             "Before flashing, keep the BitLocker recovery key at hand and suspend BitLocker for one reboot \
              (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator PowerShell)."
                 .to_owned(),
+        ];
+        if laptop {
+            item.actions.push(
+                "Connect the power adapter and keep the laptop on AC power for the whole update: a flash that loses \
+                 power can leave the laptop unable to start, and many laptops refuse to flash on battery."
+                    .to_owned(),
+            );
+        }
+        item.actions.extend([
             if intel {
                 "Flash the BIOS. The flash may reset the firmware TPM (Intel PTT): the Windows Hello PIN may need \
                  to be set up again."
@@ -514,10 +557,11 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
             }
             .to_owned(),
             if laptop {
-                // 221c: a laptop's BIOS has no memory profile, Re-Size BAR or fan-curve settings to restore.
-                "The flash may load BIOS defaults: check that Intel VT-x, which WSL2 and VBS/HVCI need, is still \
-                 enabled."
-                    .to_owned()
+                // 221c, 249: a laptop's BIOS has no memory profile, Re-Size BAR or fan-curve settings to restore.
+                format!(
+                    "The flash may load BIOS defaults: check that {}, which WSL2 and VBS/HVCI need, is still enabled.",
+                    if intel { "Intel VT-x" } else { "SVM Mode" }
+                )
             } else if intel {
                 "The flash loads BIOS defaults: re-enable XMP (see Memory profile), Re-Size BAR (see Resizable \
                  BAR) and Intel VT-x, which WSL2 and VBS/HVCI need, and restore the fan curves."
@@ -536,7 +580,7 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                     }
                 )
             },
-        ];
+        ]);
         notes.push(
             "After the reboot Perfy compares the BIOS and microcode, VBS and HVCI, the GPU BAR size and the \
              configured memory speed with their values before the flash, and says what the flash reset."
@@ -984,7 +1028,19 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
              off."
         )
     };
-    item.actions = vec![first];
+    item.actions = Vec::new();
+    // 249 (AR-07): a laptop's firmware rarely has a memory profile or speed setting.
+    if is_laptop(inv) {
+        note_laptop(&mut g, inv);
+        item.actions.push(laptop_setting_step(
+            "a memory profile or memory speed setting",
+        ));
+        item.confidence = Some(ConfidenceClass::Medium);
+        item.why = Some(format!(
+            "{D2_READ}; whether this laptop's firmware offers the setting is not known"
+        ));
+    }
+    item.actions.push(first);
     // UCLK and MEMCLK are AMD's clocks; an Intel memory controller has no such setting step here (CS-C6).
     if !intel {
         item.actions.push(
@@ -1304,12 +1360,25 @@ pub fn d3(inv: Inv<'_>, changes: &[ChangeEvent]) -> Item {
                 off.join(", ")
             )
         };
-        item.actions = vec![
+        item.actions = Vec::new();
+        // 249 (AR-07): a laptop's firmware rarely has a Re-Size BAR setting.
+        if is_laptop(inv) {
+            note_laptop(&mut g, inv);
+            item.actions
+                .push(laptop_setting_step("a Re-Size BAR setting"));
+            item.confidence = Some(ConfidenceClass::Medium);
+            item.why = Some(
+                "the BAR size is read from the card's resources; whether this laptop's firmware offers the setting \
+                 is not known"
+                    .to_owned(),
+            );
+        }
+        item.actions.extend([
             "Enable Re-Size BAR (with Above 4G Decoding) in the BIOS, after the BIOS update (see BIOS update) when \
              it is advised."
                 .to_owned(),
             "Perfy checks the BAR size after the reboot.".to_owned(),
-        ];
+        ]);
         item.notes.push(
             "No ceiling is given: the gain depends on the game; Compare shows the measured before and after."
                 .to_owned(),
@@ -2654,3 +2723,7 @@ mod oem_tests;
 #[cfg(test)]
 #[path = "rules_cpu_tests.rs"]
 mod cpu_tests;
+
+#[cfg(test)]
+#[path = "rules_config_tests.rs"]
+mod config_tests;

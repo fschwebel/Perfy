@@ -123,9 +123,13 @@ Minimum Assured Power (12th and 13th generation; the i5-1235U's page lists none,
   never advises turning the integrated graphics off (they usually draw the built-in screen); D1's flash step names
   VT-x only (no XMP, Re-Size BAR or fan curves). D1 applies no microcode group to a laptop row: Intel's 2024 fix
   concerns 13th and 14th generation desktop processors.
-- Not covered: a laptop processor outside the table still gets the desktop texts (`system.chassis` could tell those
-  apart; not done). D2 keeps its XMP step on a laptop whose modules decode with an XMP profile; laptop modules are
-  usually JEDEC, which D2 does not advise to change.
+- Laptops outside the table (249 ADVICE-CONFIG, AR-07): the day-0 rules read one shared laptop test,
+  `advice::rules::is_laptop` (`advice::chassis::is_laptop`: a lid, a system battery that is not a UPS, or a portable
+  `system.chassis` form without lid and battery facts; the window's `ui::facts::laptop` is the same function), or a
+  laptop row of the table. So an AMD laptop, or an Intel laptop part the table does not list, gets D1's laptop flash
+  steps (keep it on AC power during the update; VT-x or SVM Mode only), D12 never advises turning its integrated
+  graphics off, and D14 does not apply. D2 and D3 keep their step on a laptop and put first that the firmware may not
+  offer the setting (check the maker's manual), at medium confidence.
 
 ## 2. Findings in the current code
 

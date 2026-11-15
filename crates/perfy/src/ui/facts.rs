@@ -29,39 +29,11 @@ pub fn fact<'a>(facts: Option<&'a BTreeMap<String, String>>, key: &str) -> Optio
     facts?.get(key).map(|v| v.trim()).filter(|v| !v.is_empty())
 }
 
-/// Most `battery.<i>.kind` facts looked at: the collector's bound on the battery interfaces it reads.
-const MAX_BATTERY_ROWS: u64 = 8;
-
-/// The SMBIOS chassis forms of a portable PC (`system.chassis`, `inventory_platform::chassis_name`).
-const PORTABLE_CHASSIS: [&str; 5] = ["laptop", "notebook", "tablet", "convertible", "detachable"];
-
-/// Whether the inventory facts (`fact` gives a key's value) describe a laptop: a lid (`system.lid` yes), or a
-/// system battery that is not a UPS: `battery.count` above the number of `battery.<i>.kind` = `ups` (item 225: a
-/// desktop on a UPS is not a laptop). When every such battery's kind is `unreported` (its driver refused the
-/// information, which a UPS's HID driver can do too), the chassis decides: a portable form or no chassis fact is a
-/// laptop, any other form is not.
+/// Whether the inventory facts (`fact` gives a key's value) describe a laptop: the advisor's test
+/// (`perfy_analyze::advice::chassis::is_laptop`, 249 AR-07: a lid, a system battery that is not a UPS, or a portable
+/// chassis form), so that the window and the advice agree.
 pub fn laptop<'a>(fact: impl Fn(&str) -> Option<&'a str>) -> bool {
-    if fact("system.lid").map(str::trim) == Some("yes") {
-        return true;
-    }
-    let Some(count) = fact("battery.count").and_then(|v| v.trim().parse::<u64>().ok()) else {
-        return false;
-    };
-    let kinds: Vec<Option<&str>> = (0..count.min(MAX_BATTERY_ROWS))
-        .map(|i| fact(&format!("battery.{i}.kind")).map(str::trim))
-        .collect();
-    let ups = kinds.iter().filter(|k| **k == Some("ups")).count();
-    let unreported = kinds.iter().filter(|k| **k == Some("unreported")).count();
-    let own = count.saturating_sub(u64::try_from(ups).unwrap_or(u64::MAX));
-    if own == 0 {
-        return false;
-    }
-    if own == u64::try_from(unreported).unwrap_or(0) {
-        return fact("system.chassis")
-            .map(str::trim)
-            .is_none_or(|c| PORTABLE_CHASSIS.contains(&c));
-    }
-    true
+    perfy_analyze::advice::chassis::is_laptop(fact)
 }
 
 #[cfg(test)]

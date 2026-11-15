@@ -17,6 +17,7 @@
 
 pub mod boards;
 pub mod cause;
+pub mod chassis;
 pub mod cpu_rules;
 pub mod cpus;
 pub mod date;

@@ -8,7 +8,9 @@
 use super::cpus::{self, CpuMatch, CpuVendor};
 use super::inputs::{IgpuUse, PowerLimitSummary, Telemetry};
 use super::lookback::CPU_DAYS;
-use super::rules::{BALANCED_GUID, Gather, Inv, NOT_READ, cpu_row, cpu_vendor};
+use super::rules::{
+    BALANCED_GUID, Gather, Inv, NOT_READ, cpu_row, cpu_vendor, is_laptop, note_laptop,
+};
 use super::value::{self, gib_text};
 use super::words;
 use super::{Check, Evidence, Item, RuleId, Severity, State};
@@ -185,13 +187,13 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
         words::pct(u.mean_3d),
         words::duration(u.active_seconds)
     );
-    // 221c: on a laptop processor the integrated graphics usually draw the built-in screen, also with a discrete GPU.
-    let laptop = cpu_row(inv).filter(|m| m.spec.mobile());
-    if let Some(m) = laptop {
-        g.evidence
-            .push(Evidence::fact("CPU facts table", m.summary()));
+    // 221c, 249 (AR-07): on a laptop the integrated graphics usually draw the built-in screen, also with a discrete
+    // GPU; the shared laptop test, not only the Intel laptop rows of the CPU table.
+    let laptop = is_laptop(inv);
+    if laptop {
+        note_laptop(&mut g, inv);
     }
-    item.actions = vec![if laptop.is_some() {
+    item.actions = vec![if laptop {
         "If the laptop's BIOS has an integrated graphics memory option (often called UMA frame buffer size), set it \
          to its minimum. Do not turn the integrated graphics off: on most laptops they draw the built-in screen."
             .to_owned()
@@ -204,7 +206,7 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
         "Up to {} more RAM for Windows, the size of the reservation.",
         gib_text(reserve)
     ));
-    if laptop.is_none() {
+    if !laptop {
         item.notes.push(IGPU_OFF_FALLBACK.to_owned());
     }
     if !g.missing.is_empty() {
@@ -538,6 +540,18 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
             m.name(),
             read.unwrap_or_default()
         );
+        return g.finish(item);
+    }
+    // 249 (AR-07): a laptop whose processor is not in the table's laptop rows: the same reason.
+    if is_laptop(inv) {
+        note_laptop(&mut g, inv);
+        item.state = State::NotApplicable;
+        item.confidence = Some(ConfidenceClass::High);
+        item.why = Some("the inventory describes a laptop".to_owned());
+        item.summary = "This PC is a laptop: the PC maker sets the processor's power limits for the machine's \
+                        cooling and power supply, often per performance mode, and Intel's desktop default profiles do \
+                        not apply to it, so this check does not apply."
+            .to_owned();
         return g.finish(item);
     }
     let Some(l) = limits.filter(|l| l.has_data()) else {

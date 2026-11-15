@@ -11169,3 +11169,27 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-15: early-signal score, X.power, GAME.gpupower, VR.gpupower, the information states of GAME.display,
     GAME.cpu1t and X.commit, stale workload data (fixed, item 246).
+
+### BC-2947 A step given without reading the configuration that decides whether it applies
+
+- **Class**: an advice step assumes the common configuration (a desktop, one memory kit, a UEFI installation, a
+  native build, an idle integrated GPU) where Perfy has, or could say it lacks, the fact that decides it, so the step
+  is wrong or unsafe on the other configurations. A narrower test (the CPU table's Intel laptop rows) standing in
+  for the general fact (the chassis) is the same mistake. The reader-side relative of BC-2880.
+- **Seen in**: advice review of 0.2.4 (AR-06, AR-07; 2026-11-14): an AMD laptop got D1's desktop flash steps (EXPO,
+  Re-Size BAR, fan curves) and D12's "turn the integrated graphics off", which can leave its built-in screen black;
+  D2 and D3 advised firmware settings a laptop rarely has.
+- **Search**: the day-0 and workload rules' laptop tests and every step that names a BIOS setting or a hardware
+  change (`rg -n "mobile\(\)|laptop|in the BIOS|turn .* off" crates/perfy-analyze/src/advice`).
+- **Prevention**: one shared laptop test, `advice::rules::is_laptop` (`advice::chassis::is_laptop`, also the window's
+  `ui::facts::laptop`); a step that depends on a setting reads it first, or says it was not read and is phrased as a
+  check.
+- **Regression test**: `perfy-analyze` `advice::rules::config_tests::d1_on_an_amd_laptop_gives_laptop_flash_steps`,
+  `d2_on_a_laptop_says_the_firmware_may_not_offer_the_setting`,
+  `d3_on_a_laptop_says_the_firmware_may_not_offer_the_setting`,
+  `d12_on_an_amd_laptop_never_advises_turning_the_integrated_graphics_off`, `d14_does_not_apply_to_a_laptop_chassis`;
+  `advice::chassis::tests::without_lid_and_battery_facts_a_portable_chassis_is_a_laptop`.
+- **Instances**:
+  - 2026-11-15: D1, D2, D3, D12 and D14 read laptops from the Intel laptop rows only (fixed, item 249). Open: the
+    workload rules X.power, X.cooling, X.vrm and BUILD.cpu's purchase still read the laptop rows
+    (`workload_cpu::laptop_row`), since their texts name the processor model.

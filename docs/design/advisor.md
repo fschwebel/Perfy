@@ -81,6 +81,10 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 - Safety, fTPM: the flash may reset the AMD fTPM; the Windows Hello PIN may need to be set up again.
 - Post-flash checklist for the user: re-enable EXPO, Re-Size BAR and SVM Mode (needed by WSL2 and VBS/HVCI); restore
   fan curves.
+- Laptops (249, AR-07): on a PC the shared laptop test names (`rules::is_laptop`: a lid, a system battery that is
+  not a UPS, a portable chassis form, or a laptop row of the CPU table; [cpu-support.md](cpu-support.md) §1.2), the
+  steps leave out the desktop settings (memory profile, Re-Size BAR, fan curves), add "keep the laptop on AC power
+  for the whole update" before the flash, and the defaults step names VT-x or SVM Mode only.
 - After the reboot Perfy checks: BIOS and microcode changed; VBS and HVCI still running; BAR size; configured memory
   speed. Any regression raises an alert.
 - Intel (CS-C2, decision CS-D6 option a, [cpu-support.md](cpu-support.md) §7.2): a processor whose CPU facts row
@@ -127,10 +131,14 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   The D2 card always says what was measured ("SoC voltage peak 1.03 V over 30 days, below the 1.30 V limit.") or
   "SoC voltage not recorded yet (Ryzen Master SDK).".
 - Rollback: 5600 MT/s or JEDEC.
+- Laptops (249, AR-07): the first step says that the laptop's firmware may not offer a memory profile or speed
+  setting and to check the maker's manual; confidence medium.
 
 ### D3 Smart Access Memory
 
 - Enable Re-Size BAR in the BIOS after the update. Perfy verifies through the BAR size after the reboot (change event).
+- Laptops (249, AR-07): the first step says that the laptop's firmware may not offer a Re-Size BAR setting and to
+  check the maker's manual; confidence medium.
 - Names (PG-10): "Smart Access Memory" is AMD's name for Resizable BAR with an AMD processor and an AMD graphics
   card. The card's title is "Smart Access Memory (Resizable BAR)", the summary says "Resizable BAR (Smart Access
   Memory) is off" and D1's flash step points to "see Smart Access Memory" only when the processor (`cpu.vendor`,
@@ -401,7 +409,8 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   and the integrated graphics did almost no work in 7 days (0.1 % of 9.0 h of active time). Confidence high: ...";
   step: the UMA frame buffer option to its minimum, or the integrated graphics off when no screen uses the board's
   outputs, with a note on the way back when the card stays black: restart, the BIOS screen, Safe Mode, clearing the
-  CMOS (#143); ceiling: the size of the reservation); ok when used; insufficient evidence without the use, with less
+  CMOS (#143); ceiling: the size of the reservation; on a laptop, `rules::is_laptop` (249, AR-07), the step never
+  turns them off, since the built-in screen may use them); ok when used; insufficient evidence without the use, with less
   than 1 h of it, or with a GPU whose kind is not written. Not applicable without integrated graphics.
 - The collector passes `igpu_use` over the last 7 days (CPU-TELEMETRY, §11 "Rules D12-D14"): the samples of the
   seconds whose `label.state` is not IDLE. On the reference desktop D12 gives a verdict once the store holds an hour of such
@@ -425,7 +434,8 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   `cpu.pl1.limit`, `cpu.pl2.limit` and `cpu.pl1.time` of the window and the seconds with `cpu.throttle` (the broker
   read the package registers; cpu-support.md §4.3), and the CPU facts table's figure: the 2024 default profile on
   13th and 14th generation, else the maximum turbo power.
-- Not applicable on AMD (or any other vendor) and on Intel without broker data: most Intel machines have no PawnIO,
+- Not applicable on a laptop (a laptop row of the CPU table, or `rules::is_laptop`, 249 AR-07: the PC maker sets the
+  limits). Not applicable on AMD (or any other vendor) and on Intel without broker data: most Intel machines have no PawnIO,
   and an always-present insufficient-evidence card would be noise. Advised (Info; cost "-", BIOS settings the user
   decides) when PL1 or PL2 exceeds Intel's figure by more than 0.5 W, or reads 4000 W or more (no effective limit):
   "The board sets PL1 and PL2 to 4095 W, no effective power limit; Intel's default for the Core i9-13900K is 253 W
