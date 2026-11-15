@@ -338,9 +338,13 @@ two configuration changes of §6.2, all answered with `Settings`. Layouts in §6
   is behind it is logged, not reported here); and the history profile measured on this PC (the store's
   `stats::HistoryProfile`: bytes per recorded day of the raw, minute, hour and rest tiers, the file overhead and the
   recording share of the last 30 days in permille, each unknown until measured, and the days observed), from which
-  the window states the size each choice reaches. The profile is read on the query pool as one of the caller's
-  costly store reads, at most every 10 minutes and one read at a time; a reply never waits past the query timeout
-  for it and otherwise carries the last profile read (unknown values before the first).
+  the window states the size each choice reaches. The profile comes from the store read that also gives the
+  stored-sample totals of `Diagnostics` (item 258: one read of the store's totals for both replies, one walk of
+  the chunk table per round where each reply read for itself, three walks): at most every 10 minutes, one read
+  at a time on a thread of its own, off the query pool; a reply waits for a read that is due or in progress at
+  most the query timeout and otherwise carries the last profile read (unknown values before the first). A read
+  that failed is retried as the `Diagnostics` totals are (1, 2, 4 and 8 minutes later, then every 10 minutes),
+  not by every request.
 - New values of earlier enums: `GapReason` 7 recording stopped (the store's `GapCause::RecordingStopped`), event
   kinds 10 recording change and 11 history size change (Sessions only, like 4-9; their text says what changed, never
   the SID; a change the collector recorded on its own, stored with the null SID `S-1-0-0`, or by builds before item

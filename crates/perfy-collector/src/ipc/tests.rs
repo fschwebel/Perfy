@@ -1123,7 +1123,10 @@ fn diagnostics_reuse_the_stored_totals_for_their_max_age() {
 
 /// A totals scan that waits while the file `slow-scan` lies next to the database (at most 20 s), then reads the
 /// store; interrupted, it fails as a scan cut short.
-fn scan_after_marker(db: &std::path::Path) -> Result<(u64, u64), handlers::Refusal> {
+fn scan_after_marker(
+    db: &std::path::Path,
+    wall: Timestamp,
+) -> Result<handlers::Scanned, handlers::Refusal> {
     let until = std::time::Instant::now() + Duration::from_secs(20);
     while db.with_file_name("slow-scan").exists() && std::time::Instant::now() < until {
         if perfy_store::interrupt::interrupted() {
@@ -1131,7 +1134,7 @@ fn scan_after_marker(db: &std::path::Path) -> Result<(u64, u64), handlers::Refus
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    handlers::scan_store(db)
+    handlers::scan_store(db, wall)
 }
 
 /// BOUND, N4-F01-04 (BC-1001): no `Diagnostics` reply waits for the scan of the stored-sample totals once totals
@@ -1204,7 +1207,10 @@ fn a_request_before_the_first_totals_waits_for_another_scan_at_most_its_bound() 
 /// A totals scan that runs until its job is interrupted (at most 120 s, longer than every time-out of the tests that
 /// use it) while the file `slow-scan` lies next to the database, as a scan of a large store on a slow disk does; the
 /// store's own scan otherwise.
-fn slow_while_marked(db: &std::path::Path) -> Result<(u64, u64), handlers::Refusal> {
+fn slow_while_marked(
+    db: &std::path::Path,
+    wall: Timestamp,
+) -> Result<handlers::Scanned, handlers::Refusal> {
     if db.with_file_name("slow-scan").exists() {
         let until = std::time::Instant::now() + Duration::from_secs(120);
         while !perfy_store::interrupt::interrupted() && std::time::Instant::now() < until {
@@ -1212,7 +1218,7 @@ fn slow_while_marked(db: &std::path::Path) -> Result<(u64, u64), handlers::Refus
         }
         return Err((ErrorCode::Internal, "the scan was interrupted".to_owned()));
     }
-    handlers::scan_store(db)
+    handlers::scan_store(db, wall)
 }
 
 /// N4-DSR-F-03 (BC-1001): a request before the first totals answers within the query time-out even when the scan
@@ -1292,7 +1298,10 @@ static CUT_SHORT_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 
 /// A totals scan that never finishes within its bound (a large store on a slow disk): it runs until it is
 /// interrupted (at most 20 s).
-fn cut_short_every_time(_: &std::path::Path) -> Result<(u64, u64), handlers::Refusal> {
+fn cut_short_every_time(
+    _: &std::path::Path,
+    _: Timestamp,
+) -> Result<handlers::Scanned, handlers::Refusal> {
     CUT_SHORT_SCANS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let until = std::time::Instant::now() + Duration::from_secs(20);
     while !perfy_store::interrupt::interrupted() && std::time::Instant::now() < until {
@@ -1377,7 +1386,10 @@ fn a_stale_totals_scan_holds_no_query_thread() {
 static STOPPED_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A totals scan that runs until it is interrupted (at most 20 s).
-fn runs_until_stopped(_: &std::path::Path) -> Result<(u64, u64), handlers::Refusal> {
+fn runs_until_stopped(
+    _: &std::path::Path,
+    _: Timestamp,
+) -> Result<handlers::Scanned, handlers::Refusal> {
     STOPPED_SCANS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let until = std::time::Instant::now() + Duration::from_secs(20);
     while !perfy_store::interrupt::interrupted() && std::time::Instant::now() < until {
@@ -1421,15 +1433,27 @@ impl perfy_model::log::LogWriter for PanickingTarget {
     }
 }
 
+/// What the scripted scans store: 7 samples of 70 bytes, and no profile.
+fn seven() -> handlers::Scanned {
+    handlers::Scanned {
+        samples: 7,
+        bytes: 70,
+        ..Default::default()
+    }
+}
+
 /// The scans of [`fails_then_seven`].
 static PANIC_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A totals scan that fails the first time, then gives 7 samples of 70 bytes.
-fn fails_then_seven(_: &std::path::Path) -> Result<(u64, u64), handlers::Refusal> {
+fn fails_then_seven(
+    _: &std::path::Path,
+    _: Timestamp,
+) -> Result<handlers::Scanned, handlers::Refusal> {
     if PANIC_SCANS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
         return Err((ErrorCode::Internal, "disk I/O error".to_owned()));
     }
-    Ok((7, 70))
+    Ok(seven())
 }
 
 /// N4-F01R-03: a panic in the totals scan thread outside the scan itself (here in the log of its failure) still ends
@@ -1466,9 +1490,12 @@ static FAILING_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 
 /// A totals scan that fails without an interrupt (an SQLite I/O or corruption error), except the third time, which
 /// gives 7 samples of 70 bytes.
-fn fails_but_the_third_time(_: &std::path::Path) -> Result<(u64, u64), handlers::Refusal> {
+fn fails_but_the_third_time(
+    _: &std::path::Path,
+    _: Timestamp,
+) -> Result<handlers::Scanned, handlers::Refusal> {
     if FAILING_SCANS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
-        return Ok((7, 70));
+        return Ok(seven());
     }
     Err((
         ErrorCode::Internal,
@@ -1529,6 +1556,107 @@ fn a_failed_totals_scan_still_gives_a_diagnostics_reply() {
             vec![Ok((0, true)), Ok((0, true)), Ok((7, true)), Ok((7, true))],
             2
         )
+    );
+}
+
+/// The totals of the store, each scan noted with the time it was dated with ([`counted_scan`]).
+static SHARED_SCAN_TIMES: Mutex<Vec<Timestamp>> = Mutex::new(Vec::new());
+
+fn counted_scan(
+    db: &std::path::Path,
+    wall: Timestamp,
+) -> Result<handlers::Scanned, handlers::Refusal> {
+    lock(&SHARED_SCAN_TIMES).push(wall);
+    handlers::scan_store(db, wall)
+}
+
+/// Item 258, P-F07 (recommendation 11): the `Diagnostics` totals and the measured profile of the `Settings` reply
+/// come from one scan of the store. Two rounds of both replies inside the totals' age run one scan. After that age
+/// the `Settings` request starts the next scan and waits for it, so its profile is the new one, and the
+/// `Diagnostics` reply after it reads the same scan. Before, each reply read the store for itself: three walks of
+/// the chunk table per round. The scans are dated by the clock the totals were given (the store's).
+#[test]
+fn the_diagnostics_totals_and_the_settings_profile_come_from_one_scan() {
+    let dir = TestDir::new("ipc-shared-totals");
+    let db = dir.join("perfy.db");
+    add_chunk(&db, 1, 100);
+    let totals = handlers::StoredTotals::with_scan(
+        Duration::from_secs(60),
+        counted_scan,
+        crate::logging::null(),
+    );
+    let day_one = Timestamp::from_secs(1_791_100_000);
+    let clock = Arc::new(ManualClock::new(day_one));
+    totals.set_clock(clock.clone());
+    let wait = Duration::from_secs(30);
+    let t0 = std::time::Instant::now();
+    let at = |seconds: u64| t0 + Duration::from_secs(seconds);
+    let first_profile = handlers::scan_store(&db, day_one)
+        .expect("the first store")
+        .profile;
+    let first = (
+        totals.get_waiting(&db, at(0), wait).map(|t| t.0),
+        totals.profile(&db, at(1), wait),
+        totals.get_waiting(&db, at(300), wait).map(|t| t.0),
+        totals.profile(&db, at(301), wait),
+        lock(&SHARED_SCAN_TIMES).len(),
+    );
+    add_chunk(&db, 2, 50);
+    clock.advance_micros(600_000_000);
+    let later = Timestamp::from_micros(day_one.micros() + 600_000_000);
+    let second_profile = handlers::scan_store(&db, later)
+        .expect("the second store")
+        .profile;
+    let stale = handlers::STORED_TOTALS_MAX_AGE.as_secs();
+    let second = (
+        totals.profile(&db, at(stale), wait),
+        totals.get_waiting(&db, at(stale + 1), wait).map(|t| t.0),
+    );
+    let dated = lock(&SHARED_SCAN_TIMES).clone();
+    assert_ne!(
+        first_profile, second_profile,
+        "the second chunk must change the profile, or the test cannot tell the scans apart"
+    );
+    assert_eq!(
+        (first, second, dated),
+        (
+            (
+                Ok(100),
+                Some(first_profile),
+                Ok(100),
+                Some(first_profile),
+                1
+            ),
+            (Some(second_profile), Ok(150)),
+            vec![day_one, later],
+        )
+    );
+}
+
+/// Item 258: a `Settings` request waits for the scan it started at most its wait (the query time-out in the
+/// service) and then carries the last profile read: none before the first scan ended. The scan goes on, and the
+/// next request gets its profile.
+#[test]
+fn a_settings_profile_waits_for_the_scan_at_most_its_wait() {
+    let dir = TestDir::new("ipc-profile-wait");
+    let db = dir.join("perfy.db");
+    add_chunk(&db, 1, 100);
+    std::fs::write(dir.join("slow-scan"), b"").expect("the marker");
+    let totals = handlers::StoredTotals::with_scan(
+        Duration::from_secs(60),
+        scan_after_marker,
+        crate::logging::null(),
+    );
+    let t0 = std::time::Instant::now();
+    let during = totals.profile(&db, t0, Duration::from_millis(50));
+    let waited = t0.elapsed() >= Duration::from_millis(50);
+    let scanning = totals.scanning();
+    std::fs::remove_file(dir.join("slow-scan")).expect("remove the marker");
+    let idle = totals.wait_idle();
+    let after = totals.profile(&db, t0, Duration::ZERO);
+    assert_eq!(
+        (during, waited, scanning, idle, after.is_some()),
+        (None, true, true, true, true)
     );
 }
 

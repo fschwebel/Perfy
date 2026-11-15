@@ -392,7 +392,7 @@ fn retry_pending_never_waits_behind_a_change_waiting_for_the_writer() {
     let change = std::thread::spawn(move || changing.set_retention(READER, Choice::OneWeek));
     // The change has written the file and waits for the writer's answer to its policy.
     std::thread::sleep(Duration::from_millis(500));
-    let started = Instant::now();
+    let started = std::time::Instant::now();
     control.retry_pending();
     let waited = started.elapsed();
     let changed = change.join().expect("the change thread");

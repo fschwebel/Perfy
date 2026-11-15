@@ -414,7 +414,7 @@ fn handle(
         Request::AdviceStatus => Ok(Reply::AdviceStatus(Box::new(ctx.advice.status()))),
         // Protocol 7 (#87, #88): the history and recording settings; the changes from configured readers only,
         // rate-limited (ipc.md §6.2).
-        Request::Settings => super::settings_wire::settings(ctx, sid),
+        Request::Settings => super::settings_wire::settings(ctx),
         Request::SetRetention { choice } => super::settings_wire::set_retention(ctx, sid, choice),
         Request::SetRecording { on } => super::settings_wire::set_recording(ctx, sid, on),
         // Protocol 8 (item 219): the oldest data per retention tier, for the window's shortening question.

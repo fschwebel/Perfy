@@ -8,6 +8,7 @@ use perfy_model::identity::{
 };
 use perfy_model::sanitize::{self, Redaction};
 use perfy_model::status::SourceStatus;
+use perfy_model::time::{Clock, Timestamp};
 use perfy_model::units::{Resolution, Unit};
 use perfy_store::catalogue::SeriesEntry;
 use perfy_store::query::Tier as StoreTier;
@@ -16,6 +17,7 @@ use perfy_store::view::StoreView;
 use perfy_wire::health::{HealthReply, PageCounts};
 use perfy_wire::model::MAX_DETAIL;
 use perfy_wire::processes::{MAX_IMAGE, MAX_INTERVAL_US, ProcessSnapshot};
+use perfy_wire::settings::MeasuredProfile;
 use perfy_wire::ui::{
     CatalogEntry, CatalogReply, Column, CountColumn, CountEnvelope, DiagnosticsReply, ErrorCode,
     Gap, GapReason, InventoryItem, InventoryKey, InventorySnapshot, MAX_GAPS, MAX_INVENTORY_ITEMS,
@@ -104,17 +106,36 @@ pub const TOTALS_SCAN_MAX: Duration = Duration::from_secs(30);
 /// minutes apart and then every 10 minutes, not on every request.
 pub const TOTALS_RETRY: Duration = Duration::from_secs(60);
 
-/// The store scan of the totals: (stored samples, blob bytes).
-pub(crate) type Scan = fn(&Path) -> Result<(u64, u64), Refusal>;
-
-/// The stored-sample totals of the store at `db` ([`StoreView::efficiency`]).
-pub(crate) fn scan_store(db: &Path) -> Result<(u64, u64), Refusal> {
-    let eff = open(db)?.efficiency().map_err(internal)?;
-    Ok((eff.raw_valid_samples, eff.blob_bytes()))
+/// What one scan of the store yields: the stored-sample totals of the `Diagnostics` reply and the measured history
+/// profile of the `Settings` reply. Both come from one read ([`StoreView::totals`]: one walk of the chunk table,
+/// the largest of the store), where each reply read the store for itself, three walks per round (P-F07 of the
+/// 0.2.4 audit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Scanned {
+    /// The stored samples.
+    pub samples: u64,
+    /// Their blob bytes.
+    pub bytes: u64,
+    /// The measured history profile ([`crate::settings_control::profile_of`]).
+    pub profile: MeasuredProfile,
 }
 
-/// The stored-sample totals of the `Diagnostics` reply (stored samples, blob bytes) and when they were read,
-/// shared by the connections; read again once [`STORED_TOTALS_MAX_AGE`] has passed. N4-F01-04 (BC-980, BC-1001):
+/// The store scan of the totals, as of the wall-clock time it is given.
+pub(crate) type Scan = fn(&Path, Timestamp) -> Result<Scanned, Refusal>;
+
+/// The totals of the store at `db` as of `wall` ([`StoreView::totals`]).
+pub(crate) fn scan_store(db: &Path, wall: Timestamp) -> Result<Scanned, Refusal> {
+    let totals = open(db)?.totals(wall).map_err(internal)?;
+    Ok(Scanned {
+        samples: totals.efficiency.raw_valid_samples,
+        bytes: totals.efficiency.blob_bytes(),
+        profile: crate::settings_control::profile_of(&totals),
+    })
+}
+
+/// The totals of one store scan ([`Scanned`]: the stored samples and blob bytes of the `Diagnostics` reply and the
+/// measured profile of the `Settings` reply) and when they were read, shared by the connections and by both
+/// replies; read again once [`STORED_TOTALS_MAX_AGE`] has passed. N4-F01-04 (BC-980, BC-1001):
 /// the scan runs on a below-normal thread of its own (`perfy-totals-scan`, as the Advice worker), one at a time,
 /// started by a request that finds the totals stale when a scan is due (at once, or [`TOTALS_RETRY`] after one that
 /// stored none); a request never scans, and answers at once with the last totals. While no totals were ever stored
@@ -126,6 +147,10 @@ pub(crate) fn scan_store(db: &Path) -> Result<(u64, u64), Refusal> {
 /// failure of a run is logged) or panicked stores no totals, only its start. The service stop interrupts the scan
 /// and starts no other ([`StoredTotals::stop_within`], N4-F01R-02). The state lock is held only to read or update
 /// the state, never during a scan.
+///
+/// A `Settings` request that finds the totals stale waits for the scan that is due or in progress, at most the
+/// query time-out ([`StoredTotals::profile`]), as it waited for its own read on the query pool before; it then
+/// carries the last profile read, however old (unknown values before the first).
 pub struct StoredTotals {
     shared: Arc<Shared>,
     /// The scan's bound, [`TOTALS_SCAN_MAX`] (the tests pass their own), and the scan (test seam: one that runs
@@ -137,6 +162,20 @@ pub struct StoredTotals {
     first_wait: Duration,
     /// The service log, for a failed scan.
     log: Arc<perfy_model::log::Logger>,
+    /// The clock that dates a scan (the history profile counts the 30 days before it): the store's clock once the
+    /// host connected its store ([`StoredTotals::set_clock`]; a replay's clock in a replaying console host), UTC
+    /// now before that, as `Context::now`.
+    clock: Mutex<Option<Arc<dyn Clock>>>,
+}
+
+/// What a request waits for when the totals are not fresh.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitFor {
+    /// Nothing once totals exist (`Diagnostics`: the last totals at once); before the first totals, the scan in
+    /// progress.
+    First,
+    /// The scan that is due or in progress (`Settings`).
+    Fresh,
 }
 
 /// What the requests and the scan thread share.
@@ -149,7 +188,7 @@ struct Shared {
 
 #[derive(Default)]
 struct TotalsState {
-    last: Option<(Instant, u64, u64)>,
+    last: Option<(Instant, Scanned)>,
     /// When the last scan started (the request's time), and the scans since then that stored no totals.
     attempted: Option<Instant>,
     failed: u32,
@@ -197,10 +236,11 @@ impl std::fmt::Debug for StoredTotals {
 /// time. `interrupt` is the scan's scope, which the service stop interrupts too (N4-F01R-02).
 fn bounded_scan(
     db: &Path,
+    wall: Timestamp,
     limit: Duration,
     scan: Scan,
     interrupt: &Arc<perfy_store::interrupt::Interrupt>,
-) -> Option<Result<(u64, u64), Refusal>> {
+) -> Option<Result<Scanned, Refusal>> {
     use std::sync::mpsc::{RecvTimeoutError, channel};
     if interrupt.is_interrupted() {
         return None;
@@ -227,12 +267,12 @@ fn bounded_scan(
         });
     let out = match watchdog {
         Ok(watchdog) => {
-            let out = perfy_store::interrupt::scope(interrupt, || scan(db));
+            let out = perfy_store::interrupt::scope(interrupt, || scan(db, wall));
             drop(done);
             let _ = watchdog.join();
             out
         }
-        Err(_) => perfy_store::interrupt::scope(interrupt, || scan(db)),
+        Err(_) => perfy_store::interrupt::scope(interrupt, || scan(db, wall)),
     };
     match out {
         // A scan that ended with an error after the bound passed was cut short; one that finished keeps its totals.
@@ -250,7 +290,23 @@ impl StoredTotals {
             scanner: scan_store,
             first_wait: FIRST_SCAN_WAIT,
             log,
+            clock: Mutex::new(None),
         }
+    }
+
+    /// The clock that dates the scans from now on: the store's, when the host connects it.
+    pub fn set_clock(&self, clock: Arc<dyn Clock>) {
+        *self.clock.lock().unwrap_or_else(PoisonError::into_inner) = Some(clock);
+    }
+
+    /// "Now" for a scan: the store's clock, else UTC now.
+    fn wall(&self) -> Timestamp {
+        let clock = self
+            .clock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        clock.map_or_else(crate::format::utc_now, |c| c.now_utc())
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, TotalsState> {
@@ -273,12 +329,29 @@ impl StoredTotals {
         now: Instant,
         wait: Duration,
     ) -> Result<(u64, u64), Refusal> {
+        Ok(self
+            .read(db, now, wait, WaitFor::First)
+            .map_or((0, 0), |s| (s.samples, s.bytes)))
+    }
+
+    /// The measured history profile for a `Settings` reply: the one of the totals as of at most
+    /// [`STORED_TOTALS_MAX_AGE`] before `now`; else the one of the scan that is due (started here) or in progress,
+    /// waited for at most `wait` (the query time-out, as the reply waited for its own read on the query pool
+    /// before); else the last one read, however old; `None` before the first. One scan serves this reply and
+    /// `Diagnostics`, so a round of both walks the chunk table once.
+    pub fn profile(&self, db: &Path, now: Instant, wait: Duration) -> Option<MeasuredProfile> {
+        self.read(db, now, wait, WaitFor::Fresh).map(|s| s.profile)
+    }
+
+    /// The totals for a request at `now`: the fresh ones; else a scan is started when one is due, the request
+    /// waits as `wait_for` says, at most `wait`, and gets the last totals stored.
+    fn read(&self, db: &Path, now: Instant, wait: Duration, wait_for: WaitFor) -> Option<Scanned> {
         let mut st = self.state();
         let fresh = st
             .last
-            .filter(|(at, _, _)| now.saturating_duration_since(*at) < STORED_TOTALS_MAX_AGE);
-        if let Some((_, samples, bytes)) = fresh {
-            return Ok((samples, bytes));
+            .filter(|(at, _)| now.saturating_duration_since(*at) < STORED_TOTALS_MAX_AGE);
+        if let Some((_, scanned)) = fresh {
+            return Some(scanned);
         }
         // N4-F01-04: after a scan that stored nothing, the next one waits; the first scan is always due.
         let retry = 1u32
@@ -293,8 +366,8 @@ impl StoredTotals {
             st.running = st.interrupt.is_some();
             st.attempted = Some(now);
         }
-        if let Some((_, samples, bytes)) = st.last {
-            return Ok((samples, bytes));
+        if let (WaitFor::First, Some((_, scanned))) = (wait_for, st.last) {
+            return Some(scanned);
         }
         let deadline = Instant::now().checked_add(wait);
         while st.running {
@@ -317,9 +390,7 @@ impl StoredTotals {
                 st.waiting = st.waiting.saturating_sub(1);
             }
         }
-        Ok(st
-            .last
-            .map_or((0, 0), |(_, samples, bytes)| (samples, bytes)))
+        st.last.map(|(_, scanned)| scanned)
     }
 
     /// Starts the scan thread, which stores the totals as of `now`; its interrupt, `None` when it cannot start (the
@@ -331,6 +402,7 @@ impl StoredTotals {
     ) -> Option<Arc<perfy_store::interrupt::Interrupt>> {
         let (shared, log) = (Arc::clone(&self.shared), Arc::clone(&self.log));
         let (db, limit, scanner) = (db.to_path_buf(), self.limit, self.scanner);
+        let wall = self.wall();
         let interrupt = perfy_store::interrupt::Interrupt::new();
         let scope = Arc::clone(&interrupt);
         std::thread::Builder::new()
@@ -343,12 +415,12 @@ impl StoredTotals {
                 let _ = perfy_win::sched::below_normal_priority();
                 // AGENTS.md section 15: a panic ends this scan only.
                 let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    bounded_scan(&db, limit, scanner, &scope)
+                    bounded_scan(&db, wall, limit, scanner, &scope)
                 }));
                 let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                 let failure = match out {
-                    Ok(Some(Ok((samples, bytes)))) => {
-                        st.last = Some((now, samples, bytes));
+                    Ok(Some(Ok(scanned))) => {
+                        st.last = Some((now, scanned));
                         st.failed = 0;
                         st.failure_logged = false;
                         None

@@ -59,7 +59,7 @@ use perfy_wire::ui::ErrorCode;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A refused request: the error code and its detail.
 pub type Refusal = (ErrorCode, String);
@@ -73,8 +73,6 @@ pub const FLUSH_WAIT: Duration = Duration::from_millis(1_200);
 /// How long a history size change waits for the writer thread to take the new policy (it may be in its daily
 /// job: the command stays queued and is taken later; the settings file holds the change meanwhile).
 pub const SET_POLICY_WAIT: Duration = Duration::from_secs(2);
-/// How long a measured history profile is reused before it is read again.
-pub const PROFILE_MAX_AGE: Duration = Duration::from_secs(600);
 
 /// SIDs that never change the settings, even when configured as readers: SYSTEM, LocalService, NetworkService and
 /// Administrators (ipc.md §6.2), the collector service's own account `NT SERVICE\Perfy`, and [`COLLECTOR_SID`],
@@ -237,8 +235,6 @@ pub struct Control {
     state: Mutex<State>,
     /// What the writer's full queue refused, retried by [`Control::retry_pending`] (S6-M1).
     pending: Mutex<Pending>,
-    profile: Mutex<Option<(Instant, MeasuredProfile)>>,
-    reading_profile: AtomicBool,
 }
 
 /// The store requests a full writer queue refused: the change events in their order (S6-INFO I1: a lost stop or
@@ -309,16 +305,13 @@ pub fn reply_of(
     }
 }
 
-/// The measured history profile of the store at `db` as of `now` (`perfy_store::stats::history_profile`), with the
-/// UTC days it is measured over (the most days of the raw, minute and hour tiers).
-pub fn read_profile(db: &Path, now: Timestamp) -> Result<MeasuredProfile, Refusal> {
-    let view = perfy_store::view::StoreView::open(db)
-        .map_err(|e| crate::ipc::handlers::unavailable(db, e))?;
-    let internal = |e: perfy_store::view::ViewError| (ErrorCode::Internal, e.to_string());
-    let p = view.history_profile(now).map_err(internal)?;
-    let e = view.efficiency().map_err(internal)?;
+/// The measured history profile of one totals read of the store (`perfy_store::stats::totals`), with the UTC days
+/// it is measured over (the most days of the raw, minute and hour tiers). The read is the totals scan that the
+/// `Diagnostics` reply shares (`ipc::handlers::StoredTotals`).
+pub fn profile_of(totals: &perfy_store::stats::Totals) -> MeasuredProfile {
+    let (p, e) = (&totals.history, &totals.efficiency);
     let days = e.raw_ticks.days.max(e.l1.days).max(e.l2.days);
-    Ok(MeasuredProfile {
+    MeasuredProfile {
         raw_bytes_per_day: wire::bytes_per_day(p.raw_bytes_per_day),
         minute_bytes_per_day: wire::bytes_per_day(p.minute_bytes_per_day),
         hour_bytes_per_day: wire::bytes_per_day(p.hour_bytes_per_day),
@@ -326,22 +319,6 @@ pub fn read_profile(db: &Path, now: Timestamp) -> Result<MeasuredProfile, Refusa
         overhead_permille: wire::ratio_permille(p.overhead_ratio),
         recording_permille: wire::share_permille(p.recording_share),
         observed_days: u32::try_from(days).unwrap_or(u32::MAX),
-    })
-}
-
-/// A profile read in flight ([`Control::begin_profile_read`]): ends when dropped, whether the read ran or not.
-pub struct ProfileRead(Arc<Control>);
-
-impl ProfileRead {
-    /// Keeps the profile read for the next replies.
-    pub fn done(&self, profile: MeasuredProfile) {
-        *lock(&self.0.profile) = Some((Instant::now(), profile));
-    }
-}
-
-impl Drop for ProfileRead {
-    fn drop(&mut self) {
-        self.0.reading_profile.store(false, Ordering::Release);
     }
 }
 
@@ -377,8 +354,6 @@ impl Control {
                 kept_after_rejection: loaded.kept_after_rejection,
             }),
             pending: Mutex::new(Pending::default()),
-            profile: Mutex::new(None),
-            reading_profile: AtomicBool::new(false),
         }
     }
 
@@ -399,24 +374,6 @@ impl Control {
         let now = self.clock.now_utc();
         let st = lock(&self.state);
         reply_of(&st.settings, st.error.as_deref(), now, profile)
-    }
-
-    /// The last profile read, if it is at most [`PROFILE_MAX_AGE`] old.
-    pub fn fresh_profile(&self) -> Option<MeasuredProfile> {
-        let last = *lock(&self.profile);
-        last.filter(|(at, _)| at.elapsed() <= PROFILE_MAX_AGE)
-            .map(|(_, p)| p)
-    }
-
-    /// The last profile read, however old.
-    pub fn last_profile(&self) -> Option<MeasuredProfile> {
-        let last = *lock(&self.profile);
-        last.map(|(_, p)| p)
-    }
-
-    /// Starts a profile read, unless one is in flight: the read keeps its result with [`ProfileRead::done`].
-    pub fn begin_profile_read(self: &Arc<Self>) -> Option<ProfileRead> {
-        (!self.reading_profile.swap(true, Ordering::AcqRel)).then(|| ProfileRead(Arc::clone(self)))
     }
 
     /// `[vendors] presentmon` changed (a reload): frame timing follows it while recording is on.

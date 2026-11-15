@@ -6,9 +6,11 @@
 //! settings (`Unavailable` while it starts); the caller's quota of changes ([`super::CHANGES_PER_MINUTE`],
 //! [`super::CHANGES_PER_DAY`]; `QuotaExceeded`). Every answer is the `Settings` reply, the state after the change.
 //!
-//! The reply's measured profile is read on the query pool as one of the caller's costly store reads, at most every
-//! [`crate::settings_control::PROFILE_MAX_AGE`] and one read at a time; a read that fails, times out or is refused
-//! leaves the last profile read (unknown values before the first), so a large store never delays or fails a change.
+//! The reply's measured profile comes from the store scan that the `Diagnostics` totals share
+//! ([`super::handlers::StoredTotals`]): one scan at a time on a thread of its own, at most every
+//! [`super::handlers::STORED_TOTALS_MAX_AGE`]; a reply waits for a scan that is due or in progress at most the
+//! query time-out. A scan that fails or is cut short leaves the last profile read (unknown values before the
+//! first), so a large store never delays or fails a change.
 
 use super::handlers::Refusal;
 use super::{Context, NoteLimit};
@@ -27,23 +29,17 @@ fn control(ctx: &Context) -> Result<Arc<Control>, Refusal> {
     })
 }
 
-/// The measured profile for a reply: the last one read when it is recent enough, else one read now on the query
-/// pool (waiting at most the query timeout), else the last one read, else unknown values.
-fn profile(ctx: &Arc<Context>, sid: &str, control: &Arc<Control>) -> MeasuredProfile {
-    if let Some(p) = control.fresh_profile() {
-        return p;
-    }
-    if let Some(read) = control.begin_profile_read() {
-        let (db, now) = (ctx.db_path.clone(), ctx.now());
-        // The read keeps its result even after the request stopped waiting for it; `read` ends when the job
-        // ends or is refused.
-        let _ = super::session::on_pool_capped(ctx, sid, move || {
-            let p = settings_control::read_profile(&db, now)?;
-            read.done(p);
-            Ok(Reply::Ack)
-        });
-    }
-    control.last_profile().unwrap_or_default()
+/// The measured profile for a reply: the one of the shared totals when they are recent enough, else the one of
+/// the scan this request starts or finds in progress (waiting at most the query time-out), else the last one
+/// read, else unknown values.
+fn profile(ctx: &Context) -> MeasuredProfile {
+    ctx.stored_totals
+        .profile(
+            &ctx.db_path,
+            std::time::Instant::now(),
+            ctx.limits.query_timeout,
+        )
+        .unwrap_or_default()
 }
 
 /// `HistorySpan` (v8, item 219): the oldest row of each retention tier, read on the query pool as one of the caller's
@@ -67,9 +63,9 @@ pub fn history_span(ctx: &Arc<Context>, sid: &str) -> Result<Reply, Refusal> {
 }
 
 /// `Settings`.
-pub fn settings(ctx: &Arc<Context>, sid: &str) -> Result<Reply, Refusal> {
+pub fn settings(ctx: &Arc<Context>) -> Result<Reply, Refusal> {
     let control = control(ctx)?;
-    let profile = profile(ctx, sid, &control);
+    let profile = profile(ctx);
     Ok(Reply::Settings(Box::new(control.reply(profile))))
 }
 
@@ -109,7 +105,7 @@ fn change(
         }
     }
     apply(&control)?;
-    let profile = profile(ctx, sid, &control);
+    let profile = profile(ctx);
     Ok(Reply::Settings(Box::new(control.reply(profile))))
 }
 

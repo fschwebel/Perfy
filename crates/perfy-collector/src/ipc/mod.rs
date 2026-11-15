@@ -783,6 +783,7 @@ impl IpcServer {
 
     /// Connects `Annotate` and `Mark` to the writer thread (until then they are answered `Unavailable`).
     pub fn set_store(&self, link: StoreLink) {
+        self.ctx.stored_totals.set_clock(Arc::clone(&link.clock));
         *lock(&self.ctx.store) = Some(link);
     }
 
