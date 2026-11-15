@@ -338,7 +338,7 @@ pub fn render(input: &ReportInput<'_>) -> String {
         if act.len() == 1 { "item" } else { "items" },
         if alerts == 1 { "alert" } else { "alerts" },
         if ids.is_empty() {
-            String::new()
+            ".".to_owned()
         } else {
             format!(": {}.", ids.join(", "))
         },

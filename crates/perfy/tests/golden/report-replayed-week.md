@@ -1,6 +1,6 @@
 # Perfy report
 
-Summary: 1 item to act on (0 alerts): BUILD.cpu. First: BUILD.cpu All-core CPU-bound builds. Workloads with data: BUILD (evidence minimum met), AI (early signals).
+Summary: 0 items to act on (0 alerts). Workloads with data: BUILD (evidence minimum met), AI (early signals).
 
 As of: 2026-10-11 (data window 2026-09-11T12:00:00Z to 2026-10-11T12:00:00Z UTC)
 
@@ -13,18 +13,7 @@ As of: 2026-10-11 (data window 2026-09-11T12:00:00Z to 2026-10-11T12:00:00Z UTC)
 
 ## To act on
 
-### BUILD.cpu All-core CPU-bound builds (Compiling)
-
-- State: advised \(cost free, confidence high, score 0.972\)
-- Finding: All CPU cores were busy and limited compiling in 99 % of 50 min of compiling over 5 days: the build used the whole processor, as a parallel build is designed to. Perfy is confident: the readings behind this were clear.
-- Free fixes:
-  1. Use a compiler cache \(sccache, ccache or buildcache\) for repeated builds: cl.exe ran without one.
-- Evidence:
-  - telemetry label.role.cpu\_all: all cores limited 99 % of compiling time
-  - telemetry workload\_session.top: compilers among the busiest programs, without a compiler cache: cl.exe
-  - telemetry data period: 50 min of compiling in 10 sessions on 5 days, 2026-10-04 to 2026-10-08
-- Missing inputs:
-  - fact: CPU line-up for this CPU
+Nothing to act on.
 
 ## For information
 
@@ -48,12 +37,34 @@ As of: 2026-10-11 (data window 2026-09-11T12:00:00Z to 2026-10-11T12:00:00Z UTC)
 - Free fixes:
   1. Use a smaller quantisation or a shorter context so that the model fits in VRAM.
 - Evidence:
+  - cause: llama-server.exe 98 % of CPU time, other 2.1 %; Local AI 100 %
+  - when: 3 times on 3 days, 6 min in all; longest 2 min on 2026-10-05 14:00 UTC, 2 min on 2026-10-07 14:00, 2 min on 2026-10-09 14:00
   - telemetry label.role.mem\_bw: memory speed limited 100 % of local AI time \(inferred\)
+  - telemetry recurrence: system memory speed limited the model for 5 min or more on 0 days; advice needs 3 days
   - telemetry data period: 6 min of local AI use in 3 sessions on 3 days, 2026-10-05 to 2026-10-09
 - Notes:
   - The Memory profile check has no conclusion yet; check it first.
   - Purchase advice waits for the evidence minimum.
   - Early signal from 6 min of local AI use in 3 sessions on 3 days, 2026-10-05 to 2026-10-09: shown as information until the evidence minimum \(≥ 3 sessions and ≥ 1 h\) is met.
+
+### BUILD.cpu All-core CPU-bound builds (Compiling)
+
+- State: early signal \(cost free, confidence low, score 0.483\)
+- Finding: All CPU cores were busy and limited compiling in 99 % of 50 min of compiling over 5 days: the build used the whole processor, as a parallel build is designed to. Perfy is not sure yet: there is too little data for advice so far.
+- Free fixes:
+  1. Use a compiler cache \(sccache, ccache or buildcache\) for repeated builds: cl.exe ran without one.
+- Evidence:
+  - cause: cl.exe 19 % of CPU time, MsMpEng.exe 7.8 %, other 73 %; Compiling 100 %
+  - when: 10 times on 5 days, 50 min in all; longest 5 min on 2026-10-04 10:00 UTC, 5 min on 2026-10-04 12:00, 5 min on 2026-10-05 10:00
+  - telemetry label.role.cpu\_all: all cores limited 99 % of compiling time
+  - telemetry workload\_session.top: compilers among the busiest programs, without a compiler cache: cl.exe
+  - telemetry recurrence: every core limited compiling for 10 min or more on 0 days; advice needs 3 days
+  - telemetry data period: 50 min of compiling in 10 sessions on 5 days, 2026-10-04 to 2026-10-08
+- Missing inputs:
+  - fact: CPU line-up for this CPU
+- Notes:
+  - Not advised yet: every core limited compiling for 10 min or more on 0 days; advice needs 3 days. A single evening or burst is not a pattern.
+  - Early signal from 50 min of compiling in 10 sessions on 5 days, 2026-10-04 to 2026-10-08: shown as information until it recurs.
 
 ## All good
 
