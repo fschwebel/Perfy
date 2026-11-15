@@ -773,6 +773,147 @@ fn gaps_are_sent_with_their_stored_cause() {
     );
 }
 
+/// Records an inventory snapshot taken at `secs` with `items` in the store at `db`.
+fn record_inventory(db: &std::path::Path, secs: i64, items: &[(&str, &str)]) {
+    let mut conn = open(db, Access::ReadWrite).expect("open");
+    let snapshot = perfy_model::inventory::Snapshot::new(
+        Timestamp::from_secs(secs),
+        items
+            .iter()
+            .map(|(k, v)| perfy_model::inventory::Item::new(k, v).expect("item"))
+            .collect(),
+    )
+    .expect("snapshot");
+    perfy_store::inventory::record(&mut conn, &snapshot).expect("record");
+}
+
+/// Makes the newest inventory row of the store at `db` undecodable in place: the store's inventory identity (row
+/// count, last time) stays, so a reply built again is the older snapshot, and a kept reply is the newest one.
+fn spoil_the_latest_inventory_row(db: &std::path::Path) {
+    let conn = open(db, Access::ReadWrite).expect("open");
+    let changed = conn
+        .execute(
+            "UPDATE inventory_snapshot SET data = x'ff' \
+             WHERE id = (SELECT max(id) FROM inventory_snapshot)",
+            [],
+        )
+        .expect("update");
+    assert_eq!(changed, 1, "one row spoiled");
+}
+
+/// Item 258, P-F12 (recommendation 16): the `Inventory` reply is built once for the snapshots the store holds and
+/// kept: a second request reads no snapshot row (here the newest row no longer decodes, and the reply is still
+/// the first one, where a reply built again is the older snapshot), and a new snapshot is served at the next
+/// request. Before, every request of the window's 5 s refresh fetched the 16 newest rows and decoded the latest.
+#[test]
+fn the_inventory_reply_is_kept_until_the_store_holds_another_snapshot() {
+    let dir = TestDir::new("ipc-inventory-kept");
+    let db = dir.join("perfy.db");
+    record_inventory(&db, 100, &[("gpu.0.name", "Old name")]);
+    record_inventory(&db, 200, &[("gpu.0.name", "AMD Radeon RX 9070")]);
+    let names = last_names::LastNames::default();
+    let kept = handlers::KeptInventory::default();
+    let first = handlers::inventory(&db, &names, &kept);
+    spoil_the_latest_inventory_row(&db);
+    let again = handlers::inventory(&db, &names, &kept);
+    let built_again = handlers::inventory(&db, &names, &handlers::KeptInventory::default());
+    record_inventory(&db, 300, &[("gpu.0.name", "Third name")]);
+    let newer = handlers::inventory(&db, &names, &kept);
+    let secs =
+        |reply: &Option<perfy_wire::ui::InventorySnapshot>| reply.as_ref().map(|s| s.taken_at);
+    assert_eq!(
+        (
+            secs(&first),
+            again == first,
+            secs(&built_again),
+            secs(&newer)
+        ),
+        (
+            Some(Timestamp::from_secs(200)),
+            true,
+            Some(Timestamp::from_secs(100)),
+            Some(Timestamp::from_secs(300))
+        )
+    );
+}
+
+/// Item 258: a reply whose last-known names are not final (their read was cut short: used, and read again after
+/// its back-off) is not kept, so the names of a later read reach the window. Here the second request builds its
+/// reply again (the newest row no longer decodes: it is the older snapshot).
+#[test]
+fn an_inventory_reply_whose_last_names_are_not_final_is_not_kept() {
+    let dir = TestDir::new("ipc-inventory-not-final");
+    let db = dir.join("perfy.db");
+    record_inventory(&db, 100, &[("gpu.0.name", "Old name")]);
+    record_inventory(&db, 200, &[("gpu.0.name", "AMD Radeon RX 9070")]);
+    let names = last_names::LastNames::default();
+    let latest = StoreView::open(&db)
+        .expect("view")
+        .latest_inventory()
+        .expect("read")
+        .expect("a snapshot");
+    let cut = names.items(&latest, std::time::Instant::now(), || {
+        Ok(perfy_store::last_names::LastNames {
+            names: Vec::new(),
+            cut: true,
+        })
+    });
+    let kept = handlers::KeptInventory::default();
+    let first = handlers::inventory(&db, &names, &kept).map(|s| s.taken_at);
+    spoil_the_latest_inventory_row(&db);
+    let second = handlers::inventory(&db, &names, &kept).map(|s| s.taken_at);
+    assert_eq!(
+        (cut.len(), first, second),
+        (
+            0,
+            Some(Timestamp::from_secs(200)),
+            Some(Timestamp::from_secs(100))
+        )
+    );
+}
+
+/// The cost of one `Inventory` reply (item 258): 24 snapshots of 300 items, the reply kept against built again.
+#[test]
+fn slow_bench_inventory_reply() {
+    let dir = TestDir::new("ipc-inventory-bench");
+    let db = dir.join("perfy.db");
+    for n in 0..24_i64 {
+        let items: Vec<(String, String)> = (0..300)
+            .map(|i| {
+                (
+                    format!("dev.{i}.name"),
+                    format!("Device number {i} of snapshot {n}, with a model name"),
+                )
+            })
+            .collect();
+        let borrowed: Vec<(&str, &str)> = items
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        record_inventory(&db, 1_000 + n, &borrowed);
+    }
+    let names = last_names::LastNames::default();
+    let median = |reply: &dyn Fn() -> Option<perfy_wire::ui::InventorySnapshot>| {
+        let mut times: Vec<Duration> = (0..200)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                let items = reply().map_or(0, |s| s.items.len());
+                assert_eq!(items, 300);
+                started.elapsed()
+            })
+            .collect();
+        times.sort();
+        times[times.len() / 2].as_secs_f64() * 1e3
+    };
+    let kept = handlers::KeptInventory::default();
+    let with_kept = median(&|| handlers::inventory(&db, &names, &kept));
+    let built = median(&|| handlers::inventory(&db, &names, &handlers::KeptInventory::default()));
+    println!(
+        "BENCH inventory reply (24 snapshots of 300 items, median of 200): kept {with_kept:.3} ms, \
+         built again {built:.3} ms"
+    );
+}
+
 /// UIR-23: `Inventory` serves the last stored snapshot (none before the first one, or without a store).
 #[test]
 fn os_inventory_serves_the_last_stored_snapshot() {

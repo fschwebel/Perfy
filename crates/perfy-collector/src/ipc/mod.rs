@@ -300,6 +300,8 @@ pub struct Context {
     pub stored_totals: Arc<handlers::StoredTotals>,
     /// The last-known device names of the `Inventory` reply, kept per latest snapshot (LE-11).
     pub last_names: Arc<last_names::LastNames>,
+    /// The `Inventory` reply kept until the store holds another snapshot (item 258).
+    pub kept_inventory: Arc<handlers::KeptInventory>,
     /// The last Advice evaluation, for `AdviceStatus` (ADVICE-BG).
     pub advice: Arc<advice_bg::Evaluations>,
     /// The background Advice worker; `None` when its thread did not start (`Advice` is then evaluated on the
@@ -692,6 +694,7 @@ impl IpcServer {
             jobs: Mutex::new(HashMap::new()),
             stored_totals,
             last_names: Arc::default(),
+            kept_inventory: Arc::default(),
             advice: Arc::default(),
             worker: std::sync::OnceLock::new(),
             refresh: std::sync::OnceLock::new(),

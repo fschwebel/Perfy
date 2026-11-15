@@ -364,8 +364,9 @@ fn handle(
         }
         Request::Inventory => {
             let (db, names) = (ctx.db_path.clone(), Arc::clone(&ctx.last_names));
+            let kept = Arc::clone(&ctx.kept_inventory);
             on_pool(ctx, move || {
-                Ok(Reply::Inventory(handlers::inventory(&db, &names)))
+                Ok(Reply::Inventory(handlers::inventory(&db, &names, &kept)))
             })
         }
         Request::Annotate(a) => handlers::annotate(ctx, sid, &a).map(|()| Reply::Ack),

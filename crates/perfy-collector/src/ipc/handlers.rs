@@ -576,14 +576,58 @@ pub fn diagnostics(
     })
 }
 
+/// The identity of the store's inventory as a kept reply needs it ([`StoreView::inventory_summary`]): the number of
+/// stored snapshots and the time of the last one. A snapshot row is written once and never changed, so two reads
+/// with the same identity found the same rows.
+type InventoryOf = (u64, Option<Timestamp>);
+
+/// The `Inventory` reply kept for the snapshots the store holds (item 258, P-F12 of the 0.2.4 audit). The window
+/// asks for the inventory every 5 s; each reply fetched the 16 newest snapshot rows, decoded the latest and built
+/// its items again, while a snapshot is stored only when the hardware or a driver changes. A request now reads the
+/// store's inventory identity (one aggregate row) in its view and answers with the kept reply while the identity is
+/// the one that reply was built for. A reply whose last-known names are not final (their read was cut short or
+/// failed, [`super::last_names`]) is not kept: the next request builds it again, as before.
+///
+/// BOUND: one reply, at most [`MAX_INVENTORY_ITEMS`] items of a key and at most 1024 bytes of value each.
+#[derive(Debug, Default)]
+pub struct KeptInventory {
+    kept: Mutex<Option<(InventoryOf, InventorySnapshot)>>,
+}
+
+impl KeptInventory {
+    /// The reply kept for the inventory `of`.
+    fn get(&self, of: InventoryOf) -> Option<InventorySnapshot> {
+        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.as_ref()
+            .filter(|(kept_of, _)| *kept_of == of)
+            .map(|(_, reply)| reply.clone())
+    }
+
+    /// Keeps `reply` for the inventory `of`, in place of the reply kept before.
+    fn keep(&self, of: InventoryOf, reply: &InventorySnapshot) {
+        *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = Some((of, reply.clone()));
+    }
+}
+
 /// The `Inventory` reply (UIR-23): the last stored inventory snapshot, its keys and values as the store keeps them
 /// (keys of lower-case dotted words, values of at most 1024 bytes without control characters; clients escape
 /// them). `None` before the first snapshot, and also while the store cannot be read: the UI refreshes the inventory
 /// every few seconds and treats an error as a lost connection. After them come the last-known names of the devices
 /// the snapshot no longer lists (`gone.*`, [`super::last_names`], LE-11), kept per snapshot in `names`; a failed
-/// read of them leaves them out and never fails the reply.
-pub fn inventory(db: &Path, names: &super::last_names::LastNames) -> Option<InventorySnapshot> {
+/// read of them leaves them out and never fails the reply. The reply is kept in `kept` until the store holds
+/// another snapshot ([`KeptInventory`]).
+pub fn inventory(
+    db: &Path,
+    names: &super::last_names::LastNames,
+    kept: &KeptInventory,
+) -> Option<InventorySnapshot> {
     let view = StoreView::open(db).ok()?;
+    // The identity and the snapshot are read in the view's one snapshot of the database. An identity that cannot
+    // be read keeps nothing and uses nothing kept.
+    let of = view.inventory_summary().ok();
+    if let Some(reply) = of.and_then(|of| kept.get(of)) {
+        return Some(reply);
+    }
     let snapshot = view.latest_inventory().ok()??;
     let items: Vec<InventoryItem> = snapshot
         .items()
@@ -596,11 +640,15 @@ pub fn inventory(db: &Path, names: &super::last_names::LastNames) -> Option<Inve
         })
         .take(MAX_INVENTORY_ITEMS)
         .collect();
-    let gone = names.items_from(&view, &snapshot);
-    Some(InventorySnapshot {
+    let (gone, final_names) = names.items_from(&view, &snapshot);
+    let reply = InventorySnapshot {
         taken_at: snapshot.taken_at,
         items: super::last_names::with_gone(items, gone),
-    })
+    };
+    if let (Some(of), true) = (of, final_names) {
+        kept.keep(of, &reply);
+    }
+    Some(reply)
 }
 
 /// The `Health` reply (UIR-34, SG4-F07, M10.9): the page counts of a fresh view (`None` when the store cannot be

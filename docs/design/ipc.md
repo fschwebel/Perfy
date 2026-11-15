@@ -469,7 +469,10 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
 - Requests are answered one at a time per connection, so `Cancel` always finds its request answered and returns
   `Ack`. `Inventory` returns the last stored snapshot, read on the query pool (since track W; before, no snapshot),
   and none before the first snapshot or while the store cannot be read: the UI refreshes it every 5 s and an error
-  would cost it the connection. Its keys include `gpu.N.name` (the D3DKMT adapter string) and `net.N.entity` with
+  would cost it the connection. The reply is built once for the snapshots the store holds and kept (item 258): a
+  request reads the store's inventory identity (the number of snapshots and the time of the last one) and answers
+  with the kept reply while that identity is the one it was built for, without reading a snapshot row; a reply
+  whose last-known names are not final is not kept. Its keys include `gpu.N.name` (the D3DKMT adapter string) and `net.N.entity` with
   `net.N.alias` (the interface alias, user text, escaped) for UIR-23. After the snapshot's items come the last-known
   names of the GPUs and network adapters it no longer lists (LE-11, DEC-173; [storage.md](storage.md) §4, read at
   most 250 ms and kept per latest snapshot by `ipc::last_names`; a read cut at 250 ms is used but not final, and it

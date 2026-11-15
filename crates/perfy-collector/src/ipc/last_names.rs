@@ -82,27 +82,39 @@ impl LastNames {
     /// a read failed or was cut less than [`RETRY_AFTER`] ago (then the items kept for it, if any), read with `read`.
     /// A complete read is kept as final; a cut one is kept and used, and read again after [`RETRY_AFTER`] (the larger
     /// of two cut reads is kept); a failed one keeps what was kept and waits [`RETRY_AFTER`].
+    #[cfg(test)]
     pub fn items(
         &self,
         latest: &Snapshot,
         now: Instant,
         read: impl FnOnce() -> Result<perfy_store::last_names::LastNames, ViewError>,
     ) -> Vec<InventoryItem> {
+        self.items_and_final(latest, now, read).0
+    }
+
+    /// [`LastNames::items`] with whether the items are final for `latest` (they come from a complete read), told
+    /// in the same step, so that a caller that keeps what it builds from them keeps final items only.
+    pub fn items_and_final(
+        &self,
+        latest: &Snapshot,
+        now: Instant,
+        read: impl FnOnce() -> Result<perfy_store::last_names::LastNames, ViewError>,
+    ) -> (Vec<InventoryItem>, bool) {
         let of = Self::of(latest);
         {
             let state = self.lock();
             if let Some(k) = state.kept.as_ref().filter(|k| k.of == of && k.complete) {
-                return k.items.clone();
+                return (k.items.clone(), true);
             }
             if state.retry_at.is_some_and(|t| now < t) {
-                return state.items_of(of);
+                return (state.items_of(of), false);
             }
         }
         let retry_at = now.checked_add(RETRY_AFTER);
         let Ok(read) = read() else {
             let mut state = self.lock();
             state.retry_at = retry_at;
-            return state.items_of(of);
+            return (state.items_of(of), false);
         };
         let items = gone_items(&read.names);
         let mut state = self.lock();
@@ -118,13 +130,13 @@ impl LastNames {
             complete: !read.cut,
         });
         state.retry_at = if read.cut { retry_at } else { None };
-        items
+        (items, !read.cut)
     }
 
-    /// [`LastNames::items`] read from `view` within [`READ_MAX`].
-    pub fn items_from(&self, view: &StoreView, latest: &Snapshot) -> Vec<InventoryItem> {
+    /// [`LastNames::items_and_final`] read from `view` within [`READ_MAX`].
+    pub fn items_from(&self, view: &StoreView, latest: &Snapshot) -> (Vec<InventoryItem>, bool) {
         let now = Instant::now();
-        self.items(latest, now, || {
+        self.items_and_final(latest, now, || {
             view.last_names(latest, now.checked_add(READ_MAX).unwrap_or(now))
         })
     }
