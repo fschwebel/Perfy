@@ -1,0 +1,380 @@
+//! A compact row of the Advice page (DEC-210, ui.md §3.7): the state marker, the title, a one-line finding and the
+//! cost, each line cut with an ellipsis to the row's width (the whole text in the hover text and the accessible
+//! value), so that a row's height never depends on its texts. The row is one button that opens and closes it; its
+//! texts are drawn after the button, so that their hover texts show over it.
+//!
+//! Accessible names: the button is named by the item's title (expanded or collapsed), the marker
+//! "<id> state", the finding "<id> finding", the cost and section "<id> cost", a third line "<id> <part>".
+
+use crate::ui::glossary;
+use crate::ui::look;
+use crate::ui::widgets;
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, FontId, Layout, Rect, Response, RichText, Sense, Ui,
+    UiBuilder, WidgetInfo, WidgetType,
+};
+use perfy_wire::advice::{ItemSeverity, ItemState};
+
+/// What a row shows.
+pub struct Row<'a> {
+    /// The item's id, escaped: the prefix of the accessible names.
+    pub id: &'a str,
+    pub title: &'a str,
+    pub state: ItemState,
+    pub severity: Option<ItemSeverity>,
+    /// The one-line finding.
+    pub finding: &'a str,
+    /// The cost and, when the list mixes sections, the section: "Gaming · free".
+    pub meta: &'a str,
+    /// A third line: its accessible part name and its text (an early signal's data period).
+    pub extra: Option<(&'a str, &'a str)>,
+}
+
+/// The status marker's shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Triangle,
+    Diamond,
+    HollowDiamond,
+    HollowCircle,
+    HollowSquare,
+    Disc,
+    Dash,
+}
+
+/// The shape of a state's marker (the state's name is its hover text and accessible value).
+fn shape(state: ItemState) -> Shape {
+    match state {
+        ItemState::Alert => Shape::Triangle,
+        ItemState::Advised => Shape::Diamond,
+        ItemState::EarlySignal => Shape::HollowDiamond,
+        ItemState::Watching => Shape::HollowCircle,
+        ItemState::InsufficientEvidence => Shape::HollowSquare,
+        ItemState::Ok => Shape::Disc,
+        ItemState::NotApplicable => Shape::Dash,
+    }
+}
+
+/// The colour of an item's state (BC-480, Y-12): the error colour for an alert and a critical item to act on, the
+/// warning colour for Advised and a critical early signal, green for Ok; an early signal (information, DEC-203)
+/// and Watching in the text colour (their hollow shapes tell them apart); the rest weak.
+pub fn state_colour(ui: &Ui, state: ItemState, severity: Option<ItemSeverity>) -> Color32 {
+    let critical = severity == Some(ItemSeverity::Critical);
+    match state {
+        ItemState::Alert => widgets::error_colour(ui),
+        ItemState::Advised if critical => widgets::error_colour(ui),
+        ItemState::Advised => widgets::warn_colour(ui),
+        ItemState::EarlySignal if critical => widgets::warn_colour(ui),
+        ItemState::Ok => widgets::ok_colour(ui),
+        ItemState::EarlySignal | ItemState::Watching => ui.visuals().text_color(),
+        _ => ui.visuals().weak_text_color(),
+    }
+}
+
+/// The marker's side, points.
+pub const MARKER: f32 = 12.0;
+
+/// Paints the marker of `state` centred in `rect` and adds its accessible node "<id> state" (the state's name as
+/// value and hover text).
+pub fn marker(ui: &mut Ui, rect: Rect, id: &str, state: ItemState, severity: Option<ItemSeverity>) {
+    let colour = state_colour(ui, state, severity);
+    let p = ui.painter();
+    let c = rect.center();
+    let stroke = egui::Stroke::new(1.5, colour);
+    let r = 5.0;
+    let diamond = || {
+        vec![
+            c + egui::vec2(0.0, -r),
+            c + egui::vec2(r, 0.0),
+            c + egui::vec2(0.0, r),
+            c + egui::vec2(-r, 0.0),
+        ]
+    };
+    match shape(state) {
+        Shape::Triangle => {
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    c + egui::vec2(0.0, -r),
+                    c + egui::vec2(r, r),
+                    c + egui::vec2(-r, r),
+                ],
+                colour,
+                egui::Stroke::NONE,
+            ));
+        }
+        Shape::Diamond => {
+            p.add(egui::Shape::convex_polygon(
+                diamond(),
+                colour,
+                egui::Stroke::NONE,
+            ));
+        }
+        Shape::HollowDiamond => {
+            p.add(egui::Shape::closed_line(diamond(), stroke));
+        }
+        Shape::HollowCircle => {
+            p.circle_stroke(c, r - 0.5, stroke);
+        }
+        Shape::HollowSquare => {
+            p.rect_stroke(
+                Rect::from_center_size(c, egui::vec2(2.0 * r - 1.0, 2.0 * r - 1.0)),
+                0.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        Shape::Disc => {
+            p.circle_filled(c, r - 0.5, colour);
+        }
+        Shape::Dash => {
+            p.line_segment([c - egui::vec2(r, 0.0), c + egui::vec2(r, 0.0)], stroke);
+        }
+    }
+    let word = glossary::advice_state(state);
+    let name = format!("{id} state");
+    let node = ui.interact(
+        rect,
+        ui.id()
+            .with(("advice-marker", id, rect.min.x as i32, rect.min.y as i32)),
+        Sense::hover(),
+    );
+    node.widget_info(|| {
+        let mut w = WidgetInfo::labeled(WidgetType::Other, true, &name);
+        w.current_text_value = Some(word.to_owned());
+        w
+    });
+    node.on_hover_text(word);
+}
+
+/// How [`place`] fits a text to its rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    /// One line from the left, cut with an ellipsis.
+    Cut,
+    /// One line from the right, cut with an ellipsis.
+    CutRight,
+    /// Wrapped to the rectangle's width, from its top.
+    Wrap,
+}
+
+/// Adds `text` in a child of `ui` over `rect`, fitted by `fit`, as a node named `name` (an unnamed label with
+/// `None`).
+fn place(ui: &mut Ui, rect: Rect, text: RichText, name: Option<&str>, fit: Fit) -> Response {
+    let layout = match fit {
+        Fit::Cut => Layout::left_to_right(Align::Center),
+        Fit::CutRight => Layout::right_to_left(Align::Center),
+        Fit::Wrap => Layout::top_down(Align::Min),
+    };
+    let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(layout));
+    child.style_mut().interaction.selectable_labels = false;
+    let value = text.text().to_owned();
+    let label = egui::Label::new(text);
+    let r = child.add(if fit == Fit::Wrap {
+        label.wrap()
+    } else {
+        label.truncate()
+    });
+    if let Some(name) = name {
+        r.widget_info(|| {
+            let mut info = WidgetInfo::labeled(WidgetType::Other, true, name);
+            info.current_text_value = Some(value.clone());
+            info
+        });
+    }
+    r
+}
+
+/// Draws `row` across the width of `ui`. `open`: `Some(open)` for a row that expands (a button with a chevron),
+/// `None` for a line that does not. A closed row has its finding on one line, cut to the width; an open row wraps
+/// it, so that the whole finding is read there. `salt` makes the button's id unique among the page's rows. Returns
+/// the button's response (a hover-only response for a row that does not expand).
+pub fn row(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    row: &Row<'_>,
+    open: Option<bool>,
+) -> Response {
+    let look = look::current(ui.ctx());
+    let s = *look.surfaces(ui.visuals().dark_mode);
+    let width = ui.available_width().max(0.0);
+    let sense = if open.is_some() {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let pad = egui::vec2(look.space.s, look.space.xs + 2.0);
+    let gap = look.space.s;
+    let body = ui.text_style_height(&egui::TextStyle::Body);
+    let wrap = open == Some(true);
+    let finding_w = (width - 2.0 * pad.x - MARKER - gap).max(1.0);
+    let finding_h = if wrap {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        ui.painter()
+            .layout(row.finding.to_owned(), font, s.weak, finding_w)
+            .size()
+            .y
+            .max(body)
+    } else {
+        body
+    };
+    let extra_h = if row.extra.is_some() { 2.0 + body } else { 0.0 };
+    let height = 2.0 * pad.y + body + 2.0 + finding_h + extra_h;
+    let (_, rect) = ui.allocate_space(egui::vec2(width, height));
+    let response = ui.interact(rect, ui.id().with(("advice-row", salt)), sense);
+    if let Some(open) = open {
+        let title = row.title.to_owned();
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &title));
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_expanded(open));
+    }
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let radius = CornerRadius::same(look.radius_small);
+    if open.is_some() && response.hovered() {
+        ui.painter().rect_filled(rect, radius, s.hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(1.5, s.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let inner = rect.shrink2(pad);
+    let first = Rect::from_min_size(inner.left_top(), egui::vec2(inner.width(), body));
+    let second = Rect::from_min_size(
+        egui::pos2(inner.left(), first.bottom() + 2.0),
+        egui::vec2(inner.width(), finding_h),
+    );
+    let third = Rect::from_min_size(
+        egui::pos2(inner.left(), second.bottom() + 2.0),
+        egui::vec2(inner.width(), body),
+    );
+    let marker_rect = Rect::from_min_size(first.left_top(), egui::vec2(MARKER, body));
+    marker(ui, marker_rect, row.id, row.state, row.severity);
+    let text_left = first.left() + MARKER + gap;
+    // The chevron at the right of an expanding row, the cost and section before it.
+    let mut right = first.right();
+    if let Some(open) = open {
+        let glyph = if open {
+            crate::ui::icons::CHEVRON_DOWN
+        } else {
+            crate::ui::icons::CHEVRON_RIGHT
+        };
+        let galley = ui.painter().layout_no_wrap(
+            glyph.to_string(),
+            FontId::new(look.scale.body, egui::FontFamily::Proportional),
+            s.weak,
+        );
+        let at = egui::pos2(
+            right - galley.size().x,
+            first.center().y - galley.size().y / 2.0,
+        );
+        right -= galley.size().x + gap;
+        ui.painter().galley(at, galley, s.weak);
+    }
+    let caption = FontId::new(look.scale.caption, egui::FontFamily::Proportional);
+    // The cost keeps at most half the line, the title the rest; drawn after the finding, so that a screen reader
+    // reads the title, the state, the finding, then the cost.
+    let meta_rect = (!row.meta.is_empty()).then(|| {
+        let meta_w = ui
+            .painter()
+            .layout_no_wrap(row.meta.to_owned(), caption.clone(), s.weak)
+            .size()
+            .x;
+        let room = (right - text_left) / 2.0;
+        Rect::from_min_max(
+            egui::pos2((right - meta_w.min(room)).max(text_left), first.top()),
+            egui::pos2(right, first.bottom()),
+        )
+    });
+    if let Some(r) = meta_rect {
+        right = r.left() - gap;
+    }
+    let title_rect = Rect::from_min_max(
+        egui::pos2(text_left, first.top()),
+        egui::pos2(right.max(text_left), first.bottom()),
+    );
+    place(
+        ui,
+        title_rect,
+        RichText::new(row.title)
+            .family(crate::ui::fonts::semibold_in(ui.ctx()))
+            .color(s.text),
+        None,
+        Fit::Cut,
+    );
+    let finding_rect =
+        Rect::from_min_max(egui::pos2(text_left, second.top()), second.right_bottom());
+    place(
+        ui,
+        finding_rect,
+        RichText::new(row.finding).color(s.weak),
+        Some(&format!("{} finding", row.id)),
+        if wrap { Fit::Wrap } else { Fit::Cut },
+    );
+    if let Some(r) = meta_rect {
+        place(
+            ui,
+            r,
+            RichText::new(row.meta).font(caption.clone()).color(s.weak),
+            Some(&format!("{} cost", row.id)),
+            Fit::CutRight,
+        );
+    }
+    if let Some((part, text)) = row.extra {
+        let extra_rect =
+            Rect::from_min_max(egui::pos2(text_left, third.top()), third.right_bottom());
+        place(
+            ui,
+            extra_rect,
+            RichText::new(text).font(caption).color(s.weak),
+            Some(&format!("{} {part}", row.id)),
+            Fit::Cut,
+        );
+    }
+    response
+}
+
+/// One line of a group ("All good", "Not enough data"): the state marker, then `text` cut to the width (the whole
+/// text in the hover text when cut), named "<id> <part>", with `hover`, when not empty, added to the hover text.
+pub fn line(
+    ui: &mut Ui,
+    id: &str,
+    part: &str,
+    state: ItemState,
+    severity: Option<ItemSeverity>,
+    text: &str,
+    hover: &str,
+) {
+    let look = look::current(ui.ctx());
+    let body = ui.text_style_height(&egui::TextStyle::Body);
+    let width = ui.available_width().max(0.0);
+    let (_, rect) = ui.allocate_space(egui::vec2(width, body + 4.0));
+    let inner = rect.shrink2(egui::vec2(look.space.s, 2.0));
+    let marker_rect = Rect::from_min_size(inner.left_top(), egui::vec2(MARKER, body));
+    marker(ui, marker_rect, id, state, severity);
+    let text_rect = Rect::from_min_max(
+        egui::pos2(marker_rect.right() + look.space.s, inner.top()),
+        inner.right_bottom(),
+    );
+    let r = place(
+        ui,
+        text_rect,
+        RichText::new(text),
+        Some(&format!("{id} {part}")),
+        Fit::Cut,
+    );
+    if !hover.is_empty() {
+        r.on_hover_text(hover);
+    }
+}
+
+/// The left indent of a row's expanded content, so that it lines up with the title.
+pub fn content_indent(ui: &Ui) -> f32 {
+    let look = look::current(ui.ctx());
+    look.space.s + MARKER + look.space.s
+}

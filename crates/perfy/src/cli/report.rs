@@ -3,9 +3,11 @@
 //! client chose.
 //!
 //! Layout: title, a summary, the as-of line, a header (generation time UTC, Perfy and classifier versions, data
-//! window, coverage, redaction state), the day-0 checks, one section per workload (evidence, limiter shares, the
-//! ranked items with ceilings, sources and as-of dates), the cross-workload items, the change events,
-//! annotations and runs of the window, and an appendix with the inputs read and the sensor coverage.
+//! window, coverage, redaction state), then the Advice page's groups (DEC-210, `pages::advice::groups`): "To act
+//! on" ranked, "For information" and "Early signals" in full, "All good" and "Not enough data" as short lists, the
+//! checks that do not apply to the PC left out; then each workload's evidence (sessions, time, limiter shares), the
+//! change events, annotations and runs of the window, and an appendix with the inputs read and the sensor coverage.
+//! An item's cause and episodes (DEC-206) are evidence lines, as the collector sends them.
 //!
 //! Every string from the collector is redacted (unless `--no-redact`) and then escaped as Markdown text
 //! (`perfy_model::sanitize::markdown`), so no link, image, HTML or emphasis comes from data. Numbers keep the
@@ -19,10 +21,11 @@
 
 use super::redact::{self, Redactor};
 use super::{endpoint, request, usage};
+use crate::ui::pages::advice::groups::{self, Entry, Group};
 use perfy_analyze::advice::date::{Date, utc_text};
 use perfy_model::sanitize;
 use perfy_model::time::Timestamp;
-use perfy_wire::advice::{AdviceItem, AdviceReply, EventKind, ItemState, Line, WorkloadBlock};
+use perfy_wire::advice::{AdviceReply, EventKind, ItemState, Line, WorkloadBlock};
 use perfy_wire::ui::{InventorySnapshot, Reply, Request, StatusReply};
 use std::process::ExitCode;
 
@@ -87,9 +90,13 @@ impl Writer<'_> {
         }
     }
 
-    fn item(&mut self, i: &AdviceItem) {
+    /// One item under its group: its id, title and section, then its state, finding, steps, purchase, ceiling,
+    /// evidence (the cause and the episodes first, as the collector sends them, DEC-206), missing inputs, sources
+    /// and notes.
+    fn item(&mut self, e: &Entry<'_>) {
+        let i = e.item;
         let (id, title) = (self.md(i.id.as_str()), self.md(i.title.as_str()));
-        self.line(&format!("### {id} {title}"));
+        self.line(&format!("### {id} {title} ({})", e.section.name()));
         self.line("");
         let state = self.md(&crate::ui::pages::advice::state_line(i));
         self.line(&format!("- State: {state}"));
@@ -127,9 +134,11 @@ impl Writer<'_> {
         self.line("");
     }
 
+    /// A workload's evidence under "Workloads": sessions and time, the evidence minimum, the state and limiter
+    /// shares and the frame rate (its items are in the groups above).
     fn workload(&mut self, w: &WorkloadBlock) {
         let name = crate::ui::pages::advice::workload_name(w.workload);
-        self.line(&format!("## {name}"));
+        self.line(&format!("### {name}"));
         self.line("");
         let days = format!("{} {}", w.days, if w.days == 1 { "day" } else { "days" });
         let time = report_time(w.seconds);
@@ -194,13 +203,43 @@ impl Writer<'_> {
             ));
         }
         self.line("");
-        if w.items.is_empty() && w.minimum.is_some() {
-            self.line("No rule fired.");
-            self.line("");
+    }
+
+    /// A group of items in full, "## <title>", ranked; nothing for an empty group.
+    fn group(&mut self, title: &str, list: &[Entry<'_>]) {
+        if list.is_empty() {
+            return;
         }
-        for i in &w.items {
-            self.item(i);
+        self.line(&format!("## {title}"));
+        self.line("");
+        for e in list {
+            self.item(e);
         }
+    }
+
+    /// A group of items as a short list, "## <title>": "- <id> <title> (<section>): <finding>", and for an item
+    /// waiting for data what decides it; nothing for an empty group.
+    fn short_group(&mut self, title: &str, list: &[Entry<'_>]) {
+        if list.is_empty() {
+            return;
+        }
+        self.line(&format!("## {title}"));
+        self.line("");
+        for e in list {
+            let i = e.item;
+            let (id, name) = (self.md(i.id.as_str()), self.md(i.title.as_str()));
+            let finding = self.md(&groups::finding(i));
+            let mut line = format!("- {id} {name} ({}): {finding}", e.section.name());
+            if !i.missing.is_empty() {
+                let missing: Vec<String> = i.missing.iter().map(|m| self.md(m.as_str())).collect();
+                line.push_str(&format!(
+                    " Decided once Perfy reads {}.",
+                    missing.join("; ")
+                ));
+            }
+            self.line(&line);
+        }
+        self.line("");
     }
 }
 
@@ -214,16 +253,6 @@ fn report_time(seconds: u64) -> String {
     }
 }
 
-/// The items to act on, with the window's predicate (N3V-F10: the report counted Alert and Advised only, while the
-/// side-bar badge and the Advice page also count early signals).
-fn acting(items: &[&AdviceItem]) -> Vec<String> {
-    items
-        .iter()
-        .filter(|i| crate::ui::pages::advice::to_act_on(i))
-        .map(|i| i.id.as_str().to_owned())
-        .collect()
-}
-
 /// The report as Markdown.
 pub fn render(input: &ReportInput<'_>) -> String {
     let a = input.advice;
@@ -235,14 +264,26 @@ pub fn render(input: &ReportInput<'_>) -> String {
     };
     w.line("# Perfy report");
     w.line("");
-    let all: Vec<&AdviceItem> = a
-        .day0
+    // The page's groups and order (DEC-210, DEC-203, DEC-207): the one predicate of the window's count and badge.
+    let to_act = crate::ui::pages::advice::acting(a);
+    let entries = groups::entries(a);
+    let of = |g: Group| -> Vec<Entry<'_>> {
+        groups::ranked(
+            entries
+                .iter()
+                .filter(|e| groups::group(e.item) == g)
+                .copied()
+                .collect(),
+        )
+    };
+    let act: Vec<String> = to_act
         .iter()
-        .chain(a.workloads.iter().flat_map(|w| w.items.iter()))
-        .chain(a.cross.iter())
+        .map(|e| e.item.id.as_str().to_owned())
         .collect();
-    let act = acting(&all);
-    let alerts = all.iter().filter(|i| i.state == ItemState::Alert).count();
+    let alerts = to_act
+        .iter()
+        .filter(|e| e.item.state == ItemState::Alert)
+        .count();
     let workloads: Vec<String> = a
         .workloads
         .iter()
@@ -256,9 +297,9 @@ pub fn render(input: &ReportInput<'_>) -> String {
             }
         })
         .collect();
-    let first = all
-        .iter()
-        .find(|i| matches!(i.state, ItemState::Alert | ItemState::Advised))
+    let first = to_act
+        .first()
+        .map(|e| e.item)
         .map(|i| {
             format!(
                 " First: {} {}.",
@@ -323,29 +364,36 @@ pub fn render(input: &ReportInput<'_>) -> String {
         Some(_) => w.line(&format!("- Redaction: on ({})", redact::CLASSES)),
         None => w.line("- Redaction: off (--no-redact): the report may contain identifiers"),
     }
-    w.line("- Order: alerts, advice (free fixes first), watches, passed checks; per workload by cost class, then score");
+    w.line(
+        "- Order: alerts, then advice, the cheapest first, then by score; then information, early signals, passed \
+         checks and checks waiting for data; checks that do not apply to this PC are left out",
+    );
     w.line("");
-    w.line("## Day-0 checks");
+    w.line("## To act on");
     w.line("");
-    for i in &a.day0 {
-        w.item(i);
+    if to_act.is_empty() {
+        w.line("Nothing to act on.");
+        w.line("");
     }
+    for e in &to_act {
+        w.item(e);
+    }
+    w.group("For information", &of(Group::Information));
+    w.group("Early signals", &of(Group::EarlySignals));
+    w.short_group("All good", &of(Group::AllGood));
+    w.short_group("Not enough data", &of(Group::NotEnoughData));
     // DEC-143: a workload seen for seconds and without an item has no section, as on the Advice page.
-    for b in a
+    let seen: Vec<&WorkloadBlock> = a
         .workloads
         .iter()
         .filter(|b| crate::ui::pages::advice::has_data(b))
-    {
-        w.workload(b);
-    }
-    w.line("## Cross-workload");
-    w.line("");
-    if a.cross.is_empty() {
-        w.line("No rule fired.");
+        .collect();
+    if !seen.is_empty() {
+        w.line("## Workloads");
         w.line("");
-    }
-    for i in &a.cross {
-        w.item(i);
+        for b in seen {
+            w.workload(b);
+        }
     }
     w.line("## Changes, annotations and runs");
     w.line("");

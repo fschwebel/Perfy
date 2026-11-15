@@ -165,6 +165,55 @@ fn the_report_names_states_devices_and_sources_as_the_window_does() {
     assert_eq!(text.matches("  - pdh: ok").count(), 1, "{text}");
 }
 
+/// DEC-210, DEC-203, DEC-207: the report follows the Advice page's groups: the items to act on ranked across the
+/// sections (Alert and Advised only), then the early signals, the passing checks and the waiting checks as short
+/// lists; a not-applicable check is left out; the cause and the episodes are evidence lines (DEC-206).
+#[test]
+fn the_report_follows_the_pages_groups() {
+    let mut a = docs::advice();
+    let mut oem = a.day0[1].clone();
+    oem.id = Line("D10".to_owned());
+    oem.title = Line("OEM update tool".to_owned());
+    oem.state = perfy_wire::advice::ItemState::NotApplicable;
+    a.day0.push(oem);
+    let text = report(&a, None);
+    let at = |s: &str| {
+        text.find(s)
+            .unwrap_or_else(|| panic!("{s:?} is missing:\n{text}"))
+    };
+    let order = [
+        "## To act on",
+        "### D1 BIOS update (Setup)",
+        "### D8 Machine security hygiene (Setup)",
+        "### X.commit Commit pressure without physical pressure (All workloads)",
+        "### GAME.vram VRAM spill (Gaming)",
+        "### GAME.display Frame rate is capped (Gaming)",
+        "## Early signals",
+        "### BUILD.cpu All-core CPU-bound builds (Compiling)",
+        "## All good",
+        "- D3 Smart Access Memory \\(Resizable BAR\\) (Setup): Resizable BAR is on",
+        "## Not enough data",
+        "- D2 stability watch Memory profile \\(EXPO\\) (Setup): The System log is not read yet. Decided once Perfy \
+         reads System-log source",
+        "## Workloads",
+        "## Changes, annotations and runs",
+    ];
+    for pair in order.windows(2) {
+        assert!(at(pair[0]) < at(pair[1]), "{} before {}", pair[0], pair[1]);
+    }
+    assert!(!text.contains("OEM update tool"), "{text}");
+    assert!(
+        !text.contains("## For information"),
+        "an empty group has no heading"
+    );
+    assert!(
+        text.contains("Summary: 5 items to act on (0 alerts)"),
+        "{text}"
+    );
+    assert!(text.contains("  - cause: "), "{text}");
+    assert!(text.contains("  - when: 12 times on 3 days"), "{text}");
+}
+
 /// LC-08: "After" names the item it follows by its title; an id of no item of the answer stays as received.
 #[test]
 fn the_after_line_names_items_by_title() {
@@ -200,11 +249,11 @@ fn a_tiny_workload_has_no_section_and_no_evidence_line_shows_a_confidence() {
     );
     a.workloads.extend([vm, media, other]);
     let text = report(&a, None);
-    assert!(!text.contains("## VM"), "{text}");
+    assert!(!text.contains("### VM"), "{text}");
     assert!(!text.contains("1 session, 20 s on"), "{text}");
     assert!(!text.contains("VM ("), "{text}");
-    assert!(text.contains("## MEDIA"), "{text}");
-    assert!(text.contains("## OTHER"), "{text}");
+    assert!(text.contains("### MEDIA"), "{text}");
+    assert!(text.contains("### OTHER"), "{text}");
     assert!(!text.contains("mean confidence"), "{text}");
 }
 
@@ -447,7 +496,7 @@ fn os_a_replayed_week_gives_the_report_golden_through_the_pipe() {
         String::from_utf8_lossy(&out.stderr)
     );
     let text = String::from_utf8(out.stdout).expect("UTF-8");
-    assert!(text.contains("## BUILD"), "{text}");
+    assert!(text.contains("### BUILD"), "{text}");
     assert!(
         text.contains("- Evidence minimum ≥ 10 builds or ≥ 2 h: met"),
         "{text}"

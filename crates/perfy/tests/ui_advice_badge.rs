@@ -1,5 +1,5 @@
 //! Behaviour tests of the side-bar count next to Advice (ADVICE-BADGE, docs/design/ui.md §3 and §12) through
-//! AccessKit, in dark and light themes: the count of the items to act on (Alert, Advised or Early signal) shown on every page,
+//! AccessKit, in dark and light themes: the count of the items to act on (Alert or Advised; an early signal is information, DEC-203) shown on every page,
 //! nothing at 0 or before a result, the warning colour and the accessible name when an item is an Alert, the count
 //! following a new result, the reset at a reconnection, an absurd or empty result, and the label's fit at the
 //! narrowest supported window (1024 x 768).
@@ -18,8 +18,8 @@ use perfy_model::time::{ManualClock, Timestamp};
 use perfy_wire::advice::{AdviceReply, ItemState};
 use std::sync::{Arc, Mutex};
 
-/// The fixture's items to act on: 5 Advised and 1 early signal, no Alert (the page's "To act on" count).
-const ACTING: usize = 6;
+/// The fixture's items to act on: 5 Advised, no Alert (the page's "5 to act on"); its early signal is information (DEC-203).
+const ACTING: usize = 5;
 
 /// The advice a [`Swappable`] source answers with.
 type Shared = Arc<Mutex<Result<AdviceReply, SourceError>>>;
@@ -148,7 +148,7 @@ fn with_alert() -> AdviceReply {
     reply
 }
 
-/// The fixture advice with no item to act on.
+/// The fixture advice with no item to act on and no early signal.
 fn nothing_to_act_on() -> AdviceReply {
     let mut reply = docs::advice();
     for item in reply
@@ -217,7 +217,7 @@ fn find_run(h: &egui_kittest::Harness<'static, App>, text: &str) -> Option<egui:
 fn the_count_of_items_to_act_on_is_next_to_advice_on_every_page() {
     for look in [DARK, LIGHT] {
         let mut s = normal(docs::advice(), look);
-        assert_eq!(entry(&s.h), "Advice, 6 items to act on");
+        assert_eq!(entry(&s.h), "Advice, 5 items to act on");
         assert_eq!(s.h.state().page, perfy::ui::app::Page::Now);
         assert_eq!(run_colour(&s.h, &format!("({ACTING})")), {
             // Without an alert the count is drawn like the label.
@@ -225,11 +225,11 @@ fn the_count_of_items_to_act_on_is_next_to_advice_on_every_page() {
         });
         for page in ["Measurements", "Settings"] {
             open(&mut s.h, page);
-            assert_eq!(entry(&s.h), "Advice, 6 items to act on", "on {page}");
+            assert_eq!(entry(&s.h), "Advice, 5 items to act on", "on {page}");
         }
         open(&mut s.h, "Advice");
-        assert_eq!(entry(&s.h), "Advice, 6 items to act on");
-        assert_eq!(value_of(&s.h, "Day-0 summary"), "4 checks, 2 to act on");
+        assert_eq!(entry(&s.h), "Advice, 5 items to act on");
+        assert_eq!(value_of(&s.h, "Advice count"), "5 to act on");
     }
 }
 
@@ -245,9 +245,9 @@ fn one_item_is_named_in_the_singular() {
 fn an_alert_colours_the_count_and_is_named() {
     for look in [DARK, LIGHT] {
         let s = normal(with_alert(), look);
-        assert_eq!(entry(&s.h), "Advice, 6 items to act on, 1 alert");
+        assert_eq!(entry(&s.h), "Advice, 5 items to act on, 1 alert");
         let warn = perfy::ui::widgets::warn_colour_in(&visuals(&s.h));
-        assert_eq!(run_colour(&s.h, "(6)"), warn);
+        assert_eq!(run_colour(&s.h, "(5)"), warn);
         assert_ne!(
             run_colour(&s.h, "Advice"),
             warn,
@@ -261,7 +261,7 @@ fn several_alerts_are_named_in_the_plural() {
     let mut reply = with_alert();
     reply.day0[1].state = ItemState::Alert;
     let s = normal(reply, DARK);
-    assert_eq!(entry(&s.h), "Advice, 6 items to act on, 2 alerts");
+    assert_eq!(entry(&s.h), "Advice, 5 items to act on, 2 alerts");
 }
 
 #[test]
@@ -305,19 +305,19 @@ fn the_count_follows_each_new_result() {
     use perfy::ui::pages::advice::BACKGROUND_PERIOD_US;
     use std::sync::atomic::Ordering;
     let mut s = normal(docs::advice(), DARK);
-    assert_eq!(entry(&s.h), "Advice, 6 items to act on");
+    assert_eq!(entry(&s.h), "Advice, 5 items to act on");
     let first = s.asked.load(Ordering::SeqCst);
     // The service computes a new result: the window asks again after the background period, not before.
     set(&s.advice, Ok(with_alert()));
     s.clock.advance_micros(BACKGROUND_PERIOD_US / 2);
     s.h.run();
     assert_eq!(s.asked.load(Ordering::SeqCst), first, "asked too early");
-    assert_eq!(entry(&s.h), "Advice, 6 items to act on");
+    assert_eq!(entry(&s.h), "Advice, 5 items to act on");
     s.clock.advance_micros(BACKGROUND_PERIOD_US / 2);
     s.h.run();
     s.h.run();
     assert_eq!(s.asked.load(Ordering::SeqCst), first + 1);
-    assert_eq!(entry(&s.h), "Advice, 6 items to act on, 1 alert");
+    assert_eq!(entry(&s.h), "Advice, 5 items to act on, 1 alert");
     // Everything done: the count goes away.
     set(&s.advice, Ok(nothing_to_act_on()));
     s.clock.advance_micros(BACKGROUND_PERIOD_US);
@@ -329,7 +329,7 @@ fn the_count_follows_each_new_result() {
 #[test]
 fn a_count_from_an_earlier_connection_is_not_shown() {
     let mut s = normal(docs::advice(), DARK);
-    assert_eq!(entry(&s.h), "Advice, 6 items to act on");
+    assert_eq!(entry(&s.h), "Advice, 5 items to act on");
     // A new connection (a reconnect): the answer of the earlier one is not shown, even before the next one arrives.
     let at = s.h.state().model.connected_at.expect("connected");
     s.h.state_mut().model.connected_at = at.checked_add_micros(1_000_000);
@@ -339,7 +339,7 @@ fn a_count_from_an_earlier_connection_is_not_shown() {
     // The window asks again over the new connection and shows the count of that answer.
     s.h.run();
     s.h.run();
-    assert_eq!(entry(&s.h), "Advice, 6 items to act on");
+    assert_eq!(entry(&s.h), "Advice, 5 items to act on");
 }
 
 /// LC-15: the count of the new connection's answer shows while the window still waits for current data (the replay
@@ -347,7 +347,7 @@ fn a_count_from_an_earlier_connection_is_not_shown() {
 #[test]
 fn the_count_of_the_current_connection_stays_while_the_replay_is_awaited() {
     let mut s = normal(docs::advice(), DARK);
-    assert_eq!(entry(&s.h), "Advice, 6 items to act on");
+    assert_eq!(entry(&s.h), "Advice, 5 items to act on");
     // A new connection, whose live ring is still the previous minutes' (the newest frame is an hour behind it).
     let latest = s.h.state().model.latest_tick.expect("a frame");
     s.h.state_mut().model.connected_at = latest.checked_add_micros(3_600_000_000);
@@ -357,7 +357,7 @@ fn the_count_of_the_current_connection_stays_while_the_replay_is_awaited() {
     s.h.run();
     s.h.run();
     assert!(s.h.state().model.waiting_for_data(), "still waiting");
-    assert_eq!(entry(&s.h), "Advice, 6 items to act on");
+    assert_eq!(entry(&s.h), "Advice, 5 items to act on");
 }
 
 #[test]
@@ -429,13 +429,14 @@ fn the_label_fits_the_side_bar_at_1024_by_768() {
     }
 }
 
-/// Early signals are items to act on, as on the page; Watching, Ok, Not applicable and Insufficient evidence do not.
+/// Alert and Advised are counted; an early signal (information, DEC-203), Watching, Ok, Not applicable and
+/// Insufficient evidence are not.
 #[test]
-fn only_the_states_to_act_on_and_early_signals_are_counted() {
+fn only_alerts_and_advised_items_are_counted() {
     for (state, counted) in [
         (ItemState::Alert, true),
         (ItemState::Advised, true),
-        (ItemState::EarlySignal, true),
+        (ItemState::EarlySignal, false),
         (ItemState::Watching, false),
         (ItemState::Ok, false),
         (ItemState::NotApplicable, false),
@@ -457,7 +458,7 @@ fn only_the_states_to_act_on_and_early_signals_are_counted() {
     }
 }
 
-/// The page's "To act on (n)" and the side-bar count are the same number: on the fixtures and on seeded random
+/// The page's "n to act on" and the side-bar count are the same number: on the fixtures and on seeded random
 /// states and sizes.
 fn assert_page_and_badge_agree(reply: AdviceReply, look: Look, what: &str) {
     let mut s = normal(reply.clone(), look);
@@ -466,20 +467,16 @@ fn assert_page_and_badge_agree(reply: AdviceReply, look: Look, what: &str) {
         .iter()
         .chain(reply.workloads.iter().flat_map(|w| w.items.iter()))
         .chain(reply.cross.iter())
-        .filter(|i| {
-            matches!(
-                i.state,
-                ItemState::Alert | ItemState::Advised | ItemState::EarlySignal
-            )
-        })
+        .filter(|i| matches!(i.state, ItemState::Alert | ItemState::Advised))
         .count();
     let badge = perfy::ui::pages::advice::badge(s.h.state()).map_or(0, |b| b.acting);
     assert_eq!(badge, expected, "{what}: badge");
     open(&mut s.h, "Advice");
-    let filter = format!("To act on ({expected})");
-    assert!(
-        s.h.query_by_label(&filter).is_some(),
-        "{what}: the page's filter reads {filter:?}"
+    let count = format!("{expected} to act on");
+    assert_eq!(
+        value_of(&s.h, "Advice count"),
+        count,
+        "{what}: the page's count"
     );
     let name = entry(&s.h);
     if expected == 0 {

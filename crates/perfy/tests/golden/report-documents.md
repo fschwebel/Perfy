@@ -1,6 +1,6 @@
 # Perfy report
 
-Summary: 6 items to act on (0 alerts): D1, D8, GAME.vram, GAME.display, BUILD.cpu, X.commit. First: D1 BIOS update. Workloads with data: GAME (evidence minimum met), BUILD (early signals).
+Summary: 5 items to act on (0 alerts): D1, D8, X.commit, GAME.vram, GAME.display. First: D1 BIOS update. Workloads with data: GAME (evidence minimum met), BUILD (early signals).
 
 As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 
@@ -9,11 +9,11 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 - Inventory: taken 2026-10-04T11:00:00Z
 - Coverage: labels over the last 30 days: 75600 labelled active seconds on 6 days, 20 sessions, 9 episodes
 - Redaction: on (user name, computer name, user-profile paths, e-mail addresses, SIDs, UUIDs, MAC addresses, interface aliases)
-- Order: alerts, advice (free fixes first), watches, passed checks; per workload by cost class, then score
+- Order: alerts, then advice, the cheapest first, then by score; then information, early signals, passed checks and checks waiting for data; checks that do not apply to this PC are left out
 
-## Day-0 checks
+## To act on
 
-### D1 BIOS update
+### D1 BIOS update (Setup)
 
 - State: advised \(Warning, cost free, confidence medium\)
 - Finding: The BIOS dated 2025-02-14 is older than the newest known release 1.B60 \(2026-09-03\).
@@ -25,7 +25,7 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
   - inventory bios.date: 2025-02-14
   - fact newest BIOS: 1.B60 \(AGESA 1.3.0.1d\), BIOS aggregator listing, as of 2026-10-03
 
-### D8 Machine security hygiene
+### D8 Machine security hygiene (Setup)
 
 - State: advised \(Warning, cost free, confidence high\)
 - Finding: 1 machine PATH folder is writable by non-administrators.
@@ -34,29 +34,22 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 - Evidence:
   - inventory path.001.dir: C:\\Tools\\u\{202e\}nib
 
-### D3 Smart Access Memory \(Resizable BAR\)
+### X.commit Commit pressure without physical pressure (All workloads)
 
-- State: ok \(Info, cost free, confidence high\)
-- Finding: Resizable BAR is on: the discrete GPU maps 16 GiB.
+- State: advised \(cost free, confidence high, score 0.098\)
+- Finding: Windows' commit limit \(RAM plus the pagefile\) was nearly reached in 20 % of 1.2 h of local AI use over 3 days while memory itself never ran short: programs can fail to get memory or close, although the RAM is not full. Perfy is confident: the readings behind this were clear.
+- After: D4
+- Free fixes:
+  1. Apply the pagefile fix of the Commit pressure check: it sizes the pagefile from the last 7 days.
 - Evidence:
-  - inventory gpu.1.bar\_max: 16 GiB
+  - cause: model-runner.exe 64 % of commit, unattributed 9 %; Local AI 100 %
+  - when: 12 times on 3 days; longest 41 s on 2026-10-02 21:12 UTC
+  - telemetry label.role.commit: commit near its limit 20 % of local AI use time
+  - telemetry label.role.mem: memory short 0 % of local AI use time
+- Notes:
+  - No RAM purchase: a full commit limit with free RAM is fixed by the pagefile, not by more RAM.
 
-### D2 stability watch Memory profile \(EXPO\)
-
-- State: insufficient evidence \(Info, cost free\)
-- Finding: The System log is not read yet.
-- Missing inputs:
-  - System-log source \(WHEA-Logger, Kernel-Power, BugCheck\)
-
-## GAME
-
-- Evidence: 4 sessions, 16.0 h on 4 days
-- Evidence minimum ≥ 3 sessions and ≥ 3 h: met
-- States: Limited 40.6 %, Capped 40.0 %
-- Limiters (share of the workload's seconds as dominant): GPU 30.0 %
-- Frame rate: median session p50 60.0 fps, lowest p1 41.0 fps
-
-### GAME.vram VRAM spill
+### GAME.vram VRAM spill (Gaming)
 
 - State: advised \(cost free, confidence high, score 0.031\)
 - Finding: Graphics memory \(VRAM\) was full in 6.2 % of 16 h of gaming over 4 days, and the game's data spilled to system memory in 2.1 %: the GPU then waits for the slower system memory, which shows as stutter. Perfy is confident: the readings behind this were clear.
@@ -69,7 +62,7 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
   - telemetry label.tags: spilled to system memory 2.1 % of gaming time
   - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-09-30 to 2026-10-04
 
-### GAME.display Frame rate is capped
+### GAME.display Frame rate is capped (Gaming)
 
 - State: advised \(cost medium, confidence high, score 0.102\)
 - Finding: The frame rate was capped in 40 % of 16 h of gaming over 4 days, while the GPU was idle about 45 % of each frame: the display refresh or a frame cap set the pace, not the GPU. Perfy is confident: the readings behind this were clear.
@@ -84,13 +77,9 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 - Notes:
   - No GPU purchase is advised: the GPU is not what limits the frame rate.
 
-## BUILD
+## Early signals
 
-- Evidence: 4 sessions, 1.0 h on 2 days
-- Early signals (Low, 4 sessions): evidence minimum ≥ 10 builds or ≥ 2 h not met; no purchase is advised yet
-- Limiters (share of the workload's seconds as dominant): CPU \(all cores\) 70.0 %
-
-### BUILD.cpu All-core CPU-bound builds
+### BUILD.cpu All-core CPU-bound builds (Compiling)
 
 - State: early signal \(cost free, confidence low, score 0.505\)
 - Finding: All CPU cores were busy and limited compiling in 70 % of 1.0 h of compiling over 2 days: the build used the whole processor. Perfy is not sure yet: there is too little data for advice so far.
@@ -104,20 +93,29 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 - Notes:
   - Purchase advice waits for the evidence minimum.
 
-## Cross-workload
+## All good
 
-### X.commit Commit pressure without physical pressure
+- D3 Smart Access Memory \(Resizable BAR\) (Setup): Resizable BAR is on: the discrete GPU maps 16 GiB.
 
-- State: advised \(cost free, confidence high, score 0.098\)
-- Finding: Windows' commit limit \(RAM plus the pagefile\) was nearly reached in 20 % of 1.2 h of local AI use over 3 days while memory itself never ran short: programs can fail to get memory or close, although the RAM is not full. Perfy is confident: the readings behind this were clear.
-- After: D4
-- Free fixes:
-  1. Apply the pagefile fix of the Commit pressure check: it sizes the pagefile from the last 7 days.
-- Evidence:
-  - telemetry label.role.commit: commit near its limit 20 % of local AI use time
-  - telemetry label.role.mem: memory short 0 % of local AI use time
-- Notes:
-  - No RAM purchase: a full commit limit with free RAM is fixed by the pagefile, not by more RAM.
+## Not enough data
+
+- D2 stability watch Memory profile \(EXPO\) (Setup): The System log is not read yet. Decided once Perfy reads System-log source \(WHEA-Logger, Kernel-Power, BugCheck\).
+
+## Workloads
+
+### GAME
+
+- Evidence: 4 sessions, 16.0 h on 4 days
+- Evidence minimum ≥ 3 sessions and ≥ 3 h: met
+- States: Limited 40.6 %, Capped 40.0 %
+- Limiters (share of the workload's seconds as dominant): GPU 30.0 %
+- Frame rate: median session p50 60.0 fps, lowest p1 41.0 fps
+
+### BUILD
+
+- Evidence: 4 sessions, 1.0 h on 2 days
+- Early signals (Low, 4 sessions): evidence minimum ≥ 10 builds or ≥ 2 h not met; no purchase is advised yet
+- Limiters (share of the workload's seconds as dominant): CPU \(all cores\) 70.0 %
 
 ## Changes, annotations and runs
 

@@ -259,7 +259,16 @@ pub fn advice() -> AdviceReply {
          days while memory itself never ran short: programs can fail to get memory or close, although the RAM is \
          not full. Perfy is confident: the readings behind this were clear.",
     );
+    // DEC-206: the cause and the episodes first among the evidence lines, as the collector sends them.
     commit.evidence = vec![
+        ev(
+            perfy_wire::advice::EVIDENCE_CAUSE,
+            "model-runner.exe 64 % of commit, unattributed 9 %; Local AI 100 %",
+        ),
+        ev(
+            perfy_wire::advice::EVIDENCE_WHEN,
+            "12 times on 3 days; longest 41 s on 2026-10-02 21:12 UTC",
+        ),
         ev(
             "telemetry label.role.commit",
             "commit near its limit 20 % of local AI use time",

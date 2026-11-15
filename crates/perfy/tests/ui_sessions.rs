@@ -484,6 +484,10 @@ fn an_advice_item_opens_the_sessions_behind_it_in_both_themes() {
         open(&mut h, "Advice");
         h.run();
         h.run();
+        // DEC-210: the links are in the open part of a row; GAME.vram is a Gaming item.
+        h.get_by_role_and_label(eframe::egui::accesskit::Role::Button, "VRAM spill")
+            .click();
+        h.run();
         let link = h.get_all_by_label("Show sessions").next().expect("a link");
         link.scroll_to_me();
         h.run();

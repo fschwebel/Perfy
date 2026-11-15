@@ -210,14 +210,11 @@ fn os_now_shows_the_replayed_trace_last_values_over_the_pipe() {
     // Advice comes from the collector's store (wire v2): the day-0 checks, here without telemetry.
     open(&mut h, "Advice");
     run_until(&mut h, "the Advice answer", |app| app.advice_answered());
-    assert!(value_of(&h, "Day-0 summary").contains(" checks, "));
-    // Every item, not only those to act on (UIR-33's filter).
-    egui_kittest::kittest::Queryable::query_all_by_label_contains(&h, "All (")
-        .next()
-        .expect("the All filter")
-        .click();
+    assert!(value_of(&h, "Advice count").ends_with(" to act on"));
+    // The details hold the window and the inventory of the collector's answer (DEC-210).
+    egui_kittest::kittest::Queryable::get_by_label(&h, "Details").click();
     h.run();
-    assert!(has_value(&h, "D1 state"));
+    assert!(value_of(&h, "Advice window").starts_with("Telemetry "));
 }
 
 #[test]

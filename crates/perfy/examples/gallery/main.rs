@@ -302,19 +302,36 @@ fn scenes() -> Vec<Scene> {
             "advice",
             Full,
             "full",
-            "Advice, full advice document (day-0 items, GAME and BUILD workloads, cross-workload item, events), headers collapsed",
+            "Advice, full advice document (setup checks, GAME and BUILD workloads, cross-workload item, events): the ranked list of the items to act on with its section chips, the groups collapsed",
         ),
         Scene {
             actions: &[
+                Action::Click("BIOS update"),
+                Action::Click("Commit pressure without physical pressure"),
                 Action::Click("Evidence of BIOS update (3)"),
-                Action::Click("Evidence of Frame rate is capped (5)"),
             ],
             ..scene(
                 Advice,
                 "advice",
                 Full,
                 "full-expanded",
-                "Advice with the evidence of D1 and GAME.display expanded",
+                "Advice with the rows of D1 (its evidence open) and X.commit (its cause and episodes) expanded",
+            )
+        },
+        Scene {
+            actions: &[
+                Action::Click("Gaming (2)"),
+                Action::Click("Early signals (1)"),
+                Action::Click("All good (1)"),
+                Action::Click("Not enough data (1)"),
+                Action::Click("Details"),
+            ],
+            ..scene(
+                Advice,
+                "advice",
+                Full,
+                "groups",
+                "Advice filtered to Gaming, with the early signals, passing checks, waiting checks and details open",
             )
         },
         scene(

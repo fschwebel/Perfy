@@ -12,7 +12,10 @@ use perfy_model::time::Timestamp;
 use perfy_model::units::Unit;
 use perfy_replay::trace::Trace;
 use perfy_testkit::rng::Rng;
-use perfy_wire::advice::{AdviceItem, AdviceReply, CompareReply, EstimateLine, Line};
+use perfy_wire::advice::{
+    AdviceItem, AdviceReply, CompareReply, EVIDENCE_CAUSE, EVIDENCE_WHEN, EstimateLine,
+    EvidenceLine, ItemState, Line,
+};
 use perfy_wire::health::{AnalyticsCounters, FrameTimingCounters, HealthReply, PageCounts};
 use perfy_wire::timeline::{
     EpisodeLine, LabelState, Name, NameSeconds, SessionLine, TimelinePer, TimelineReply,
@@ -309,6 +312,30 @@ fn hostile_item(rng: &mut perfy_testkit::Rng, item: &mut AdviceItem) {
     }
     item.purchase = rng.chance(0.3).then(|| line(rng));
     item.ceiling = rng.chance(0.3).then(|| line(rng));
+    // Any state, so that every group of the Advice page gets items; a cause and episodes of any text (DEC-206).
+    if rng.chance(0.5) {
+        const STATES: [ItemState; 7] = [
+            ItemState::Alert,
+            ItemState::Advised,
+            ItemState::EarlySignal,
+            ItemState::Watching,
+            ItemState::InsufficientEvidence,
+            ItemState::Ok,
+            ItemState::NotApplicable,
+        ];
+        item.state = STATES[rng.below(STATES.len() as u64) as usize];
+    }
+    for source in [EVIDENCE_CAUSE, EVIDENCE_WHEN] {
+        if rng.chance(0.3) {
+            item.evidence.insert(
+                0,
+                EvidenceLine {
+                    source: Line(source.to_owned()),
+                    value: line(rng),
+                },
+            );
+        }
+    }
 }
 
 /// An advice reply with absurd numbers, texts and times, workloads the window does not know and lists of any length.

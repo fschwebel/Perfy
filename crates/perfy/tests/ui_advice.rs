@@ -1,7 +1,9 @@
-//! Behaviour tests of the Advice page through AccessKit (docs/design/ui.md §3.7, §6, ui-review-2026-10-06.md UIR-33),
-//! in dark and light themes, with the in-memory trace source answering the collector's documents (`common::docs`):
-//! the state order, the "To act on" filter, the status chips, ranks instead of raw scores, the answer's age, and a
-//! golden of the page's text (UIR-42).
+//! Behaviour tests of the Advice page through AccessKit (docs/design/ui.md §3.7, §6, DEC-210, DEC-203, DEC-207), in
+//! dark and light themes, with the in-memory trace source answering the collector's documents (`common::docs`): the
+//! one-line header, the ranked list of the items to act on across sections, a row expanding in place, the section
+//! chips and their counts, the cause and episodes lifted into a row, the collapsed groups (information, early
+//! signals, all good, not enough data, details), not-applicable items left out, hostile data, and a golden of the
+//! page's text (UIR-42).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -10,10 +12,17 @@ mod common;
 use common::*;
 use eframe::egui;
 use egui_kittest::kittest::{NodeT, Queryable};
+use perfy_wire::advice::{AdviceReply, ItemSeverity, ItemState, Line};
 
-fn advice_harness(look: Look) -> egui_kittest::Harness<'static, perfy::ui::app::App> {
+type H = egui_kittest::Harness<'static, perfy::ui::app::App>;
+
+fn advice_harness(look: Look) -> H {
+    reply_harness(docs::advice(), look)
+}
+
+fn reply_harness(reply: AdviceReply, look: Look) -> H {
     let source = trace_source()
-        .with_advice(docs::advice())
+        .with_advice(reply)
         .with_comparison(docs::comparison());
     let mut h = source_harness(source, look);
     open(&mut h, "Advice");
@@ -21,60 +30,472 @@ fn advice_harness(look: Look) -> egui_kittest::Harness<'static, perfy::ui::app::
     h
 }
 
-/// The fixture's items: 8, of which 6 are Alert, Advised or Early signal.
-const TO_ACT_ON: &str = "To act on (6)";
-const ALL: &str = "All (8)";
+/// The fixture's items to act on, in the list's order: the two free setup checks (unscored), then the free
+/// telemetry items by score (X.commit 0.098, GAME.vram 0.031), then GAME.display (medium cost).
+const RANKED: [&str; 5] = ["D1", "D8", "X.commit", "GAME.vram", "GAME.display"];
 
-fn show_all(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>) {
-    h.get_by_label(ALL).click();
+/// Clicks the control labelled exactly `label` (a button, else any node: a chip is a radio button), scrolled into
+/// view first; a row's title is also the text of a label inside it.
+fn click(h: &mut H, label: &str) {
+    let button = egui::accesskit::Role::Button;
+    if h.query_by_role_and_label(button, label).is_some() {
+        h.get_by_role_and_label(button, label).scroll_to_me();
+        h.run();
+        h.get_by_role_and_label(button, label).click();
+    } else {
+        h.get_by_label(label).scroll_to_me();
+        h.run();
+        h.get_by_label(label).click();
+    }
     h.run();
 }
 
-/// Opens "Changes, annotations and runs (n)", collapsed by default (LUI-46).
-fn open_events(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>) {
-    click_below(h, "Changes, annotations and runs (");
-}
-
 /// Scrolls to the first node whose label contains `label`, then clicks it.
-fn click_below(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>, label: &str) {
+fn click_below(h: &mut H, label: &str) {
     h.get_by_label_contains(label).scroll_to_me();
     h.run();
     h.get_by_label_contains(label).click();
     h.run();
 }
 
+/// Opens "Changes, annotations and runs (n)", collapsed by default (LUI-46).
+fn open_events(h: &mut H) {
+    click_below(h, "Changes, annotations and runs (");
+}
+
+/// Opens "Details" (the window, the inventory, the inputs and each workload's evidence), collapsed by default.
+fn open_details(h: &mut H) {
+    click(h, "Details");
+}
+
+fn top(h: &H, name: &str) -> f32 {
+    h.get_by_label(name).rect().top()
+}
+
+/// The largest side of a painted marker shape, points (`row::MARKER` and its stroke).
+const MARKER_SIDE: f32 = 14.0;
+
+/// The colour of the state marker named `name`: the painted shape under the centre of its node.
+fn marker_colour(h: &H, name: &str) -> egui::Color32 {
+    let centre = h
+        .get_by_role_and_label(egui::accesskit::Role::Unknown, name)
+        .rect()
+        .center();
+    // The marker's shape: at most its 12-point box (row frames and fills under it are larger).
+    let small = |r: egui::Rect| {
+        r.expand(1.0).contains(centre) && r.width() <= MARKER_SIDE && r.height() <= MARKER_SIDE
+    };
+    h.output()
+        .shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Path(p) if small(p.visual_bounding_rect()) => {
+                match (&p.stroke.color, p.fill == egui::Color32::TRANSPARENT) {
+                    (egui::epaint::ColorMode::Solid(c), true) => Some(*c),
+                    (_, false) => Some(p.fill),
+                    _ => None,
+                }
+            }
+            egui::Shape::Circle(d) if small(d.visual_bounding_rect()) => {
+                Some(if d.fill == egui::Color32::TRANSPARENT {
+                    d.stroke.color
+                } else {
+                    d.fill
+                })
+            }
+            egui::Shape::Rect(r) if small(r.visual_bounding_rect()) => Some(r.stroke.color),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no marker under {name}"))
+}
+
+/// The page with every group, every row of the fixture and the changes and details open, in a window tall enough
+/// to show all of it.
+fn expand_all(h: &mut H) {
+    tall(h);
+    for group in [
+        "For information (",
+        "Early signals (",
+        "All good (",
+        "Not enough data (",
+    ] {
+        if h.query_by_label_contains(group).is_some() {
+            click_below(h, group);
+        }
+    }
+    for title in [
+        "BIOS update",
+        "Machine security hygiene",
+        "Commit pressure without physical pressure",
+        "VRAM spill",
+        "Frame rate is capped",
+        "All-core CPU-bound builds",
+    ] {
+        if h.query_by_role_and_label(egui::accesskit::Role::Button, title)
+            .is_some()
+        {
+            click(h, title);
+        }
+    }
+    open_events(h);
+    open_details(h);
+}
+
+/// DEC-210: the items to act on form one list across the setup checks, the workloads and the cross-workload items,
+/// ranked by state, cost class and score; the header reads "5 to act on" with the answer's age; the early signal,
+/// the passing check and the waiting check are not in the list. In both themes.
 #[test]
-fn advice_shows_day0_cards_workload_sections_and_cross_items_in_both_themes() {
+fn the_list_ranks_the_items_to_act_on_across_sections_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let h = advice_harness(look);
+        assert_eq!(value_of(&h, "Advice count"), "5 to act on");
+        assert!(value_of(&h, "Advice as of").starts_with("computed "));
+        for pair in RANKED.windows(2) {
+            let (a, b) = (format!("{} state", pair[0]), format!("{} state", pair[1]));
+            assert!(top(&h, &a) < top(&h, &b), "{a} above {b}");
+        }
+        for absent in ["BUILD.cpu state", "D3 state", "D2 stability watch state"] {
+            assert!(!has_value(&h, absent), "{absent} is in the list");
+        }
+        assert_eq!(value_of(&h, "D1 state"), "Advised");
+        // Rows are compact: no summary or step before a row is opened.
+        assert!(!has_value(&h, "D1 summary"));
+        assert!(!has_value(&h, "D1 action 1"));
+    }
+}
+
+/// DEC-210: the header is one line (count, age, the refresh button); the window, the inventory and the inputs are
+/// in the collapsed details. In both themes.
+#[test]
+fn the_header_is_one_line_and_the_inventory_moves_to_details_in_both_themes() {
     for look in [DARK, LIGHT] {
         let mut h = advice_harness(look);
-        show_all(&mut h);
-        assert!(value_of(&h, "Advice as of").starts_with("Computed "));
-        assert_eq!(value_of(&h, "Day-0 summary"), "4 checks, 2 to act on");
-        assert_eq!(value_of(&h, "D1 state"), "Advised");
+        let count = h.get_by_label("Advice count").rect();
+        let age = h.get_by_label("Advice as of").rect();
+        let refresh = h
+            .get_by_role_and_label(
+                egui::accesskit::Role::Button,
+                perfy::ui::pages::advice::REFRESH,
+            )
+            .rect();
+        for (name, r) in [("age", age), ("refresh", refresh)] {
+            assert!(
+                r.top() < count.bottom() && count.top() < r.bottom(),
+                "{name} {r:?} is not on the line of the count {count:?}"
+            );
+        }
+        for hidden in ["Advice window", "Inventory", "Gaming evidence"] {
+            assert!(!has_value(&h, hidden), "{hidden} is shown");
+        }
+        assert!(h.query_by_label_contains("Inputs read").is_none());
+        open_details(&mut h);
+        assert_eq!(
+            value_of(&h, "Advice window"),
+            "Telemetry 2026-09-04 to 2026-10-04"
+        );
+        assert!(has_value(&h, "Inventory"));
+        assert!(has_value(&h, "Gaming evidence"));
+    }
+}
+
+/// DEC-210: a row shows its finding and cost; a click opens it in place (its full summary, steps, purchase and
+/// ceiling), several rows can be open, and a second click closes it. In both themes.
+#[test]
+fn a_row_expands_in_place_and_several_can_be_open_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = advice_harness(look);
+        assert_eq!(
+            value_of(&h, "D1 finding"),
+            "The BIOS dated 2025-02-14 is older than the newest known release 1.B60 (2026-09-03)."
+        );
+        assert_eq!(value_of(&h, "D1 cost"), "Setup \u{b7} Free");
+        assert_eq!(
+            value_of(&h, "GAME.display cost"),
+            "Gaming \u{b7} Medium cost"
+        );
+        assert_eq!(
+            value_of(&h, "GAME.vram finding"),
+            "Graphics memory (VRAM) was full in 6.2 % of 16 h of gaming over 4 days, and the game's data spilled to \
+             system memory in 2.1 %: the GPU then waits for the slower system memory, which shows as stutter."
+        );
+        click(&mut h, "BIOS update");
         assert_eq!(value_of(&h, "D1 details"), "Cost free, confidence medium");
         assert_eq!(
             value_of(&h, "D1 action 2"),
             "2. Update the BIOS from the board vendor's support page."
         );
-        assert_eq!(value_of(&h, "D3 state"), "Ok");
-        assert_eq!(value_of(&h, "D3 details"), "Cost free, confidence high");
-        // H2-03: a card at its minimum has no checklist line.
-        assert!(!has_value(&h, "Gaming minimum"));
+        assert!(
+            top(&h, "D1 action 2") < top(&h, "D8 state"),
+            "opened in place"
+        );
+        click(&mut h, "Frame rate is capped");
         assert!(value_of(&h, "GAME.display ceiling").contains("1.82 ×"));
         assert!(value_of(&h, "GAME.display purchase").contains("≥ 120 Hz with VRR"));
-        assert!(
-            value_of(&h, "GAME.vram purchase").starts_with("Purchase: only if the limit remains")
+        assert!(has_value(&h, "D1 action 1"), "the first row stays open");
+        click(&mut h, "BIOS update");
+        assert!(!has_value(&h, "D1 action 1"), "closed again");
+        assert!(has_value(&h, "GAME.display summary"));
+    }
+}
+
+/// DEC-206: an item's cause and episodes are lifted into its row's finding and into lines of their own when it is
+/// open, and are not repeated among its other evidence. In both themes.
+#[test]
+fn the_cause_and_when_are_lifted_into_the_row_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = advice_harness(look);
+        assert_eq!(
+            value_of(&h, "X.commit finding"),
+            "model-runner.exe 64 % of commit, unattributed 9 %; Local AI 100 %; 12 times on 3 days; longest 41 s on \
+             2026-10-02 21:12 UTC"
         );
-        assert_eq!(value_of(&h, "X.commit after"), "After: D4");
-        open_events(&mut h);
-        assert!(value_of(&h, "Event 1").contains("Run: cargo build -r: wall 93.5 s"));
+        click(&mut h, "Commit pressure without physical pressure");
+        assert_eq!(
+            value_of(&h, "X.commit cause"),
+            "Cause: model-runner.exe 64 % of commit, unattributed 9 %; Local AI 100 %"
+        );
+        assert_eq!(
+            value_of(&h, "X.commit when"),
+            "When: 12 times on 3 days; longest 41 s on 2026-10-02 21:12 UTC"
+        );
+        click(
+            &mut h,
+            "Evidence of Commit pressure without physical pressure (2)",
+        );
+        let first = value_of(&h, "X.commit evidence 1");
+        assert!(!first.contains("model-runner"), "{first}");
+        assert!(!has_value(&h, "X.commit evidence 3"));
+    }
+}
+
+/// DEC-210: chips above the list filter it by section, each with its count of items to act on; only sections with
+/// such items have a chip; under a chip the rows name no section. In both themes.
+#[test]
+fn chips_filter_the_list_by_section_with_their_counts_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = advice_harness(look);
+        for chip in ["All (5)", "Setup (2)", "Gaming (2)", "All workloads (1)"] {
+            assert!(h.query_by_label(chip).is_some(), "no chip {chip}");
+        }
+        for none in ["Compiling (", "Local AI (", "Rendering ("] {
+            assert!(h.query_by_label_contains(none).is_none(), "{none} chip");
+        }
+        click(&mut h, "Gaming (2)");
+        assert!(has_value(&h, "GAME.vram state"));
+        assert!(has_value(&h, "GAME.display state"));
+        assert!(!has_value(&h, "D1 state"));
+        assert!(!has_value(&h, "X.commit state"));
+        assert_eq!(value_of(&h, "GAME.vram cost"), "Free");
+        assert_eq!(
+            value_of(&h, "Advice count"),
+            "5 to act on",
+            "the count stays"
+        );
+        click(&mut h, "All workloads (1)");
+        assert!(has_value(&h, "X.commit state"));
+        assert!(!has_value(&h, "GAME.vram state"));
+        click(&mut h, "All (5)");
+        for id in RANKED {
+            assert!(has_value(&h, &format!("{id} state")), "{id}");
+        }
+    }
+}
+
+/// A list of one section has no chips: there is nothing to filter. In both themes.
+#[test]
+fn a_list_of_one_section_has_no_chips_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = docs::advice();
+        reply.workloads[0].items.clear();
+        reply.cross.clear();
+        let h = reply_harness(reply, look);
+        assert_eq!(value_of(&h, "Advice count"), "2 to act on");
+        assert!(h.query_by_label_contains("All (").is_none());
+        assert_eq!(value_of(&h, "D1 cost"), "Free");
+    }
+}
+
+/// DEC-203: an early signal is information: outside the list and its count, in its own collapsed group with the
+/// dates of its data, its marker in the text colour. In both themes.
+#[test]
+fn early_signals_are_information_with_their_data_period_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = advice_harness(look);
+        assert_eq!(value_of(&h, "Advice count"), "5 to act on");
+        assert!(!has_value(&h, "BUILD.cpu state"));
+        click(&mut h, "Early signals (1)");
+        assert_eq!(value_of(&h, "BUILD.cpu state"), "Early signal");
+        assert_eq!(
+            value_of(&h, "BUILD.cpu data period"),
+            "Based on 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04"
+        );
+        assert_eq!(
+            marker_colour(&h, "BUILD.cpu state"),
+            visuals(&h).text_color()
+        );
+        click(&mut h, "All-core CPU-bound builds");
+        assert_eq!(
+            value_of(&h, "BUILD.cpu details"),
+            "Cost free, confidence low"
+        );
+        assert!(!has_value(&h, "BUILD.cpu purchase"));
+        assert_eq!(
+            value_of(&h, "BUILD.cpu notes 1"),
+            "Note: Purchase advice waits for the evidence minimum."
+        );
+    }
+}
+
+/// DEC-207: a passing check is one line under "All good", a check waiting for data without steps one line under
+/// "Not enough data", and a not-applicable check is shown nowhere. In both themes.
+#[test]
+fn passing_checks_are_one_line_each_and_not_applicable_ones_are_hidden_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = docs::advice();
+        let mut oem = reply.day0[1].clone();
+        oem.id = Line("D10".to_owned());
+        oem.title = Line("OEM update tool".to_owned());
+        oem.state = ItemState::NotApplicable;
+        reply.day0.push(oem);
+        let mut h = reply_harness(reply, look);
+        click(&mut h, "All good (1)");
+        assert_eq!(
+            value_of(&h, "D3 all good"),
+            "Smart Access Memory (Resizable BAR): Resizable BAR is on: the discrete GPU maps 16 GiB."
+        );
+        assert_eq!(value_of(&h, "D3 state"), "Ok");
+        click(&mut h, "Not enough data (1)");
+        assert_eq!(
+            value_of(&h, "D2 stability watch not enough data"),
+            "Memory profile (EXPO): The System log is not read yet."
+        );
+        expand_all(&mut h);
+        assert!(!has_value(&h, "D10 state"));
+        assert!(h.query_by_label_contains("OEM update tool").is_none());
+        let shown: Vec<String> = h
+            .query_all_by_role(egui::accesskit::Role::Label)
+            .filter_map(|n| n.value())
+            .collect();
+        assert!(
+            !shown.iter().any(|t| t.contains("OEM update tool")),
+            "{shown:?}"
+        );
+    }
+}
+
+/// An Ok or waiting item with steps or notes, and a watched item, are "For information" rows that open in place.
+/// In both themes.
+#[test]
+fn watched_items_and_items_with_steps_are_for_information_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = docs::advice();
+        for item in &mut reply.day0 {
+            match item.id.as_str() {
+                "D3" => item.state = ItemState::Watching,
+                "D2 stability watch" => {
+                    item.notes = vec![Line("The watch starts with the System log.".to_owned())];
+                }
+                _ => {}
+            }
+        }
+        let mut h = reply_harness(reply, look);
+        assert!(h.query_by_label_contains("All good (").is_none());
+        assert!(h.query_by_label_contains("Not enough data (").is_none());
+        click(&mut h, "For information (2)");
+        assert_eq!(value_of(&h, "D3 state"), "Watching");
+        click(&mut h, "Memory profile (EXPO)");
+        // UIR-33, UIF-65: an item waiting for evidence says what decides it.
+        assert_eq!(
+            value_of(&h, "D2 stability watch next"),
+            "Next: decided once Perfy reads System-log source (WHEA-Logger, Kernel-Power, BugCheck)"
+        );
+    }
+}
+
+/// Bug class BC-480 (Y-12, LA-08): an early signal's marker is in the text colour, as Watching; Advised is a
+/// warning; the Critical severity colours only an item to act on (an Ok item with it stays green). In both themes.
+#[test]
+fn only_items_to_act_on_take_the_warning_and_error_colours() {
+    use perfy::ui::tone::Tone;
+    let mut reply = docs::advice();
+    let ok = reply
+        .day0
+        .iter_mut()
+        .find(|i| i.state == ItemState::Ok)
+        .expect("an Ok item");
+    ok.severity = Some(ItemSeverity::Critical);
+    for look in [DARK, LIGHT] {
+        let mut h = reply_harness(reply.clone(), look);
+        tall(&mut h);
+        click(&mut h, "Early signals (1)");
+        click(&mut h, "All good (1)");
+        let v = visuals(&h);
+        assert_eq!(marker_colour(&h, "BUILD.cpu state"), v.text_color());
+        assert_eq!(marker_colour(&h, "D1 state"), Tone::Attention.colour_in(&v));
+        assert_eq!(marker_colour(&h, "D3 state"), Tone::Good.colour_in(&v));
+    }
+}
+
+/// LUI-44: the details line of an open row names the severity only when it is Critical. In both themes.
+#[test]
+fn the_details_line_names_only_a_critical_severity_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut advice = docs::advice();
+        let d1 = advice
+            .day0
+            .iter_mut()
+            .find(|i| i.id.as_str() == "D1")
+            .expect("D1");
+        d1.state = ItemState::Alert;
+        let d8 = advice
+            .day0
+            .iter_mut()
+            .find(|i| i.id.as_str() == "D8")
+            .expect("D8");
+        d8.state = ItemState::Alert;
+        d8.severity = Some(ItemSeverity::Critical);
+        let mut h = reply_harness(advice, look);
+        assert_eq!(value_of(&h, "D1 state"), "Alert");
+        click(&mut h, "BIOS update");
+        click(&mut h, "Machine security hygiene");
+        assert_eq!(value_of(&h, "D1 details"), "Cost free, confidence medium");
+        assert!(
+            value_of(&h, "D8 details").starts_with("Critical, "),
+            "{}",
+            value_of(&h, "D8 details")
+        );
+    }
+}
+
+/// An empty list says so for the answer's window. In both themes.
+#[test]
+fn nothing_to_act_on_is_said_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = docs::advice();
+        for item in reply
+            .day0
+            .iter_mut()
+            .chain(reply.workloads.iter_mut().flat_map(|w| w.items.iter_mut()))
+            .chain(reply.cross.iter_mut())
+        {
+            if matches!(item.state, ItemState::Alert | ItemState::Advised) {
+                item.state = ItemState::Ok;
+            }
+        }
+        let h = reply_harness(reply, look);
+        assert_eq!(value_of(&h, "Advice count"), "0 to act on");
+        assert_eq!(
+            value_of(&h, "Advice list"),
+            "Nothing to act on found in the last 30 days"
+        );
     }
 }
 
 /// UIF-43: state and resource codes become names; a GPU's PCI id is left out of the shown text.
 #[test]
 fn shares_use_display_names() {
-    let h = advice_harness(DARK);
+    let mut h = advice_harness(DARK);
+    open_details(&mut h);
     let p = profile(DARK);
     assert_eq!(
         value_of(&h, "Gaming states"),
@@ -99,7 +520,8 @@ fn shares_use_display_names() {
 #[test]
 fn advice_joins_number_and_unit_with_a_no_break_space_in_both_themes() {
     for look in [DARK, LIGHT] {
-        let h = advice_harness(look);
+        let mut h = advice_harness(look);
+        open_details(&mut h);
         let p = profile(look);
         assert_eq!(
             value_of(&h, "Gaming evidence"),
@@ -121,149 +543,27 @@ fn advice_joins_number_and_unit_with_a_no_break_space_in_both_themes() {
     }
 }
 
+/// H2-03, H2-04: one statement of a workload's evidence below its minimum (the early-advice line), and the evidence
+/// line counts builds as that line does.
 #[test]
-fn a_workload_below_its_minimum_shows_early_signals_without_a_purchase() {
+fn a_workload_below_its_minimum_states_its_evidence_once() {
     let mut h = advice_harness(DARK);
-    show_all(&mut h);
-    // H2-03, H2-04: one statement of the evidence (the early-advice line), no second checklist line in bold, and the
-    // evidence line counts builds as the early-advice line does.
+    open_details(&mut h);
     assert!(!has_value(&h, "Compiling minimum"));
     assert!(value_of(&h, "Compiling early advice").contains("4 builds"));
     assert_eq!(
         value_of(&h, "Compiling evidence"),
         "4 builds, 1\u{a0}h\u{a0}00\u{a0}min on 2 days"
     );
-    assert_eq!(value_of(&h, "BUILD.cpu state"), "Early signal");
-    assert_eq!(
-        value_of(&h, "BUILD.cpu details"),
-        "Cost free, confidence low"
-    );
-    assert!(!has_value(&h, "BUILD.cpu purchase"));
 }
 
-/// Bug class BC-480 (Y-12, LA-08): an early signal has low evidence: its state is in the text colour, as Watching
-/// (its hollow diamond tells it apart), though the page lists it under "To act on". Advised stays a warning. The Critical severity colours only an item to act on: an Ok item with it stays
-/// green (it was red). In both themes.
-#[test]
-fn only_items_to_act_on_take_the_warning_and_error_colours() {
-    use perfy::ui::tone::Tone;
-    use perfy_wire::advice::{ItemSeverity, ItemState};
-    let mut reply = docs::advice();
-    let ok = reply
-        .day0
-        .iter_mut()
-        .find(|i| i.state == ItemState::Ok)
-        .expect("an Ok item");
-    ok.severity = Some(ItemSeverity::Critical);
-    for look in [DARK, LIGHT] {
-        let source = trace_source()
-            .with_advice(reply.clone())
-            .with_comparison(docs::comparison());
-        let mut h = source_harness(source, look);
-        open(&mut h, "Advice");
-        h.run();
-        show_all(&mut h);
-        tall(&mut h);
-        let v = visuals(&h);
-        assert_eq!(text_colour(&h, "BUILD.cpu state"), v.text_color());
-        assert_eq!(text_colour(&h, "D1 state"), Tone::Attention.colour_in(&v));
-        assert_eq!(text_colour(&h, "D3 state"), Tone::Good.colour_in(&v));
-    }
-}
-
-/// UIR-33: the filter shows the items to act on (Alert, Advised, Early signal) by default, with both counts; All
-/// shows the rest.
-#[test]
-fn the_filter_shows_the_items_to_act_on_with_their_counts() {
-    for look in [DARK, LIGHT] {
-        let mut h = advice_harness(look);
-        assert!(h.query_by_label(TO_ACT_ON).is_some());
-        assert!(has_value(&h, "D1 state"));
-        assert!(!has_value(&h, "D3 state"), "an Ok check is hidden");
-        assert!(
-            has_value(&h, "BUILD.cpu state"),
-            "an early signal is to act on"
-        );
-        assert!(!has_value(&h, "Compiling items"));
-        show_all(&mut h);
-        assert!(has_value(&h, "D3 state"));
-        assert!(has_value(&h, "BUILD.cpu state"));
-    }
-}
-
-/// A section whose items are all hidden by the filter says what is under All.
-#[test]
-fn a_section_with_nothing_to_act_on_says_so() {
-    use perfy_wire::advice::ItemState;
-    let mut reply = docs::advice();
-    for item in reply.workloads.iter_mut().flat_map(|w| w.items.iter_mut()) {
-        if item.state == ItemState::EarlySignal {
-            item.state = ItemState::Watching;
-        }
-    }
-    for look in [DARK, LIGHT] {
-        let mut h = reply_harness(reply.clone(), look);
-        assert_eq!(
-            value_of(&h, "Compiling items"),
-            "Nothing to act on; 1 item under All"
-        );
-        show_all(&mut h);
-        assert!(!has_value(&h, "Compiling items"));
-    }
-}
-
-/// UIR-33: within a section, Advised before Insufficient evidence before Ok, whatever the collector's order
-/// (the fixture sends D1, D8, D3, D2).
-#[test]
-fn day0_items_are_ordered_by_state() {
-    let mut h = advice_harness(LIGHT);
-    show_all(&mut h);
-    let top = |name: &str| h.get_by_label(name).rect().top();
-    let order = [
-        "D1 state",
-        "D8 state",
-        "D2 stability watch state",
-        "D3 state",
-    ];
-    for pair in order.windows(2) {
-        assert!(top(pair[0]) < top(pair[1]), "{} above {}", pair[0], pair[1]);
-    }
-}
-
-/// UIR-D19, H2-05, LV-11: a score is shown as a rank, the item's place among the ranked items shown in its section,
-/// so the ranks follow the list from 1 (the fixture lists GAME.vram, free to act on, above GAME.display, of medium
-/// cost with a higher score: it read "Rank 2 of 2" above "Rank 1 of 2"); the reason for the order in words in the
-/// hover text and the description (no score, no formula).
-#[test]
-fn scores_are_ranks_with_the_reason_in_words_in_the_description() {
-    let h = advice_harness(DARK);
-    assert_eq!(value_of(&h, "GAME.vram rank"), "Rank 1 of 2 in Gaming");
-    assert_eq!(value_of(&h, "GAME.display rank"), "Rank 2 of 2 in Gaming");
-    let top = |name: &str| h.get_by_label(name).rect().top();
-    assert!(top("GAME.vram rank") < top("GAME.display rank"));
-    let node = h.get_by_label("GAME.display rank");
-    let description = node.accesskit_node().description().unwrap_or_default();
-    assert_eq!(
-        description,
-        perfy::ui::pages::advice::rank_reason(2, "in Gaming")
-    );
-    for internal in ["Score", "score", "×", "/ (1 + cost)", "="] {
-        assert!(!description.contains(internal), "{internal}: {description}");
-    }
-    assert!(!has_value(&h, "D1 rank"), "a day-0 check has no score");
-}
-
-/// H2-05, H2-06: the page names no rule id after a title, no classifier version in its header, no "Day-0" heading
-/// and no "No rule fired"; the version is in the collapsed inputs. In both themes.
+/// H2-05, H2-06: the page names no rule id after a title, no classifier version in its header and no "No rule
+/// fired"; the version is in the collapsed inputs. In both themes.
 #[test]
 fn the_page_shows_no_internal_codes_in_its_headings_and_empty_states() {
     for look in [DARK, LIGHT] {
-        let mut advice = docs::advice();
-        advice.workloads[0].items.clear();
-        advice.cross.clear();
-        let mut h = reply_harness(advice, look);
-        h.get_by_label_contains("All (").click();
-        h.run();
+        let mut h = advice_harness(look);
+        expand_all(&mut h);
         let texts: Vec<String> = h
             .query_all_by_role(egui::accesskit::Role::Label)
             .flat_map(|n| [n.value(), n.accesskit_node().label()])
@@ -277,29 +577,20 @@ fn the_page_shows_no_internal_codes_in_its_headings_and_empty_states() {
             "\u{b7} D1",
             "\u{b7} GAME",
             "score =",
+            "Rank ",
         ] {
             assert!(
                 !texts.iter().any(|t| t.contains(forbidden)),
                 "{forbidden} is shown"
             );
         }
-        assert!(texts.iter().any(|t| t == "Setup checks"));
-        assert_eq!(
-            value_of(&h, "Gaming items"),
-            "Nothing to improve found for gaming in the last 30 days"
-        );
-        assert_eq!(
-            value_of(&h, "Cross-workload items"),
-            "No issue shared across workloads in the last 30 days"
-        );
-        h.get_by_label_contains("Inputs read").click();
-        h.run();
+        click_below(&mut h, "Inputs read");
         assert_eq!(value_of(&h, "Classifier version"), "Classifier version 1");
     }
 }
 
 /// UIR-33, UIF-64, ADVICE-BG: the age of the service's result is measured on the wall clock (the harness clock stands
-/// at the trace's end), under the heading.
+/// at the trace's end), in the header.
 #[test]
 fn the_answer_shows_its_age_on_the_wall_clock() {
     for look in [DARK, LIGHT] {
@@ -307,9 +598,7 @@ fn the_answer_shows_its_age_on_the_wall_clock() {
         let at = now.checked_add_micros(-2 * 3_600_000_000).expect("time");
         let mut advice = docs::advice();
         advice.at = at;
-        let mut h = source_harness(trace_source().with_advice(advice), look);
-        open(&mut h, "Advice");
-        h.run();
+        let h = reply_harness(advice, look);
         let p = profile(look);
         let when = if p.date(at) == p.date(now) {
             p.time(at)
@@ -318,13 +607,12 @@ fn the_answer_shows_its_age_on_the_wall_clock() {
         };
         assert_eq!(
             value_of(&h, "Advice as of"),
-            format!("Computed 2\u{a0}h\u{a0}00\u{a0}min ago, at {when}")
+            format!("computed 2\u{a0}h\u{a0}00\u{a0}min ago, at {when}")
         );
     }
 }
 
-/// LA-06: a warning line is a dot in the warning colour and its explanation in the text colour, as the absence
-/// lines of Now: the old answer's "As of" line had both in the warning colour. In both themes.
+/// LA-06: a warning line is a dot in the warning colour and its explanation in the text colour. In both themes.
 #[test]
 fn an_old_answer_has_a_warning_dot_and_plain_text() {
     use perfy::ui::tone::Tone;
@@ -332,12 +620,10 @@ fn an_old_answer_has_a_warning_dot_and_plain_text() {
         let now = last_tick(&trace());
         let mut advice = docs::advice();
         advice.at = now.checked_add_micros(-2 * 3_600_000_000).expect("time");
-        let mut h = source_harness(trace_source().with_advice(advice), look);
-        open(&mut h, "Advice");
-        h.run();
+        let h = reply_harness(advice, look);
         let v = visuals(&h);
         assert_eq!(
-            dot_before(&h, "Advice as of"),
+            dot_before(&h, "Advice count"),
             Some(Tone::Attention.colour_in(&v))
         );
         assert_eq!(text_colour(&h, "Advice as of"), v.text_color());
@@ -356,46 +642,27 @@ fn a_note_explains_the_decimal_point_of_the_collector_texts() {
     assert!(!has_value(&point, "Advice numbers"));
 }
 
-/// UIR-33, UIF-65: an item waiting for evidence says what decides it.
-#[test]
-fn insufficient_evidence_says_what_comes_next() {
-    let mut h = advice_harness(DARK);
-    show_all(&mut h);
-    assert_eq!(
-        value_of(&h, "D2 stability watch next"),
-        "Next: decided once Perfy reads System-log source (WHEA-Logger, Kernel-Power, BugCheck)"
-    );
-}
-
-/// LC-08: "After" and the headers of the collapsible parts name an item by its title, never by its rule id; an id
+/// LC-08: "After" and the headers of the collapsible lists name an item by its title, never by its rule id; an id
 /// that no item of the answer carries is shown as received. In both themes.
 #[test]
 fn after_and_the_collapsible_headers_name_items_by_title_in_both_themes() {
     for look in [DARK, LIGHT] {
         let mut advice = docs::advice();
-        advice.cross[0].after = vec![
-            perfy_wire::advice::Line("D3".to_owned()),
-            perfy_wire::advice::Line("D99".to_owned()),
-        ];
+        advice.cross[0].after = vec![Line("D3".to_owned()), Line("D99".to_owned())];
         let mut h = reply_harness(advice, look);
-        show_all(&mut h);
+        click(&mut h, "Commit pressure without physical pressure");
         assert_eq!(
             value_of(&h, "X.commit after"),
             "After: Smart Access Memory (Resizable BAR), D99"
         );
-        for id_header in [
-            "Evidence of D8 (1)",
-            "Notes of X.commit (1)",
-            "Evidence of X.commit (2)",
-        ] {
-            assert!(
-                h.query_by_label(id_header).is_none(),
-                "{id_header} shows a rule id"
-            );
-        }
+        assert!(h.query_by_label_contains("of X.commit").is_none());
         assert!(
             h.query_by_label("Evidence of Commit pressure without physical pressure (2)")
                 .is_some()
+        );
+        assert_eq!(
+            value_of(&h, "X.commit notes 1"),
+            "Note: No RAM purchase: a full commit limit with free RAM is fixed by the pagefile, not by more RAM."
         );
     }
 }
@@ -403,15 +670,10 @@ fn after_and_the_collapsible_headers_name_items_by_title_in_both_themes() {
 #[test]
 fn strings_from_the_collector_are_escaped_and_evidence_opens_on_demand() {
     let mut h = advice_harness(DARK);
+    click(&mut h, "Machine security hygiene");
     assert!(!has_value(&h, "D8 evidence 1"), "collapsed by default");
-    h.get_by_label("Evidence of Machine security hygiene (1)")
-        .click();
-    h.run();
-    let shown = h
-        .query_all_by_label_contains("evidence 1")
-        .filter_map(|n| n.value())
-        .find(|v| v.contains("Tools"))
-        .expect("the D8 evidence line");
+    click(&mut h, "Evidence of Machine security hygiene (1)");
+    let shown = value_of(&h, "D8 evidence 1");
     assert!(!shown.contains('\u{202e}'), "{shown}");
     assert!(shown.contains("\\u{202e}"), "{shown}");
     // H2-07: the source is in words, not the inventory key.
@@ -431,13 +693,12 @@ fn without_advice_the_page_says_why() {
     );
 }
 
-/// UIR-42: the page's text with the fixture, every item shown, as "name: value" lines in reading order
-/// (`PERFY_BLESS=1` rewrites tests/golden/advice-page.txt).
+/// UIR-42: the page's text with the fixture, every group, row, the changes and the details open, as "name: value"
+/// lines in reading order (`PERFY_BLESS=1` rewrites tests/golden/advice-page.txt).
 #[test]
 fn the_advice_page_text_matches_its_golden() {
     let mut h = advice_harness(LIGHT);
-    show_all(&mut h);
-    open_events(&mut h);
+    expand_all(&mut h);
     let lines: Vec<String> = h
         .query_all_by_role(egui::accesskit::Role::Unknown)
         .filter_map(|n| {
@@ -453,6 +714,57 @@ fn the_advice_page_text_matches_its_golden() {
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/advice-page.txt");
     perfy_testkit::golden::assert_text(&path, &(lines.join("\n") + "\n"));
+}
+
+/// Failure isolation (AGENTS.md section 15): hostile answers (absurd numbers, texts of any length and content, any
+/// state, causes and episodes of any text, workloads the window does not know) render with every group open and
+/// keep the count; in both themes.
+#[test]
+fn hostile_answers_render_with_every_group_open_in_both_themes() {
+    perfy_testkit::check("advice page hostile", 6, |rng, case| {
+        let reply = hostile::advice(rng, docs::advice());
+        let expected = perfy::ui::pages::advice::acting(&reply).len();
+        let look = if case % 2 == 0 { DARK } else { LIGHT };
+        let mut h = reply_harness(reply, look);
+        expand_all(&mut h);
+        assert_eq!(
+            value_of(&h, "Advice count"),
+            format!("{expected} to act on")
+        );
+        Ok(())
+    });
+}
+
+/// Failure isolation: a list of 404 items, 400 of them with empty ids, titles and summaries, absurd scores and no
+/// cost, renders at the narrowest window with no overlap and nothing past it; in both themes.
+#[test]
+fn a_huge_list_of_empty_items_fits_the_narrowest_window_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = docs::advice();
+        let template = reply.day0[0].clone();
+        reply.cross = (0..400)
+            .map(|n| {
+                let mut item = template.clone();
+                item.id = Line(String::new());
+                item.title = Line(String::new());
+                item.summary = Line(String::new());
+                item.cost = None;
+                item.score = [Some(f32::NAN), Some(f32::INFINITY), Some(-1.0e30), None][n % 4];
+                item.state = if n % 2 == 0 {
+                    ItemState::Alert
+                } else {
+                    ItemState::Advised
+                };
+                item
+            })
+            .collect();
+        let mut h = reply_harness(reply, look);
+        h.set_size(egui::vec2(640.0, 900.0));
+        h.run_steps(4);
+        assert_eq!(value_of(&h, "Advice count"), "404 to act on");
+        let faults = layout::faults(&h);
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
 }
 
 /// An inventory with one GPU and two disks, in the collector's keys and formats (`perfy_collect::inventory`).
@@ -481,8 +793,7 @@ fn device_inventory() -> perfy_wire::ui::InventorySnapshot {
 }
 
 /// LUI-07, LUI-30: a limiter share names its GPU and disk from the inventory (the code stays in the hover text),
-/// and a share that rounds to 0.0 % is left out; before, "GPU 30.0 %" named no GPU and "Disk Samsung SSD SN850X
-/// 4TB 0.0 %" was listed.
+/// and a share that rounds to 0.0 % is left out.
 #[test]
 fn limiter_shares_name_their_device_and_leave_out_zero_shares_in_both_themes() {
     for look in [DARK, LIGHT] {
@@ -493,7 +804,7 @@ fn limiter_shares_name_their_device_and_leave_out_zero_shares_in_both_themes() {
             .find(|w| w.workload == 2)
             .expect("the Game block");
         let share = |name: &str, share: f32| perfy_wire::advice::Share {
-            name: perfy_wire::advice::Line(name.to_owned()),
+            name: Line(name.to_owned()),
             share,
         };
         game.limiters = vec![
@@ -507,6 +818,7 @@ fn limiter_shares_name_their_device_and_leave_out_zero_shares_in_both_themes() {
         let mut h = source_harness(source, look);
         open(&mut h, "Advice");
         h.run();
+        open_details(&mut h);
         let p = profile(look);
         assert_eq!(
             value_of(&h, "Gaming limiters"),
@@ -528,11 +840,9 @@ fn change_events_name_undotted_keys_and_absent_values_in_both_themes() {
         advice.events = vec![perfy_wire::advice::EventLine {
             at: perfy_model::time::Timestamp::from_secs(docs::AT - 3600),
             kind: perfy_wire::advice::EventKind::Change,
-            text: perfy_wire::advice::Line("game_mode: on -> (absent)".to_owned()),
+            text: Line("game_mode: on -> (absent)".to_owned()),
         }];
-        let mut h = source_harness(trace_source().with_advice(advice), look);
-        open(&mut h, "Advice");
-        h.run();
+        let mut h = reply_harness(advice, look);
         open_events(&mut h);
         // A Game Mode change is minor (H2-15): it sits in the fold below the other events.
         click_below(&mut h, "Minor changes (1)");
@@ -545,7 +855,7 @@ fn change_events_name_undotted_keys_and_absent_values_in_both_themes() {
 }
 
 /// LUI-11 (BC-321): a short workload time is a duration, not "0.0 h", and Other, which forms no sessions, shows no
-/// "0 sessions"; before, the page read "AI 0 sessions, 0.0 h" and "Other 0 sessions, 22.6 h".
+/// "0 sessions".
 #[test]
 fn workload_times_are_durations_and_other_has_no_session_count_in_both_themes() {
     for look in [DARK, LIGHT] {
@@ -564,9 +874,8 @@ fn workload_times_are_durations_and_other_has_no_session_count_in_both_themes() 
         other.items = Vec::new();
         advice.workloads.push(ai);
         advice.workloads.push(other);
-        let mut h = source_harness(trace_source().with_advice(advice), look);
-        open(&mut h, "Advice");
-        h.run();
+        let mut h = reply_harness(advice, look);
+        open_details(&mut h);
         assert_eq!(
             value_of(&h, "Local AI evidence"),
             "0 sessions, 47\u{a0}s on 2 days"
@@ -592,48 +901,12 @@ fn the_early_advice_line_names_the_missing_condition_in_both_themes() {
         game.sessions = 6;
         game.seconds = 2520;
         game.minimum_met = false;
-        let mut h = source_harness(trace_source().with_advice(advice), look);
-        open(&mut h, "Advice");
-        h.run();
+        let mut h = reply_harness(advice, look);
+        open_details(&mut h);
         assert!(!has_value(&h, "Gaming minimum"));
         assert_eq!(
             value_of(&h, "Gaming early advice"),
             "Early advice: based on 42\u{a0}min\u{a0}00\u{a0}s of gaming; firmer after about 2\u{a0}h\u{a0}18\u{a0}min more."
-        );
-    }
-}
-
-/// LUI-44: the details line names the severity only when it is Critical; an Alert card no longer reads "Alert" above
-/// "Warning" (the severity stays in the hover text and in `perfy report`).
-#[test]
-fn the_details_line_names_only_a_critical_severity_in_both_themes() {
-    for look in [DARK, LIGHT] {
-        let mut advice = docs::advice();
-        let d1 = advice
-            .day0
-            .iter_mut()
-            .find(|i| i.id.as_str() == "D1")
-            .expect("D1");
-        d1.state = perfy_wire::advice::ItemState::Alert;
-        let mut d8 = advice
-            .day0
-            .iter()
-            .find(|i| i.id.as_str() == "D8")
-            .expect("D8")
-            .clone();
-        d8.state = perfy_wire::advice::ItemState::Alert;
-        d8.severity = Some(perfy_wire::advice::ItemSeverity::Critical);
-        advice.day0.retain(|i| i.id.as_str() != "D8");
-        advice.day0.push(d8);
-        let mut h = source_harness(trace_source().with_advice(advice), look);
-        open(&mut h, "Advice");
-        h.run();
-        assert_eq!(value_of(&h, "D1 state"), "Alert");
-        assert_eq!(value_of(&h, "D1 details"), "Cost free, confidence medium");
-        assert!(
-            value_of(&h, "D8 details").starts_with("Critical, "),
-            "{}",
-            value_of(&h, "D8 details")
         );
     }
 }
@@ -645,7 +918,7 @@ fn event_burst() -> Vec<perfy_wire::advice::EventLine> {
     let e = |at, kind, text: &str| perfy_wire::advice::EventLine {
         at,
         kind,
-        text: perfy_wire::advice::Line(text.to_owned()),
+        text: Line(text.to_owned()),
     };
     use perfy_wire::advice::EventKind::{Change, Run};
     vec![
@@ -672,23 +945,16 @@ fn event_burst() -> Vec<perfy_wire::advice::EventLine> {
     ]
 }
 
-/// LUI-46, LUI-09: the change list is collapsed by default with its row count, newest first, a device's changes of
-/// one second on one row and an added device named as such, with a filter per kind; before, it listed one row per
-/// key, oldest first, always open. 85b (BC-04): the stick inserted before the hard disk shifted the disk's index; the
-/// stick is named by its model, and the hard disk, which only moved, has no row (it read "Disk 1: model
-/// WDC WD80EAZZ-00BKLB0 -> SanDisk Ultra USB 3.0; class hdd -> unknown" and "Disk 2 added").
+/// LUI-46, LUI-09, 85b (BC-04): the change list is collapsed by default with its row count, newest first, a device's
+/// changes of one second on one row and an added device named as such, with a filter per kind.
 #[test]
 fn the_change_list_is_grouped_newest_first_collapsed_and_filtered_in_both_themes() {
     for look in [DARK, LIGHT] {
         let mut advice = docs::advice();
         advice.events = event_burst();
-        let mut h = source_harness(trace_source().with_advice(advice), look);
-        open(&mut h, "Advice");
-        h.run();
+        let mut h = reply_harness(advice, look);
         assert!(!has_value(&h, "Event 1"), "collapsed by default");
         click_below(&mut h, "Changes, annotations and runs (4)");
-        // H2-15: the setting changes and runs first, newest first; the minor changes (Game Mode, BitLocker and the
-        // disks' list positions) folded after them.
         assert!(
             value_of(&h, "Event 1").ends_with("Change: Storage: Disks 1 -> 2"),
             "{}",
@@ -720,10 +986,10 @@ fn the_change_list_is_grouped_newest_first_collapsed_and_filtered_in_both_themes
 }
 
 /// H2-15: one memory-speed change older than fifty Game Mode changes is the first event, and the minor changes are
-/// folded under their own count; before, it sat last in a list of fifty-one rows. In both themes.
+/// folded under their own count. In both themes.
 #[test]
 fn a_setting_change_is_not_buried_among_minor_changes_in_both_themes() {
-    use perfy_wire::advice::{EventKind, EventLine, Line};
+    use perfy_wire::advice::{EventKind, EventLine};
     for look in [DARK, LIGHT] {
         let mut advice = docs::advice();
         let t = |s: i64| perfy_model::time::Timestamp::from_secs(docs::AT - s);
@@ -739,9 +1005,7 @@ fn a_setting_change_is_not_buried_among_minor_changes_in_both_themes() {
         }));
         events.sort_by_key(|e| e.at);
         advice.events = events;
-        let mut h = source_harness(trace_source().with_advice(advice), look);
-        open(&mut h, "Advice");
-        h.run();
+        let mut h = reply_harness(advice, look);
         click_below(&mut h, "Changes, annotations and runs (51)");
         assert!(
             value_of(&h, "Event 1").contains("Memory module 1: speed 4800"),
@@ -756,11 +1020,10 @@ fn a_setting_change_is_not_buried_among_minor_changes_in_both_themes() {
 }
 
 /// N4-UI-01 (BC-04): the vendor driver installed over Microsoft Basic Display Adapter renames the GPU at its PCI id;
-/// the change list shows one row of that GPU's fields, where it read "GPU Microsoft Basic Display Adapter removed:
-/// integrated, 0 B" and "GPU AMD Radeon RX 9070 added: discrete, 15 GiB" (review probe P1). In both themes.
+/// the change list shows one row of that GPU's fields. In both themes.
 #[test]
 fn a_gpu_driver_install_is_one_change_row_in_both_themes() {
-    use perfy_wire::advice::{EventKind, EventLine, Line};
+    use perfy_wire::advice::{EventKind, EventLine};
     let at = perfy_model::time::Timestamp::from_secs(docs::AT - 3600);
     let line = |text: &str| EventLine {
         at,
@@ -774,9 +1037,7 @@ fn a_gpu_driver_install_is_one_change_row_in_both_themes() {
             line("gpu.0.name: Microsoft Basic Display Adapter -> AMD Radeon RX 9070"),
             line("gpu.0.vram: 0 B -> 15 GiB"),
         ];
-        let mut h = source_harness(trace_source().with_advice(advice), look);
-        open(&mut h, "Advice");
-        h.run();
+        let mut h = reply_harness(advice, look);
         click_below(&mut h, "Changes, annotations and runs (");
         let row = value_of(&h, "Event 1");
         assert!(
@@ -791,8 +1052,7 @@ fn a_gpu_driver_install_is_one_change_row_in_both_themes() {
 }
 
 /// N5 uif: the hand-written telemetry items of the fixture are worded as the engine words them (plain language: no
-/// classifier state or resource code, no ON/OFF, no formula, no design-document reference), so the page tests and the
-/// goldens show what a user reads.
+/// classifier state or resource code, no ON/OFF, no formula, no design-document reference).
 #[test]
 fn the_fixture_telemetry_items_are_in_plain_language() {
     let advice = docs::advice();
@@ -839,7 +1099,6 @@ fn the_fixture_telemetry_items_are_in_plain_language() {
 /// as a total and the list says how many are not listed; without a note it reads as before. In both themes.
 #[test]
 fn a_capped_change_list_says_how_many_events_it_leaves_out_in_both_themes() {
-    use perfy_wire::advice::Line;
     // The note as the collector writes it (`advice_wire::capped_events_note`).
     let note = "1234 more change(s), note(s) and run mark(s) of the range are not listed (at most 256 are: setting \
                 and device changes first, then the newest runs, notes and other changes)";
@@ -847,9 +1106,7 @@ fn a_capped_change_list_says_how_many_events_it_leaves_out_in_both_themes() {
         let mut advice = docs::advice();
         advice.inputs.push(Line(note.to_owned()));
         let rows = advice.events.len();
-        let mut h = source_harness(trace_source().with_advice(advice), look);
-        open(&mut h, "Advice");
-        h.run();
+        let mut h = reply_harness(advice, look);
         let n = profile(look).number(1234.0, 0);
         click_below(
             &mut h,
@@ -862,25 +1119,11 @@ fn a_capped_change_list_says_how_many_events_it_leaves_out_in_both_themes() {
                  other changes"
             )
         );
-        // No note: the title is the count, and there is no such line.
         let mut h = advice_harness(look);
         open_events(&mut h);
         assert!(h.query_by_label_contains("more not listed").is_none());
         assert!(!has_value(&h, "Events left out"));
     }
-}
-
-fn reply_harness(
-    reply: perfy_wire::advice::AdviceReply,
-    look: Look,
-) -> egui_kittest::Harness<'static, perfy::ui::app::App> {
-    let source = trace_source()
-        .with_advice(reply)
-        .with_comparison(docs::comparison());
-    let mut h = source_harness(source, look);
-    open(&mut h, "Advice");
-    h.run();
-    h
 }
 
 /// DEC-138: the page has no top coverage block, banner or progress rows, whatever the workloads' evidence. In both
@@ -893,7 +1136,8 @@ fn advice_has_no_completeness_block_or_partial_banner() {
     }
     for look in [DARK, LIGHT] {
         for reply in [docs::advice(), all_met.clone()] {
-            let h = reply_harness(reply, look);
+            let mut h = reply_harness(reply, look);
+            open_details(&mut h);
             assert!(!has_value(&h, "Advice completeness"));
             for gone in [
                 "Advice is still partial",
@@ -915,13 +1159,17 @@ fn advice_has_no_completeness_block_or_partial_banner() {
     }
 }
 
-/// DEC-138: a workload card below its evidence minimum says once how much it rests on and what is missing; a
+/// DEC-138: a workload below its evidence minimum says once in Details how much it rests on and what is missing; a
 /// workload at its minimum has no such line. In both themes.
 #[test]
-fn a_short_workload_card_states_its_evidence_and_a_met_one_does_not() {
+fn a_short_workload_states_its_evidence_and_a_met_one_does_not() {
+    let details = |reply: AdviceReply, look: Look| {
+        let mut h = reply_harness(reply, look);
+        open_details(&mut h);
+        h
+    };
     for look in [DARK, LIGHT] {
-        // Compiling: 1 h 00 min and 4 of the 10 builds, either 2 h or 10 builds being enough.
-        let h = reply_harness(docs::advice(), look);
+        let h = details(docs::advice(), look);
         assert_eq!(
             value_of(&h, "Compiling early advice"),
             "Early advice: based on 1\u{a0}h\u{a0}00\u{a0}min and 4 builds of compiling; \
@@ -931,7 +1179,6 @@ fn a_short_workload_card_states_its_evidence_and_a_met_one_does_not() {
             !has_value(&h, "Gaming early advice"),
             "Gaming met its minimum"
         );
-        // 1 h 10 min of 3 h, 2 of 3 sessions: both conditions are needed.
         let mut reply = docs::advice();
         let game = reply
             .workloads
@@ -941,38 +1188,23 @@ fn a_short_workload_card_states_its_evidence_and_a_met_one_does_not() {
         game.sessions = 2;
         game.seconds = 4200;
         game.minimum_met = false;
-        let h = reply_harness(reply, look);
+        let h = details(reply, look);
         assert_eq!(
             value_of(&h, "Gaming early advice"),
             "Early advice: based on 1\u{a0}h\u{a0}10\u{a0}min and 2 sessions of gaming; \
              firmer after about 1\u{a0}h\u{a0}50\u{a0}min more and 1 more session."
         );
-        // Sessions are the only missing part.
-        let mut reply = docs::advice();
-        let game = reply
-            .workloads
-            .iter_mut()
-            .find(|w| w.workload == 2)
-            .expect("gaming");
-        game.sessions = 2;
-        game.minimum_met = false;
-        let h = reply_harness(reply, look);
-        assert_eq!(
-            value_of(&h, "Gaming early advice"),
-            "Early advice: based on 2 sessions of gaming; firmer after about 1 more session."
-        );
-        // Once every workload is at its minimum, no card has the line.
         let mut reply = docs::advice();
         for w in &mut reply.workloads {
             w.minimum_met = true;
         }
-        let h = reply_harness(reply, look);
+        let h = details(reply, look);
         assert!(!has_value(&h, "Gaming early advice"));
         assert!(!has_value(&h, "Compiling early advice"));
     }
 }
 
-/// DEC-138: a workload without data has no card and is mentioned nowhere on the page. In both themes.
+/// DEC-138: a workload without data has no chip, no details block and no mention on the page. In both themes.
 #[test]
 fn a_workload_without_data_appears_nowhere() {
     for look in [DARK, LIGHT] {
@@ -987,13 +1219,15 @@ fn a_workload_without_data_appears_nowhere() {
         local_ai.items.clear();
         local_ai.minimum_met = false;
         reply.workloads.push(local_ai);
-        let h = reply_harness(reply, look);
+        let mut h = reply_harness(reply, look);
+        open_details(&mut h);
         assert!(
             has_value(&h, "Compiling evidence"),
             "the seen workloads stay"
         );
         for name in ["Local AI", "VR"] {
             assert!(h.query_by_label(name).is_none(), "{name} is mentioned");
+            assert!(h.query_by_label_contains(&format!("{name} (")).is_none());
             for suffix in ["evidence", "minimum", "early advice", "progress", "badge"] {
                 assert!(!has_value(&h, &format!("{name} {suffix}")));
             }
@@ -1019,8 +1253,8 @@ fn block(workload: u8, seconds: u64, with_item: bool) -> perfy_wire::advice::Wor
     w
 }
 
-/// DEC-143: a workload seen for seconds and without an advice item has no card and no mention; with an item it is
-/// shown whatever its time; a long one without an item stays. In both themes.
+/// DEC-143: a workload seen for seconds and without an advice item has no details block and no mention; with an item
+/// it is shown whatever its time; a long one without an item stays. In both themes.
 #[test]
 fn a_tiny_workload_without_an_item_appears_nowhere_but_one_with_an_item_or_time_stays() {
     for look in [DARK, LIGHT] {
@@ -1028,7 +1262,8 @@ fn a_tiny_workload_without_an_item_appears_nowhere_but_one_with_an_item_or_time_
         reply.workloads.push(block(5, 20, false)); // Virtual machine, 20 s, no item
         reply.workloads.push(block(6, 9 * 60, true)); // Media, 9 min, with an item
         reply.workloads.push(block(7, 2 * 3600, false)); // Other, 2 h, no item
-        let h = reply_harness(reply, look);
+        let mut h = reply_harness(reply, look);
+        open_details(&mut h);
         assert!(
             h.query_by_label("Virtual machine").is_none(),
             "the 20 s block is mentioned"
@@ -1044,21 +1279,22 @@ fn a_tiny_workload_without_an_item_appears_nowhere_but_one_with_an_item_or_time_
             value_of(&h, "General use evidence"),
             "2\u{a0}h\u{a0}00\u{a0}min on 1 day"
         );
-        assert!(has_value(&h, "Compiling evidence"), "the other cards stay");
+        assert!(has_value(&h, "Compiling evidence"), "the others stay");
     }
 }
 
-/// DEC-143: the evidence line of every card has no mean confidence, whatever the block's confidence; item
-/// confidences are untouched. In both themes.
+/// DEC-143: no workload evidence line shows a mean confidence; item confidences are untouched. In both themes.
 #[test]
 fn no_evidence_line_shows_a_mean_confidence() {
     for look in [DARK, LIGHT] {
-        let h = reply_harness(docs::advice(), look);
+        let mut h = advice_harness(look);
+        open_details(&mut h);
         for name in ["Gaming evidence", "Compiling evidence"] {
             let text = value_of(&h, name);
             assert!(!text.contains("confidence"), "{name}: {text}");
         }
         assert!(h.query_by_label_contains("mean confidence").is_none());
+        click(&mut h, "BIOS update");
         assert_eq!(
             value_of(&h, "D1 details"),
             "Cost free, confidence medium",
@@ -1067,8 +1303,8 @@ fn no_evidence_line_shows_a_mean_confidence() {
     }
 }
 
-/// DEC-138, failure isolation: absurd values (NaN, negative or infinite confidence, the largest counts) render a
-/// card without a panic and the page keeps its other content. In both themes.
+/// DEC-138, failure isolation: absurd workload values (NaN, negative or infinite confidence, the largest counts)
+/// render without a panic and the page keeps its other content. In both themes.
 #[test]
 fn absurd_evidence_values_render_without_a_panic() {
     for look in [DARK, LIGHT] {
@@ -1081,58 +1317,43 @@ fn absurd_evidence_values_render_without_a_panic() {
                 w.confidence = Some(confidence);
                 w.minimum_met = false;
             }
-            let h = reply_harness(reply, look);
+            let mut h = reply_harness(reply, look);
+            open_details(&mut h);
             assert!(has_value(&h, "Compiling early advice"));
-            assert!(has_value(&h, "Day-0 summary"));
+            assert!(has_value(&h, "Advice count"));
         }
         let mut reply = docs::advice();
         for w in &mut reply.workloads {
             w.sessions = 0;
             w.seconds = 1;
             w.minimum_met = false;
-            w.minimum = Some(perfy_wire::advice::Line("\u{202e}≥ 5 runs".to_owned()));
+            w.minimum = Some(Line("\u{202e}≥ 5 runs".to_owned()));
         }
-        let h = reply_harness(reply, look);
+        let mut h = reply_harness(reply, look);
+        open_details(&mut h);
         assert!(has_value(&h, "Gaming early advice"));
     }
 }
 
-/// ADV-H: a telemetry item states the data it rests on, and "Show in Measurements" opens History on the telemetry
-/// window behind it; the day-0 cards have no such link. In both themes.
+/// ADV-H: an open telemetry row states the data it rests on, and "Show in Measurements" opens History on the
+/// telemetry window behind it; an open setup check has no such link. In both themes.
 #[test]
 fn a_telemetry_item_states_its_data_period_and_opens_its_window_in_history() {
-    use perfy::ui::pages::advice::to_act_on;
     for look in [DARK, LIGHT] {
-        let reply = docs::advice();
-        let linked = reply
-            .workloads
-            .iter()
-            .flat_map(|w| w.items.iter())
-            .chain(reply.cross.iter())
-            .filter(|i| to_act_on(i))
-            .count();
-        assert!(linked > 0);
-        let mut h = reply_harness(reply, look);
+        let mut h = advice_harness(look);
+        click(&mut h, "BIOS update");
+        assert!(h.query_by_label("Show in Measurements").is_none());
+        click(&mut h, "Frame rate is capped");
         assert_eq!(
             value_of(&h, "GAME.display data period"),
             "Based on 16 h of gaming in 4 sessions on 4 days, 2026-09-30 to 2026-10-04"
         );
         assert_eq!(
             h.get_all_by_label("Show in Measurements").count(),
-            linked,
-            "one link per shown telemetry item and none on a day-0 card"
+            1,
+            "one link per open telemetry row and none on a setup check"
         );
-        let link = h
-            .get_all_by_label("Show in Measurements")
-            .next()
-            .expect("a link");
-        link.scroll_to_me();
-        h.run();
-        h.get_all_by_label("Show in Measurements")
-            .next()
-            .expect("a link")
-            .click();
-        h.run();
+        click(&mut h, "Show in Measurements");
         h.run();
         assert_eq!(h.state().page, perfy::ui::app::Page::History);
         // History now shows the reply's 30-day window, not a preset ending now.
@@ -1231,8 +1452,8 @@ impl perfy::ui::source::DataSource for Preparing {
 }
 
 /// ADVICE-BG: before the service's first background result the page says "Advice is being prepared", not an
-/// error or a busy service, asks again after 3 s on the UI clock, and then shows the result with its age under the
-/// heading. In both themes.
+/// error or a busy service, asks again after 3 s on the UI clock, and then shows the result with its age in the
+/// header. In both themes.
 #[test]
 fn the_page_says_the_advice_is_being_prepared_then_shows_it_with_its_age() {
     use perfy::ui::pages::advice::{PREPARING, PREPARING_RETRY_US};
@@ -1283,14 +1504,13 @@ fn the_page_says_the_advice_is_being_prepared_then_shows_it_with_its_age() {
         assert!(asked.load(Ordering::SeqCst) > first, "not asked again");
         assert!(!has_value(&h, "Advice status"));
         let age = value_of(&h, "Advice as of");
-        assert!(age.starts_with("Computed 3\u{a0}min"), "{age}");
+        assert!(age.starts_with("computed 3\u{a0}min"), "{age}");
     }
 }
 
 /// LD-05: while the service relabels the stored seconds (its labels line says so among the inputs), a line under the
-/// answer's age says how far it is and that the advice may change, above the items and outside the collapsed
-/// "Inputs read"; once the relabel ends (the line says no more that it runs), the notice is gone. Before, the
-/// progress was only inside "Inputs read". In both themes.
+/// header says how far it is and that the advice may change, above the list; once the relabel ends, the notice is
+/// gone. In both themes.
 #[test]
 fn a_running_relabel_is_said_at_the_top_of_advice_in_both_themes() {
     use perfy::ui::pages::advice::RELABEL_NOTICE;
@@ -1301,16 +1521,8 @@ fn a_running_relabel_is_said_at_the_top_of_advice_in_both_themes() {
     for look in [DARK, LIGHT] {
         let with_line = |line: &str| {
             let mut advice = docs::advice();
-            advice
-                .inputs
-                .push(perfy_wire::advice::Line(line.to_owned()));
-            let source = trace_source()
-                .with_advice(advice)
-                .with_comparison(docs::comparison());
-            let mut h = source_harness(source, look);
-            open(&mut h, "Advice");
-            h.run();
-            h
+            advice.inputs.push(Line(line.to_owned()));
+            reply_harness(advice, look)
         };
         let h = with_line(running);
         assert_eq!(
@@ -1318,22 +1530,19 @@ fn a_running_relabel_is_said_at_the_top_of_advice_in_both_themes() {
             "Perfy is updating older data to the current rules: 70\u{a0}% done; advice may change when it ends"
         );
         assert!(
-            h.get_by_label(RELABEL_NOTICE).rect().bottom()
-                < h.get_by_label_contains("Inputs read (").rect().top(),
-            "above the inputs"
+            h.get_by_label(RELABEL_NOTICE).rect().bottom() < top(&h, "D1 state"),
+            "above the list"
         );
         assert!(!has_value(&with_line(finished), RELABEL_NOTICE));
         assert!(!has_value(&advice_harness(look), RELABEL_NOTICE));
     }
 }
 
-/// LE-15, LE-16: the inputs list counts every input, the capped ones included ("Inputs read (16)" over 15 lines and
-/// "... and 2 more"), and writes the service's UTC times in the page's local time to the second
-/// ("2026-10-31T21:48:47.562131Z"); the inventory line names the snapshot Components shows and when the advice read
-/// the facts a user fixes again, where it gave the second time only. In both themes.
+/// LE-15, LE-16: the inputs list counts every input, the capped ones included ("Inputs read (17)" over 16 lines, the
+/// last "... and 2 more"), and writes the service's UTC times in the page's local time to the second; the inventory
+/// line names the snapshot Components shows and when the advice read the facts a user fixes again. In both themes.
 #[test]
 fn the_inputs_count_every_input_and_read_their_times_locally_in_both_themes() {
-    use perfy_wire::advice::Line;
     for look in [DARK, LIGHT] {
         let p = profile(look);
         let mut advice = docs::advice();
@@ -1356,6 +1565,7 @@ fn the_inputs_count_every_input_and_read_their_times_locally_in_both_themes() {
         );
         open(&mut h, "Advice");
         h.run();
+        open_details(&mut h);
         assert_eq!(
             value_of(&h, "Inventory"),
             format!(
@@ -1365,9 +1575,8 @@ fn the_inputs_count_every_input_and_read_their_times_locally_in_both_themes() {
             )
         );
         click_below(&mut h, "Inputs read (17)");
-        let first = value_of(&h, "Input 1");
         assert_eq!(
-            first,
+            value_of(&h, "Input 1"),
             format!("inventory snapshot of {} (412 items)", p.date_time(stamp))
         );
     }

@@ -134,9 +134,9 @@ The two link to each other (§3.2, §3.3). Code names (`pages/history`, `pages/t
 `Page::Timeline`) and the ui.toml keys (`page = "history"`, `[history]`, `[timeline]`) are unchanged, so a stored page
 or view key opens the right page.
 
-Advice count (ADVICE-BADGE): the Advice entry reads "Advice (5)" with the number of items in state Alert, Advised
-or Early signal, which is the number of the Advice page's "To act on (5)" filter (one predicate,
-`pages::advice::to_act_on`, for the filter, its count, the "Day-0 summary" and the side bar, so they always agree),
+Advice count (ADVICE-BADGE): the Advice entry reads "Advice (5)" with the number of items in state Alert or Advised
+(an early signal is information, DEC-203), which is the number of the Advice page's header, "5 to act on" (one
+predicate, `pages::advice::to_act_on`, for the page's list, its count, its chips and the side bar, so they always agree),
 and nothing at 0, before the first result, for an error, while disconnected or reconnecting, and for an answer received over an earlier
 connection (`pages::advice::badge`). The count is in the warning colour when at least one item is an Alert; the
 accessible name says it too: "Advice, 5 items to act on, 1 alert". Above 99 it reads "(99+)". The entry's row and
@@ -703,29 +703,69 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 
 ### 3.7 Advice (M7b)
 
-- The header's inventory line names the snapshot Components shows and, when the advice read the facts a user fixes
-  again after it, when: "Inventory of 2026-10-31 22:48:47; power plan, V-Cache service, page file and PATH read again
-  at 23:59:13" (LE-15: two different "Inventory taken" times on Advice and Components). "Inputs read (17)" counts the
+Layout (252 ADVICE-PAGE, DEC-210, DEC-203, DEC-207; `pages::advice`, `pages::advice::groups`, `pages::advice::row`):
+one ranked list of what to act on, the rest in collapsed groups below it. Chosen over a list with a detail pane and
+over per-section summary cards.
+
+- **Header**: one line, "5 to act on · computed 3 min ago, at 14:00:00 · Refresh". The count is the list's (the hover
+  text says how it is ordered); the age is measured on the wall clock (ADVICE-BG) and an answer older than 1 h is led
+  by a warning dot, its text plain (LA-06). Refresh asks for the advice as of now (LC-06). Under it, while the service
+  relabels the stored seconds, the relabel notice (LD-05), and with a decimal comma the note that the collector's
+  texts use a decimal point (UIF-46).
+- **Items to act on**: Alert, then Advised, from every section (the setup checks, each workload, the cross-workload
+  items) in one list: within a state the cheapest cost class first, then by score, an unscored item (a setup check)
+  before the scored ones of its cost class, the answer's order for ties (`groups::ranked`). An early signal is not
+  to act on (DEC-203): `to_act_on`, the header's count, the chips and the side-bar badge count Alert and Advised only.
+  An empty list reads "Nothing to act on found in the last 30 days".
+- **Chips** above the list: "Show: All (5) Setup (2) Gaming (2) All workloads (1)", one per section with an item to
+  act on, each with its count (an option row: one Tab stop, Left and Right choose). They filter the list only; no
+  chips when the items are all in one section. With All the rows name their section next to their cost ("Gaming ·
+  Free"); under a section's chip the cost alone.
+- **Rows**: one compact row per item, two lines whatever the width: the state marker (shape and colour of the state,
+  BC-480; the state's name as hover text and accessible value), the title, the cost at the right with a chevron, and
+  under them the one-line finding. The finding is the item's cause and episodes (the `cause` and `when` evidence
+  lines, DEC-206, joined by "; ") when it has them, else the first sentence of its summary. Each line is cut with an
+  ellipsis to the row's width, the whole text in its hover text and accessible value, so a row's height never
+  depends on its texts (BC-766). The row is one button named by the title, with its expanded state; a click opens
+  it in place and several rows can be open. Open, it shows the details line (severity only when Critical, cost,
+  confidence; LUI-44), the full summary when the finding is not all of it, "Based on <data period>" for a telemetry
+  item, "Cause: ..." and "When: ...", what decides a waiting item ("Next: decided once Perfy reads ..."), "After:
+  <titles>" (LC-08), the numbered steps, the purchase with its status, the ceiling, the notes, then the evidence
+  (other than the cause and episodes), sources and missing inputs as collapsed lists ("Evidence (3)", named
+  "Evidence of BIOS update (3)"), and "Why?" (DEC-157), "Show in Measurements" and "Show sessions" on a row of their
+  own that wraps. The setup checks have no links. Accessible names: `<item id> state`, `finding`, `cost`, `details`,
+  `summary`, `action n`, `cause`, `when`, `purchase`, `ceiling`, `notes n`, `evidence n`.
+- **Groups below the list**, collapsed, each "<title> (n)" and absent when empty: "For information" (Watching, and
+  an Ok or Insufficient evidence item with steps, a purchase, a ceiling or notes; rows as above), "Early signals"
+  (rows whose third line is the data period of their evidence, "Based on 1.0 h of compiling in 4 sessions on 2 days,
+  2026-10-03 to 2026-10-04"), "All good" (one line per passing check without such content: marker, "<title>:
+  <finding>", named `<id> all good`), "Not enough data" (the same for an Insufficient evidence item without such
+  content, what decides it in the hover text). A Not applicable item is not shown at all (DEC-207).
+- **Changes, annotations and runs** (collapsed, LUI-46) and **Details** (collapsed) close the page. Details holds the
+  telemetry window ("Telemetry 2026-09-04 to 2026-10-04"), the inventory line, "Inputs read (n)" with the classifier
+  version, and the evidence of each workload Perfy has seen: the early-advice line, the sessions and time, the state
+  and limiter shares and the frame rate.
+- The inventory line names the snapshot Components shows and, when the advice read the facts a user fixes again after
+  it, when: "Inventory of 2026-10-31 22:48:47; power plan, V-Cache service, page file and PATH read again at
+  23:59:13" (LE-15: two different "Inventory taken" times on Advice and Components). "Inputs read (17)" counts the
   inputs a capped list stands for (its last line "... and 2 more" counts 2), and the service's UTC times in the
   inputs read in the page's local time to the second (LE-16).
-- Evidence per workload card (DEC-138, replacing the ADV-H top block "How much Perfy has seen" with its progress bars
-  and the "Advice is still partial" banner): there is no coverage block at the top. While a workload with rules is
-  below its evidence minimum, its card header carries one plain line from the reply's workload blocks (no wire
-  change), "Early advice: based on 25 min of compiling; firmer after about 35 min more." It names what is missing,
-  the time, the sessions (builds for Compiling) or both, joined as the rule joins them ("and" for Gaming, Local AI and
-  VR, "or" for Compiling), with the remainder rounded up to whole minutes. A minimum text this build does not know
-  gives "Early advice: based on 25 min of compiling; the evidence minimum is not met yet." Once the minimum is met
-  the card has no such line. A workload Perfy never saw (no sessions, time, days or items) has no card and is not
-  mentioned on the page. DEC-143: neither has a workload with less than 10 minutes of labelled time in the window
-  and no advice item ("Virtual machine: 0 sessions, 20 s" says nothing); one with any item is always shown, whatever
-  its time. `perfy report` follows the same rule. The evidence line ("4 sessions, 16 h 00 min on 4 days") has no mean
-  label confidence: it described the labelled seconds, not the evidence; confidence stays on each advice item.
-- The change list ("Changes, annotations and runs") says when the service's cap left events out (H3-07, BC-1055): the
-  number comes from the note among the reply's inputs, the title reads "(12 listed, 44 more not listed)" and a line
-  "44 more are not listed: setting and device changes come first, then the newest runs, notes and other changes"
-  closes the list (the Bottlenecks' "Events" list reads the same from its notes). The wire has no count field before
-  its next version, so the window reads the number from the note (BC-1091). Compare's "No perfy run in the last 30
-  days" is said only without such a note; with one the page says a run may be missing and to type its label.
+- Evidence per workload (DEC-138, in Details): while a workload with rules is below its evidence minimum, one plain
+  line from the reply's workload blocks (no wire change), "Early advice: based on 25 min of compiling; firmer after
+  about 35 min more." It names what is missing, the time, the sessions (builds for Compiling) or both, joined as the
+  rule joins them ("and" for Gaming, Local AI and VR, "or" for Compiling), with the remainder rounded up to whole
+  minutes. A minimum text this build does not know gives "Early advice: based on 25 min of compiling; the evidence
+  minimum is not met yet." Once the minimum is met there is no such line. A workload Perfy never saw (no sessions,
+  time, days or items) is not mentioned on the page. DEC-143: neither is a workload with less than 10 minutes of
+  labelled time in the window and no advice item; one with any item is always shown, whatever its time. `perfy
+  report` follows the same rule. The evidence line ("4 sessions, 16 h 00 min on 4 days") has no mean label
+  confidence: confidence stays on each advice item.
+- The change list says when the service's cap left events out (H3-07, BC-1055): the number comes from the note among
+  the reply's inputs, the title reads "(12 listed, 44 more not listed)" and a line "44 more are not listed: setting
+  and device changes come first, then the newest runs, notes and other changes" closes the list (the Bottlenecks'
+  "Events" list reads the same from its notes). The wire has no count field before its next version, so the window
+  reads the number from the note (BC-1091). Compare's "No perfy run in the last 30 days" is said only without such a
+  note; with one the page says a run may be missing and to type its label.
 - Change rows name devices by identity (85b, BC-04; Advice's change list and Compare's anchors, `glossary::event_rows`):
   the inventory numbers the devices of a kind by list position, so within one second the devices whose identity
   field changed (a GPU's PCI device id; a disk's model; a display's monitor id; a memory module's slot locator; a
@@ -738,18 +778,19 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   AMD Radeon RX 9070; kind integrated -> discrete; ..."). Indexes whose identity has no event keep their rows by
   index, memory slots are positional, and network adapters stay per index (their identity is an interface GUID). The
   Sessions and Timeline lists keep one line per key (H6).
-- Telemetry items (workload and cross-workload cards) show "Based on <workload hours, sessions, days, first and last
-  day>" under the summary and a "Show in Measurements" button that opens Measurements on the reply's telemetry window (30
-  days; the exact range of one item is not on the wire). The trend of an item's share and the peak VRAM (by main
-  process for GAME, by AI process for AI) are notes and evidence lines of the item ([advisor.md](advisor.md) 12.2a).
-  Day-0 cards have no link.
-- Day-0 cards; per-workload ranked items with score, confidence, cost class, ceiling, sources and as-of dates;
-  "Early signals (Low, n sessions)" before the evidence minima; evidence chips that open the episodes or sessions
-  behind an item ([advisor.md](advisor.md)).
-- A scored item's rank line, "Rank 1 of 2 in Gaming", is its place among the scored items shown in its section, in
-  the page's order (state, then the collector's order: cost class, then score), so the ranks follow the list from 1
-  (LV-11, DEC-173; it was the score's place among all items of the section, so an item hidden under All or a cheaper
-  fix listed above a higher score made the list start with "Rank 2 of 2"). The hover text says what orders them.
+- Telemetry items: "Show in Measurements" opens Measurements on the reply's telemetry window (30 days; the exact range
+  of one item is not on the wire). The trend of an item's share and the peak VRAM (by main process for GAME, by AI
+  process for AI) are notes and evidence lines of the item ([advisor.md](advisor.md) 12.2a).
+- `perfy report` follows the same groups (`groups`): "To act on" ranked, each item headed "### <id> <title>
+  (<section>)", then "For information" and "Early signals" in full, "All good" and "Not enough data" as short lists,
+  not-applicable checks left out, then each workload's evidence under "Workloads"; the cause and episodes stay
+  evidence lines ("cause: ...", "when: ...").
+- Tests: `tests/ui_advice.rs` (dark and light: the list's order across sections, the one-line header, a row opening
+  in place and several open, the cause and when lifted into the row, the chips filtering and counting, early signals
+  outside the count with their data period, passing checks in "All good", not-applicable items hidden, information
+  rows, marker colours, hostile answers with every group open, 404 rows at 640 points without a layout fault, the
+  golden of the page's text), `tests/ui_advice_badge.rs` (an early signal outside the badge), `tests/report.rs` (the
+  report's groups and order), and the unit tests of `groups`.
 
 ### 3.8 Sensors & coverage (M5)
 
@@ -1065,7 +1106,7 @@ fact lookup shared with the Hardware support card). Proposal of 2026-11-01: `git
 - **Side bar**: "Know your PC", after Sensors & coverage (Ctrl+9; no other page's shortcut moves), ui.toml key
   `learn`.
 - **Lists**: "For your PC" holds at most 6 lessons that apply to this PC, those linked from an Advice item to act
-  on (Alert, Advised, Early signal) first and marked "Advice points here", then module order (no history, no read
+  on (Alert, Advised) first and marked "Advice points here", then module order (no history, no read
   state). "All topics" lists the lessons that apply by module (0 Reading Perfy, 1 Processor, 2 Memory, 3 Graphics,
   4 Storage, 5 Power and cooling, 6 Your workloads, 7 BIOS, firmware and drivers, 8 Laptops, 9 Windows and
   background). "N topics are for other hardware" and the "Show all topics" check box add the others, marked "For
@@ -1626,18 +1667,11 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
 
 ## 12. M7b implementation notes
 
-- Advice page (`pages::advice`, M7b.6): asks the collector for `Advice` when first opened and on "Refresh
-  advice"; shows the as-of line, the inventory time and the inputs read, the day-0 cards, one section per workload
-  (evidence, the evidence minimum or "Early signals (Low, n sessions)", state and limiter shares, GAME frame
-  rates, the ranked items), the cross-workload items, then the changes, annotations and runs of the window. The
-  filter row ("Show: To act on (n) / All (m)") lists by default the items in state Alert, Advised or Early signal,
-  the items the side-bar count counts; All adds Watching, Insufficient evidence, Ok and Not applicable (an early
-  signal's chip keeps the text colour, as Watching, its hollow diamond telling it apart). Each
-  card shows the state with severity, cost class, confidence and score, the summary, "After", the numbered free
-  fixes, the purchase with its status, the ceiling, and collapsible evidence, missing inputs, sources and notes.
-  Every string from the collector is escaped (`sanitize::text`); accessible names are `<item id> <part>`.
-  ADVICE-BG: the service computes the advice in the background, so the line under the heading is the result's age
-  ("Computed 3 min ago, at 14:00:00"); before its first result the page says "Advice is being prepared" (the
+- Advice page (`pages::advice`, M7b.6; its layout since 252 ADVICE-PAGE in §3.7): asks the collector for `Advice`
+  when first opened and on "Refresh". Every string from the collector is escaped (`sanitize::text`); accessible
+  names are `<item id> <part>`.
+  ADVICE-BG: the service computes the advice in the background, so the header shows the result's age
+  ("computed 3 min ago, at 14:00:00"); before its first result the page says "Advice is being prepared" (the
   `ADVICE_PREPARING` refusal, `ErrorKind::Preparing`, not a busy service) and asks again every 3 s; a real
   time-out keeps the busy handling (BUSY-1). While the service relabels the stored seconds after a classifier
   upgrade (DEC-153), a line under it reads "Perfy is updating older data to the current rules: 70 % done; advice may
@@ -1658,9 +1692,9 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   shows per metric A and B with their 95 % intervals and n, B − A with its interval, the not-comparable reasons
   and the checks not made, the limiter shares, and that the frame-time CDF waits for M8.
 - Tests of the count (`tests/ui_advice_badge.rs`, dark and light): shown on every page, singular and plural names,
-  equal to the page's "To act on (n)" on the fixtures and on seeded random results, warning colour on an Alert, hidden at 0 and before a result, follows each new result (a 2-minute clock step), gone
+  equal to the page's "n to act on" on the fixtures (an early signal counted by neither) and on seeded random results, warning colour on an Alert, hidden at 0 and before a result, follows each new result (a 2-minute clock step), gone
   at a reconnection until the new answer, absurd and empty results, and the label's fit at 1024 x 768.
-- Tests (`tests/ui_advice.rs`, dark and light): cards, workload sections, early signals without purchase,
+- Tests (`tests/ui_advice.rs`, dark and light; the page's since 252 in §3.7): rows, groups, early signals without purchase,
   escaping of a bidirectional override in evidence, the page without advice, Compare intervals and reasons, an
   invalid label; `tests/ui_console_host.rs` asks a replaying console host for the advice over the pipe.
 - Screenshots of the Advice and Compare pages are not refreshed yet (they are reviewed by eye and committed

@@ -1,22 +1,27 @@
-//! Advice (docs/design/ui.md §3.7, advisor.md §7, ui-review-2026-10-06.md UIR-33): the setup checks (day-0), then
-//! per workload its evidence (sessions, hours, "Early advice" while below the evidence minimum), its limiter shares
-//! and its items, then the cross-workload items and the changes, annotations and runs of the window.
+//! Advice (docs/design/ui.md §3.7, advisor.md §7, DEC-210, DEC-203, DEC-207): a one-line header ("5 to act on ·
+//! computed 3 min ago, at 14:00:00 · Refresh"), chips that filter the list by section, one ranked list of the items
+//! to act on (Alert, then Advised, across the setup checks, the workloads and the cross-workload items), then
+//! collapsed groups: for information, early signals, all good, not enough data, the changes, annotations and runs,
+//! and the details (telemetry window, inventory, inputs read and each workload's evidence). Not applicable items are
+//! not shown.
 //!
-//! Within each section the items are ordered by state (`glossary::ADVICE_ORDER`: Alert first, Not applicable last;
-//! the collector's ranking within a state), and a filter shows the items to act on (Alert, Advised) or all. Each
-//! card starts with a status chip (shape, colour and the state's name), then the title (the rule id is its hover
-//! text); a score is shown as a rank within its section ("1 of 3 in Gaming", UIR-D19), the reason for the order in
-//! words in the hover text and the accessible description (H2-05).
+//! Each item is a compact row ([`row`]): its state marker, title, one-line finding (its cause and when evidence, else
+//! the first sentence of its summary) and cost; a row expands in place to its summary, steps, purchase, cause, when,
+//! evidence, notes, sources, missing inputs and "Why?". The grouping and the order are [`groups`], which
+//! `perfy report` shares.
 //!
 //! The document comes from the collector (`Advice`, wire v2); every string in it is external input and is
 //! escaped (`perfy_model::sanitize`) before it is shown. Each shown value has an accessible name of the form
-//! `<item id> <part>` (`D1 state`, `GAME.display rank`), which the behaviour tests read.
+//! `<item id> <part>` (`D1 state`, `GAME.display finding`), which the behaviour tests read.
 //!
-//! The answer's age is on the wall clock under the heading ("Computed 3 min ago, at 14:00:00", with a warning dot
+//! The answer's age is on the wall clock in the header ("computed 3 min ago, at 14:00:00", with a warning dot
 //! after [`OLD_AFTER_US`]): the service computes the advice in the background (ADVICE-BG) and its `at` is when.
 //! Before the service's first result the page says "Advice is being prepared" (not an error) and asks again every
 //! [`PREPARING_RETRY_US`]; a real time-out keeps the busy handling. The page asks again when it opens on an answer
 //! older than [`REFRESH_AFTER_US`], and drops an answer received over an earlier connection.
+
+pub mod groups;
+pub mod row;
 
 use crate::ui::app::App;
 use crate::ui::device_names::DeviceNames;
@@ -25,11 +30,12 @@ use crate::ui::glossary;
 use crate::ui::pages::history::ViewChange;
 use crate::ui::source::{Command, SourceError};
 use crate::ui::widgets;
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
+use groups::{Entry, Group, Section};
 use perfy_model::sanitize;
 use perfy_model::time::Timestamp;
 use perfy_wire::advice::{
-    AdviceItem, AdviceReply, EventKind, ItemSeverity, ItemState, WorkloadBlock,
+    AdviceItem, AdviceReply, EventKind, ItemCost, ItemSeverity, ItemState, WorkloadBlock,
 };
 
 /// Longest shown string, bytes.
@@ -77,8 +83,10 @@ pub struct AdviceState {
     pub data: Option<Result<AdviceReply, SourceError>>,
     /// The connection the answer came over.
     answered_on: Option<Option<Timestamp>>,
-    /// Show every item, not only those to act on.
-    pub show_all: bool,
+    /// The section the list shows (its chip); `None`: every section.
+    pub section: Option<Section>,
+    /// The rows open in place, by [`open_key`].
+    pub open: std::collections::BTreeSet<String>,
     /// Event kinds hidden from the change list (Change, Annotation, Run; LUI-46).
     pub hidden_events: [bool; 3],
     /// Why the page holds no answer, until the next answer.
@@ -256,7 +264,7 @@ impl Badge {
     }
 }
 
-/// The count to show next to Advice in the side bar: the items in state Alert, Advised or Early signal,
+/// The count to show next to Advice in the side bar: the items in state Alert or Advised ([`to_act_on`]),
 /// from an answer received over the current connection. `None` (no count) at 0, while no answer is known, for an
 /// error, while disconnected or reconnecting, and for an answer of an earlier connection (so for the instant between
 /// a new connection and its first answer, the one absence that cannot be avoided without showing an old count).
@@ -331,29 +339,27 @@ fn sentence(text: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Whether an item asks for action (UIR-33's "To act on"): state Alert, Advised or Early signal. The one predicate of
-/// the page's default filter, its "To act on (n)" count and the side-bar badge, so the numbers always agree
-/// (ADVICE-BADGE).
+/// Whether an item asks for action: state Alert or Advised (DEC-203: an early signal is information). The one
+/// predicate of the page's list, its "n to act on" count, the chips and the side-bar badge, so the numbers always
+/// agree (ADVICE-BADGE).
 pub fn to_act_on(item: &AdviceItem) -> bool {
-    matches!(
-        item.state,
-        ItemState::Alert | ItemState::Advised | ItemState::EarlySignal
+    matches!(item.state, ItemState::Alert | ItemState::Advised)
+}
+
+/// The items of `reply` to act on, ranked ([`groups::ranked`]).
+pub fn acting(reply: &AdviceReply) -> Vec<Entry<'_>> {
+    groups::ranked(
+        groups::entries(reply)
+            .into_iter()
+            .filter(|e| to_act_on(e.item))
+            .collect(),
     )
 }
 
-/// The position of a state in the page's order.
-fn order(state: ItemState) -> usize {
-    glossary::ADVICE_ORDER
-        .iter()
-        .position(|s| *s == state)
-        .unwrap_or(glossary::ADVICE_ORDER.len())
-}
-
-/// The items of a section in the page's order: by state, the collector's order within a state.
-pub fn ordered(items: &[AdviceItem]) -> Vec<&AdviceItem> {
-    let mut list: Vec<&AdviceItem> = items.iter().collect();
-    list.sort_by_key(|i| order(i.state));
-    list
+/// The key of a row in [`AdviceState::open`]: its section and item id (two items of one id in one section open
+/// together).
+pub fn open_key(entry: &Entry<'_>) -> String {
+    format!("{}/{}", entry.section.key(), entry.item.id.as_str())
 }
 
 /// Every item of a reply.
@@ -373,151 +379,9 @@ pub fn title_of(reply: &AdviceReply, id: &str) -> String {
         .map_or_else(|| id.to_owned(), |i| i.title.as_str().to_owned())
 }
 
-/// The rank of `item` among the scored items `shown` (its section's items on screen, in the page's order): (rank,
-/// count), its place in that order, 1 the first (LV-11, decided 2026-11-04: the rank was the score's place
-/// among all items of the section, so with the first one under All only, or an alert above a higher score, the
-/// list read "Rank 2 of 2" first). Neighbours with equal scores share a rank; `None` without a score or when `item`
-/// is not shown.
-pub fn rank(item: &AdviceItem, shown: &[&AdviceItem]) -> Option<(usize, usize)> {
-    item.score.filter(|s| s.is_finite())?;
-    let scored: Vec<&AdviceItem> = shown
-        .iter()
-        .copied()
-        .filter(|i| i.score.is_some_and(f32::is_finite))
-        .collect();
-    let mut rank = 0;
-    let mut previous: Option<f32> = None;
-    for (n, i) in scored.iter().enumerate() {
-        if previous != i.score {
-            rank = n + 1;
-        }
-        previous = i.score;
-        if std::ptr::eq(*i, item) {
-            return Some((rank, scored.len()));
-        }
-    }
-    None
-}
-
-/// The status chip's shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Shape {
-    Triangle,
-    Diamond,
-    HollowDiamond,
-    HollowCircle,
-    HollowSquare,
-    Disc,
-    Dash,
-}
-
-/// The shape of a state's chip (the state's name is always written next to it).
-fn shape(state: ItemState) -> Shape {
-    match state {
-        ItemState::Alert => Shape::Triangle,
-        ItemState::Advised => Shape::Diamond,
-        ItemState::EarlySignal => Shape::HollowDiamond,
-        ItemState::Watching => Shape::HollowCircle,
-        ItemState::InsufficientEvidence => Shape::HollowSquare,
-        ItemState::Ok => Shape::Disc,
-        ItemState::NotApplicable => Shape::Dash,
-    }
-}
-
-/// The colour of an item's state (BC-480, Y-12): the error colour for an alert and a critical item to act on, the
-/// warning colour for Advised and a critical early signal, green for Ok; an early
-/// signal is listed under "To act on" but has low evidence, so its chip is in the text colour, as Watching (its
-/// hollow diamond tells it apart); the rest weak.
-fn state_colour(ui: &egui::Ui, state: ItemState, severity: Option<ItemSeverity>) -> Color32 {
-    let critical = severity == Some(ItemSeverity::Critical);
-    match state {
-        ItemState::Alert => widgets::error_colour(ui),
-        ItemState::Advised if critical => widgets::error_colour(ui),
-        ItemState::Advised => widgets::warn_colour(ui),
-        ItemState::EarlySignal if critical => widgets::warn_colour(ui),
-        ItemState::Ok => widgets::ok_colour(ui),
-        ItemState::EarlySignal | ItemState::Watching => ui.visuals().text_color(),
-        _ => ui.visuals().weak_text_color(),
-    }
-}
-
-/// The status chip: a shape in the state's colour and the state's name.
-fn chip(ui: &mut egui::Ui, id: &str, item: &AdviceItem) {
-    let colour = state_colour(ui, item.state, item.severity);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-    let p = ui.painter();
-    let c = rect.center();
-    let stroke = egui::Stroke::new(1.5, colour);
-    let r = 5.0;
-    match shape(item.state) {
-        Shape::Triangle => p.add(egui::Shape::convex_polygon(
-            vec![
-                c + egui::vec2(0.0, -r),
-                c + egui::vec2(r, r),
-                c + egui::vec2(-r, r),
-            ],
-            colour,
-            egui::Stroke::NONE,
-        )),
-        Shape::Diamond | Shape::HollowDiamond => {
-            let points = vec![
-                c + egui::vec2(0.0, -r),
-                c + egui::vec2(r, 0.0),
-                c + egui::vec2(0.0, r),
-                c + egui::vec2(-r, 0.0),
-            ];
-            if shape(item.state) == Shape::Diamond {
-                p.add(egui::Shape::convex_polygon(
-                    points,
-                    colour,
-                    egui::Stroke::NONE,
-                ))
-            } else {
-                p.add(egui::Shape::closed_line(points, stroke))
-            }
-        }
-        Shape::HollowCircle => p.circle_stroke(c, r - 0.5, stroke),
-        Shape::HollowSquare => p.rect_stroke(
-            egui::Rect::from_center_size(c, egui::vec2(2.0 * r - 1.0, 2.0 * r - 1.0)),
-            0.0,
-            stroke,
-            egui::StrokeKind::Inside,
-        ),
-        Shape::Disc => p.circle_filled(c, r - 0.5, colour),
-        Shape::Dash => p.line_segment([c - egui::vec2(r, 0.0), c + egui::vec2(r, 0.0)], stroke),
-    };
-    let word = glossary::advice_state(item.state);
-    let r = ui.label(RichText::new(word).color(colour).strong());
-    let name = format!("{id} state");
-    r.widget_info(|| {
-        let mut w = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &name);
-        w.current_text_value = Some(word.to_owned());
-        w
-    });
-}
-
-/// The hover text of a rank line: what orders the `count` ranked items shown `of` a section.
-pub fn rank_reason(count: usize, of: &str) -> String {
-    format!(
-        "Its place among the {count} ranked items shown {of}: alerts first, then advice and early signals; within \
-         each, the cheapest to act on first, then by how much of the time it limited the workload, how severe it is \
-         and how sure Perfy is"
-    )
-}
-
-/// The rank line of a scored item, its formula in the hover text and the accessible description.
-fn rank_line(ui: &mut egui::Ui, id: &str, item: &AdviceItem, shown: &[&AdviceItem], of: &str) {
-    let Some((rank, count)) = rank(item, shown) else {
-        return;
-    };
-    let text = format!("Rank {rank} of {count} {of}");
-    // H2-05: the reason in words; the score and its formula stay in the CLI report.
-    let formula = rank_reason(count, of);
-    let r = widgets::named_value(ui, &format!("{id} rank"), &text, false);
-    ui.ctx()
-        .accesskit_node_builder(r.id, |node| node.set_description(formula.clone()));
-    r.on_hover_text(formula);
-}
+/// The hover text of the count: how the list is ordered.
+pub const ORDER_REASON: &str = "Alerts first, then advice; within each, the cheapest to act on first, then by how much \
+                                of the time it limited the workload, how severe it is and how sure Perfy is";
 
 /// What a card needs to link to the data behind it: the window to show in History and the hover text saying which,
 /// and the workload whose sessions "Show sessions" opens (`None`: every workload).
@@ -617,252 +481,338 @@ pub fn evidence_label(source: &str) -> String {
     source.to_owned()
 }
 
-fn item_card(
+/// The cost of a row: "Free", "Low cost", "Medium cost", "High cost"; empty without a cost class.
+pub fn cost_text(item: &AdviceItem) -> String {
+    match item.cost {
+        None => String::new(),
+        Some(ItemCost::Free) => "Free".to_owned(),
+        Some(c) => format!("{} cost", sentence(glossary::cost(c))),
+    }
+}
+
+/// The links of a row: the telemetry items (a workload's items and the cross-workload items) link to the answer's
+/// window and to the sessions of their workload (every workload for a cross-workload item); the setup checks have
+/// none.
+fn link_of(app: &App, reply: &AdviceReply, section: Section) -> Option<HistoryLink> {
+    let workload = match section {
+        Section::Setup => return None,
+        Section::Workload(w) => Some(w),
+        Section::Cross => None,
+    };
+    let p = &app.profile;
+    Some((
+        (reply.from, reply.to),
+        format!(
+            "Show the telemetry window the advice was built from ({} to {}) in Measurements",
+            p.date(reply.from),
+            p.date(reply.to)
+        ),
+        workload,
+    ))
+}
+
+/// The expanded part of a row: the details line, the full summary, the data period, the cause and the episodes,
+/// what decides a waiting item, the items it follows, the numbered steps, the purchase and its ceiling, the notes,
+/// the collapsed evidence, sources and missing inputs, then "Why?" and the links.
+fn row_content(
     ui: &mut egui::Ui,
     reply: &AdviceReply,
-    item: &AdviceItem,
-    shown: &[&AdviceItem],
-    of: &str,
+    entry: &Entry<'_>,
+    group: Group,
     link: Option<&HistoryLink>,
     why: Option<&str>,
 ) {
+    let item = entry.item;
     let id = safe(item.id.as_str());
     let name = safe(item.title.as_str());
-    crate::ui::kit::card_frame(ui)
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                chip(ui, &id, item);
-                // H2-05: the rule id is not part of the title; it is the hover text for a bug report.
-                ui.label(RichText::new(safe(item.title.as_str())).strong())
-                    .on_hover_text(format!("Rule {id}"));
-            });
-            let (parts, all) = card_details(item);
-            if !parts.is_empty() {
-                widgets::named_value(
-                    ui,
-                    &format!("{id} details"),
-                    &sentence(&parts.join(", ")),
-                    false,
-                )
-                .on_hover_text(sentence(&all.join(", ")));
-            }
-            rank_line(ui, &id, item, shown, of);
-            widgets::named_value(
-                ui,
-                &format!("{id} summary"),
-                &safe(item.summary.as_str()),
-                false,
-            );
-            // DEC-157: the lesson of Know your PC behind the item's rule, on a row of its own (BC-305).
-            if let Some(lesson) = why {
-                let r = ui
-                    .small_button(WHY)
-                    .on_hover_text("Opens the topic of Know your PC that explains what this item checks");
-                r.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{id} why"))
-                });
-                if r.clicked() {
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(learn_request_id(), lesson.to_owned()));
-                }
-            }
-            let period = data_period(item);
-            // A long data period wraps; the links follow on a row of their own, so that the text and the buttons
-            // never share a box (the narrowest window, ui_widths).
-            if let Some(p) = &period {
-                widgets::named_value(
-                    ui,
-                    &format!("{id} data period"),
-                    &format!("Based on {p}"),
-                    false,
-                );
-            }
-            if let Some((window, hover, workload)) = link {
-                ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .small_button("Show in Measurements")
-                            .on_hover_text(hover)
-                            .clicked()
-                        {
-                            ui.ctx().data_mut(|d| {
-                                d.insert_temp(
-                                    history_request_id(),
-                                    (window.0.micros(), window.1.micros()),
-                                )
-                            });
-                        }
-                        // The evidence link (ui.md §3.7, §12): the sessions behind the item, those of its workload
-                        // in the telemetry window (the exact range of one item is not on the wire).
-                        let whose = workload.map_or_else(
-                            || "every workload".to_owned(),
-                            |w| format!("the {} workload", glossary::workload_code(w)),
-                        );
-                        if ui
-                            .small_button("Show sessions")
-                            .on_hover_text(format!(
-                                "Show the sessions of {whose} in the telemetry window on Sessions & events"
-                            ))
-                            .clicked()
-                        {
-                            ui.ctx().data_mut(|d| {
-                                d.insert_temp(
-                                    sessions_request_id(),
-                                    (window.0.micros(), window.1.micros(), *workload),
-                                )
-                            });
-                        }
-                });
-            }
-            if item.state == ItemState::InsufficientEvidence && !item.missing.is_empty() {
-                let missing: Vec<String> = item.missing.iter().map(|m| safe(m.as_str())).collect();
-                widgets::named_value(
-                    ui,
-                    &format!("{id} next"),
-                    &format!("Next: decided once Perfy reads {}", missing.join("; ")),
-                    false,
-                );
-            }
-            if !item.after.is_empty() {
-                let after: Vec<String> = item
-                    .after
-                    .iter()
-                    .map(|a| safe(&title_of(reply, a.as_str())))
-                    .collect();
-                widgets::named_value(
-                    ui,
-                    &format!("{id} after"),
-                    &format!("After: {}", after.join(", ")),
-                    false,
-                );
-            }
-            for (n, a) in item.actions.iter().enumerate() {
-                widgets::named_value(
-                    ui,
-                    &format!("{id} action {}", n + 1),
-                    &format!("{}. {}", n + 1, safe(a.as_str())),
-                    false,
-                );
-            }
-            if let Some(p) = &item.purchase {
-                widgets::named_value(
-                    ui,
-                    &format!("{id} purchase"),
-                    &format!("Purchase: {}", safe(p.as_str())),
-                    false,
-                );
-            }
-            if let Some(c) = &item.ceiling {
-                widgets::named_value(
-                    ui,
-                    &format!("{id} ceiling"),
-                    &format!("Ceiling: {}", safe(c.as_str())),
-                    false,
-                );
-            }
-            let lists: [(&str, Vec<String>); 4] = [
-                (
-                    "Evidence",
-                    item.evidence
-                        .iter()
-                        .map(|e| {
-                            format!(
-                                "{}: {}",
-                                evidence_label(&safe(e.source.as_str())),
-                                safe(e.value.as_str())
-                            )
-                        })
-                        .collect(),
-                ),
-                (
-                    "Missing inputs",
-                    item.missing.iter().map(|m| safe(m.as_str())).collect(),
-                ),
-                (
-                    "Sources",
-                    item.sources.iter().map(|m| safe(m.as_str())).collect(),
-                ),
-                (
-                    "Notes",
-                    item.notes.iter().map(|m| safe(m.as_str())).collect(),
-                ),
-            ];
-            for (title, lines) in lists {
-                if lines.is_empty() {
-                    continue;
-                }
-                // LC-08: the header names the item by its title; the id stays in the widget id. BC-2851: a title
-                // longer than the card is cut with an ellipsis, whole in the accessible name and hover text.
-                let heading = format!("{title} of {name} ({})", lines.len());
-                let shown = widgets::header_text(ui, &heading);
-                let cut = shown != heading;
-                let header = egui::CollapsingHeader::new(shown)
-                    .id_salt(format!("{id}-{title}"))
-                    .show(ui, |ui| {
-                        for (n, l) in lines.iter().enumerate() {
-                            widgets::named_value(
-                                ui,
-                                &format!("{id} {} {}", title.to_lowercase(), n + 1),
-                                l,
-                                false,
-                            );
-                        }
-                    });
-                if cut {
-                    widgets::whole_header_name(&header.header_response, &heading);
-                }
-            }
-        });
-    ui.add_space(4.0);
-}
-
-/// The items of one section, ordered and filtered; a line says what the filter hides.
-fn items(
-    ui: &mut egui::Ui,
-    app: &App,
-    reply: &AdviceReply,
-    name: &str,
-    list: &[AdviceItem],
-    of: &str,
-    window: Option<((Timestamp, Timestamp), Option<u8>)>,
-) {
-    let link: Option<HistoryLink> = window.map(|((from, to), workload)| {
-        let p = &app.profile;
-        (
-            (from, to),
-            format!(
-                "Show the telemetry window the advice was built from ({} to {}) in Measurements",
-                p.date(from),
-                p.date(to)
-            ),
-            workload,
-        )
-    });
-    let shown: Vec<&AdviceItem> = ordered(list)
-        .into_iter()
-        .filter(|i| app.advice.show_all || to_act_on(i))
-        .collect();
-    if shown.is_empty() && !list.is_empty() {
+    let (parts, all) = card_details(item);
+    if !parts.is_empty() {
         widgets::named_value(
             ui,
-            &format!("{name} items"),
-            &format!(
-                "Nothing to act on; {} {} under All",
-                list.len(),
-                if list.len() == 1 { "item" } else { "items" }
-            ),
+            &format!("{id} details"),
+            &sentence(&parts.join(", ")),
+            false,
+        )
+        .on_hover_text(sentence(&all.join(", ")));
+    }
+    // The full summary, unless the row's finding already is all of it.
+    let summary = safe(item.summary.as_str());
+    if !summary.is_empty() && summary != safe(&groups::finding(item)) {
+        widgets::named_value(ui, &format!("{id} summary"), &summary, false);
+    }
+    // An early signal's row already says what its data is.
+    if group != Group::EarlySignals
+        && let Some(p) = data_period(item)
+    {
+        widgets::named_value(
+            ui,
+            &format!("{id} data period"),
+            &format!("Based on {p}"),
             false,
         );
     }
+    // DEC-206: the cause and the episodes, lifted out of the evidence.
+    if let Some(c) = groups::cause(item) {
+        widgets::named_value(
+            ui,
+            &format!("{id} cause"),
+            &format!("Cause: {}", safe(c)),
+            false,
+        );
+    }
+    if let Some(w) = groups::when(item) {
+        widgets::named_value(
+            ui,
+            &format!("{id} when"),
+            &format!("When: {}", safe(w)),
+            false,
+        );
+    }
+    if item.state == ItemState::InsufficientEvidence && !item.missing.is_empty() {
+        let missing: Vec<String> = item.missing.iter().map(|m| safe(m.as_str())).collect();
+        widgets::named_value(
+            ui,
+            &format!("{id} next"),
+            &format!("Next: decided once Perfy reads {}", missing.join("; ")),
+            false,
+        );
+    }
+    if !item.after.is_empty() {
+        let after: Vec<String> = item
+            .after
+            .iter()
+            .map(|a| safe(&title_of(reply, a.as_str())))
+            .collect();
+        widgets::named_value(
+            ui,
+            &format!("{id} after"),
+            &format!("After: {}", after.join(", ")),
+            false,
+        );
+    }
+    for (n, a) in item.actions.iter().enumerate() {
+        widgets::named_value(
+            ui,
+            &format!("{id} action {}", n + 1),
+            &format!("{}. {}", n + 1, safe(a.as_str())),
+            false,
+        );
+    }
+    if let Some(p) = &item.purchase {
+        widgets::named_value(
+            ui,
+            &format!("{id} purchase"),
+            &format!("Purchase: {}", safe(p.as_str())),
+            false,
+        );
+    }
+    if let Some(c) = &item.ceiling {
+        widgets::named_value(
+            ui,
+            &format!("{id} ceiling"),
+            &format!("Ceiling: {}", safe(c.as_str())),
+            false,
+        );
+    }
+    for (n, note) in item.notes.iter().enumerate() {
+        widgets::named_value(
+            ui,
+            &format!("{id} notes {}", n + 1),
+            &format!("Note: {}", safe(note.as_str())),
+            false,
+        );
+    }
+    let lists: [(&str, Vec<String>); 3] = [
+        (
+            "Evidence",
+            item.evidence
+                .iter()
+                .filter(|e| !groups::is_cause_or_when(e.source.as_str()))
+                .map(|e| {
+                    format!(
+                        "{}: {}",
+                        evidence_label(&safe(e.source.as_str())),
+                        safe(e.value.as_str())
+                    )
+                })
+                .collect(),
+        ),
+        (
+            "Sources",
+            item.sources.iter().map(|m| safe(m.as_str())).collect(),
+        ),
+        (
+            "Missing inputs",
+            item.missing.iter().map(|m| safe(m.as_str())).collect(),
+        ),
+    ];
+    for (title, lines) in lists {
+        if lines.is_empty() {
+            continue;
+        }
+        // LC-08: the accessible name names the item by its title ("Evidence of BIOS update (3)"); the row above
+        // already says which item it is, so the header shows "Evidence (3)".
+        let whole = format!("{title} of {name} ({})", lines.len());
+        let header = egui::CollapsingHeader::new(format!("{title} ({})", lines.len()))
+            .id_salt(("advice-list", entry.section, entry.index, title))
+            .show(ui, |ui| {
+                for (n, l) in lines.iter().enumerate() {
+                    widgets::named_value(
+                        ui,
+                        &format!("{id} {} {}", title.to_lowercase(), n + 1),
+                        l,
+                        false,
+                    );
+                }
+            });
+        widgets::whole_header_name(&header.header_response, &whole);
+    }
+    // DEC-157: the lesson of Know your PC behind the item's rule, and the data behind a telemetry item, on a row of
+    // their own that wraps (BC-305).
+    if why.is_none() && link.is_none() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if let Some(lesson) = why {
+            let r = ui.small_button(WHY).on_hover_text(
+                "Opens the topic of Know your PC that explains what this item checks",
+            );
+            r.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{id} why"))
+            });
+            if r.clicked() {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(learn_request_id(), lesson.to_owned()));
+            }
+        }
+        if let Some((window, hover, workload)) = link {
+            if ui
+                .small_button("Show in Measurements")
+                .on_hover_text(hover)
+                .clicked()
+            {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(history_request_id(), (window.0.micros(), window.1.micros()))
+                });
+            }
+            // The evidence link (ui.md §3.7, §12): the sessions behind the item, those of its workload in the
+            // telemetry window (the exact range of one item is not on the wire).
+            let whose = workload.map_or_else(
+                || "every workload".to_owned(),
+                |w| format!("the {} workload", glossary::workload_code(w)),
+            );
+            if ui
+                .small_button("Show sessions")
+                .on_hover_text(format!(
+                    "Show the sessions of {whose} in the telemetry window on Sessions & events"
+                ))
+                .clicked()
+            {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        sessions_request_id(),
+                        (window.0.micros(), window.1.micros(), *workload),
+                    )
+                });
+            }
+        }
+    });
+}
+
+/// Draws `list` as rows in a card, each open in place when [`AdviceState::open`] holds its key; returns the keys of
+/// the rows clicked. `with_section`: the list mixes sections, so each row names its section with its cost.
+fn rows(
+    ui: &mut egui::Ui,
+    app: &App,
+    reply: &AdviceReply,
+    list: &[Entry<'_>],
+    group: Group,
+    with_section: bool,
+) -> Vec<String> {
     let inputs = crate::ui::pages::learn::Inputs::of(app);
     let machine = inputs.machine();
     let lessons = crate::ui::learn::catalogue();
-    for item in &shown {
-        let why = lessons
-            .for_rule(&machine, crate::ui::learn::rule_of(item.id.as_str()))
-            .map(|l| l.id.as_str());
-        item_card(ui, reply, item, &shown, of, link.as_ref(), why);
+    let mut clicked = Vec::new();
+    crate::ui::kit::card_frame(ui)
+        .inner_margin(egui::Margin::same(4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for (n, e) in list.iter().enumerate() {
+                if n > 0 {
+                    ui.separator();
+                }
+                let key = open_key(e);
+                let open = app.advice.open.contains(&key);
+                let id = safe(e.item.id.as_str());
+                let title = safe(e.item.title.as_str());
+                let finding = safe(&groups::finding(e.item));
+                let cost = cost_text(e.item);
+                let meta = match (with_section, cost.is_empty()) {
+                    (true, true) => e.section.name(),
+                    (true, false) => format!("{} \u{b7} {cost}", e.section.name()),
+                    (false, _) => cost,
+                };
+                let period = (group == Group::EarlySignals)
+                    .then(|| data_period(e.item))
+                    .flatten()
+                    .map(|p| format!("Based on {p}"));
+                let r = row::row(
+                    ui,
+                    ("advice-row", group, e.section, e.index),
+                    &row::Row {
+                        id: &id,
+                        title: &title,
+                        state: e.item.state,
+                        severity: e.item.severity,
+                        finding: &finding,
+                        meta: &meta,
+                        extra: period.as_deref().map(|p| ("data period", p)),
+                    },
+                    Some(open),
+                );
+                if r.clicked() {
+                    clicked.push(key);
+                }
+                if open {
+                    let why = lessons
+                        .for_rule(&machine, crate::ui::learn::rule_of(e.item.id.as_str()))
+                        .map(|l| l.id.as_str());
+                    let link = link_of(app, reply, e.section);
+                    let indent = row::content_indent(ui) as i8;
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: indent,
+                            right: 8,
+                            top: 0,
+                            bottom: 8,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            row_content(ui, reply, e, group, link.as_ref(), why);
+                        });
+                }
+            }
+        });
+    clicked
+}
+
+/// Draws `list` as one line each ("All good", "Not enough data"): the marker, then "<title>: <finding>", cut to the
+/// width (the whole text and, for a waiting item, what decides it in the hover text); named "<id> <part>".
+fn lines(ui: &mut egui::Ui, list: &[Entry<'_>], part: &str) {
+    for e in list {
+        let id = safe(e.item.id.as_str());
+        let text = format!(
+            "{}: {}",
+            safe(e.item.title.as_str()),
+            safe(&groups::finding(e.item))
+        );
+        let hover = if e.item.missing.is_empty() {
+            String::new()
+        } else {
+            let missing: Vec<String> = e.item.missing.iter().map(|m| safe(m.as_str())).collect();
+            format!("Decided once Perfy reads {}", missing.join("; "))
+        };
+        row::line(ui, &id, part, e.item.state, e.item.severity, &text, &hover);
     }
 }
 
@@ -1054,25 +1004,18 @@ fn period_text((from, to): (Timestamp, Timestamp)) -> String {
     format!("{days} {}", if days == 1 { "day" } else { "days" })
 }
 
-fn workload_section(
-    ui: &mut egui::Ui,
-    app: &App,
-    reply: &AdviceReply,
-    w: &WorkloadBlock,
-    window: (Timestamp, Timestamp),
-) {
+/// One workload's evidence in Details: its name, the early-advice line while below the evidence minimum (DEC-138),
+/// the sessions and time (no mean label confidence, DEC-143), the state and limiter shares and the frame rate.
+fn workload_details(ui: &mut egui::Ui, app: &App, w: &WorkloadBlock) {
     let name = glossary::workload_code(w.workload);
     let p = &app.profile;
     ui.add_space(6.0);
-    ui.label(RichText::new(&name).heading().size(17.0));
-    // DEC-138: the card says once how much its advice rests on, only while below the evidence minimum.
+    ui.label(RichText::new(&name).strong());
     if let Some(line) = early_advice_line(p, w) {
         widgets::named_value(ui, &format!("{name} early advice"), &line, false);
     }
-    // DEC-143: no mean label confidence here; it describes the labelled seconds, not the evidence.
     let evidence = evidence_text(p, w);
     widgets::named_value(ui, &format!("{name} evidence"), &evidence, false);
-    // H2-03: no evidence-minimum checklist line; the early-advice line above is the one statement (ui.md 3.7).
     let (text, codes) = shares(app, &w.states);
     if !text.is_empty() {
         widgets::named_value(
@@ -1105,30 +1048,75 @@ fn workload_section(
             false,
         );
     }
-    if w.items.is_empty() && w.minimum.is_some() {
-        widgets::named_value(
-            ui,
-            &format!("{name} items"),
-            &format!(
-                "Nothing to improve found for {} in the last {}",
-                lower_first(&name),
-                period_text(window)
-            ),
-            false,
-        );
-    }
-    items(
-        ui,
-        app,
-        reply,
-        &name,
-        &w.items,
-        &format!("in {name}"),
-        Some((window, Some(w.workload))),
-    );
 }
 
-/// "Computed 2 h 00 min ago, at 14:00:00", the date added when the answer is from another day; whether it is old.
+/// "Details" (collapsed): the telemetry window, the inventory, the inputs read with the classifier version, and the
+/// evidence of each workload Perfy has seen (DEC-138, DEC-143).
+fn details_group(ui: &mut egui::Ui, app: &App, reply: &AdviceReply) {
+    egui::CollapsingHeader::new(RichText::new("Details").strong())
+        .id_salt("advice-details")
+        .default_open(false)
+        .show(ui, |ui| {
+            let p = &app.profile;
+            widgets::named_value(
+                ui,
+                "Advice window",
+                &format!("Telemetry {} to {}", p.date(reply.from), p.date(reply.to)),
+                false,
+            );
+            let snapshot_at = app
+                .model
+                .inventory
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map(|s| s.taken_at);
+            widgets::named_value(
+                ui,
+                "Inventory",
+                &inventory_text(p, reply.inventory_at, snapshot_at),
+                false,
+            );
+            let versions: Vec<String> = reply.versions.iter().map(u32::to_string).collect();
+            egui::CollapsingHeader::new(format!("Inputs read ({})", inputs_count(&reply.inputs)))
+                .id_salt("advice-inputs")
+                .show(ui, |ui| {
+                    // H2-05: the classifier version is a detail of how the answer was made.
+                    widgets::named_value(
+                        ui,
+                        "Classifier version",
+                        &format!(
+                            "Classifier version {}",
+                            if versions.is_empty() {
+                                "none".to_owned()
+                            } else {
+                                versions.join(", ")
+                            }
+                        ),
+                        false,
+                    );
+                    for (n, l) in reply.inputs.iter().enumerate() {
+                        let text = local_stamps(p, &safe(l.as_str()));
+                        widgets::named_value(ui, &format!("Input {}", n + 1), &text, false);
+                    }
+                });
+            // A workload Perfy never saw is not mentioned (DEC-138, DEC-143).
+            let seen: Vec<&WorkloadBlock> =
+                reply.workloads.iter().filter(|w| has_data(w)).collect();
+            if seen.is_empty() {
+                widgets::named_value(
+                    ui,
+                    "Workloads",
+                    "No labelled workload data in the window",
+                    false,
+                );
+            }
+            for w in seen {
+                workload_details(ui, app, w);
+            }
+        });
+}
+
+/// "computed 2 h 00 min ago, at 14:00:00", the date added when the answer is from another day; whether it is old.
 pub fn as_of(app: &App, at: Timestamp) -> (String, bool) {
     let p = &app.profile;
     let now = app.clock.now_utc();
@@ -1139,42 +1127,113 @@ pub fn as_of(app: &App, at: Timestamp) -> (String, bool) {
         p.date_time(at)
     };
     (
-        format!("Computed {} ago, at {when}", p.duration(age as f64 / 1e6)),
+        format!("computed {} ago, at {when}", p.duration(age as f64 / 1e6)),
         age > OLD_AFTER_US,
     )
 }
 
-/// "Show: (o) To act on (2) ( ) All (4)".
-fn filter_row(ui: &mut egui::Ui, app: &mut App, reply: &AdviceReply) {
-    let total = all_items(reply).count();
-    let acting = all_items(reply).filter(|i| to_act_on(i)).count();
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Show:");
-        let state = &mut app.advice;
-        ui.selectable_value(&mut state.show_all, false, format!("To act on ({acting})"));
-        ui.selectable_value(&mut state.show_all, true, format!("All ({total})"));
-    });
-}
-
-pub fn show(ui: &mut egui::Ui, app: &mut App) {
-    ui.heading("Advice");
-    // ADVICE-BG: the result's age, under the heading.
-    if let Some(Ok(at)) = app.advice.data.as_ref().map(|d| d.as_ref().map(|r| r.at)) {
-        let (age, old) = as_of(app, at);
-        widgets::with_dot(ui, (old).then(|| widgets::warn_colour(ui)), |ui| {
-            // LA-06: the dot carries the warning, the explanation is plain (one pattern for a warning line).
-            let r = ui.label(RichText::new(&age).color(ui.visuals().text_color()));
+/// The page's one-line header: "5 to act on · computed 3 min ago, at 14:00:00 · Refresh", led by a warning dot when
+/// the answer is older than [`OLD_AFTER_US`] (LA-06: the dot carries the warning, the text stays plain); only the
+/// button while the page holds no answer.
+fn header(ui: &mut egui::Ui, app: &mut App, reply: Option<&AdviceReply>) {
+    let age = reply.map(|r| as_of(app, r.at));
+    let dot = age
+        .as_ref()
+        .and_then(|(_, old)| old.then(|| widgets::warn_colour(ui)));
+    widgets::with_dot(ui, dot, |ui| {
+        if let (Some(reply), Some((age, _))) = (reply, &age) {
+            let count = format!("{} to act on", acting(reply).len());
+            widgets::named_value(ui, "Advice count", &count, true).on_hover_text(ORDER_REASON);
+            ui.label(RichText::new("\u{b7}").weak());
+            let r = ui.label(RichText::new(age).color(ui.visuals().text_color()));
             r.widget_info(|| {
                 let mut w =
                     egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Advice as of");
                 w.current_text_value = Some(age.clone());
                 w
             });
+            ui.label(RichText::new("\u{b7}").weak());
+        }
+        let refresh = ui
+            .add_enabled(!app.advice.is_pending(), egui::Button::new("Refresh"))
+            .on_hover_text(
+                "Reads the machine again and computes the advice now; free fixes come first, purchases only after \
+                 enough evidence per workload",
+            );
+        refresh.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, !app.advice.is_pending(), REFRESH)
         });
+        if refresh.clicked() {
+            crate::ui::pages::advice::refresh(app);
+        }
+    });
+}
+
+/// The accessible name of the header's button.
+pub const REFRESH: &str = "Refresh advice";
+
+/// The chips above the list ("Show: All (5) Setup (2) Gaming (2) All workloads (1)"): one per section with an item
+/// to act on, each with its count; a pick sets [`AdviceState::section`].
+fn chips(ui: &mut egui::Ui, app: &mut App, counts: &[(Section, usize)], total: usize) {
+    let mut options = vec![format!("All ({total})")];
+    options.extend(counts.iter().map(|(s, n)| format!("{} ({n})", s.name())));
+    let selected = app.advice.section.map_or(0, |s| {
+        counts
+            .iter()
+            .position(|(c, _)| *c == s)
+            .map_or(0, |i| i + 1)
+    });
+    ui.horizontal_wrapped(|ui| {
+        let r = widgets::option_row::option_row(ui, "Show:", &options, Some(selected));
+        if let Some(i) = r.picked {
+            app.advice.section = i
+                .checked_sub(1)
+                .and_then(|i| counts.get(i))
+                .map(|(s, _)| *s);
+        }
+    });
+}
+
+/// A collapsed group under the list, "<title> (n)", drawn by `add`; nothing for an empty group.
+fn group_fold<R>(
+    ui: &mut egui::Ui,
+    salt: &str,
+    title: &str,
+    n: usize,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
+    if n == 0 {
+        return None;
     }
-    // LD-05: while the service relabels the stored seconds, the advice may change when it ends; said near the top,
-    // from the same line as the Inputs paragraph (it was only there, collapsed).
-    if let Some(Ok(reply)) = &app.advice.data
+    ui.add_space(4.0);
+    egui::CollapsingHeader::new(RichText::new(format!("{title} ({n})")).strong())
+        .id_salt(salt)
+        .default_open(false)
+        .show(ui, add)
+        .body_returned
+}
+
+pub fn show(ui: &mut egui::Ui, app: &mut App) {
+    ui.heading("Advice");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let opened = app
+        .advice
+        .last_frame
+        .is_none_or(|f| f.saturating_add(1) < frame);
+    app.advice.last_frame = Some(frame);
+    if app.model.is_connected() {
+        app.advice.drop_if_reconnected(app.model.connected_at);
+    }
+    if app.advice.needs_request(app.clock.now_utc(), opened) {
+        request(app);
+    }
+    let reply = match &app.advice.data {
+        Some(Ok(r)) => Some(r.clone()),
+        _ => None,
+    };
+    header(ui, app, reply.as_ref());
+    // LD-05: while the service relabels the stored seconds, the advice may change when it ends; said at the top.
+    if let Some(reply) = &reply
         && let Some(share) =
             crate::ui::glossary::relabel_progress(reply.inputs.iter().map(|l| l.as_str()))
     {
@@ -1188,36 +1247,6 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     if app.profile.decimal != "." {
         widgets::named_value(ui, "Advice numbers", DECIMAL_POINT_NOTE, false);
     }
-    let frame = ui.ctx().cumulative_frame_nr();
-    let opened = app
-        .advice
-        .last_frame
-        .is_none_or(|f| f.saturating_add(1) < frame);
-    app.advice.last_frame = Some(frame);
-    if app.model.is_connected() {
-        app.advice.drop_if_reconnected(app.model.connected_at);
-    }
-    if app.advice.needs_request(app.clock.now_utc(), opened) {
-        request(app);
-    }
-    // BC-305: the note wraps after the button, inside a narrow window.
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled(
-                !app.advice.is_pending(),
-                egui::Button::new("Refresh advice"),
-            )
-            .clicked()
-        {
-            refresh(app);
-        }
-        ui.label(
-            RichText::new(
-                "Free fixes come first; purchases only after enough evidence per workload.",
-            )
-            .weak(),
-        );
-    });
     ui.add_space(4.0);
     if let Some(note) = app.advice.note {
         widgets::named_value(ui, "Advice note", note, false);
@@ -1240,9 +1269,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             .request_repaint_after(std::time::Duration::from_millis(500));
         return;
     }
-    let data = app.advice.data.clone();
-    let reply = match data {
-        None => {
+    let reply = match (&app.advice.data, reply) {
+        (_, Some(r)) => r,
+        (None, None) => {
             // LE-28: while not connected, the wording of every page (it read "Loading the advice from the service").
             let text = if app.model.is_connected() {
                 "Loading the advice from the service".to_owned()
@@ -1253,118 +1282,104 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             widgets::named_value(ui, "Advice status", &text, false);
             return;
         }
-        Some(Err(e)) => {
-            widgets::named_value(
-                ui,
-                "Advice status",
-                &e.page_text("The advice could not be loaded"),
-                false,
-            );
+        (Some(Err(e)), None) => {
+            let text = e.page_text("The advice could not be loaded");
+            widgets::named_value(ui, "Advice status", &text, false);
             return;
         }
-        Some(Ok(r)) => r,
+        (Some(Ok(_)), None) => return,
     };
-    ui.add_space(4.0);
-    let p = &app.profile;
-    let versions: Vec<String> = reply.versions.iter().map(u32::to_string).collect();
-    widgets::named_value(
-        ui,
-        "Advice window",
-        &format!("Telemetry {} to {}", p.date(reply.from), p.date(reply.to)),
-        false,
-    );
-    let snapshot_at = app
-        .model
-        .inventory
-        .as_ref()
-        .and_then(Option::as_ref)
-        .map(|s| s.taken_at);
-    widgets::named_value(
-        ui,
-        "Inventory",
-        &inventory_text(p, reply.inventory_at, snapshot_at),
-        false,
-    );
-    egui::CollapsingHeader::new(format!("Inputs read ({})", inputs_count(&reply.inputs)))
-        .id_salt("advice-inputs")
-        .show(ui, |ui| {
-            // H2-05: the classifier version is a detail of how the answer was made, not of the page header.
-            widgets::named_value(
-                ui,
-                "Classifier version",
-                &format!(
-                    "Classifier version {}",
-                    if versions.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        versions.join(", ")
-                    }
-                ),
-                false,
-            );
-            for (n, l) in reply.inputs.iter().enumerate() {
-                let text = local_stamps(p, &safe(l.as_str()));
-                widgets::named_value(ui, &format!("Input {}", n + 1), &text, false);
-            }
-        });
-    ui.add_space(4.0);
-    filter_row(ui, app, &reply);
-    ui.add_space(6.0);
-    ui.label(RichText::new("Setup checks").heading().size(17.0));
-    let acting = reply.day0.iter().filter(|i| to_act_on(i)).count();
-    widgets::named_value(
-        ui,
-        "Day-0 summary",
-        &format!("{} checks, {acting} to act on", reply.day0.len()),
-        false,
-    );
-    items(
-        ui,
-        app,
-        &reply,
-        "Day-0",
-        &reply.day0,
-        "among the setup checks",
-        None,
-    );
-    // A workload Perfy never saw has no card and no mention (DEC-138).
-    let seen: Vec<&WorkloadBlock> = reply.workloads.iter().filter(|w| has_data(w)).collect();
-    if seen.is_empty() {
-        ui.add_space(6.0);
+    let mut clicked: Vec<String> = Vec::new();
+    // The list of the items to act on, filtered by its chips.
+    let acting = acting(&reply);
+    let counts = groups::section_counts(&acting);
+    if app
+        .advice
+        .section
+        .is_some_and(|s| !counts.iter().any(|(c, _)| *c == s))
+    {
+        app.advice.section = None;
+    }
+    if counts.len() > 1 {
+        chips(ui, app, &counts, acting.len());
+        ui.add_space(4.0);
+    }
+    let section = app.advice.section;
+    let shown: Vec<Entry<'_>> = acting
+        .iter()
+        .filter(|e| section.is_none_or(|s| e.section == s))
+        .copied()
+        .collect();
+    if shown.is_empty() {
         widgets::named_value(
             ui,
-            "Workloads",
-            "No labelled workload data in the window",
-            false,
-        );
-    }
-    for w in seen {
-        workload_section(ui, app, &reply, w, (reply.from, reply.to));
-    }
-    ui.add_space(6.0);
-    ui.label(RichText::new("Cross-workload").heading().size(17.0));
-    if reply.cross.is_empty() {
-        widgets::named_value(
-            ui,
-            "Cross-workload items",
+            "Advice list",
             &format!(
-                "No issue shared across workloads in the last {}",
+                "Nothing to act on found in the last {}",
                 period_text((reply.from, reply.to))
             ),
             false,
         );
+    } else {
+        clicked.extend(rows(
+            ui,
+            app,
+            &reply,
+            &shown,
+            Group::ToActOn,
+            section.is_none() && counts.len() > 1,
+        ));
     }
-    items(
+    // The groups below the list, collapsed (DEC-210).
+    let all = groups::entries(&reply);
+    let of = |g: Group| -> Vec<Entry<'_>> {
+        groups::ranked(
+            all.iter()
+                .filter(|e| groups::group(e.item) == g)
+                .copied()
+                .collect(),
+        )
+    };
+    let information = of(Group::Information);
+    let early = of(Group::EarlySignals);
+    let good = of(Group::AllGood);
+    let waiting = of(Group::NotEnoughData);
+    ui.add_space(4.0);
+    let app_ref: &App = app;
+    if let Some(c) = group_fold(
         ui,
-        app,
-        &reply,
-        "Cross-workload",
-        &reply.cross,
-        "across workloads",
-        Some(((reply.from, reply.to), None)),
+        "advice-information",
+        "For information",
+        information.len(),
+        |ui| rows(ui, app_ref, &reply, &information, Group::Information, true),
+    ) {
+        clicked.extend(c);
+    }
+    if let Some(c) = group_fold(ui, "advice-early", "Early signals", early.len(), |ui| {
+        rows(ui, app_ref, &reply, &early, Group::EarlySignals, true)
+    }) {
+        clicked.extend(c);
+    }
+    group_fold(ui, "advice-good", "All good", good.len(), |ui| {
+        lines(ui, &good, "all good");
+    });
+    group_fold(
+        ui,
+        "advice-waiting",
+        "Not enough data",
+        waiting.len(),
+        |ui| {
+            lines(ui, &waiting, "not enough data");
+        },
     );
-    ui.add_space(6.0);
+    ui.add_space(4.0);
     events(ui, app, &reply);
+    details_group(ui, app, &reply);
+    for key in clicked {
+        if !app.advice.open.remove(&key) {
+            app.advice.open.insert(key);
+        }
+    }
     // ADV-H: a click on "Show in Measurements" opens the page on the window behind the item.
     let requested = ui
         .ctx()
@@ -1408,9 +1423,8 @@ pub const EVENT_KINDS: [(EventKind, &str); 3] = [
 /// grouped by device or component (`glossary::event_rows`, LUI-09), newest first, with a filter per kind; the minor
 /// changes are folded under "Minor changes (n)" after the others (H2-15).
 fn events(ui: &mut egui::Ui, app: &mut App, reply: &AdviceReply) {
-    let heading = RichText::new("Changes, annotations and runs")
-        .heading()
-        .size(17.0);
+    // DEC-210: a group under the list, styled as the others.
+    let heading = RichText::new("Changes, annotations and runs").strong();
     // H3-07 (BC-1055): the number of events the service's cap left out (its note is among the inputs), so that the
     // count in the title is not read as a total.
     let left_out = glossary::events_left_out(reply.inputs.iter().map(|l| l.as_str()));
@@ -1439,7 +1453,7 @@ fn events(ui: &mut egui::Ui, app: &mut App, reply: &AdviceReply) {
         format!("Changes, annotations and runs ({})", rows.len())
     };
     let hidden = &mut app.advice.hidden_events;
-    egui::CollapsingHeader::new(RichText::new(title).heading().size(17.0))
+    egui::CollapsingHeader::new(RichText::new(title).strong())
         .id_salt("advice-events")
         .default_open(false)
         .show(ui, |ui| {
@@ -1753,54 +1767,6 @@ mod tests {
         assert!(s.data.is_none());
         assert!(s.accept(7, err()));
         assert!(!s.is_pending());
-    }
-
-    /// UIR-33: Alert first, Not applicable last, the collector's order within a state.
-    #[test]
-    fn items_are_ordered_by_state_then_as_received() {
-        let states = [
-            ItemState::Ok,
-            ItemState::NotApplicable,
-            ItemState::Watching,
-            ItemState::Advised,
-            ItemState::InsufficientEvidence,
-            ItemState::EarlySignal,
-            ItemState::Alert,
-            ItemState::Advised,
-        ];
-        let list: Vec<AdviceItem> = states
-            .iter()
-            .enumerate()
-            .map(|(n, s)| AdviceItem {
-                id: Line(format!("I{n}")),
-                state: *s,
-                ..item()
-            })
-            .collect();
-        let ids: Vec<&str> = ordered(&list).iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(ids, ["I6", "I3", "I7", "I5", "I2", "I4", "I0", "I1"]);
-    }
-
-    /// UIR-D19, LV-11: the rank is the place among the scored items shown, in their order (not the score's place):
-    /// neighbours with equal scores share it; no score or not shown, no rank.
-    #[test]
-    fn a_rank_is_the_place_among_the_scored_items_shown() {
-        let scored = |s: Option<f32>| AdviceItem { score: s, ..item() };
-        let list = [
-            scored(Some(0.031)),
-            scored(Some(0.102)),
-            scored(None),
-            scored(Some(0.102)),
-            scored(Some(f32::NAN)),
-            scored(Some(0.5)),
-        ];
-        let shown: Vec<&AdviceItem> = list[..5].iter().collect();
-        assert_eq!(rank(&list[0], &shown), Some((1, 3)));
-        assert_eq!(rank(&list[1], &shown), Some((2, 3)));
-        assert_eq!(rank(&list[3], &shown), Some((2, 3)));
-        assert_eq!(rank(&list[2], &shown), None);
-        assert_eq!(rank(&list[4], &shown), None);
-        assert_eq!(rank(&list[5], &shown), None, "not shown");
     }
 
     /// DEC-138: the early-advice line names the missing time or sessions with the remainder; none once the minimum
