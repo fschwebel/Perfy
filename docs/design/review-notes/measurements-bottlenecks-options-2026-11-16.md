@@ -5,7 +5,8 @@ graphs, "Power (estimated)" is pinned at the top, the timeline strip is unclear,
 charts) and for the question whether Measurements and Bottlenecks should become one page. Recommended: option B in
 stages, no merge now; four defects found on the way come first.
 
-Status: options for decision, 2026-11-16; nothing implemented. Questions 11-16 (section 6) are open.
+Status: decided 2026-11-16 (DEC-214): questions 11-16 answered with the defaults ("the timeline" is the navigator);
+implementation in progress as items 288-299 (section 8).
 
 ## 1. Method
 
@@ -45,7 +46,9 @@ Defects in the current code, independent of the option chosen:
 - D2 A chart's min-max band is drawn across spans without data: `envelope_lines` builds one band over all columns
   (`chart.rs:384-404`) drawn as one `FilledArea` (`chart.rs:1377-1383`), while the line splits at gaps and the CPU
   band splits too (`cpu.rs:536-560`). Visible on Frame rate at 7 days (6 d 11 h without data).
-- D3 The scores note says "from 0 (unused) to 1 (at its limit)" while the axis reads 0-100 % (`limiters.rs:128`).
+- D3 Measurements draws the saturation scores on a 0-100 % axis, while its own note (`limiters.rs:128`) and the
+  Explain panel's "Saturation" block (item 282, `pages/timeline/scores.rs`) give them as a score from 0 to 1, not a
+  utilisation.
 - D4 At 7 days the Tctl minimum reads 0.0 °C and the CPU temperature axis starts at 0 °C (C-top). Cause unknown:
   a stored zero reading or a rollup.
 
@@ -68,7 +71,7 @@ Stage 0, now; each fix has a regression test and a bug-class search ([bug-classe
 
 1. D1: the session answers or clears a superseded Timeline request; a session test with two Timeline owners.
 2. D2: split each series' band at its gaps; search the navigator bars, the power line and the per-core charts.
-3. D3: the scores note in percent.
+3. D3: Measurements shows the saturation scores on the 0-1 scale of the Explain panel, without a percent sign.
 4. D4: find whether the 0.0 °C comes from a reading or a rollup, then fix it at its source.
 
 Stage 1, Measurements only (the reported problems):
@@ -137,6 +140,25 @@ placement chosen from captures at 1 090, 1 350 and 1 990 pt; a page name with a 
   the charts) is estimated.
 - Test churn: Stage 1 renames nodes named in `ui_history*`, `ui_power`, `ui_tiles` and `ui_two_sockets`; Stage 2
   changes `ui_timeline.rs`, which wt-explain rewrites.
+
+## 8. Plan
+
+Decided 2026-11-16 (DEC-214) with the defaults of section 5 and question 12 answered (a). Items 288-299:
+
+| Item | ID | Step | Content |
+|---|---|---|---|
+| 288 | MEAS-REVAMP | - | this note and DEC-214 |
+| 289 | TIMELINE-SUPERSEDED | 1 | D1 |
+| 290 | BAND-GAPS | 2 | D2 |
+| 291 | SCORES-SCALE | 3 | D3 |
+| 292 | TCTL-ZERO | 4 | D4 |
+| 293 | TIME-COLUMN | 5 | one time column for every time element of Measurements |
+| 294 | POWER-CHART | 6 | Power (estimated) as a chart added from the picker |
+| 295 | NAV-RANGE | 7 | the navigator in the range control |
+| 296 | STATUS-LINE | 8 | one status line; limiter shares on one line; gap lines where they differ |
+| 297 | SHARED-TIME | 9 | one range, follow-live and selected second for both pages; one Timeline cache; SD9, SD10 |
+| 298 | CONTEXT-LANES | 9, 10 | the lanes item (SD6-SD8), accepted on the frame budget of step 10 |
+| 299 | VIEW-LIMITED | 9 | "What limited my machine?" as the lanes with the load charts (SD3, changes DEC-134's view) |
 
 ## Appendix: challenges and rulings
 
