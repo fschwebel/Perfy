@@ -815,12 +815,24 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   signal". A note says that Perfy reads the signal on Intel processors only. The cause and when lines come from the
   CPU_ALL episodes tagged `prochot`, when there are some.
 - NVMe: `nvme_thermal` on ≥ 3 DISK C: episodes → check the M.2 heatsink, thermal pad and airflow (free). Otherwise
-  advise on NVMe only for capacity (< 10 % free [PAL]).
+  advise on NVMe only for capacity (< 10 % free [PAL]). 249 (AR-08): the tag set is per second, not per device, so
+  X.nvme reads only the episodes of an NVMe drive (`Media::Nvme`, the inventory's class or the NVMe health series)
+  and X.hdd only those of a hard disk; X.nvme states the throttled time and the composite temperature peak of
+  those episodes (`WorkloadTelemetry::nvme_temp_peaks`, `disk.temp` read by the collector over at most 32 episodes
+  of one hour) and that WCTEMP and CCTEMP are not read (the classifier's tag rests on the thermal-management
+  counters; its explanation names WCTEMP only when it is read).
 - HDD: `smr_cliff` on ≥ 2 episodes, or HDD busy ≥ 50 % during Interactive use → move often-written data to an SSD;
   the disk is a purchase (an SSD, or a CMR HDD when the facts file names the model SMR); compare yearly writes with
-  the 55 TB rating. The text says "SMR" only when the facts file does (H1-20).
+  the 55 TB rating. The text says "SMR" only when the facts file does (H1-20). 249 (AR-08): without the SMR fact
+  the item is information without a purchase (its step an option in a note). The classifier's write run (classifier
+  version 13) continues through busy seconds that still write at 1 MB/s or more (`SMR_KEEP_BYTES_PER_S`), so a
+  cliff below 20 MB/s is tagged, and a hit needs reads below 5 MB/s in the same second
+  (`SMR_READ_MAX_BYTES_PER_S`: concurrent reads slow a hard disk's writes without any cache filling).
 - Network: `wifi_degraded` on ≥ 3 episodes → wired link (D7); `wan_bound` alone gives no item (nothing to do), and is
-  a note of the Wi-Fi item: the Internet connection is the limit, a cable does not raise it (H1-21).
+  a note of the Wi-Fi item: the Internet connection is the limit, a cable does not raise it (H1-21). 249: an
+  episode tagged `wan_bound` is not counted as a weak link; the free steps come before the cable: the router's
+  place, the 5 GHz or 6 GHz band if the adapter and the router support it (Perfy does not read which bands the
+  adapter supports, so the step is a condition), and the adapter's driver.
 - Evidence minima of the cross items (bug hunt H1-05, BC-1010): a workload counts for the memory and commit shares
   only with ≥ 10 min of seconds (as DEC-143); X.memory, X.commit and X.cooling need ≥ 3 days with ≥ 10 min of their
   condition, the episode items (X.nvme, X.hdd, X.network) episodes on ≥ 2 days; below, the item is an early signal

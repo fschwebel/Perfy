@@ -60,8 +60,10 @@ use perfy_model::time::Timestamp;
 /// by its other gate inputs, LV-SR-01), and a short stall keeps the classifier's state (LV-SR-03). One raise for all:
 /// no build with any of them ran as a service before it; the relabel of DEC-153 recomputes the stored seconds.
 /// 11 (#200): the VR streaming runtimes and the AI tools of APP-COVERAGE. 12 (#202, DEC-196): the VR compositor rule
-/// (wired headsets) and the `vr` mapping counted on the dGPU 3D or Compute share.
-pub const CLASSIFIER_VERSION: u32 = 12;
+/// (wired headsets) and the `vr` mapping counted on the dGPU 3D or Compute share. 13 (249, AR-08): tags only: the
+/// `smr_cliff` write run continues through busy seconds that still write at 1 MB/s or more, and a hit needs reads below
+/// 5 MB/s; the relabel of DEC-153 recomputes the stored seconds.
+pub const CLASSIFIER_VERSION: u32 = 13;
 /// Source of the label series.
 pub const SOURCE: &str = "analytics";
 

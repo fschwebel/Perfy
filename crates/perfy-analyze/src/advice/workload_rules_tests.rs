@@ -426,7 +426,16 @@ fn a_tiny_workload_gives_no_cross_item() {
 fn episodes(kind: ResourceKind, name: &str, tag: Tag, days: &[i64]) -> Vec<EpisodeSummary> {
     days.iter()
         .map(|d| EpisodeSummary {
-            resource: ResourceRef::new(kind, name),
+            resource: ResourceRef {
+                kind,
+                name: name.to_owned(),
+                // 249 (AR-08): the cross items read the episodes of their own device kind.
+                media: match (kind, name) {
+                    (ResourceKind::Disk, n) if n.contains("NVMe") => Some(Media::Nvme),
+                    (ResourceKind::Disk, n) if n.contains("HDD") => Some(Media::Hdd),
+                    _ => None,
+                },
+            },
             start: Timestamp::from_secs(NOW - d * DAY),
             end: Timestamp::from_secs(NOW - d * DAY + 60),
             sustained: true,
@@ -501,23 +510,20 @@ fn episode_items_need_several_episodes_on_several_days() {
     t.episodes = episodes(ResourceKind::Disk, "Fixture HDD", Tag::SmrCliff, &[0, 2]);
     let a = run(&t, None);
     let h = item(&a.cross, RuleKey::CrossHdd).expect("HDD item");
+    // 249 (AR-08): a disk the facts file does not name SMR is information without a purchase, recurring or not.
     assert_eq!(
         (h.phase, h.purchase.is_none()),
-        (Phase::EarlySignal, true),
-        "two days of the three needed"
+        (Phase::Ok, true),
+        "no SMR fact"
     );
     // 248 (DEC-205): one sustained slowdown of 10 min recurs on its own.
     t.episodes[1].end = Timestamp::from_secs(NOW - 2 * DAY + 600);
     let a = run(&t, None);
     let h = item(&a.cross, RuleKey::CrossHdd).expect("HDD item");
-    assert_eq!(h.phase, Phase::Advised, "one sustained episode");
+    assert_eq!(h.phase, Phase::Ok, "one sustained episode, no SMR fact");
     assert!(!h.summary.contains("SMR"), "{}", h.summary);
-    assert!(
-        h.actions.iter().all(|x| !x.contains("CMR")),
-        "the disk is a purchase: {:?}",
-        h.actions
-    );
-    assert_eq!(h.purchase.as_ref().map(|p| p.cost), Some(Cost::Medium));
+    assert!(h.actions.is_empty(), "{:?}", h.actions);
+    assert!(h.purchase.is_none());
 
     let mut t = base();
     t.episodes = episodes(ResourceKind::Net, "wired", Tag::WanBound, &[0]);

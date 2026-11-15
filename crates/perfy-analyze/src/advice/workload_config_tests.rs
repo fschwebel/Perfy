@@ -613,3 +613,118 @@ fn render_vram_buys_only_for_gpu_renders_seen_twice() {
     let item = find(&advice, RuleKey::RenderVram).expect("RENDER.vram");
     assert!(item.purchase.is_some());
 }
+
+// --- X.nvme, X.hdd, X.network --------------------------------------------------------------------------------
+
+/// `n` episodes of `resource` tagged `tags`, one a day from today back, each `seconds` long.
+fn episodes_of(resource: &ResourceRef, tags: &[Tag], n: i64, seconds: i64) -> Vec<EpisodeSummary> {
+    (0..n)
+        .map(|d| {
+            let mut t = Tags::default();
+            for tag in tags {
+                t.insert(*tag);
+            }
+            EpisodeSummary {
+                resource: resource.clone(),
+                start: Timestamp::from_secs(NOW - d * DAY),
+                end: Timestamp::from_secs(NOW - d * DAY + seconds),
+                sustained: true,
+                tags: t,
+                workload: Some(Workload::Other),
+                top: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+fn other_days() -> WorkloadTelemetry {
+    telemetry(
+        (0..3).map(|d| agg(Workload::Other, d, 3600)).collect(),
+        Vec::new(),
+    )
+}
+
+fn nvme_drive() -> ResourceRef {
+    ResourceRef::disk("WD_BLACK SN850X 2000GB", Some(Media::Nvme))
+}
+
+/// AR-08: the tags are per second, so an NVMe episode in seconds an SMR hard disk tagged carried `smr_cliff` and was
+/// called "the hard disk". X.hdd now reads hard-disk episodes only; X.nvme NVMe ones only.
+#[test]
+fn x_hdd_and_x_nvme_read_their_own_devices_episodes() {
+    let mut t = other_days();
+    t.episodes = episodes_of(&nvme_drive(), &[Tag::SmrCliff], 3, 120);
+    t.episodes
+        .extend(episodes_of(&hard_disk(), &[Tag::NvmeThermal], 3, 120));
+    let advice = run_with(&t, None);
+    assert!(find(&advice, RuleKey::CrossHdd).is_none());
+    assert!(find(&advice, RuleKey::CrossNvme).is_none());
+    let mut t = other_days();
+    t.episodes = episodes_of(&hard_disk(), &[Tag::SmrCliff], 3, 120);
+    t.episodes
+        .extend(episodes_of(&nvme_drive(), &[Tag::NvmeThermal], 3, 120));
+    t.nvme_temp_peaks = vec![("WD_BLACK SN850X 2000GB".to_owned(), 81.0)];
+    let advice = run_with(&t, None);
+    assert!(find(&advice, RuleKey::CrossHdd).is_some());
+    let nvme = find(&advice, RuleKey::CrossNvme).expect("X.nvme");
+    assert!(nvme.summary.contains("for 6 min"), "{}", nvme.summary);
+    assert!(nvme.summary.contains("up to 81 °C"), "{}", nvme.summary);
+    assert!(nvme.notes.iter().any(|n| n.contains("WCTEMP")));
+}
+
+/// AR-08: without the SMR fact, the slowdown's cause is not known: information, no purchase.
+#[test]
+fn x_hdd_without_the_smr_fact_is_information_without_a_purchase() {
+    let model = PlatformFacts::builtin()
+        .smr
+        .first()
+        .map(|f| f.value.model.clone())
+        .expect("an SMR fact");
+    let listed = ResourceRef::disk(&model, Some(Media::Hdd));
+    let mut u = other_days();
+    u.episodes = episodes_of(&listed, &[Tag::SmrCliff], 3, 120);
+    let advice = run_with(&u, None);
+    let item = find(&advice, RuleKey::CrossHdd).expect("X.hdd");
+    assert!(item.purchase.is_some(), "{model}");
+    let unlisted = ResourceRef::disk("Example HDD 1000", Some(Media::Hdd));
+    let mut v = other_days();
+    v.episodes = episodes_of(&unlisted, &[Tag::SmrCliff], 3, 120);
+    let advice = run_with(&v, None);
+    let item = find(&advice, RuleKey::CrossHdd).expect("X.hdd");
+    assert_eq!(item.phase, Phase::Ok);
+    assert!(item.purchase.is_none());
+    assert!(item.actions.is_empty());
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.starts_with("An option: Move data"))
+    );
+}
+
+/// X.network: an episode the Internet connection bounded is not a weak radio link; the free steps come before a
+/// cable.
+#[test]
+fn x_network_leaves_out_wan_bound_episodes_and_gives_free_steps_first() {
+    let wifi = ResourceRef::new(ResourceKind::Net, "Wi-Fi");
+    let mut t = other_days();
+    t.episodes = episodes_of(&wifi, &[Tag::WifiDegraded, Tag::WanBound], 3, 900);
+    let advice = run_with(&t, None);
+    assert!(find(&advice, RuleKey::CrossNetwork).is_none());
+    let mut t = other_days();
+    t.episodes = episodes_of(&wifi, &[Tag::WifiDegraded], 3, 900);
+    let advice = run_with(&t, None);
+    let item = find(&advice, RuleKey::CrossNetwork).expect("X.network");
+    assert!(item.actions[0].contains("router"), "{:?}", item.actions);
+    assert!(
+        item.actions[1].contains("5 GHz or 6 GHz"),
+        "{:?}",
+        item.actions
+    );
+    assert!(
+        item.actions
+            .last()
+            .is_some_and(|a| a.contains("wired Ethernet")),
+        "{:?}",
+        item.actions
+    );
+}

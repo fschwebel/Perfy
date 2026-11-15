@@ -88,6 +88,12 @@ pub const SMR_WRITE_LATENCY_MS: f64 = 100.0;
 pub const SMR_QUEUE: f64 = 4.0;
 pub const SMR_WINDOW: usize = 30;
 pub const SMR_HITS: usize = 20;
+/// `smr_cliff` (249, AR-08): once the run has started, a busy second that still writes (at least this rate) keeps it,
+/// since a cliff can fall below [`SMR_RUN_BYTES_PER_S`] [P].
+pub const SMR_KEEP_BYTES_PER_S: f64 = 1e6;
+/// `smr_cliff` (249): a hit needs reads below this rate in the same second: concurrent reads slow a hard disk's writes
+/// without any cache filling [P].
+pub const SMR_READ_MAX_BYTES_PER_S: f64 = 5e6;
 /// `stutter_disk`: HDD read latency ≥ 50 ms during stutter. Per-process disk latency needs ETW, so the disk's
 /// read latency is used [P].
 pub const STUTTER_DISK_LATENCY_MS: f64 = 50.0;
@@ -1055,14 +1061,23 @@ impl TagState {
                 && let Some(st) = self.smr.get_mut(d.disk)
             {
                 let w = finite(d.write_bytes_per_s);
-                if w.is_some_and(|w| w >= SMR_RUN_BYTES_PER_S) {
+                let busy = ratio(d.busy).is_some_and(|b| b >= SMR_BUSY);
+                // 249 (AR-08): a run keeps going through busy seconds that still write at a low rate (the cliff
+                // itself), and only a fast second starts one.
+                let keeps = st.run_secs > 0 && busy && w.is_some_and(|w| w >= SMR_KEEP_BYTES_PER_S);
+                if w.is_some_and(|w| w >= SMR_RUN_BYTES_PER_S) || keeps {
                     st.run_secs = st.run_secs.saturating_add(1);
-                    if st.first_writes.len() < SMR_BASELINE_SECONDS {
+                    if st.first_writes.len() < SMR_BASELINE_SECONDS
+                        && w.is_some_and(|w| w >= SMR_RUN_BYTES_PER_S)
+                    {
                         st.first_writes.extend(w);
                     }
                     let b0 = p90(&st.first_writes);
+                    let reads_low =
+                        finite(d.read_bytes_per_s).is_none_or(|r| r < SMR_READ_MAX_BYTES_PER_S);
                     let hit = matches!((w, b0), (Some(w), Some(b0)) if w < SMR_DROP_RATIO * b0)
-                        && ratio(d.busy).is_some_and(|b| b >= SMR_BUSY)
+                        && busy
+                        && reads_low
                         && (finite(d.write_latency_ms).is_some_and(|l| l >= SMR_WRITE_LATENCY_MS)
                             || finite(d.queue).is_some_and(|q| q >= SMR_QUEUE));
                     st.window.push_back(hit);
@@ -1103,14 +1118,24 @@ impl TagState {
                 }
                 let hot = matches!((finite(d.composite_c), temperature_limit_c(d.wctemp_c)),
                     (Some(t), Some(w)) if t >= w - NVME_THERMAL_MARGIN_C);
+                // 249 (AR-08): the mapper does not read WCTEMP (`wctemp_c` is `None`), so in practice the tag rests on
+                // the thermal-management counters; the explanation names the temperature test only when it ran.
                 put(
                     &mut tags,
                     Tag::NvmeThermal,
                     rising || hot,
-                    format!(
-                        "Disk {} thermal-management counters rose or composite >= WCTEMP - {NVME_THERMAL_MARGIN_C} °C [P]",
-                        d.disk
-                    ),
+                    if d.wctemp_c.is_some() {
+                        format!(
+                            "Disk {} thermal-management counters rose or composite >= WCTEMP - \
+                             {NVME_THERMAL_MARGIN_C} °C [P]",
+                            d.disk
+                        )
+                    } else {
+                        format!(
+                            "Disk {} thermal-management counters rose (WCTEMP not read) [P]",
+                            d.disk
+                        )
+                    },
                 );
             }
         }
@@ -2038,5 +2063,40 @@ mod tests {
             }
         }
         assert_eq!(first, Some(79));
+    }
+
+    /// 249 (AR-08): a cliff below 20 MB/s reset the write run, so a real SMR slowdown at 8 MB/s was never tagged; the
+    /// run now continues through busy seconds that still write. Concurrent reads at 30 MB/s give no hit: they slow
+    /// a hard disk's writes without any cache filling.
+    #[test]
+    fn smr_cliff_keeps_its_run_below_twenty_mb_s_and_needs_low_reads() {
+        let inv = Inventory::reference_machine();
+        let first = |reads: f64| {
+            let mut st = TagState::new();
+            let mut first = None;
+            for t in 0..120 {
+                let mut i = SecondInput::empty(Timestamp::from_secs(t));
+                let (w, b, q, l, r) = if t < 60 {
+                    (180e6, 0.98, 1.5, 20.0, 0.0)
+                } else {
+                    (8e6, 1.0, 8.0, 350.0, reads)
+                };
+                i.disks.push(DiskSignals {
+                    disk: 1,
+                    write_bytes_per_s: Some(w),
+                    read_bytes_per_s: Some(r),
+                    busy: Some(b),
+                    queue: Some(q),
+                    write_latency_ms: Some(l),
+                    ..DiskSignals::default()
+                });
+                if first.is_none() && run(&mut st, &i, &inv, None).contains(Tag::SmrCliff) {
+                    first = Some(t);
+                }
+            }
+            first
+        };
+        assert_eq!(first(0.0), Some(79));
+        assert_eq!(first(30e6), None);
     }
 }

@@ -11251,3 +11251,21 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `perfy-analyze` `advice::cpu_rules::tests::d14_compares_pl1_with_the_base_power`.
 - **Instances**:
   - 2026-11-15: D14 (fixed, item 249).
+
+### BC-2950 A per-second tag read as a device's
+
+- **Class**: a rule selects stored episodes by resource kind and a tag, but the tag set is the second's, shared by
+  every device in it, so an episode of one device carries the tag another device set and is named as that device;
+  or a tag's explanation names an input (a threshold) that is never read.
+- **Seen in**: advice review of 0.2.4 (AR-08; 2026-11-14): X.hdd and X.nvme selected `kind == Disk` episodes, so an
+  NVMe episode in seconds an SMR disk tagged `smr_cliff` was called "the hard disk"; `nvme_thermal`'s explanation
+  named WCTEMP, which the mapper never reads.
+- **Search**: episode filters of the cross rules (`rg -n "kind == ResourceKind::Disk && e.tags.contains"
+  crates/perfy-analyze/src/advice`) and tag explanations naming an input (`rg -n "WCTEMP|CCTEMP"
+  crates/perfy-analyze/src`).
+- **Prevention**: a cross rule filters episodes by the device its tag belongs to (`hdd`, `is_nvme`, `Media::Nvme`);
+  an explanation names a threshold only when it was read.
+- **Regression test**: `perfy-analyze`
+  `advice::workload_rules::config_tests::x_hdd_and_x_nvme_read_their_own_devices_episodes`.
+- **Instances**:
+  - 2026-11-15: X.hdd, X.nvme and the `nvme_thermal` explanation (fixed, item 249).

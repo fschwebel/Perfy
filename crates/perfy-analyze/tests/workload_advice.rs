@@ -75,7 +75,7 @@ fn hdd() -> ResourceRef {
 }
 
 fn nvme() -> ResourceRef {
-    ResourceRef::disk("WD_BLACK SN850X 2000GB", Some(Media::Ssd))
+    ResourceRef::disk("WD_BLACK SN850X 2000GB", Some(Media::Nvme))
 }
 
 struct Day {
@@ -283,6 +283,7 @@ fn this_machine_week() -> WorkloadTelemetry {
         game_vram_holders: None,
         cooling: None,
         gpu_power_limit_read: None,
+        nvme_temp_peaks: Vec::new(),
     }
 }
 
@@ -756,6 +757,7 @@ fn random_telemetry(rng: &mut Rng) -> WorkloadTelemetry {
             }
         }),
         gpu_power_limit_read: rng.chance(0.5).then(|| rng.chance(0.5)),
+        nvme_temp_peaks: Vec::new(),
     }
 }
 

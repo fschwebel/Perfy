@@ -216,7 +216,10 @@ pub const AI_TAG_SHARE: f64 = 0.05;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Media {
     Hdd,
+    /// A solid-state drive that is not known to be NVMe.
     Ssd,
+    /// 249 (AR-08): an NVMe drive (the inventory's class, or its NVMe health series).
+    Nvme,
 }
 
 /// A resource as the advice names it: its kind and an identifier-free label (`GPU 1002:7550`,
@@ -440,6 +443,9 @@ pub struct WorkloadTelemetry {
     /// without it the GPU `power` tag rests on the card model's typical limit (#79), so GAME.gpupower and
     /// VR.gpupower are at most Medium. `None`: not checked.
     pub gpu_power_limit_read: Option<bool>,
+    /// 249 (AR-08): per NVMe drive (its model), the highest composite temperature (`disk.temp`, °C) in its
+    /// `nvme_thermal` episodes; empty when not read.
+    pub nvme_temp_peaks: Vec<(String, f64)>,
 }
 
 /// The clocks of the `thermal_limit` seconds that also had `clock_deficit`, without the stress-tool seconds
@@ -538,6 +544,7 @@ impl WorkloadTelemetry {
             game_vram_holders: None,
             cooling: None,
             gpu_power_limit_read: None,
+            nvme_temp_peaks: Vec::new(),
         }
     }
 }
@@ -1042,6 +1049,11 @@ fn kind(k: ResourceKind) -> impl Fn(&ResourceRef) -> bool {
 
 fn hdd(r: &ResourceRef) -> bool {
     r.kind == ResourceKind::Disk && r.media == Some(Media::Hdd)
+}
+
+/// 249 (AR-08): an NVMe drive, the device X.nvme's episodes must be of.
+fn is_nvme(r: &ResourceRef) -> bool {
+    r.kind == ResourceKind::Disk && r.media == Some(Media::Nvme)
 }
 
 /// Days on which `seconds_of(day)` reached [`RECURRENCE_SECONDS`].
@@ -5270,10 +5282,12 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
     );
     cpu::cross_vrm(ctx, aggs, mean_conf, out);
     // NVMe thermal: ≥ 3 NVMe episodes tagged nvme_thermal, on ≥ 2 days for normal advice (H1-05).
+    // 249 (AR-08): the tag set is per second, not per device, so only the episodes of an NVMe drive count (an HDD
+    // episode in the same second carries the tag too).
     let nvme: Vec<&EpisodeSummary> = t
         .episodes
         .iter()
-        .filter(|e| e.resource.kind == ResourceKind::Disk && e.tags.contains(Tag::NvmeThermal))
+        .filter(|e| is_nvme(&e.resource) && e.tags.contains(Tag::NvmeThermal))
         .collect();
     if nvme.len() >= NVME_THERMAL_EPISODES {
         let names: BTreeSet<&str> = nvme.iter().map(|e| e.resource.name.as_str()).collect();
@@ -5281,24 +5295,52 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
         // 248 (DEC-205, AR-04): 3 days with 60 s or more of these episodes, or one of 10 min.
         let recurrence = super::inputs::EpisodeDays::of(nvme.iter().map(|e| (e.start, e.end)));
         let met = recurrence.recurs();
+        let throttled: i64 = nvme.iter().fold(0i64, |s, e| {
+            s.saturating_add(e.end.micros_since(e.start).max(0) / 1_000_000)
+        });
+        let peak = t
+            .nvme_temp_peaks
+            .iter()
+            .filter(|(m, _)| names.contains(m.as_str()))
+            .map(|(_, c)| *c)
+            .filter(|c| c.is_finite())
+            .reduce(f64::max);
+        let peak_text = peak.map_or(String::new(), |c| format!(", up to {c:.0} °C"));
         let mut item = TelemetryItem::new(
             RuleKey::CrossNvme,
             None,
             episode_share(&nvme, aggs),
             format!(
-                "The NVMe drive {} slowed itself down to cool {}: reads and writes ran slower until it cooled.",
+                "The NVMe drive {} reported thermal management {} for {} in all{peak_text}: while it manages its \
+                 temperature it may slow its reads and writes.",
                 names.into_iter().collect::<Vec<_>>().join(", "),
-                words::count(nvme.len(), "time", "times")
+                words::count(nvme.len(), "time", "times"),
+                words::duration(u64::try_from(throttled).unwrap_or(0))
             ),
         );
         item.evidence.push(ev(
             "episode.tags",
             format!(
-                "thermal throttling in {} on {}",
+                "thermal throttling in {} on {}, {} in all",
                 words::count(nvme.len(), "disk episode", "disk episodes"),
-                words::count(days, "day", "days")
+                words::count(days, "day", "days"),
+                words::duration(u64::try_from(throttled).unwrap_or(0))
             ),
         ));
+        match peak {
+            Some(c) => item.evidence.push(ev(
+                "disk.temp",
+                format!("composite temperature peak {c:.0} °C in those episodes"),
+            )),
+            None => item
+                .missing
+                .push("telemetry disk.temp of the drive during those episodes".to_owned()),
+        }
+        item.notes.push(
+            "Perfy does not read the drive's own temperature thresholds (WCTEMP and CCTEMP); it reports the \
+             composite temperature and the drive's thermal-management counters."
+                .to_owned(),
+        );
         item.actions
             .push("Check the M.2 heatsink, its thermal pad and the airflow over it.".to_owned());
         let mut item = finish(
@@ -5321,15 +5363,16 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
         sure(&mut item, &reason);
         // DEC-206: the programs whose I/O the throttled episodes carried.
         with_cause(&mut item, t, ResourceKind::Disk, |e| {
-            e.tags.contains(Tag::NvmeThermal)
+            is_nvme(&e.resource) && e.tags.contains(Tag::NvmeThermal)
         });
         out.push(item);
     }
     // Hard disk write cliff: ≥ 2 smr_cliff episodes (H1-20); "SMR" only when the facts file says the model is.
+    // 249 (AR-08): the episodes of a hard disk only: an NVMe episode in a second another disk tagged is not this one.
     let smr: Vec<&EpisodeSummary> = t
         .episodes
         .iter()
-        .filter(|e| e.resource.kind == ResourceKind::Disk && e.tags.contains(Tag::SmrCliff))
+        .filter(|e| hdd(&e.resource) && e.tags.contains(Tag::SmrCliff))
         .collect();
     if smr.len() >= HDD_CLIFF_EPISODES {
         let names: BTreeSet<&str> = smr.iter().map(|e| e.resource.name.as_str()).collect();
@@ -5368,15 +5411,14 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
         ));
         item.actions
             .push("Move data that is written often or in long runs to an SSD.".to_owned());
-        item.purchase = Some(Purchase {
-            text: if fact.is_some() {
-                "an SSD, or a CMR hard disk, for data written in long runs".to_owned()
-            } else {
-                "an SSD for data written in long runs".to_owned()
-            },
-            cost: Cost::Medium,
-            status: PurchaseStatus::AfterFreeFixes,
-        });
+        // 249 (AR-08): a purchase only when the facts file names the model SMR; otherwise the cause is not known.
+        if fact.is_some() {
+            item.purchase = Some(Purchase {
+                text: "an SSD, or a CMR hard disk, for data written in long runs".to_owned(),
+                cost: Cost::Medium,
+                status: PurchaseStatus::AfterFreeFixes,
+            });
+        }
         if let Some(f) = fact {
             if let Some(tb) = f.value.rated_tb_per_year {
                 item.notes.push(format!(
@@ -5412,9 +5454,16 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             }
         );
         sure(&mut item, &reason);
+        // 249 (AR-08): without the SMR fact the cause is not known: information, the step an option.
+        if fact.is_none() {
+            item.phase = Phase::Ok;
+            let steps = std::mem::take(&mut item.actions);
+            item.notes
+                .extend(steps.into_iter().map(|s| format!("An option: {s}")));
+        }
         // DEC-206: the programs that wrote in the slowed episodes.
         with_cause(&mut item, t, ResourceKind::Disk, |e| {
-            e.tags.contains(Tag::SmrCliff)
+            hdd(&e.resource) && e.tags.contains(Tag::SmrCliff)
         });
         out.push(item);
     }
@@ -5427,6 +5476,11 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             .collect()
     };
     let (degraded_eps, wan_eps) = (net(Tag::WifiDegraded), net(Tag::WanBound));
+    // 249: an episode the Internet connection bounded is not a weak radio link, even with a weak-link second in it.
+    let degraded_eps: Vec<&EpisodeSummary> = degraded_eps
+        .into_iter()
+        .filter(|e| !e.tags.contains(Tag::WanBound))
+        .collect();
     let (degraded, wan) = (degraded_eps.len(), wan_eps.len());
     if degraded >= WIFI_DEGRADED_EPISODES {
         let days = episode_days(&degraded_eps);
@@ -5452,9 +5506,19 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 words::count(days, "day", "days")
             ),
         ));
-        item.actions.push(
-            "Use a wired Ethernet link to the router for the affected workloads (see Network link).".to_owned(),
-        );
+        // 249: the free steps before a cable: the router's place, the band, the driver.
+        item.actions.extend([
+            "Move the router or the PC so that fewer walls and floors lie between them, and keep the router in the \
+             open, away from metal and other radios."
+                .to_owned(),
+            "If the Wi-Fi adapter and the router support it, connect on the 5 GHz or 6 GHz band (Perfy does not read \
+             which bands the adapter supports)."
+                .to_owned(),
+            "Update the Wi-Fi adapter's driver from the PC's or the adapter's maker.".to_owned(),
+            "Then, if the link stays weak, use a wired Ethernet link to the router for the affected workloads (see \
+             Network link)."
+                .to_owned(),
+        ]);
         item.after.push("D7".to_owned());
         if wan > 0 {
             item.evidence.push(ev(

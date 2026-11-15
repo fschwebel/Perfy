@@ -164,16 +164,23 @@ Cross-workload:
       - telemetry data period: 22 h of use on 6 days, 2026-09-29 to 2026-10-04
     After: D7
     Free fixes:
-      1. Use a wired Ethernet link to the router for the affected workloads (see Network link).
+      1. Move the router or the PC so that fewer walls and floors lie between them, and keep the router in the open, away from metal and other radios.
+      2. If the Wi-Fi adapter and the router support it, connect on the 5 GHz or 6 GHz band (Perfy does not read which bands the adapter supports).
+      3. Update the Wi-Fi adapter's driver from the PC's or the adapter's maker.
+      4. Then, if the link stays weak, use a wired Ethernet link to the router for the affected workloads (see Network link).
   X.nvme NVMe thermal throttling: advised (cost free, score 0.006, confidence High)
-    The NVMe drive WD_BLACK SN850X 2000GB slowed itself down to cool 3 times: reads and writes ran slower until it cooled. Confidence high: 3 episodes on 3 days.
+    The NVMe drive WD_BLACK SN850X 2000GB reported thermal management 3 times for 15 min in all: while it manages its temperature it may slow its reads and writes. Confidence high: 3 episodes on 3 days.
     Evidence:
       - cause: steam.exe 55 % of disk I/O, game.exe 30 %, other 15 %; Gaming 100 %
       - when: 3 times on 3 days, 15 min in all; longest 5 min on 2026-10-02 10:00 UTC, 5 min on 2026-10-03 10:00, 5 min on 2026-10-04 10:00
-      - telemetry episode.tags: thermal throttling in 3 disk episodes on 3 days
+      - telemetry episode.tags: thermal throttling in 3 disk episodes on 3 days, 15 min in all
       - telemetry data period: 22 h of use on 6 days, 2026-09-29 to 2026-10-04
+    Missing:
+      - telemetry disk.temp of the drive during those episodes
     Free fixes:
       1. Check the M.2 heatsink, its thermal pad and the airflow over it.
+    Notes:
+      - Perfy does not read the drive's own temperature thresholds (WCTEMP and CCTEMP); it reports the composite temperature and the drive's thermal-management counters.
   X.hdd Hard disk write slowdown: early signal (cost free, score 0.002, confidence Low)
     Long writes to the hard disk WDC WD60EZAZ-00SF3B0 slowed down sharply 2 times: it is an SMR (shingled) disk, which slows down sharply once its write cache is full. Confidence low: 2 episodes on 2 days, not enough for advice: 2 times on 2 days (2026-09-29 to 2026-10-01), 2 days with 60 s or more, longest 300 s on 2026-09-29; advice needs 3 days with 60 s or more each, or one episode of 10 min.
     Evidence:

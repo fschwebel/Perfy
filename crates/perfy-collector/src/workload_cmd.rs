@@ -110,9 +110,9 @@ impl Names {
                     .map(|d| d.class);
                 let media = match class {
                     Some(DiskClass::Hdd) => Some(Media::Hdd),
-                    Some(DiskClass::Nvme) => Some(Media::Ssd),
+                    Some(DiskClass::Nvme) => Some(Media::Nvme),
                     Some(DiskClass::Unknown) | None => {
-                        self.nvme_entities.contains(entity).then_some(Media::Ssd)
+                        self.nvme_entities.contains(entity).then_some(Media::Nvme)
                     }
                 };
                 ResourceRef::disk(&sanitize::text(&model, 64), media)
@@ -2444,6 +2444,9 @@ pub(crate) fn telemetry_read(
     mark("game VRAM");
     let (ai_placement, ai_processes) = ai_placement_read(view, &entries, &sessions)?;
     notes.ai_processes = ai_processes;
+    // 249 (AR-08): the composite temperature peaks of the NVMe drives' thermal episodes; a read error passes none.
+    let nvme_temp_peaks = crate::advice_cmd::optional(nvme_temp_peaks(view, &entries, &episodes))?
+        .unwrap_or_default();
     let telemetry = WorkloadTelemetry {
         from,
         to: now,
@@ -2463,6 +2466,7 @@ pub(crate) fn telemetry_read(
         game_vram_holders,
         cooling,
         gpu_power_limit_read: Some(gpu_power_limit_read(&entries, from)),
+        nvme_temp_peaks,
     };
     mark("AI placement");
     Ok((telemetry, notes))
@@ -2489,3 +2493,60 @@ pub fn tag_of_bit(bit: u8) -> Option<Tag> {
 #[cfg(test)]
 #[path = "workload_cmd_tests.rs"]
 mod tests;
+
+/// 249 (AR-08): NVMe `nvme_thermal` episodes whose composite temperature is read, at most.
+const NVME_TEMP_EPISODES: usize = 32;
+/// 249: seconds read from the start of each such episode, at most (one hour of a 1 s series).
+const NVME_TEMP_SECONDS: i64 = 3600;
+
+/// 249 (AR-08): per NVMe drive (its model, as the episodes name it), the highest usable `disk.temp` in its
+/// `nvme_thermal` episodes; bounded to [`NVME_TEMP_EPISODES`] episodes of [`NVME_TEMP_SECONDS`] each (BC-975), with
+/// the evaluation's interrupt checked before each read.
+pub(crate) fn nvme_temp_peaks(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    episodes: &[EpisodeSummary],
+) -> Result<Vec<(String, f64)>, String> {
+    let mut peaks: BTreeMap<String, f64> = BTreeMap::new();
+    let temps: Vec<(&SeriesEntry, String)> = entries
+        .iter()
+        .filter(|e| e.metric == "disk.temp")
+        .filter_map(|e| {
+            let key = EntityKey::parse(&e.entity).ok()?;
+            Some((e, sanitize::text(&disk_model(&key)?, 64)))
+        })
+        .collect();
+    for ep in episodes
+        .iter()
+        .filter(|e| e.resource.media == Some(Media::Nvme) && e.tags.contains(Tag::NvmeThermal))
+        .take(NVME_TEMP_EPISODES)
+    {
+        let end = ep.end.micros().min(
+            ep.start
+                .micros()
+                .saturating_add(NVME_TEMP_SECONDS.saturating_mul(1_000_000)),
+        );
+        for (series, _) in temps.iter().filter(|(_, m)| *m == ep.resource.name) {
+            crate::advice_cmd::checkpoint()?;
+            let read = view
+                .read_series(
+                    series.id,
+                    ep.start,
+                    Timestamp::from_micros(end.saturating_add(1)),
+                )
+                .map_err(|e| format!("disk.temp: {e}"))?;
+            for v in read
+                .points
+                .iter()
+                .filter_map(|p| p.usable())
+                .filter(|v| v.is_finite())
+            {
+                let peak = peaks.entry(ep.resource.name.clone()).or_insert(v);
+                if v > *peak {
+                    *peak = v;
+                }
+            }
+        }
+    }
+    Ok(peaks.into_iter().collect())
+}

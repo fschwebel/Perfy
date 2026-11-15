@@ -58,9 +58,10 @@ fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
 /// out (rule 1 is unchanged and first, and LV-03 changes only seconds without a workload), and v11 (#200: VR from
 /// SteamVR's server and Virtual Desktop's streamer, rule 1, and more AI runtimes) can move seconds from any workload
 /// to VR and from VM, MEDIA and OTHER to AI, and v12 (#202, DEC-196: VR from a compositor's GPU use, wired
-/// headsets, and the `vr` mapping counted on it) can move seconds from any workload to VR. A raise needs its row
+/// headsets, and the `vr` mapping counted on it) can move seconds from any workload to VR, and v13 (249: the
+/// `smr_cliff` write run and its concurrent-read test) changes a tag only. A raise needs its row
 /// here (`every_classifier_version_has_its_row`).
-const LABEL_CHANGES: [(u32, &[Workload]); 11] = [
+const LABEL_CHANGES: [(u32, &[Workload]); 12] = [
     (2, &[Workload::Ai, Workload::Other]),
     (3, &[Workload::Game, Workload::Other]),
     (4, &[]),
@@ -129,6 +130,7 @@ const LABEL_CHANGES: [(u32, &[Workload]); 11] = [
             Workload::Other,
         ],
     ),
+    (13, &[]),
 ];
 
 /// The classifier version that wrote the rules a stored label of `version` and `workload` was labelled by, for
