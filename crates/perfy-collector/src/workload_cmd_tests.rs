@@ -1450,6 +1450,7 @@ fn heavy_store_holding(
         top: vec![(main.to_owned(), 0.8), ("browser.exe".to_owned(), 0.1)],
         fps_p50: None,
         fps_p1: None,
+        game: None,
     };
     for k in 0..game_hours {
         assert!(w.record_session(session(game_from + k * h)), "session");
@@ -1489,6 +1490,7 @@ fn game_sessions(view: &StoreView, now: Timestamp) -> Vec<SessionSummary> {
             top: s.top,
             fps_p50: None,
             fps_p1: None,
+            game: s.game,
         })
         .collect()
 }

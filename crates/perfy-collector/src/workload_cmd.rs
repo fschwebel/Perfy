@@ -1669,15 +1669,6 @@ pub const GAME_VRAM_SECONDS_MAX: i64 = 20 * 3600;
 /// Seconds of one session kept as candidates for its GPU memory peak, the highest first.
 const PEAK_CANDIDATES: usize = 16;
 
-/// The image with the largest CPU share of a session: its main process.
-fn main_image(s: &SessionSummary) -> Option<&str> {
-    s.top
-        .iter()
-        .filter(|(_, share)| share.is_finite())
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(image, _)| image.as_str())
-}
-
 /// What the GAME VRAM read covered, for the Inputs paragraph.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct GameVramRead {
@@ -1852,8 +1843,8 @@ fn proc_gpu_peak(
 /// the read covered.
 type GameVramFound = (Vec<GameVram>, Option<Vec<VramHolder>>, GameVramRead);
 
-/// H1-02 (BC-950): per game, the session peaks of the GPU memory of its main process (the image with the largest
-/// CPU share of the GAME session) over the most recent [`GAME_VRAM_SECONDS_MAX`] seconds of the most recent
+/// H1-02 (BC-950): per game, the session peaks of the GPU memory of the game's process (the session's game,
+/// [`SessionSummary::game_image`], GAME-TARGET 274) over the most recent [`GAME_VRAM_SECONDS_MAX`] seconds of the most recent
 /// [`GAME_VRAM_SESSIONS`] GAME sessions (BOUND, BC-975), with what the read covered. H1-10 (BC-1014): the other
 /// programs that held at least [`BACKGROUND_HOLDER_BYTES`] of GPU memory during those seconds, highest first; `None`
 /// when no holder series exist.
@@ -1880,7 +1871,7 @@ fn game_vram(
         if left <= 0 {
             break;
         }
-        let Some(image) = main_image(s) else {
+        let Some(image) = s.game_image() else {
             continue;
         };
         let slices = crate::advice_cmd::recent_slices(&[s], left);
@@ -2357,6 +2348,7 @@ pub(crate) fn telemetry_read(
                 top: s.top,
                 fps_p50: s.fps_p50,
                 fps_p1: s.fps_p1,
+                game: s.game,
             })
         })
         .collect();

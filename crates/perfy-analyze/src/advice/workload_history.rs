@@ -1,6 +1,6 @@
 //! History on the telemetry items (ADV-H, ui.md 3.7): the data and period each item rests on, the share trend over
-//! the stored days, and the peak dedicated VRAM (the graphics card's by the GAME sessions' main process, the AI
-//! process's own for the AI sessions). Pure functions over what the collector read; the store is not touched here.
+//! the stored days, and the peak dedicated VRAM (the graphics card's by the GAME sessions' game, the AI process's
+//! own for the AI sessions). Pure functions over what the collector read; the store is not touched here.
 //!
 //! - Data period (every item): the workload's hours, its sessions and the days they ran on, with the first and last
 //!   day (LE-27: the days and the range are the sessions', the labelled days only without a stored session).
@@ -12,7 +12,8 @@
 //!   seconds, over the first and the second half of the days with a value, with the same day, seconds and step
 //!   thresholds as the share trend.
 //! - VRAM peaks (`GAME.vram`, `AI.vram`): for GAME, the highest dedicated VRAM of the discrete GPU during the
-//!   sessions whose main process (the image with the largest CPU share) was a given image; this line reads the
+//!   sessions whose game (`SessionSummary::game_image`, GAME-TARGET 274: the stored game,
+//!   not the image with the largest CPU share) was a given image; this line reads the
 //!   adapter, every program's memory on it, and says so (LE-08: it read as that program's own). For AI, the
 //!   collector files each session under its inference process (the `gpu.proc.*` holder that counts for AI) with
 //!   that process's own highest local memory (LE-08), and the line says it is the process's own memory. The
@@ -63,8 +64,8 @@ pub struct StoredHistory {
     /// Where the GAME sessions ran on a part with one V-Cache CCD (X3D-PLACEMENT); `None` without a V-Cache CCD in
     /// the inventory (a non-X3D or symmetric part, no L3 facts) or without parked flags.
     pub x3d: Option<X3dPlacement>,
-    /// Whether Windows listed each misplaced game as a game (X3D-PLACEMENT, M2): one entry per main process of the
-    /// GAME sessions with `x3d_misplaced` seconds; `None` without the `session.game_listed` series.
+    /// Whether Windows listed each misplaced game as a game (X3D-PLACEMENT, M2): one entry per game of the GAME
+    /// sessions with `x3d_misplaced` seconds; `None` without the `session.game_listed` series.
     pub game_listed: Option<Vec<GameListedSeconds>>,
 }
 
@@ -73,7 +74,7 @@ pub struct StoredHistory {
 /// listed); seconds without a value (unknown) or with another window in the foreground are not counted (M2).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GameListedSeconds {
-    /// The game: the main process of its sessions (image name).
+    /// The game of its sessions (image name, `SessionSummary::game_image`).
     pub image: String,
     pub listed: u64,
     pub not_listed: u64,
@@ -406,7 +407,8 @@ pub fn vram_peaks(history: &StoredHistory, w: Workload) -> Option<Evidence> {
     }
     let more = peaks.len().saturating_sub(VRAM_IMAGES_SHOWN);
     // LE-08: an AI peak is the inference process's own local memory (the collector's AI placement read of
-    // `gpu.proc.*`); any other peak is the card's, with every program's memory, by the sessions' busiest program.
+    // `gpu.proc.*`); any other peak is the card's, with every program's memory, by the GAME sessions' game
+    // (GAME-TARGET, 274: `SessionSummary::game_image`, the collector's `advice_cmd::vram_peaks`).
     let (series, mut text) = if w == Workload::Ai {
         (
             "gpu.proc.first.local",
@@ -419,8 +421,7 @@ pub fn vram_peaks(history: &StoredHistory, w: Workload) -> Option<Evidence> {
         (
             "gpu.vram.dedicated",
             format!(
-                "peak dedicated VRAM of the graphics card (all programs) during the sessions, by their busiest \
-                 program: {}",
+                "peak dedicated VRAM of the graphics card (all programs) during the sessions, by their game: {}",
                 shown.join("; ")
             ),
         )

@@ -453,6 +453,7 @@ mod tests {
             marks: vec![(gpu, Mark::CausedBy(vram))],
             top: Vec::new(),
             reference_mhz: None,
+            game: None,
         };
         let v = values(&label, &b);
         let stored = StoredLabel::from_values(
@@ -506,6 +507,7 @@ mod tests {
             marks: Vec::new(),
             top: Vec::new(),
             reference_mhz: None,
+            game: None,
         };
         let spec = metrics::spec("label.tags", SOURCE).expect("label.tags");
         let res = perfy_model::units::Resolution::new(spec.resolution).expect("resolution");
@@ -553,6 +555,7 @@ mod tests {
                 marks: Vec::new(),
                 top: Vec::new(),
                 reference_mhz: Some(mhz),
+                game: None,
             };
             let stored: Vec<(SeriesKey, Option<f64>)> = values(&label, &b)
                 .into_iter()

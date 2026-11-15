@@ -260,12 +260,21 @@ entry tag bit (u8) and seconds.
 No envelope (`labels.rs`); shares and scores in 0.01 % units (varint), frame rates in 0.001 fps.
 
 - `episode.top` (version 1): image count (≤ 64), then per image its name (≤ 1024 B) and share.
-- `workload_session.summary` (version 2 since DEC-99 item 5; version 1 decodes without means): states (count,
-  then state code u8 and seconds), limiters (count, then resource kind u8, entity key text and seconds), peaks
-  (count, then kind u8, entity key and the highest S̃), version 2: means (count ≤ 64, then kind u8, entity key,
-  the mean S̃ over the resource's ON seconds and the number of those seconds, at least 1), top images (as an
-  episode's), a byte with bit 0 "fps p50 follows" and bit 1 "fps p1 follows", then those rates. Goldens:
-  `session-summary-v1.hex` (decoded), `session-summary-v2.hex` (encoder output).
+- `workload_session.summary` (version 3 since GAME-TARGET, item 274; version 2 since DEC-99 item 5; versions 1 and 2
+  decode, version 1 without means, both without a game): states (count, then state code u8 and seconds), limiters
+  (count, then resource kind u8, entity key text and seconds), peaks (count, then kind u8, entity key and the
+  highest S̃), version 2: means (count ≤ 64, then kind u8, entity key, the mean S̃ over the resource's ON seconds and
+  the number of those seconds, at least 1), top images (as an episode's), a byte with bit 0 "fps p50 follows" and
+  bit 1 "fps p1 follows", then those rates; version 3: bit 2 of that byte "game follows", then after the rates the
+  game, the image name of the process the GAME label named in most of the session's seconds (text, 1 to 1024 B; the
+  collector writes it display-safe and at most 260 B). Bit 2 is refused in versions 1 and 2, bits 3-7 in every
+  version, an empty game too. Goldens: `session-summary-v1.hex` and `session-summary-v2.hex` (decoded),
+  `session-summary-v3.hex` (encoder output). Version 3 is a new version byte (§10 rule 1), not a flag bit alone, so
+  that a build before it stops its migration at such a summary (`MigrateError::NewerBlob`) instead of counting it
+  as undecodable. A build before version 3 (an uninstall followed by the install of an older build over the kept data
+  folder; the MSI refuses a downgrade, MSI-T5) leaves every version 3 summary out of its reads as a row that does not
+  decode (`labels::Read::corrupt`), and its writer's blob rewrite ends at the first one with an error that the next
+  writer start meets again; nothing panics, and every other row reads.
 
 ### 6.4 Label series
 

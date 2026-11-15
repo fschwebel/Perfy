@@ -37,6 +37,7 @@ const GOLDENS: &[(Blob, &str, u8)] = &[
     (Blob::Processes, "proc-block-v3.hex", 3),
     (Blob::SessionSummary, "session-summary-v1.hex", 1),
     (Blob::SessionSummary, "session-summary-v2.hex", 2),
+    (Blob::SessionSummary, "session-summary-v3.hex", 3),
 ];
 
 /// The decoded content of a blob, for comparison.
@@ -56,6 +57,7 @@ fn decoded(blob: Blob, bytes: &[u8]) -> String {
             row.top.clear();
             row.fps_p50 = None;
             row.fps_p1 = None;
+            row.game = None;
             labels::decode_summary(&mut row, bytes).expect("summary");
             format!("{row:?}")
         }

@@ -1223,6 +1223,13 @@ pub fn session_row(s: &Session, layout: &Layout) -> SessionRow {
         top: s.top.clone(),
         fps_p50: s.fps_p50,
         fps_p1: s.fps_p1,
+        // GAME-TARGET (274): an image name only, made display-safe and bounded (MAX_NAME is within the store's
+        // MAX_TEXT), so the row stays valid whatever the process list held.
+        game: s
+            .game
+            .as_deref()
+            .map(|g| perfy_model::sanitize::text(g, perfy_model::sanitize::MAX_NAME))
+            .filter(|g| !g.is_empty()),
     }
 }
 

@@ -48,6 +48,7 @@ fn week(w: Workload, n: i64, power: f64, thermal: f64) -> WorkloadTelemetry {
             top: Vec::new(),
             fps_p50: None,
             fps_p1: None,
+            game: None,
         });
     }
     WorkloadTelemetry {

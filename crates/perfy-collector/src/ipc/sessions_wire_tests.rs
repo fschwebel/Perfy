@@ -46,6 +46,7 @@ fn row(workload: u8, start: i64, seconds: u32) -> SessionRow {
         top: vec![("game.exe".to_owned(), 0.5)],
         fps_p50: Some(120.0),
         fps_p1: Some(60.0),
+        game: None,
     }
 }
 

@@ -26,6 +26,7 @@ fn label(t: i64, state: State, workload: Option<Workload>) -> TickLabel {
         marks: Vec::new(),
         top: Vec::new(),
         reference_mhz: None,
+        game: None,
     }
 }
 

@@ -766,6 +766,24 @@ pub fn is_own_window(image: &str) -> bool {
     image_stem(image) == "perfy"
 }
 
+/// GAME-TARGET (274): whether the classifier's seed lists give `image` to another workload than GAME, or make it
+/// Perfy's own window: a compiler, linker or build tool, a rendering program, an inference runtime or `python*`, a
+/// browser or media player, a virtual machine process, a VR runtime or helper. User mappings are not read. A GAME
+/// session stored without its game (older summaries, Game Mode alone) names as its game its busiest program that is
+/// none of these: a compiler running beside a game is not the game.
+pub fn seeds_another_workload(image: &str) -> bool {
+    is_build_tool(image)
+        || is_render_app(image)
+        || is_inference_runtime(image)
+        || is_python(image)
+        || is_browser_or_media(image)
+        || is_vm_process(image)
+        || is_vr_streamer(image)
+        || is_vr_compositor(image)
+        || is_vr_helper(image)
+        || is_own_window(image)
+}
+
 /// Whether the second has frames of `key` at a positive, finite rate (PresentMon writes no frame data for a
 /// second without frames).
 pub fn presents(frames: Option<FrameSignals>, key: ProcessKey) -> bool {
@@ -900,6 +918,30 @@ impl WorkloadTagger {
             self.render_hold = None;
         }
         decision
+    }
+
+    /// GAME-TARGET (274): the process that the GAME label of the second just tagged (`decision`, from [`Self::tag`])
+    /// is about. For a user mapping or a presenting streak it is the process the rule tested as the foreground
+    /// (GAME-FOCUS included); otherwise the PresentMon target, when the second has frames. `None` for a second of
+    /// Game Mode alone (Game Mode names no process, SG4-F04) and for every other workload. The session summary stores
+    /// the image named most often as the session's game.
+    pub fn game_target(
+        &self,
+        decision: &WorkloadDecision,
+        input: &SecondInput,
+    ) -> Option<ProcessKey> {
+        if decision.workload != Workload::Game {
+            return None;
+        }
+        let tested = match decision.rule {
+            WorkloadRule::GameUserMapped | WorkloadRule::GamePresenting { .. } => {
+                self.game.map(|(key, _)| key)
+            }
+            _ => None,
+        };
+        tested
+            .or_else(|| input.frames.map(|f| f.process))
+            .filter(|key| key.pid != 0)
     }
 
     fn decide(
@@ -1688,6 +1730,73 @@ mod tests {
         assert_eq!(d.members, vec![key(5), key(6)]);
     }
 
+    /// GAME-TARGET (274): a user mapping names the mapped foreground, even when the second's frames are another
+    /// process's.
+    #[test]
+    fn the_game_target_of_a_user_mapping_is_the_mapped_foreground() {
+        let mut i = input(vec![proc(5, "MyGame.exe", 2.0), proc(9, "rustc.exe", 9.0)]);
+        i.session.foreground = Some(key(5));
+        i.frames = Some(frames(9, 60.0));
+        let cfg = ClassifierConfig {
+            app_map: vec![("mygame.exe".into(), Workload::Game)],
+            wan_bps: None,
+            never: Vec::new(),
+        };
+        let mut tagger = WorkloadTagger::new();
+        let d = tagger.tag(&i, &Inventory::reference_machine(), &cfg);
+        assert_eq!(tagger.game_target(&d, &i), Some(key(5)));
+    }
+
+    /// GAME-TARGET (274): Game Mode names no process; its seconds name the PresentMon target only when they have
+    /// frames.
+    #[test]
+    fn game_mode_alone_names_no_game_target() {
+        let mut i = input(vec![proc(5, "game.exe", 2.0)]);
+        i.session.game_mode = Some(true);
+        i.session.foreground = Some(key(5));
+        let mut tagger = WorkloadTagger::new();
+        let inv = Inventory::reference_machine();
+        let cfg = ClassifierConfig::default();
+        let d = tagger.tag(&i, &inv, &cfg);
+        assert_eq!(d.rule, WorkloadRule::GameMode);
+        assert_eq!(tagger.game_target(&d, &i), None);
+        i.frames = Some(frames(5, 60.0));
+        let d = tagger.tag(&i, &inv, &cfg);
+        assert_eq!(
+            tagger.game_target(&d, &i),
+            Some(key(5)),
+            "the frames' process"
+        );
+        // A second of another workload names no game, whatever its frames.
+        let mut build = input(vec![proc(3, "rustc.exe", 8.0)]);
+        build.frames = Some(frames(3, 60.0));
+        let d = tagger.tag(&build, &inv, &cfg);
+        assert_eq!(d.workload, Workload::Build);
+        assert_eq!(tagger.game_target(&d, &build), None);
+    }
+
+    /// GAME-TARGET (274): the classifier's seed lists of the other workloads, which a session without a stored game
+    /// leaves out when it names its game from its busiest program.
+    #[test]
+    fn the_other_workloads_seed_lists_leave_out_compilers_runtimes_browsers_and_perfy() {
+        for image in [
+            "rustc.exe",
+            "link.exe",
+            "cl.exe",
+            "python3.13.exe",
+            "ollama.exe",
+            "chrome.exe",
+            "vmmemwsl.exe",
+            "vrserver.exe",
+            "perfy.exe",
+        ] {
+            assert!(seeds_another_workload(image), "{image}");
+        }
+        for image in ["game.exe", "MyGame.exe", "explorer.exe", ""] {
+            assert!(!seeds_another_workload(image), "{image}");
+        }
+    }
+
     #[test]
     fn presenting_foreground_becomes_game_after_ten_seconds() {
         let game = with_gpu(
@@ -1709,6 +1818,18 @@ mod tests {
         assert_eq!(seen[8], Workload::Other);
         assert_eq!(seen[9], Workload::Game);
         assert_eq!(seen[11], Workload::Game);
+        // GAME-TARGET (274): the presenting foreground is the game; with Perfy's window in front (GAME-FOCUS) the
+        // game it holds stays the target, not the window.
+        let d = tagger.tag(&i, &inv, &cfg);
+        assert_eq!(tagger.game_target(&d, &i), Some(key(7)));
+        let mut behind = i.clone();
+        if let Some(p) = behind.processes.as_mut() {
+            p.push(proc(8, "perfy.exe", 0.5));
+        }
+        behind.session.foreground = Some(key(8));
+        let d = tagger.tag(&behind, &inv, &cfg);
+        assert_eq!(d.workload, Workload::Game);
+        assert_eq!(tagger.game_target(&d, &behind), Some(key(7)));
     }
 
     /// BC-316 (LUI-35): the live capture of 2026-10-09 had one second at 0 fps (20:14:44Z) inside a 100 fps game,

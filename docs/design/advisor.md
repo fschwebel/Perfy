@@ -699,9 +699,9 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   the foreground); the ceiling is worded without a number (the clocks per core group are not in the summaries); a
   note says that turning E-cores off is not advised. No purchase.
 - HDD dominant ≥ 5 % of GAME time, or `stutter_disk` ≥ 60 s [P] → move the games of the sessions the HDD limited
-  (their main process) to the NVMe drive, or to an SSD when the inventory lists no NVMe disk (H1-23). 249: stutter
+  (their game, below) to the NVMe drive, or to an SSD when the inventory lists no NVMe disk (H1-23). 249: stutter
   counts only when a hard disk limited some gaming seconds (the aggregates or a session's limiters) or the game's own
-  reads were on one (a stored DISK episode of a hard disk during GAME whose top list holds a game's main program); a
+  reads were on one (a stored DISK episode of a hard disk during GAME whose top list holds a session's game); a
   hard disk elsewhere in the PC is not the game's. Without hard-disk seconds the summary says the game stuttered while
   it read from a hard disk, never "limited 0 %".
 
@@ -918,9 +918,18 @@ where they differ. An information item has state ok, no step and no purchase; a 
 note "An option, not advice: ...". Every gain or size figure is an upper bound with its assumption, or the item says
 that Perfy cannot estimate the gain.
 
-- GAME.gpu: the games are named from the busiest program of the GPU-bound sessions; the summary says "outside the
-  N % of capped time" (no clause when nothing was capped). With the sessions' median frame rate at ≥ 90 % [P]
-  (`GPU_AT_REFRESH`) of the display's refresh (the current mode, else the top of the VRR range): information, "the
+- The game of a GAME session (GAME-TARGET, 274; `SessionSummary::game_image`), which every GAME item that names
+  games uses (GAME.gpu, GAME.ecores, GAME.disk and its own-reads test, the VRAM peaks and sizing, X3D-PLACEMENT's
+  Game Bar check): the session's stored game, the image of the process the GAME label named in most of its seconds
+  (the foreground for a user mapping or a presenting streak, else the PresentMon target; summary version 3,
+  [storage-format.md](../dev/storage-format.md) §6.3). A session stored without one (summaries before version 3,
+  Game Mode alone) takes its busiest program by CPU time that the classifier's seed lists do not give to another
+  workload (compilers, linkers and build tools, rendering programs, inference runtimes and `python*`, browsers and
+  media players, virtual machines, VR runtimes, Perfy's window), and names none when no program qualifies. The
+  busiest program alone named a compiler and Python as games while a build ran beside a game (BC-2954).
+- GAME.gpu: the games are named from the game of the GPU-bound sessions (evidence `workload_session.game`); the
+  summary says "outside the N % of capped time" (no clause when nothing was capped). With the sessions' median
+  frame rate at ≥ 90 % [P] (`GPU_AT_REFRESH`) of the display's refresh (the current mode, else the top of the VRR range): information, "the
   frame rate is at the display's refresh, so a faster graphics card would add frames the display cannot show", no
   ceiling. Below it: the upscaling and settings steps, and the ceiling of any faster card, `min(1 / (1 − x), refresh
   / fps)` with x the GPU-bound share (an upper bound: the rest does not speed up and the display shows at most its
@@ -1423,7 +1432,7 @@ Entity names are identifier-free labels (GPU vendor and device id, disk model, i
 - GAME.cpu1t (X3D-PLACEMENT) reads two summaries the collector builds from the store (`StoredHistory`), each over
   the most recent 20 h of the GAME seconds it needs, read one hour at a time (BC-975: the query time-out is 5 s):
   the seconds with every logical processor of the CCD without V-Cache parked (`cpu.parked`; the V-Cache CCD is the
-  one with the larger L3 of the inventory, `cpu.pkgP.ccdC.l3_bytes`), and, per misplaced game (the main process of a
+  one with the larger L3 of the inventory, `cpu.pkgP.ccdC.l3_bytes`), and, per misplaced game (the game, §6.2, of a
   GAME session that an `x3d_misplaced` episode overlaps, M2, BC-976), the seconds at which Windows listed it as a
   game and did not (`session.game_listed`, from the agent's read of `HKCU\System\GameConfigStore\Children`,
   undocumented), counted only while that game is the stored foreground process; an unknown second is not counted. A
@@ -1499,12 +1508,12 @@ request).
   `.vmcap`, `AI.membw`, `AI.vram`): the share over the first and over the second half of the workload's days with
   data, with their dates, "rising" or "falling" from 10 points, else "steady". Nothing is told below 4 days with
   data or 1 h in a half.
-- `GAME.vram` and `AI.vram` add the peak dedicated VRAM, by main process for GAME and by AI process for AI: the
+- `GAME.vram` and `AI.vram` add the peak dedicated VRAM, by game for GAME and by AI process for AI: the
   collector (`advice_cmd::vram_peaks`) reads, over the GAME sessions of the window (the 400 most recent),
-  `gpu.vram.dedicated` of the discrete GPU and groups the peaks by the image with the largest CPU share of the session.
-  The adapter is read, not the process, and the line says so (LE-08): "peak dedicated VRAM of the graphics card (all
-  programs) during the sessions, by their busiest program: ...". For the AI sessions (LE-08) it takes the AI process of
-  each session from the AI placement read (`workload_cmd::ai_placement_read`: the `gpu.proc.*` holder that counts for
+  `gpu.vram.dedicated` of the discrete GPU and groups the peaks by the session's game (§6.2, GAME-TARGET; the image
+  with the largest CPU share before it). The adapter is read, not the process, and the line says so (LE-08): "peak
+  dedicated VRAM of the graphics card (all programs) during the sessions, by their game: ...". For the AI sessions
+  (LE-08) it takes the AI process of each session from the AI placement read (`workload_cmd::ai_placement_read`: the `gpu.proc.*` holder that counts for
   the AI workload) and that process's own highest local memory, and the line says that it is the process's own memory;
   an AI session without such a holder (CPU inference, or beyond the placement's 20 h of the most recent AI seconds) is
   left out. The adapter's memory under the busiest CPU process named Defender, xtask and test binaries as holding 14 GiB
@@ -1592,7 +1601,7 @@ request).
 - Game VRAM (H1-02): `GAME.vram` needs `spill` on ≥ 1 % of GAME seconds besides VRAM ON ≥ 5 %. Its purchase is
   sized per game: the collector (`workload_cmd::game_vram`) reads, over the most recent 20 h of GAME seconds of
   the 200 most recent GAME sessions, one hour at a time (BC-975), the highest local + non-local GPU memory of the
-  session's main process (the image with the largest CPU share; the `gpu.proc.*` holder whose PID had that image at
+  session's game (§6.2, GAME-TARGET; the `gpu.proc.*` holder whose PID had that image at
   that second, from the stored process instances, checking the 16 highest seconds at most). The need is 1.15 × the second-highest session peak of the game with the highest one (≥ 2
   sessions); no purchase, with a note, when it fits in the installed VRAM (`gpu.N.vram`: the settings or other
   VRAM holders cause the spill) or exceeds every class; without the per-process data the item lists it as missing.

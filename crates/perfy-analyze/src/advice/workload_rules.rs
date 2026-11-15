@@ -270,6 +270,32 @@ pub struct SessionSummary {
     pub top: Vec<(String, f64)>,
     pub fps_p50: Option<f64>,
     pub fps_p1: Option<f64>,
+    /// GAME: the image of the process the GAME label named in most of the session's seconds (GAME-TARGET, 274);
+    /// `None` for sessions stored before it, sessions of Game Mode alone and the other workloads. Use
+    /// [`SessionSummary::game_image`] to name the game.
+    pub game: Option<String>,
+}
+
+impl SessionSummary {
+    /// GAME-TARGET (274): the game of a GAME session: the stored game; for a session stored without one, its busiest
+    /// program by CPU time that the classifier's seed lists do not give to another workload
+    /// ([`crate::workload::seeds_another_workload`]: compilers, linkers, inference runtimes and `python*`, browsers,
+    /// virtual machines, Perfy's window); `None` when no program qualifies. Not sanitised. The busiest program alone
+    /// named compilers and Python as games when a build ran beside a game (BC-2954).
+    pub fn game_image(&self) -> Option<&str> {
+        if let Some(game) = self.game.as_deref().filter(|g| !g.is_empty()) {
+            return Some(game);
+        }
+        self.top
+            .iter()
+            .filter(|(image, share)| {
+                share.is_finite()
+                    && !image.is_empty()
+                    && !crate::workload::seeds_another_workload(image)
+            })
+            .max_by(|x, y| x.1.total_cmp(&y.1).then_with(|| y.0.cmp(&x.0)))
+            .map(|(image, _)| image.as_str())
+    }
 }
 
 /// One stored limiter episode.
@@ -433,7 +459,7 @@ pub struct WorkloadTelemetry {
     /// Per UTC day, the highest minute of memory use (the larger of commit and in-use memory) without the minutes in
     /// which a stress tool ran (H1-01): X.memory sizes the RAM kit from it.
     pub memory_need: Option<Peaks>,
-    /// Per game (the main process of its GAME sessions), the session peaks of its own GPU memory, local +
+    /// Per game (the game of its GAME sessions, [`SessionSummary::game_image`]), the session peaks of its own GPU memory, local +
     /// non-local (H1-02): GAME.vram sizes the GPU class from it.
     pub game_vram: Vec<GameVram>,
     /// H1-10: the other programs that held at least 2 GiB of GPU memory during the GAME seconds read for
@@ -1906,25 +1932,22 @@ fn median_fps(sessions: &[&SessionSummary]) -> Option<(f64, usize)> {
     p50.get(p50.len() / 2).copied().map(|f| (f, p50.len()))
 }
 
-/// The main program of a session: the image with the largest share of its CPU time (as the collector names a game,
-/// `workload_cmd::main_image`), sanitised.
-fn main_program(s: &SessionSummary) -> Option<String> {
-    s.top
-        .iter()
-        .filter(|(_, v)| v.is_finite())
-        .max_by(|x, y| x.1.total_cmp(&y.1).then_with(|| y.0.cmp(&x.0)))
-        .map(|(i, _)| sanitize_image(i))
+/// The game of a GAME session ([`SessionSummary::game_image`], GAME-TARGET 274: the stored game, not the busiest
+/// program), sanitised.
+fn game_name(s: &SessionSummary) -> Option<String> {
+    s.game_image().map(sanitize_image)
 }
 
-/// 247 (AR-05): the main programs of the sessions that `keep` selects, at most [`GAMES_LISTED_SHOWN`], by name.
-fn session_programs(
+/// 247 (AR-05): the games of the GAME sessions that `keep` selects ([`game_name`]), at most [`GAMES_LISTED_SHOWN`], by
+/// name.
+fn session_games(
     sessions: &[&SessionSummary],
     keep: impl Fn(&SessionSummary) -> bool,
 ) -> Vec<String> {
     let names: BTreeSet<String> = sessions
         .iter()
         .filter(|s| keep(s))
-        .filter_map(|s| main_program(s))
+        .filter_map(|s| game_name(s))
         .collect();
     names.into_iter().take(GAMES_LISTED_SHOWN).collect()
 }
@@ -2619,8 +2642,8 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     let gpu = a.share(a.dominant_seconds(kind(ResourceKind::Gpu)));
     if gpu >= GPU_SHARE && !display_holds && capped < DISPLAY_CAPPED_SHARE {
         let sessions = ctx.sessions(w);
-        // 247 (AR-05): the games of the GPU-bound sessions, by their busiest program.
-        let games = session_programs(&sessions, |s| {
+        // 247 (AR-05), GAME-TARGET (274): the games of the GPU-bound sessions, by their stored game.
+        let games = session_games(&sessions, |s| {
             s.limiters
                 .iter()
                 .any(|(r, n)| r.kind == ResourceKind::Gpu && *n > 0)
@@ -2681,9 +2704,10 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         }
         if !games.is_empty() {
             item.evidence.push(ev(
-                "workload_session.top",
+                "workload_session.game",
                 format!(
-                    "busiest program of the GPU-bound sessions: {}",
+                    "{} of the GPU-bound sessions: {}",
+                    if games.len() == 1 { "game" } else { "games" },
                     games.join(", ")
                 ),
             ));
@@ -2947,11 +2971,12 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     let stutter_disk = a.tag_seconds(Tag::StutterDisk);
     // 249: stutter while loading counts only when a hard disk limited some gaming seconds, or the game's own reads
     // were on a hard disk (a stored disk episode of a hard disk during GAME whose busiest programs include a game):
-    // a hard disk elsewhere in the PC is not the game's.
+    // a hard disk elsewhere in the PC is not the game's. GAME-TARGET (274): the games are the sessions' stored games,
+    // so a compiler's reads during a game are not the game's.
     let game_images: BTreeSet<String> = ctx
         .sessions(w)
         .iter()
-        .filter_map(|s| main_program(s))
+        .filter_map(|s| game_name(s))
         .map(|i| i.to_ascii_lowercase())
         .collect();
     let game_reads = ctx.inputs.telemetry.episodes.iter().any(|e| {
@@ -2974,19 +2999,12 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             .filter(|(r, _)| hdd(r))
             .map(|(r, _)| r.name.clone())
             .collect();
-        let games: BTreeSet<String> = ctx
-            .sessions(w)
-            .into_iter()
-            .filter(|s| s.limiters.iter().any(|(r, n)| hdd(r) && *n > 0))
-            .filter_map(|s| {
-                s.top
-                    .iter()
-                    .filter(|(_, v)| v.is_finite())
-                    .max_by(|x, y| x.1.total_cmp(&y.1))
-                    .map(|(i, _)| sanitize_image(i))
-            })
-            .take(GAMES_LISTED_SHOWN)
-            .collect();
+        // GAME-TARGET (274): the games of the sessions the hard disk limited, by their stored game.
+        let games: BTreeSet<String> = session_games(&ctx.sessions(w), |s| {
+            s.limiters.iter().any(|(r, n)| hdd(r) && *n > 0)
+        })
+        .into_iter()
+        .collect();
         let inv = ctx.inv();
         let nvme = inv
             .indices("disk")

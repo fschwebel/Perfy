@@ -800,7 +800,7 @@ over per-section summary cards.
   index, memory slots are positional, and network adapters stay per index (their identity is an interface GUID). The
   Sessions and Timeline lists keep one line per key (H6).
 - Telemetry items: "Show in Measurements" opens Measurements on the reply's telemetry window (30 days; the exact range
-  of one item is not on the wire). The trend of an item's share and the peak VRAM (by main process for GAME, by AI
+  of one item is not on the wire). The trend of an item's share and the peak VRAM (by game for GAME, by AI
   process for AI) are notes and evidence lines of the item ([advisor.md](advisor.md) 12.2a).
 - `perfy report` follows the same groups (`groups`): "To act on" ranked, each item headed "### <id> <title>
   (<section>)", then "For information" and "Early signals" in full, "All good" and "Not enough data" as short lists,

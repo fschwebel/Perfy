@@ -48,6 +48,7 @@ fn session(w: Workload, n: i64, seconds: u32) -> SessionSummary {
         top: Vec::new(),
         fps_p50: None,
         fps_p1: None,
+        game: None,
     }
 }
 
@@ -1171,19 +1172,15 @@ fn the_vram_items_add_the_peak_by_main_process_when_the_collector_read_it() {
     let i = item(&section(&a, Workload::Game).items, RuleKey::GameVram).expect("VRAM item");
     assert!(
         i.evidence.iter().any(|e| e.value
-            == "peak dedicated VRAM of the graphics card (all programs) during the sessions, by their busiest \
-                program: game.exe 15.0 GiB in 3 sessions"),
+            == "peak dedicated VRAM of the graphics card (all programs) during the sessions, by their game: \
+                game.exe 15.0 GiB in 3 sessions"),
         "{:?}",
         i.evidence
     );
     // Without the history there is no such line.
     let none = run(&t, None);
     let i = item(&section(&none, Workload::Game).items, RuleKey::GameVram).expect("VRAM item");
-    assert!(
-        !i.evidence
-            .iter()
-            .any(|e| e.value.contains("by their busiest program"))
-    );
+    assert!(!i.evidence.iter().any(|e| e.value.contains("by their game")));
 }
 
 /// LE-27 (BC-2641): a section's day count is the days its sessions ran on, next to their number: 14 AI sessions on
@@ -2897,4 +2894,28 @@ fn x_commit_with_a_page_file_windows_manages_is_information_scoped_to_its_dates(
             );
         }
     }
+}
+
+/// GAME-TARGET (274): the game of a session from garbage: an empty stored game falls back to the CPU shares, shares
+/// that are not finite and empty names are skipped, an oversized game is cut to the shown length, a control
+/// character is dropped, and a session of compilers alone names none.
+#[test]
+fn the_game_of_a_session_survives_garbage() {
+    let mut s = session(Workload::Game, 0, 3600);
+    s.game = Some(String::new());
+    s.top = vec![
+        (String::new(), 0.9),
+        ("nan.exe".to_owned(), f64::NAN),
+        ("inf.exe".to_owned(), f64::INFINITY),
+        ("rustc.exe".to_owned(), 0.5),
+        ("game.exe".to_owned(), 0.2),
+    ];
+    assert_eq!(s.game_image(), Some("game.exe"));
+    s.top.retain(|(i, _)| i != "game.exe");
+    assert_eq!(s.game_image(), None);
+    s.game = Some(format!("{}.exe", "g".repeat(10_000)));
+    let shown = game_name(&s).unwrap_or_default();
+    assert!(!shown.is_empty() && shown.len() <= 64, "{}", shown.len());
+    s.game = Some("bad\u{7}name.exe".to_owned());
+    assert_eq!(game_name(&s).as_deref(), Some("badname.exe"));
 }

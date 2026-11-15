@@ -11,7 +11,10 @@
 //! Summary: seconds of the workload, seconds per state, seconds per dominant resource (limiter shares), the
 //! highest S̃ of each resource, the mean S̃ of each resource over its ON seconds with their count (DEC-99 item
 //! 5: the telemetry rules' severity), the images with at least 5 % of the session's CPU time (top 8), and for GAME the
-//! median and 1st percentile of the per-second frame rate.
+//! median and 1st percentile of the per-second frame rate and the game: the image of the process the GAME label named
+//! in most of the session's seconds (GAME-TARGET, 274: [`crate::workload::WorkloadTagger::game_target`]), `None` when
+//! no second named one (Game Mode alone). The busiest program by CPU time is not the game: a compiler running beside
+//! a game can lead the session's CPU time.
 
 use crate::label::State;
 use crate::pipeline::{EPISODE_SHARE_MIN, TOP_PROCESSES, TickLabel};
@@ -25,6 +28,9 @@ use std::collections::BTreeMap;
 pub const MERGE_GAP_SECONDS: i64 = 60;
 /// Shorter sessions are not stored [P].
 pub const MIN_SECONDS: u32 = 60;
+/// GAME: distinct images counted as the game of one session at most; a later new image is not counted (the
+/// foreground comes from the per-user agent, so the count is bounded whatever it reports).
+pub const MAX_GAME_IMAGES: usize = 64;
 
 const SECOND_US: i64 = 1_000_000;
 
@@ -51,6 +57,9 @@ pub struct Session {
     /// GAME: median and 1st percentile of the per-second frame rate.
     pub fps_p50: Option<f64>,
     pub fps_p1: Option<f64>,
+    /// GAME: the image of the process the GAME label named in most of the session's seconds (ties: the first by
+    /// lower-case image); `None` when no second named one, and for the other workloads.
+    pub game: Option<String>,
 }
 
 impl Session {
@@ -73,6 +82,8 @@ struct Open {
     cpu_by_image: BTreeMap<String, (String, f64)>,
     cpu_total: f64,
     fps: Vec<f64>,
+    /// GAME: seconds per image the label named, by lower-case image (the image as first seen, and the seconds).
+    games: BTreeMap<String, (String, u32)>,
 }
 
 /// Builds sessions from the labelled seconds, in tick order.
@@ -114,6 +125,7 @@ impl SessionTracker {
             cpu_by_image: BTreeMap::new(),
             cpu_total: 0.0,
             fps: Vec::new(),
+            games: BTreeMap::new(),
         });
         open.last = t;
         open.seconds += 1;
@@ -147,6 +159,17 @@ impl SessionTracker {
             && let Some(fps) = input.frames.and_then(|f| f.fps).filter(|f| f.is_finite())
         {
             open.fps.push(fps);
+        }
+        if w == Workload::Game
+            && let Some(p) = label.game.and_then(|k| input.process(k))
+            && !p.image.is_empty()
+        {
+            let key = p.image.to_ascii_lowercase();
+            if let Some((_, n)) = open.games.get_mut(&key) {
+                *n = n.saturating_add(1);
+            } else if open.games.len() < MAX_GAME_IMAGES {
+                open.games.insert(key, (p.image.clone(), 1));
+            }
         }
         ended
     }
@@ -197,6 +220,15 @@ impl SessionTracker {
             top,
             fps_p50: rank(0.5),
             fps_p1: rank(0.01),
+            // The most seconds; on a tie the first by lower-case image (the map's order), the same in every run.
+            game: o
+                .games
+                .into_values()
+                .fold(None, |best: Option<(String, u32)>, (image, n)| match best {
+                    Some(b) if b.1 >= n => Some(b),
+                    _ => Some((image, n)),
+                })
+                .map(|(image, _)| image),
         })
     }
 
@@ -240,6 +272,7 @@ mod tests {
             marks: Vec::new(),
             top: Vec::new(),
             reference_mhz: None,
+            game: None,
         }
     }
 
@@ -364,5 +397,125 @@ mod tests {
         assert_eq!(w, [(Workload::Build, 0, 90), (Workload::Game, 90, 200)]);
         assert_eq!(sessions[1].fps_p50, Some(60.0));
         assert_eq!(sessions[1].fps_p1, Some(60.0));
+    }
+}
+
+#[cfg(test)]
+mod game_tests {
+    use super::*;
+    use crate::label::Tags;
+    use crate::signals::{ProcessKey, ProcessSample};
+
+    fn key(pid: u32) -> ProcessKey {
+        ProcessKey {
+            pid,
+            create_time: 1,
+        }
+    }
+
+    /// A second with the game, a compiler that uses more CPU time, and a launcher.
+    fn input(t: i64) -> SecondInput {
+        let mut i = SecondInput::empty(Timestamp::from_secs(t));
+        let p = |pid: u32, image: &str, cpu: f64| ProcessSample {
+            key: key(pid),
+            image: image.into(),
+            cpu,
+            ..ProcessSample::default()
+        };
+        i.processes = Some(vec![
+            p(10, "game.exe", 1.0),
+            p(11, "rustc.exe", 6.0),
+            p(12, "Launcher.exe", 0.2),
+        ]);
+        i
+    }
+
+    fn label(t: i64, w: Workload, game: Option<u32>) -> TickLabel {
+        TickLabel {
+            workload: Some(w),
+            state: State::Unconstrained,
+            confidence: 0.8,
+            tags: Tags::EMPTY,
+            game: game.map(key),
+            ..TickLabel::unlabelled(Timestamp::from_secs(t))
+        }
+    }
+
+    /// `targets[i]` is the process the GAME label of second `i` named.
+    fn session(w: Workload, targets: &[Option<u32>]) -> Session {
+        let mut tr = SessionTracker::new();
+        for (t, target) in (0i64..).zip(targets) {
+            assert!(tr.observe(&input(t), &label(t, w, *target)).is_none());
+        }
+        tr.finish().expect("a session")
+    }
+
+    /// GAME-TARGET (274): the game is the process the label named most often, not the busiest program.
+    #[test]
+    fn the_game_is_the_target_named_most_often_not_the_busiest_program() {
+        let mut targets = vec![Some(10); 70];
+        targets.extend([Some(12); 30]);
+        targets.extend([None; 20]);
+        // A target without a sample in its second is not counted.
+        targets.extend([Some(99); 40]);
+        let s = session(Workload::Game, &targets);
+        assert_eq!(
+            s.top.first().map(|(i, _)| i.as_str()),
+            Some("rustc.exe"),
+            "the compiler leads the CPU time"
+        );
+        assert_eq!(s.game.as_deref(), Some("game.exe"));
+    }
+
+    /// GAME-TARGET (274): seconds of Game Mode alone name no process, so the session has no game.
+    #[test]
+    fn a_session_of_game_mode_alone_has_no_game() {
+        assert_eq!(session(Workload::Game, &[None; 90]).game, None);
+    }
+
+    /// A foreground that changes every second (the agent is untrusted) keeps the count bounded; the images counted
+    /// before the bound keep their seconds.
+    #[test]
+    fn the_images_counted_for_the_game_are_bounded() {
+        let mut tr = SessionTracker::new();
+        for t in 0..300i64 {
+            let mut i = input(t);
+            let pid = if t < 30 {
+                10
+            } else {
+                1000 + u32::try_from(t).unwrap_or(0)
+            };
+            if let Some(p) = i.processes.as_mut().filter(|_| t >= 30) {
+                p.push(ProcessSample {
+                    key: key(pid),
+                    image: format!("p{t}.exe"),
+                    ..ProcessSample::default()
+                });
+            }
+            assert!(
+                tr.observe(&i, &label(t, Workload::Game, Some(pid)))
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            tr.open.as_ref().map(|o| o.games.len()),
+            Some(MAX_GAME_IMAGES)
+        );
+        assert_eq!(
+            tr.finish().and_then(|s| s.game).as_deref(),
+            Some("game.exe")
+        );
+    }
+
+    /// Equal counts give the first image by lower-case name, in every run; other workloads keep no game.
+    #[test]
+    fn a_tie_gives_the_first_image_by_name_and_other_workloads_have_none() {
+        let mut targets = vec![Some(12); 45];
+        targets.extend([Some(10); 45]);
+        assert_eq!(
+            session(Workload::Game, &targets).game.as_deref(),
+            Some("game.exe")
+        );
+        assert_eq!(session(Workload::Build, &targets).game, None);
     }
 }

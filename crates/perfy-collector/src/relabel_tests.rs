@@ -881,6 +881,7 @@ fn a_missing_label_block_does_not_widen_the_row_delete() {
             top: Vec::new(),
             fps_p50: None,
             fps_p1: None,
+            game: None,
         }));
         w.stage().expect("stage");
         let block = (T0 + 4 * 3600) * SECOND_US;
@@ -1044,6 +1045,7 @@ fn a_run_of_relabelled_seconds_ends_at_a_gap_between_ticks() {
             top: Vec::new(),
             fps_p50: None,
             fps_p1: None,
+            game: None,
         }));
         w.stage().expect("stage");
     }

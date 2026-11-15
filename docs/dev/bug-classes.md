@@ -11355,3 +11355,40 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-15 (item 271): `a_subscriber_keeps_the_helper_running` (fixed in the test; the supervisor follows its
     rule that a helper may run until `idle_after` after the last subscriber seen at a look).
+
+### BC-2954 A program named by its CPU share standing for the workload's own program
+
+- **Class**: a workload's own program (the game of a GAME session, the AI process of an AI session) is taken as the
+  busiest program by CPU time of the session or episode; another program running beside it (a compiler, Python, a
+  scanner) can lead the CPU time, so a text names it as the game, or a measurement (the program's reads, its GPU
+  memory) is filed under it.
+- **Seen in**: 2026-11-15, GAME.gpu on the development PC: "The GPU limited the game (…, python3.13.exe, rustc.exe)"
+  while a build ran during gaming sessions (`advice::workload_rules::main_program`, from `SessionSummary::top`).
+  LE-08 (BC-2683) was the AI form of the class.
+- **Search**: `rg -n "main_(program|process|image)|busiest (program|process)|largest CPU share" crates docs`, and
+  `rg -n "\.top\b" crates/perfy-analyze/src/advice crates/perfy-collector/src` with `max_by`, `first()` or `[0]` on
+  a top list; for each hit: does the busiest program stand for the workload's program, or is it only listed (a top
+  list, the cause of an episode) or filtered by a seed list first (compilers among the builds' busiest programs)?
+- **Prevention**: the classifier names the workload's process (`WorkloadTagger::game_target`); the session summary
+  stores it (version 3, `game`), and the advisor and the collector name a game only through
+  `SessionSummary::game_image` (the stored game; for older sessions the busiest program that the classifier's seed
+  lists do not give to another workload, `workload::seeds_another_workload`).
+- **Regression test**: `perfy-analyze`
+  `session::game_tests::the_game_is_the_target_named_most_often_not_the_busiest_program`,
+  `workload::tests::the_game_target_of_a_user_mapping_is_the_mapped_foreground`,
+  `game_mode_alone_names_no_game_target`,
+  `advice::workload_rules::policy_tests::game_gpu_names_the_stored_game_not_the_busiest_program`,
+  `game_gpu_without_a_stored_game_skips_compilers_and_runtimes`,
+  `advice::workload_rules::config_tests::game_disk_counts_the_reads_of_the_game_not_of_the_busiest_program`;
+  `perfy-store` `labels::tests::summary_layout_is_stable`, `a_malformed_game_is_refused`; `perfy-collector`
+  `analytics::tests::series_registered_after_the_start_reach_the_online_classifier` (the stored game end to end).
+- **Instances**:
+  - 2026-11-15 (item 274): fixed, all through `SessionSummary::game_image`: GAME.gpu, GAME.ecores and GAME.disk's
+    games (`main_program`, `session_programs`, and an inline copy in GAME.disk), GAME.disk's own-reads test
+    (`game_images`), the GAME VRAM peaks (`advice_cmd::main_process`, the "by their game" history line), X3D-PLACEMENT's
+    Game Bar check (`advice_cmd::game_listed`) and the game VRAM sizing (`workload_cmd::main_image`). Checked, not
+    affected: the AI items (the AI process since LE-08), `ai.rs` (the busiest among the AI members), the AI rule of
+    the tagger (its candidate must be an AI process), BUILD.link, BUILD.cpu's compiler cache, BUILD.vmcap and
+    RENDER (seed lists filter the busiest programs), the Defender share (by name), episode top lists and causes
+    (attribution of a resource, not a workload's program), the Sessions page's top programs (a list of shares), the
+    mapper's busiest-thread owner.

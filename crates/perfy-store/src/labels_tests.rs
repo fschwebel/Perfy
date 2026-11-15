@@ -35,6 +35,7 @@ pub(crate) fn session(start_s: i64, len_s: i64) -> SessionRow {
         top: vec![("cl.exe".into(), 0.85)],
         fps_p50: None,
         fps_p1: Some(59.5),
+        game: Some("game.exe".into()),
     }
 }
 
@@ -107,6 +108,13 @@ fn rows_that_cannot_be_stored_are_refused_before_the_commit() {
     let mut bad = session(0, 100);
     bad.fps_p50 = Some(f64::INFINITY);
     assert!(!w.record_session(bad));
+    // GAME-TARGET (274): the game is a bounded, non-empty text.
+    let mut bad = session(0, 100);
+    bad.game = Some("x".repeat(MAX_TEXT + 1));
+    assert!(!w.record_session(bad));
+    let mut bad = session(0, 100);
+    bad.game = Some(String::new());
+    assert!(!w.record_session(bad));
     assert_eq!(w.stage().expect("stage"), 0);
     let read = episodes(
         w.connection(),
@@ -128,10 +136,12 @@ fn blobs_round_trip() {
         top: Vec::new(),
         fps_p50: None,
         fps_p1: None,
+        game: None,
         ..s.clone()
     };
     decode_summary(&mut back, &encode_summary(&s)).expect("decode");
     assert_eq!(back, s);
+    assert_eq!(back.game.as_deref(), Some("game.exe"));
     let e = episode(0, 10);
     assert_eq!(decode_top(&encode_top(&e.top)).expect("decode"), e.top);
 }
@@ -144,7 +154,11 @@ fn arbitrary_bytes_never_panic_the_decoders() {
         if rng.chance(0.5)
             && let Some(first) = data.first_mut()
         {
-            *first = VERSION;
+            *first = match rng.below(3) {
+                0 => VERSION,
+                1 => MEANS_VERSION,
+                _ => SUMMARY_VERSION,
+            };
         }
         let _ = decode_top(&data);
         let mut row = session(0, 1);
@@ -168,6 +182,33 @@ pub(crate) fn golden_session() -> SessionRow {
         top: vec![("cl.exe".into(), 0.85)],
         fps_p50: None,
         fps_p1: Some(59.5),
+        game: None,
+    }
+}
+
+/// The session of the version 3 golden: a GAME session with its game.
+pub(crate) fn golden_game_session() -> SessionRow {
+    SessionRow {
+        workload: 1,
+        top: vec![("rustc.exe".into(), 0.6), ("game.exe".into(), 0.3)],
+        fps_p50: Some(60.0),
+        game: Some("game.exe".into()),
+        ..golden_session()
+    }
+}
+
+/// `row` with the summary's fields cleared, the columns kept: what the readers decode into.
+fn columns_of(row: &SessionRow) -> SessionRow {
+    SessionRow {
+        states: Vec::new(),
+        limiters: Vec::new(),
+        peaks: Vec::new(),
+        means: Vec::new(),
+        top: Vec::new(),
+        fps_p50: None,
+        fps_p1: None,
+        game: None,
+        ..row.clone()
     }
 }
 
@@ -201,12 +242,105 @@ fn version_1_summaries_still_decode() {
     );
 }
 
-/// The version 2 layout must never change.
+/// Version 2 summaries (before GAME-TARGET, 274) still decode, without a game.
+#[test]
+fn version_2_summaries_still_decode() {
+    let text = std::fs::read_to_string(golden("session-summary-v2.hex")).expect("fixture");
+    let mut back = columns_of(&golden_session());
+    decode_summary(&mut back, &perfy_testkit::golden::from_hex_dump(&text)).expect("decode");
+    assert_eq!(back, golden_session());
+}
+
+/// The version 3 layout must never change.
 #[test]
 fn summary_layout_is_stable() {
-    let blob = encode_summary(&golden_session());
+    let blob = encode_summary(&golden_game_session());
     assert_eq!(blob.first(), Some(&SUMMARY_VERSION));
-    perfy_testkit::golden::assert_bytes(&golden("session-summary-v2.hex"), &blob);
+    perfy_testkit::golden::assert_bytes(&golden("session-summary-v3.hex"), &blob);
+    let mut back = columns_of(&golden_game_session());
+    decode_summary(&mut back, &blob).expect("decode");
+    assert_eq!(back, golden_game_session());
+}
+
+/// GAME-TARGET (274): a session without a game writes version 3 with the game bit clear, the version 2 layout
+/// otherwise.
+#[test]
+fn a_summary_without_a_game_differs_from_version_2_by_its_version_byte_only() {
+    let text = std::fs::read_to_string(golden("session-summary-v2.hex")).expect("fixture");
+    let mut v2 = perfy_testkit::golden::from_hex_dump(&text);
+    if let Some(first) = v2.first_mut() {
+        *first = SUMMARY_VERSION;
+    }
+    assert_eq!(encode_summary(&golden_session()), v2);
+}
+
+/// GAME-TARGET (274): malformed games are refused, never a panic: the game bit in a version 2 summary, an unknown
+/// flag bit, an empty, oversized, truncated or non-UTF-8 game, and bytes after it.
+#[test]
+fn a_malformed_game_is_refused() {
+    let good = encode_summary(&golden_game_session());
+    let decode = |bytes: &[u8]| decode_summary(&mut columns_of(&golden_game_session()), bytes);
+    assert!(decode(&good).is_ok());
+    // The flags byte is right before the rates: p50 (60 000 = 3 bytes), p1 (59 500 = 3 bytes), then the game
+    // ("game.exe": its length and 8 bytes).
+    let flags_at = good.len() - 1 - 6 - 9;
+    assert_eq!(
+        good.get(flags_at),
+        Some(&(FLAG_FPS_P50 | FLAG_FPS_P1 | FLAG_GAME))
+    );
+    let with = |f: &dyn Fn(&mut Vec<u8>)| {
+        let mut b = good.clone();
+        f(&mut b);
+        b
+    };
+    let as_v2 = with(&|b| {
+        if let Some(v) = b.first_mut() {
+            *v = MEANS_VERSION;
+        }
+    });
+    assert!(decode(&as_v2).is_err(), "the game bit in version 2");
+    let unknown_bit = with(&|b| {
+        if let Some(f) = b.get_mut(flags_at) {
+            *f |= 8;
+        }
+    });
+    assert!(decode(&unknown_bit).is_err(), "an unknown flag bit");
+    let game_at = flags_at + 1 + 6;
+    let empty = with(&|b| {
+        b.truncate(game_at);
+        b.push(0);
+    });
+    assert!(decode(&empty).is_err(), "an empty game");
+    let oversized = with(&|b| {
+        b.truncate(game_at);
+        let mut w = crate::bytes::Writer::new();
+        w.varint(MAX_TEXT as u64 + 1);
+        b.extend(w.into_vec());
+        b.extend(std::iter::repeat_n(b'x', MAX_TEXT + 1));
+    });
+    assert!(decode(&oversized).is_err(), "a game longer than MAX_TEXT");
+    let huge_count = with(&|b| {
+        b.truncate(game_at);
+        b.extend([0xFF; 10]);
+    });
+    assert!(decode(&huge_count).is_err(), "a length that overflows");
+    let truncated = with(&|b| b.truncate(b.len() - 1));
+    assert!(decode(&truncated).is_err(), "a truncated game");
+    let not_utf8 = with(&|b| {
+        if let Some(c) = b.last_mut() {
+            *c = 0xFF;
+        }
+    });
+    assert!(decode(&not_utf8).is_err(), "a game that is not UTF-8");
+    let trailing = with(&|b| b.push(0));
+    assert!(decode(&trailing).is_err(), "a byte after the game");
+    // Every prefix of the blob is refused.
+    for n in 0..good.len() {
+        assert!(
+            decode(good.get(..n).unwrap_or_default()).is_err(),
+            "{n} bytes"
+        );
+    }
 }
 
 #[test]
@@ -237,6 +371,32 @@ fn the_longest_sessions_and_their_count_hold_above_the_cap() {
     let ranked = longest_sessions(&conn, from, to, &[3, 3, 9], 5).expect("read");
     let seconds: Vec<u32> = ranked.read.rows.iter().map(|r| r.seconds).collect();
     assert_eq!((seconds, ranked.total), (vec![49, 48, 47, 45, 44], 30));
+}
+
+/// GAME-TARGET (274): a summary of a later version (what a build before version 3 meets in a version 3 summary) is
+/// left out as a row that does not decode, never misread; the other rows read.
+#[test]
+fn a_summary_of_a_later_version_is_left_out_and_the_others_read() {
+    let dir = TestDir::new("labels-later-version");
+    let conn = crate::db::open(&dir.join("l.db"), crate::db::Access::ReadWrite).expect("open");
+    insert_session(&conn, &session(0, 100)).expect("insert");
+    insert_session(&conn, &session(200, 100)).expect("insert");
+    let mut later = encode_summary(&session(200, 100));
+    if let Some(v) = later.first_mut() {
+        *v = SUMMARY_VERSION + 1;
+    }
+    conn.execute(
+        "UPDATE workload_session SET summary = ?1 WHERE id = (SELECT max(id) FROM workload_session)",
+        [later],
+    )
+    .expect("later summary");
+    let read = sessions(
+        &conn,
+        Timestamp::from_micros(0),
+        Timestamp::from_micros(i64::MAX),
+    )
+    .expect("read");
+    assert_eq!((read.rows, read.corrupt.len()), (vec![session(0, 100)], 1));
 }
 
 /// SOAK-REVIEW-FIX L1 (BC-942): no window pass over the range rows (which would hold every summary blob before

@@ -43,6 +43,7 @@ fn session(w: Workload, n: i64, seconds: u32) -> SessionSummary {
         top: Vec::new(),
         fps_p50: None,
         fps_p1: None,
+        game: None,
     }
 }
 

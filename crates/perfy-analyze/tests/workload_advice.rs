@@ -144,6 +144,7 @@ fn session(w: Workload, n: i64, seconds: u32, top: &[(&str, f64)]) -> SessionSum
         top: top.iter().map(|(i, s)| ((*i).to_owned(), *s)).collect(),
         fps_p50: (w == Workload::Game).then_some(58.0 + n as f64),
         fps_p1: (w == Workload::Game).then_some(41.0 + n as f64),
+        game: None,
     }
 }
 

@@ -67,8 +67,8 @@ pub(super) fn game_ecores(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<Telem
         return;
     }
     let inv = ctx.inv();
-    // 249: the games, by the busiest program of the sessions the processor limited.
-    let games = session_programs(&ctx.sessions(w), |s| {
+    // 249, GAME-TARGET (274): the stored games of the sessions the processor limited.
+    let games = session_games(&ctx.sessions(w), |s| {
         s.limiters
             .iter()
             .any(|(r, n)| matches!(r.kind, ResourceKind::Cpu1T | ResourceKind::CpuAll) && *n > 0)

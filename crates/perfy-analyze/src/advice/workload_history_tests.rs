@@ -154,6 +154,7 @@ fn session(w: Workload, n: i64, hour: i64, seconds: i64) -> SessionSummary {
         top: Vec::new(),
         fps_p50: None,
         fps_p1: None,
+        game: None,
     }
 }
 
@@ -262,10 +263,11 @@ fn vram_peaks_list_the_highest_main_processes_of_the_workload_first() {
         game_listed: None,
     };
     let e = vram_peaks(&history, Workload::Game).expect("a line");
-    // LE-08: the card's peak with every program's memory, by the sessions' busiest program, never that program's own.
+    // LE-08: the card's peak with every program's memory, by the sessions' game (GAME-TARGET, 274), never that
+    // program's own.
     assert_eq!(
         e.value,
-        "peak dedicated VRAM of the graphics card (all programs) during the sessions, by their busiest program: \
+        "peak dedicated VRAM of the graphics card (all programs) during the sessions, by their game: \
          big.exe 14.0 GiB in 3 sessions; small.exe 6.0 GiB in 1 session"
     );
     assert!(vram_peaks(&history, Workload::Build).is_none());

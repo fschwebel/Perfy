@@ -51,6 +51,7 @@ fn session(w: Workload, n: i64, seconds: u32) -> SessionSummary {
         top: Vec::new(),
         fps_p50: None,
         fps_p1: None,
+        game: None,
     }
 }
 
@@ -246,6 +247,76 @@ fn a_gpu_bound_game_at_the_refresh_is_information_without_a_purchase() {
         i.summary
     );
     assert_eq!(a.wording_problems(), Vec::<String>::new());
+}
+
+/// GAME on 3 GPU-bound days whose sessions have `top` as their CPU shares and `game` as their stored game.
+fn gpu_games_of(game: Option<&str>, top: &[(&str, f64)]) -> TelemetryItem {
+    let mut t = games_on(&[0, 1, 2], 0.8);
+    for s in &mut t.sessions {
+        s.fps_p50 = Some(40.0);
+        s.top = top.iter().map(|(i, v)| ((*i).to_owned(), *v)).collect();
+        s.game = game.map(str::to_owned);
+        s.limiters = vec![(gpu(), 2880)];
+    }
+    let a = run_with(
+        &t,
+        Some(&inventory(&[("display.0.mode", "3840x2160 60.00 Hz")])),
+    );
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
+    find(&a, RuleKey::GameGpu).cloned().expect("GAME.gpu")
+}
+
+/// GAME-TARGET (274): GAME.gpu named a compiler and Python as games when a build ran beside the game; it names the
+/// stored game only, in the summary and the evidence.
+#[test]
+fn game_gpu_names_the_stored_game_not_the_busiest_program() {
+    let i = gpu_games_of(
+        Some("game.exe"),
+        &[
+            ("rustc.exe", 0.6),
+            ("python3.13.exe", 0.2),
+            ("game.exe", 0.1),
+        ],
+    );
+    assert!(
+        i.summary
+            .contains("The GPU limited the game (game.exe) in 80 %"),
+        "{}",
+        i.summary
+    );
+    let evidence: Vec<&str> = i.evidence.iter().map(|e| e.value.as_str()).collect();
+    assert!(
+        evidence.contains(&"game of the GPU-bound sessions: game.exe"),
+        "{evidence:?}"
+    );
+    let all = format!("{} {evidence:?}", i.summary);
+    assert!(!all.contains("rustc") && !all.contains("python"), "{all}");
+}
+
+/// GAME-TARGET (274): a session stored without its game (before version 3 of the summary) names its busiest program
+/// that is not a compiler, a runtime or a browser, and nothing when no program qualifies.
+#[test]
+fn game_gpu_without_a_stored_game_skips_compilers_and_runtimes() {
+    let i = gpu_games_of(None, &[("rustc.exe", 0.6), ("game.exe", 0.3)]);
+    assert!(
+        i.summary
+            .contains("The GPU limited the game (game.exe) in 80 %"),
+        "{}",
+        i.summary
+    );
+    let i = gpu_games_of(None, &[("rustc.exe", 0.7), ("python3.13.exe", 0.2)]);
+    assert!(
+        i.summary.contains("The GPU limited the game in 80 %"),
+        "{}",
+        i.summary
+    );
+    assert!(
+        !i.evidence
+            .iter()
+            .any(|e| e.value.contains("of the GPU-bound sessions")),
+        "{:?}",
+        i.evidence
+    );
 }
 
 /// Below the refresh, the steps and a purchase bounded by the refresh (60 / 40 = 1.5) and the GPU share (5 here).

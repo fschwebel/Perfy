@@ -135,26 +135,18 @@ fn soc_voltage(
 /// Sessions whose VRAM is read for the history lines: the most recent ones (a bound on the reads).
 const VRAM_SESSIONS_MAX: usize = 400;
 
-/// The image with the largest CPU share of a session: its main process.
-fn main_process(s: &SessionSummary) -> Option<&str> {
-    s.top
-        .iter()
-        .filter(|(_, share)| share.is_finite())
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(image, _)| image.as_str())
-}
-
-/// ADV-H: the peak dedicated GPU memory per workload: per main process of the GAME sessions, per AI process of the
-/// AI sessions.
-/// - GAME: the highest `gpu.vram.dedicated` of the discrete GPU (adapter level) under the session's main process
-///   (the image with the largest CPU share; the game's own memory is `workload_cmd::game_vram`'s).
+/// ADV-H: the peak dedicated GPU memory per workload: per game of the GAME sessions, per AI process of the AI
+/// sessions.
+/// - GAME: the highest `gpu.vram.dedicated` of the discrete GPU (adapter level) under the session's game
+///   ([`SessionSummary::game_image`], GAME-TARGET 274: the stored game, not the busiest program by CPU time, which
+///   named a compiler that ran beside the game; the game's own memory is `workload_cmd::game_vram`'s).
 /// - AI (LE-08): the AI process of the session ([`AiProcess`], from `workload_cmd::ai_placement_read`: the
 ///   `gpu.proc.*` holder that counts for the AI workload) with its own highest local memory. The adapter's memory
 ///   filed under the busiest CPU process named Defender, xtask and test binaries as holding 14 GiB while a model ran.
 ///   An AI session without such a holder (CPU inference, or beyond the placement's bound of the most recent AI
 ///   seconds) is left out.
 ///
-/// GAME sessions without a main process and sessions without a reading are left out.
+/// GAME sessions without a game and sessions without a reading are left out.
 pub(crate) fn vram_peaks(
     view: &StoreView,
     entries: &[SeriesEntry],
@@ -199,7 +191,7 @@ pub(crate) fn vram_peaks(
             };
             (p.image.as_str(), p.local_bytes)
         } else {
-            let Some(image) = main_process(s) else {
+            let Some(image) = s.game_image() else {
                 continue;
             };
             let mut peak: Option<f64> = None;
@@ -992,9 +984,9 @@ fn foreground_is(
     Ok(out)
 }
 
-/// X3D-PLACEMENT (M2, BC-976): per misplaced game (the main process of the GAME sessions with `x3d_misplaced`
-/// seconds), the seconds at which Windows listed it as a game (`session.game_listed` 1) and did not (0), counting
-/// only the seconds in which that game was the stored foreground process, over the most recent
+/// X3D-PLACEMENT (M2, BC-976): per misplaced game (the game of the GAME sessions with `x3d_misplaced` seconds,
+/// [`SessionSummary::game_image`]), the seconds at which Windows listed it as a game (`session.game_listed` 1) and
+/// did not (0), counting only the seconds in which that game was the stored foreground process, over the most recent
 /// [`X3D_GAME_SECONDS_MAX`] seconds of those sessions; `None` without the series. Seconds without a value (the
 /// agent did not know) are not counted, and a game without a counted second is left out.
 fn game_listed(
@@ -1014,7 +1006,7 @@ fn game_listed(
         if left <= 0 {
             break;
         }
-        let Some(image) = main_process(s) else {
+        let Some(image) = s.game_image() else {
             continue;
         };
         let slices = recent_slices(&[s], left);
@@ -2072,6 +2064,7 @@ mod tests {
             top: vec![("helper.exe".to_owned(), 0.1), (image.to_owned(), 0.7)],
             fps_p50: None,
             fps_p1: None,
+            game: None,
         };
         let sessions = [
             session(Workload::Game, 0, 100, "game.exe"),
@@ -2202,6 +2195,7 @@ mod tests {
             top: Vec::new(),
             fps_p50: None,
             fps_p1: None,
+            game: None,
         };
         let sessions = [session(Workload::Game), session(Workload::Build)];
         let x3d = inventory([96 << 20, 32 << 20]);
@@ -2244,6 +2238,7 @@ mod tests {
             top: Vec::new(),
             fps_p50: None,
             fps_p1: None,
+            game: None,
         }
     }
 

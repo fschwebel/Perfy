@@ -2073,6 +2073,43 @@ fn series_registered_after_the_start_reach_the_online_classifier() {
         [perfy_analyze::workload::Workload::Game.code()],
         "{workloads:?}"
     );
+    // GAME-TARGET (274): the stored session names the process the GAME label was about.
+    let games: Vec<Option<&str>> = sessions.rows.iter().map(|s| s.game.as_deref()).collect();
+    assert_eq!(games, [Some("game.exe")]);
+}
+
+/// GAME-TARGET (274): the stored game is an image name made display-safe and bounded, so a process name with control
+/// characters or of any length still gives a row the store accepts; an empty name gives no game.
+#[test]
+fn the_stored_game_is_display_safe_and_bounded() {
+    let session = |game: &str| perfy_analyze::session::Session {
+        workload: Workload::Game,
+        start: Timestamp::from_secs(T0),
+        end: Timestamp::from_secs(T0 + 120),
+        seconds: 120,
+        states: Vec::new(),
+        limiters: Vec::new(),
+        peaks: Vec::new(),
+        means: Vec::new(),
+        top: Vec::new(),
+        fps_p50: None,
+        fps_p1: None,
+        game: Some(game.to_owned()),
+    };
+    let layout = Layout::new(std::iter::empty::<(SeriesId, &SeriesKey)>());
+    let long = format!("{}.exe", "g".repeat(100_000));
+    for raw in ["game.exe", "bad\u{1b}[2Jname.exe", long.as_str()] {
+        let row = session_row(&session(raw), &layout);
+        assert!(row.valid(), "{raw:.40}");
+        let game = row.game.unwrap_or_default();
+        assert!(
+            !game.is_empty()
+                && game.len() <= perfy_model::sanitize::MAX_NAME
+                && !game.chars().any(char::is_control),
+            "{game:?}"
+        );
+    }
+    assert_eq!(session_row(&session(""), &layout).game, None);
 }
 
 /// The key of `metric` on `entity` with the source the reference machine stores it from.

@@ -55,6 +55,7 @@ fn session(w: Workload, n: i64, seconds: u32, image: &str) -> SessionSummary {
         top: vec![(image.to_owned(), 0.6)],
         fps_p50: None,
         fps_p1: None,
+        game: None,
     }
 }
 
@@ -284,6 +285,52 @@ fn game_disk_needs_the_hard_disk_to_limit_or_the_games_reads() {
         item.summary.starts_with("The hard disk WDC WD80EAAZ"),
         "{}",
         item.summary
+    );
+}
+
+/// GAME-TARGET (274): the game's own reads are the stored game's: a compiler that led the sessions' CPU time and read
+/// from the hard disk is not the game. A session stored without its game takes its busiest program that is not a
+/// compiler, a runtime or a browser.
+#[test]
+fn game_disk_counts_the_reads_of_the_game_not_of_the_busiest_program() {
+    let reads_of = |game: Option<&str>, top: &[(&str, f64)], reader: &str| {
+        let mut t = games(|a, s| {
+            a.tags.push((Tag::StutterDisk, 120));
+            s.top = top.iter().map(|(i, v)| ((*i).to_owned(), *v)).collect();
+            s.game = game.map(str::to_owned);
+        });
+        t.episodes = vec![EpisodeSummary {
+            resource: hard_disk(),
+            start: Timestamp::from_secs(NOW - DAY),
+            end: Timestamp::from_secs(NOW - DAY + 120),
+            sustained: false,
+            tags: Tags::default(),
+            workload: Some(Workload::Game),
+            top: vec![(reader.to_owned(), 0.9)],
+        }];
+        find(&run_with(&t, None), RuleKey::GameDisk).is_some()
+    };
+    let stored = [("rustc.exe", 0.6), ("launcher.exe", 0.3)];
+    assert!(
+        !reads_of(Some("MyGame.exe"), &stored, "rustc.exe"),
+        "a compiler's reads"
+    );
+    assert!(
+        !reads_of(Some("MyGame.exe"), &stored, "launcher.exe"),
+        "another program's reads"
+    );
+    assert!(
+        reads_of(Some("MyGame.exe"), &stored, "MyGame.exe"),
+        "the game's reads"
+    );
+    let older = [("rustc.exe", 0.6), ("game.exe", 0.3)];
+    assert!(
+        !reads_of(None, &older, "rustc.exe"),
+        "a compiler's reads, older session"
+    );
+    assert!(
+        reads_of(None, &older, "game.exe"),
+        "the game's reads, older session"
     );
 }
 

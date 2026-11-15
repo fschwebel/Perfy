@@ -643,7 +643,12 @@ Label reason codes (u8; distinct from the collector's u16 source `ReasonCode`):
   state, seconds per dominant resource (the limiter shares), the highest S̃ per resource, the mean S̃ per resource
   over its ON seconds with their count (DEC-99 item 5, summary version 2), the images with at
   least 5 % of the session's CPU time (top 8, the "other" bucket in the total), and for GAME the median and 1st
-  percentile of the per-second frame rate.
+  percentile of the per-second frame rate and the game (GAME-TARGET, item 274, summary version 3): the image of the
+  process the GAME label named in most of the session's seconds (`WorkloadTagger::game_target`: the process the rule
+  tested as the foreground for a user mapping or a presenting streak, GAME-FOCUS included, else the PresentMon target
+  when the second has frames; none for Game Mode alone, which names no process, SG4-F04), ties to the first image by
+  lower-case name, none when no second named one. The advisor names games from it, not from the busiest program,
+  which a build running beside the game can lead ([advisor.md](advisor.md) §6.2).
 - Storage (M6b, `perfy_store::labels`): tables `episode` (resource kind, entity key, start, end, sustained,
   tags, confidence, workload, classifier version, top images) and `workload_session` (workload, start, end,
   seconds, version, summary blob), written by the analytics thread through the writer thread and committed with

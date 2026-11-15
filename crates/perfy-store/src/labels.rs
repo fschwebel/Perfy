@@ -14,7 +14,10 @@
 //!   item 5, before the format freeze): means (count, then kind byte, entity key, the mean S̃ over the ON
 //!   seconds in 0.01 % and the number of ON seconds), then top images (as an episode's), then a byte with bit 0
 //!   "fps p50 follows" and bit 1 "fps p1 follows" and those rates in 0.001 fps. Version 1 summaries (written
-//!   before) decode without means.
+//!   before) decode without means. Version 3 (GAME-TARGET, 274): the same layout, and bit 2 of that byte "game
+//!   follows", then after the rates the game's image name (at most [`MAX_TEXT`] bytes, not empty). Bit 2 is refused
+//!   in versions 1 and 2, every other bit in every version. A build before version 3 refuses a version 3 summary:
+//!   its readers leave the row out as one that does not decode, and its migration stops at it as a newer blob.
 //!
 //! Decoding is bounded (every count capped before allocation, trailing bytes rejected) and never panics.
 
@@ -24,8 +27,15 @@ use rusqlite::Connection;
 
 /// Version byte of the episode blob and of version 1 session summaries.
 const VERSION: u8 = 1;
-/// Version byte of the session summary since DEC-99 item 5 (the means over ON seconds).
-pub const SUMMARY_VERSION: u8 = 2;
+/// Version byte of the session summaries of DEC-99 item 5 (the means over ON seconds), before the game.
+const MEANS_VERSION: u8 = 2;
+/// Version byte of the session summary since GAME-TARGET (274): the game of a GAME session may follow.
+pub const SUMMARY_VERSION: u8 = 3;
+/// Frame-rate flags byte of the summary: the median rate follows, the 1st percentile follows, the game follows
+/// (version 3).
+const FLAG_FPS_P50: u8 = 1;
+const FLAG_FPS_P1: u8 = 2;
+const FLAG_GAME: u8 = 4;
 /// Items of one list at most.
 pub const MAX_LIST: usize = 64;
 /// Bytes of one text (image name, entity key) at most.
@@ -84,6 +94,9 @@ pub struct SessionRow {
     pub top: Vec<(String, f64)>,
     pub fps_p50: Option<f64>,
     pub fps_p1: Option<f64>,
+    /// GAME: the image name of the process the GAME label named in most of the session's seconds (GAME-TARGET,
+    /// 274); `None` without one and in summaries of versions 1 and 2.
+    pub game: Option<String>,
 }
 
 fn text_ok(t: &str) -> bool {
@@ -131,6 +144,10 @@ impl SessionRow {
             && self.top.iter().all(|(i, s)| text_ok(i) && share_ok(*s))
             && fps_ok(self.fps_p50)
             && fps_ok(self.fps_p1)
+            && self
+                .game
+                .as_deref()
+                .is_none_or(|g| !g.is_empty() && text_ok(g))
     }
 }
 
@@ -215,9 +232,17 @@ pub fn encode_summary(s: &SessionRow) -> Vec<u8> {
         w.varint(u64::from(*n));
     }
     put_shares(&mut w, &s.top);
-    w.u8(u8::from(s.fps_p50.is_some()) | (u8::from(s.fps_p1.is_some()) << 1));
+    // A game the decoder would refuse (empty, or longer than MAX_TEXT) is not written; `valid` refuses such a row.
+    let game = s.game.as_deref().filter(|g| !g.is_empty() && text_ok(g));
+    let flag = |set: bool, bit: u8| if set { bit } else { 0 };
+    w.u8(flag(s.fps_p50.is_some(), FLAG_FPS_P50)
+        | flag(s.fps_p1.is_some(), FLAG_FPS_P1)
+        | flag(game.is_some(), FLAG_GAME));
     for f in [s.fps_p50, s.fps_p1].into_iter().flatten() {
         w.varint(units(f, FPS_PER_ONE));
+    }
+    if let Some(g) = game {
+        put_text(&mut w, g);
     }
     w.into_vec()
 }
@@ -226,11 +251,11 @@ fn seconds(r: &mut Reader<'_>) -> Result<u32, DecodeError> {
     u32::try_from(r.varint()?).map_err(|_| DecodeError::Invalid("seconds"))
 }
 
-/// Decodes a session's summary (version 1 or 2) into `row` (whose columns are already set).
+/// Decodes a session's summary (version 1, 2 or 3) into `row` (whose columns are already set).
 pub(crate) fn decode_summary(row: &mut SessionRow, data: &[u8]) -> Result<(), DecodeError> {
     let mut r = Reader::new(data);
     let version = r.u8()?;
-    if version != VERSION && version != SUMMARY_VERSION {
+    if !(VERSION..=SUMMARY_VERSION).contains(&version) {
         return Err(DecodeError::Invalid("session blob version"));
     }
     let n = r.count("states", MAX_LIST as u64)?;
@@ -251,7 +276,7 @@ pub(crate) fn decode_summary(row: &mut SessionRow, data: &[u8]) -> Result<(), De
         row.peaks
             .push((kind, entity, r.varint()? as f64 / SHARE_PER_ONE));
     }
-    if version >= SUMMARY_VERSION {
+    if version >= MEANS_VERSION {
         let n = r.count("means", MAX_LIST as u64)?;
         for _ in 0..n {
             let kind = r.u8()?;
@@ -266,14 +291,26 @@ pub(crate) fn decode_summary(row: &mut SessionRow, data: &[u8]) -> Result<(), De
     }
     row.top = get_shares(&mut r)?;
     let flags = r.u8()?;
-    if flags & !3 != 0 {
+    let known = if version >= SUMMARY_VERSION {
+        FLAG_FPS_P50 | FLAG_FPS_P1 | FLAG_GAME
+    } else {
+        FLAG_FPS_P50 | FLAG_FPS_P1
+    };
+    if flags & !known != 0 {
         return Err(DecodeError::Invalid("frame rate flags"));
     }
-    if flags & 1 != 0 {
+    if flags & FLAG_FPS_P50 != 0 {
         row.fps_p50 = Some(r.varint()? as f64 / FPS_PER_ONE);
     }
-    if flags & 2 != 0 {
+    if flags & FLAG_FPS_P1 != 0 {
         row.fps_p1 = Some(r.varint()? as f64 / FPS_PER_ONE);
+    }
+    if flags & FLAG_GAME != 0 {
+        let game = get_text(&mut r, "game image")?;
+        if game.is_empty() {
+            return Err(DecodeError::Invalid("an empty game image"));
+        }
+        row.game = Some(game);
     }
     r.finish()
 }
@@ -472,6 +509,7 @@ fn session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         top: Vec::new(),
         fps_p50: None,
         fps_p1: None,
+        game: None,
     })
 }
 

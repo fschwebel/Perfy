@@ -108,6 +108,10 @@ pub struct TickLabel {
     /// The reference clock of the current CPU_ALL run, MHz (`label.clock.reference`): from the run's 11th second
     /// while it lasts, `None` otherwise (`tags::EpisodeClock`, N3C-F01).
     pub reference_mhz: Option<f64>,
+    /// GAME-TARGET (274): for a GAME second, the process its label is about
+    /// ([`crate::workload::WorkloadTagger::game_target`]); `None` for Game Mode alone and every other second. Not
+    /// stored per second: the session summary keeps the image named most often.
+    pub game: Option<ProcessKey>,
 }
 
 impl TickLabel {
@@ -130,6 +134,7 @@ impl TickLabel {
             marks: Vec::new(),
             top: Vec::new(),
             reference_mhz: None,
+            game: None,
         }
     }
 
@@ -811,6 +816,7 @@ impl Classifier {
             marks,
             top: top_lists,
             reference_mhz: self.tag_state.reference_mhz(),
+            game: self.tagger.game_target(&decision, input),
         };
         let detail = Detail {
             gate,
@@ -884,6 +890,7 @@ impl Classifier {
             marks: Vec::new(),
             top: Vec::new(),
             reference_mhz: None,
+            game: None,
         };
         let detail = Detail {
             gate,

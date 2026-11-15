@@ -168,6 +168,7 @@ fn timeline_session(clock: i64) -> SessionRow {
         top: vec![("cargo.exe".into(), 0.5)],
         fps_p50: None,
         fps_p1: None,
+        game: None,
     }
 }
 
