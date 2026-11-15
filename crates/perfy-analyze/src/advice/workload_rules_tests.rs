@@ -2191,7 +2191,7 @@ fn the_wsl_cap_step_follows_the_file_and_the_ram() {
     );
     let present = step("sha256:00");
     assert!(
-        present[0].starts_with("Raise the memory line"),
+        present[0].starts_with("Check the memory line"),
         "{present:?}"
     );
 }
@@ -2240,7 +2240,7 @@ fn the_wsl_cap_step_raises_a_line_only_when_the_value_shows_a_file() {
             "Create or edit %USERPROFILE%\\.wslconfig so that its [wsl2] section has the line memory=48GB"
         )) && shown
             .iter()
-            .all(|(_, a)| a[0].starts_with("Raise the memory line")),
+            .all(|(_, a)| a[0].starts_with("Check the memory line")),
         "{unknown:?} {shown:?}"
     );
 }
@@ -2302,7 +2302,20 @@ fn the_link_item_advises_lld_only_when_it_is_not_used() {
             s.top = vec![("cl.exe".to_owned(), 0.7), (linker.to_owned(), 0.2)];
             sessions.push(s);
         }
-        let a = run(&telemetry(days, sessions), None);
+        let mut t = telemetry(days, sessions);
+        // 249: the single-thread episodes name the linker as the busiest thread's program.
+        t.episodes = (0..3)
+            .map(|d| EpisodeSummary {
+                resource: ResourceRef::new(ResourceKind::Cpu1T, ""),
+                start: Timestamp::from_secs(NOW - d * DAY),
+                end: Timestamp::from_secs(NOW - d * DAY + 1200),
+                sustained: true,
+                tags: Tags::default(),
+                workload: Some(Workload::Build),
+                top: vec![(linker.to_owned(), 0.9)],
+            })
+            .collect();
+        let a = run(&t, None);
         item(&section(&a, Workload::Build).items, RuleKey::BuildLink)
             .expect("BUILD.link")
             .clone()

@@ -677,14 +677,31 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
 
 **BUILD**
 
-- `MsMpEng` ≥ 10 % of BUILD CPU → Dev Drive (Defender performance mode) or exclusions.
-- Link-phase CPU_1T ≥ 20 % of BUILD time → `lld-link` / `rust-lld` unless the sessions' top images already show an
-  lld linker (H1-17); review LTO and codegen units.
+- `MsMpEng` ≥ 10 % of BUILD CPU → Dev Drive (Defender performance mode) or exclusions. 249 (AR-09): the Dev Drive
+  first, with the source trees, the build outputs and the package caches (the Cargo registry, the NuGet packages
+  folder, the npm cache); folder exclusions only when a Dev Drive is not possible, for the project folders only,
+  never a drive root, %TEMP%, Downloads or a process, with the warning that excluded files are not scanned at all and
+  the undo (remove the exclusion from the same list). The cause is worded as likely: a scheduled scan during a build
+  counts too.
+- CPU_1T ≥ 20 % of BUILD time → BUILD.link. 249 (AR-06): the single-thread seconds are attributed to the busiest
+  thread's program from the BUILD CPU_1T episodes' top lists; linking when linkers (`LINKERS`) hold half or more of
+  the attributed time (`LINK_ATTRIBUTED_SHARE` [P]): then `lld-link` / `rust-lld` unless the sessions' top images
+  already show an lld linker (H1-17). Otherwise, or without top lists, the item is titled "Single-threaded build
+  steps" (`TelemetryItem::title`, carried on the wire as the item's title) without the lld step. Both keep the LTO and
+  codegen-units step, give the single-thread time per build (the ceiling) and are at most Medium. A deliberate choice
+  of linker (DEC-132) is recorded by declining the item in the window (DEC-208).
 - `sccache`.
-- `vm_at_cap` → raise the `.wslconfig` memory cap; without the file, create it with a `memory` line of three
-  quarters of the RAM (the default cap is half), with the file, raise its line (H1-07); when `wsl.config` shows
-  neither (`not checked`, `no user profile`, `network path: not checked`, no value), create or edit the file with
-  that line (OEM-SR-02, BC-2880).
+- `vm_at_cap` → BUILD.vmcap. 249 (AR-06): the cap compared with is WSL's default, half of the RAM (the service keeps
+  only the hash of `.wslconfig`, so the item says the cap was not read). `vmmemwsl` among the builds' busiest programs
+  is WSL; `vmmem` alone is a Hyper-V virtual machine (Windows Sandbox, Docker, another, or WSL on Windows builds before
+  `vmmemwsl`): information, its memory set in its own settings. A native build (a compiler among the busiest programs
+  and the virtual machine under 10 % of their CPU time, `WSL_BUILD_SHARE` [P]) gets "shut WSL down when you are not
+  using it (wsl --shutdown)", never a higher cap. A build in WSL while Windows itself had MEM or COMMIT ON on ≥ 5 % of
+  the compiling time is information (a higher cap would take memory from Windows). Otherwise the step follows the
+  file's state: without the file, create it with a `memory` line of three quarters of the RAM (the default cap is
+  half); with the file, check its line and raise it if needed (H1-07); when `wsl.config` shows neither
+  (`not checked`, `no user profile`, `network path: not checked`, no value), create or edit the file with that line
+  (OEM-SR-02, BC-2880).
 - Then: the 9950X3D is already the top Zen 5 part; wait for the next AM5 generation (AM5 supported through 2029; the
   9950X3D2 is a sidegrade). RAM purchase only through the memory rule below. Without a CPU line-up fact (CS-F03,
   CS-C5, N3A-F04) the purchase names the family's category, never a model, and only when the CPU facts table lists

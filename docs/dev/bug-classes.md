@@ -11206,6 +11206,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-15: GAME.vsync on a VRR display inside its range (a 144 Hz display at 72 fps), GAME.vram sized with the AI
     classes, GAME.disk from a hard disk the game did not read, GAME.ecores on GPU-bound games and with a foreground step
     the tag already covers (fixed, item 249); tests `advice::workload_rules::config_tests` (GAME cases).
+  - 2026-11-15: BUILD.vmcap advised a higher WSL cap for native builds and counted every `vmmem` as WSL; BUILD.link
+    called every single-thread second linking (fixed, item 249); tests
+    `advice::workload_rules::config_tests::build_vmcap_follows_the_virtual_machine_and_the_build`,
+    `build_link_names_the_single_thread_from_the_busiest_thread`.
 
 ### BC-2948 A step without its risk, scope or undo, or naming a tool the user does not have
 
@@ -11224,6 +11228,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-15: D8 (the script, the title, the missing admin-only folder) and D3 (CSM, MBR2GPT, the way back)
     (fixed, item 249).
+  - 2026-11-15: BUILD.defender's exclusions without scope, cost or undo (fixed, item 249); test
+    `advice::workload_rules::config_tests::build_defender_puts_the_dev_drive_first_and_scopes_exclusions`.
 
 ### BC-2949 A reading compared with the figure of another quantity
 

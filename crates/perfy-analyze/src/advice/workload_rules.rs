@@ -155,6 +155,19 @@ pub const COMPILERS: [&str; 10] = [
 ];
 /// BUILD.cpu (247): compiler caches, as session image names.
 pub const COMPILER_CACHES: [&str; 3] = ["buildcache.exe", "ccache.exe", "sccache.exe"];
+/// BUILD.link: linkers, as image names.
+pub const LINKERS: [&str; 5] = [
+    "link.exe",
+    "lld-link.exe",
+    "rust-lld.exe",
+    "ld.lld.exe",
+    "mold.exe",
+];
+/// BUILD.link (249): linkers hold at least this share of the attributed single-thread time for the item to be the
+/// link phase [P].
+pub const LINK_ATTRIBUTED_SHARE: f64 = 0.5;
+/// BUILD.link (249): the title when linking is not shown to hold the single thread.
+pub const SERIAL_STEPS_TITLE: &str = "Single-threaded build steps";
 /// BUILD: seconds tagged `vm_at_cap` (§6 tag condition: ≥ 60 s).
 pub const VM_AT_CAP_SECONDS: u64 = 60;
 /// AI: MEM_BW ON share [P].
@@ -786,9 +799,17 @@ pub struct TelemetryItem {
     /// Day-0 items or telemetry rules that come first.
     pub after: Vec<String>,
     pub notes: Vec<String>,
+    /// 249: the card's title when the finding differs from the rule's name (BUILD.link without linking shown:
+    /// "Single-threaded build steps"); `None`: [`RuleKey::title`].
+    pub title: Option<&'static str>,
 }
 
 impl TelemetryItem {
+    /// The item's title for a card: its own when set, else the rule's.
+    pub fn title(&self) -> &'static str {
+        self.title.unwrap_or_else(|| self.rule.title())
+    }
+
     /// Whether the item is advised and gives nothing to do ([`settle_steps`] shows it as information).
     pub fn advised_without_step(&self) -> bool {
         self.phase == Phase::Advised
@@ -819,6 +840,7 @@ impl TelemetryItem {
             sources: Vec::new(),
             after: Vec::new(),
             notes: Vec::new(),
+            title: None,
         }
     }
 
@@ -3264,8 +3286,8 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             Some(w),
             defender,
             format!(
-                "Defender (MsMpEng.exe) used {} of the CPU time during {}: it scans each file the compiler reads or \
-                 writes, so the build waits for the scans.",
+                "Defender (MsMpEng.exe) used {} of the CPU time during {}: likely the scans of each file the compiler \
+                 reads or writes, which the build waits for.",
                 words::pct(defender),
                 words::time_of(w, a.seconds, a.days.len())
             ),
@@ -3278,14 +3300,29 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 words::count(sessions.len(), "build session", "build sessions")
             ),
         ));
+        // 249 (AR-09): the Dev Drive first, with the package caches; exclusions only when a Dev Drive is not possible,
+        // scoped, with what they cost and how to undo them.
         item.actions.push(
-            "Put the source trees and build outputs on a Dev Drive (Defender performance mode)."
+            "Create a Dev Drive (Settings, System, Storage, Advanced storage settings, Disks & volumes, Create Dev \
+             Drive) and put the source trees, the build outputs and the package caches on it: the Cargo registry, \
+             the NuGet packages folder and the npm cache, each moved with its tool's cache setting. Defender scans a \
+             Dev Drive in performance mode, after a file is opened instead of before."
                 .to_owned(),
         );
-        item.actions
-            .push("Or add Defender exclusions for the build output folders.".to_owned());
+        item.actions.push(
+            "Only if a Dev Drive is not possible: add Defender folder exclusions for the project folders only \
+             (Windows Security, Virus & threat protection, Manage settings, Exclusions), never a drive root, %TEMP%, \
+             Downloads or a process. Files in an excluded folder are not scanned at all, so exclude only folders \
+             whose content you trust; to undo, remove the exclusion from the same list."
+                .to_owned(),
+        );
         item.notes
             .push("Perfy never advises disabling Defender: it protects the PC.".to_owned());
+        item.notes.push(
+            "Defender's time is likely the scans of the files the builds read and write; a scheduled scan that ran \
+             during a build counts too, and Perfy does not tell them apart."
+                .to_owned(),
+        );
         // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
         let recurred = recur(
             &mut item,
@@ -3305,38 +3342,94 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             recurred,
         ));
     }
-    let cpu1t = a.share(a.dominant_seconds(kind(ResourceKind::Cpu1T)));
+    let cpu1t_seconds = a.dominant_seconds(kind(ResourceKind::Cpu1T));
+    let cpu1t = a.share(cpu1t_seconds);
     if cpu1t >= CPU_1T_SHARE {
+        let is_linker = |i: &str| LINKERS.iter().any(|l| i.eq_ignore_ascii_case(l));
         let linkers: BTreeSet<String> = sessions
             .iter()
             .flat_map(|s| s.top.iter())
-            .filter(|(i, _)| {
-                [
-                    "link.exe",
-                    "lld-link.exe",
-                    "rust-lld.exe",
-                    "ld.lld.exe",
-                    "mold.exe",
-                ]
-                .iter()
-                .any(|l| i.eq_ignore_ascii_case(l))
-            })
+            .filter(|(i, _)| is_linker(i))
             .map(|(i, _)| i.clone())
             .collect();
+        // 249 (AR-06): the single-thread seconds belong to the busiest thread's program, from the CPU_1T episodes'
+        // top lists (the busiest thread's image); linking only when linkers hold most of them.
+        let t = ctx.inputs.telemetry;
+        let (mut linked, mut attributed) = (0.0f64, 0.0f64);
+        let mut images: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+        for e in t.episodes.iter().filter(|e| {
+            e.resource.kind == ResourceKind::Cpu1T && e.workload == Some(w) && !e.top.is_empty()
+        }) {
+            let secs = (e.end.micros_since(e.start).max(0) / 1_000_000) as f64;
+            for (image, share) in e.top.iter().filter(|(_, s)| s.is_finite()) {
+                let s = secs * share.clamp(0.0, 1.0);
+                attributed += s;
+                if is_linker(image) {
+                    linked += s;
+                }
+                *images.entry(sanitize_image(image)).or_default() += s;
+            }
+        }
+        let link_phase = attributed > 0.0 && linked >= LINK_ATTRIBUTED_SHARE * attributed;
+        let mut busiest: Vec<(String, f64)> = images.into_iter().collect();
+        busiest.sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+        let named: Vec<String> = busiest
+            .iter()
+            .take(3)
+            .map(|(i, s)| {
+                format!(
+                    "{i} {}",
+                    words::pct((s / attributed.max(1.0)).clamp(0.0, 1.0))
+                )
+            })
+            .collect();
+        let builds = sessions.len().max(1);
+        let per_build = cpu1t_seconds
+            .checked_div(u64::try_from(builds).unwrap_or(u64::MAX).max(1))
+            .unwrap_or(0);
         let mut item = TelemetryItem::new(
             RuleKey::BuildLink,
             Some(w),
             cpu1t,
             format!(
-                "One CPU thread limited compiling in {} of {}: the link step or another serial step ran on one core \
-                 while the others waited.",
+                "One CPU thread limited compiling in {} of {}, about {} per build on average over {}: {} ran on one \
+                 core while the others waited.",
                 words::pct(cpu1t),
-                words::time_of(w, a.seconds, a.days.len())
+                words::time_of(w, a.seconds, a.days.len()),
+                words::duration(per_build),
+                words::count(builds, "build", "builds"),
+                if link_phase {
+                    "the link step"
+                } else {
+                    "serial steps"
+                }
             ),
         );
+        if !link_phase {
+            item.title = Some(SERIAL_STEPS_TITLE);
+        }
         item.evidence.push(ev(
             "label.role.cpu_1t",
             format!("one thread limited {} of compiling time", words::pct(cpu1t)),
+        ));
+        if attributed > 0.0 {
+            item.evidence.push(ev(
+                "episode.top",
+                format!(
+                    "busiest thread's program in the single-thread episodes: {}",
+                    named.join(", ")
+                ),
+            ));
+        } else {
+            item.notes.push(
+                "Which program ran the single thread is not recorded for these builds: the step cannot be named \
+                 as linking."
+                    .to_owned(),
+            );
+        }
+        item.ceiling = Some(format!(
+            "At most the single-thread time of each build, about {} on average: a faster step shortens only that part.",
+            words::duration(per_build)
         ));
         // H1-17 (BC-1014): lld is advised only when the builds do not use it already.
         let lld: Vec<&String> = linkers
@@ -3352,10 +3445,11 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 ),
             ));
         }
-        if lld.is_empty() {
+        // 249: no linker step when the single thread is not shown to be the linker's.
+        if link_phase && lld.is_empty() {
             item.actions
                 .push("Link with lld-link (C/C++) or rust-lld (Rust).".to_owned());
-        } else {
+        } else if link_phase {
             item.notes.push(format!(
                 "The builds already link with {}: the linker is already a fast one.",
                 lld.iter()
@@ -3382,11 +3476,12 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         with_cause_if_any(&mut item, ctx.inputs.telemetry, ResourceKind::Cpu1T, |e| {
             e.workload == Some(w)
         });
+        // 249: at most medium: which build step ran the thread is inferred from the busiest programs.
         out.push(finish(
             item,
             ctx.severity(Some(w), ResourceKind::Cpu1T),
             conf,
-            false,
+            true,
             recurred,
         ));
     }
@@ -3491,30 +3586,114 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     }
     let vm_cap = a.tag_seconds(Tag::VmAtCap);
     if vm_cap >= VM_AT_CAP_SECONDS {
+        // 249 (AR-06): vmmemwsl is WSL's virtual machine; vmmem is a Hyper-V one (Windows Sandbox, Docker, another
+        // VM, or WSL on Windows builds before vmmemwsl). The cap compared with is WSL's default, half of the RAM:
+        // the service reads the hash of .wslconfig, not its memory line.
+        let wsl = image_share(&sessions, "vmmemwsl.exe");
+        let vmmem = image_share(&sessions, "vmmem.exe");
+        let vm_kind = if wsl > 0.0 {
+            VmKind::Wsl
+        } else if vmmem > 0.0 {
+            VmKind::Other
+        } else {
+            VmKind::Unknown
+        };
+        let top: BTreeSet<String> = sessions
+            .iter()
+            .flat_map(|s| s.top.iter())
+            .map(|(i, _)| sanitize_image(&i.to_ascii_lowercase()))
+            .collect();
+        // A native build: compilers among the busiest programs, the virtual machine a small part of the CPU time.
+        let native = COMPILERS.iter().any(|c| top.contains(*c)) && wsl.max(vmmem) < WSL_BUILD_SHARE;
+        // The host itself short of memory: a higher cap would take more from it.
+        let host_pressure = a.share(
+            a.on_seconds(kind(ResourceKind::Mem))
+                .max(a.on_seconds(kind(ResourceKind::Commit))),
+        );
+        let what = match vm_kind {
+            VmKind::Wsl => "The WSL virtual machine",
+            VmKind::Other => {
+                "A Hyper-V virtual machine (vmmem: Windows Sandbox, Docker or another)"
+            }
+            VmKind::Unknown => "A virtual machine",
+        };
         let mut item = TelemetryItem::new(
             RuleKey::BuildVmCap,
             Some(w),
             a.share(vm_cap),
             format!(
-                "The WSL virtual machine reached its memory cap for {} while compiling: it then frees memory or \
-                 swaps inside the virtual machine, which slows the build.",
+                "{what} used memory up to WSL's default cap, half of the RAM, for {} while compiling: at its cap a \
+                 virtual machine frees memory or swaps, which slows what runs in it.",
                 words::duration(vm_cap)
             ),
         );
         item.evidence.push(ev(
             "label.tags",
             format!(
-                "WSL virtual machine at its memory cap {} while compiling",
+                "virtual machine at half of the RAM {} while compiling",
                 words::duration(vm_cap)
             ),
         ));
+        item.evidence.push(ev(
+            "workload_session.top",
+            format!(
+                "vmmemwsl.exe {} and vmmem.exe {} of the builds' CPU time",
+                words::pct(wsl),
+                words::pct(vmmem)
+            ),
+        ));
+        item.notes.push(
+            "Perfy does not read the memory line of .wslconfig (only the file's hash): the cap it compares with is \
+             WSL's default, half of the RAM."
+                .to_owned(),
+        );
         let config = ctx.inv().get("wsl.config");
         if let Some(c) = config {
             item.evidence.push(Evidence::inventory("wsl.config", c));
         }
+        let info = |mut item: TelemetryItem, note: String, out: &mut Vec<TelemetryItem>| {
+            item.notes.push(note);
+            out.push(finish_info(
+                item,
+                ctx.severity(Some(w), ResourceKind::Commit),
+                conf,
+                false,
+                false,
+                met,
+            ));
+        };
+        if vm_kind == VmKind::Other {
+            info(
+                item,
+                "WSL's cap does not apply to this virtual machine: its memory is set in its own settings (Hyper-V \
+                 Manager, Docker's or Windows Sandbox's configuration)."
+                    .to_owned(),
+                out,
+            );
+            return;
+        }
+        if native {
+            // A native build gains nothing from a higher cap: it takes memory from the build.
+            item.actions.push(
+                "Shut WSL down when you are not using it (wsl --shutdown in a terminal): its memory then returns to \
+                 Windows for the build. Do not raise its cap: that would take memory from the build."
+                    .to_owned(),
+            );
+        } else if host_pressure >= MEM_SHARE {
+            info(
+                item,
+                format!(
+                    "Windows itself was short of memory in {} of the compiling time: a higher cap would take more \
+                     memory from it.",
+                    words::pct(host_pressure)
+                ),
+                out,
+            );
+            return;
+        }
         // H1-07 (BC-1011): the step follows the file's state, and gives a size when the RAM is known.
         let ram = installed_memory(ctx.inv()).map(|m| m.bytes / GIB);
-        item.actions.push(match (config, ram) {
+        item.actions.extend((!native).then(|| match (config, ram) {
             (Some("absent"), Some(r)) if r >= 8 => format!(
                 "Create %USERPROFILE%\\.wslconfig with a [wsl2] section and the line memory={}GB: without the file \
                  the cap is half of the RAM ({} GiB); this raises it and leaves a quarter of the RAM to Windows.",
@@ -3526,9 +3705,9 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 .to_owned(),
             // OEM-SR-02 (BC-2880): "Raise" only when the value shows a file; any other value (not checked, no user
             // profile, a network profile, no value) shows neither, so the step covers both cases.
-            (Some(c), _) if wslconfig_shows_file(c) => "Raise the memory line of the [wsl2] section in \
-                %USERPROFILE%\\.wslconfig (Perfy reads only the file's hash, not its value), keeping a quarter of \
-                the RAM for Windows."
+            (Some(c), _) if wslconfig_shows_file(c) => "Check the memory line of the [wsl2] section in \
+                %USERPROFILE%\\.wslconfig (Perfy reads only the file's hash, not its value): if the builds in WSL \
+                need more, raise it, keeping a quarter of the RAM for Windows."
                 .to_owned(),
             (_, Some(r)) if r >= 8 => format!(
                 "Create or edit %USERPROFILE%\\.wslconfig so that its [wsl2] section has the line memory={}GB \
@@ -3541,7 +3720,7 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                   the RAM (Perfy did not check whether the file exists): without the file the cap is half of the RAM; \
                   keep a quarter of the RAM for Windows."
                 .to_owned(),
-        });
+        }));
         // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
         let recurred = recur(
             &mut item,
@@ -3563,6 +3742,20 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         ));
     }
 }
+
+/// BUILD.vmcap (249): the virtual machine the `vm_at_cap` seconds come from, by the builds' busiest programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VmKind {
+    /// `vmmemwsl`: WSL's virtual machine.
+    Wsl,
+    /// `vmmem` only: a Hyper-V virtual machine (Windows Sandbox, Docker, another), or WSL on an older Windows build.
+    Other,
+    /// Neither among the busiest programs.
+    Unknown,
+}
+
+/// BUILD.vmcap (249): a virtual machine with at least this share of the builds' CPU time runs the builds [P].
+pub const WSL_BUILD_SHARE: f64 = 0.10;
 
 /// Whether a `wsl.config` value shows that a `.wslconfig` file exists: its hash, or a file Perfy found but did not
 /// read (`unreadable`, `too large`). `absent`, `not checked`, `no user profile`, `network path: not checked` and any
@@ -5368,7 +5561,7 @@ fn render_item(out: &mut String, item: &TelemetryItem) {
         out,
         "  {} {}: {} (cost {}, score {:.3}, confidence {:?})",
         item.rule.id(),
-        item.rule.title(),
+        item.title(),
         item.phase.text(),
         item.cost().map_or("-", Cost::text),
         item.score,
@@ -5428,7 +5621,7 @@ impl TelemetryItem {
     /// evidence, missing-input and source lists are the technical detail and may name series and keys.
     pub fn user_texts(&self) -> Vec<&str> {
         let period = super::workload_history::DATA_PERIOD;
-        let mut out = vec![self.rule.title(), self.summary.as_str()];
+        let mut out = vec![self.title(), self.summary.as_str()];
         out.extend(
             self.evidence
                 .iter()

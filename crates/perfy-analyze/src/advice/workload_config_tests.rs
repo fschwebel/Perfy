@@ -286,3 +286,138 @@ fn game_disk_needs_the_hard_disk_to_limit_or_the_games_reads() {
         item.summary
     );
 }
+
+// --- BUILD ----------------------------------------------------------------------------------------------------
+
+/// Three days of builds (one 3600 s session each), each day and session changed by `f`.
+fn builds(f: impl Fn(&mut DayAggregate, &mut SessionSummary)) -> WorkloadTelemetry {
+    let mut days = Vec::new();
+    let mut sessions = Vec::new();
+    for d in 0..3 {
+        let mut a = agg(Workload::Build, d, 3600);
+        let mut s = session(Workload::Build, d, 3600, "rustc.exe");
+        f(&mut a, &mut s);
+        days.push(a);
+        sessions.push(s);
+    }
+    let mut t = telemetry(days, sessions);
+    // BUILD's minimum: 10 builds or 2 h; 3 h on 3 days is met.
+    t.versions = vec![1];
+    t
+}
+
+/// AR-06: a native build (rustc on Windows) with WSL idle at half of the RAM got "raise the cap", which takes memory
+/// from the build; the step is now to shut WSL down. A build inside WSL keeps a cap step, phrased as a check when the
+/// file exists; a vmmem machine (Hyper-V, Sandbox, Docker) is information.
+#[test]
+fn build_vmcap_follows_the_virtual_machine_and_the_build() {
+    let inv = inventory(&[("wsl.config", "sha256:00")]);
+    let native = builds(|a, s| {
+        a.tags.push((Tag::VmAtCap, 120));
+        s.top.push(("vmmemwsl.exe".to_owned(), 0.02));
+    });
+    let advice = run_with(&native, Some(&inv));
+    let item = find(&advice, RuleKey::BuildVmCap).expect("BUILD.vmcap");
+    let steps = item.actions.join(" ");
+    assert!(steps.contains("wsl --shutdown"), "{steps}");
+    assert!(!steps.contains("Check the memory line"), "{steps}");
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.contains("does not read the memory line"))
+    );
+    let in_wsl = builds(|a, s| {
+        a.tags.push((Tag::VmAtCap, 120));
+        s.top = vec![("vmmemwsl.exe".to_owned(), 0.8)];
+    });
+    let advice = run_with(&in_wsl, Some(&inv));
+    let steps = find(&advice, RuleKey::BuildVmCap)
+        .expect("BUILD.vmcap")
+        .actions
+        .join(" ");
+    assert!(steps.starts_with("Check the memory line"), "{steps}");
+    let hyper_v = builds(|a, s| {
+        a.tags.push((Tag::VmAtCap, 120));
+        s.top = vec![("vmmem.exe".to_owned(), 0.8)];
+    });
+    let advice = run_with(&hyper_v, Some(&inv));
+    let item = find(&advice, RuleKey::BuildVmCap).expect("BUILD.vmcap");
+    assert_eq!(item.phase, Phase::Ok);
+    assert!(item.actions.is_empty());
+    // Windows itself short of memory: information, no higher cap.
+    let pressed = builds(|a, s| {
+        a.tags.push((Tag::VmAtCap, 120));
+        a.on.push((ResourceRef::new(ResourceKind::Commit, ""), 600));
+        s.top = vec![("vmmemwsl.exe".to_owned(), 0.8)];
+    });
+    let advice = run_with(&pressed, Some(&inv));
+    let item = find(&advice, RuleKey::BuildVmCap).expect("BUILD.vmcap");
+    assert_eq!(item.phase, Phase::Ok);
+    assert!(item.notes.iter().any(|n| n.contains("short of memory")));
+}
+
+/// AR-09: Defender exclusions came without scope, warning or undo. The Dev Drive comes first with the package caches;
+/// exclusions only as the fallback, scoped, with what they cost and the undo; the cause is worded as likely.
+#[test]
+fn build_defender_puts_the_dev_drive_first_and_scopes_exclusions() {
+    let t = builds(|_, s| s.top.push(("MsMpEng.exe".to_owned(), 0.2)));
+    let advice = run_with(&t, None);
+    let item = find(&advice, RuleKey::BuildDefender).expect("BUILD.defender");
+    assert!(item.actions[0].contains("Dev Drive"), "{:?}", item.actions);
+    assert!(
+        item.actions[0].contains("Cargo registry"),
+        "{:?}",
+        item.actions
+    );
+    let fallback = &item.actions[1];
+    for needed in [
+        "Only if a Dev Drive is not possible",
+        "never a drive root",
+        "not scanned",
+        "to undo",
+    ] {
+        assert!(fallback.contains(needed), "{needed} missing in {fallback}");
+    }
+    assert!(item.summary.contains("likely"), "{}", item.summary);
+}
+
+/// AR-06: every single-thread second was called linking. With the busiest thread's program recorded, a build whose
+/// single thread is the compiler is titled "Single-threaded build steps" without the lld step; one whose single
+/// thread is the linker keeps the link step. Medium at most, with a time per build.
+#[test]
+fn build_link_names_the_single_thread_from_the_busiest_thread() {
+    let cpu1t = ResourceRef::new(ResourceKind::Cpu1T, "");
+    let with_thread = |image: &'static str| {
+        let mut t = builds(|a, _| a.dominant.push((cpu1t.clone(), 1200)));
+        t.episodes = (0..3)
+            .map(|d| EpisodeSummary {
+                resource: cpu1t.clone(),
+                start: Timestamp::from_secs(NOW - d * DAY),
+                end: Timestamp::from_secs(NOW - d * DAY + 1200),
+                sustained: true,
+                tags: Tags::default(),
+                workload: Some(Workload::Build),
+                top: vec![(image.to_owned(), 0.9)],
+            })
+            .collect();
+        t
+    };
+    let advice = run_with(&with_thread("rustc.exe"), None);
+    let item = find(&advice, RuleKey::BuildLink).expect("BUILD.link");
+    assert_eq!(item.title(), SERIAL_STEPS_TITLE);
+    assert!(
+        !item.actions.join(" ").contains("lld"),
+        "{:?}",
+        item.actions
+    );
+    assert!(item.summary.contains("per build"), "{}", item.summary);
+    assert_ne!(item.confidence, ConfidenceClass::High);
+    let advice = run_with(&with_thread("link.exe"), None);
+    let item = find(&advice, RuleKey::BuildLink).expect("BUILD.link");
+    assert_eq!(item.title(), RuleKey::BuildLink.title());
+    assert!(
+        item.actions.join(" ").contains("lld-link"),
+        "{:?}",
+        item.actions
+    );
+}

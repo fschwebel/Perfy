@@ -118,7 +118,7 @@ fn evidence(e: &[advice::Evidence]) -> Vec<EvidenceLine> {
 pub fn telemetry_item(i: &TelemetryItem) -> AdviceItem {
     AdviceItem {
         id: line(i.rule.id()),
-        title: line(i.rule.title()),
+        title: line(i.title()),
         state: match i.phase {
             Phase::Advised => ItemState::Advised,
             Phase::Ok => ItemState::Ok,

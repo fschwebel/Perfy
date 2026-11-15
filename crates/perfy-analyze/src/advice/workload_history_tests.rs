@@ -233,6 +233,7 @@ fn the_cross_workload_period_of_one_day_names_the_day_once() {
         sources: Vec::new(),
         after: Vec::new(),
         notes: Vec::new(),
+        title: None,
     }];
     annotate_cross(&mut items, &[game(2, 7_200, 0)]);
     let period = items[0].evidence.last().expect("the data period");

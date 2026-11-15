@@ -80,8 +80,8 @@ BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
       - The 9950X3D is the top Zen 5 AM5 part; the 9950X3D2 (192 MB L3, 200 W, launched 2026-04-22) has the same memory specification and is a sidegrade. AMD supports AM5 through 2029.
       - No CPU purchase is advised: wait for the next generation on the same socket.
       - Trend: all-core limit 70 % of compiling time from 2026-09-29 to 2026-10-01, 70 % from 2026-10-02 to 2026-10-04: steady.
-  BUILD.link Single-threaded link phase: advised (cost free, score 0.109, confidence High)
-    One CPU thread limited compiling in 22 % of 3.0 h of compiling over 6 days: the link step or another serial step ran on one core while the others waited. Perfy is confident: the readings behind this were clear.
+  BUILD.link Single-threaded build steps: advised (cost free, score 0.099, confidence Medium)
+    One CPU thread limited compiling in 22 % of 3.0 h of compiling over 6 days, about 3 min per build on average over 12 builds: serial steps ran on one core while the others waited. Perfy is fairly sure at most: this limit is inferred from other readings, not measured directly.
     Evidence:
       - telemetry label.role.cpu_1t: one thread limited 22 % of compiling time
       - telemetry workload_session.top: linkers among the busiest programs: lld-link.exe
@@ -89,30 +89,34 @@ BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
       - telemetry data period: 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04
     Free fixes:
       1. Review LTO and the number of codegen units for development builds.
+    Ceiling: At most the single-thread time of each build, about 3 min on average: a faster step shortens only that part.
     Notes:
-      - The builds already link with lld-link.exe: the linker is already a fast one.
+      - Which program ran the single thread is not recorded for these builds: the step cannot be named as linking.
       - Trend: one-thread limit 22 % of compiling time from 2026-09-29 to 2026-10-01, 22 % from 2026-10-02 to 2026-10-04: steady.
   BUILD.defender Defender scanning during builds: advised (cost free, score 0.072, confidence High)
-    Defender (MsMpEng.exe) used 12 % of the CPU time during 3.0 h of compiling over 6 days: it scans each file the compiler reads or writes, so the build waits for the scans. Perfy is confident: the readings behind this were clear.
+    Defender (MsMpEng.exe) used 12 % of the CPU time during 3.0 h of compiling over 6 days: likely the scans of each file the compiler reads or writes, which the build waits for. Perfy is confident: the readings behind this were clear.
     Evidence:
       - telemetry workload_session.top: MsMpEng.exe 12 % of CPU time over 12 build sessions
       - telemetry recurrence: builds ran with Defender at 10 % of their CPU time or more for 10 min or more on 6 days (last: 2026-09-30, 2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04
     Free fixes:
-      1. Put the source trees and build outputs on a Dev Drive (Defender performance mode).
-      2. Or add Defender exclusions for the build output folders.
+      1. Create a Dev Drive (Settings, System, Storage, Advanced storage settings, Disks & volumes, Create Dev Drive) and put the source trees, the build outputs and the package caches on it: the Cargo registry, the NuGet packages folder and the npm cache, each moved with its tool's cache setting. Defender scans a Dev Drive in performance mode, after a file is opened instead of before.
+      2. Only if a Dev Drive is not possible: add Defender folder exclusions for the project folders only (Windows Security, Virus & threat protection, Manage settings, Exclusions), never a drive root, %TEMP%, Downloads or a process. Files in an excluded folder are not scanned at all, so exclude only folders whose content you trust; to undo, remove the exclusion from the same list.
     Notes:
       - Perfy never advises disabling Defender: it protects the PC.
+      - Defender's time is likely the scans of the files the builds read and write; a scheduled scan that ran during a build counts too, and Perfy does not tell them apart.
   BUILD.vmcap WSL memory cap reached: early signal (cost free, score 0.005, confidence Low)
-    The WSL virtual machine reached its memory cap for 3 min while compiling: it then frees memory or swaps inside the virtual machine, which slows the build. Perfy is not sure yet: there is too little data for advice so far.
+    A virtual machine used memory up to WSL's default cap, half of the RAM, for 3 min while compiling: at its cap a virtual machine frees memory or swaps, which slows what runs in it. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
-      - telemetry label.tags: WSL virtual machine at its memory cap 3 min while compiling
+      - telemetry label.tags: virtual machine at half of the RAM 3 min while compiling
+      - telemetry workload_session.top: vmmemwsl.exe 0 % and vmmem.exe 0 % of the builds' CPU time
       - inventory wsl.config: absent
       - telemetry recurrence: the WSL virtual machine was at its memory cap for 1 min or more on 0 days; advice needs 3 days
       - telemetry data period: 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04
     Free fixes:
-      1. Create %USERPROFILE%\.wslconfig with a [wsl2] section and the line memory=48GB: without the file the cap is half of the RAM (32 GiB); this raises it and leaves a quarter of the RAM to Windows.
+      1. Shut WSL down when you are not using it (wsl --shutdown in a terminal): its memory then returns to Windows for the build. Do not raise its cap: that would take memory from the build.
     Notes:
+      - Perfy does not read the memory line of .wslconfig (only the file's hash): the cap it compares with is WSL's default, half of the RAM.
       - Not advised yet: the WSL virtual machine was at its memory cap for 1 min or more on 0 days; advice needs 3 days. A single evening or burst is not a pattern.
       - Trend: WSL memory cap reached 2 % of compiling time from 2026-09-29 to 2026-10-01, 2 % from 2026-10-02 to 2026-10-04: steady.
       - Early signal from 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04: shown as information until it recurs.
