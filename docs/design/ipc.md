@@ -115,6 +115,12 @@ Rules for every Perfy pipe server:
    kept across reconnects, and at normal priority beyond it (T3-F02, R2-F01). Query
    work runs on the query pool (4 threads, above-normal priority) with an SQLite interrupt on timeout (T3-F01,
    [sensors.md](sensors.md) §14).
+   Waits (item 255): `perfy_win::pipe` offers a stop request as a manual-reset event (`StopEvent`) and the waits
+   that end on it without waking up meanwhile: `Pipe::connect_until` (a client or the stop, no time-out) and
+   `Pipe::read_until` (data, the time-out or the stop). An operation that completed wins over a stop raised at
+   the same time. `Pipe::connect` with a stop closure, which looks every 50 ms, remains for callers without an
+   event; the accept loops of `perfy-ipc` and of the broker and the connection threads still use the polled
+   forms and are to move to these.
 
 ## 4. Pipe clients
 

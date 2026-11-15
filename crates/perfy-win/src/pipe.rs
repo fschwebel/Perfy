@@ -13,7 +13,9 @@
 //!   [`Pipe::client_session_id`].
 //!
 //! Every read and write has a timeout; an operation still pending when the handle is dropped is cancelled
-//! and waited for before its buffer and `OVERLAPPED` are freed.
+//! and waited for before its buffer and `OVERLAPPED` are freed. A thread that waits for a client or for data
+//! can wait for a stop request as well ([`StopEvent`], [`Pipe::connect_until`], [`Pipe::read_until`]): it then
+//! wakes up for the client, the data, the time-out or the stop, and not every 50 ms to look at a flag.
 
 #![deny(
     clippy::indexing_slicing,
@@ -47,7 +49,8 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, OpenThreadToken, WaitForSingleObject,
+    CreateEventW, GetCurrentThread, INFINITE, OpenThreadToken, SetEvent, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 
 /// Prefix of local pipe paths.
@@ -62,6 +65,55 @@ pub const READ_CHUNK: usize = 64 * 1024;
 /// How long one wait step lasts while a connect or a client open polls for a stop request or a free
 /// instance.
 const POLL: Duration = Duration::from_millis(50);
+
+/// A stop request that ends a wait at once: a manual-reset event, raised once and never lowered, so a thread
+/// that starts to wait after [`StopEvent::set`] sees it too. A thread that waits for a pipe waits for it as well
+/// ([`Pipe::connect_until`], [`Pipe::read_until`]) instead of looking at a flag every [`POLL`] (item 255).
+#[derive(Debug)]
+pub struct StopEvent {
+    event: OwnedHandle,
+}
+
+impl StopEvent {
+    pub fn new() -> Result<StopEvent> {
+        // SAFETY: no security attributes and no name; a manual-reset event, initially non-signalled.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return Err(Error::last("CreateEventW"));
+        }
+        Ok(StopEvent {
+            // SAFETY: `event` is a handle just created and owned by nobody else.
+            event: unsafe { OwnedHandle::from_raw_handle(event) },
+        })
+    }
+
+    /// Raises the stop: every wait on it ends, the ones in progress and the later ones.
+    pub fn set(&self) -> Result<()> {
+        // SAFETY: the event handle is owned by `self` and live.
+        let ok = unsafe { SetEvent(self.event.as_raw_handle()) };
+        if ok == 0 {
+            return Err(Error::last("SetEvent"));
+        }
+        Ok(())
+    }
+
+    /// Whether the stop was raised. A failed query counts as raised: the caller stops instead of waiting for a
+    /// request it could no longer see.
+    pub fn is_set(&self) -> bool {
+        // SAFETY: the event handle is owned by `self` and live; a zero time-out only reads its state.
+        let r = unsafe { WaitForSingleObject(self.event.as_raw_handle(), 0) };
+        r != WAIT_TIMEOUT
+    }
+}
+
+/// How a wait for an operation and a [`StopEvent`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Waited {
+    /// The operation completed (also when the stop was raised at the same time).
+    Completed,
+    Stopped,
+    TimedOut,
+}
 
 /// Settings of a server instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +223,23 @@ impl Op {
         }
     }
 
+    /// Waits for the event or for `stop`, up to `timeout` (`None`: without a time-out). A completed operation
+    /// wins over a stop raised at the same time, so its result is never left unread.
+    fn wait_or(&self, timeout: Option<Duration>, stop: &StopEvent) -> Result<Waited> {
+        let handles = [self.event.as_raw_handle(), stop.event.as_raw_handle()];
+        let ms = timeout.map_or(INFINITE, millis);
+        // SAFETY: both handles are live events owned by `self` and `stop`, which outlive the call; the array
+        // holds exactly the two handles passed as the count; the call waits for either (no wait-all).
+        let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, ms) };
+        match r {
+            WAIT_OBJECT_0 => Ok(Waited::Completed),
+            WAIT_TIMEOUT => Ok(Waited::TimedOut),
+            // WAIT_OBJECT_0 + 1: the second handle. Any other value is a failure.
+            r if r == WAIT_OBJECT_0.wrapping_add(1) => Ok(Waited::Stopped),
+            _ => Err(Error::last("WaitForMultipleObjects")),
+        }
+    }
+
     /// The result of the completed (or, with `block`, the pending) operation: bytes transferred or the
     /// Win32 error code. Marks the slot free, unless the operation is still in progress
     /// (`ERROR_IO_INCOMPLETE` without `block`): it then stays pending (SG1A-F10).
@@ -275,10 +344,9 @@ impl Pipe {
         Pipe::from_handle(h)
     }
 
-    /// Waits for a client on a server instance. Returns false if `stop` became true first (the wait is
-    /// cancelled). `ERROR_NO_DATA` (a client connected and left already) is returned as an error; the caller
-    /// calls [`Pipe::disconnect`] and connects again.
-    pub fn connect(&mut self, stop: &dyn Fn() -> bool) -> Result<bool> {
+    /// Starts a connect on a server instance: `true` when a client is connected already, `false` when the
+    /// connect is pending on the read slot.
+    fn begin_connect(&mut self) -> Result<bool> {
         let h = self.raw();
         let ov = self.read.fresh(h);
         // SAFETY: the handle is a live server instance in overlapped mode; `ov` stays at a fixed address and
@@ -293,18 +361,57 @@ impl Pipe {
             }
         }
         self.read.pending = true;
+        Ok(false)
+    }
+
+    /// The result of a connect whose event was signalled.
+    fn end_connect(&mut self) -> Result<bool> {
+        let h = self.raw();
+        match self.read.result(h, false) {
+            Ok(_) => Ok(true),
+            Err(code) => Err(Error::win32("ConnectNamedPipe", code)),
+        }
+    }
+
+    /// Waits for a client on a server instance. Returns false if `stop` became true first (the wait is
+    /// cancelled). `ERROR_NO_DATA` (a client connected and left already) is returned as an error; the caller
+    /// calls [`Pipe::disconnect`] and connects again. `stop` is asked every 50 ms: a caller with a
+    /// [`StopEvent`] uses [`Pipe::connect_until`], which does not wake up meanwhile.
+    pub fn connect(&mut self, stop: &dyn Fn() -> bool) -> Result<bool> {
+        if self.begin_connect()? {
+            return Ok(true);
+        }
         loop {
             if self.read.wait(POLL)? {
-                let h = self.raw();
-                return match self.read.result(h, false) {
-                    Ok(_) => Ok(true),
-                    Err(code) => Err(Error::win32("ConnectNamedPipe", code)),
-                };
+                return self.end_connect();
             }
             if stop() {
                 let h = self.raw();
                 self.read.cancel(h);
                 return Ok(false);
+            }
+        }
+    }
+
+    /// [`Pipe::connect`] without a time-out: waits until a client connects or `stop` is raised (false; the
+    /// wait is cancelled), and wakes up for nothing else (item 255). A client that connected is returned even
+    /// when the stop is raised at the same time; the caller then looks at its stop request as before.
+    pub fn connect_until(&mut self, stop: &StopEvent) -> Result<bool> {
+        if self.begin_connect()? {
+            return Ok(true);
+        }
+        match self.read.wait_or(None, stop) {
+            Ok(Waited::Completed) => self.end_connect(),
+            Ok(Waited::Stopped | Waited::TimedOut) => {
+                let h = self.raw();
+                self.read.cancel(h);
+                Ok(false)
+            }
+            Err(e) => {
+                // No connect is left in flight on the slot after a failed wait.
+                let h = self.raw();
+                self.read.cancel(h);
+                Err(e)
             }
         }
     }
@@ -362,32 +469,63 @@ impl Pipe {
         }
     }
 
+    /// Starts a read unless one is pending. `true`: the other end closed the pipe already, no read is pending.
+    fn begin_read(&mut self) -> Result<bool> {
+        let h = self.raw();
+        if self.read.pending {
+            return Ok(false);
+        }
+        let ov = self.read.fresh(h);
+        let cap = u32::try_from(self.read.buf.len()).unwrap_or(u32::MAX);
+        // SAFETY: the buffer holds `cap` writable bytes and, like `ov`, is not touched until the read
+        // completes or is cancelled (Drop cancels and waits); the handle is live.
+        let ok = unsafe { ReadFile(h, self.read.buf.as_mut_ptr(), cap, std::ptr::null_mut(), ov) };
+        if ok == 0 {
+            // SAFETY: reads the calling thread's last-error value; no preconditions.
+            match unsafe { GetLastError() } {
+                ERROR_IO_PENDING => {}
+                ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA => return Ok(true),
+                code => return Err(Error::win32("ReadFile", code)),
+            }
+        }
+        self.read.pending = true;
+        Ok(false)
+    }
+
     /// Reads what is available, waiting up to `timeout`. A read that times out stays pending and is
     /// continued by the next call.
     pub fn read(&mut self, timeout: Duration) -> Result<ReadOutcome<'_>> {
-        let h = self.raw();
-        if !self.read.pending {
-            let ov = self.read.fresh(h);
-            let cap = u32::try_from(self.read.buf.len()).unwrap_or(u32::MAX);
-            // SAFETY: the buffer holds `cap` writable bytes and, like `ov`, is not touched until the read
-            // completes or is cancelled (Drop cancels and waits); the handle is live.
-            let ok =
-                unsafe { ReadFile(h, self.read.buf.as_mut_ptr(), cap, std::ptr::null_mut(), ov) };
-            if ok == 0 {
-                // SAFETY: reads the calling thread's last-error value; no preconditions.
-                match unsafe { GetLastError() } {
-                    ERROR_IO_PENDING => {}
-                    ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA => {
-                        return Ok(ReadOutcome::Closed);
-                    }
-                    code => return Err(Error::win32("ReadFile", code)),
-                }
-            }
-            self.read.pending = true;
+        if self.begin_read()? {
+            return Ok(ReadOutcome::Closed);
         }
         if !self.read.wait(timeout)? {
             return Ok(ReadOutcome::TimedOut);
         }
+        self.end_read()
+    }
+
+    /// [`Pipe::read`] that also ends when `stop` is raised: `None` then, at once and without waiting for the
+    /// time-out (item 255: a connection thread that waits for a request does not wake up to look at a flag). The
+    /// read stays pending, as after a time-out, and is cancelled when the pipe is dropped. Data that arrived
+    /// is returned even when the stop is raised at the same time.
+    pub fn read_until(
+        &mut self,
+        timeout: Duration,
+        stop: &StopEvent,
+    ) -> Result<Option<ReadOutcome<'_>>> {
+        if self.begin_read()? {
+            return Ok(Some(ReadOutcome::Closed));
+        }
+        match self.read.wait_or(Some(timeout), stop)? {
+            Waited::Completed => self.end_read().map(Some),
+            Waited::TimedOut => Ok(Some(ReadOutcome::TimedOut)),
+            Waited::Stopped => Ok(None),
+        }
+    }
+
+    /// The outcome of a read whose event was signalled.
+    fn end_read(&mut self) -> Result<ReadOutcome<'_>> {
+        let h = self.raw();
         match self.read.result(h, false) {
             Ok(n) => {
                 let n = usize::try_from(n).unwrap_or(0).min(self.read.buf.len());
@@ -757,6 +895,186 @@ mod tests {
     fn os_connect_returns_false_on_stop() {
         let mut s = server(&test_name());
         assert!(!s.connect(&|| true).unwrap());
+    }
+
+    /// A bound far above what a loaded test machine needs and far below "never": a wait that only a stop
+    /// event or a client can end either ends within it or the test fails.
+    const SOON: Duration = Duration::from_secs(20);
+
+    /// Runs `wait` on another thread and returns what it gave, or `None` when it did not end within [`SOON`].
+    fn within<T: Send + 'static>(wait: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(wait());
+        });
+        rx.recv_timeout(SOON).ok()
+    }
+
+    #[test]
+    fn os_a_stop_event_is_raised_once_and_stays_raised() {
+        let stop = StopEvent::new().unwrap();
+        assert!(!stop.is_set());
+        stop.set().unwrap();
+        stop.set().unwrap();
+        assert!(stop.is_set());
+        assert!(stop.is_set(), "reading it does not lower it");
+    }
+
+    #[test]
+    fn os_a_stop_event_ends_a_connect_that_waits_for_a_client() {
+        let mut s = server(&test_name());
+        let stop = std::sync::Arc::new(StopEvent::new().unwrap());
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let _ = entered_tx.send(());
+                let _ = tx.send(s.connect_until(&stop).unwrap());
+            });
+        }
+        entered.recv_timeout(SOON).unwrap();
+        // The connect has no time-out: without the stop it waits for ever.
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        stop.set().unwrap();
+        assert_eq!(rx.recv_timeout(SOON), Ok(false), "the stop ends the wait");
+    }
+
+    #[test]
+    fn os_a_stop_raised_before_the_connect_ends_it_at_once() {
+        let mut s = server(&test_name());
+        let stop = StopEvent::new().unwrap();
+        stop.set().unwrap();
+        assert_eq!(within(move || s.connect_until(&stop).unwrap()), Some(false));
+    }
+
+    #[test]
+    fn os_a_client_ends_a_connect_that_waits_with_a_stop_event() {
+        let name = test_name();
+        let mut s = server(&name);
+        let stop = StopEvent::new().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(s.connect_until(&stop).unwrap());
+        });
+        let _client = Pipe::open_client(&name, Duration::from_secs(5)).unwrap();
+        assert_eq!(rx.recv_timeout(SOON), Ok(true));
+    }
+
+    #[test]
+    fn os_a_client_that_connected_is_accepted_although_the_stop_is_raised() {
+        let name = test_name();
+        let mut s = server(&name);
+        let _client = Pipe::open_client(&name, Duration::from_secs(5)).unwrap();
+        let stop = StopEvent::new().unwrap();
+        stop.set().unwrap();
+        assert_eq!(within(move || s.connect_until(&stop).unwrap()), Some(true));
+    }
+
+    /// A connected pair: the server instance and the client.
+    fn pair() -> (Pipe, Pipe) {
+        let name = test_name();
+        let accepted = accept(server(&name));
+        let client = Pipe::open_client(&name, Duration::from_secs(5)).unwrap();
+        (accepted.join().unwrap(), client)
+    }
+
+    #[test]
+    fn os_a_stop_event_ends_a_read_before_its_time_out() {
+        let (mut srv, _client) = pair();
+        let stop = std::sync::Arc::new(StopEvent::new().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                // A time-out of a minute: only the stop can end this read within the test.
+                let stopped = srv
+                    .read_until(Duration::from_secs(60), &stop)
+                    .unwrap()
+                    .is_none();
+                let _ = tx.send((stopped, srv.read.pending));
+            });
+        }
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        stop.set().unwrap();
+        assert_eq!(
+            rx.recv_timeout(SOON),
+            Ok((true, true)),
+            "stopped, with the read left pending as after a time-out"
+        );
+    }
+
+    #[test]
+    fn os_a_stop_raised_before_a_read_ends_it_at_once() {
+        let (mut srv, _client) = pair();
+        let stop = StopEvent::new().unwrap();
+        stop.set().unwrap();
+        let stopped = within(move || {
+            srv.read_until(Duration::from_secs(60), &stop)
+                .unwrap()
+                .is_none()
+        });
+        assert_eq!(stopped, Some(true));
+    }
+
+    #[test]
+    fn os_data_ends_a_read_that_waits_with_a_stop_event() {
+        let (mut srv, mut client) = pair();
+        let stop = StopEvent::new().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let got = match srv.read_until(Duration::from_secs(60), &stop).unwrap() {
+                Some(ReadOutcome::Data(d)) => d.to_vec(),
+                other => panic!("{other:?}"),
+            };
+            let _ = tx.send(got);
+        });
+        client.write_all(b"req", Duration::from_secs(5)).unwrap();
+        assert_eq!(rx.recv_timeout(SOON).unwrap(), b"req");
+    }
+
+    #[test]
+    fn os_data_that_arrived_is_read_although_the_stop_is_raised() {
+        let (mut srv, mut client) = pair();
+        let stop = StopEvent::new().unwrap();
+        // The read is pending and completed by the write before the stop is raised.
+        assert_eq!(
+            srv.read(Duration::from_millis(50)).unwrap(),
+            ReadOutcome::TimedOut
+        );
+        client.write_all(b"last", Duration::from_secs(5)).unwrap();
+        assert!(srv.read.wait(SOON).unwrap(), "the read completed");
+        stop.set().unwrap();
+        match srv.read_until(Duration::from_secs(60), &stop).unwrap() {
+            Some(ReadOutcome::Data(d)) => assert_eq!(d, b"last"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn os_a_read_with_a_stop_event_times_out_and_continues() {
+        let (mut srv, mut client) = pair();
+        let stop = StopEvent::new().unwrap();
+        assert_eq!(
+            srv.read_until(Duration::from_millis(50), &stop).unwrap(),
+            Some(ReadOutcome::TimedOut)
+        );
+        client.write_all(b"x", Duration::from_secs(5)).unwrap();
+        match srv.read_until(Duration::from_secs(5), &stop).unwrap() {
+            Some(ReadOutcome::Data(d)) => assert_eq!(d, b"x"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn os_a_closed_client_ends_a_read_that_waits_with_a_stop_event() {
+        let (mut srv, client) = pair();
+        let stop = StopEvent::new().unwrap();
+        drop(client);
+        assert_eq!(
+            srv.read_until(Duration::from_secs(5), &stop).unwrap(),
+            Some(ReadOutcome::Closed)
+        );
     }
 
     #[test]
