@@ -15,6 +15,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use perfy::ui::app::App;
 use perfy::ui::source::trace::TraceSource;
 use perfy::ui::source::{DataSource, ErrorKind, SourceError, TopProcesses};
+use perfy_model::identity::{EntityKey, SeriesDesc, SeriesId};
 use perfy_model::time::Timestamp;
 use perfy_wire::advice::{Line, Share};
 use perfy_wire::health::{AnalyticsCounters, HealthReply, PageCounts};
@@ -193,6 +194,158 @@ struct Asked {
     timelines: Vec<TimelineRequest>,
     explains: Vec<Timestamp>,
     health: usize,
+    /// The queries of label series (item 282).
+    label_queries: Vec<SeriesQuery>,
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The stored record of seconds (item 282): label series in the catalogue and their values.
+
+/// The first id of the label series added to the trace's catalogue.
+const LABEL_ID0: u32 = 1_000_000;
+
+/// The discrete GPU's entity of the label fixtures (the PCI ids of `gpu_inventory`).
+fn gpu_entity() -> EntityKey {
+    EntityKey::gpu(r"PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_C0\4&1").expect("key")
+}
+
+/// The entity a resource's label series are stored on.
+fn entity_of(kind: &str) -> EntityKey {
+    match kind {
+        "cpu_all" | "cpu_1t" => EntityKey::cpu_package(0),
+        "mem" | "commit" | "mem_bw" => EntityKey::memory(),
+        "gpu" | "vram" => gpu_entity(),
+        "disk" => EntityKey::disk("WDC WD80EAZZ-00BKLB0", "0").expect("key"),
+        _ => EntityKey::net("{00000000-0000-0000-0000-000000000001}").expect("key"),
+    }
+}
+
+const KINDS: [&str; 9] = [
+    "cpu_all", "cpu_1t", "mem", "commit", "mem_bw", "gpu", "vram", "disk", "net",
+];
+
+/// The label series of the fixtures: the system series, the score and role of each kind, and those of `disks`
+/// more disks.
+fn label_series(disks: usize) -> Vec<(SeriesId, SeriesDesc)> {
+    let mut out: Vec<(String, EntityKey)> = [
+        "label.state",
+        "label.workload",
+        "label.reason",
+        "label.confidence",
+        "label.headroom",
+        "label.tags",
+    ]
+    .iter()
+    .map(|m| ((*m).to_owned(), EntityKey::system()))
+    .collect();
+    for kind in KINDS {
+        out.push((format!("label.score.{kind}"), entity_of(kind)));
+        out.push((format!("label.role.{kind}"), entity_of(kind)));
+    }
+    for d in 0..disks {
+        let e = EntityKey::disk("Extra disk", &format!("{d}")).expect("key");
+        out.push(("label.score.disk".to_owned(), e.clone()));
+        out.push(("label.role.disk".to_owned(), e));
+    }
+    out.into_iter()
+        .enumerate()
+        .map(|(i, (m, e))| {
+            (
+                SeriesId(LABEL_ID0 + u32::try_from(i).expect("few")),
+                perfy_model::metrics::desc(&m, e, "analytics").expect("a label series"),
+            )
+        })
+        .collect()
+}
+
+/// One stored second: the codes of state, workload and reason, the confidence, headroom and tags, and per kind its
+/// score and role (0 off, 1 on, 2 not counted, 3 limiter).
+#[derive(Clone, Default)]
+struct Stored {
+    state: f32,
+    workload: Option<f32>,
+    reason: Option<f32>,
+    confidence: f32,
+    headroom: Option<f32>,
+    tags: f32,
+    resources: Vec<(&'static str, f32, f32)>,
+}
+
+impl Stored {
+    fn value(&self, metric: &str) -> Option<f32> {
+        match metric {
+            "label.state" => Some(self.state),
+            "label.workload" => self.workload,
+            "label.reason" => self.reason,
+            "label.confidence" => Some(self.confidence),
+            "label.headroom" => self.headroom,
+            "label.tags" => Some(self.tags),
+            m => {
+                let (kind, role) = match (
+                    m.strip_prefix("label.score."),
+                    m.strip_prefix("label.role."),
+                ) {
+                    (Some(k), _) => (k, false),
+                    (_, Some(k)) => (k, true),
+                    _ => return None,
+                };
+                let (_, s, r) = self.resources.iter().find(|(k, _, _)| *k == kind)?;
+                Some(if role { *r } else { *s })
+            }
+        }
+    }
+}
+
+/// A GPU-limited gaming second (codes: LIMITED 2, GAME 2, DOMINANT_MAX 1).
+fn gpu_second() -> Stored {
+    Stored {
+        state: 2.0,
+        workload: Some(2.0),
+        reason: Some(1.0),
+        confidence: 0.91,
+        headroom: None,
+        tags: 0.0,
+        resources: vec![
+            ("cpu_all", 0.21, 0.0),
+            ("cpu_1t", 0.42, 1.0),
+            ("mem", 0.05, 0.0),
+            ("commit", 0.1, 0.0),
+            ("mem_bw", 0.0, 0.0),
+            ("gpu", 0.97, 3.0),
+            ("vram", 0.88, 1.0),
+            ("disk", 0.02, 0.0),
+            ("net", 0.01, 0.0),
+        ],
+    }
+}
+
+/// A CPU-limited compiling second.
+fn cpu_second() -> Stored {
+    Stored {
+        state: 2.0,
+        workload: Some(3.0),
+        reason: Some(1.0),
+        confidence: 0.85,
+        resources: vec![
+            ("cpu_all", 1.0, 3.0),
+            ("cpu_1t", 0.3, 0.0),
+            ("mem", 0.2, 0.0),
+            ("gpu", 0.05, 0.0),
+            ("vram", 0.1, 0.0),
+        ],
+        ..Stored::default()
+    }
+}
+
+/// The value of a label series in one column.
+fn column(v: f32) -> perfy_wire::ui::Column {
+    perfy_wire::ui::Column {
+        index: 0,
+        first: v,
+        min: v,
+        max: v,
+        last: v,
+    }
 }
 
 /// The committed trace answering Timeline, Explain and Health from fixtures, at protocol `proto`.
@@ -209,6 +362,25 @@ struct Labelled {
     asked: Arc<Mutex<Asked>>,
     /// Once set, the service is gone: pushes and connections fail with "not running".
     gone: Arc<std::sync::atomic::AtomicBool>,
+    /// The stored record of seconds by their start (µs); with any, the catalogue holds the label series.
+    records: std::collections::BTreeMap<i64, Stored>,
+    /// The means of minutes by their start (µs), answered as the minute tier (past the raw retention).
+    minutes: std::collections::BTreeMap<i64, Stored>,
+    /// More disks in the catalogue, for a record of more than 64 series.
+    disks: usize,
+}
+
+impl Labelled {
+    fn label_desc(&self, id: SeriesId) -> Option<SeriesDesc> {
+        label_series(self.disks)
+            .into_iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, d)| d)
+    }
+
+    fn labelled(&self) -> bool {
+        !self.records.is_empty() || !self.minutes.is_empty()
+    }
 }
 
 impl Labelled {
@@ -224,6 +396,9 @@ impl Labelled {
                 extra_lines: 0,
                 asked: Arc::clone(&asked),
                 gone: Arc::default(),
+                records: std::collections::BTreeMap::new(),
+                minutes: std::collections::BTreeMap::new(),
+                disks: 0,
             },
             asked,
         )
@@ -270,13 +445,107 @@ impl DataSource for Labelled {
         self.inner.diagnostics()
     }
     fn catalog(&mut self, epoch: u64) -> Result<CatalogReply, SourceError> {
-        self.inner.catalog(epoch)
+        if !self.labelled() {
+            return self.inner.catalog(epoch);
+        }
+        // The trace's catalogue with the label series added, under an epoch of its own.
+        let CatalogReply::Full {
+            epoch: base,
+            mut series,
+        } = self.inner.catalog(u64::MAX)?
+        else {
+            return self.inner.catalog(epoch);
+        };
+        let ours = base + u64::from(LABEL_ID0);
+        if epoch == ours {
+            return Ok(CatalogReply::Unchanged { epoch });
+        }
+        series.extend(
+            label_series(self.disks)
+                .into_iter()
+                .map(|(id, desc)| perfy_wire::ui::CatalogEntry { id, desc }),
+        );
+        Ok(CatalogReply::Full {
+            epoch: ours,
+            series,
+        })
     }
     fn inventory(&mut self) -> Result<Option<InventorySnapshot>, SourceError> {
         self.inner.inventory()
     }
     fn query_series(&mut self, q: &SeriesQuery) -> Result<SeriesData, SourceError> {
-        self.inner.query_series(q)
+        if q.ids.is_empty() || q.ids.iter().any(|id| id.0 < LABEL_ID0) {
+            return self.inner.query_series(q);
+        }
+        self.asked
+            .lock()
+            .expect("lock")
+            .label_queries
+            .push(q.clone());
+        // A second without a raw record but with a minute's means: the store answers from the minute tier.
+        let raw = self.records.get(&q.from.micros());
+        let minute = self
+            .minutes
+            .get(&(q.from.micros().div_euclid(60_000_000) * 60_000_000));
+        let (tier, stored) = match (raw, minute) {
+            (Some(s), _) => (perfy_wire::ui::Tier::Raw, Some(s)),
+            (None, Some(s)) => (perfy_wire::ui::Tier::Minute, Some(s)),
+            (None, None) => (perfy_wire::ui::Tier::Raw, None),
+        };
+        let series = q
+            .ids
+            .iter()
+            .map(|id| {
+                let desc = self.label_desc(*id);
+                let v = stored
+                    .zip(desc)
+                    .and_then(|(s, d)| s.value(d.key.metric.as_str()));
+                perfy_wire::ui::SeriesEnvelope {
+                    id: *id,
+                    columns: v.map(column).into_iter().collect(),
+                    gaps: Vec::new(),
+                }
+            })
+            .collect();
+        Ok(SeriesData { tier, series })
+    }
+    fn query_series_means(
+        &mut self,
+        q: &SeriesQuery,
+    ) -> Result<(SeriesData, perfy::ui::source::ColumnMeans), SourceError> {
+        if q.ids.is_empty() || q.ids.iter().any(|id| id.0 < LABEL_ID0) {
+            return self.inner.query_series_means(q);
+        }
+        self.asked
+            .lock()
+            .expect("lock")
+            .label_queries
+            .push(q.clone());
+        let stored = self.minutes.get(&q.from.micros());
+        let values: Vec<Option<f32>> = q
+            .ids
+            .iter()
+            .map(|id| {
+                stored
+                    .zip(self.label_desc(*id))
+                    .and_then(|(s, d)| s.value(d.key.metric.as_str()))
+            })
+            .collect();
+        let data = SeriesData {
+            tier: perfy_wire::ui::Tier::Minute,
+            series: q
+                .ids
+                .iter()
+                .zip(&values)
+                .map(|(id, v)| perfy_wire::ui::SeriesEnvelope {
+                    id: *id,
+                    columns: v.map(column).into_iter().collect(),
+                    gaps: Vec::new(),
+                })
+                .collect(),
+        };
+        let means = values.iter().map(|v| v.iter().copied().collect()).collect();
+        Ok((data, perfy::ui::source::ColumnMeans::means_only(means)))
     }
     fn subscribe(&mut self, s: SeriesSelection) -> Result<u64, SourceError> {
         self.inner.subscribe(s)
@@ -2442,13 +2711,22 @@ fn the_explain_header_and_rows_fit_beside_and_under_the_lanes_in_both_themes() {
         reply.sessions[0].fps_p50 = Some(142.0);
         reply.sessions[0].fps_p1 = Some(97.0);
         reply.runs[2].tags = vec![name("paging"), name("stutter")];
-        let (source, _) = Labelled::new(reply);
+        let (mut source, _) = Labelled::new(reply);
+        // Item 282: the score rows, with long names (three disks the inventory does not name, each on).
+        for s in 0..240 {
+            let mut busy = gpu_second();
+            busy.resources.retain(|r| r.0 != "disk");
+            busy.resources.push(("disk", 0.5, 1.0));
+            source.records.insert(t(s).micros(), busy);
+        }
+        source.disks = 2;
         let mut h = timeline_harness(source, look);
         for (width, height) in [(1280.0, 900.0), (640.0, 900.0)] {
             h.set_size(egui::vec2(width, height));
             h.run_steps(3);
             click_lanes(&mut h);
             h.run_steps(3);
+            assert!(score_rows(&h).len() >= 8, "{width}: the rows are drawn");
             let heading = h.get_by_label("Explain heading").rect();
             let measurements = h.get_by_label(SHOW_IN_MEASUREMENTS).rect();
             let sessions = h.get_by_label(OPEN_IN_SESSIONS).rect();
@@ -2921,5 +3199,265 @@ fn a_parked_group_is_worded_by_the_cpu_in_both_themes() {
                 "{vendor}"
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Item 282: the second's record and its Saturation rows.
+
+/// `seconds()` with its limited run on the discrete GPU, gaming, and every second of it stored as `gpu_second`.
+fn gpu_source(look: Look) -> Harness<'static, App> {
+    let mut reply = seconds();
+    reply.runs[2].limiter = Some(name("GPU 1002:7550"));
+    reply.runs[2].workload = Some(2);
+    let (mut source, _) = Labelled::new(reply);
+    source.inner = trace_source().with_inventory(gpu_inventory());
+    for s in 64..180 {
+        source.records.insert(t(s).micros(), gpu_second());
+    }
+    timeline_harness(source, look)
+}
+
+/// Explains the second `s` of the fixtures, as "What limited this?" does.
+fn explain_at(h: &mut Harness<'static, App>, s: i64) {
+    perfy::ui::pages::timeline::open_second(h.state_mut(), t(s));
+    h.run_steps(4);
+}
+
+/// The names of the score rows, top to bottom.
+fn score_rows(h: &Harness<'static, App>) -> Vec<String> {
+    let mut rows: Vec<(f32, String)> = h
+        .query_all_by_label_contains("Explain score ")
+        .filter_map(|n| {
+            let label = n.accesskit_node().label()?;
+            Some((
+                n.rect().top(),
+                label.trim_start_matches("Explain score ").to_owned(),
+            ))
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rows.into_iter().map(|(_, n)| n).collect()
+}
+
+/// Item 282: the verdict and confidence are the explained second's own; one row per resource sorted by score with
+/// its value and role in its node (no number drawn), the resources left out listed under the rows. In both themes.
+#[test]
+fn the_seconds_record_gives_the_verdict_and_the_score_rows_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = gpu_source(look);
+        explain_at(&mut h, 100);
+        assert_eq!(value_of(&h, "Explain workload"), "Workload: Gaming");
+        assert_eq!(
+            value_of(&h, "Explain verdict"),
+            "Limited by: GPU AMD Radeon RX 9070, high confidence (91\u{a0}%)"
+        );
+        assert_eq!(value_of(&h, "Explain saturation"), "Saturation");
+        assert_eq!(
+            score_rows(&h),
+            [
+                "GPU",
+                "VRAM",
+                "CPU (single thread)",
+                "CPU (all cores)",
+                "Memory"
+            ]
+        );
+        assert_eq!(
+            value_of(&h, "Explain score GPU"),
+            format!("{}, limiter", profile(look).number(0.97, 2))
+        );
+        assert_eq!(
+            value_of(&h, "Explain score VRAM"),
+            format!("{}, on", profile(look).number(0.88, 2))
+        );
+        assert_eq!(
+            value_of(&h, "Explain score Memory"),
+            profile(look).number(0.05, 2)
+        );
+        assert_eq!(
+            value_of(&h, "Explain scores off"),
+            "Off: Commit charge, Memory bandwidth, Disk, Network"
+        );
+        assert!(
+            !has_value(&h, "Explain why"),
+            "the bars explain the verdict"
+        );
+        // No number is drawn in the rows.
+        let shapes = h.output().shapes.clone();
+        assert!(
+            !flat(&shapes)
+                .iter()
+                .any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == profile(look).number(0.97, 2))),
+            "no score drawn"
+        );
+    }
+}
+
+/// Item 282: two seconds with different leaders order their rows differently; each row follows its resource.
+#[test]
+fn two_seconds_with_different_leaders_order_their_rows_differently() {
+    let (mut source, _) = Labelled::new(seconds());
+    source.records.insert(t(100).micros(), gpu_second());
+    source.records.insert(t(150).micros(), cpu_second());
+    let mut h = timeline_harness(source, DARK);
+    explain_at(&mut h, 100);
+    assert_eq!(score_rows(&h)[..2], ["GPU", "VRAM"]);
+    explain_at(&mut h, 150);
+    assert_eq!(
+        score_rows(&h)[..2],
+        ["CPU (all cores)", "CPU (single thread)"]
+    );
+    assert_eq!(
+        value_of(&h, "Explain score GPU"),
+        profile(DARK).number(0.05, 2)
+    );
+}
+
+/// Item 282: a capped second gives its frame headroom and no limiter word; an idle second has no score rows. In
+/// both themes.
+#[test]
+fn a_capped_second_gives_its_headroom_and_an_idle_one_no_rows_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut source, _) = Labelled::new(seconds());
+        let mut capped = gpu_second();
+        capped.state = 4.0;
+        capped.reason = Some(4.0);
+        capped.confidence = 0.9;
+        capped.headroom = Some(0.45);
+        for r in &mut capped.resources {
+            r.2 = r.2.min(1.0);
+        }
+        source.records.insert(t(100).micros(), capped);
+        source.records.insert(
+            t(200).micros(),
+            Stored {
+                state: 1.0,
+                confidence: 0.75,
+                ..Stored::default()
+            },
+        );
+        let mut h = timeline_harness(source, look);
+        explain_at(&mut h, 100);
+        assert_eq!(
+            value_of(&h, "Explain verdict"),
+            "Capped by vsync, high confidence (90\u{a0}%)"
+        );
+        assert_eq!(
+            value_of(&h, "Explain headroom"),
+            "Frame headroom: 45\u{a0}%"
+        );
+        for row in score_rows(&h) {
+            let value = value_of(&h, &format!("Explain score {row}"));
+            assert!(!value.contains("limiter"), "{row}: {value}");
+        }
+        explain_at(&mut h, 200);
+        assert_eq!(
+            value_of(&h, "Explain verdict"),
+            "Not limited (idle), high confidence (75\u{a0}%)"
+        );
+        assert!(!has_value(&h, "Explain saturation"), "idle stores no score");
+        assert!(score_rows(&h).is_empty());
+    }
+}
+
+/// Item 282: a second whose raw data is gone is shown with its minute's means, without role words; the verdict
+/// stays the run's (a mean of a code is not a code).
+#[test]
+fn past_the_raw_retention_the_rows_are_the_minutes_means() {
+    let (mut source, asked) = Labelled::new(seconds());
+    source.minutes.insert(t(60).micros(), gpu_second());
+    let mut h = timeline_harness(source, DARK);
+    explain_at(&mut h, 100);
+    assert_eq!(
+        value_of(&h, "Explain saturation"),
+        "Saturation (minute means)"
+    );
+    assert_eq!(
+        value_of(&h, "Explain score GPU"),
+        format!("{}, minute mean", profile(DARK).number(0.97, 2))
+    );
+    assert_eq!(
+        value_of(&h, "Explain verdict"),
+        "Limited by: CPU (all cores), high confidence (80\u{a0}%)"
+    );
+    let queries = asked.lock().expect("lock").label_queries.clone();
+    assert_eq!(queries.len(), 2, "the second, then its minute");
+    assert_eq!(queries[1].from, t(60));
+}
+
+/// Item 282: a record of more than 64 series is asked in parts of at most 64 (the wire's limit) and read whole.
+#[test]
+fn a_record_of_more_than_64_series_is_asked_in_parts() {
+    let (mut source, asked) = Labelled::new(seconds());
+    source.disks = 30;
+    let mut busy = gpu_second();
+    busy.resources.retain(|r| r.0 != "disk");
+    busy.resources.push(("disk", 0.5, 1.0));
+    source.records.insert(t(100).micros(), busy);
+    let mut h = timeline_harness(source, DARK);
+    explain_at(&mut h, 100);
+    let queries = asked.lock().expect("lock").label_queries.clone();
+    assert_eq!(queries.len(), 2, "84 series");
+    assert!(queries.iter().all(|q| q.ids.len() <= 64));
+    // Every disk is on: 31 disk rows after the first resources.
+    assert_eq!(score_rows(&h).len(), 5 + 31);
+    assert_eq!(
+        value_of(&h, "Explain score GPU"),
+        format!("{}, limiter", profile(DARK).number(0.97, 2))
+    );
+}
+
+/// Item 282: a higher bar that is not counted is said in one line and its row reads "not counted"; the tags and a
+/// low confidence come from the record ("few signals", the lead). In both themes.
+#[test]
+fn the_why_line_and_the_tags_come_from_the_record_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut source, _) = Labelled::new(seconds());
+        let caused = Stored {
+            state: 2.0,
+            workload: Some(4.0),
+            reason: Some(1.0),
+            confidence: 0.8,
+            // Tag 16: the GPU at its power limit.
+            tags: 65_536.0,
+            resources: vec![("cpu_all", 0.1, 0.0), ("mem", 0.7, 3.0), ("gpu", 0.95, 2.0)],
+            ..Stored::default()
+        };
+        source.records.insert(t(100).micros(), caused);
+        let low = Stored {
+            state: 2.0,
+            workload: Some(3.0),
+            reason: Some(8.0),
+            confidence: 0.42,
+            resources: vec![("cpu_all", 0.62, 1.0), ("gpu", 0.70, 3.0)],
+            ..Stored::default()
+        };
+        source.records.insert(t(150).micros(), low);
+        let mut h = timeline_harness(source, look);
+        explain_at(&mut h, 100);
+        assert_eq!(
+            value_of(&h, "Explain verdict"),
+            "Limited by: Memory, high confidence (80\u{a0}%)"
+        );
+        assert_eq!(value_of(&h, "Explain tags"), "Tags: GPU at its power limit");
+        assert_eq!(
+            value_of(&h, "Explain why"),
+            "GPU scores higher but is caused by another resource."
+        );
+        assert!(value_of(&h, "Explain score GPU").ends_with(", not counted"));
+        explain_at(&mut h, 150);
+        assert_eq!(
+            value_of(&h, "Explain verdict"),
+            "Limited by: GPU, low confidence (42\u{a0}%): few signals"
+        );
+        assert_eq!(
+            value_of(&h, "Explain why"),
+            format!(
+                "Leads CPU (all cores) by {}.",
+                profile(look).number(0.08, 2)
+            )
+        );
+        assert!(!has_value(&h, "Explain reason"), "the why line replaces it");
     }
 }

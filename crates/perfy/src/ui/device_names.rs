@@ -212,6 +212,14 @@ impl DeviceNames {
         u8::from(!discrete)
     }
 
+    /// Whether the inventory lists the GPU of these PCI ids (`1002:13C0`) as integrated.
+    pub fn is_integrated_gpu(&self, pci: &str) -> bool {
+        let pci = pci.trim().to_ascii_uppercase();
+        self.gpus.iter().any(|g| {
+            g.device.as_deref() == Some(pci.as_str()) && g.kind.as_deref() == Some("integrated")
+        })
+    }
+
     /// The name of a GPU by its PCI ids (`1002:7550`): its driver name, "(integrated)" added for an integrated
     /// GPU whose name does not say so. `None` when no listed GPU has these ids or has no name.
     pub fn gpu_by_pci(&self, pci: &str) -> Option<String> {

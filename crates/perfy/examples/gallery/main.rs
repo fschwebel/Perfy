@@ -24,6 +24,7 @@
 
 #[path = "../../tests/common/docs.rs"]
 mod docs;
+mod labels;
 mod machine;
 
 use eframe::egui::{self, Event, Pos2, Vec2};
@@ -833,6 +834,8 @@ struct Served {
     dropped: bool,
     /// Answers the process top-N as the production pipe source does (`Unsupported`).
     pipe_v1: bool,
+    /// The metric of each label series answered from the hour (item 282, `labels::extend`).
+    labels: std::collections::BTreeMap<perfy_model::identity::SeriesId, String>,
 }
 
 impl Served {
@@ -842,6 +845,7 @@ impl Served {
             drop_at: None,
             dropped: false,
             pipe_v1: false,
+            labels: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -868,13 +872,32 @@ impl DataSource for Served {
     fn diagnostics(&mut self) -> Result<DiagnosticsReply, SourceError> {
         self.inner.diagnostics().map(with_service_figures)
     }
+    /// The machine's catalogue with the label series of the hour (item 282) added, under an epoch of its own.
     fn catalog(&mut self, epoch: u64) -> Result<CatalogReply, SourceError> {
-        self.inner.catalog(epoch)
+        let CatalogReply::Full {
+            epoch: base,
+            mut series,
+        } = self.inner.catalog(u64::MAX)?
+        else {
+            return self.inner.catalog(epoch);
+        };
+        let ours = base + u64::from(labels::ID0);
+        if epoch == ours {
+            return Ok(CatalogReply::Unchanged { epoch });
+        }
+        self.labels = labels::extend(&mut series);
+        Ok(CatalogReply::Full {
+            epoch: ours,
+            series,
+        })
     }
     fn inventory(&mut self) -> Result<Option<InventorySnapshot>, SourceError> {
         self.inner.inventory()
     }
     fn query_series(&mut self, query: &SeriesQuery) -> Result<SeriesData, SourceError> {
+        if labels::ours(query, &self.labels) {
+            return Ok(labels::answer(query, &self.labels).0);
+        }
         self.inner.query_series(query)
     }
     /// The power estimate's energy (Now's "Today", History's and Sessions' energy): without it the trait's default
@@ -883,6 +906,10 @@ impl DataSource for Served {
         &mut self,
         query: &SeriesQuery,
     ) -> Result<(SeriesData, perfy::ui::source::ColumnMeans), SourceError> {
+        if labels::ours(query, &self.labels) {
+            let (data, means) = labels::answer(query, &self.labels);
+            return Ok((data, perfy::ui::source::ColumnMeans::means_only(means)));
+        }
         self.inner.query_series_means(query)
     }
     fn subscribe(&mut self, selection: SeriesSelection) -> Result<u64, SourceError> {

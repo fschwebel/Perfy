@@ -634,10 +634,27 @@ impl App {
             // BC-761: no page sees a time that its arithmetic could overflow on.
             match self.model.apply(crate::ui::sane::event(event)) {
                 Some(Event::Series { request, result }) => {
-                    self.history.accept(request, &result);
+                    use crate::ui::pages::timeline::scores::{self, Next, Scope};
+                    // Item 282: the stored record of the second Bottlenecks explains.
+                    match self
+                        .timeline
+                        .second
+                        .accept(request, &result, &self.model.series)
+                    {
+                        Next::NotOurs => {
+                            self.history.accept(request, &result);
+                        }
+                        Next::Taken => {}
+                        Next::AskMinute(at) => scores::ask(self, at, Scope::Minute),
+                    }
                 }
                 Some(Event::SeriesMeans { request, result }) => {
-                    if !self.history.power.accept(request, &result)
+                    let ours =
+                        self.timeline
+                            .second
+                            .accept_means(request, &result, &self.model.series);
+                    if ours == crate::ui::pages::timeline::scores::Next::NotOurs
+                        && !self.history.power.accept(request, &result)
                         && !self.now_power.accept(request, &result)
                     {
                         self.sessions.accept_energy(request, &result);

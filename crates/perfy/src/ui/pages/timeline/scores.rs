@@ -1,0 +1,702 @@
+//! The stored record of the explained second and the Explain panel's "Saturation" block (ui.md §3.3, item 282).
+//!
+//! Each second the classifier stores its label as series (`perfy_analyze::record`): the state, reason, confidence,
+//! frame headroom, tags and workload, and per resource its saturation score S̃ (0 to 1, not a utilisation) and its
+//! role (off, on, on but not counted, limiter). When a second is explained the window asks these series of the
+//! service for that second, one `QuerySeries` of at most [`MAX_QUERY_IDS`] series per request; past the raw
+//! retention it asks the minute's means instead (`QuerySeriesMeans`), which carry no role. The verdict, confidence,
+//! headroom and tags of the panel then come from the second's own record, and the block draws one row per resource:
+//! its name, a bar on a 0-1 track with a tick at 0.6, and the role word. Rows are sorted by score, highest first,
+//! equal scores in the catalogue order; the resources left out are listed under the rows ("Off: ...", "No data:
+//! ..."). An idle or unlabelled second has no scores (none are stored) and no block.
+//!
+//! Every value read from the pipe may be absent, NaN, infinite or out of range: a score is clamped to 0-1 and a
+//! value that is not finite counts as no data (section 15 of AGENTS.md).
+
+use super::Verdict;
+use crate::ui::app::App;
+use crate::ui::device_names::DeviceNames;
+use crate::ui::format::FormatProfile;
+use crate::ui::glossary;
+use crate::ui::model::SeriesInfo;
+use crate::ui::source::{ColumnMeans, Command, SourceError};
+use eframe::egui::{self, Color32, RichText};
+use perfy_analyze::label::{LabelReason, State};
+use perfy_analyze::record::{Role, StoredLabel, StoredResource};
+use perfy_analyze::score::ResourceKind;
+use perfy_model::identity::{EntityKey, SeriesId};
+use perfy_model::time::Timestamp;
+use perfy_wire::timeline::TimelineRun;
+use perfy_wire::ui::{MAX_QUERY_IDS, SeriesData, SeriesQuery, Tier};
+use std::collections::BTreeMap;
+
+/// The score at and above which a resource turns on (after 3 s), drawn as the track's tick.
+pub const ON_LEVEL: f64 = 0.6;
+/// The score below which a resource turns off (after 5 s).
+pub const OFF_LEVEL: f64 = 0.4;
+/// The lead of the limiter under which the panel says by how much it leads.
+pub const CLOSE_LEAD: f64 = 0.3;
+/// The heading of the block and its hover text.
+pub const HEADING: &str = "Saturation";
+pub const HEADING_HOVER: &str = "Score from 0 to 1, not a utilisation. A resource turns on after 3 s at 0.6 or \
+                                 more and off after 5 s below 0.4.";
+
+/// Whether the window asks `metric` for the record of a second.
+fn wanted(metric: &str) -> bool {
+    matches!(
+        metric,
+        "label.state"
+            | "label.workload"
+            | "label.reason"
+            | "label.confidence"
+            | "label.headroom"
+            | "label.tags"
+    ) || metric.starts_with("label.score.")
+        || metric.starts_with("label.role.")
+}
+
+/// What a record holds: the second's own values, or the means of its minute (past the raw retention).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Second,
+    Minute,
+}
+
+/// The record of an explained second as read back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Record {
+    pub at: Timestamp,
+    pub scope: Scope,
+    pub label: StoredLabel,
+}
+
+/// The requests of one second in flight.
+#[derive(Debug, Clone)]
+struct Asked {
+    at: Timestamp,
+    scope: Scope,
+    pending: Vec<u64>,
+    values: Vec<(String, EntityKey, Option<f64>)>,
+    /// The service answered a raw request from another tier: its raw data is gone, so the minute is asked.
+    past_raw: bool,
+}
+
+/// The record of the explained second: the requests in flight, the last complete record (kept, greyed, while the
+/// next one is pending) and the last error.
+#[derive(Debug, Clone, Default)]
+pub struct SecondRecord {
+    asked: Option<Asked>,
+    pub record: Option<Record>,
+    pub error: Option<(Timestamp, SourceError)>,
+}
+
+/// What an answer asks the window to do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// Not an answer to this record's requests.
+    NotOurs,
+    /// Taken.
+    Taken,
+    /// The service holds no raw data for the second: ask its minute's means.
+    AskMinute(Timestamp),
+}
+
+impl SecondRecord {
+    /// Whether the record of `at` is still being asked.
+    pub fn is_pending(&self, at: Timestamp) -> bool {
+        self.asked.as_ref().is_some_and(|a| a.at == at)
+    }
+
+    /// Takes one part of the answer `request`; the values are read with the catalogue `series`. Stale answers (a
+    /// request of a second asked before) are not ours.
+    fn take(
+        &mut self,
+        request: u64,
+        series: &BTreeMap<SeriesId, SeriesInfo>,
+        values: Result<Vec<(SeriesId, Option<f64>)>, SourceError>,
+        raw_tier: bool,
+    ) -> Next {
+        let Some(asked) = self.asked.as_mut() else {
+            return Next::NotOurs;
+        };
+        let Some(i) = asked.pending.iter().position(|r| *r == request) else {
+            return Next::NotOurs;
+        };
+        asked.pending.swap_remove(i);
+        match values {
+            Ok(values) => {
+                if asked.scope == Scope::Second && !raw_tier {
+                    asked.past_raw = true;
+                }
+                asked
+                    .values
+                    .extend(values.into_iter().filter_map(|(id, v)| {
+                        let info = series.get(&id)?;
+                        Some((
+                            info.metric().to_owned(),
+                            info.desc.key.entity.clone(),
+                            v.filter(|x| x.is_finite()),
+                        ))
+                    }));
+            }
+            Err(e) => {
+                let at = asked.at;
+                self.asked = None;
+                self.error = Some((at, e));
+                return Next::Taken;
+            }
+        }
+        if !asked.pending.is_empty() {
+            return Next::Taken;
+        }
+        let Some(asked) = self.asked.take() else {
+            return Next::Taken;
+        };
+        if asked.past_raw {
+            return Next::AskMinute(asked.at);
+        }
+        let label = StoredLabel::from_values(
+            asked.at,
+            asked.values.iter().map(|(m, e, v)| (m.as_str(), e, *v)),
+        );
+        self.error = None;
+        self.record = Some(Record {
+            at: asked.at,
+            scope: asked.scope,
+            label,
+        });
+        Next::Taken
+    }
+
+    /// Takes an answer to a `QuerySeries` of the second.
+    pub fn accept(
+        &mut self,
+        request: u64,
+        result: &Result<SeriesData, SourceError>,
+        series: &BTreeMap<SeriesId, SeriesInfo>,
+    ) -> Next {
+        let (values, raw) = match result {
+            Ok(d) => (
+                Ok(d.series
+                    .iter()
+                    .map(|e| (e.id, e.columns.last().map(|c| f64::from(c.last))))
+                    .collect()),
+                d.tier == Tier::Raw,
+            ),
+            Err(e) => (Err(e.clone()), true),
+        };
+        self.take(request, series, values, raw)
+    }
+
+    /// Takes an answer to a `QuerySeriesMeans` of the second's minute.
+    pub fn accept_means(
+        &mut self,
+        request: u64,
+        result: &Result<(SeriesData, ColumnMeans), SourceError>,
+        series: &BTreeMap<SeriesId, SeriesInfo>,
+    ) -> Next {
+        let values = match result {
+            Ok((d, means)) => Ok(d
+                .series
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    let mean = means.means.get(i).and_then(|m| m.first()).copied();
+                    (e.id, mean.map(f64::from))
+                })
+                .collect()),
+            Err(e) => Err(e.clone()),
+        };
+        self.take(request, series, values, true)
+    }
+}
+
+/// The minute that holds `at`.
+fn minute_of(at: Timestamp) -> (Timestamp, Timestamp) {
+    const MINUTE_US: i64 = 60_000_000;
+    let start = at.micros().div_euclid(MINUTE_US).saturating_mul(MINUTE_US);
+    (
+        Timestamp::from_micros(start),
+        Timestamp::from_micros(start.saturating_add(MINUTE_US)),
+    )
+}
+
+/// Asks the record of `at` (its own second, or its minute's means past the raw retention), in requests of at most
+/// [`MAX_QUERY_IDS`] series; nothing when the catalogue holds no label series. A newer second replaces the request
+/// in flight, whose answers are then ignored.
+pub fn ask(app: &mut App, at: Timestamp, scope: Scope) {
+    let ids: Vec<SeriesId> = app
+        .model
+        .series
+        .values()
+        .filter(|s| wanted(s.metric()))
+        .map(|s| s.id)
+        .collect();
+    if ids.is_empty() {
+        app.timeline.second.asked = None;
+        return;
+    }
+    let (from, to) = match scope {
+        Scope::Second => (
+            at,
+            Timestamp::from_micros(at.micros().saturating_add(1_000_000)),
+        ),
+        Scope::Minute => minute_of(at),
+    };
+    let mut pending = Vec::new();
+    for chunk in ids.chunks(MAX_QUERY_IDS) {
+        let request = app.request_id();
+        let query = SeriesQuery {
+            ids: chunk.to_vec(),
+            from,
+            to,
+            px: 1,
+        };
+        pending.push(request);
+        app.send(match scope {
+            Scope::Second => Command::Query { request, query },
+            Scope::Minute => Command::QueryMeans { request, query },
+        });
+    }
+    app.timeline.second.asked = Some(Asked {
+        at,
+        scope,
+        pending,
+        values: Vec::new(),
+        past_raw: false,
+    });
+}
+// ------------------------------------------------------------------------------------------------------------
+// Rows
+
+/// One row of the block: the resource, its name, its score (0-1) and, for a second's own record, its role.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoreRow {
+    pub kind: ResourceKind,
+    pub entity: EntityKey,
+    pub name: String,
+    pub full: String,
+    pub score: f64,
+    pub role: Option<Role>,
+}
+
+impl ScoreRow {
+    /// The role in words: "limiter", "on", "not counted"; nothing while off.
+    pub fn role_word(&self) -> Option<&'static str> {
+        match self.role? {
+            Role::Dominant => Some("limiter"),
+            Role::On => Some("on"),
+            Role::Excluded => Some("not counted"),
+            Role::Off => None,
+        }
+    }
+
+    /// Whether the resource is on (dominant, on, or on but not counted).
+    pub fn is_on(&self) -> bool {
+        matches!(self.role, Some(Role::On | Role::Excluded | Role::Dominant))
+    }
+}
+
+/// The block of one record: the rows in their order, then the names of the resources left out.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Saturation {
+    pub rows: Vec<ScoreRow>,
+    /// Resources with a score that get no row (below 0.4 and off).
+    pub off: Vec<String>,
+    /// Resources without a score this second.
+    pub no_data: Vec<String>,
+}
+
+/// The place of a resource in the catalogue order: CPU (all cores), CPU (single thread), memory, each GPU and its
+/// VRAM, then the others by kind and entity.
+fn catalogue_rank(kind: ResourceKind, entity: &EntityKey) -> (u8, String, u8) {
+    let e = entity.as_str().to_owned();
+    match kind {
+        ResourceKind::CpuAll => (0, String::new(), 0),
+        ResourceKind::Cpu1T => (1, String::new(), 0),
+        ResourceKind::Mem => (2, String::new(), 0),
+        ResourceKind::Gpu => (3, e, 0),
+        ResourceKind::Vram => (3, e, 1),
+        other => (4 + other as u8, e, 0),
+    }
+}
+
+/// The resource of an entity in words, with its device as the inventory names it ("GPU AMD Radeon RX 9070",
+/// "Disk D: (HDD)", "Network Wi-Fi"); the kind alone for the CPU and memory, or a device the inventory does not
+/// name.
+pub fn resource_name(kind: ResourceKind, entity: &EntityKey, devices: &DeviceNames) -> String {
+    devices
+        .entity_short(entity.as_str(), kind)
+        .unwrap_or_else(|| crate::ui::glossary::resource(kind).to_owned())
+}
+
+/// Whether a GPU's entity is an integrated GPU (the inventory says so).
+fn integrated(entity: &EntityKey, devices: &DeviceNames) -> bool {
+    crate::ui::device_names::gpu_pci_id(entity.as_str())
+        .is_some_and(|pci| devices.is_integrated_gpu(&pci))
+}
+
+/// The rows of `resources`: a row for CPU (all cores), CPU (single thread), memory and each discrete GPU and its
+/// VRAM whenever they have a score; memory bandwidth only while on (its score is inferred, 1 while a rule holds);
+/// any other resource (commit, disks, adapters, an integrated GPU) only while on or at [`OFF_LEVEL`] and above. Past
+/// the raw retention (`minute`) no role is known: a resource other than the first ones gets a row at
+/// [`OFF_LEVEL`] and above. Rows are sorted by score, highest first; equal scores (at the stored 0.001) keep the
+/// catalogue order. The names of a kind that has several entities carry their device.
+pub fn saturation(resources: &[StoredResource], minute: bool, devices: &DeviceNames) -> Saturation {
+    let mut out = Saturation::default();
+    let mut sorted: Vec<&StoredResource> = resources.iter().collect();
+    sorted.sort_by_key(|r| catalogue_rank(r.kind, &r.entity));
+    let several = |kind: ResourceKind| resources.iter().filter(|r| r.kind == kind).count() > 1;
+    for r in sorted {
+        let kind_name = crate::ui::glossary::resource(r.kind);
+        let mut full = resource_name(r.kind, &r.entity, devices);
+        if several(r.kind) && full == kind_name {
+            // Two devices the inventory does not name: the instance tells them apart ("GPU 1002:7550").
+            let instance =
+                crate::ui::device_names::gpu_pci_id(r.entity.as_str()).unwrap_or_else(|| {
+                    let tail = r.entity.as_str().split_once('/').map_or("", |(_, t)| t);
+                    super::safe(tail)
+                });
+            full = format!("{kind_name} {instance}");
+        }
+        let name = if several(r.kind) {
+            full.clone()
+        } else {
+            kind_name.to_owned()
+        };
+        let Some(score) = r.score.filter(|s| s.is_finite()).map(|s| s.clamp(0.0, 1.0)) else {
+            out.no_data.push(name);
+            continue;
+        };
+        let role = if minute { None } else { r.role };
+        let row = ScoreRow {
+            kind: r.kind,
+            entity: r.entity.clone(),
+            name,
+            full,
+            score,
+            role,
+        };
+        let first = match r.kind {
+            ResourceKind::CpuAll | ResourceKind::Cpu1T | ResourceKind::Mem => true,
+            ResourceKind::Gpu | ResourceKind::Vram => !integrated(&r.entity, devices),
+            _ => false,
+        };
+        let shown = if first {
+            true
+        } else if r.kind == ResourceKind::MemBw && !minute {
+            row.is_on()
+        } else {
+            row.is_on() || score >= OFF_LEVEL
+        };
+        if shown {
+            out.rows.push(row);
+        } else {
+            out.off.push(row.name);
+        }
+    }
+    // A stable sort: equal scores keep the catalogue order.
+    out.rows.sort_by_key(|r| std::cmp::Reverse(milli(r.score)));
+    out
+}
+
+/// A score in thousandths, the stored resolution.
+fn milli(score: f64) -> i64 {
+    (score * 1000.0).round() as i64
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// The "why" line
+
+/// The one line under the rows that says why the verdict is not what the bars suggest, at most one, in this order: a
+/// tie broken by priority, a higher bar not counted (caused by another resource, or ruled out by the frame timing),
+/// frames held to vsync steps, a lead under [`CLOSE_LEAD`] when the confidence is not high (the lead is part of
+/// it); and, for a second that is not limited, a resource on but
+/// not counted. `None` otherwise, and past the raw retention.
+pub fn why_line(
+    state: Option<State>,
+    reason: Option<LabelReason>,
+    rows: &[ScoreRow],
+    p: &crate::ui::format::FormatProfile,
+    confidence: Option<f64>,
+) -> Option<String> {
+    let dominant = rows.iter().find(|r| r.role == Some(Role::Dominant));
+    let on_others = || {
+        rows.iter()
+            .filter(move |r| r.is_on() && r.role != Some(Role::Dominant))
+    };
+    let not_counted = |r: &ScoreRow| match r.role {
+        Some(Role::Excluded) => "is caused by another resource",
+        _ => "is ruled out by the frame timing",
+    };
+    match (state?, dominant) {
+        (State::Limited, Some(d)) => {
+            if reason == Some(LabelReason::TieBreak) {
+                let other = on_others()
+                    .filter(|r| (r.score - d.score).abs() <= 0.05 + 1e-9)
+                    .max_by(|a, b| a.score.total_cmp(&b.score))?;
+                return Some(format!(
+                    "Tie with {} at {}, broken by priority.",
+                    other.name,
+                    p.number(d.score, 2)
+                ));
+            }
+            if let Some(higher) = on_others()
+                .filter(|r| milli(r.score) > milli(d.score))
+                .max_by(|a, b| a.score.total_cmp(&b.score))
+            {
+                return Some(format!(
+                    "{} scores higher but {}.",
+                    higher.name,
+                    not_counted(higher)
+                ));
+            }
+            if reason == Some(LabelReason::VsyncQuantised) {
+                return Some("The frame rate is held to vsync steps.".to_owned());
+            }
+            let next = rows
+                .iter()
+                .filter(|r| r.role != Some(Role::Dominant))
+                .max_by(|a, b| a.score.total_cmp(&b.score))?;
+            let lead = d.score - next.score;
+            let unsure = confidence.is_some_and(|c| {
+                perfy_analyze::label::class(c) != perfy_analyze::label::ConfidenceClass::High
+            });
+            (unsure && lead < CLOSE_LEAD)
+                .then(|| format!("Leads {} by {}.", next.name, p.number(lead.max(0.0), 2)))
+        }
+        (State::Unconstrained | State::Capped, _) => {
+            let on = on_others().max_by(|a, b| a.score.total_cmp(&b.score))?;
+            Some(format!("{} is on but {}.", on.name, not_counted(on)))
+        }
+        _ => None,
+    }
+}
+// ------------------------------------------------------------------------------------------------------------
+// Drawing
+
+/// The widest name column of the rows, in points.
+const NAME_MAX: f32 = 135.0;
+/// The role word column, in points.
+const ROLE_WIDTH: f32 = 75.0;
+/// The narrowest bar, in points.
+const BAR_MIN: f32 = 60.0;
+/// The opacity of the previous second's rows while the explained second's record is pending.
+const PENDING_OPACITY: f32 = 0.35;
+/// The space between two rows, in points.
+const ROW_GAP: f32 = 3.0;
+
+/// The value of a row's node and its hover text: "0.97, limiter", "0.12", "0.42, minute mean".
+pub fn row_value(row: &ScoreRow, minute: bool, p: &crate::ui::format::FormatProfile) -> String {
+    let score = p.number(row.score, 2);
+    match (minute, row.role_word()) {
+        (true, _) => format!("{score}, minute mean"),
+        (false, Some(word)) => format!("{score}, {word}"),
+        (false, None) => score,
+    }
+}
+
+/// The family colour of a row's resource, as its lane and the legend draw it (DEC-130).
+pub fn row_colour(kind: ResourceKind, dark: bool) -> Color32 {
+    let (family, second) = family_of(kind);
+    family.colour(second, dark)
+}
+
+/// The family of a resource kind and whether it is the family's second shade (DEC-130, `timeline::resource_family`).
+fn family_of(kind: ResourceKind) -> (crate::ui::palette::Family, bool) {
+    super::resource_family(kind.name()).unwrap_or((crate::ui::palette::Family::Cpu, false))
+}
+
+/// Draws the block: the heading (its scale in the hover text), one row per resource (its node "Explain score
+/// <name>"), then the footer lines. `pending`: the rows are the previous second's, drawn faint until the new
+/// record arrives.
+pub fn show(
+    ui: &mut egui::Ui,
+    block: &Saturation,
+    minute: bool,
+    pending: bool,
+    p: &crate::ui::format::FormatProfile,
+) {
+    let heading = if minute {
+        format!("{HEADING} (minute means)")
+    } else {
+        HEADING.to_owned()
+    };
+    crate::ui::widgets::named_value(ui, "Explain saturation", &heading, true)
+        .on_hover_text(HEADING_HOVER);
+    let dark = ui.visuals().dark_mode;
+    let width = ui.available_width();
+    let name_width = block
+        .rows
+        .iter()
+        .map(|r| super::text_width(ui, &r.name))
+        .fold(0.0, f32::max)
+        .min(NAME_MAX);
+    let spacing = ui.spacing().item_spacing.x;
+    let role_width = if minute { 0.0 } else { ROLE_WIDTH };
+    let bar_width = (width - name_width - role_width - 2.0 * spacing).max(BAR_MIN);
+    for row in &block.rows {
+        // BC-2955: the row's identity is its resource, not its place, which changes with the scores.
+        ui.push_id(
+            ("explain-score", row.kind.name(), row.entity.as_str()),
+            |ui| {
+                let height = ui.text_style_height(&egui::TextStyle::Body);
+                // Rows one text line high, close together.
+                ui.spacing_mut().interact_size.y = height;
+                ui.spacing_mut().item_spacing.y = ROW_GAP;
+                ui.horizontal(|ui| {
+                    let opacity = if pending { PENDING_OPACITY } else { 1.0 };
+                    let text = ui.visuals().text_color().gamma_multiply(opacity);
+                    // The name in its column, left-aligned and cut with "…" when longer (the full name on hover).
+                    let (slot, named) = ui
+                        .allocate_exact_size(egui::vec2(name_width, height), egui::Sense::hover());
+                    let galley = egui::WidgetText::from(RichText::new(&row.name)).into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        name_width,
+                        egui::TextStyle::Body,
+                    );
+                    if ui.is_rect_visible(slot) {
+                        let at = egui::pos2(slot.left(), slot.center().y - galley.size().y / 2.0);
+                        ui.painter().galley(at, galley, text);
+                    }
+                    named.on_hover_text(&row.full);
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::vec2(bar_width, height), egui::Sense::hover());
+                    let value = row_value(row, minute, p);
+                    response.widget_info(|| {
+                        let mut info = egui::WidgetInfo::labeled(
+                            egui::WidgetType::Other,
+                            true,
+                            format!("Explain score {}", row.name),
+                        );
+                        info.current_text_value = Some(value.clone());
+                        info
+                    });
+                    if ui.is_rect_visible(rect) {
+                        let track = egui::Rect::from_min_max(
+                            egui::pos2(rect.left(), rect.center().y - 4.0),
+                            egui::pos2(rect.right(), rect.center().y + 4.0),
+                        );
+                        let painter = ui.painter();
+                        painter.rect_filled(track, 1.0, ui.visuals().extreme_bg_color);
+                        // The track's edge, as the lanes' plot has one: on the light theme the track is the card's white.
+                        painter.rect_stroke(
+                            track,
+                            1.0,
+                            ui.visuals().widgets.noninteractive.bg_stroke,
+                            egui::StrokeKind::Outside,
+                        );
+                        let mut filled = track;
+                        filled.set_width(track.width() * row.score.clamp(0.0, 1.0) as f32);
+                        painter.rect_filled(
+                            filled,
+                            1.0,
+                            row_colour(row.kind, dark).gamma_multiply(opacity),
+                        );
+                        let x = track.left() + track.width() * ON_LEVEL as f32;
+                        painter.line_segment(
+                            [
+                                egui::pos2(x, rect.top() + 1.0),
+                                egui::pos2(x, rect.bottom() - 1.0),
+                            ],
+                            egui::Stroke::new(1.0, text),
+                        );
+                    }
+                    response.on_hover_text(format!("{}: {value}", row.full));
+                    if let Some(word) = row.role_word().filter(|_| !minute) {
+                        ui.label(RichText::new(word).color(text));
+                    }
+                });
+            },
+        );
+    }
+    for (name, label, list) in [
+        ("Explain scores off", "Off", &block.off),
+        ("Explain scores no data", "No data", &block.no_data),
+    ] {
+        if !list.is_empty() {
+            crate::ui::widgets::named_value(
+                ui,
+                name,
+                &format!("{label}: {}", list.join(", ")),
+                false,
+            );
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// The verdict of the second's record
+
+/// The headroom line of a capped second and its hover text.
+pub const HEADROOM_HOVER: &str = "The share of the frame time that the busier of the CPU and the GPU left unused \
+                                  (1 - the busier one's time / the frame time).";
+
+/// The verdict of a second from its own record (`label`): its state, the limiter (the resource whose role is
+/// limiter; named as the run names it when the run's limiter is of the same kind), the second's own confidence
+/// ("low confidence (42 %): few signals" when coverage made it low), its workload, tags and, while capped, the
+/// frame headroom. `None` for a record without a state (an unlabelled second, a minute's means), whose verdict
+/// stays the run's.
+pub fn record_verdict(
+    label: &StoredLabel,
+    run: Option<&TimelineRun>,
+    p: &FormatProfile,
+    devices: &DeviceNames,
+) -> Option<Verdict> {
+    let state = label.state?;
+    let limiter = (state == State::Limited).then(|| {
+        let dominant = label
+            .resources
+            .iter()
+            .find(|r| r.role == Some(Role::Dominant))?;
+        let from_run = run
+            .and_then(|r| r.limiter.as_ref())
+            .filter(|l| l.as_str().split(' ').next() == Some(dominant.kind.name()));
+        Some(match from_run {
+            Some(l) => super::resource_text(l.as_str(), devices).0,
+            None => resource_name(dominant.kind, &dominant.entity, devices),
+        })
+    });
+    let confidence = label
+        .confidence
+        .filter(|c| c.is_finite())
+        .map(|c| c.clamp(0.0, 1.0) as f32);
+    let mut limit = glossary::with_confidence(
+        glossary::limit_phrase(state, label.reason, limiter.flatten().as_deref()),
+        super::confidence_text(confidence, p),
+    );
+    if label.reason == Some(LabelReason::LowCoverage) {
+        limit.push_str(": few signals");
+    }
+    let workload = match label.workload {
+        Some(w) if state != State::Idle => glossary::workload(w).to_owned(),
+        _ => "none".to_owned(),
+    };
+    let tags: Vec<String> = label
+        .tags
+        .iter()
+        .map(|t| super::tag_name(t.name(), devices.cpu()))
+        .collect();
+    let headroom = label
+        .headroom
+        .filter(|h| h.is_finite() && state == State::Capped)
+        .map(|h| {
+            format!(
+                "Frame headroom: {}",
+                super::percent(p, h.clamp(0.0, 1.0) * 100.0)
+            )
+        });
+    Some(Verdict {
+        workload: format!("Workload: {workload}"),
+        limit,
+        limit_hover: None,
+        tags: (!tags.is_empty()).then(|| format!("Tags: {}", tags.join(", "))),
+        reason: None,
+        headroom,
+    })
+}
+
+#[cfg(test)]
+#[path = "scores_tests.rs"]
+mod tests;

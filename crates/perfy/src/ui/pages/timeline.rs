@@ -57,6 +57,8 @@ use perfy_wire::timeline::{
     TimelineRequest, TimelineRun,
 };
 
+pub mod scores;
+
 const SECOND_US: i64 = 1_000_000;
 /// The longest range asked per second (the collector refuses more, `MAX_SECOND_RANGE_S`).
 pub const PER_SECOND_MAX_S: i64 = 6 * 3600;
@@ -570,6 +572,8 @@ pub struct TimelineState {
     pub cursor: Option<Timestamp>,
     explain_pending: Option<(u64, Timestamp)>,
     pub explain: Option<ExplainView>,
+    /// The stored record of the explained second (item 282).
+    pub second: scores::SecondRecord,
     /// The devices of the latest inventory, which name the GPU and disk lanes (LUI-07).
     pub devices: DeviceNames,
 }
@@ -615,6 +619,7 @@ impl Default for TimelineState {
             cursor: None,
             explain_pending: None,
             explain: None,
+            second: scores::SecondRecord::default(),
             devices: DeviceNames::default(),
         }
     }
@@ -851,7 +856,8 @@ fn request(app: &mut App) {
     app.send(Command::Timeline { request: id, query });
 }
 
-/// Selects `at` (floored to its second) and explains it, unless its raw data has expired.
+/// Selects `at` (floored to its second) and explains it, unless its raw data has expired; asks its stored record
+/// too (its minute's means past the raw retention, item 282).
 fn explain(app: &mut App, at: Timestamp) {
     let at = Timestamp::from_micros(at.micros().div_euclid(SECOND_US) * SECOND_US);
     app.timeline.cursor = Some(at);
@@ -859,12 +865,14 @@ fn explain(app: &mut App, at: Timestamp) {
     if cutoff.is_some_and(|c| at < c) {
         app.timeline.explain_pending = None;
         app.timeline.explain = Some(ExplainView::Expired(at));
+        scores::ask(app, at, scores::Scope::Minute);
         return;
     }
     let id = app.request_id();
     app.timeline.explain_pending = Some((id, at));
     app.timeline.explain = Some(ExplainView::Pending(at));
     app.send(Command::Explain { request: id, at });
+    scores::ask(app, at, scores::Scope::Second);
 }
 
 /// Half of the range "What limited this?" opens Bottlenecks on around a second, in seconds.
@@ -2895,6 +2903,8 @@ pub struct Verdict {
     pub limit_hover: Option<String>,
     pub tags: Option<String>,
     pub reason: Option<String>,
+    /// "Frame headroom: 45 %" while capped (from the second's record, [`scores::record_verdict`]).
+    pub headroom: Option<String>,
 }
 
 /// The [`Verdict`] of the run of an explained second.
@@ -2922,6 +2932,7 @@ pub fn explain_verdict(run: &TimelineRun, p: &FormatProfile, devices: &DeviceNam
         tags: (!run.tags.is_empty())
             .then(|| format!("Tags: {}", tags_text(&run.tags, devices.cpu()))),
         reason,
+        headroom: None,
     }
 }
 
@@ -3191,23 +3202,75 @@ fn explain_panel(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, lanes:
             return;
         }
         let devices = app.timeline.devices.clone();
-        match run {
-            Some(r) => {
-                let v = explain_verdict(r, &p, &devices);
+        // Item 282: the verdict of the second's own record once it has arrived; the run's until then, and for a
+        // minute's means past the raw retention.
+        let second = &app.timeline.second;
+        let current = second.record.as_ref().filter(|r| r.at == at);
+        let own = current.filter(|r| r.scope == scores::Scope::Second);
+        let verdict = own
+            .and_then(|r| scores::record_verdict(&r.label, run, &p, &devices))
+            .or_else(|| run.map(|r| explain_verdict(r, &p, &devices)));
+        // The rows of this second, else, while its record is pending, the previous second's, drawn faint.
+        let shown_record =
+            current.or_else(|| second.record.as_ref().filter(|_| second.is_pending(at)));
+        let block = shown_record
+            .filter(|r| r.label.state != Some(State::Idle))
+            .map(|r| {
+                let minute = r.scope == scores::Scope::Minute;
+                (
+                    r,
+                    minute,
+                    scores::saturation(&r.label.resources, minute, &devices),
+                )
+            })
+            .filter(|(_, _, b)| !b.rows.is_empty() || !b.off.is_empty());
+        let why = own.zip(block.as_ref()).and_then(|(r, (_, _, b))| {
+            scores::why_line(
+                r.label.state,
+                r.label.reason,
+                &b.rows,
+                &p,
+                r.label.confidence,
+            )
+        });
+        match &verdict {
+            Some(v) => {
                 widgets::named_value(ui, "Explain workload", &v.workload, false);
                 let shown = widgets::named_value(ui, "Explain verdict", &v.limit, false);
-                if let Some(h) = v.limit_hover {
+                if let Some(h) = &v.limit_hover {
                     shown.on_hover_text(h);
                 }
-                for (name, line) in [("Explain tags", &v.tags), ("Explain reason", &v.reason)] {
+                for (name, line) in [
+                    ("Explain tags", &v.tags),
+                    ("Explain reason", &v.reason),
+                    ("Explain why", &why),
+                ] {
                     if let Some(line) = line {
                         widgets::named_value(ui, name, line, false);
                     }
+                }
+                if let Some(h) = &v.headroom {
+                    widgets::named_value(ui, "Explain headroom", h, false)
+                        .on_hover_text(scores::HEADROOM_HOVER);
                 }
             }
             None => {
                 widgets::named_value(ui, "Explain verdict", "No label for this second", false);
             }
+        }
+        if let Some((r, minute, b)) = &block {
+            ui.add_space(4.0);
+            scores::show(ui, b, *minute, r.at != at, &p);
+        }
+        if let Some((t, e)) = &second.error
+            && *t == at
+        {
+            widgets::named_value(
+                ui,
+                "Explain scores status",
+                &e.page_text("The saturation scores of this second could not be read"),
+                false,
+            );
         }
         // The programs: the episode's when it has some, else the session's, under the row they come from.
         let episode = limiter_episode_at(reply, at);

@@ -577,7 +577,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   dominant, light on), one lane per tag named in words, events and unrecorded seconds, with a legend; a click or
   Enter explains one second (a worded summary, then the reply's text lines collapsed, in local time; one Explain
   in flight); Left and Right move by run, Shift by episode (the panel follows each step), End returns to now. Over protocol 2 the page shows the "older service" sentence. Not yet: opening Compare
-  from a segment, per-resource S̃ bars.
+  from a segment (the per-resource S̃ bars are in the Explain panel, item 282).
 - Details on click (DEC-139, TL-NO-LISTS): the page has no Runs, Episodes or Sessions list under the lanes (the full
   lists are on Sessions & events). A click or Enter on the lanes, or a Left, Right or Shift step, explains the second
   and the Explain panel (the lanes' text equivalent for AccessKit; item 280, EXPLAIN-LAYOUT) shows each fact once,
@@ -592,6 +592,38 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     "Not limited, ...", "Not limited (idle), ..."; the resources also on in its hover text), "Explain tags" ("Tags:
     ...", when the run has tags) and "Explain reason" ("Reason: tie broken by priority", only when a limited
     second's reason is not the highest score).
+  - The second's own record (item 282, EXPLAIN-SCORES, `timeline/scores.rs`): explaining a second also asks the
+    service, with `QuerySeries`, for the label series of that second (`label.state`, `workload`, `reason`,
+    `confidence`, `headroom`, `tags`, and every `label.score.*` and `label.role.*` of the catalogue), in requests of
+    at most 64 series; answers of an earlier second are ignored by request id. Once it has arrived, the workload,
+    the verdict and its confidence are the second's own (the run's mean confidence until then; "low confidence
+    (42 %): few signals" when coverage lowered it), the tags are the second's, a capped second adds "Explain
+    headroom" ("Frame headroom: 45 %", its definition in the hover text), and "Explain reason" gives way to at most
+    one "Explain why" line when the bars do not explain the verdict, in this order: a tie ("Tie with GPU at 1.00,
+    broken by priority."), a higher bar not counted ("GPU scores higher but is caused by another resource.", "... but
+    is ruled out by the frame timing."), frames held to vsync steps, a lead under 0.3 when the confidence is not
+    high ("Leads CPU (all cores) by 0.08."); for a second not limited or capped, a resource on but not counted.
+    Then "Saturation" ("Explain saturation"; hover: "Score from 0 to 1, not a utilisation. A resource turns on after
+    3 s at 0.6 or more and off after 5 s below 0.4."), one row per resource: its name (cut with "…", the full name
+    on hover), a bar on a 0-1 track with a tick at 0.6, in the resource's family colour and shade of the Limited by
+    lane (DEC-130; at least 3:1 against the track in both themes), and the role word from `label.role` ("limiter",
+    "on", "not counted", none while off). No number is drawn; each row is one AccessKit node "Explain score GPU"
+    valued "0.97, limiter", with the same words on hover. CPU (all cores), CPU (single thread), memory and each
+    discrete GPU and its VRAM always have a row; memory bandwidth only while on; any other resource (commit, disks,
+    adapters, an integrated GPU) while on or at 0.4 and above. Rows are sorted by score, highest first; equal scores
+    (at the stored 0.001) keep the catalogue order (CPU (all cores), CPU (single thread), memory, each GPU and its
+    VRAM, then the others); each row's egui id is its resource's entity, not its place (BC-2955). Under them "Off:
+    ..." (a score, no row) and "No data: ..." (no score this second). An idle or unlabelled second stores no score
+    and has no block. While the next second's record is pending, the previous rows stay, faint. Past the raw
+    retention (or when the service answers from the minute tier) the minute's means are asked
+    (`QuerySeriesMeans`): "Saturation (minute means)", rows without role words, and the verdict stays the run's. A
+    failed read says so in one line ("Explain scores status"). The "Shade by confidence" opacity is not applied to
+    the bars. Tests: `timeline::scores::tests` (order, ties, absurd values, minute means, why lines, the record's
+    verdict, stale parts, contrast), `ui_timeline` `the_seconds_record_gives_the_verdict_and_the_score_rows_in_both_themes`,
+    `two_seconds_with_different_leaders_order_their_rows_differently`,
+    `a_capped_second_gives_its_headroom_and_an_idle_one_no_rows_in_both_themes`,
+    `past_the_raw_retention_the_rows_are_the_minutes_means`, `a_record_of_more_than_64_series_is_asked_in_parts`,
+    `the_why_line_and_the_tags_come_from_the_record_in_both_themes`.
   - One "how long" row, a weak name in a label column and its value: the limiter's episode when one covers the
     second ("GPU episode" and "Explain episode", its span and length; the episode's own confidence, "sustained" (60 s
     or more), workload and tags, then "Same label:" with the run's span and "Labelled:" in its hover text; the
