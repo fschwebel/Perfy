@@ -421,3 +421,195 @@ fn build_link_names_the_single_thread_from_the_busiest_thread() {
         item.actions
     );
 }
+
+// --- AI -------------------------------------------------------------------------------------------------------
+
+/// Three days of local AI (one 3600 s session each), each day changed by `f`.
+fn ai_days(f: impl Fn(&mut DayAggregate)) -> WorkloadTelemetry {
+    let mut days = Vec::new();
+    let mut sessions = Vec::new();
+    for d in 0..3 {
+        let mut a = agg(Workload::Ai, d, 3600);
+        f(&mut a);
+        days.push(a);
+        sessions.push(session(Workload::Ai, d, 3600, "llama-server.exe"));
+    }
+    telemetry(days, sessions)
+}
+
+fn card(vram: &'static str) -> Snapshot {
+    inventory(&[("gpu.0.kind", "discrete"), ("gpu.0.vram", vram)])
+}
+
+/// The AI process's memory: `peak` GiB in two sessions, and while offloaded `local` GiB in VRAM and `spilled` GiB in
+/// system memory.
+fn placed(t: &mut WorkloadTelemetry, peak: u64, local: u64, spilled: u64) {
+    t.ai_placement = Some(AiPlacement {
+        peak_bytes: peak * GIB,
+        sessions: Peaks::of(&[
+            (Timestamp::from_secs(NOW - DAY), peak * GIB),
+            (Timestamp::from_secs(NOW - 2 * DAY), peak * GIB),
+        ]),
+        offload: Some((local * GIB, spilled * GIB)),
+    });
+}
+
+/// AR-09: a 27 GiB model on a 16 GiB card was told that the others' graphics memory would make it fit. The others
+/// held about 1.5 GiB against 12.5 GiB in system memory: no AI.vramtaken, their names a note under AI.vram. With 4 GiB
+/// held by others against 3 GiB spilled, the item is given.
+#[test]
+fn ai_vramtaken_needs_the_others_memory_to_cover_the_spill() {
+    let vram = ResourceRef::new(ResourceKind::Vram, "1002:7550");
+    let mut big = ai_days(|a| {
+        a.tags.push((Tag::VramTaken, 900));
+        a.on.push((vram.clone(), 1800));
+    });
+    placed(&mut big, 27, 14, 13);
+    let advice = run_with(&big, Some(&card("16 GiB")));
+    assert!(find(&advice, RuleKey::AiVramTaken).is_none());
+    let v = find(&advice, RuleKey::AiVram).expect("AI.vram");
+    assert!(
+        v.notes
+            .iter()
+            .any(|n| n.starts_with("Other programs held graphics memory")),
+        "{:?}",
+        v.notes
+    );
+    let mut small = big.clone();
+    placed(&mut small, 15, 12, 3);
+    let advice = run_with(&small, Some(&card("16 GiB")));
+    assert!(find(&advice, RuleKey::AiVramTaken).is_some());
+}
+
+/// AR-09: AI.membw missed a partial offload with free VRAM and advised a smaller quantisation without comparing the
+/// model with the VRAM. Offload alone now triggers it; a model that fits is told to put every layer on the GPU (with
+/// llama-server's setting), one that does not to shrink; no purchase that AI.vram does not size.
+#[test]
+fn ai_membw_compares_the_model_with_the_vram() {
+    let fits = {
+        let mut t = ai_days(|a| a.tags.push((Tag::Offload, 1800)));
+        placed(&mut t, 10, 8, 2);
+        t
+    };
+    let advice = run_with(&fits, Some(&card("16 GiB")));
+    let item = find(&advice, RuleKey::AiMemBw).expect("AI.membw from offload alone");
+    assert!(
+        item.actions[0].starts_with("Put every layer"),
+        "{:?}",
+        item.actions
+    );
+    assert!(
+        item.actions[0].contains("--n-gpu-layers"),
+        "{:?}",
+        item.actions
+    );
+    assert!(
+        item.purchase.is_none(),
+        "AI.vram gives no size: the model fits"
+    );
+    let mut too_big = fits.clone();
+    placed(&mut too_big, 27, 14, 13);
+    let advice = run_with(&too_big, Some(&card("16 GiB")));
+    let item = find(&advice, RuleKey::AiMemBw).expect("AI.membw");
+    assert!(
+        item.actions[0].starts_with(
+            "Use a smaller quantisation or a shorter context so that the model fits in the 16.0 GiB"
+        ),
+        "{:?}",
+        item.actions
+    );
+}
+
+/// AR-09: AI.kvgrowth claimed context growth and named q8_0 without its prerequisite. The summary states the measured
+/// memory, and the step names flash attention for a q8_0 V cache.
+#[test]
+fn ai_kvgrowth_states_the_growth_and_the_flash_attention_prerequisite() {
+    let mut t = ai_days(|a| a.tags.push((Tag::KvGrowth, 900)));
+    placed(&mut t, 18, 15, 3);
+    let advice = run_with(&t, Some(&card("16 GiB")));
+    let item = find(&advice, RuleKey::AiKvGrowth).expect("AI.kvgrowth");
+    assert!(!item.summary.contains("context grows"), "{}", item.summary);
+    assert!(
+        item.summary.contains("peaked at 19.3 GB"),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.actions[0].contains("--flash-attn"),
+        "{:?}",
+        item.actions
+    );
+}
+
+// --- RENDER ---------------------------------------------------------------------------------------------------
+
+fn renders(image: &'static str, f: impl Fn(&mut DayAggregate)) -> WorkloadTelemetry {
+    let mut days = Vec::new();
+    let mut sessions = Vec::new();
+    for d in 0..3 {
+        let mut a = agg(Workload::Render, d, 3600);
+        a.dominant
+            .push((ResourceRef::new(ResourceKind::CpuAll, ""), 3000));
+        a.tags.push((Tag::RenderCpu, 3000));
+        f(&mut a);
+        days.push(a);
+        sessions.push(session(Workload::Render, d, 3600, image));
+    }
+    telemetry(days, sessions)
+}
+
+/// RENDER.cpu: integrated graphics are not a card to render on, and x264 has no hardware encoder of its own.
+#[test]
+fn render_cpu_steps_follow_the_gpu_and_the_encoder() {
+    let integrated = inventory(&[("gpu.0.kind", "integrated"), ("gpu.0.vram", "2 GiB")]);
+    let advice = run_with(&renders("blender.exe", |_| {}), Some(&integrated));
+    let item = find(&advice, RuleKey::RenderCpu).expect("RENDER.cpu");
+    assert!(
+        !item
+            .actions
+            .join(" ")
+            .contains("Render on the graphics card"),
+        "{:?}",
+        item.actions
+    );
+    let advice = run_with(&renders("blender.exe", |_| {}), Some(&card("16 GiB")));
+    let item = find(&advice, RuleKey::RenderCpu).expect("RENDER.cpu");
+    assert!(
+        item.actions
+            .join(" ")
+            .contains("Render on the graphics card"),
+        "{:?}",
+        item.actions
+    );
+    let advice = run_with(&renders("x264.exe", |_| {}), Some(&card("16 GiB")));
+    let item = find(&advice, RuleKey::RenderCpu).expect("RENDER.cpu");
+    let steps = item.actions.join(" ");
+    assert!(steps.contains("ffmpeg"), "{steps}");
+    assert!(!steps.contains("export settings"), "{steps}");
+}
+
+/// RENDER.vram: a CPU render that fills the graphics memory got a card purchase; it needs GPU rendering seconds and
+/// two sessions.
+#[test]
+fn render_vram_buys_only_for_gpu_renders_seen_twice() {
+    let vram = ResourceRef::new(ResourceKind::Vram, "1002:7550");
+    let cpu_render = renders("blender.exe", |a| {
+        a.on.push((vram.clone(), 900));
+        a.tags.push((Tag::Spill, 300));
+    });
+    let advice = run_with(&cpu_render, Some(&card("16 GiB")));
+    let item = find(&advice, RuleKey::RenderVram).expect("RENDER.vram");
+    assert!(item.purchase.is_none());
+    assert!(item.notes.iter().any(|n| n.starts_with("No purchase")));
+    let mut gpu_render = renders("blender.exe", |a| {
+        a.on.push((vram.clone(), 900));
+        a.tags.push((Tag::Spill, 300));
+        a.tags.push((Tag::RenderGpu, 1200));
+    });
+    for s in &mut gpu_render.sessions {
+        s.limiters.push((vram.clone(), 600));
+    }
+    let advice = run_with(&gpu_render, Some(&card("16 GiB")));
+    let item = find(&advice, RuleKey::RenderVram).expect("RENDER.vram");
+    assert!(item.purchase.is_some());
+}

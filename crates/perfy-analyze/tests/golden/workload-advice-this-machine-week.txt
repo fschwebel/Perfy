@@ -125,18 +125,17 @@ AI: 4 sessions, 1.3 h on 4 days, mean confidence 0.82 (High)
   Evidence minimum ≥ 3 sessions and ≥ 1 h: met
   States: LIMITED 75.0 %, UNCONSTRAINED 25.0 %
   Limiters (dominant share): MEM_BW 50.0 %, GPU 1002:7550 25.0 %
-  AI.membw Memory bandwidth-bound inference (inferred): advised (cost free, score 0.370, confidence Medium)
-    System memory speed limited the local AI model in 50 % of 1.3 h of local AI use over 4 days: part of the model runs from system memory, which is several times slower than graphics memory, so each token waits for it. Perfy is fairly sure at most: this limit is inferred from other readings, not measured directly.
+  AI.membw Part of the model runs from system memory: advised (cost free, score 0.370, confidence Medium)
+    Part of the local AI model ran from system memory in 50 % of 1.3 h of local AI use over 4 days: system memory is several times slower than graphics memory, so each token waits for it. Perfy is fairly sure at most: this limit is inferred from other readings, not measured directly.
     Evidence:
       - telemetry label.role.mem_bw: memory speed limited 50 % of local AI time (inferred)
       - inventory memory.0.configured_speed: 4800 MT/s: about 76.8 GB/s of dual-channel memory bandwidth
-      - telemetry recurrence: system memory speed limited the model for 5 min or more on 4 days (2026-09-30, 2026-10-01, 2026-10-02, 2026-10-03); advice needs 3 days
+      - telemetry recurrence: part of the model ran from system memory for 5 min or more on 4 days (2026-09-30, 2026-10-01, 2026-10-02, 2026-10-03); advice needs 3 days
       - telemetry data period: 1.3 h of local AI use in 4 sessions on 4 days, 2026-09-30 to 2026-10-03
     After: D2
     Free fixes:
-      1. Use a smaller quantisation or a shorter context so that the model fits in VRAM.
+      1. Raise the runtime's GPU layers setting (llama-server: --n-gpu-layers, or -ngl, at its maximum; Ollama and LM Studio: their GPU layers or GPU offload option at its maximum); if the model does not fit in VRAM, use a smaller quantisation or a shorter context (Perfy did not compare the model's size with the VRAM: one of them was not read).
       2. Then enable the memory profile (EXPO, see Memory profile), after the BIOS update.
-    Purchase (queued behind Memory profile (EXPO), cost high): graphics memory for the model, of the size the item Model larger than VRAM gives; choose one that the inference runtime you use supports
     Ceiling: With the memory profile (memory about 1.25 times as fast): at most about 11 % more tokens per second (1.11 ×), since system memory limited 50 % of the time and the rest does not speed up.
   AI.vram Model larger than VRAM: advised (cost free, score 0.148, confidence Medium)
     Graphics memory (VRAM) was full in 33 % of 1.3 h of local AI use over 4 days: the model or its context does not fit, so part of it waits in the slower system memory. Perfy is fairly sure at most: this limit is inferred from other readings, not measured directly.

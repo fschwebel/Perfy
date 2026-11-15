@@ -11210,6 +11210,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     called every single-thread second linking (fixed, item 249); tests
     `advice::workload_rules::config_tests::build_vmcap_follows_the_virtual_machine_and_the_build`,
     `build_link_names_the_single_thread_from_the_busiest_thread`.
+  - 2026-11-15: AI.vramtaken claimed the model would fit in the VRAM others held without comparing it with the spill
+    (a 27 GiB model on a 16 GiB card); AI.membw advised a smaller model without comparing it with the VRAM and missed
+    a partial offload without MEM_BW; AI.kvgrowth claimed context growth; RENDER.cpu offered the card to integrated
+    graphics and a hardware encoder to x264; RENDER.vram bought a card for CPU renders (fixed, item 249); tests
+    `advice::workload_rules::config_tests` (AI and RENDER cases).
 
 ### BC-2948 A step without its risk, scope or undo, or naming a tool the user does not have
 

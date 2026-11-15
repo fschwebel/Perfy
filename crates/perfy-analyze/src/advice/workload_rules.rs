@@ -753,12 +753,12 @@ impl RuleKey {
             RuleKey::BuildLink => "Single-threaded link phase",
             RuleKey::BuildCpu => "All-core CPU-bound builds",
             RuleKey::BuildVmCap => "WSL memory cap reached",
-            RuleKey::AiMemBw => "Memory bandwidth-bound inference (inferred)",
+            RuleKey::AiMemBw => "Part of the model runs from system memory",
             RuleKey::AiVram => "Model larger than VRAM",
             RuleKey::AiBandwidth => "Model fits in VRAM: VRAM bandwidth-bound",
             RuleKey::AiWrongGpu => "Model on the integrated GPU",
             RuleKey::AiVramTaken => "Other programs hold the VRAM the model needs",
-            RuleKey::AiKvGrowth => "Context growth moves the model out of VRAM",
+            RuleKey::AiKvGrowth => "Model memory grows out of VRAM",
             RuleKey::AiCpuSplit => "CPU threads while part of the model is in system memory",
             RuleKey::CrossMemory => "Physical memory pressure",
             RuleKey::CrossCommit => "Commit pressure without physical pressure",
@@ -3794,15 +3794,18 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     let bw_vram = ctx
         .gpu_fact()
         .map(|f| value::vram_bandwidth(f.value.vram_bandwidth_gbps));
-    if membw >= MEM_BW_SHARE {
+    // 249 (AR-09): a partial offload limits the tokens whether or not MEM_BW was labelled (free VRAM with layers left
+    // on the processor), so the offload share triggers the item as well.
+    if membw >= MEM_BW_SHARE || offload >= MEM_BW_SHARE {
+        let share = membw.max(offload);
         let mut item = TelemetryItem::new(
             RuleKey::AiMemBw,
             Some(w),
-            membw,
+            share,
             format!(
-                "System memory speed limited the local AI model in {} of {}: part of the model runs from \
-                 system memory, which is several times slower than graphics memory, so each token waits for it.",
-                words::pct(membw),
+                "Part of the local AI model ran from system memory in {} of {}: system memory is several times \
+                 slower than graphics memory, so each token waits for it.",
+                words::pct(share),
                 words::time_of(w, a.seconds, a.days.len())
             ),
         );
@@ -3841,11 +3844,52 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 ),
             ));
         }
-        // Free fixes first (ai-inference.md §5), then EXPO (D2), then hardware.
-        item.actions.push(
-            "Use a smaller quantisation or a shorter context so that the model fits in VRAM."
-                .to_owned(),
-        );
+        // Free fixes first (ai-inference.md §5), then EXPO (D2), then hardware. 249 (AR-09): the model's need is
+        // compared with the installed VRAM: a model that fits is told to put every layer on the GPU, one that does
+        // not to shrink.
+        let installed = ctx.discrete_gpu().and_then(|(_, v)| v);
+        let need = placement.map(|p| {
+            let typical = p.sessions.map_or(p.peak_bytes, |s| s.typical());
+            VRAM_MARGIN * typical as f64
+        });
+        const GPU_LAYERS: &str = "the runtime's GPU layers setting (llama-server: --n-gpu-layers, or -ngl, at its \
+                                  maximum; Ollama and LM Studio: their GPU layers or GPU offload option at its maximum)";
+        match (need, installed) {
+            (Some(n), Some(v)) if n <= v as f64 => {
+                item.evidence.push(ev(
+                    "gpu.proc.first.local",
+                    format!(
+                        "the model needs about {:.1} GiB with its context, which fits in the installed {}",
+                        n / GIB as f64,
+                        value::gib_text(v)
+                    ),
+                ));
+                item.actions.push(format!(
+                    "Put every layer of the model on the graphics card with {GPU_LAYERS}: the model fits in VRAM, \
+                     yet part of it ran from system memory."
+                ));
+            }
+            (Some(n), Some(v)) => {
+                item.evidence.push(ev(
+                    "gpu.proc.first.local",
+                    format!(
+                        "the model needs about {:.1} GiB with its context, more than the installed {}",
+                        n / GIB as f64,
+                        value::gib_text(v)
+                    ),
+                ));
+                item.actions.push(format!(
+                    "Use a smaller quantisation or a shorter context so that the model fits in the {} of VRAM \
+                     (it needs about {:.1} GiB), then raise {GPU_LAYERS}.",
+                    value::gib_text(v),
+                    n / GIB as f64
+                ));
+            }
+            _ => item.actions.push(format!(
+                "Raise {GPU_LAYERS}; if the model does not fit in VRAM, use a smaller quantisation or a shorter \
+                 context (Perfy did not compare the model's size with the VRAM: one of them was not read)."
+            )),
+        }
         match d2 {
             Some(Day0State::Advised) => {
                 // H1-18 (BC-1011): the BIOS update is named only while it is advised.
@@ -3866,11 +3910,11 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     "With the memory profile (memory about {EXPO_SPEEDUP} times as fast): {}, since system memory \
                      limited {} of the time and the rest does not speed up.",
                     words::gain(
-                        amdahl(membw, EXPO_SPEEDUP),
-                        amdahl(membw, EXPO_SPEEDUP),
+                        amdahl(share, EXPO_SPEEDUP),
+                        amdahl(share, EXPO_SPEEDUP),
                         "tokens per second"
                     ),
-                    words::pct(membw)
+                    words::pct(share)
                 ));
             }
             Some(Day0State::Ok) | Some(Day0State::NotApplicable) => {}
@@ -3889,26 +3933,33 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             .then(|| super::family_title(RuleId::D2, ctx.inv()).to_owned())
             .into_iter()
             .collect();
-        item.purchase = Some(Purchase {
-            text: format!(
-                "graphics memory for the model, of the size the item Model larger than VRAM gives; {AI_GPU_CRITERION}"
-            ),
-            cost: Cost::High,
-            status: if behind.is_empty() {
-                PurchaseStatus::AfterFreeFixes
-            } else {
-                PurchaseStatus::Queued { behind }
-            },
-        });
+        // 249 (AR-09): the purchase refers to AI.vram's size only when AI.vram gives one (a model that needs more than
+        // the installed VRAM, sized from at least two sessions).
+        let mut scratch = TelemetryItem::new(RuleKey::AiVram, Some(w), 0.0, String::new());
+        let sized = ai_vram_purchase(ctx, placement, &mut scratch).is_some();
+        if sized {
+            item.purchase = Some(Purchase {
+                text: format!(
+                    "graphics memory for the model, of the size the item Model larger than VRAM gives; \
+                     {AI_GPU_CRITERION}"
+                ),
+                cost: Cost::High,
+                status: if behind.is_empty() {
+                    PurchaseStatus::AfterFreeFixes
+                } else {
+                    PurchaseStatus::Queued { behind }
+                },
+            });
+        }
         // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
         let recurred = recur(
             &mut item,
             &Recurrence::of(
                 &ctx.inputs.telemetry.days,
                 w,
-                "system memory speed limited the model",
+                "part of the model ran from system memory",
                 (AI_DAY_SECONDS, RECURRENCE_DAYS),
-                |d| day_on(d, ResourceKind::MemBw),
+                |d| day_on(d, ResourceKind::MemBw).max(day_tag(d, Tag::Offload)),
             ),
             met,
         );
@@ -4134,8 +4185,8 @@ fn ai_vram_purchase(
     if let Some(v) = installed.filter(|v| need <= *v as f64) {
         item.notes.push(format!(
             "No GPU purchase: the model needs about {:.1} GiB in a typical session (its peak of {} plus 15 %), \
-             which fits in the installed {}: other programs holding graphics memory or a growing context limit \
-             instead (see Other programs hold the VRAM the model needs, and Context growth moves the model out \
+             which fits in the installed {}: other programs holding graphics memory or the model's growing memory limit \
+             instead (see Other programs hold the VRAM the model needs, and Model memory grows out \
              of VRAM).",
             need / gib,
             value::gib_text(typical),
@@ -4212,7 +4263,8 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             Tag::VramTaken,
             ResourceKind::Vram,
             "Other programs held at least 1 GB of VRAM while part of the model was in system memory",
-            "the model would fit in the graphics memory they hold, and the part in system memory slows each token",
+            "they held at least as much graphics memory as the part of the model in system memory, so without them \
+             the model would fit, and that part slows each token",
             "Close the programs that hold VRAM (a browser, a game, a second model; Explain on Bottlenecks names \
              them), or unload the other model (Ollama keep_alive, LM Studio unload), before loading the model.",
         ),
@@ -4220,10 +4272,11 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             RuleKey::AiKvGrowth,
             Tag::KvGrowth,
             ResourceKind::Vram,
-            "The model's VRAM grew during replies until part of it moved to system memory",
-            "the conversation's context grows with each reply, and the part pushed out slows each token",
-            "Use a shorter context or a smaller KV cache type (for example q8_0) so that the context stays in \
-             VRAM.",
+            "The model's graphics memory grew during replies until part of it moved to system memory",
+            "the part pushed out to system memory slows each token",
+            "Use a shorter context, or a smaller KV cache type (for example q8_0) so that the model stays in VRAM. \
+             A q8_0 V cache needs flash attention on (llama-server: --flash-attn with --cache-type-k q8_0 and \
+             --cache-type-v q8_0).",
         ),
         (
             RuleKey::AiCpuSplit,
@@ -4241,6 +4294,40 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         if share < AI_TAG_SHARE {
             continue;
         }
+        // 249 (AR-09): the others' graphics memory explains the offload only when it is at least the part of the model
+        // in system memory (a 27 GiB model on a 16 GiB card does not fit whatever the others hold). Otherwise, or
+        // when Perfy cannot compare, their names are a note under the AI.vram item.
+        if rule == RuleKey::AiVramTaken {
+            let installed = ctx.discrete_gpu().and_then(|(_, v)| v);
+            let fits = match (
+                installed,
+                ctx.inputs.telemetry.ai_placement.and_then(|p| p.offload),
+            ) {
+                (Some(vram), Some((local, spilled))) => vram.saturating_sub(local) >= spilled,
+                _ => false,
+            };
+            if !fits {
+                let holders = super::cause::of_episodes(
+                    ctx.inputs.telemetry.episodes.iter().filter(|e| {
+                        e.resource.kind == ResourceKind::Vram && e.tags.contains(Tag::VramTaken)
+                    }),
+                    super::cause::Quantity::of(ResourceKind::Vram),
+                    (ctx.inputs.telemetry.from, ctx.inputs.telemetry.to),
+                );
+                let named = holders
+                    .first()
+                    .map(|e| e.value.clone())
+                    .unwrap_or_else(|| "the programs were not recorded".to_owned());
+                if let Some(v) = out.iter_mut().find(|i| i.rule == RuleKey::AiVram) {
+                    v.notes.push(format!(
+                        "Other programs held graphics memory while part of the model was in system memory, less \
+                         than that part or by an amount Perfy could not compare, so closing them alone does not \
+                         make the model fit: {named}."
+                    ));
+                }
+                continue;
+            }
+        }
         let mut item = TelemetryItem::new(
             rule,
             Some(w),
@@ -4255,6 +4342,26 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             "label.tags",
             format!("{} {} of local AI time", tag.name(), words::pct(share)),
         ));
+        // 249 (AR-09): the growth as measured, in GB, without claiming that the context caused it (llama.cpp-based
+        // runtimes allocate the KV cache when they load the model).
+        if rule == RuleKey::AiKvGrowth
+            && let Some(p) = ctx.inputs.telemetry.ai_placement
+        {
+            let moved = p.offload.map_or(String::new(), |(_, r)| {
+                format!(
+                    ", {:.1} GB of it in system memory while offloaded",
+                    r as f64 / 1e9
+                )
+            });
+            item.summary = item.summary.replacen(
+                ": the part pushed out",
+                &format!(
+                    " (the AI process peaked at {:.1} GB of graphics memory{moved}): the part pushed out",
+                    p.peak_bytes as f64 / 1e9
+                ),
+                1,
+            );
+        }
         if rule == RuleKey::AiCpuSplit {
             // 247 (DEC-204, AR-05): the tag tests half of the logical processors, which is the physical core count
             // only on an SMT processor without E-cores; a runtime's default thread count can set it. Information,

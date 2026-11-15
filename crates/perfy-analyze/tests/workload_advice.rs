@@ -405,15 +405,10 @@ fn ai_tags_give_free_fixes_without_purchases() {
     let ids: Vec<&str> = items.iter().map(|i| i.rule.id()).collect();
     assert_eq!(
         ids,
-        [
-            "AI.membw",
-            "AI.vram",
-            "AI.vramtaken",
-            "AI.kvgrowth",
-            "AI.cpusplit"
-        ],
+        ["AI.membw", "AI.vram", "AI.kvgrowth", "AI.cpusplit"],
         "items with a free fix ranked by score, then AI.cpusplit, information (247); wrong_gpu at 2.5 % of AI \
-         seconds is below 5 %"
+         seconds is below 5 %; 249: no AI.vramtaken, since the others held about 2 GB against 6.3 GB of the model in \
+         system memory"
     );
     let split = items
         .iter()
@@ -450,12 +445,17 @@ fn ai_tags_give_free_fixes_without_purchases() {
             i.rule.id()
         );
     }
-    let taken = items
+    let vram = items
         .iter()
-        .find(|i| i.rule.id() == "AI.vramtaken")
-        .expect("vram_taken");
-    assert!(taken.actions[0].starts_with("Close the programs that hold VRAM"));
-    assert!(taken.summary.contains("in 20 % of "), "{}", taken.summary);
+        .find(|i| i.rule.id() == "AI.vram")
+        .expect("AI.vram");
+    assert!(
+        vram.notes
+            .iter()
+            .any(|n| n.starts_with("Other programs held graphics memory")),
+        "{:?}",
+        vram.notes
+    );
 }
 
 /// AI.5 with the AI.3 formula: the RX 9070 (640 GB/s) and DDR5 at 4800 MT/s (76.8 GB/s) give about 9 tokens/s
@@ -478,13 +478,19 @@ fn the_ai_placement_gives_the_ceiling_and_the_vram_size() {
              with the whole model in graphics memory; at most about 11 with the memory profile."
         )
     );
+    // 249: the model's need (1.15 x 21.4 GB) against the installed VRAM, then EXPO.
+    assert_eq!(membw.actions.len(), 2, "{:?}", membw.actions);
+    assert!(
+        membw.actions[0].starts_with(
+            "Use a smaller quantisation or a shorter context so that the model fits in the 15.8 GiB of VRAM (it needs \
+             about 22.9 GiB)"
+        ),
+        "{:?}",
+        membw.actions
+    );
     assert_eq!(
-        membw.actions,
-        [
-            "Use a smaller quantisation or a shorter context so that the model fits in VRAM.",
-            "Then enable the memory profile (EXPO, see Memory profile), after the BIOS update."
-        ],
-        "free fixes, then EXPO"
+        membw.actions[1],
+        "Then enable the memory profile (EXPO, see Memory profile), after the BIOS update."
     );
     let vram = items
         .iter()
@@ -498,7 +504,8 @@ fn the_ai_placement_gives_the_ceiling_and_the_vram_size() {
         "{}",
         purchase.text
     );
-    assert!(vram.missing.is_empty() && vram.notes.is_empty(), "{vram:?}");
+    // 249: the only note names the holders of the graphics memory, which do not make the model fit.
+    assert!(vram.missing.is_empty() && vram.notes.len() == 1, "{vram:?}");
 }
 
 #[test]
@@ -2145,6 +2152,10 @@ fn game_cpu1t_names_the_game_whose_main_thread_limited_it() {
 fn ai_vramtaken_names_the_holders_of_the_graphics_memory() {
     let inv = inventory();
     let mut t = ai_week();
+    // 249: the others hold more graphics memory than the model's part in system memory, so the item is given.
+    if let Some(p) = t.ai_placement.as_mut() {
+        p.offload = Some((11_000_000_000, 2_000_000_000));
+    }
     t.episodes.push(cause_episode(
         r(ResourceKind::Vram, "1002:7550"),
         1,

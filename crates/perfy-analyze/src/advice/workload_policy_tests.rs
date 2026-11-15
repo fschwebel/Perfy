@@ -737,7 +737,7 @@ fn an_ai_tag_on_one_day_is_not_advised() {
         let mut sessions = Vec::new();
         for &d in days {
             let mut a = agg(Workload::Ai, d, 1800);
-            a.tags.push((Tag::VramTaken, 600));
+            a.tags.push((Tag::KvGrowth, 600));
             out.push(a);
             sessions.push(session(Workload::Ai, d, 1800));
         }
@@ -746,13 +746,13 @@ fn an_ai_tag_on_one_day_is_not_advised() {
     let mut days = vec![0, 1, 2];
     let a = ai(&days);
     assert_eq!(
-        find(&a, RuleKey::AiVramTaken).map(|i| i.phase),
+        find(&a, RuleKey::AiKvGrowth).map(|i| i.phase),
         Some(Phase::Advised)
     );
     days = vec![0, 0, 0];
     let a = ai(&days);
     assert_eq!(
-        find(&a, RuleKey::AiVramTaken).map(|i| i.phase),
+        find(&a, RuleKey::AiKvGrowth).map(|i| i.phase),
         Some(Phase::EarlySignal)
     );
 }

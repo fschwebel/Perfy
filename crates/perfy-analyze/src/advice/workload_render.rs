@@ -51,6 +51,12 @@ const VIDEO_EXPORTERS: [&str; 14] = [
     "x265.exe",
 ];
 
+/// 249: command-line encoders without a hardware encoder of their own (among [`VIDEO_EXPORTERS`]).
+const CLI_SOFTWARE_ENCODERS: [&str; 3] = ["svtav1encapp.exe", "x264.exe", "x265.exe"];
+
+/// RENDER.vram (249): sessions a purchase needs at least.
+pub const RENDER_VRAM_SESSIONS: usize = 2;
+
 /// Whether one of `names` is among the sessions' busiest programs.
 fn among(top: &BTreeSet<String>, names: &[&str]) -> bool {
     names.iter().any(|n| top.contains(*n))
@@ -102,7 +108,14 @@ pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryI
         .collect();
     let gpu_render = a.share(a.tag_seconds(Tag::RenderGpu));
     let hw_encode = a.share(a.tag_seconds(Tag::RenderHwenc));
-    let has_gpu = !ctx.inv().indices("gpu").is_empty();
+    // 249: the render-on-the-card step needs a discrete card (integrated graphics are not counted as one); the video
+    // encoder step needs any GPU, integrated ones included.
+    let inv = ctx.inv();
+    let has_gpu = !inv.indices("gpu").is_empty();
+    let has_discrete = inv
+        .indices("gpu")
+        .iter()
+        .any(|i| inv.get(&format!("gpu.{i}.kind")) == Some("discrete"));
 
     let cpu = a.share(a.dominant_seconds(kind(ResourceKind::CpuAll)));
     if cpu >= BUILD_CPU_SHARE && a.tag_seconds(Tag::RenderCpu) > 0 {
@@ -122,7 +135,7 @@ pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryI
             format!("all cores limited {} of rendering time", words::pct(cpu)),
         ));
         item.evidence.push(kinds_evidence(a));
-        if has_gpu && gpu_render < RENDER_KIND_UNUSED && among(&top, &GPU_CAPABLE_RENDERERS) {
+        if has_discrete && gpu_render < RENDER_KIND_UNUSED && among(&top, &GPU_CAPABLE_RENDERERS) {
             item.actions.push(if top.contains("blender.exe") {
                 "Render on the graphics card if your renderer supports it: in Blender, choose the card in \
                  Preferences, System, then GPU Compute as the device of the scene's render properties."
@@ -132,8 +145,22 @@ pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryI
             });
         }
         if has_gpu && hw_encode < RENDER_KIND_UNUSED && among(&top, &VIDEO_EXPORTERS) {
-            item.actions
-                .push(video_encoder_step(gpu_vendor(ctx.inv())).to_owned());
+            // 249: x264, x265 and SvtAv1EncApp encode on the processor only: the step is another program.
+            let cli_only = among(&top, &CLI_SOFTWARE_ENCODERS)
+                && !VIDEO_EXPORTERS
+                    .iter()
+                    .any(|e| !CLI_SOFTWARE_ENCODERS.contains(e) && top.contains(*e));
+            if !cli_only {
+                item.actions
+                    .push(video_encoder_step(gpu_vendor(ctx.inv())).to_owned());
+            } else {
+                item.actions.push(
+                    "x264, x265 and SvtAv1EncApp encode on the processor only: to use the graphics card's video \
+                     encoder, encode with ffmpeg (h264_amf, h264_nvenc, h264_qsv and their HEVC and AV1 forms) or \
+                     HandBrake with its hardware encoder, when its quality is enough for the use."
+                        .to_owned(),
+                );
+            }
         }
         let limited = [
             Tag::ThermalLimit,
@@ -247,21 +274,58 @@ pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryI
             "Reduce the texture sizes, or set the renderer's texture memory limit if it has one."
                 .to_owned(),
         );
+        // 249: the programs that held the graphics memory in the render's VRAM episodes, named in the step.
+        let holders = super::super::cause::of_episodes(
+            ctx.inputs
+                .telemetry
+                .episodes
+                .iter()
+                .filter(|e| e.resource.kind == ResourceKind::Vram && e.workload == Some(w)),
+            super::super::cause::Quantity::of(ResourceKind::Vram),
+            (ctx.inputs.telemetry.from, ctx.inputs.telemetry.to),
+        );
+        if let Some(line) = holders
+            .first()
+            .filter(|l| !l.value.starts_with("not attributed"))
+        {
+            item.notes.push(format!(
+                "Graphics memory during the renders: {}.",
+                line.value
+            ));
+        }
+        // 249: a purchase only for renders on the card (`render_gpu` seconds), seen in at least two sessions: a CPU
+        // render that fills the graphics memory is not helped by a larger card.
+        let gpu_sessions = sessions
+            .iter()
+            .filter(|s| {
+                s.limiters
+                    .iter()
+                    .any(|(r, n)| r.kind == ResourceKind::Vram && *n > 0)
+            })
+            .count();
         let current = ctx.discrete_gpu().and_then(|(_, v)| v);
-        item.purchase = Some(Purchase {
-            text: match current {
-                Some(bytes) => format!(
-                    "A graphics card with more than {} of graphics memory that the renderer you use supports.",
-                    value::gib_text(bytes)
-                ),
-                None => {
-                    "A graphics card with more graphics memory that the renderer you use supports."
-                        .to_owned()
-                }
-            },
-            cost: Cost::High,
-            status: PurchaseStatus::AfterFreeFixes,
-        });
+        if a.tag_seconds(Tag::RenderGpu) > 0 && gpu_sessions >= RENDER_VRAM_SESSIONS {
+            item.purchase = Some(Purchase {
+                text: match current {
+                    Some(bytes) => format!(
+                        "A graphics card with more than {} of graphics memory that the renderer you use supports.",
+                        value::gib_text(bytes)
+                    ),
+                    None => {
+                        "A graphics card with more graphics memory that the renderer you use supports."
+                            .to_owned()
+                    }
+                },
+                cost: Cost::High,
+                status: PurchaseStatus::AfterFreeFixes,
+            });
+        } else {
+            item.notes.push(format!(
+                "No purchase: a larger graphics card helps only renders on the card (GPU rendering seconds), seen \
+                 in at least {RENDER_VRAM_SESSIONS} sessions ({gpu_sessions} so far, GPU rendering {} of the time).",
+                words::pct(gpu_render)
+            ));
+        }
         // DEC-205 (AR-04, DEC-172): three days with 10 min of it, or one render that it limited for 2 h.
         let recurred = recur(
             &mut item,

@@ -243,6 +243,10 @@ fn a_full_graphics_memory_names_the_current_size() {
     for d in &mut t.days {
         d.on.push((ResourceRef::new(ResourceKind::Vram, "1002:7550"), 600));
     }
+    for s in &mut t.sessions {
+        s.limiters
+            .push((ResourceRef::new(ResourceKind::Vram, "1002:7550"), 600));
+    }
     let a = with_gpu_inventory(&t, "AMD");
     let i = item(&section(&a, Workload::Render).items, RuleKey::RenderVram).expect("RENDER.vram");
     assert_eq!(i.actions.len(), 2);

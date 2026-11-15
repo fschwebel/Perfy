@@ -250,7 +250,18 @@ fn membw_ai() -> WorkloadTelemetry {
         days.push(a);
         sessions.push(session(Workload::Ai, d, 1800));
     }
-    telemetry(days, sessions)
+    let mut t = telemetry(days, sessions);
+    // 249: the AI process's memory in two sessions, which AI.vram sizes, so AI.membw names its purchase.
+    let gib = 1u64 << 30;
+    t.ai_placement = Some(AiPlacement {
+        peak_bytes: 30 * gib,
+        sessions: Peaks::of(&[
+            (Timestamp::from_secs(NOW - DAY), 30 * gib),
+            (Timestamp::from_secs(NOW - 2 * DAY), 30 * gib),
+        ]),
+        offload: None,
+    });
+    t
 }
 
 #[test]

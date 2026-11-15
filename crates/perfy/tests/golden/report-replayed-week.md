@@ -30,21 +30,20 @@ Nothing to act on.
 
 ## Early signals
 
-### AI.membw Memory bandwidth-bound inference \(inferred\) (Local AI)
+### AI.membw Part of the model runs from system memory (Local AI)
 
 - State: early signal \(cost free, confidence low, score 0.490\)
-- Finding: System memory speed limited the local AI model in 100 % of 6 min of local AI use over 3 days: part of the model runs from system memory, which is several times slower than graphics memory, so each token waits for it. Perfy is not sure yet: there is too little data for advice so far.
+- Finding: Part of the local AI model ran from system memory in 100 % of 6 min of local AI use over 3 days: system memory is several times slower than graphics memory, so each token waits for it. Perfy is not sure yet: there is too little data for advice so far.
 - Free fixes:
-  1. Use a smaller quantisation or a shorter context so that the model fits in VRAM.
+  1. Raise the runtime's GPU layers setting \(llama-server: --n-gpu-layers, or -ngl, at its maximum; Ollama and LM Studio: their GPU layers or GPU offload option at its maximum\); if the model does not fit in VRAM, use a smaller quantisation or a shorter context \(Perfy did not compare the model's size with the VRAM: one of them was not read\).
 - Evidence:
   - cause: llama-server.exe 98 % of CPU time, other 2.1 %; Local AI 100 %
   - when: 3 times on 3 days, 6 min in all; longest 2 min on 2026-10-05 14:00 UTC, 2 min on 2026-10-07 14:00, 2 min on 2026-10-09 14:00
   - telemetry label.role.mem\_bw: memory speed limited 100 % of local AI time \(inferred\)
-  - telemetry recurrence: system memory speed limited the model for 5 min or more on 0 days; advice needs 3 days
+  - telemetry recurrence: part of the model ran from system memory for 5 min or more on 0 days; advice needs 3 days
   - telemetry data period: 6 min of local AI use in 3 sessions on 3 days, 2026-10-05 to 2026-10-09
 - Notes:
   - The Memory profile check has no conclusion yet; check it first.
-  - Purchase advice waits for the evidence minimum.
   - Early signal from 6 min of local AI use in 3 sessions on 3 days, 2026-10-05 to 2026-10-09: shown as information until the evidence minimum \(≥ 3 sessions and ≥ 1 h\) is met.
 
 ### BUILD.cpu All-core CPU-bound builds (Compiling)

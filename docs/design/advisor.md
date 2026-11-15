@@ -720,10 +720,24 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   above ([ai-inference.md](ai-inference.md) §5, AI.5). The placement (`offload` share, the AI process's VRAM and
   system-memory parts) is evidence, and the ceiling is the formula of ai-inference.md §4.4: now, all in VRAM and
   with EXPO.
+  249 (AR-09): AI.membw also fires on `offload` ≥ 20 % of AI time (a partial offload with free VRAM shows no MEM_BW
+  but still runs layers from system memory). Its first step compares the model's need (1.15 × the AI process's
+  typical session peak) with the installed VRAM: a model that fits is told to put every layer on the GPU with the
+  runtime's GPU layers setting (llama-server `--n-gpu-layers`/`-ngl`, Ollama `num_gpu`, LM Studio's GPU offload);
+  one that does not, to use a smaller quantisation or a shorter context so that it fits, naming both sizes; without
+  either size the step is a check. Its purchase refers to AI.vram's size only when AI.vram gives one. Title "Part
+  of the model runs from system memory".
 - The AI tags of ai-inference.md §4.5, each on ≥ 5 % of AI seconds [P], give a free fix and no purchase:
   `wrong_gpu` → select the discrete GPU in the runtime; `vram_taken` → close the programs holding VRAM (Explain names
   them) or unload the other model; `kv_growth` → a shorter context or a smaller KV cache type; `cpu_split` (AI-D3, a
   hint) → fewer CPU threads may help when the part in system memory dominates.
+  249 (AR-09): AI.vramtaken only when the others' graphics memory (the installed VRAM less the model's part in it
+  while offloaded) is at least the model's part in system memory, so that the model would fit without them (a 27
+  GiB model on a 16 GiB card does not); otherwise, or when Perfy cannot compare, the holders of the tagged VRAM
+  episodes become a note under AI.vram. AI.kvgrowth (title "Model memory grows out of VRAM") states the AI
+  process's measured peak and its part in system memory, without claiming that the context grew (llama.cpp-based
+  runtimes allocate the KV cache at load *(unverified)*), and its step names flash attention as the prerequisite of
+  a q8_0 V cache (llama-server `--flash-attn` with `--cache-type-k q8_0 --cache-type-v q8_0`).
 - 2×64 GB only for CPU-offloaded models, shown with the ceiling tokens/s ≤ DRAM bandwidth / CPU-resident bytes.
 - Software-stack support is the selection criterion, worded for any vendor ("choose one that the inference runtime
   you use supports", H1-19). No product names.
@@ -737,14 +751,18 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   them and the hardware encoder is under 5 %: use the graphics card's video encoder, named by the primary GPU's vendor
   (AMF, NVENC, Quick Sync; PG-10) "when its quality is enough for the use". Then the purchase of `BUILD.cpu` (the CPU
   line-up fact, else `cpu::build_purchase`: a category with more cores for the same socket, never a model). No
-  ceiling in numbers: the speed-up of another device or part is not measured.
+  ceiling in numbers: the speed-up of another device or part is not measured. 249: the render-on-the-card step
+  needs a discrete card (integrated graphics are not one); x264, x265 and SvtAv1EncApp alone among the busiest
+  programs get "encode with ffmpeg or HandBrake with the hardware encoder" instead of the export-settings step.
 - GPU (`RENDER.gpu`): GPU dominant ≥ 50 % of RENDER time [P] with GPU-render seconds (`render_gpu`) → no free fix;
   the purchase is a faster graphics card "that the renderer you use supports" (H1-19: some renderers run on one
   vendor's cards). No ceiling in numbers.
 - Graphics memory (`RENDER.vram`): VRAM on ≥ 5 % of RENDER time and spill ≥ 1 % (the `GAME.vram` thresholds) →
   close the other programs that hold graphics memory before rendering, reduce texture sizes or set the renderer's
   texture memory limit; then a card with more graphics memory than the current one (its size named when the
-  inventory has it) that the renderer supports.
+  inventory has it) that the renderer supports. 249: the purchase needs GPU rendering seconds (`render_gpu`) and
+  two sessions the VRAM limited (`RENDER_VRAM_SESSIONS`), else a note says why there is none; a note names the
+  programs that held graphics memory in the renders' VRAM episodes.
 - Not given to RENDER: the board power limit item (its 1-3 % estimate comes from game tests), Defender and the link
   step (BUILD's), an item for the video encoder at full load. The cross-workload rules apply as to every workload.
 
