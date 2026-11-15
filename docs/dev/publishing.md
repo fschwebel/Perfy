@@ -135,11 +135,12 @@ The command needs a clean working tree, like section 3, and never pushes or cont
 A release is two commits around a staged upgrade (PROGRESS row 92):
 
 1. "Prepare": a CHANGELOG.md entry `## 0.<m>.<n> - <date>`, where `<m>` is the number of months since 2026-09 (UTC;
-   item 226: November 2026 is 0.2) and `<n>` the month's release number: one more than its highest release in
-   `docs/dev/releases.tsv`, 1 for the month's first (item 227; the version shows no build time). `cargo xtask
-   changelog` prints the heading and `cargo xtask msi` uses the same number, so register each installed release
-   before building the next. Before item 226: 0.1.<hours since 2026-10-01T00:00Z>, up to 0.1.1007. Row 92; gate,
-   commit.
+   item 226: November 2026 is 0.2) and `<n>` the number of commits of that UTC month reachable from the packaged
+   commit, the "Prepare" commit itself included (item 287, from 2026-11-15; `msi::commits_this_month`, `git
+   rev-list --count --since=<month start> HEAD`). `cargo xtask changelog` prints the heading (HEAD's count plus the
+   "Prepare" commit to come) and `cargo xtask msi` computes the same number at the "Prepare" commit; nothing may be
+   committed between them. Before item 287, `<n>` was the month's release number (0.2.1 to 0.2.5, item 227); before
+   item 226, 0.1.<hours since 2026-10-01T00:00Z>, up to 0.1.1007. Row 92; gate, commit.
 2. With `AMDRMSDKPATH` unset: `PERFY_RMSDK_DIR='C:\Program Files\AMD\RyzenMasterMonitoringSDK' cargo xtask msi
    --version 0.<m>.<n>`, which prints the package SHA-256. A change to the broker, collector, wire or installer needs a
    security review of its diff before it is packaged (AGENTS.md section 6).
