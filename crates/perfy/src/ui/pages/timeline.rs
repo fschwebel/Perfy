@@ -1521,8 +1521,28 @@ fn within(start: Timestamp, end: Timestamp, t: Timestamp) -> bool {
     start <= t && t < end
 }
 
-/// The episode that holds the second `t` (the latest to start).
+/// The episode of the limiter of the run at `t` that holds the second `t` (the latest to start when the reply holds
+/// two); `None` when the run is not limited or no episode of its limiter covers `t`. Episodes are per resource and
+/// overlap: the GPU's and the VRAM's run side by side (BC-2958).
+pub fn limiter_episode_at(reply: &TimelineReply, t: Timestamp) -> Option<&EpisodeLine> {
+    let run = run_at(reply, t).filter(|r| state_of(r.state) == State::Limited)?;
+    let limiter = run.limiter.as_ref()?;
+    reply
+        .episodes
+        .iter()
+        .filter(|e| e.resource == *limiter && within(e.start, e.end, t))
+        .max_by_key(|e| e.start)
+}
+
+/// The episode that holds the second `t`: the limiter's ([`limiter_episode_at`]). A limited second without an
+/// episode of its limiter has none, so that another resource's episode is never shown as the limiter's (BC-2958);
+/// a second that is not limited (capped, not limited, idle) or that no run covers takes the latest to start of the
+/// episodes that hold it.
 pub fn episode_at(reply: &TimelineReply, t: Timestamp) -> Option<&EpisodeLine> {
+    let limited = run_at(reply, t).is_some_and(|r| state_of(r.state) == State::Limited);
+    if limited {
+        return limiter_episode_at(reply, t);
+    }
     reply
         .episodes
         .iter()
@@ -3217,6 +3237,51 @@ mod tests {
             daylight: None,
             fallback: false,
             windows: None,
+        }
+    }
+
+    fn episode(from: i64, to: i64, resource: &str) -> EpisodeLine {
+        EpisodeLine {
+            start: t(from),
+            end: t(to),
+            resource: Name::cut(resource).expect("a name"),
+            sustained: false,
+            confidence: 0.8,
+            workload: Some(2),
+            tags: Vec::new(),
+            top: Vec::new(),
+        }
+    }
+
+    /// Bug class BC-2958: the episode of a second was the latest to start of any resource, so a GPU-limited second
+    /// showed the VRAM's episode, which started later inside the GPU's. It is the limiter's, in either order.
+    #[test]
+    fn a_limited_second_takes_the_episode_of_its_limiter() {
+        let mut r = reply(vec![run(0, 240, LabelState::Limited, Some("GPU"))]);
+        r.episodes = vec![episode(10, 200, "GPU"), episode(20, 100, "VRAM")];
+        let resource =
+            |r: &TimelineReply, s: i64| episode_at(r, t(s)).map(|e| e.resource.as_str().to_owned());
+        assert_eq!(resource(&r, 50).as_deref(), Some("GPU"));
+        r.episodes.reverse();
+        assert_eq!(resource(&r, 50).as_deref(), Some("GPU"));
+        // No episode of the limiter covers the second: none, not the VRAM's.
+        r.episodes = vec![episode(20, 100, "VRAM")];
+        assert_eq!(resource(&r, 50), None);
+        assert!(limiter_episode_at(&r, t(50)).is_none());
+    }
+
+    /// BC-2958: a second that is not limited, or that no run covers, takes the latest episode to start that holds it.
+    #[test]
+    fn a_second_without_a_limiter_takes_the_latest_episode() {
+        let mut r = reply(vec![run(0, 120, LabelState::Unconstrained, None)]);
+        r.episodes = vec![episode(10, 200, "GPU"), episode(20, 100, "VRAM")];
+        for s in [50, 150] {
+            assert_eq!(
+                episode_at(&r, t(s)).map(|e| e.resource.as_str()),
+                Some(if s < 100 { "VRAM" } else { "GPU" }),
+                "{s}"
+            );
+            assert!(limiter_episode_at(&r, t(s)).is_none());
         }
     }
 

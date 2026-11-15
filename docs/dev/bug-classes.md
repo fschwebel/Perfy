@@ -11472,3 +11472,25 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     same episodes), X.vrm (share, days and cause over every workload's `prochot` seconds), D4 (whole-PC, its own
     attribution of the same high seconds). Not changed: the cause lines of X.memory and X.commit include an episode
     in which a stress tool ran, as episodes carry no stress-tool mark; the tool is then named in the cause.
+
+### BC-2958 A lookup by time takes the latest match instead of the entity it is asked for
+
+- **Class**: a lookup of "the X at this second" over rows that can overlap (episodes are per resource, so the GPU's
+  and the VRAM's run side by side) takes the latest-starting or the first row that covers the second, not the row of
+  the entity the caller shows (the run's limiter, the selected device): the text then names one entity and gives
+  another's span, programs or confidence.
+- **Seen in**: 2026-11-15, the Bottlenecks Explain panel: `timeline::episode_at` took the latest-starting episode of
+  any resource, so a GPU-limited second was explained with the VRAM episode that started inside the GPU's.
+- **Search**: `rg -n "fn [a-z_]+_at\(" crates/perfy/src`, and `rg -n "max_by_key\(\|[a-z]+\| [a-z]+\.(start|from)"
+  crates` with a `filter(` on a time; for each hit: can two rows cover the same second, and if so, does the caller
+  need one entity's row?
+- **Prevention**: a lookup over overlapping rows takes the entity as an argument or from the covering run
+  (`timeline::limiter_episode_at`); a fallback to "any row" is a documented choice for the case without an entity.
+- **Regression test**: `perfy` `ui::pages::timeline::tests::a_limited_second_takes_the_episode_of_its_limiter`
+  (failed before the fix: "VRAM" for a GPU-limited second), `a_second_without_a_limiter_takes_the_latest_episode`.
+- **Instances**:
+  - 2026-11-15 (item 279): `timeline::episode_at` (fixed: the limiter's episode for a limited second, none without
+    one; the latest to start otherwise).
+  - Checked, not affected: `timeline::session_at` (sessions never overlap, analytics.md §11.2), `run_at` and
+    `gap_at` (runs do not overlap), `strip_at` (bins do not overlap), the episode steps of Shift+Left and
+    Shift+Right (any episode's start, by design), the Sessions page's episode list (a list, no lookup).

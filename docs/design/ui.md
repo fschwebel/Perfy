@@ -575,7 +575,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   the button "Show in Measurements" (N25: Measurements on the 10 minutes around the second, the cursor on it, §3.2),
   "Explain span" (the run's span and length, then Labelled, Also on and Tags lines), "Explain summary" (Workload,
   Limited by with confidence, Reason), "Explain episode" and "Explain session" when one covers the second (the
-  episode or session row, end exclusive), "Explain top processes", the collapsed "Classifier trace (n lines, local
+  episode or session row, end exclusive; the episode of a limited second is its limiter's, none without one, and
+  another second takes the latest episode to start, `timeline::episode_at`, BC-2958), "Explain top processes", the collapsed "Classifier trace (n lines, local
   time)" (beside the lanes it scrolls in the height they leave; under them its box takes the page's view height,
   LE-17; a network adapter is named, "Network 0 = Wi-Fi", not by its shortened interface GUID), and the button
   "Open in Sessions & events" (not in a gap): it opens that page on the covering session, which it opens, else on the run's span ("Bottlenecks
