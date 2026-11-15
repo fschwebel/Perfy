@@ -126,6 +126,8 @@ pub struct RecordingSwitch(Arc<SwitchInner>);
 struct SwitchInner {
     stopped: AtomicBool,
     on_restart: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Called at every change of the switch ([`RecordingSwitch::on_change`]).
+    on_change: Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl std::fmt::Debug for RecordingSwitch {
@@ -151,15 +153,27 @@ impl RecordingSwitch {
         self.0.stopped.load(Ordering::Acquire)
     }
 
-    /// Sets the switch; a change from stopped to recording calls the restart hook.
+    /// Sets the switch; a change calls the change hooks, and one from stopped to recording the restart hook.
     pub fn set_stopped(&self, stopped: bool) {
         let was = self.0.stopped.swap(stopped, Ordering::AcqRel);
+        if was != stopped {
+            for hook in lock(&self.0.on_change).iter() {
+                hook();
+            }
+        }
         if was
             && !stopped
             && let Some(hook) = lock(&self.0.on_restart).as_ref()
         {
             hook();
         }
+    }
+
+    /// Calls `hook` at each change of the switch, in either direction, besides the hooks set before (it must not
+    /// block: it runs on the thread that changes the switch). Item 255 (P-F03): the broker client's thread waits
+    /// parked while recording is stopped and between two connection attempts, and its hook unparks it.
+    pub fn on_change(&self, hook: Box<dyn Fn() + Send + Sync>) {
+        lock(&self.0.on_change).push(hook);
     }
 
     /// Calls `hook` at each restart of recording (it must not block: it runs on the thread that restarts).

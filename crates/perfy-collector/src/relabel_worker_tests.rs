@@ -1058,3 +1058,103 @@ fn the_progress_is_withdrawn_when_the_relabel_thread_ends() {
         (Some(RelabelPause::Game), None, true, None)
     );
 }
+
+/// Item 255 (P-F03): the worker's waits are parked, not polled every 100 ms. A wait ends at its time; an unpark
+/// without a stop does not end it; a stop with an unpark ends a wait of ten minutes at once; and a stop set before
+/// the wait is seen without a park.
+#[test]
+fn a_parked_wait_ends_at_its_time_or_at_once_on_a_stop() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let t = Instant::now();
+    assert!(wait(&stop, Duration::from_millis(150)));
+    assert!(
+        t.elapsed() >= Duration::from_millis(150),
+        "{:?}",
+        t.elapsed()
+    );
+    // An unpark without a stop: the wait goes on to its time.
+    let waiter = std::thread::current();
+    let poke = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        waiter.unpark();
+    });
+    let t = Instant::now();
+    assert!(wait(&stop, Duration::from_millis(300)));
+    assert!(
+        t.elapsed() >= Duration::from_millis(300),
+        "{:?}",
+        t.elapsed()
+    );
+    poke.join().expect("poke");
+    // A stop with an unpark ends a long wait at once.
+    let waiter = std::thread::current();
+    let stopper = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            stop.store(true, Ordering::Release);
+            waiter.unpark();
+        })
+    };
+    let t = Instant::now();
+    assert!(!wait(&stop, Duration::from_secs(600)));
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    stopper.join().expect("stopper");
+    // A stop set before the wait: no park.
+    let t = Instant::now();
+    assert!(!wait(&stop, Duration::from_secs(600)));
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+}
+
+/// Item 255 (P-F03): a worker with nothing to relabel waits parked for its next look at the store, ten minutes
+/// later; a stop ends that wait at once (it woke every 100 ms to read the stop flag).
+#[test]
+fn a_stop_ends_an_idle_worker_at_once() {
+    let dir = TestDir::new("relabel-worker-idle");
+    let db = dir.join("perfy.db");
+    let w = Writer::resume(
+        perfy_store::db::open(&db, perfy_store::db::Access::ReadWrite).expect("open"),
+        perfy_store::writer::StagePolicy::default(),
+    )
+    .expect("writer");
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_secs(T0)));
+    let handle = writer_thread::spawn(
+        w,
+        ThreadConfig {
+            maintenance_every: None,
+            ..ThreadConfig::new(clock)
+        },
+    )
+    .expect("writer thread");
+    let mut worker = Worker::spawn(Options {
+        db: db.clone(),
+        sender: Arc::new(handle.sender()),
+        config: Arc::new(ClassifierConfig::default),
+        live: Arc::new(LiveLoad::default()),
+        on_battery: Arc::new(|| false),
+        log: crate::logging::null(),
+        budget: BUDGET,
+        version: perfy_analyze::record::CLASSIFIER_VERSION,
+        on_pass_end: None,
+        idle_wait: Duration::from_secs(600),
+        turns: None,
+    })
+    .expect("worker");
+    // The first look at the store finds nothing; the worker then waits for the next one.
+    let listed = Instant::now();
+    while worker.status().progress.is_none() && listed.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        worker.status().progress.is_some(),
+        "the store was not listed"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    let t = Instant::now();
+    assert!(
+        worker.stop_within(Duration::from_secs(5)),
+        "the idle worker did not end"
+    );
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    handle.shutdown().expect("shutdown");
+}

@@ -76,6 +76,10 @@ pub struct Layout {
     /// meanwhile; the host sets it from the settings file at start and the pipe's `SetRecording` changes it. It
     /// starts not yet known (stopped, S6-L1), so no broker connection is made before the file is read.
     pub recording: crate::settings_control::RecordingSwitch,
+    /// How often the host looks at what it can only poll: its `should_stop` flag (Ctrl+C on the console), a
+    /// replay's end, a part that stopped. `None`: the stop arrives as a command (the service), and the host loop
+    /// waits for a command or for its next deadline (item 255, P-F03).
+    pub stop_poll: Option<Duration>,
 }
 
 /// The default [`Layout::stop_wait`]: with the runtime stop and the flush it stays well within the service's
@@ -101,6 +105,7 @@ impl Layout {
             maintenance_every: crate::store_thread::MAINTENANCE_EVERY,
             store_spawn: crate::store_thread::spawn_with,
             recording: crate::settings_control::RecordingSwitch::until_known(),
+            stop_poll: Some(crate::host::STOP_POLL),
         }
     }
 
@@ -122,6 +127,7 @@ impl Layout {
             maintenance_every: crate::store_thread::MAINTENANCE_EVERY,
             store_spawn: crate::store_thread::spawn_with,
             recording: crate::settings_control::RecordingSwitch::until_known(),
+            stop_poll: None,
         }
     }
 

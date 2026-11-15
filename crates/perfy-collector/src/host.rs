@@ -64,8 +64,27 @@ use std::io::{BufRead, Write};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-/// How often the host checks for a stop request.
-const POLL: Duration = Duration::from_millis(50);
+/// How often a host whose stop is a flag it can only read looks at it ([`crate::layout::Layout::stop_poll`] of the
+/// console host: Ctrl+C, a replay's end). Item 255 (P-F03): the host loop waits for a command or for the next
+/// thing that is due, where it slept 50 ms between two turns (20 wake-ups a second); the service, whose stop is a
+/// command, wakes for its deadlines only (the publication every [`PUBLISH_EVERY`]).
+pub const STOP_POLL: Duration = Duration::from_millis(250);
+/// The longest wait of the host loop when nothing is due sooner.
+const WAIT_MAX: Duration = Duration::from_secs(5);
+/// The shortest: a deadline that is already past is served by the next turn, never by a loop without a wait.
+const WAIT_MIN: Duration = Duration::from_millis(10);
+
+/// How long the host loop waits for a command at `now`: until the earliest of `due`, at most `stop_poll` when the
+/// host has something it can only poll, within [`WAIT_MIN`] and [`WAIT_MAX`].
+fn next_wait(now: Instant, due: &[Option<Instant>], stop_poll: Option<Duration>) -> Duration {
+    let next = due
+        .iter()
+        .flatten()
+        .min()
+        .map_or(WAIT_MAX, |at| at.saturating_duration_since(now));
+    next.min(stop_poll.unwrap_or(WAIT_MAX))
+        .clamp(WAIT_MIN, WAIT_MAX)
+}
 /// How long `suspend` waits for the runtime's acknowledgement (its flush included).
 const SUSPEND_WAIT: Duration = Duration::from_millis(1_500);
 /// How often the provider statuses are published to the pipe server.
@@ -745,6 +764,8 @@ pub fn run_with(
     let mut next_space = started + capture::SPACE_EVERY;
     let mut capture_end = None;
     let events = rt.events();
+    // The command that ended the wait of the previous turn (item 255).
+    let mut woken: Option<HostCommand> = None;
     let reason = 'host: loop {
         if should_stop() {
             break "stop requested";
@@ -825,7 +846,7 @@ pub fn run_with(
                 next_publish = Instant::now() + PUBLISH_EVERY;
             }
         }
-        while let Ok(command) = commands.try_recv() {
+        while let Some(command) = woken.take().or_else(|| commands.try_recv().ok()) {
             match command {
                 HostCommand::Stop => break 'host "stop requested",
                 HostCommand::Preshutdown => break 'host "preshutdown",
@@ -981,7 +1002,28 @@ pub fn run_with(
             );
             next_status = (next_status + interval).max(now);
         }
-        std::thread::sleep(POLL);
+        // Item 255 (P-F03): the turn ends with a wait for a command, at most until the next thing is due (the
+        // publication for the pipe, the store check, the status line, the end of the run, the capture's watch)
+        // and, on a host whose stop is a flag, until its next look at it. A command ends the wait at once and is
+        // handled by the next turn; before, every turn slept 50 ms and a command waited for the sleep to end.
+        let wait = next_wait(
+            Instant::now(),
+            &[
+                ipc.as_ref().map(|_| next_publish),
+                Some(next_store_check),
+                Some(next_status),
+                deadline,
+                watch.then_some(next_watch),
+            ],
+            layout.stop_poll,
+        );
+        match commands.recv_timeout(wait) {
+            Ok(command) => woken = Some(command),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            // No sender is left (standard input was closed): no command can come any more, and the wait still
+            // paces the loop.
+            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(wait),
+        }
     };
     // The flush comes first: the pipe's sessions only see the stop flag here, and are waited for (bounded) after
     // the store is shut down.
@@ -2161,6 +2203,84 @@ pub(crate) mod tests {
     fn query(dir: &TestDir, q: Query) -> String {
         let db = dir.join("data").join(datadir::DB_FILE);
         crate::query::run(&db, &q, format::utc_now()).expect("query")
+    }
+
+    /// Item 255 (P-F03): the wait of the host loop ends at the earliest thing due, or at the stop poll of a host
+    /// that has one; it is never under 10 ms (a deadline already past) and never over 5 s.
+    #[test]
+    fn the_host_loop_waits_until_the_next_thing_due() {
+        let now = Instant::now();
+        let at = |ms: u64| Some(now + Duration::from_millis(ms));
+        let ms = Duration::from_millis;
+        assert_eq!(next_wait(now, &[at(500), None, at(3_000)], None), ms(500));
+        assert_eq!(
+            next_wait(now, &[at(500), at(3_000)], Some(STOP_POLL)),
+            STOP_POLL
+        );
+        assert_eq!(next_wait(now, &[at(100)], Some(STOP_POLL)), ms(100));
+        assert_eq!(next_wait(now, &[None, None], None), WAIT_MAX);
+        assert_eq!(next_wait(now, &[at(60_000)], None), WAIT_MAX);
+        assert_eq!(next_wait(now, &[Some(now)], None), WAIT_MIN, "due now");
+        assert_eq!(
+            next_wait(now + ms(700), &[at(500)], None),
+            WAIT_MIN,
+            "already past"
+        );
+    }
+
+    /// Item 255 (P-F03): a host whose stop comes as a command (no flag to poll, as the service) takes a turn for
+    /// its deadlines and its commands only: over 1.2 s without a pipe a handful of turns, where the sleep of 50 ms
+    /// between two turns gave 24; the stop command ends its wait at once.
+    #[test]
+    fn a_host_without_a_stop_flag_wakes_for_its_deadlines_and_commands_only() {
+        let dir = TestDir::new("host-waits");
+        let args = ConsoleArgs {
+            data_dir: dir.join("data"),
+            pipe: None,
+            broker_pipe: None,
+            source: crate::cli::Source::None,
+            interval_s: 10,
+            duration_s: None,
+            record: None,
+            capture: crate::capture::CaptureArgs::default(),
+            frame_target: None,
+        };
+        let layout = Layout {
+            stop_poll: None,
+            ..Layout::console()
+        };
+        let turns = std::sync::atomic::AtomicU32::new(0);
+        let stop = || {
+            turns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            false
+        };
+        let (send, commands) = mpsc::channel();
+        let sent = std::thread::scope(|s| {
+            let sender = s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(1_200));
+                let at = Instant::now();
+                send.send(HostCommand::Stop).expect("send");
+                at
+            });
+            run_with(
+                &layout,
+                &args,
+                Vec::new(),
+                &stop,
+                &commands,
+                &mut Vec::new(),
+                &crate::logging::null(),
+            )
+            .expect("host runs");
+            sender.join().expect("sender")
+        });
+        let stopped = sent.elapsed();
+        let turns = turns.load(std::sync::atomic::Ordering::Relaxed);
+        assert!((1..=8).contains(&turns), "{turns} turns of the host loop");
+        assert!(
+            stopped < Duration::from_secs(3),
+            "stopped {stopped:?} after the command"
+        );
     }
 
     #[test]

@@ -62,8 +62,6 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 pub const REFUSALS: u32 = 3;
 /// A block whose plans meet this many transient errors in a row is skipped until the process restarts (N3R-F19).
 pub const TRANSIENTS: u32 = 3;
-/// The longest single sleep, so that a stop is seen promptly.
-const SLEEP_CHUNK: Duration = Duration::from_millis(100);
 /// The most wall time one step counts as busy time [P]. A step is the planning work between two pacing points
 /// (about [`Budget::step_ms`]); one longer than this spans a sleep of the PC, since `Instant` counts the time slept
 /// (QPC; LE-01, BC-2680). Counted whole, a night's sleep would become busy time in `self.relabel.busy` and a rest
@@ -330,17 +328,12 @@ impl<'a> Pacer<'a> {
         }
     }
 
-    fn sleep(&mut self, mut d: Duration) -> bool {
-        while !d.is_zero() {
-            if self.stop.load(Ordering::Relaxed) {
-                return false;
-            }
-            let chunk = d.min(SLEEP_CHUNK);
-            std::thread::sleep(chunk);
-            self.slept += chunk;
-            d = d.saturating_sub(chunk);
-        }
-        !self.stop.load(Ordering::Relaxed)
+    /// Sleeps `d`, or until a stop ([`park_until`]); false once stopped. The time waited counts as slept.
+    fn sleep(&mut self, d: Duration) -> bool {
+        let start = Instant::now();
+        let ok = park_until(self.stop, start.checked_add(d));
+        self.slept += start.elapsed().min(d);
+        ok
     }
 
     /// Gives the read turn back, sleeps `d`, waits while a pause condition holds, then takes the turn again (after
@@ -632,7 +625,12 @@ impl Worker {
     /// for the writer's answer ends when the writer answers or stops (`FrameSender::relabel` is bounded), so the
     /// host's stop never waits for a long daily job.
     pub fn stop_within(&mut self, wait: Duration) -> bool {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        // Item 255 (P-F03): the thread waits parked between two looks at the store and between two steps; the
+        // unpark ends that wait at once, where the wait woke every 100 ms to read the flag.
+        if let Some(t) = &self.thread {
+            t.thread().unpark();
+        }
         let deadline = Instant::now() + wait;
         while self.thread.as_ref().is_some_and(|t| !t.is_finished()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -697,16 +695,28 @@ fn published(status: &Status) -> Option<RelabelNote> {
     })
 }
 
-/// Sleeps up to `d`, waking every [`SLEEP_CHUNK`] to see a stop; false once stopped.
-fn wait(stop: &AtomicBool, d: Duration) -> bool {
-    let deadline = Instant::now() + d;
-    while Instant::now() < deadline {
-        if stop.load(Ordering::Relaxed) {
+/// Waits until `deadline` (`None`: without end) or until `stop` is set, parked; false once stopped. Item 255
+/// (P-F03): whoever sets `stop` unparks the thread ([`Worker::stop_within`]), so the wait ends at once and the
+/// thread does not wake meanwhile; before, it woke every 100 ms to read the flag, ten times a second for as long
+/// as nothing was to relabel. A stop set before the wait is seen before the first park, an unpark that comes
+/// between the look at the flag and the park ends that park at once (the token of `std::thread::park`), and a
+/// park that ends early for another reason is taken up again.
+fn park_until(stop: &AtomicBool, deadline: Option<Instant>) -> bool {
+    loop {
+        if stop.load(Ordering::Acquire) {
             return false;
         }
-        std::thread::sleep(SLEEP_CHUNK.min(deadline.saturating_duration_since(Instant::now())));
+        match deadline.map(|d| d.saturating_duration_since(Instant::now())) {
+            Some(left) if left.is_zero() => return true,
+            Some(left) => std::thread::park_timeout(left),
+            None => std::thread::park(),
+        }
     }
-    !stop.load(Ordering::Relaxed)
+}
+
+/// Sleeps up to `d` ([`park_until`]); false once stopped.
+fn wait(stop: &AtomicBool, d: Duration) -> bool {
+    park_until(stop, Instant::now().checked_add(d))
 }
 
 /// What a listing of the store found.

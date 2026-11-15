@@ -1253,15 +1253,20 @@ fn no_connection_is_made_before_the_host_applied_the_settings() {
     let shared = Mutex::new(Shared::new());
     let stop = AtomicBool::new(false);
     let attempts = std::sync::atomic::AtomicU32::new(0);
-    std::thread::scope(|s| {
-        s.spawn(|| {
+    let ended = std::thread::scope(|s| {
+        let thread = s.spawn(|| {
             run_loop(&shared, &stop, &service.recording, || {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 ("refused".to_owned(), false)
             });
         });
         std::thread::sleep(Duration::from_millis(400));
+        // The stop of the client's drop: the flag, then the unpark of the thread that waits parked (item 255).
+        let at = Instant::now();
         stop.store(true, Ordering::SeqCst);
+        thread.thread().unpark();
+        thread.join().unwrap();
+        at.elapsed()
     });
     assert_eq!(
         (
@@ -1270,6 +1275,62 @@ fn no_connection_is_made_before_the_host_applied_the_settings() {
         ),
         (0, true)
     );
+    assert!(ended < Duration::from_secs(1), "{ended:?}");
+}
+
+/// Item 255 (P-F03): between two attempts the connection thread waits parked for its back-off, where it woke every
+/// 100 ms: a refused attempt is not repeated before the back-off of one second, and a stop with an unpark (the
+/// client's drop) ends the wait at once.
+#[test]
+fn a_stop_ends_the_wait_between_two_attempts_at_once() {
+    let shared = Mutex::new(Shared::new());
+    let stop = AtomicBool::new(false);
+    let recording = RecordingSwitch::default();
+    let attempts = std::sync::atomic::AtomicU32::new(0);
+    let ended = std::thread::scope(|s| {
+        let thread = s.spawn(|| {
+            run_loop(&shared, &stop, &recording, || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                ("refused".to_owned(), false)
+            });
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let at = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        thread.thread().unpark();
+        thread.join().unwrap();
+        at.elapsed()
+    });
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "one attempt, then the back-off"
+    );
+    assert!(ended < Duration::from_millis(500), "{ended:?}");
+}
+
+/// Item 255 (P-F03): stopping recording while the thread waits for its back-off ends the wait at once (the
+/// switch's hook unparks the thread): the link then names the stopped recording, not the refused attempt.
+#[test]
+fn stopping_recording_ends_the_wait_between_two_attempts() {
+    let shared = Mutex::new(Shared::new());
+    let stop = AtomicBool::new(false);
+    let recording = RecordingSwitch::default();
+    let link = std::thread::scope(|s| {
+        let thread = s.spawn(|| {
+            run_loop(&shared, &stop, &recording, || ("refused".to_owned(), false));
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        recording.set_stopped(true);
+        // Well within the back-off of one second.
+        std::thread::sleep(Duration::from_millis(300));
+        let link = lock(&shared).link.clone();
+        stop.store(true, Ordering::SeqCst);
+        thread.thread().unpark();
+        thread.join().unwrap();
+        link
+    });
+    assert_eq!(link, Link::Down(RECORDING_STOPPED.to_owned()));
 }
 
 /// #88 (plan review §3.1, RS-3): stopping recording ends the broker connection, so the broker sees no subscriber

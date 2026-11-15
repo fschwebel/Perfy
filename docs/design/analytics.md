@@ -749,8 +749,10 @@ before it runs as a service (AGENTS.md §6).
 - **Size.** The rewritten chunks replace their rows (same keys); freed pages go to the free list and the nightly
   incremental vacuum. A relabelled block's chunks take the bytes the live writer gives the same values.
 - **Pacing.** Thread `perfy-relabel` at below-normal priority: it runs behind the live classifier, the writer, the
-  samplers and the pipe threads (above normal). It works in steps of about 50 ms of wall time, each followed by a
-  sleep, so that its busy time stays at most `relabel_worker::BUDGET` = 50 ms per second of wall time [P] (5 % of one
+  samplers and the pipe threads (above normal). Its waits (the sleep after a step, a pause, the ten minutes between
+  two looks at the store when nothing is to relabel) are parked and a stop unparks the thread, so an idle worker
+  does not wake (item 255; it woke every 100 ms to read its stop flag). It works in steps of about 50 ms of wall
+  time, each followed by a sleep, so that its busy time stays at most `relabel_worker::BUDGET` = 50 ms per second of wall time [P] (5 % of one
   logical processor, on top of DEC-81's 15 ms/s), measured on the wall clock, an upper bound of its CPU time; one
   step counts at most `STEP_COUNTED_MAX` = 10 s [P], since a longer one spans a sleep of the PC (BC-2680). Before
   each block and after each step it waits while the live classifier labelled, in the last 70 s, a GAME or VR second

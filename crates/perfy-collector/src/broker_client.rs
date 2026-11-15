@@ -456,22 +456,31 @@ const RECORDING_STOPPED: &str = "recording is stopped in Settings";
 /// follows the backoff, as after a failed check, so the providers never read a frozen `Up` link. While
 /// `recording` is stopped (#88) no attempt is made (the connection in progress ends within 200 ms); once it
 /// restarts, the next attempt follows at once.
+///
+/// Item 255 (P-F03): between two attempts and while recording is stopped the thread waits parked, where it woke
+/// every 100 ms to read `stop` and the switch (ten times a second for good on a PC without the broker). A change
+/// of the switch unparks it (its hook, set here before the first look at the switch), and whoever sets `stop`
+/// from another thread unparks it as well ([`BrokerClient`]'s drop); a park that ends for another reason is taken
+/// up again.
 fn run_loop(
     shared: &Mutex<Shared>,
     stop: &AtomicBool,
     recording: &RecordingSwitch,
     mut attempt: impl FnMut() -> (String, bool),
 ) {
+    let me = std::thread::current();
+    recording.on_change(Box::new(move || me.unpark()));
     let mut backoff = FIRST_BACKOFF;
     let mut paused = false;
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         if recording.stopped() {
             if !paused {
                 lock(shared).clear(RECORDING_STOPPED.to_owned());
                 paused = true;
             }
             backoff = FIRST_BACKOFF;
-            std::thread::sleep(Duration::from_millis(100));
+            // Until the switch changes or the client stops; the time-out is a guard only.
+            std::thread::park_timeout(PAUSED_RECHECK);
             continue;
         }
         paused = false;
@@ -487,18 +496,29 @@ fn run_loop(
         lock(shared).clear(why);
         let (wait, next) = backoff_after(backoff, acked);
         backoff = next;
-        let mut waited = Duration::ZERO;
-        while waited < wait && !stop.load(Ordering::Relaxed) && !recording.stopped() {
-            std::thread::sleep(Duration::from_millis(100));
-            waited += Duration::from_millis(100);
+        let until = std::time::Instant::now().checked_add(wait);
+        while !stop.load(Ordering::Acquire) && !recording.stopped() {
+            let left = until.map_or(Duration::ZERO, |u| {
+                u.saturating_duration_since(std::time::Instant::now())
+            });
+            if left.is_zero() {
+                break;
+            }
+            std::thread::park_timeout(left);
         }
     }
 }
 
+/// How long the connection thread stays parked at most while recording is stopped: a guard, the switch's hook ends
+/// the wait when it changes.
+const PAUSED_RECHECK: Duration = Duration::from_secs(60);
+
 impl Drop for BrokerClient {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
+            // The thread may wait parked between two attempts (item 255).
+            t.thread().unpark();
             let _ = t.join();
         }
     }

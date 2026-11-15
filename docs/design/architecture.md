@@ -447,6 +447,13 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   exposed on a pipe. Under the SCM the service's controls send the same commands to the same host code (§3.1.1).
   `reload` reads `<data-dir>\config.toml` again, as PARAMCHANGE does
   for the service (§4, M3a.9). Power events come from `PowerRegisterSuspendResumeNotification`.
+- The host loop (`host::run_with`, both hosts) waits for a command or for the next thing that is due: the
+  publication of the provider statuses for the pipe (every 500 ms), the store check (5 s), the status line, the end
+  of a timed run, the capture's watch (item 255; it slept 50 ms between two turns). A command (stop, suspend,
+  reload) ends the wait at once. The console host also looks every 250 ms at what it can only poll (Ctrl+C, a
+  replay's end; `Layout::stop_poll`); the service has no such flag and takes two turns a second.
+  The collector's client of the broker (`perfy-broker-client`) waits parked between two connection attempts and
+  while recording is stopped; a change of the recording switch and the client's stop unpark it.
 - Agent supervision in tests: the supervisor takes a launcher; the console host starts the agent with plain
   `CreateProcess` in the same session.
 - Every nextest end-to-end test uses it, with a random pipe name and a temporary data directory. Day-to-day work uses
