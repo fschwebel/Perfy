@@ -205,6 +205,7 @@ fn slot(model: &str, offered: Vec<usize>) -> Slot {
         entity: key(model),
         prev: None,
         offered,
+        pending: None,
     }
 }
 
@@ -245,6 +246,7 @@ fn ata_wear_is_described_only_for_drives_that_offer_it() {
             slot("Example Odd", unknown_class_with_page_7),
         ],
         changed: false,
+        access: Access::os(Protocol::Ata),
     };
     let wear = "disk.wear".to_owned();
     assert!(!metric_names(&provider, "Example HDD").contains(&wear));
@@ -318,6 +320,7 @@ fn local_indexes_follow_each_drives_own_series() {
             slot("Example Gaps", vec![1, 3, 5]),
         ],
         changed: false,
+        access: Access::os(Protocol::Ata),
     };
     let values = |tag: f64| -> Vec<Out> {
         (0..6)
@@ -384,6 +387,287 @@ fn the_health_cadences_are_the_ones_the_window_waits_for() {
             p.source()
         );
     }
+}
+
+// --- the power state and the deadline of a health read (S-F08) ----------------------------------------------
+
+#[test]
+fn a_device_that_windows_powered_down_is_not_queried() {
+    for protocol in [Protocol::Nvme, Protocol::Ata] {
+        let queried = std::cell::Cell::new(false);
+        let got = reading(
+            protocol,
+            Ok(false),
+            || {
+                queried.set(true);
+                Ok(health())
+            },
+            || {
+                queried.set(true);
+                (None, None)
+            },
+        );
+        assert!(matches!(got, Reading::SpunDown), "{protocol:?}");
+        assert!(!queried.get(), "{protocol:?}: no device command");
+    }
+}
+
+#[test]
+fn a_power_state_that_cannot_be_read_does_not_stop_the_query() {
+    let unknown = Err(perfy_win::Error::Timeout {
+        api: "GetDevicePowerState",
+    });
+    let got = reading(Protocol::Nvme, unknown, || Ok(health()), || (None, None));
+    assert!(matches!(got, Reading::Nvme(Ok(_))));
+}
+
+/// What a scripted disk does when it is read.
+#[derive(Clone, Copy)]
+enum Disk {
+    /// Answers with a health log whose data units written are the count of reads so far times 1 000.
+    Answers,
+    /// Does not answer until the script is released.
+    Hangs,
+    /// The read panics.
+    Panics,
+    /// Powered down on its second read, answering on the others.
+    PoweredDownOnce,
+}
+
+/// NVMe disks 0, 1, ... of a script, the reads started per disk, and the release of the reads that hang.
+struct Script {
+    access: Access,
+    started: Arc<Vec<std::sync::atomic::AtomicUsize>>,
+    release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl Script {
+    fn new(disks: &[Disk], deadline: Duration, budget: Duration) -> Script {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let found: Vec<Found> = (0..disks.len())
+            .map(|i| Found {
+                number: i as u32,
+                entity: key(&format!("Example NVMe {i}")),
+                protocol: Protocol::Nvme,
+            })
+            .collect();
+        let started: Arc<Vec<AtomicUsize>> =
+            Arc::new(disks.iter().map(|_| AtomicUsize::new(0)).collect());
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let (disks, counts, gate) = (disks.to_vec(), Arc::clone(&started), Arc::clone(&release));
+        let read = move |_: Protocol, number: u32| {
+            let i = number as usize;
+            let n = counts[i].fetch_add(1, Ordering::SeqCst) + 1;
+            let answer = || {
+                Ok(Reading::Nvme(Ok(NvmeHealth {
+                    data_units_written: n as u64 * 1_000,
+                    ..health()
+                })))
+            };
+            match disks[i] {
+                Disk::Answers => answer(),
+                Disk::Hangs => {
+                    let (released, changed) = &*gate;
+                    let mut open = released.lock().unwrap();
+                    while !*open {
+                        open = changed.wait(open).unwrap();
+                    }
+                    answer()
+                }
+                Disk::Panics => panic!("injected fault: disk read"),
+                Disk::PoweredDownOnce if n == 2 => Ok(Reading::SpunDown),
+                Disk::PoweredDownOnce => answer(),
+            }
+        };
+        Script {
+            access: Access {
+                enumerate: Arc::new(move || found.clone()),
+                read: Arc::new(read),
+                solid_state: Arc::new(|_| Some(true)),
+                deadline,
+                budget,
+            },
+            started,
+            release,
+        }
+    }
+
+    fn provider(&self) -> DiskHealth {
+        DiskHealth::with_access(Protocol::Nvme, self.access.clone()).expect("a disk answers")
+    }
+
+    fn started(&self, disk: usize) -> usize {
+        self.started[disk].load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Lets the reads that hang return.
+    fn release(&self) {
+        *self.release.0.lock().unwrap() = true;
+        self.release.1.notify_all();
+    }
+}
+
+impl Drop for Script {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// One tick of `provider`: per disk, the entries of its series as (value, flags), in series order.
+fn tick(provider: &mut DiskHealth) -> Vec<Vec<(Option<f64>, SampleFlags)>> {
+    let mut out = FrameWriter::new();
+    provider.sample(&ctx(), &mut out).unwrap();
+    let mut entries: Vec<_> = out.entries().to_vec();
+    entries.sort_by_key(|e| e.0);
+    let mut per_disk = Vec::new();
+    let mut rest = entries.as_slice();
+    for d in &provider.disks {
+        let (mine, others) = rest.split_at(d.offered.len());
+        per_disk.push(mine.iter().map(|&(_, v, f)| (v, f)).collect());
+        rest = others;
+    }
+    per_disk
+}
+
+const SHORT: Duration = Duration::from_millis(100);
+const LONG: Duration = Duration::from_secs(30);
+/// Position of `disk.written` among the NVMe series.
+const WRITTEN: usize = 6;
+
+fn all_source_errors(entries: &[(Option<f64>, SampleFlags)]) -> bool {
+    !entries.is_empty()
+        && entries
+            .iter()
+            .all(|e| *e == (None, SampleFlags::SOURCE_ERROR))
+}
+
+/// Fault battery, "hang": a drive that does not answer is left at the deadline, its series are source errors,
+/// and the other disk is read on every tick.
+#[test]
+fn a_disk_that_does_not_answer_is_left_at_its_deadline_and_the_other_is_read() {
+    let script = Script::new(&[Disk::Hangs, Disk::Answers], SHORT, LONG);
+    let start = Instant::now();
+    let mut provider = script.provider();
+    let got = tick(&mut provider);
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "not held: {:?}",
+        start.elapsed()
+    );
+    assert!(all_source_errors(&got[0]), "{:?}", got[0]);
+    assert_eq!(
+        got[1][0],
+        (Some(316.0 - 273.0), SampleFlags::NONE),
+        "the other disk's temperature"
+    );
+}
+
+#[test]
+fn no_other_read_of_a_disk_is_started_while_one_is_out() {
+    let script = Script::new(&[Disk::Hangs, Disk::Answers], SHORT, LONG);
+    let mut provider = script.provider();
+    for _ in 0..3 {
+        tick(&mut provider);
+    }
+    assert_eq!(
+        script.started(0),
+        1,
+        "one query of the hung disk, at the start"
+    );
+    assert_eq!(
+        script.started(1),
+        4,
+        "the other disk at the start and on each tick"
+    );
+}
+
+#[test]
+fn the_reads_of_a_disk_go_on_once_its_query_has_returned() {
+    let script = Script::new(&[Disk::Hangs, Disk::Answers], SHORT, LONG);
+    let mut provider = script.provider();
+    assert!(all_source_errors(&tick(&mut provider)[0]));
+    script.release();
+    // The query that was out returns; the tick that finds it returned reads the disk again.
+    let start = Instant::now();
+    let read_again = loop {
+        let got = tick(&mut provider);
+        if !all_source_errors(&got[0]) {
+            break got;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the query never returned"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(read_again[0][0], (Some(316.0 - 273.0), SampleFlags::NONE));
+    assert_eq!(
+        script.started(0),
+        2,
+        "the query that was out, then one new read"
+    );
+}
+
+/// Fault battery, "panic": a read that panics is a source error of its disk; the other disk is read.
+#[test]
+fn a_read_that_panics_is_a_source_error_of_its_disk_only() {
+    let script = Script::new(&[Disk::Panics, Disk::Answers], LONG, LONG);
+    let mut provider = script.provider();
+    let got = tick(&mut provider);
+    assert!(all_source_errors(&got[0]), "{:?}", got[0]);
+    assert_eq!(got[1][0].1, SampleFlags::NONE);
+}
+
+#[test]
+fn nothing_is_started_once_the_budget_of_a_tick_is_used_up() {
+    // Three drives that do not answer and a budget that the first one uses up.
+    let script = Script::new(
+        &[Disk::Answers, Disk::Hangs, Disk::Hangs, Disk::Hangs],
+        SHORT,
+        SHORT,
+    );
+    let _provider = script.provider();
+    assert_eq!(
+        (script.started(1), script.started(2), script.started(3)),
+        (1, 0, 0)
+    );
+}
+
+#[test]
+fn a_powered_down_tick_keeps_the_counters_of_the_read_before_it() {
+    // A drive with 500 units written at its last read. Reads: 1 000 units, powered down, 3 000 units.
+    let script = Script::new(&[Disk::PoweredDownOnce], LONG, LONG);
+    let mut provider = DiskHealth {
+        protocol: Protocol::Nvme,
+        disks: vec![Slot {
+            entity: key("Example NVMe 0"),
+            prev: Some(NvmeCounters {
+                data_units_written: 500,
+                thermal_seconds: [10, 20],
+            }),
+            offered: (0..NVME_METRICS.len()).collect(),
+            pending: None,
+        }],
+        changed: false,
+        access: script.access.clone(),
+    };
+    let first = tick(&mut provider);
+    assert_eq!(
+        first[0][WRITTEN],
+        (Some(500.0 * 512_000.0), SampleFlags::NONE)
+    );
+    let down = tick(&mut provider);
+    assert!(
+        down[0].iter().all(|e| *e == (None, SampleFlags::NONE)),
+        "not queried, no value and no flag: {:?}",
+        down[0]
+    );
+    let up = tick(&mut provider);
+    assert_eq!(
+        up[0][WRITTEN],
+        (Some(2_000.0 * 512_000.0), SampleFlags::NONE),
+        "from the 1 000 units before the powered-down tick to 3 000"
+    );
 }
 
 // --- os and hw tests -----------------------------------------------------------------------------------

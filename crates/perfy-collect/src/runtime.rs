@@ -207,6 +207,12 @@ pub struct RuntimeConfig {
     /// ticks missed meanwhile are counted as skipped once the sink takes frames again. At 12 reports per second
     /// this is more than 5 minutes of reports, some tens of MB at most.
     pub lane_queue: usize,
+    /// A burst of `DeviceChange` events reaches the lanes as one event, this long after its last one (S-F08:
+    /// Windows notifies once per device interface, and each `DeviceChange` makes the providers enumerate their
+    /// devices again and read the ones that arrived). 0: every `DeviceChange` is queued at once.
+    pub device_settle_us: i64,
+    /// A burst that keeps going is handed over this long after its first `DeviceChange` at the latest.
+    pub device_settle_max_us: i64,
     /// How long `stop()` waits for the lanes to finish their current call before abandoning them.
     pub stop_timeout: Duration,
     /// After a Suspend, a Resume is assumed when none arrived within this much awake time.
@@ -242,6 +248,8 @@ impl Default for RuntimeConfig {
             poll: Duration::from_millis(20),
             idle_wait: Duration::from_secs(2),
             lane_queue: 4096,
+            device_settle_us: 2_000_000,
+            device_settle_max_us: 10_000_000,
             stop_timeout: Duration::from_secs(2),
             suspend_timeout_us: 60_000_000,
         }
@@ -360,17 +368,80 @@ struct EventLog {
     hold_queued: AtomicBool,
     /// The supervisor's queue, for [`EventLog::wake_supervisor`].
     waker: SyncSender<Msg>,
+    /// The device changes sent and not yet handed to the lanes ([`DeviceBurst`]).
+    device: Mutex<Option<DeviceBurst>>,
+    /// Dates the device changes.
+    clock: Arc<dyn Clock>,
+    /// `RuntimeConfig::device_settle_us` and `device_settle_max_us`.
+    device_settle_us: (i64, i64),
+}
+
+/// A burst of device changes: the monotonic times of its first and of its last notification. Windows sends one
+/// notification per device interface, several for one device and many for a dock or a driver update; the
+/// providers answer each `DeviceChange` with a new enumeration of their devices and a first read of the ones
+/// that arrived. The burst is handed to the lanes as one `DeviceChange`, `device_settle_us` after its last
+/// notification and at most `device_settle_max_us` after its first (S-F08 of the audit of 2026-11-15: a newly
+/// arrived disk was read at once, and once per notification).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeviceBurst {
+    first: QpcInstant,
+    last: QpcInstant,
+}
+
+impl DeviceBurst {
+    /// Microseconds from `now` until the burst is handed over (zero or less: now).
+    fn left_us(self, now: QpcInstant, frequency: u64, (settle_us, max_us): (i64, i64)) -> i64 {
+        let quiet = settle_us.saturating_sub(qpc_micros_between(self.last, now, frequency));
+        let whole = max_us.saturating_sub(qpc_micros_between(self.first, now, frequency));
+        quiet.min(whole)
+    }
 }
 
 impl EventLog {
-    fn new(waker: SyncSender<Msg>) -> EventLog {
+    fn new(waker: SyncSender<Msg>, clock: Arc<dyn Clock>, config: &RuntimeConfig) -> EventLog {
         EventLog {
             events: Mutex::default(),
             handled: Mutex::default(),
             cv: Condvar::new(),
             hold_queued: AtomicBool::new(false),
             waker,
+            device: Mutex::new(None),
+            clock,
+            device_settle_us: (config.device_settle_us, config.device_settle_max_us),
         }
+    }
+
+    /// Notes a device change for the burst in progress; false when device changes are not coalesced (a settle
+    /// time of zero), and the caller queues the event as any other.
+    fn note_device_change(&self) -> bool {
+        if self.device_settle_us.0 <= 0 {
+            return false;
+        }
+        let now = self.clock.now_qpc();
+        let mut burst = lock(&self.device);
+        *burst = Some(DeviceBurst {
+            first: burst.map_or(now, |b| b.first),
+            last: now,
+        });
+        true
+    }
+
+    /// Microseconds from `now` until the burst in progress is handed over, if there is one.
+    fn device_change_left_us(&self, now: QpcInstant) -> Option<i64> {
+        let burst = (*lock(&self.device))?;
+        Some(burst.left_us(now, self.clock.qpc_frequency(), self.device_settle_us))
+    }
+
+    /// Ends the burst in progress when its time has come; true then: the caller queues one `DeviceChange`.
+    fn take_device_change(&self, now: QpcInstant) -> bool {
+        let mut burst = lock(&self.device);
+        let due = burst.is_some_and(|b| {
+            b.left_us(now, self.clock.qpc_frequency(), self.device_settle_us) <= 0
+        });
+        if due {
+            *burst = None;
+        }
+        due
     }
 
     /// Ends the supervisor's sleep (item 255: it waits for a lane message or its next deadline, and no longer
@@ -407,14 +478,15 @@ pub struct RuntimeEvents {
 }
 
 impl RuntimeEvents {
-    /// Queues `event` and wakes the lanes; it reaches every live provider before its lane's next tick.
+    /// Queues `event` and wakes the lanes; it reaches every live provider before its lane's next tick. A
+    /// `DeviceChange` is queued once per burst of them, after the settle time ([`DeviceBurst`]).
     pub fn send(&self, event: RuntimeEvent) {
         self.push(event);
     }
 
     /// Queues `event` and waits until the supervisor has handled it (for `Suspend` and `Hold`: the pending
     /// frames are in the sink and the sink has flushed). Returns false on timeout or when the runtime has
-    /// stopped.
+    /// stopped. For a `DeviceChange` that is coalesced it waits for the events queued before it only.
     pub fn send_and_wait(&self, event: RuntimeEvent, timeout: Duration) -> bool {
         let n = self.push(event);
         let guard = lock(&self.log.handled);
@@ -427,6 +499,11 @@ impl RuntimeEvents {
     }
 
     fn push(&self, event: RuntimeEvent) -> usize {
+        if event == RuntimeEvent::DeviceChange && self.log.note_device_change() {
+            // The supervisor queues it when the burst has settled; it sleeps until then.
+            self.log.wake_supervisor();
+            return lock(&self.log.events).len();
+        }
         let n = {
             let mut all = lock(&self.log.events);
             all.push(event);
@@ -1197,6 +1274,9 @@ impl<S: FrameSink> Supervisor<S> {
         if let Some(deadline) = self.asm.next_deadline() {
             left_us = left_us.min(deadline.micros_since(now_utc));
         }
+        if let Some(left) = env.events.device_change_left_us(now_qpc) {
+            left_us = left_us.min(left);
+        }
         if self.suspended.is_some() {
             // No hang is judged and no lane restarted while suspended (`run`).
             if !self.assumed_resume {
@@ -1425,6 +1505,11 @@ impl<S: FrameSink> Supervisor<S> {
                 lock(&log.events).push(RuntimeEvent::Resume);
                 self.factory.env.ticker.wake();
             }
+        }
+        // A burst of device changes that has settled becomes one event for the lanes.
+        if log.take_device_change(now_qpc) {
+            lock(&log.events).push(RuntimeEvent::DeviceChange);
+            self.factory.env.ticker.wake();
         }
         let mut end = self.cursor;
         let events = log.since(&mut end);
@@ -1988,7 +2073,7 @@ fn start_inner<S: FrameSink + 'static>(
         .iter()
         .map(|p| p.descs.clone())
         .collect();
-    let log = Arc::new(EventLog::new(tx.clone()));
+    let log = Arc::new(EventLog::new(tx.clone(), Arc::clone(&clock), &config));
     let env = LaneEnv {
         clock,
         ticker: Arc::clone(&ticker),
@@ -2347,7 +2432,24 @@ mod tests {
             )
         }
 
+        /// Starts with `config`, except that a `DeviceChange` is queued at once (a settle time of zero): the
+        /// tests of what the lanes do with the event send one and expect it at the next tick.
+        /// [`Harness::start_exact`] keeps the configuration's settle time.
         fn start_options(
+            providers: Vec<Box<dyn Provider>>,
+            ticker: Arc<ManualTicker>,
+            config: RuntimeConfig,
+            refuse_registration: bool,
+            options: RuntimeOptions,
+        ) -> Harness {
+            let config = RuntimeConfig {
+                device_settle_us: 0,
+                ..config
+            };
+            Harness::start_exact(providers, ticker, config, refuse_registration, options)
+        }
+
+        fn start_exact(
             providers: Vec<Box<dyn Provider>>,
             ticker: Arc<ManualTicker>,
             config: RuntimeConfig,

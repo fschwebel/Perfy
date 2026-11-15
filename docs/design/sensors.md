@@ -738,6 +738,20 @@ definition; a threshold needs load measurements)*.
     lists page 7, so a hard disk has no wear series, LV-01, BC-2870; a source error when the statistics read
     fails); skipped while `GetDevicePowerState`
     reports the disk off (invalid, no flag);
+  - power state (item 265, S-F08): a device that `GetDevicePowerState` reports powered down is not queried,
+    whatever its protocol, since a health query is a device command that would bring a hard disk Windows spun
+    down, or an NVMe drive in a low-power device state, back up. Its series are invalid without a flag for that
+    tick and its counters of the read before stay, so the first read after it gives the deltas over the time in
+    between. A power state that cannot be read does not stop the query. The periods are unchanged;
+  - deadline (item 265, S-F08): each health read runs on a thread of its own (`perfy-disk-query`) and is waited
+    for until a deadline: NVMe 5 s (a read takes 0.3 to 0.7 ms), ATA 20 s (about 120 ms on a spinning disk,
+    several seconds on one that its own timer spun down), and 40 s for all the reads of one tick, below the 60 s
+    after which the runtime judges a slow lane's call as hung. A read still out at its deadline is asked to be
+    given up (`perfy_win::device::cancel_synchronous_io`, `CancelSynchronousIo`) and, when it has not returned
+    250 ms later, left to its thread: the disk's series are source errors, the other disks are read, and no other
+    read of that disk is started until the one that is out returns (it is asked again to give up at each tick), so
+    a drive that does not answer holds one thread and never the lane. A read that panics is an error of its disk.
+    The enumeration of the disks (an open and a descriptor query per disk number) has no deadline *(open)*;
   - a series is described per drive, from what one read of the drive offered when it was found (BC-2870): an ATA
     drive whose SMART data lacks an attribute, or that gives no temperature in statistics page 5 or SMART 194, and an
     NVMe drive whose composite temperature is 0 K, have no such series; a failed read or a spun-down drive offers
@@ -1671,6 +1685,14 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
     (M2a.17): `perfy_win::devnotify::DeviceInterfaceNotification` (`CM_Register_Notification`, no window,
     non-elevated) for the display-adapter, disk and network interface classes sends `DeviceChange` on every
     arrival and removal; the lanes re-describe once per wake-up however many changes are queued.
+    One event per burst (item 265, S-F08): Windows notifies once per device interface, several times for one
+    device and many times for a dock or a driver update, and each `DeviceChange` made every provider enumerate
+    its devices again and read a disk that arrived, at once. `RuntimeEvents::send(DeviceChange)` now notes the
+    notification in a burst (its first and last time on the monotonic clock), and the supervisor queues one
+    `DeviceChange` for the lanes 2 s after the burst's last notification and at most 10 s after its first
+    (`RuntimeConfig::device_settle_us`, `device_settle_max_us`; 0 queues each at once). It sleeps until the burst
+    is due. A burst that ends while the runtime is held or suspended is queued like any other event and handled
+    by the lanes' gate. `send_and_wait(DeviceChange)` waits for the events queued before it only.
   - Live ring (M3a.4): the console host's sink feeds it after the writer's queue when `--pipe` is given
     ([ipc.md](ipc.md) §6.5).
   - Not yet done: the SCM source (the console host's sink flushes and registers through the writer thread since

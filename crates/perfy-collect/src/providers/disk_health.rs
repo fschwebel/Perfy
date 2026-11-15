@@ -15,8 +15,14 @@
 //! - Bytes written and thermal-throttle time are deltas per tick of the drive's cumulative counters: the first
 //!   sample after start, resume or a failed read is invalid with RESET (BC-02), a decrease is a counter reset
 //!   (RESET, BC-05).
-//! - A SATA disk that `GetDevicePowerState` reports spun down is not queried (the queries are device commands);
-//!   its series are invalid without a flag for that tick.
+//! - A disk that `GetDevicePowerState` reports powered down is not queried, whatever its protocol (the queries
+//!   are device commands, which would bring a spun-down hard disk or an NVMe drive in a low-power device state
+//!   back up); its series are invalid without a flag for that tick, and its counters of the read before stay.
+//! - Deadline (S-F08 of the audit of 2026-11-15): each health read runs on a thread of its own and is waited
+//!   for until a deadline (NVMe 5 s, ATA 20 s; 40 s for all reads of one tick). A read still out then is asked
+//!   to be given up (`CancelSynchronousIo`) and, when it does not return, left to its thread: the disk's series
+//!   are source errors, the other disks are read, and no other read of that disk is started until it returns,
+//!   so a drive that does not answer holds one thread and never the lane. The periods are unchanged.
 
 #![deny(
     clippy::indexing_slicing,
@@ -32,6 +38,10 @@ use perfy_model::identity::{EntityKey, SeriesDesc};
 use perfy_model::metrics;
 use perfy_model::status::ReasonCode;
 use perfy_win::storage::{self, AtaStatistics, NvmeHealth, PredictFailure};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Source of the NVMe health log series.
 pub const NVME_SOURCE: &str = "nvme";
@@ -339,6 +349,136 @@ struct Slot {
     /// Positions in the protocol's metric list that this drive offers and that are therefore described
     /// (LV-01, BC-2870): a series is described per device capability, not per protocol.
     offered: Vec<usize>,
+    /// A health query of this disk that did not return within its deadline: no other is started while it is
+    /// still out.
+    pending: Option<Pending>,
+}
+
+/// A health query that is still out, on a thread of its own.
+struct Pending {
+    result: Receiver<Result<Reading, perfy_win::Error>>,
+    thread: JoinHandle<()>,
+}
+
+impl Pending {
+    /// Whether the query has returned (its data is then old and dropped). While it is out, Windows is asked
+    /// again to give it up: a request made before the command reached the device stack cancels nothing.
+    fn returned(&self) -> bool {
+        match self.result.try_recv() {
+            Err(TryRecvError::Empty) => {
+                perfy_win::device::cancel_synchronous_io(&self.thread);
+                false
+            }
+            Ok(_) | Err(TryRecvError::Disconnected) => true,
+        }
+    }
+}
+
+/// How the provider reaches the disks: the OS in production, a script in the tests; and how long it waits.
+#[derive(Clone)]
+struct Access {
+    /// The disks with a health protocol.
+    enumerate: Arc<dyn Fn() -> Vec<Found> + Send + Sync>,
+    /// One health read of the disk with this number: blocking device commands.
+    read: Arc<dyn Fn(Protocol, u32) -> Result<Reading, perfy_win::Error> + Send + Sync>,
+    /// Whether the disk with this number has no seek penalty.
+    solid_state: Arc<dyn Fn(u32) -> Option<bool> + Send + Sync>,
+    /// How long one read may take before the provider goes on without it.
+    deadline: Duration,
+    /// How long all the reads of one tick may take together.
+    budget: Duration,
+}
+
+/// The grace a query gets to return after Windows was asked to give it up.
+const CANCEL_GRACE: Duration = Duration::from_millis(250);
+
+impl Access {
+    /// The OS, with the deadlines of `protocol` (S-F08 of the audit of 2026-11-15: a device query had no
+    /// time-out, so a failing drive held the lane until the storage stack gave up).
+    ///
+    /// - NVMe: a health log read takes 0.3 to 0.7 ms; 5 s is far above any healthy read.
+    /// - ATA: the two reads take about 120 ms on a spinning disk and several seconds on one that its own timer
+    ///   spun down (it spins up for them); 20 s covers a spin-up.
+    /// - Per tick: 40 s, below the 60 s after which the runtime judges a slow lane's call as hung, so that a
+    ///   second and a third disk that do not answer are not waited for in the same tick.
+    fn os(protocol: Protocol) -> Access {
+        Access {
+            enumerate: Arc::new(enumerate),
+            read: Arc::new(read),
+            solid_state: Arc::new(solid_state),
+            deadline: match protocol {
+                Protocol::Nvme => Duration::from_secs(5),
+                Protocol::Ata => Duration::from_secs(20),
+            },
+            budget: Duration::from_secs(40),
+        }
+    }
+
+    /// One read of disk `number` within what is left of the budget of a tick whose reads began at `started`: the
+    /// reading, or a time-out error with the query that is still out, if one is. Nothing is started once the
+    /// budget is used up.
+    fn read_within(
+        &self,
+        protocol: Protocol,
+        number: u32,
+        started: Instant,
+    ) -> (Result<Reading, perfy_win::Error>, Option<Pending>) {
+        const LATE: perfy_win::Error = perfy_win::Error::Timeout {
+            api: "disk health query",
+        };
+        let left = self.budget.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return (Err(LATE), None);
+        }
+        match self.timed_read(protocol, number, self.deadline.min(left)) {
+            Timed::Done(reading) => (reading, None),
+            Timed::Late(pending) => (Err(LATE), Some(pending)),
+        }
+    }
+
+    /// One health read of disk `number` on a thread of its own, waited for until `deadline`. A read that is
+    /// still out then is asked to be given up (`CancelSynchronousIo`) and gets [`CANCEL_GRACE`] to return;
+    /// after that it is left to the thread ([`Timed::Late`]), which ends when the storage stack returns. A
+    /// read that panics, or a thread that cannot be started, is an error of this disk.
+    fn timed_read(&self, protocol: Protocol, number: u32, deadline: Duration) -> Timed {
+        const FAILED: perfy_win::Error = perfy_win::Error::Malformed {
+            api: "disk health query",
+            what: "the query ended without a result",
+        };
+        let (tx, result) = mpsc::sync_channel(1);
+        let read = Arc::clone(&self.read);
+        let spawned = std::thread::Builder::new()
+            .name("perfy-disk-query".to_owned())
+            .spawn(move || {
+                let _ = tx.send(read(protocol, number));
+            });
+        let Ok(thread) = spawned else {
+            return Timed::Done(Err(FAILED));
+        };
+        match result.recv_timeout(deadline) {
+            Ok(reading) => Timed::Done(reading),
+            Err(RecvTimeoutError::Disconnected) => Timed::Done(Err(FAILED)),
+            Err(RecvTimeoutError::Timeout) => {
+                perfy_win::device::cancel_synchronous_io(&thread);
+                match result.recv_timeout(CANCEL_GRACE) {
+                    // What a read that was given up returns is not a reading of this tick.
+                    Ok(_) | Err(RecvTimeoutError::Disconnected) => {
+                        Timed::Done(Err(perfy_win::Error::Timeout {
+                            api: "disk health query",
+                        }))
+                    }
+                    Err(RecvTimeoutError::Timeout) => Timed::Late(Pending { result, thread }),
+                }
+            }
+        }
+    }
+}
+
+/// What [`Access::timed_read`] gave.
+enum Timed {
+    Done(Result<Reading, perfy_win::Error>),
+    /// The read did not return: it is still out on its thread.
+    Late(Pending),
 }
 
 /// Health series of every disk of one protocol.
@@ -347,33 +487,51 @@ pub struct DiskHealth {
     disks: Vec<Slot>,
     /// The set was rebuilt after a tick found a disk not described (BC-460).
     changed: bool,
+    access: Access,
 }
 
 /// What one read of a disk gave.
+#[derive(Debug)]
 enum Reading {
     Nvme(Result<NvmeHealth, perfy_win::Error>),
     Ata {
         stats: Option<AtaStatistics>,
         smart: Option<PredictFailure>,
     },
+    /// Windows reports the device powered down: it was not queried.
     SpunDown,
 }
 
 fn read(protocol: Protocol, number: u32) -> Result<Reading, perfy_win::Error> {
     let disk = storage::Disk::open(number)?;
-    Ok(match protocol {
-        Protocol::Nvme => Reading::Nvme(disk.nvme_health()),
+    Ok(reading(
+        protocol,
+        disk.powered_on(),
+        || disk.nvme_health(),
+        || (disk.ata_statistics().ok(), disk.predict_failure().ok()),
+    ))
+}
+
+/// The reading of a disk whose power state is `powered` (`GetDevicePowerState`). A device that Windows reports
+/// powered down is not queried, whatever its protocol: a health query is a device command, which would bring a
+/// hard disk Windows spun down, or an NVMe drive in a low-power device state, back up (S-F08). A power state
+/// that cannot be read does not stop the query.
+fn reading(
+    protocol: Protocol,
+    powered: Result<bool, perfy_win::Error>,
+    nvme: impl FnOnce() -> Result<NvmeHealth, perfy_win::Error>,
+    ata: impl FnOnce() -> (Option<AtaStatistics>, Option<PredictFailure>),
+) -> Reading {
+    if powered == Ok(false) {
+        return Reading::SpunDown;
+    }
+    match protocol {
+        Protocol::Nvme => Reading::Nvme(nvme()),
         Protocol::Ata => {
-            if disk.powered_on() == Ok(false) {
-                Reading::SpunDown
-            } else {
-                Reading::Ata {
-                    stats: disk.ata_statistics().ok(),
-                    smart: disk.predict_failure().ok(),
-                }
-            }
+            let (stats, smart) = ata();
+            Reading::Ata { stats, smart }
         }
-    })
+    }
 }
 
 /// Whether the disk has no seek penalty (a solid-state drive); `None` when that cannot be read. Asked once for a
@@ -383,8 +541,13 @@ fn solid_state(number: u32) -> Option<bool> {
     disk.seek_penalty().ok().map(|penalty| !penalty)
 }
 
-/// The series positions the disk `found` offers, from one read of it (`None`: the read failed).
-fn offered_by(found: &Found, reading: Option<&Reading>) -> Vec<usize> {
+/// The series positions the disk `found` offers, from one read of it (`None`: the read failed); `solid_state`
+/// is asked for an ATA disk only.
+fn offered_by(
+    found: &Found,
+    reading: Option<&Reading>,
+    solid_state: &dyn Fn(u32) -> Option<bool>,
+) -> Vec<usize> {
     match found.protocol {
         Protocol::Nvme => match reading {
             Some(Reading::Nvme(Ok(h))) => nvme_offered(Some(h)),
@@ -407,7 +570,11 @@ impl DiskHealth {
     /// error's reason when no disk of that protocol answers its health query (BC-21: never a provider that
     /// only writes errors).
     pub fn new(protocol: Protocol) -> Result<DiskHealth, ProviderError> {
-        let found: Vec<Found> = enumerate()
+        DiskHealth::with_access(protocol, Access::os(protocol))
+    }
+
+    fn with_access(protocol: Protocol, access: Access) -> Result<DiskHealth, ProviderError> {
+        let found: Vec<Found> = (access.enumerate)()
             .into_iter()
             .filter(|f| f.protocol == protocol)
             .collect();
@@ -420,8 +587,9 @@ impl DiskHealth {
         let mut last_error = None;
         let mut answering = false;
         let mut disks = Vec::with_capacity(found.len());
+        let started = Instant::now();
         for f in found {
-            let reading = read(protocol, f.number);
+            let (reading, pending) = access.read_within(protocol, f.number, started);
             match &reading {
                 Ok(Reading::Nvme(Ok(_)) | Reading::SpunDown) => answering = true,
                 Ok(Reading::Ata { stats, smart }) if stats.is_some() || smart.is_some() => {
@@ -430,11 +598,12 @@ impl DiskHealth {
                 Ok(Reading::Nvme(Err(e))) | Err(e) => last_error = Some(e.clone()),
                 Ok(Reading::Ata { .. }) => {}
             }
-            let offered = offered_by(&f, reading.as_ref().ok());
+            let offered = offered_by(&f, reading.as_ref().ok(), &*access.solid_state);
             disks.push(Slot {
                 entity: f.entity,
                 prev: None,
                 offered,
+                pending,
             });
         }
         if !answering {
@@ -450,26 +619,36 @@ impl DiskHealth {
             protocol,
             disks,
             changed: false,
+            access,
         })
     }
 
-    /// Replaces the described disks with `found` (of this protocol, non-empty), keeping the previous read and the
-    /// offered series of those that stay; a disk that arrives is read once to learn what it offers.
+    /// Replaces the described disks with `found` (of this protocol, non-empty), keeping the previous read, the
+    /// offered series and a query still out of those that stay; a disk that arrives is read once to learn what
+    /// it offers.
     fn rebuild(&mut self, found: Vec<Found>) {
         let mut disks: Vec<Slot> = Vec::with_capacity(found.len());
+        let mut old = std::mem::take(&mut self.disks);
+        let started = Instant::now();
         for f in found {
-            let kept = self.disks.iter().find(|d| d.entity == f.entity);
-            let (prev, offered) = match kept {
-                Some(d) => (d.prev, d.offered.clone()),
+            let kept = old
+                .iter()
+                .position(|d| d.entity == f.entity)
+                .map(|i| old.swap_remove(i));
+            let (prev, offered, pending) = match kept {
+                Some(d) => (d.prev, d.offered, d.pending),
                 None => {
-                    let reading = read(self.protocol, f.number);
-                    (None, offered_by(&f, reading.as_ref().ok()))
+                    let (reading, pending) =
+                        self.access.read_within(self.protocol, f.number, started);
+                    let offered = offered_by(&f, reading.as_ref().ok(), &*self.access.solid_state);
+                    (None, offered, pending)
                 }
             };
             disks.push(Slot {
                 entity: f.entity,
                 prev,
                 offered,
+                pending,
             });
         }
         self.disks = disks;
@@ -529,20 +708,39 @@ impl Provider for DiskHealth {
     }
 
     fn sample(&mut self, _ctx: &TickCtx, out: &mut FrameWriter) -> Result<(), ProviderError> {
-        let found = enumerate();
+        let access = self.access.clone();
+        let found = (access.enumerate)();
         let n = self.protocol.metrics().len();
         let mut base = 0;
+        let started = Instant::now();
         for i in 0..self.disks.len() {
-            let Some(slot) = self.disks.get(i) else {
+            let Some(slot) = self.disks.get_mut(i) else {
                 continue;
             };
+            // A query of an earlier tick that is still out: no other is started for this disk, so a drive that
+            // does not answer holds one thread, never one more per tick.
+            let still_out = slot.pending.as_ref().is_some_and(|p| !p.returned());
+            if !still_out {
+                slot.pending = None;
+            }
             let number = found
                 .iter()
                 .find(|f| f.entity == slot.entity && f.protocol == self.protocol)
                 .map(|f| f.number);
-            let reading = number.map(|n| read(self.protocol, n));
+            let reading = match number {
+                Some(_) if still_out => Some(Err(perfy_win::Error::Timeout {
+                    api: "disk health query",
+                })),
+                Some(number) => {
+                    let (reading, pending) = access.read_within(self.protocol, number, started);
+                    slot.pending = pending;
+                    Some(reading)
+                }
+                None => None,
+            };
             let (values, prev): (Vec<Out>, Option<NvmeCounters>) = match reading {
-                // Absent (removed or renumbered away) or not openable: nothing read this tick.
+                // Absent (removed or renumbered away), not openable or not answering in time: nothing read
+                // this tick.
                 None | Some(Err(_)) => (vec![Out::Invalid(SampleFlags::SOURCE_ERROR); n], None),
                 Some(Ok(Reading::Nvme(Ok(h)))) => (
                     nvme_values(&h, slot.prev.as_ref()).to_vec(),
@@ -554,12 +752,14 @@ impl Provider for DiskHealth {
                 Some(Ok(Reading::Ata { stats, smart })) => {
                     (ata_values(stats.as_ref(), smart.as_ref()).to_vec(), None)
                 }
-                Some(Ok(Reading::SpunDown)) => (vec![Out::Invalid(SampleFlags::NONE); n], None),
+                // Not queried: the counters of the read before stay, so the first read after the drive is
+                // powered again gives the deltas over the time in between.
+                Some(Ok(Reading::SpunDown)) => {
+                    (vec![Out::Invalid(SampleFlags::NONE); n], slot.prev)
+                }
             };
+            slot.prev = prev;
             base = self.write(out, i, base, &values);
-            if let Some(slot) = self.disks.get_mut(i) {
-                slot.prev = prev;
-            }
         }
         // A disk of this protocol found but not described (it arrived after the last device change was
         // handled, BC-460): rebuilt after the tick is written; the runtime describes again before the next.
@@ -584,7 +784,7 @@ impl Provider for DiskHealth {
                 }
             }
             RuntimeEvent::DeviceChange => {
-                let found: Vec<Found> = enumerate()
+                let found: Vec<Found> = (self.access.enumerate)()
                     .into_iter()
                     .filter(|f| f.protocol == self.protocol)
                     .collect();

@@ -24,7 +24,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
     OPEN_EXISTING,
 };
-use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::IO::{CancelSynchronousIo, DeviceIoControl};
 use windows_sys::Win32::System::Ioctl::{
     IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_PREDICT_FAILURE, IOCTL_STORAGE_QUERY_PROPERTY,
 };
@@ -227,6 +227,17 @@ fn device_io_control(
     Ok(returned)
 }
 
+/// Asks Windows to give up the synchronous I/O that `thread` waits in (`CancelSynchronousIo`): a device query of
+/// [`ioctl`] or the open of a device then returns `ERROR_OPERATION_ABORTED`, when the driver stack honours the
+/// request; a command already at the device returns when the device or the stack's own time-out ends it. True
+/// when a request was marked for cancellation; false when the thread waits in no I/O (or has ended), which is
+/// not an error. The caller owns the thread and uses it for device queries only: any I/O it is in is given up.
+pub fn cancel_synchronous_io<T>(thread: &std::thread::JoinHandle<T>) -> bool {
+    // SAFETY: the handle is the live thread handle owned by `thread` (it has every access to the thread, as
+    // `CreateThread` returned it); the call only marks that thread's pending synchronous I/O as cancelled.
+    unsafe { CancelSynchronousIo(thread.as_raw_handle()) != 0 }
+}
+
 /// Paths (NUL-terminated UTF-16) of the present interfaces of `class`.
 pub fn interface_paths(class: &GUID) -> Result<Vec<Vec<u16>>> {
     for _ in 0..3 {
@@ -295,6 +306,56 @@ mod tests {
 
     /// `FILE_WRITE_ACCESS` in the access field (bits 14-15) of a `CTL_CODE`.
     const WRITE_ACCESS_BIT: u32 = 2 << 14;
+
+    /// `ERROR_OPERATION_ABORTED`.
+    const ABORTED: i32 = 995;
+
+    #[test]
+    fn os_a_thread_that_waits_in_no_io_has_nothing_to_cancel() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _ = wait.recv();
+        });
+        assert!(!cancel_synchronous_io(&thread));
+        drop(release);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn os_a_synchronous_read_that_waits_is_given_up() {
+        use crate::pipe::{Pipe, ServerOptions};
+        use std::hash::{BuildHasher, Hasher};
+        use std::io::Read;
+        // A synchronous read (a file handle of the standard library, opened without overlapped I/O) of a pipe
+        // whose server never writes: it waits until it is cancelled.
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        let name = format!("perfy-test-cancel-{:016x}", hasher.finish());
+        let options = ServerOptions {
+            first_instance: true,
+            max_instances: 1,
+            out_buffer: 512,
+            in_buffer: 512,
+        };
+        let _server = Pipe::create_server(&name, None, &options).unwrap();
+        let mut client = std::fs::File::open(format!(r"\\.\pipe\{name}")).unwrap();
+        let thread = std::thread::spawn(move || client.read(&mut [0u8; 1]));
+        // The thread may not be in its read yet (a request made before the read cancels nothing of it): ask
+        // until the read has returned.
+        let start = std::time::Instant::now();
+        let mut marked = false;
+        while !thread.is_finished() {
+            marked |= cancel_synchronous_io(&thread);
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(20),
+                "the read was not given up (a request was marked: {marked})"
+            );
+            std::thread::yield_now();
+        }
+        assert!(marked, "a request was marked for cancellation");
+        let error = thread.join().unwrap().unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ABORTED), "{error}");
+    }
 
     /// Regression (SG1-F16, BC-27): codes that write to a device, a volume or a file system are not in
     /// the allow-list, so `ioctl` cannot send them (it takes a `ControlCode`, not a number).

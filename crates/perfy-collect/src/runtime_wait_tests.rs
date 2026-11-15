@@ -298,3 +298,129 @@ fn a_call_past_its_limit_is_looked_at_at_once() {
     );
     assert!(left <= 0, "{left}");
 }
+
+// --- Device changes are handed over once per burst (S-F08) ---------------------------------------------------
+
+/// One provider at 1 s whose events are recorded, on a manual clock, with the settle times of a service.
+fn coalescing() -> (Harness, Arc<Mutex<Vec<RuntimeEvent>>>) {
+    let a = ticking("a", 1);
+    let events = Arc::clone(&a.events);
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_exact(
+        vec![Box::new(a)],
+        ticker,
+        RuntimeConfig::default(),
+        false,
+        RuntimeOptions::default(),
+    );
+    h.advance(1, 600_000);
+    h.frame();
+    (h, events)
+}
+
+/// Lets `seconds` ticks of 1 s pass, one at a time.
+fn seconds(h: &Harness, seconds: i64) {
+    for _ in 0..seconds {
+        h.advance(1, S);
+        h.frame();
+    }
+    assert!(h.ticker.wait_for_idle(1, WAIT), "the lane handled its tick");
+}
+
+fn device_changes(events: &Mutex<Vec<RuntimeEvent>>) -> usize {
+    lock(events)
+        .iter()
+        .filter(|e| **e == RuntimeEvent::DeviceChange)
+        .count()
+}
+
+#[test]
+fn a_burst_of_device_changes_reaches_the_providers_as_one_event() {
+    let (h, events) = coalescing();
+    for _ in 0..5 {
+        h.handle.broadcast(RuntimeEvent::DeviceChange);
+    }
+    // Settled 2 s after the last one; the lane reads it at its next tick.
+    seconds(&h, 4);
+    assert_eq!(device_changes(&events), 1);
+    h.stop();
+}
+
+#[test]
+fn a_device_change_is_not_handed_over_before_the_settle_time() {
+    let (h, events) = coalescing();
+    h.handle.broadcast(RuntimeEvent::DeviceChange);
+    seconds(&h, 1);
+    assert_eq!(device_changes(&events), 0, "1 s after it: not yet");
+    seconds(&h, 3);
+    assert_eq!(device_changes(&events), 1, "handed over after 2 s");
+    h.stop();
+}
+
+#[test]
+fn device_changes_that_keep_coming_are_handed_over_after_the_longest_wait() {
+    let (h, events) = coalescing();
+    // One every second for 12 s: the burst never settles for 2 s, and is handed over 10 s after its first.
+    for _ in 0..12 {
+        h.handle.broadcast(RuntimeEvent::DeviceChange);
+        seconds(&h, 1);
+    }
+    assert_eq!(device_changes(&events), 1);
+    h.stop();
+}
+
+#[test]
+fn a_settle_time_of_zero_queues_every_device_change_at_once() {
+    let a = ticking("a", 1);
+    let events = Arc::clone(&a.events);
+    let h = Harness::start(vec![a]);
+    h.advance(1, 600_000);
+    h.frame();
+    h.handle.broadcast(RuntimeEvent::DeviceChange);
+    h.handle.broadcast(RuntimeEvent::DeviceChange);
+    seconds(&h, 1);
+    assert_eq!(device_changes(&events), 2);
+    h.stop();
+}
+
+#[test]
+fn a_burst_is_due_after_its_settle_time_or_its_longest_wait() {
+    let frequency = 10_000_000;
+    let at_us = |us: u64| QpcInstant(us * 10);
+    let settle = (2_000_000, 10_000_000);
+    let burst = DeviceBurst {
+        first: at_us(1_000_000),
+        last: at_us(4_000_000),
+    };
+    assert_eq!(
+        burst.left_us(at_us(5_000_000), frequency, settle),
+        1_000_000
+    );
+    assert_eq!(burst.left_us(at_us(6_000_000), frequency, settle), 0);
+    let long = DeviceBurst {
+        first: at_us(1_000_000),
+        last: at_us(10_500_000),
+    };
+    assert_eq!(
+        long.left_us(at_us(10_600_000), frequency, settle),
+        400_000,
+        "10 s after its first, not 2 s after its last"
+    );
+}
+
+#[test]
+fn a_settled_burst_wakes_the_sleeping_supervisor_of_a_real_clock() {
+    // A minute of idle wait and of limits: only the burst's own deadline hands the event over.
+    let config = RuntimeConfig {
+        device_settle_us: 300_000,
+        ..asleep_for_a_minute()
+    };
+    let r = start_real(vec![hourly("h")], config);
+    let_the_supervisor_sleep();
+    let events = r.handle.events();
+    events.send(RuntimeEvent::DeviceChange);
+    let handed_over = soon(|| lock(&events.log.events).contains(&RuntimeEvent::DeviceChange));
+    assert!(handed_over, "queued 300 ms after the notification");
+    r.handle.stop().expect("stop");
+}
