@@ -29,9 +29,10 @@ pub enum Page {
     Compare,
     Components,
     Advice,
-    Sensors,
     Learn,
     Settings,
+    /// Perfy's own technical information (DEC-212): its versions, health, cost, agent, sources and connection.
+    About,
 }
 
 impl Page {
@@ -43,9 +44,9 @@ impl Page {
         Page::Compare,
         Page::Components,
         Page::Advice,
-        Page::Sensors,
         Page::Learn,
         Page::Settings,
+        Page::About,
     ];
 
     pub fn title(self) -> &'static str {
@@ -57,9 +58,9 @@ impl Page {
             Page::Compare => "Compare",
             Page::Components => "Components",
             Page::Advice => "Advice",
-            Page::Sensors => "Sensors & coverage",
             Page::Learn => crate::ui::pages::learn::TITLE,
             Page::Settings => "Settings",
+            Page::About => "About",
         }
     }
 
@@ -74,9 +75,9 @@ impl Page {
             Page::Compare => icons::GIT_COMPARE,
             Page::Components => icons::BOXES,
             Page::Advice => icons::LIGHTBULB,
-            Page::Sensors => icons::THERMOMETER,
             Page::Learn => icons::GRADUATION_CAP,
             Page::Settings => icons::SETTINGS,
+            Page::About => icons::INFO,
         }
     }
 
@@ -86,12 +87,29 @@ impl Page {
         true
     }
 
-    /// The pages reached with Ctrl+1, Ctrl+2, ...: the available pages in side-bar order, Settings excepted
-    /// (Ctrl+,).
-    pub fn numbered() -> impl Iterator<Item = Page> {
+    /// The digit of the page's Ctrl+digit shortcut; `None` for Settings (Ctrl+,). Fixed per page, not by side-bar
+    /// position, so that a page added or removed moves no other page's key (DEC-212: About took the 8 of Sensors &
+    /// coverage, which it replaced, and Know your PC kept its 9).
+    pub fn digit(self) -> Option<usize> {
+        match self {
+            Page::Now => Some(1),
+            Page::History => Some(2),
+            Page::Timeline => Some(3),
+            Page::Sessions => Some(4),
+            Page::Compare => Some(5),
+            Page::Components => Some(6),
+            Page::Advice => Some(7),
+            Page::About => Some(8),
+            Page::Learn => Some(9),
+            Page::Settings => None,
+        }
+    }
+
+    /// The available page of Ctrl+`digit`.
+    pub fn of_digit(digit: usize) -> Option<Page> {
         Page::ALL
             .into_iter()
-            .filter(|p| p.is_available() && *p != Page::Settings)
+            .find(|p| p.is_available() && p.digit() == Some(digit))
     }
 
     /// The page's key in ui.toml (UIR-37).
@@ -104,14 +122,18 @@ impl Page {
             Page::Compare => "compare",
             Page::Components => "components",
             Page::Advice => "advice",
-            Page::Sensors => "sensors",
             Page::Learn => "learn",
             Page::Settings => "settings",
+            Page::About => "about",
         }
     }
 
-    /// The available page of a key from ui.toml.
+    /// The available page of a key from ui.toml. The key of the former Sensors & coverage page
+    /// ([`RETIRED_SENSORS_KEY`], DEC-212) opens [`RETIRED_SENSORS_PAGE`].
     pub fn from_key(key: &str) -> Option<Page> {
+        if key == RETIRED_SENSORS_KEY {
+            return Some(RETIRED_SENSORS_PAGE);
+        }
         Page::ALL
             .into_iter()
             .find(|p| p.key() == key && p.is_available())
@@ -119,14 +141,21 @@ impl Page {
 
     /// The keyboard shortcut of the page ("Ctrl+2", "Ctrl+,"); `None` for a page not available yet.
     pub fn shortcut(self) -> Option<String> {
-        if self == Page::Settings {
-            return Some("Ctrl+,".to_owned());
+        if !self.is_available() {
+            return None;
         }
-        Page::numbered()
-            .position(|p| p == self)
-            .map(|n| format!("Ctrl+{}", n + 1))
+        match self.digit() {
+            Some(d) => Some(format!("Ctrl+{d}")),
+            None => Some("Ctrl+,".to_owned()),
+        }
     }
 }
+
+/// The ui.toml key of the former Sensors & coverage page (DEC-212).
+pub const RETIRED_SENSORS_KEY: &str = "sensors";
+
+/// The page a stored [`RETIRED_SENSORS_KEY`] opens.
+pub const RETIRED_SENSORS_PAGE: Page = Page::About;
 
 /// The digit keys of Ctrl+1 to Ctrl+9.
 const DIGITS: [egui::Key; 9] = [
@@ -221,15 +250,15 @@ pub fn agent_exit_note(pid: u32, code: u32) -> String {
             .to_owned(),
         AGENT_EXIT_REFUSED => format!(
             "The agent started as process {pid} refused to run as this account (elevated, or not Perfy's reader \
-             account); see Sensors & coverage"
+             account); see About"
         ),
         0..=255 => format!(
             "The agent started as process {pid} ended with code {code} before the service listed it; see \
-             Sensors & coverage"
+             About"
         ),
         _ => format!(
             "The agent started as process {pid} ended with code 0x{code:08X} before the service listed it; see \
-             Sensors & coverage"
+             About"
         ),
     }
 }
@@ -357,7 +386,7 @@ pub struct App {
     /// tile of Now (DEC-144).
     pub(crate) now_power: crate::ui::power::Asked,
     pub(crate) local: Box<dyn crate::ui::local::Local>,
-    /// The local facts, read when Sensors & coverage first shows and on "Check again".
+    /// The local facts, read when Components or About first shows and on "Check again".
     pub(crate) local_facts: Option<crate::ui::local::LocalFacts>,
     /// The outcome of the last agent start.
     pub(crate) agent_note: Option<String>,
@@ -370,7 +399,7 @@ pub struct App {
     /// Whether the window has decided on its own agent start (AGENT-AUTOSTART, DEC-180): once, at the first status.
     agent_autostart_done: bool,
     /// The process id of an agent started from the Start button and not yet listed in the collector's status: the
-    /// Start buttons of Sensors & coverage and Now stay disabled while it is set (UIR-17, UIR-18). Phase 1 track S
+    /// Start buttons of About and Now stay disabled while it is set (UIR-17, UIR-18). Phase 1 track S
     /// sets and clears it.
     pub(crate) pending_agent_start: Option<u32>,
     /// When the pending agent start began, on the UI clock.
@@ -779,15 +808,14 @@ impl App {
     /// The keyboard shortcuts (UIR-09): Ctrl+1.. the numbered pages, Ctrl+, Settings, F5 refresh or reconnect;
     /// Ctrl+Plus, Ctrl+Minus and Ctrl+0 the text size (UIR-36).
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        let numbered: Vec<Page> = Page::numbered().collect();
         let (chosen, refresh) = ctx.input_mut(|i| {
             let mut chosen = None;
             // Every Ctrl+digit press is taken here, by its physical key, so that egui's zoom (Ctrl+Minus, the 6 key
             // on a symbol-row layout) never sees it (BC-335).
             i.events.retain(|e| match ctrl_digit(e) {
                 Some(n) => {
-                    if let Some(page) = numbered.get(n - 1) {
-                        chosen = Some(*page);
+                    if let Some(page) = Page::of_digit(n) {
+                        chosen = Some(page);
                     }
                     false
                 }
@@ -879,7 +907,7 @@ impl App {
 
     /// Dismisses Now's hardware support line for the limitations the loaded model has now (see
     /// [`App::dismiss_support`]): for the README images (`gallery --readme`), whose generic machine is assessed
-    /// Partial. The Sensors & coverage card keeps showing the assessment.
+    /// Partial. Components keeps showing the assessment.
     #[doc(hidden)]
     pub fn dismiss_support_for_screenshots(&mut self) {
         let keys = crate::ui::support::assess(&crate::ui::support::Input::from_model(&self.model))
@@ -1401,17 +1429,20 @@ impl App {
         );
     }
 
-    /// The side bar (UIR-09): the pages in order, then a separator and Settings. Every entry takes keyboard focus (Tab,
+    /// The side bar (UIR-09): the pages in order, then a separator, Settings and About. Every entry takes keyboard focus (Tab,
     /// arrow keys) and names its shortcut in its hover text; an entry whose page is not built yet is marked
     /// disabled for AccessKit, describes itself as "Not available yet" and shows that text on hover and on focus.
     fn nav(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
-        for page in Page::ALL.into_iter().filter(|p| *p != Page::Settings) {
+        let after = [Page::Settings, Page::About];
+        for page in Page::ALL.into_iter().filter(|p| !after.contains(p)) {
             self.nav_entry(ui, page);
         }
-        // DEC-128: Settings follows the pages after a separator, not in the bottom corner.
+        // DEC-128: Settings follows the pages after a separator, not in the bottom corner; About under it (DEC-212).
         ui.separator();
-        self.nav_entry(ui, Page::Settings);
+        for page in after {
+            self.nav_entry(ui, page);
+        }
     }
 
     fn nav_entry(&mut self, ui: &mut egui::Ui, page: Page) {
@@ -1600,7 +1631,7 @@ impl App {
         ui.add_space(8.0);
     }
 
-    /// Starts the agent for the Start buttons of Sensors & coverage and Now (UIR-17, UIR-18), unless a start is
+    /// Starts the agent for the Start buttons of About and Now (UIR-17, UIR-18), unless a start is
     /// pending: the buttons stay disabled ([`App::can_start_agent`]) until the collector lists an agent or
     /// [`AGENT_START_WAIT_US`] passes.
     pub fn start_agent(&mut self) {
@@ -1767,10 +1798,13 @@ impl eframe::App for App {
     }
 }
 
-/// The opacity of `page` under `connection` (DEC-119): [`DIMMED_OPACITY`] while disconnected, except on Settings,
-/// which stays as it is (its controls and the pipe in use matter most then); 1 otherwise.
+/// The opacity of `page` under `connection` (DEC-119): [`DIMMED_OPACITY`] while disconnected, except on Settings and
+/// About, which stay as they are (their controls, the pipe in use and Reconnect matter most then; the Connection
+/// card moved to About, DEC-212); 1 otherwise.
 pub fn page_opacity(page: Page, connection: &Connection) -> f32 {
-    if matches!(connection, Connection::Disconnected { .. }) && page != Page::Settings {
+    if matches!(connection, Connection::Disconnected { .. })
+        && !matches!(page, Page::Settings | Page::About)
+    {
         DIMMED_OPACITY
     } else {
         1.0

@@ -81,7 +81,7 @@ pub fn per_row(width: f32) -> usize {
 /// Whether the card of `domain` is drawn: a card with an expected source always is (it says what is missing),
 /// the processes card unless the source has no process message (UIR-D8), the others when they have series. The
 /// former Other card is gone: the classifier's labels are in the limiter line, the collector's own cost in
-/// Sensors & coverage.
+/// About.
 fn shown(model: &Model, domain: Domain) -> bool {
     match domain {
         Domain::Process => !processes_unsupported(model),
@@ -282,6 +282,9 @@ pub fn waiting_text(waited_us: Option<i64>, busy: bool) -> &'static str {
     }
 }
 
+/// The button of Now that opens About at its Sources card while no sample arrives (DEC-212).
+pub const OPEN_SOURCES: &str = "Open About, Sources";
+
 /// Connected without any sample yet.
 fn waiting_for_samples(ui: &mut egui::Ui, app: &mut App) {
     let waited = match (app.model.connected_at, app.model.now()) {
@@ -291,15 +294,14 @@ fn waiting_for_samples(ui: &mut egui::Ui, app: &mut App) {
     let busy = app.model.busy.is_some();
     let text = waiting_text(waited, busy);
     widgets::named_value(ui, "Now status", text, false);
-    if !busy
-        && waited.is_some_and(|w| w > NO_SAMPLE_AFTER_US)
-        && ui.button("Open Sensors & coverage").clicked()
+    if !busy && waited.is_some_and(|w| w > NO_SAMPLE_AFTER_US) && ui.button(OPEN_SOURCES).clicked()
     {
-        app.page = crate::ui::app::Page::Sensors;
+        app.page = crate::ui::app::Page::About;
+        crate::ui::pages::sensors::request_sources_scroll(ui.ctx());
     }
 }
 
-/// The banner of a session without an agent (UIR-18): the cause once, with the Start button of Sensors & coverage
+/// The banner of a session without an agent (UIR-18): the cause once, with the Start button of About's Agent card
 /// (`App::start_agent`); cards that miss only agent sources say "Needs the Perfy agent".
 pub const NO_AGENT: &str = "No Perfy agent in this session: GPU sensors, cooler, Game Mode and the foreground \
                             application are unavailable.";

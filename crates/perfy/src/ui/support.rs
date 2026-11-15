@@ -263,8 +263,8 @@ impl Support {
             return None;
         }
         Some(format!(
-            "Hardware support: {}. Some readings are missing or unchecked on this computer; Sensors & coverage \
-             says which and why.",
+            "Hardware support: {}. Some readings are missing or unchecked on this computer; About says which and \
+             why.",
             limited.join(", ")
         ))
     }
@@ -2139,8 +2139,7 @@ mod tests {
             s.notice().as_deref(),
             Some(
                 "Hardware support: CPU partial, GPU partial, Memory partial, Board sensors partial, Frame timing \
-             partial. Some readings are missing or unchecked on this computer; Sensors & coverage says which and \
-             why."
+             partial. Some readings are missing or unchecked on this computer; About says which and why."
             )
         );
     }

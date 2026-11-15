@@ -37,7 +37,7 @@ fn sensors(look: Look) -> Harness<'static, App> {
         Box::new(local),
     ));
     h.run();
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     // The cost card is below the Hardware support card (DEC-151): the whole page is painted, so its text shapes are.
     tall(&mut h);
     h

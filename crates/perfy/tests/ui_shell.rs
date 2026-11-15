@@ -101,13 +101,14 @@ fn the_side_bar_opens_every_page() {
     for (page, marker) in [
         ("Measurements", "Measurements range"),
         ("Sessions & events", "Sessions status"),
-        ("Sensors & coverage", "Stored samples"),
+        ("About", "Stored samples"),
         ("Compare", "Window A"),
         ("Components", "Inventory"),
         ("Advice", "Advice status"),
         ("Know your PC", "Know your PC intro"),
         ("Bottlenecks", "Bottlenecks status"),
-        ("Settings", "Pipe"),
+        ("Settings", "Preferences saved"),
+        ("About", "Pipe"),
         ("Now", "As of"),
     ] {
         open(&mut h, page);
@@ -210,7 +211,7 @@ fn a_missing_collector_shows_not_running_and_the_next_attempt() {
     assert!(!value_of(&h, "Error detail").is_empty());
     assert_eq!(value_of(&h, "Next attempt"), "Next attempt in 1\u{a0}s");
     // Every page still renders.
-    for page in ["Measurements", "Sensors & coverage", "Compare", "Settings"] {
+    for page in ["Measurements", "About", "Compare", "Settings"] {
         open(&mut h, page);
         assert!(value_of(&h, "Cause").starts_with(not_running), "{page}");
     }
@@ -1077,9 +1078,9 @@ fn each_page_keeps_its_own_scroll_offset() {
         h.state_mut().page = perfy::ui::app::Page::Settings;
         h.run_steps(4);
         let settings_top = heading_top(&h, "Settings");
-        h.state_mut().page = perfy::ui::app::Page::Sensors;
+        h.state_mut().page = perfy::ui::app::Page::About;
         h.run_steps(4);
-        let sensors_top = heading_top(&h, "Sensors & coverage");
+        let sensors_top = heading_top(&h, "About");
         h.event(egui::Event::PointerMoved(egui::pos2(700.0, 300.0)));
         for _ in 0..10 {
             h.event(egui::Event::MouseWheel {
@@ -1091,7 +1092,7 @@ fn each_page_keeps_its_own_scroll_offset() {
             h.run_steps(2);
         }
         h.run_steps(60);
-        let scrolled = heading_top(&h, "Sensors & coverage");
+        let scrolled = heading_top(&h, "About");
         assert!(
             scrolled < sensors_top - 100.0,
             "Sensors did not scroll: {scrolled}"
@@ -1103,10 +1104,10 @@ fn each_page_keeps_its_own_scroll_offset() {
             settings_top,
             "Settings opened scrolled"
         );
-        h.state_mut().page = perfy::ui::app::Page::Sensors;
+        h.state_mut().page = perfy::ui::app::Page::About;
         h.run_steps(4);
         assert_eq!(
-            heading_top(&h, "Sensors & coverage"),
+            heading_top(&h, "About"),
             scrolled,
             "Sensors lost its offset"
         );
@@ -1329,8 +1330,8 @@ fn the_arrow_keys_move_along_the_side_bar() {
     assert!(entry(&h, "Now"));
 }
 
-/// UIR-09: Ctrl+1.. select the available pages in side-bar order, Ctrl+, opens Settings; the hover texts name
-/// the shortcuts.
+/// UIR-09: Ctrl+1 to Ctrl+9 select the pages by their own digits, Ctrl+, opens Settings; the hover texts name the
+/// shortcuts.
 #[test]
 fn keyboard_shortcuts_select_pages() {
     for look in [DARK, LIGHT] {
@@ -1343,22 +1344,39 @@ fn keyboard_shortcuts_select_pages() {
         );
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Comma);
         h.run();
-        assert!(has_value(&h, "Pipe"), "Ctrl+, opens Settings");
+        assert!(has_value(&h, "Preferences saved"), "Ctrl+, opens Settings");
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num8);
+        h.run();
+        assert!(has_value(&h, "Pipe"), "Ctrl+8 opens About");
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num9);
+        h.run();
+        assert!(
+            has_value(&h, "Know your PC intro"),
+            "Ctrl+9 opens Know your PC"
+        );
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num1);
         h.run();
         assert!(has_value(&h, "As of"), "Ctrl+1 opens Now");
     }
+    // DEC-212: the side bar ends with Settings and About, and About took the Ctrl+8 of Sensors & coverage, which it
+    // replaced; no other page's key moved.
     use perfy::ui::app::Page;
     let keys: Vec<(Page, Option<String>)> = Page::ALL.iter().map(|p| (*p, p.shortcut())).collect();
-    assert_eq!(keys[1], (Page::History, Some("Ctrl+2".to_owned())));
-    assert_eq!(keys[2], (Page::Timeline, Some("Ctrl+3".to_owned())));
-    assert_eq!(keys[3], (Page::Sessions, Some("Ctrl+4".to_owned())));
-    assert_eq!(keys[4], (Page::Compare, Some("Ctrl+5".to_owned())));
-    assert_eq!(keys[5], (Page::Components, Some("Ctrl+6".to_owned())));
-    assert_eq!(keys[6], (Page::Advice, Some("Ctrl+7".to_owned())));
-    assert_eq!(keys[7], (Page::Sensors, Some("Ctrl+8".to_owned())));
-    assert_eq!(keys[8], (Page::Learn, Some("Ctrl+9".to_owned())));
-    assert_eq!(keys[9], (Page::Settings, Some("Ctrl+,".to_owned())));
+    assert_eq!(
+        keys,
+        [
+            (Page::Now, Some("Ctrl+1".to_owned())),
+            (Page::History, Some("Ctrl+2".to_owned())),
+            (Page::Timeline, Some("Ctrl+3".to_owned())),
+            (Page::Sessions, Some("Ctrl+4".to_owned())),
+            (Page::Compare, Some("Ctrl+5".to_owned())),
+            (Page::Components, Some("Ctrl+6".to_owned())),
+            (Page::Advice, Some("Ctrl+7".to_owned())),
+            (Page::Learn, Some("Ctrl+9".to_owned())),
+            (Page::Settings, Some("Ctrl+,".to_owned())),
+            (Page::About, Some("Ctrl+8".to_owned())),
+        ]
+    );
 }
 
 /// A key press as egui-winit reports it on a layout whose top row types symbols without Shift: `key` is the logical
@@ -1411,11 +1429,11 @@ fn ctrl_digit_selects_pages_by_key_position_on_a_symbol_row_layout() {
         assert!(has_value(&h, "Inventory"), "AltGr+4 types a brace, no page");
         symbol_row_press(&h, Key::Comma, Key::M, Modifiers::COMMAND);
         h.run();
-        assert!(has_value(&h, "Pipe"), "Ctrl+, opens Settings");
+        assert!(has_value(&h, "Preferences saved"), "Ctrl+, opens Settings");
         symbol_row_press(&h, Key::ArrowLeft, Key::Num4, Modifiers::COMMAND);
         h.run();
         assert!(
-            has_value(&h, "Pipe"),
+            has_value(&h, "Preferences saved"),
             "the keypad's Ctrl+Left is not Ctrl+4"
         );
     }
@@ -1559,7 +1577,7 @@ fn weak_text_meets_the_contrast_floor_in_both_themes() {
 }
 
 /// DEC-119: a stopped service is plain on every page: a "Service stopped" badge beside the title, the banner with its
-/// heading, and every page but Settings dimmed (opacity is not in the AccessKit tree: the shell's decision is
+/// heading, and every page but Settings and About dimmed (opacity is not in the AccessKit tree: the shell's decision is
 /// read). A connected window has neither badge nor banner and is not dimmed. In both themes.
 #[test]
 fn a_stopped_service_shows_its_badge_and_banner_on_every_page_in_both_themes() {
@@ -1572,7 +1590,7 @@ fn a_stopped_service_shows_its_badge_and_banner_on_every_page_in_both_themes() {
             "Bottlenecks",
             "Compare",
             "Advice",
-            "Sensors & coverage",
+            "About",
             "Settings",
             "Now",
         ] {
@@ -1584,7 +1602,7 @@ fn a_stopped_service_shows_its_badge_and_banner_on_every_page_in_both_themes() {
                 "{page}"
             );
             assert!(h.query_by_label("Disconnected banner").is_some(), "{page}");
-            let expected = if page == "Settings" {
+            let expected = if page == "Settings" || page == "About" {
                 1.0
             } else {
                 DIMMED_OPACITY
@@ -1774,17 +1792,16 @@ fn an_agent_that_ends_at_start_says_why() {
         (
             3,
             "The agent started as process 4321 refused to run as this account (elevated, or not Perfy's reader \
-             account); see Sensors & coverage",
+             account); see About",
         ),
         (
             1,
-            "The agent started as process 4321 ended with code 1 before the service listed it; see Sensors & \
-             coverage",
+            "The agent started as process 4321 ended with code 1 before the service listed it; see About",
         ),
         (
             0xC000_0005,
             "The agent started as process 4321 ended with code 0xC0000005 before the service listed it; see \
-             Sensors & coverage",
+             About",
         ),
     ] {
         let (mut h, clock, exit, _push) = started_agent();
@@ -2552,7 +2569,7 @@ fn every_page_says_it_needs_the_service_in_one_wording_in_both_themes() {
                 "{page}: {found:?}"
             );
         }
-        open(&mut h, "Sensors & coverage");
+        open(&mut h, "About");
         h.run();
         let summary = value_of(&h, perfy::ui::pages::support::SUMMARY);
         assert!(!summary.contains("0 of 8"), "{summary}");

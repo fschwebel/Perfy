@@ -884,7 +884,7 @@ fn why_on_an_advice_item_opens_its_lesson_in_both_themes() {
 fn why_on_a_hardware_support_row_opens_its_lesson() {
     use perfy::ui::support::Component;
     let mut h = gallery_harness(DARK, 1280.0, |_| {}, None);
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     tall(&mut h);
     let rows: Vec<Component> = Component::ALL
         .into_iter()

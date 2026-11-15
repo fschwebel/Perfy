@@ -165,7 +165,11 @@ pub fn open(h: &mut Harness<'static, App>, page: &str) {
         h.run();
         return;
     }
-    h.get_by_label(page).click();
+    // The side-bar entry is a button; the page's own heading, once shown, is a label of the same name ("About").
+    match h.query_by_role_and_label(egui::accesskit::Role::Button, page) {
+        Some(entry) => entry.click(),
+        None => h.get_by_label(page).click(),
+    }
     h.run();
 }
 

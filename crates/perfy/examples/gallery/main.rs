@@ -351,18 +351,18 @@ fn scenes() -> Vec<Scene> {
             )
         },
         scene(
-            Sensors,
-            "sensors",
+            About,
+            "about",
             Full,
             "full",
-            "Sensors & coverage, every source Ok but the battery (a desktop), agent present, inventory",
+            "About, every source Ok but the battery (a desktop), agent present, inventory",
         ),
         scene(
-            Sensors,
-            "sensors",
+            About,
+            "about",
             Relabel,
             "relabel",
-            "Sensors & coverage, Perfy's own cost while the relabel after a classifier upgrade is paused by a game",
+            "About, Perfy's own cost while the relabel after a classifier upgrade is paused by a game",
         ),
         scene(
             Learn,
@@ -401,13 +401,7 @@ fn scenes() -> Vec<Scene> {
                 "Know your PC, a lesson for other hardware (Intel hybrid) in its general form",
             )
         },
-        scene(
-            Settings,
-            "settings",
-            Full,
-            "full",
-            "Settings, connected (release build: no developer pipe field)",
-        ),
+        scene(Settings, "settings", Full, "full", "Settings, connected"),
         Scene {
             range: Some(RangePreset::Min15),
             ..scene(
@@ -526,11 +520,11 @@ fn scenes() -> Vec<Scene> {
             "Advice on a new install (empty advice document)",
         ),
         scene(
-            Sensors,
-            "sensors",
+            About,
+            "about",
             Empty,
             "empty",
-            "Sensors & coverage on a new install (sources Ok, no samples, no inventory yet)",
+            "About on a new install (sources Ok, no samples, no inventory yet)",
         ),
         scene(
             Settings,
@@ -568,11 +562,11 @@ fn scenes() -> Vec<Scene> {
             "Advice when the collector is not running",
         ),
         scene(
-            Sensors,
-            "sensors",
+            About,
+            "about",
             NotRunning,
             "collector-not-running",
-            "Sensors & coverage when the collector is not running",
+            "About when the collector is not running",
         ),
         scene(
             Settings,
@@ -645,21 +639,21 @@ fn scenes() -> Vec<Scene> {
             "Now with no agent in this session for 10 min (ADLX, ADL, Kraken and session values stale)",
         ),
         scene(
-            Sensors,
-            "sensors",
+            About,
+            "about",
             NoAgent,
             "no-agent",
-            "Sensors & coverage with no agent: the 'Start Perfy agent' offer",
+            "About with no agent: the 'Start Perfy agent' offer",
         ),
         Scene {
             actions: &[Action::Hover("Start Perfy agent")],
             scroll: false,
             ..scene(
-                Sensors,
-                "sensors",
+                About,
+                "about",
                 NoAgent,
                 "no-agent-start-tooltip",
-                "Sensors & coverage, pointer over 'Start Perfy agent' (tooltip)",
+                "About, pointer over 'Start Perfy agent' (tooltip)",
             )
         },
         scene(
@@ -670,11 +664,11 @@ fn scenes() -> Vec<Scene> {
             "Now with the broker stopped 10 min ago (Ryzen Master SDK and PawnIO values stale)",
         ),
         scene(
-            Sensors,
-            "sensors",
+            About,
+            "about",
             NoBroker,
             "no-broker",
-            "Sensors & coverage with the broker not running",
+            "About with the broker not running",
         ),
         Scene {
             range: Some(RangePreset::Day7),
@@ -2389,7 +2383,7 @@ mod tests {
             "compare",
             "components",
             "advice",
-            "sensors",
+            "about",
             "settings",
         ];
         let data = data();
@@ -2428,7 +2422,7 @@ mod tests {
         }
     }
 
-    /// The README scene of `page`, or for a page without a README image (Sessions, Components, Sensors since #205)
+    /// The README scene of `page`, or for a page without a README image (Sessions, Components, About)
     /// its gallery scene `full` drawn as a README image: its twin at the README size, after its actions.
     fn readme_twin(page: &str) -> Harness<'static, App> {
         let data = data();
@@ -2610,23 +2604,25 @@ mod tests {
         assert_eq!(note(&h), "Not saved (test or screenshot session)");
     }
 
-    /// The README's Sensors & coverage and Settings show the collector's figures, not dashes.
+    /// The README's About shows the collector's figures, not dashes, and the database size once (LUI-48).
     #[test]
-    fn health_and_settings_show_the_service_figures() {
+    fn about_shows_the_service_figures() {
         let value = |h: &Harness<'static, App>, name: &str| {
             h.query_all_by_label(name)
                 .next()
                 .and_then(|n| n.value())
                 .unwrap_or_else(|| panic!("{name}"))
         };
-        let sensors = readme_twin("sensors");
+        let about = readme_twin("about");
         for name in ["Health collector", "Database size", "Bytes per sample"] {
-            let v = value(&sensors, name);
+            let v = value(&about, name);
             assert!(!v.contains('\u{2013}'), "{name}: {v}");
         }
-        let settings = readme_twin("settings");
-        let v = value(&settings, "Database size");
-        assert!(!v.contains('\u{2013}'), "Settings: {v}");
+        let sizes: Vec<String> = about
+            .query_all_by_label("Database size")
+            .filter_map(|n| n.value())
+            .collect();
+        assert_eq!(sizes.len(), 1, "the Storage card's only: {sizes:?}");
     }
 
     /// The README's Sessions & events lists the sessions of the week and its events, and Components its cards.
@@ -2668,7 +2664,7 @@ mod tests {
                 .is_none(),
             "Now shows no hardware support line"
         );
-        let sensors = readme_twin("sensors");
+        let sensors = readme_twin("about");
         let cpu = sensors
             .query_all_by_label("CPU support")
             .next()
@@ -2719,7 +2715,7 @@ mod tests {
 
     #[test]
     fn sensors_shows_no_raw_identifier() {
-        let found = raw_ids_on(Some("sensors"));
+        let found = raw_ids_on(Some("about"));
         assert!(found.is_empty(), "{found:#?}");
     }
 

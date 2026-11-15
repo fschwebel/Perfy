@@ -98,7 +98,7 @@ fn sensors_no_longer_lists_the_inventory() {
             TraceSource::new(fixture_trace()).with_inventory(inventory()),
             look,
         );
-        open(&mut h, "Sensors & coverage");
+        open(&mut h, "About");
         assert!(!has_value(&h, "Inventory taken"));
         assert!(!has_value(&h, "BIOS version"));
         assert!(h.query_all_by_label("Inventory").next().is_none());

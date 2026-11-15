@@ -114,7 +114,7 @@ fn sensors(
         Box::new(local),
     ));
     h.run();
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     h
 }
 
@@ -682,7 +682,7 @@ fn narrow_sensors(width: f32, look: Look) -> egui_kittest::Harness<'static, perf
         .with_max_steps(16)
         .build_ui_state(|ui, app: &mut perfy::ui::app::App| app.ui(ui), app);
     h.run();
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     h
 }
 
@@ -822,7 +822,7 @@ fn a_pending_start_disables_the_buttons_until_the_agent_is_listed() {
         });
         let mut h = harness(app);
         h.run();
-        open(&mut h, "Sensors & coverage");
+        open(&mut h, "About");
         let buttons = |h: &egui_kittest::Harness<'static, perfy::ui::app::App>| {
             h.query_all_by_label("Start Perfy agent")
                 .map(|n| n.accesskit_node().is_disabled())
@@ -869,7 +869,7 @@ fn a_start_that_is_never_listed_expires() {
     });
     let mut h = harness(app);
     h.run();
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     click_first_start(&mut h);
     assert!(h.state().pending_agent_start().is_some());
     clock.advance_micros(31_000_000);

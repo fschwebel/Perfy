@@ -137,7 +137,7 @@ fn values_with(
 fn the_sources_row_reads_off_with_the_command_and_its_copy_button_in_both_themes() {
     for look in [DARK, LIGHT] {
         let mut h = source_harness(off_source(stop()), look);
-        open(&mut h, "Sensors & coverage");
+        open(&mut h, "About");
         tall(&mut h);
         assert_eq!(value_of(&h, "pawnio status"), "Off");
         assert_eq!(
@@ -183,7 +183,7 @@ fn unrecorded() -> SourceStatus {
 fn a_stop_not_recorded_shows_no_command_and_says_what_ends_it_in_both_themes() {
     for look in [DARK, LIGHT] {
         let mut h = source_harness(off_source(unrecorded()), look);
-        open(&mut h, "Sensors & coverage");
+        open(&mut h, "About");
         tall(&mut h);
         assert_eq!(value_of(&h, "pawnio status"), "Off");
         assert_eq!(
@@ -238,7 +238,7 @@ fn the_now_notice_of_a_stop_not_recorded_says_so_in_both_themes() {
         assert!(h.query_by_label(off::HOW_TO).is_none());
         h.get_by_label(off::DETAILS).click();
         h.run();
-        assert_eq!(h.state().page, perfy::ui::app::Page::Sensors);
+        assert_eq!(h.state().page, perfy::ui::app::Page::About);
         assert!(has_value(&h, "pawnio end"));
         assert_eq!(value_of(&h, &state_name(Component::Board)), "Off");
         assert!(values_with(&h, "StopNotRecorded").is_empty());
@@ -250,7 +250,7 @@ fn the_now_notice_of_a_stop_not_recorded_says_so_in_both_themes() {
 #[test]
 fn the_command_comes_with_the_recorded_stop_only() {
     let mut h = source_harness(off_source(unrecorded()), DARK);
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     tall(&mut h);
     assert!(!has_value(&h, "pawnio command"));
     let trace = failed_trace("pawnio");
@@ -273,7 +273,7 @@ fn the_command_comes_with_the_recorded_stop_only() {
             .with_inventory(inv),
         LIGHT,
     );
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     tall(&mut h);
     assert!(!has_value(&h, "rmsdk command"));
     assert!(value_of(&h, "rmsdk end").contains("Perfy tries the Ryzen Master SDK again"));
@@ -326,7 +326,7 @@ fn how_to_turn_it_back_on_opens_the_sources_row() {
     let mut h = source_harness(off_source(stop()), DARK);
     h.get_by_label(off::HOW_TO).click();
     h.run();
-    assert_eq!(h.state().page, perfy::ui::app::Page::Sensors);
+    assert_eq!(h.state().page, perfy::ui::app::Page::About);
     let row = h
         .get_by_role_and_label(eframe::egui::accesskit::Role::Unknown, "pawnio status")
         .rect();
@@ -401,7 +401,7 @@ fn the_hardware_support_card_reads_off_not_partial_in_both_themes() {
     use perfy::ui::support::Component;
     for look in [DARK, LIGHT] {
         let mut h = source_harness(off_source(stop()), look);
-        open(&mut h, "Sensors & coverage");
+        open(&mut h, "About");
         assert_eq!(value_of(&h, &state_name(Component::Board)), "Off");
         assert_eq!(value_of(&h, &state_name(Component::Cpu)), "Supported");
         assert_eq!(value_of(&h, &state_name(Component::Memory)), "Supported");
@@ -456,7 +456,7 @@ fn a_configuration_switch_off_reads_off_and_weak_on_its_row() {
     };
     for look in [DARK, LIGHT] {
         let mut h = source_harness(off_source(config.clone()), look);
-        open(&mut h, "Sensors & coverage");
+        open(&mut h, "About");
         tall(&mut h);
         assert_eq!(value_of(&h, "pawnio status"), "Off");
         assert_eq!(
@@ -525,7 +525,7 @@ fn any_off_status_draws_on_every_page_at_any_width() {
         // Now first (the window opens on it), then the other pages.
         h.set_size(eframe::egui::vec2(360.0, 900.0));
         h.run();
-        for page in ["Sensors & coverage", "Components", "Measurements"] {
+        for page in ["About", "Components", "Measurements"] {
             h.set_size(eframe::egui::Vec2::from(SIZE));
             h.run();
             open(&mut h, page);
@@ -546,7 +546,7 @@ fn the_ryzen_master_sdk_stop_names_its_own_value() {
             .with_inventory(inv),
         DARK,
     );
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     tall(&mut h);
     assert_eq!(
         value_of(&h, "rmsdk command"),

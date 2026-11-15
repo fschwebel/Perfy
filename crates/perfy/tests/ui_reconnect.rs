@@ -174,9 +174,9 @@ fn workload(h: &Harness<'static, App>) -> String {
     value_of(h, "Workload")
 }
 
-/// Clicks Settings, Reconnect and draws until the session has opened the connection again.
+/// Clicks About, Reconnect and draws until the session has opened the connection again.
 fn click_reconnect(h: &mut Harness<'static, App>) {
-    open(h, "Settings");
+    open(h, "About");
     // Below the fold of the 900-point window (DEC-174's sizes), as a user scrolls to it.
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Reconnect")
         .scroll_to_me();
@@ -290,7 +290,7 @@ fn a_replay_that_never_catches_up_reads_stale_after_the_start_up_window() {
 #[test]
 fn a_new_connection_asks_for_the_health_counters_at_once() {
     let (mut h, _, clock) = backlog_harness(DARK);
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     h.run();
     assert!(h.state().model.health.is_some(), "asked on the first view");
     clock.advance_micros(1_000_000);
@@ -299,7 +299,7 @@ fn a_new_connection_asks_for_the_health_counters_at_once() {
         h.state().model.health.is_none(),
         "a new connection clears it"
     );
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     h.run();
     assert!(h.state().model.health.is_some(), "asked again, same second");
 }

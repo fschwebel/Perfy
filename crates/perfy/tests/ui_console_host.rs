@@ -194,7 +194,7 @@ fn os_now_shows_the_replayed_trace_last_values_over_the_pipe() {
     assert!(has_value(&h, "Other processes"));
     assert!(has_value(&h, "Foreground application"));
     // Sensors & coverage lists the replay source with its status.
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     assert!(
         h.state()
             .model

@@ -386,7 +386,7 @@ fn on_sensors(
     look: Look,
 ) -> egui_kittest::Harness<'static, perfy::ui::app::App> {
     let mut h = source_harness(source, look);
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     tall(&mut h);
     h
 }
@@ -629,7 +629,7 @@ fn the_now_line_names_the_limits_and_opens_the_card_in_both_themes() {
         );
         h.get_by_label(SHOW).click();
         h.run();
-        assert_eq!(h.state().page, perfy::ui::app::Page::Sensors);
+        assert_eq!(h.state().page, perfy::ui::app::Page::About);
         assert_eq!(value_of(&h, &state_name(Component::Cpu)), "Partial");
     }
 }
@@ -834,7 +834,7 @@ fn the_copied_lines_say_what_the_card_says_without_a_service() {
     let endpoint = perfy::ui::source::pipe::Endpoint::console(&perfy_ipc::name::test_name())
         .expect("valid name");
     let mut h = source_harness(perfy::ui::source::pipe::PipeSource::new(endpoint), DARK);
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     tall(&mut h);
     let text = copy_the_lines(&mut h);
     assert_eq!(
@@ -869,7 +869,7 @@ fn a_window_without_a_service_draws_the_card_not_checked() {
     let endpoint = perfy::ui::source::pipe::Endpoint::console(&perfy_ipc::name::test_name())
         .expect("valid name");
     let mut h = source_harness(perfy::ui::source::pipe::PipeSource::new(endpoint), DARK);
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     assert!(h.query_by_label(DISCONNECTED_NO_STATUS).is_some());
     assert!(h.query_by_label(DISCONNECTED).is_none());
     for c in Component::ALL {
@@ -888,7 +888,7 @@ fn on_sensors_with(
     let feed = Box::new(perfy::ui::source::session::InlineFeed::new(source));
     let mut h = harness(app_with_local(feed, look, Box::new(local)));
     h.run();
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     tall(&mut h);
     h
 }

@@ -1,4 +1,4 @@
-//! Behaviour tests of Sensors & coverage and Settings through AccessKit, with the in-memory trace source, in dark and
+//! Behaviour tests of About and Settings through AccessKit, with the in-memory trace source, in dark and
 //! light themes: source statuses with their reasons, the storage efficiency, and the Settings rows. The vendor-source
 //! tests of Sensors are in ui_sensors.rs, the Compare tests in ui_compare.rs and the Advice tests in ui_advice.rs.
 
@@ -45,7 +45,7 @@ fn sensors_shows_each_source_status_with_its_reason() {
         ],
     };
     let mut h = source_harness(trace_source().with_status(status), DARK);
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     assert_eq!(value_of(&h, "pdh-cpu status"), "Ok");
     assert!(!has_value(&h, "pdh-cpu reason"));
     assert_eq!(value_of(&h, "pdh-cpu source"), "CPU counters");
@@ -76,7 +76,7 @@ fn sensors_shows_each_source_status_with_its_reason() {
 fn sensors_shows_the_storage_efficiency() {
     let trace = trace();
     let mut h = trace_harness(LIGHT);
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     let samples: usize = trace.frames.iter().map(|f| f.samples.len()).sum();
     assert_eq!(
         value_of(&h, "Stored samples"),
@@ -87,15 +87,16 @@ fn sensors_shows_the_storage_efficiency() {
     assert_eq!(value_of(&h, "Database size"), "\u{2013}");
 }
 
-/// UIR-09: frames the window dropped behind the live data are a Settings diagnostics line, not a side-bar line.
+/// UIR-09: frames the window dropped behind the live data are a diagnostics line of About (DEC-212), not a side-bar
+/// line.
 #[test]
-fn dropped_frames_show_in_settings_not_in_the_side_bar() {
+fn dropped_frames_show_in_about_not_in_the_side_bar() {
     for look in [DARK, LIGHT] {
         let mut h = trace_harness(look);
         h.state_mut().model.lagged_frames = 3;
         h.run();
         assert!(!has_value(&h, "Frames dropped"), "side bar on Now");
-        open(&mut h, "Settings");
+        open(&mut h, "About");
         assert_eq!(
             value_of(&h, "Frames dropped"),
             "3 live frames dropped on this connection (the window fell behind)"
@@ -105,9 +106,9 @@ fn dropped_frames_show_in_settings_not_in_the_side_bar() {
 
 /// With no frame dropped, the diagnostics line says so.
 #[test]
-fn settings_says_when_no_frame_was_dropped() {
+fn about_says_when_no_frame_was_dropped() {
     let mut h = trace_harness(DARK);
-    open(&mut h, "Settings");
+    open(&mut h, "About");
     assert_eq!(
         value_of(&h, "Frames dropped"),
         "No live frame dropped on this connection"
@@ -115,9 +116,9 @@ fn settings_says_when_no_frame_was_dropped() {
 }
 
 /// BC-137: the connection grid's cells grew with their text, so a long pipe name or owner SID pushed the values
-/// past the right edge of the window.
+/// past the right edge of the window. The connection is on About since DEC-212; Settings keeps the times and units.
 #[test]
-fn the_settings_page_fits_the_window_with_a_long_pipe_and_owner() {
+fn about_and_settings_fit_the_window_with_a_long_pipe_and_owner() {
     use perfy::ui::source::pipe::Endpoint;
     use perfy_ipc::client::{ExpectedOwner, ServerCheck, ServerPid};
     let endpoint = Endpoint {
@@ -131,27 +132,29 @@ fn the_settings_page_fits_the_window_with_a_long_pipe_and_owner() {
         let feed = Box::new(perfy::ui::source::session::InlineFeed::new(trace_source()));
         let mut h = harness(app(feed, look, None, Some(endpoint.clone())));
         h.run();
-        open(&mut h, "Settings");
-        for name in [
-            "Pipe",
-            "Server check",
-            "Times",
-            "Units",
-            "Service version",
-            "Retention",
+        for (page, names) in [
+            (
+                "About",
+                &["Pipe", "Server check", "Service version", "Retention"][..],
+            ),
+            ("Settings", &["Times", "Units"][..]),
         ] {
-            let right = h
-                .get_by_role_and_label(eframe::egui::accesskit::Role::Unknown, name)
-                .rect()
-                .right();
-            assert!(right <= SIZE[0], "{name} ends at {right}");
+            open(&mut h, page);
+            for name in names {
+                let right = h
+                    .get_by_role_and_label(eframe::egui::accesskit::Role::Unknown, name)
+                    .rect()
+                    .right();
+                assert!(right <= SIZE[0], "{page}: {name} ends at {right}");
+            }
         }
+        open(&mut h, "About");
         assert!(value_of(&h, "Pipe").starts_with("perfy-test-"));
     }
 }
 
-/// UIR-35, UIF-49, LUI-62: the zone by its display name with its offset, the units with memory in IEC units;
-/// About lists both versions and protocols, the data folder, the retention and the database size.
+/// UIR-35, UIF-49, LUI-62: Settings shows the zone by its display name with its offset, the units with memory in
+/// IEC units; About lists both versions and protocols, the data folder, the retention and the database size.
 #[test]
 fn settings_shows_the_zone_and_units_and_about_lists_both_versions() {
     for look in [DARK, LIGHT] {
@@ -169,6 +172,7 @@ fn settings_shows_the_zone_and_units_and_about_lists_both_versions() {
             value_of(&h, "Units"),
             "SI, fixed (memory and VRAM in GiB and MiB, IEC)"
         );
+        open(&mut h, "About");
         assert_eq!(
             value_of(&h, "Window version"),
             format!(
@@ -223,8 +227,7 @@ fn about_opens_the_in_app_changelog_newest_first() {
     assert!(!entries.is_empty());
     for look in [DARK, LIGHT] {
         let mut h = trace_harness(look);
-        open(&mut h, "Settings");
-        // The About card is below the fold since the power supply card (DEC-144).
+        open(&mut h, "About");
         tall(&mut h);
         assert!(!has_value(&h, "Changelog entry 1"), "closed at first");
         h.get_by_label("Changelog").click();
@@ -258,8 +261,7 @@ fn about_hides_an_unreleased_section_without_a_change() {
     let released = "## 0.2.0 - 2026-10-20\n\n- One.\n- Two.\n- Three.\n";
     let headings = |text: &str| -> Vec<String> {
         let entries = shown(parse(text));
-        let mut h =
-            Harness::new_ui(|ui| perfy::ui::pages::settings::changelog_entries(ui, &entries));
+        let mut h = Harness::new_ui(|ui| perfy::ui::pages::about::changelog_entries(ui, &entries));
         h.run();
         (1..4)
             .filter_map(|n| {
@@ -293,8 +295,7 @@ fn words(text: &str) -> Vec<String> {
 fn about_states_the_licence_notices_and_opens_the_full_licence() {
     for look in [DARK, LIGHT] {
         let mut h = trace_harness(look);
-        open(&mut h, "Settings");
-        // The About card is below the fold since the power supply card (DEC-144).
+        open(&mut h, "About");
         tall(&mut h);
         assert_eq!(
             value_of(&h, "Copyright"),
@@ -334,9 +335,9 @@ fn about_names_the_fonts_and_opens_their_licences() {
     const INTER: &str = include_str!("../../../assets/fonts/Inter-LICENSE.txt");
     const LUCIDE: &str = include_str!("../../../assets/fonts/Lucide-LICENSE.txt");
     let mut h = trace_harness(DARK);
-    open(&mut h, "Settings");
+    open(&mut h, "About");
     tall(&mut h);
-    let line = perfy::ui::pages::settings::THIRD_PARTY;
+    let line = perfy::ui::pages::about::THIRD_PARTY;
     for part in [
         "Copyright 2016 The Inter Project Authors, under OFL-1.1",
         "Copyright 2026 Lucide Icons and Contributors, under ISC",
@@ -369,7 +370,7 @@ fn the_licence_text_draws_any_paragraph_list() {
     use perfy::ui::licence::paragraphs;
     let named = |text: &str| -> Vec<(String, String)> {
         let list = paragraphs(text);
-        let mut h = Harness::new_ui(|ui| perfy::ui::pages::settings::licence_text(ui, &list));
+        let mut h = Harness::new_ui(|ui| perfy::ui::pages::about::licence_text(ui, &list));
         h.run();
         ["Licence text", "Licence paragraph 1", "Licence paragraph 2"]
             .into_iter()
@@ -394,4 +395,53 @@ fn the_licence_text_draws_any_paragraph_list() {
             )
         ]
     );
+}
+
+/// DEC-212: Settings keeps the choices (Appearance, Power supply, Units and time, History and recording) and no
+/// longer shows the versions, the connection, the diagnostics or the installation, which About shows, below Settings
+/// in the side bar; in both themes.
+#[test]
+fn settings_keeps_the_choices_and_about_takes_the_technical_cards() {
+    let moved = [
+        "Card: Version and licence",
+        "Card: Connection",
+        "Card: Diagnostics",
+        "Card: Installation",
+    ];
+    for look in [DARK, LIGHT] {
+        let mut h = trace_harness(look);
+        open(&mut h, "Settings");
+        tall(&mut h);
+        for name in ["Preferences saved", "Times", "Units"] {
+            assert!(has_value(&h, name), "Settings: {name}");
+        }
+        for name in ["Pipe", "Window version", "Frames dropped"] {
+            assert!(!has_value(&h, name), "Settings still shows {name}");
+        }
+        for card in moved {
+            assert!(
+                h.query_by_label(card).is_none(),
+                "Settings still shows {card}"
+            );
+        }
+        assert!(
+            h.query_by_label(perfy::ui::pages::about::CHANGE_COMPONENTS)
+                .is_none(),
+            "Settings still shows Change components"
+        );
+        open(&mut h, "About");
+        tall(&mut h);
+        for card in moved {
+            assert!(h.query_by_label(card).is_some(), "About lacks {card}");
+        }
+        for name in [
+            "Pipe",
+            "Window version",
+            "Frames dropped",
+            "Health collector",
+        ] {
+            assert!(has_value(&h, name), "About: {name}");
+        }
+        assert!(!has_value(&h, "Times"), "About shows the times of Settings");
+    }
 }

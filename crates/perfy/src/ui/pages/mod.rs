@@ -1,6 +1,7 @@
 //! The pages of milestones M5 and M7b (docs/design/ui.md §3), Timeline (UIR-40, wire v3), Sessions & events (wire
 //! v4) and Components (D15).
 
+pub mod about;
 pub mod advice;
 pub mod compare;
 pub mod components;
@@ -28,7 +29,7 @@ pub fn show_page(ui: &mut egui::Ui, app: &mut App, page: Page) {
         Page::Compare => compare::show(ui, app),
         Page::Components => components::show(ui, app),
         Page::Advice => advice::show(ui, app),
-        Page::Sensors => sensors::show(ui, app),
+        Page::About => about::show(ui, app),
         Page::Learn => learn::show(ui, app),
         Page::Settings => settings::show(ui, app),
         Page::Sessions => sessions::show(ui, app),

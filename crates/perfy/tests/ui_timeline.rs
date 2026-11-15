@@ -1320,7 +1320,7 @@ fn an_older_service_is_named_on_the_timeline_and_in_the_health_section() {
         status.contains("The Bottlenecks page needs the upgraded service"),
         "{status}"
     );
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     assert!(
         value_of(&h, "Health counters").contains("The health section needs the upgraded service")
     );
@@ -1341,7 +1341,7 @@ fn a_protocol_3_service_still_serves_the_timeline_and_the_health_section() {
             || !value_of(&h, "Bottlenecks status").contains("older than this window"),
         "the Bottlenecks is not refused"
     );
-    open(&mut h, "Sensors & coverage");
+    open(&mut h, "About");
     h.run();
     let a = asked.lock().expect("lock");
     assert!(!a.timelines.is_empty() && a.health > 0);
@@ -1353,7 +1353,7 @@ fn the_health_section_names_dropped_seconds_and_a_full_disk_in_both_themes() {
     for look in [DARK, LIGHT] {
         let (source, asked) = Labelled::new(seconds());
         let mut h = source_harness(source, look);
-        open(&mut h, "Sensors & coverage");
+        open(&mut h, "About");
         h.run();
         assert_eq!(
             value_of(&h, "Health writes"),
@@ -1434,7 +1434,7 @@ fn timeline_and_health_join_every_number_and_unit_with_a_no_break_space() {
             }
         };
         check(&h);
-        open(&mut h, "Sensors & coverage");
+        open(&mut h, "About");
         check(&h);
         assert!(checked > 20, "{checked} values");
     }

@@ -97,6 +97,15 @@ fn settings_harness(
     (h, sent)
 }
 
+/// The Retention row of About's versions (DEC-212: the versions moved there from Settings), read from About; the
+/// harness is back on Settings afterwards.
+fn retention(h: &mut Harness<'static, App>) -> String {
+    open(h, "About");
+    let text = value_of(h, "Retention");
+    open(h, "Settings");
+    text
+}
+
 fn state_line(h: &Harness<'static, App>) -> String {
     value_of(h, STATE_NAME)
 }
@@ -215,7 +224,7 @@ fn cancel_sends_nothing_and_a_confirmed_shortening_is_pending_with_undo() {
             })
         );
         assert!(!has_value(&h, PENDING_NAME), "Undo ends the grace");
-        assert!(value_of(&h, "Retention").starts_with("1 year + summaries forever: "));
+        assert!(retention(&mut h).starts_with("1 year + summaries forever: "));
     }
 }
 
@@ -235,11 +244,11 @@ fn a_longer_choice_is_sent_without_a_question() {
             choice: Choice::OneYear
         }]
     );
-    assert!(value_of(&h, "Retention").starts_with("1 year: "));
+    assert!(retention(&mut h).starts_with("1 year: "));
 }
 
 /// DEC-193: Everything forever, last in the list, is sent at once from 1 year + summaries forever; once in force it warns that
-/// disk use grows without bound, with the yearly figure, and the About card names every tier as kept.
+/// disk use grows without bound, with the yearly figure, and About's versions name every tier as kept.
 #[test]
 fn keep_everything_is_sent_at_once_and_warns_of_its_growth() {
     for look in [DARK, LIGHT, AUTO] {
@@ -259,11 +268,8 @@ fn keep_everything_is_sent_at_once_and_warns_of_its_growth() {
             value_of(&h, &warning_name(Choice::KeepEverything)),
             "With Everything forever: disk use grows without bound, about 12\u{a0}GB more each year"
         );
-        assert!(
-            value_of(&h, "Retention").starts_with("Everything forever: "),
-            "{}",
-            value_of(&h, "Retention")
-        );
+        let kept = retention(&mut h);
+        assert!(kept.starts_with("Everything forever: "), "{kept}");
         assert!(h.state().page_fault(Page::Settings).is_none());
     }
 }
@@ -473,7 +479,7 @@ fn a_console_hosts_window_starts_no_agent_after_recording_is_on() {
 #[test]
 fn an_older_service_is_offered_nothing_to_click_and_sent_nothing() {
     for look in [DARK, LIGHT] {
-        let (h, sent) = settings_harness(
+        let (mut h, sent) = settings_harness(
             trace_source()
                 .with_settings(reply(Choice::KeepSummaries, Recording::On))
                 .with_protocol(6),
@@ -490,7 +496,7 @@ fn an_older_service_is_offered_nothing_to_click_and_sent_nothing() {
             "no request reaches it"
         );
         assert!(!has_value(&h, BANNER_NAME));
-        assert!(value_of(&h, "Retention").starts_with("Raw samples 30 days"));
+        assert!(retention(&mut h).starts_with("Raw samples 30 days"));
     }
 }
 

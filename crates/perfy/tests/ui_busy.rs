@@ -234,7 +234,7 @@ fn live_values_flow_while_the_status_refresh_times_out_in_both_themes() {
             .expect("in range");
         let h = source_harness(SlowRefresh(fixture_source().with_now(before_first)), look);
         assert_eq!(value_of(&h, "Now status"), BUSY_WAITING);
-        assert!(h.query_by_label("Open Sensors & coverage").is_none());
+        assert!(h.query_by_label("Open About, Sources").is_none());
         no_red_banner(&h);
     }
 }

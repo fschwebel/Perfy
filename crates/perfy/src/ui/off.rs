@@ -372,10 +372,10 @@ pub fn now_notices(ui: &mut egui::Ui, app: &mut App) {
                 ui.horizontal(|ui| {
                     if ui
                         .button(open_label)
-                        .on_hover_text("Opens Sensors & coverage at this source")
+                        .on_hover_text("Opens About at this source")
                         .clicked()
                     {
-                        app.page = crate::ui::app::Page::Sensors;
+                        app.page = crate::ui::app::Page::About;
                         crate::ui::pages::sensors::request_row_scroll(ui.ctx(), id);
                     }
                     if ui

@@ -30,7 +30,7 @@ const PAGES: [Page; 10] = [
     Page::Compare,
     Page::Components,
     Page::Advice,
-    Page::Sensors,
+    Page::About,
     Page::Learn,
     Page::Settings,
 ];
@@ -81,7 +81,7 @@ fn a_page_that_panics_shows_a_notice_while_the_other_pages_keep_working() {
         "Measurements",
         "Bottlenecks",
         "Compare",
-        "Sensors & coverage",
+        "About",
         "Settings",
     ] {
         open(&mut h, page);

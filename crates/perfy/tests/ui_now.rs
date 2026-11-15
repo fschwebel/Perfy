@@ -3477,7 +3477,7 @@ fn connected_without_samples_now_says_it_waits_then_that_nothing_came() {
         clock.advance_micros(11_000_000);
         h.run();
         assert!(value_of(&h, "Now status").starts_with("No sample after 10 s"));
-        h.get_by_label("Open Sensors & coverage").click();
+        h.get_by_label("Open About, Sources").click();
         h.run();
         assert!(has_value(&h, "Sources summary"));
     }
@@ -3889,7 +3889,7 @@ fn one_row_per_quantity_lists_the_other_source_on_hover() {
 fn disagreements(
     h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>,
 ) -> Vec<(String, String)> {
-    open(h, "Sensors & coverage");
+    open(h, "About");
     h.query_all_by_label_contains("Source comparison: ")
         .filter_map(|n| Some((n.accesskit_node().label()?, n.value()?)))
         .collect()

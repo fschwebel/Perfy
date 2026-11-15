@@ -377,7 +377,7 @@ pub fn now_line(ui: &mut egui::Ui, app: &mut App) {
             },
         );
         if ui.button(SHOW).clicked() {
-            app.page = crate::ui::app::Page::Sensors;
+            app.page = crate::ui::app::Page::About;
             request_scroll(ui.ctx());
         }
         if ui.button(DISMISS).clicked() {

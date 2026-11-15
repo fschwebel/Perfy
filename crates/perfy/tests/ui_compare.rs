@@ -503,13 +503,13 @@ fn trace_harness_on_compare(look: Look) -> egui_kittest::Harness<'static, perfy:
     h
 }
 
-/// The number of Tab presses from the last side-bar entry (Settings, drawn before the page) to the focus of
+/// The number of Tab presses from the last side-bar entry (About, drawn before the page) to the focus of
 /// "Compare the windows", at most `limit`.
 fn tabs_to_compare(
     h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>,
     limit: usize,
 ) -> usize {
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Settings")
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "About")
         .focus();
     h.run();
     for n in 1..=limit {

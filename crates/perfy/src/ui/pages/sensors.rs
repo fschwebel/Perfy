@@ -54,6 +54,16 @@ pub fn request_row_scroll(ctx: &egui::Context, source: &str) {
     ctx.data_mut(|d| d.insert_temp(row_scroll_id(), source.to_owned()));
 }
 
+/// The key of the request to scroll to the Sources card (set by Now while no sample arrives).
+fn sources_scroll_id() -> egui::Id {
+    egui::Id::new("perfy-sensors-sources-scroll")
+}
+
+/// Asks About to scroll to its Sources card when it is next drawn.
+pub fn request_sources_scroll(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(sources_scroll_id(), true));
+}
+
 /// A label with an accessible name and its text as value.
 fn named_label(ui: &mut egui::Ui, name: &str, text: RichText, value: &str) -> egui::Response {
     let r = ui.add(egui::Label::new(text).wrap());
@@ -737,8 +747,8 @@ fn poll_check(ctx: &egui::Context, app: &mut App) -> bool {
     }
 }
 
-pub fn show(ui: &mut egui::Ui, app: &mut App) {
-    ui.heading("Sensors & coverage");
+/// The cards of the former Sensors & coverage page, which About shows under its versions (DEC-212).
+pub(crate) fn about_cards(ui: &mut egui::Ui, app: &mut App) {
     // DEC-151: what Perfy reads of each component comes first.
     crate::ui::pages::support::card(ui, app);
     ui.add_space(8.0);
@@ -1179,6 +1189,7 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
             .local_facts
             .as_ref()
             .is_some_and(|f| f.agent == AgentOffer::Available);
+    let card_top = ui.cursor().top();
     page_card(ui, "Sources", |ui| {
         widgets::named_value(ui, "Sources summary", &sources_summary(&status), false);
         // DEC-166: a source back from a safety stop says so once.
@@ -1346,6 +1357,15 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
             }
         }
     });
+    if ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<bool>(sources_scroll_id()))
+        .unwrap_or(false)
+    {
+        let rect =
+            egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), card_top..=ui.cursor().top());
+        ui.scroll_to_rect(rect, Some(egui::Align::TOP));
+    }
     let model = &app.model;
     let profile = &app.profile;
     ui.add_space(8.0);

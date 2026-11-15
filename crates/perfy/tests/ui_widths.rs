@@ -33,7 +33,7 @@ const PAGES: [Page; 9] = [
     Page::Compare,
     Page::Components,
     Page::Advice,
-    Page::Sensors,
+    Page::About,
     Page::Learn,
     Page::Settings,
 ];
@@ -359,7 +359,7 @@ fn the_opened_licence_fits_the_narrowest_window() {
     let mut found = Vec::new();
     for look in [common::DARK, common::LIGHT] {
         for &w in &NARROWEST {
-            let mut h = harness_in(Data::Machine, Page::Settings, w, 1.0, look);
+            let mut h = harness_in(Data::Machine, Page::About, w, 1.0, look);
             h.get_by_label("Licence").scroll_to_me();
             h.run_steps(3);
             h.get_by_label("Licence").click();
