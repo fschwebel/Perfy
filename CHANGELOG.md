@@ -3,6 +3,28 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under Settings, About.
 
+## 0.2.5 - 2026-11-15
+
+- Advice: the page is one list ranked by what to do first. Each row opens in place; chips filter by section;
+  early signals, information, passing checks and declined items sit in groups below, and checks that do not
+  apply to this PC are hidden.
+- Advice: "Decline" puts an item away; it comes back when its device changes or the finding gets worse, and
+  "Undo" in the Declined group restores it at once.
+- Advice: each finding names its likely cause: the programs that used the resource most, with their shares, the
+  activity at the time, and the largest episodes with their dates and durations.
+- Advice: an item is advised only when the problem comes back, on 3 days with a stated minimum each or in one
+  long episode, and names its thresholds. A first or short occurrence is an early signal, shown as information.
+- Advice: what the hardware does by design is information, not advice. A gain is stated only as a bound Perfy
+  can measure, else "Perfy cannot estimate the gain"; a cooler purchase needs a bound of 10 % or more.
+- Memory: a page file that Windows grows by itself is information, not advice to enlarge it.
+- Advice reads the setup before advising: laptop steps on laptops, the boot mode before Re-Size BAR, folder
+  permissions fixed with icacls, WSL told apart from other virtual machines, Dev Drive before scan exclusions,
+  each disk on its own, and the display's variable refresh range.
+- Advice: hardware specifications no longer expire, and a BIOS newer than Perfy's list is reported as "Perfy
+  cannot say whether a newer one exists". The SoC voltage alert needs a sustained excess above 1.30 V.
+- Window: a minimized window no longer piles up live data to apply when it is restored, and live data is drawn
+  in one pass. Each query to the service opens the store faster.
+
 ## 0.2.4 - 2026-11-13
 
 - Sensors: Perfy reads the thermal zones Windows reports on many laptops. While no CPU temperature is read, they
