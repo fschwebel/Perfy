@@ -501,12 +501,15 @@ pub(super) fn table(
     // BC-2856 (LE-17): the table keeps its height wherever the page is scrolled; without a minimum egui gave it
     // only the part of the view left below it, at least 64 points.
     let height = table_height(ui);
+    // BC-2955: the scroll position belongs to the chart's series, not only to its place: a chart that takes other
+    // series (a view chosen, a chart removed or moved) opens its table at the first row, the active entities.
+    let content: Vec<u32> = rows.iter().map(|r| r.info.id.0).collect();
     egui::ScrollArea::vertical()
-        .id_salt(("history-legend", index))
+        .id_salt(("history-legend", index, &content))
         .max_height(height)
         .min_scrolled_height(height)
         .show(ui, |ui| {
-            egui::Grid::new(("history-legend-grid", index))
+            egui::Grid::new(("history-legend-grid", index, &content))
                 .striped(true)
                 .num_columns(heads.len() + 2)
                 .spacing([12.0, 2.0])

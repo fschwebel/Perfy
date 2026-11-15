@@ -1254,6 +1254,149 @@ mod tests {
         );
     }
 
+    /// The value bounds of chart `index`'s plot, from egui_plot's memory.
+    fn y_range(h: &Harness<'static, App>, index: usize) -> (f64, f64) {
+        let t = egui_plot::PlotMemory::load(&h.ctx, plot_id(index))
+            .expect("plot memory")
+            .transform();
+        (t.bounds().min()[1], t.bounds().max()[1])
+    }
+
+    /// BC-2955: a chart whose place held a chart with fixed value bounds (a temperature chart, on multiples of
+    /// 5 °C) and that takes other series (a view chosen, a series removed) fits its own values, as on a page opened
+    /// on it. Before, egui_plot kept the former bounds in the plot's memory, keyed by the chart's place, and the
+    /// lines of a frame-time chart that took the place of the CPU temperatures were drawn off the plot.
+    #[test]
+    fn a_chart_that_takes_other_series_fits_their_values() {
+        let id = |app: &App, metric: &str| {
+            app.model
+                .series_of(metric)
+                .next()
+                .unwrap_or_else(|| panic!("{metric}"))
+                .id
+        };
+        let mut before = app(fixture());
+        let (tctl, ppt) = (id(&before, "cpu.tctl"), id(&before, "cpu.ppt"));
+        before.history.charts = vec![Chart::titled("Chart", vec![tctl])];
+        before.history.defaults_set = true;
+        let mut h = history_harness(before);
+        let temperatures = y_range(&h, 0);
+        h.state_mut().history.charts = vec![Chart::titled("Chart", vec![ppt])];
+        h.state_mut().history.dirty = true;
+        h.run();
+        h.run();
+        let mut fresh = app(fixture());
+        fresh.history.charts = vec![Chart::titled("Chart", vec![ppt])];
+        fresh.history.defaults_set = true;
+        let opened = y_range(&history_harness(fresh), 0);
+        assert_ne!(temperatures, opened, "the test needs other bounds");
+        assert_eq!(y_range(&h, 0), opened);
+    }
+
+    /// Six drives, each with its read and write rates, over 100 s: drives 4 and 5 busy, the others idle.
+    fn six_drives() -> Trace {
+        use perfy_model::identity::EntityKey;
+        use perfy_model::metrics::desc;
+        use perfy_replay::scenario::{ScenarioBuilder, Signal};
+        let group = perfy_model::frame::GroupId(7);
+        let start = Timestamp::from_micros(1_700_000_000_000_000);
+        let mut b = ScenarioBuilder::new(
+            "six_drives",
+            "four idle drives and two busy ones",
+            start,
+            100,
+        )
+        .expect("scenario");
+        b.group(group, 1_000_000).expect("group");
+        for n in 0..6 {
+            let entity = EntityKey::disk(&format!("Drive {n}"), &format!("S{n}")).expect("key");
+            for metric in ["disk.read.bytes", "disk.write.bytes"] {
+                let signal = if n >= 4 {
+                    Signal::square(1e6, 2e8, 3.0, 2.0, 0.0)
+                } else {
+                    Signal::constant(0.0)
+                };
+                b.series(
+                    group,
+                    desc(metric, entity.clone(), "pdh").expect("catalogued"),
+                    signal,
+                )
+                .expect("series");
+            }
+        }
+        b.build().expect("trace")
+    }
+
+    /// The series of `drives` in `app`, in chart order (by drive, reads before writes).
+    fn drives_of(app: &App, drives: std::ops::Range<u32>) -> Vec<SeriesId> {
+        let names: Vec<String> = drives.map(|n| format!("Drive {n}")).collect();
+        let mut ids: Vec<(String, SeriesId)> = app
+            .model
+            .series
+            .values()
+            .filter(|s| names.contains(&s.entity_label))
+            .map(|s| (format!("{} {}", s.entity_label, s.metric()), s.id))
+            .collect();
+        ids.sort();
+        ids.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// The legend rows of the page (its "Show ..." checkboxes), in order, with their rectangles.
+    fn legend_rows(h: &Harness<'static, App>) -> Vec<(String, egui::Rect)> {
+        use egui_kittest::kittest::NodeT;
+        h.query_all_by_role(egui::accesskit::Role::CheckBox)
+            .filter_map(|n| Some((n.accesskit_node().label()?, n.rect())))
+            .filter(|(l, _)| l.starts_with("Show "))
+            .collect()
+    }
+
+    /// The top of the viewport of the legend table whose first row is at `first`: its vertical scroll bar's.
+    fn legend_top(h: &Harness<'static, App>, first: egui::Rect) -> f32 {
+        h.query_all_by_role(egui::accesskit::Role::ScrollBar)
+            .map(|n| n.rect())
+            .find(|r| {
+                r.height() > r.width() && r.bottom() > first.bottom() && r.left() > first.left()
+            })
+            .expect("the table scrolls")
+            .top()
+    }
+
+    /// BC-2955: a legend table that takes other series opens at its first row, the active drive first (PA-09), as on
+    /// a page opened on them. Before, the table's scroll position was kept under the chart's place: a table scrolled
+    /// to its last rows kept the active drive of its new series out of view.
+    #[test]
+    fn a_legend_table_that_takes_other_series_opens_at_its_first_row() {
+        let mut app = app(six_drives());
+        let (before, after) = (drives_of(&app, 0..5), drives_of(&app, 1..6));
+        app.history.charts = vec![Chart::titled("Disks", before)];
+        app.history.defaults_set = true;
+        let mut h = history_harness(app);
+        let rows = legend_rows(&h);
+        assert_eq!(rows.len(), 10, "{rows:?}");
+        let last = rows.last().map(|r| r.0.clone()).expect("rows");
+        h.get_by_label(&last).scroll_to_me();
+        h.run();
+        let first = legend_rows(&h)[0].1;
+        assert!(
+            first.top() < legend_top(&h, first) - 0.5,
+            "scrolled: {first:?}"
+        );
+        // The chart takes ten other series: drives 1 to 5 instead of 0 to 4.
+        h.state_mut().history.charts[0].series = after;
+        h.state_mut().history.dirty = true;
+        h.run();
+        h.run();
+        let rows = legend_rows(&h);
+        assert_eq!(rows.len(), 10, "{rows:?}");
+        assert_eq!(rows[0].0, "Show Drive 4: Read", "{rows:?}");
+        let first = rows[0].1;
+        let top = legend_top(&h, first);
+        assert!(
+            first.top() >= top - 0.5,
+            "the first row {first:?} is above {top}"
+        );
+    }
+
     /// UIR-30 (UIR-D14): adding a °C series to a W chart gives it a right axis with the °C series dashed; a third
     /// unit is refused with a message, and the chart keeps its series.
     #[test]

@@ -11392,3 +11392,38 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     RENDER (seed lists filter the busiest programs), the Defender share (by name), episode top lists and causes
     (attribution of a resource, not a workload's program), the Sessions page's top programs (a list of shares), the
     mapper's busiest-thread owner.
+
+### BC-2955 Widget state kept under a list position outlives the content at that position
+
+- **Class**: egui keeps a widget's state (a plot's bounds and auto-bounds, a scroll area's offset, a fold's open
+  state, a measured form) in memory under its id; an id made from a position in a list (chart `index`) keeps that
+  state when other content takes the position (a view chosen, an item removed or moved, a new answer), and the new
+  content inherits a state made for the old one. A setting applied only in some frames (`set_plot_bounds_y` only
+  when bounds are fixed) leaves the state of the frames before in force in the others.
+- **Seen in**: 2026-11-15, the Measurements view "Do my games run smoothly?" chosen after Overview: its second
+  chart "Frame build time" (7-12 ms) took the place of "CPU temperatures" and drew a 45-100 ms axis with its lines
+  off the plot; `set_plot_bounds_y` had turned egui_plot's value auto-bounds off in the plot's memory
+  (`plot_id(index)`), and a chart without fixed bounds never turned them on again.
+- **Search**: `rg -n "plot_id\(|Plot::new|id_salt\(|Id::new\(\(|WideForm::new" crates/perfy/src`, then for each id
+  made from a position: what state does egui keep under it, and does a frame of other content set all of it or
+  inherit part of it?
+- **Prevention**: set every part of the state at every frame (both branches: fixed bounds, or auto-bounds on), or
+  make the id from the content (the series ids) as well as the position, so that other content starts from a fresh
+  state.
+- **Regression test**: `history::tests::a_chart_that_takes_other_series_fits_their_values` (failed before the fix:
+  bounds 55-75 °C kept against -5-112 W on a page opened on the new series),
+  `history::tests::a_legend_table_that_takes_other_series_opens_at_its_first_row` (failed before the fix: the first
+  row of the new series was scrolled above the table's top).
+- **Instances**:
+  - 2026-11-15 (item 276): the History plot's value auto-bounds (fixed: turned on at every frame without fixed
+    bounds, `chart::plot`); the legend table's scroll area and grid (fixed: ids salted with the series ids,
+    `legend::table`).
+  - Checked, not affected: the per-core CPU plots (bounds fixed at every frame), the power plot (one plot, value
+    bounds never set), the lines kept per chart (`kept_lines`, recomputed for another answer's request id), the
+    emphasis (filtered by the drawn series), the CPU chart's choices (keyed by the series ids), Now's card grids
+    (keyed by entity name).
+  - Listed, not fixed (low impact): the legend's wide or compact form (`legend::form(index)`, measured again after
+    `REMEASURE_AFTER_S`, BC-2900), a drag selection's start (`plot_id(index).with("selection")`, only during a
+    drag), the rename field (`compose::rename_key(index)`, follows the place while a chart is moved during a
+    rename), Advice's evidence folds (`("advice-list", section, index, title)`, the place in the answer: a fold left
+    open may open on another item after a new answer).

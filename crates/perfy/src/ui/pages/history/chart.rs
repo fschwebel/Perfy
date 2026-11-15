@@ -970,10 +970,15 @@ pub(super) fn plot(
                 .x_grid_spacer(time_spacer(profile.zone.clone()))
                 .x_axis_formatter(x_formatter(profile.clone(), long))
                 .show(ui, move |plot| {
-                    plot.set_plot_bounds_x(x0..=x1);
-                    if let Some((lo, hi)) = fixed_y {
-                        plot.set_plot_bounds_y(lo..=hi);
+                    // BC-2955: egui_plot keeps the value bounds in the plot's memory, keyed by the chart's place, and
+                    // fixing them turns its value auto-bounds off for good; a chart without fixed bounds turns them
+                    // on again at every frame, so that it fits its own values after the place held a chart with
+                    // fixed bounds (a view chosen, a chart removed or moved, a series removed).
+                    match fixed_y {
+                        Some((lo, hi)) => plot.set_plot_bounds_y(lo..=hi),
+                        None => plot.set_auto_bounds([false, true]),
                     }
+                    plot.set_plot_bounds_x(x0..=x1);
                     for s in series {
                         add_series(plot, s, (x0, x1), fixed_y);
                     }
