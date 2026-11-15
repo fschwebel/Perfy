@@ -569,8 +569,12 @@ fn history_power_says_what_it_needs() {
         assumed.starts_with("Assumed power supply: 750"),
         "{assumed}"
     );
-    h.get_by_label(perfy::ui::pages::history::POWER_CHOOSE_LINK)
-        .click();
+    // AccessKit sees a link, not a label: egui's text selection gave links the role of a label (`widgets::link`).
+    h.get_by_role_and_label(
+        eframe::egui::accesskit::Role::Link,
+        perfy::ui::pages::history::POWER_CHOOSE_LINK,
+    )
+    .click();
     h.run();
     assert_eq!(h.state().page, perfy::ui::app::Page::Settings);
     let mut h = now_harness(trace(), DARK, titanium_1000());

@@ -72,7 +72,7 @@ fn body(ui: &mut egui::Ui, app: &mut App, (from, to): (Timestamp, Timestamp)) {
         ui.horizontal_wrapped(|ui| {
             let text = format!("{}.", power::assumed_text(&app.profile, &psu));
             widgets::named_value(ui, ASSUMED_NAME, &text, false);
-            if ui.link(CHOOSE_LINK).clicked() {
+            if widgets::link(ui, CHOOSE_LINK).clicked() {
                 app.page = crate::ui::app::Page::Settings;
             }
         });

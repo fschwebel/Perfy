@@ -727,14 +727,20 @@ over per-section summary cards.
   lines, DEC-206, joined by "; ") when it has them, else the first sentence of its summary. Each line is cut with an
   ellipsis to the row's width, the whole text in its hover text and accessible value, so a row's height never
   depends on its texts (BC-766). The row is one button named by the title, with its expanded state; a click opens
-  it in place and several rows can be open. Open, it shows the details line (severity only when Critical, cost,
-  confidence; LUI-44), the full summary when the finding is not all of it, "Based on <data period>" for a telemetry
-  item, "Cause: ..." and "When: ...", what decides a waiting item ("Next: decided once Perfy reads ..."), "After:
-  <titles>" (LC-08), the numbered steps, the purchase with its status, the ceiling, the notes, then the evidence
-  (other than the cause and episodes), sources and missing inputs as collapsed lists ("Evidence (3)", named
-  "Evidence of BIOS update (3)"), and "Why?" (DEC-157), "Show in Measurements" and "Show sessions" on a row of their
-  own that wraps. The setup checks have no links. Accessible names: `<item id> state`, `finding`, `cost`, `details`,
-  `summary`, `action n`, `cause`, `when`, `purchase`, `ceiling`, `notes n`, `evidence n`.
+  it in place and several rows can be open. An open row shows each thing once, with light structure and no extra
+  frames: its second line becomes the item's summary, wrapped, in the text colour (the one-line finding is not
+  repeated); then "Based on <data period>" for a telemetry item in the weak colour; then label and value lines in
+  two columns, the labels in the weak colour as wide as the widest: "Cause" and "When" (DEC-206), "After" (LC-08:
+  the items it follows by their titles, a setup check outside the answer by its check's title, "D4" is "Commit
+  pressure"; each a link when the item is on the page, which opens its row and its group, brings back the chips'
+  All and scrolls to it) and "Next" (what decides a waiting item); then a small weak label "What to do" over the
+  numbered steps, the purchase with its status and the ceiling; the notes in the weak colour without a prefix; the
+  evidence (other than the cause and episodes), sources and missing inputs as collapsed lists ("Evidence (3)",
+  named "Evidence of BIOS update (3)"); and last a row of "Decline", "Why?" (DEC-157), "Show in Measurements" and
+  "Show sessions" that wraps, with the cost and confidence at its right in the weak colour (severity only when
+  Critical; LUI-44), on a line of its own when they do not fit. The setup checks have no links. Accessible names:
+  `<item id> state`, `finding` (closed) or `summary` (open), `cost`, `details`, `action n`, `cause`, `when`,
+  `after`, `next`, `purchase`, `ceiling`, `notes n`, `evidence n`.
 - **Groups below the list**, collapsed, each "<title> (n)" and absent when empty: "For information" (Watching, and
   an Ok or Insufficient evidence item with steps, a purchase, a ceiling or notes; rows as above), "Early signals"
   (rows whose third line is the data period of their evidence, "Based on 1.0 h of compiling in 4 sessions on 2 days,
@@ -802,8 +808,9 @@ over per-section summary cards.
 - Tests: `tests/ui_advice.rs` (dark and light: the list's order across sections, the one-line header, a row opening
   in place and several open, the cause and when lifted into the row, the chips filtering and counting, early signals
   outside the count with their data period, passing checks in "All good", not-applicable items hidden, information
-  rows, marker colours, hostile answers with every group open, 404 rows at 640 points without a layout fault, the
-  golden of the page's text), `tests/ui_advice_badge.rs` (an early signal outside the badge), `tests/report.rs` (the
+  rows, the open row's summary in place of its finding, "After" by title and as a link that opens its item (a
+  link named and seen as a link, `widgets::link`), marker colours, hostile answers with every group open, 404 rows
+  at 640 points without a layout fault, the golden of the page's text), `tests/ui_advice_badge.rs` (an early signal outside the badge), `tests/report.rs` (the
   report's groups and order), and the unit tests of `groups`. Declines: `tests/ui_advice_decline.rs` (dark and
   light: decline and undo with the count and the badge, the settings file written and read by the next window, a
   changed device or a higher severity bringing the item back, a damaged or missing file ignored), the unit tests of

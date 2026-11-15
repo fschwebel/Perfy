@@ -38,7 +38,7 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 
 - State: advised \(cost free, confidence high, score 0.098\)
 - Finding: Windows' commit limit \(RAM plus the pagefile\) was nearly reached in 20 % of 1.2 h of local AI use over 3 days while memory itself never ran short: programs can fail to get memory or close, although the RAM is not full. Perfy is confident: the readings behind this were clear.
-- After: D4
+- After: Commit pressure
 - Free fixes:
   1. Apply the pagefile fix of the Commit pressure check: it sizes the pagefile from the last 7 days.
 - Evidence:

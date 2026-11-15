@@ -88,6 +88,8 @@ pub struct AdviceState {
     pub section: Option<Section>,
     /// The rows open in place, by [`open_key`].
     pub open: std::collections::BTreeSet<String>,
+    /// The item an "After" link asked for: its group, opened in the next frame, and its [`open_key`], scrolled to.
+    pub reveal: Option<(Group, String)>,
     /// Event kinds hidden from the change list (Change, Annotation, Run; LUI-46).
     pub hidden_events: [bool; 3],
     /// Why the page holds no answer, until the next answer.
@@ -393,12 +395,19 @@ pub(crate) fn all_items(reply: &AdviceReply) -> impl Iterator<Item = &AdviceItem
         .chain(reply.cross.iter())
 }
 
-/// The title of the item with rule id `id` in `reply` (LC-08: a rule id is not the shown name of an item); the id
-/// itself only when no item of the reply has it.
+/// The title of the item with rule id `id` in `reply` (LC-08: a rule id is not the shown name of an item), else the
+/// title of the setup check of that id ("D4" is "Commit pressure"); the id itself only when neither names it.
 pub fn title_of(reply: &AdviceReply, id: &str) -> String {
     all_items(reply)
         .find(|i| i.id.as_str() == id)
-        .map_or_else(|| id.to_owned(), |i| i.title.as_str().to_owned())
+        .map(|i| i.title.as_str().to_owned())
+        .or_else(|| {
+            perfy_analyze::advice::RuleId::ALL
+                .iter()
+                .find(|r| r.code() == id)
+                .map(|r| r.title().to_owned())
+        })
+        .unwrap_or_else(|| id.to_owned())
 }
 
 /// The hover text of the count: how the list is ordered.
@@ -548,9 +557,111 @@ fn link_of(app: &App, reply: &AdviceReply, section: Section) -> Option<HistoryLi
     ))
 }
 
-/// The expanded part of a row: the details line, the full summary, the data period, the cause and the episodes,
-/// what decides a waiting item, the items it follows, the numbered steps, the purchase and its ceiling, the notes,
-/// the collapsed evidence, sources and missing inputs, then "Why?" and the links.
+/// The id of an item that an "After" link reveals: the target item's id, carried to [`show`].
+fn reveal_request_id() -> egui::Id {
+    egui::Id::new("perfy-advice-reveal-request")
+}
+
+/// One value of the facts of an open row: plain text, or the titles of the items it follows, each a link when the
+/// item is on the page.
+enum Fact {
+    Text(String),
+    After(Vec<(String, Option<String>)>),
+}
+
+/// The facts of an open row as label and value lines in two columns, the labels in the weak colour and as wide as
+/// the widest; each value wraps in its own column and is a node named "<id> <part>".
+fn facts(ui: &mut egui::Ui, id: &str, lines: &[(&str, &str, Fact)]) {
+    if lines.is_empty() {
+        return;
+    }
+    let weak = ui.visuals().weak_text_color();
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let label_w = lines
+        .iter()
+        .map(|(label, _, _)| {
+            ui.painter()
+                .layout_no_wrap((*label).to_owned(), font.clone(), weak)
+                .size()
+                .x
+        })
+        .fold(0.0, f32::max);
+    for (label, part, value) in lines {
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(label_w, ui.text_style_height(&egui::TextStyle::Body)),
+                egui::Layout::left_to_right(egui::Align::Min),
+                |ui| {
+                    ui.set_min_width(label_w);
+                    ui.label(RichText::new(*label).color(weak));
+                },
+            );
+            let name = format!("{id} {part}");
+            match value {
+                Fact::Text(text) => {
+                    let r = ui.add(egui::Label::new(text.as_str()).wrap());
+                    r.widget_info(|| {
+                        let mut info =
+                            egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &name);
+                        info.current_text_value = Some(text.clone());
+                        info
+                    });
+                }
+                Fact::After(items) => {
+                    // On the line of the label (a wrapped row centres its items lower); the titles are few.
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let whole: Vec<&str> = items.iter().map(|(t, _)| t.as_str()).collect();
+                        let whole = whole.join(", ");
+                        for (n, (title, target)) in items.iter().enumerate() {
+                            if n > 0 {
+                                ui.label(", ");
+                            }
+                            match target {
+                                Some(target) => {
+                                    let r =
+                                        widgets::link(ui, title).on_hover_text("Opens this item");
+                                    if r.clicked() {
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(reveal_request_id(), target.clone())
+                                        });
+                                    }
+                                }
+                                None => {
+                                    ui.label(title.as_str());
+                                }
+                            }
+                        }
+                        // The whole list as one named value, for screen readers and tests.
+                        let r = ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover());
+                        r.widget_info(|| {
+                            let mut info =
+                                egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &name);
+                            info.current_text_value = Some(whole.clone());
+                            info
+                        });
+                    });
+                }
+            }
+        });
+    }
+}
+
+/// A small label in the weak colour above a part of an open row ("What to do").
+fn part_label(ui: &mut egui::Ui, text: &str) {
+    let look = crate::ui::look::current(ui.ctx());
+    ui.add_space(look.space.xs);
+    ui.label(
+        RichText::new(text)
+            .size(look.scale.caption)
+            .color(ui.visuals().weak_text_color()),
+    );
+}
+
+/// The open part of a row, under its summary (DEC-210): the data period; the cause, the episodes, the items it
+/// follows and what decides a waiting item as label and value lines; "What to do" over the numbered steps, the
+/// purchase and its ceiling; the notes in the weak colour; the collapsed evidence, sources and missing inputs; then
+/// a row of "Decline", "Why?" and the links, the cost and confidence at its right in the weak colour.
 fn row_content(
     ui: &mut egui::Ui,
     reply: &AdviceReply,
@@ -558,74 +669,50 @@ fn row_content(
     group: Group,
     link: Option<&HistoryLink>,
     why: Option<&str>,
+    on_page: &dyn Fn(&str) -> bool,
 ) {
     let item = entry.item;
     let id = safe(item.id.as_str());
     let name = safe(item.title.as_str());
-    let (parts, all) = card_details(item);
-    if !parts.is_empty() {
-        widgets::named_value(
-            ui,
-            &format!("{id} details"),
-            &sentence(&parts.join(", ")),
-            false,
-        )
-        .on_hover_text(sentence(&all.join(", ")));
-    }
-    // The full summary, unless the row's finding already is all of it.
-    let summary = safe(item.summary.as_str());
-    if !summary.is_empty() && summary != safe(&groups::finding(item)) {
-        widgets::named_value(ui, &format!("{id} summary"), &summary, false);
-    }
+    let weak = ui.visuals().weak_text_color();
     // An early signal's row already says what its data is.
     if group != Group::EarlySignals
         && let Some(p) = data_period(item)
     {
-        widgets::named_value(
-            ui,
-            &format!("{id} data period"),
-            &format!("Based on {p}"),
-            false,
-        );
+        let text = format!("Based on {p}");
+        widgets::named_value_coloured(ui, &format!("{id} data period"), &text, weak);
     }
+    let mut lines: Vec<(&str, &str, Fact)> = Vec::new();
     // DEC-206: the cause and the episodes, lifted out of the evidence.
     if let Some(c) = groups::cause(item) {
-        widgets::named_value(
-            ui,
-            &format!("{id} cause"),
-            &format!("Cause: {}", safe(c)),
-            false,
-        );
+        lines.push(("Cause", "cause", Fact::Text(safe(c))));
     }
     if let Some(w) = groups::when(item) {
-        widgets::named_value(
-            ui,
-            &format!("{id} when"),
-            &format!("When: {}", safe(w)),
-            false,
-        );
+        lines.push(("When", "when", Fact::Text(safe(w))));
+    }
+    if !item.after.is_empty() {
+        // LC-08: the items it follows by their titles, each a link to the item when it is on the page.
+        let after = item
+            .after
+            .iter()
+            .map(|a| {
+                let target = on_page(a.as_str()).then(|| a.as_str().to_owned());
+                (safe(&title_of(reply, a.as_str())), target)
+            })
+            .collect();
+        lines.push(("After", "after", Fact::After(after)));
     }
     if item.state == ItemState::InsufficientEvidence && !item.missing.is_empty() {
         let missing: Vec<String> = item.missing.iter().map(|m| safe(m.as_str())).collect();
-        widgets::named_value(
-            ui,
-            &format!("{id} next"),
-            &format!("Next: decided once Perfy reads {}", missing.join("; ")),
-            false,
-        );
+        lines.push((
+            "Next",
+            "next",
+            Fact::Text(format!("decided once Perfy reads {}", missing.join("; "))),
+        ));
     }
-    if !item.after.is_empty() {
-        let after: Vec<String> = item
-            .after
-            .iter()
-            .map(|a| safe(&title_of(reply, a.as_str())))
-            .collect();
-        widgets::named_value(
-            ui,
-            &format!("{id} after"),
-            &format!("After: {}", after.join(", ")),
-            false,
-        );
+    facts(ui, &id, &lines);
+    if !item.actions.is_empty() || item.purchase.is_some() || item.ceiling.is_some() {
+        part_label(ui, "What to do");
     }
     for (n, a) in item.actions.iter().enumerate() {
         widgets::named_value(
@@ -651,12 +738,15 @@ fn row_content(
             false,
         );
     }
+    if !item.notes.is_empty() {
+        ui.add_space(2.0);
+    }
     for (n, note) in item.notes.iter().enumerate() {
-        widgets::named_value(
+        widgets::named_value_coloured(
             ui,
             &format!("{id} notes {}", n + 1),
-            &format!("Note: {}", safe(note.as_str())),
-            false,
+            &safe(note.as_str()),
+            weak,
         );
     }
     let lists: [(&str, Vec<String>); 3] = [
@@ -704,8 +794,12 @@ fn row_content(
             });
         widgets::whole_header_name(&header.header_response, &whole);
     }
-    // DEC-157: the lesson of Know your PC behind the item's rule, and the data behind a telemetry item; DEC-208:
-    // "Decline". On a row of their own that wraps (BC-305).
+    // DEC-208 "Decline", DEC-157 "Why?" and the data behind a telemetry item on a row of their own that wraps
+    // (BC-305); the cost and confidence at its right in the weak colour, or on a line of its own when they do not
+    // fit beside the buttons.
+    let (parts, all) = card_details(item);
+    let details = sentence(&parts.join(", "));
+    ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
         let r = ui.small_button(DECLINE).on_hover_text(
             "Hides this item until its finding changes (another device or a higher severity); Undo under Declined \
@@ -761,11 +855,30 @@ fn row_content(
                 });
             }
         }
+        if details.is_empty() {
+            return;
+        }
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let width = ui
+            .painter()
+            .layout_no_wrap(details.clone(), font, weak)
+            .size()
+            .x;
+        if ui.available_size_before_wrap().x < width + 16.0 {
+            ui.end_row();
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            widgets::named_value_coloured(ui, &format!("{id} details"), &details, weak)
+                .on_hover_text(sentence(&all.join(", ")));
+        });
     });
 }
 
 /// Draws `list` as rows in a card, each open in place when [`AdviceState::open`] holds its key; returns the keys of
-/// the rows clicked. `with_section`: the list mixes sections, so each row names its section with its cost.
+/// the rows clicked. `with_section`: the list mixes sections, so each row names its section with its cost. An open
+/// row shows its summary in place of its one-line finding. `on_page` says whether an item id is on the page (an
+/// "After" link); the row whose key is `reveal` is scrolled into view.
+#[allow(clippy::too_many_arguments)]
 fn rows(
     ui: &mut egui::Ui,
     app: &App,
@@ -773,6 +886,8 @@ fn rows(
     list: &[Entry<'_>],
     group: Group,
     with_section: bool,
+    on_page: &dyn Fn(&str) -> bool,
+    reveal: Option<&str>,
 ) -> Vec<String> {
     let inputs = crate::ui::pages::learn::Inputs::of(app);
     let machine = inputs.machine();
@@ -791,6 +906,12 @@ fn rows(
                 let id = safe(e.item.id.as_str());
                 let title = safe(e.item.title.as_str());
                 let finding = safe(&groups::finding(e.item));
+                let summary = safe(e.item.summary.as_str());
+                let second = if open && !summary.is_empty() {
+                    &summary
+                } else {
+                    &finding
+                };
                 let cost = cost_text(e.item);
                 let meta = match (with_section, cost.is_empty()) {
                     (true, true) => e.section.name(),
@@ -809,14 +930,17 @@ fn rows(
                         title: &title,
                         state: e.item.state,
                         severity: e.item.severity,
-                        finding: &finding,
+                        finding: second,
                         meta: &meta,
                         extra: period.as_deref().map(|p| ("data period", p)),
                     },
                     Some(open),
                 );
                 if r.clicked() {
-                    clicked.push(key);
+                    clicked.push(key.clone());
+                }
+                if reveal == Some(key.as_str()) {
+                    r.scroll_to_me(Some(egui::Align::TOP));
                 }
                 if open {
                     let why = lessons
@@ -833,7 +957,7 @@ fn rows(
                         })
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            row_content(ui, reply, e, group, link.as_ref(), why);
+                            row_content(ui, reply, e, group, link.as_ref(), why, on_page);
                         });
                 }
             }
@@ -859,7 +983,7 @@ fn declined_lines(ui: &mut egui::Ui, list: &[Entry<'_>], declines: &decline::Dec
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(undo_request_id(), decline::key(e.item)));
             }
-            row::line(
+            let _ = row::line(
                 ui,
                 &id,
                 "declined",
@@ -875,7 +999,7 @@ fn declined_lines(ui: &mut egui::Ui, list: &[Entry<'_>], declines: &decline::Dec
 
 /// Draws `list` as one line each ("All good", "Not enough data"): the marker, then "<title>: <finding>", cut to the
 /// width (the whole text and, for a waiting item, what decides it in the hover text); named "<id> <part>".
-fn lines(ui: &mut egui::Ui, list: &[Entry<'_>], part: &str) {
+fn lines(ui: &mut egui::Ui, list: &[Entry<'_>], part: &str, reveal: Option<&str>) {
     for e in list {
         let id = safe(e.item.id.as_str());
         let text = format!(
@@ -889,7 +1013,7 @@ fn lines(ui: &mut egui::Ui, list: &[Entry<'_>], part: &str) {
             let missing: Vec<String> = e.item.missing.iter().map(|m| safe(m.as_str())).collect();
             format!("Decided once Perfy reads {}", missing.join("; "))
         };
-        row::line(
+        let r = row::line(
             ui,
             &id,
             part,
@@ -899,6 +1023,9 @@ fn lines(ui: &mut egui::Ui, list: &[Entry<'_>], part: &str) {
             &text,
             &hover,
         );
+        if reveal == Some(open_key(e).as_str()) {
+            r.scroll_to_me(Some(egui::Align::TOP));
+        }
     }
 }
 
@@ -1283,12 +1410,14 @@ fn chips(ui: &mut egui::Ui, app: &mut App, counts: &[(Section, usize)], total: u
     });
 }
 
-/// A collapsed group under the list, "<title> (n)", drawn by `add`; nothing for an empty group.
+/// A collapsed group under the list, "<title> (n)", drawn by `add`; nothing for an empty group. `open`: opened this
+/// frame (an "After" link to one of its items).
 fn group_fold<R>(
     ui: &mut egui::Ui,
     salt: &str,
     title: &str,
     n: usize,
+    open: bool,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> Option<R> {
     if n == 0 {
@@ -1298,6 +1427,7 @@ fn group_fold<R>(
     egui::CollapsingHeader::new(RichText::new(format!("{title} ({n})")).strong())
         .id_salt(salt)
         .default_open(false)
+        .open(open.then_some(true))
         .show(ui, add)
         .body_returned
 }
@@ -1379,6 +1509,17 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         (Some(Ok(_)), None) => return,
     };
     let mut clicked: Vec<String> = Vec::new();
+    // An "After" link of the last frame: the group to open and the row to scroll to.
+    let reveal = app.advice.reveal.take();
+    let reveal_key = reveal.as_ref().map(|(_, k)| k.as_str());
+    let opens = |g: Group| reveal.as_ref().is_some_and(|(r, _)| *r == g);
+    let all = groups::entries(&reply);
+    let declines = app.view.advice_declined.clone();
+    // Whether an item is on the page, for the "After" links (DEC-207: a not-applicable item is not).
+    let on_page = |id: &str| {
+        all.iter()
+            .any(|e| e.item.id.as_str() == id && group_of(e.item, &declines) != Group::Hidden)
+    };
     // The list of the items to act on, filtered by its chips; a declined item is not in it (DEC-208).
     let acting = acting(&reply, &app.view.advice_declined);
     let counts = groups::section_counts(&acting);
@@ -1417,11 +1558,11 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             &shown,
             Group::ToActOn,
             section.is_none() && counts.len() > 1,
+            &on_page,
+            reveal_key,
         ));
     }
     // The groups below the list, collapsed (DEC-210).
-    let all = groups::entries(&reply);
-    let declines = app.view.advice_declined.clone();
     let of = |g: Group| -> Vec<Entry<'_>> {
         groups::ranked(
             all.iter()
@@ -1442,30 +1583,73 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         "advice-information",
         "For information",
         information.len(),
-        |ui| rows(ui, app_ref, &reply, &information, Group::Information, true),
+        opens(Group::Information),
+        |ui| {
+            rows(
+                ui,
+                app_ref,
+                &reply,
+                &information,
+                Group::Information,
+                true,
+                &on_page,
+                reveal_key,
+            )
+        },
     ) {
         clicked.extend(c);
     }
-    if let Some(c) = group_fold(ui, "advice-early", "Early signals", early.len(), |ui| {
-        rows(ui, app_ref, &reply, &early, Group::EarlySignals, true)
-    }) {
+    if let Some(c) = group_fold(
+        ui,
+        "advice-early",
+        "Early signals",
+        early.len(),
+        opens(Group::EarlySignals),
+        |ui| {
+            rows(
+                ui,
+                app_ref,
+                &reply,
+                &early,
+                Group::EarlySignals,
+                true,
+                &on_page,
+                reveal_key,
+            )
+        },
+    ) {
         clicked.extend(c);
     }
-    group_fold(ui, "advice-good", "All good", good.len(), |ui| {
-        lines(ui, &good, "all good");
-    });
+    group_fold(
+        ui,
+        "advice-good",
+        "All good",
+        good.len(),
+        opens(Group::AllGood),
+        |ui| {
+            lines(ui, &good, "all good", reveal_key);
+        },
+    );
     group_fold(
         ui,
         "advice-waiting",
         "Not enough data",
         waiting.len(),
+        opens(Group::NotEnoughData),
         |ui| {
-            lines(ui, &waiting, "not enough data");
+            lines(ui, &waiting, "not enough data", reveal_key);
         },
     );
-    group_fold(ui, "advice-declined", "Declined", declined.len(), |ui| {
-        declined_lines(ui, &declined, &app_ref.view.advice_declined);
-    });
+    group_fold(
+        ui,
+        "advice-declined",
+        "Declined",
+        declined.len(),
+        opens(Group::Declined),
+        |ui| {
+            declined_lines(ui, &declined, &app_ref.view.advice_declined);
+        },
+    );
     ui.add_space(4.0);
     events(ui, app, &reply);
     details_group(ui, app, &reply);
@@ -1473,6 +1657,29 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         if !app.advice.open.remove(&key) {
             app.advice.open.insert(key);
         }
+    }
+    // An "After" link: the item it names opens (a row) and its group with it, the chips show it, and the next frame
+    // scrolls to it.
+    if let Some(id) = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<String>(reveal_request_id()))
+        && let Some(e) = all.iter().find(|e| {
+            e.item.id.as_str() == id && group_of(e.item, &app.view.advice_declined) != Group::Hidden
+        })
+    {
+        let group = group_of(e.item, &app.view.advice_declined);
+        let key = open_key(e);
+        if matches!(
+            group,
+            Group::ToActOn | Group::Information | Group::EarlySignals
+        ) {
+            app.advice.open.insert(key.clone());
+        }
+        if group == Group::ToActOn && app.advice.section.is_some_and(|s| s != e.section) {
+            app.advice.section = None;
+        }
+        app.advice.reveal = Some((group, key));
+        ui.ctx().request_repaint();
     }
     // DEC-208: "Decline" moves the item to Declined and stores it at once; "Undo" brings it back.
     if let Some(key) = ui

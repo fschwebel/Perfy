@@ -876,8 +876,14 @@ D14, X.power, X.cooling, X.vrm, BUILD.cpu, D12 and D1's flash step use laptop te
 
 ## 7. Outputs
 
-- **Advice page** ([ui.md](ui.md) §3.7): day-0 cards; per-workload ranked items with score, confidence, cost class,
-  ceiling and as-of date; evidence chips that open the episodes or sessions behind each item; early signals.
+- **Advice page** ([ui.md](ui.md) §3.7 has the layout; DEC-210, DEC-203, DEC-207, DEC-208): one ranked list of the
+  items to act on (Alert, then Advised; cost class, then score) across the setup checks, the workloads and the
+  cross-workload items, filtered by section chips; one compact row per item (state, title, a one-line finding from
+  the cause and when lines or the summary, cost) that opens in place to its summary, cause, episodes, steps,
+  purchase with ceiling, evidence, sources, "Why?", "Decline" and the links to Measurements and Sessions; collapsed
+  groups below for information, early signals (with the dates of their data), passing checks, checks waiting for
+  data, declined items and the details (telemetry window, inventory, inputs, each workload's evidence);
+  not-applicable checks are not shown.
 - **Cause and episodes on the wire** (DEC-206): an episode-based item carries its cause and its episodes as evidence
   lines with the reserved sources `cause` and `when` (`perfy_wire::advice::EVIDENCE_CAUSE`, `EVIDENCE_WHEN`), the
   cause first. The UI protocol only adds messages between versions, never fields, so the item's layout is unchanged

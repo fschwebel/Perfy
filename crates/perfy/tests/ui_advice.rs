@@ -252,11 +252,18 @@ fn the_cause_and_when_are_lifted_into_the_row_in_both_themes() {
         click(&mut h, "Commit pressure without physical pressure");
         assert_eq!(
             value_of(&h, "X.commit cause"),
-            "Cause: model-runner.exe 64 % of commit, unattributed 9 %; Local AI 100 %"
+            "model-runner.exe 64 % of commit, unattributed 9 %; Local AI 100 %"
         );
         assert_eq!(
             value_of(&h, "X.commit when"),
-            "When: 12 times on 3 days; longest 41 s on 2026-10-02 21:12 UTC"
+            "12 times on 3 days; longest 41 s on 2026-10-02 21:12 UTC"
+        );
+        // Each once: the open row's second line is the summary, not the cause and when again.
+        assert!(!has_value(&h, "X.commit finding"));
+        assert!(
+            value_of(&h, "X.commit summary").starts_with("Windows' commit limit"),
+            "{}",
+            value_of(&h, "X.commit summary")
         );
         click(
             &mut h,
@@ -341,7 +348,7 @@ fn early_signals_are_information_with_their_data_period_in_both_themes() {
         assert!(!has_value(&h, "BUILD.cpu purchase"));
         assert_eq!(
             value_of(&h, "BUILD.cpu notes 1"),
-            "Note: Purchase advice waits for the evidence minimum."
+            "Purchase advice waits for the evidence minimum."
         );
     }
 }
@@ -407,7 +414,7 @@ fn watched_items_and_items_with_steps_are_for_information_in_both_themes() {
         // UIR-33, UIF-65: an item waiting for evidence says what decides it.
         assert_eq!(
             value_of(&h, "D2 stability watch next"),
-            "Next: decided once Perfy reads System-log source (WHEA-Logger, Kernel-Power, BugCheck)"
+            "decided once Perfy reads System-log source (WHEA-Logger, Kernel-Power, BugCheck)"
         );
     }
 }
@@ -653,7 +660,7 @@ fn after_and_the_collapsible_headers_name_items_by_title_in_both_themes() {
         click(&mut h, "Commit pressure without physical pressure");
         assert_eq!(
             value_of(&h, "X.commit after"),
-            "After: Smart Access Memory (Resizable BAR), D99"
+            "Smart Access Memory (Resizable BAR), D99"
         );
         assert!(h.query_by_label_contains("of X.commit").is_none());
         assert!(
@@ -662,8 +669,71 @@ fn after_and_the_collapsible_headers_name_items_by_title_in_both_themes() {
         );
         assert_eq!(
             value_of(&h, "X.commit notes 1"),
-            "Note: No RAM purchase: a full commit limit with free RAM is fixed by the pagefile, not by more RAM."
+            "No RAM purchase: a full commit limit with free RAM is fixed by the pagefile, not by more RAM."
         );
+        // D3 is on the page (All good): a link; D99 is not: plain text.
+        assert!(
+            h.query_by_role_and_label(
+                egui::accesskit::Role::Link,
+                "Smart Access Memory (Resizable BAR)"
+            )
+            .is_some()
+        );
+        assert!(
+            h.query_by_role_and_label(egui::accesskit::Role::Link, "D99")
+                .is_none()
+        );
+    }
+}
+
+/// An "After" id of a setup check that is not in the answer is named by the check's title ("D4" is "Commit
+/// pressure"), as plain text. In both themes.
+#[test]
+fn after_names_a_check_outside_the_answer_by_its_title_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = advice_harness(look);
+        click(&mut h, "Commit pressure without physical pressure");
+        assert_eq!(value_of(&h, "X.commit after"), "Commit pressure");
+        // The value sits on the line of its label.
+        let text_top = |text: &str| {
+            h.query_all_by_role(egui::accesskit::Role::Label)
+                .find(|n| n.value().as_deref() == Some(text))
+                .unwrap_or_else(|| panic!("no label {text:?}"))
+                .rect()
+                .top()
+        };
+        let (label, value) = (text_top("After"), text_top("Commit pressure"));
+        assert!((label - value).abs() <= 1.0, "{label} / {value}");
+        assert!(
+            h.query_by_role_and_label(egui::accesskit::Role::Link, "Commit pressure")
+                .is_none()
+        );
+    }
+}
+
+/// An "After" link opens the item it names: its row opens, the chips show it again and its group opens. In both
+/// themes.
+#[test]
+fn an_after_link_opens_the_item_it_names_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut advice = docs::advice();
+        advice.cross[0].after = vec![Line("D1".to_owned()), Line("BUILD.cpu".to_owned())];
+        let mut h = reply_harness(advice, look);
+        click(&mut h, "All workloads (1)");
+        click(&mut h, "Commit pressure without physical pressure");
+        assert!(!has_value(&h, "D1 state"), "filtered out by the chip");
+        h.get_by_role_and_label(egui::accesskit::Role::Link, "BIOS update")
+            .click();
+        h.run();
+        h.run();
+        assert!(has_value(&h, "D1 action 1"), "D1 is open");
+        assert!(h.query_by_label("All (5)").is_some());
+        // An early signal: its group opens with its row.
+        h.get_by_role_and_label(egui::accesskit::Role::Link, "All-core CPU-bound builds")
+            .click();
+        h.run();
+        h.run();
+        assert!(has_value(&h, "BUILD.cpu action 1"), "BUILD.cpu is open");
     }
 }
 

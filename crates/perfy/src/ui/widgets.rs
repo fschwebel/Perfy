@@ -56,6 +56,16 @@ pub fn named_value_coloured(ui: &mut Ui, name: &str, value: &str, colour: Color3
     response
 }
 
+/// A link named by `text` that AccessKit sees as a link: egui's text selection of a selectable label gives a link's
+/// node the role of a label, so the link is drawn without text selection.
+pub fn link(ui: &mut Ui, text: &str) -> Response {
+    ui.scope(|ui| {
+        ui.style_mut().interaction.selectable_labels = false;
+        ui.link(text)
+    })
+    .inner
+}
+
 /// The fold of an event list's minor changes (H2-15): "Minor changes (n)", closed, its lines named
 /// "<name> <n>"; nothing for an empty list. `salt` identifies the fold among the page's others.
 pub fn minor_changes(ui: &mut Ui, salt: &str, name: &str, lines: &[String]) {

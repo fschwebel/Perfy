@@ -22,7 +22,7 @@ pub struct Row<'a> {
     pub title: &'a str,
     pub state: ItemState,
     pub severity: Option<ItemSeverity>,
-    /// The one-line finding.
+    /// The one-line finding of a closed row ("<id> finding"), or the summary of an open one ("<id> summary").
     pub finding: &'a str,
     /// The cost and, when the list mixes sections, the section: "Gaming · free".
     pub meta: &'a str,
@@ -317,8 +317,12 @@ pub fn row(
     place(
         ui,
         finding_rect,
-        RichText::new(row.finding).color(s.weak),
-        Some(&format!("{} finding", row.id)),
+        RichText::new(row.finding).color(if wrap { s.text } else { s.weak }),
+        Some(&format!(
+            "{} {}",
+            row.id,
+            if wrap { "summary" } else { "finding" }
+        )),
         if wrap { Fit::Wrap } else { Fit::Cut },
     );
     if let Some(r) = meta_rect {
@@ -357,7 +361,7 @@ pub fn line(
     muted: bool,
     text: &str,
     hover: &str,
-) {
+) -> Response {
     let look = look::current(ui.ctx());
     let body = ui.text_style_height(&egui::TextStyle::Body);
     let width = ui.available_width().max(0.0);
@@ -381,8 +385,10 @@ pub fn line(
         Some(&format!("{id} {part}")),
         Fit::Cut,
     );
-    if !hover.is_empty() {
-        r.on_hover_text(hover);
+    if hover.is_empty() {
+        r
+    } else {
+        r.on_hover_text(hover)
     }
 }
 

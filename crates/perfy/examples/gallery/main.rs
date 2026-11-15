@@ -306,8 +306,10 @@ fn scenes() -> Vec<Scene> {
         ),
         Scene {
             actions: &[
-                Action::Click("BIOS update"),
+                // The lower row first: opening a row moves what is under it; at 150 % a click under an opened row was
+                // seen to land beside its target (the cause is not known).
                 Action::Click("Commit pressure without physical pressure"),
+                Action::Click("BIOS update"),
                 Action::Click("Evidence of BIOS update (3)"),
             ],
             ..scene(
