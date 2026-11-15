@@ -232,7 +232,7 @@ fn the_report_follows_the_pages_groups() {
     let order = [
         "## To act on",
         "### D1 BIOS update (Setup)",
-        "### D8 Machine security hygiene (Setup)",
+        "### D8 PATH folder permissions (Setup)",
         "### X.commit Commit pressure without physical pressure (All workloads)",
         "### GAME.vram VRAM spill (Gaming)",
         "### GAME.display Frame rate is capped (Gaming)",

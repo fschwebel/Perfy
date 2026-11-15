@@ -56,22 +56,25 @@ D2 Memory profile (EXPO): advised (Info, cost free, confidence High)
     - The stability watch logged System-log errors after the last memory change: retry at a lower speed than that configuration, or keep JEDEC.
 
 D3 Smart Access Memory (Resizable BAR): advised (Info, cost free, confidence Medium)
-  Resizable BAR (Smart Access Memory) is off on GPU 1: the largest BAR does not map the VRAM. Confidence medium: the BAR size is read from the card's resources, but the discrete GPU is told apart by its memory size.
+  Resizable BAR (Smart Access Memory) is off on GPU 1: the largest BAR does not map the VRAM. Confidence medium: the BAR size is read from the card's resources, but the discrete GPU is told apart by its memory size; whether the card supports it and Windows starts in UEFI mode is not read.
   Evidence:
+    - derived preconditions not read: the card's Resizable BAR support and the boot mode (UEFI or Legacy) are not reported to Perfy
     - inventory gpu.1.device: 1002:7550
     - inventory gpu.1.vram: 16188.5 MiB
     - inventory gpu.1.resizable_bar: off
     - inventory gpu.1.bar_max: 256 MiB
     - change gpu.1.resizable_bar at 2026-10-03T12:00:00Z: on -> off
   Actions:
-    1. Enable Re-Size BAR (with Above 4G Decoding) in the BIOS, after the BIOS update (see BIOS update) when it is advised.
-    2. Perfy checks the BAR size after the reboot.
+    1. Check that the graphics card supports Resizable BAR (its maker's specification; most cards since 2020 do, older ones often not, and some need a card firmware update): Windows does not report it, so Perfy cannot tell.
+    2. Check that Windows starts in UEFI mode: System Information (msinfo32) must show BIOS Mode UEFI. Re-Size BAR needs CSM (legacy boot support) off, and a Windows installed in Legacy mode on an MBR disk no longer starts once CSM is off: convert the system disk first with MBR2GPT (mbr2gpt /validate /allowFullOS, then mbr2gpt /convert /allowFullOS in an administrator prompt, after a backup).
+    3. Enable Re-Size BAR (with Above 4G Decoding, CSM off) in the BIOS, after the BIOS update (see BIOS update) when it is advised.
+    4. Perfy checks the BAR size after the reboot. If a game runs worse with it, turn Re-Size BAR off again in the BIOS.
   Notes:
     - GPU 0 (1002:13C0) is not evaluated: it has less dedicated VRAM, as integrated adapters do.
     - No ceiling is given: the gain depends on the game; Compare shows the measured before and after.
     - The discrete GPU is inferred as the adapter with the most dedicated VRAM (at least 4 GiB): Windows did not say which adapter is the discrete one.
 
-D8 Machine security hygiene: advised (Warning, cost free, confidence High)
+D8 PATH folder permissions: advised (Warning, cost free, confidence High)
   1 machine PATH folder is writable by non-administrators, so any user can plant DLLs that a SYSTEM or service process may load. Confidence high: the folder permissions are read from Windows.
   Evidence:
     - inventory path.entries: 5
@@ -81,7 +84,11 @@ D8 Machine security hygiene: advised (Warning, cost free, confidence High)
     - inventory path.003.acl: writable by non-admins: Authenticated Users (0x001301BF)
     - derived inventory taken: 2026-10-04 12:00 UTC
   Actions:
-    1. Fix the ACL of C:\ExampleSDK\1.0\Bin with the staged fix-path-acl.ps1 (it backs up the SDDL, removes the non-administrator write entry and can be reverted), or remove the folder from the machine PATH.
+    1. Back up the permissions of C:\ExampleSDK\1.0\Bin in a Command Prompt run as administrator: icacls "C:\ExampleSDK\1.0\Bin" /save "%USERPROFILE%\perfy-path-acl-1.txt".
+    2. Remove the write permission for non-administrators: icacls "C:\ExampleSDK\1.0\Bin" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" (SYSTEM and Administrators keep full control, Users can read and run).
+    3. Remove the entry that let Authenticated Users write, if it was set on the folder itself: icacls "C:\ExampleSDK\1.0\Bin" /remove:g "*S-1-5-11".
+    4. To undo, restore the saved permissions: icacls "C:\ExampleSDK\1.0" /restore "%USERPROFILE%\perfy-path-acl-1.txt".
+    5. Or remove the folder from the machine PATH if nothing needs it. After the change, programs that update themselves in that folder need administrator rights to do so; Perfy checks the permissions again at its next inventory.
   Notes:
     - 1 PATH folder is writable by service accounts only (C:\Program Files\ExampleVendor\Agent): only that service's code could plant files there; information, not a security problem.
     - Loaded third-party drivers with a CVE history (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) are not in the inventory yet, and the Windows Installer policies are not checked yet.

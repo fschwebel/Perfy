@@ -125,7 +125,7 @@ fn expand_all(h: &mut H) {
     }
     for title in [
         "BIOS update",
-        "Machine security hygiene",
+        "PATH folder permissions",
         "Commit pressure without physical pressure",
         "VRAM spill",
         "Frame rate is capped",
@@ -464,7 +464,7 @@ fn the_details_line_names_only_a_critical_severity_in_both_themes() {
         let mut h = reply_harness(advice, look);
         assert_eq!(value_of(&h, "D1 state"), "Alert");
         click(&mut h, "BIOS update");
-        click(&mut h, "Machine security hygiene");
+        click(&mut h, "PATH folder permissions");
         assert_eq!(value_of(&h, "D1 details"), "Cost free, confidence medium");
         assert!(
             value_of(&h, "D8 details").starts_with("Critical, "),
@@ -740,9 +740,9 @@ fn an_after_link_opens_the_item_it_names_in_both_themes() {
 #[test]
 fn strings_from_the_collector_are_escaped_and_evidence_opens_on_demand() {
     let mut h = advice_harness(DARK);
-    click(&mut h, "Machine security hygiene");
+    click(&mut h, "PATH folder permissions");
     assert!(!has_value(&h, "D8 evidence 1"), "collapsed by default");
-    click(&mut h, "Evidence of Machine security hygiene (1)");
+    click(&mut h, "Evidence of PATH folder permissions (1)");
     let shown = value_of(&h, "D8 evidence 1");
     assert!(!shown.contains('\u{202e}'), "{shown}");
     assert!(shown.contains("\\u{202e}"), "{shown}");

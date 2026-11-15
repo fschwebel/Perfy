@@ -25,12 +25,12 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
   - inventory bios.date: 2025-02-14
   - fact newest BIOS: 1.B60 \(AGESA 1.3.0.1d\), BIOS aggregator listing, as of 2026-10-03
 
-### D8 Machine security hygiene (Setup)
+### D8 PATH folder permissions (Setup)
 
 - State: advised \(Warning, cost free, confidence high\)
 - Finding: 1 machine PATH folder is writable by non-administrators.
 - Free fixes:
-  1. Run the staged fix-path-acl.ps1.
+  1. Remove the write permission for non-administrators with icacls.
 - Evidence:
   - inventory path.001.dir: C:\\Tools\\u\{202e\}nib
 

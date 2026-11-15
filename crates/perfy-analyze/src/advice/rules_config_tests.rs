@@ -255,3 +255,124 @@ fn d14_does_not_apply_to_a_laptop_chassis() {
         State::Advised
     );
 }
+
+// --- AR-09: safe and complete steps ----------------------------------------------------------------------------
+
+/// AR-09: two different kits got "enable the EXPO profile", which runs one kit on the other's profile. Now the speed
+/// is set by hand to the slower kit's rating; one kit keeps the profile step.
+#[test]
+fn d2_with_two_different_kits_sets_the_speed_by_hand() {
+    let mixed = with(
+        EXPO_AT_JEDEC,
+        &[("memory.1.part_number", "F5-6400J3239G32GX2-TZ5N")],
+    );
+    let item = d2(
+        Inv(Some(&mixed)),
+        &PlatformFacts::builtin(),
+        today(),
+        &Telemetry::default(),
+    );
+    assert_eq!(item.state, State::Advised);
+    assert!(
+        item.actions[0].starts_with("Set the memory speed by hand to 6000 MT/s"),
+        "{:?}",
+        item.actions
+    );
+    assert!(item.notes.iter().any(|n| n.contains("2 different kits")));
+    no_problems(&item);
+    let one_kit = snap(EXPO_AT_JEDEC);
+    let item = d2(
+        Inv(Some(&one_kit)),
+        &PlatformFacts::builtin(),
+        today(),
+        &Telemetry::default(),
+    );
+    assert!(
+        item.actions[0].starts_with("Enable the EXPO profile"),
+        "{:?}",
+        item.actions
+    );
+}
+
+/// AR-06, AR-09: Re-Size BAR was advised without the card's support or the boot mode, which Perfy does not read; a
+/// Legacy (MBR) installation stops starting once CSM is off. The steps now check both first, name MBR2GPT and the
+/// way back, at medium confidence.
+#[test]
+fn d3_checks_the_card_and_the_boot_mode_before_re_size_bar() {
+    let s = snap(BAR_OFF);
+    let item = d3(Inv(Some(&s)), &[]);
+    assert_eq!(item.state, State::Advised);
+    assert_eq!(item.confidence, Some(ConfidenceClass::Medium));
+    let steps = item.actions.join(" ");
+    for needed in [
+        "supports Resizable BAR",
+        "Perfy cannot tell",
+        "BIOS Mode UEFI",
+        "CSM",
+        "mbr2gpt /convert",
+        "turn Re-Size BAR off again",
+    ] {
+        assert!(steps.contains(needed), "{needed} missing in {steps}");
+    }
+    // The checks come before the BIOS setting.
+    let enable = item
+        .actions
+        .iter()
+        .position(|a| a.starts_with("Enable Re-Size BAR"))
+        .expect("enable step");
+    assert_eq!(enable, 2, "{:?}", item.actions);
+    no_problems(&item);
+    // A card whose BAR maps its VRAM gives no step.
+    let on = with(
+        BAR_OFF,
+        &[("gpu.0.bar_max", "16 GiB"), ("gpu.0.resizable_bar", "on")],
+    );
+    let item = d3(Inv(Some(&on)), &[]);
+    assert_eq!(item.state, State::Ok);
+    assert!(item.actions.is_empty());
+}
+
+fn writable_path(dir: &str, acl: &str) -> Snapshot {
+    snap(&[
+        ("path.entries", "1"),
+        ("path.001.dir", dir),
+        ("path.001.acl", acl),
+    ])
+}
+
+/// AR-09: D8 named fix-path-acl.ps1, a development script the package does not ship. The steps are icacls commands
+/// with a backup, the undo on the parent folder and the side effect; the title names what is checked.
+#[test]
+fn d8_gives_icacls_steps_with_a_backup_and_an_undo() {
+    let s = writable_path(
+        "C:\\Tools\\bin",
+        "writable by non-admins: Authenticated Users (0x001301BF)",
+    );
+    let item = d8(Inv(Some(&s)));
+    assert_eq!(item.state, State::Advised);
+    assert_eq!(RuleId::D8.title(), "PATH folder permissions");
+    let steps = item.actions.join("\n");
+    assert!(!steps.contains("fix-path-acl"), "{steps}");
+    assert!(
+        steps.contains("icacls \"C:\\Tools\\bin\" /save \"%USERPROFILE%\\perfy-path-acl-1.txt\""),
+        "{steps}"
+    );
+    assert!(steps.contains("/inheritance:r /grant:r"), "{steps}");
+    assert!(steps.contains("/remove:g \"*S-1-5-11\""), "{steps}");
+    assert!(
+        steps.contains("icacls \"C:\\Tools\" /restore \"%USERPROFILE%\\perfy-path-acl-1.txt\""),
+        "{steps}"
+    );
+    assert!(steps.contains("need administrator rights"), "{steps}");
+    no_problems(&item);
+    // A folder in a drive root restores on the root; an untrusted owner gets the owner step.
+    let s = writable_path("C:\\Tools", "writable by non-admins: owner Users");
+    let steps = d8(Inv(Some(&s))).actions.join("\n");
+    assert!(steps.contains("icacls \"C:\\\" /restore"), "{steps}");
+    assert!(steps.contains("/setowner \"*S-1-5-32-544\""), "{steps}");
+    // Administrators only: nothing to do.
+    let s = writable_path("C:\\Tools\\bin", "admin-only");
+    let item = d8(Inv(Some(&s)));
+    assert_eq!(item.state, State::Ok);
+    assert!(item.actions.is_empty());
+}

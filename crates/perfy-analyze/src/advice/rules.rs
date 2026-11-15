@@ -1017,10 +1017,32 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
         Some(o) if o < target => format!("{o} MT/s or JEDEC (profile disabled)"),
         _ => "JEDEC (profile disabled)".to_owned(),
     };
+    // 249 (AR-09): two different kits (other part numbers) carry two different profiles; enabling one runs the other
+    // kit at settings it is not rated for, so the step sets the slower kit's speed by hand.
+    let kits: std::collections::BTreeSet<String> = dimms
+        .iter()
+        .filter_map(|i| inv.get(&format!("memory.{i}.part_number")))
+        .map(|p| p.trim().to_ascii_uppercase())
+        .collect();
+    let mixed = kits.len() > 1;
+    if mixed {
+        notes.push(format!(
+            "The modules come from {} different kits (part numbers {}): their profiles differ, so enabling one \
+             profile can run the other modules outside their rating.",
+            kits.len(),
+            kits.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
     let first = if target < rated {
         format!(
             "Set the memory speed to {target} MT/s in the BIOS, the CPU's official speed with {n} DIMMs. The first \
              boot may train memory for several minutes: do not power off."
+        )
+    } else if mixed {
+        format!(
+            "Set the memory speed by hand to {target} MT/s in the BIOS (the slower kit's rated speed), with the \
+             timings and voltage on Auto, rather than enabling one kit's profile. The first boot may train memory \
+             for several minutes: do not power off."
         )
     } else {
         format!(
@@ -1373,12 +1395,36 @@ pub fn d3(inv: Inv<'_>, changes: &[ChangeEvent]) -> Item {
                     .to_owned(),
             );
         }
+        // 249 (AR-06, AR-09): the card's support and the boot mode are preconditions Perfy does not read; the steps
+        // check them first, warn what a legacy installation does, and say how to go back.
         item.actions.extend([
-            "Enable Re-Size BAR (with Above 4G Decoding) in the BIOS, after the BIOS update (see BIOS update) when \
-             it is advised."
+            "Check that the graphics card supports Resizable BAR (its maker's specification; most cards since 2020 \
+             do, older ones often not, and some need a card firmware update): Windows does not report it, so Perfy \
+             cannot tell."
                 .to_owned(),
-            "Perfy checks the BAR size after the reboot.".to_owned(),
+            "Check that Windows starts in UEFI mode: System Information (msinfo32) must show BIOS Mode UEFI. \
+             Re-Size BAR needs CSM (legacy boot support) off, and a Windows installed in Legacy mode on an MBR disk \
+             no longer starts once CSM is off: convert the system disk first with MBR2GPT (mbr2gpt /validate \
+             /allowFullOS, then mbr2gpt /convert /allowFullOS in an administrator prompt, after a backup)."
+                .to_owned(),
+            "Enable Re-Size BAR (with Above 4G Decoding, CSM off) in the BIOS, after the BIOS update (see BIOS \
+             update) when it is advised."
+                .to_owned(),
+            "Perfy checks the BAR size after the reboot. If a game runs worse with it, turn Re-Size BAR off again \
+             in the BIOS."
+                .to_owned(),
         ]);
+        item.evidence.push(Evidence::derived(
+            "preconditions not read",
+            "the card's Resizable BAR support and the boot mode (UEFI or Legacy) are not reported to Perfy",
+        ));
+        item.confidence = Some(ConfidenceClass::Medium);
+        if item.why.as_deref().is_some_and(|w| !w.contains("laptop")) {
+            item.why = Some(format!(
+                "{}; whether the card supports it and Windows starts in UEFI mode is not read",
+                item.why.as_deref().unwrap_or_default()
+            ));
+        }
         item.notes.push(
             "No ceiling is given: the gain depends on the game; Compare shows the measured before and after."
                 .to_owned(),
@@ -2459,6 +2505,81 @@ pub fn parent_verdict(acl: &str) -> ParentVerdict {
     ParentVerdict::NotChecked(format!("unrecognised parent ACL text \"{acl}\""))
 }
 
+/// The well-known SID of a trustee as the collector names it (`perfy_collect::inventory::trustee`), or a SID it wrote
+/// as such; `None` for a name without one ("a local or domain account").
+fn trustee_sid(name: &str) -> Option<String> {
+    let n = name.trim();
+    let sid = match n {
+        "Everyone" => "S-1-1-0",
+        "Authenticated Users" => "S-1-5-11",
+        "Users" => "S-1-5-32-545",
+        "Guests" => "S-1-5-32-546",
+        "Interactive" => "S-1-5-4",
+        "Creator Owner" => "S-1-3-0",
+        "All Application Packages" => "S-1-15-2-1",
+        s if s.starts_with("S-1-")
+            && s.chars()
+                .all(|c| c.is_ascii_digit() || c == '-' || c == 'S') =>
+        {
+            s
+        }
+        _ => return None,
+    };
+    Some(sid.to_owned())
+}
+
+/// D8 (249, AR-09): the steps that take the write permission of non-administrators off the PATH folder `dir`, given
+/// the collector's finding `who` ("Authenticated Users (0x001301BF)", "owner Users", "NULL DACL"): back up the folder's
+/// permissions, replace them with full control for SYSTEM and Administrators and read for Users (no inheritance from
+/// the parent, which is how a folder in a drive root gets Modify for Authenticated Users), and the undo. The commands
+/// are icacls, which ships with Windows; the backup file is numbered by `n`. Quoted so that cmd and PowerShell read
+/// them alike.
+fn path_acl_steps(dir: &str, who: &str, n: usize) -> Vec<String> {
+    let backup = format!("%USERPROFILE%\\perfy-path-acl-{n}.txt");
+    // icacls /save names the folder relative to its parent, so /restore runs on the parent ("C:\" for a folder in a
+    // drive root).
+    let trimmed = dir.trim_end_matches('\\');
+    let parent = match trimmed.rsplit_once('\\') {
+        Some((p, _)) if p.ends_with(':') => format!("{p}\\"),
+        Some((p, _)) => p.to_owned(),
+        None => trimmed.to_owned(),
+    };
+    let mut steps = vec![
+        format!(
+            "Back up the permissions of {dir} in a Command Prompt run as administrator: icacls \"{dir}\" /save \
+             \"{backup}\"."
+        ),
+        format!(
+            "Remove the write permission for non-administrators: icacls \"{dir}\" /inheritance:r /grant:r \
+             \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\" (SYSTEM and \
+             Administrators keep full control, Users can read and run)."
+        ),
+    ];
+    let trustee = who.split(" (0x").next().unwrap_or(who).trim();
+    if trustee.starts_with("owner ") || trustee == "no owner" {
+        steps.push(format!(
+            "Give the folder to the Administrators group, since its owner can change its permissions again: icacls \
+             \"{dir}\" /setowner \"*S-1-5-32-544\"."
+        ));
+    } else if let Some(sid) = trustee_sid(trustee)
+        .filter(|s| !matches!(s.as_str(), "S-1-5-18" | "S-1-5-32-544" | "S-1-5-32-545"))
+    {
+        steps.push(format!(
+            "Remove the entry that let {trustee} write, if it was set on the folder itself: icacls \"{dir}\" \
+             /remove:g \"*{sid}\"."
+        ));
+    } else if trustee == "a local or domain account" {
+        steps.push(format!(
+            "Remove the account that may write from the folder's Properties, Security tab: Perfy does not name \
+             accounts ({dir})."
+        ));
+    }
+    steps.push(format!(
+        "To undo, restore the saved permissions: icacls \"{parent}\" /restore \"{backup}\"."
+    ));
+    steps
+}
+
 pub fn d8(inv: Inv<'_>) -> Item {
     let mut g = Gather::new(inv);
     let mut item = Item::new(RuleId::D8, Check::DayZero, State::InsufficientEvidence, "");
@@ -2503,7 +2624,7 @@ pub fn d8(inv: Inv<'_>) -> Item {
             .unwrap_or("(folder not recorded)")
             .to_owned();
         match verdict {
-            PathVerdict::Writable(_) => writable.push(dir),
+            PathVerdict::Writable(who) => writable.push((dir, who)),
             PathVerdict::ServiceOnly(_) => service.push(dir),
             PathVerdict::Missing => {
                 let parent = g.note(&format!("path.{n}.parent"));
@@ -2602,13 +2723,19 @@ pub fn d8(inv: Inv<'_>) -> Item {
             "{}, so any user can plant DLLs that a SYSTEM or service process may load.",
             found.join("; ")
         );
+        // 249 (AR-09): a fix the user can run (icacls ships with Windows), with its backup, its undo and its side
+        // effect; never the development script fix-path-acl.ps1, which the package does not ship.
+        for (n, (dir, who)) in writable.iter().enumerate() {
+            item.actions
+                .extend(path_acl_steps(dir, who, n.saturating_add(1)));
+        }
         if !writable.is_empty() {
-            item.actions.push(format!(
-                "Fix the ACL of {} with the staged fix-path-acl.ps1 (it backs up the SDDL, removes the \
-                 non-administrator write entry and can be reverted), or remove the folder from the machine \
-                 PATH.",
-                writable.join("; ")
-            ));
+            item.actions.push(
+                "Or remove the folder from the machine PATH if nothing needs it. After the change, programs that \
+                 update themselves in that folder need administrator rights to do so; Perfy checks the permissions \
+                 again at its next inventory."
+                    .to_owned(),
+            );
         }
         if !creatable.is_empty() {
             let one = creatable.len() == 1;
@@ -2668,6 +2795,12 @@ pub fn d8(inv: Inv<'_>) -> Item {
             ));
         }
         item.summary = format!("{}.", found.join("; "));
+        // 249 (AR-09): a missing folder that only administrators can create is no risk: information with a note.
+        if unchecked == 0 && network.is_empty() && not_local.is_empty() {
+            item.state = State::Ok;
+            item.summary
+                .push_str(" Nobody else can plant files there: nothing to fix.");
+        }
     } else if g.missing.is_empty() {
         item.state = State::Ok;
         item.summary = if service.is_empty() {
@@ -2683,11 +2816,16 @@ pub fn d8(inv: Inv<'_>) -> Item {
         item.summary = "Some machine PATH folders could not be checked.".to_owned();
     }
     if !missing.is_empty() {
-        item.actions.push(format!(
+        let text = format!(
             "Remove the PATH entries of folders that do not exist ({}), or create them as an administrator with \
              an administrators-only ACL.",
             missing.join("; ")
-        ));
+        );
+        if item.state == State::Ok {
+            item.notes.push(format!("Optional tidying: {text}"));
+        } else {
+            item.actions.push(text);
+        }
     }
     if !network.is_empty() {
         item.actions.push(format!(

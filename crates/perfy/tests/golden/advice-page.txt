@@ -10,7 +10,7 @@ D1 details: Cost free, confidence medium
 D8 state: Advised
 D8 summary: 1 machine PATH folder is writable by non-administrators.
 D8 cost: Setup · Free
-D8 action 1: 1. Run the staged fix-path-acl.ps1.
+D8 action 1: 1. Remove the write permission for non-administrators with icacls.
 D8 details: Cost free, confidence high
 X.commit state: Advised
 X.commit summary: Windows' commit limit (RAM plus the pagefile) was nearly reached in 20 % of 1.2 h of local AI use over 3 days while memory itself never ran short: programs can fail to get memory or close, although the RAM is not full. Perfy is confident: the readings behind this were clear.

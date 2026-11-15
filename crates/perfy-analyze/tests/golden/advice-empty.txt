@@ -35,7 +35,7 @@ D7 Network link: insufficient evidence (Info, cost free)
   Missing:
     - telemetry network (net.rx, net.tx, net.wifi.rssi, NET episodes)
 
-D8 Machine security hygiene: insufficient evidence (Info, cost free)
+D8 PATH folder permissions: insufficient evidence (Info, cost free)
   The machine PATH hygiene is not in the inventory.
   Missing:
     - inventory path.<nnn>.acl

@@ -861,7 +861,7 @@ fn why_on_an_advice_item_opens_its_lesson_in_both_themes() {
         h.run_steps(5);
         tall(&mut h);
         // DEC-210: "Why?" is in the open part of a row.
-        for title in ["Machine security hygiene", "Main thread limits the game"] {
+        for title in ["PATH folder permissions", "Main thread limits the game"] {
             h.get_by_role_and_label(egui::accesskit::Role::Button, title)
                 .click();
             h.run();

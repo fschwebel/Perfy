@@ -77,7 +77,7 @@ Nothing to act on.
 - D2 Memory profile (Setup): No memory module is in the inventory. Decided once Perfy reads inventory memory.\<i\>.part\_number; inventory memory.\<i\>.configured\_speed.
 - D3 Resizable BAR (Setup): No GPU is in the inventory. Decided once Perfy reads inventory gpu.\<i\>.bar\_max; inventory gpu.\<i\>.resizable\_bar.
 - D7 Network link (Setup): No network telemetry is stored. Decided once Perfy reads telemetry network \(net.rx, net.tx, net.wifi.rssi, NET episodes\).
-- D8 Machine security hygiene (Setup): The machine PATH hygiene is not in the inventory. Decided once Perfy reads inventory path.\<nnn\>.acl.
+- D8 PATH folder permissions (Setup): The machine PATH hygiene is not in the inventory. Decided once Perfy reads inventory path.\<nnn\>.acl.
 - D9 Memory slot population (Setup): No memory module is in the inventory. Decided once Perfy reads inventory memory.\<i\>.bank or memory.\<i\>.locator.
 - D10 OEM update tool (Setup): The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies. Decided once Perfy reads inventory system.manufacturer.
 - D12 Integrated graphics memory (Setup): No GPU is in the inventory. Decided once Perfy reads inventory gpu.\<i\>.kind; inventory gpu.\<i\>.vram.

@@ -2474,7 +2474,7 @@ mod tests {
         );
         assert!(
             advice
-                .query_all_by_label_contains("Machine security hygiene")
+                .query_all_by_label_contains("PATH folder permissions")
                 .next()
                 .is_none()
         );

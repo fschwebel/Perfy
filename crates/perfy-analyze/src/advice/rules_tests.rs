@@ -1946,13 +1946,17 @@ fn d8_gives_information_for_a_missing_folder_only_administrators_can_create() {
         Some(("C:\\Program Files", "admin-only")),
     );
     let item = d8(Inv(Some(&s)));
-    assert_eq!(item.state, State::Advised);
+    // 249 (AR-09): no risk, so information with the tidying as a note, not an advised item.
+    assert_eq!(item.state, State::Ok);
     assert_eq!(item.severity, Severity::Info);
     assert_eq!(item.confidence, Some(ConfidenceClass::High));
     assert_eq!(
         item.summary,
-        "1 machine PATH folder does not exist; only administrators can create it."
+        "1 machine PATH folder does not exist; only administrators can create it. Nobody else can plant files \
+         there: nothing to fix."
     );
+    assert!(item.actions.is_empty(), "{:?}", item.actions);
+    assert!(item.notes.iter().any(|n| n.starts_with("Optional tidying")));
     assert!(keys(&item).contains(&"path.001.parent"));
 }
 

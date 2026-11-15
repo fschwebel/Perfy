@@ -11193,3 +11193,25 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-15: D1, D2, D3, D12 and D14 read laptops from the Intel laptop rows only (fixed, item 249). Open: the
     workload rules X.power, X.cooling, X.vrm and BUILD.cpu's purchase still read the laptop rows
     (`workload_cpu::laptop_row`), since their texts name the processor model.
+  - 2026-11-15: D2 advised one kit's profile for two different kits; D3 advised Re-Size BAR without the card's
+    support or the boot mode, which Perfy does not read (fixed, item 249: hand-set speed; checks first, confidence
+    medium); tests `advice::rules::config_tests::d2_with_two_different_kits_sets_the_speed_by_hand`,
+    `d3_checks_the_card_and_the_boot_mode_before_re_size_bar`.
+
+### BC-2948 A step without its risk, scope or undo, or naming a tool the user does not have
+
+- **Class**: an advice step changes a setting or a permission without saying what can go wrong, how far it reaches
+  and how to go back, or tells the user to run a tool the package does not ship; or a state with no risk is advised.
+- **Seen in**: advice review of 0.2.4 (AR-09; 2026-11-14): D8 told the user to run `fix-path-acl.ps1`, a development
+  script of the repository; D3's Re-Size BAR step had no CSM or boot-mode warning (a Legacy installation stops
+  starting); D8 advised a missing PATH folder only administrators can create.
+- **Search**: steps that name a script, a tool or a BIOS setting (`rg -n "\.ps1|staged|in the BIOS|exclusion"
+  crates/perfy-analyze/src/advice`), and `State::Advised` set for a finding with no risk.
+- **Prevention**: a step names a tool that ships with Windows or that the user has, with its backup and undo and its
+  side effect; `every_script_a_shipped_text_names_exists` keeps script names honest.
+- **Regression test**: `perfy-analyze` `advice::rules::config_tests::d8_gives_icacls_steps_with_a_backup_and_an_undo`,
+  `d3_checks_the_card_and_the_boot_mode_before_re_size_bar`;
+  `advice::rules::tests::d8_gives_information_for_a_missing_folder_only_administrators_can_create`.
+- **Instances**:
+  - 2026-11-15: D8 (the script, the title, the missing admin-only folder) and D3 (CSM, MBR2GPT, the way back)
+    (fixed, item 249).

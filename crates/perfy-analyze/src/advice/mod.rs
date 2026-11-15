@@ -118,7 +118,7 @@ impl RuleId {
             RuleId::D5 => "X3D configuration",
             RuleId::D6 => "SMR hard disk and SATA link",
             RuleId::D7 => "Network link",
-            RuleId::D8 => "Machine security hygiene",
+            RuleId::D8 => "PATH folder permissions",
             RuleId::D9 => "Memory slot population",
             RuleId::D10 => "OEM update tool",
             RuleId::D11 => "SSD fill level",
@@ -857,7 +857,7 @@ mod tests {
         ));
         i.missing.push("inventory driver.*".to_owned());
         i.actions
-            .push("Run the staged fix-path-acl.ps1.".to_owned());
+            .push("Remove the write permission for non-administrators with icacls.".to_owned());
         i.ceiling = Some("none".to_owned());
         i.notes.push("A note.".to_owned());
         i.after.push(RuleId::D1);
@@ -873,7 +873,7 @@ mod tests {
              1 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, \
              passed checks, not applicable, insufficient evidence.\n\
              \n\
-             D8 Machine security hygiene: advised (Warning, cost free, confidence High)\n\
+             D8 PATH folder permissions: advised (Warning, cost free, confidence High)\n\
              \x20 1 machine PATH folder is writable by non-administrators.\n\
              \x20 Evidence:\n\
              \x20   - inventory path.001.dir: C:\\Tools\\u{202e}nib\\x\\u{a}\n\
@@ -881,7 +881,7 @@ mod tests {
              \x20   - inventory driver.*\n\
              \x20 After: D1\n\
              \x20 Actions:\n\
-             \x20   1. Run the staged fix-path-acl.ps1.\n\
+             \x20   1. Remove the write permission for non-administrators with icacls.\n\
              \x20 Ceiling: none\n\
              \x20 Notes:\n\
              \x20   - A note.\n"

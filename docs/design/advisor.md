@@ -55,7 +55,7 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 | D5 | X3D configuration check | Balanced plan; `amd3dvcacheSvc` running (Automatic); V-Cache Optimizer driver 1.0.0.12; Game Mode on by default; Xbox Game Bar present | Configuration is correct; alert on any change | - |
 | D6 | games on an SMR HDD; SATA CRC count | D: = WDC WD80EAAZ 8 TB SMR; UDMA CRC count (SMART C7) 12 | Watch D: during GAME; alert on the CRC count only if it increases | free |
 | D7 | Wi-Fi primary, Ethernet unused | Wi-Fi 6E adapter at 1.20 Gbit/s; Ethernet disconnected | Suggest a wired link only after `wifi_degraded` episodes | free |
-| D8 | machine security hygiene | A folder in the machine PATH that Authenticated Users can modify; a board vendor utility's drivers with a CVE history | Fix the PATH ACL with the staged `fix-path-acl.ps1`; driver note for information | free |
+| D8 | PATH folder permissions | A folder in the machine PATH that Authenticated Users can modify; a board vendor utility's drivers with a CVE history | Fix the folder's permissions with icacls, with a backup and an undo; driver note for information | free |
 | D9 | memory slot population (DEC-87) | 2 modules in DIMMA2 (P0 CHANNEL A) and DIMMB2 (P0 CHANNEL B) of 4 slots: dual channel in the slots the board's manual prefers *(preference unverified)* | None (ok) | free |
 | D10 | OEM update tool missing, or older than the minimum of the vendor's security advisories (DEC-113) | not applicable here (MSI desktop board, no OEM system) | Install the vendor's tool, or update it | free |
 | D11 | an SSD above its fill threshold whose long writes became slower than when it was emptier (next step 47, SSD-FILL) | insufficient evidence until `disk.fill` (DEC-147) has recorded emptier and full days | Free space on the drive, or move large files to another drive | free |
@@ -133,12 +133,20 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 - Rollback: 5600 MT/s or JEDEC.
 - Laptops (249, AR-07): the first step says that the laptop's firmware may not offer a memory profile or speed
   setting and to check the maker's manual; confidence medium.
+- Two kits (249, AR-09): when the modules' part numbers differ, the first step sets the speed by hand to the slower
+  kit's rated speed, timings and voltage on Auto, instead of enabling one kit's profile, and a note names the kits.
 
 ### D3 Smart Access Memory
 
 - Enable Re-Size BAR in the BIOS after the update. Perfy verifies through the BAR size after the reboot (change event).
 - Laptops (249, AR-07): the first step says that the laptop's firmware may not offer a Re-Size BAR setting and to
   check the maker's manual; confidence medium.
+- Preconditions (249, AR-06, AR-09): Windows reports neither the card's Resizable BAR support nor the boot mode, so the
+  steps check both before the BIOS setting: the card's specification (most cards since 2020 support it); BIOS Mode
+  UEFI in System Information, since Re-Size BAR needs CSM off and a Windows installed in Legacy mode on an MBR disk no
+  longer starts then (convert first with MBR2GPT, `/validate` then `/convert` with `/allowFullOS`, after a backup).
+  The last step says to turn it off again if a game runs worse. Confidence medium; an evidence line names the
+  preconditions not read.
 - Names (PG-10): "Smart Access Memory" is AMD's name for Resizable BAR with an AMD processor and an AMD graphics
   card. The card's title is "Smart Access Memory (Resizable BAR)", the summary says "Resizable BAR (Smart Access
   Memory) is off" and D1's flash step points to "see Smart Access Memory" only when the processor (`cpu.vendor`,
@@ -262,17 +270,28 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 - No advice from the link type alone. `wifi_degraded` episodes lead to wired advice; `wan_bound` leads to "ISP limit"
   and never to Ethernet advice.
 
-### D8 Machine security hygiene
+### D8 PATH folder permissions
 
+- Title "PATH folder permissions" (249, AR-09; was "Machine security hygiene", which overstated what is checked).
 - PATH directories writable by non-admins let any user plant DLLs that a SYSTEM or service process may load (the C:\
   root grants Authenticated Users inheritable Modify on folders created there; `vcruntime140.dll` is not a KnownDLL).
-  The staged `fix-path-acl.ps1` (M0b.4) backs up the SDDL, removes the non-admin write ACE and is reversible. Inventory
-  re-checks PATH hygiene (V9).
+  Inventory re-checks PATH hygiene (V9).
+- The steps (249, AR-09) are icacls commands, which ship with Windows, in a Command Prompt run as administrator
+  (`rules::path_acl_steps`): back up the folder's permissions (`icacls "<folder>" /save
+  "%USERPROFILE%\perfy-path-acl-<n>.txt"`); replace them with full control for SYSTEM and Administrators and read
+  and run for Users, without inheritance (`/inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+  "*S-1-5-32-545:(OI)(CI)RX"`, well-known SIDs so that no localised name is needed); remove the named trustee's own
+  entry (`/remove:g "*<SID>"`) or, for an untrusted owner, give the folder to Administrators (`/setowner
+  "*S-1-5-32-544"`); the undo restores the saved permissions on the parent folder (`icacls "<parent>" /restore
+  <file>`, since /save names the folder relative to its parent). The side effect is named: programs that update
+  themselves in that folder need administrator rights afterwards. The development script `fix-path-acl.ps1` (M0b.4)
+  is never named: the package does not ship it.
 - A machine PATH folder that does not exist (DEC-85, option B) is judged on its nearest existing parent: a Warning
   when a non-administrator can create a subfolder there (add-subfolder, WRITE_DAC, WRITE_OWNER, GENERIC_ALL or
   GENERIC_WRITE for a trustee other than SYSTEM, Administrators or TrustedInstaller, or an untrusted owner), since
-  whoever creates the first missing folder owns it and can create the rest; Info when only administrators (or only
-  service accounts) can; "not checked" with the reason when the parent's ACL cannot be read or no ancestor exists.
+  whoever creates the first missing folder owns it and can create the rest; information (state ok, 249) when only
+  administrators (or only service accounts) can, with the removal of the entry as an optional note; "not checked"
+  with the reason when the parent's ACL cannot be read or no ancestor exists.
   The advised fix is to remove the PATH entry; a folder created as an administrator in a drive root still needs an
   administrators-only ACL, because it inherits Modify for Authenticated Users.
 - A PATH entry on the network (UNC path or network drive) is never opened, since Perfy has no network access (BC-74):

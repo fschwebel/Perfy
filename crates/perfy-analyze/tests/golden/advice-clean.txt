@@ -46,7 +46,7 @@ D4 Commit pressure: ok (Info, cost free, confidence High)
 D6 SMR hard disk and SATA link: ok (Info, cost free, confidence High)
   No known SMR hard disk and no SATA link CRC error. Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
 
-D8 Machine security hygiene: ok (Info, cost free, confidence High)
+D8 PATH folder permissions: ok (Info, cost free, confidence High)
   Every machine PATH folder is writable by administrators only. Confidence high: the folder permissions are read from Windows.
   Evidence:
     - inventory path.entries: 2

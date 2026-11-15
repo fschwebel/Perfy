@@ -116,7 +116,7 @@ pub fn advice() -> AdviceReply {
     d3.evidence = vec![ev("inventory gpu.1.bar_max", "16 GiB")];
     let mut d8 = item(
         "D8",
-        "Machine security hygiene",
+        "PATH folder permissions",
         ItemState::Advised,
         "advised",
     );
@@ -125,7 +125,9 @@ pub fn advice() -> AdviceReply {
     d8.confidence = Some(ItemConfidence::High);
     d8.summary = l("1 machine PATH folder is writable by non-administrators.");
     d8.evidence = vec![ev("inventory path.001.dir", "C:\\Tools\u{202e}nib")];
-    d8.actions = vec![l("Run the staged fix-path-acl.ps1.")];
+    d8.actions = vec![l(
+        "Remove the write permission for non-administrators with icacls.",
+    )];
     let mut d2 = item(
         "D2 stability watch",
         "Memory profile (EXPO)",
