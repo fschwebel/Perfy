@@ -239,7 +239,14 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
    refused from then on. A stage row is deleted once every group in it is sealed past its last tick in that row;
    a row that still holds unsealed ticks of a slower group stays, and replay skips each group's ticks before its
    mark, so a sealed sample is never restored. Series whose samples in the block are all invalid and unflagged
-   get no chunk (a missing chunk reads as invalid samples).
+   get no chunk (a missing chunk reads as invalid samples). Cost (P-F19 of the 0.2.4 audit): a seal decodes each
+   column once (the span of a series is read off the samples decoded for the encoder), and the FOR64 encoder
+   divides the residuals only when they have a common divisor; before, a column that goes on after the sealed
+   part, which is every column at a block's first tick, was decoded a second time for its span, and every
+   residual was divided, by 1 for most series. Measured (release build, 300 series at 1 Hz staged every 5 s,
+   commits without a flush, `slow_bench_seal`, 2026-11-15): 140 to 169 ms per 4 h seal against 241 to 256 ms;
+   chunk encode of 4 h 0.46 to 0.49 ms against 0.63 to 0.66 ms, of a day 2.8 ms against 3.3 to 3.5 ms
+   (`slow_bench_chunk_codec`).
 4. **Day compaction**: every night, each completed UTC day is re-encoded into one chunk per series, with the codec
    chosen again. Implementation (M1b.4, `compact.rs`, part of the daily job after the rollups): per group sealed in
    4 h blocks and per completed day within the raw retention window, the blocks of the day are decoded and

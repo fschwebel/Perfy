@@ -289,3 +289,51 @@ fn a_seal_fills_the_spans_of_unstaged_samples() {
         "a flagged invalid sample counts"
     );
 }
+
+/// A seal stores the span of each series from the samples it seals (P-F19 of the 0.2.4 audit: read off the
+/// columns as they are decoded for the encoder). Hourly ticks of one block, never staged: series `a` has no
+/// sample at the first and the last tick of the block, series `b` only at those two, series `c` none. The
+/// first tick of the next block seals the block: each span is the first and the last sealed sample of its
+/// series, not the tick that follows; the flush of that tick then extends the spans.
+#[test]
+fn a_seal_stores_the_spans_of_the_samples_it_seals() {
+    let dir = TestDir::new("seal-spans");
+    let policy = StagePolicy {
+        interval_us: i64::MAX,
+        ..StagePolicy::default()
+    };
+    let (mut w, series) = fixture(dir.path(), policy);
+    let (a, b, c) = (series[&G1][0], series[&G1][1], series[&G1][2]);
+    let set = |s| (s, Some(1.0), SampleFlags::NONE);
+    for h in 0..4 {
+        let samples = match h {
+            0 | 3 => vec![set(b)],
+            _ => vec![set(a)],
+        };
+        w.accept(&frame(G1, BASE + h * HOUR, &samples))
+            .expect("accept");
+    }
+    assert!(stored_spans(w.connection()).is_empty(), "nothing committed");
+    w.accept(&frame(G1, BASE + 4 * HOUR, &[set(a), set(b)]))
+        .expect("accept");
+    assert_eq!(count(&w, "raw_ticks"), 1, "the block is sealed");
+    let hours = |w: &Writer| -> BTreeMap<_, _> {
+        stored_spans(w.connection())
+            .into_iter()
+            .map(|(id, (first, last))| {
+                (
+                    id,
+                    (
+                        (first.micros() - BASE) / HOUR,
+                        (last.micros() - BASE) / HOUR,
+                    ),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(hours(&w), BTreeMap::from([(a, (1, 2)), (b, (0, 3))]));
+    assert_eq!(w.series_span(c), crate::catalogue::SeriesSpan::default());
+    w.stage().expect("flush");
+    assert_eq!(hours(&w), BTreeMap::from([(a, (1, 4)), (b, (0, 4))]));
+    assert_eq!(stored_spans(w.connection()), spans_of(&stored(&w)));
+}

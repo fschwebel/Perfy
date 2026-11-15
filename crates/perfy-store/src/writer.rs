@@ -671,12 +671,6 @@ impl Writer {
         if n == 0 {
             return Ok(0);
         }
-        let spans = self.grown_spans(columns.iter().map(|(id, column)| {
-            let span = column
-                .set_bounds(n)
-                .and_then(|(first, last)| Some((*ticks.get(first)?, *ticks.get(last)?)));
-            (*id, span)
-        }));
         // The sealed ticks' process rows stay packed: the encoder and the catalogue walk them (V5).
         let mut proc_spans = crate::proc_catalogue::Spans::new();
         if let Some(sealed) = self
@@ -687,15 +681,29 @@ impl Writer {
         }
         let mut blocks = Vec::new();
         let mut proc_blocks = Vec::new();
+        // Per series, the first and the last sealed sample that is valid or flagged (indexes into `ticks`), read
+        // off the columns as they are decoded for the encoder: one decode of a column per seal. Asking the
+        // packed column decoded it once more whenever it goes on after the sealed part, which is every seal
+        // made at the first tick of a new block (P-F19 of the 0.2.4 audit).
+        let mut bounds: BTreeMap<SeriesId, (usize, usize)> = BTreeMap::new();
         let mut i = 0;
         while i < n {
             let start = block_start(ticks[i], meta.span_us);
             let end = start.micros().saturating_add(meta.span_us);
             let j = i + ticks[i..n].partition_point(|t| t.micros() < end);
             // One column decoded at a time (V5).
-            let slices = columns
-                .iter()
-                .map(|(id, column)| (*id, column.range_vec(i, j)));
+            let slices = columns.iter().map(|(id, column)| {
+                let samples = column.range_vec(i, j);
+                let first = samples.iter().position(|s| *s != UNSET);
+                let last = samples.iter().rposition(|s| *s != UNSET);
+                if let (Some(first), Some(last)) = (first, last) {
+                    bounds
+                        .entry(*id)
+                        .and_modify(|b| b.1 = i + last)
+                        .or_insert((i + first, i + last));
+                }
+                (*id, samples)
+            });
             blocks.push(encode_block_from(group, start, &ticks[i..j], slices)?);
             let to = Timestamp::from_micros(end).min(limit);
             if let Some(in_block) = self.block.proc_range(group, start, to) {
@@ -716,6 +724,10 @@ impl Writer {
             }
             i = j;
         }
+        let spans = self.grown_spans(bounds.iter().map(|(id, (first, last))| {
+            let span = ticks.get(*first).copied().zip(ticks.get(*last).copied());
+            (*id, span)
+        }));
         let covered: Vec<i64> = self
             .stage_rows
             .iter()

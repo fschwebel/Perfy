@@ -379,6 +379,48 @@ fn slow_bench_rollup_tier_of_today_cached() {
     );
 }
 
+/// The seal of one 4 h block of 300 series at 1 Hz (P-F19 of the 0.2.4 audit), staged every 5 s: the frame of
+/// the first tick of the next block seals the block in one transaction (every column decoded and encoded, the
+/// rows inserted, the stage rows deleted). A third of the series nearly constant, a third moving by up to
+/// ±100 LSB, a third random in 0-1 000 LSB; commits without a flush, so the time is the writer's own.
+#[test]
+fn slow_bench_seal() {
+    const SERIES: usize = 300;
+    let mut run = 0;
+    bench("seal of a 4 h block, 300 series", 5, || {
+        run += 1;
+        let dir = TestDir::new("bench-seal");
+        let (mut w, ids) = wide_writer(&dir, SERIES, StagePolicy::default());
+        w.connection()
+            .pragma_update(None, "synchronous", "OFF")
+            .expect("synchronous");
+        let mut rng = Rng::new(20 + run);
+        let mut values = vec![500i64; SERIES];
+        let mut tick = |w: &mut Writer, t: i64| {
+            for (k, v) in values.iter_mut().enumerate() {
+                *v = match k % 3 {
+                    0 => (*v + rng.range_i64(-1, 1)).clamp(0, 1_000),
+                    1 => (*v + rng.range_i64(-100, 100)).clamp(0, 1_000),
+                    _ => rng.range_i64(0, 1_000),
+                };
+            }
+            let samples: Vec<_> = ids
+                .iter()
+                .zip(values.iter())
+                .map(|(id, v)| (*id, Some(*v as f64 / 10.0), SampleFlags::NONE))
+                .collect();
+            w.accept(&frame(GroupId(1), t, &samples)).expect("accept");
+        };
+        for i in 0..14_400 {
+            tick(&mut w, BASE + i * SECOND);
+        }
+        assert_eq!(w.sealed_blocks(), 0);
+        let elapsed = timed(|| tick(&mut w, BASE + 4 * HOUR));
+        assert_eq!(w.sealed_blocks(), 1);
+        elapsed
+    });
+}
+
 /// The totals of Diagnostics and the Settings page (P-F07 of the 0.2.4 audit) on 10 days of 4 h blocks for 50
 /// series (3 000 chunk rows): the efficiency read, the statement it no longer runs (the valid samples summed
 /// by a second walk of the chunk table), and both totals in one call.

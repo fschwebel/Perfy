@@ -141,7 +141,14 @@ fn encode_for64_order(values: &[i64], order: u8) -> Vec<u8> {
         w.zigzag(values[1].wrapping_sub(values[0]));
     }
     w.varint(g);
-    let zz: Vec<u64> = res.iter().map(|&x| zigzag(x / g as i64)).collect();
+    // Most series have no common divisor, and a division per residual costs more than the rest of a frame: the
+    // residuals are divided only when there is one (P-F19 of the 0.2.4 audit).
+    let zz: Vec<u64> = if g == 1 {
+        res.iter().map(|&x| zigzag(x)).collect()
+    } else {
+        let g = g as i64;
+        res.iter().map(|&x| zigzag(x / g)).collect()
+    };
     for frame in zz.chunks(FRAME) {
         let base = frame.iter().copied().min().unwrap_or(0);
         let max_off = frame.iter().map(|&v| v - base).max().unwrap_or(0);
