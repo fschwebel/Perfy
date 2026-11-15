@@ -22,7 +22,9 @@
 //!   second; episodes have no id). A click on the lanes selects and explains a second; with the lanes focused,
 //!   Left and Right move to the previous or next run, Shift+Left and Shift+Right to the previous or next
 //!   episode (the panel follows), Enter explains the cursor's second and End ("Now") returns to now. A second older than the raw retention
-//!   ([`RAW_KEPT_US`]), or one the collector holds no raw data for, shows "raw expired" and the episode summary only.
+//!   the service's settings give ([`raw_days`], [`raw_cutoff`]: 1, 7 or 30 days, or forever) is not asked, and one
+//!   the collector holds no raw data for shows the same sentence ([`raw_expired_text`]) with its label, episode
+//!   and session.
 //! - Under the lanes: the visible period's shares and the events. DEC-139: no Runs, Episodes or Sessions lists; a
 //!   click on a lane (or Enter, Left and Right) explains the run, the episode and the session under it in the
 //!   Explain panel, which is the lanes' text equivalent and links to Sessions & events.
@@ -45,9 +47,11 @@ use crate::ui::widgets::range_bar::{Step, stepped};
 use crate::ui::widgets::{self, range_bar};
 use eframe::egui::{self, Color32, RichText};
 use perfy_analyze::label::{LabelReason, State};
+use perfy_model::retention::Choice;
 use perfy_model::sanitize;
 use perfy_model::time::Timestamp;
 use perfy_wire::advice::Share;
+use perfy_wire::settings::SettingsReply;
 use perfy_wire::timeline::{
     EpisodeLine, ExplainReply, LabelState, SessionLine, TimelinePer, TimelineReply,
     TimelineRequest, TimelineRun,
@@ -60,8 +64,6 @@ pub const PER_SECOND_MAX_S: i64 = 6 * 3600;
 pub const MAX_RANGE_S: i64 = 31 * 86_400;
 /// Previous ranges kept for "Back".
 const BACK_DEPTH: usize = 20;
-/// How long the collector keeps raw samples (analytics.md §12): Explain needs them.
-pub const RAW_KEPT_US: i64 = 30 * 86_400 * SECOND_US;
 /// Width of the Explain panel beside the lanes, in points.
 pub const EXPLAIN_WIDTH: f32 = 360.0;
 /// Below this page width the Explain panel goes under the lanes, in points.
@@ -87,9 +89,51 @@ const MAX_SHARES: usize = 3;
 /// The sentence of the Explain panel before a second is chosen.
 pub const EXPLAIN_HINT: &str =
     "Click a lane, or focus the lanes and press Enter, to explain one second.";
-/// The sentence of a second whose raw data has expired.
-pub const RAW_EXPIRED: &str =
-    "Raw data expired for this second (Perfy keeps raw samples 30 days): the episode summary only.";
+/// One UTC day, µs.
+const DAY_US: i64 = 86_400 * SECOND_US;
+
+/// The days the service keeps raw samples, from its "History and recording" choice in Settings (#87, storage.md
+/// "History size"): 1, 7 or 30, `None` when it keeps them forever. Before the settings are known, and from a
+/// service that cannot send them (protocol before 7) or failed to, the default choice's 30 days: what such a
+/// service keeps (BC-2959: the window wrote 30 days whatever the choice).
+pub fn raw_days(settings: Option<&Result<SettingsReply, SourceError>>) -> Option<i64> {
+    let choice = match settings {
+        Some(Ok(s)) => s.choice.listed_equivalent(),
+        _ => Choice::default(),
+    };
+    choice.tiers().raw_days
+}
+
+/// The first second whose raw samples the service keeps at `now` when it keeps them `days` days: the start of the
+/// UTC day `days` days before today's, as the store's daily retention counts (`perfy_store::jobs`); `None` when it
+/// keeps them forever. The store deletes a day once its daily job has run, so the seconds just before the cutoff may
+/// still be there for part of a day; Explain does not ask for them.
+pub fn raw_cutoff(now: Timestamp, days: Option<i64>) -> Option<Timestamp> {
+    let days = days?;
+    let today = now.micros().div_euclid(DAY_US).saturating_mul(DAY_US);
+    Some(Timestamp::from_micros(
+        today.saturating_sub(days.saturating_mul(DAY_US)),
+    ))
+}
+
+/// The sentence of a second without raw samples (`days` as [`raw_days`]): "Second-by-second detail is kept 7 days
+/// (History and recording, in Settings): this second is explained from its label, episode and session."; with raw
+/// samples kept forever (the second was not recorded, or was deleted under an earlier choice), "No second-by-second
+/// detail is stored for this second: ...".
+pub fn raw_expired_text(days: Option<i64>) -> String {
+    const REST: &str = "this second is explained from its label, episode and session.";
+    match days {
+        Some(1) => {
+            format!(
+                "Second-by-second detail is kept 1 day (History and recording, in Settings): {REST}"
+            )
+        }
+        Some(d) => format!(
+            "Second-by-second detail is kept {d} days (History and recording, in Settings): {REST}"
+        ),
+        None => format!("No second-by-second detail is stored for this second: {REST}"),
+    }
+}
 
 fn safe(text: &str) -> String {
     sanitize::text(text, MAX_SHOWN)
@@ -466,7 +510,7 @@ pub enum ExplainView {
     /// The request for this second is in flight.
     Pending(Timestamp),
     Answer(ExplainReply),
-    /// The second's raw data has expired: older than [`RAW_KEPT_US`], or the collector holds none.
+    /// The second's raw data has expired: older than the raw retention (`raw_cutoff`), or the collector holds none.
     Expired(Timestamp),
     Failed(Timestamp, SourceError),
 }
@@ -811,7 +855,8 @@ fn request(app: &mut App) {
 fn explain(app: &mut App, at: Timestamp) {
     let at = Timestamp::from_micros(at.micros().div_euclid(SECOND_US) * SECOND_US);
     app.timeline.cursor = Some(at);
-    if app.clock.now_utc().micros_since(at) > RAW_KEPT_US {
+    let cutoff = raw_cutoff(app.clock.now_utc(), raw_days(app.model.settings.as_ref()));
+    if cutoff.is_some_and(|c| at < c) {
         app.timeline.explain_pending = None;
         app.timeline.explain = Some(ExplainView::Expired(at));
         return;
@@ -3220,7 +3265,8 @@ fn explain_panel(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, lanes:
                 );
             }
             ExplainView::Expired(_) => {
-                widgets::named_value(ui, "Explain status", RAW_EXPIRED, false);
+                let days = raw_days(app.model.settings.as_ref());
+                widgets::named_value(ui, "Explain status", &raw_expired_text(days), false);
             }
             ExplainView::Answer(r) => trace_fold(ui, app, &r, (&p, dated), lanes),
         }
@@ -3519,6 +3565,56 @@ mod tests {
                 "{s}"
             );
             assert!(limiter_episode_at(&r, t(s)).is_none());
+        }
+    }
+
+    fn settings(choice: Choice) -> Option<Result<SettingsReply, SourceError>> {
+        Some(Ok(SettingsReply {
+            choice,
+            pending: None,
+            recording: perfy_wire::settings::Recording::On,
+            error: None,
+            profile: perfy_wire::settings::MeasuredProfile::default(),
+        }))
+    }
+
+    /// Bug class BC-2959: the raw retention is the one of the service's choice (1, 7 or 30 days, or forever), not
+    /// 30 days; before the settings are known or without them, the default choice's 30 days.
+    #[test]
+    fn the_raw_retention_follows_the_services_choice() {
+        let days = |c: Choice| raw_days(settings(c).as_ref());
+        assert_eq!(days(Choice::OneDay), Some(1));
+        assert_eq!(days(Choice::OneWeek), Some(7));
+        assert_eq!(days(Choice::OneMonth), Some(30));
+        assert_eq!(days(Choice::TwoYears), Some(30));
+        assert_eq!(days(Choice::KeepEverything), None);
+        assert_eq!(raw_days(None), Some(30));
+        let failed = Some(Err(SourceError::new(ErrorKind::Server, "x")));
+        assert_eq!(raw_days(failed.as_ref()), Some(30));
+    }
+
+    /// BC-2959: the cutoff is the start of the UTC day `days` before today's, as the store's daily job counts.
+    #[test]
+    fn the_raw_cutoff_counts_whole_utc_days_before_today() {
+        // 2026-10-04T15:30:00Z.
+        let now = Timestamp::from_secs(1_791_072_000 + 15 * 3600 + 1800);
+        let day = |d: i64| Timestamp::from_secs(1_791_072_000 - d * 86_400);
+        assert_eq!(raw_cutoff(now, Some(1)), Some(day(1)));
+        assert_eq!(raw_cutoff(now, Some(7)), Some(day(7)));
+        assert_eq!(raw_cutoff(now, None), None);
+        for extreme in [i64::MIN, i64::MAX] {
+            let _ = raw_cutoff(Timestamp::from_micros(extreme), Some(i64::MAX));
+        }
+    }
+
+    /// BC-2959: the sentence names the days kept.
+    #[test]
+    fn the_expired_sentence_names_the_days_kept() {
+        assert!(raw_expired_text(Some(1)).starts_with("Second-by-second detail is kept 1 day ("));
+        assert!(raw_expired_text(Some(7)).starts_with("Second-by-second detail is kept 7 days ("));
+        assert!(raw_expired_text(None).starts_with("No second-by-second detail is stored"));
+        for d in [Some(1), Some(7), Some(30), None] {
+            assert!(!raw_expired_text(d).contains("30 days") || d == Some(30));
         }
     }
 

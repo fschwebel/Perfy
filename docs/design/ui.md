@@ -559,7 +559,16 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   in Sessions & events" link (DEC-139).
 - Explain side panel for the hovered second or the selected episode: per-resource S̃ bars; each contributing signal
   with value, threshold and provenance tag; the rule path; the confidence breakdown; missing sources with their
-  `Unavailable` reason. Beyond 30 days: "raw expired, episode summary only" ([analytics.md](analytics.md) §12).
+  `Unavailable` reason. Beyond the raw retention: the label, episode and session only ([analytics.md](analytics.md)
+  §12). The raw retention is the service's history size (1, 7 or 30 days, or forever; [storage.md](storage.md)
+  "History size", item 87), read from its settings (`timeline::raw_days`, `raw_cutoff`: the start of the UTC day
+  that many days before today's, as the store's daily job counts; the default choice's 30 days before the settings
+  arrive or from a service without them). A second before the cutoff is not asked, and it, or one the collector
+  holds no raw data for, reads "Second-by-second detail is kept 7 days (History and recording, in Settings): this
+  second is explained from its label, episode and session." ("No second-by-second detail is stored for this second:
+  ..." with raw data kept forever; item 281, BC-2959). Tests: `timeline`
+  `the_raw_retention_follows_the_services_choice`, `the_raw_cutoff_counts_whole_utc_days_before_today`;
+  `ui_timeline` `the_raw_retention_is_the_one_of_the_history_size_in_both_themes`.
 - Implemented (UIR-40, wire v3 `Timeline` and `Explain`; `pages/timeline.rs`, `lanes.rs`): Measurements' range bar
   (`widgets::range_bar`, LUI-40: presets of 15 min to 30 days without "All", "Custom" up to 31 days, Earlier and
   Later by half the range, Zoom out, Back, Now, Follow live, Refresh, the same keys; per second up to 6 h, per

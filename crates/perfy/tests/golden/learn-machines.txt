@@ -482,7 +482,7 @@ The "Perfy's own cost" card of About shows the service's measured cost against t
   - The window costs only while it is open, and it is left out of the budget.
   - The inventory is read at start, after a resume, every hour and when a device changes; one reading takes a few milliseconds.
   - Advice is computed in the background, and recomputing old labels after an upgrade of the rules runs at below-normal priority.
-  - The database is written every 5 seconds, not every second. The design aims at no more than about 100 MB on a typical day and 5 GB after a year: the per-second data is kept 30 days, the summaries longer.
+  - The database is written every 5 seconds, not every second. The design aims at no more than about 100 MB on a typical day and 5 GB after a year with the default history size, which keeps the per-second data 30 days and the summaries longer; Settings offers shorter and longer choices.
   - Perfy has no network access, so it costs no network traffic.
 
 9.4 Two ways to sleep
@@ -889,7 +889,7 @@ The "Perfy's own cost" card of About shows the service's measured cost against t
   - The window costs only while it is open, and it is left out of the budget.
   - The inventory is read at start, after a resume, every hour and when a device changes; one reading takes a few milliseconds.
   - Advice is computed in the background, and recomputing old labels after an upgrade of the rules runs at below-normal priority.
-  - The database is written every 5 seconds, not every second. The design aims at no more than about 100 MB on a typical day and 5 GB after a year: the per-second data is kept 30 days, the summaries longer.
+  - The database is written every 5 seconds, not every second. The design aims at no more than about 100 MB on a typical day and 5 GB after a year with the default history size, which keeps the per-second data 30 days and the summaries longer; Settings offers shorter and longer choices.
   - Perfy has no network access, so it costs no network traffic.
 
 == Core Ultra 9 285K
@@ -1183,7 +1183,7 @@ The "Perfy's own cost" card of About shows the service's measured cost against t
   - The window costs only while it is open, and it is left out of the budget.
   - The inventory is read at start, after a resume, every hour and when a device changes; one reading takes a few milliseconds.
   - Advice is computed in the background, and recomputing old labels after an upgrade of the rules runs at below-normal priority.
-  - The database is written every 5 seconds, not every second. The design aims at no more than about 100 MB on a typical day and 5 GB after a year: the per-second data is kept 30 days, the summaries longer.
+  - The database is written every 5 seconds, not every second. The design aims at no more than about 100 MB on a typical day and 5 GB after a year with the default history size, which keeps the per-second data 30 days and the summaries longer; Settings offers shorter and longer choices.
   - Perfy has no network access, so it costs no network traffic.
 
 == Ryzen 5 8600G without a discrete GPU
@@ -1488,7 +1488,7 @@ The "Perfy's own cost" card of About shows the service's measured cost against t
   - The window costs only while it is open, and it is left out of the budget.
   - The inventory is read at start, after a resume, every hour and when a device changes; one reading takes a few milliseconds.
   - Advice is computed in the background, and recomputing old labels after an upgrade of the rules runs at below-normal priority.
-  - The database is written every 5 seconds, not every second. The design aims at no more than about 100 MB on a typical day and 5 GB after a year: the per-second data is kept 30 days, the summaries longer.
+  - The database is written every 5 seconds, not every second. The design aims at no more than about 100 MB on a typical day and 5 GB after a year with the default history size, which keeps the per-second data 30 days and the summaries longer; Settings offers shorter and longer choices.
   - Perfy has no network access, so it costs no network traffic.
 
 == Ryzen 7 9800X3D
@@ -1775,7 +1775,7 @@ The "Perfy's own cost" card of About shows the service's measured cost against t
   - The window costs only while it is open, and it is left out of the budget.
   - The inventory is read at start, after a resume, every hour and when a device changes; one reading takes a few milliseconds.
   - Advice is computed in the background, and recomputing old labels after an upgrade of the rules runs at below-normal priority.
-  - The database is written every 5 seconds, not every second. The design aims at no more than about 100 MB on a typical day and 5 GB after a year: the per-second data is kept 30 days, the summaries longer.
+  - The database is written every 5 seconds, not every second. The design aims at no more than about 100 MB on a typical day and 5 GB after a year with the default history size, which keeps the per-second data 30 days and the summaries longer; Settings offers shorter and longer choices.
   - Perfy has no network access, so it costs no network traffic.
 
 == Ryzen 9 9950X3D2
@@ -2060,7 +2060,7 @@ The "Perfy's own cost" card of About shows the service's measured cost against t
   - The window costs only while it is open, and it is left out of the budget.
   - The inventory is read at start, after a resume, every hour and when a device changes; one reading takes a few milliseconds.
   - Advice is computed in the background, and recomputing old labels after an upgrade of the rules runs at below-normal priority.
-  - The database is written every 5 seconds, not every second. The design aims at no more than about 100 MB on a typical day and 5 GB after a year: the per-second data is kept 30 days, the summaries longer.
+  - The database is written every 5 seconds, not every second. The design aims at no more than about 100 MB on a typical day and 5 GB after a year with the default history size, which keeps the per-second data 30 days and the summaries longer; Settings offers shorter and longer choices.
   - Perfy has no network access, so it costs no network traffic.
 
 == Core i7-1360P laptop with an RTX 4060 Laptop GPU
@@ -2624,7 +2624,7 @@ The "Perfy's own cost" card of About shows the service's measured cost against t
   - The window costs only while it is open, and it is left out of the budget.
   - The inventory is read at start, after a resume, every hour and when a device changes; one reading takes a few milliseconds.
   - Advice is computed in the background, and recomputing old labels after an upgrade of the rules runs at below-normal priority.
-  - The database is written every 5 seconds, not every second. The design aims at no more than about 100 MB on a typical day and 5 GB after a year: the per-second data is kept 30 days, the summaries longer.
+  - The database is written every 5 seconds, not every second. The design aims at no more than about 100 MB on a typical day and 5 GB after a year with the default history size, which keeps the per-second data 30 days and the summaries longer; Settings offers shorter and longer choices.
   - Perfy has no network access, so it costs no network traffic.
 
 9.4 Two ways to sleep
@@ -3198,6 +3198,6 @@ The "Perfy's own cost" card of About shows the service's measured cost against t
   - The window costs only while it is open, and it is left out of the budget.
   - The inventory is read at start, after a resume, every hour and when a device changes; one reading takes a few milliseconds.
   - Advice is computed in the background, and recomputing old labels after an upgrade of the rules runs at below-normal priority.
-  - The database is written every 5 seconds, not every second. The design aims at no more than about 100 MB on a typical day and 5 GB after a year: the per-second data is kept 30 days, the summaries longer.
+  - The database is written every 5 seconds, not every second. The design aims at no more than about 100 MB on a typical day and 5 GB after a year with the default history size, which keeps the per-second data 30 days and the summaries longer; Settings offers shorter and longer choices.
   - Perfy has no network access, so it costs no network traffic.
 

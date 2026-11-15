@@ -528,7 +528,9 @@ Resolution = max(sensor LSB, analysis step):
 - History size (#87, DEC-183, DEC-185 RS-1 and RS-2, `retention.rs`): the Settings choices set `JobPolicy`'s
   three tiers (raw days, minute days, history days): 1 day (1, 1, 1), 1 week (7, 7, 7), 1 month (30, 30, 30),
   1 year (30, 365, 365), 2 years (30, 365, 730), Keep summaries (30, 365, forever; code 6, "All" before
-  DEC-193), Keep everything (forever, forever, forever; code 7, DEC-193). A tier kept forever (`None`) has the
+  DEC-193), Keep everything (forever, forever, forever; code 7, DEC-193). The window reads the raw days from the
+  choice of the `Settings` answer (`Choice::tiers`), never from a constant of its own: Explain's cutoff and
+  sentence ([ui.md](ui.md) §3.3, BC-2959). A tier kept forever (`None`) has the
   cutoff `i64::MIN`: its raw or L1 retention pass deletes nothing, and the compaction of raw days runs from the
   first stored day, going from one day with raw data to the next (a stray ancient block costs one step). Choice codes are stable and ordered: a higher code keeps every tier at least as long. With a
   bounded `history_days`, the daily job adds three passes after the raw and L1 retention, each one UTC day per transaction committed with its mark:

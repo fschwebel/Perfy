@@ -3,8 +3,9 @@
 //! (`cargo xtask compare-hwinfo`, `cargo xtask calibrate`) and spreadsheets.
 //!
 //! - Read over the UI pipe like the window (`QuerySeries` with one column per second), so it works for the
-//!   reader of the installed service, whose database the user cannot open. Raw data only: the store keeps it
-//!   30 days; an older window, or one longer than [`MAX_SECONDS`], is refused.
+//!   reader of the installed service, whose database the user cannot open. Raw data only: the store keeps it 1, 7
+//!   or 30 days, or forever, by the history size in Settings; an older window, or one longer than
+//!   [`MAX_SECONDS`], is refused.
 //! - Columns: `utc,metric,entity,source,unit,value,text`. `utc` is the second of the sample
 //!   (`YYYY-MM-DDTHH:MM:SSZ`); `value` uses `.` as the decimal separator and no grouping, whatever the locale
 //!   (ui.md: CSV export is invariant); `text` names the code of a `label.*` series (state, role, workload,
@@ -384,7 +385,8 @@ pub fn export(
             };
             if data.tier != Tier::Raw {
                 return Err(
-                    "this window has no raw data any more (the store keeps it 30 days); export a newer window"
+                    "this window has no raw data any more (the store keeps it as long as the history size in \
+                     Settings says: 1, 7 or 30 days, or forever); export a newer window"
                         .to_owned(),
                 );
             }

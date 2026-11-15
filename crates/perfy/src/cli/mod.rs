@@ -46,7 +46,8 @@ Usage:
                               support rows, each source's status and readings, vendor runtime versions and
                               the hardware inventory; redacted by default
   perfy export --from <utc> --to <utc> [--metric <name>|<prefix>.*]... [--out <file>] [--no-redact]
-                              the stored series of a window (at most one day, raw data: last 30 days) as
+                              the stored series of a window (at most one day, raw data: kept 1 to 30
+                              days or forever by the history size in Settings) as
                               CSV: utc,metric,entity,source,unit,value,text, one row per sample, invariant
                               number format; entities without serial numbers; --out writes a new file
   perfy --version

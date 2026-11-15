@@ -1295,7 +1295,7 @@ fn a_second_without_raw_data_shows_the_episode_summary_in_both_themes() {
         click_lanes(&mut h);
         assert_eq!(
             value_of(&h, "Explain status"),
-            perfy::ui::pages::timeline::RAW_EXPIRED
+            perfy::ui::pages::timeline::raw_expired_text(Some(30))
         );
         assert_eq!(
             value_of(&h, "Explain episode"),
@@ -1308,11 +1308,10 @@ fn a_second_without_raw_data_shows_the_episode_summary_in_both_themes() {
     }
 }
 
-/// A second older than the raw retention is not sent to the collector.
-#[test]
-fn a_second_beyond_the_raw_retention_is_not_asked() {
+/// `seconds()` moved so that it starts `days` days and one hour before the trace's last tick (the window's clock).
+fn aged(days: i64) -> TimelineReply {
     let mut old = seconds();
-    let shift = -40 * 86_400 * 1_000_000;
+    let shift = last_tick(&trace()).micros() - t(0).micros() - (days * 86_400 + 3600) * 1_000_000;
     let at = |ts: Timestamp| Timestamp::from_micros(ts.micros() + shift);
     old.from = at(old.from);
     old.to = at(old.to);
@@ -1320,16 +1319,73 @@ fn a_second_beyond_the_raw_retention_is_not_asked() {
         r.from = at(r.from);
         r.to = at(r.to);
     }
-    old.episodes[0].start = at(old.episodes[0].start);
-    old.episodes[0].end = at(old.episodes[0].end);
-    let (source, asked) = Labelled::new(old);
+    for e in &mut old.episodes {
+        e.start = at(e.start);
+        e.end = at(e.end);
+    }
+    for s in &mut old.sessions {
+        s.start = at(s.start);
+        s.end = at(s.end);
+    }
+    old
+}
+
+/// A second older than the raw retention is not sent to the collector; without the service's settings the
+/// retention is the default choice's 30 days.
+#[test]
+fn a_second_beyond_the_raw_retention_is_not_asked() {
+    let (source, asked) = Labelled::new(aged(40));
     let mut h = timeline_harness(source, DARK);
     click_lanes(&mut h);
     assert!(asked.lock().expect("lock").explains.is_empty());
     assert_eq!(
         value_of(&h, "Explain status"),
-        perfy::ui::pages::timeline::RAW_EXPIRED
+        perfy::ui::pages::timeline::raw_expired_text(Some(30))
     );
+}
+
+/// The settings of a service whose history size is `choice`.
+fn with_choice(source: &mut Labelled, choice: perfy_model::retention::Choice) {
+    use perfy_wire::settings::{MeasuredProfile, Recording, SettingsReply};
+    source.inner = trace_source().with_settings(SettingsReply {
+        choice,
+        pending: None,
+        recording: Recording::On,
+        error: None,
+        profile: MeasuredProfile::default(),
+    });
+}
+
+/// Bug class BC-2959: the window took the raw retention as 30 days whatever the history size. With "1 day" a
+/// second two days old is not asked and the sentence says 1 day; with "1 week" a second three days old is asked
+/// and one ten days old is not, the sentence saying 7 days. In both themes.
+#[test]
+fn the_raw_retention_is_the_one_of_the_history_size_in_both_themes() {
+    use perfy::ui::pages::timeline::raw_expired_text;
+    use perfy_model::retention::Choice;
+    for look in [DARK, LIGHT] {
+        for (choice, days, asked_expected, kept) in [
+            (Choice::OneDay, 2, false, 1),
+            (Choice::OneWeek, 3, true, 7),
+            (Choice::OneWeek, 10, false, 7),
+        ] {
+            let (mut source, asked) = Labelled::new(aged(days));
+            with_choice(&mut source, choice);
+            let mut h = timeline_harness(source, look);
+            // The settings arrive with the connection; the page is open before the click.
+            h.run_steps(3);
+            click_lanes(&mut h);
+            let was_asked = !asked.lock().expect("lock").explains.is_empty();
+            assert_eq!(was_asked, asked_expected, "{choice:?}, {days} days old");
+            if !asked_expected {
+                assert_eq!(
+                    value_of(&h, "Explain status"),
+                    raw_expired_text(Some(kept)),
+                    "{choice:?}"
+                );
+            }
+        }
+    }
 }
 
 /// ipc.md §2.3: a service of protocol 2 gets no Timeline or Health request; both places say why.

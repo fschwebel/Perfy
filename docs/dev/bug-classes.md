@@ -11494,3 +11494,30 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - Checked, not affected: `timeline::session_at` (sessions never overlap, analytics.md §11.2), `run_at` and
     `gap_at` (runs do not overlap), `strip_at` (bins do not overlap), the episode steps of Shift+Left and
     Shift+Right (any episode's start, by design), the Sessions page's episode list (a list, no lookup).
+
+### BC-2959 A setting of the service written into the window as a constant
+
+- **Class**: the window, the CLI or a text copies a value the service takes from its settings (a retention, a
+  limit the user chooses) as a constant: it is right only for the default, and the window refuses, asks or words
+  things against a value the service no longer uses.
+- **Seen in**: 2026-11-15, Bottlenecks' Explain: `RAW_KEPT_US` and the `RAW_EXPIRED` sentence held the raw
+  retention as 30 days, while the history size (item 87) keeps raw samples 1, 7 or 30 days, or forever: with
+  "1 day" a second two days old was asked and the sentence said 30 days.
+- **Search**: `rg -n "30 \* 86_400|30 \* DAY|kept 30|30 days|365 \* 86_400" crates/perfy xtask docs/design`, and
+  the values of `perfy_model::retention::Choice::tiers` and of the collector's settings file; for each hit: is it
+  the service's setting (read it from the `Settings` answer) or a fixed rule of the protocol or of the analysis?
+- **Prevention**: the window derives retention from the `Settings` answer (`timeline::raw_days`, `raw_cutoff`;
+  `recording.rs` from `Choice::tiers`); texts name the setting instead of its default value.
+- **Regression test**: `perfy` `ui::pages::timeline::tests::the_raw_retention_follows_the_services_choice`,
+  `the_raw_cutoff_counts_whole_utc_days_before_today`, `the_expired_sentence_names_the_days_kept`; `ui_timeline`
+  `the_raw_retention_is_the_one_of_the_history_size_in_both_themes` (failed with a fixed 30 days: a second two days
+  old was asked under "1 day").
+- **Instances**:
+  - 2026-11-15 (item 281): fixed: Explain's cutoff and sentence (`timeline.rs`); the CLI's `export` refusal
+    message, module documentation and help line (`cli/export.rs`, `cli/mod.rs`); the lesson "What runs when"
+    (`l9_3.md`, "with the default history size").
+  - Checked, not affected: `recording.rs` (from `Choice::tiers`), Compare's 30-day anchor window and its
+    "last 30 days" texts (the Advice reply's window, a fixed rule of the collector), the relabel coverage texts of
+    the glossary (the collector's 30-day relabel window), the lessons on the 30-day throughput percentile and
+    cool-start clock (analysis windows), the 31-day Timeline limit `MAX_RANGE_S` (a protocol limit), History's
+    30-day range preset.
