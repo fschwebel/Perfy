@@ -530,8 +530,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `the_axis_keys_stand_over_their_axes`, `a_two_unit_chart_keys_its_axes_with_no_data_and_absurd_values`,
   `ui_history` `a_two_unit_chart_keys_its_axes_in_both_themes_and_the_narrowest_window`.
 - Series picker (UIR-31, `pages/history/picker.rs`): "Add series" (new chart) or a chart's "+ Series" opens a
-  window (LAP-06: the `power.*` and `battery.*` series in a "Power and battery" section after Network, with the
-  battery energies and capacities in Wh and the states in words: "Plugged in" or "On battery", Energy saver "On" or
+  window closed by its X, with no collapse toggle (284) (LAP-06: the `power.*` and `battery.*` series in a
+  "Power and battery" section after Network, with the battery energies and capacities in Wh and the states in words:
+  "Plugged in" or "On battery", Energy saver "On" or
   "Off", the effective power mode by Windows' name, "Battery saver" to "Mixed reality"; no Now card, LAP-D2) with a
   search field (words in any order in section, caption, unit, source and metric), the series by
   section and entity as check boxes named "<caption> (<unit>)", one row with "aggregate" and "all N" for a metric on

@@ -319,8 +319,10 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
     if state.picker.target.is_some_and(|t| t >= state.charts.len()) {
         state.picker.target = None;
     }
+    // 284: a dialog, closed by its X; no collapse toggle (a collapsed picker left a bare title bar over the charts).
     egui::Window::new("Add series")
         .id(egui::Id::new("history-picker"))
+        .collapsible(false)
         .open(&mut open)
         .default_width(520.0)
         .default_height(WINDOW_HEIGHT)

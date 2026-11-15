@@ -157,6 +157,32 @@ fn a_vendor_series_is_added_from_the_picker_with_its_unit() {
 
 /// H2-08: the series list of the picker takes the height of its window; it was a fixed 380 points (about 18 rows).
 /// In a tall screen the list, measured from the Target row to the "Add 0 series" button, is taller. In both themes.
+/// 284: the picker is a dialog closed by its X: it has no collapse toggle (egui names a window's toggle "Hide" while
+/// the window is open), and the X closes it.
+#[test]
+fn the_picker_cannot_be_collapsed_and_closes_with_its_x() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(fixture_source(), look);
+        open(&mut h, "Measurements");
+        h.get_by_label("Add series").click();
+        h.run();
+        h.run();
+        assert!(h.query_by_label("Search:").is_some(), "the picker is open");
+        assert!(
+            h.query_by_role_and_label(egui::accesskit::Role::Button, "Hide")
+                .is_none(),
+            "the picker has a collapse toggle"
+        );
+        h.get_by_label("Close window").click();
+        h.run();
+        h.run();
+        assert!(
+            h.query_by_label("Search:").is_none(),
+            "the X did not close it"
+        );
+    }
+}
+
 #[test]
 fn the_picker_list_is_taller_than_the_old_fixed_height_in_a_big_window() {
     for look in [DARK, LIGHT] {
