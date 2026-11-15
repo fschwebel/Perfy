@@ -32,6 +32,14 @@ unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
 
+[profile.dev]
+# Line tables only (file and line in backtraces, no variable or type information): measured on 2026-11-15 with 32
+# logical processors, a full workspace build with all targets took 50 s instead of 75 s, a rebuild after a one-line
+# change in perfy-analyze 28 s instead of 38 s, and the target folder 13 GB instead of 27 GB. The test profile
+# inherits it. A debugging session that needs local variables can override it with
+# `--config 'profile.dev.debug=true'` (cargo xtask check refuses CARGO_PROFILE_* variables).
+debug = "line-tables-only"
+
 [profile.release]
 # Hardening: integer overflow panics instead of wrapping silently.
 overflow-checks = true
