@@ -422,6 +422,70 @@ fn build_link_names_the_single_thread_from_the_busiest_thread() {
     );
 }
 
+/// 272: "Review LTO and the number of codegen units" was the one fixed step, although a measured Rust workspace had
+/// neither as its cause. When rustc leads the busiest thread, the steps are the timing report, line-table debug
+/// information with LTO off, and splitting the crate the others wait for; otherwise the build tool's timing report
+/// and the same settings in general words. Defender's scanner on the busiest thread (here 10 %) points at the Dev
+/// Drive; below 5 % it is not named.
+#[test]
+fn build_link_steps_follow_the_busiest_program_and_name_defender() {
+    let cpu1t = ResourceRef::new(ResourceKind::Cpu1T, "");
+    let with_top = |top: Vec<(&'static str, f64)>| {
+        let mut t = builds(|a, _| a.dominant.push((cpu1t.clone(), 1200)));
+        t.episodes = (0..3)
+            .map(|d| EpisodeSummary {
+                resource: cpu1t.clone(),
+                start: Timestamp::from_secs(NOW - d * DAY),
+                end: Timestamp::from_secs(NOW - d * DAY + 1200),
+                sustained: true,
+                tags: Tags::default(),
+                workload: Some(Workload::Build),
+                top: top.iter().map(|(i, s)| ((*i).to_owned(), *s)).collect(),
+            })
+            .collect();
+        t
+    };
+    let advice = run_with(
+        &with_top(vec![
+            ("rustc.exe", 0.6),
+            ("link.exe", 0.3),
+            ("MsMpEng.exe", 0.1),
+        ]),
+        None,
+    );
+    let item = find(&advice, RuleKey::BuildLink).expect("BUILD.link");
+    let steps = item.actions.join(" ");
+    for needed in [
+        "cargo build --timings",
+        "line-tables-only",
+        "keep LTO off",
+        "integration tests",
+    ] {
+        assert!(steps.contains(needed), "{needed} missing in {steps}");
+    }
+    assert!(!steps.contains("codegen units"), "{steps}");
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.starts_with("Microsoft Defender's scanner (MsMpEng.exe) ran 10 %")),
+        "{:?}",
+        item.notes
+    );
+    let advice = run_with(
+        &with_top(vec![("cl.exe", 0.98), ("MsMpEng.exe", 0.02)]),
+        None,
+    );
+    let item = find(&advice, RuleKey::BuildLink).expect("BUILD.link");
+    let steps = item.actions.join(" ");
+    assert!(steps.contains("build tool's timing report"), "{steps}");
+    assert!(!steps.contains("[profile.dev]"), "{steps}");
+    assert!(
+        item.notes.iter().all(|n| !n.contains("MsMpEng")),
+        "{:?}",
+        item.notes
+    );
+}
+
 // --- AI -------------------------------------------------------------------------------------------------------
 
 /// Three days of local AI (one 3600 s session each), each day changed by `f`.

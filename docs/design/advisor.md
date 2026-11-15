@@ -726,8 +726,14 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   thread's program from the BUILD CPU_1T episodes' top lists; linking when linkers (`LINKERS`) hold half or more of
   the attributed time (`LINK_ATTRIBUTED_SHARE` [P]): then `lld-link` / `rust-lld` unless the sessions' top images
   already show an lld linker (H1-17). Otherwise, or without top lists, the item is titled "Single-threaded build
-  steps" (`TelemetryItem::title`, carried on the wire as the item's title) without the lld step. Both keep the LTO and
-  codegen-units step, give the single-thread time per build (the ceiling) and are at most Medium. A deliberate choice
+  steps" (`TelemetryItem::title`, carried on the wire as the item's title) without the lld step. 272: when `rustc.exe`
+  leads the attributed time, the steps are `cargo build --timings` (which crates the other cores wait for),
+  `debug = "line-tables-only"` in `[profile.dev]` with LTO off, and splitting the crate the others wait for (or moving
+  its large test modules into integration tests); otherwise the build tool's timing report and the same settings in
+  general words. LTO and codegen units are not the lever named first: a measured Rust workspace had neither as the
+  cause (PROGRESS row 270). `MsMpEng.exe` with `DEFENDER_THREAD_SHARE` [P] (5 %) or more of the attributed time adds a
+  note pointing at the Dev Drive step of BUILD.defender. Both give the single-thread time per build (the ceiling) and
+  are at most Medium. A deliberate choice
   of linker (DEC-132) is recorded by declining the item in the window (DEC-208).
 - `sccache`.
 - `vm_at_cap` → BUILD.vmcap. 249 (AR-06): the cap compared with is WSL's default, half of the RAM (the service keeps

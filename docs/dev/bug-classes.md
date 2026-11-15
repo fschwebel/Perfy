@@ -11203,6 +11203,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     a non-Intel laptop's X.power note no longer names PL1 and PL2). Regression tests: `perfy-analyze`
     `workload_advice::a_laptop_by_its_lid_gets_the_laptop_texts_whatever_its_processor_row`,
     `a_laptop_with_an_unlisted_processor_gets_the_laptop_texts`.
+  - 2026-11-15: BUILD.link gave one fixed step, "Review LTO and the number of codegen units for development
+    builds", without knowing either setting; on the development PC's Rust workspace neither was the cause
+    (PROGRESS row 270). Fixed, item 272: the steps follow the busiest program of the single-thread episodes (the
+    timing report first, then line-table debug information with LTO off, then splitting the crate the others wait
+    for); regression test `perfy-analyze`
+    `advice::workload_rules::config_tests::build_link_steps_follow_the_busiest_program_and_name_defender`.
   - 2026-11-15: D2 advised one kit's profile for two different kits; D3 advised Re-Size BAR without the card's
     support or the boot mode, which Perfy does not read (fixed, item 249: hand-set speed; checks first, confidence
     medium); tests `advice::rules::config_tests::d2_with_two_different_kits_sets_the_speed_by_hand`,

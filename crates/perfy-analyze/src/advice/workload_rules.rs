@@ -166,6 +166,9 @@ pub const LINKERS: [&str; 5] = [
 /// BUILD.link (249): linkers hold at least this share of the attributed single-thread time for the item to be the
 /// link phase [P].
 pub const LINK_ATTRIBUTED_SHARE: f64 = 0.5;
+/// BUILD.link (272): Microsoft Defender's scanner holds at least this share of the attributed single-thread time for
+/// the item to point at the Defender item's Dev Drive step [P].
+pub const DEFENDER_THREAD_SHARE: f64 = 0.05;
 /// BUILD.link (249): the title when linking is not shown to hold the single thread.
 pub const SERIAL_STEPS_TITLE: &str = "Single-threaded build steps";
 /// BUILD: seconds tagged `vm_at_cap` (§6 tag condition: ≥ 60 s).
@@ -3470,8 +3473,52 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     .join(", ")
             ));
         }
-        item.actions
-            .push("Review LTO and the number of codegen units for development builds.".to_owned());
+        // 272: the steps follow a measured Rust workspace (PROGRESS row 270): development builds already had no LTO
+        // and 256 codegen units, and the serial time was single crates compiling in one rustc each; less debug
+        // information cut a full build by a third. So the timing report comes first, then the settings that shorten
+        // each serial step; LTO is named only as a setting to keep off.
+        let rustc_leads = busiest
+            .first()
+            .is_some_and(|(i, _)| i.eq_ignore_ascii_case("rustc.exe"));
+        if rustc_leads {
+            item.actions.push(
+                "Run cargo build --timings: its report shows which crates the other cores wait for.".to_owned(),
+            );
+            item.actions.push(
+                "For development builds, set debug = \"line-tables-only\" in [profile.dev] and keep LTO off: each \
+                 serial step then generates and links less."
+                    .to_owned(),
+            );
+            item.actions.push(
+                "A crate compiles in one rustc process: splitting a crate the others wait for, or moving its large \
+                 test modules into integration tests, lets its parts compile in parallel."
+                    .to_owned(),
+            );
+        } else {
+            item.actions.push(
+                "Find the step the other cores wait for in the build tool's timing report (for example cargo build \
+                 --timings, or the build log of Ninja or MSBuild)."
+                    .to_owned(),
+            );
+            item.actions.push(
+                "For development builds, keep link-time optimisation off and the debug information minimal."
+                    .to_owned(),
+            );
+        }
+        // 272: the scanner on the busiest thread points at the Defender item's Dev Drive step.
+        if let Some((_, s)) = busiest
+            .iter()
+            .find(|(i, _)| i.eq_ignore_ascii_case("MsMpEng.exe"))
+        {
+            let share = (s / attributed.max(1.0)).clamp(0.0, 1.0);
+            if share >= DEFENDER_THREAD_SHARE {
+                item.notes.push(format!(
+                    "Microsoft Defender's scanner (MsMpEng.exe) ran {} of the single-thread time: a Dev Drive for \
+                     the sources and the build output lets it scan less (see Defender scanning during builds).",
+                    words::pct(share)
+                ));
+            }
+        }
         // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
         let recurred = recur(
             &mut item,
