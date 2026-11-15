@@ -128,6 +128,9 @@ pub struct SharedStats {
 #[derive(Debug, Default)]
 pub struct SharedOpenBlock {
     current: Mutex<Option<Arc<Version>>>,
+    /// The sealed part of the days a tiered query computes, kept for every view of this database
+    /// ([`crate::sealed_days`]).
+    sealed_days: Arc<crate::sealed_days::SealedDays>,
     same: AtomicU64,
     extended: AtomicU64,
     rebuilt: AtomicU64,
@@ -397,6 +400,16 @@ impl SharedOpenBlock {
             self.not_kept.fetch_add(1, Ordering::Relaxed);
         }
         Ok(OpenRead::Shared(version))
+    }
+
+    /// The readers' cache of sealed days of this database.
+    pub(crate) fn sealed_days(&self) -> Arc<crate::sealed_days::SealedDays> {
+        Arc::clone(&self.sealed_days)
+    }
+
+    /// How the cache of sealed days answered so far, and what it holds.
+    pub fn sealed_day_stats(&self) -> crate::sealed_days::SealedDayStats {
+        self.sealed_days.stats()
     }
 
     /// How the requests were answered so far.

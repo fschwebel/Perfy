@@ -42,6 +42,7 @@ pub mod relabel;
 pub mod retention;
 pub mod rollup;
 pub mod seal;
+pub mod sealed_days;
 pub mod shared_open;
 pub mod stage;
 pub mod stats;

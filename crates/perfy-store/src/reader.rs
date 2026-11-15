@@ -185,10 +185,24 @@ pub fn read_samples(
     // R2-F03: each series read and each block decode starts with the job's interrupt check.
     crate::interrupt::check()?;
     let meta = series_meta(conn, series)?;
+    let read = read_samples_of(conn, open, series, &meta, from, to)?;
+    Ok((meta, read))
+}
+
+/// [`read_samples`] for a caller that holds the series' [`SeriesMeta`] (one statement less per series).
+pub(crate) fn read_samples_of(
+    conn: &Connection,
+    open: Option<&OpenBlock>,
+    series: SeriesId,
+    meta: &SeriesMeta,
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<SampleRead, ReadError> {
+    crate::interrupt::check()?;
     let group = meta.group;
     let mut read = SampleRead::default();
     if from >= to {
-        return Ok((meta, read));
+        return Ok(read);
     }
     let open_group = open.and_then(|b| b.group(group));
     // The open block holds only ticks after every sealed one of its group, so a range that starts at or after
@@ -250,16 +264,44 @@ pub fn read_samples(
                 .filter(|(t, _)| *t >= from && *t < to),
         );
     }
-    if let Some((ticks, columns)) = open_group {
+    push_open_samples(&mut read.points, open, series, group, from, to);
+    Ok(read)
+}
+
+/// Appends the open block's samples of `series` over `[from, to)`: one per tick of its group there.
+fn push_open_samples(
+    points: &mut Vec<(Timestamp, ChunkSample)>,
+    open: Option<&OpenBlock>,
+    series: SeriesId,
+    group: GroupId,
+    from: Timestamp,
+    to: Timestamp,
+) {
+    if let Some((ticks, columns)) = open.and_then(|b| b.group(group)) {
         let first = ticks.partition_point(|t| *t < from);
         let end = ticks.partition_point(|t| *t < to);
         let mut column = columns.get(&series).map(|c| c.iter_from(first));
         for t in ticks.iter().take(end).skip(first) {
             let sample = column.as_mut().and_then(Iterator::next).unwrap_or(INVALID);
-            read.points.push((*t, sample));
+            points.push((*t, sample));
         }
     }
-    Ok((meta, read))
+}
+
+/// The open block's samples of `series` over `[from, to)`, without a look at the sealed blocks: for a range
+/// that starts at or after the group's sealed-until mark, which holds no sealed tick.
+pub(crate) fn read_open_samples(
+    open: Option<&OpenBlock>,
+    series: SeriesId,
+    meta: &SeriesMeta,
+    from: Timestamp,
+    to: Timestamp,
+) -> Vec<(Timestamp, ChunkSample)> {
+    let mut points = Vec::new();
+    if from < to {
+        push_open_samples(&mut points, open, series, meta.group, from, to);
+    }
+    points
 }
 
 /// The writer's open block as a reader rebuilds it.

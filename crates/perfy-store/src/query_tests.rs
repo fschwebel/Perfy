@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::m4::tests::naive;
+use crate::shared_open::SharedOpenBlock;
 use crate::testutil::{BASE, DAY, HOUR, Oracle, SECOND, fixture, frame, random_frame, ts};
+use crate::view::StoreView;
 use crate::writer::{StagePolicy, Writer};
 use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_testkit::{Rng, TestDir, check};
@@ -486,4 +488,257 @@ fn implausible_samples_are_kept_but_enter_no_tier_and_no_rollup() {
         7200 - flagged,
         "flagged samples are not counted"
     );
+}
+
+/// The queries of two series over the two days `[BASE, end)` through `view`: hour buckets over both days, minute
+/// buckets from day 0 20:00 on.
+fn two_day_queries(view: &StoreView, series: [SeriesId; 2], end: i64) -> Vec<QueryResult> {
+    let mut results = Vec::new();
+    for s in series {
+        for (from, px, tier) in [(BASE, 33, Tier::L2), (BASE + 20 * HOUR, 40, Tier::L1)] {
+            let r = view.query_series(s, ts(from), ts(end), px).expect("query");
+            assert_eq!(r.tier, tier);
+            assert!(!r.columns.is_empty());
+            results.push(r);
+        }
+    }
+    results
+}
+
+/// P-F14 of the 0.2.4 audit: the sealed part of a day without a stored rollup is computed once for the views of
+/// a database. One sample per minute from day 0 00:00 to day 1 09:00, no daily job: both days are computed from
+/// raw samples. The first view computes each series, level and day (8 misses); a second view of the same
+/// snapshot reads them from the cache (8 hits); after a seal of the 08:00 block of day 1, day 0 is still read
+/// from the cache and day 1 is computed again. Every answer equals the answer of a view without the cache.
+#[test]
+fn the_sealed_part_of_a_day_is_computed_once_for_the_views_of_a_database() {
+    let dir = TestDir::new("query-sealed-days");
+    let (mut w, series) = fixture(dir.path(), policy());
+    let pair = [series[&GroupId(1)][0], series[&GroupId(1)][1]];
+    let fill = |w: &mut Writer, from: i64, to: i64| {
+        let mut t = from;
+        while t < to {
+            let m = (t - BASE) / MINUTE;
+            w.accept(&frame(
+                GroupId(1),
+                t,
+                &[
+                    (pair[0], Some((m % 50) as f64), SampleFlags::NONE),
+                    (pair[1], (m % 3 == 0).then_some(1.0), SampleFlags::NONE),
+                ],
+            ))
+            .expect("accept");
+            t += MINUTE;
+        }
+        w.stage().expect("flush");
+    };
+    let path = dir.join("perfy.db");
+    let shared = Arc::new(SharedOpenBlock::new());
+    let stats = |shared: &SharedOpenBlock| {
+        let s = shared.sealed_day_stats();
+        (s.hits, s.misses)
+    };
+    let mut end = BASE + DAY + 9 * HOUR;
+    fill(&mut w, BASE, end);
+    let plain = two_day_queries(&StoreView::open(&path).expect("view"), pair, end);
+    let first = StoreView::open_shared(&path, &shared).expect("view");
+    assert_eq!(two_day_queries(&first, pair, end), plain);
+    assert_eq!(stats(&shared), (0, 8));
+    let second = StoreView::open_shared(&path, &shared).expect("view");
+    assert_eq!(two_day_queries(&second, pair, end), plain);
+    assert_eq!(stats(&shared), (8, 8));
+    drop((first, second));
+    // Four more hours: the 08:00 block of day 1 is sealed, so the sealed part of day 1 grew.
+    fill(&mut w, end, end + 4 * HOUR);
+    end += 4 * HOUR;
+    let plain = two_day_queries(&StoreView::open(&path).expect("view"), pair, end);
+    let third = StoreView::open_shared(&path, &shared).expect("view");
+    assert_eq!(two_day_queries(&third, pair, end), plain);
+    assert_eq!(
+        stats(&shared),
+        (12, 12),
+        "day 0 from the cache, day 1 computed"
+    );
+    // 24 hour buckets and 1 440 minute buckets of day 0, 12 and 720 of day 1, for two series.
+    assert_eq!(
+        shared.sealed_day_stats().buckets,
+        2 * (24 + 1440 + 12 + 720)
+    );
+}
+
+/// A chunk blob holding the samples of `blob` with every valid value raised by one.
+fn raised(blob: &[u8]) -> Vec<u8> {
+    let mut samples = crate::chunk::decode_chunk(blob).expect("chunk");
+    for s in &mut samples {
+        s.value = s.value.map(|v| v + 1);
+    }
+    crate::chunk::encode_chunk(&samples).expect("chunk")
+}
+
+/// Compares a view with the cache of sealed days and a view without it on the snapshot of now: for every
+/// series, one hour-bucket query over all the data and one minute-bucket query over the last 30 hours, then
+/// random ranges and widths.
+fn compare_views(
+    rng: &mut Rng,
+    path: &std::path::Path,
+    shared: &Arc<SharedOpenBlock>,
+    series: &BTreeMap<GroupId, Vec<SeriesId>>,
+    (start, now): (i64, i64),
+) -> Result<(), String> {
+    let plain = StoreView::open(path).map_err(|e| e.to_string())?;
+    let cached = StoreView::open_shared(path, shared).map_err(|e| e.to_string())?;
+    let all: Vec<SeriesId> = series.values().flatten().copied().collect();
+    let mut asks: Vec<(SeriesId, i64, i64, u32)> = Vec::new();
+    for s in &all {
+        asks.push((*s, start - HOUR, now + HOUR, 1));
+        asks.push((*s, now - 30 * HOUR, now, 40));
+    }
+    for _ in 0..8 {
+        let s = all[rng.below(all.len() as u64) as usize];
+        let from = rng.range_i64(start - 2 * HOUR, now);
+        asks.push((
+            s,
+            from,
+            from + rng.range_i64(1, 60) * HOUR,
+            rng.range_i64(1, 40) as u32,
+        ));
+    }
+    for (s, from, to, px) in asks {
+        let expected = plain
+            .query_series(s, ts(from), ts(to), px)
+            .map_err(|e| e.to_string())?;
+        let actual = cached
+            .query_series(s, ts(from), ts(to), px)
+            .map_err(|e| e.to_string())?;
+        if actual != expected {
+            return Err(format!(
+                "series {} over [{from}, {to}) in {px} columns ({:?}): the view with the cache differs",
+                s.0, expected.tier
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Views with the cache of sealed days answer like views without it, whatever happens between two requests:
+/// random frames of four groups (the label group among them) with jumps across blocks and days, seals and a
+/// daily job; and, between two requests on the same sealed rows, a chunk of the label group rewritten in
+/// place as the relabel rewrites it (series of that group are never cached), and a sealed row found corrupt and
+/// moved aside by the writer.
+#[test]
+fn views_with_the_cache_of_sealed_days_answer_like_views_without_it() {
+    use crate::relabel::LABEL_GROUP_ID;
+    check("query-sealed-days", 10, |rng, case| {
+        let dir = TestDir::new("query-sealed-days-random");
+        let (mut w, mut series) = fixture(dir.path(), policy());
+        w.register_group(LABEL_GROUP_ID, "labels", SECOND)
+            .map_err(|e| e.to_string())?;
+        let label = w
+            .register_series(
+                &crate::testutil::desc("label.state", 1.0),
+                LABEL_GROUP_ID,
+                ts(BASE),
+            )
+            .map_err(|e| e.to_string())?;
+        series.insert(LABEL_GROUP_ID, vec![label]);
+        let groups: Vec<GroupId> = series.keys().copied().collect();
+        let path = dir.join("perfy.db");
+        let shared = Arc::new(SharedOpenBlock::new());
+        let start = BASE + rng.range_i64(0, 20) * HOUR;
+        let mut clock: BTreeMap<GroupId, i64> = BTreeMap::new();
+        // The newest chunk row of the label series, or of another series: id, series and blob.
+        let newest_chunk = |w: &Writer, of_label: bool| -> Option<(i64, i64, Vec<u8>)> {
+            w.connection()
+                .query_row(
+                    "SELECT id, series, data FROM raw_chunk WHERE (series = ?1) = ?2 \
+                     ORDER BY id DESC LIMIT 1",
+                    (i64::from(label.0), of_label),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok()
+        };
+        for round in 0..6 {
+            for _ in 0..rng.range_i64(40, 160) {
+                let group = groups[rng.below(groups.len() as u64) as usize];
+                let last = clock.entry(group).or_insert(start);
+                *last += if rng.chance(0.03) {
+                    rng.range_i64(1, 9) * HOUR
+                } else {
+                    rng.range_i64(1, 40) * MINUTE
+                };
+                let f = random_frame(rng, group, *last, &series[&group]);
+                w.accept(&f).map_err(|e| e.to_string())?;
+            }
+            w.stage().map_err(|e| e.to_string())?;
+            let now = clock.values().copied().max().unwrap_or(start);
+            if rng.chance(0.2) {
+                w.run_daily(ts(now), &crate::jobs::JobPolicy::default())
+                    .map_err(|e| e.to_string())?;
+            }
+            let span = (start, now);
+            compare_views(rng, &path, &shared, &series, span)
+                .map_err(|e| format!("case {case}, round {round}: {e}"))?;
+            // The same sealed rows, one of them rewritten in place: what the relabel does to a label chunk.
+            if let Some((id, _, blob)) = newest_chunk(&w, true) {
+                w.connection()
+                    .execute(
+                        "UPDATE raw_chunk SET data = ?1 WHERE id = ?2",
+                        (raised(&blob), id),
+                    )
+                    .map_err(|e| e.to_string())?;
+                compare_views(rng, &path, &shared, &series, span)
+                    .map_err(|e| format!("case {case}, round {round}, after a relabel: {e}"))?;
+            }
+            // A row found corrupt by a read is moved aside by the writer: a chunk row, or the ticks row of a
+            // block (the block is then gone for every series of its group).
+            let ticks_row = rng.chance(0.4);
+            let target: Option<(i64, SeriesId)> = if ticks_row {
+                w.connection()
+                    .query_row(
+                        "SELECT id, sample_group FROM raw_ticks ORDER BY id DESC LIMIT 1",
+                        [],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u16>(1)?)),
+                    )
+                    .ok()
+                    .and_then(|(id, g)| series.get(&GroupId(g)).map(|s| (id, s[0])))
+            } else {
+                newest_chunk(&w, false)
+                    .and_then(|(id, s, _)| u32::try_from(s).ok().map(|s| (id, SeriesId(s))))
+            };
+            if rng.chance(0.5)
+                && let Some((id, s)) = target
+            {
+                let table = if ticks_row { "raw_ticks" } else { "raw_chunk" };
+                w.connection()
+                    .execute(
+                        &format!(
+                            "UPDATE {table} SET data = CAST(substr(data, 1, length(data) - 1) || x'00' \
+                             AS BLOB) WHERE id = ?1"
+                        ),
+                        [id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                let found = crate::reader::read_series(
+                    w.connection(),
+                    None,
+                    s,
+                    ts(start - DAY),
+                    ts(now + DAY),
+                )
+                .map_err(|e| e.to_string())?
+                .corrupt;
+                w.quarantine(&found).map_err(|e| e.to_string())?;
+                compare_views(rng, &path, &shared, &series, span)
+                    .map_err(|e| format!("case {case}, round {round}, after a quarantine: {e}"))?;
+            }
+        }
+        let stats = shared.sealed_day_stats();
+        if stats.hits == 0 || stats.misses == 0 {
+            return Err(format!(
+                "case {case}: the cache answered {} days and computed {}",
+                stats.hits, stats.misses
+            ));
+        }
+        Ok(())
+    });
 }

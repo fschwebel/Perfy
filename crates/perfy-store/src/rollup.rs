@@ -259,6 +259,72 @@ pub fn compute(
     }
 }
 
+/// What a tiered query reads of one bucket: its valid samples, their minimum and maximum and their mean, in
+/// quantized units. `count` 0 is a gap.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BucketEnvelope {
+    pub count: u32,
+    pub min: i64,
+    pub max: i64,
+    /// [`RollupRow::mean`]; 0 for a gap.
+    pub mean: f64,
+}
+
+impl From<&RollupRow> for BucketEnvelope {
+    fn from(row: &RollupRow) -> Self {
+        BucketEnvelope {
+            count: row.count,
+            min: row.min,
+            max: row.max,
+            mean: row.mean().unwrap_or(0.0),
+        }
+    }
+}
+
+/// The [`BucketEnvelope`] of every bucket of one day from the series' valid samples `(tick, quantized value)`:
+/// the counts, minima, maxima and means [`compute`] gives, without its percentile, hot count and histogram (a
+/// query of a day without a stored rollup reads none of them). Samples outside `[day, day + 1 day)` are ignored.
+pub fn envelope(
+    level: Level,
+    day: Timestamp,
+    samples: impl IntoIterator<Item = (Timestamp, i64)>,
+) -> Vec<BucketEnvelope> {
+    let mut sums: Vec<(u32, i64, i64, i128)> = vec![(0, 0, 0, 0); level.rows()];
+    for (t, q) in samples {
+        let offset = t.micros().wrapping_sub(day.micros());
+        if !(0..DAY_US).contains(&offset) {
+            continue;
+        }
+        let bucket = usize::try_from(offset / level.bucket_us())
+            .ok()
+            .and_then(|i| sums.get_mut(i));
+        let Some((count, min, max, sum)) = bucket else {
+            continue;
+        };
+        if *count == 0 {
+            *min = q;
+            *max = q;
+        } else {
+            *min = (*min).min(q);
+            *max = (*max).max(q);
+        }
+        *count = count.saturating_add(1);
+        *sum = sum.saturating_add(i128::from(q));
+    }
+    sums.into_iter()
+        .map(|(count, min, max, sum)| BucketEnvelope {
+            count,
+            min,
+            max,
+            mean: if count > 0 {
+                sum as f64 / f64::from(count)
+            } else {
+                0.0
+            },
+        })
+        .collect()
+}
+
 fn put_column(w: &mut Writer, values: &[i64]) {
     let (codec, bytes) = for64::encode(values);
     w.u8(codec as u8);

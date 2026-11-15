@@ -270,6 +270,115 @@ fn slow_bench_query_inside_the_open_block() {
     );
 }
 
+/// A store for the charts of today (P-F14 of the 0.2.4 audit): 30 series at 1 Hz, five sealed 4 h blocks
+/// (00:00 to 20:00, written directly, with the group's sealed-until mark) and half an hour in the open block,
+/// staged. No daily job ran, so no day has a stored rollup. Returns the series and the end of the data.
+fn store_of_today(dir: &TestDir) -> (Writer, Vec<SeriesId>, i64) {
+    const SERIES: usize = 30;
+    let (mut w, ids) = wide_writer(dir, SERIES, StagePolicy::default());
+    let mut rng = Rng::new(10);
+    let mut values = vec![0i64; SERIES];
+    for block in 0..5 {
+        let start = BASE + block * 4 * HOUR;
+        let ticks: Vec<Timestamp> = (0..14_400).map(|i| ts(start + i * SECOND)).collect();
+        let columns: Columns = ids
+            .iter()
+            .zip(values.iter_mut())
+            .map(|(s, v)| (*s, walk_from(&mut rng, v, 14_400)))
+            .collect();
+        let sealed = encode_block(GroupId(1), ts(start), &ticks, &columns).expect("block");
+        insert_block(w.connection(), &sealed).expect("insert");
+    }
+    let mut t = BASE + 20 * HOUR;
+    crate::seal::set_sealed_until(w.connection(), GroupId(1), ts(t)).expect("mark");
+    let end = t + 30 * 60 * SECOND;
+    while t < end {
+        let samples: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                (
+                    *id,
+                    Some(rng.range_i64(0, 1000) as f64 / 10.0),
+                    SampleFlags::NONE,
+                )
+            })
+            .collect();
+        w.accept(&frame(GroupId(1), t, &samples)).expect("accept");
+        t += SECOND;
+    }
+    w.stage().expect("stage");
+    (w, ids, end)
+}
+
+/// A chart of the last 7 days on a store without a daily job yet (P-F14 of the 0.2.4 audit): 30 series in
+/// minute buckets; today is computed from five sealed 4 h blocks and the open block, the six days before hold
+/// no data. One round of 30 queries through a view without the readers' cache of sealed days.
+#[test]
+fn slow_bench_rollup_tier_of_today() {
+    use crate::view::StoreView;
+    let dir = TestDir::new("bench-today");
+    let (_w, ids, end) = store_of_today(&dir);
+    let path = dir.join("perfy.db");
+    let from = BASE - 6 * DAY;
+    bench("7 days in minute buckets, 30 series, no cache", 10, || {
+        let view = StoreView::open(&path).expect("view");
+        view.skipped_stage_rows().expect("replay");
+        timed(|| {
+            for id in &ids {
+                let r = view
+                    .query_series(*id, ts(from), ts(end), 600)
+                    .expect("query");
+                assert_eq!(r.tier, Tier::L1);
+                std::hint::black_box(r);
+            }
+        })
+    });
+}
+
+/// [`slow_bench_rollup_tier_of_today`] through views with the readers' cache of sealed days: the first round
+/// computes the sealed part of today, the next ones read it from the cache.
+#[test]
+fn slow_bench_rollup_tier_of_today_cached() {
+    use crate::shared_open::SharedOpenBlock;
+    use crate::view::StoreView;
+    let dir = TestDir::new("bench-today-cached");
+    let (_w, ids, end) = store_of_today(&dir);
+    let path = dir.join("perfy.db");
+    let from = BASE - 6 * DAY;
+    let shared = std::sync::Arc::new(SharedOpenBlock::new());
+    let round = || {
+        let view = StoreView::open_shared(&path, &shared).expect("view");
+        view.skipped_stage_rows().expect("replay");
+        timed(|| {
+            for id in &ids {
+                let r = view
+                    .query_series(*id, ts(from), ts(end), 600)
+                    .expect("query");
+                assert_eq!(r.tier, Tier::L1);
+                std::hint::black_box(r);
+            }
+        })
+    };
+    let first = round();
+    println!(
+        "BENCH 7 days in minute buckets, 30 series, first round with the cache: {:.3} ms",
+        first.as_secs_f64() * 1e3
+    );
+    bench(
+        "7 days in minute buckets, 30 series, sealed part from the cache",
+        10,
+        round,
+    );
+    let stats = shared.sealed_day_stats();
+    println!(
+        "BENCH cache of sealed days: {} hits, {} misses, {} buckets ({:.2} MB)",
+        stats.hits,
+        stats.misses,
+        stats.buckets,
+        (stats.buckets * std::mem::size_of::<crate::rollup::BucketEnvelope>()) as f64 / 1e6
+    );
+}
+
 /// The totals of Diagnostics and the Settings page (P-F07 of the 0.2.4 audit) on 10 days of 4 h blocks for 50
 /// series (3 000 chunk rows): the efficiency read, the statement it no longer runs (the valid samples summed
 /// by a second walk of the chunk table), and both totals in one call.

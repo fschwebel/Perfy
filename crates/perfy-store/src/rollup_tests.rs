@@ -168,6 +168,35 @@ fn rollups_equal_the_naive_oracle() {
     });
 }
 
+/// The envelope of a day holds the counts, minima, maxima and means of the day's computed rollup: a query of a
+/// day without a stored rollup reads the envelope instead of the rollup.
+#[test]
+fn the_envelope_of_a_day_equals_its_computed_rollup() {
+    check("rollup-envelope", 40, |rng, case| {
+        let samples = random_samples(rng, DAY0);
+        let resolution = Resolution::new(1.0).expect("lsb");
+        for level in Level::ALL {
+            let rollup = compute(
+                level,
+                ts(DAY0),
+                &samples,
+                resolution,
+                &RollupParams::default(),
+            );
+            let expected: Vec<BucketEnvelope> =
+                rollup.rows.iter().map(BucketEnvelope::from).collect();
+            let actual = envelope(level, ts(DAY0), samples.iter().copied());
+            if actual != expected {
+                let bucket = actual.iter().zip(&expected).position(|(a, e)| a != e);
+                return Err(format!(
+                    "case {case}, {level:?}: bucket {bucket:?} differs from the rollup"
+                ));
+            }
+        }
+        Ok(())
+    });
+}
+
 #[test]
 fn p95_is_the_nearest_rank() {
     let p = |values: &[i64]| p95(&mut values.to_vec());

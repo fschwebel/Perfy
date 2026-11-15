@@ -9,12 +9,13 @@
 //! series and 1920 columns this gives raw up to
 //! 26.7 h, L1 up to 66.7 days and L2 beyond, the research thresholds ("about 1 day", "about 2 months").
 //!
-//! Rollup tiers read the stored rollups of the days before the `rollup` mark and compute the rollups of
+//! Rollup tiers read the stored rollups of the days before the `rollup` mark and compute the buckets of
 //! later days (today, and yesterday before the daily job ran) from the raw samples on the fly, with the
-//! same function. A rollup bucket enters the envelope at its start (or at `from` for the first, partial
-//! bucket) with its minimum, maximum, mean and sample count. A bucket with one valid sample is no gap, so the time
-//! a column's data covers is its sample count times the series' sampling period ([`QueryResult::period_us`]), not
-//! the column less its gaps.
+//! values a rollup holds ([`rollup::envelope`]); the sealed part of such a day is kept for the views of a
+//! database ([`crate::sealed_days`]). A rollup bucket enters the envelope at its start (or at `from` for the
+//! first, partial bucket) with its minimum, maximum, mean and sample count. A bucket with one valid sample is no
+//! gap, so the time a column's data covers is its sample count times the series' sampling period
+//! ([`QueryResult::period_us`]), not the column less its gaps.
 //!
 //! Gaps: on the raw tier, every interval between consecutive ticks of the series' group longer than 1.5
 //! sampling periods (and before the first or after the last tick of the range); on rollup tiers, every
@@ -23,17 +24,24 @@
 //! IMPLAUSIBLE samples (DEC-125) enter no tier: the raw envelope and the rollups skip them like invalid samples
 //! (they are not gaps on the raw tier, whose gaps follow the ticks).
 
+use crate::chunk::ChunkSample;
 use crate::jobs::{self, RETENTION_L1_KEY, RETENTION_RAW_KEY, ROLLUP_KEY};
 use crate::m4::{Column, Item, M4Builder, M4Error};
 use crate::open_block::OpenBlock;
 use crate::quarantine::CorruptRow;
-use crate::reader::{ReadError, SeriesMeta, read_samples, series_meta};
+use crate::reader::{ReadError, SeriesMeta, read_open_samples, read_samples_of, series_meta};
 use crate::retention::RETENTION_L2_KEY;
-use crate::rollup::{self, DAY_US, Level, Rollup, day_start};
+use crate::rollup::{self, BucketEnvelope, DAY_US, Level, day_start};
+use crate::seal;
+use crate::sealed_days::{Key, Rows, SealedDays};
+use perfy_model::frame::GroupId;
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
 use rusqlite::Connection;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 /// The most input points per pixel column a tier may give.
 pub const MAX_POINTS_PER_PX: i64 = 50;
@@ -150,6 +158,74 @@ pub fn tier_for_span(period_us: i64, span_us: i64, px: u32) -> Tier {
     }
 }
 
+/// What the queries of one snapshot share (P-F14 of the 0.2.4 audit): the job marks and the sealed-until marks
+/// they read, each read once, and the readers' cache of sealed days. Inside one read transaction the marks do
+/// not change, and every series of a request asked for them again. A memo must not outlive its snapshot: a
+/// view keeps one for its life, and a caller without a view passes a new one per query.
+#[derive(Debug, Default)]
+pub struct SnapshotMemo {
+    marks: RefCell<BTreeMap<&'static str, Option<Timestamp>>>,
+    sealed_until: RefCell<BTreeMap<GroupId, Option<Timestamp>>>,
+    /// Count and newest id of the ticks rows of a group and UTC day.
+    ticks_rows: RefCell<BTreeMap<(GroupId, Timestamp), (i64, i64)>>,
+    sealed_days: Option<Arc<SealedDays>>,
+}
+
+impl SnapshotMemo {
+    /// A memo whose queries keep the sealed part of the days they compute in `sealed_days`.
+    pub fn with_sealed_days(sealed_days: Arc<SealedDays>) -> SnapshotMemo {
+        SnapshotMemo {
+            sealed_days: Some(sealed_days),
+            ..SnapshotMemo::default()
+        }
+    }
+
+    /// A `job_state` mark, read once.
+    fn mark(&self, conn: &Connection, key: &'static str) -> rusqlite::Result<Option<Timestamp>> {
+        if let Some(mark) = self.marks.borrow().get(key) {
+            return Ok(*mark);
+        }
+        let mark = jobs::mark(conn, key)?;
+        self.marks.borrow_mut().insert(key, mark);
+        Ok(mark)
+    }
+
+    /// A group's sealed-until mark, read once.
+    fn sealed_until(
+        &self,
+        conn: &Connection,
+        group: GroupId,
+    ) -> rusqlite::Result<Option<Timestamp>> {
+        if let Some(mark) = self.sealed_until.borrow().get(&group) {
+            return Ok(*mark);
+        }
+        let mark = seal::sealed_until(conn, group)?;
+        self.sealed_until.borrow_mut().insert(group, mark);
+        Ok(mark)
+    }
+
+    /// Count and newest id of the ticks rows of `group` that start in `[day, next)`, read once.
+    fn ticks_rows(
+        &self,
+        conn: &Connection,
+        group: GroupId,
+        day: Timestamp,
+        next: Timestamp,
+    ) -> rusqlite::Result<(i64, i64)> {
+        if let Some(rows) = self.ticks_rows.borrow().get(&(group, day)) {
+            return Ok(*rows);
+        }
+        let rows = conn.query_row(
+            "SELECT count(*), coalesce(max(id), 0) FROM raw_ticks \
+             WHERE sample_group = ?1 AND block_start >= ?2 AND block_start < ?3",
+            (i64::from(group.0), day.micros(), next.micros()),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        self.ticks_rows.borrow_mut().insert((group, day), rows);
+        Ok(rows)
+    }
+}
+
 /// The tier of a query: [`tier_for_span`], made coarser while its data before `from` was deleted.
 pub fn choose_tier(
     conn: &Connection,
@@ -158,11 +234,26 @@ pub fn choose_tier(
     to: Timestamp,
     px: u32,
 ) -> rusqlite::Result<Tier> {
+    choose_tier_in(conn, &SnapshotMemo::default(), meta, from, to, px)
+}
+
+fn choose_tier_in(
+    conn: &Connection,
+    memo: &SnapshotMemo,
+    meta: &SeriesMeta,
+    from: Timestamp,
+    to: Timestamp,
+    px: u32,
+) -> rusqlite::Result<Tier> {
     let mut tier = tier_for_span(meta.period_us, to.micros_since(from), px);
-    if tier == Tier::Raw && jobs::mark(conn, RETENTION_RAW_KEY)?.is_some_and(|m| from < m) {
+    if tier == Tier::Raw
+        && memo
+            .mark(conn, RETENTION_RAW_KEY)?
+            .is_some_and(|m| from < m)
+    {
         tier = Tier::L1;
     }
-    if tier == Tier::L1 && jobs::mark(conn, RETENTION_L1_KEY)?.is_some_and(|m| from < m) {
+    if tier == Tier::L1 && memo.mark(conn, RETENTION_L1_KEY)?.is_some_and(|m| from < m) {
         tier = Tier::L2;
     }
     Ok(tier)
@@ -177,13 +268,26 @@ pub fn query_series(
     to: Timestamp,
     px: u32,
 ) -> Result<QueryResult, QueryError> {
+    query_series_in(conn, open, &SnapshotMemo::default(), series, from, to, px)
+}
+
+/// [`query_series`] for one query of several on the snapshot `memo` belongs to (the queries of a view).
+pub fn query_series_in(
+    conn: &Connection,
+    open: Option<&OpenBlock>,
+    memo: &SnapshotMemo,
+    series: SeriesId,
+    from: Timestamp,
+    to: Timestamp,
+    px: u32,
+) -> Result<QueryResult, QueryError> {
     if !range_is_valid(from, to) {
         return Err(QueryError::Range { from, to });
     }
     M4Builder::new(from, to, px)?;
     let meta = series_meta(conn, series)?;
-    let tier = choose_tier(conn, &meta, from, to, px)?;
-    query_tier(conn, open, series, from, to, px, tier)
+    let tier = choose_tier_in(conn, memo, &meta, from, to, px)?;
+    tier_in(conn, open, memo, &meta, series, (from, to), px, tier)
 }
 
 /// Adds `[a, b)` clipped to `[from, to)` to `gaps`, merging it with the last gap when they touch.
@@ -214,14 +318,158 @@ pub fn query_tier(
     if !range_is_valid(from, to) {
         return Err(QueryError::Range { from, to });
     }
+    M4Builder::new(from, to, px)?;
+    let meta = series_meta(conn, series)?;
+    tier_in(
+        conn,
+        open,
+        &SnapshotMemo::default(),
+        &meta,
+        series,
+        (from, to),
+        px,
+        tier,
+    )
+}
+
+/// The usable samples of a read as `(tick, quantized value)` (IMPLAUSIBLE samples left out, DEC-125).
+fn usable(points: &[(Timestamp, ChunkSample)]) -> impl Iterator<Item = (Timestamp, i64)> + '_ {
+    points
+        .iter()
+        .filter_map(|(t, s)| s.usable().map(|v| (*t, v)))
+}
+
+/// The buckets of the sealed part `[day, sealed_end)` of a day without a stored rollup, `count` of them: from
+/// the readers' cache when the snapshot holds the sealed rows the entry was computed from, else from the sealed
+/// blocks (and kept, unless a row was corrupt). `None`: no sealed block of the group starts in the day (the
+/// days before the first data of a store, which a long range asks for every series), so nothing is read.
+#[allow(clippy::too_many_arguments)]
+fn sealed_buckets(
+    conn: &Connection,
+    memo: &SnapshotMemo,
+    series: SeriesId,
+    meta: &SeriesMeta,
+    level: Level,
+    (day, next): (Timestamp, Timestamp),
+    sealed_end: Timestamp,
+    count: usize,
+    corrupt: &mut Vec<CorruptRow>,
+) -> Result<Option<Arc<[BucketEnvelope]>>, QueryError> {
+    let ticks = memo.ticks_rows(conn, meta.group, day, next)?;
+    if ticks.0 == 0 {
+        return Ok(None);
+    }
+    // The relabel rewrites the chunks of the label group in place: its series are computed each time.
+    let cache = memo
+        .sealed_days
+        .as_deref()
+        .filter(|_| meta.group != crate::relabel::LABEL_GROUP_ID);
+    let entry = match cache {
+        Some(cache) => {
+            let chunks = conn.query_row(
+                "SELECT count(*), coalesce(max(id), 0) FROM raw_chunk \
+                 WHERE series = ?1 AND block_start >= ?2 AND block_start < ?3",
+                (i64::from(series.0), day.micros(), next.micros()),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let rows = Rows {
+                sealed_end,
+                ticks,
+                chunks,
+            };
+            let key = Key { series, level, day };
+            if let Some(hit) = cache.get(key, rows) {
+                return Ok(Some(hit));
+            }
+            Some((cache, key, rows))
+        }
+        None => None,
+    };
+    let read = read_samples_of(conn, None, series, meta, day, sealed_end)?;
+    let mut buckets = rollup::envelope(level, day, usable(&read.points));
+    buckets.truncate(count);
+    let buckets: Arc<[BucketEnvelope]> = buckets.into();
+    if let Some((cache, key, rows)) = entry
+        && read.corrupt.is_empty()
+    {
+        cache.put(key, rows, Arc::clone(&buckets));
+    }
+    corrupt.extend(read.corrupt);
+    Ok(Some(buckets))
+}
+
+/// The buckets of the day `[day, next)`, which has no stored rollup, from raw samples: the sealed part
+/// ([`sealed_buckets`]) and the open block's part, split at the group's sealed-until mark (every sealed tick
+/// lies before it, every tick of the open block at or after it).
+#[allow(clippy::too_many_arguments)]
+fn live_day(
+    conn: &Connection,
+    open: Option<&OpenBlock>,
+    memo: &SnapshotMemo,
+    series: SeriesId,
+    meta: &SeriesMeta,
+    level: Level,
+    (day, next): (Timestamp, Timestamp),
+    corrupt: &mut Vec<CorruptRow>,
+) -> Result<Vec<BucketEnvelope>, QueryError> {
+    // The split needs a mark on the bucket grid (marks are block starts: whole hours). Without a mark (no
+    // writer sealed the group yet) the day is read whole, as a store filled without a writer needs.
+    let split = memo
+        .sealed_until(conn, meta.group)?
+        .map(|mark| mark.clamp(day, next))
+        .and_then(|end| {
+            let sealed_us = end.micros().saturating_sub(day.micros());
+            (sealed_us % level.bucket_us() == 0)
+                .then(|| usize::try_from(sealed_us / level.bucket_us()).ok())
+                .flatten()
+                .map(|count| (end, count))
+        });
+    let Some((sealed_end, count)) = split else {
+        let read = read_samples_of(conn, open, series, meta, day, next)?;
+        let buckets = rollup::envelope(level, day, usable(&read.points));
+        corrupt.extend(read.corrupt);
+        return Ok(buckets);
+    };
+    let open_part = read_open_samples(open, series, meta, sealed_end, next);
+    let mut buckets = rollup::envelope(level, day, usable(&open_part));
+    if count > 0
+        && let Some(sealed) = sealed_buckets(
+            conn,
+            memo,
+            series,
+            meta,
+            level,
+            (day, next),
+            sealed_end,
+            count,
+            corrupt,
+        )?
+    {
+        for (slot, bucket) in buckets.iter_mut().zip(sealed.iter()) {
+            *slot = *bucket;
+        }
+    }
+    Ok(buckets)
+}
+
+/// [`query_tier`] with the series' meta and the snapshot's memo.
+#[allow(clippy::too_many_arguments)]
+fn tier_in(
+    conn: &Connection,
+    open: Option<&OpenBlock>,
+    memo: &SnapshotMemo,
+    meta: &SeriesMeta,
+    series: SeriesId,
+    (from, to): (Timestamp, Timestamp),
+    px: u32,
+    tier: Tier,
+) -> Result<QueryResult, QueryError> {
     let mut m4 = M4Builder::new(from, to, px)?;
     let mut gaps = Vec::new();
     let mut corrupt = Vec::new();
-    let period_us;
     match tier.level() {
         None => {
-            let (meta, read) = read_samples(conn, open, series, from, to)?;
-            period_us = meta.period_us;
+            let read = read_samples_of(conn, open, series, meta, from, to)?;
             corrupt = read.corrupt;
             let limit = meta.period_us.saturating_mul(3) / 2;
             let mut previous = from.micros();
@@ -239,22 +487,18 @@ pub fn query_tier(
             }
         }
         Some(level) => {
-            let meta = series_meta(conn, series)?;
-            period_us = meta.period_us;
-            let params = rollup::series_params(conn, series)?
-                .map(|p| p.1)
-                .unwrap_or_default();
             // The days the retention deleted read as gaps (#87: with a bounded history tier, hour rollups go
             // too), whatever is left of them.
-            let deleted_until = jobs::mark(
-                conn,
-                match level {
-                    Level::L1 => RETENTION_L1_KEY,
-                    Level::L2 => RETENTION_L2_KEY,
-                },
-            )?
-            .map_or(i64::MIN, Timestamp::micros);
-            let rolled = jobs::mark(conn, ROLLUP_KEY)?;
+            let deleted_until = memo
+                .mark(
+                    conn,
+                    match level {
+                        Level::L1 => RETENTION_L1_KEY,
+                        Level::L2 => RETENTION_L2_KEY,
+                    },
+                )?
+                .map_or(i64::MIN, Timestamp::micros);
+            let rolled = memo.mark(conn, ROLLUP_KEY)?;
             let first_day = day_start(from);
             let stored_end = rolled.map_or(first_day, |r| r.max(first_day)).min(to);
             let stored = rollup::load(conn, series, level, first_day, stored_end)?;
@@ -263,33 +507,31 @@ pub fn query_tier(
             let mut day = first_day;
             while day < to {
                 let next = Timestamp::from_micros(day.micros().saturating_add(DAY_US));
-                let rows: Option<Rollup> = if day.micros() < deleted_until {
+                let buckets: Option<Vec<BucketEnvelope>> = if day.micros() < deleted_until {
                     None
                 } else if day < stored_end {
                     match days.peek() {
-                        Some((d, _)) if *d == day => days.next().map(|(_, r)| r),
+                        Some((d, _)) if *d == day => days
+                            .next()
+                            .map(|(_, r)| r.rows.iter().map(BucketEnvelope::from).collect()),
                         _ => None,
                     }
                 } else {
-                    let (_, read) = read_samples(conn, open, series, day, next)?;
-                    corrupt.extend(read.corrupt);
-                    let valid: Vec<(Timestamp, i64)> = read
-                        .points
-                        .iter()
-                        .filter_map(|(t, s)| s.usable().map(|v| (*t, v)))
-                        .collect();
-                    Some(rollup::compute(
+                    Some(live_day(
+                        conn,
+                        open,
+                        memo,
+                        series,
+                        meta,
                         level,
-                        day,
-                        &valid,
-                        meta.resolution,
-                        &params,
-                    ))
+                        (day, next),
+                        &mut corrupt,
+                    )?)
                 };
-                match rows {
+                match buckets {
                     None => push_gap(&mut gaps, day.micros(), next.micros(), from, to),
-                    Some(r) => {
-                        for (i, row) in r.rows.iter().enumerate() {
+                    Some(buckets) => {
+                        for (i, bucket) in buckets.iter().enumerate() {
                             let start = day
                                 .micros()
                                 .saturating_add((i as i64).saturating_mul(level.bucket_us()));
@@ -297,20 +539,20 @@ pub fn query_tier(
                             if end <= from.micros() || start >= to.micros() {
                                 continue;
                             }
-                            let Some(mean) = row.mean() else {
+                            if bucket.count == 0 {
                                 push_gap(&mut gaps, start, end, from, to);
                                 continue;
-                            };
-                            let min = meta.resolution.dequantize(row.min);
-                            let max = meta.resolution.dequantize(row.max);
+                            }
+                            let min = meta.resolution.dequantize(bucket.min);
+                            let max = meta.resolution.dequantize(bucket.max);
                             // The mean lies within [min, max]; the clamp absorbs f64 rounding.
-                            let mean = (mean * meta.resolution.lsb()).clamp(min, max);
+                            let mean = (bucket.mean * meta.resolution.lsb()).clamp(min, max);
                             m4.push(Item::bucket(
                                 Timestamp::from_micros(start.max(from.micros())),
                                 min,
                                 max,
                                 mean,
-                                u64::from(row.count),
+                                u64::from(bucket.count),
                             ))?;
                         }
                     }
@@ -321,7 +563,7 @@ pub fn query_tier(
     }
     Ok(QueryResult {
         tier,
-        period_us,
+        period_us: meta.period_us,
         columns: m4.finish(),
         gaps,
         corrupt,

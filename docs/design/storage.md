@@ -646,6 +646,33 @@ Resolution = max(sensor LSB, analysis step):
   Tested: raw envelopes and gaps equal a naive M4 and gap oracle over random frames across seals, a restart and
   the open block; with bucket-aligned columns, L1 and L2 give the same columns, minima and maxima as raw; the
   on-the-fly rollups of the current day equal the stored ones after the daily job.
+  Days computed from raw samples (P-F14 of the 0.2.4 audit, `query::live_day`): a query reads of a bucket its
+  count, minimum, maximum and mean, so such a day is computed with `rollup::envelope` (the values of
+  `rollup::compute` without the percentile, the hot count and the histogram; property-tested equal). The day is
+  split at the group's sealed-until mark, which lies on the bucket grid: every sealed tick is before it, every
+  tick of the open block at or after it. The open block's part is computed for each request. The sealed part,
+  up to six 4 h blocks per series and day, is kept by the readers' shared state (`sealed_days.rs`, inside
+  `SharedOpenBlock`, so for every view opened with `open_shared`) per series, level and day, and used only by a
+  snapshot that holds the sealed rows it was computed from: the same sealed-until mark, and the same count and
+  newest row id of the day's ticks rows of the group and of the day's chunk rows of the series (a seal moves the
+  mark; a compaction, a quarantined row and a retention pass change a count). The relabel rewrites the chunks
+  of the label group in place under the same row ids, so series of that group are never kept. A read that met a
+  corrupt row is not kept; an entry outlives a row that became corrupt after it was computed until the next seal
+  or until the writer moves the row aside. A day in which no sealed block of the group starts (the days before
+  the first data of a store) is not read at all. Without a mark (a store filled without a writer) the day is read
+  whole, as before. Bound: 131 072 buckets (4 MiB), the entries stored first leave first. Measured (release build,
+  30 series over 7 days in minute buckets, today from five sealed 4 h blocks and the open block, no daily job
+  yet; `slow_bench_rollup_tier_of_today`, 2026-11-15): 78 to 79 ms per round before; 68 to 69 ms without the
+  cache; with it 73 to 74 ms for the first round and 3.0 ms for the next ones, 1.15 MB held. Tested:
+  `the_sealed_part_of_a_day_is_computed_once_for_the_views_of_a_database`, and
+  `views_with_the_cache_of_sealed_days_answer_like_views_without_it` (random frames, seals, a daily job, a label
+  chunk rewritten in place, chunk and ticks rows moved to quarantine; it fails without the label rule and
+  without either row count).
+  Statements per series: a view reads each job mark, each group's sealed-until mark and each group-day's ticks
+  rows once for its snapshot (`query::SnapshotMemo`), and a query reads the series' group and resolution once.
+  The raw tier takes two statements per series (one inside the open block), a rollup tier three, where each
+  series took four to nine. Statements are still prepared per use: the statement cache of `rusqlite` is not
+  compiled in (§2), and a view cannot hold prepared statements beside its connection.
 - The raw reader merges sealed chunks, stage rows and the open block into (timestamp, value, flags). Implementation
   (M1a.18, `reader.rs`): one point per tick of the series' group in `[from, to)`, the dequantized SI value (`None`
   for an invalid sample or a tick without a sample of the series) and the flags; sealed blocks first, then the open
@@ -668,6 +695,11 @@ Resolution = max(sensor LSB, analysis step):
   requests open their views with `StoreView::open_shared` (V5.11, `shared_open.rs`): one copy of the open block
   for every request, brought up to date inside each request's read transaction with the stage rows committed
   since the previous one, and equal to a rebuild of that snapshot ([../dev/overhead.md](../dev/overhead.md#45-queries)).
+  `StoreView::gap_causes` reads the events once for the ranges asked of a view (P-F14 of the 0.2.4 audit): each
+  series of a request asked with its own first and last gap and read the event table twice. A call whose gaps
+  lie in the range already read reads nothing; another one reads the range that covers both. A cause depends
+  only on the events inside its gap, the disk-full episodes that overlap it and the last recording change at or
+  before its start, so the wider read changes no cause (`gap_causes_are_read_once_for_the_range_they_cover`).
 - Process queries (M1b.23, `proc_query.rs`): `read_procs` returns the stored process ticks of `[from, to)` from
   the sealed blobs (blocks starting up to one day before `from`) and the open block, with the corrupt blobs met
   (a blob that decodes to other tick or row counts than its row's `tick_count` and `row_count` is corrupt too, as

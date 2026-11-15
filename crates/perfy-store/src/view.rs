@@ -27,7 +27,7 @@ use crate::stats::{self, Efficiency};
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
 use rusqlite::Connection;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -114,6 +114,21 @@ pub struct StoreView {
     /// The readers' shared copy of the open block (`None`: the view rebuilds its own).
     shared: Option<Arc<SharedOpenBlock>>,
     replay: OnceCell<OpenRead>,
+    /// What the queries of this snapshot share: the marks they read and the readers' cache of sealed days.
+    memo: query::SnapshotMemo,
+    /// The events the gap causes were read with (see [`StoreView::gap_causes`]).
+    gap_events: RefCell<Option<GapEvents>>,
+    /// Reads of the events by [`StoreView::gap_causes`] (test seam).
+    #[cfg(test)]
+    gap_reads: std::cell::Cell<u32>,
+}
+
+/// The events of `[from, to]` as the gap causes read them: the last recording change at or before `from`,
+/// then the events of the range.
+struct GapEvents {
+    from: Timestamp,
+    to: Timestamp,
+    events: Vec<Event>,
 }
 
 impl StoreView {
@@ -153,10 +168,18 @@ impl StoreView {
         conn.query_row("SELECT count(*) FROM sample_group", [], |r| {
             r.get::<_, i64>(0)
         })?;
+        let memo = match &shared {
+            Some(shared) => query::SnapshotMemo::with_sealed_days(shared.sealed_days()),
+            None => query::SnapshotMemo::default(),
+        };
         Ok(StoreView {
             conn,
             shared,
             replay: OnceCell::new(),
+            memo,
+            gap_events: RefCell::new(None),
+            #[cfg(test)]
+            gap_reads: std::cell::Cell::new(0),
         })
     }
 
@@ -340,6 +363,12 @@ impl StoreView {
 
     /// The cause of each gap ([`event::gap_cause`]), from the events around them and the last recording change
     /// before the first gap (whether recording was stopped when it began).
+    ///
+    /// The events are read once for every range asked so far (P-F14 of the 0.2.4 audit): the series of one
+    /// request ask for ranges that differ only by their first and last gap, and each call read the event table
+    /// twice. A call whose gaps lie within the range already read reads nothing; another one reads the range
+    /// that covers both. More events than a gap's own change no cause: a cause depends on the events inside its
+    /// gap, on the disk-full episodes that overlap it and on the last recording change at or before its start.
     pub fn gap_causes(&self, gaps: &[Gap]) -> Result<Vec<GapCause>, ViewError> {
         let (Some(from), Some(to)) = (
             gaps.iter().map(|g| g.from).min(),
@@ -347,14 +376,26 @@ impl StoreView {
         ) else {
             return Ok(Vec::new());
         };
-        let mut events: Vec<Event> = event::last_recording_change(&self.conn, from)?
-            .into_iter()
-            .collect();
-        events.extend(self.events(from, to)?);
-        Ok(gaps
+        let mut kept = self.gap_events.borrow_mut();
+        let read = match kept.take() {
+            Some(read) if read.from <= from && to <= read.to => read,
+            previous => {
+                #[cfg(test)]
+                self.gap_reads.set(self.gap_reads.get() + 1);
+                let (from, to) = previous.map_or((from, to), |r| (r.from.min(from), r.to.max(to)));
+                let mut events: Vec<Event> = event::last_recording_change(&self.conn, from)?
+                    .into_iter()
+                    .collect();
+                events.extend(self.events(from, to)?);
+                GapEvents { from, to, events }
+            }
+        };
+        let causes = gaps
             .iter()
-            .map(|g| event::gap_cause(&events, g.from, g.to))
-            .collect())
+            .map(|g| event::gap_cause(&read.events, g.from, g.to))
+            .collect();
+        *kept = Some(read);
+        Ok(causes)
     }
 
     /// The episodes overlapping `[from, to)` ([`crate::labels::episodes`]).
@@ -432,9 +473,10 @@ impl StoreView {
         px: u32,
     ) -> Result<QueryResult, ViewError> {
         let block = self.block()?;
-        Ok(query::query_series(
+        Ok(query::query_series_in(
             &self.conn,
             Some(block),
+            &self.memo,
             series,
             from,
             to,
@@ -703,6 +745,87 @@ mod tests {
             2
         );
         assert!(view.gap_causes(&[]).expect("none").is_empty());
+    }
+
+    /// P-F14 of the 0.2.4 audit: a view reads the events of its gaps once per range. A stop of recording, a
+    /// sleep and a stretch without a record give three gaps. Asked one by one in any order, in pairs and all at
+    /// once, one view gives each gap the cause a new view gives it, and it reads the events only when a gap lies
+    /// outside the range it has read.
+    #[test]
+    fn gap_causes_are_read_once_for_the_range_they_cover() {
+        let dir = TestDir::new("view-gap-reads");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let s = series[&G1][0];
+        let one = |t: i64| frame(G1, t, &[(s, Some(1.0), SampleFlags::NONE)]);
+        let sid = "S-1-5-21-1-2-3-1001".to_owned();
+        for i in 0..10 {
+            w.accept(&one(BASE + i * SECOND)).expect("accept");
+        }
+        // Recording stopped from 10 s to 100 s.
+        w.record(Event::RecordingChange {
+            ts: ts(BASE + 10 * SECOND),
+            on: false,
+            sid: sid.clone(),
+        });
+        w.record(Event::RecordingChange {
+            ts: ts(BASE + 100 * SECOND),
+            on: true,
+            sid,
+        });
+        for i in 100..110 {
+            w.accept(&one(BASE + i * SECOND)).expect("accept");
+        }
+        // Asleep from 110.4 s to 200.2 s.
+        w.record(Event::Suspend {
+            ts: ts(BASE + 110_400_000),
+        });
+        w.stage().expect("flush before the sleep");
+        w.record(Event::Resume {
+            ts: ts(BASE + 200_200_000),
+            suspended_at: Some(ts(BASE + 110_400_000)),
+            assumed: false,
+        });
+        // No record from 210 s to 300 s.
+        for i in (201..210).chain(300..310) {
+            w.accept(&one(BASE + i * SECOND)).expect("accept");
+        }
+        w.stage().expect("flush");
+        let path = dir.join("perfy.db");
+        let view = StoreView::open(&path).expect("view");
+        let gaps = view
+            .query_series(s, ts(BASE), ts(BASE + 310 * SECOND), 31)
+            .expect("query")
+            .gaps;
+        let expected = [
+            GapCause::RecordingStopped,
+            GapCause::Suspend,
+            GapCause::Unknown,
+        ];
+        assert_eq!(gaps.len(), 3, "{gaps:?}");
+        // A new view per gap: the cause of each gap read on its own.
+        for (gap, cause) in gaps.iter().zip(expected) {
+            let alone = StoreView::open(&path).expect("view");
+            assert_eq!(alone.gap_causes(&[*gap]).expect("cause"), [cause]);
+        }
+        // One view, the middle gap first; (gaps asked, reads of the events so far).
+        let asks: [(&[usize], u32); 6] = [
+            (&[1], 1),
+            (&[1], 1),
+            (&[0], 2),
+            (&[0, 1], 2),
+            (&[2], 3),
+            (&[0, 1, 2], 3),
+        ];
+        for (asked, reads) in asks {
+            let these: Vec<Gap> = asked.iter().map(|i| gaps[*i]).collect();
+            let causes: Vec<GapCause> = asked.iter().map(|i| expected[*i]).collect();
+            assert_eq!(
+                view.gap_causes(&these).expect("causes"),
+                causes,
+                "{asked:?}"
+            );
+            assert_eq!(view.gap_reads.get(), reads, "{asked:?}");
+        }
     }
 
     /// #88: a gap inside a range viewed while recording was stopped is "recording stopped", though the stop was
