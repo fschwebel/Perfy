@@ -18,7 +18,7 @@ use perfy::ui::format::NumberStyle;
 use perfy::ui::prefs::{Prefs, PrefsStore};
 use perfy::ui::source::DataSource;
 use perfy::ui::source::pipe::{Endpoint, PipeSource};
-use perfy::ui::source::session::InlineFeed;
+use perfy::ui::source::session::{InlineFeed, Wake};
 use perfy::ui::source::trace::TraceSource;
 use perfy_ipc::client::{ExpectedOwner, ServerCheck, ServerPid};
 use perfy_model::frame::{GroupFrame, Sample, SampleFlags};
@@ -2687,4 +2687,74 @@ fn a_window_that_is_not_drawn_takes_the_live_data() {
         &mut eframe::Frame::_new_kittest(),
     );
     assert_eq!(app.model.latest_tick, Some(last_tick(&trace)));
+}
+
+/// The delays of the repaints `ctx` is asked for from now on, in order.
+fn repaint_delays(ctx: &egui::Context) -> Arc<std::sync::Mutex<Vec<std::time::Duration>>> {
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&delays);
+    ctx.set_request_repaint_callback(move |info| {
+        seen.lock().expect("lock").push(info.delay);
+    });
+    delays
+}
+
+/// P-F05: live data alone asks for one repaint after a delay (egui takes its predicted frame time off the delay),
+/// so that the frames of one second are drawn together.
+#[test]
+fn live_data_asks_for_a_repaint_after_a_delay() {
+    let ctx = egui::Context::default();
+    let delays = repaint_delays(&ctx);
+    perfy::ui::wake_window(&ctx, Wake::Soon);
+    let asked = delays.lock().expect("lock").clone();
+    assert!(
+        matches!(asked.as_slice(), [d] if !d.is_zero() && *d <= perfy::ui::LIVE_REPAINT_DELAY),
+        "{asked:?}"
+    );
+}
+
+/// A change of the connection or an answer to a request is shown without a delay.
+#[test]
+fn an_answer_asks_for_a_repaint_at_once() {
+    let ctx = egui::Context::default();
+    let delays = repaint_delays(&ctx);
+    perfy::ui::wake_window(&ctx, Wake::Now);
+    let asked = delays.lock().expect("lock").clone();
+    assert_eq!(asked, [std::time::Duration::ZERO]);
+}
+
+/// P-F05: the pass that draws a batch of live data asks for no pass before the 1 s tick, where the pass after a
+/// repaint asked at once is followed by a second one (egui 0.36: "Each request results in two repaints"). Asked at
+/// once, each arrival of live data was drawn twice.
+#[test]
+fn a_batch_of_live_data_is_drawn_in_one_pass() {
+    let mut app = app(Box::new(InlineFeed::new(trace_source())), DARK, None, None);
+    let ctx = egui::Context::default();
+    // The delay before the next pass that one pass asks for.
+    let mut pass = |ctx: &egui::Context| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui));
+        output.textures_delta.clear();
+        output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("the root viewport")
+            .repaint_delay
+    };
+    // The first passes follow each other (fonts, look, layout); at rest only the 1 s tick is asked for.
+    let mut at_rest = false;
+    for _ in 0..16 {
+        at_rest = !pass(&ctx).is_zero();
+        if at_rest {
+            break;
+        }
+    }
+    assert!(at_rest, "the window comes to rest");
+    perfy::ui::wake_window(&ctx, Wake::Soon);
+    let after_live_data = pass(&ctx);
+    perfy::ui::wake_window(&ctx, Wake::Now);
+    let after_an_answer = pass(&ctx);
+    assert_eq!(
+        (after_live_data.is_zero(), after_an_answer.is_zero()),
+        (false, true)
+    );
 }

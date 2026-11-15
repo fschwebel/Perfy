@@ -7,7 +7,7 @@ each with a calculated gain; recommendations 1, 4, 7 and 8 account for about 17 
 confirmed as the one a user reported; section 5 ranks 14 candidate sources, four of them supported by measurements
 or records of this PC, and section 5.4 lists what to ask the reporter.
 
-Status: findings recorded; fixed since: P-F02 and S-F02 (section 4.1). Decisions needed: section 7.
+Status: findings recorded; fixed since: P-F02 and S-F02, P-F05 in part (section 4.1). Decisions needed: section 7.
 
 As of: 2026-11-15 (measurements 2026-11-14 22:49 UTC to 2026-11-15 00:20 UTC on the development PC; code at
 604015bc; installed package 0.2.4).
@@ -163,7 +163,8 @@ Sessions & events 0.66 and 0.22 (1280 x 900; at 2560 x 1360 each value is within
 
 ### P-F05 The window draws each batch of live data twice, and once more per second (Minor)
 
-- Status: open.
+- Status: fixed in part 2026-11-15 (item 256; section 4.1): the feed's repaint request. Open: the 1 s timer, and
+  the passes of a covered window. The locations below are those of 604015bc.
 - Location: `crates/perfy/src/ui/mod.rs:251-254` (the feed's wake calls `ctx.request_repaint()`);
   `crates/perfy/src/ui/app.rs:1097` (`request_repaint_after(REPAINT_PERIOD)`, 1 s).
 - Finding: egui 0.36.2 turns a repaint request without delay into two passes ("Each request results in two
@@ -322,6 +323,7 @@ Measured on instrumented release builds (counters of passes, polls and applied f
 
 | # | Done | Measured result |
 |---|---|---|
+| 8, the delayed request | 2026-11-15, item 256 | The data thread asks for a repaint after 100 ms for live data alone, and at once for a change of the connection or an answer to a request. Visible on Now: 1.5 to 1.9 passes per second after the first 20 s (2.5 there), against 2.6 to 4.1; process 9.0 ms/s against 14.4 to 14.5 (main thread 7.4 against 11.9 to 12.0, the three driver threads 1.4 against 2.2). Minimized: 0.99 ms/s, against 1.23 with the change of 9 alone and 1.05 before both. Open: the 1 s timer armed only when no data arrived |
 | 9, the feed and its queue | 2026-11-15, item 256 (BC-2944) | The window takes its feed at every repaint request (eframe's `logic`), with or without a pass, and the feed's queue is limited to 2^21 samples (about 64 MiB; frames dropped beyond it are counted as "live frames dropped"). Minimized for 300 s: no pass, every group frame applied as it arrived (2.0 to 2.2 per second, none dropped), 0.15 to 0.26 ms/s in polls, the largest 0.37 ms; the first poll after the restore 0.26 ms. Without the change: no poll for 120 s minimized, then 346 events (250 frames) in one poll of 11.3 ms (27.9 ms after 300 s in M7). Process while minimized 1.23 ms/s against 1.05 (the data is applied when it arrives); visible 14.5 against 14.4. Open: no pass while the window is fully covered |
 
 ## 5. Stability

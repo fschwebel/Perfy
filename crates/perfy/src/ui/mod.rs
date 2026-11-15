@@ -243,14 +243,30 @@ pub fn endpoint(options: &UiOptions) -> Result<source::pipe::Endpoint, String> {
     }
 }
 
+/// How long the window waits before it draws live data that just arrived (P-F05 of the 0.2.4 audit). The frames of
+/// the sample groups and the snapshots of a refresh arrive within the same second, some milliseconds apart: asked
+/// with this delay they are drawn in one pass. A repaint asked without a delay is two passes in egui 0.36 ("Each
+/// request results in two repaints"), and each arrival asked for one.
+pub const LIVE_REPAINT_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Asks `ctx` for the repaint that shows what the data thread queued: at once for a change of the connection or an
+/// answer to a request, after [`LIVE_REPAINT_DELAY`] for live data alone. While the window is minimized or hidden
+/// the request makes eframe call `App::logic`, which takes the events without a pass.
+pub fn wake_window(ctx: &egui::Context, wake: source::session::Wake) {
+    match wake {
+        source::session::Wake::Now => ctx.request_repaint(),
+        source::session::Wake::Soon => ctx.request_repaint_after(LIVE_REPAINT_DELAY),
+    }
+}
+
 /// A worker-thread feed on `endpoint` that repaints `ctx` when data arrives.
 fn pipe_feed(
     endpoint: source::pipe::Endpoint,
     ctx: egui::Context,
 ) -> Result<Box<dyn source::session::Feed>, String> {
     let feed =
-        source::session::ThreadFeed::spawn(source::pipe::PipeSource::new(endpoint), move || {
-            ctx.request_repaint()
+        source::session::ThreadFeed::spawn(source::pipe::PipeSource::new(endpoint), move |wake| {
+            wake_window(&ctx, wake)
         })
         .map_err(|e| format!("cannot start the data thread: {e}"))?;
     Ok(Box::new(feed))

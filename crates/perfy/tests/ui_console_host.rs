@@ -137,7 +137,7 @@ fn os_now_shows_the_replayed_trace_last_values_over_the_pipe() {
     let trace = trace();
     let host = Host::start();
     let endpoint = host.endpoint();
-    let feed = ThreadFeed::spawn(PipeSource::new(endpoint.clone()), || {}).expect("worker");
+    let feed = ThreadFeed::spawn(PipeSource::new(endpoint.clone()), |_| {}).expect("worker");
     let mut h = harness(app(Box::new(feed), DARK, None, Some(endpoint)));
     let last = last_tick(&trace);
     // Since M6b the replay also stores the online classifier's `label.*` series (source `analytics`): only the
@@ -224,7 +224,7 @@ fn os_a_protocol_mismatch_is_shown_and_nothing_else_is_requested() {
     let mut hello = perfy_ipc::client::hello(ClientKind::Ui);
     hello.proto_version = perfy_wire::ui::PROTO_VERSION + 1;
     let source = PipeSource::new(endpoint.clone()).with_hello(hello);
-    let feed = ThreadFeed::spawn(source, || {}).expect("worker");
+    let feed = ThreadFeed::spawn(source, |_| {}).expect("worker");
     let mut h = harness(app(Box::new(feed), LIGHT, None, Some(endpoint)));
     run_until(&mut h, "the refusal", |app| {
         matches!(

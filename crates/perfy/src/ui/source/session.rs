@@ -811,16 +811,33 @@ impl Outbox {
         }
     }
 
-    /// Hands over the events of one round of the session. `Ok(true)`: the UI thread has something to take, or
-    /// events it did not take were dropped, and is to be woken.
-    fn forward(&mut self, events: &mut Vec<Event>) -> Result<bool, Closed> {
-        let mut wake = !events.is_empty();
+    /// Hands over the events of one round of the session. `Ok(Some(_))`: the UI thread has something to take, or
+    /// events it did not take were dropped, and is to be woken, at once when one of the events is not periodic.
+    fn forward(&mut self, events: &mut Vec<Event>) -> Result<Option<Wake>, Closed> {
+        let mut wake = None;
         for event in events.drain(..) {
+            let urgency = match weight(&event) {
+                Some(_) => Wake::Soon,
+                None => Wake::Now,
+            };
+            wake = wake.max(Some(urgency));
             self.offer(event)?;
         }
-        wake |= self.settle()?;
+        if self.settle()? {
+            wake = wake.max(Some(Wake::Soon));
+        }
         Ok(wake)
     }
+}
+
+/// How soon the UI thread is to take what a round of the session queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Wake {
+    /// Periodic data only (live frames, the snapshots of a refresh, a count of dropped frames): the window may wait
+    /// for the rest of the second's data and draw once for all of it.
+    Soon,
+    /// A change of the connection, a new catalogue or an answer to a request of the UI: the window draws at once.
+    Now,
 }
 
 /// The UI thread's end of the hand-off.
@@ -863,10 +880,11 @@ fn hand_off(limit: usize) -> (Outbox, Inbox) {
 
 impl ThreadFeed {
     /// Starts the worker; `wake` is called after events were queued, or dropped from a full queue (eframe: request
-    /// a repaint, which makes a window take its events even while it is minimized).
+    /// a repaint, which makes a window take its events even while it is minimized), with how soon they are to be
+    /// taken.
     pub fn spawn<S: DataSource + 'static>(
         source: S,
-        wake: impl Fn() + Send + 'static,
+        wake: impl Fn(Wake) + Send + 'static,
     ) -> std::io::Result<ThreadFeed> {
         let (command_tx, command_rx) = mpsc::channel::<Command>();
         let (mut outbox, inbox) = hand_off(MAX_QUEUED_SAMPLES);
@@ -881,8 +899,8 @@ impl ThreadFeed {
                 while !stopped.load(Ordering::Relaxed) {
                     let idle = session.pump(start.elapsed(), PUSH_WAIT, &mut out);
                     match outbox.forward(&mut out) {
-                        Ok(true) => wake(),
-                        Ok(false) => {}
+                        Ok(Some(urgency)) => wake(urgency),
+                        Ok(None) => {}
                         Err(Closed) => return,
                     }
                     // Sleep until the next attempt or a command, whichever comes first.
@@ -1883,7 +1901,45 @@ mod tests {
     #[test]
     fn nothing_is_reported_while_the_queue_stays_full() {
         let (mut outbox, _inbox) = flooded();
-        assert!(!outbox.forward(&mut Vec::new()).expect("open"));
+        assert_eq!(outbox.forward(&mut Vec::new()).expect("open"), None);
+    }
+
+    /// P-F05: a round of periodic data alone lets the window wait for the rest of the second's data and draw once.
+    #[test]
+    fn a_round_of_live_data_wakes_the_window_soon() {
+        let (mut outbox, _inbox) = hand_off(MAX_QUEUED_SAMPLES);
+        let mut round = vec![frame(4), Event::Inventory(None), frame(4)];
+        assert_eq!(outbox.forward(&mut round).expect("open"), Some(Wake::Soon));
+    }
+
+    /// A change of the connection or an answer is drawn at once, also when live data came in the same round.
+    #[test]
+    fn a_round_with_an_event_that_is_not_periodic_wakes_the_window_now() {
+        let (mut outbox, _inbox) = hand_off(MAX_QUEUED_SAMPLES);
+        let mut round = vec![frame(4), Event::Recovered, frame(4)];
+        assert_eq!(outbox.forward(&mut round).expect("open"), Some(Wake::Now));
+    }
+
+    /// The count of the frames a full queue dropped is periodic data too.
+    #[test]
+    fn the_count_of_dropped_frames_wakes_the_window_soon() {
+        let (mut outbox, mut inbox) = flooded();
+        inbox.take();
+        assert_eq!(
+            outbox.forward(&mut Vec::new()).expect("open"),
+            Some(Wake::Soon)
+        );
+    }
+
+    /// A round whose periodic events were all dropped by a full queue still wakes the window, which is to take
+    /// the queue.
+    #[test]
+    fn a_round_dropped_by_a_full_queue_still_wakes_the_window() {
+        let (mut outbox, _inbox) = flooded();
+        assert_eq!(
+            outbox.forward(&mut vec![frame(4)]).expect("open"),
+            Some(Wake::Soon)
+        );
     }
 
     /// The count comes before the first frame kept after the gap.

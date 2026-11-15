@@ -38,10 +38,12 @@ Explain, Sessions & events, Now limiter line), M7b (Advice page, Compare statist
   `ENDSESSION_CLOSEAPP`, so a silent upgrade needs no reboot *(handling through eframe/winit to verify in M5)*. After an
   upgrade, a running UI whose `Hello` no longer matches tells the user to restart it (proposed).
 - Rendering never waits on the pipe: requests run on a worker thread and results reach the UI thread through a channel,
-  which then requests a repaint. The UI thread takes them at every repaint request, with or without a pass (eframe's
-  `App::logic`), so a minimized window keeps its model current and queues nothing. The channel holds a bounded amount
-  of live data (`session::MAX_QUEUED_SAMPLES`): beyond it the live frames and the 5 s snapshots are dropped and the
-  frames counted as "live frames dropped" (BC-2944).
+  which then requests a repaint: at once for a change of the connection or an answer to a request, after 100 ms
+  (`LIVE_REPAINT_DELAY`) for live data alone, so that the frames and snapshots of one second are drawn in one pass
+  (a repaint asked without a delay is two passes in egui 0.36). The UI thread takes them at every repaint request,
+  with or without a pass (eframe's `App::logic`), so a minimized window keeps its model current and queues nothing.
+  The channel holds a bounded amount of live data (`session::MAX_QUEUED_SAMPLES`): beyond it the live frames and the
+  5 s snapshots are dropped and the frames counted as "live frames dropped" (BC-2944).
 
 ### 1.1 Single instance (2026-10-09)
 
