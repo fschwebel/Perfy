@@ -496,7 +496,7 @@ fn cursor_keys_step_by_run_and_episode_and_the_panel_follows_in_both_themes() {
             local(look, 180),
             "the panel follows the step"
         );
-        assert!(value_of(&h, "Explain summary").contains("Workload: No workload"));
+        assert_eq!(value_of(&h, "Explain workload"), "Workload: none");
         h.key_press(egui::Key::Enter);
         h.run();
         assert_eq!(asked.lock().expect("lock").explains.len(), 3);
@@ -507,10 +507,10 @@ fn cursor_keys_step_by_run_and_episode_and_the_panel_follows_in_both_themes() {
             local(look, 60),
             "the panel follows the episode step"
         );
-        assert!(
-            value_of(&h, "Explain episode").starts_with("Episode: Limited by: CPU (all cores)"),
-            "{}",
-            value_of(&h, "Explain episode")
+        // The episode's first seconds are not limited yet: the row gives the span of that state.
+        assert_eq!(
+            value_of(&h, "Explain span"),
+            format!("{}\u{2013}{} (4\u{a0}s)", local(look, 60), local(look, 63))
         );
         assert!(
             value_of(&h, "Bottlenecks cursor")
@@ -526,30 +526,29 @@ fn cursor_keys_step_by_run_and_episode_and_the_panel_follows_in_both_themes() {
     }
 }
 
-/// Opens the Explain panel's classifier trace.
+/// Opens the Explain panel's classifier trace ("How Perfy decided").
 fn open_trace(h: &mut Harness<'static, App>) {
-    let header = h
-        .query_all_by_label_contains("Classifier trace (")
-        .next()
-        .and_then(|n| n.accesskit_node().label())
-        .expect("the trace's header");
-    h.get_by_label(&header).click();
+    h.get_by_label(perfy::ui::pages::timeline::TRACE_FOLD)
+        .click();
     h.run();
 }
 
 /// LUI-41: the Explain panel gives a worded summary first and the classifier's trace collapsed, its times in local
-/// time, in both themes.
+/// time, in both themes. The reason is left out when it is the highest score.
 #[test]
 fn the_explain_panel_shows_the_summary_the_trace_and_the_top_processes() {
     for look in [DARK, LIGHT] {
         let (source, _) = Labelled::new(seconds());
         let mut h = timeline_harness(source, look);
         click_lanes(&mut h);
+        assert_eq!(value_of(&h, "Explain workload"), "Workload: Compiling");
         assert_eq!(
-            value_of(&h, "Explain summary"),
-            "Workload: Compiling\nLimited by: CPU (all cores), high confidence (80\u{a0}%)\nReason: highest score"
+            value_of(&h, "Explain verdict"),
+            "Limited by: CPU (all cores), high confidence (80\u{a0}%)"
         );
+        assert!(!has_value(&h, "Explain reason"), "the highest score");
         assert!(!has_value(&h, "Explain line 1"), "the trace is collapsed");
+        assert!(!has_value(&h, "Explain warm-up"), "inside the fold");
         open_trace(&mut h);
         let first = value_of(&h, "Explain line 1");
         assert!(
@@ -570,7 +569,14 @@ fn the_explain_panel_shows_the_summary_the_trace_and_the_top_processes() {
         value_of(&h, "Explain line 3"),
         "state LIMITED, dominant CPU_ALL, reason DOMINANT_MAX, confidence 0.80 (High), workload BUILD"
     );
-    assert!(value_of(&h, "Explain status").starts_with("Recomputed from the stored data since "));
+    assert_eq!(
+        value_of(&h, "Explain warm-up"),
+        "Warm-up: 5\u{a0}min\u{a0}00\u{a0}s of stored data before this second"
+    );
+    assert!(
+        !has_value(&h, "Explain status"),
+        "no status line once answered"
+    );
 }
 
 /// BC-264: beside the lanes, the Explain trace scrolls inside the panel, so however many lines it has the events
@@ -717,14 +723,13 @@ fn a_session_gives_the_length_of_its_span_and_its_labelled_time_in_both_themes()
         let (source, _) = Labelled::new(reply);
         let mut h = timeline_harness(source, look);
         click_lanes(&mut h);
-        let session = value_of(&h, "Explain session");
-        assert!(
-            session.contains(&format!(
-                "{}\u{2013}{} \u{b7} 2\u{a0}min\u{a0}00\u{a0}s (1\u{a0}min\u{a0}40\u{a0}s as Compiling) \u{b7} Limited by: ",
+        assert_eq!(
+            value_of(&h, "Explain session"),
+            format!(
+                "Compiling, {}\u{2013}{} (2\u{a0}min\u{a0}00\u{a0}s, 1\u{a0}min\u{a0}40\u{a0}s as Compiling)",
                 local(look, 60),
                 local(look, 179)
-            )),
-            "{session}"
+            )
         );
     }
 }
@@ -884,15 +889,25 @@ fn gaps_frame_rates_and_hashed_names_read_in_words_in_both_themes() {
             name: Line::cut("perfy_store-e25bb0d3e6602fa1.exe"),
             share: 0.5,
         }];
+        // Without the episode's programs, the session's are listed under its row.
+        reply.episodes[0].top.clear();
         let (source, _) = Labelled::new(reply);
         let mut h = timeline_harness(source, look);
         click_lanes(&mut h);
-        let session = value_of(&h, "Explain session");
+        assert_eq!(
+            value_of(&h, "Explain top processes"),
+            "Top processes by CPU time: perfy_store-e25bb0d3\u{2026}.exe 50\u{a0}%"
+        );
+        assert_eq!(
+            value_of(&h, "Explain frame rates"),
+            "93\u{a0}fps median, 65\u{a0}fps 1\u{a0}% low"
+        );
+        let session = h.get_by_label("Explain session").rect();
+        let programs = h.get_by_label("Explain top processes").rect();
+        let rates = h.get_by_label("Explain frame rates").rect();
         assert!(
-            session.ends_with(
-                " \u{b7} Top CPU time: perfy_store-e25bb0d3\u{2026}.exe 50\u{a0}% \u{b7} Frame rate: median 93\u{a0}fps, 1\u{a0}% low 65\u{a0}fps"
-            ),
-            "{session}"
+            session.bottom() <= programs.top() + 0.5 && programs.bottom() <= rates.top() + 0.5,
+            "under the session's row: {session:?} {programs:?} {rates:?}"
         );
         assert!(
             h.query_all_by_role(egui::accesskit::Role::Label)
@@ -918,8 +933,10 @@ fn tags_have_lanes_and_words_in_both_themes() {
             "the tag's lane"
         );
         click_lanes(&mut h);
-        let run = value_of(&h, "Explain span");
-        assert!(run.ends_with("\nTags: hard page faults"), "{run}");
+        assert_eq!(value_of(&h, "Explain tags"), "Tags: hard page faults");
+        let verdict = h.get_by_label("Explain verdict").rect();
+        let tags = h.get_by_label("Explain tags").rect();
+        assert!(verdict.bottom() <= tags.top() + 0.5, "under the verdict");
     }
 }
 
@@ -979,9 +996,7 @@ fn the_opened_trace_takes_the_pages_height_under_the_lanes() {
         h.set_size(egui::vec2(1067.0, 667.0));
         h.run_steps(3);
         click_lanes(&mut h);
-        h.query_all_by_label_contains("Classifier trace (")
-            .next()
-            .expect("the trace's header")
+        h.get_by_label(perfy::ui::pages::timeline::TRACE_FOLD)
             .scroll_to_me();
         h.run_steps(3);
         open_trace(&mut h);
@@ -1212,7 +1227,7 @@ fn gpu_inventory() -> InventorySnapshot {
     }
 }
 
-/// BC-375 (LUI-07): the run, episode and session texts, the visible period, the cursor and the Explain summary
+/// BC-375 (LUI-07): the run, episode and session texts, the visible period, the cursor and the Explain verdict
 /// name a GPU the inventory names, as its lane does ("GPU AMD Radeon RX 9070 limited"); before, they read "GPU
 /// limited" with the PCI id in the hover text only.
 #[test]
@@ -1228,15 +1243,20 @@ fn the_explain_panel_names_the_gpu_as_its_lane_in_both_themes() {
         let mut h = timeline_harness(source, look);
         click_lanes(&mut h);
         assert!(
-            value_of(&h, "Explain episode").starts_with(&format!("Episode: Limited by: {GPU}")),
-            "{}",
-            value_of(&h, "Explain episode")
+            h.query_all_by_role(egui::accesskit::Role::Label)
+                .any(|n| n.value().as_deref() == Some("GPU episode")),
+            "the episode row names its resource"
         );
-        assert!(
-            value_of(&h, "Explain session").contains(&format!("Limited by: {GPU} ")),
-            "{}",
-            value_of(&h, "Explain session")
+        // The session's limiter shares are in its row's hover text.
+        let devices = perfy::ui::device_names::DeviceNames::from_snapshot(Some(&gpu_inventory()));
+        let row = perfy::ui::pages::timeline::session_row(
+            &reply_gpu_session(),
+            &profile(look),
+            false,
+            &devices,
+            true,
         );
+        assert_eq!(row.hover, [format!("Limited by: {GPU} 97\u{a0}%")]);
         assert!(
             h.query_all_by_label_contains("Visible period row")
                 .any(|n| n
@@ -1244,7 +1264,7 @@ fn the_explain_panel_names_the_gpu_as_its_lane_in_both_themes() {
                     .is_some_and(|v| v.contains(&format!("Limited by {GPU} ")))),
             "the GPU is named in the period rows"
         );
-        for node in ["Bottlenecks cursor", "Explain summary"] {
+        for node in ["Bottlenecks cursor", "Explain verdict"] {
             let text = value_of(&h, node);
             assert!(
                 text.contains(&format!("Limited by: {GPU}")),
@@ -1252,6 +1272,13 @@ fn the_explain_panel_names_the_gpu_as_its_lane_in_both_themes() {
             );
         }
     }
+}
+
+/// The session of `seconds()` limited by the discrete GPU.
+fn reply_gpu_session() -> SessionLine {
+    let mut s = seconds().sessions.remove(0);
+    s.limiters[0].name = name("GPU 1002:7550");
+    s
 }
 
 /// UIR-40 "raw expired": the collector holds no raw data for the second; the panel says so and shows the episode.
@@ -1270,10 +1297,13 @@ fn a_second_without_raw_data_shows_the_episode_summary_in_both_themes() {
             value_of(&h, "Explain status"),
             perfy::ui::pages::timeline::RAW_EXPIRED
         );
-        assert!(
-            value_of(&h, "Explain episode").starts_with("Episode: Limited by: CPU (all cores)"),
-            "{}",
-            value_of(&h, "Explain episode")
+        assert_eq!(
+            value_of(&h, "Explain episode"),
+            format!(
+                "{}\u{2013}{} (2\u{a0}min\u{a0}00\u{a0}s)",
+                local(look, 60),
+                local(look, 179)
+            )
         );
     }
 }
@@ -1798,7 +1828,7 @@ fn a_second_in_a_gap_shows_one_not_recorded_line_in_both_themes() {
         let (source, _) = Labelled::new(reply);
         let mut h = timeline_harness(source, look);
         click_lanes(&mut h);
-        let line = value_of(&h, "Explain summary");
+        let line = value_of(&h, "Explain verdict");
         assert_eq!(
             line,
             format!(
@@ -1807,7 +1837,13 @@ fn a_second_in_a_gap_shows_one_not_recorded_line_in_both_themes() {
                 local(look, 179)
             )
         );
-        for absent in ["Explain top processes", "Explain status", "Explain episode"] {
+        for absent in [
+            "Explain top processes",
+            "Explain status",
+            "Explain episode",
+            "Explain workload",
+            "Explain span",
+        ] {
             assert!(!has_value(&h, absent), "{absent} is not listed in a gap");
         }
         assert!(value_of(&h, "Bottlenecks cursor").contains("Not recorded: no data"));
@@ -1839,7 +1875,7 @@ fn a_gap_of_a_stop_of_recording_is_named_in_both_themes() {
         });
         let mut h = timeline_harness(source, look);
         click_lanes(&mut h);
-        let line = value_of(&h, "Explain summary");
+        let line = value_of(&h, "Explain verdict");
         let since = profile(look).date_time(t(64));
         assert!(
             line.starts_with(&format!(
@@ -1895,7 +1931,7 @@ fn a_workload_filter_draws_its_other_time_as_filtered_out_in_both_themes() {
             format!("1 episode \u{b7} Filtered out: 2{nb}min{nb}00{nb}s")
         );
         click_lanes(&mut h);
-        for node in ["Bottlenecks cursor", "Explain summary"] {
+        for node in ["Bottlenecks cursor", "Explain verdict"] {
             let text = value_of(&h, node);
             assert!(
                 text.contains("Filtered out (Compiling only)"),
@@ -2194,6 +2230,124 @@ fn a_click_on_a_segment_explains_its_run_episode_and_session_in_both_themes() {
             "no link before the click"
         );
         click_lanes(&mut h);
+        assert_eq!(value_of(&h, "Explain workload"), "Workload: Compiling");
+        assert_eq!(
+            value_of(&h, "Explain verdict"),
+            "Limited by: CPU (all cores), high confidence (80\u{a0}%)"
+        );
+        // One "how long" row: the limiter's episode (the run's own span is in its hover text).
+        assert_eq!(
+            value_of(&h, "Explain episode"),
+            format!(
+                "{}\u{2013}{} (2\u{a0}min\u{a0}00\u{a0}s)",
+                local(look, 60),
+                local(look, 179)
+            )
+        );
+        assert!(!has_value(&h, "Explain span"), "no second span row");
+        // LUI-33: the shares say what they measure; they are listed once, under the episode.
+        assert_eq!(
+            value_of(&h, "Explain top processes"),
+            "Top processes by CPU time: cl.exe 27\u{a0}%"
+        );
+        let episode = h.get_by_label("Explain episode").rect();
+        let programs = h.get_by_label("Explain top processes").rect();
+        let session = h.get_by_label("Explain session").rect();
+        assert!(
+            episode.bottom() <= programs.top() + 0.5 && programs.bottom() <= session.top() + 0.5,
+            "the programs under the episode: {episode:?} {programs:?} {session:?}"
+        );
+        assert_eq!(
+            value_of(&h, "Explain session"),
+            format!(
+                "Compiling, {}\u{2013}{} (2\u{a0}min\u{a0}00\u{a0}s)",
+                local(look, 60),
+                local(look, 179)
+            )
+        );
+        h.get_by_label("Open in Sessions & events");
+    }
+}
+
+/// D1 of the Explain remodel: the hover texts keep what the rows leave out (the episode's confidence and the
+/// run's span; the session's limiter shares and its programs when the episode's are listed).
+#[test]
+fn the_rows_keep_the_hidden_fields_in_their_hover_texts() {
+    use perfy::ui::pages::timeline::{how_long_row, session_row};
+    let p = profile(LIGHT);
+    let devices = perfy::ui::device_names::DeviceNames::default();
+    let reply = seconds();
+    let row = how_long_row(&reply.runs[2], reply.episodes.first(), &p, false, &devices);
+    assert_eq!(row.label, "CPU (all cores) episode");
+    assert_eq!(
+        row.hover,
+        [
+            "Limited by: CPU (all cores), high confidence (79\u{a0}%)".to_owned(),
+            "Sustained: on for 60\u{a0}s or more".to_owned(),
+            "Workload: Compiling".to_owned(),
+            format!(
+                "Same label: {}\u{2013}{} (1\u{a0}min\u{a0}56\u{a0}s)",
+                p.time(t(64)),
+                p.time(t(179))
+            ),
+        ]
+    );
+    let row = how_long_row(&reply.runs[0], None, &p, false, &devices);
+    assert_eq!((row.label.as_str(), row.hover.len()), ("Idle", 0));
+    let row = session_row(&reply.sessions[0], &p, false, &devices, false);
+    assert_eq!(
+        row.hover,
+        [
+            "Limited by: CPU (all cores) 97\u{a0}%",
+            "Top CPU time: cl.exe 27\u{a0}%"
+        ]
+    );
+}
+
+/// D1: an idle second reads "Workload: none" and "Not limited (idle)", with the span of the idle time and no
+/// session row; a capped second names vsync and the span of the capped time. In both themes.
+#[test]
+fn idle_and_capped_seconds_give_their_state_and_its_span_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, _) = Labelled::new(seconds());
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        h.key_press(egui::Key::ArrowRight);
+        h.run();
+        assert_eq!(value_of(&h, "Explain workload"), "Workload: none");
+        assert_eq!(
+            value_of(&h, "Explain verdict"),
+            "Not limited (idle), high confidence (75\u{a0}%)"
+        );
+        assert_eq!(
+            value_of(&h, "Explain span"),
+            format!(
+                "{}\u{2013}{} (1\u{a0}min\u{a0}00\u{a0}s)",
+                local(look, 180),
+                local(look, 239)
+            )
+        );
+        for absent in [
+            "Explain session",
+            "Explain episode",
+            "Explain frame rates",
+            "Explain tags",
+        ] {
+            assert!(!has_value(&h, absent), "{absent}");
+        }
+        let mut reply = seconds();
+        reply.runs[2].state = LabelState::Capped;
+        reply.runs[2].limiter = None;
+        reply.runs[2].reason = Some(name("CAPPED_VSYNC"));
+        let (source, _) = Labelled::new(reply);
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        assert_eq!(
+            value_of(&h, "Explain verdict"),
+            "Capped by vsync, high confidence (80\u{a0}%)"
+        );
+        assert!(!has_value(&h, "Explain reason"), "vsync is in the verdict");
+        assert!(!has_value(&h, "Explain episode"), "not the limiter's");
         assert_eq!(
             value_of(&h, "Explain span"),
             format!(
@@ -2202,28 +2356,65 @@ fn a_click_on_a_segment_explains_its_run_episode_and_session_in_both_themes() {
                 local(look, 179)
             )
         );
+    }
+}
+
+/// D1: a reason other than the highest score stays in words under the verdict, in both themes.
+#[test]
+fn a_tie_break_is_given_as_the_reason_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.runs[2].reason = Some(name("TIE_BREAK"));
+        let (source, _) = Labelled::new(reply);
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
         assert_eq!(
-            value_of(&h, "Explain summary"),
-            "Workload: Compiling\nLimited by: CPU (all cores), high confidence (80\u{a0}%)\nReason: highest score"
+            value_of(&h, "Explain reason"),
+            "Reason: tie broken by priority"
         );
-        // LUI-33: the shares say what they measure.
-        assert!(
-            value_of(&h, "Explain episode").ends_with(" \u{b7} Top CPU time: cl.exe 27\u{a0}%"),
-            "{}",
-            value_of(&h, "Explain episode")
-        );
-        assert!(
-            value_of(&h, "Explain session").contains(
-                "Limited by: CPU (all cores) 97\u{a0}% \u{b7} Top CPU time: cl.exe 27\u{a0}%"
-            ),
-            "{}",
-            value_of(&h, "Explain session")
-        );
-        assert_eq!(
-            value_of(&h, "Explain top processes"),
-            "Top processes by CPU time: cl.exe 27\u{a0}%"
-        );
-        h.get_by_label("Open in Sessions & events");
+    }
+}
+
+/// D1: the header is one row: the second, then "Measurements" and "Sessions & events", whose accessible names are
+/// the full actions; it wraps under the second when the panel is narrow. The panel lays out without overlap or
+/// overflow beside the lanes at 1280 points and under them at the narrowest window, in both themes.
+#[test]
+fn the_explain_header_and_rows_fit_beside_and_under_the_lanes_in_both_themes() {
+    use perfy::ui::pages::timeline::{OPEN_IN_SESSIONS, SHOW_IN_MEASUREMENTS};
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.sessions[0].fps_p50 = Some(142.0);
+        reply.sessions[0].fps_p1 = Some(97.0);
+        reply.runs[2].tags = vec![name("paging"), name("stutter")];
+        let (source, _) = Labelled::new(reply);
+        let mut h = timeline_harness(source, look);
+        for (width, height) in [(1280.0, 900.0), (640.0, 900.0)] {
+            h.set_size(egui::vec2(width, height));
+            h.run_steps(3);
+            click_lanes(&mut h);
+            h.run_steps(3);
+            let heading = h.get_by_label("Explain heading").rect();
+            let measurements = h.get_by_label(SHOW_IN_MEASUREMENTS).rect();
+            let sessions = h.get_by_label(OPEN_IN_SESSIONS).rect();
+            assert!(
+                (measurements.center().y - heading.center().y).abs() < 6.0,
+                "{width}: the first button is on the heading's row"
+            );
+            assert!(sessions.top() >= heading.top() - 0.5, "{width}");
+            for (node, text) in [
+                (SHOW_IN_MEASUREMENTS, "Measurements"),
+                (OPEN_IN_SESSIONS, "Sessions & events"),
+            ] {
+                let shapes = h.output().shapes.clone();
+                let drawn = flat(&shapes).iter().any(|s| {
+                    matches!(s, egui::Shape::Text(t) if t.galley.text() == text
+                        && h.get_by_label(node).rect().contains(t.pos + t.galley.rect.center().to_vec2()))
+                });
+                assert!(drawn, "{width}: {node} shows {text:?}");
+            }
+            let faults = common::layout::faults(&h);
+            assert!(faults.is_empty(), "{look:?} {width}: {faults:#?}");
+        }
     }
 }
 
@@ -2668,8 +2859,11 @@ fn a_parked_group_is_worded_by_the_cpu_in_both_themes() {
                 "{vendor}: the tag's lane"
             );
             click_lanes(&mut h);
-            let run = value_of(&h, "Explain span");
-            assert!(run.ends_with(&format!("\nTags: {tags}")), "{vendor}: {run}");
+            assert_eq!(
+                value_of(&h, "Explain tags"),
+                format!("Tags: {tags}"),
+                "{vendor}"
+            );
         }
     }
 }

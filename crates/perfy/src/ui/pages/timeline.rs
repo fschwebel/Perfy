@@ -14,9 +14,11 @@
 //!   load: solid while it is the dominant limiter, light while it is on, empty while off, LUI-32; episodes
 //!   outlined), one lane per tag of the period named in words (LUI-37), events, and the seconds without a label;
 //!   a legend under the lanes names each colour in words (LUI-31).
-//! - Explain panel (right of the lanes, under them in a narrow window): one second in words (the run's span, workload,
-//!   state, reason, confidence, the episode and session that cover it, top processes, "Open in Sessions & events") and
-//!   the classifier's trace, collapsed, its times in local time (LUI-41; `Explain` explains a
+//! - Explain panel (right of the lanes, under them in a narrow window): one second in words (the second with the
+//!   buttons "Measurements" and "Sessions & events", workload, verdict with confidence, tags, a reason other than
+//!   the highest score, one "how long" row (the limiter's episode, else the run's span) with the programs under it,
+//!   the session with its frame rates) and the classifier's trace in the fold "How Perfy decided", its times in
+//!   local time (LUI-41; `Explain` explains a
 //!   second; episodes have no id). A click on the lanes selects and explains a second; with the lanes focused,
 //!   Left and Right move to the previous or next run, Shift+Left and Shift+Right to the previous or next
 //!   episode (the panel follows), Enter explains the cursor's second and End ("Now") returns to now. A second older than the raw retention
@@ -2837,23 +2839,256 @@ pub fn whole_rows(room: f32, row: f32) -> f32 {
     (room / row).floor().max(1.0) * row
 }
 
-/// The worded summary of an explained second (LUI-41), one field per line (DEC-128): "Workload: Gaming",
-/// "Limited by: CPU (single thread), low confidence (48 %)", "Reason: tie broken by priority".
-pub fn explain_summary(run: &TimelineRun, p: &FormatProfile, devices: &DeviceNames) -> String {
-    let mut lines = vec![
-        format!("Workload: {}", workload_text(run.workload)),
-        limit_text(run, p, devices),
-    ];
-    if let Some(r) = run.reason.as_ref().and_then(|r| reason_by_name(r.as_str()))
-        && state_of(run.state) == State::Limited
-    {
-        lines.push(format!("Reason: {}", glossary::reason(r)));
-    }
-    lines.join("\n")
+/// The lines of an explained second above its spans (DEC-128): "Workload: Compiling" ("none" while idle or without
+/// a workload, as Now's limiter line), the verdict "Limited by: CPU (all cores), high confidence (80 %)", "Tags: ..."
+/// when the run has tags, and "Reason: tie broken by priority" when a limited second's reason is not the highest
+/// score. The verdict's hover text names the other resources that are on ("Also on: VRAM").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    pub workload: String,
+    pub limit: String,
+    pub limit_hover: Option<String>,
+    pub tags: Option<String>,
+    pub reason: Option<String>,
 }
 
-/// The Explain panel; beside the lanes, `lanes` is their height, which the panel does not exceed (its trace
-/// scrolls).
+/// The [`Verdict`] of the run of an explained second.
+pub fn explain_verdict(run: &TimelineRun, p: &FormatProfile, devices: &DeviceNames) -> Verdict {
+    let state = state_of(run.state);
+    let workload = match run.workload {
+        Some(w) if state != State::Idle => workload_text(Some(w)),
+        _ => "none".to_owned(),
+    };
+    let reason = run
+        .reason
+        .as_ref()
+        .and_then(|r| reason_by_name(r.as_str()))
+        .filter(|r| state == State::Limited && *r != LabelReason::DominantMax)
+        .map(|r| format!("Reason: {}", glossary::reason(r)));
+    let also_on: Vec<String> = run
+        .also_on
+        .iter()
+        .map(|n| resource_text(n.as_str(), devices).0)
+        .collect();
+    Verdict {
+        workload: format!("Workload: {workload}"),
+        limit: limit_text(run, p, devices),
+        limit_hover: (!also_on.is_empty()).then(|| format!("Also on: {}", also_on.join(", "))),
+        tags: (!run.tags.is_empty())
+            .then(|| format!("Tags: {}", tags_text(&run.tags, devices.cpu()))),
+        reason,
+    }
+}
+
+/// One span row of the Explain panel: a short name in the label column ("GPU episode", "Capped", "Session"), its
+/// value ("11:06:52–11:35:10 (28 min 19 s)") and the hover text of the value, one field per line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanRow {
+    pub label: String,
+    pub value: String,
+    pub hover: Vec<String>,
+}
+
+/// "11:06:52–11:35:10 (28 min 19 s)": a span of at least one second and its length.
+fn span_with_length(p: &FormatProfile, from: Timestamp, to: Timestamp, dated: bool) -> String {
+    let to = if to > from {
+        to
+    } else {
+        Timestamp::from_micros(from.micros().saturating_add(SECOND_US))
+    };
+    format!(
+        "{} ({})",
+        span_text(p, from, to, dated),
+        p.duration(to.micros_since(from) as f64 / 1e6)
+    )
+}
+
+/// The kind of a resource name in words, without its device: "GPU" for `GPU 1002:7550`, "CPU (all cores)" for
+/// `CPU_ALL`; an unknown kind as the collector wrote it.
+fn resource_kind_text(code: &str) -> String {
+    let head = code.split(' ').next().unwrap_or_default();
+    glossary::resource_by_name(head)
+        .map_or_else(|| safe(head), |k| glossary::resource(k).to_owned())
+}
+
+/// The "how long" row of an explained second: the limiter's episode when one covers it ("GPU episode" and its span;
+/// the episode's own confidence, "sustained", workload and tags, then the span of the run, in the hover text), else
+/// the span of the run under the name of its state ("Limited", "Capped", "Not limited", "Idle").
+pub fn how_long_row(
+    run: &TimelineRun,
+    episode: Option<&EpisodeLine>,
+    p: &FormatProfile,
+    dated: bool,
+    devices: &DeviceNames,
+) -> SpanRow {
+    let len = run.to.micros_since(run.from) / SECOND_US;
+    let labelled =
+        (i64::from(run.seconds) < len).then(|| format!("Labelled: {}\u{a0}s", run.seconds));
+    let Some(e) = episode else {
+        return SpanRow {
+            label: glossary::state(state_of(run.state)).to_owned(),
+            value: span_with_length(p, run.from, run.to, dated),
+            hover: labelled.into_iter().collect(),
+        };
+    };
+    let mut hover = vec![glossary::with_confidence(
+        format!(
+            "Limited by: {}",
+            resource_text(e.resource.as_str(), devices).0
+        ),
+        confidence_text(Some(e.confidence), p),
+    )];
+    if e.sustained {
+        hover.push("Sustained: on for 60\u{a0}s or more".to_owned());
+    }
+    if let Some(w) = e.workload {
+        hover.push(format!("Workload: {}", workload_text(Some(w))));
+    }
+    if !e.tags.is_empty() {
+        hover.push(format!("Tags: {}", tags_text(&e.tags, devices.cpu())));
+    }
+    hover.push(format!(
+        "Same label: {}",
+        span_with_length(p, run.from, run.to, dated)
+    ));
+    hover.extend(labelled);
+    SpanRow {
+        label: format!("{} episode", resource_kind_text(e.resource.as_str())),
+        value: span_with_length(p, e.start, e.end, dated),
+        hover,
+    }
+}
+
+/// The session row of an explained second: "Session" and "Compiling, 00:01:00–00:02:59 (2 min 00 s)" ("(7 min
+/// 54 s, 7 min 08 s as Gaming)" when fewer of its seconds carry the workload, BC-328); in the hover text the limiter
+/// shares ("Limited by: GPU 74 %, VRAM 5 %") and, unless the programs line shows them (`top_shown`), the session's
+/// top processes.
+pub fn session_row(
+    s: &SessionLine,
+    p: &FormatProfile,
+    dated: bool,
+    devices: &DeviceNames,
+    top_shown: bool,
+) -> SpanRow {
+    let end = if s.end > s.start {
+        s.end
+    } else {
+        Timestamp::from_micros(s.start.micros().saturating_add(SECOND_US))
+    };
+    let span = end.micros_since(s.start) / SECOND_US;
+    let workload = workload_text(Some(s.workload));
+    let mut length = p.duration(span as f64);
+    if i64::from(s.seconds) < span {
+        length.push_str(&format!(
+            ", {} as {workload}",
+            p.duration(f64::from(s.seconds))
+        ));
+    }
+    let mut hover = Vec::new();
+    let limiters: Vec<String> = s
+        .limiters
+        .iter()
+        .take(MAX_SHARES)
+        .map(|l| {
+            let share = if s.seconds > 0 {
+                f64::from(l.seconds) / f64::from(s.seconds) * 100.0
+            } else {
+                0.0
+            };
+            format!(
+                "{} {}",
+                resource_text(l.name.as_str(), devices).0,
+                percent(p, share)
+            )
+        })
+        .collect();
+    if !limiters.is_empty() {
+        hover.push(format!("Limited by: {}", limiters.join(", ")));
+    }
+    if !top_shown && !s.top.is_empty() {
+        hover.push(format!("Top {SESSION_TOP}: {}", shares_text(&s.top, p)));
+    }
+    SpanRow {
+        label: "Session".to_owned(),
+        value: format!(
+            "{workload}, {} ({length})",
+            span_text(p, s.start, end, dated)
+        ),
+        hover,
+    }
+}
+
+/// The frame rates of a session: "142 fps median, 97 fps 1 % low"; `None` without both.
+pub fn frame_rates_text(s: &SessionLine, p: &FormatProfile) -> Option<String> {
+    let (p50, p1) = (s.fps_p50?, s.fps_p1?);
+    Some(format!(
+        "{} median, {} 1\u{a0}% low",
+        with_unit(&p.number(f64::from(p50), 0), "fps"),
+        with_unit(&p.number(f64::from(p1), 0), "fps")
+    ))
+}
+
+/// The heading of the fold that holds the classifier's trace.
+pub const TRACE_FOLD: &str = "How Perfy decided";
+/// The widest label column of the Explain panel's span rows, in points: a longer name wraps in it.
+const ROW_LABEL_MAX: f32 = 150.0;
+/// The space between the label column and the values, in points.
+const ROW_GAP: f32 = 8.0;
+
+/// The width of `text` in the body font, unwrapped.
+fn text_width(ui: &egui::Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    ui.ctx().fonts_mut(|f| {
+        f.layout_no_wrap(text.to_owned(), font, Color32::WHITE)
+            .size()
+            .x
+    })
+}
+
+/// A line under the value of a span row: its node name, its text and its hover text.
+type UnderLine = (&'static str, String, Option<String>);
+
+/// One span row of the Explain panel: its label in the label column (`width` points, weak text), then in the value
+/// column the value as the node `name` with its hover text, and the `under` lines below it.
+fn span_row(ui: &mut egui::Ui, width: f32, name: &str, row: &SpanRow, under: &[UnderLine]) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = ROW_GAP;
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(width);
+                ui.label(RichText::new(&row.label).weak());
+            },
+        );
+        ui.vertical(|ui| {
+            let shown = widgets::named_value(ui, name, &row.value, false);
+            if !row.hover.is_empty() {
+                shown.on_hover_text(row.hover.join("\n"));
+            }
+            for (n, text, hover) in under {
+                let shown = widgets::named_value(ui, n, text, false);
+                if let Some(h) = hover {
+                    shown.on_hover_text(h);
+                }
+            }
+        });
+    });
+}
+
+/// A small button that shows `short` and whose accessible name is the full action `name`, which its hover text
+/// explains: "Measurements" for "Show in Measurements".
+fn short_button(ui: &mut egui::Ui, short: &str, name: &'static str, hover: &str) -> bool {
+    let response = ui.small_button(short).on_hover_text(hover);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+    response.clicked()
+}
+
+/// The Explain panel (ui.md §3.3); beside the lanes, `lanes` is their height, which the panel does not exceed (its
+/// trace scrolls). In order: the second with the short buttons "Measurements" and "Sessions & events" (one row that
+/// wraps), the workload, the verdict, the tags and a reason other than the highest score, one "how long" row (the
+/// limiter's episode, else the run's span) with the programs under the row they come from, the session with its
+/// frame rates, the status and the fold "How Perfy decided".
 fn explain_panel(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, lanes: Option<f32>) {
     let p = app.profile.clone();
     widgets::card(ui, "Explain", |ui| {
@@ -2863,120 +3098,114 @@ fn explain_panel(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, lanes:
         };
         let at = view.at();
         let dated = dated(&p, reply.from, reply.to);
-        widgets::named_value(ui, "Explain heading", &when(&p, at, dated), true);
-        // N25: the values around this second, with the cursor on it.
-        if ui
-            .small_button(SHOW_IN_MEASUREMENTS)
-            .on_hover_text(
-                "Open Measurements on the minutes around this second, with the cursor on it",
-            )
-            .clicked()
-        {
-            let (now, time) = (app.range_end(), ui.input(|i| i.time));
-            app.history.show_second(at, now, time);
-            app.page = crate::ui::app::Page::History;
-        }
+        let gap = gap_at(reply, at);
+        let run = run_at(reply, at);
+        let session = session_at(reply, at);
+        // DEC-139: the session when one covers the second, else the run's span, on Sessions & events; no link in a
+        // gap, which that page would show empty.
+        let target = session
+            .map(|s| (s.start, s.end, Some((s.start, s.end, s.workload))))
+            .or_else(|| run.map(|r| (r.from, r.to, None)))
+            .filter(|_| gap.is_none());
+        ui.horizontal_wrapped(|ui| {
+            widgets::named_value(ui, "Explain heading", &when(&p, at, dated), true);
+            // N25: the values around this second, with the cursor on it.
+            if short_button(
+                ui,
+                "Measurements",
+                SHOW_IN_MEASUREMENTS,
+                "Show in Measurements: the minutes around this second, with the cursor on it",
+            ) {
+                let (now, time) = (app.range_end(), ui.input(|i| i.time));
+                app.history.show_second(at, now, time);
+                app.page = crate::ui::app::Page::History;
+            }
+            if let Some((from, to, key)) = target
+                && short_button(
+                    ui,
+                    "Sessions & events",
+                    OPEN_IN_SESSIONS,
+                    "Open in Sessions & events: this session, or this span, with its events and episodes",
+                )
+            {
+                match key {
+                    Some(key) => app.sessions.open_session(key),
+                    None => app.sessions.open_span(from, to),
+                }
+                app.page = crate::ui::app::Page::Sessions;
+            }
+        });
         // A second in a gap has nothing to explain: one line, no per-field absences.
-        if let Some(g) = gap_at(reply, at) {
+        if let Some(g) = gap {
             widgets::named_value(
                 ui,
-                "Explain summary",
+                "Explain verdict",
                 &uncovered_text(reply, &p, g, dated, app.model.recording_stopped()),
                 false,
             );
             return;
         }
-        // The run's span, then the worded summary; the classifier's trace follows, collapsed (LUI-41).
-        let run = run_at(reply, at);
-        if let Some(r) = run {
-            let len = r.to.micros_since(r.from) / SECOND_US;
-            let mut lines = vec![format!(
-                "{} ({})",
-                span_text(&p, r.from, r.to, dated),
-                p.duration(len as f64)
-            )];
-            lines.extend(run_extras(r, &app.timeline.devices));
-            widgets::named_value(
-                ui,
-                "Explain span",
-                &lines.join(
-                    "
-",
-                ),
-                false,
-            );
-        }
-        let summary = run.map_or_else(
-            || "No label for this second".to_owned(),
-            |r| explain_summary(r, &p, &app.timeline.devices),
-        );
-        widgets::named_value(ui, "Explain summary", &summary, false);
-        let episode = episode_at(reply, at);
-        let session = session_at(reply, at);
-        let expired = matches!(view, ExplainView::Expired(_));
-        if let Some(e) = episode {
-            widgets::named_value(
-                ui,
-                "Explain episode",
-                &format!(
-                    "Episode: {}",
-                    episode_text(e, &p, dated, &app.timeline.devices)
-                ),
-                false,
-            );
-        } else if expired {
-            widgets::named_value(
-                ui,
-                "Explain episode",
-                "No limiter episode covers this second.",
-                false,
-            );
-        }
-        if let Some(s) = session {
-            widgets::named_value(
-                ui,
-                "Explain session",
-                &format!(
-                    "Session: {}",
-                    session_text(s, &p, dated, &app.timeline.devices)
-                ),
-                false,
-            );
-        }
-        let top = episode
-            .filter(|e| !e.top.is_empty())
-            .map(|e| (top_noun(e.resource.as_str()), &e.top))
-            .or_else(|| {
-                session
-                    .filter(|s| !s.top.is_empty())
-                    .map(|s| (SESSION_TOP, &s.top))
-            });
-        let full = top.and_then(|(_, t)| full_names(t));
-        let top = top.map_or_else(
-            || "No process shares for this second".to_owned(),
-            |(noun, t)| format!("Top processes by {noun}: {}", shares_text(t, &p)),
-        );
-        let shown = widgets::named_value(ui, "Explain top processes", &top, false);
-        if let Some(full) = full {
-            shown.on_hover_text(full);
-        }
-        // DEC-139: the session when one covers the second, else the run's span, on Sessions & events.
-        let target = session
-            .map(|s| (s.start, s.end, Some((s.start, s.end, s.workload))))
-            .or_else(|| run.map(|r| (r.from, r.to, None)));
-        if let Some((from, to, key)) = target
-            && ui
-                .button(OPEN_IN_SESSIONS)
-                .on_hover_text(
-                    "Show this session or span on the Sessions & events page, with its events and episodes",
-                )
-                .clicked()
-        {
-            match key {
-                Some(key) => app.sessions.open_session(key),
-                None => app.sessions.open_span(from, to),
+        let devices = app.timeline.devices.clone();
+        match run {
+            Some(r) => {
+                let v = explain_verdict(r, &p, &devices);
+                widgets::named_value(ui, "Explain workload", &v.workload, false);
+                let shown = widgets::named_value(ui, "Explain verdict", &v.limit, false);
+                if let Some(h) = v.limit_hover {
+                    shown.on_hover_text(h);
+                }
+                for (name, line) in [("Explain tags", &v.tags), ("Explain reason", &v.reason)] {
+                    if let Some(line) = line {
+                        widgets::named_value(ui, name, line, false);
+                    }
+                }
             }
-            app.page = crate::ui::app::Page::Sessions;
+            None => {
+                widgets::named_value(ui, "Explain verdict", "No label for this second", false);
+            }
+        }
+        // The programs: the episode's when it has some, else the session's, under the row they come from.
+        let episode = limiter_episode_at(reply, at);
+        let episode_top = episode
+            .filter(|e| !e.top.is_empty())
+            .map(|e| (top_noun(e.resource.as_str()), &e.top));
+        let session_top = session
+            .filter(|s| !s.top.is_empty() && episode_top.is_none())
+            .map(|s| (SESSION_TOP, &s.top));
+        let programs = |top: Option<(&str, &Vec<Share>)>| -> Option<UnderLine> {
+            top.map(|(noun, t)| {
+                (
+                    "Explain top processes",
+                    format!("Top processes by {noun}: {}", shares_text(t, &p)),
+                    full_names(t),
+                )
+            })
+        };
+        let how = run.map(|r| how_long_row(r, episode, &p, dated, &devices));
+        let session_line =
+            session.map(|s| session_row(s, &p, dated, &devices, session_top.is_some()));
+        let width = how
+            .iter()
+            .chain(&session_line)
+            .map(|r| text_width(ui, &r.label))
+            .fold(0.0, f32::max)
+            .min(ROW_LABEL_MAX);
+        if how.is_some() || session_line.is_some() {
+            ui.add_space(4.0);
+        }
+        if let Some(row) = &how {
+            let name = if episode.is_some() {
+                "Explain episode"
+            } else {
+                "Explain span"
+            };
+            let under: Vec<UnderLine> = programs(episode_top).into_iter().collect();
+            span_row(ui, width, name, row, &under);
+        }
+        if let (Some(row), Some(s)) = (&session_line, session) {
+            let mut under: Vec<UnderLine> = programs(session_top).into_iter().collect();
+            under.extend(frame_rates_text(s, &p).map(|f| ("Explain frame rates", f, None)));
+            span_row(ui, width, "Explain session", row, &under);
         }
         match view {
             ExplainView::Pending(_) => {
@@ -2993,67 +3222,75 @@ fn explain_panel(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, lanes:
             ExplainView::Expired(_) => {
                 widgets::named_value(ui, "Explain status", RAW_EXPIRED, false);
             }
-            ExplainView::Answer(r) => {
-                widgets::named_value(
-                    ui,
-                    "Explain status",
-                    &format!(
-                        "Recomputed from the stored data since {} ({} of warm-up)",
-                        when(&p, r.from, dated),
-                        p.duration(r.at.micros_since(r.from) as f64 / 1e6)
-                    ),
-                    false,
-                );
-                let adapters = net_adapters(&app.model);
-                egui::CollapsingHeader::new(format!(
-                    "Classifier trace ({} lines, local time)",
-                    r.lines.len()
-                ))
-                .id_salt("timeline-trace")
-                .default_open(false)
-                .show(ui, |ui| {
-                    // LE-17 (BC-2856): under the lanes the trace takes the page's view height, whatever part of
-                    // the view is left where it starts (egui gave it that part, at least 64 points: about 4 of its
-                    // 58 lines at the bottom of the page); beside them, what the lanes leave in the panel.
-                    let view = (ui.clip_rect().height() - 2.0 * CARD_CHROME).max(EXPLAIN_MIN);
-                    let room = lanes.map_or(view, |h| {
-                        (h - ui.min_rect().height() - CARD_CHROME).clamp(EXPLAIN_MIN, EXPLAIN_MAX)
-                    });
-                    // A whole number of text rows, the lines without spacing between them, so that the box does
-                    // not end in the middle of a line (LUI-60).
-                    let font = egui::TextStyle::Monospace.resolve(ui.style());
-                    let row = ui.ctx().fonts_mut(|f| {
-                        f.layout_no_wrap("0".to_owned(), font, Color32::WHITE)
-                            .size()
-                            .y
-                    });
-                    let height = whole_rows(room, row);
-                    egui::ScrollArea::vertical()
-                        .id_salt("timeline-explain")
-                        .max_height(height)
-                        .min_scrolled_height(height)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            for (i, l) in r.lines.iter().enumerate() {
-                                let text = adapter_names(&trace_local(&safe(&l.0), &p), &adapters);
-                                let shown =
-                                    ui.label(RichText::new(trace_line_text(&text)).monospace());
-                                shown.widget_info(|| {
-                                    let mut info = egui::WidgetInfo::labeled(
-                                        egui::WidgetType::Other,
-                                        true,
-                                        format!("Explain line {}", i + 1),
-                                    );
-                                    info.current_text_value = Some(text.clone());
-                                    info
-                                });
-                            }
-                        });
-                });
-            }
+            ExplainView::Answer(r) => trace_fold(ui, app, &r, (&p, dated), lanes),
         }
     });
+}
+
+/// The fold "How Perfy decided": the warm-up of the recompute, then the classifier's trace in local time; the
+/// header's hover text gives the trace's line count and the start of the recompute.
+fn trace_fold(
+    ui: &mut egui::Ui,
+    app: &App,
+    r: &ExplainReply,
+    (p, dated): (&FormatProfile, bool),
+    lanes: Option<f32>,
+) {
+    let adapters = net_adapters(&app.model);
+    let warm_up = p.duration(r.at.micros_since(r.from) as f64 / 1e6);
+    let fold = egui::CollapsingHeader::new(TRACE_FOLD)
+        .id_salt("timeline-trace")
+        .default_open(false)
+        .show(ui, |ui| {
+            widgets::named_value(
+                ui,
+                "Explain warm-up",
+                &format!("Warm-up: {warm_up} of stored data before this second"),
+                false,
+            );
+            // LE-17 (BC-2856): under the lanes the trace takes the page's view height, whatever part of the view
+            // is left where it starts (egui gave it that part, at least 64 points: about 4 of its 58 lines at the
+            // bottom of the page); beside them, what the lanes leave in the panel.
+            let view = (ui.clip_rect().height() - 2.0 * CARD_CHROME).max(EXPLAIN_MIN);
+            let room = lanes.map_or(view, |h| {
+                (h - ui.min_rect().height() - CARD_CHROME).clamp(EXPLAIN_MIN, EXPLAIN_MAX)
+            });
+            // A whole number of text rows, the lines without spacing between them, so that the box does not end in
+            // the middle of a line (LUI-60).
+            let font = egui::TextStyle::Monospace.resolve(ui.style());
+            let row = ui.ctx().fonts_mut(|f| {
+                f.layout_no_wrap("0".to_owned(), font, Color32::WHITE)
+                    .size()
+                    .y
+            });
+            let height = whole_rows(room, row);
+            egui::ScrollArea::vertical()
+                .id_salt("timeline-explain")
+                .max_height(height)
+                .min_scrolled_height(height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (i, l) in r.lines.iter().enumerate() {
+                        let text = adapter_names(&trace_local(&safe(&l.0), p), &adapters);
+                        let shown = ui.label(RichText::new(trace_line_text(&text)).monospace());
+                        shown.widget_info(|| {
+                            let mut info = egui::WidgetInfo::labeled(
+                                egui::WidgetType::Other,
+                                true,
+                                format!("Explain line {}", i + 1),
+                            );
+                            info.current_text_value = Some(text.clone());
+                            info
+                        });
+                    }
+                });
+        });
+    fold.header_response.on_hover_text(format!(
+        "The classifier's trace: {} lines, times in local time, recomputed from the stored data since {}",
+        r.lines.len(),
+        when(p, r.from, dated)
+    ));
 }
 
 /// The events of the range, and a note for what the reply left out. DEC-139: the runs, episodes and sessions are

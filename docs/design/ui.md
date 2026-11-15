@@ -571,25 +571,49 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   from a segment, per-resource S̃ bars.
 - Details on click (DEC-139, TL-NO-LISTS): the page has no Runs, Episodes or Sessions list under the lanes (the full
   lists are on Sessions & events). A click or Enter on the lanes, or a Left, Right or Shift step, explains the second
-  and the Explain panel (the lanes' text equivalent for AccessKit) shows, in order: "Explain heading" (the second) with
-  the button "Show in Measurements" (N25: Measurements on the 10 minutes around the second, the cursor on it, §3.2),
-  "Explain span" (the run's span and length, then Labelled, Also on and Tags lines), "Explain summary" (Workload,
-  Limited by with confidence, Reason), "Explain episode" and "Explain session" when one covers the second (the
-  episode or session row, end exclusive; the episode of a limited second is its limiter's, none without one, and
-  another second takes the latest episode to start, `timeline::episode_at`, BC-2958), "Explain top processes", the collapsed "Classifier trace (n lines, local
-  time)" (beside the lanes it scrolls in the height they leave; under them its box takes the page's view height,
-  LE-17; a network adapter is named, "Network 0 = Wi-Fi", not by its shortened interface GUID), and the button
-  "Open in Sessions & events" (not in a gap): it opens that page on the covering session, which it opens, else on the run's span ("Bottlenecks
-  selection" in its range row). Notes "N more runs, episodes or sessions are not shown" remain when the reply left
-  some out. Tests: `ui_timeline` `a_click_on_a_segment_explains_its_run_episode_and_session_in_both_themes`,
-  `open_in_sessions_opens_the_session_or_the_span_in_both_themes`,
+  and the Explain panel (the lanes' text equivalent for AccessKit; item 280, EXPLAIN-LAYOUT) shows each fact once,
+  in order:
+  - A header row that wraps when narrow: "Explain heading" (the second), then two small buttons "Measurements"
+    (accessible name "Show in Measurements", N25: Measurements on the 10 minutes around the second, the cursor on
+    it, §3.2) and "Sessions & events" (accessible name "Open in Sessions & events", not in a gap: that page on the
+    covering session, which it opens, else on the run's span, "Bottlenecks selection" in its range row); the full
+    actions are their hover texts.
+  - "Explain workload" ("Workload: Compiling"; "Workload: none" while idle or without a workload, as Now's limiter
+    line), "Explain verdict" ("Limited by: GPU AMD Radeon RX 9070, high confidence (86 %)", "Capped by vsync, ...",
+    "Not limited, ...", "Not limited (idle), ..."; the resources also on in its hover text), "Explain tags" ("Tags:
+    ...", when the run has tags) and "Explain reason" ("Reason: tie broken by priority", only when a limited
+    second's reason is not the highest score).
+  - One "how long" row, a weak name in a label column and its value: the limiter's episode when one covers the
+    second ("GPU episode" and "Explain episode", its span and length; the episode's own confidence, "sustained" (60 s
+    or more), workload and tags, then "Same label:" with the run's span and "Labelled:" in its hover text; the
+    episode of a limited second is its limiter's, none without one, and another second takes the latest episode to
+    start, `timeline::episode_at`, BC-2958), else the run's span under its state's name ("Capped", "Idle", "Not
+    limited", "Limited"; "Explain span"). The programs, "Explain top processes" ("Top processes by GPU use:
+    game.exe 91 %"), stand under the row they come from: the episode's, else the session's.
+  - "Session" ("Explain session": "Gaming, 11:05:00–11:42:59 (38 min 00 s)"; the limiter shares, and its programs
+    when the episode's are listed, in its hover text), "Explain frame rates" under it ("142 fps median, 97 fps 1 %
+    low").
+  - "Explain status" while the answer is pending, failed or expired, and the fold "How Perfy decided" (its line
+    count and the start of the recompute in the header's hover text): "Explain warm-up" ("Warm-up: 5 min 00 s of
+    stored data before this second"), then the classifier's trace in local time (beside the lanes it scrolls in the
+    height they leave; under them its box takes the page's view height, LE-17; a network adapter is named, "Network
+    0 = Wi-Fi", not by its shortened interface GUID).
+
+  Beside the lanes the panel's content is 338 points wide; under them at least about 540. Notes "N more runs,
+  episodes or sessions are not shown" remain when the reply left some out. Tests: `ui_timeline`
+  `a_click_on_a_segment_explains_its_run_episode_and_session_in_both_themes`,
+  `the_rows_keep_the_hidden_fields_in_their_hover_texts`,
+  `idle_and_capped_seconds_give_their_state_and_its_span_in_both_themes`,
+  `the_explain_header_and_rows_fit_beside_and_under_the_lanes_in_both_themes` (layout faults at 1280 and 640
+  points), `open_in_sessions_opens_the_session_or_the_span_in_both_themes`,
   `cursor_keys_step_by_run_and_episode_and_the_panel_follows_in_both_themes`, `many_runs_add_no_rows_to_the_page`.
 - Labelled fields (DEC-128), one wording from `glossary::limit_phrase`, `confidence_phrase` and `with_confidence`: a
   hover or block shows one field per line ("17:50:00–17:50:59 (1 min 00 s)", "Workload: Compiling", "Limited by: CPU
-  (single thread), high confidence (76 %)", "Tags: ..."); a single-line row (the Explain panel's episode and session, the cursor)
+  (single thread), high confidence (76 %)", "Tags: ..."); a single-line row (the cursor)
   joins its fields with " · " ("Compiling · Limited by: CPU (single thread), high confidence (76 %) · 1 min 00 s").
   States read "Not limited", "Not limited (idle)", "Capped by vsync"; the confidence always follows a comma as
-  "high|medium|low confidence (n %)". The Explain summary has the lines Workload, Limited by and Reason. A second
+  "high|medium|low confidence (n %)". The Explain panel has the lines Workload, Limited by and, when it is not the
+  highest score, Reason. A second
   inside a gap shows one line, "Not recorded: no data from the Perfy service (not running, asleep, recording stopped
   or without sensors) · span (length)", in the cursor, the hover and Explain (which then shows nothing else); the wire
   carries no cause, except that a gap reaching into the current stop of recording reads "Not recorded: recording
