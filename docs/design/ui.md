@@ -738,6 +738,13 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   2.5 °C, "70 °C" by 5 °C. Before, a whole mark had none and the others the unit's: the score axis read "1", "0.50"
   and "0" (BC-2957). Tests: `axis::tests::the_marks_of_an_axis_share_the_decimals_of_its_step`; `ui_history_views`
   `the_saturation_scores_read_from_0_to_1_without_a_percent_sign_in_both_themes`.
+- Time marks (UIR-16, item 295, `axis::time_step`): the charts' time axes, Bottlenecks' lanes and the overview of the
+  whole history take one step rule, the first step whose marks stand at least 90 points apart: 1 s to 30 s, 1 min to
+  30 min, 1 h to 12 h, a local day, two days, a week (on Mondays), then the local start of every 1, 2, 3 or 6 months
+  or of every 1, 2, 5 or 10 years (`axis::MONTH_STEPS`, an hour less across a change to daylight time), a month mark
+  read "Oct 2026". Before, a week was the longest step of the charts' axes: on "All" past about four months its marks
+  stood closer than egui_plot labels them (60 points), and the axis had no time label (BC-2967). Tests:
+  `axis::tests::long_spans_are_labelled_by_months_and_years`, `navigator::tests`.
 - Time column (item 293, DEC-214 step 5, `pages/history/column.rs`; BC-601): every chart of the page lays its plot
   out in one column, after a left gutter for the value marks and before a right gutter for the right axis of the
   charts with two units (left empty by the others), so that one time stands at one x on every chart, in view or not,

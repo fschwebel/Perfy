@@ -12166,16 +12166,22 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   its neighbour? The charts' axes are egui_plot's, which leaves out a label whose marks are 60 points apart or less,
   or which is wider than its spacing (egui_plot 0.37.0 `axis.rs`, `add_tick_labels`).
 - **Prevention**: `widgets::spaced_labels` keeps each label within its axis and leaves out a label that would come
-  within `widgets::LABEL_SPACE` (6 points) of the label kept before it, its mark kept; the overview's steps go on
-  past a week to months and years (`navigator::overview_marks`).
+  within `widgets::LABEL_SPACE` (6 points) of the label kept before it, its mark kept; the time steps go on past a
+  week to months and years for the charts' axes, Bottlenecks' lanes and the overview alike (`axis::time_step`,
+  `axis::MONTH_STEPS`).
 - **Regression test**: `perfy`
   `ui::pages::history::navigator::tests::a_year_of_history_is_labelled_by_months_at_least_90_points_apart` (failed
   with the earlier marks: 20.6 points apart), `weeks_of_history_are_labelled_by_days_with_their_month` (failed:
   "Mon 12" without its month), `absurd_spans_and_widths_give_bounded_marks`,
   `ui::widgets::tests::labels_that_would_touch_the_one_before_are_left_out`,
   `ui::lanes::tests::axis_labels_never_overlap` (failed with the earlier rule: the last label over the one before
-  it); `ui_history_chart` `the_overview_of_more_than_a_year_renders_at_any_width_in_both_themes`.
+  it); `ui_history_chart` `the_overview_of_more_than_a_year_renders_at_any_width_in_both_themes`;
+  `ui::pages::history::axis::tests::long_spans_are_labelled_by_months_and_years` (failed with a week as the longest
+  step).
 - **Instances**:
+  - 2026-11-16 (review of item 295): the time axes of the charts: `axis::time_step` ended at a week, so on "All" past
+    about four months the weekly marks stood closer than 60 points and egui_plot labelled none (fixed: the month and
+    year steps moved from the navigator to `axis` and serve every time axis).
   - 2026-11-16 (item 295): fixed: the overview's labels (`navigator::paint_marks`); the time axis of Bottlenecks'
     lanes (`lanes::plot`: a label within 60 points of the plot's end was drawn before its mark and covered the label
     before it when the labels were wider than half their spacing, as `HH:mm:ss` labels at 12 points on marks 90

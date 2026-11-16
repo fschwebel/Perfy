@@ -7,7 +7,7 @@
 //! (8 points unless the plot changes it); the spacers below derive the scale from it.
 
 use crate::ui::format::{FormatProfile, with_unit};
-use crate::ui::tz::{TimeZone, civil};
+use crate::ui::tz::{TimeZone, civil, days_from_civil};
 use egui_plot::{GridInput, GridMark};
 use perfy_model::time::Timestamp;
 use std::ops::RangeInclusive;
@@ -67,22 +67,74 @@ pub(super) fn x_of(t: Timestamp) -> f64 {
     t.micros() as f64 / 1e6
 }
 
-/// The labelled time step for `points_per_second`: the smallest step whose marks are at least
-/// [`TIME_LABEL_GAP`] points apart.
+/// The steps of the time axes past a week (item 295, BC-2967): the months from one mark to the next, counted from
+/// January of year 0 (12 is every January, 24 every January of an even year), with the fewest days between two of
+/// its marks (February of a common year for 1 month, January and February for 2, January to March for 3, January to
+/// June for 6, common years beyond). A month step is given in seconds as its fewest days ([`time_step`]); its marks
+/// are the local starts of its months ([`month_marks`]), read "Oct 2026" ([`month_label`]).
+pub(super) const MONTH_STEPS: [(i64, i64); 8] = [
+    (1, 28),
+    (2, 59),
+    (3, 90),
+    (6, 181),
+    (12, 365),
+    (24, 730),
+    (60, 1_825),
+    (120, 3_652),
+];
+
+/// The longest time step, in seconds: every tenth January.
+const LONGEST_STEP: i64 = 3_652 * DAY;
+
+/// The most month marks of one axis: a bound against a degenerate span (BC-763).
+const MAX_MONTH_MARKS: i64 = 2_000;
+
+/// The names of the months in the labels of month marks, from January.
+pub(super) const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// The months of the month step `step` (seconds, its fewest days, [`MONTH_STEPS`]); `None` for another step.
+pub(super) fn months_of(step: i64) -> Option<i64> {
+    MONTH_STEPS
+        .iter()
+        .find(|(_, days)| days * DAY == step)
+        .map(|(months, _)| *months)
+}
+
+/// The labelled time step for `points_per_second`, in seconds: the smallest of [`TIME_STEPS`] whose marks are at
+/// least [`TIME_LABEL_GAP`] points apart, else the smallest month step ([`MONTH_STEPS`]) whose marks are, an hour
+/// less across a change to daylight time, else the longest. Before, a week was the longest step (item 295): on "All"
+/// past about four months the weekly marks stood closer than egui_plot labels them (60 points), and the charts' time
+/// axes had no label.
 pub fn time_step(points_per_second: f64) -> i64 {
     TIME_STEPS
         .iter()
         .copied()
         .find(|&s| s as f64 * points_per_second >= TIME_LABEL_GAP)
-        .unwrap_or_else(|| TIME_STEPS.last().copied().unwrap_or(7 * DAY))
+        .or_else(|| {
+            MONTH_STEPS
+                .iter()
+                .map(|(_, days)| days * DAY)
+                .find(|&s| (s - HOUR) as f64 * points_per_second >= TIME_LABEL_GAP)
+        })
+        .unwrap_or(LONGEST_STEP)
 }
 
-/// The unlabelled step under `step`: the largest step that divides it and lies between 8 and 55 points.
+/// The unlabelled step under `step`: the largest step that divides it and lies between 8 and 55 points; under a month
+/// step, the months, the Mondays or the local midnights, which no month step divides.
 fn minor_time_step(step: i64, points_per_second: f64) -> Option<i64> {
-    TIME_STEPS.iter().copied().rev().find(|&m| {
-        let gap = m as f64 * points_per_second;
-        m < step && step % m == 0 && (MINOR_MIN..=MINOR_MAX_X).contains(&gap)
-    })
+    let fits = |m: i64| (MINOR_MIN..=MINOR_MAX_X).contains(&(m as f64 * points_per_second));
+    if months_of(step).is_some() {
+        return [28 * DAY, 7 * DAY, DAY]
+            .into_iter()
+            .find(|&m| m < step && fits(m));
+    }
+    TIME_STEPS
+        .iter()
+        .copied()
+        .rev()
+        .find(|&m| m < step && step % m == 0 && fits(m))
 }
 
 /// The UTC offset at `utc_s`, in seconds.
@@ -101,9 +153,9 @@ pub(super) fn utc_of_local(zone: &TimeZone, local_s: i64) -> i64 {
 const MAX_TIME_S: f64 = 4e12;
 
 /// The instants between `from` and `to` (seconds since 1970) where the local time is a multiple of `step`: whole
-/// minutes, hours, local midnights; steps of 7 days fall on Mondays. Steps of an hour or less are taken in UTC
-/// when the zone's offsets are multiples of them, so both copies of the hour that repeats at the end of daylight
-/// time are marked.
+/// minutes, hours, local midnights; steps of 7 days fall on Mondays, month steps on the local starts of their months
+/// ([`month_marks`]). Steps of an hour or less are taken in UTC when the zone's offsets are multiples of them, so both
+/// copies of the hour that repeats at the end of daylight time are marked.
 pub fn time_marks_at(zone: &TimeZone, from: f64, to: f64, step: i64) -> Vec<i64> {
     // BC-763: bounds beyond about 125 000 years are not times; the marks of them could overflow.
     if !(from.is_finite() && to.is_finite())
@@ -112,6 +164,9 @@ pub fn time_marks_at(zone: &TimeZone, from: f64, to: f64, step: i64) -> Vec<i64>
         || from.abs().max(to.abs()) > MAX_TIME_S
     {
         return Vec::new();
+    }
+    if let Some(months) = months_of(step) {
+        return month_marks(zone, (from, to), months);
     }
     let (from_s, to_s) = (from.floor() as i64, to.ceil() as i64);
     // At most a few thousand marks: a bound against a degenerate scale.
@@ -141,6 +196,45 @@ pub fn time_marks_at(zone: &TimeZone, from: f64, to: f64, step: i64) -> Vec<i64>
     marks.sort_unstable();
     marks.dedup();
     marks
+}
+
+/// The instants, in seconds since 1970, between `a` and `b` where a local month starts whose number since January of
+/// year 0 is a multiple of `months`: at most [`MAX_MONTH_MARKS`] of them, and none over bounds that are not times
+/// (BC-763; within [`MAX_TIME_S`] the arithmetic below stays far from the ends of `i64`).
+pub(super) fn month_marks(zone: &TimeZone, (a, b): (f64, f64), months: i64) -> Vec<i64> {
+    if !(a.is_finite() && b.is_finite())
+        || b < a
+        || months <= 0
+        || a.abs().max(b.abs()) > MAX_TIME_S
+    {
+        return Vec::new();
+    }
+    let start = civil(zone.to_local_us((a.floor() as i64).saturating_mul(1_000_000)));
+    let first = (start.year * 12 + start.month - 1).div_euclid(months) * months;
+    (0..MAX_MONTH_MARKS)
+        .map(|k| first + k * months)
+        .map(|m| {
+            let local_s = days_from_civil(m.div_euclid(12), m.rem_euclid(12) + 1, 1) * DAY;
+            utc_of_local(zone, local_s)
+        })
+        .take_while(|&t| t as f64 <= b)
+        .filter(|&t| t as f64 >= a)
+        .collect()
+}
+
+/// The name of month `month` (1 is January); empty outside 1 to 12.
+pub(super) fn month_name(month: i64) -> &'static str {
+    usize::try_from(month.saturating_sub(1))
+        .ok()
+        .and_then(|i| MONTHS.get(i))
+        .copied()
+        .unwrap_or("")
+}
+
+/// The label of a month mark at `us` (µs since 1970): "Oct 2026".
+pub(super) fn month_label(profile: &FormatProfile, us: i64) -> String {
+    let local = civil(profile.zone.to_local_us(us));
+    format!("{} {}", month_name(local.month), local.year)
 }
 
 /// The time grid of a plot spanning `from` to `to` seconds at `points_per_second`: labelled marks at least 90
@@ -189,9 +283,10 @@ pub fn time_spacer(zone: TimeZone) -> impl Fn(GridInput) -> Vec<GridMark> {
     }
 }
 
-/// The text of a time mark: "Sun 04" at a local midnight, `HH:mm` on whole minutes of steps of a minute or more,
-/// `HH:mm:ss` otherwise (in the profile's time pattern). A mark of another spacer than [`time_spacer`] (its step
-/// is not one of [`TIME_STEPS`]) on a range longer than a day (`long`) keeps its date.
+/// The text of a time mark: "Oct 2026" for a mark of a month step ([`MONTH_STEPS`]), "Sun 04" at a local midnight,
+/// `HH:mm` on whole minutes of steps of a minute or more, `HH:mm:ss` otherwise (in the profile's time pattern). A mark
+/// of another spacer than [`time_spacer`] (its step is not one of [`TIME_STEPS`]) on a range longer than a day
+/// (`long`) keeps its date.
 pub fn time_label(
     profile: &FormatProfile,
     minutes: &FormatProfile,
@@ -200,7 +295,11 @@ pub fn time_label(
 ) -> String {
     let t = Timestamp::from_micros((mark.value * 1e6).round() as i64);
     let step = mark.step_size.round() as i64;
-    let own = TIME_STEPS.contains(&step) && (mark.step_size - step as f64).abs() < 1e-6;
+    let whole = (mark.step_size - step as f64).abs() < 1e-6;
+    if whole && months_of(step).is_some() {
+        return month_label(profile, t.micros());
+    }
+    let own = TIME_STEPS.contains(&step) && whole;
     let local = civil(profile.zone.to_local_us(t.micros()));
     if local.hour == 0 && local.minute == 0 && local.second == 0 {
         let days = profile
@@ -603,6 +702,40 @@ mod tests {
         }
     }
 
+    /// Item 295 (BC-2967): past a week the time axes go on to months and years, so that "All" (366 days) and the spans
+    /// whose weeks stand closer than 90 points keep labelled marks at least 90 points apart (an hour less across a
+    /// change to daylight time), on the local starts of months and read "Oct 2026"; at 640, 1 000 and 2 000 points.
+    /// Before, a week was the longest step: past about four months its marks stood closer than egui_plot labels them
+    /// (60 points), and the axis had no time label.
+    #[test]
+    fn long_spans_are_labelled_by_months_and_years() {
+        let from = utc(2025, 11, 16, 9, 0);
+        for days in [200.0, 366.0, 731.0, 3_653.0, 14_610.0] {
+            let span = days * 86_400.0;
+            for width in [640.0, 1000.0, 2000.0] {
+                let pps = width / span;
+                let step = time_step(pps);
+                assert!(months_of(step).is_some(), "{days} d in {width}: {step}");
+                let format = x_formatter(profile(), true);
+                let marks: Vec<GridMark> = time_grid(&berlin(), from, from + span, pps)
+                    .into_iter()
+                    .filter(|m| m.step_size as i64 == step)
+                    .collect();
+                assert!(marks.len() >= 2, "{days} d in {width}: {marks:?}");
+                for pair in marks.windows(2) {
+                    let gap = (pair[1].value - pair[0].value + 3600.0) * pps;
+                    assert!(gap >= TIME_LABEL_GAP, "{days} d in {width}: {gap}");
+                }
+                for m in marks {
+                    let label = format(m, &(from..=from + span));
+                    let local = civil(berlin().to_local_us(m.value as i64 * 1_000_000));
+                    assert_eq!((local.day, local.hour, local.minute), (1, 0, 0), "{label}");
+                    assert_eq!(label, format!("{} {}", month_name(local.month), local.year));
+                }
+            }
+        }
+    }
+
     /// BC-260: 11:45 to 12:00 in 1340 points has a 12:00 mark on the right edge; its label would be cut in half.
     #[test]
     fn a_mark_at_an_end_of_the_plot_carries_no_label() {
@@ -736,7 +869,7 @@ mod tests {
         let bounds = [-1e300, -9.3e18, -1.0, 0.0, 1.8e9, 9.3e18, 1e300, f64::MAX];
         for from in bounds {
             for to in bounds {
-                for step in [1, 60, HOUR, DAY, 7 * DAY, 30 * DAY] {
+                for step in [1, 60, HOUR, DAY, 7 * DAY, 30 * DAY, 28 * DAY, LONGEST_STEP] {
                     let marks = time_marks_at(&zone, from, to, step);
                     assert!(marks.len() <= 10_001, "{from}..{to} by {step}");
                 }

@@ -29,7 +29,7 @@
 //! cannot serve: over weeks it comes from hour rollups, whose gaps are whole empty hours, so a sleep of minutes is not
 //! in it.
 
-use super::axis::{TIME_LABEL_GAP, time_marks_at, time_step, time_ticks, utc_of_local};
+use super::axis::{month_name, months_of, time_marks_at, time_step, time_ticks};
 use super::query::FIT_PX;
 use super::{HistoryData, HistoryState, ViewChange, gaps};
 use crate::ui::app::App;
@@ -37,7 +37,7 @@ use crate::ui::cpu_view::{CpuEntity, Topology, parse_entity, weighted_mean};
 use crate::ui::format::FormatProfile;
 use crate::ui::model::Domain;
 use crate::ui::source::{ColumnMeans, Command, SourceError};
-use crate::ui::tz::{TimeZone, civil, days_from_civil};
+use crate::ui::tz::civil;
 use crate::ui::widgets;
 use eframe::egui;
 use perfy_model::identity::SeriesId;
@@ -87,35 +87,6 @@ const MIN_DAY_GAP: f32 = 4.0;
 /// Seconds in a day and in a week.
 const DAY_S: i64 = 86_400;
 const WEEK_S: i64 = 7 * DAY_S;
-
-/// The longest step of [`MONTH_STEPS`], taken when no step keeps its marks [`TIME_LABEL_GAP`] points apart.
-const DECADE: (i64, i64) = (120, 3_652);
-
-/// The steps of the overview's labelled marks past a week (item 295, BC-2967): the months from one mark to the next,
-/// counted from January of year 0 (12 is every January, 24 every January of an even year), with the fewest days
-/// between two of its marks (February of a common year for 1 month, January and February for 2, January to March
-/// for 3, January to June for 6, common years beyond).
-const MONTH_STEPS: [(i64, i64); 8] = [
-    (1, 28),
-    (2, 59),
-    (3, 90),
-    (6, 181),
-    (12, 365),
-    (24, 730),
-    (60, 1_825),
-    DECADE,
-];
-
-/// The most month marks of one overview: a bound against a degenerate span (BC-763).
-const MAX_MONTH_MARKS: i64 = 2_000;
-
-/// The largest magnitude of a bound treated as a time, in seconds (about 125 000 years, as `axis` takes it).
-const MAX_TIME_S: f64 = 4e12;
-
-/// The names of the months in the overview's labels, from January.
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
 
 /// One query of the navigator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -804,14 +775,13 @@ struct Marks {
     unlabelled: Vec<i64>,
 }
 
-/// The overview's time marks over `(lo, hi)` on a track `width` points wide (item 295, BC-2967). While two marks a
-/// week apart are at least [`TIME_LABEL_GAP`] points apart, the labelled marks are those of the charts' axes
-/// ([`time_ticks`]: hours, local days, every second day, weeks on Mondays), a local midnight read with its month
-/// ("Mon 05 Oct"); past that, the local start of every 1, 2, 3 or 6 months or of every 1, 2, 5 or 10 years
-/// ([`MONTH_STEPS`]), the first step whose marks stay [`TIME_LABEL_GAP`] points apart, read "Oct 2026". The
-/// unlabelled marks are the local midnights, or else the Mondays, between the labelled ones while they are at least
-/// [`MIN_DAY_GAP`] points apart. Before, a week was the longest step and a midnight read "Mon 05": a year of history
-/// on a 1 078-point track had a labelled mark every 20.6 points, and no label named its month.
+/// The overview's time marks over `(lo, hi)` on a track `width` points wide (item 295, BC-2967): the labelled marks
+/// of the charts' time axes ([`time_ticks`]: hours, local days, every second day, weeks on Mondays, then the local
+/// start of every 1, 2, 3 or 6 months or of every 1, 2, 5 or 10 years, the first step whose marks stand at least
+/// 90 points apart), a local midnight read with its month ("Mon 05 Oct") and a month mark as the axes read it
+/// ("Oct 2026"). The unlabelled marks are the local midnights, or else the Mondays, between the labelled ones while
+/// they are at least [`MIN_DAY_GAP`] points apart. Before, a week was the longest step and a midnight read "Mon 05":
+/// a year of history on a 1 078-point track had a labelled mark every 20.6 points, and no label named its month.
 fn overview_marks(profile: &FormatProfile, (lo, hi): (Timestamp, Timestamp), width: f32) -> Marks {
     let (a, b) = (lo.micros() as f64 / 1e6, hi.micros() as f64 / 1e6);
     if !(b > a && width > 0.0 && width.is_finite()) {
@@ -819,31 +789,15 @@ fn overview_marks(profile: &FormatProfile, (lo, hi): (Timestamp, Timestamp), wid
     }
     let pps = f64::from(width) / (b - a);
     let apart = |seconds: i64| seconds as f64 * pps;
-    let (labelled, step) = if apart(WEEK_S) >= TIME_LABEL_GAP {
-        let labelled = time_ticks(profile, (lo, hi), width)
-            .into_iter()
-            .map(|(us, label)| match month_of_midnight(profile, us) {
-                Some(month) => (us, format!("{label} {month}")),
-                None => (us, label),
-            })
-            .collect();
-        (labelled, time_step(pps))
-    } else {
-        // The marks of a step are its days apart, an hour less across a change to daylight time.
-        let (months, days) = MONTH_STEPS
-            .iter()
-            .copied()
-            .find(|&(_, days)| apart(days * DAY_S - 3_600) >= TIME_LABEL_GAP)
-            .unwrap_or(DECADE);
-        let labelled = month_marks(&profile.zone, (a, b), months)
-            .into_iter()
-            .map(|t| {
-                let us = t.saturating_mul(1_000_000);
-                (us, month_label(profile, us))
-            })
-            .collect();
-        (labelled, days * DAY_S)
-    };
+    let step = time_step(pps);
+    let monthly = months_of(step).is_some();
+    let labelled = time_ticks(profile, (lo, hi), width)
+        .into_iter()
+        .map(|(us, label)| match month_of_midnight(profile, us) {
+            Some(month) if !monthly => (us, format!("{label} {month}")),
+            _ => (us, label),
+        })
+        .collect();
     let unlabelled = [DAY_S, WEEK_S]
         .into_iter()
         .find(|&s| s < step && apart(s) >= f64::from(MIN_DAY_GAP))
@@ -864,45 +818,6 @@ fn overview_marks(profile: &FormatProfile, (lo, hi): (Timestamp, Timestamp), wid
 fn month_of_midnight(profile: &FormatProfile, us: i64) -> Option<&'static str> {
     let local = civil(profile.zone.to_local_us(us));
     ((local.hour, local.minute, local.second) == (0, 0, 0)).then(|| month_name(local.month))
-}
-
-/// The name of month `month` (1 is January); empty outside 1 to 12.
-fn month_name(month: i64) -> &'static str {
-    usize::try_from(month.saturating_sub(1))
-        .ok()
-        .and_then(|i| MONTHS.get(i))
-        .copied()
-        .unwrap_or("")
-}
-
-/// The label of a month mark at `us`: "Oct 2026".
-fn month_label(profile: &FormatProfile, us: i64) -> String {
-    let local = civil(profile.zone.to_local_us(us));
-    format!("{} {}", month_name(local.month), local.year)
-}
-
-/// The instants, in seconds since 1970, between `a` and `b` where a local month starts whose number since January of
-/// year 0 is a multiple of `months`: at most [`MAX_MONTH_MARKS`] of them, and none over bounds that are not times
-/// (BC-763; within [`MAX_TIME_S`] the arithmetic below stays far from the ends of `i64`).
-fn month_marks(zone: &TimeZone, (a, b): (f64, f64), months: i64) -> Vec<i64> {
-    if !(a.is_finite() && b.is_finite())
-        || b < a
-        || months <= 0
-        || a.abs().max(b.abs()) > MAX_TIME_S
-    {
-        return Vec::new();
-    }
-    let start = civil(zone.to_local_us((a.floor() as i64).saturating_mul(1_000_000)));
-    let first = (start.year * 12 + start.month - 1).div_euclid(months) * months;
-    (0..MAX_MONTH_MARKS)
-        .map(|k| first + k * months)
-        .map(|m| {
-            let local_s = days_from_civil(m.div_euclid(12), m.rem_euclid(12) + 1, 1) * DAY_S;
-            utc_of_local(zone, local_s)
-        })
-        .take_while(|&t| t as f64 <= b)
-        .filter(|&t| t as f64 >= a)
-        .collect()
 }
 
 /// Paints the overview's time marks over `(lo, hi)` ([`overview_marks`]): a faint line through the bars and a short
@@ -1001,7 +916,9 @@ fn paint_brush(ui: &egui::Ui, (bars, track): (egui::Rect, egui::Rect), (a, b): (
 
 #[cfg(test)]
 mod tests {
+    use super::super::axis::{MONTHS, TIME_LABEL_GAP};
     use super::*;
+    use crate::ui::tz::days_from_civil;
 
     fn t(s: i64) -> Timestamp {
         Timestamp::from_micros((1_790_000_000 + s) * 1_000_000)
