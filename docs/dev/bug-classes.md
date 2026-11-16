@@ -1198,7 +1198,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `query::tests::block_and_day_starts_saturate_at_the_oldest_representable_time`,
   `relabel::tests::stored_counts_near_the_limit_neither_overflow_nor_inflate_the_counts`,
   `format_stats::tests::stored_valid_counts_are_bounded_by_the_chunk`; `perfy-collector`
-  `relabel::tests::the_inputs_line_takes_counts_at_the_limit` (default tier).
+  `relabel::tests::the_inputs_line_takes_counts_at_the_limit`; `perfy`
+  `ui::pages::history::navigator::tests::a_column_past_the_fitting_pass_is_not_its_data` (default tier).
 - **Instances**:
   - SG2-B1-F01 2026-10-04: store `rollup::day_start`, `seal::block_start`, `query_series`, `query_tier` and
     collector `ipc::handlers::check_query`, `ipc::pool` (range refused with `BadRequest`/`QueryError::Range`).
@@ -1208,6 +1209,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     panicked both decoders; `instance < 1` is refused first (mutation campaigns with extreme varints: SG4-F14).
   - N3R-F11 2026-10-16: count columns summed with `+=` panicked `relabel::version_counts`, `relabel::inputs_line`
     and `format_stats::Cost::add` on blocks near `i64::MAX`; counts are capped and sums saturate.
+  - 2026-11-16 (item 295): the window's `history::navigator::narrowed` computed `round.px - lo` (u16) on the first
+    column index of a fitting answer; an index past the pass's columns panicked (nothing in the window checks
+    column indices against the query: `sane::series` fixes gap times only). Columns past the pass are now left
+    out. Searched: arithmetic on column indices and query widths in `crates/perfy/src/ui`
+    (`rg -n "\.index *[-+*]|[-+*] *[a-z_.]*\.index\b|\bpx *-[^>]|\.px *[-+*]" crates/perfy/src/ui`, and every
+    `i128::from(...index)`): `query::narrow_to_data` and the navigator's `paint_bars` compute in `i128`, the means
+    query split in `source/mod.rs` subtracts under its loop bound, `source::trace` takes widths it checked first,
+    the other hits are tests; not affected.
 
 ### BC-67 Shutdown path waiting on peer-paced work
 

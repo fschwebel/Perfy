@@ -222,13 +222,14 @@ impl HistoryState {
 }
 
 /// The next query after a fitting pass: from the first column with data to the pass's end, fitting again while
-/// that span covers less than a quarter of the columns; the whole pass when it found no data.
+/// that span covers less than a quarter of the columns; the whole pass when it found no data. A column past the
+/// pass's columns is not its data (AGENTS.md section 15, BC-66: the answer comes from the pipe).
 fn narrowed(data: &HistoryData, round: NavRound) -> NavRound {
     let first = data
         .envelopes
         .values()
-        .filter_map(|e| e.columns.first())
-        .map(|c| c.index)
+        .flat_map(|e| e.columns.iter().map(|c| c.index))
+        .filter(|&index| index < round.px)
         .min();
     let Some(lo) = first else {
         return on_grid(round.from, round.to);
@@ -893,18 +894,18 @@ mod tests {
         assert!(a.is_nan() && b.is_nan(), "left as it is");
     }
 
-    /// A fitting pass narrows to the first column with data and fits again while that is under a quarter of the
-    /// columns; a pass without data ends the fitting.
-    #[test]
-    fn a_fitting_pass_narrows_to_the_first_data() {
+    /// A fitting pass of 8 192 columns from `t(0)`.
+    const FIT_ROUND: NavRound = NavRound {
+        from: Timestamp::from_micros(1_790_000_000 * 1_000_000),
+        to: Timestamp::from_micros((1_790_000_000 + 8192) * 1_000_000),
+        px: 8192,
+        fitting: true,
+    };
+
+    /// The answer of `round` with one series whose columns are `indexes`.
+    fn fit_answer(round: NavRound, indexes: &[u16]) -> HistoryData {
         use perfy_wire::ui::{Column, SeriesEnvelope, Tier};
-        let round = NavRound {
-            from: t(0),
-            to: t(8192),
-            px: 8192,
-            fitting: true,
-        };
-        let data = |first: Option<u16>| HistoryData {
+        HistoryData {
             request: 1,
             from: round.from,
             to: round.to,
@@ -914,28 +915,52 @@ mod tests {
                 SeriesId(1),
                 SeriesEnvelope {
                     id: SeriesId(1),
-                    columns: first
-                        .map(|index| Column {
+                    columns: indexes
+                        .iter()
+                        .map(|&index| Column {
                             index,
                             first: 0.5,
                             min: 0.5,
                             max: 0.5,
                             last: 0.5,
                         })
-                        .into_iter()
                         .collect(),
                     gaps: Vec::new(),
                 },
             )]
             .into_iter()
             .collect(),
-        };
-        let late = narrowed(&data(Some(8000)), round);
+        }
+    }
+
+    /// A fitting pass narrows to the first column with data and fits again while that is under a quarter of the
+    /// columns; a pass without data ends the fitting.
+    #[test]
+    fn a_fitting_pass_narrows_to_the_first_data() {
+        let round = FIT_ROUND;
+        let late = narrowed(&fit_answer(round, &[8000]), round);
         assert_eq!((late.from, late.to, late.fitting), (t(8000), t(8192), true));
-        let early = narrowed(&data(Some(100)), round);
+        let early = narrowed(&fit_answer(round, &[100]), round);
         assert_eq!(early, on_grid(t(100), t(8192)));
-        let none = narrowed(&data(None), round);
+        let none = narrowed(&fit_answer(round, &[]), round);
         assert_eq!(none, on_grid(t(0), t(8192)));
+    }
+
+    /// AGENTS.md section 15 (BC-66): the answer comes from the pipe, and a column of it past the pass's columns is
+    /// not data of the pass. Alone (column `px + 5`, or the last index), it ends the fitting as an answer without
+    /// data does; beside a column of the pass, the pass narrows to that one. Before item 295, `round.px - lo`
+    /// panicked on it (overflow checks are on in release builds); item 295's saturating subtraction asked a fitting
+    /// pass that started after its end.
+    #[test]
+    fn a_column_past_the_fitting_pass_is_not_its_data() {
+        let round = FIT_ROUND;
+        let whole = on_grid(t(0), t(8192));
+        assert_eq!(narrowed(&fit_answer(round, &[8192 + 5]), round), whole);
+        assert_eq!(narrowed(&fit_answer(round, &[u16::MAX]), round), whole);
+        assert_eq!(
+            narrowed(&fit_answer(round, &[100, 8192 + 5]), round),
+            on_grid(t(100), t(8192))
+        );
     }
 
     /// Item 238 (BC-1801): the navigator's columns are a whole step of the store's tiers, counted from the epoch,
