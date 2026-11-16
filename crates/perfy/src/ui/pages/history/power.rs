@@ -32,6 +32,7 @@ use perfy_model::time::Timestamp;
 use perfy_model::units::{Resolution, Unit};
 use perfy_wire::ui::{Column, Gap, GapReason, SeriesData, SeriesEnvelope};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// The chart's title.
 pub const TITLE: &str = "Estimated wall power (whole PC)";
@@ -106,6 +107,9 @@ pub struct PowerView {
     /// The page's refresh count when the chart last asked: "Refresh" (and F5) asks it again on an unchanged range, as
     /// it queries the series charts again (BC-221).
     refreshed: u64,
+    /// The estimate of the latest answer and what it was derived from, derived again only when one of them changes
+    /// (BC-175: derived at every frame, a year of hourly columns took 9 ms per frame in a release build).
+    derived: Option<(Basis, Arc<Derived>)>,
     /// The plot's data and what it was derived from.
     drawn: Option<Drawn>,
     /// A power chart is to be added at the end once the charts are set ([`HistoryState::want_power_chart`]).
@@ -123,6 +127,17 @@ impl PowerView {
         }
         ours
     }
+}
+
+/// What an estimate was derived from ([`PowerView::derived`]): the answer, counted by the chart's replies, the range,
+/// the power supply, the inputs and the format of its days.
+#[derive(Debug, Clone, PartialEq)]
+struct Basis {
+    replies: u64,
+    range: (Timestamp, Timestamp),
+    psu: Psu,
+    sources: Sources,
+    profile: FormatProfile,
 }
 
 /// The plot's data of one answer and power supply ([`plot_data`]); its request id is new for each, so that the plot
@@ -260,8 +275,8 @@ enum Got {
     Loading,
     /// The query failed.
     Failed(SourceError),
-    /// The estimate of the range; the page's power view holds the plot's data.
-    Ready(Box<Derived>),
+    /// The estimate of the range, kept by the page's power view, which holds the plot's data too.
+    Ready(Arc<Derived>),
 }
 
 /// The columns the chart asks `range` in: the base grid of the range ([`Grid::of`], at most [`MAX_COLUMNS`]) and the
@@ -276,8 +291,9 @@ fn grids(range: (Timestamp, Timestamp), asked: &power::Asked) -> (Grid, Grid) {
 
 /// Asks the store for the estimate's inputs over the columns of `range` ([`grids`]) when they or the inputs changed,
 /// or "Refresh" was used since the last request (BC-221), and derives the estimate of `range` from the latest answer
-/// with `psu`. A new answer or another power supply derives the plot's data again ([`plot_data`]); a new answer to the
-/// fitting round of "All" narrows a page of power charts only (`HistoryState::narrow_to_power`).
+/// with `psu`, again only when the answer, the range, the supply, the inputs or the format changed (BC-175). A new
+/// answer or another power supply derives the plot's data again ([`plot_data`]); a new answer to the fitting round of
+/// "All" narrows a page of power charts only (`HistoryState::narrow_to_power`).
 fn ask(app: &mut App, range: (Timestamp, Timestamp), psu: &Psu, s: &Sources) -> Got {
     if s.cpu.is_empty() {
         return Got::NoCpu(power::missing_text(Missing::NoValue(Input::Cpu), s));
@@ -300,7 +316,13 @@ fn ask(app: &mut App, range: (Timestamp, Timestamp), psu: &Psu, s: &Sources) -> 
         .as_ref()
         .is_none_or(|d| d.replies != view.replies || d.psu != *psu);
     let fresh = stale.then(|| app.request_id());
-    let profile = app.profile.clone();
+    let basis = Basis {
+        replies: app.history.power.replies,
+        range,
+        psu: *psu,
+        sources: s.clone(),
+        profile: app.profile.clone(),
+    };
     let view = &mut app.history.power;
     let Some(((answered, _), answer)) = view.asked.answer() else {
         return Got::Loading;
@@ -309,7 +331,15 @@ fn ask(app: &mut App, range: (Timestamp, Timestamp), psu: &Psu, s: &Sources) -> 
     match answer {
         Err(e) => Got::Failed(e.clone()),
         Ok((data, means)) => {
-            let d = power::derive(psu, s, &answered, range, data, means, &profile);
+            let d = match view.derived.as_ref().filter(|(b, _)| *b == basis) {
+                Some((_, kept)) => Arc::clone(kept),
+                None => {
+                    let d = power::derive(psu, s, &answered, range, data, means, &basis.profile);
+                    let d = Arc::new(d);
+                    view.derived = Some((basis, Arc::clone(&d)));
+                    d
+                }
+            };
             if let Some(request) = fresh {
                 view.drawn = Some(Drawn {
                     replies: view.replies,
@@ -318,7 +348,7 @@ fn ask(app: &mut App, range: (Timestamp, Timestamp), psu: &Psu, s: &Sources) -> 
                 });
                 app.history.narrow_to_power(&answered, &d);
             }
-            Got::Ready(Box::new(d))
+            Got::Ready(d)
         }
     }
 }
@@ -1081,6 +1111,76 @@ mod tests {
             ),
             unchanged
         );
+    }
+
+    /// An app over the committed trace with the vendor-source fixture and the inventory of its two GPUs (the
+    /// integrated one, which has no board power, is no card of the estimate), connected, with its clock at the
+    /// trace's last tick, and the trace's span.
+    fn connected() -> (App, (Timestamp, Timestamp)) {
+        const TRACE: &[u8] =
+            include_bytes!("../../../../../../tests/fixtures/traces/e2e-native-20261004.ptrace");
+        let trace = perfy_replay::trace::Trace::read(TRACE).expect("the trace reads");
+        let trace = crate::ui::fixture::overlay(trace).expect("the fixture overlays the trace");
+        let first = trace.frames.first().expect("frames").tick;
+        let end = trace.frames.last().expect("frames").tick;
+        let items = [
+            ("gpu.0.device", "1002:13c0"),
+            ("gpu.0.kind", "integrated"),
+            ("gpu.1.device", "1002:7550"),
+            ("gpu.1.kind", "discrete"),
+        ]
+        .map(|(key, value)| perfy_wire::ui::InventoryItem {
+            key: perfy_wire::ui::InventoryKey::new(key).expect("a key"),
+            value: value.to_owned(),
+        });
+        let inventory = perfy_wire::ui::InventorySnapshot {
+            taken_at: Timestamp::from_micros(0),
+            items: items.to_vec(),
+        };
+        let feed = crate::ui::source::session::InlineFeed::new(
+            crate::ui::source::trace::TraceSource::new(trace).with_inventory(inventory),
+        );
+        let mut app = App::new(crate::ui::app::AppConfig {
+            feed: Box::new(feed),
+            clock: Arc::new(perfy_model::time::ManualClock::new(end)),
+            zone: crate::ui::tz::TimeZone::by_windows_name("W. Europe Standard Time"),
+            prefs_store: None,
+            prefs: crate::ui::prefs::Prefs::default(),
+            local: Box::new(crate::ui::local::FixedLocal::default()),
+            endpoint: None,
+            reconnector: None,
+        });
+        app.poll();
+        assert!(app.model.is_connected());
+        (app, (first, end))
+    }
+
+    /// BC-175: the estimate of an answer is derived once while the answer, the range, the supply, the inputs and the
+    /// format stay, not at every frame (a year of hourly columns took 9 ms per frame in a release build), and again
+    /// over another range.
+    #[test]
+    fn the_estimate_is_kept_until_its_answer_or_range_changes() {
+        let (mut app, range) = connected();
+        let s = power::sources(&app.model);
+        let titanium =
+            perfy_model::power::Certification::Plus80(perfy_model::power::Tier::Titanium);
+        let psu = Psu::new(titanium, 1000.0).expect("a supply");
+        let ready = |app: &mut App, range| match ask(app, range, &psu, &s) {
+            Got::Ready(d) => d,
+            _ => panic!("no estimate"),
+        };
+        assert!(matches!(ask(&mut app, range, &psu, &s), Got::Loading));
+        app.poll();
+        let first = ready(&mut app, range);
+        assert!(!first.points.is_empty());
+        assert!(Arc::ptr_eq(&first, &ready(&mut app, range)), "kept");
+        let shorter = (
+            range.0,
+            range.1.checked_add_micros(-30_000_000).expect("in range"),
+        );
+        let other = ready(&mut app, shorter);
+        assert!(!Arc::ptr_eq(&first, &other), "another range");
+        assert!(Arc::ptr_eq(&other, &ready(&mut app, shorter)), "kept");
     }
 
     /// The series the plot draws the estimate as is no catalogue series and is in watts.

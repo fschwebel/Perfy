@@ -589,7 +589,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   answer from a tier coarser than the columns (the minute or hour rollups of a range past the raw retention) is not
   used: the range is asked again in columns at least one bucket wide (N6 F3, `power::Asked::floor_us`; one more
   round trip, for old ranges only). It derives each column's wall power from the column means in the window, and
-  the energy of the range and of each local day from them. Each column counts its width less the gaps of the power
+  the energy of the range and of each local day from them, once for each answer, range, power supply and set of
+  inputs, not at every frame (BC-175, `PowerView::derived`). Each column counts its width less the gaps of the power
   inputs it used (merged): the CPU
   series that gave its value (PPT, else the package power) and the cards, never a fallback it did not use (N6 F2);
   a column without a CPU value counts the time every CPU series has data. A sleep adds nothing; a column at the

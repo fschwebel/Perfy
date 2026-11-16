@@ -2577,6 +2577,17 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     (measured with a temporary test timing 300 passes over the page's charts, before and after).
   - Checked: the other readers of the CPU facts read them once per frame where a page needs them (Now's CPU card,
     its lines of absent sources, the power estimate's sources) or once per catalogue (`Model::mark_vcache`).
+  - Item 294 2026-11-16: Measurements' estimated wall power chart derived its estimate (`power::derive`) at every
+    frame: 9.35 ms per frame over 8 784 hourly columns (a year, "All") and 1.05 ms over 1 024 columns, measured in a
+    release build. Fixed: the estimate is kept with what it was derived from, the answer, the range, the supply, the
+    inputs and the format (`PowerView::derived`; unit test
+    `ui::pages::history::power::tests::the_estimate_is_kept_until_its_answer_or_range_changes`, which fails when
+    the estimate is derived at each call). A range that follows live data still derives at every frame, its end
+    moving with the clock (at most 720 columns of 120 s for 24 h).
+  - Open, found by the same search: Now's Power (estimated) tile derives today's energy (`power::today_energy`, up
+    to 720 columns of 120 s) at every frame Now is drawn, and Sessions' energy line (`sessions::energy_line`, up to
+    1 024 columns) at every frame a session's detail is drawn: up to about 1 ms per frame each, from the same
+    measurement.
 
 ### BC-176 Empty label node exposed to AccessKit
 
