@@ -1269,8 +1269,7 @@ fn the_status_line_keeps_its_shape_across_data_sets_in_both_themes() {
         let before = status_shape(&h);
         assert_eq!(before.len(), STATUS.len(), "{before:?}");
         let quiet = value_of(&h, GAPS_NAME);
-        // On the page, nothing but the status line between the View row and the chart's header (the Power
-        // (estimated) section aside, which stands there until it becomes a chart, DEC-214).
+        // On the page, nothing but the status line between the View row and the chart's header.
         let range = h.get_by_label("Measurements range").rect();
         let view = h
             .get_by_role_and_label(egui::accesskit::Role::RadioGroup, "View")
@@ -1284,9 +1283,8 @@ fn the_status_line_keeps_its_shape_across_data_sets_in_both_themes() {
                 (r.left() >= range.left()
                     && r.top() > view.bottom()
                     && r.bottom() < header.top()
-                    && !STATUS.contains(&label.as_str())
-                    && label != perfy::ui::pages::history::POWER_TITLE)
-                    .then_some(label)
+                    && !STATUS.contains(&label.as_str()))
+                .then_some(label)
             })
             .collect();
         assert!(between.is_empty(), "{between:?}");
