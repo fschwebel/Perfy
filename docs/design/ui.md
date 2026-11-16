@@ -548,6 +548,24 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   have no axis to tell apart, so a key would only repeat the marks and take a line of height. Tests: `chart`
   `the_axis_keys_stand_over_their_axes`, `a_two_unit_chart_keys_its_axes_with_no_data_and_absurd_values`,
   `ui_history` `a_two_unit_chart_keys_its_axes_in_both_themes_and_the_narrowest_window`.
+- Time column (item 293, DEC-214 step 5, `pages/history/column.rs`; BC-601): every chart of the page lays its plot
+  out in one column, after a left gutter for the value marks and before a right gutter for the right axis of the
+  charts with two units (left empty by the others), so that one time stands at one x on every chart, in view or not,
+  and the plots keep their place when the page scrolls. The gutters come from the marks every chart's axes will
+  label: its value bounds (fixed, or egui_plot's automatic ones around its answer's values and live samples), display
+  scale and formatter, at either height egui_plot gives its plot, both axes of a chart with two units; measured in
+  the body font with egui_plot's margins, at least 64 and at most 200 points, measured again only when a label
+  changes. The charts label their value axes in the gutters themselves, as egui_plot would (body font, faded while the
+  marks stand 20 to 30 points apart, 4 points from the plot); a label wider than its gutter (an absurd value) is cut at
+  the gutter's edge. Bounds of no height at their magnitude (a reading of 1e30 in every column) are fixed a millionth
+  of it either side (BC-2962). Before, the charts shared the widest axis egui_plot had measured, and egui_plot measures
+  an axis only in the visible area: at 7 days the column was at 287.5 pt at the top of the page and 310.7 pt further
+  down (E2). The heat strip follows its chart; the per-core small charts, without a value axis, are exempt; other time
+  elements of the page take the same column (`TimeColumn::plot_x`). Tests: `ui_history_column`
+  `the_time_column_stays_when_the_page_scrolls_in_both_themes` (640, 1 090 and 2 213 points),
+  `absurd_values_keep_a_finite_bounded_column_in_both_themes`,
+  `a_chart_without_data_keeps_a_finite_bounded_column_in_both_themes`; `chart`
+  `a_chart_labels_the_marks_the_column_measured_in_both_themes`, `the_shown_bounds_are_those_egui_plot_shows`.
 - Series picker (UIR-31, `pages/history/picker.rs`): "Add series" (new chart) or a chart's "+ Series" opens a
   window closed by its X, with no collapse toggle (284) (LAP-06: the `power.*` and `battery.*` series in a
   "Power and battery" section after Network, with the battery energies and capacities in Wh and the states in words:

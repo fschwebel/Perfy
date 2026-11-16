@@ -4,11 +4,16 @@
 //! A series' line and band are drawn in the colour of its legend row: both come from [`series_style`], so a swatch
 //! always matches its line. The plot's former in-plot legend merged the line and the band of one series, which
 //! shared one name, into one entry and dropped its colour (UIF-04, BC-165).
+//!
+//! The plot stands in the page's time column (item 293, `column`): after the left gutter, before the right one, so
+//! that one time stands at one x on every chart. The chart labels its value axes in the gutters itself, as egui_plot
+//! labels them ([`paint_axes`]); the marks it will label are also given to the column ([`marks_of`]).
 
 use super::axis::{
     SharedAxis, dual_spacer, from_zero, right_formatter, shared_axis, temperature_bounds,
     time_spacer, value_spacer, x_formatter, x_of, y_formatter,
 };
+use super::column::{ChartMarks, TimeColumn};
 use super::defaults;
 use super::legend::{self, LegendRow, in_sentence};
 use super::{HistoryData, ViewChange};
@@ -18,7 +23,7 @@ use crate::ui::palette::{self, Dash};
 use crate::ui::widgets;
 use eframe::egui;
 use egui_plot::{
-    AxisHints, FilledArea, HPlacement, Line, Plot, PlotPoint, PlotPoints, PlotTransform, PlotUi,
+    FilledArea, GridInput, GridMark, Line, Plot, PlotPoint, PlotPoints, PlotTransform, PlotUi,
 };
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
@@ -29,65 +34,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// The narrowest a value axis is drawn, in points.
-const AXIS_MIN: f32 = 64.0;
-
-/// The widths of the value axes of the charts of the page (BC-601). The widest of the page is kept in egui memory
-/// for the next frame and used by every chart, so that all plots start and end at the same x: the left axis, and the
-/// right axis of a chart with two scales, whose room the others leave empty. A wider axis than used asks for the
-/// frame to be drawn again.
-mod edges {
-    use eframe::egui;
-
-    #[derive(Debug, Clone, Copy, Default)]
-    struct Axes {
-        frame: u64,
-        current: (f32, f32),
-        previous: (f32, f32),
-    }
-
-    fn key() -> egui::Id {
-        egui::Id::new("history-plot-edges")
-    }
-
-    /// The left and right axis widths every chart uses in this frame: the widest of the last frame and of the charts
-    /// drawn so far in this one.
-    pub(super) fn used(ctx: &egui::Context) -> (f32, f32) {
-        let frame = ctx.cumulative_frame_nr();
-        let s = ctx.data(|d| d.get_temp::<Axes>(key())).unwrap_or_default();
-        if s.frame == frame {
-            (s.previous.0.max(s.current.0), s.previous.1.max(s.current.1))
-        } else {
-            s.current
-        }
-    }
-
-    /// Records the axes a chart took (a chart that drew with narrower ones than it needed asks for a new pass).
-    pub(super) fn note(ctx: &egui::Context, left: f32, right: f32, drawn_with: (f32, f32)) {
-        let finite = |v: f32| {
-            if v.is_finite() {
-                v.max(0.0).ceil()
-            } else {
-                0.0
-            }
-        };
-        let (left, right) = (finite(left), finite(right));
-        let frame = ctx.cumulative_frame_nr();
-        ctx.data_mut(|d| {
-            let s = d.get_temp_mut_or_default::<Axes>(key());
-            if s.frame != frame {
-                s.previous = s.current;
-                s.current = (0.0, 0.0);
-                s.frame = frame;
-            }
-            s.current = (s.current.0.max(left), s.current.1.max(right));
-        });
-        if left > drawn_with.0 + 0.5 || right > drawn_with.1 + 0.5 {
-            ctx.request_discard(
-                "Measurements: a chart has a wider value axis than the others drew with",
-            );
-        }
-    }
-}
+pub(super) const AXIS_MIN: f32 = 64.0;
 
 /// How a series is drawn: its colour, line width and dash. The legend row of the series uses the same colour and
 /// dash.
@@ -454,20 +401,35 @@ fn mapped_lines(data: &HistoryData, maps: &BTreeMap<SeriesId, Map>, default: Map
         .collect()
 }
 
-/// The lines of an answer at its display scale, kept per answer (UIR-38).
+/// What an ordinary chart derives from an answer, kept per answer (UIR-38): its axes ([`chart_axes`]), the map of
+/// each series onto them and the lines through those maps.
 struct KeptLines {
     request: u64,
+    scale: DisplayScale,
+    dual: Option<DualAxis>,
+    maps: BTreeMap<SeriesId, Map>,
     lines: AnswerLines,
 }
 
-/// The lines of `data` through `maps`: kept in egui's memory under chart `index` and computed again only for
-/// another answer (a new request id), so that a frame borrows them instead of copying every point (UIR-38). The
-/// maps follow from the answer and the chart's series, which are the answer's key.
+impl KeptLines {
+    /// The map of series `id` onto the chart's axes; the first unit's factor for a series without one.
+    fn map_of(&self, id: SeriesId) -> Map {
+        self.maps
+            .get(&id)
+            .copied()
+            .unwrap_or(Map::factor(self.scale.factor))
+    }
+}
+
+/// What chart `index` derives from `data` for its series `infos`: kept in egui's memory under the chart and derived
+/// again only for another answer (a new request id), so that a frame borrows the lines instead of copying every
+/// point and does not go through every column for the axes (UIR-38). The axes and maps follow from the answer and the
+/// chart's series, which are the answer's key; the page's time column reads them too (item 293).
 fn kept_lines(
     ctx: &egui::Context,
     index: usize,
+    infos: &[&SeriesInfo],
     data: &HistoryData,
-    maps: &BTreeMap<SeriesId, Map>,
 ) -> Arc<KeptLines> {
     let id = plot_id(index).with("lines");
     if let Some(kept) = ctx.data(|m| m.get_temp::<Arc<KeptLines>>(id))
@@ -475,9 +437,14 @@ fn kept_lines(
     {
         return kept;
     }
+    let (scale, dual) = chart_axes(infos, data);
+    let maps = maps(infos, &scale, dual.as_ref());
     let kept = Arc::new(KeptLines {
         request: data.request,
-        lines: mapped_lines(data, maps, Map::factor(1.0)),
+        lines: mapped_lines(data, &maps, Map::factor(1.0)),
+        scale,
+        dual,
+        maps,
     });
     ctx.data_mut(|m| m.insert_temp(id, Arc::clone(&kept)));
     kept
@@ -658,6 +625,367 @@ fn drawn_range(series: &[ChartSeries<'_>]) -> (f64, f64) {
         })
 }
 
+/// The least and greatest value `series` draw for chart `index`'s answer `request` ([`drawn_range`]), kept in egui's
+/// memory while the answer and the series drawn stay (a legend click hides one, the CPU band is hidden), so that
+/// neither [`plot`] nor the page's time column goes through every point at each frame (UIR-38).
+fn kept_drawn_range(
+    ctx: &egui::Context,
+    index: usize,
+    request: u64,
+    series: &[ChartSeries<'_>],
+) -> (f64, f64) {
+    type Shape = Vec<(Option<u32>, usize, usize)>;
+    let shape: Shape = series
+        .iter()
+        .map(|s| (s.id.map(|id| id.0), s.segments.len(), s.bands.len()))
+        .collect();
+    let id = plot_id(index).with("drawn range");
+    if let Some(kept) = ctx.data(|d| d.get_temp::<Arc<(u64, Shape, (f64, f64))>>(id))
+        && kept.0 == request
+        && kept.1 == shape
+    {
+        return kept.2;
+    }
+    let range = drawn_range(series);
+    ctx.data_mut(|d| d.insert_temp(id, Arc::new((request, shape, range))));
+    range
+}
+
+/// The live samples of `series` after the answer's end while the range follows live data ([`live_tail`]), with the
+/// style, name and id of their series.
+fn live_tails(
+    view: &ChartView<'_>,
+    series: &[ChartSeries<'_>],
+    map_of: &dyn Fn(SeriesId) -> Map,
+) -> Vec<(Style, String, SeriesId, Segments)> {
+    view.live.map_or_else(Vec::new, |live| {
+        series
+            .iter()
+            .filter_map(|s| {
+                let id = s.id?;
+                let tail = live_tail(live.get(&id)?, view.data.to, map_of(id));
+                (!tail.is_empty()).then(|| (s.style, s.name.clone(), id, tail))
+            })
+            .collect()
+    })
+}
+
+/// The least and greatest value of live `tails`; `None` without a tail.
+fn tails_range(tails: &[(Style, String, SeriesId, Segments)]) -> Option<(f64, f64)> {
+    (!tails.is_empty()).then(|| {
+        tails
+            .iter()
+            .flat_map(|t| t.3.iter().flatten())
+            .map(|p| p.y)
+            .filter(|v| v.is_finite())
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
+                (a.min(v), b.max(v))
+            })
+    })
+}
+
+/// egui_plot's spacing of a value axis's labelled marks, in points (`AxisHints::label_spacing` of a y axis): marks
+/// closer than the first have no label, a label between the two is faded.
+const LABEL_SPACING: (f32, f32) = (20.0, 30.0);
+
+/// egui_plot's least grid spacing (`Plot::grid_spacing`), in points: the value span it gives a spacer is this many
+/// points' worth.
+const GRID_SPACING: f64 = 8.0;
+
+/// egui_plot's least height of the time axis under a plot (`AxisHints::min_thickness` of an x axis), in points.
+const TIME_AXIS_MIN: f32 = 14.0;
+
+/// egui_plot's margin around automatic bounds, as a share of their height (`Plot::set_margin_fraction`).
+const AUTO_MARGIN: f32 = 0.05;
+
+/// A labelled mark of a value axis: its value, its text, and how far apart its marks stand, in points.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct AxisMark {
+    pub value: f64,
+    pub text: String,
+    pub spacing: f32,
+}
+
+/// The labelled marks of a value axis showing `lo` to `hi` on a plot `height` points high, as egui_plot 0.37.0 labels
+/// them (`AxisWidget::add_tick_labels`): the marks `grid` gives for the bounds and the value span of 8 points, those
+/// standing more than 20 points apart, written by `format` (an empty text is no label). None without a finite span
+/// or a positive height.
+pub(super) fn labelled_marks(
+    (lo, hi): (f64, f64),
+    height: f32,
+    grid: &dyn Fn(GridInput) -> Vec<GridMark>,
+    format: &dyn Fn(GridMark) -> String,
+) -> Vec<AxisMark> {
+    let span = hi - lo;
+    if !(span.is_finite() && span > 0.0 && height.is_finite() && height > 0.0) {
+        return Vec::new();
+    }
+    // As `PlotTransform::dpos_dvalue_y` and `dvalue_dpos` give them.
+    let dpos = -f64::from(height) / span;
+    let input = GridInput {
+        bounds: (lo, hi),
+        base_step_size: (1.0 / dpos).abs() * GRID_SPACING,
+    };
+    grid(input)
+        .into_iter()
+        .filter_map(|mark| {
+            let spacing = (dpos * mark.step_size).abs() as f32;
+            if spacing.is_nan() || spacing <= LABEL_SPACING.0 {
+                return None;
+            }
+            let text = format(mark);
+            (!text.is_empty()).then_some(AxisMark {
+                value: mark.value,
+                text,
+                spacing,
+            })
+        })
+        .collect()
+}
+
+/// How a chart's value axis is bounded (UIR-15, UIR-16, UIR-30, LA-02): fixed bounds, or egui_plot's automatic ones
+/// around what the chart draws, with the values they include.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ValueBounds {
+    pub fixed: Option<(f64, f64)>,
+    /// What automatic bounds include: 0 for a unit that starts at zero and for an empty chart, 1 for an empty chart.
+    pub include: [Option<f64>; 2],
+}
+
+/// The value bounds of a chart whose first unit is `unit`, a stored 1 of it shown as `full`, whose axes are `dual`,
+/// whose series draw from `min` to `max` (lines and bands) and whose live samples span `tails`, on a plot spanning
+/// `span` seconds: a chart with two units has both axes fixed to their shared grid (UIR-30); ratios and temperatures
+/// are fixed ([`y_bounds`]); a chart with nothing to draw has a 0-based axis (LA-02), not egui_plot's default
+/// symmetric one around 0 ("-250 fps" for a frame rate). Bounds of no height at their magnitude (an absurd reading
+/// of 1e30 in every column, where egui_plot's widening by the time span is lost) are fixed a millionth of their
+/// magnitude either side instead: egui_plot takes them for invalid and its debug build asserts (BC-2962).
+pub(super) fn value_bounds(
+    unit: Unit,
+    full: f64,
+    dual: Option<&DualAxis>,
+    (min, max): (f64, f64),
+    tails: Option<(f64, f64)>,
+    span: f64,
+) -> ValueBounds {
+    let fixed = dual.map_or_else(
+        || y_bounds(unit, full, min, max),
+        |d| Some((d.left.start, d.left.end())),
+    );
+    let empty = fixed.is_none() && !(min.is_finite() && max.is_finite()) && tails.is_none();
+    let zero = (empty || from_zero(unit)) && dual.is_none();
+    let bounds = ValueBounds {
+        fixed,
+        include: [zero.then_some(0.0), empty.then_some(1.0)],
+    };
+    let drawn = tails.map_or((min, max), |(a, b)| (min.min(a), max.max(b)));
+    let (lo, hi) = shown_bounds(&bounds, drawn, span);
+    if hi > lo {
+        return bounds;
+    }
+    let middle = finite_bound(lo / 2.0 + hi / 2.0);
+    let pad = (middle.abs() * 1e-6).max(1.0);
+    ValueBounds {
+        fixed: Some((finite_bound(middle - pad), finite_bound(middle + pad))),
+        include: [None, None],
+    }
+}
+
+/// A bound kept finite as egui_plot keeps it (`PlotBounds::clamp_to_finite`): within the finite floats, NaN as 0.
+fn finite_bound(v: f64) -> f64 {
+    let v = v.clamp(f64::MIN, f64::MAX);
+    if v.is_nan() { 0.0 } else { v }
+}
+
+/// The value bounds egui_plot 0.37.0 shows for `bounds` around drawn values from `min` to `max` (lines, bands and
+/// live samples) on a plot spanning `span` seconds: fixed bounds as set; automatic ones as `Plot::compute_bounds`
+/// makes them (the included values and the drawn ones, 5 % of their height added on each side, kept finite); then
+/// as `PlotTransform::new` takes them (not finite: -1 to 1; no height: as high as the time span is wide, around
+/// their middle).
+pub(super) fn shown_bounds(bounds: &ValueBounds, (min, max): (f64, f64), span: f64) -> (f64, f64) {
+    let (lo, hi) = match bounds.fixed {
+        Some(fixed) => fixed,
+        None => {
+            let (mut lo, mut hi) = bounds
+                .include
+                .iter()
+                .flatten()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
+                    (a.min(*v), b.max(*v))
+                });
+            lo = lo.min(min);
+            hi = hi.max(max);
+            let pad = f64::from(AUTO_MARGIN) * (hi - lo).max(0.0);
+            if pad.is_finite() {
+                lo = finite_bound(lo - pad);
+                hi = finite_bound(hi + pad);
+            }
+            (lo, hi)
+        }
+    };
+    if !(lo.is_finite() && hi.is_finite()) {
+        return (-1.0, 1.0);
+    }
+    if hi - lo <= 0.0 {
+        let middle = (lo + hi) / 2.0;
+        let height = if span.is_finite() && span > 0.0 {
+            span
+        } else {
+            1.0
+        };
+        return (middle - height / 2.0, middle + height / 2.0);
+    }
+    (lo, hi)
+}
+
+/// The heights egui_plot can give the plot of a chart `height` points high, under its time axis: the axis takes 14
+/// points until its labels (`label` points high) are measured in a frame where the plot is in view, then their
+/// height; outside the visible area it measures nothing, so that a chart scrolled into view starts at the first.
+pub(super) fn plot_heights(height: f32, label: f32) -> [f32; 2] {
+    [height - TIME_AXIS_MIN, height - TIME_AXIS_MIN.max(label)]
+}
+
+/// The height of a label of a time or value axis (the body font), in points.
+pub(super) fn label_height(ui: &egui::Ui) -> f32 {
+    ui.painter()
+        .layout_no_wrap(
+            "0".to_owned(),
+            egui::TextStyle::Body.resolve(ui.style()),
+            egui::Color32::WHITE,
+        )
+        .size()
+        .y
+}
+
+/// The grid of a chart's value axis: its two units' shared grid (UIR-30), else the 1-2-2.5-5 marks of its bounds.
+fn value_grid_of(dual: Option<&DualAxis>) -> Box<dyn Fn(GridInput) -> Vec<GridMark>> {
+    match dual {
+        Some(d) => Box::new(dual_spacer(d.left)),
+        None => Box::new(value_spacer()),
+    }
+}
+
+/// The value marks chart `view`'s axes will label, left and (with two units) right, for the page's time column (item
+/// 293): as [`plot`] bounds its value axis ([`value_bounds`], [`shown_bounds`]) around the values `series` draw and
+/// their live samples, and as [`paint_axes`] labels it, at each height egui_plot can give its plot ([`plot_heights`];
+/// `label` is the height of an axis label).
+pub(super) fn marks_of(
+    ctx: &egui::Context,
+    view: &ChartView<'_>,
+    series: &[ChartSeries<'_>],
+    scale: &DisplayScale,
+    dual: Option<&DualAxis>,
+    map_of: &dyn Fn(SeriesId) -> Map,
+    label: f32,
+) -> ChartMarks {
+    let first_unit = view.infos.first().map_or(Unit::Count, |f| f.desc.unit);
+    let drawn = kept_drawn_range(ctx, view.index, view.data.request, series);
+    let tails = tails_range(&live_tails(view, series, map_of));
+    let span = x_of(view.range.1) - x_of(view.range.0);
+    let bounds = value_bounds(first_unit, scale.factor, dual, drawn, tails, span);
+    let all = tails.map_or(drawn, |(a, b)| (drawn.0.min(a), drawn.1.max(b)));
+    let range = shown_bounds(&bounds, all, span);
+    let grid = value_grid_of(dual);
+    let left = y_formatter(view.profile.clone(), scale.decimals, scale.symbol);
+    let right = dual.map(|d| {
+        right_formatter(
+            view.profile.clone(),
+            d.right_scale.decimals,
+            d.right_scale.symbol,
+            d.left,
+            d.right,
+        )
+    });
+    let mut marks = ChartMarks {
+        left: Vec::new(),
+        right: right.as_ref().map(|_| Vec::new()),
+    };
+    for height in plot_heights(view.height, label) {
+        let shown = range.0..=range.1;
+        marks
+            .left
+            .extend(labelled_marks(range, height, &grid, &|m| left(m, &shown)));
+        if let (Some(format), Some(out)) = (&right, marks.right.as_mut()) {
+            out.extend(labelled_marks(range, height, &grid, &|m| format(m, &shown)));
+        }
+    }
+    marks
+}
+
+/// Paints the labelled `marks` of a value axis beside the plot of `transform` (item 293) as egui_plot labels them: in
+/// the body font and the text colour, faded while their marks stand 20 to 30 points apart, centred on their mark, 4
+/// points from the frame, right-aligned before it (`right` false) or after it; a mark whose label is higher than the
+/// spacing of the marks has none; nothing is painted outside `gutter`.
+fn paint_marks(
+    ui: &egui::Ui,
+    transform: &PlotTransform,
+    marks: &[AxisMark],
+    right: bool,
+    gutter: egui::Rect,
+) {
+    let frame = *transform.frame();
+    let painter = ui
+        .painter()
+        .with_clip_rect(gutter.intersect(ui.clip_rect()));
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    for mark in marks {
+        let strength =
+            egui::emath::remap_clamp(mark.spacing, LABEL_SPACING.0..=LABEL_SPACING.1, 0.0..=1.0);
+        let colour = ui.visuals().text_color().gamma_multiply(strength.sqrt());
+        let galley = painter.layout_no_wrap(mark.text.clone(), font.clone(), colour);
+        let size = galley.size();
+        if mark.spacing < size.y {
+            continue;
+        }
+        let y = transform
+            .position_from_point(&PlotPoint::new(0.0, mark.value))
+            .y;
+        let x = if right {
+            frame.right() + MARK_MARGIN
+        } else {
+            frame.left() - MARK_MARGIN - size.x
+        };
+        painter.galley(egui::pos2(x, y - size.y / 2.0), galley, colour);
+    }
+}
+
+/// Paints chart `view`'s value marks in the gutters of its row (item 293), from the bounds and height of the plot of
+/// `transform`: the left axis between `left` (the row's start) and the frame, the right axis of a chart with two
+/// units after it.
+fn paint_axes(
+    ui: &egui::Ui,
+    view: &ChartView<'_>,
+    transform: &PlotTransform,
+    scale: &DisplayScale,
+    dual: Option<&DualAxis>,
+    left: f32,
+) {
+    let frame = *transform.frame();
+    let bounds = transform.bounds();
+    let range = (bounds.min()[1], bounds.max()[1]);
+    let shown = range.0..=range.1;
+    let grid = value_grid_of(dual);
+    let rows = frame
+        .y_range()
+        .expand(ui.text_style_height(&egui::TextStyle::Body));
+    let format = y_formatter(view.profile.clone(), scale.decimals, scale.symbol);
+    let marks = labelled_marks(range, frame.height(), &grid, &|m| format(m, &shown));
+    let gutter = egui::Rect::from_x_y_ranges(left..=frame.left(), rows);
+    paint_marks(ui, transform, &marks, false, gutter);
+    if let Some(d) = dual {
+        let format = right_formatter(
+            view.profile.clone(),
+            d.right_scale.decimals,
+            d.right_scale.symbol,
+            d.left,
+            d.right,
+        );
+        let marks = labelled_marks(range, frame.height(), &grid, &|m| format(m, &shown));
+        let gutter =
+            egui::Rect::from_x_y_ranges(frame.right()..=frame.right() + view.column.right, rows);
+        paint_marks(ui, transform, &marks, true, gutter);
+    }
+}
+
 /// The timestamp of plot x `x` (seconds since 1970), to the microsecond.
 pub(super) fn timestamp_of(x: f64) -> Timestamp {
     Timestamp::from_micros((x * 1e6).round() as i64)
@@ -684,6 +1012,8 @@ pub(super) struct ChartView<'a> {
     pub pinned: bool,
     /// While the range follows live data: the live samples, drawn after the answer's end ([`live_tail`]).
     pub live: Option<&'a BTreeMap<SeriesId, Live>>,
+    /// The page's time column (item 293): the gutters before and after the plot, the same on every chart.
+    pub column: TimeColumn,
 }
 
 /// What the pointer did on a chart.
@@ -705,41 +1035,71 @@ const MIN_SELECTION: f32 = 4.0;
 
 /// Draws an ordinary chart (series styled by [`series_style`]) and reports what the pointer did on it.
 pub(super) fn draw_chart(ui: &mut egui::Ui, view: &ChartView<'_>) -> ChartOutput {
-    let (scale, dual) = chart_axes(view.infos, view.data);
-    let maps = maps(view.infos, &scale, dual.as_ref());
-    let kept = kept_lines(ui.ctx(), view.index, view.data, &maps);
-    // A chart takes two units (UIR-D14): series of a further unit, which the picker refuses, are not drawn.
-    let drawable = units(view.infos);
-    let drawable: Vec<UnitKey> = drawable.into_iter().take(MAX_UNITS).collect();
-    let series: Vec<ChartSeries<'_>> =
-        chart_series(view.infos, &kept.lines, view.hidden, ui.visuals())
-            .into_iter()
-            .filter(|s| {
-                s.id.and_then(|id| view.infos.iter().find(|i| i.id == id))
-                    .is_some_and(|i| drawable.contains(&unit_key(i)))
-            })
-            .collect();
-    let lines: Vec<&SeriesInfo> = view
-        .infos
-        .iter()
-        .copied()
-        .filter(|i| !view.hidden.contains(&i.id) && drawable.contains(&unit_key(i)))
-        .collect();
-    let map_of = |id: SeriesId| maps.get(&id).copied().unwrap_or(Map::factor(scale.factor));
+    let kept = kept_lines(ui.ctx(), view.index, view.infos, view.data);
+    let (series, lines, units) = drawable(view, &kept, ui.visuals());
+    let map_of = |id: SeriesId| kept.map_of(id);
     // UIR-30: a chart with two units keys its axes in a strip above the plot, placed once the plot's frame is known.
     // The keys take the strip's first line; the half line under them keeps them apart from the top mark's label,
-    // which egui_plot centres on the plot's top edge.
-    let strip = dual.map(|_| {
+    // which is centred on the plot's top edge.
+    let strip = kept.dual.map(|_| {
         let line = key_line_height(ui);
         ui.allocate_space(egui::vec2(ui.available_width(), line * 1.5))
             .1
     });
-    let (out, transform) = plot(ui, view, series, &scale, &lines, dual.as_ref(), &map_of);
-    if let (Some(d), Some(strip), [first, second, ..]) = (dual, strip, drawable.as_slice()) {
-        let keys = axis_keys(&scale, &d, [*first, *second]);
+    let (out, transform) = plot(
+        ui,
+        view,
+        series,
+        &kept.scale,
+        &lines,
+        kept.dual.as_ref(),
+        &map_of,
+    );
+    if let (Some(d), Some(strip), [first, second, ..]) = (kept.dual, strip, units.as_slice()) {
+        let keys = axis_keys(&kept.scale, &d, [*first, *second]);
         draw_axis_keys(ui, view, strip, *transform.frame(), keys);
     }
     out
+}
+
+/// What an ordinary chart draws from `kept`: the series of the units it takes, styled by [`styles`] (UIR-D14: a
+/// further unit, which the picker refuses, is not drawn), the infos of its visible lines, and the units it takes.
+fn drawable<'k, 'v>(
+    view: &ChartView<'v>,
+    kept: &'k KeptLines,
+    visuals: &egui::Visuals,
+) -> (Vec<ChartSeries<'k>>, Vec<&'v SeriesInfo>, Vec<UnitKey>) {
+    let taken: Vec<UnitKey> = units(view.infos).into_iter().take(MAX_UNITS).collect();
+    let series = chart_series(view.infos, &kept.lines, view.hidden, visuals)
+        .into_iter()
+        .filter(|s| {
+            s.id.and_then(|id| view.infos.iter().find(|i| i.id == id))
+                .is_some_and(|i| taken.contains(&unit_key(i)))
+        })
+        .collect();
+    let lines = view
+        .infos
+        .iter()
+        .copied()
+        .filter(|i| !view.hidden.contains(&i.id) && taken.contains(&unit_key(i)))
+        .collect();
+    (series, lines, taken)
+}
+
+/// The value marks an ordinary chart's axes will label ([`marks_of`]), for the page's time column (item 293); `label`
+/// is the height of an axis label ([`label_height`]).
+pub(super) fn axis_marks(ui: &egui::Ui, view: &ChartView<'_>, label: f32) -> ChartMarks {
+    let kept = kept_lines(ui.ctx(), view.index, view.infos, view.data);
+    let (series, _, _) = drawable(view, &kept, ui.visuals());
+    marks_of(
+        ui.ctx(),
+        view,
+        &series,
+        &kept.scale,
+        kept.dual.as_ref(),
+        &|id| kept.map_of(id),
+        label,
+    )
 }
 
 /// The key of one value axis of a chart with two units (UIR-30): the unit its marks are written in and how the
@@ -801,7 +1161,7 @@ pub(super) fn axis_keys(
 }
 
 /// Points between an axis's marks and the plot's frame (egui_plot's side margin of a value mark).
-const MARK_MARGIN: f32 = 4.0;
+pub(super) const MARK_MARGIN: f32 = 4.0;
 
 /// Points between a key's unit and its line sample, and the least between the two keys.
 const KEY_GAP: f32 = 4.0;
@@ -935,12 +1295,7 @@ pub(super) fn plot(
     let first_unit = infos.first().map_or(Unit::Count, |f| f.desc.unit);
     let (x0, x1) = (x_of(view.range.0), x_of(view.range.1));
     let long = x1 - x0 > 86_400.0;
-    let (min, max) = drawn_range(&series);
-    // With two units both axes are fixed to their shared grid (UIR-30).
-    let fixed_y = dual.map_or_else(
-        || y_bounds(first_unit, scale.factor, min, max),
-        |d| Some((d.left.start, d.left.end())),
-    );
+    let drawn_values = kept_drawn_range(ui.ctx(), view.index, data.request, &series);
     // UIR-29: the series under the pointer at the previous frame is drawn wider and the others dimmed.
     let drawn: Vec<SeriesId> = series.iter().filter_map(|s| s.id).collect();
     let emphasis = emphasis(ui.ctx(), view.index).filter(|e| drawn.contains(e));
@@ -952,121 +1307,94 @@ pub(super) fn plot(
         })
         .collect();
     // While following live data, each line continues with its live samples after the answer's end.
-    let tails: Vec<(Style, String, SeriesId, Segments)> = view.live.map_or_else(Vec::new, |live| {
-        series
-            .iter()
-            .filter_map(|s| {
-                let id = s.id?;
-                let tail = live_tail(live.get(&id)?, data.to, map_of(id));
-                (!tail.is_empty()).then(|| (s.style, s.name.clone(), id, tail))
-            })
-            .collect()
-    });
-    // LA-02: a chart with nothing to draw has a 0-based axis, not egui_plot's default symmetric one around 0
-    // ("-250 fps" for a frame rate); its gap line says the range has no data.
-    let empty = fixed_y.is_none() && !(min.is_finite() && max.is_finite()) && tails.is_empty();
+    let tails = live_tails(view, &series, map_of);
+    // Fixed bounds (two units, ratios, temperatures) or egui_plot's automatic ones; LA-02: a chart with nothing to
+    // draw has a 0-based axis, and its gap line says the range has no data.
+    let bounds = value_bounds(
+        first_unit,
+        scale.factor,
+        dual,
+        drawn_values,
+        tails_range(&tails),
+        x1 - x0,
+    );
+    let fixed_y = bounds.fixed;
     let mut plot = Plot::new(("history-chart", view.index)).id(plot_id(view.index));
-    if empty {
-        plot = plot.include_y(0.0).include_y(1.0);
+    for v in bounds.include.into_iter().flatten() {
+        plot = plot.include_y(v);
     }
-    if from_zero(first_unit) && dual.is_none() {
-        plot = plot.include_y(0.0);
-    }
-    // BC-601: every chart of the page has the axis widths of the widest one, so that the plots share their edges.
-    let (axis_left, axis_right) = edges::used(ui.ctx());
+    // Item 293: the plot stands in the page's time column, after the left gutter and before the right one (the room of
+    // the right axis of the charts with two units, left empty by the others), and the chart labels its value axes in
+    // the gutters itself (`paint_axes`): egui_plot sizes an axis from what it drew in view, so that a column shared
+    // from it moved with scrolling (BC-601). The row takes the room offered, so that a table beside it starts after it.
     plot = plot
-        .y_grid_spacer(value_spacer())
-        .y_axis_formatter(y_formatter(profile.clone(), scale.decimals, scale.symbol))
-        .y_axis_min_width(AXIS_MIN.max(axis_left));
-    if let Some(d) = dual {
-        plot = plot.y_grid_spacer(dual_spacer(d.left)).custom_y_axes(vec![
-            AxisHints::new_y()
-                .formatter(y_formatter(profile.clone(), scale.decimals, scale.symbol))
-                .min_thickness(AXIS_MIN.max(axis_left)),
-            AxisHints::new_y()
-                .placement(HPlacement::Right)
-                .formatter(right_formatter(
-                    profile.clone(),
-                    d.right_scale.decimals,
-                    d.right_scale.symbol,
-                    d.left,
-                    d.right,
-                ))
-                .min_thickness(AXIS_MIN.max(axis_right)),
-        ]);
-    }
-    // A chart without a right axis leaves the width of the right axis of the others empty.
-    let available = ui.available_width();
-    let leave = if dual.is_some() { 0.0 } else { axis_right };
-    let (response, outer) = ui
-        .scope(|ui| {
-            if leave > 0.0 {
-                ui.set_max_width((available - leave).max(0.0));
-            }
-            // The room the plot is offered, to read the widths of its axes from.
-            let outer = (ui.cursor().left(), ui.max_rect().right());
-            let response = plot
-                .height(view.height)
-                .link_axis("history-x", [true, false])
-                .link_cursor("history-x", [true, false])
-                .allow_zoom([true, false])
-                .allow_drag(false)
-                .allow_boxed_zoom(false)
-                .allow_scroll(false)
-                .allow_axis_zoom_drag(false)
-                .allow_double_click_reset(false)
-                .show_y(false)
-                .x_grid_spacer(time_spacer(profile.zone.clone()))
-                .x_axis_formatter(x_formatter(profile.clone(), long))
-                .show(ui, move |plot| {
-                    // BC-2955: egui_plot keeps the value bounds in the plot's memory, keyed by the chart's place, and
-                    // fixing them turns its value auto-bounds off for good; a chart without fixed bounds turns them
-                    // on again at every frame, so that it fits its own values after the place held a chart with
-                    // fixed bounds (a view chosen, a chart removed or moved, a series removed).
-                    match fixed_y {
-                        Some((lo, hi)) => plot.set_plot_bounds_y(lo..=hi),
-                        None => plot.set_auto_bounds([false, true]),
-                    }
-                    plot.set_plot_bounds_x(x0..=x1);
-                    for s in series {
-                        add_series(plot, s, (x0, x1), fixed_y);
-                    }
-                    for (style, name, id, tail) in tails {
-                        for seg in tail {
-                            let points = if style.dash == Dash::Solid {
-                                seg
-                            } else {
-                                reachable(&seg, (x0, x1), fixed_y)
-                            };
-                            let mut line = Line::new(name.clone(), PlotPoints::Owned(points))
-                                .id(line_id(id))
-                                .color(style.colour)
-                                .width(style.width);
-                            if style.dash != Dash::Solid {
-                                line = line.style(style.dash.line_style());
-                            }
-                            plot.line(line);
+        .y_grid_spacer(value_grid_of(dual))
+        .show_axes([true, false]);
+    let column = view.column;
+    let row = egui::Rect::from_min_size(
+        ui.available_rect_before_wrap().min,
+        egui::vec2(ui.available_width().max(0.0), view.height),
+    );
+    let xs = column.plot_x(row.x_range());
+    let width = xs.span().max(1.0);
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(xs.min, row.top()),
+        egui::vec2(width, view.height),
+    );
+    let response = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
+            ui.expand_to_include_rect(row);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                plot.width(width)
+                    .height(view.height)
+                    .link_axis("history-x", [true, false])
+                    .link_cursor("history-x", [true, false])
+                    .allow_zoom([true, false])
+                    .allow_drag(false)
+                    .allow_boxed_zoom(false)
+                    .allow_scroll(false)
+                    .allow_axis_zoom_drag(false)
+                    .allow_double_click_reset(false)
+                    .show_y(false)
+                    .x_grid_spacer(time_spacer(profile.zone.clone()))
+                    .x_axis_formatter(x_formatter(profile.clone(), long))
+                    .show(ui, move |plot| {
+                        // BC-2955: egui_plot keeps the value bounds in the plot's memory, keyed by the chart's place,
+                        // and fixing them turns its value auto-bounds off for good; a chart without fixed bounds turns
+                        // them on again at every frame, so that it fits its own values after the place held a chart
+                        // with fixed bounds (a view chosen, a chart removed or moved, a series removed).
+                        match fixed_y {
+                            Some((lo, hi)) => plot.set_plot_bounds_y(lo..=hi),
+                            None => plot.set_auto_bounds([false, true]),
                         }
-                    }
-                });
-            (response, outer)
+                        plot.set_plot_bounds_x(x0..=x1);
+                        for s in series {
+                            add_series(plot, s, (x0, x1), fixed_y);
+                        }
+                        for (style, name, id, tail) in tails {
+                            for seg in tail {
+                                let points = if style.dash == Dash::Solid {
+                                    seg
+                                } else {
+                                    reachable(&seg, (x0, x1), fixed_y)
+                                };
+                                let mut line = Line::new(name.clone(), PlotPoints::Owned(points))
+                                    .id(line_id(id))
+                                    .color(style.colour)
+                                    .width(style.width);
+                                if style.dash != Dash::Solid {
+                                    line = line.style(style.dash.line_style());
+                                }
+                                plot.line(line);
+                            }
+                        }
+                    })
+            })
+            .inner
         })
         .inner;
     let transform = response.transform;
-    {
-        let frame = *transform.frame();
-        let right = if dual.is_some() {
-            outer.1 - frame.right()
-        } else {
-            0.0
-        };
-        edges::note(
-            ui.ctx(),
-            frame.left() - outer.0,
-            right,
-            (axis_left, axis_right),
-        );
-    }
+    paint_axes(ui, view, &transform, scale, dual, row.left());
     // The line under the pointer is emphasised at the next frame; the legend table may name a row instead.
     let hovered = response
         .hovered_plot_item
@@ -1595,6 +1923,7 @@ mod tests {
                         cursor: None,
                         pinned: false,
                         live: None,
+                        column: TimeColumn::default(),
                     };
                     draw_chart(ui, &view);
                 });
@@ -1768,6 +2097,7 @@ mod tests {
                         cursor: None,
                         pinned: false,
                         live: None,
+                        column: TimeColumn::default(),
                     };
                     draw_chart(ui, &view);
                 });
@@ -2017,6 +2347,7 @@ mod tests {
                     cursor: None,
                     pinned: false,
                     live: None,
+                    column: TimeColumn::default(),
                 };
                 draw_chart(ui, &view);
             });
@@ -2331,5 +2662,348 @@ mod tests {
         assert!((1..=5).contains(&count), "{count}");
         // The CPU load chart has one line: no tooltip anywhere on it.
         assert_eq!(hover(&mut h, 1), None);
+    }
+
+    /// Item 293: the labelled marks of a value axis are those egui_plot labels: the marks of the grid more than 20
+    /// points apart (0, 50 and 100 % on a plot of 153 points, not the lines every 10 %), with their spacing; none for
+    /// bounds that are not finite or have no height, and a bounded number for absurd ones.
+    #[test]
+    fn the_labelled_marks_are_the_grid_marks_far_enough_apart() {
+        let format = y_formatter(FormatProfile::en_us(), 1, "%");
+        let grid = value_spacer();
+        let marks = labelled_marks((0.0, 100.0), 153.0, &grid, &|m| format(m, &(0.0..=100.0)));
+        let texts: Vec<&str> = marks.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["0\u{a0}%", "50\u{a0}%", "100\u{a0}%"]);
+        assert!(
+            marks.iter().all(|m| (m.spacing - 76.5).abs() < 1e-3),
+            "{marks:?}"
+        );
+        for (bounds, height) in [
+            ((f64::NAN, 1.0), 153.0),
+            ((0.0, f64::INFINITY), 153.0),
+            ((1.0, 1.0), 153.0),
+            ((0.0, 1.0), 0.0),
+            ((0.0, 1.0), f32::NAN),
+        ] {
+            assert!(
+                labelled_marks(bounds, height, &grid, &|m| format(m, &(0.0..=1.0))).is_empty(),
+                "{bounds:?} at {height}"
+            );
+        }
+        let absurd = labelled_marks((-1e30, 1e30), 153.0, &grid, &|m| format(m, &(0.0..=1.0)));
+        assert!(absurd.len() <= 5, "{absurd:?}");
+    }
+
+    /// Item 293: `shown_bounds` gives the value bounds egui_plot 0.37.0 shows. A plot drawn with the same line,
+    /// included values and fixed bounds has them in its memory: automatic bounds with their 5 % margin, a line of no
+    /// height widened by the time span, a line of NaN only, nothing drawn, and fixed bounds.
+    #[test]
+    fn the_shown_bounds_are_those_egui_plot_shows() {
+        let span = 900.0;
+        let auto = |include: [Option<f64>; 2]| ValueBounds {
+            fixed: None,
+            include,
+        };
+        let cases: [(&str, ValueBounds, Vec<f64>); 7] = [
+            (
+                "watts from zero",
+                auto([Some(0.0), None]),
+                vec![3.0, 47.5, 90.0],
+            ),
+            ("volts", auto([None, None]), vec![1.1, 1.25, 1.3]),
+            ("flat at zero", auto([Some(0.0), None]), vec![0.0, 0.0]),
+            ("flat volts", auto([None, None]), vec![1.2, 1.2]),
+            ("nothing drawn", auto([Some(0.0), Some(1.0)]), vec![]),
+            ("only NaN", auto([None, None]), vec![f64::NAN, f64::NAN]),
+            (
+                "fixed",
+                ValueBounds {
+                    fixed: Some((55.0, 75.0)),
+                    include: [None, None],
+                },
+                vec![60.0, 70.0],
+            ),
+        ];
+        for (name, bounds, values) in cases {
+            let points: Vec<[f64; 2]> = values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| [i as f64 * 100.0, *v])
+                .collect();
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(600.0, 300.0))
+                .with_pixels_per_point(1.0)
+                .build_ui(move |ui| {
+                    let mut plot = Plot::new("bounds")
+                        .id(egui::Id::new("bounds"))
+                        .height(170.0)
+                        .show_axes([true, false]);
+                    for v in bounds.include.into_iter().flatten() {
+                        plot = plot.include_y(v);
+                    }
+                    let points = points.clone();
+                    plot.show(ui, move |p| {
+                        match bounds.fixed {
+                            Some((lo, hi)) => p.set_plot_bounds_y(lo..=hi),
+                            None => p.set_auto_bounds([false, true]),
+                        }
+                        p.set_plot_bounds_x(0.0..=span);
+                        if !points.is_empty() {
+                            p.line(Line::new("v", PlotPoints::from(points)));
+                        }
+                    });
+                });
+            h.step();
+            h.step();
+            let t = egui_plot::PlotMemory::load(&h.ctx, egui::Id::new("bounds"))
+                .expect("plot memory")
+                .transform();
+            let drawn = values
+                .iter()
+                .filter(|v| v.is_finite())
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
+                    (a.min(*v), b.max(*v))
+                });
+            assert_eq!(
+                shown_bounds(&bounds, drawn, span),
+                (t.bounds().min()[1], t.bounds().max()[1]),
+                "{name}"
+            );
+        }
+    }
+
+    /// BC-2962 (item 293): values of no height at their magnitude (an absurd reading of 1e30 in every column, on a
+    /// temperature chart's fixed bounds or on automatic ones) get bounds of a height, fixed a millionth of their
+    /// magnitude either side, which egui_plot takes as valid; values with a height, and a flat line that the time
+    /// span widens, keep their bounds. Before, egui_plot's debug build asserted on the bounds 1e30 to 1e30.
+    #[test]
+    fn bounds_of_no_height_at_their_magnitude_get_one() {
+        let valid = |b: &ValueBounds, drawn: (f64, f64)| {
+            let (lo, hi) = shown_bounds(b, drawn, 900.0);
+            lo.is_finite() && hi.is_finite() && hi > lo
+        };
+        for (unit, drawn) in [
+            (Unit::Celsius, (1e30, 1e30)),
+            (Unit::Volt, (1e30, 1e30)),
+            (Unit::Volt, (-1e30, -1e30)),
+            (Unit::Watt, (1e30, 1e30)),
+        ] {
+            let b = value_bounds(unit, 1.0, None, drawn, None, 900.0);
+            assert!(valid(&b, drawn), "{unit:?} {drawn:?}: {b:?}");
+            if unit != Unit::Watt {
+                let (lo, hi) = b.fixed.expect("fixed");
+                assert!(lo < drawn.0 && drawn.1 < hi, "{unit:?}: {lo} to {hi}");
+            }
+        }
+        // A tail as absurd as the answer.
+        let b = value_bounds(
+            Unit::Volt,
+            1.0,
+            None,
+            (1e30, 1e30),
+            Some((1e30, 1e30)),
+            900.0,
+        );
+        assert!(valid(&b, (1e30, 1e30)), "{b:?}");
+        assert_eq!(
+            value_bounds(Unit::Volt, 1.0, None, (1.1, 1.3), None, 900.0),
+            ValueBounds {
+                fixed: None,
+                include: [None, None]
+            }
+        );
+        assert_eq!(
+            value_bounds(Unit::Volt, 1.0, None, (1.2, 1.2), None, 900.0).fixed,
+            None,
+            "a flat line keeps egui_plot's widening by the time span"
+        );
+        assert_eq!(
+            value_bounds(
+                Unit::Watt,
+                1.0,
+                None,
+                (f64::INFINITY, f64::NEG_INFINITY),
+                None,
+                900.0
+            ),
+            ValueBounds {
+                fixed: None,
+                include: [Some(0.0), Some(1.0)]
+            },
+            "LA-02: nothing to draw"
+        );
+    }
+
+    /// A catalogued series of package 0 with id `id`.
+    fn package_series(id: u32, metric: &str) -> SeriesInfo {
+        let source = perfy_model::metrics::rows(metric)
+            .next()
+            .expect("catalogued")
+            .source;
+        SeriesInfo {
+            id: SeriesId(id),
+            desc: perfy_model::metrics::desc(metric, EntityKey::cpu_package(0), source)
+                .expect("catalogued"),
+            domain: crate::ui::model::Domain::Cpu,
+            metric_label: metric.to_owned(),
+            entity_label: "CPU package 0".to_owned(),
+        }
+    }
+
+    /// An answer of 10 columns of 1 s with, per series, one value per column (minimum and maximum the same).
+    fn answer_of(series: &[(u32, Vec<f32>)]) -> HistoryData {
+        let mut data = answer(&[]);
+        for (id, values) in series {
+            let columns = values
+                .iter()
+                .zip(0u16..)
+                .map(|(v, index)| Column {
+                    index,
+                    first: *v,
+                    min: *v,
+                    max: *v,
+                    last: *v,
+                })
+                .collect();
+            data.envelopes.insert(
+                SeriesId(*id),
+                SeriesEnvelope {
+                    id: SeriesId(*id),
+                    columns,
+                    gaps: Vec::new(),
+                },
+            );
+        }
+        data
+    }
+
+    /// The texts painted right-aligned 4 points before `frame` (its left value axis) and from 4 points after it (its
+    /// right one), beside it.
+    fn painted_marks(shapes: &[egui::Shape], frame: egui::Rect) -> (Vec<String>, Vec<String>) {
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        for shape in shapes {
+            if let egui::Shape::Text(t) = shape {
+                let r = t.visual_bounding_rect();
+                if !frame.y_range().expand(12.0).contains(r.center().y) {
+                    continue;
+                }
+                let text = t.galley.text().to_owned();
+                if (r.right() - (frame.left() - MARK_MARGIN)).abs() < 1.5 {
+                    left.push(text);
+                } else if (r.left() - (frame.right() + MARK_MARGIN)).abs() < 1.5 {
+                    right.push(text);
+                }
+            }
+        }
+        (left, right)
+    }
+
+    /// Item 293: a chart labels in its gutters the marks the time column measured for it ([`axis_marks`]), the left
+    /// ones ending 4 points before its plot and the right ones of a chart with two units starting 4 points after it,
+    /// and its plot starts after the column's left gutter: automatic bounds (power from zero, a voltage), fixed ones
+    /// (temperatures), two units, nothing drawn and an absurd flat value; in both themes.
+    #[test]
+    fn a_chart_labels_the_marks_the_column_measured_in_both_themes() {
+        let ppt = || package_series(1, "cpu.ppt");
+        let cases: Vec<(&str, Vec<SeriesInfo>, HistoryData)> = vec![
+            (
+                "power",
+                vec![ppt()],
+                answer_of(&[(1, vec![3.0, 40.0, 90.0, 12.0])]),
+            ),
+            (
+                "voltage",
+                vec![package_series(2, "cpu.voltage.soc")],
+                answer_of(&[(2, vec![1.1, 1.25, 1.3])]),
+            ),
+            (
+                "temperature",
+                vec![package_series(3, "cpu.tctl")],
+                answer_of(&[(3, vec![58.2, 66.0, 73.9])]),
+            ),
+            (
+                "two units",
+                vec![info(4), ppt()],
+                answer_of(&[(4, vec![0.12, 0.8]), (1, vec![3.0, 90.0])]),
+            ),
+            ("nothing drawn", vec![ppt()], answer_of(&[])),
+            (
+                "absurd",
+                vec![package_series(2, "cpu.voltage.soc")],
+                answer_of(&[(2, vec![f32::MAX, f32::MAX])]),
+            ),
+        ];
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            for (name, infos, data) in &cases {
+                let (infos, data) = (infos.clone(), data.clone());
+                let profile = FormatProfile::day_first();
+                let hidden = BTreeSet::new();
+                type Seen = Option<(ChartMarks, TimeColumn, f32)>;
+                let mut h = egui_kittest::Harness::builder()
+                    .with_size(egui::vec2(900.0, 400.0))
+                    .with_pixels_per_point(1.0)
+                    .with_theme(theme)
+                    .build_ui_state(
+                        move |ui, seen: &mut Seen| {
+                            let refs: Vec<&SeriesInfo> = infos.iter().collect();
+                            let view = ChartView {
+                                index: 0,
+                                title: "Chart",
+                                height: 170.0,
+                                infos: &refs,
+                                data: &data,
+                                hidden: &hidden,
+                                range: (data.from, data.to),
+                                profile: &profile,
+                                cursor: None,
+                                pinned: false,
+                                live: None,
+                                column: TimeColumn::default(),
+                            };
+                            let marks = axis_marks(ui, &view, label_height(ui));
+                            let column =
+                                super::super::column::measure(ui, std::slice::from_ref(&marks));
+                            let left = ui.available_rect_before_wrap().left();
+                            draw_chart(ui, &ChartView { column, ..view });
+                            *seen = Some((marks, column, left));
+                        },
+                        None,
+                    );
+                h.run_steps(3);
+                let (marks, column, row_left) = h.state().clone().expect("drawn");
+                let frame = *egui_plot::PlotMemory::load(&h.ctx, plot_id(0))
+                    .expect("plot memory")
+                    .transform()
+                    .frame();
+                assert!(
+                    (frame.left() - row_left - column.left).abs() < 0.5,
+                    "{name}: the plot at {} after a gutter of {}",
+                    frame.left() - row_left,
+                    column.left
+                );
+                let shapes: Vec<egui::Shape> =
+                    h.output().shapes.iter().map(|c| c.shape.clone()).collect();
+                let (left, right) = painted_marks(&shapes, frame);
+                let measured = |side: &[AxisMark]| -> Vec<String> {
+                    side.iter().map(|m| m.text.clone()).collect()
+                };
+                assert!(
+                    !left.is_empty() || *name == "absurd",
+                    "{name} {theme:?}: no mark"
+                );
+                for text in &left {
+                    assert!(
+                        measured(&marks.left).contains(text),
+                        "{name} {theme:?}: {text} not in {:?}",
+                        marks.left
+                    );
+                }
+                let expected_right = marks.right.as_deref().map(measured).unwrap_or_default();
+                assert_eq!(right.is_empty(), expected_right.is_empty(), "{name}");
+                for text in &right {
+                    assert!(expected_right.contains(text), "{name}: {text}");
+                }
+            }
+        }
     }
 }

@@ -9,12 +9,13 @@
 //!
 //! Modules (ui-review-2026-10-06.md §6): this one holds the page state and the page layout; `range` the page range,
 //! its presets and the range bar; `navigator` the strip of the retained span under it; `query` the request and its
-//! answer, `chart` one plot, `gaps` the gaps drawn by cause, `axis` the time and value axes, `legend` the series
-//! names, gap causes and summaries, `cpu` the CPU chart of section 3.1, and `defaults` what the default charts
-//! take.
+//! answer, `chart` one plot, `column` the time column every plot stands in (item 293), `gaps` the gaps drawn by
+//! cause, `axis` the time and value axes, `legend` the series names, gap causes and summaries, `cpu` the CPU chart of
+//! section 3.1, and `defaults` what the default charts take.
 
 mod axis;
 mod chart;
+mod column;
 mod compose;
 mod cpu;
 mod defaults;
@@ -425,6 +426,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             let nav_change =
                 navigator::show(ui, &app.history, (from, to), now, &profile, &page_gaps);
             readout::show(ui, app, (from, to), &profile);
+            // Item 293: one time column for every chart, from the value marks of all of them, in view or not.
+            let column = column::of(ui, app, now);
             let mut header = None;
             let mut action = None;
             let mut change = nav_change;
@@ -515,6 +518,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                             cursor,
                             pinned: app.history.cursor_pinned && !hovered,
                             live: app.history.follow.then_some(&app.model.live),
+                            column,
                         };
                         let draw = |ui: &mut egui::Ui| match &cpu {
                             Some(c) if spec.per_core => c.draw_per_core(ui, &view),

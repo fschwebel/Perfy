@@ -22,6 +22,7 @@ use super::chart::{
     self, AnswerLines, Band, ChartOutput, ChartSeries, ChartView, Segments, Style, answer_lines,
     column_x, timestamp_of,
 };
+use super::column::ChartMarks;
 use super::legend::LegendRow;
 use crate::ui::cpu_view::{self, CpuEntity, CpuRole, GroupKind, Logical, Topology};
 use crate::ui::format::{FormatProfile, display_scale, with_unit};
@@ -269,6 +270,16 @@ impl CpuChart {
             });
         }
         series
+    }
+
+    /// The value marks the chart's axis will label, for the page's time column (item 293, `chart::marks_of`); `label`
+    /// is the height of an axis label.
+    pub fn axis_marks(&self, ui: &egui::Ui, view: &ChartView<'_>, label: f32) -> ChartMarks {
+        let scale = display_scale(Unit::Ratio, LOAD, 1.0);
+        let derived = self.derived(ui.ctx(), view.data);
+        let series = self.series(view, &derived);
+        let map = chart::Map::factor(scale.factor);
+        chart::marks_of(ui.ctx(), view, &series, &scale, None, &|_| map, label)
     }
 
     /// Draws the chart, the heat strip under it and the strip's caption; returns what the pointer did. A click on a
@@ -1349,9 +1360,10 @@ mod tests {
     }
 
     /// UIR-13 and UIR-38 budget: the CPU chart of 36 series (32 logical processors, 2 CCDs, the package, the
-    /// busiest thread) over 2 048 columns, with its 32 x 2 048 heat strip, drawn and tessellated per frame. Records
-    /// the mean frame time: 7.2 ms in a release build before UIR-38, 2.5-3.2 ms after (budget 4 ms). Fails only
-    /// above 1 s (a hang), so that a loaded machine does not fail it.
+    /// busiest thread) over 2 048 columns, with its 32 x 2 048 heat strip, drawn and tessellated per frame, with the
+    /// page's time column computed from its marks (item 293). Records the mean frame time: 7.2 ms in a release build
+    /// before UIR-38, 2.5-3.2 ms after (budget 4 ms), 2.6 ms with the time column. Fails only above 1 s (a hang), so
+    /// that a loaded machine does not fail it.
     #[test]
     fn slow_the_cpu_chart_of_36_series_and_2048_columns_fits_the_frame_budget() {
         const PX: u16 = 2048;
@@ -1377,8 +1389,11 @@ mod tests {
                     cursor: None,
                     pinned: false,
                     live: None,
+                    column: super::super::column::TimeColumn::default(),
                 };
-                chart.draw(ui, &view);
+                let marks = chart.axis_marks(ui, &view, chart::label_height(ui));
+                let column = super::super::column::measure(ui, &[marks]);
+                chart.draw(ui, &ChartView { column, ..view });
             });
         h.step();
         let frames = 20u32;

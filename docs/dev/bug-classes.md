@@ -4712,14 +4712,22 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   no longer lines up.
 - **Seen in**: item 19 HIST-ALIGN, 2026-10-11: a History chart with a second value axis was 64 points narrower on
   the right than the others.
-- **Search**: `rg -n "y_axis_min_width|min_thickness|kept_width|Plot::new" crates/perfy/src`. Not instances: the
-  per-core plots of `cpu.rs` (no time axis aligned to the chart) and the Timeline lanes (no value axis).
-- **Prevention**: `chart::edges` keeps the widest left and right value axis of the page for the next frame and every
-  chart uses it; `legend::kept_width` is one width for all tables.
+- **Search**: `rg -n "y_axis_min_width|min_thickness|show_axes|kept_width|Plot::new" crates/perfy/src`, and for each
+  width shared between elements: is it known for every element, or only for those drawn in the visible area (egui_plot
+  measures an axis only there)? Not instances: the per-core plots of `cpu.rs` (no time axis aligned to the chart) and
+  the Timeline lanes (no value axis).
+- **Prevention**: every chart takes the page's time column (`column::TimeColumn`, item 293): gutters computed from the
+  marks every chart's axes will label, in view or not, in which each chart labels its axes itself
+  (`chart::paint_axes`); `legend::kept_width` is one width for all tables.
 - **Regression test**: `ui_history_chart` `every_history_plot_has_the_same_left_and_right_edges_in_both_themes`;
-  `ui_history` `a_chart_with_a_right_axis_aligns_with_the_others_in_both_themes`.
+  `ui_history` `a_chart_with_a_right_axis_aligns_with_the_others_in_both_themes`; `ui_history_column`
+  `the_time_column_stays_when_the_page_scrolls_in_both_themes` (failed before item 293: 138 points at the top, 161
+  once the disk chart was in view).
 - **Instances**:
   - 2026-10-12: History charts (fixed).
+  - 2026-11-16 (item 293, E2 of the Measurements review): the shared width came from the axes egui_plot had measured,
+    and it measures an axis only in the visible area: the column moved when the page was scrolled (287.5 pt at the
+    top, 310.7 pt further down at 7 days; fixed: the time column).
 
 ### BC-602 A request is checked against a limit before the service rounds it, and the service checks it after
 
@@ -11646,3 +11654,26 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `label.headroom` (percent in Explain and Measurements), `frame.capture.cpu` (percent on Now and Measurements),
     the disk wear and spare, `cpu.performance`, the duties, the battery charge, the disk fill and the page file
     usage (all through `display_scale`); the lessons and analytics.md give the scores from 0 to 1.
+
+### BC-2962 Plot bounds of no height at their magnitude reach egui_plot
+
+- **Class**: the value bounds given to egui_plot, or the ones it derives, have no height once rounded at their
+  magnitude: with every value at an absurd 1e30, egui_plot's widening of a flat line by the time span (half of it
+  either side) is lost, so its transform is invalid; its debug build asserts ("Bad final plot bounds") and a release
+  build divides by a height of 0.
+- **Seen in**: 2026-11-16, item 293's test with every sample times 1e30: Measurements failed in a debug build at
+  the fixed bounds 1e30 to 1e30 of a temperature chart, and the page's guard (BC-760) showed "could not be drawn".
+- **Search**: every `set_plot_bounds_y`, `include_y` and automatic value bounds of an egui_plot plot (`rg -n
+  "set_plot_bounds|include_y|set_auto_bounds|Plot::new" crates/perfy/src`): can they have no height at the magnitude
+  of an absurd value?
+- **Prevention**: `chart::value_bounds` checks the bounds egui_plot will show (`chart::shown_bounds`) and fixes
+  bounds of no height a millionth of their magnitude either side.
+- **Regression test**: `perfy` `ui::pages::history::chart::tests::bounds_of_no_height_at_their_magnitude_get_one`;
+  `ui_history_column` `absurd_values_keep_a_finite_bounded_column_in_both_themes` (both failed without the rule).
+- **Instances**:
+  - 2026-11-16 (item 293): the Measurements charts' value bounds (fixed temperature bounds and automatic bounds of
+    flat absurd values; fixed).
+  - Checked, not affected: the per-core charts (fixed at 0-100), the Power (estimated) plot (from 0 to its values,
+    `include_y(0.0)`; nothing drawn is widened by the time span around 0), Now's tile charts
+    (`tile::sparkline_range` takes the smallest range that exists beyond the precision of a float), the Timeline
+    lanes and score lanes (no value axis).
