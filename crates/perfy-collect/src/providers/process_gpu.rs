@@ -33,6 +33,7 @@
 
 use super::gpu::{self, EngineClass, REINVENTORY_TICKS};
 use super::gpu_engine::{EngineReader, Read};
+use super::gpu_settle::{Gate, SLOW_INVENTORY};
 use perfy_model::process::GpuUse;
 use perfy_win::pdh;
 use std::collections::HashMap;
@@ -118,6 +119,9 @@ struct Adapters {
     hardware: Vec<u64>,
     ignored: Vec<u64>,
     since_inventory: u32,
+    /// A device change came while no enumeration could be made (a settle time of the D3DKMT calls, item 261):
+    /// the adapters are taken again once it is over.
+    stale: bool,
 }
 
 impl AdapterFilter for Adapters {
@@ -133,17 +137,35 @@ impl AdapterFilter for Adapters {
 }
 
 impl Adapters {
+    /// The adapters of one enumeration, made once at the start (not gated).
     fn load() -> Adapters {
         let mut a = Adapters::default();
-        a.refresh();
+        if let Ok(inv) = gpu::inventory() {
+            a.adopt(&inv);
+        }
         a
     }
 
-    fn refresh(&mut self) {
+    /// Enumerates the adapters again. False when no enumeration was made, because a settle time of the D3DKMT
+    /// calls runs ([`super::gpu_settle`], item 261), or when it failed: the lists stay as they are and the
+    /// caller asks again.
+    fn refresh(&mut self) -> bool {
+        self.refresh_from(Gate::global().call(SLOW_INVENTORY, gpu::inventory))
+    }
+
+    /// Applies what an enumeration through the gate gave (`None`: none was made). An attempt, even one that
+    /// failed, counts for the rate limit; only one that succeeded takes the adapters and a device change.
+    fn refresh_from(&mut self, taken: Option<Result<gpu::Inventory, perfy_win::Error>>) -> bool {
+        let Some(taken) = taken else {
+            return false;
+        };
         self.since_inventory = 0;
-        if let Ok(inv) = gpu::inventory() {
-            self.adopt(&inv);
-        }
+        let Ok(inv) = taken else {
+            return false;
+        };
+        self.stale = false;
+        self.adopt(&inv);
+        true
     }
 
     /// The GPUs of an inventory, and the LUIDs of every other adapter, compute-only ones included (NPU-EXCLUDE: an
@@ -153,14 +175,20 @@ impl Adapters {
         self.ignored = inv.non_gpu_luids();
     }
 
-    /// After a collection: re-enumerates when unknown LUIDs appeared and the rate limit allows it; LUIDs still
-    /// unknown are ignored from then on.
+    /// After a collection: re-enumerates when unknown LUIDs appeared and the rate limit allows it, or when a
+    /// device change is still to be taken; LUIDs still unknown after an enumeration are ignored from then on.
     fn learn(&mut self, unknown: &[u64]) {
+        self.learn_with(unknown, Adapters::refresh);
+    }
+
+    /// [`Adapters::learn`] with the enumeration given (tests give one that is not made).
+    fn learn_with(&mut self, unknown: &[u64], refresh: impl FnOnce(&mut Adapters) -> bool) {
         self.since_inventory = self.since_inventory.saturating_add(1);
-        if unknown.is_empty() || self.since_inventory < REINVENTORY_TICKS {
+        let due = self.stale || (!unknown.is_empty() && self.since_inventory >= REINVENTORY_TICKS);
+        // Without an enumeration that succeeded nothing was learnt about the unknown LUIDs: they stay unknown.
+        if !due || !refresh(self) {
             return;
         }
-        self.refresh();
         for &luid in unknown {
             if self.is_hardware(luid).is_none() {
                 self.ignored.push(luid);
@@ -223,9 +251,10 @@ impl ProcessGpu {
         self.primed = false;
     }
 
-    /// Adapters may have changed (device change).
+    /// Adapters may have changed (device change): they are enumerated again, now or, during a settle time of
+    /// the D3DKMT calls, after it (with the first collection that follows it).
     pub fn reload_adapters(&mut self) {
-        self.adapters.refresh();
+        self.adapters.stale = !self.adapters.refresh();
         self.primed = false;
     }
 
@@ -331,6 +360,65 @@ mod tests {
         let (m, unknown, _) = aggregate(&items, &Fixed);
         assert!(m.is_empty());
         assert_eq!(unknown, [0x1234]);
+    }
+
+    fn inventory_ignoring(luids: &[u64]) -> gpu::Inventory {
+        gpu::Inventory {
+            gpus: Vec::new(),
+            compute: Vec::new(),
+            ignored_luids: luids.to_vec(),
+        }
+    }
+
+    /// Item 261: while a settle time of the D3DKMT calls runs no enumeration is made, so nothing is learnt about
+    /// an unknown LUID: it stays unknown, and is not put on the ignore list for good.
+    #[test]
+    fn an_unknown_luid_is_not_ignored_when_no_enumeration_could_be_made() {
+        let mut a = Adapters {
+            since_inventory: REINVENTORY_TICKS,
+            ..Adapters::default()
+        };
+        a.learn_with(&[0x1234], |a| a.refresh_from(None));
+        assert_eq!(a.is_hardware(0x1234), None, "still unknown");
+        // The next collection that sees it asks again; an enumeration that does not list it ignores it.
+        a.learn_with(&[0x1234], |a| {
+            a.refresh_from(Some(Ok(inventory_ignoring(&[]))))
+        });
+        assert_eq!(a.is_hardware(0x1234), Some(false));
+    }
+
+    #[test]
+    fn a_device_change_that_could_not_be_taken_is_taken_with_a_later_collection() {
+        let mut a = Adapters::default();
+        a.stale = !a.refresh_from(None);
+        assert!(a.stale, "no enumeration during the settle time");
+        // A collection without any unknown LUID still asks, since the change is not taken yet.
+        a.learn_with(&[], |a| a.refresh_from(Some(Ok(inventory_ignoring(&[7])))));
+        assert_eq!((a.stale, a.is_hardware(7)), (false, Some(false)));
+    }
+
+    #[test]
+    fn an_enumeration_that_fails_keeps_the_adapters_known_so_far() {
+        let mut a = Adapters::default();
+        a.refresh_from(Some(Ok(inventory_ignoring(&[7]))));
+        let taken = a.refresh_from(Some(Err(perfy_win::Error::Timeout { api: "test" })));
+        assert!(!taken, "nothing taken");
+        assert_eq!(a.is_hardware(7), Some(false));
+    }
+
+    /// An enumeration that failed teaches nothing either (BC-784: a failed observation is not a lasting answer):
+    /// the unknown LUID is not put on the ignore list for good, and a device change stays to be taken.
+    #[test]
+    fn an_unknown_luid_is_not_ignored_after_an_enumeration_that_failed() {
+        let mut a = Adapters {
+            since_inventory: REINVENTORY_TICKS,
+            stale: true,
+            ..Adapters::default()
+        };
+        a.learn_with(&[0x1234], |a| {
+            a.refresh_from(Some(Err(perfy_win::Error::Timeout { api: "test" })))
+        });
+        assert_eq!((a.is_hardware(0x1234), a.stale), (None, true));
     }
 
     /// NPU-EXCLUDE: the adapters taken from an inventory with a compute-only adapter (an NPU) and no GPU of that

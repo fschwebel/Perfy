@@ -491,6 +491,25 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   for each GPU that answers ADAPTERPERFDATA; 0 is the "not reported" sentinel (invalid, BC-08); any other value is
   kept, and one outside the metric's plausible range is flagged IMPLAUSIBLE (DEC-125; it was a source error above
   150 °C). The `adlx` cross-check never uses an implausible D3DKMT temperature as its reference. A failed query reopens the adapters (at most every 30 ticks), since a handle may predate a TDR.
+- Settle time of the collector's D3DKMT calls (item 261, candidate S-F01 of the audit of 2026-11-15;
+  `perfy_collect::providers::gpu_settle`): the temperature read ran once per GPU and second whatever the outcome
+  of the read before, and every provider enumerated the adapters at each device change, also while a display
+  driver was reset, replaced or hung. A settle time is 10 s, doubled by each further unhealthy call up to 60 s,
+  and back to 10 s after 60 healthy calls in a row. Two scopes: a D3DKMT call slower than its limit (100 ms for a
+  temperature read, which takes about 0.03 ms; 2 s for an enumeration, the hang limit of the fast lane) or an
+  enumeration that fails starts the settle time of every D3DKMT call of the providers (`Gate::global`): no
+  further GPU is read in that tick, and none until it is over. A temperature read that fails quickly starts the
+  settle time of that GPU only, so a GPU whose reads keep failing does not lower the rate of another one whose
+  driver answers. The series not read are source errors. An enumeration that is due waits until no settle time
+  runs: the one after a failed read (at most every 30 ticks, as before) is made first then, before the reads; a
+  device change that came meanwhile is taken then by the temperature provider, the PDH provider (§5.2) and the
+  process provider's adapter filter (§4.2), each described again before its next tick when its set changed. An
+  enumeration that was not made, or failed, teaches nothing: an unknown LUID stays unknown and a device change
+  stays to be taken (BC-784). A healthy source is never paused, and the period of the reads stays 1 s. A GPU
+  whose read fails at a device change is left out of the temperature set until the next one, as at the start
+  *(open)*. Not behind the gate yet *(open)*: the
+  enumerations made once at construction, the inventory snapshot's own enumeration (§12), and the collector's
+  per-GPU query for the agent's facts (`perfy-collector` `agent_gpu`, `agent_hub`).
 
 ### 5.4 ADLX (agent, M4a)
 

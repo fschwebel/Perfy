@@ -35,6 +35,7 @@
 )]
 
 use super::gpu_engine::{EngineReader, Read};
+use super::gpu_settle::{Gate, SLOW_INVENTORY, SLOW_READ, Settle};
 use crate::provider::{Cadence, FrameWriter, Provider, ProviderError, RuntimeEvent, TickCtx};
 use perfy_model::frame::SampleFlags;
 use perfy_model::identity::{EntityKey, MetricName, SeriesDesc, SeriesKey, SeriesKind, SourceName};
@@ -42,6 +43,7 @@ use perfy_model::status::ReasonCode;
 use perfy_model::units::{Resolution, Unit, deci_celsius_to_celsius};
 use perfy_win::{d3dkmt, pci, pdh};
 use std::collections::HashMap;
+use std::time::Instant;
 
 /// Source name of the PDH provider.
 pub const SOURCE_PDH: &str = "pdh";
@@ -837,6 +839,9 @@ pub struct GpuPdh {
     since_inventory: u32,
     /// The set was rebuilt after a re-enumeration found an adapter not described (BC-460).
     changed: bool,
+    /// A device change came during a settle time of the D3DKMT calls, or its enumeration failed (item 261,
+    /// [`super::gpu_settle`]): the adapters are taken again once the settle time is over.
+    adopt_due: bool,
 }
 
 impl GpuPdh {
@@ -882,6 +887,7 @@ impl GpuPdh {
             primed: false,
             since_inventory: 0,
             changed: false,
+            adopt_due: false,
         };
         provider.adopt(inv);
         Ok(provider)
@@ -919,8 +925,13 @@ impl GpuPdh {
         if self.since_inventory < REINVENTORY_TICKS {
             return;
         }
+        // No enumeration during a settle time of the D3DKMT calls (item 261): asked again at the next tick that
+        // needs it.
+        let Some(taken) = Gate::global().call(SLOW_INVENTORY, inventory) else {
+            return;
+        };
         self.since_inventory = 0;
-        let Ok(inv) = inventory() else {
+        let Ok(inv) = taken else {
             return;
         };
         let found: Vec<(EntityKey, u64)> = inv
@@ -1063,6 +1074,23 @@ impl Provider for GpuPdh {
     }
 
     fn sample(&mut self, _ctx: &TickCtx, out: &mut FrameWriter) -> Result<(), ProviderError> {
+        let written = self.write_tick(out);
+        // After the tick is written for the set described so far (BC-460).
+        self.adopt_deferred();
+        written
+    }
+
+    fn on_event(&mut self, event: &RuntimeEvent) {
+        self.handle_event(event);
+    }
+
+    fn description_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+}
+
+impl GpuPdh {
+    fn write_tick(&mut self, out: &mut FrameWriter) -> Result<(), ProviderError> {
         self.since_inventory = self.since_inventory.saturating_add(1);
         self.query
             .collect()
@@ -1131,15 +1159,20 @@ impl Provider for GpuPdh {
         Ok(())
     }
 
-    fn on_event(&mut self, event: &RuntimeEvent) {
+    fn handle_event(&mut self, event: &RuntimeEvent) {
         match event {
             RuntimeEvent::Resume => self.primed = false,
             RuntimeEvent::DeviceChange => {
-                if let Ok(inv) = inventory()
-                    && !inv.gpus.is_empty()
-                {
-                    self.adopt(inv);
-                    self.changed = false;
+                match Gate::global().call(SLOW_INVENTORY, inventory) {
+                    Some(Ok(inv)) if !inv.gpus.is_empty() => {
+                        self.adopt(inv);
+                        self.changed = false;
+                        self.adopt_due = false;
+                    }
+                    Some(Ok(_)) => {}
+                    // A settle time of the D3DKMT calls runs, or this enumeration failed and started one: taken
+                    // again once it is over.
+                    Some(Err(_)) | None => self.adopt_due = true,
                 }
                 self.primed = false;
             }
@@ -1147,8 +1180,22 @@ impl Provider for GpuPdh {
         }
     }
 
-    fn description_changed(&mut self) -> bool {
-        std::mem::take(&mut self.changed)
+    /// Takes the adapters again for a device change that came during a settle time of the D3DKMT calls, once it
+    /// is over; the runtime describes the provider again before the next tick.
+    fn adopt_deferred(&mut self) {
+        if !self.adopt_due {
+            return;
+        }
+        // During a settle time, or after an enumeration that failed (it started one): asked again.
+        let Some(Ok(inv)) = Gate::global().call(SLOW_INVENTORY, inventory) else {
+            return;
+        };
+        self.adopt_due = false;
+        if !inv.gpus.is_empty() {
+            self.adopt(inv);
+            self.primed = false;
+            self.changed = true;
+        }
     }
 }
 
@@ -1159,27 +1206,114 @@ pub fn factory() -> Result<Box<dyn Provider>, ProviderError> {
 
 // --- D3DKMT temperature provider ---------------------------------------------------------------------------
 
+/// Where the temperature provider reads from: D3DKMT, or a script in the tests.
+trait TempSource: Send {
+    /// Enumerates the adapters: the hardware GPUs, in inventory order. The reads that follow use the handles of
+    /// this enumeration.
+    fn enumerate(&mut self) -> Result<Vec<EntityKey>, perfy_win::Error>;
+    /// The temperature of GPU `index` of the last enumeration, in tenths of a degree Celsius.
+    fn read(&mut self, index: usize) -> Result<u32, perfy_win::Error>;
+}
+
+/// The adapters of the last D3DKMT enumeration.
+#[derive(Default)]
+struct D3dkmtTemps {
+    adapters: Vec<d3dkmt::Adapter>,
+}
+
+impl TempSource for D3dkmtTemps {
+    fn enumerate(&mut self) -> Result<Vec<EntityKey>, perfy_win::Error> {
+        let inv = inventory()?;
+        let (entities, adapters) = inv.gpus.into_iter().map(|g| (g.entity, g.adapter)).unzip();
+        self.adapters = adapters;
+        Ok(entities)
+    }
+
+    fn read(&mut self, index: usize) -> Result<u32, perfy_win::Error> {
+        const GONE: perfy_win::Error = perfy_win::Error::Malformed {
+            api: "D3DKMTQueryAdapterInfo(ADAPTERPERFDATA)",
+            what: "no such adapter in the last enumeration",
+        };
+        let adapter = self.adapters.get(index).ok_or(GONE)?;
+        Ok(adapter.perf_data(0)?.temperature_deci_c)
+    }
+}
+
 struct TempSlot {
     entity: EntityKey,
-    adapter: Option<d3dkmt::Adapter>,
+    /// Its position in the source's last enumeration; `None`: it was not in it.
+    adapter: Option<usize>,
+    /// The settle time of this GPU's reads after one failed ([`super::gpu_settle`]).
+    settle: Settle,
+}
+
+impl TempSlot {
+    fn new(entity: EntityKey, adapter: usize) -> TempSlot {
+        TempSlot {
+            entity,
+            adapter: Some(adapter),
+            settle: Settle::default(),
+        }
+    }
+}
+
+/// What of the temperature provider's view of the adapters is out of date (the later variant includes the
+/// earlier one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stale {
+    No,
+    /// A read failed, or a described GPU was not in the last enumeration: the handles may predate a driver
+    /// reset. The adapters are enumerated again, at most every [`REINVENTORY_TICKS`] ticks; the described GPUs
+    /// stay.
+    Handles,
+    /// A device change: the adapters are enumerated again and the set of GPUs whose driver answers is taken
+    /// again.
+    Set,
 }
 
 /// GPU temperature from D3DKMT `ADAPTERPERFDATA` (fallback until ADLX, sensors.md section 5.3).
+///
+/// Settle time (item 261, S-F01; [`super::gpu_settle`]): after a call that was slow or an enumeration that
+/// failed, no D3DKMT call is made until the gate's settle time is over; after a read that failed, that GPU is not
+/// read until its own settle time is over, and the other GPUs are read as before. The series not read are source
+/// errors; the enumeration that was due, after the failed read or for a device change that came meanwhile, is
+/// made first when no settle time runs, before the reads. A read that succeeded within its limit changes
+/// nothing: the period stays 1 s.
 pub struct GpuTemperature {
     gpus: Vec<TempSlot>,
     since_inventory: u32,
+    source: Box<dyn TempSource>,
+    gate: &'static Gate,
+    stale: Stale,
+    /// The set of GPUs was taken again in a tick, after a settle time (BC-460): described again before the next.
+    changed: bool,
 }
 
 impl GpuTemperature {
     pub fn new() -> Result<GpuTemperature, ProviderError> {
-        let inv = inventory().map_err(|e| inventory_error(&e))?;
-        if inv.gpus.is_empty() {
+        GpuTemperature::with(Box::<D3dkmtTemps>::default(), Gate::global())
+    }
+
+    /// The provider over `source`, with the settle time of `gate`. The enumeration and the first reads, made
+    /// here once at the start, are not gated.
+    fn with(
+        mut source: Box<dyn TempSource>,
+        gate: &'static Gate,
+    ) -> Result<GpuTemperature, ProviderError> {
+        let entities = source.enumerate().map_err(|e| inventory_error(&e))?;
+        if entities.is_empty() {
             return Err(unavailable(
                 ReasonCode::NotPresent,
                 "no hardware render adapter".to_owned(),
             ));
         }
-        let gpus = Self::supported(inv);
+        // GPUs whose driver answers the performance-data query.
+        let gpus: Vec<TempSlot> = entities
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| source.read(*i).is_ok())
+            .map(|(i, entity)| TempSlot::new(entity, i))
+            .collect();
         if gpus.is_empty() {
             return Err(unavailable(
                 ReasonCode::NotSupported,
@@ -1189,37 +1323,69 @@ impl GpuTemperature {
         Ok(GpuTemperature {
             gpus,
             since_inventory: 0,
+            source,
+            gate,
+            stale: Stale::No,
+            changed: false,
         })
     }
 
-    /// GPUs whose driver answers the performance-data query.
-    fn supported(inv: Inventory) -> Vec<TempSlot> {
-        inv.gpus
-            .into_iter()
-            .filter(|g| g.adapter.perf_data(0).is_ok())
-            .map(|g| TempSlot {
-                entity: g.entity,
-                adapter: Some(g.adapter),
-            })
-            .collect()
-    }
-
-    /// Reopens the adapters of the described GPUs (after a failed query: the handle may predate a TDR).
-    fn reopen(&mut self) {
-        if self.since_inventory < REINVENTORY_TICKS {
-            return;
-        }
-        self.since_inventory = 0;
-        let Ok(inv) = inventory() else {
-            return;
+    /// Enumerates the adapters again when that is due ([`Stale`]) and no settle time runs, neither the gate's
+    /// nor one of a described GPU: the described GPUs then have the handles of the driver that is up now, and
+    /// after a device change the set of GPUs whose driver answers is taken again. Returns that set when it
+    /// differs from the described one. An enumeration that cannot be made, or fails, stays due; so does a device
+    /// change whose GPUs could not all be asked (a slow call started the gate's settle time).
+    fn refresh(&mut self) -> Option<Vec<TempSlot>> {
+        let retake = match self.stale {
+            Stale::No => return None,
+            Stale::Handles if self.since_inventory < REINVENTORY_TICKS => return None,
+            Stale::Handles => false,
+            Stale::Set => true,
         };
-        let mut fresh = inv.gpus;
-        for slot in &mut self.gpus {
-            slot.adapter = fresh
-                .iter()
-                .position(|g| g.entity == slot.entity)
-                .map(|i| fresh.swap_remove(i).adapter);
+        let now = Instant::now();
+        if self.gpus.iter().any(|g| g.settle.settling(now)) {
+            return None;
         }
+        let (gate, source) = (self.gate, &mut self.source);
+        let entities = gate.call(SLOW_INVENTORY, || source.enumerate())?.ok()?;
+        self.since_inventory = 0;
+        self.stale = Stale::No;
+        for slot in &mut self.gpus {
+            slot.adapter = entities.iter().position(|e| *e == slot.entity);
+        }
+        if !retake {
+            return None;
+        }
+        // GPUs whose driver answers the performance-data query; one that fails is left out (as at the start).
+        let mut answering = Vec::new();
+        for (i, entity) in entities.into_iter().enumerate() {
+            match gate.call_timed(SLOW_READ, || source.read(i)) {
+                Some(Ok(_)) => {
+                    // A GPU described already keeps its settle state (its back-off).
+                    let settle = self
+                        .gpus
+                        .iter()
+                        .find(|g| g.entity == entity)
+                        .map_or_else(Settle::default, |g| g.settle.clone());
+                    answering.push(TempSlot {
+                        settle,
+                        ..TempSlot::new(entity, i)
+                    });
+                }
+                Some(Err(_)) => {}
+                None => {
+                    // The read before this one was slow: the set is taken after the settle time.
+                    self.stale = Stale::Set;
+                    return None;
+                }
+            }
+        }
+        let same = answering.len() == self.gpus.len()
+            && answering
+                .iter()
+                .zip(&self.gpus)
+                .all(|(new, old)| new.entity == old.entity);
+        (!answering.is_empty() && !same).then_some(answering)
     }
 }
 
@@ -1249,36 +1415,68 @@ impl Provider for GpuTemperature {
 
     fn sample(&mut self, _ctx: &TickCtx, out: &mut FrameWriter) -> Result<(), ProviderError> {
         self.since_inventory = self.since_inventory.saturating_add(1);
-        let mut failed = false;
-        for (i, g) in self.gpus.iter().enumerate() {
-            let reading = g.adapter.as_ref().map(|a| a.perf_data(0));
+        if self.gate.settling() {
+            // No D3DKMT call during the settle time.
+            for i in 0..self.gpus.len() {
+                out.invalid(i, SampleFlags::SOURCE_ERROR);
+            }
+            return Ok(());
+        }
+        // Before the reads, which then use the handles of the driver that is up now.
+        let retaken = self.refresh();
+        let (gate, source) = (self.gate, &mut self.source);
+        // A slow call started the gate's settle time: no further call in this tick.
+        let mut held = false;
+        for (i, g) in self.gpus.iter_mut().enumerate() {
+            let reading = match g.adapter {
+                Some(adapter) if !held && !g.settle.settling(Instant::now()) => {
+                    gate.call_timed(SLOW_READ, || source.read(adapter))
+                }
+                _ => None,
+            };
             match reading {
-                Some(Ok(p)) => match temperature_celsius(p.temperature_deci_c) {
-                    Ok(c) => out.put(i, c),
-                    Err(flags) => out.invalid(i, flags),
-                },
-                Some(Err(_)) | None => {
-                    failed = true;
+                Some(Ok(deci)) => {
+                    g.settle.observe(Instant::now(), true);
+                    match temperature_celsius(deci) {
+                        Ok(c) => out.put(i, c),
+                        Err(flags) => out.invalid(i, flags),
+                    }
+                }
+                Some(Err(_)) => {
+                    // This GPU's reads stop for its settle time; the other GPUs are read.
+                    g.settle.observe(Instant::now(), false);
+                    self.stale = self.stale.max(Stale::Handles);
+                    out.invalid(i, SampleFlags::SOURCE_ERROR);
+                }
+                None => {
+                    if g.adapter.is_none() {
+                        self.stale = self.stale.max(Stale::Handles);
+                    }
                     out.invalid(i, SampleFlags::SOURCE_ERROR);
                 }
             }
+            held = held || gate.settling();
         }
-        if failed {
-            self.reopen();
+        // This tick was written for the set described so far; the new one is described before the next tick.
+        if let Some(gpus) = retaken {
+            self.gpus = gpus;
+            self.changed = true;
         }
         Ok(())
     }
 
     fn on_event(&mut self, event: &RuntimeEvent) {
-        if *event == RuntimeEvent::DeviceChange
-            && let Ok(inv) = inventory()
-        {
-            let gpus = Self::supported(inv);
-            if !gpus.is_empty() {
+        if *event == RuntimeEvent::DeviceChange {
+            // Now, or after the settle time that runs. The runtime describes again after a device change.
+            self.stale = Stale::Set;
+            if let Some(gpus) = self.refresh() {
                 self.gpus = gpus;
-                self.since_inventory = 0;
             }
         }
+    }
+
+    fn description_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
     }
 }
 
@@ -1290,6 +1488,10 @@ pub fn temperature_factory() -> Result<Box<dyn Provider>, ProviderError> {
 #[cfg(test)]
 #[path = "gpu_place_tests.rs"]
 mod place_tests;
+
+#[cfg(test)]
+#[path = "gpu_temperature_tests.rs"]
+mod temperature_tests;
 
 #[cfg(test)]
 #[allow(
@@ -1788,6 +1990,30 @@ mod tests {
         assert!(process_memory_accepted());
         let mut q = pdh::Query::open().unwrap();
         assert!(process_memory_counters(&mut q).is_some());
+    }
+
+    /// Item 261: a device change that comes during a settle time of the D3DKMT calls makes no enumeration, in
+    /// the event and in the ticks within the settle time; it stays to be taken.
+    #[test]
+    fn os_the_pdh_provider_defers_a_device_change_during_a_settle_time() {
+        let Ok(mut p) = GpuPdh::new() else {
+            return; // No hardware GPU.
+        };
+        // Starts a settle time of the process's gate (this test runs in a process of its own).
+        let started: Option<Result<(), perfy_win::Error>> = Gate::global()
+            .call(SLOW_INVENTORY, || {
+                Err(perfy_win::Error::Timeout { api: "test" })
+            });
+        assert!(started.is_some() && Gate::global().settling());
+        p.on_event(&RuntimeEvent::DeviceChange);
+        let after_event = p.adopt_due;
+        let mut out = FrameWriter::new();
+        p.sample(&ctx(Instant::now()), &mut out).unwrap();
+        assert_eq!(
+            (after_event, p.adopt_due),
+            (true, true),
+            "no enumeration in the event nor in a tick within the settle time"
+        );
     }
 
     #[test]

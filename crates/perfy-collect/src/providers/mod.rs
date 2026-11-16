@@ -12,6 +12,7 @@ pub mod disk_fill;
 pub mod disk_health;
 pub mod gpu;
 pub mod gpu_engine;
+pub mod gpu_settle;
 pub mod memory;
 pub mod net;
 pub mod power;
