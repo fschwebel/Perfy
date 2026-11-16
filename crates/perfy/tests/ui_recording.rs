@@ -644,7 +644,8 @@ fn absurd_answers_are_drawn() {
     }
 }
 
-/// #88: Measurements names the gap of a stop in its gap line.
+/// #88: Measurements names the gap of a stop in its gap line: the page's, in the status line (item 296), since the
+/// stop is the collector's own gap, which its package Load shows.
 #[test]
 fn measurements_names_the_gap_of_a_stop_in_both_themes() {
     let trace = trace();
@@ -665,7 +666,7 @@ fn measurements_names_the_gap_of_a_stop_in_both_themes() {
         let mut h = source_harness(trace_source().with_gap(busy, gap), look);
         open(&mut h, "Measurements");
         h.run();
-        let gaps = value_of(&h, "Measurements CPU load: gaps");
+        let gaps = value_of(&h, perfy::ui::pages::history::GAPS_NAME);
         assert!(gaps.ends_with("1 recording stopped (2\u{a0}s)"), "{gaps}");
     }
 }

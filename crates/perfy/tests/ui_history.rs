@@ -551,10 +551,13 @@ fn history_tabulates_each_series_and_names_gap_causes() {
     let min = values.iter().copied().fold(f32::INFINITY, f32::min);
     let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     assert_eq!(min_max(&h, "CPU package 0: Load"), (q(min), q(max)));
-    // The range starts before the trace's first tick (PA-10: that time is a gap too).
-    let gaps = value_of(&h, "Measurements CPU load: gaps");
+    // The range starts before the trace's first tick (PA-10: that time is a gap too). The package's Load is the
+    // collector's own series: its sleep is the page's, in the status line, and the CPU load chart, whose line would
+    // repeat it, has none (item 296).
+    let gaps = value_of(&h, GAPS_NAME);
     assert!(gaps.starts_with("Gaps in range: 1 no data ("), "{gaps}");
     assert!(gaps.ends_with("), 1 sleep (2\u{a0}s)"), "{gaps}");
+    assert!(!has_value(&h, "Measurements CPU load: gaps"));
     assert!(value_of(&h, "Measurements range").contains("raw samples"));
 }
 
@@ -586,20 +589,22 @@ fn a_chart_counts_its_gaps_per_cause_on_one_line_in_both_themes() {
         open(&mut h, "Measurements");
         h.run();
         // The two no-data gaps and the range before the trace's first tick (PA-10), then the sleep; the other
-        // charts count the range before the first tick only, as the page's line.
+        // charts count the range before the first tick only, as the page's line, which they do not repeat (item
+        // 296).
         let gaps = value_of(&h, "Measurements CPU temperatures: gaps");
         assert!(gaps.starts_with("Gaps in range: 3 no data ("), "{gaps}");
         assert!(gaps.ends_with("), 1 sleep (2\u{a0}s)"), "{gaps}");
         let page = value_of(&h, GAPS_NAME);
         assert!(page.starts_with("Gaps in range: 1 no data ("), "{page}");
-        assert_eq!(value_of(&h, "Measurements Frame rate: gaps"), page);
+        assert!(!has_value(&h, "Measurements Frame rate: gaps"));
     }
 }
 
-/// PA-10: the page's gap line and each chart's gap line count the same gaps over the page range, the time before
-/// the first sample included: a sleep the collector reports for every series, and the start of the range before the
-/// trace's first tick. Before, the navigator counted its own series over the retained span and the charts their
-/// reported gaps only, so that the lines disagreed for the same window.
+/// PA-10, item 296: the page's gap line (the status line's) and each chart's count the same gaps over the page range,
+/// the time before the first sample included: a sleep the collector reports for every series, and the start of the
+/// range before the trace's first tick, are the page's, and no chart repeats them in a line of its own. Before item
+/// 296 every chart repeated the page's line (at 7 days, 3 of 6 lines, E5 of the 2026-11-16 review note); before
+/// PA-10, the navigator counted its own series over the retained span and the lines disagreed for the same window.
 #[test]
 fn the_page_and_every_chart_count_the_same_gaps_in_both_themes() {
     let trace = trace();
@@ -626,15 +631,16 @@ fn the_page_and_every_chart_count_the_same_gaps_in_both_themes() {
         assert!(overview.contains("1 no data ("), "{overview}");
         let charts: Vec<(String, String)> = h
             .query_all_by_label_contains(": gaps")
-            .filter_map(|n| {
-                let name = n.accesskit_node().label()?;
-                (name != GAPS_NAME).then(|| (name, n.value().unwrap_or_default()))
-            })
+            .filter_map(|n| Some((n.accesskit_node().label()?, n.value().unwrap_or_default())))
             .collect();
-        assert!(charts.len() >= 3, "{charts:?}");
-        for (name, text) in &charts {
-            assert_eq!(text, &overview, "{name}");
-        }
+        assert!(charts.is_empty(), "{charts:?}");
+        assert!(
+            h.query_all_by_label_contains("Measurements ")
+                .filter_map(|n| n.accesskit_node().label())
+                .filter(|l| l.ends_with(" chart"))
+                .count()
+                >= 3
+        );
     }
 }
 

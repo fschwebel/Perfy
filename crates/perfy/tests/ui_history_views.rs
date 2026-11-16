@@ -286,10 +286,15 @@ fn timeline_of(
     }
 }
 
-/// H2-18: "What limited my machine?" says it in words above the charts: the share of each limiter over the seconds
-/// that were not idle, from the Timeline's runs of the range; the other views have no such block. In both themes.
+/// The node of the limiter shares' line.
+const SHARES: &str = "Measurements limiter shares";
+
+/// H2-18, item 296: "What limited my machine?" states the limiter shares in one line over the range shown, the share
+/// of each limiter over the seconds that were not idle, from the Timeline's runs of the range, the largest first,
+/// with the time counted; what the line leaves out and what the scores are in its hover text; the other views have no
+/// such line. Before, the shares took a heading, a line each, a line of activity and a note. In both themes.
 #[test]
-fn the_first_view_states_the_limiter_shares_in_words() {
+fn the_first_view_states_the_limiter_shares_in_one_line() {
     use perfy_wire::timeline::LabelState::{Idle, Limited, Unconstrained};
     for look in [DARK, LIGHT] {
         let reply = timeline_of(&[
@@ -304,36 +309,123 @@ fn the_first_view_states_the_limiter_shares_in_words() {
         );
         open(&mut h, "Measurements");
         tall(&mut h);
-        assert!(
-            !has_value(&h, "Measurements limiter share 1"),
-            "only in the view"
-        );
+        assert!(!has_value(&h, SHARES), "only in the view");
         pick(&mut h, "What limited my machine?");
         h.run();
         h.run();
         let p = profile(look);
         let pct = |v: f64| format!("{}\u{a0}%", p.number(v, 0));
         assert_eq!(
-            value_of(&h, "Measurements limiter share 1"),
-            format!("Limited by CPU (all cores) {}", pct(60.0))
-        );
-        assert_eq!(
-            value_of(&h, "Measurements limiter share 2"),
-            format!("Limited by CPU (single thread) {}", pct(30.0))
-        );
-        assert_eq!(
-            value_of(&h, "Measurements limiter share 3"),
-            format!("Not limited {}", pct(10.0))
-        );
-        assert_eq!(
-            value_of(&h, "Measurements limiter share 4"),
+            value_of(&h, SHARES),
             format!(
-                "{} of activity counted; idle seconds are left out",
+                "Limited by, over the range shown: CPU (all cores) {}, CPU (single thread) {}, Not limited {} \
+                 over {} of activity",
+                pct(60.0),
+                pct(30.0),
+                pct(10.0),
                 p.duration(100.0)
             )
         );
+        assert_eq!(
+            h.query_all_by_label_contains("Measurements limiter share")
+                .count(),
+            1,
+            "one line"
+        );
+        h.get_by_label(SHARES).hover();
+        h.run_steps(60);
+        let hint = h
+            .get_by_label_contains("Idle seconds are left out.")
+            .value()
+            .unwrap_or_default();
+        assert!(hint.lines().count() >= 2, "and what the scores are: {hint}");
         pick(&mut h, "Is memory running out?");
-        assert!(!has_value(&h, "Measurements limiter share 1"));
+        assert!(!has_value(&h, SHARES));
+    }
+}
+
+/// The window height of the header measurements: the page height of the 2026-11-16 captures, in points.
+const PAGE_HEIGHT: f32 = 1158.0;
+
+/// Measurements over the views' trace and `reply` on a page `page` points wide and [`PAGE_HEIGHT`] high: the window
+/// is as much wider as the side bar, the margins and the scroll bar take, measured with the overview of the whole
+/// history, which takes the page's whole width.
+fn page_wide(
+    page: f32,
+    look: Look,
+    reply: perfy_wire::timeline::TimelineReply,
+) -> Harness<'static, App> {
+    let mut h = source_harness(
+        TraceSource::new(trace_with_views()).with_timeline(reply),
+        look,
+    );
+    open(&mut h, "Measurements");
+    h.set_size(egui::vec2(SIZE[0], PAGE_HEIGHT));
+    h.run_steps(3);
+    h.get_by_label("Whole history").click();
+    h.run_steps(3);
+    let chrome = SIZE[0]
+        - h.get_by_label(perfy::ui::pages::history::OVERVIEW_NAME)
+            .rect()
+            .width();
+    h.get_by_label("Whole history").click();
+    h.run_steps(3);
+    h.set_size(egui::vec2(page + chrome, PAGE_HEIGHT));
+    h.run_steps(4);
+    h
+}
+
+/// The top of the first chart's plot, in points from the window's top.
+fn first_plot_top(h: &Harness<'static, App>) -> f32 {
+    history_plot_frames(h)
+        .first()
+        .map(|r| r.top())
+        .expect("a plot")
+}
+
+/// Item 296 (E3 of the 2026-11-16 review note): between the View row and the first chart, one status line: on pages
+/// 2 213, 1 350 and 1 090 points wide and 1 158 points high (text size 100 %), the first chart's plot starts at most
+/// at 265, 327 and 358 points on the Overview and at 286, 348 and 379 points on "What limited my machine?" (its
+/// limiter shares in one line), in both themes. The status line is one row at 2 213 points and two at 1 350 and
+/// 1 090. Measured before the status line (item 295's layout, the navigator strip already gone): 336, 336 and 398
+/// points, and 470, 470 and 532.
+#[test]
+fn the_first_chart_starts_under_one_status_line_on_wide_and_narrow_pages() {
+    use perfy_wire::timeline::LabelState::{Idle, Limited, Unconstrained};
+    for look in [DARK, LIGHT] {
+        for (page, most) in [
+            (2213.0, [265.0, 286.0]),
+            (1350.0, [327.0, 348.0]),
+            (1090.0, [358.0, 379.0]),
+        ] {
+            let reply = timeline_of(&[
+                (600, Idle, None),
+                (60, Limited, Some("CPU_ALL")),
+                (30, Limited, Some("CPU_1T")),
+                (10, Unconstrained, None),
+            ]);
+            let mut h = page_wide(page, look, reply);
+            let overview = first_plot_top(&h);
+            h.get_by_role_and_label(
+                egui::accesskit::Role::RadioButton,
+                "What limited my machine?",
+            )
+            .click();
+            h.run_steps(6);
+            let limited = first_plot_top(&h);
+            assert!(
+                overview <= most[0] && limited <= most[1],
+                "page {page}: the first chart at {overview} and {limited} points, at most {most:?}"
+            );
+            // The status line: one row on the widest page, the cells side by side.
+            let range = h.get_by_label("Measurements range").rect();
+            let cursor = h.get_by_label("Measurements cursor").rect();
+            assert_eq!(
+                (range.top() - cursor.top()).abs() < 0.5,
+                page > 2000.0,
+                "page {page}: {range:?} {cursor:?}"
+            );
+        }
     }
 }
 
@@ -473,9 +565,9 @@ fn the_limiter_shares_say_when_they_are_not_available() {
         h.run();
         h.run();
         assert!(
-            value_of(&h, "Measurements limiter shares").starts_with("Not available"),
+            value_of(&h, SHARES).starts_with("Limited by, over the range shown: not available, "),
             "{}",
-            value_of(&h, "Measurements limiter shares")
+            value_of(&h, SHARES)
         );
         assert!(!has_value(&h, "Measurements error"));
         assert!(!chart_titles(&h).is_empty());

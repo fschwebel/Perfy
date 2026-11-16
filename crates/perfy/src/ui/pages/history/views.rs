@@ -209,7 +209,9 @@ impl HistoryState {
 }
 
 /// The View row above the charts: an option row named "View" with [`names`]; no option is chosen while the charts are
-/// custom, which a trailing note says. Nothing before the catalogue arrives.
+/// custom, which a trailing note says; "Add series" (`picker::opener`) ends the row (item 296: it was a line of its
+/// own): the options wrap in the room left of it, and it stands after them on their first row. Nothing before the
+/// catalogue arrives.
 pub(super) fn row(ui: &mut egui::Ui, app: &mut App) {
     if app.model.series.is_empty() {
         return;
@@ -217,12 +219,30 @@ pub(super) fn row(ui: &mut egui::Ui, app: &mut App) {
     let current = app.history.current_view(&app.model);
     let names = names();
     let mut picked = None;
-    ui.horizontal_wrapped(|ui| {
-        let out = widgets::option_row::option_row(ui, CAPTION, &names, current);
-        picked = out.picked;
-        if current.is_none() {
-            widgets::named_value(ui, "Measurements view", "Custom charts", false);
-        }
+    let button = ui
+        .painter()
+        .layout_no_wrap(
+            super::picker::ADD_SERIES.to_owned(),
+            egui::TextStyle::Button.resolve(ui.style()),
+            ui.visuals().text_color(),
+        )
+        .size()
+        .x
+        + 2.0 * ui.spacing().button_padding.x;
+    ui.horizontal_top(|ui| {
+        let room = (ui.available_width() - button - ui.spacing().item_spacing.x).max(0.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(room, 0.0),
+            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+            |ui| {
+                let out = widgets::option_row::option_row(ui, CAPTION, &names, current);
+                picked = out.picked;
+                if current.is_none() {
+                    widgets::named_value(ui, "Measurements view", "Custom charts", false);
+                }
+            },
+        );
+        super::picker::opener(ui, app);
     });
     if let Some(i) = picked.filter(|i| Some(*i) != current) {
         app.history.choose_view(&app.model, i);

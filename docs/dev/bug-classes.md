@@ -4322,6 +4322,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `gaps::tests::the_page_and_its_charts_count_the_shared_gaps_alike`.
 - **Instances**:
   - 2026-10-10: History navigator and chart gap lines (fixed).
+  - 2026-11-16 (item 296, E5 of the Measurements and Bottlenecks review note): the page's gap line was counted from
+    the charts shown, so the same window read "1 no data (5 s)" on the Overview and "2 no data (24 min 54 s)" on
+    "What limited my machine?" (fixed: the status line counts the collector's own gaps from the navigator's series
+    over the page range, `navigator::page_gaps`; test `ui_history_chart`
+    `the_page_gaps_do_not_depend_on_the_charts_shown_in_both_themes`). Checked, not affected: Bottlenecks' "Not
+    recorded" line of the visible period (from its own Timeline answer, one per page), the chart gap lines (each
+    counts the page's set with its own value series, `gaps::chart_lacking`).
 
 ### BC-460 A described set refreshed only by a device notification that can come before the change
 
@@ -6671,8 +6678,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: `rg -n "label.score|peaks|Peak" crates/perfy/src`. The History picker lists `label.score.*` as series;
   Advice ranks use the score only as an order.
 - **Prevention**: the answer to "what limited" is the limiter share in words (`history::limiters`, the Timeline's
-  runs), a peak is "at its limit" or "high" (`sessions::peak_word`); the chart keeps the scores with a note on scale.
-- **Regression test**: `crates/perfy/tests/ui_history_views.rs` `the_first_view_states_the_limiter_shares_in_words`,
+  runs), a peak is "at its limit" or "high" (`sessions::peak_word`); the chart keeps the scores with a note on scale
+  (since item 296 in the hover text of the shares' line, `limiters::notes`).
+- **Regression test**: `crates/perfy/tests/ui_history_views.rs` `the_first_view_states_the_limiter_shares_in_one_line`,
   `the_limiter_shares_say_when_they_are_not_available`; `crates/perfy/tests/ui_sessions.rs`
   `an_opened_session_shows_its_summary_events_and_episodes_in_both_themes`.
 - **Instances**:
@@ -11720,3 +11728,29 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `two_digits` (positive values, clamped), `recording::history_size` (sizes of 1 MB or more, a float exponent);
     widenings by a constant in screen points (`gaps::paint`, `b.max(a + 1.0)`, cut to the plot's rectangle: a gap
     far off the plot, where the point is lost, draws nothing).
+
+### BC-2966 A chart's summary counts the reference lines drawn with its values
+
+- **Class**: a summary of a chart (its gap line, its shaded gaps, its rule for a chart without data) runs over every
+  series of the chart, the limits drawn with the values for context (UIR-22: the PPT, TDC and EDC limits, the HTC
+  limit with Tctl, TjMax) included, so that a gap or a sample of a reference line changes what the chart says about
+  its values.
+- **Numbering**: recorded as BC-2960 on item 296's track, the number that the parallel track of items 290, 291 and
+  293 gives to "A filled shape joined across a span without data"; renumbered at the integration of the tracks
+  (BC-2961 to BC-2965 are taken by the tracks of items 289 to 294).
+- **Seen in**: 2026-11-16, CH14 of the Measurements and Bottlenecks review note (item 296): a gap of the HTC limit
+  was counted in the CPU temperatures chart's gap line, and the limit's samples kept a gap of Tctl from being shaded.
+- **Search**: `rg -n "chart_gaps|chart_lacking|is_limit|with_limits" crates/perfy/src/ui/pages/history`, and every
+  loop over a chart's `infos`; for each summary over a chart's series: are the limits values of the chart or
+  context?
+- **Prevention**: `gaps::value_series` (a chart's value series; its limits only when it holds nothing else) for the
+  chart's gap line, its shading and its rule for a chart without data.
+- **Regression test**: `perfy` `gaps::tests::a_chart_counts_the_gaps_of_its_values_not_of_its_limits` (failed with
+  every series counted); `ui_history_chart`
+  `a_chart_gap_line_counts_its_values_and_shows_only_where_it_differs_in_both_themes`.
+- **Instances**:
+  - 2026-11-16 (item 296): fixed: the gap line and the rule for a chart without data (`gaps::chart_lacking`), the
+    shaded gaps (`gaps::chart_gaps`). Checked, not affected: the value axis (UIR-22, BC-261: it keeps the limit under
+    its upper bound on purpose), the legend rows (a limit has its own row), the note of a chart of more than 64
+    series (`query::shown_note`: the query holds the limits too), the recognition of a view (`views::charts` adds
+    the limits as the default charts do).

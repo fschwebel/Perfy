@@ -311,9 +311,12 @@ fn toggle(checked: &mut Vec<SeriesId>, id: SeriesId) {
     }
 }
 
-/// The "Add series" button above the charts.
+/// The label of the button that opens the picker for a new chart.
+pub(super) const ADD_SERIES: &str = "Add series";
+
+/// The "Add series" button, at the end of the View row (`views::row`, item 296).
 pub(super) fn opener(ui: &mut egui::Ui, app: &mut App) {
-    if ui.button("Add series").clicked() {
+    if ui.button(ADD_SERIES).clicked() {
         app.history.picker.open_for(None);
     }
 }

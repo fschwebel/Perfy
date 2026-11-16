@@ -456,7 +456,33 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `the_overviews_state_is_kept_for_the_next_session`,
   `the_overview_fits_the_narrowest_window_and_any_answer_in_both_themes`; `ui_two_sockets`
   `the_navigator_reads_every_processors_load_in_both_themes`; `navigator::tests`.
-- A charted source that is off (DEC-166, `ui::off::history_lines`): one weak line for the page, under the range
+- Status line (item 296 STATUS-LINE, DEC-214, `pages/history/readout.rs`): between the View row and the charts, one
+  weak line in cells of a fixed width (BC-600), so that a text changing with the clock, the data or the pointer
+  moves nothing else:
+  - the range ("Measurements range"): "<date> <time> to <time> (<length>), UTC+02:00, raw samples", the end with
+    its date when it falls on another local day, the offset at the start or "UTC+02:00 to UTC+01:00" when it changes
+    within the range (UIR-D17), the tier of the answer, and ", updating" while the charts show another range; on
+    hover, what a chart's line and band are on that tier (UIR-D16 (iii));
+  - the page's gaps ("Measurements gaps"): "Gaps in range: 1 no data (5 s), 1 sleep (10 s)", or "No gaps in range"
+    (the gap lines below);
+  - the cursor ("Measurements cursor"): "Cursor: 14:03:22" or "Cursor: point at a chart", and at its end the
+    button "What limited this?" (the cursor readout below).
+
+  Each cell is as wide as the longest ordinary text of its part, measured in the font in use (a range of weeks across
+  a new year in minute rollups while updating; two gap causes with long durations; a cursor with its date), at most
+  the page's width, and the line wraps whole cells, so that its shape depends on the page's width only: at text size
+  100 %, one row on a page of 2 213 points, two on 1 350 and 1 090 points. A text longer than its cell is cut with an
+  ellipsis; its node's value and its hover text hold it whole. The disconnected note and the off-source lines
+  (DEC-166) follow it only when present, then, on "What limited my machine?", the limiter shares in one line (views,
+  below). Before, the page stacked the range line, the notes, the limiter shares (a heading, up to ten lines and a
+  note), the navigator with its gap lane and gap line, and the cursor's row: the first chart started at 31 % to 48 %
+  of a 1 158-point high page (E3 of the 2026-11-16 review note). At 1 158 points high and text size 100 %, the first
+  chart's plot now starts at most 265, 327 and 358 points from the window's top on pages 2 213, 1 350 and 1 090 points
+  wide (286, 348 and 379 on "What limited my machine?"), against 336, 336 and 398 (470, 470 and 532) with item 295's
+  layout. Tests: `ui_history_chart` `the_status_line_keeps_its_shape_across_data_sets_in_both_themes`
+  (`tests/common/shape.rs`, a sleep and a cursor), `ui_history_views`
+  `the_first_chart_starts_under_one_status_line_on_wide_and_narrow_pages`; `readout::tests`.
+- A charted source that is off (DEC-166, `ui::off::history_lines`): one weak line for the page, under the status
   line, whatever the number of its series: "Board sensors (PawnIO) are off: their series have no data since Perfy
   switched PawnIO off." (for a source turned off in the configuration, "... while they are turned off in the
   configuration."). The legend keeps "no data" per series; the wire has no gap reason for it.
@@ -485,8 +511,20 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   hard page-ins; standby and compressed) and Do my games run smoothly? (frame rate and 99th percentile; frame build
   time; GPU load and VRAM). A view uses stored metrics only, at most two units per chart, and leaves out a chart without
   series. Choosing a view replaces the charts; an edit leaves no option chosen ("Custom charts"); the view is derived
-  from the charts, which are stored by series key, so a stored layout that equals a view shows it as chosen.
-- Power (estimated) (DEC-144, `pages/history/power.rs`, [sensors.md](sensors.md) §17): a section under the range
+  from the charts, which are stored by series key, so a stored layout that equals a view shows it as chosen. "Add
+  series" ends the row (item 296; it was a line of its own): the options wrap in the room left of it, and it stands
+  after them on their first row. On "What limited my machine?" the limiter shares of the range shown, from the
+  Timeline's runs (H2-18, `pages/history/limiters.rs`), are one line, "Measurements limiter shares" (item 296; before,
+  a heading, up to six share lines, a line of activity and a note): "Limited by, over the range shown: CPU (all cores)
+  60 %, CPU (single thread) 30 %, Not limited 10 % over 1 min 40 s of activity", a limiter by its resource's name,
+  the largest share first, at most six, a share that rounds to 0 % left out; "... : no limited or unconstrained
+  second", "... : waiting for the service's answer" or "... : not available, <cause>". It is cut with an ellipsis to
+  the page's width (the whole text in its node and on hover); its hover text adds what it leaves out (idle seconds;
+  the runs the service left out of its answer) and what the scores of the view's chart are. Tests:
+  `ui_history_views` `the_first_view_states_the_limiter_shares_in_one_line`,
+  `the_limiter_shares_say_when_they_are_not_available`; `ui_history_chart`
+  `add_series_ends_the_view_row_in_both_themes`; `limiters::tests`.
+- Power (estimated) (DEC-144, `pages/history/power.rs`, [sensors.md](sensors.md) §17): a section under the status
   line, closed by default (its state kept in `[sections]`), asked only while open with a power supply set. It sends
   one `QuerySeriesMeans` of the estimate's inputs over the page range in at most 1 024 columns of 10 s to an hour,
   else in up to 16 384 columns of an hour (682 days, so the 366-day "All" range too; the session asks over 8 192
@@ -527,14 +565,28 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   entities with a non-zero value in the range come first (an active drive before the idle ones), each entity's rows
   together.
 - Gap lines (UIR-02, UIR-28, PA-10): "Gaps in range: 1 no data (13 min 30 s), 1 sleep (10 s)", per cause over the
-  page range. The page's line ("Measurements gaps", under the range line) counts the page's gaps
-  (`gaps::page_lacking`): the time from the start of the range to the first sample of any charted series, and the
-  gaps the collector reports for every series. Each chart's line counts those with its own series' reported gaps,
-  merged, so that the lines agree for the same gap.
-- Cursor readout and link to Bottlenecks (N25, `pages/history/readout.rs`): a row above the charts reads "Cursor:
+  page range. The page's line is the status line's gaps cell ("Measurements gaps"): the collector's own gaps over the
+  page range (item 296, `navigator::page_gaps`, `gaps::collector_lacking`), whatever the charts shown. With each round
+  of the charts' queries the page asks the navigator's series (the processors' Load, which the collector samples
+  whenever it runs) over the round's range in its columns (one `QuerySeriesMeans`, `navigator::request_page`); the
+  line counts the gaps the collector reports for all of them (sleep, the service stopped) and the time from the
+  start of the range to their first sample. Until that answer is there, or when it fails (a service without column
+  means), it counts the gaps every charted series reports and the time before the first sample of any of them, as
+  before (`gaps::page_lacking`). Before, the page's line came from the charts' answers only, so that it depended on
+  the charts shown (at 6 h, "1 no data (5 s)" on the Overview, "2 no data (24 min 54 s)" on "What limited my
+  machine?"; E5 of the 2026-11-16 review note); the navigator's answer over the retained span cannot serve, as over
+  weeks it comes from hour rollups, whose gaps are whole empty hours. Each chart's line counts the page's gaps with
+  those its value series report, merged (`gaps::chart_lacking`): a limit drawn with them (the HTC limit with Tctl,
+  the PPT, TDC and EDC limits; UIR-22) is context, not counted, unless the chart holds only limits (CH14); and the
+  line is drawn only where it differs from the page's (at 7 days, 3 of 6 chart lines repeated it). Tests:
+  `ui_history_chart` `a_chart_gap_line_counts_its_values_and_shows_only_where_it_differs_in_both_themes`,
+  `the_page_gaps_do_not_depend_on_the_charts_shown_in_both_themes`,
+  `without_the_collectors_gaps_the_status_line_counts_the_charts_in_both_themes`; `ui_history`
+  `the_page_and_every_chart_count_the_same_gaps_in_both_themes`; `gaps::tests`.
+- Cursor readout and link to Bottlenecks (N25, `pages/history/readout.rs`): the status line's last cell reads "Cursor:
   14:03:22" (the second under the pointer, with the date when the range spans days; "Cursor: point at a chart" before
-  any) with the button "What limited this?". The readout keeps the latest second the pointer was on, so that the
-  pointer can leave the charts and reach the button; it disables the button before any second. A click opens
+  any) with the button "What limited this?" at its end. The readout keeps the latest second the pointer was on, so
+  that the pointer can leave the charts and reach the button; it disables the button before any second. A click opens
   Bottlenecks on the hour around that second, with the second selected and Explain open (`timeline::open_second`).
   The same cursor is placed the other way round: "Show in Measurements" on Bottlenecks' Explain panel calls
   `HistoryState::show_second`, which selects the 10 minutes around the second (not after the clock), puts the cursor
@@ -1855,8 +1907,8 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
     tiles, card rows, limiter and session lines, top processes, the Sensors table and the top bar's limiter read
     "–", and "As of" reads "No live values; last sample at ..."; the 15-minute rings (sparklines, minimum and
     maximum cells) stay as dated history;
-  - Measurements and Bottlenecks keep their last answers (dated ranges), dimmed, with a note under the range line:
-    "From before the disconnection. The Perfy service is not running."
+  - Measurements and Bottlenecks keep their last answers (dated ranges), dimmed, with a note under the range line
+    (Measurements: under its status line): "From before the disconnection. The Perfy service is not running."
   - a page with nothing to show says so in one line, in one wording on every page (LE-28, `app::not_connected_text`):
     "Not connected: <page> needs the service" (Now, Measurements, Bottlenecks, Sessions & events, Components,
     Advice), "Connecting to the service" while connecting; Now showed its title only, and the others read "Waiting

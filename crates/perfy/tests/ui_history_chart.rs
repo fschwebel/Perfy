@@ -182,8 +182,9 @@ fn first_chart_alone(source: TraceSource, look: Look) -> (Harness<'static, App>,
     h.run();
     open(&mut h, "Measurements");
     h.run();
+    // Through AccessKit: a pointer left on a button that the page then moves could rest on a plot and set a cursor.
     while h.query_by_label("Remove chart 2").is_some() {
-        h.get_by_label("Remove chart 2").click();
+        h.get_by_label("Remove chart 2").click_accesskit();
         h.run();
     }
     assert!(h.query_by_label("Remove chart 1").is_some());
@@ -1191,6 +1192,216 @@ fn the_page_gap_line_counts_the_collectors_gaps_once_in_both_themes() {
         let gaps = value_of(&h, GAPS_NAME);
         assert!(gaps.contains("1 sleep (10\u{a0}s)"), "{gaps}");
         assert_eq!(h.query_all_by_label(GAPS_NAME).count(), 1);
+    }
+}
+
+/// The nodes of the status line (item 296), in its order.
+const STATUS: [&str; 4] = [
+    "Measurements range",
+    GAPS_NAME,
+    "Measurements cursor",
+    "What limited this?",
+];
+
+/// The rectangles of the status line's nodes.
+fn status_shape(h: &Harness<'static, App>) -> Vec<common::shape::Shape> {
+    common::shape::snapshot(h)
+        .into_iter()
+        .filter(|s| STATUS.contains(&s.label.as_str()))
+        .collect()
+}
+
+/// Item 296 (BC-600): the status line keeps its shape across data sets: without a gap and with a sleep, before a
+/// cursor and with one, its cells and its button keep their rectangles while their texts change; it is the one line
+/// between the View row and the chart, in both themes.
+#[test]
+fn the_status_line_keeps_its_shape_across_data_sets_in_both_themes() {
+    let trace = trace();
+    let busy = trace
+        .header
+        .series
+        .iter()
+        .find(|s| s.desc.key.metric.as_str() == "cpu.busy")
+        .expect("cpu.busy")
+        .id;
+    let end = last_tick(&trace);
+    let at = |s: i64| end.checked_add_micros(-s * 1_000_000).expect("in range");
+    let sleep = perfy_wire::ui::Gap {
+        from: at(40),
+        to: at(30),
+        reason: perfy_wire::ui::GapReason::Suspend,
+    };
+    for look in [DARK, LIGHT] {
+        let (h, _) = first_chart_alone(trace_source(), look);
+        let before = status_shape(&h);
+        assert_eq!(before.len(), STATUS.len(), "{before:?}");
+        let quiet = value_of(&h, GAPS_NAME);
+        // On the page, nothing but the status line between the View row and the chart's header (the Power
+        // (estimated) section aside, which stands there until it becomes a chart, DEC-214).
+        let range = h.get_by_label("Measurements range").rect();
+        let view = h
+            .get_by_role_and_label(egui::accesskit::Role::RadioGroup, "View")
+            .rect();
+        let header = h.get_by_label("Remove chart 1").rect();
+        let between: Vec<String> = h
+            .query_all_by_label_contains("")
+            .filter_map(|n| {
+                let r = n.rect();
+                let label = n.accesskit_node().label()?;
+                (r.left() >= range.left()
+                    && r.top() > view.bottom()
+                    && r.bottom() < header.top()
+                    && !STATUS.contains(&label.as_str())
+                    && label != perfy::ui::pages::history::POWER_TITLE)
+                    .then_some(label)
+            })
+            .collect();
+        assert!(between.is_empty(), "{between:?}");
+        assert!(range.top() > view.bottom() && range.bottom() < header.top());
+        let (mut h, _) = first_chart_alone(trace_source().with_gap(busy, sleep), look);
+        let p =
+            transform(&h, 0).position_from_point(&egui_plot::PlotPoint::new(x_of(at(60)), 50.0));
+        h.event(egui::Event::PointerMoved(p));
+        h.run_steps(2);
+        assert_ne!(value_of(&h, GAPS_NAME), quiet);
+        assert_ne!(
+            value_of(&h, "Measurements cursor"),
+            perfy::ui::pages::history::NO_CURSOR
+        );
+        let after = status_shape(&h);
+        let moved = common::shape::differences(&before, &after);
+        assert!(moved.is_empty(), "{moved:#?}");
+    }
+}
+
+/// Item 296 (CH14 of the 2026-11-16 review note): a chart's gap line counts its value series only, not the HTC limit
+/// drawn with Tctl, and shows only where it differs from the status line's: a gap of the HTC limit alone gives the
+/// CPU temperatures chart no line, a gap of Tctl gives it one, and the charts whose gaps are the page's have none, in
+/// both themes. Before, the limit's gap was the chart's, and every chart repeated the page's line.
+#[test]
+fn a_chart_gap_line_counts_its_values_and_shows_only_where_it_differs_in_both_themes() {
+    let trace = fixture_trace();
+    let first = trace.frames.first().expect("frames").tick;
+    let at = |s: i64| first.checked_add_micros(s * 1_000_000).expect("in range");
+    let id = |metric: &str, source: &str| {
+        trace
+            .header
+            .series
+            .iter()
+            .find(|s| s.desc.key.metric.as_str() == metric && s.desc.key.source.as_str() == source)
+            .unwrap_or_else(|| panic!("{metric} from {source}"))
+            .id
+    };
+    let (tctl, htc) = (id("cpu.tctl", "rmsdk"), id("cpu.htc.limit", "rmsdk"));
+    let gap = perfy_wire::ui::Gap {
+        from: at(20),
+        to: at(30),
+        reason: perfy_wire::ui::GapReason::Unknown,
+    };
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(TraceSource::new(trace.clone()).with_gap(htc, gap), look);
+        open(&mut h, "Measurements");
+        h.run();
+        assert!(!has_value(&h, "Measurements CPU temperatures: gaps"));
+        let mut h = source_harness(TraceSource::new(trace.clone()).with_gap(tctl, gap), look);
+        open(&mut h, "Measurements");
+        h.run();
+        let chart = value_of(&h, "Measurements CPU temperatures: gaps");
+        let page = value_of(&h, GAPS_NAME);
+        assert!(chart.starts_with("Gaps in range: 2 no data ("), "{chart}");
+        assert!(page.starts_with("Gaps in range: 1 no data ("), "{page}");
+        for title in ["CPU load", "Frame rate", "Memory"] {
+            assert!(
+                !has_value(&h, &format!("Measurements {title}: gaps")),
+                "{title}"
+            );
+        }
+    }
+}
+
+/// Item 296 (E5 of the 2026-11-16 review note): the page's gaps are the collector's own, whatever the charts shown: a
+/// stop of the frame-rate capture is the Frame rate chart's gap, not the page's, with every default chart and with
+/// the Frame rate chart alone, in both themes. Before, the page counted the gaps every charted series shared, so
+/// that with the Frame rate chart alone its stop became the page's.
+#[test]
+fn the_page_gaps_do_not_depend_on_the_charts_shown_in_both_themes() {
+    let trace = fixture_trace();
+    let first = trace.frames.first().expect("frames").tick;
+    let at = |s: i64| first.checked_add_micros(s * 1_000_000).expect("in range");
+    let fps = trace
+        .header
+        .series
+        .iter()
+        .find(|s| s.desc.key.metric.as_str() == "frame.fps")
+        .expect("frame.fps")
+        .id;
+    let stop = perfy_wire::ui::Gap {
+        from: at(40),
+        to: at(60),
+        reason: perfy_wire::ui::GapReason::Unknown,
+    };
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(TraceSource::new(trace.clone()).with_gap(fps, stop), look);
+        open(&mut h, "Measurements");
+        h.run();
+        let page = value_of(&h, GAPS_NAME);
+        while chart_titles(&h).first().map(String::as_str) != Some("Frame rate") {
+            h.get_by_label("Remove chart 1").click_accesskit();
+            h.run();
+        }
+        while h.query_by_label("Remove chart 2").is_some() {
+            h.get_by_label("Remove chart 2").click_accesskit();
+            h.run();
+        }
+        assert_eq!(chart_titles(&h), ["Frame rate"]);
+        assert_eq!(value_of(&h, GAPS_NAME), page);
+        assert_ne!(value_of(&h, "Measurements Frame rate: gaps"), page);
+    }
+}
+
+/// Item 296, AGENTS.md §15: without the collector's own gaps (a service that cannot answer column means) the status
+/// line counts the gaps the charts share, as before, and the page keeps rendering, in both themes.
+#[test]
+fn without_the_collectors_gaps_the_status_line_counts_the_charts_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let feed = FailingMeans {
+            inner: InlineFeed::new(trace_source()),
+            failed: Vec::new(),
+        };
+        let mut h = harness(app(Box::new(feed), look, None, None));
+        h.run();
+        open(&mut h, "Measurements");
+        h.run();
+        let gaps = value_of(&h, GAPS_NAME);
+        assert!(gaps.starts_with("Gaps in range: 1 no data ("), "{gaps}");
+        assert!(value_of(&h, "Measurements range").contains("raw samples"));
+        assert!(h.query_by_label("Remove chart 1").is_some());
+    }
+}
+
+/// Item 296: "Add series" ends the View row: after its options, on their first row, whether they take one row (a
+/// 2 000-point window) or wrap (1 280 and 640 points), and within the window, in both themes.
+#[test]
+fn add_series_ends_the_view_row_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, _) = first_chart_alone(trace_source(), look);
+        for width in [2000.0, SIZE[0], 640.0] {
+            h.set_size(egui::vec2(width, SIZE[1]));
+            h.run_steps(4);
+            let add = h.get_by_label("Add series").rect();
+            let view = h
+                .get_by_role_and_label(egui::accesskit::Role::RadioGroup, "View")
+                .rect();
+            let first = h
+                .get_by_role_and_label(egui::accesskit::Role::RadioButton, "Overview")
+                .rect();
+            assert!(
+                (add.center().y - first.center().y).abs() < 1.0
+                    && add.left() >= view.right()
+                    && add.right() <= width,
+                "{width}: {add:?} after {view:?}"
+            );
+        }
     }
 }
 

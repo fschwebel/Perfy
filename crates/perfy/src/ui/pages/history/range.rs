@@ -495,20 +495,6 @@ pub(super) fn line_hint(tier: Tier) -> &'static str {
     }
 }
 
-/// The range line: the named value "Measurements range" ([`line_text`], ", updating" while the charts show another
-/// range), which explains the line and the band on hover ([`line_hint`]).
-pub(super) fn line(
-    ui: &mut egui::Ui,
-    profile: &FormatProfile,
-    range: (Timestamp, Timestamp),
-    tier: Tier,
-    updating: bool,
-) {
-    let updating = if updating { ", updating" } else { "" };
-    let text = format!("{}{updating}", line_text(profile, range, tier));
-    widgets::named_value(ui, "Measurements range", &text, false).on_hover_text(line_hint(tier));
-}
-
 /// The tier of an answer as named on the range line.
 pub(super) fn tier_label(t: Tier) -> &'static str {
     match t {

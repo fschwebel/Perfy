@@ -49,7 +49,7 @@ pub use range::{
     BACK_DEPTH, CUSTOM_HINT, CUSTOM_PATTERN, PageRange, RangePreset, ViewChange, WHEEL_SETTLE,
     custom_range, custom_text, live_interval_us, parse_custom,
 };
-pub use readout::{NO_CURSOR, WHAT_LIMITED};
+pub use readout::{NO_CURSOR, NO_GAPS, WHAT_LIMITED};
 pub use views::{VIEWS, names as view_names};
 
 use crate::ui::app::App;
@@ -345,9 +345,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         .response
         .on_disabled_hover_text("The range applies to the charts: add a chart first");
     range::custom_row(ui, app);
+    // The View row, "Add series" at its end (item 296).
     views::row(ui, app);
     navigator::request(app);
-    picker::opener(ui, app);
     picker::show(ui, app);
     if let Some(wait) = app.history.settle(ui.input(|i| i.time)) {
         ui.ctx()
@@ -361,6 +361,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         ),
     );
     picker::request(app);
+    // Item 296: the collector's own gaps over the round's range, for the status line.
+    navigator::request_page(app);
     ui.add_space(6.0);
     let profile = app.profile.clone();
     // The range line follows the first chart that has data.
@@ -396,13 +398,22 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             // live data; "updating" until the charts show it.
             let now = app.range_end();
             let (from, to) = app.history.shown(now, (data.from, data.to));
-            range::line(
-                ui,
-                &profile,
-                (from, to),
-                data.tier,
-                app.history.is_updating(),
-            );
+            let tier = data.tier;
+            // Item 296: the page's gaps are the collector's own over the page range (the processors' Load,
+            // `navigator::page_gaps`), whatever the charts shown; without them (not answered yet, an older service),
+            // those every charted series reports (PA-10). Each chart's gap line counts them too.
+            let page_gaps = navigator::page_gaps(&app.history).unwrap_or_else(|| {
+                gaps::page_lacking(
+                    app.history
+                        .charts
+                        .iter()
+                        .filter_map(|c| app.history.answer(&c.series))
+                        .filter_map(|a| a.as_ref().ok()),
+                    from,
+                )
+            });
+            // Item 296: one status line for the range, the page's gaps and the cursor.
+            readout::show(ui, app, ((from, to), tier), &page_gaps, &profile);
             // The charts keep the last answers while the collector is away (UIR-07, DEC-119).
             if let Some(note) = crate::ui::app::disconnected_note(&app.model.connection) {
                 widgets::named_value(ui, "Measurements note", &note, false);
@@ -419,19 +430,6 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             // DEC-144: the estimated whole-PC power over the page range, closed by default.
             power::show(ui, app, (from, to));
             ui.add_space(4.0);
-            // PA-10: the page's gaps from the charts' answers, which each chart's gap line counts too.
-            let page_gaps = gaps::page_lacking(
-                app.history
-                    .charts
-                    .iter()
-                    .filter_map(|c| app.history.answer(&c.series))
-                    .filter_map(|a| a.as_ref().ok()),
-                from,
-            );
-            if let Some(text) = legend::gap_summary(&page_gaps, from, to, &profile) {
-                widgets::named_value(ui, GAPS_NAME, &text, false);
-            }
-            readout::show(ui, app, (from, to), &profile);
             // Item 293: one time column for every chart, from the value marks of all of them, in view or not; the charts'
             // CPU charts are built once for the column and the charts.
             let mut cpus = column::cpu_charts(ui, app);
@@ -616,7 +614,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                         legend::gap_line(
                             ui,
                             &title,
-                            &gaps::chart_lacking(&infos, data, &page_gaps),
+                            (
+                                gaps::chart_lacking(&infos, data, &page_gaps).as_slice(),
+                                page_gaps.as_slice(),
+                            ),
                             (from, to),
                             &profile,
                         );

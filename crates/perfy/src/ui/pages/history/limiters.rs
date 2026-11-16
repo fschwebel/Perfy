@@ -1,7 +1,8 @@
 //! The limiter shares of the first History view, "What limited my machine?" (H2-18): the charts of that view plot the
 //! classifier's nine pressure scores, which are not loads and answer the question only to someone who knows the
-//! classifier. Above them the page says it in words, from the Timeline's runs of the range shown: "Limited by GPU
-//! 62 %, Limited by CPU (all cores) 20 %, ...", over the seconds that were not idle.
+//! classifier. Above them the page says it in words, in one line (item 296), from the Timeline's runs of the range
+//! shown: "Limited by, over the range shown: GPU 62 %, CPU (all cores) 20 %, ... over 2 h 08 min of activity", over
+//! the seconds that were not idle; what it leaves out and what the scores are in its hover text.
 //!
 //! The runs are asked of the service with the Timeline command (per second up to 6 hours, else per minute, at most 31
 //! days, the range rounded as the service rounds it, TL-31D) whenever the range shown changes by more than a unit; an
@@ -15,7 +16,6 @@ use crate::ui::format::{FormatProfile, with_unit};
 use crate::ui::pages::timeline::{per_of, service_range, share_key, state_of};
 use crate::ui::source::{Command, SourceError};
 use crate::ui::widgets;
-use eframe::egui::RichText;
 use perfy_analyze::label::State;
 use perfy_model::time::Timestamp;
 use perfy_wire::timeline::{TimelinePer, TimelineReply, TimelineRequest};
@@ -105,34 +105,52 @@ pub fn shares(reply: &TimelineReply, devices: &DeviceNames) -> (Vec<(String, u64
     (rows, total)
 }
 
-/// The lines in words for an answer: one per limiter by share, then what the seconds counted are.
-pub fn lines(profile: &FormatProfile, reply: &TimelineReply, devices: &DeviceNames) -> Vec<String> {
+/// The start of the shares' line, which says what it counts.
+pub const HEAD: &str = "Limited by, over the range shown";
+
+/// The node of the shares' line.
+pub const NAME: &str = "Measurements limiter shares";
+
+/// The shares in one line (item 296): "Limited by, over the range shown: CPU (all cores) 60 %, CPU (single thread)
+/// 30 %, Not limited 10 % over 1 min 40 s of activity": a limiter by its resource's name (the line starts with
+/// "Limited by"), the other states by theirs, the largest share first, at most [`MAX_ROWS`] of them; a share that
+/// rounds to 0 % is left out. Before, each share was a line of its own under a heading, up to ten lines.
+pub fn line(profile: &FormatProfile, reply: &TimelineReply, devices: &DeviceNames) -> String {
     let (rows, total) = shares(reply, devices);
     if total == 0 {
-        return vec!["No limited or unconstrained second in this range".to_owned()];
+        return format!("{HEAD}: no limited or unconstrained second");
     }
-    let mut out: Vec<String> = rows
+    let parts: Vec<String> = rows
         .iter()
         .filter(|(_, s)| *s as f64 / total as f64 * 100.0 >= 0.5)
         .take(MAX_ROWS)
         .map(|(text, s)| {
             format!(
-                "{text} {}",
+                "{} {}",
+                text.strip_prefix("Limited by ").unwrap_or(text),
                 with_unit(&profile.number(*s as f64 / total as f64 * 100.0, 0), "%")
             )
         })
         .collect();
-    out.push(format!(
-        "{} of activity counted; idle seconds are left out",
+    format!(
+        "{HEAD}: {} over {} of activity",
+        parts.join(", "),
         profile.duration(total as f64)
-    ));
-    if reply.runs_left_out > 0 {
+    )
+}
+
+/// The hover text of the shares' line: what it leaves out (idle seconds, and the runs the service left out of its
+/// answer) and what the scores of the view's chart are.
+pub fn notes(reply: Option<&TimelineReply>) -> String {
+    let mut out = vec!["Idle seconds are left out.".to_owned()];
+    if let Some(r) = reply.filter(|r| r.runs_left_out > 0) {
         out.push(format!(
-            "The service left out {} runs of the range: they are not counted",
-            reply.runs_left_out
+            "The service left out {} runs of the range: they are not counted.",
+            r.runs_left_out
         ));
     }
-    out
+    out.push(SCORES_NOTE.to_owned());
+    out.join("\n")
 }
 
 /// What the scores below mean, one line.
@@ -161,40 +179,14 @@ pub(super) fn show(ui: &mut eframe::egui::Ui, app: &mut App, range: Range) {
             },
         });
     }
-    ui.add_space(4.0);
-    ui.label(RichText::new("Limited by, over the range shown").strong());
-    match &app.history.limiters.answer {
-        None => {
-            widgets::named_value(
-                ui,
-                "Measurements limiter shares",
-                "Waiting for the limiter shares of the range",
-                false,
-            );
-        }
-        Some((_, Err(e))) => {
-            widgets::named_value(
-                ui,
-                "Measurements limiter shares",
-                &format!("Not available: {}", e.cause_text()),
-                false,
-            );
-        }
-        Some((_, Ok(reply))) => {
-            let devices =
-                DeviceNames::from_snapshot(app.model.inventory.as_ref().and_then(Option::as_ref));
-            for (i, line) in lines(&app.profile, reply, &devices).iter().enumerate() {
-                widgets::named_value(
-                    ui,
-                    &format!("Measurements limiter share {}", i + 1),
-                    line,
-                    false,
-                );
-            }
-        }
-    }
-    ui.label(RichText::new(SCORES_NOTE).weak());
-    ui.add_space(4.0);
+    // Item 296: one line, cut to the page's width (the whole text in its node and hover text), its notes on hover.
+    let devices = DeviceNames::from_snapshot(app.model.inventory.as_ref().and_then(Option::as_ref));
+    let (text, reply) = match &app.history.limiters.answer {
+        None => (format!("{HEAD}: waiting for the service's answer"), None),
+        Some((_, Err(e))) => (format!("{HEAD}: not available, {}", e.cause_text()), None),
+        Some((_, Ok(reply))) => (line(&app.profile, reply, &devices), Some(reply)),
+    };
+    widgets::named_value_truncated(ui, NAME, &text, false).on_hover_text(notes(reply));
 }
 
 #[cfg(test)]
@@ -219,41 +211,91 @@ mod tests {
         }
     }
 
-    /// H3-01 (BC-1056): the runs a reply leaves out are not "later" ones (the service merges runs and keeps the
-    /// newest); the line says only that they are not counted.
-    #[test]
-    fn left_out_runs_are_said_without_a_direction() {
-        use perfy_wire::timeline::{LabelState, TimelineRun};
+    /// A reply of `runs`: (seconds, state, limiter), one after the other, and `left_out` runs left out.
+    fn reply_of(
+        runs: &[(u32, perfy_wire::timeline::LabelState, Option<&str>)],
+        left_out: u32,
+    ) -> TimelineReply {
+        use perfy_wire::timeline::{Name, TimelineRun};
         let t = |s: i64| Timestamp::from_secs(1_790_000_000 + s);
-        let reply = TimelineReply {
+        let mut clock = 0i64;
+        let runs = runs
+            .iter()
+            .map(|(seconds, state, limiter)| {
+                let run = TimelineRun {
+                    from: t(clock),
+                    to: t(clock + i64::from(*seconds)),
+                    seconds: *seconds,
+                    state: *state,
+                    limiter: limiter.map(|l| Name::cut(l).expect("a name")),
+                    also_on: Vec::new(),
+                    workload: None,
+                    confidence: Some(0.8),
+                    reason: None,
+                    tags: Vec::new(),
+                };
+                clock += i64::from(*seconds);
+                run
+            })
+            .collect();
+        TimelineReply {
             from: t(0),
-            to: t(60),
+            to: t(clock),
             per: TimelinePer::Second,
             workload: None,
-            runs: vec![TimelineRun {
-                from: t(0),
-                to: t(60),
-                seconds: 60,
-                state: LabelState::Unconstrained,
-                limiter: None,
-                also_on: Vec::new(),
-                workload: None,
-                confidence: Some(0.8),
-                reason: None,
-                tags: Vec::new(),
-            }],
-            runs_left_out: 5,
+            runs,
+            runs_left_out: left_out,
             episodes: Vec::new(),
             episodes_left_out: 0,
             sessions: Vec::new(),
             sessions_left_out: 0,
             events: Vec::new(),
             notes: Vec::new(),
-        };
-        let lines = lines(&FormatProfile::en_us(), &reply, &DeviceNames::default());
+        }
+    }
+
+    /// H3-01 (BC-1056): the runs a reply leaves out are not "later" ones (the service merges runs and keeps the
+    /// newest); the hover text says only that they are not counted.
+    #[test]
+    fn left_out_runs_are_said_without_a_direction() {
+        use perfy_wire::timeline::LabelState;
+        let reply = reply_of(&[(60, LabelState::Unconstrained, None)], 5);
+        let text = notes(Some(&reply));
+        assert!(
+            text.contains("\nThe service left out 5 runs of the range: they are not counted.\n"),
+            "{text}"
+        );
+        assert!(!notes(None).contains("left out 5"));
+    }
+
+    /// Item 296: the shares are one line, the largest first, each limiter by its resource's name after the line's
+    /// "Limited by", the time counted at its end; idle seconds are left out and named in the hover text; a range
+    /// without a counted second says so.
+    #[test]
+    fn the_shares_are_one_line_and_their_notes_go_to_the_hover_text() {
+        use perfy_wire::timeline::LabelState::{Idle, Limited, Unconstrained};
+        let p = FormatProfile::en_us();
+        let devices = DeviceNames::default();
+        let reply = reply_of(
+            &[
+                (600, Idle, None),
+                (60, Limited, Some("CPU_ALL")),
+                (30, Limited, Some("CPU_1T")),
+                (10, Unconstrained, None),
+            ],
+            0,
+        );
         assert_eq!(
-            lines.last().map(String::as_str),
-            Some("The service left out 5 runs of the range: they are not counted")
+            line(&p, &reply, &devices),
+            "Limited by, over the range shown: CPU (all cores) 60\u{a0}%, CPU (single thread) 30\u{a0}%, Not \
+             limited 10\u{a0}% over 1\u{a0}min\u{a0}40\u{a0}s of activity"
+        );
+        assert!(notes(Some(&reply)).starts_with("Idle seconds are left out.\n"));
+        assert!(notes(Some(&reply)).ends_with(SCORES_NOTE));
+        let idle = reply_of(&[(600, Idle, None)], 0);
+        assert_eq!(
+            line(&p, &idle, &devices),
+            "Limited by, over the range shown: no limited or unconstrained second"
         );
     }
 }

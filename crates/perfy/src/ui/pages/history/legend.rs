@@ -109,15 +109,20 @@ pub fn gap_summary(
     Some(format!("Gaps in range: {}", parts.join(", ")))
 }
 
-/// The gap line of a chart: a wrapped named value `History <title>: gaps`, nothing when the chart has no gap.
+/// The gap line of a chart: a wrapped named value `Measurements <title>: gaps` counting the chart's gaps `gaps`
+/// (`gaps::chart_lacking`), only when it says something the status line's count of the page's gaps `page` does not
+/// (item 296: at 7 days, 3 of 6 charts repeated the page's line, E5); nothing when the chart has no gap.
 pub(super) fn gap_line(
     ui: &mut egui::Ui,
     title: &str,
-    gaps: &[Interval],
+    (gaps, page): (&[Interval], &[Interval]),
     (from, to): (Timestamp, Timestamp),
     profile: &FormatProfile,
 ) {
-    if let Some(text) = gap_summary(gaps, from, to, profile) {
+    let Some(text) = gap_summary(gaps, from, to, profile) else {
+        return;
+    };
+    if gap_summary(page, from, to, profile).as_deref() != Some(text.as_str()) {
         widgets::named_value(ui, &format!("Measurements {title}: gaps"), &text, false);
     }
 }

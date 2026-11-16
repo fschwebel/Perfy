@@ -3716,7 +3716,13 @@ mod superseded {
         .click();
         h.run();
         h.run();
-        assert!(has_value(h, "Measurements limiter share 1"), "answered");
+        let shares = value_of(h, "Measurements limiter shares");
+        assert!(
+            shares.starts_with("Limited by, over the range shown: ")
+                && !shares.contains("waiting for the service's answer")
+                && !shares.contains("not available"),
+            "answered: {shares}"
+        );
     }
 
     /// The Timeline requests the service was asked that end at least `before` µs before the trace's end and last

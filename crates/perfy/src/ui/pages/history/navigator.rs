@@ -19,6 +19,12 @@
 //! columns and narrows to the first column with data, then queries from there to the clock on a fixed grid
 //! ([`on_grid`]). It queries again every [`REFRESH_S`] seconds while Measurements is shown, whether the overview is
 //! open or not, so that it opens at once.
+//!
+//! The same series give the status line the page's gaps (item 296, [`page_gaps`]): with each round of the charts'
+//! queries the navigator asks them over the round's range in the round's columns ([`request_page`]), so that the
+//! status line counts the collector's own gaps (sleep, the service stopped, the time before its first sample) at the
+//! charts' resolution, whatever the charts shown. The retained span's answer cannot serve: over weeks it comes from
+//! hour rollups, whose gaps are whole empty hours, so a sleep of minutes is not in it.
 
 use super::axis::{time_marks_at, time_step, time_ticks};
 use super::query::FIT_PX;
@@ -98,6 +104,28 @@ struct Answer {
     loads: Vec<ColumnLoad>,
 }
 
+/// What a query of the navigator's series over the page range asks (item 296): the round's range, columns and
+/// refresh count, and the series.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PageKey {
+    from: Timestamp,
+    to: Timestamp,
+    px: u16,
+    refresh: u64,
+    ids: Vec<SeriesId>,
+}
+
+/// The query of the navigator's series over the page range and its latest answer (item 296).
+#[derive(Debug, Clone, Default)]
+struct PageGaps {
+    /// The query in flight.
+    pending: Option<(u64, PageKey)>,
+    /// What was asked last.
+    asked: Option<PageKey>,
+    /// The latest answer.
+    answer: Option<Result<HistoryData, SourceError>>,
+}
+
 /// The navigator's queries, latest answer and open state.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Navigator {
@@ -115,6 +143,8 @@ pub(super) struct Navigator {
     weights: Vec<(SeriesId, usize)>,
     /// Whether the overview is open under the range row (item 295).
     open: bool,
+    /// The same series over the page range, for the status line's gaps (item 296).
+    page: PageGaps,
 }
 
 impl Navigator {
@@ -134,6 +164,20 @@ impl Navigator {
         request: u64,
         result: &Result<(SeriesData, ColumnMeans), SourceError>,
     ) -> bool {
+        if let Some((_, key)) = self.page.pending.take_if(|(id, _)| *id == request) {
+            self.page.answer = Some(match result {
+                Ok((data, _)) => Ok(HistoryData {
+                    request,
+                    from: key.from,
+                    to: key.to,
+                    px: key.px,
+                    tier: data.tier,
+                    envelopes: data.series.iter().map(|e| (e.id, e.clone())).collect(),
+                }),
+                Err(e) => Err(e.clone()),
+            });
+            return true;
+        }
         let Some((_, round)) = self.pending.filter(|(id, _)| *id == request) else {
             return false;
         };
@@ -357,6 +401,59 @@ pub(super) fn request(app: &mut App) {
             px: round.px,
         },
     });
+}
+
+/// Item 296: asks the navigator's series over the range of the charts' latest round, in its columns, once per round
+/// (a new range, width, live refresh or "Refresh"), as a `QuerySeriesMeans` (its answer comes back with the
+/// overview's); a fitting pass of "All" waits for the range it narrows to. A query of an earlier round still in
+/// flight is left unanswered: its answer is not this page's any more.
+pub(super) fn request_page(app: &mut App) {
+    if !app.model.is_connected() {
+        return;
+    }
+    let Some(round) = app.history.round.filter(|r| !r.fitting) else {
+        return;
+    };
+    // Asked for this round already: the series are looked up for a new round only, not at every frame.
+    let asked = |k: &PageKey| {
+        (k.from, k.to, k.px, k.refresh) == (round.from, round.to, round.px, round.refresh)
+    };
+    if app.history.nav.page.asked.as_ref().is_some_and(asked) {
+        return;
+    }
+    let ids: Vec<SeriesId> = series(app).into_iter().map(|(id, _)| id).collect();
+    if ids.is_empty() {
+        return;
+    }
+    let key = PageKey {
+        from: round.from,
+        to: round.to,
+        px: round.px,
+        refresh: round.refresh,
+        ids,
+    };
+    let request = app.request_id();
+    let query = SeriesQuery {
+        ids: key.ids.clone(),
+        from: key.from,
+        to: key.to,
+        px: key.px,
+    };
+    let page = &mut app.history.nav.page;
+    page.asked = Some(key.clone());
+    page.pending = Some((request, key));
+    app.send(Command::QueryMeans { request, query });
+}
+
+/// The page's gaps for the status line (item 296): the collector's own gaps in the latest answer of the navigator's
+/// series over the page range (`gaps::collector_lacking`); `None` before an answer or after an error (the page then
+/// counts the charts' shared gaps). While a new range is asked, the answer of the former one still counts what it
+/// covers, and the status line counts it over the range shown, so that nothing outside an answer is counted.
+pub(super) fn page_gaps(state: &HistoryState) -> Option<Vec<gaps::Interval>> {
+    match &state.nav.page.answer {
+        Some(Ok(data)) => Some(gaps::collector_lacking(data)),
+        _ => None,
+    }
 }
 
 /// What a drag on the navigator holds.

@@ -115,12 +115,13 @@ fn intersect(x: &[Interval], y: &[Interval]) -> Vec<Interval> {
     out
 }
 
-/// The intervals where every series of a chart that has data in the answer lacks it, hidden series included (a gap
-/// belongs to the time range). Series without any column in the answer do not count. A gap that every series
-/// shares (the service stopped, sleep) is one interval, shaded once.
+/// The intervals where every value series of a chart that has data in the answer lacks it ([`value_series`]: a limit
+/// drawn with them is context, BC-2966), hidden series included (a gap belongs to the time range). Series without
+/// any column in the answer do not count. A gap that every series shares (the service stopped, sleep) is one
+/// interval, shaded once.
 pub fn chart_gaps(infos: &[&SeriesInfo], data: &HistoryData) -> Vec<Interval> {
-    let mut lists = infos
-        .iter()
+    let mut lists = value_series(infos)
+        .into_iter()
         .filter_map(|i| data.envelopes.get(&i.id))
         .filter(|e| !e.columns.is_empty())
         .map(|e| lacking(e, data));
@@ -142,9 +143,10 @@ fn reported(env: &SeriesEnvelope) -> Vec<Interval> {
 
 /// The page's gaps (PA-10): from the start of the page range `from` to the first sample of any series in the
 /// charts' `answers` (no data: the collector did not run yet, or the store does not reach back), and the gaps the
-/// collector reports for every series with data in them (sleep, the service stopped: its own). The page's gap
-/// line counts this set, and each chart's line counts it with its own series' gaps ([`chart_lacking`]), so that
-/// the lines count the same gap alike.
+/// collector reports for every series with data in them (sleep, the service stopped: its own). Over the answer of
+/// the navigator's series this is the collector's own gaps ([`collector_lacking`], the status line's since item
+/// 296); over the charts' answers, the page's gaps until that answer is there. Each chart's line counts the page's
+/// set with its own series' gaps ([`chart_lacking`]), so that the lines count the same gap alike.
 pub fn page_lacking<'a>(
     answers: impl IntoIterator<Item = &'a HistoryData>,
     from: Timestamp,
@@ -172,15 +174,53 @@ pub fn page_lacking<'a>(
     merge(out)
 }
 
-/// The gaps of a chart (UIR-02, PA-10): the page's gaps `page` ([`page_lacking`]) and the gaps reported for each of
-/// its series with data in the answer, merged, so that a gap several series share is one interval. A chart none of
-/// whose series has a sample in the answer is one gap over the answer's whole range (LA-02: it read as data with
-/// the page's gap of a few seconds).
+/// The collector's own gaps in `data`, an answer of the navigator's series (the processors' Load, which the collector
+/// samples whenever it runs) over the page range (item 296): the gaps it reports for every one of them and the time
+/// from the answer's start to their first sample ([`page_lacking`]); when none of them has a sample, the gaps they
+/// all report, else the whole answer without data.
+pub fn collector_lacking(data: &HistoryData) -> Vec<Interval> {
+    if data.envelopes.values().any(|e| !e.columns.is_empty()) {
+        return page_lacking([data], data.from);
+    }
+    let reported = data
+        .envelopes
+        .values()
+        .map(reported)
+        .reduce(|acc, l| intersect(&acc, &l))
+        .unwrap_or_default();
+    if reported.is_empty() {
+        vec![(data.from.micros(), data.to.micros(), GapReason::Unknown)]
+    } else {
+        reported
+    }
+}
+
+/// The series of a chart whose gaps it counts and shades (item 296, CH14 of the 2026-11-16 review note, BC-2966): its
+/// value series, without the limits drawn with them (`defaults::LIMITS`: the HTC limit with Tctl, the PPT, TDC and EDC
+/// limits), which are context; all of them when the chart holds nothing but limits.
+fn value_series<'a>(infos: &[&'a SeriesInfo]) -> Vec<&'a SeriesInfo> {
+    let values: Vec<&SeriesInfo> = infos
+        .iter()
+        .copied()
+        .filter(|i| !super::defaults::is_limit(i.metric()))
+        .collect();
+    if values.is_empty() {
+        infos.to_vec()
+    } else {
+        values
+    }
+}
+
+/// The gaps of a chart (UIR-02, PA-10): the page's gaps `page` and the gaps reported for each of its value series
+/// with data in the answer ([`value_series`]: not the limits drawn with them), merged, so that a gap several series
+/// share is one interval. A chart none of whose value series has a sample in the answer is one gap over the answer's
+/// whole range (LA-02: it read as data with the page's gap of a few seconds).
 pub fn chart_lacking(
     infos: &[&SeriesInfo],
     data: &HistoryData,
     page: &[Interval],
 ) -> Vec<Interval> {
+    let infos = value_series(infos);
     let with_data: Vec<&SeriesEnvelope> = infos
         .iter()
         .filter_map(|i| data.envelopes.get(&i.id))
@@ -390,6 +430,82 @@ mod tests {
             ]
         );
         assert_eq!(chart_lacking(&refs[1..], &data, &page), page);
+    }
+
+    /// A series of `metric` from the Ryzen Master SDK on package 0.
+    fn rmsdk(id: u32, metric: &str) -> SeriesInfo {
+        let desc = perfy_model::metrics::desc(metric, EntityKey::cpu_package(0), "rmsdk")
+            .expect("catalogued");
+        SeriesInfo {
+            id: SeriesId(id),
+            desc,
+            domain: Domain::Cpu,
+            metric_label: metric.to_owned(),
+            entity_label: format!("Series {id}"),
+        }
+    }
+
+    /// Item 296 (CH14, BC-2966): a chart counts and shades the gaps of its value series, not those of the limit drawn
+    /// with them (Tctl's HTC limit); a chart of limits alone counts theirs. Before, a gap of the HTC limit was the
+    /// chart's, and the limit's samples kept a gap of Tctl from being shaded.
+    #[test]
+    fn a_chart_counts_the_gaps_of_its_values_not_of_its_limits() {
+        let (tctl, htc) = (rmsdk(1, "cpu.tctl"), rmsdk(2, "cpu.htc.limit"));
+        let data = answer(&[(1, Vec::new()), (2, vec![gap(10, 20, GapReason::Unknown)])]);
+        assert_eq!(chart_lacking(&[&tctl, &htc], &data, &[]), []);
+        assert_eq!(
+            chart_lacking(&[&htc], &data, &[]),
+            [(s(10), s(20), GapReason::Unknown)]
+        );
+        // A value series without a sample is the whole range without data, whatever its limit has.
+        let mut empty = data.clone();
+        empty
+            .envelopes
+            .get_mut(&SeriesId(1))
+            .expect("series 1")
+            .columns
+            .clear();
+        assert_eq!(
+            chart_lacking(&[&tctl, &htc], &empty, &[]),
+            [(0, s(100), GapReason::Unknown)]
+        );
+        // The shading too: a gap of Tctl is shaded although its limit has data there.
+        let value_gap = answer(&[(1, vec![gap(40, 50, GapReason::Unknown)]), (2, Vec::new())]);
+        assert_eq!(
+            chart_gaps(&[&tctl, &htc], &value_gap),
+            [(s(40), s(50), GapReason::Unknown)]
+        );
+    }
+
+    /// Item 296: the collector's own gaps over an answer of the navigator's series: those every series reports and
+    /// the time before their first sample; without any sample, the gaps they report, else the whole answer.
+    #[test]
+    fn the_collectors_gaps_are_those_of_its_load_series() {
+        let mut data = answer(&[
+            (1, vec![gap(10, 20, GapReason::Suspend)]),
+            (2, vec![gap(10, 20, GapReason::Suspend)]),
+        ]);
+        for env in data.envelopes.values_mut() {
+            env.columns[0].index = 5;
+        }
+        assert_eq!(
+            collector_lacking(&data),
+            [
+                (0, s(5), GapReason::Unknown),
+                (s(10), s(20), GapReason::Suspend)
+            ]
+        );
+        for env in data.envelopes.values_mut() {
+            env.columns.clear();
+        }
+        assert_eq!(
+            collector_lacking(&data),
+            [(s(10), s(20), GapReason::Suspend)]
+        );
+        for env in data.envelopes.values_mut() {
+            env.gaps.clear();
+        }
+        assert_eq!(collector_lacking(&data), [(0, s(100), GapReason::Unknown)]);
     }
 
     /// Overlapping gaps shade their common part, named by the more specific cause; a series without data in the
