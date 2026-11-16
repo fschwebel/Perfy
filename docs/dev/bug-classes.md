@@ -5419,13 +5419,27 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: `rg -n "error_event\(|notices\.(error|info)\(" crates/perfy-broker crates/perfy-collector/src/broker_link*
   crates/perfy-agent`: every event write and what triggers it. Not instances: side-effect and persist errors (the
   source is disabled after one), the client-admitted event (only the collector's SID), the bus-mutex events (once at
-  broker start).
+  broker start). The same in the collector's log: the status notes of its providers (`perfy-collect`
+  `assembler::set_status`) and the runtime's lines (`rg -n "self.log\(" crates/perfy-collect/src/runtime.rs`); not
+  instances: a restart after a hung call waits for the hang limit and a backoff, a stop's abandoned lanes are noted
+  once per stop.
 - **Prevention**: an event a producer can trigger repeatedly takes from the event budget (`Run::budgeted_error`); only
-  events after which the producer cannot trigger them again stay outside it.
+  events after which the producer cannot trigger them again stay outside it. A status note that a component can
+  toggle (absent and present in turn, a count in an Unavailable detail) takes the note interval, counts the changes
+  it leaves out, and notes the status that holds once the interval has passed; only a provider leaving its group is
+  noted at once.
 - **Regression test**: `perfy-broker` `broker::supervisor::tests::sample_flood_events_are_limited_by_the_event_budget`,
-  `status_flood_events_are_limited_by_the_event_budget`.
+  `status_flood_events_are_limited_by_the_event_budget`; `perfy-collect` `assembler::tests`
+  `changes_to_and_from_unavailable_are_noted_at_most_once_a_minute` (179 notes in 3 minutes before the fix, 3
+  after), `an_unavailable_detail_that_changes_at_every_report_is_noted_at_most_once_a_minute`,
+  `the_status_that_holds_after_a_change_left_out_is_noted_once_the_minute_has_passed`,
+  `a_provider_that_leaves_its_group_is_noted_at_once`.
 - **Instances**:
   - 2026-10-13: N1r2b-L03, the broker supervisor (fixed).
+  - 2026-11-16 (item 292, security review I4): the collector's assembler noted every change to and from Unavailable,
+    and every change of an Unavailable detail, at the report that made it: the Ryzen Master source absent and
+    present in turn (a record of zeros skipped among readings) or contended (the broker's skipped count changes
+    every second) wrote a line a second to the collector's log (fixed: `assembler::set_status`).
 
 ### BC-783 A record discarded before it reaches the flood limit
 

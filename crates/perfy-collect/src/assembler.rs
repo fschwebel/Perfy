@@ -20,8 +20,10 @@
 //!   a NaN or an infinity becomes an invalid sample flagged IMPLAUSIBLE. A failed read stays SOURCE_ERROR.
 //! - Unavailable (returned, panicked or hung) removes the provider from its group; its series are no longer
 //!   written.
-//! - Status changes and calls over the soft budget are reported as notes, at most once a minute per provider
-//!   (changes to and from Unavailable always).
+//! - Status changes (of kind, or of an Unavailable status) and calls over the soft budget are reported as notes, at
+//!   most once a minute per provider; a note counts the changes left out before it, and after changes left out the
+//!   status that holds is noted once the minute has passed, so that the log ends on it (item 292 review I4: changes
+//!   to and from Unavailable were noted at every report). A provider that leaves its group is noted at once.
 //! - Process rows (sensors.md §4.2): the rows a provider wrote for a tick travel with its report and become the
 //!   [`ProcessSection`] of the frame of that tick, taken with [`Assembler::take_processes`] when the frame is
 //!   delivered. At most `MAX_ROWS` rows per tick (rows beyond are folded into the "other" bucket, repeated
@@ -394,7 +396,7 @@ impl Assembler {
                 return self.mark_unavailable(report.provider, reason, detail, tick);
             }
         };
-        self.set_status(report.provider, new_status, tick);
+        self.set_status(report.provider, new_status, tick, false);
         let p = &mut self.providers[report.provider];
         p.last_heard = Some(p.last_heard.map_or(tick, |h| h.max(tick)));
         p.status.last_tick = p.last_heard;
@@ -439,7 +441,12 @@ impl Assembler {
         }
         p.live = false;
         let group_id = p.status.group;
-        self.set_status(index, SourceStatus::Unavailable { reason, detail }, at);
+        self.set_status(
+            index,
+            SourceStatus::Unavailable { reason, detail },
+            at,
+            true,
+        );
         let Some(group_id) = group_id else {
             return Vec::new();
         };
@@ -491,26 +498,49 @@ impl Assembler {
         self.on_time(Timestamp::from_micros(i64::MAX))
     }
 
-    fn set_status(&mut self, index: usize, status: SourceStatus, at: Timestamp) {
-        let p = &mut self.providers[index];
+    /// Records the status of provider `index` and notes its changes: a change of kind, or of an Unavailable status, at
+    /// most once per [`NOTE_INTERVAL_US`], each note counting the changes left out before it; after changes left out,
+    /// the status that holds is noted at its first report once the interval has passed, so that the log ends on it
+    /// (item 292 review I4: a component absent and present in turn, or the broker's count of contended samples in an
+    /// Unavailable detail, gave a note at every report). `leaving`: the provider leaves its group (it returned
+    /// Unavailable, panicked or hung) and sends no later report, so its change is noted at once.
+    fn set_status(&mut self, index: usize, status: SourceStatus, at: Timestamp, leaving: bool) {
+        let Some(p) = self.providers.get_mut(index) else {
+            return;
+        };
         if p.status.status == status {
+            if p.suppressed > 0 && note_due(&mut p.last_note, at) {
+                self.notes.push(format!(
+                    "{}: {status} ({} change(s) not logged)",
+                    p.status.source, p.suppressed
+                ));
+                p.suppressed = 0;
+            }
             return;
         }
-        let always = matches!(status, SourceStatus::Unavailable { .. })
-            || matches!(p.status.status, SourceStatus::Unavailable { .. });
         let kind_changed =
             std::mem::discriminant(&p.status.status) != std::mem::discriminant(&status);
-        if always || (kind_changed && note_due(&mut p.last_note, at)) {
-            let extra = if p.suppressed > 0 {
-                format!(" ({} change(s) not logged)", p.suppressed)
+        let unavailable = matches!(status, SourceStatus::Unavailable { .. })
+            || matches!(p.status.status, SourceStatus::Unavailable { .. });
+        if kind_changed || unavailable {
+            let due = if leaving {
+                p.last_note = Some(at);
+                true
             } else {
-                String::new()
+                note_due(&mut p.last_note, at)
             };
-            self.notes
-                .push(format!("{}: {status}{extra}", p.status.source));
-            p.suppressed = 0;
-        } else if kind_changed {
-            p.suppressed += 1;
+            if due {
+                let extra = if p.suppressed > 0 {
+                    format!(" ({} change(s) not logged)", p.suppressed)
+                } else {
+                    String::new()
+                };
+                self.notes
+                    .push(format!("{}: {status}{extra}", p.status.source));
+                p.suppressed = 0;
+            } else {
+                p.suppressed = p.suppressed.saturating_add(1);
+            }
         }
         p.status.status = status;
     }
@@ -897,6 +927,83 @@ mod tests {
         assert!(a.take_notes().iter().any(|n| n.contains("broker")));
         a.on_report(values(0, 2 * S, &[(0, 1.0)]));
         assert!(a.statuses()[0].status.is_ok());
+    }
+
+    /// A report of provider `p` at second `t`: its component is absent for `reason`, with `detail`.
+    fn absent(p: usize, t: i64, reason: ReasonCode, detail: &str) -> Report {
+        Report {
+            outcome: Outcome::Absent {
+                reason,
+                detail: detail.to_owned(),
+            },
+            ..values(p, t * S, &[])
+        }
+    }
+
+    /// Item 292 review I4: a component that is absent and present in turn every second (the broker's Ryzen Master
+    /// helper skipping every other record of zeros) is noted at most once a minute, each note with the count of
+    /// the changes left out. Before, each change to or from Unavailable was a note: 179 in 3 minutes.
+    #[test]
+    fn changes_to_and_from_unavailable_are_noted_at_most_once_a_minute() {
+        let mut a = assembler();
+        for t in 1..=180 {
+            a.on_report(values(1, t * S, &[(0, 7.0)]));
+            if t % 2 == 0 {
+                a.on_report(absent(0, t, ReasonCode::Transient, "every reading 0"));
+            } else {
+                a.on_report(values(0, t * S, &[(0, 1.0)]));
+            }
+        }
+        let notes = a.take_notes();
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(
+            notes[1..]
+                .iter()
+                .all(|n| n.ends_with("(59 change(s) not logged)")),
+            "{notes:?}"
+        );
+    }
+
+    /// Item 292 review I4: an Unavailable status whose detail changes at every report (the broker's contended
+    /// status counts the samples skipped) is noted at most once a minute. Before, at every report.
+    #[test]
+    fn an_unavailable_detail_that_changes_at_every_report_is_noted_at_most_once_a_minute() {
+        let mut a = assembler();
+        for t in 1..=120 {
+            a.on_report(values(1, t * S, &[(0, 7.0)]));
+            let detail = format!("{t} skipped, the bus mutex held for the whole wait");
+            a.on_report(absent(0, t, ReasonCode::Contended, &detail));
+        }
+        let notes = a.take_notes();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+    }
+
+    /// Item 292 review I4: after a change left out of the log, the status that holds is noted once the minute has
+    /// passed, so that the log ends on it: here a component back one second after it was noted absent, then
+    /// present for over a minute.
+    #[test]
+    fn the_status_that_holds_after_a_change_left_out_is_noted_once_the_minute_has_passed() {
+        let mut a = assembler();
+        a.on_report(absent(0, 1, ReasonCode::BrokerNotRunning, "no broker"));
+        for t in 2..=70 {
+            a.on_report(values(0, t * S, &[(0, 1.0)]));
+        }
+        let notes = a.take_notes();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert_eq!(notes[1], "a: ok (1 change(s) not logged)", "{notes:?}");
+    }
+
+    /// Item 292 review I4: a provider that leaves its group (here hung) is noted at once, within a minute of
+    /// another note: it sends no later report that could note it.
+    #[test]
+    fn a_provider_that_leaves_its_group_is_noted_at_once() {
+        let mut a = assembler();
+        a.on_report(absent(0, 1, ReasonCode::BrokerNotRunning, "no broker"));
+        a.on_report(values(0, 2 * S, &[(0, 1.0)]));
+        a.mark_unavailable(0, ReasonCode::Hung, "no answer for 30 s".into(), at(3 * S));
+        let notes = a.take_notes();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[1].contains("no answer for 30 s"), "{notes:?}");
     }
 
     #[test]
