@@ -1659,23 +1659,20 @@ mod tests {
         }
     }
 
-    /// The readings of a record, as the tests name them: Tctl, PPT, TDC, EDC, the core and SoC voltages, the peak
-    /// core clock, and the VDD and SoC powers.
-    const READING_FIELDS: [RmField; 10] = [
-        RmField::Temperature,
-        RmField::PptValue,
-        RmField::TdcValue,
-        RmField::EdcValue,
-        RmField::PeakCoreVoltage,
-        RmField::AvgCoreVoltage,
-        RmField::SocVoltage,
-        RmField::PeakSpeed,
-        RmField::VddPower,
-        RmField::SocPower,
-    ];
-
-    /// The clock settings of a record: the fabric clock at P0 and the highest core clock.
-    const CLOCK_FIELDS: [RmField; 2] = [RmField::FclkFreq, RmField::CclkFmax];
+    /// Item 292 review I2: every field of a record is exactly one of a limit ([`LIMITS`]), a reading ([`READINGS`])
+    /// and a clock setting ([`CLOCK_SETTINGS`]), so the judge sees every field, under one rule. The tests of the
+    /// judge use these lists.
+    #[test]
+    fn every_field_is_one_of_a_limit_a_reading_and_a_clock_setting() {
+        for field in RmField::ALL {
+            let classes = [
+                LIMITS.iter().filter(|(f, ..)| *f == field).count(),
+                READINGS.iter().filter(|f| **f == field).count(),
+                CLOCK_SETTINGS.iter().filter(|f| **f == field).count(),
+            ];
+            assert_eq!(classes.iter().sum::<usize>(), 1, "{field:?}: {classes:?}");
+        }
+    }
 
     /// Item 292 (D4): the five kinds of record stored from 2026-11-08 to 2026-11-10 (`perfy export` of the CPU
     /// series; the collector stores 10 of the 16 fields, and a stored field not listed here was absent): in runs of
@@ -1747,7 +1744,7 @@ mod tests {
     /// A record with every reading and clock setting 0 but `field`, which reads `value`, and a PPT limit of 200 W.
     fn zeros_but(field: RmField, value: f64) -> RmSample {
         let mut raw = [-1.0; RmField::COUNT];
-        for f in READING_FIELDS.iter().chain(&CLOCK_FIELDS) {
+        for f in READINGS.iter().chain(&CLOCK_SETTINGS) {
             raw[at(*f)] = 0.0;
         }
         raw[at(RmField::PptLimit)] = 200.0;
@@ -1762,7 +1759,7 @@ mod tests {
     #[test]
     fn a_record_whose_every_reading_is_0_is_refused() {
         let mut records = every_record_of_2026_11_08_to_10();
-        records.extend(CLOCK_FIELDS.map(|f| zeros_but(f, 2_000.0)));
+        records.extend(CLOCK_SETTINGS.map(|f| zeros_but(f, 2_000.0)));
         for record in records {
             assert_eq!(judge(record.clone()), Err(Refusal::Unfilled), "{record:?}");
         }
@@ -1834,9 +1831,9 @@ mod tests {
     /// range included, is kept as read (DEC-125).
     #[test]
     fn each_reading_of_exactly_0_is_dropped_and_any_other_kept() {
-        for kept in READING_FIELDS {
+        for kept in READINGS {
             let judged = judge(zeros_but(kept, 1.25)).expect("kept");
-            for field in READING_FIELDS.iter().chain(&CLOCK_FIELDS) {
+            for field in READINGS.iter().chain(&CLOCK_SETTINGS) {
                 let expected = (*field == kept).then_some(1.25);
                 assert_eq!(judged.get(*field), expected, "{kept:?}: {field:?}");
             }

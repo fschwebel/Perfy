@@ -1463,6 +1463,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - SG3B-F07 2026-10-04: the broker compared `Hello` with its own crate version while the collector sent
     `perfy_ipc::BUILD_ID`; one `perfy_wire::BUILD_ID` now, and PowerShell copies of the pipe name and event ids are
     compared with the Rust definitions.
+  - 2026-11-16 (item 292, security review I1): the start of the Ryzen Master helper's refusal details and of its
+    SDK-status read errors, which the staged allow-list of `Test-PerfyEvidenceOutside` copies (`PerfyAdmin.psm1`,
+    BC-2911). Fixed: `rmsdk_helper::NOT_READINGS` and `rmsdk_helper::read_error`, with tests that compare the
+    module's copies (`the_staged_steps_allow_the_refusals_by_their_prefix`,
+    `the_staged_steps_allow_an_sdk_status_and_not_an_exception`).
+  - 2026-11-16 (item 292, security review I2): the judge's lists of readings and clock settings, copied in its
+    tests. Fixed: the tests use `READINGS` and `CLOCK_SETTINGS`, and
+    `every_field_is_one_of_a_limit_a_reading_and_a_clock_setting` checks every field of `RmField::ALL` against
+    `LIMITS`, `READINGS` and `CLOCK_SETTINGS`.
 
 ### BC-73 Audit evidence not bound to the artefact that is used
 
