@@ -30,7 +30,8 @@ pub const NOT_SET_HINT: &str = "Choose your power supply in Settings";
 /// The headline while an input is missing; the line under it names it.
 pub const NO_ESTIMATE: &str = "No estimate";
 
-/// The click target of the tile while no power supply is set, and once it is.
+/// The click target of the tile while no power supply is set, and once it is (Measurements, on its estimated wall
+/// power chart, added when the page has none, DEC-214).
 pub const OPEN_SETTINGS: &str = "Open Settings, Power supply";
 pub const OPEN_HISTORY: &str = "Open Measurements, Power (estimated)";
 

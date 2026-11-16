@@ -1,6 +1,8 @@
 //! Behaviour tests of the estimated whole-PC power (DEC-144, sensors.md §17) through AccessKit, with the in-memory
 //! trace source, in dark and light themes: the power supply setting of Settings and its round trip through the
-//! preferences file; the Power (estimated) tile of Now with its inputs, a missing input and absurd readings.
+//! preferences file; the Power (estimated) tile of Now with its inputs, a missing input and absurd readings; the
+//! estimated wall power chart of Measurements (DEC-214), from the series picker, its storage and the migration of the
+//! former section; the energy of a session.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -513,107 +515,608 @@ fn watts_after(text: &str, label: &str) -> f64 {
         .unwrap_or_else(|_| panic!("{number} in {text}"))
 }
 
-/// History: the Power (estimated) section is closed at first and asks nothing; opened, it derives the wall power of
-/// the 15-minute range from the stored inputs' column means, with the energy of the range, and its mean agrees with
-/// Now's 15-minute mean from the live ring (two separate paths over the same samples, within 3 %).
-#[test]
-fn history_derives_the_estimated_power_of_the_range_in_both_themes() {
-    for look in [DARK, LIGHT] {
-        let mut h = now_harness(fixture_trace(), look, titanium_1000());
-        let live = value_of(&h, &format!("{TILE}: 15 min"));
-        open(&mut h, "Measurements");
-        assert!(
-            !has_value(&h, "Measurements power: energy"),
-            "closed at first"
-        );
-        h.get_by_label(perfy::ui::pages::history::POWER_TITLE)
-            .click();
-        for _ in 0..3 {
-            h.run();
+/// The node of the power chart's line `part` of Measurements ("energy", "missing", "power supply", ...).
+fn power_line(part: &str) -> String {
+    perfy::ui::pages::history::power_node(part)
+}
+
+/// The node of the power chart's legend cell `cell` ("at cursor", "min", "mean", "max").
+fn power_cell(cell: &str) -> String {
+    perfy::ui::pages::history::power_cell(cell)
+}
+
+/// The node of the power chart's plot.
+fn power_plot() -> String {
+    format!(
+        "Measurements {} chart",
+        perfy::ui::pages::history::POWER_TITLE
+    )
+}
+
+/// The number of charts of Measurements (their "Remove chart n" buttons; in a tall window, every chart has its node).
+fn chart_count(h: &egui_kittest::Harness<'static, perfy::ui::app::App>) -> usize {
+    h.query_all_by_label_contains("Remove chart").count()
+}
+
+/// Runs the frames that send a query, take its answer and draw it.
+fn settle(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>) {
+    for _ in 0..3 {
+        h.run();
+    }
+}
+
+/// Replaces the text of the field labelled `label` with `text`.
+fn retype(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>, label: &str, text: &str) {
+    use egui::accesskit::Role;
+    h.get_by_role_and_label(Role::TextInput, label).click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, label)
+        .type_text(text);
+    h.run();
+}
+
+/// Opens the series picker from "Add series" and searches "wall power".
+fn search_wall_power(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>) {
+    h.get_by_label("Add series").click();
+    h.run();
+    h.run();
+    retype(h, "Search:", "wall power");
+}
+
+/// Adds the estimated wall power chart as a user does: "Add series", the search "wall power", the entry of
+/// "Power and battery", "Add 1 series".
+fn add_power_chart(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>) {
+    use egui::accesskit::Role;
+    search_wall_power(h);
+    h.get_by_role_and_label(Role::CheckBox, perfy::ui::pages::history::POWER_PICKER_NAME)
+        .click();
+    h.run();
+    h.get_by_label("Add 1 series").click();
+    settle(h);
+}
+
+/// A feed over a trace that counts the power chart's `QueryMeans` it is sent and, with `refuse`, answers each with
+/// the service's refusal instead of passing it on. Measurements also asks the processors' Load as column means
+/// (the overview of the whole history, item 295, and the page's gaps, item 296); those queries hold nothing but
+/// series of `loads` and pass on uncounted (the power chart's query holds the Load too, beside the powers).
+struct MeansFeed {
+    inner: perfy::ui::source::session::InlineFeed<perfy::ui::source::trace::TraceSource>,
+    loads: Vec<perfy_model::identity::SeriesId>,
+    sent: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    refuse: bool,
+    refused: Vec<u64>,
+}
+
+impl perfy::ui::source::session::Feed for MeansFeed {
+    fn send(&mut self, command: perfy::ui::source::Command) {
+        if let perfy::ui::source::Command::QueryMeans { request, query } = &command
+            && !query.ids.iter().all(|id| self.loads.contains(id))
+        {
+            self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.refuse {
+                self.refused.push(*request);
+                return;
+            }
         }
-        let energy = value_of(&h, "Measurements power: energy");
+        self.inner.send(command);
+    }
+
+    fn poll(&mut self) -> Vec<perfy::ui::source::Event> {
+        use perfy::ui::source::{ErrorKind, Event, SourceError};
+        let mut events = self.inner.poll();
+        events.extend(self.refused.drain(..).map(|request| Event::SeriesMeans {
+            request,
+            result: Err(SourceError::new(
+                ErrorKind::Server,
+                "the store could not be read",
+            )),
+        }));
+        events
+    }
+}
+
+/// A harness on Measurements in a tall window over `trace` with the GPU inventory and an 80 PLUS Titanium 1000 W
+/// supply (Now, which asks today's energy, is never drawn), and the count of the `QueryMeans` it sent.
+fn measurements(
+    trace: perfy_replay::trace::Trace,
+    look: Look,
+    refuse: bool,
+) -> (
+    egui_kittest::Harness<'static, perfy::ui::app::App>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let loads = trace
+        .header
+        .series
+        .iter()
+        .filter(|s| s.desc.key.metric.as_str() == "cpu.busy")
+        .map(|s| s.id)
+        .collect();
+    let source = perfy::ui::source::trace::TraceSource::new(trace).with_inventory(gpu_inventory());
+    let feed = MeansFeed {
+        inner: perfy::ui::source::session::InlineFeed::new(source),
+        loads,
+        sent: std::sync::Arc::clone(&sent),
+        refuse,
+        refused: Vec::new(),
+    };
+    let mut app = app(Box::new(feed), look, None, None);
+    app.set_power_setting(titanium_1000());
+    app.page = perfy::ui::app::Page::History;
+    let mut h = harness(app);
+    h.run();
+    tall(&mut h);
+    settle(&mut h);
+    (h, sent)
+}
+
+/// The number of `QueryMeans` sent so far.
+fn sent_now(sent: &std::sync::atomic::AtomicUsize) -> usize {
+    sent.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// DEC-214: Measurements has no power chart by default and asks nothing for it, whatever the range; added from the
+/// series picker's "Power and battery" section, it is a chart of its own after the others (the layout is custom), it
+/// asks the store and shows the estimate, and the picker's entry is checked and greyed; removed, it asks nothing more.
+/// In both themes.
+#[test]
+fn the_power_chart_is_asked_only_while_it_is_on_the_page_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, sent) = measurements(fixture_trace(), look, false);
+        let charts = chart_count(&h);
+        assert!(charts >= 2, "{charts}");
+        assert!(!has_value(&h, &power_line("energy")));
+        h.get_by_label("1 h").click();
+        settle(&mut h);
+        assert_eq!(sent_now(&sent), 0, "no power chart, no query");
+        add_power_chart(&mut h);
+        assert_eq!(chart_count(&h), charts + 1);
+        assert!(h.query_by_label("Search:").is_none(), "the picker closes");
+        let energy = value_of(&h, &power_line("energy"));
         assert!(
             energy.starts_with("Energy over the range: ") && energy.contains("(estimated, covers "),
             "{energy}"
         );
-        let wall = value_of(&h, "Measurements power: wall power");
-        let (a, b) = (watts_after(&live, "mean "), watts_after(&wall, "mean "));
+        assert!(sent_now(&sent) > 0);
+        assert_eq!(value_of(&h, "Measurements view"), "Custom charts");
+        // The entry is greyed while the page shows the chart.
+        search_wall_power(&mut h);
+        let shown = format!(
+            "{}, on the page",
+            perfy::ui::pages::history::POWER_PICKER_NAME
+        );
+        assert!(
+            h.query_by_role_and_label(egui::accesskit::Role::CheckBox, &shown)
+                .is_some(),
+            "{shown}"
+        );
+        h.get_by_label("Close window").click();
+        h.run();
+        h.get_by_label(&format!("Remove chart {}", charts + 1))
+            .click();
+        settle(&mut h);
+        let after = sent_now(&sent);
+        h.get_by_label("6 h").click();
+        settle(&mut h);
+        assert_eq!(sent_now(&sent), after, "removed, no query");
+        assert!(!has_value(&h, &power_line("energy")));
+    }
+}
+
+/// DEC-214: with a power supply set, a click on Now's tile opens Measurements on the power chart, added after the
+/// charts. The chart derives the wall power of the range from the stored inputs' column means: the energy of the
+/// range, and in its legend table a mean that agrees with Now's 15-minute mean from the live ring (two separate paths
+/// over the same samples, within 3 %), with the minimum and maximum in watts. In both themes.
+#[test]
+fn the_power_chart_derives_the_estimated_power_of_the_range_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = now_harness(fixture_trace(), look, titanium_1000());
+        let live = value_of(&h, &format!("{TILE}: 15 min"));
+        h.get_by_label(perfy::ui::pages::now::POWER_OPEN_HISTORY)
+            .click();
+        settle(&mut h);
+        assert_eq!(h.state().page, perfy::ui::app::Page::History);
+        tall(&mut h);
+        let energy = value_of(&h, &power_line("energy"));
+        assert!(
+            energy.starts_with("Energy over the range: ") && energy.contains("(estimated, covers "),
+            "{energy}"
+        );
+        let mean = value_of(&h, &power_cell("mean"));
+        let (a, b) = (
+            watts_after(&live, "mean "),
+            watts_after(&format!("mean {mean}"), "mean "),
+        );
         assert!(
             (a - b).abs() <= a * 0.03,
-            "Now {live} / Measurements {wall}"
+            "Now {live} / Measurements {mean}"
         );
+        for cell in ["min", "max"] {
+            let v = value_of(&h, &power_cell(cell));
+            assert!(v.ends_with("\u{a0}W"), "{cell}: {v}");
+        }
         // The fixture's graphics card series start one column after the CPU's: at most that column has no estimate,
         // for the time the CPU samples in it cover (POWER-COVERAGE: at most the 10 s column).
-        if has_value(&h, "Measurements power: missing") {
-            let missing = value_of(&h, "Measurements power: missing");
+        if has_value(&h, &power_line("missing")) {
+            let missing = value_of(&h, &power_line("missing"));
             assert!(missing.contains("\u{a0}s of it: "), "{missing}");
             assert!(
                 watts_after(&missing, "No estimate for ") <= 10.0,
                 "{missing}"
             );
         }
+        // A range within one local day has no fold of the energy per day.
+        assert!(
+            h.query_by_label(perfy::ui::pages::history::POWER_DAYS)
+                .is_none()
+        );
+        // A second click keeps one power chart.
+        let charts = chart_count(&h);
+        h.state_mut().open_power_chart();
+        settle(&mut h);
+        assert_eq!(chart_count(&h), charts);
     }
 }
 
-/// Without a power supply the opened section says how to set one; without the agent it names the missing card.
+/// Item 220, DEC-214: without a power supply the chart estimates with an assumed one, says so under the chart and
+/// links to Settings; without the agent the card's power is missing: no estimate, the card named, dashes in the
+/// legend table.
 #[test]
-fn history_power_says_what_it_needs() {
+fn the_power_chart_says_what_it_needs() {
     let mut h = now_harness(fixture_trace(), DARK, PowerSetting::default());
-    open(&mut h, "Measurements");
-    h.get_by_label(perfy::ui::pages::history::POWER_TITLE)
-        .click();
-    h.run();
-    // Item 220: an assumed supply, said, with a link to Settings.
-    let assumed = value_of(&h, perfy::ui::pages::history::POWER_ASSUMED_NAME);
+    h.state_mut().open_power_chart();
+    settle(&mut h);
+    tall(&mut h);
+    let assumed = value_of(&h, &power_line("power supply"));
     assert!(
         assumed.starts_with("Assumed power supply: 750"),
         "{assumed}"
     );
     // AccessKit sees a link, not a label: egui's text selection gave links the role of a label (`widgets::link`).
     h.get_by_role_and_label(
-        eframe::egui::accesskit::Role::Link,
+        egui::accesskit::Role::Link,
         perfy::ui::pages::history::POWER_CHOOSE_LINK,
     )
     .click();
     h.run();
     assert_eq!(h.state().page, perfy::ui::app::Page::Settings);
-    let mut h = now_harness(trace(), DARK, titanium_1000());
-    open(&mut h, "Measurements");
-    h.get_by_label(perfy::ui::pages::history::POWER_TITLE)
-        .click();
-    for _ in 0..3 {
-        h.run();
-    }
-    let missing = value_of(&h, "Measurements power: missing");
+    let (mut h, _) = measurements(trace(), DARK, false);
+    h.state_mut().open_power_chart();
+    settle(&mut h);
+    let missing = value_of(&h, &power_line("missing"));
     assert!(
         missing.contains("the board power of AMD Radeon RX 9070 is not read"),
         "{missing}"
     );
     assert_eq!(
-        value_of(&h, "Measurements power: wall power"),
+        value_of(&h, &power_line("estimate")),
         "No estimate in this range"
+    );
+    assert_eq!(value_of(&h, &power_cell("mean")), "\u{2013}");
+    assert!(
+        !has_value(&h, &power_line("power supply")),
+        "a supply is set"
     );
 }
 
-/// Hostile series (absurd values, any subset of the series, unknown entities) never break Now or the opened History
-/// section: each page draws, with an estimate or a "No estimate" sentence (AGENTS.md section 15).
+/// AGENTS.md section 15: on a PC without a CPU power reading the chart says why in its place and asks nothing; a
+/// refused query is a notice in its place; the other charts keep drawing.
+#[test]
+fn the_power_chart_says_why_it_has_no_estimate_and_the_others_draw() {
+    let mut no_cpu_power = fixture_trace();
+    let gone: Vec<perfy_model::identity::SeriesId> = no_cpu_power
+        .header
+        .series
+        .iter()
+        .filter(|s| matches!(s.desc.key.metric.as_str(), "cpu.ppt" | "cpu.power.package"))
+        .map(|s| s.id)
+        .collect();
+    no_cpu_power.header.series.retain(|s| !gone.contains(&s.id));
+    for frame in &mut no_cpu_power.frames {
+        frame.samples.retain(|(id, _)| !gone.contains(id));
+    }
+    let (mut h, sent) = measurements(no_cpu_power, DARK, false);
+    h.state_mut().open_power_chart();
+    settle(&mut h);
+    assert_eq!(
+        value_of(&h, &power_line("state")),
+        "No estimate: Perfy has no CPU power reading on this PC (it needs the CPU's energy meter or the Ryzen \
+         Master SDK)"
+    );
+    assert_eq!(sent_now(&sent), 0);
+    assert!(has_value(&h, "Measurements CPU temperatures chart"));
+    let (mut h, sent) = measurements(fixture_trace(), LIGHT, true);
+    h.state_mut().open_power_chart();
+    settle(&mut h);
+    assert!(sent_now(&sent) > 0);
+    assert_eq!(
+        value_of(&h, &power_line("error")),
+        "This chart could not be loaded: the store could not be read"
+    );
+    assert!(!has_value(&h, &power_line("energy")));
+    assert!(has_value(&h, "Measurements CPU temperatures chart"));
+}
+
+/// DEC-214: the power chart is a chart of the list: its header has the sizes, the collapse, the moves and "Remove
+/// chart n", and no "+ Series", rename, duplicate or sources item; its plot starts and ends at the x of the other
+/// charts (one time axis, the axis widths of the page); collapsed, it shows its cursor row; moved up, it keeps its
+/// header. In both themes.
+#[test]
+fn the_power_chart_is_sized_collapsed_and_moved_like_any_chart_in_both_themes() {
+    use perfy::ui::pages::history::plot_id;
+    for look in [DARK, LIGHT] {
+        let (mut h, _) = measurements(fixture_trace(), look, false);
+        h.state_mut().open_power_chart();
+        settle(&mut h);
+        let n = chart_count(&h);
+        assert!(
+            h.query_by_label(&format!("Add series to chart {n}"))
+                .is_none()
+        );
+        assert!(h.query_by_label("Add series to chart 1").is_some());
+        let frame = |h: &egui_kittest::Harness<'static, perfy::ui::app::App>, i: usize| {
+            *egui_plot::PlotMemory::load(&h.ctx, plot_id(i))
+                .expect("plot memory")
+                .transform()
+                .frame()
+        };
+        let (power, other) = (frame(&h, n - 1), frame(&h, n - 2));
+        assert!(
+            (power.left() - other.left()).abs() < 0.5
+                && (power.right() - other.right()).abs() < 0.5,
+            "{power:?} {other:?}"
+        );
+        assert!(h.get_by_label(&power_plot()).rect().contains_rect(power));
+        // Above 1 500 points the legend tables stand beside the charts: the plots keep one column.
+        h.set_size(egui::vec2(2213.0, 8000.0));
+        settle(&mut h);
+        let (wide, beside) = (frame(&h, n - 1), frame(&h, n - 2));
+        assert!(
+            (wide.left() - beside.left()).abs() < 0.5
+                && (wide.right() - beside.right()).abs() < 0.5,
+            "{wide:?} {beside:?}"
+        );
+        assert!(wide.width() < 2213.0 - 600.0, "a table beside: {wide:?}");
+        h.set_size(egui::vec2(SIZE[0], 8000.0));
+        settle(&mut h);
+        // The legend table's check box hides and shows the line, as on the other charts.
+        let show = format!("Show {}", perfy::ui::pages::history::POWER_ROW);
+        let toggled = |h: &egui_kittest::Harness<'static, perfy::ui::app::App>| {
+            use egui_kittest::kittest::NodeT;
+            h.get_by_role_and_label(egui::accesskit::Role::CheckBox, &show)
+                .accesskit_node()
+                .toggled()
+        };
+        assert_eq!(toggled(&h), Some(egui::accesskit::Toggled::True));
+        for expected in [
+            egui::accesskit::Toggled::False,
+            egui::accesskit::Toggled::True,
+        ] {
+            h.get_by_role_and_label(egui::accesskit::Role::CheckBox, &show)
+                .click();
+            settle(&mut h);
+            assert_eq!(toggled(&h), Some(expected));
+        }
+        h.get_by_label(&format!("Chart {n} size L")).click();
+        settle(&mut h);
+        assert!(frame(&h, n - 1).height() > power.height() + 50.0);
+        h.get_by_label(&format!("Chart {n} menu")).click();
+        h.run();
+        for gone in [
+            "Rename chart",
+            "Duplicate chart",
+            "Show all sources in chart",
+        ] {
+            assert!(h.query_by_label(&format!("{gone} {n}")).is_none(), "{gone}");
+        }
+        h.get_by_label(&format!("Move chart {n} up")).click();
+        settle(&mut h);
+        let m = n - 1;
+        assert!(
+            h.query_by_label(&format!("Add series to chart {m}"))
+                .is_none()
+        );
+        assert!(
+            h.query_by_label(&format!("Add series to chart {n}"))
+                .is_some()
+        );
+        h.get_by_label(&format!("Chart {m} menu")).click();
+        h.run();
+        h.get_by_label(&format!("Collapse chart {m}")).click();
+        settle(&mut h);
+        // "Last: ..." without a cursor; "At <time>: ..." when the pointer, left where the layout moved, held one.
+        let row = value_of(&h, &power_line("cursor row"));
+        assert!(
+            (row.starts_with("Last: ") || row.starts_with("At "))
+                && row.contains(": Wall power (estimated) "),
+            "{row}"
+        );
+        assert!(!has_value(&h, &power_line("energy")));
+        assert!(h.query_by_label(&power_plot()).is_none());
+    }
+}
+
+/// DEC-214, BC-305: in the narrowest window (640 points) the power chart's plot, legend table and notes fit, with no
+/// overlap and nothing past the window, in both themes.
+#[test]
+fn the_power_chart_fits_the_narrowest_window_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, _) = measurements(fixture_trace(), look, false);
+        h.state_mut().open_power_chart();
+        settle(&mut h);
+        h.set_size(egui::vec2(640.0, SIZE[1]));
+        h.run_steps(3);
+        h.get_by_label(&power_line("energy")).scroll_to_me();
+        h.run_steps(3);
+        for cell in ["at cursor", "max"] {
+            assert!(has_value(&h, &power_cell(cell)), "{cell}");
+        }
+        assert!(has_value(&h, &power_line("energy")));
+        let faults = common::layout::faults(&h);
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+}
+
+/// BC-600: the cells of the power chart's legend table keep their place while the value at the cursor appears and
+/// changes with the pointer on the plot.
+#[test]
+fn the_power_legend_keeps_its_shape_as_the_cursor_moves() {
+    let (mut h, _) = measurements(fixture_trace(), DARK, false);
+    h.state_mut().open_power_chart();
+    settle(&mut h);
+    let cells = |h: &egui_kittest::Harness<'static, perfy::ui::app::App>| {
+        ["at cursor", "min", "mean", "max"].map(|c| h.get_by_label(&power_cell(c)).rect())
+    };
+    let before = cells(&h);
+    assert_eq!(value_of(&h, &power_cell("at cursor")), "\u{2013}");
+    let plot = h.get_by_label(&power_plot()).rect();
+    for share in [0.4, 0.8] {
+        let at = egui::pos2(plot.left() + plot.width() * share, plot.center().y);
+        h.event(egui::Event::PointerMoved(at));
+        h.run_steps(2);
+        assert_ne!(
+            value_of(&h, &power_cell("at cursor")),
+            "\u{2013}",
+            "{share}"
+        );
+        for (b, a) in before.iter().zip(cells(&h)) {
+            assert!(
+                (b.right() - a.right()).abs() < 0.5 && (b.top() - a.top()).abs() < 0.5,
+                "{share}: {b:?} {a:?}"
+            );
+        }
+    }
+}
+
+/// DEC-214: a page whose only chart is the power chart shows it over the page range, with the range line, in both
+/// themes.
+#[test]
+fn a_page_of_the_power_chart_alone_shows_it_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, _) = measurements(fixture_trace(), look, false);
+        while h.query_by_label("Remove chart 1").is_some() {
+            h.get_by_label("Remove chart 1").click();
+            h.run();
+        }
+        h.state_mut().open_power_chart();
+        settle(&mut h);
+        assert_eq!(chart_count(&h), 1);
+        assert!(has_value(&h, "Measurements range"));
+        let energy = value_of(&h, &power_line("energy"));
+        assert!(energy.starts_with("Energy over the range: "), "{energy}");
+        assert!(h.query_by_label(&power_plot()).is_some());
+    }
+}
+
+/// DEC-214: an open "Power (estimated)" section stored by an earlier version (`[sections] history_power = true`)
+/// becomes one power chart after the charts; its key is no longer written, and the next session shows the chart
+/// once, from the stored charts. A closed section adds nothing. In both themes.
+#[test]
+fn an_open_power_section_becomes_one_power_chart_once_in_both_themes() {
+    for (look, section) in [(DARK, true), (LIGHT, true), (DARK, false)] {
+        let dir = TempDir::new("power-section");
+        let path = dir.0.join("Perfy").join("ui.toml");
+        std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+        std::fs::write(&path, format!("[sections]\nhistory_power = {section}\n"))
+            .expect("stored view");
+        let new = || {
+            let source = perfy::ui::source::trace::TraceSource::new(fixture_trace())
+                .with_inventory(gpu_inventory());
+            let feed = Box::new(perfy::ui::source::session::InlineFeed::new(source));
+            let mut h = harness(app(feed, look, Some(PrefsStore::at(&path)), None));
+            h.run();
+            open(&mut h, "Measurements");
+            tall(&mut h);
+            settle(&mut h);
+            h
+        };
+        let mut h = new();
+        let plots = |h: &egui_kittest::Harness<'static, perfy::ui::app::App>| {
+            h.query_all_by_label(&power_plot()).count()
+        };
+        assert_eq!(plots(&h), usize::from(section), "{section}");
+        h.state_mut().save_view();
+        let text = std::fs::read_to_string(&path).expect("preferences written");
+        assert!(!text.contains("history_power"), "{text}");
+        assert_eq!(
+            text.contains("\"power.wall window estimate\""),
+            section,
+            "{text}"
+        );
+        let h = new();
+        assert_eq!(plots(&h), usize::from(section), "{section}: once");
+    }
+}
+
+/// DEC-214: the power chart is stored with the charts, in its place, as one reserved key: the next session shows it
+/// there; an earlier version, which resolves the stored charts by series key (`resolve_charts`), drops it as a chart
+/// whose series are gone and keeps the others, and the file reads without a note.
+#[test]
+fn the_power_chart_is_stored_in_its_place_and_an_earlier_version_drops_it() {
+    use perfy::ui::app::{resolve_charts, resolve_layout};
+    let dir = TempDir::new("power-chart");
+    let path = dir.0.join("Perfy").join("ui.toml");
+    let new = || {
+        let source = perfy::ui::source::trace::TraceSource::new(fixture_trace())
+            .with_inventory(gpu_inventory());
+        let feed = Box::new(perfy::ui::source::session::InlineFeed::new(source));
+        let mut h = harness(app(feed, DARK, Some(PrefsStore::at(&path)), None));
+        h.run();
+        open(&mut h, "Measurements");
+        tall(&mut h);
+        settle(&mut h);
+        h
+    };
+    let mut h = new();
+    let charts = chart_count(&h);
+    add_power_chart(&mut h);
+    let n = charts + 1;
+    h.get_by_label(&format!("Chart {n} menu")).click();
+    h.run();
+    h.get_by_label(&format!("Move chart {n} up")).click();
+    settle(&mut h);
+    h.state_mut().save_view();
+    let text = std::fs::read_to_string(&path).expect("preferences written");
+    assert!(
+        text.contains(&format!(
+            "chart_{} = [\"power.wall window estimate\"]",
+            charts - 1
+        )),
+        "{text}"
+    );
+    let (_, view, note) = PrefsStore::at(&path).load();
+    assert_eq!(note, None);
+    let stored = view.history.charts.expect("charts stored");
+    let trace = fixture_trace();
+    let keys = || trace.header.series.iter().map(|s| (s.id, &s.desc.key));
+    assert_eq!(resolve_charts(&stored, keys()).len(), charts, "dropped");
+    let layout = resolve_layout(&stored, keys());
+    assert_eq!(layout.len(), charts + 1);
+    assert!(layout[charts - 1].is_power(), "{layout:?}");
+    let h = new();
+    assert_eq!(chart_count(&h), charts + 1);
+    assert!(
+        h.query_by_label(&format!("Add series to chart {}", charts))
+            .is_none(),
+        "the power chart in its place"
+    );
+}
+
+/// Hostile series (absurd values, any subset of the series, unknown entities) never break Now or the power chart of
+/// Measurements: each page draws, with an estimate or a "No estimate" sentence (AGENTS.md section 15).
 #[test]
 fn hostile_series_never_break_the_power_views() {
     use perfy::ui::app::Page;
     perfy_testkit::check("power-hostile-data", 8, |rng, case| {
         let trace = common::hostile::trace(rng, fixture_trace());
         let mut h = now_harness(trace, DARK, titanium_1000());
+        h.state_mut().open_power_chart();
         for page in [Page::Now, Page::History] {
             h.state_mut().page = page;
-            h.run();
-            if page == Page::History
-                && let Some(header) = h.query_by_label(perfy::ui::pages::history::POWER_TITLE)
-            {
-                header.click();
-            }
-            for _ in 0..3 {
-                h.run();
-            }
+            settle(&mut h);
             if let Some(f) = h.state().page_fault(page) {
                 return Err(format!("case {case}: {}: {}", page.title(), f.message));
             }

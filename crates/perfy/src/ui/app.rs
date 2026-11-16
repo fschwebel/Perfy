@@ -791,8 +791,8 @@ impl App {
     }
 
     /// Once the catalogue is known: the stored History charts, resolved by series key, replace the defaults
-    /// (UIR-37). Charts whose series are all gone are dropped; if none is left, or none was stored, the defaults
-    /// apply (BC-325).
+    /// (UIR-37), the estimated wall power chart in its place (DEC-214). Charts whose series are all gone are dropped;
+    /// if none is left, or none was stored, the defaults apply (BC-325).
     fn restore_history_charts(&mut self) {
         if self.charts_known || self.model.series.is_empty() {
             return;
@@ -802,10 +802,18 @@ impl App {
             return;
         };
         let keys = self.model.series.values().map(|s| (s.id, &s.desc.key));
-        let charts = resolve_charts(&stored, keys);
+        let charts = resolve_layout(&stored, keys);
         if !charts.is_empty() {
             self.history.restore_charts(charts);
         }
+    }
+
+    /// Opens Measurements on its estimated wall power chart (DEC-214): the chart is added at the end once the charts
+    /// are set, if the page has none and room, and the page scrolls to it. The click on Now's Power (estimated) tile
+    /// while a power supply is set; tests.
+    pub fn open_power_chart(&mut self) {
+        self.page = Page::History;
+        self.history.want_power_chart();
     }
 
     /// Whether F5 asked the current page to run its query again this frame; the page that reads it clears it.
@@ -981,17 +989,22 @@ impl App {
             .map(|(_, key)| (*key).to_owned());
         // Charts not set this session (no catalogue yet), or none of whose series the current catalogue names (it
         // is empty or was replaced since), keep what was stored; no chart at all is stored as "the defaults"
-        // (BC-325).
+        // (BC-325). The estimated wall power chart is stored in its place as its reserved key (DEC-214); a page of
+        // power charts only is stored as it is.
         if self.charts_known {
-            let charts: Vec<Vec<crate::ui::prefs::SeriesRef>> = self
+            use crate::ui::prefs::SeriesRef;
+            let charts: Vec<Vec<SeriesRef>> = self
                 .history
                 .charts
                 .iter()
                 .map(|chart| {
+                    if chart.is_power() {
+                        return vec![SeriesRef::wall_power()];
+                    }
                     chart
                         .iter()
                         .filter_map(|id| self.model.series.get(id))
-                        .map(|s| crate::ui::prefs::SeriesRef {
+                        .map(|s| SeriesRef {
                             metric: s.desc.key.metric.as_str().to_owned(),
                             entity: s.desc.key.entity.as_str().to_owned(),
                             source: s.desc.key.source.as_str().to_owned(),
@@ -1000,9 +1013,17 @@ impl App {
                 })
                 .filter(|chart| !chart.is_empty())
                 .collect();
+            let named = charts
+                .iter()
+                .any(|chart| !matches!(chart.as_slice(), [r] if r.is_wall_power()));
+            let power_only = self
+                .history
+                .charts
+                .iter()
+                .all(pages::history::Chart::is_power);
             if self.history.charts.is_empty() {
                 self.view.history.charts = None;
-            } else if !charts.is_empty() {
+            } else if named || power_only {
                 self.view.history.charts = Some(charts);
             }
         }
@@ -1934,6 +1955,35 @@ pub fn resolve_charts<'a>(
         })
         .filter(|ids| !ids.is_empty())
         .collect()
+}
+
+/// The charts stored by series key (UIR-37) as the charts of the page: each chart of series resolved as
+/// [`resolve_charts`] does (a chart left without series is dropped), and a chart of
+/// [`crate::ui::prefs::SeriesRef::wall_power`] alone as the estimated wall power chart, in its place (DEC-214); one
+/// such chart at most.
+pub fn resolve_layout<'a>(
+    stored: &[Vec<crate::ui::prefs::SeriesRef>],
+    catalogue: impl Iterator<
+        Item = (
+            perfy_model::identity::SeriesId,
+            &'a perfy_model::identity::SeriesKey,
+        ),
+    >,
+) -> Vec<pages::history::Chart> {
+    use pages::history::Chart;
+    let catalogue: Vec<_> = catalogue.collect();
+    let mut charts: Vec<Chart> = Vec::new();
+    for chart in stored {
+        if matches!(chart.as_slice(), [r] if r.is_wall_power()) {
+            if !charts.iter().any(Chart::is_power) {
+                charts.push(Chart::power());
+            }
+            continue;
+        }
+        let resolved = resolve_charts(std::slice::from_ref(chart), catalogue.iter().copied());
+        charts.extend(resolved.into_iter().map(Chart::of));
+    }
+    charts
 }
 
 /// The keys of the Compare modes in ui.toml.

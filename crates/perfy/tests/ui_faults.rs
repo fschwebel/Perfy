@@ -248,6 +248,10 @@ fn hostile_case(rng: &mut perfy_testkit::Rng, case: u64, buttons: usize) -> Resu
             price_unit: hostile::text(rng),
         });
     }
+    // DEC-214: Measurements' estimated wall power chart reads the same series, with an assumed supply or a set one.
+    if rng.chance(0.6) {
+        h.state_mut().open_power_chart();
+    }
     let failed = failed_pages(&mut h, width, buttons);
     if failed.is_empty() {
         Ok(())

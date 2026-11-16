@@ -205,6 +205,9 @@ enum Action {
     /// Opens a Know your PC lesson by its id, as a link to it does (DEC-174: a topic below the fold of the
     /// window cannot be clicked).
     Open(&'static str),
+    /// Opens Measurements on its estimated wall power chart, as a click on Now's Power (estimated) tile does
+    /// (DEC-214; the tile is below the fold of the smallest window).
+    PowerChart,
     Hover(&'static str),
     /// Hover inside the chart under the title.
     HoverChart(&'static str),
@@ -220,6 +223,8 @@ enum Input {
     Click(Pos2),
     /// [`Action::Open`].
     Open(&'static str),
+    /// [`Action::PowerChart`].
+    PowerChart,
     Hover(Pos2),
     Zoom(Pos2, f32),
     Pause(f64),
@@ -447,6 +452,18 @@ fn scenes() -> Vec<Scene> {
                 Full,
                 "full-chart-hover",
                 "Measurements with the pointer over the CPU load chart (cursor linked across charts)",
+            )
+        },
+        Scene {
+            range: Some(RangePreset::Hour1),
+            actions: &[Action::PowerChart],
+            scroll: false,
+            ..scene(
+                History,
+                "history",
+                Full,
+                "full-power-chart",
+                "Measurements opened on its estimated wall power chart, as a click on Now's Power (estimated) tile does: the chart added after the charts and scrolled into view (DEC-214)",
             )
         },
         Scene {
@@ -1809,6 +1826,12 @@ fn twin(
                 inputs.push(Input::Open(id));
                 continue;
             }
+            Action::PowerChart => {
+                h.state_mut().open_power_chart();
+                h.run_steps(20);
+                inputs.push(Input::PowerChart);
+                continue;
+            }
         };
         let rect = match action {
             Action::HoverChart(_) | Action::ZoomChart(..) => {
@@ -1829,6 +1852,7 @@ fn twin(
             Action::ZoomChart(_, f) => Input::Zoom(in_chart, *f),
             Action::Pause(s) => Input::Pause(*s),
             Action::Open(id) => Input::Open(id),
+            Action::PowerChart => Input::PowerChart,
         };
         for events in input_frames(input) {
             for e in events {
@@ -1863,7 +1887,7 @@ fn input_frames(input: Input) -> Vec<Vec<Event>> {
             vec![Event::Zoom(f)],
             vec![Event::PointerGone],
         ],
-        Input::Pause(_) | Input::Open(_) => Vec::new(),
+        Input::Pause(_) | Input::Open(_) | Input::PowerChart => Vec::new(),
     }
 }
 
@@ -2052,6 +2076,9 @@ impl Gallery {
                     Some(input) => {
                         if let (Input::Open(id), 0, Some(app)) = (input, k, self.app.as_mut()) {
                             app.open_lesson(id);
+                        }
+                        if let (Input::PowerChart, 0, Some(app)) = (input, k, self.app.as_mut()) {
+                            app.open_power_chart();
                         }
                         let frames = input_frames(input);
                         match frames.get(k) {

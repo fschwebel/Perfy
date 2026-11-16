@@ -7,6 +7,10 @@
 //! Default charts are titled "CPU load", "CPU temperatures", "GPU temperatures", "Frame rate", "Memory", "Disk
 //! throughput" and "Network" (`defaults::DEFAULT_CHARTS`); a chart the user adds takes the name of its first
 //! quantity ("PPT"), until it is renamed.
+//!
+//! DEC-214: a chart is of series, or the estimated wall power of the whole PC ([`ChartKind::Power`], `power`), which
+//! has no series: its header has the size, the collapse, the moves and "Remove chart n", and no "+ Series", rename,
+//! duplicate or sources item.
 
 use super::{HistoryState, MAX_CHARTS, chart, defaults};
 use crate::ui::model::{Model, SeriesInfo, metric_label};
@@ -44,10 +48,23 @@ impl ChartSize {
     }
 }
 
+/// What a chart draws (DEC-214).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChartKind {
+    /// Series of the catalogue ([`Chart::series`]).
+    #[default]
+    Series,
+    /// The estimated wall power of the whole PC (DEC-144, SD2 of DEC-214), derived in the window from the stored CPU
+    /// and graphics card power (`power`): no series of its own, at most one per page.
+    Power,
+}
+
 /// One chart of the page.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Chart {
-    /// Its series in legend order: the key of its answer.
+    /// What it draws: series, or the estimated wall power.
+    pub kind: ChartKind,
+    /// Its series in legend order: the key of its answer. Empty for the estimated wall power.
     pub series: Vec<SeriesId>,
     /// A default chart's name or the user's; `None` takes the name of the first quantity.
     pub title: Option<String>,
@@ -77,10 +94,26 @@ impl Chart {
         }
     }
 
-    /// The chart's title: its own; else the title of the default chart whose metrics hold all of its series apart
-    /// from limits (a default chart restored from the stored series keys, UIR-37); else the name of its first
-    /// quantity without the source ("Tctl", "PPT").
+    /// The estimated wall power chart (DEC-214), at the default size.
+    pub fn power() -> Chart {
+        Chart {
+            kind: ChartKind::Power,
+            ..Chart::default()
+        }
+    }
+
+    /// Whether it is the estimated wall power chart.
+    pub fn is_power(&self) -> bool {
+        self.kind == ChartKind::Power
+    }
+
+    /// The chart's title: the estimated wall power's; its own; else the title of the default chart whose metrics
+    /// hold all of its series apart from limits (a default chart restored from the stored series keys, UIR-37); else
+    /// the name of its first quantity without the source ("Tctl", "PPT").
     pub fn title(&self, infos: &[&SeriesInfo]) -> String {
+        if self.is_power() {
+            return super::power::TITLE.to_owned();
+        }
         if let Some(t) = &self.title {
             return t.clone();
         }
@@ -135,7 +168,8 @@ fn named(response: &egui::Response, kind: WidgetType, name: &str) {
 }
 
 /// Draws the header of chart `index` (0-based) of `count` charts, titled `title`, with "Per core" when it is a CPU
-/// chart (`cpu`); returns what was asked for.
+/// chart (`cpu`); returns what was asked for. The estimated wall power chart (DEC-214) has no "+ Series", rename,
+/// duplicate or sources item: it has no series and is one per page.
 pub(super) fn header(
     ui: &mut egui::Ui,
     index: usize,
@@ -147,7 +181,9 @@ pub(super) fn header(
     let n = index + 1;
     let mut action = None;
     let key = rename_key(index);
-    let renaming: Option<String> = ui.data(|d| d.get_temp(key));
+    let series = !chart.is_power();
+    // A title being renamed belongs to the chart at that place; the power chart taking the place is not renamed.
+    let renaming: Option<String> = ui.data(|d| d.get_temp(key)).filter(|_| series);
     ui.horizontal_wrapped(|ui| {
         if let Some(mut text) = renaming {
             let label = ui.label(format!("Title of chart {n}:"));
@@ -169,14 +205,16 @@ pub(super) fn header(
         } else {
             ui.label(RichText::new(title).strong());
         }
-        let add = ui.button("+ Series");
-        named(
-            &add,
-            WidgetType::Button,
-            &format!("Add series to chart {n}"),
-        );
-        if add.clicked() {
-            action = Some(HeaderAction::AddSeries);
+        if series {
+            let add = ui.button("+ Series");
+            named(
+                &add,
+                WidgetType::Button,
+                &format!("Add series to chart {n}"),
+            );
+            if add.clicked() {
+                action = Some(HeaderAction::AddSeries);
+            }
         }
         if cpu {
             let r = ui.selectable_label(chart.per_core, "Per core");
@@ -209,7 +247,7 @@ pub(super) fn header(
         }
         let menu = ui.menu_button("\u{2026}", |ui| {
             // "Rename" opens the title field with the current title.
-            if ui.button(format!("Rename chart {n}")).clicked() {
+            if series && ui.button(format!("Rename chart {n}")).clicked() {
                 ui.data_mut(|d| d.insert_temp(key, title.to_owned()));
             }
             let mut item = |ui: &mut egui::Ui, text: String, enabled: bool, a: HeaderAction| {
@@ -217,23 +255,25 @@ pub(super) fn header(
                     action = Some(a);
                 }
             };
-            item(
-                ui,
-                format!("Duplicate chart {n}"),
-                count < MAX_CHARTS,
-                HeaderAction::Duplicate,
-            );
-            let sources = if chart.all_sources {
-                format!("One source per quantity in chart {n}")
-            } else {
-                format!("Show all sources in chart {n}")
-            };
-            item(
-                ui,
-                sources,
-                true,
-                HeaderAction::AllSources(!chart.all_sources),
-            );
+            if series {
+                item(
+                    ui,
+                    format!("Duplicate chart {n}"),
+                    count < MAX_CHARTS,
+                    HeaderAction::Duplicate,
+                );
+                let sources = if chart.all_sources {
+                    format!("One source per quantity in chart {n}")
+                } else {
+                    format!("Show all sources in chart {n}")
+                };
+                item(
+                    ui,
+                    sources,
+                    true,
+                    HeaderAction::AllSources(!chart.all_sources),
+                );
+            }
             let collapse = if chart.collapsed {
                 format!("Expand chart {n}")
             } else {
@@ -335,6 +375,9 @@ impl HistoryState {
         let Some(chart) = self.charts.get(index) else {
             return Err("No such chart".to_owned());
         };
+        if chart.is_power() {
+            return Err(format!("{} takes no series", super::power::TITLE));
+        }
         let mut series = chart.series.clone();
         for id in ids {
             if !series.contains(id) {
@@ -370,9 +413,21 @@ impl HistoryState {
         Ok(())
     }
 
-    /// Applies a header's `action` to chart `index`.
+    /// Applies a header's `action` to chart `index`. The estimated wall power chart takes only the size, the
+    /// collapse, the moves and the removal (DEC-214).
     pub(super) fn apply_header(&mut self, index: usize, action: HeaderAction, model: &Model) {
-        if index >= self.charts.len() {
+        let Some(chart) = self.charts.get(index) else {
+            return;
+        };
+        let of_series = matches!(
+            action,
+            HeaderAction::AddSeries
+                | HeaderAction::PerCore(_)
+                | HeaderAction::Rename(_)
+                | HeaderAction::Duplicate
+                | HeaderAction::AllSources(_)
+        );
+        if of_series && chart.is_power() {
             return;
         }
         match action {
@@ -570,5 +625,44 @@ mod tests {
         let mut s = state(MAX_CHARTS as u32);
         s.apply_header(0, HeaderAction::Duplicate, &Model::default());
         assert_eq!(s.charts.len(), MAX_CHARTS);
+    }
+
+    /// DEC-214: the estimated wall power chart takes the size, the collapse, the moves and the removal; the items of
+    /// series charts (add series, per core, rename, duplicate, sources) leave it as it is, and no series is added to
+    /// it.
+    #[test]
+    fn the_power_chart_takes_only_the_items_of_a_chart_without_series() {
+        let model = Model::default();
+        let mut s = state(2);
+        s.charts.insert(1, Chart::power());
+        let power = Chart::power();
+        for action in [
+            HeaderAction::AddSeries,
+            HeaderAction::PerCore(true),
+            HeaderAction::Rename("Mine".to_owned()),
+            HeaderAction::Duplicate,
+            HeaderAction::AllSources(true),
+        ] {
+            s.apply_header(1, action.clone(), &model);
+            assert_eq!(s.charts.len(), 3, "{action:?}");
+            assert_eq!(s.charts[1], power, "{action:?}");
+            assert!(!s.picker.open, "{action:?}");
+        }
+        assert!(s.add_series(1, &[SeriesId(7)], &model).is_err());
+        assert!(s.charts[1].series.is_empty());
+        assert_eq!(s.charts[1].title(&[]), super::super::power::TITLE);
+        s.apply_header(1, HeaderAction::Size(ChartSize::Small), &model);
+        s.apply_header(1, HeaderAction::Collapse(true), &model);
+        assert_eq!(
+            (s.charts[1].size, s.charts[1].collapsed),
+            (ChartSize::Small, true)
+        );
+        s.apply_header(1, HeaderAction::MoveUp, &model);
+        assert!(s.charts[0].is_power());
+        s.apply_header(0, HeaderAction::MoveDown, &model);
+        s.apply_header(1, HeaderAction::MoveDown, &model);
+        assert!(s.charts[2].is_power());
+        s.apply_header(2, HeaderAction::Remove, &model);
+        assert_eq!(titles(&s), ["Chart 0", "Chart 1"]);
     }
 }

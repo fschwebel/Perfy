@@ -2875,8 +2875,10 @@ fn show_in_measurements_opens_the_minutes_around_the_second_with_the_cursor_on_i
             .last()
             .copied()
             .expect("a second");
+        // Through AccessKit: a pointer left where the button was can rest on a plot of Measurements once the page
+        // switches, and the plot under it then sets the cursor.
         h.get_by_label(perfy::ui::pages::timeline::SHOW_IN_MEASUREMENTS)
-            .click();
+            .click_accesskit();
         h.run();
         assert_eq!(h.state().page, perfy::ui::app::Page::History);
         measurements_answered(&mut h);
@@ -2914,8 +2916,9 @@ fn what_limited_this_opens_bottlenecks_on_the_cursor_second_with_explain_open() 
             .last()
             .copied()
             .expect("a second");
+        // Through AccessKit, so that no pointer rests on a plot of Measurements once the page switches.
         h.get_by_label(perfy::ui::pages::timeline::SHOW_IN_MEASUREMENTS)
-            .click();
+            .click_accesskit();
         h.run();
         measurements_answered(&mut h);
         asked.lock().expect("lock").explains.clear();

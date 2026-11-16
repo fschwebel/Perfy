@@ -211,11 +211,12 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     // DEC-144: the estimated whole-PC power is the last tile of the strip, from the power supply set in Settings.
     let power = power_tile::tile(model, profile, &app.view.power, &app.now_power);
     if strip::show(ui, model, profile, &power) {
-        app.page = if app.view.power.psu.psu().is_some() {
-            crate::ui::app::Page::History
+        // DEC-214: set, the tile opens Measurements on its estimated wall power chart, added when the page has none.
+        if app.view.power.psu.psu().is_some() {
+            app.open_power_chart();
         } else {
-            crate::ui::app::Page::Settings
-        };
+            app.page = crate::ui::app::Page::Settings;
+        }
     }
     ui.add_space(4.0);
     let held = app.now_pause.as_ref();

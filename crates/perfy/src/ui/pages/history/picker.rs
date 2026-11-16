@@ -12,8 +12,11 @@
 //! - "Add n series" adds the checked series, with their limits, to the target ("New chart" or an existing chart);
 //!   a selection that would give a chart a third unit is refused with the reason (UIR-D14), and the picker stays
 //!   open with it.
+//! - DEC-214: "Power and battery" starts with the estimated wall power of the whole PC, an entry that is no
+//!   catalogue series: checked, it is added as a chart of its own after the charts, whatever the target; while the
+//!   page has that chart, the entry is checked and greyed.
 
-use super::HistoryState;
+use super::{Chart, HistoryState, MAX_CHARTS, power};
 use crate::ui::app::App;
 use crate::ui::cpu_view::{self, CpuEntity};
 use crate::ui::format::display_scale;
@@ -55,6 +58,8 @@ pub(super) struct Picker {
     pub target: Option<usize>,
     /// The checked series, in the order checked.
     pub checked: Vec<SeriesId>,
+    /// The estimated wall power chart is checked (DEC-214).
+    pub power: bool,
     /// Why the latest "Add" was refused.
     pub note: Option<String>,
     presence: Presence,
@@ -379,8 +384,18 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
     let mut add = false;
     let model = &app.model;
     let state = &mut app.history;
-    if state.picker.target.is_some_and(|t| t >= state.charts.len()) {
+    // The estimated wall power chart takes no series: it is no target (DEC-214).
+    if state
+        .picker
+        .target
+        .is_some_and(|t| state.charts.get(t).is_none_or(Chart::is_power))
+    {
         state.picker.target = None;
+    }
+    let power_shown = state.charts.iter().any(Chart::is_power);
+    // The entry is checked only for a page without the chart, and listed only once the catalogue is known.
+    if power_shown || model.series.is_empty() {
+        state.picker.power = false;
     }
     // 284: a dialog, closed by its X; no collapse toggle (a collapsed picker left a bare title bar over the charts).
     egui::Window::new("Add series")
@@ -409,7 +424,12 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
                     .show_ui(ui, |ui| {
                         let new = target_text(state, model, None);
                         ui.selectable_value(&mut target, None, new);
-                        for i in 0..state.charts.len() {
+                        for (i, _) in state
+                            .charts
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| !c.is_power())
+                        {
                             let text = target_text(state, model, Some(i));
                             ui.selectable_value(&mut target, Some(i), text);
                         }
@@ -428,11 +448,21 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
                     let mut any = false;
                     for domain in Domain::ALL {
                         let groups = rows(model, domain, &query);
-                        if groups.is_empty() {
+                        // DEC-214: the estimated wall power chart, first in "Power and battery".
+                        let wall = domain == Domain::Power
+                            && !model.series.is_empty()
+                            && matches(&query, power::PICKER_WORDS);
+                        if groups.is_empty() && !wall {
                             continue;
                         }
                         any = true;
                         ui.label(RichText::new(domain.title()).strong());
+                        if wall {
+                            ui.label(RichText::new(power::ENTITY).weak());
+                            ui.indent(("history-picker", "wall power"), |ui| {
+                                wall_row(ui, &mut state.picker, power_shown);
+                            });
+                        }
                         for (heading, rows) in groups {
                             ui.label(RichText::new(heading).weak());
                             ui.indent(("history-picker", domain.title()), |ui| {
@@ -452,7 +482,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
                     }
                 });
             ui.horizontal(|ui| {
-                let n = state.picker.checked.len();
+                let n = state.picker.checked.len() + usize::from(state.picker.power);
                 let text = if n == 1 {
                     "Add 1 series".to_owned()
                 } else {
@@ -461,6 +491,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
                 add = ui.add_enabled(n > 0, egui::Button::new(text)).clicked();
                 if ui.add_enabled(n > 0, egui::Button::new("Clear")).clicked() {
                     state.picker.checked.clear();
+                    state.picker.power = false;
                 }
             });
             if let Some(note) = &state.picker.note {
@@ -469,20 +500,62 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
         });
     if add {
         let ids = app.history.picker.checked.clone();
-        let result = match app.history.picker.target {
-            Some(i) => app.history.add_series(i, &ids, &app.model),
-            None => app.history.new_chart(&ids, &app.model),
+        let h = &mut app.history;
+        // DEC-214: the estimated wall power is a chart of its own, after the charts, whatever the target.
+        let wall = h.picker.power && !h.charts.iter().any(Chart::is_power);
+        let new = usize::from(wall) + usize::from(h.picker.target.is_none() && !ids.is_empty());
+        let result = if h.charts.len() + new > MAX_CHARTS {
+            Err(format!("The page takes at most {MAX_CHARTS} charts"))
+        } else {
+            let series = match h.picker.target {
+                _ if ids.is_empty() => Ok(()),
+                Some(i) => h.add_series(i, &ids, &app.model),
+                None => h.new_chart(&ids, &app.model),
+            };
+            series.and_then(|()| if wall { h.add_power_chart() } else { Ok(()) })
         };
         match result {
             Ok(()) => {
-                app.history.picker.checked.clear();
-                app.history.picker.note = None;
+                h.picker.checked.clear();
+                h.picker.power = false;
+                h.picker.note = None;
                 open = false;
             }
-            Err(why) => app.history.picker.note = Some(why),
+            Err(why) => h.picker.note = Some(why),
         }
     }
     app.history.picker.open = open;
+}
+
+/// The entry of the estimated wall power chart (DEC-214): a check box showing [`power::PICKER_TEXT`], named
+/// [`power::PICKER_NAME`], whose hover text says that it is a chart of its own; checked and greyed, its name ending
+/// with ", on the page", while the page shows the chart (`shown`).
+fn wall_row(ui: &mut egui::Ui, picker: &mut Picker, shown: bool) {
+    let hover = format!(
+        "{}: the estimated power of the whole PC at the wall, from the CPU and graphics card power and the power \
+         supply's efficiency. A chart of its own, added after the charts.",
+        power::TITLE
+    );
+    let (text, name) = if shown {
+        (
+            format!("{} \u{2014} on the page", power::PICKER_TEXT),
+            format!("{}, on the page", power::PICKER_NAME),
+        )
+    } else {
+        (power::PICKER_TEXT.to_owned(), power::PICKER_NAME.to_owned())
+    };
+    let on = shown || picker.power;
+    let mut value = on;
+    let r = ui.add_enabled(!shown, egui::Checkbox::new(&mut value, text));
+    let r = if shown {
+        r.on_disabled_hover_text(hover)
+    } else {
+        r.on_hover_text(hover)
+    };
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, !shown, on, &name));
+    if r.clicked() && !shown {
+        picker.power = !picker.power;
+    }
 }
 
 /// Draws one row of the list and applies its check boxes.

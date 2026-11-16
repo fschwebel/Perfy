@@ -1,32 +1,80 @@
-//! The "Power (estimated)" section of History (DEC-144, sensors.md §17): the estimated wall power of the whole PC
-//! over the page range, derived in the window from the column means of the stored CPU and graphics card power
-//! (`QuerySeriesMeans`), with the energy of the range, of each local day and its cost. Closed by default, and asked
-//! only while open with a power supply set; the charts and their queries are untouched.
+//! The estimated wall power chart of Measurements (DEC-144, SD2 of DEC-214, sensors.md §17), "Estimated wall power
+//! (whole PC)": a chart kind of the chart list (`compose::ChartKind::Power`), added from the series picker's "Power and
+//! battery" section, stored with the charts, and sized, collapsed, moved and removed as they are; at most one per page.
+//! It is derived in the window from the column means of the stored CPU and graphics card power (`QuerySeriesMeans`, or
+//! `QuerySeriesCoverage` from protocol 6; `power::Grid`, the N6 rules), asked only while such a chart is drawn.
+//!
+//! Its plot is the charts' own (`chart::draw_chart`), so it shares their linked time axis, their cursor and their axis
+//! widths: the estimate of each column is the line of one series no catalogue holds ([`WALL`]), and the runs of
+//! columns without an estimate are its gaps. A legend table "Wall power (estimated)" gives the value at the cursor and
+//! the minimum, mean (the energy over the covered time, N6 F5) and maximum; under it stand the energy of the range with
+//! its cost and covered time, the notes (an input without a value, a processor left out, an assumed power supply with
+//! a link to Settings), the gap line and, over several local days, the energy of each day in a fold.
 
-use super::axis::{time_spacer, value_spacer, x_formatter, x_of, y_formatter};
+use super::column::TimeColumn;
+use super::compose::{self, HeaderAction};
+use super::gaps::{self, Interval};
+use super::legend::{self, RowValues};
+use super::{Chart, HistoryData, HistoryState, MAX_CHARTS, chart};
 use crate::ui::app::App;
 use crate::ui::format::FormatProfile;
+use crate::ui::model::{Domain, SeriesInfo};
+use crate::ui::palette::Dash;
 use crate::ui::power::{self, Derived, Grid, Sources};
-use crate::ui::source::Command;
+use crate::ui::source::{Command, SourceError};
 use crate::ui::widgets;
-use eframe::egui;
-use egui_plot::{Line, Plot, PlotPoints};
+use eframe::egui::{self, RichText};
+use perfy_model::identity::{
+    EntityKey, MetricName, SeriesDesc, SeriesId, SeriesKey, SeriesKind, SourceName,
+};
+use perfy_model::power::{Input, Missing, Psu};
 use perfy_model::time::Timestamp;
+use perfy_model::units::{Resolution, Unit};
+use perfy_wire::ui::{Column, Gap, GapReason, SeriesData, SeriesEnvelope};
+use std::collections::BTreeSet;
 
-/// The section's title.
-pub const TITLE: &str = "Power (estimated)";
+/// The chart's title.
+pub const TITLE: &str = "Estimated wall power (whole PC)";
 
-/// The key of its open state in the preferences (`[sections]`).
+/// The row of its legend table, which names the row's values ("Measurements Wall power (estimated) mean").
+pub const ROW: &str = "Wall power (estimated)";
+
+/// The fold of the energy of each local day.
+pub const DAYS: &str = "Energy per day";
+
+/// The link to Settings beside the assumed power supply.
+pub const CHOOSE_LINK: &str = "Choose your power supply in Settings";
+
+/// The picker's entry (DEC-214), first in "Power and battery": the heading [`ENTITY`] and a check box showing
+/// [`PICKER_TEXT`], named [`PICKER_NAME`] as the series are ("<caption> (<unit>)").
+pub const ENTITY: &str = "Whole PC";
+pub const PICKER_TEXT: &str = "Estimated wall power (W)";
+pub const PICKER_NAME: &str = "Whole PC: Estimated wall power (W)";
+
+/// What the picker's search reads for the entry (its section, name, unit and what it gives).
+pub const PICKER_WORDS: &str =
+    "Power and battery Whole PC: Estimated wall power (W) estimate energy kWh cost";
+
+/// The key of the former "Power (estimated)" section's open state in the preferences (`[sections]`): an open section
+/// becomes one chart, once ([`settle`]), and the key is no longer written.
 const SECTION: &str = "history_power";
 
 /// Most columns asked: the plot's width is never above it, and a 31-day range still splits into whole days.
 pub const MAX_COLUMNS: u16 = 1024;
 
-/// What was asked: the columns and the series.
-type Key = power::Key;
+/// The id the estimate is drawn under, as the line of one series: no series of the catalogue has it.
+pub const WALL: SeriesId = SeriesId(u32::MAX);
 
-/// The section's queries and answer.
-pub type PowerView = power::Asked;
+/// The accessible name of the chart's line `part` ("energy", "missing", "left out", "estimate", "power supply",
+/// "state", "error", "gaps", "cursor row", "day 1"): "Measurements Estimated wall power (whole PC): energy".
+pub fn node(part: &str) -> String {
+    format!("Measurements {TITLE}: {part}")
+}
+
+/// The accessible name of the legend table's cell `cell` ("at cursor", "min", "mean", "max").
+pub fn cell(cell: &str) -> String {
+    format!("Measurements {ROW} {cell}")
+}
 
 /// "Energy over the range: 3.21 kWh, about 0.99 EUR (estimated, covers 6 h 10 min)", with
 /// [`power::APPROXIMATE`] when the service sent no sample counts for minute or hour columns.
@@ -48,92 +96,626 @@ pub fn energy_line(
     )
 }
 
-/// The section, under the range line; `range` is the page range shown.
-pub(super) fn show(ui: &mut egui::Ui, app: &mut App, range: (Timestamp, Timestamp)) {
-    let initial = app.section_initial(SECTION);
-    let shown = egui::CollapsingHeader::new(TITLE)
-        .id_salt("perfy-history-power")
-        .default_open(false)
-        .open(initial)
-        .show(ui, |ui| body(ui, app, range));
-    app.section_record(SECTION, shown.openness > 0.5);
+/// The chart's query, its answer and what its plot draws, and the power chart wanted at the end of the page.
+#[derive(Debug, Clone, Default)]
+pub struct PowerView {
+    /// The `QuerySeriesMeans` of the estimate's inputs, and its answer.
+    asked: power::Asked,
+    /// How many answers the chart took: a new one derives the plot's data again.
+    replies: u64,
+    /// The plot's data and what it was derived from.
+    drawn: Option<Drawn>,
+    /// A power chart is to be added at the end once the charts are set ([`HistoryState::want_power_chart`]).
+    wanted: bool,
+    /// The page scrolls to the power chart when it next draws it.
+    scroll: bool,
 }
 
-/// The node of the assumed power supply's line (item 220).
-pub const ASSUMED_NAME: &str = "Measurements power supply";
-/// The link to Settings beside it.
-pub const CHOOSE_LINK: &str = "Choose your power supply in Settings";
-
-fn body(ui: &mut egui::Ui, app: &mut App, (from, to): (Timestamp, Timestamp)) {
-    // Item 220: without a power supply chosen the estimate assumes one, says so, and links to Settings.
-    let supply = power::supply(&app.power_setting().psu, &app.model);
-    let psu = supply.psu;
-    if supply.assumed {
-        ui.horizontal_wrapped(|ui| {
-            let text = format!("{}.", power::assumed_text(&app.profile, &psu));
-            widgets::named_value(ui, ASSUMED_NAME, &text, false);
-            if widgets::link(ui, CHOOSE_LINK).clicked() {
-                app.page = crate::ui::app::Page::Settings;
-            }
-        });
+impl PowerView {
+    /// Takes the answer of the chart's query; `false` if the request is not its own.
+    pub fn accept(&mut self, request: u64, result: &power::Answer) -> bool {
+        let ours = self.asked.accept(request, result);
+        if ours {
+            self.replies = self.replies.wrapping_add(1);
+        }
+        ours
     }
-    let s: Sources = power::sources(&app.model);
-    if s.cpu.is_empty() {
-        let text = power::missing_text(
-            perfy_model::power::Missing::NoValue(perfy_model::power::Input::Cpu),
-            &s,
-        );
-        widgets::named_value(ui, "Measurements power", &text, false);
+}
+
+/// The plot's data of one answer and power supply ([`plot_data`]); its request id is new for each, so that the plot
+/// derives its lines again only then (UIR-38).
+#[derive(Debug, Clone)]
+struct Drawn {
+    replies: u64,
+    psu: Psu,
+    data: HistoryData,
+}
+
+impl HistoryState {
+    /// Adds the estimated wall power chart at the end (DEC-214), or says why not: the page has it already (it is one
+    /// chart, of no series), or holds [`MAX_CHARTS`] charts.
+    pub(super) fn add_power_chart(&mut self) -> Result<(), String> {
+        if self.charts.iter().any(Chart::is_power) {
+            return Err(format!("The page shows {TITLE} already"));
+        }
+        if self.charts.len() >= MAX_CHARTS {
+            return Err(format!("The page takes at most {MAX_CHARTS} charts"));
+        }
+        self.charts.push(Chart::power());
+        Ok(())
+    }
+
+    /// Asks for the estimated wall power chart (a click on Now's Power (estimated) tile): it is added at the end once
+    /// the charts are set, if the page has none and room ([`settle`]), and the page scrolls to it.
+    pub(crate) fn want_power_chart(&mut self) {
+        self.power.wanted = true;
+        self.power.scroll = true;
+    }
+}
+
+/// DEC-214: once the charts are set (stored, or the default charts), the power chart asked for
+/// ([`HistoryState::want_power_chart`]) and an open "Power (estimated)" section stored by an earlier version
+/// (`[sections] history_power = true`) become one power chart at the end, if the page has none and room. The section's
+/// key is dropped then, so that it applies once and is no longer written. As any change of the charts, it keeps
+/// default charts built in the first seconds of a connection as they are (LE-11, `settle_defaults`).
+pub(super) fn settle(app: &mut App) {
+    if !app.history.defaults_set {
         return;
     }
-    // N6 F3: once the store answered this range from a tier coarser than its columns (its finer data deleted), it
-    // is asked again in columns at least one bucket wide.
-    let base = Grid::of(from, to, MAX_COLUMNS);
-    let grid = Grid::at_least(from, to, MAX_COLUMNS, app.history.power.floor_us(&base));
-    let key: Key = (grid, s.all_ids());
-    if app.model.is_connected() && app.history.power.wants(&key) {
-        let request = app.request_id();
-        let query = grid.query(&key.1);
-        app.history.power.sent(request, key.clone(), base);
-        app.send(Command::QueryMeans { request, query });
-    }
-    let profile = app.profile.clone();
-    let answer = app.history.power.answer().map(|(k, a)| (k.0, a.clone()));
-    match answer {
-        None => {
-            widgets::named_value(ui, "Measurements power", "Loading", false);
-        }
-        Some((_, Err(e))) => {
-            let text = format!("{}: {}", e.headline(), e.detail);
-            widgets::named_value(ui, "Measurements power", &text, false);
-        }
-        Some((grid, Ok((data, means)))) => {
-            let d = power::derive(&psu, &s, &grid, (from, to), &data, &means, &profile);
-            draw(ui, app, &profile, &d, &s, (from, to), grid);
+    let stored = app.view.sections.remove(SECTION) == Some(true);
+    let h = &mut app.history;
+    if stored || h.power.wanted {
+        h.power.wanted = false;
+        // A page that has the chart keeps it; a full page stays as it is.
+        h.add_power_chart().ok();
+        if !h.charts.iter().any(Chart::is_power) {
+            h.power.scroll = false;
         }
     }
 }
 
+/// DEC-214: the answer a page of power charts only takes its range line and range from, as it has no series answer:
+/// the latest round's range, at the tier of the power chart's answer (raw samples before one). `None` on a page with
+/// a series chart, or before a round.
+pub(super) fn page_data(app: &App) -> Option<HistoryData> {
+    let h = &app.history;
+    if h.charts.is_empty() || !h.charts.iter().all(Chart::is_power) {
+        return None;
+    }
+    let round = h.round?;
+    let tier = match h.power.asked.answer() {
+        Some((_, Ok((data, _)))) => data.tier,
+        _ => perfy_wire::ui::Tier::Raw,
+    };
+    Some(HistoryData {
+        request: 0,
+        from: round.from,
+        to: round.to,
+        px: round.px,
+        tier,
+        envelopes: std::collections::BTreeMap::new(),
+    })
+}
+
+/// What the page gives a power chart: the range it shows, its cursor, whether the cursor is held (drawn where the
+/// pointer is not, LD-11), the page's gaps (PA-10) and the page's time column (item 293).
+pub(super) struct PageView<'a> {
+    pub range: (Timestamp, Timestamp),
+    pub cursor: Option<Timestamp>,
+    pub pinned: bool,
+    pub gaps: &'a [Interval],
+    pub column: TimeColumn,
+}
+
+/// What the header and the pointer did on a power chart.
+#[derive(Debug, Default)]
+pub(super) struct Output {
+    pub header: Option<HeaderAction>,
+    pub chart: chart::ChartOutput,
+}
+
+/// What the chart has to draw this frame.
+enum Got {
+    /// No CPU power series: no estimate, and why.
+    NoCpu(String),
+    /// Nothing answered yet.
+    Loading,
+    /// The query failed.
+    Failed(SourceError),
+    /// The estimate of the range; the page's power view holds the plot's data.
+    Ready(Box<Derived>),
+}
+
+/// Asks the store for the estimate's inputs over the columns of `range` when they or the inputs changed
+/// (`power::Grid`, at most [`MAX_COLUMNS`]; N6 F3: once the store answered the range from a tier coarser than its
+/// columns, in columns at least one bucket wide), and derives the estimate of `range` from the latest answer with
+/// `psu`. A new answer or another power supply derives the plot's data again ([`plot_data`]).
+fn ask(app: &mut App, range: (Timestamp, Timestamp), psu: &Psu, s: &Sources) -> Got {
+    if s.cpu.is_empty() {
+        return Got::NoCpu(power::missing_text(Missing::NoValue(Input::Cpu), s));
+    }
+    let (from, to) = range;
+    let base = Grid::of(from, to, MAX_COLUMNS);
+    let grid = Grid::at_least(
+        from,
+        to,
+        MAX_COLUMNS,
+        app.history.power.asked.floor_us(&base),
+    );
+    let key: power::Key = (grid, s.all_ids());
+    if app.model.is_connected() && app.history.power.asked.wants(&key) {
+        let request = app.request_id();
+        let query = grid.query(&key.1);
+        app.history.power.asked.sent(request, key, base);
+        app.send(Command::QueryMeans { request, query });
+    }
+    let view = &app.history.power;
+    let stale = view
+        .drawn
+        .as_ref()
+        .is_none_or(|d| d.replies != view.replies || d.psu != *psu);
+    let fresh = stale.then(|| app.request_id());
+    let profile = app.profile.clone();
+    let view = &mut app.history.power;
+    let Some(((answered, _), answer)) = view.asked.answer() else {
+        return Got::Loading;
+    };
+    match answer {
+        Err(e) => Got::Failed(e.clone()),
+        Ok((data, means)) => {
+            let d = power::derive(psu, s, answered, range, data, means, &profile);
+            if let Some(request) = fresh {
+                view.drawn = Some(Drawn {
+                    replies: view.replies,
+                    psu: *psu,
+                    data: plot_data(request, answered, data, &d, s),
+                });
+            }
+            Got::Ready(Box::new(d))
+        }
+    }
+}
+
+/// The plot's data of `data`, the answer to the query of `grid`, whose estimate is `d`: the estimate of each column
+/// with one as the line of [`WALL`] (one value per column, so no band), and each run of columns without an estimate
+/// before the last one with an estimate as a gap, named by the gap of a power input of `s` the store reported at the
+/// column's middle (sleep, the service stopped), else "no data". The line breaks at those gaps and the plot shades
+/// them as on the other charts; after the last estimate nothing is shaded (the newest column may not be answered yet).
+fn plot_data(
+    request: u64,
+    grid: &Grid,
+    data: &SeriesData,
+    d: &Derived,
+    s: &Sources,
+) -> HistoryData {
+    let start_of = |c: u16| {
+        grid.from
+            .micros()
+            .saturating_add(grid.width_us.saturating_mul(i64::from(c)))
+    };
+    // The column of a start; none before the grid, past it, or on a grid without width.
+    let index = |start: i64| -> Option<u16> {
+        let offset = start.checked_sub(grid.from.micros())?;
+        u16::try_from(offset.checked_div_euclid(grid.width_us)?)
+            .ok()
+            .filter(|c| *c < grid.px)
+    };
+    let columns: Vec<Column> = d
+        .points
+        .iter()
+        .filter_map(|(start, w)| {
+            let v = *w as f32;
+            let index = index(*start).filter(|_| v.is_finite())?;
+            Some(Column {
+                index,
+                first: v,
+                min: v,
+                max: v,
+                last: v,
+            })
+        })
+        .collect();
+    let estimated: BTreeSet<u16> = columns.iter().map(|c| c.index).collect();
+    let inputs = s.power_ids();
+    let reported: Vec<&Gap> = data
+        .series
+        .iter()
+        .filter(|e| inputs.contains(&e.id))
+        .flat_map(|e| e.gaps.iter())
+        .collect();
+    let mut gaps: Vec<Gap> = Vec::new();
+    let last = columns.last().map_or(0, |c| c.index);
+    for c in (0..last).filter(|c| !estimated.contains(c)) {
+        let start = start_of(c);
+        let end = start.saturating_add(grid.width_us);
+        let middle = start.saturating_add(grid.width_us / 2);
+        let reason = reported
+            .iter()
+            .find(|g| g.from.micros() <= middle && middle < g.to.micros())
+            .map_or(GapReason::Unknown, |g| g.reason);
+        match gaps.last_mut() {
+            Some(g) if g.to.micros() == start && g.reason == reason => {
+                g.to = Timestamp::from_micros(end);
+            }
+            _ => gaps.push(Gap {
+                from: Timestamp::from_micros(start),
+                to: Timestamp::from_micros(end),
+                reason,
+            }),
+        }
+    }
+    HistoryData {
+        request,
+        from: grid.from,
+        to: grid.to(),
+        px: grid.px,
+        tier: data.tier,
+        envelopes: [(
+            WALL,
+            SeriesEnvelope {
+                id: WALL,
+                columns,
+                gaps,
+            },
+        )]
+        .into_iter()
+        .collect(),
+    }
+}
+
+/// The series the plot draws the estimate as ([`WALL`]): watts, on the whole PC, named [`ROW`]; `None` only if the
+/// fixed names were refused.
+fn wall_info() -> Option<SeriesInfo> {
+    let desc = SeriesDesc {
+        key: SeriesKey {
+            metric: MetricName::new("power.wall").ok()?,
+            entity: EntityKey::system(),
+            source: SourceName::new("estimate").ok()?,
+        },
+        unit: Unit::Watt,
+        kind: SeriesKind::Gauge,
+        resolution: Resolution::new(1.0)?,
+        counter_bits: None,
+    };
+    Some(SeriesInfo {
+        id: WALL,
+        desc,
+        domain: Domain::Power,
+        metric_label: ROW.to_owned(),
+        entity_label: ENTITY.to_owned(),
+    })
+}
+
+/// Draws power chart `index` of `count` (`spec`): its header, then, unless it is collapsed, its plot and legend table
+/// (beside the plot on a wide page, as the other charts' tables), its notes, its gap line and the energy per day;
+/// collapsed, the header and the cursor row. Without a CPU power series, before an answer and after an error, a line
+/// in the chart's place says so (AGENTS.md section 15: the other charts keep drawing).
+pub(super) fn chart(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    (index, count): (usize, usize),
+    spec: &Chart,
+    page: &PageView<'_>,
+) -> Output {
+    let mut out = Output::default();
+    if std::mem::take(&mut app.history.power.scroll) {
+        ui.scroll_to_cursor(Some(egui::Align::Min));
+    }
+    out.header = compose::header(ui, index, count, spec, TITLE, false);
+    // Item 220: without a power supply chosen the estimate assumes one, says so, and links to Settings.
+    let supply = power::supply(&app.view.power.psu, &app.model);
+    let s = power::sources(&app.model);
+    let got = ask(app, page.range, &supply.psu, &s);
+    let line = |ui: &mut egui::Ui, part: &str, text: &str| {
+        if !spec.collapsed {
+            widgets::named_value(ui, &node(part), text, false);
+        }
+    };
+    let d = match got {
+        Got::Ready(d) => d,
+        Got::NoCpu(text) => {
+            line(ui, "state", &text);
+            return out;
+        }
+        Got::Loading => {
+            line(ui, "state", "Loading");
+            return out;
+        }
+        Got::Failed(e) => {
+            line(ui, "error", &e.page_text("This chart could not be loaded"));
+            return out;
+        }
+    };
+    let profile = app.profile.clone();
+    if spec.collapsed {
+        if let Some(drawn) = &app.history.power.drawn {
+            cursor_row(ui, &drawn.data, page.cursor, &profile);
+        }
+        return out;
+    }
+    let assumed = supply.assumed.then_some(supply.psu);
+    let (shown, clicks) = draw(ui, app, (index, spec), page, (&d, &s), assumed, &profile);
+    out.chart = shown;
+    if clicks.choose {
+        app.page = crate::ui::app::Page::Settings;
+    }
+    // The line is shown or hidden as the series of the other legend tables are.
+    if clicks.toggle && !app.history.hidden.remove(&WALL) {
+        app.history.hidden.insert(WALL);
+    }
+    out
+}
+
+/// What was clicked under the plot: the link to Settings, the legend table's check box.
+#[derive(Debug, Default)]
+struct Clicks {
+    choose: bool,
+    toggle: bool,
+}
+
+/// Draws the plot and the legend table of the estimate `d` of `s` (beside each other above 1 500 points, as the other
+/// charts, with the width kept for their tables, BC-601), then the notes, the gap line and the energy per day.
+/// Returns what the pointer did on the plot and what was clicked under it.
 fn draw(
     ui: &mut egui::Ui,
     app: &App,
+    (index, spec): (usize, &Chart),
+    page: &PageView<'_>,
+    (d, s): (&Derived, &Sources),
+    assumed: Option<Psu>,
     p: &FormatProfile,
+) -> (chart::ChartOutput, Clicks) {
+    let mut out = chart::ChartOutput::default();
+    let mut clicks = Clicks::default();
+    let (Some(drawn), Some(info)) = (&app.history.power.drawn, wall_info()) else {
+        return (out, clicks);
+    };
+    let shown = !app.history.hidden.contains(&WALL);
+    let data = &drawn.data;
+    let infos = [&info];
+    let view = chart::ChartView {
+        index,
+        title: TITLE,
+        height: spec.size.height(),
+        infos: &infos,
+        data,
+        hidden: &app.history.hidden,
+        range: page.range,
+        profile: p,
+        cursor: page.cursor,
+        pinned: page.pinned,
+        live: None,
+        column: page.column,
+    };
+    // The swatch takes the line's style, from the rule the plot draws it with.
+    let swatch = chart::legend_rows(&infos, ui.visuals())
+        .first()
+        .map_or((ui.visuals().text_color(), Dash::Solid), |r| {
+            (r.colour, r.dash)
+        });
+    let gap = ui.spacing().item_spacing.x;
+    let kept = legend::kept_width(ui.ctx(), super::TABLE_WIDTH);
+    if super::table_beside(ui.available_width(), gap, kept) {
+        ui.horizontal_top(|ui| {
+            let w = ui.available_width() - kept - gap;
+            out = ui
+                .allocate_ui_with_layout(
+                    egui::vec2(w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| chart::draw_chart(ui, &view),
+                )
+                .inner;
+            let v = row_values(data, d, out.hover.or(page.cursor), p);
+            let row = (index, swatch, shown);
+            let taken = ui
+                .vertical(|ui| {
+                    clicks.toggle = table(ui, row, &v, p, (legend::BESIDE_BASIS, false));
+                })
+                .response
+                .rect
+                .width();
+            legend::keep_width(ui.ctx(), kept, taken);
+        });
+    } else {
+        out = chart::draw_chart(ui, &view);
+        let v = row_values(data, d, out.hover.or(page.cursor), p);
+        // BC-305: on a narrow page the table drops its min and mean columns.
+        let form = widgets::WideForm::new(("perfy-history-power-legend", index));
+        let compact = !form.fits(ui);
+        let basis = ui.available_width();
+        let taken = ui
+            .scope(|ui| {
+                clicks.toggle = table(ui, (index, swatch, shown), &v, p, (basis, compact));
+            })
+            .response
+            .rect
+            .width();
+        if !compact {
+            form.measured(ui, basis, taken);
+        }
+    }
+    clicks.choose = notes(ui, app, (d, s), assumed, p);
+    legend::gap_line(
+        ui,
+        TITLE,
+        (gaps::chart_lacking(&infos, data, page.gaps).as_slice(), &[]),
+        page.range,
+        p,
+    );
+    days(ui, app, d, p);
+    (out, clicks)
+}
+
+/// The values of the legend row with the cursor at `at`: the column's estimate under it ([`at_cursor`]); the least
+/// and greatest estimate of the columns; the mean wall power, the energy over the covered time (N6 F5). A dash
+/// without a value.
+fn row_values(
+    data: &HistoryData,
     d: &Derived,
-    s: &Sources,
-    (from, to): (Timestamp, Timestamp),
-    grid: Grid,
-) {
-    let setting = app.power_setting();
+    at: Option<Timestamp>,
+    p: &FormatProfile,
+) -> RowValues {
+    let none = || "\u{2013}".to_owned();
+    let watts = |v: f64| power::watts(p, v);
+    let estimates = || d.points.iter().map(|(_, w)| *w).filter(|w| w.is_finite());
+    RowValues {
+        at_cursor: at.map_or_else(none, |t| at_cursor(data, t, p)),
+        min: estimates().reduce(f64::min).map_or_else(none, watts),
+        mean: d.total.mean_w().map_or_else(none, watts),
+        max: estimates().reduce(f64::max).map_or_else(none, watts),
+    }
+}
+
+/// The estimate at time `t`: its column's, or the nearest column's within one column (`chart::column_at`); inside a
+/// gap "no data (<cause> <from>-<to>, <duration>)" (UIR-28); "no data" farther from an estimate; a dash outside the
+/// answer.
+fn at_cursor(data: &HistoryData, t: Timestamp, p: &FormatProfile) -> String {
+    let Some(env) = data.envelopes.get(&WALL) else {
+        return "no data".to_owned();
+    };
+    if t < data.from || t >= data.to {
+        return "\u{2013}".to_owned();
+    }
+    if let Some(c) = chart::column_at(env, data, t, None) {
+        return power::watts(p, f64::from(c.last));
+    }
+    match env.gaps.iter().find(|g| g.from <= t && t < g.to) {
+        Some(g) => format!(
+            "no data ({} {}\u{2013}{}, {})",
+            legend::gap_label(g.reason),
+            p.time(g.from),
+            p.time(g.to),
+            p.duration(g.to.micros_since(g.from) as f64 / 1e6)
+        ),
+        None => "no data".to_owned(),
+    }
+}
+
+/// The legend table, in the columns of the other charts' tables (UIR-14): the check box "Show Wall power
+/// (estimated)" (`shown`), the swatch of the line, [`ROW`], the value at the cursor and the minimum, mean and maximum
+/// over the range in cells of fixed width (BC-766), each a named value ([`cell`]); the heading of each value column
+/// ends at the edge of its values. The `compact` form (a narrow page, BC-305) leaves the minimum and the mean to the
+/// name's hover text. The name's width is a share of `basis` points. Returns whether the check box was clicked.
+fn table(
+    ui: &mut egui::Ui,
+    (index, (colour, dash), shown): (usize, (egui::Color32, Dash), bool),
+    v: &RowValues,
+    p: &FormatProfile,
+    (basis, compact): (f32, bool),
+) -> bool {
+    let mut clicked = false;
+    let heads: &[&str] = if compact {
+        &["Series", "At cursor", "Max"]
+    } else {
+        &["Series", "At cursor", "Min", "Mean", "Max"]
+    };
+    let (name_width, cursor_cap) = legend::column_widths(basis, compact);
+    let widest = power::watts(p, 9_999.0);
+    let value = widgets::live::texts_width(ui, [widest.as_str(), "Min", "Mean", "Max"]);
+    let cursor =
+        widgets::live::texts_width(ui, [widest.as_str(), "no data", "At cursor"]).min(cursor_cap);
+    egui::Grid::new(("history-power-legend", index))
+        .striped(true)
+        .num_columns(heads.len() + 2)
+        .spacing([12.0, 2.0])
+        .show(ui, |ui| {
+            widgets::empty_cell(ui);
+            widgets::empty_cell(ui);
+            for &head in heads {
+                match head {
+                    "Series" => {
+                        ui.label(RichText::new(head).strong());
+                    }
+                    "At cursor" => {
+                        widgets::live::head(ui, head, cursor);
+                    }
+                    _ => {
+                        widgets::live::head(ui, head, value);
+                    }
+                }
+            }
+            ui.end_row();
+            let mut checked = shown;
+            let r = ui.add(egui::Checkbox::without_text(&mut checked));
+            r.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::Checkbox,
+                    true,
+                    shown,
+                    format!("Show {ROW}"),
+                )
+            });
+            clicked = r.clicked();
+            let (rect, _) = ui.allocate_exact_size(legend::SWATCH, egui::Sense::hover());
+            legend::paint_swatch(ui.painter(), rect, colour, dash);
+            let hover = if compact {
+                format!("{ROW}\nMin {}, mean {}, max {}", v.min, v.mean, v.max)
+            } else {
+                ROW.to_owned()
+            };
+            ui.scope(|ui| {
+                ui.set_max_width(name_width);
+                ui.add(egui::Label::new(ROW).truncate())
+                    .on_hover_text(hover);
+            });
+            widgets::live::cell(ui, cursor, |ui| {
+                widgets::named_value(ui, &cell("at cursor"), &v.at_cursor, false)
+                    .on_hover_text(&v.at_cursor)
+            });
+            let cells = [("min", &v.min), ("mean", &v.mean), ("max", &v.max)];
+            for (name, text) in cells.iter().skip(if compact { 2 } else { 0 }) {
+                widgets::live::cell(ui, value, |ui| {
+                    widgets::named_value(ui, &cell(name), text, false)
+                });
+            }
+            ui.end_row();
+        });
+    clicked
+}
+
+/// The cursor row of the collapsed chart (UIR-30), the named value "Measurements <title>: cursor row": "At 13:42:10:
+/// Wall power (estimated) 481 W", or the last column's estimate while the page has no cursor ("Last: ...").
+fn cursor_row(ui: &mut egui::Ui, data: &HistoryData, cursor: Option<Timestamp>, p: &FormatProfile) {
+    let value = match cursor {
+        Some(t) => at_cursor(data, t, p),
+        None => data
+            .envelopes
+            .get(&WALL)
+            .and_then(|e| e.columns.last())
+            .map_or_else(
+                || "no data".to_owned(),
+                |c| power::watts(p, f64::from(c.last)),
+            ),
+    };
+    let when = cursor.map_or_else(|| "Last".to_owned(), |t| format!("At {}", p.time(t)));
     widgets::named_value(
         ui,
-        "Measurements power: energy",
-        &energy_line(p, d, setting),
+        &node("cursor row"),
+        &format!("{when}: {ROW} {value}"),
+        false,
+    );
+}
+
+/// The lines under the chart: the energy of the range ([`energy_line`]); the time without an estimate and the input
+/// missing; the time a processor was left out (#185); "No estimate in this range" when no column has one; the power
+/// supply the estimate assumes, with the link to Settings (item 220). Returns whether the link was clicked.
+fn notes(
+    ui: &mut egui::Ui,
+    app: &App,
+    (d, s): (&Derived, &Sources),
+    assumed: Option<Psu>,
+    p: &FormatProfile,
+) -> bool {
+    widgets::named_value(
+        ui,
+        &node("energy"),
+        &energy_line(p, d, &app.view.power),
         true,
     );
     if let Some(m) = d.first_missing.filter(|_| d.missing_us > 0) {
         widgets::named_value(
             ui,
-            "Measurements power: missing",
+            &node("missing"),
             &format!(
                 "No estimate for {} of it: {}",
                 p.duration(d.missing_us as f64 / 1e6),
@@ -146,7 +728,7 @@ fn draw(
     if let Some(reason) = power::left_out_reason(&d.left_out).filter(|_| d.left_out_us > 0) {
         widgets::named_value(
             ui,
-            "Measurements power: left out",
+            &node("left out"),
             &format!(
                 "Left out for {} of it: {reason}",
                 p.duration(d.left_out_us as f64 / 1e6)
@@ -154,69 +736,205 @@ fn draw(
             false,
         );
     }
-    let Some((mean, max)) = d.wall_stats() else {
-        widgets::named_value(
-            ui,
-            "Measurements power: wall power",
-            "No estimate in this range",
-            false,
-        );
-        return;
-    };
-    widgets::named_value(
-        ui,
-        "Measurements power: wall power",
-        &format!(
-            "Wall power ({}): mean {}, max {}",
-            power::ESTIMATED,
-            mean.map_or_else(|| "\u{2013}".to_owned(), |m| power::watts(p, m)),
-            power::watts(p, max)
-        ),
-        false,
-    );
-    // Each column's estimate at its middle; a missing column breaks the line.
-    let half = grid.width_us as f64 / 2e6;
-    let mut segments: Vec<Vec<[f64; 2]>> = Vec::new();
-    let mut last: Option<i64> = None;
-    for (start, w) in &d.points {
-        let x = *start as f64 / 1e6 + half;
-        match (segments.last_mut(), last) {
-            (Some(seg), Some(l)) if start.saturating_sub(l) <= grid.width_us => seg.push([x, *w]),
-            _ => segments.push(vec![[x, *w]]),
-        }
-        last = Some(*start);
+    if d.points.is_empty() {
+        widgets::named_value(ui, &node("estimate"), "No estimate in this range", false);
     }
-    let (x0, x1) = (x_of(from), x_of(to));
-    let long = x1 - x0 > 86_400.0;
-    let colour = ui.visuals().text_color();
-    Plot::new("perfy-history-power-plot")
-        .height(140.0)
-        .include_y(0.0)
-        .allow_zoom(false)
-        .allow_drag(false)
-        .allow_boxed_zoom(false)
-        .allow_scroll(false)
-        .allow_axis_zoom_drag(false)
-        .allow_double_click_reset(false)
-        .show_y(false)
-        .x_grid_spacer(time_spacer(p.zone.clone()))
-        .x_axis_formatter(x_formatter(p.clone(), long))
-        .y_grid_spacer(value_spacer())
-        .y_axis_formatter(y_formatter(p.clone(), 0, "W"))
-        .show(ui, |plot| {
-            plot.set_plot_bounds_x(x0..=x1);
-            for seg in segments {
-                plot.line(Line::new(TITLE, PlotPoints::from(seg)).color(colour));
+    let mut choose = false;
+    if let Some(psu) = assumed {
+        ui.horizontal_wrapped(|ui| {
+            let text = format!("{}.", power::assumed_text(p, &psu));
+            widgets::named_value(ui, &node("power supply"), &text, false);
+            choose = widgets::link(ui, CHOOSE_LINK).clicked();
+        });
+    }
+    choose
+}
+
+/// The energy of each local day of the range in a fold, closed by default ([`DAYS`]), when the range spans more than
+/// one: "16.11.2026: 1.21 kWh, about 0.36 EUR", each the named value "Measurements <title>: day <n>".
+fn days(ui: &mut egui::Ui, app: &App, d: &Derived, p: &FormatProfile) {
+    if d.days.len() < 2 {
+        return;
+    }
+    egui::CollapsingHeader::new(DAYS)
+        .id_salt("perfy-history-power-days")
+        .default_open(false)
+        .show(ui, |ui| {
+            for (i, (day, e)) in d.days.iter().enumerate() {
+                widgets::named_value(
+                    ui,
+                    &node(&format!("day {}", i + 1)),
+                    &format!("{day}: {}", power::energy_and_cost(p, e, &app.view.power)),
+                    false,
+                );
             }
         });
-    if d.days.len() > 1 {
-        for (i, (day, e)) in d.days.iter().enumerate() {
-            widgets::named_value(
-                ui,
-                &format!("Measurements power: day {}", i + 1),
-                &format!("{day}: {}", power::energy_and_cost(p, e, setting)),
-                false,
-            );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use perfy_wire::ui::Tier;
+
+    /// 100 columns of 10 s from 0, the CPU power `cpu` (id 1) and a card's board power (id 2) in every column.
+    fn grid() -> Grid {
+        Grid {
+            from: Timestamp::from_micros(0),
+            width_us: 10_000_000,
+            px: 100,
         }
+    }
+
+    fn sources() -> Sources {
+        Sources {
+            cpu: vec![SeriesId(1)],
+            cards: vec![power::Card {
+                entity: "gpu/X".to_owned(),
+                name: "Card".to_owned(),
+                power: Some(SeriesId(2)),
+                load: None,
+            }],
+            ..Sources::default()
+        }
+    }
+
+    fn answer(gaps: Vec<Gap>) -> SeriesData {
+        SeriesData {
+            tier: Tier::Raw,
+            series: [1, 2]
+                .map(|id| SeriesEnvelope {
+                    id: SeriesId(id),
+                    columns: Vec::new(),
+                    gaps: if id == 2 { gaps.clone() } else { Vec::new() },
+                })
+                .to_vec(),
+        }
+    }
+
+    fn at(s: i64) -> Timestamp {
+        Timestamp::from_micros(s * 1_000_000)
+    }
+
+    /// DEC-214: each column with an estimate is one value of the line; the runs of columns without one before the
+    /// last estimate are gaps, named by an input's gap at their middle (a sleep) or "no data"; none after the last
+    /// estimate; values that are not finite are left out.
+    #[test]
+    fn the_plot_data_breaks_the_line_at_the_columns_without_an_estimate() {
+        let mut d = Derived::default();
+        for (c, w) in [
+            (0, 300.0),
+            (1, 310.0),
+            (4, 320.0),
+            (5, f64::NAN),
+            (8, 330.0),
+        ] {
+            d.points.push((c * 10_000_000, w));
+        }
+        let sleep = Gap {
+            from: at(20),
+            to: at(40),
+            reason: GapReason::Suspend,
+        };
+        let data = plot_data(7, &grid(), &answer(vec![sleep]), &d, &sources());
+        assert_eq!(
+            (data.request, data.px, data.from, data.to),
+            (7, 100, at(0), at(1000))
+        );
+        let env = &data.envelopes[&WALL];
+        let columns: Vec<(u16, f32)> = env.columns.iter().map(|c| (c.index, c.last)).collect();
+        assert_eq!(columns, [(0, 300.0), (1, 310.0), (4, 320.0), (8, 330.0)]);
+        assert!(env.columns.iter().all(|c| c.min == c.max));
+        let gaps: Vec<(Timestamp, Timestamp, GapReason)> =
+            env.gaps.iter().map(|g| (g.from, g.to, g.reason)).collect();
+        assert_eq!(
+            gaps,
+            [
+                (at(20), at(40), GapReason::Suspend),
+                (at(50), at(80), GapReason::Unknown)
+            ]
+        );
+        // The line breaks at both gaps.
+        let (segments, band) = chart::envelope_lines(env, &data, chart::Map::factor(1.0));
+        assert_eq!(segments.len(), 3, "{segments:?}");
+        assert!(band.is_empty());
+    }
+
+    /// AGENTS.md section 15: no estimate at all, a grid of one column and absurd column starts give empty data,
+    /// without a panic.
+    #[test]
+    fn the_plot_data_of_no_estimate_or_absurd_columns_is_empty() {
+        let mut d = Derived::default();
+        let empty = plot_data(1, &grid(), &answer(Vec::new()), &d, &sources());
+        assert!(empty.envelopes[&WALL].columns.is_empty());
+        assert!(empty.envelopes[&WALL].gaps.is_empty());
+        d.points = vec![
+            (i64::MIN, 1.0),
+            (-5, 2.0),
+            (i64::MAX, 3.0),
+            (0, f64::INFINITY),
+        ];
+        let odd = Grid {
+            width_us: 0,
+            ..grid()
+        };
+        for g in [grid(), odd] {
+            let data = plot_data(1, &g, &answer(Vec::new()), &d, &sources());
+            assert!(data.envelopes[&WALL].columns.is_empty(), "{g:?}");
+        }
+    }
+
+    /// DEC-214: the legend row reads the column under the cursor, the cause and span of a gap, "no data" past the
+    /// last estimate and a dash outside the answer; its mean is the energy over the covered time, not the mean of
+    /// the columns.
+    #[test]
+    fn the_legend_row_reads_the_cursor_and_the_mean_of_the_energy() {
+        let p = FormatProfile::day_first();
+        let mut d = Derived::default();
+        for (c, w) in [(0, 300.0), (1, 400.0), (4, 500.0)] {
+            d.points.push((c * 10_000_000, w));
+        }
+        // 300 W for 10 s and 400 W for 30 s: 375 W, while the columns' mean is 400 W.
+        d.total.add(300.0, 10_000_000);
+        d.total.add(400.0, 30_000_000);
+        let sleep = Gap {
+            from: at(20),
+            to: at(40),
+            reason: GapReason::Suspend,
+        };
+        let data = plot_data(1, &grid(), &answer(vec![sleep]), &d, &sources());
+        let v = row_values(&data, &d, Some(at(15)), &p);
+        assert_eq!(v.at_cursor, power::watts(&p, 400.0));
+        assert_eq!(
+            (v.min, v.mean, v.max),
+            (
+                power::watts(&p, 300.0),
+                power::watts(&p, 375.0),
+                power::watts(&p, 500.0)
+            )
+        );
+        let in_gap = row_values(&data, &d, Some(at(25)), &p).at_cursor;
+        assert!(in_gap.starts_with("no data (sleep "), "{in_gap}");
+        assert_eq!(
+            row_values(&data, &d, Some(at(200)), &p).at_cursor,
+            "no data"
+        );
+        assert_eq!(
+            row_values(&data, &d, Some(at(-5)), &p).at_cursor,
+            "\u{2013}"
+        );
+        let none = row_values(&data, &Derived::default(), None, &p);
+        assert_eq!(
+            [none.at_cursor, none.min, none.mean, none.max],
+            ["\u{2013}"; 4].map(str::to_owned)
+        );
+    }
+
+    /// The series the plot draws the estimate as is no catalogue series and is in watts.
+    #[test]
+    fn the_estimate_is_drawn_as_one_series_in_watts() {
+        let info = wall_info().expect("the fixed names are valid");
+        assert_eq!((info.id, info.desc.unit), (WALL, Unit::Watt));
+        assert_eq!(info.caption(), format!("{ENTITY}: {ROW}"));
+        assert_eq!(node("energy"), format!("Measurements {TITLE}: energy"));
     }
 }

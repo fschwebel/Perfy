@@ -134,6 +134,23 @@ pub struct SeriesRef {
 }
 
 impl SeriesRef {
+    /// The stored form of Measurements' estimated wall power chart (DEC-214), alone in its chart:
+    /// "power.wall window estimate". No series has its key, its entity being no entity kind
+    /// (`perfy_model::identity`), so a version without that chart reads it as a series that is gone and drops the
+    /// chart without a note (`app::resolve_charts`).
+    pub fn wall_power() -> SeriesRef {
+        SeriesRef {
+            metric: "power.wall".to_owned(),
+            entity: "window".to_owned(),
+            source: "estimate".to_owned(),
+        }
+    }
+
+    /// Whether it is [`SeriesRef::wall_power`].
+    pub fn is_wall_power(&self) -> bool {
+        *self == SeriesRef::wall_power()
+    }
+
     /// "metric entity source": none of the three holds a space (entity keys escape it).
     fn text(&self) -> String {
         format!("{} {} {}", self.metric, self.entity, self.source)
@@ -156,7 +173,7 @@ impl SeriesRef {
 pub struct HistoryView {
     /// A key of `app::RANGE_KEYS`; `None`: the default preset.
     pub range: Option<String>,
-    /// `None`: the default charts.
+    /// `None`: the default charts. The estimated wall power chart is a chart of [`SeriesRef::wall_power`] alone.
     pub charts: Option<Vec<Vec<SeriesRef>>>,
 }
 
@@ -361,7 +378,9 @@ pub struct ViewState {
     pub timeline: TimelineView,
     /// The power supply and price of the estimated whole-PC power (`[power]`, DEC-144).
     pub power: PowerSetting,
-    /// Whether each collapsing header is open, by its key (a bare TOML key; `App::section_initial`).
+    /// Whether each collapsing header is open, by its key (a bare TOML key; `App::section_initial`). The former
+    /// Measurements section `history_power`, open, becomes one estimated wall power chart and is then dropped
+    /// (DEC-214, `pages::history::power::settle`).
     pub sections: std::collections::BTreeMap<String, bool>,
     /// The keys of the hardware support lines shown when the Now line was dismissed (`[support] dismissed`,
     /// ui.md §3.8.1): the line stays hidden while every limitation is one of them.
@@ -1045,6 +1064,37 @@ mod tests {
         );
         assert_eq!(view.history.charts, Some(vec![vec![r("a", "b", "c")]]));
         assert!(note.is_some());
+    }
+
+    /// DEC-214: the estimated wall power chart is stored as a chart of one reserved key, in its place, and round-trips.
+    /// The text reads as a series key, so that a version without that chart parses it without a note and drops the
+    /// chart as one whose series are gone (`app::resolve_charts`): no series can have it, "window" being no entity kind.
+    #[test]
+    fn the_wall_power_chart_round_trips_as_one_reserved_key() {
+        let busy = SeriesRef {
+            metric: "cpu.busy".to_owned(),
+            entity: "cpu/pkg0".to_owned(),
+            source: "pdh".to_owned(),
+        };
+        let view = ViewState {
+            history: HistoryView {
+                range: None,
+                charts: Some(vec![vec![SeriesRef::wall_power()], vec![busy]]),
+            },
+            ..ViewState::default()
+        };
+        let text = document_text(&Prefs::default(), &view).expect("writable");
+        assert!(
+            text.contains("chart_0 = [\"power.wall window estimate\"]"),
+            "{text}"
+        );
+        assert_eq!(parse_all(&text), (Prefs::default(), view, None), "{text}");
+        assert_eq!(
+            SeriesRef::parse("power.wall window estimate"),
+            Some(SeriesRef::wall_power())
+        );
+        assert!(SeriesRef::wall_power().is_wall_power());
+        assert!(perfy_model::identity::EntityKey::parse("window").is_err());
     }
 
     /// DEC-151: the dismissed hardware support lines round-trip through `[support]`; none writes no table, and a key

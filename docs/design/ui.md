@@ -259,9 +259,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   supply on a desktop, a laptop power adapter with the laptop rest-of-PC allowance on a laptop (a lid or a battery in
   the inventory); the tile shows the estimate's headline and the one line "Choose your power supply in Settings" (as
   short as before), and its hover text names the assumption ("Assumed power supply: 750 W 80 PLUS Gold."), the split
-  and any reason; Measurements names the assumed supply with a link "Choose your power supply in Settings". A dash while disconnected (DEC-119). The tile has no card to scroll to: its
+  and any reason; Measurements' power chart names the assumed supply with a link "Choose your power supply in Settings". A dash while disconnected (DEC-119). The tile has no card to scroll to: its
   click opens Settings while no power supply is set, Measurements otherwise (accessible names "Open Settings, Power supply" and "Open Measurements, Power
-  (estimated)"). Today's energy is derived in the window from `QuerySeriesMeans` of the CPU and graphics card power
+  (estimated)"), scrolled to its estimated wall power chart, which the click adds after the charts when the page has
+  none and room (DEC-214, `App::open_power_chart`). Today's energy is derived in the window from `QuerySeriesMeans` of the CPU and graphics card power
   over the local day so far (120 s columns, asked again when the columns or the inputs change, and only with a power
   supply set). The strip keeps its shape rules: seven tiles of equal width in one row from 1 400 points of content
   (DEC-177 (2); 1 000 before), below it two rows of four and three; the tiles of a row have one height and no
@@ -406,7 +407,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   dotted, and no group line for one group per processor. Components and the inventory rows add "Cores" and "Logical
   processors" for the machine and name each processor's facts, "Cores, processor 2". The window learns the
   processors from the series keys too, so it needs no inventory to tell them. The Power (estimated) tile, Measurements'
-  power section and Sessions' energy add every processor's CPU power and take the machine's load for the allowance
+  power chart and Sessions' energy add every processor's CPU power and take the machine's load for the allowance
   (#185, [sensors.md](sensors.md) §17); a processor without a value is left out of the estimate, named in a tile line
   "Left out" ("The CPU power of processor 2 has no value; the estimate leaves it out", also in the hover), in
   Measurements ("Left out for 5 min of it: the CPU power of processor 2 has no value") and in the session's energy
@@ -519,8 +520,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   hard page-ins; standby and compressed) and Do my games run smoothly? (frame rate and 99th percentile; frame build
   time; GPU load and VRAM). A view uses stored metrics only, at most two units per chart, and leaves out a chart without
   series. Choosing a view replaces the charts; an edit leaves no option chosen ("Custom charts"); the view is derived
-  from the charts, which are stored by series key, so a stored layout that equals a view shows it as chosen. "Add
-  series" ends the row (item 296; it was a line of its own): the options wrap in the room left of it, and it stands
+  from the charts, which are stored by series key, so a stored layout that equals a view shows it as chosen. The
+  estimated wall power chart belongs to no view: a layout with it reads "Custom charts" (DEC-214). "Add series"
+  ends the row (item 296; it was a line of its own): the options wrap in the room left of it, and it stands
   after them on their first row. On "What limited my machine?" the limiter shares of the range shown, from the
   Timeline's runs (H2-18, `pages/history/limiters.rs`), are one line, "Measurements limiter shares" (item 296; before,
   a heading, up to six share lines, a line of activity and a note): "Limited by, over the range shown: CPU (all cores)
@@ -532,9 +534,44 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `ui_history_views` `the_first_view_states_the_limiter_shares_in_one_line`,
   `the_limiter_shares_say_when_they_are_not_available`; `ui_history_chart`
   `add_series_ends_the_view_row_in_both_themes`; `limiters::tests`.
-- Power (estimated) (DEC-144, `pages/history/power.rs`, [sensors.md](sensors.md) §17): a section under the status
-  line, closed by default (its state kept in `[sections]`), asked only while open with a power supply set. It sends
-  one `QuerySeriesMeans` of the estimate's inputs over the page range in at most 1 024 columns of 10 s to an hour,
+- Estimated wall power (whole PC) (DEC-144, DEC-214 SD2, `pages/history/power.rs`, [sensors.md](sensors.md) §17): a
+  chart kind of the chart list (`compose::ChartKind::Power`), not a catalogue series. It is added from the series
+  picker's "Power and battery" section, whose first entry it is ("Estimated wall power (W)" under "Whole PC", node
+  "Whole PC: Estimated wall power (W)"; a chart of its own after the charts, whatever the target; checked and greyed,
+  ", on the page", while the page shows it), or by a click on Now's Power (estimated) tile; one per page. It is
+  placed, sized (S, M or L), collapsed (the title and the cursor row "At 13:42:10: Wall power (estimated) 481 W", "Last:
+  ..." without a cursor), moved and removed as the other charts are; its header has no "+ Series", rename, duplicate or
+  sources item, and it is no target of the picker. It is stored with the charts in the `[history]` list of `ui.toml`,
+  in its place, as a chart of the one reserved key "power.wall window estimate" (`prefs::SeriesRef::wall_power`): no
+  series has it, "window" being no entity kind, so a version without this chart reads the file without a note and
+  drops it as a chart whose series are gone (`app::resolve_charts`). A Power (estimated) section stored open by an
+  earlier version (`[sections] history_power = true`) becomes one power chart after the charts, once, when the
+  charts are set; the key is no longer written. A page whose only chart is the power chart takes its range from the
+  latest round (`power::page_data`). As any change of the charts, adding it in the first seconds of a connection
+  keeps default charts built then as they are (LE-11).
+  Its plot is the charts' own (`chart::draw_chart`): it shares the linked time axis and cursor, the selection, wheel
+  and Back, and the axis widths of the page (BC-601). The estimate of each column is the line of one series no
+  catalogue holds (`power::WALL`, one value per column, so no band); each run of columns without an estimate before the
+  last one with an estimate is a gap, shaded and named by an input's gap at the column's middle (sleep, the service
+  stopped), else "no data", and the line breaks there. A legend table "Wall power (estimated)" in the columns of the
+  other tables (its check box "Show Wall power (estimated)" hides and shows the line), beside the plot above 1 500
+  points as they are, under it otherwise and without its Min and Mean columns on a narrow page (BC-305), gives At
+  cursor, Min, Mean (the energy over the covered time, N6 F5) and Max in whole watts in cells of fixed width
+  (BC-600), a dash without a value; nodes "Measurements Wall power (estimated) mean" (`power::cell`). Under it stand "Energy over the range: 3.21 kWh,
+  about 0.99 EUR (estimated, covers 6 h 10 min)" (with "approximate until the Perfy service restarts" when it applies),
+  "No estimate for 5 min of it: <the missing input>", "Left out for 5 min of it: <the processor>" (#185), "No estimate
+  in this range" when no column has an estimate, "Assumed power supply: 750 W 80 PLUS Gold." with the link "Choose
+  your power supply in Settings" (item 220), the chart's gap line and, when the range spans several local days, a
+  fold "Energy per day", closed by default, with one line per day; nodes "Measurements Estimated wall power (whole PC):
+  energy" (`power::node`). Without a CPU power series its place reads "No estimate: Perfy has no CPU power reading on
+  this PC (...)" and nothing is asked; "Loading" before an answer; a refused query "This chart could not be loaded:
+  ...". Tests: `ui_power` (`the_power_chart_is_asked_only_while_it_is_on_the_page_in_both_themes`,
+  `the_power_chart_derives_the_estimated_power_of_the_range_in_both_themes`,
+  `the_power_chart_is_sized_collapsed_and_moved_like_any_chart_in_both_themes`,
+  `the_power_chart_fits_the_narrowest_window_in_both_themes`,
+  `an_open_power_section_becomes_one_power_chart_once_in_both_themes`,
+  `the_power_chart_is_stored_in_its_place_and_an_earlier_version_drops_it`), `ui_faults`.
+  It is asked only while such a chart is drawn: one `QuerySeriesMeans` of the estimate's inputs over the page range in at most 1 024 columns of 10 s to an hour,
   else in up to 16 384 columns of an hour (682 days, so the 366-day "All" range too; the session asks over 8 192
   columns in two parts on column boundaries, `source::query_means_in_parts`, POWER-COVERAGE) or, beyond, of 2 h
   (`power::Grid`; N6 F7: no day columns, which would start on UTC midnight). Columns are aligned on the Unix epoch, so they start on local midnight in every zone
@@ -542,10 +579,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   only an even-hour offset. An
   answer from a tier coarser than the columns (the minute or hour rollups of a range past the raw retention) is not
   used: the range is asked again in columns at least one bucket wide (N6 F3, `power::Asked::floor_us`; one more
-  round trip, for old ranges only). It derives each column's wall power from the column means in the window: "Energy over the range: 3.21 kWh, about
-  0.99 EUR (estimated, covers 6 h 10 min)", the time without an estimate with the missing input named, the mean wall
-  power (the energy over the covered time, N6 F5; a dash when none is covered) and the highest column's, a plot of the estimate (a missing column breaks the line) and, over several days, one energy
-  line per local day. Each column counts its width less the gaps of the power inputs it used (merged): the CPU
+  round trip, for old ranges only). It derives each column's wall power from the column means in the window, and
+  the energy of the range and of each local day from them. Each column counts its width less the gaps of the power
+  inputs it used (merged): the CPU
   series that gave its value (PPT, else the package power) and the cards, never a fallback it did not use (N6 F2);
   a column without a CPU value counts the time every CPU series has data. A sleep adds nothing; a column at the
   range's edge counts only its part inside the range (N6 F6: the grid starts up to one column before the range).
@@ -553,8 +589,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   fewest (POWER-COVERAGE, `QuerySeriesCoverage` of protocol 6, sent instead of `QuerySeriesMeans` on protocol 6):
   a minute or hour bucket with one sample is no gap, so without it a partly filled bucket counted whole. Over a
   service of protocol 3 to 5 the window asks `QuerySeriesMeans` and adds "approximate until the Perfy service
-  restarts" to an energy from minute or hour columns, on Measurements, Now and Sessions. The charts and their queries
-  are untouched.
+  restarts" to an energy from minute or hour columns, on Measurements, Now and Sessions. The series charts and their
+  queries are untouched.
 - A chart of PPT, TDC, EDC, Tctl or Intel's package temperature also draws the limit of the same entity (PPT, TDC
   and EDC limits; the HTC limit for Tctl, TjMax for the package temperature, CP2-11) as a dashed line in the
   neutral weak-text colour, with its own legend row (UIR-22).
@@ -619,7 +655,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   or L (120, 170 or 260 points), "Remove chart n", and a menu with rename, duplicate, show all sources (or one per
   quantity), collapse to the title and a cursor row, and move up or down. On a CPU chart, "Per core" shows one
   small chart per core instead (4 per row, 60 points high, 0-100 %, both SMT siblings, linked time axis and cursor;
-  nodes "Measurements <title> core <n> chart"); the legend table stays.
+  nodes "Measurements <title> core <n> chart"); the legend table stays. The estimated wall power chart (DEC-214) has
+  the size, "Remove chart n" and a menu with the collapse and the moves only: no "+ Series", rename, duplicate or
+  sources item.
 - Two units (UIR-30, UIR-D14): a chart takes at most two units; the second unit's series are dashed and mapped onto
   the left axis, both axes take 4 intervals of a 1-2-2.5-5 step (temperatures on multiples of 5 °C, ratios 0-100 %,
   saturation scores 0-1) so they share their grid lines, and the right axis reads the marks in the second unit. A
@@ -673,7 +711,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   section and entity as check boxes named "<caption> (<unit>)" (a saturation score "(0 to 1)", D3), one row with
   "aggregate" and "all N" for a metric on
   4 or more logical processors or cores, series without data in the page range greyed (", no data in range", from
-  one-column queries of 64 series each), a target ("New chart" or "Add to <title> (chart n)") and "Add n series".
+  one-column queries of 64 series each), a target ("New chart" or "Add to <title> (chart n)"; never the estimated
+  wall power chart) and "Add n series". "Power and battery" starts with the estimated wall power chart's entry
+  (DEC-214), listed while the catalogue is known, which "Add n series" adds as a chart of its own after the others,
+  whatever the target, and counts as one; a selection that would pass the page's 10 charts is refused with the reason.
 - A chart none of whose series has a sample in the range counts one "no data" gap over the whole range and draws a
   0-based axis (BC-481, LA-02).
 

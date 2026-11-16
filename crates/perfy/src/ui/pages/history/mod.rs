@@ -11,7 +11,8 @@
 //! its presets and the range bar; `navigator` the overview of the whole history that the range bar opens under it
 //! (item 295); `query` the request and its answer, `chart` one plot, `column` the time column every plot stands in
 //! (item 293), `gaps` the gaps drawn by cause, `axis` the time and value axes, `legend` the series names, gap causes
-//! and summaries, `cpu` the CPU chart of section 3.1, and `defaults` what the default charts take.
+//! and summaries, `cpu` the CPU chart of section 3.1, `power` the estimated wall power chart (DEC-214), and
+//! `defaults` what the default charts take.
 
 mod axis;
 mod chart;
@@ -32,7 +33,7 @@ mod views;
 
 pub use axis::{temperature_bounds, time_spacer, time_ticks, value_spacer};
 pub use chart::plot_id;
-pub use compose::{Chart, ChartSize};
+pub use compose::{Chart, ChartKind, ChartSize};
 pub use defaults::DEFAULT_CHARTS;
 pub use legend::{
     LegendAction, LegendRow, RowValues, at_cursor, gap_label, in_sentence, row_values, summary,
@@ -41,8 +42,9 @@ pub use navigator::{
     HEIGHT as OVERVIEW_HEIGHT, INSET as OVERVIEW_INSET, NAME as OVERVIEW_NAME, NAV_PX,
 };
 pub use power::{
-    ASSUMED_NAME as POWER_ASSUMED_NAME, CHOOSE_LINK as POWER_CHOOSE_LINK,
-    MAX_COLUMNS as POWER_COLUMNS, TITLE as POWER_TITLE,
+    CHOOSE_LINK as POWER_CHOOSE_LINK, DAYS as POWER_DAYS, MAX_COLUMNS as POWER_COLUMNS,
+    PICKER_NAME as POWER_PICKER_NAME, ROW as POWER_ROW, TITLE as POWER_TITLE, cell as power_cell,
+    node as power_node,
 };
 pub use query::{FIT_PX, QUERY_PX};
 pub use range::{
@@ -142,7 +144,7 @@ pub struct HistoryState {
     view_checked: Option<Vec<Vec<SeriesId>>>,
     /// The limiter shares in words of the first view, from the Timeline (`limiters`, H2-18).
     limiters: limiters::Limiters,
-    /// The Power (estimated) section's query and answer (DEC-144).
+    /// The estimated wall power chart's query, answer and plot data (DEC-144, DEC-214).
     pub(crate) power: power::PowerView,
 }
 
@@ -312,15 +314,16 @@ impl HistoryState {
     }
 
     /// Shows `charts` instead of the default charts (UIR-37: the shell resolves the charts stored by series key
-    /// against the catalogue); "Restore default charts" still brings the defaults back. An empty list keeps the
-    /// default charts (BC-325, LUI-15): a stored empty list is no choice of the user's (a window closed while the
-    /// catalogue was empty stored one), and removing the last chart in this session does not go through here.
-    pub(crate) fn restore_charts(&mut self, charts: Vec<Vec<SeriesId>>) {
+    /// against the catalogue, the estimated wall power chart included); "Restore default charts" still brings the
+    /// defaults back. An empty list keeps the default charts (BC-325, LUI-15): a stored empty list is no choice of the
+    /// user's (a window closed while the catalogue was empty stored one), and removing the last chart in this session
+    /// does not go through here.
+    pub(crate) fn restore_charts(&mut self, charts: Vec<Chart>) {
         if charts.is_empty() {
             return;
         }
         // Stored charts keep their series; a default chart's title follows from them (`Chart::title`).
-        self.charts = charts.into_iter().map(Chart::of).collect();
+        self.charts = charts;
         self.defaults_set = true;
         self.dirty = true;
         // The View row recognises the layout once the catalogue is there.
@@ -338,6 +341,7 @@ fn judged(model: &Model) -> bool {
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     app.history.set_defaults(&app.model);
     app.history.settle_defaults(&app.model);
+    power::settle(app);
     ui.heading("Measurements");
     // Without a chart the range has nothing to act on (LUI-15): the bar is shown disabled, with the reason.
     let charted = !app.history.charts.is_empty();
@@ -365,13 +369,15 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     navigator::request_page(app);
     ui.add_space(6.0);
     let profile = app.profile.clone();
-    // The range line follows the first chart that has data.
+    // The range line follows the first chart that has data; a page of power charts only, the round (DEC-214).
+    let power_only = power::page_data(app);
     let shown = app
         .history
         .charts
         .iter()
         .filter_map(|c| app.history.answer(&c.series))
-        .find_map(|a| a.as_ref().ok());
+        .find_map(|a| a.as_ref().ok())
+        .or(power_only.as_ref());
     let first_error = app
         .history
         .charts
@@ -427,8 +433,6 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 .collect();
             crate::ui::off::history_lines(ui, &app.model, &charted);
             limiters::show(ui, app, (from, to));
-            // DEC-144: the estimated whole-PC power over the page range, closed by default.
-            power::show(ui, app, (from, to));
             ui.add_space(4.0);
             // Item 293: one time column for every chart, from the value marks of all of them, in view or not; the charts'
             // CPU charts are built once for the column and the charts.
@@ -444,6 +448,27 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             let count = app.history.charts.len();
             for (i, spec) in app.history.charts.clone().iter().enumerate() {
                 ui.add_space(6.0);
+                // DEC-214: the estimated wall power chart on the page's time axis, with its own legend and notes.
+                if spec.is_power() {
+                    let pinned = app.history.cursor_pinned && !hovered;
+                    let page = power::PageView {
+                        range: (from, to),
+                        cursor,
+                        pinned,
+                        gaps: &page_gaps,
+                        column,
+                    };
+                    let out = power::chart(ui, app, (i, count), spec, &page);
+                    if let Some(a) = out.header {
+                        header = Some((i, a));
+                    }
+                    if let Some(t) = out.chart.hover {
+                        cursor = Some(t);
+                        hovered = true;
+                    }
+                    change = change.or(out.chart.view);
+                    continue;
+                }
                 let chart = &spec.series;
                 let infos: Vec<&SeriesInfo> = chart
                     .iter()

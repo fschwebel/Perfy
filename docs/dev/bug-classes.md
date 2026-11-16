@@ -7041,7 +7041,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (`power::sources`).
 - **Regression test**: `crates/perfy/tests/ui_power.rs`
   `a_missing_graphics_card_power_gives_no_estimate_and_names_the_card`,
-  `an_opened_session_without_the_card_power_names_it`, `history_power_says_what_it_needs`.
+  `an_opened_session_without_the_card_power_names_it`, `the_power_chart_says_what_it_needs` (DEC-214: before,
+  `history_power_says_what_it_needs`).
 - **Instances**:
   - 2026-10-14: `ui::power::sources` (fixed before commit, PWR-3).
 
@@ -7057,7 +7058,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: a per-column join uses columns of at least twice the longest input period (`power::Grid`, at least
   10 s), or carries each input to the nearest sample within a stated window.
 - **Regression test**: `crates/perfy/src/ui/power.rs` `a_range_takes_the_narrowest_columns_that_fit`;
-  `crates/perfy/tests/ui_power.rs` `history_derives_the_estimated_power_of_the_range_in_both_themes`.
+  `crates/perfy/tests/ui_power.rs` `the_power_chart_derives_the_estimated_power_of_the_range_in_both_themes` (DEC-214:
+  before, `history_derives_the_estimated_power_of_the_range_in_both_themes`).
 - **Instances**:
   - 2026-10-14: `ui::power::derive` and `Grid` (fixed before commit, PWR-4).
 
