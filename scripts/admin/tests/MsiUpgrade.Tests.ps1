@@ -742,6 +742,12 @@ try {
     $refused = & $ev 1 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (PPT limit 0.0 W)'
     $oe = Get-PerfyRmsdkEvidence -Events @($refused, $cAdmitted, $cRunning)
     Assert-That ((@(Get-PerfyHelperRunningProblem -Evidence $oe -Driver $cDriverOn).Count -eq 0) -and (Get-PerfyHelperRunningDetail -Evidence $oe).Contains('recorded, not failed')) ('a refused read after a verified start is recorded: ' + (Get-PerfyHelperRunningDetail -Evidence $oe))
+    # Item 292 (review I1): the state event of a record of zeros, which the helper skips while the SDK fills its
+    # records again, is recorded too: the exact text the broker writes, alone and with its event budget's count.
+    foreach ($unfilled in @('rmsdk: Unavailable (Transient): GetCPUParameters: not readings (every reading 0)', 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (every reading 0) (3 earlier state events left out)')) {
+        $ue = Get-PerfyRmsdkEvidence -Events @((& $ev 1 $unfilled), $cAdmitted, $cRunning)
+        Assert-That ((@(Get-PerfyHelperRunningProblem -Evidence $ue -Driver $cDriverOn).Count -eq 0) -and (Get-PerfyHelperRunningDetail -Evidence $ue).Contains('recorded, not failed')) ('a skipped record of zeros after a verified start is recorded: ' + $unfilled)
+    }
     Assert-That (-not (Get-PerfyHelperRunningDetail -Evidence (Get-PerfyRmsdkEvidence -Events @($cAdmitted, $cRunning))).Contains('recorded')) 'a running helper has no note'
     $sdkStatus = Get-PerfyRmsdkEvidence -Events @((& $ev 1 'rmsdk: Unavailable (Transient): GetCPUParameters: Sdk(-1)'), $cAdmitted, $cRunning)
     Assert-That (@(Get-PerfyHelperRunningProblem -Evidence $sdkStatus -Driver $cDriverOn).Count -eq 0) 'an SDK error status after a verified start is recorded'

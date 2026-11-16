@@ -461,11 +461,16 @@ const READINGS: [RmField; 10] = [
 /// record of zeros with them filled is still not readings.
 const CLOCK_SETTINGS: [RmField; 2] = [RmField::FclkFreq, RmField::CclkFmax];
 
+/// The start of the detail of every [`Refusal`]. After a verified start, the staged install and re-enable steps
+/// record instead of failing a newest state event that starts with "rmsdk: Unavailable (Transient): " and this
+/// prefix: a read failure caused outside the installation (`Test-PerfyEvidenceOutside` in
+/// `scripts/admin/PerfyAdmin.psm1`, HELPER-OUTSIDE, BC-2911; item 292 review I1).
+pub const NOT_READINGS: &str = "GetCPUParameters: not readings (";
+
 /// The status detail of a skipped record of zeros ([`Refusal::Unfilled`]).
 pub const UNFILLED: &str = "GetCPUParameters: not readings (every reading 0)";
 
-/// Why [`judge`] refused a record. Each detail starts with "GetCPUParameters: not readings (", which the staged
-/// steps know (`Test-PerfyEvidenceOutside`, HELPER-OUTSIDE).
+/// Why [`judge`] refused a record. Each detail starts with [`NOT_READINGS`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     /// Values no CPU has (#152): a failed read; the detail names the first one.
@@ -539,7 +544,7 @@ pub fn judge(mut sample: RmSample) -> Result<RmSample, Refusal> {
                 format!("{v:.1e}")
             };
             return Err(Refusal::Implausible(format!(
-                "GetCPUParameters: not readings ({name} {shown} {unit})"
+                "{NOT_READINGS}{name} {shown} {unit})"
             )));
         }
         Some((at, _, _, _)) => {
@@ -1758,6 +1763,44 @@ mod tests {
         // A record without any reading present (every field -1) is not judged by its readings (#152).
         let none = RmSample::from_raw(4, &[-1.0; RmField::COUNT]);
         assert_eq!(judge(none.clone()), Ok(none));
+    }
+
+    /// Item 292 review I1: the detail of every refusal starts with [`NOT_READINGS`]: limits no CPU has (#152: a low
+    /// PPT limit, a huge negative one, two low limits, the record of 2026-11-06) and every record of zeros of
+    /// 2026-11-08 to 2026-11-10.
+    #[test]
+    fn every_refusal_detail_starts_with_the_prefix_the_staged_steps_allow() {
+        let refused = [
+            record_of(&[(RmField::PptLimit, 0.99)]),
+            record_of(&[(RmField::PptLimit, -3.0e38)]),
+            record_of(&[(RmField::TdcLimit, 0.0), (RmField::HtcLimit, 0.0)]),
+            the_record_of_2026_11_06(),
+        ]
+        .into_iter()
+        .chain(every_record_of_2026_11_08_to_10());
+        let mut kinds = (0, 0);
+        for record in refused {
+            let refusal = judge(record.clone()).expect_err("refused");
+            match refusal {
+                Refusal::Implausible(_) => kinds.0 += 1,
+                Refusal::Unfilled => kinds.1 += 1,
+            }
+            assert!(
+                refusal.detail().starts_with(NOT_READINGS),
+                "{record:?}: {refusal:?}"
+            );
+        }
+        assert_eq!(kinds, (4, 20), "both kinds of refusal");
+    }
+
+    /// Item 292 review I1: the staged steps allow a refusal after a verified start by the state event the broker
+    /// writes for it, "rmsdk: Unavailable (Transient): " and the detail: the module lists that start with
+    /// [`NOT_READINGS`], so a change of the prefix here that the module misses fails here.
+    #[test]
+    fn the_staged_steps_allow_the_refusals_by_their_prefix() {
+        let module = include_str!("../../../../scripts/admin/PerfyAdmin.psm1");
+        let allowed = format!("'rmsdk: Unavailable (Transient): {NOT_READINGS}'");
+        assert!(module.contains(&allowed), "{allowed}");
     }
 
     /// Item 292 (D4, BC-08): beside a reading that is not 0, each reading and clock setting of exactly 0 (or -0) is a

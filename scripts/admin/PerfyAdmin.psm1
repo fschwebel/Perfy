@@ -5799,9 +5799,12 @@ function Test-PerfyEvidenceOutside {
     is also the broker's reason for a helper that crashed or broke the protocol (review M1 of #154): only
     "<source>: Unavailable (Contended)" (another tool holds the bus, DEC-118) and the two non-fatal read failures of
     the rmsdk helper, "rmsdk: Unavailable (Transient): GetCPUParameters: Sdk(" (the SDK returned an error status) and
-    "...: GetCPUParameters: not readings (" (a record refused, #152), seen while AMD Software's CPUMetricsServer.exe
-    holds the SDK. The helper is alive and retries, so an install or re-enable step records the state instead of
-    failing. A structured exception (Seh), an exit, a protocol breach, every other Transient detail, Disabled,
+    "...: GetCPUParameters: not readings (" (a record refused, #152), both seen while AMD Software's
+    CPUMetricsServer.exe holds the SDK. That prefix starts every refusal of the helper's judge
+    (rmsdk_helper::NOT_READINGS; a test of that module checks this list for it), so it also covers the status of a
+    record of zeros, which the helper skips while the SDK fills its records again (item 292: "...: not readings
+    (every reading 0)"). The helper is alive and retries, so an install or re-enable step records the state instead
+    of failing. A structured exception (Seh), an exit, a protocol breach, every other Transient detail, Disabled,
     CrashLoop, Hung and Panicked still fail (SG5-F10). Pure.
     #>
     [CmdletBinding()]

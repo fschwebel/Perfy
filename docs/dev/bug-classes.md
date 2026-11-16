@@ -10680,10 +10680,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   allow-list is recorded with a note (`Test-PerfyEvidenceOutside`, `Get-PerfyHelperRunningDetail`): `Unavailable
   (Contended)`, and for rmsdk the non-fatal `Unavailable (Transient): GetCPUParameters: Sdk(` and
   `...: GetCPUParameters: not readings (`; not the whole of `Transient` (review M1). `Disabled`, `CrashLoop`, `Hung`,
-  `Panicked`, other details, and an outside failure without a verified start still fail (SG5-F10).
+  `Panicked`, other details, and an outside failure without a verified start still fail (SG5-F10). The last prefix is
+  the helper's `rmsdk_helper::NOT_READINGS`, which starts every refusal of its judge (item 292 review I1).
 - **Regression test**: `scripts/admin/tests/MsiUpgrade.Tests.ps1` (HELPER-OUTSIDE: the 0.1.878 refused read, an SDK
   error status, a persisting Contended state, reasons and Transient details that still fail, a Transient PawnIO state,
-  no verified start, exact reason names).
+  no verified start, exact reason names; item 292: the state event of a record of zeros, alone and with the event
+  budget's count); `perfy-broker` `broker::rmsdk_helper::tests`
+  `every_refusal_detail_starts_with_the_prefix_the_staged_steps_allow`,
+  `the_staged_steps_allow_the_refusals_by_their_prefix` (the module lists the prefix).
 - **Instances**:
   - 2026-11-06: `helper-running`, `pawnio-helper-running` of the upgrade and the re-enable steps (one shared function,
     fixed).
