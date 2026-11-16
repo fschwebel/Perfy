@@ -11619,42 +11619,6 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     cool-start clock (analysis windows), the 31-day Timeline limit `MAX_RANGE_S` (a protocol limit), History's
     30-day range preset.
 
-### BC-2963 A coalesced or dropped request leaves its owner pending
-
-- **Class**: a request queue that sends only the newest request of a kind drops the older ones without an answer;
-  when two owners send that kind, the owner whose request was dropped waits for an answer that never comes, and an
-  owner that asks only while nothing is pending never asks again.
-- **Seen in**: 2026-11-16, review of the Measurements and Bottlenecks revamp (D1, item 289): `Session::superseded`
-  skipped a queued Timeline request when a newer one waited and sent no event. Measurements' limiter shares
-  (`pages/history/limiters.rs`) and Bottlenecks (`pages/timeline.rs`) both send Timeline requests: a limiter request
-  replaced by Bottlenecks' left the shares of the new range unasked until the window restarted, and a Bottlenecks
-  request replaced by the limiter's left the page "Updating".
-- **Search**: every place a request is dropped, replaced or merged before it is answered (`rg -n
-  "superseded|retain\(|pop_front|dedup" crates/perfy/src/ui/source`); every request kind with more than one owner
-  (`rg -n "Command::[A-Za-z]+ \{" crates/perfy/src/ui/pages crates/perfy/src/ui/app.rs`); for each owner, whether every
-  answer path (an answer, an error, a time-out given up, a lost connection, a request replaced) clears its pending
-  state.
-- **Prevention**: the session answers every request it does not send with `Event::Superseded { request }`, neither
-  an answer nor an error and never shown; its owner clears its pending state and asks again while it still needs the
-  answer (`HistoryState::limiters_superseded`, `TimelineState::superseded` with `explain_again`,
-  `SessionsState::superseded`). `Settings` and `HistorySpan` name no request: the newest answer answers them all.
-- **Regression test**: `perfy` `ui::source::session::tests::`
-  `a_timeline_replaced_by_another_pages_newer_one_is_answered_as_superseded`,
-  `every_request_replaced_in_the_queue_is_answered`;
-  `ui::pages::sessions::tests::a_request_replaced_unsent_is_asked_again`;
-  `ui_timeline` `superseded::the_limiter_shares_ask_again_after_bottlenecks_replaced_their_request_in_both_themes`,
-  `superseded::bottlenecks_asks_again_after_the_limiter_shares_replaced_its_request_in_both_themes`,
-  `superseded::an_explain_replaced_by_another_callers_is_asked_again_in_both_themes` (the three failed before the
-  fix: the range or the second was never asked again).
-- **Instances**:
-  - 2026-11-16 (item 289): fixed: the Timeline requests of Measurements' limiter shares and of Bottlenecks.
-  - Checked, not affected: Explain, Sessions and episodes (`SessionDetail`) have one owner each, which keeps only its
-    newest request (now answered too, and asked again if ever pending); `Query` (History charts, navigator, picker
-    presence, the explained second's record, the score lanes), `QueryMeans` and the coverage answer (Measurements'
-    and Now's power, a session's energy, the minute record), `Compare` and `Advice` are never replaced in the queue,
-    and every answer path clears their owner's pending state; `Settings`, `HistorySpan`, `Health` and
-    `AdviceStatus` name no request and are asked again on a timer.
-
 ### BC-2960 A filled shape joined across a span without data
 
 - **Class**: a band, area or mesh drawn from columns or samples is built as one shape over all of them while its line
@@ -11754,67 +11718,44 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     widenings by a constant in screen points (`gaps::paint`, `b.max(a + 1.0)`, cut to the plot's rectangle: a gap
     far off the plot, where the point is lost, draws nothing).
 
-### BC-2966 A chart's summary counts the reference lines drawn with its values
+### BC-2963 A coalesced or dropped request leaves its owner pending
 
-- **Class**: a summary of a chart (its gap line, its shaded gaps, its rule for a chart without data) runs over every
-  series of the chart, the limits drawn with the values for context (UIR-22: the PPT, TDC and EDC limits, the HTC
-  limit with Tctl, TjMax) included, so that a gap or a sample of a reference line changes what the chart says about
-  its values.
-- **Numbering**: recorded as BC-2960 on item 296's track, the number that the parallel track of items 290, 291 and
-  293 gives to "A filled shape joined across a span without data"; renumbered at the integration of the tracks
-  (BC-2961 to BC-2965 are taken by the tracks of items 289 to 294).
-- **Seen in**: 2026-11-16, CH14 of the Measurements and Bottlenecks review note (item 296): a gap of the HTC limit
-  was counted in the CPU temperatures chart's gap line, and the limit's samples kept a gap of Tctl from being shaded.
-- **Search**: `rg -n "chart_gaps|chart_lacking|is_limit|with_limits" crates/perfy/src/ui/pages/history`, and every
-  loop over a chart's `infos`; for each summary over a chart's series: are the limits values of the chart or
-  context?
-- **Prevention**: `gaps::value_series` (a chart's value series; its limits only when it holds nothing else) for the
-  chart's gap line, its shading and its rule for a chart without data.
-- **Regression test**: `perfy` `gaps::tests::a_chart_counts_the_gaps_of_its_values_not_of_its_limits` (failed with
-  every series counted); `ui_history_chart`
-  `a_chart_gap_line_counts_its_values_and_shows_only_where_it_differs_in_both_themes`.
+- **Class**: a request queue that sends only the newest request of a kind drops the older ones without an answer;
+  when two owners send that kind, the owner whose request was dropped waits for an answer that never comes, and an
+  owner that asks only while nothing is pending never asks again.
+- **Numbering**: recorded as BC-2960 by item 289's first commit (5b6e1643), the number that the parallel track of
+  items 290, 291 and 293 gives to "A filled shape joined across a span without data"; renumbered by 45aeab05
+  (BC-2961 and BC-2962 are that track's too).
+- **Seen in**: 2026-11-16, review of the Measurements and Bottlenecks revamp (D1, item 289): `Session::superseded`
+  skipped a queued Timeline request when a newer one waited and sent no event. Measurements' limiter shares
+  (`pages/history/limiters.rs`) and Bottlenecks (`pages/timeline.rs`) both send Timeline requests: a limiter request
+  replaced by Bottlenecks' left the shares of the new range unasked until the window restarted, and a Bottlenecks
+  request replaced by the limiter's left the page "Updating".
+- **Search**: every place a request is dropped, replaced or merged before it is answered (`rg -n
+  "superseded|retain\(|pop_front|dedup" crates/perfy/src/ui/source`); every request kind with more than one owner
+  (`rg -n "Command::[A-Za-z]+ \{" crates/perfy/src/ui/pages crates/perfy/src/ui/app.rs`); for each owner, whether every
+  answer path (an answer, an error, a time-out given up, a lost connection, a request replaced) clears its pending
+  state.
+- **Prevention**: the session answers every request it does not send with `Event::Superseded { request }`, neither
+  an answer nor an error and never shown; its owner clears its pending state and asks again while it still needs the
+  answer (`HistoryState::limiters_superseded`, `TimelineState::superseded` with `explain_again`,
+  `SessionsState::superseded`). `Settings` and `HistorySpan` name no request: the newest answer answers them all.
+- **Regression test**: `perfy` `ui::source::session::tests::`
+  `a_timeline_replaced_by_another_pages_newer_one_is_answered_as_superseded`,
+  `every_request_replaced_in_the_queue_is_answered`;
+  `ui::pages::sessions::tests::a_request_replaced_unsent_is_asked_again`;
+  `ui_timeline` `superseded::the_limiter_shares_ask_again_after_bottlenecks_replaced_their_request_in_both_themes`,
+  `superseded::bottlenecks_asks_again_after_the_limiter_shares_replaced_its_request_in_both_themes`,
+  `superseded::an_explain_replaced_by_another_callers_is_asked_again_in_both_themes` (the three failed before the
+  fix: the range or the second was never asked again).
 - **Instances**:
-  - 2026-11-16 (item 296): fixed: the gap line and the rule for a chart without data (`gaps::chart_lacking`), the
-    shaded gaps (`gaps::chart_gaps`). Checked, not affected: the value axis (UIR-22, BC-261: it keeps the limit under
-    its upper bound on purpose), the legend rows (a limit has its own row), the note of a chart of more than 64
-    series (`query::shown_note`: the query holds the limits too), the recognition of a view (`views::charts` adds
-    the limits as the default charts do).
-  - Checked at the integration of items 294 and 296, not affected: the estimated wall power chart's gap line and
-    shading count its one series, the estimate, a value series (`power::draw` through `gaps::chart_lacking`, the
-    plot through `chart::draw_chart`); its gap line now stands only where it differs from the page's, as the
-    other charts' (`ui_power` `the_power_chart_gap_line_shows_only_where_it_differs_from_the_page_in_both_themes`,
-    which failed with the power chart's "1 no data (6 d 23 h)" beside the page's same line).
-
-### BC-2967 Axis labels drawn at every mark without a check against their neighbours
-
-- **Class**: a painter writes the label of every mark of an axis, or moves a label in from an end so that it is not
-  cut (BC-260), without checking that it clears the label before it: marks closer than their labels, and a label
-  moved in from an end, put text over text.
-- **Seen in**: 2026-11-16, a review of item 295: the overview of Measurements wrote the label of every mark of
-  `axis::time_ticks`, whose longest step is a week; a year of history on the 1 078-point track of a 1 090-point page
-  put a label ("Mon 05", about 45 points wide) every 20.6 points, and the labels moved in from the ends were not
-  checked against their neighbours. No label named a month.
-- **Search**: every painter of axis text in `crates/perfy/src/ui`
-  (`rg -n "time_ticks|ticks\(|layout_no_wrap|painter\.text\(" crates/perfy/src/ui`), and for each label written at a
-  mark: can two marks come closer than their labels are wide, and is a label moved in from an end checked against
-  its neighbour? The charts' axes are egui_plot's, which leaves out a label whose marks are 60 points apart or less,
-  or which is wider than its spacing (egui_plot 0.37.0 `axis.rs`, `add_tick_labels`).
-- **Prevention**: `widgets::spaced_labels` keeps each label within its axis and leaves out a label that would come
-  within `widgets::LABEL_SPACE` (6 points) of the label kept before it, its mark kept; the overview's steps go on
-  past a week to months and years (`navigator::overview_marks`).
-- **Regression test**: `perfy`
-  `ui::pages::history::navigator::tests::a_year_of_history_is_labelled_by_months_at_least_90_points_apart` (failed
-  with the earlier marks: 20.6 points apart), `weeks_of_history_are_labelled_by_days_with_their_month` (failed:
-  "Mon 12" without its month), `absurd_spans_and_widths_give_bounded_marks`,
-  `ui::widgets::tests::labels_that_would_touch_the_one_before_are_left_out`,
-  `ui::lanes::tests::axis_labels_never_overlap` (failed with the earlier rule: the last label over the one before
-  it); `ui_history_chart` `the_overview_of_more_than_a_year_renders_at_any_width_in_both_themes`.
-- **Instances**:
-  - 2026-11-16 (item 295): fixed: the overview's labels (`navigator::paint_marks`); the time axis of Bottlenecks'
-    lanes (`lanes::plot`: a label within 60 points of the plot's end was drawn before its mark and covered the label
-    before it when the labels were wider than half their spacing, as `HH:mm:ss` labels at 12 points on marks 90
-    points apart). Checked, not affected: the axes of the charts and of the per-core charts (egui_plot), the heat
-    strip (row labels, one per row), the row texts of `kit`, Advice, Components and Sensors (no marks).
+  - 2026-11-16 (item 289): fixed: the Timeline requests of Measurements' limiter shares and of Bottlenecks.
+  - Checked, not affected: Explain, Sessions and episodes (`SessionDetail`) have one owner each, which keeps only its
+    newest request (now answered too, and asked again if ever pending); `Query` (History charts, navigator, picker
+    presence, the explained second's record, the score lanes), `QueryMeans` and the coverage answer (Measurements'
+    and Now's power, a session's energy, the minute record), `Compare` and `Advice` are never replaced in the queue,
+    and every answer path clears their owner's pending state; `Settings`, `HistorySpan`, `Health` and
+    `AdviceStatus` name no request and are asked again on a timer.
 
 ### BC-2964 A page-wide pass over the charts that reads only their series answers
 
@@ -11877,3 +11818,65 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-16 (item 294): fixed: the Power (estimated) tile's target once a power supply is set.
   - Checked, not affected: "Open About, Sources" (About's Sources card), "Open Settings, Power supply" (the card
     "Power supply (estimated power)"), "Open Bottlenecks on this second, with its explanation" (Explain).
+
+### BC-2966 A chart's summary counts the reference lines drawn with its values
+
+- **Class**: a summary of a chart (its gap line, its shaded gaps, its rule for a chart without data) runs over every
+  series of the chart, the limits drawn with the values for context (UIR-22: the PPT, TDC and EDC limits, the HTC
+  limit with Tctl, TjMax) included, so that a gap or a sample of a reference line changes what the chart says about
+  its values.
+- **Numbering**: recorded as BC-2960 on item 296's track, the number that the parallel track of items 290, 291 and
+  293 gives to "A filled shape joined across a span without data"; renumbered at the integration of the tracks
+  (BC-2961 to BC-2965 are taken by the tracks of items 289 to 294).
+- **Seen in**: 2026-11-16, CH14 of the Measurements and Bottlenecks review note (item 296): a gap of the HTC limit
+  was counted in the CPU temperatures chart's gap line, and the limit's samples kept a gap of Tctl from being shaded.
+- **Search**: `rg -n "chart_gaps|chart_lacking|is_limit|with_limits" crates/perfy/src/ui/pages/history`, and every
+  loop over a chart's `infos`; for each summary over a chart's series: are the limits values of the chart or
+  context?
+- **Prevention**: `gaps::value_series` (a chart's value series; its limits only when it holds nothing else) for the
+  chart's gap line, its shading and its rule for a chart without data.
+- **Regression test**: `perfy` `gaps::tests::a_chart_counts_the_gaps_of_its_values_not_of_its_limits` (failed with
+  every series counted); `ui_history_chart`
+  `a_chart_gap_line_counts_its_values_and_shows_only_where_it_differs_in_both_themes`.
+- **Instances**:
+  - 2026-11-16 (item 296): fixed: the gap line and the rule for a chart without data (`gaps::chart_lacking`), the
+    shaded gaps (`gaps::chart_gaps`). Checked, not affected: the value axis (UIR-22, BC-261: it keeps the limit under
+    its upper bound on purpose), the legend rows (a limit has its own row), the note of a chart of more than 64
+    series (`query::shown_note`: the query holds the limits too), the recognition of a view (`views::charts` adds
+    the limits as the default charts do).
+  - Checked at the integration of items 294 and 296, not affected: the estimated wall power chart's gap line and
+    shading count its one series, the estimate, a value series (`power::draw` through `gaps::chart_lacking`, the
+    plot through `chart::draw_chart`); its gap line now stands only where it differs from the page's, as the
+    other charts' (`ui_power` `the_power_chart_gap_line_shows_only_where_it_differs_from_the_page_in_both_themes`,
+    which failed with the power chart's "1 no data (6 d 23 h)" beside the page's same line).
+
+### BC-2967 Axis labels drawn at every mark without a check against their neighbours
+
+- **Class**: a painter writes the label of every mark of an axis, or moves a label in from an end so that it is not
+  cut (BC-260), without checking that it clears the label before it: marks closer than their labels, and a label
+  moved in from an end, put text over text.
+- **Seen in**: 2026-11-16, a review of item 295: the overview of Measurements wrote the label of every mark of
+  `axis::time_ticks`, whose longest step is a week; a year of history on the 1 078-point track of a 1 090-point page
+  put a label ("Mon 05", about 45 points wide) every 20.6 points, and the labels moved in from the ends were not
+  checked against their neighbours. No label named a month.
+- **Search**: every painter of axis text in `crates/perfy/src/ui`
+  (`rg -n "time_ticks|ticks\(|layout_no_wrap|painter\.text\(" crates/perfy/src/ui`), and for each label written at a
+  mark: can two marks come closer than their labels are wide, and is a label moved in from an end checked against
+  its neighbour? The charts' axes are egui_plot's, which leaves out a label whose marks are 60 points apart or less,
+  or which is wider than its spacing (egui_plot 0.37.0 `axis.rs`, `add_tick_labels`).
+- **Prevention**: `widgets::spaced_labels` keeps each label within its axis and leaves out a label that would come
+  within `widgets::LABEL_SPACE` (6 points) of the label kept before it, its mark kept; the overview's steps go on
+  past a week to months and years (`navigator::overview_marks`).
+- **Regression test**: `perfy`
+  `ui::pages::history::navigator::tests::a_year_of_history_is_labelled_by_months_at_least_90_points_apart` (failed
+  with the earlier marks: 20.6 points apart), `weeks_of_history_are_labelled_by_days_with_their_month` (failed:
+  "Mon 12" without its month), `absurd_spans_and_widths_give_bounded_marks`,
+  `ui::widgets::tests::labels_that_would_touch_the_one_before_are_left_out`,
+  `ui::lanes::tests::axis_labels_never_overlap` (failed with the earlier rule: the last label over the one before
+  it); `ui_history_chart` `the_overview_of_more_than_a_year_renders_at_any_width_in_both_themes`.
+- **Instances**:
+  - 2026-11-16 (item 295): fixed: the overview's labels (`navigator::paint_marks`); the time axis of Bottlenecks'
+    lanes (`lanes::plot`: a label within 60 points of the plot's end was drawn before its mark and covered the label
+    before it when the labels were wider than half their spacing, as `HH:mm:ss` labels at 12 points on marks 90
+    points apart). Checked, not affected: the axes of the charts and of the per-core charts (egui_plot), the heat
+    strip (row labels, one per row), the row texts of `kit`, Advice, Components and Sensors (no marks).
