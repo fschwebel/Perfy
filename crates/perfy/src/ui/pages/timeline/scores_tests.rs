@@ -55,7 +55,8 @@ fn gaming() -> Vec<StoredResource> {
 }
 
 /// The rows are sorted by score, highest first; the first resources always have a row, the others only while on or
-/// at 0.4 and above; the rest are listed as off or without data.
+/// at 0.4 and above; the rest with a score are listed as not saturated, and a resource without a score this second
+/// is not listed at all (item 302: the "No data" line is gone).
 #[test]
 fn rows_are_sorted_by_score_and_the_rest_listed_under_them() {
     let b = saturation(&gaming(), false, &DeviceNames::default());
@@ -71,7 +72,6 @@ fn rows_are_sorted_by_score_and_the_rest_listed_under_them() {
         ]
     );
     assert_eq!(b.off, ["Commit charge", "Memory bandwidth"]);
-    assert_eq!(b.no_data, ["Network"]);
     let words: Vec<Option<&str>> = b.rows.iter().map(ScoreRow::role_word).collect();
     assert_eq!(
         words,
@@ -124,7 +124,7 @@ fn the_order_follows_the_scores_and_ties_keep_the_catalogue_order() {
 }
 
 /// Section 15: a score read from the pipe may be NaN, infinite, negative or huge: no panic, a value that is not
-/// finite counts as no data and the others are clamped to 0-1.
+/// finite counts as no data (not listed, item 302) and the others are clamped to 0-1.
 #[test]
 fn absurd_scores_are_clamped_or_count_as_no_data() {
     use ResourceKind as K;
@@ -138,7 +138,7 @@ fn absurd_scores_are_clamped_or_count_as_no_data() {
     assert_eq!(names(&b), ["GPU", "Memory"]);
     assert_eq!(b.rows[0].score, 1.0);
     assert_eq!(b.rows[1].score, 0.0);
-    assert_eq!(b.no_data, ["CPU (all cores)", "CPU (single thread)"]);
+    assert!(b.off.is_empty(), "{:?}", b.off);
     assert_eq!(
         why_line(Some(State::Limited), None, &b.rows, &p(), Some(0.3)),
         None

@@ -3281,6 +3281,20 @@ fn score_rows(h: &Harness<'static, App>) -> Vec<String> {
     rows.into_iter().map(|(_, n)| n).collect()
 }
 
+/// The header of the Explain panel's fold of `n` resources not saturated (item 302).
+fn not_saturated(n: usize) -> String {
+    format!(
+        "{} ({n})",
+        perfy::ui::pages::timeline::scores::NOT_SATURATED
+    )
+}
+
+/// Whether the fold of `n` resources not saturated is open (`None`: no such fold).
+fn fold_open(h: &Harness<'static, App>, n: usize) -> Option<bool> {
+    h.query_by_label(&not_saturated(n))
+        .and_then(|f| f.accesskit_node().data().is_expanded())
+}
+
 /// Item 282: the verdict and confidence are the explained second's own; one row per resource sorted by score with
 /// its value and role in its node (no number drawn), the resources left out listed under the rows. In both themes.
 #[test]
@@ -3316,9 +3330,14 @@ fn the_seconds_record_gives_the_verdict_and_the_score_rows_in_both_themes() {
             value_of(&h, "Explain score Memory"),
             profile(look).number(0.05, 2)
         );
+        // Item 302: the resources with a score and no row are in a fold, collapsed by default.
+        assert_eq!(fold_open(&h, 4), Some(false));
+        assert!(!has_value(&h, "Explain not saturated"), "inside the fold");
+        h.get_by_label(&not_saturated(4)).click();
+        h.run();
         assert_eq!(
-            value_of(&h, "Explain scores off"),
-            "Off: Commit charge, Memory bandwidth, Disk, Network"
+            value_of(&h, "Explain not saturated"),
+            "Commit charge, Memory bandwidth, Disk, Network"
         );
         assert!(
             !has_value(&h, "Explain why"),
@@ -3353,6 +3372,39 @@ fn two_seconds_with_different_leaders_order_their_rows_differently() {
         value_of(&h, "Explain score GPU"),
         profile(DARK).number(0.05, 2)
     );
+}
+
+/// Item 302: a resource without a score this second is not listed (the "No data: ..." line under the rows is gone),
+/// and the "Not saturated" fold keeps its state from one second to the next whatever its count. In both themes.
+#[test]
+fn resources_without_a_score_are_not_listed_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut source, _) = Labelled::new(seconds());
+        source.records.insert(t(100).micros(), gpu_second());
+        // Memory bandwidth, the disk and the adapter have no score this second.
+        let mut cpu = cpu_second();
+        cpu.resources.push(("commit", 0.1, 0.0));
+        source.records.insert(t(150).micros(), cpu);
+        let mut h = timeline_harness(source, look);
+        explain_at(&mut h, 150);
+        let mut texts = Vec::new();
+        all_texts(&h.root().accesskit_node(), &mut texts);
+        assert!(texts.len() > 20, "the tree is read");
+        for text in &texts {
+            assert!(!text.contains("No data"), "{text}");
+        }
+        // Commit charge alone: the resources without a score are in no list.
+        assert_eq!(fold_open(&h, 1), Some(false));
+        h.get_by_label(&not_saturated(1)).click();
+        h.run();
+        assert_eq!(value_of(&h, "Explain not saturated"), "Commit charge");
+        explain_at(&mut h, 100);
+        assert_eq!(fold_open(&h, 4), Some(true), "still open");
+        assert_eq!(
+            value_of(&h, "Explain not saturated"),
+            "Commit charge, Memory bandwidth, Disk, Network"
+        );
+    }
 }
 
 /// Item 282: a capped second gives its frame headroom and no limiter word; an idle second has no score rows. In

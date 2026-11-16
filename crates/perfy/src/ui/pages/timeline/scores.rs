@@ -7,8 +7,9 @@
 //! retention it asks the minute's means instead (`QuerySeriesMeans`), which carry no role. The verdict, confidence,
 //! headroom and tags of the panel then come from the second's own record, and the block draws one row per resource:
 //! its name, a bar on a 0-1 track with a tick at 0.6, and the role word. Rows are sorted by score, highest first,
-//! equal scores in the catalogue order; the resources left out are listed under the rows ("Off: ...", "No data:
-//! ..."). An idle or unlabelled second has no scores (none are stored) and no block.
+//! equal scores in the catalogue order; the resources with a score and no row are listed in a fold under the rows,
+//! "Not saturated (n)", collapsed by default (item 302); a resource without a score this second is not listed. An
+//! idle or unlabelled second has no scores (none are stored) and no block.
 //!
 //! Every value read from the pipe may be absent, NaN, infinite or out of range: a score is clamped to 0-1 and a
 //! value that is not finite counts as no data (section 15 of AGENTS.md).
@@ -40,6 +41,10 @@ pub const CLOSE_LEAD: f64 = 0.3;
 pub const HEADING: &str = "Saturation";
 pub const HEADING_HOVER: &str = "Score from 0 to 1, not a utilisation. A resource turns on after 3 s at 0.6 or \
                                  more and off after 5 s below 0.4.";
+/// The fold of the resources with a score and no row (item 302), headed "Not saturated (n)", and its hover text.
+pub const NOT_SATURATED: &str = "Not saturated";
+pub const NOT_SATURATED_HOVER: &str =
+    "The resources scored this second that are off and below 0.4: they have no row.";
 
 /// Whether the window asks `metric` for the record of a second.
 fn wanted(metric: &str) -> bool {
@@ -301,10 +306,9 @@ impl ScoreRow {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Saturation {
     pub rows: Vec<ScoreRow>,
-    /// Resources with a score that get no row (below 0.4 and off).
+    /// Resources with a score that get no row (below 0.4 and off): the "Not saturated" fold. A resource without a
+    /// score this second is not listed (item 302).
     pub off: Vec<String>,
-    /// Resources without a score this second.
-    pub no_data: Vec<String>,
 }
 
 /// The place of a resource in the catalogue order: CPU (all cores), CPU (single thread), memory, each GPU and its
@@ -341,7 +345,8 @@ fn integrated(entity: &EntityKey, devices: &DeviceNames) -> bool {
 /// any other resource (commit, disks, adapters, an integrated GPU) only while on or at [`OFF_LEVEL`] and above. Past
 /// the raw retention (`minute`) no role is known: a resource other than the first ones gets a row at
 /// [`OFF_LEVEL`] and above. Rows are sorted by score, highest first; equal scores (at the stored 0.001) keep the
-/// catalogue order. The names of a kind that has several entities carry their device.
+/// catalogue order. The resources with a score and no row are listed in [`Saturation::off`]; a resource without a
+/// score this second is left out (item 302). The names of a kind that has several entities carry their device.
 pub fn saturation(resources: &[StoredResource], minute: bool, devices: &DeviceNames) -> Saturation {
     let mut out = Saturation::default();
     let mut sorted: Vec<&StoredResource> = resources.iter().collect();
@@ -364,8 +369,9 @@ pub fn saturation(resources: &[StoredResource], minute: bool, devices: &DeviceNa
         } else {
             kind_name.to_owned()
         };
+        // Item 302: a resource without a score this second (a drive not connected, a source not read) is not
+        // listed.
         let Some(score) = r.score.filter(|s| s.is_finite()).map(|s| s.clamp(0.0, 1.0)) else {
-            out.no_data.push(name);
             continue;
         };
         let role = if minute { None } else { r.role };
@@ -508,8 +514,8 @@ fn family_of(kind: ResourceKind) -> (crate::ui::palette::Family, bool) {
 }
 
 /// Draws the block: the heading (its scale in the hover text), one row per resource (its node "Explain score
-/// <name>"), then the footer lines. `pending`: the rows are the previous second's, drawn faint until the new
-/// record arrives.
+/// <name>"), then the fold "Not saturated (n)", collapsed by default, with the list "Explain not saturated" inside
+/// (item 302). `pending`: the rows are the previous second's, drawn faint until the new record arrives.
 pub fn show(
     ui: &mut egui::Ui,
     block: &Saturation,
@@ -611,18 +617,27 @@ pub fn show(
             },
         );
     }
-    for (name, label, list) in [
-        ("Explain scores off", "Off", &block.off),
-        ("Explain scores no data", "No data", &block.no_data),
-    ] {
-        if !list.is_empty() {
-            crate::ui::widgets::named_value(
-                ui,
-                name,
-                &format!("{label}: {}", list.join(", ")),
-                false,
-            );
-        }
+    if !block.off.is_empty() {
+        // Item 302: the list was a line "Off: ..." under the rows. A fold of its own id, so that it stays open or
+        // closed from one second to the next whatever its count.
+        let fold = egui::CollapsingHeader::new(format!("{NOT_SATURATED} ({})", block.off.len()))
+            .id_salt("explain-not-saturated")
+            .default_open(false)
+            .show(ui, |ui| {
+                crate::ui::widgets::named_value(
+                    ui,
+                    "Explain not saturated",
+                    &block.off.join(", "),
+                    false,
+                );
+            });
+        // egui gives the header no expanded state: AccessKit reads it from here.
+        let id = fold.header_response.id;
+        let open = egui::collapsing_header::CollapsingState::load(ui.ctx(), id)
+            .is_some_and(|s| s.is_open());
+        ui.ctx()
+            .accesskit_node_builder(id, |node| node.set_expanded(open));
+        fold.header_response.on_hover_text(NOT_SATURATED_HOVER);
     }
 }
 

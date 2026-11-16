@@ -819,8 +819,14 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     discrete GPU and its VRAM always have a row; memory bandwidth only while on; any other resource (commit, disks,
     adapters, an integrated GPU) while on or at 0.4 and above. Rows are sorted by score, highest first; equal scores
     (at the stored 0.001) keep the catalogue order (CPU (all cores), CPU (single thread), memory, each GPU and its
-    VRAM, then the others); each row's egui id is its resource's entity, not its place (BC-2955). Under them "Off:
-    ..." (a score, no row) and "No data: ..." (no score this second). An idle or unlabelled second stores no score
+    VRAM, then the others); each row's egui id is its resource's entity, not its place (BC-2955). Under them the
+    fold "Not saturated (4)" (item 302, EXPLAIN-FOOTER; it was a line "Off: ..."), collapsed by default, with the
+    resources that have a score and no row (off and below 0.4) inside, one node "Explain not saturated" valued
+    "Commit charge, Memory bandwidth, Disk, Network"; its header is the AccessKit button "Not saturated (4)" with its
+    expanded state, its hover text "The resources scored this second that are off and below 0.4: they have no row.",
+    and it keeps its own id, so that it stays open or closed from one second to the next whatever its count. A
+    resource without a score this second (a drive not connected now, a source not read) is not listed: the line "No
+    data: ..." that listed them is gone. An idle or unlabelled second stores no score
     and has no block. While the next second's record is pending, the previous rows stay, faint. Past the raw
     retention (or when the service answers from the minute tier) the minute's means are asked
     (`QuerySeriesMeans`): "Saturation (minute means)", rows without role words, and the verdict stays the run's. A
@@ -830,7 +836,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     `two_seconds_with_different_leaders_order_their_rows_differently`,
     `a_capped_second_gives_its_headroom_and_an_idle_one_no_rows_in_both_themes`,
     `past_the_raw_retention_the_rows_are_the_minutes_means`, `a_record_of_more_than_64_series_is_asked_in_parts`,
-    `the_why_line_and_the_tags_come_from_the_record_in_both_themes`.
+    `the_why_line_and_the_tags_come_from_the_record_in_both_themes`,
+    `resources_without_a_score_are_not_listed_in_both_themes`.
   - One "how long" row, a weak name in a label column and its value: the limiter's episode when one covers the
     second ("GPU episode" and "Explain episode", its span and length; the episode's own confidence, "sustained" (60 s
     or more), workload and tags, then "Same label:" with the run's span and "Labelled:" in its hover text; the
