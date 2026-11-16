@@ -11220,19 +11220,33 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   consumer's loop read: the answer channels of the store writer, the Advice evaluation and the totals watchdog
   carry one message; the service-control, console and inventory-trigger queues carry rare events; the agent's
   source-to-connection queue is filled only while connected and taken by a loop whose steps time out (BC-741). One
-  further instance, open: the lanes' queue to the collector's supervisor (`perfy-collect` `runtime.rs`,
+  further instance found by review: the lanes' queue to the collector's supervisor (`perfy-collect` `runtime.rs`,
   `mpsc::channel()` in `start_inner`), which the supervisor does not take while `deliver` waits on a full writer
-  queue (a writer stalled for longer than its 1024 queued commands last); found by review, not measured.
+  queue (a writer stalled for longer than its 1024 queued commands last). Second search, 2026-11-15, with its fix:
+  every channel and queue filled by one thread and emptied by another in `perfy-collect` and `perfy-win`
+  (`mpsc::channel`, `sync_channel`, `VecDeque`, buffers under a mutex), and every loop that takes from a channel
+  until it is empty (`try_recv`, `try_iter`): one more instance, the inventory thread, which takes no trigger
+  while it reads a snapshot (a read of a stuck device has no bound) while every device notification queued a
+  message. Not instances: the inventory snapshot's reply (a `sync_channel` of 1), the frame-capture reader's rows
+  (bounded per second, the rest counted), the replay feed and the relabel pace.
 - **Prevention**: a consumer takes its queue in a step that runs whenever the producer does (for the window,
   eframe's `App::logic`, called for every repaint request with or without a pass), and a queue of periodic data has
   a limit beyond which what the next message replaces is dropped and counted (`session::MAX_QUEUED_SAMPLES`,
   `Event::Lagged`, shown as "live frames dropped").
 - **Regression test**: `perfy` `ui::source::session::tests::live_frames_beyond_the_limit_are_not_queued`,
   `the_dropped_frames_are_reported_once_the_queue_was_taken`, `every_frame_of_a_session_is_handed_over_or_counted`;
-  `ui_shell` `a_window_that_is_not_drawn_takes_the_live_data`.
+  `ui_shell` `a_window_that_is_not_drawn_takes_the_live_data`; `perfy-collect` runtime fault battery
+  `a_sink_that_takes_no_frame_stops_the_sampling_at_the_queue_bound` and
+  `after_a_stalled_sink_the_sampling_goes_on_and_the_missed_ticks_are_counted`; inventory
+  `triggers_that_arrive_during_a_snapshot_queue_one_message_per_cause`.
 - **Instances**:
   - 2026-11-15: the window's event queue (fixed, item 256).
-  - open: the lanes' queue to the collector's supervisor while the writer is stalled (item 264).
+  - 2026-11-15: the lanes' queue to the collector's supervisor while the writer is stalled: bounded at 4 096
+    messages, a lane waits for room outside any provider call and the missed ticks are counted. The first bound
+    did not cover what the supervisor had already taken from the queue; it now takes a bounded number of reports
+    between two visits to the sink (fixed, item 264).
+  - 2026-11-15: the inventory thread's triggers during a snapshot: at most one queued trigger per cause (fixed,
+    item 264).
 
 ### BC-2945 A child's redirected standard input that starts with a byte-order mark under Windows PowerShell 5.1
 
@@ -11880,3 +11894,33 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     before it when the labels were wider than half their spacing, as `HH:mm:ss` labels at 12 points on marks 90
     points apart). Checked, not affected: the axes of the charts and of the per-core charts (egui_plot), the heat
     strip (row labels, one per row), the row texts of `kit`, Advice, Components and Sensors (no marks).
+
+### BC-2975 A thread that wakes on a fixed time-out to read a flag or a state whose writer could wake it
+
+- **Class**: a loop sleeps or waits a fixed short time (20 to 250 ms) and then reads a stop flag, a queue or a
+  state that another thread of the same process sets. Nothing is due at most wake-ups, so the thread runs 4 to 50
+  times a second for nothing, and its reaction to the event is late by up to the time-out.
+- **Seen in**: 2026-11-15, P-F03 of the
+  [0.2.4 audit](../design/review-notes/performance-stability-audit-0.2.4-2026-11-15.md): about 500 timer wake-ups
+  per second over Perfy's processes; in the collector's console host the threads that only wait cost 2.9 ms/s of
+  11.95.
+- **Search**: the list of P-F03 (the audit's review of every crate for waits with a fixed time-out), and in
+  `perfy-collector` every wait outside the tests, read for what ends it and who could signal it. The instances
+  not fixed yet are listed below.
+- **Prevention**: the writer wakes the waiter (a channel message, an unpark, an event) and the waiter sleeps until
+  its next deadline; the stop flag is stored before the wake-up, so a wait that starts after the stop sees it; a
+  wait on a pipe ends on a stop event (`perfy_win::pipe::StopEvent`, `Pipe::connect_until`, `Pipe::read_until`).
+- **Regression test**: `perfy-collect` `runtime_wait_tests` (a lifecycle event and the stop wake the supervisor,
+  the wake-up counts of a quiet runtime) and the schedule tests (one sleep per wait, the clock re-check);
+  `perfy-win` the pipe tests of the stop event; `perfy-collector` the tests of the host loop, the relabel worker
+  and the broker client (the loop turns in a fixed time, a stop before the wait, a spurious unpark).
+- **Instances**:
+  - 2026-11-15: the lanes and the supervisor of the sampling runtime (fixed, item 255).
+  - 2026-11-15: the collector's host loop, the two waits of the relabel worker and the two of the broker client
+    (fixed, item 255).
+  - open (item 255): the pipe polls of the collector's connection threads (50 ms) and of the broker client's
+    connected read (200 ms), which need a pipe read that also ends on a wake-up event; the accept loops of
+    `perfy-ipc` and `perfy-broker` (50 ms); the console host's stop flag (250 ms); the agent's sources and both
+    agent processes (100 ms); the broker's helpers (100 ms).
+  - left as they are, since they exist only while something runs: the 50 ms slices of a running Advice
+    evaluation, `read_turns::take_relabel`, the 2 to 10 ms polls of the stop paths.
