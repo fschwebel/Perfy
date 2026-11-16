@@ -14,7 +14,8 @@
 //! that no text is laid out while the answers stay.
 //!
 //! Other time elements of the page take the same column ([`TimeColumn::plot_x`]): the heat strip under the CPU chart
-//! follows its plot; the per-core small charts, which have no value axis, are exempt.
+//! follows its plot; the per-core small charts, which have no value axis, are exempt. The estimated wall power chart
+//! (item 294) is a plot of the column like the others: its marks count, from the plot it draws (`power::plot_view`).
 
 use super::chart::{self, AXIS_MIN, AxisMark, ChartView};
 use super::cpu;
@@ -114,6 +115,29 @@ pub(super) fn of(
     let mut marks = Vec::new();
     for (i, spec) in h.charts.iter().enumerate() {
         if spec.collapsed {
+            continue;
+        }
+        // DEC-214: the estimated wall power chart has no series answer; its plot is the estimate of its latest answer
+        // (`power::plot_view`), from which it draws, so its marks count as the other charts' (BC-2964).
+        if spec.is_power() {
+            if let Some((info, data)) = super::power::plot_view(app) {
+                let infos = [&info];
+                let view = ChartView {
+                    index: i,
+                    title: "",
+                    height: spec.size.height(),
+                    infos: &infos,
+                    data,
+                    hidden: &h.hidden,
+                    range: h.shown(now, (data.from, data.to)),
+                    profile: &app.profile,
+                    cursor: None,
+                    pinned: false,
+                    live: None,
+                    column: TimeColumn::default(),
+                };
+                marks.push(chart::axis_marks(ui, &view, label));
+            }
             continue;
         }
         let infos: Vec<&SeriesInfo> = spec

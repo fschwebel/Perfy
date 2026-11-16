@@ -1,6 +1,7 @@
 //! The time column of Measurements (DEC-214 step 5, item 293) through AccessKit and egui_plot's memory, in dark and
-//! light themes: every chart's plot starts and ends at the same x, whether it is in view or not, so that the column
-//! stays where it is when the page is scrolled; with no data and with absurd values it stays finite and bounded.
+//! light themes: every chart's plot, the estimated wall power chart's included (item 294), starts and ends at the
+//! same x, whether it is in view or not, so that the column stays where it is when the page is scrolled; with no data
+//! and with absurd values it stays finite and bounded.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -205,6 +206,75 @@ fn the_time_column_stays_when_the_page_scrolls_in_both_themes() {
             let marks = left_marks(&h, disk);
             assert!(
                 marks.iter().any(|(t, _)| t.contains("MB/s")),
+                "{what}: {marks:?}"
+            );
+            let left = page_left(&h);
+            for (text, r) in &marks {
+                assert!(
+                    r.left() >= left - 0.5,
+                    "{what}: {text} from {} before the page at {left}",
+                    r.left()
+                );
+            }
+        }
+    }
+}
+
+/// The stored key of the estimated wall power chart (DEC-214, `prefs::SeriesRef::wall_power`).
+const WALL_POWER: &str = "power.wall window estimate";
+
+/// Item 294 with item 293 (DEC-214 step 5, BC-2964): the estimated wall power chart stands in the page's time
+/// column. On a page of the CPU package's Load ("100 %"), its Tctl and, last, the power chart of a 1 900 W package
+/// and four 1 900 W graphics cards, whose marks ("10 000 W") are the widest: at the top of the page, with the power
+/// chart out of view, every plot, the power chart's included, already has the left and right edges it keeps once
+/// the page is scrolled to that chart, and the power chart's marks end before its plot and start in the page.
+/// Before, the column's pre-pass read the series answers only and skipped the power chart: the column was the
+/// least one and "10 000 W" started 4 points before the page. At 640, 1 090 and 2 213 points, in both themes.
+#[test]
+fn the_power_chart_stands_in_the_time_column_in_both_themes() {
+    let package = EntityKey::cpu_package(0);
+    let mut series = vec![
+        ("cpu.ppt", package.clone(), "", 1900.0),
+        ("cpu.busy", package.clone(), "", 0.4),
+        ("cpu.tctl", package.clone(), "", 45.0),
+    ];
+    for card in ["0008", "0010", "0018", "0020"] {
+        let pnp = format!("PCI\\VEN_1002&DEV_7550&SUBSYS_0&REV_C0\\4&0&0&{card}");
+        series.push((
+            "gpu.power.board",
+            EntityKey::gpu(&pnp).expect("key"),
+            "",
+            1900.0,
+        ));
+    }
+    let trace = scenario("ui_power_column", series);
+    let charts = [
+        vec![stored("cpu.busy", &package)],
+        vec![stored("cpu.tctl", &package)],
+        vec![WALL_POWER.to_owned()],
+    ];
+    let title = perfy::ui::pages::history::POWER_TITLE;
+    for look in [DARK, LIGHT] {
+        for width in WIDTHS {
+            let dir = TempDir::new("power-column");
+            let mut h = stored_page(trace.clone(), &charts, look, width, &dir);
+            h.run_steps(6);
+            let what = format!("{width} points, {:?}", look.theme);
+            let power = frame_of(&h, title);
+            assert!(
+                power.top() > HEIGHT,
+                "{what}: the power chart is in view: {power:?}"
+            );
+            let top = assert_one_column(&h, None, &what);
+            h.get_by_label(&format!("Measurements {title} chart"))
+                .scroll_to_me();
+            h.run_steps(6);
+            let power = frame_of(&h, title);
+            assert!(power.bottom() <= HEIGHT, "{what}: not scrolled: {power:?}");
+            assert_one_column(&h, Some(top), &format!("{what}, scrolled"));
+            let marks = left_marks(&h, power);
+            assert!(
+                marks.iter().any(|(t, _)| t.ends_with("\u{a0}W")),
                 "{what}: {marks:?}"
             );
             let left = page_left(&h);

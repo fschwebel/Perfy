@@ -554,7 +554,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   columns, then 10 s columns over the hour or two found, then the span itself). As any change of the charts, adding
   it in the first seconds of a connection keeps default charts built then as they are (LE-11).
   Its plot is the charts' own (`chart::draw_chart`): it shares the linked time axis and cursor, the selection, wheel
-  and Back, and the axis widths of the page (BC-601). The estimate of each column is the line of one series no
+  and Back, and the page's time column (item 293), whose gutters count its value marks too (`column::of` reads its
+  plot from `power::plot_view`, BC-2964). The estimate of each column is the line of one series no
   catalogue holds (`power::WALL`, one value per column, so no band); each run of columns without an estimate before the
   last one with an estimate is a gap, shaded and named by an input's gap at the column's middle (sleep, the service
   stopped), else "no data", and the line breaks there. A legend table "Wall power (estimated)" in the columns of the
@@ -704,9 +705,11 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   the gutter's edge. Bounds of no height at their magnitude (a reading of 1e30 in every column) are fixed a millionth
   of it either side (BC-2962). Before, the charts shared the widest axis egui_plot had measured, and egui_plot measures
   an axis only in the visible area: at 7 days the column was at 287.5 pt at the top of the page and 310.7 pt further
-  down (E2). The heat strip follows its chart; the per-core small charts, without a value axis, are exempt; other time
-  elements of the page take the same column (`TimeColumn::plot_x`). Tests: `ui_history_column`
-  `the_time_column_stays_when_the_page_scrolls_in_both_themes` (640, 1 090 and 2 213 points),
+  down (E2). The heat strip follows its chart; the per-core small charts, without a value axis, are exempt; the
+  estimated wall power chart is a plot of the column like the others, its marks measured from the plot it draws
+  (`power::plot_view`); other time elements of the page take the same column (`TimeColumn::plot_x`). Tests:
+  `ui_history_column` `the_time_column_stays_when_the_page_scrolls_in_both_themes` (640, 1 090 and 2 213 points),
+  `the_power_chart_stands_in_the_time_column_in_both_themes`,
   `absurd_values_keep_a_finite_bounded_column_in_both_themes`,
   `two_unit_charts_of_a_flat_absurd_value_keep_a_finite_bounded_column_in_both_themes`,
   `a_chart_without_data_keeps_a_finite_bounded_column_in_both_themes`; `chart`

@@ -11833,12 +11833,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `ui_power` `all_narrows_a_page_of_the_power_chart_alone_to_its_estimate_in_both_themes`
   (failed: "(366 d 00 h), UTC+02:00, 1-hour rollups"),
   `refresh_asks_the_power_chart_again_on_an_unchanged_range_in_both_themes` (failed: no query after "Refresh" on
-  "7 days"); unit test `ui::pages::history::power::tests::all_narrows_to_the_columns_with_an_estimate`.
+  "7 days"); unit test `ui::pages::history::power::tests::all_narrows_to_the_columns_with_an_estimate`;
+  `ui_history_column` `the_power_chart_stands_in_the_time_column_in_both_themes` (failed: "10 000 W" of the power
+  chart started 4 points before the page, the column being the least one).
 - **Instances**:
   - 2026-11-16 (item 294): fixed: the narrowing of "All" and "Refresh" (also BC-221) for the power chart.
-  - To fix where item 293 (the time column, not yet integrated) is integrated: its pre-pass (`column::of`) skips
-    the power chart (no series), so the chart's value marks do not widen the page's gutter; the pass is to measure
-    the chart's plot from `power::plot_view`.
+  - 2026-11-16 (items 293 and 294 integrated): fixed: the time column's pre-pass (`column::of`) skipped the power
+    chart (no series), so the chart's value marks did not widen the page's gutter and were cut at its edge; it now
+    measures the chart's plot from `power::plot_view`, and the chart's plot takes the page's column
+    (`power::PageView::column`).
   - Checked, not affected: the range line of a page of power charts only (`power::page_data`, the round), the views
     (a layout with the power chart is "Custom charts"), the stored layout (`App::save_view` stores a page of power
     charts only), the rebuild of the default charts (LE-11, compares the charts' series), `prune_answers`;
