@@ -1,7 +1,8 @@
 //! Time lanes (docs/design/ui.md §3.3, ui-review-2026-10-06.md UIR-40, wireframe §4.5): named rows over one time
 //! range, each a list of filled segments (solid or hatched, with an optional text), episode outlines and point marks,
 //! under a time axis, with a cursor line. The Timeline page draws its workload, limiter, resource, tag, event and gap
-//! lanes with it; History's context lanes (UIR-46) are to reuse it.
+//! lanes with it; Measurements draws its lanes item with it (UIR-46, item 298, [`show_at`]): the names in the left
+//! gutter of the page's time column and the plot over the charts' time axis.
 //!
 //! The lane names stand in a column of their own, each a label node, elided with "…" when longer than the column
 //! (at most [`LABEL_MAX`] points or [`LABEL_SHARE`] of the width) and whole on hover (LUI-30). The plot is one
@@ -32,6 +33,9 @@ pub const AXIS: f32 = 16.0;
 const HATCH: f32 = 6.0;
 /// Height of a mark's triangle, in points.
 const MARK: f32 = 6.0;
+/// The narrowest segment whose text is laid out, in points: a text is drawn only with 3 points either side of it, and
+/// no name is narrower than 3 points.
+const TEXT_ROOM_MIN: f32 = 9.0;
 
 /// How a segment is filled.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -258,10 +262,32 @@ fn label_width(ui: &Ui, lanes: &[Lane], total: f32, font: &egui::FontId) -> f32 
     (widest + NAME_GAP).clamp(LABEL_MIN, most)
 }
 
+/// The font of the lane names and the segments' texts.
+fn font() -> egui::FontId {
+    egui::FontId::proportional(12.0)
+}
+
+/// The room `names` take in a column of lane names: the widest of them and the gap before the plot, in the lanes'
+/// font, unbounded (Measurements makes it part of its time column's left gutter, item 298, SD7).
+pub fn names_width(ui: &Ui, names: &[&str]) -> f32 {
+    let font = font();
+    let widest = ui.ctx().fonts_mut(|f| {
+        names
+            .iter()
+            .map(|n| {
+                f.layout_no_wrap((*n).to_owned(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+            })
+            .fold(0.0, f32::max)
+    });
+    widest + NAME_GAP
+}
+
 /// Draws `lanes` over `view` with the full available width: a column of lane names, each a label node (elided to
 /// the column, whole on hover, LUI-30), and the plot, one AccessKit node named `name` with the value `value`.
 pub fn show(ui: &mut Ui, name: &str, value: &str, lanes: &[Lane], view: &View) -> Output {
-    let font = egui::FontId::proportional(12.0);
+    let font = font();
     let label = label_width(ui, lanes, ui.available_width(), &font);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
@@ -272,7 +298,45 @@ pub fn show(ui: &mut Ui, name: &str, value: &str, lanes: &[Lane], view: &View) -
                 lane_name(ui, lane, label, &font);
             }
         });
-        plot(ui, (name, value), lanes, view, &font)
+        let width = ui.available_width();
+        plot(ui, (name, value), lanes, view, &font, width)
+    })
+    .inner
+}
+
+/// [`show`] in a time column (Measurements, item 298): the plot over the screen x range `plot_x`, which starts at or
+/// after the left edge of the available room, and the names in the room left of it (elided to it, whole on hover);
+/// the room right of the plot stays empty. A range that is not finite, or that starts before the room, puts the plot
+/// at the room's left edge.
+pub fn show_at(
+    ui: &mut Ui,
+    (name, value): (&str, &str),
+    lanes: &[Lane],
+    view: &View,
+    plot_x: Rangef,
+) -> Output {
+    let font = font();
+    let left = ui.available_rect_before_wrap().left();
+    let names = if plot_x.min.is_finite() {
+        (plot_x.min - left).max(0.0)
+    } else {
+        0.0
+    };
+    let width = if plot_x.span().is_finite() {
+        plot_x.span().max(1.0)
+    } else {
+        ui.available_width().max(1.0)
+    };
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        ui.vertical(|ui| {
+            ui.set_width(names);
+            ui.add_space(AXIS);
+            for lane in lanes {
+                lane_name(ui, lane, names, &font);
+            }
+        });
+        plot(ui, (name, value), lanes, view, &font, width)
     })
     .inner
 }
@@ -302,17 +366,17 @@ fn lane_name(ui: &mut Ui, lane: &Lane, width: f32, font: &egui::FontId) {
     }
 }
 
-/// The plot of the lanes: the axis, the segments, outlines and marks, and the cursor.
+/// The plot of the lanes, `width` points wide: the axis, the segments, outlines and marks, and the cursor.
 fn plot(
     ui: &mut Ui,
     (name, value): (&str, &str),
     lanes: &[Lane],
     view: &View,
     font: &egui::FontId,
+    width: f32,
 ) -> Output {
     let height = AXIS + ROW * lanes.len() as f32;
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name);
         info.current_text_value = Some(value.to_owned());
@@ -414,7 +478,9 @@ fn plot(
                     hatch(&painter, r, c);
                 }
             }
-            if let Some(text) = &s.text {
+            // A segment of a few points holds no text: it is not laid out (item 298: thousands of one-second runs over
+            // hours are as many texts to measure at every frame).
+            if let Some(text) = s.text.as_ref().filter(|_| r.width() > TEXT_ROOM_MIN) {
                 let ink = ink(s.fill, text_colour, visuals.extreme_bg_color);
                 let galley = painter.layout_no_wrap(text.clone(), font.clone(), ink);
                 if galley.size().x + 6.0 < r.width() {

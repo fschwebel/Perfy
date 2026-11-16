@@ -2300,6 +2300,9 @@ fn charts_are_stored_only_when_the_catalogue_names_them() {
             h.get_by_label("Remove chart 1").click();
             h.run();
         }
+        // Item 298: the lanes item too.
+        h.get_by_label("Remove lanes").click();
+        h.run();
         h.state_mut().save_view();
         assert!(!text().contains("charts ="), "{}", text());
         let h = new();
@@ -2334,9 +2337,10 @@ fn the_history_range_and_charts_persist_per_user() {
         assert_eq!(count(&h), defaults - 1);
         h.state_mut().save_view();
         let text = std::fs::read_to_string(&path).expect("preferences written");
+        // Item 298: the list holds the lanes item and the charts.
         assert!(
             text.contains("[history]\nrange = \"1h\"\n")
-                && text.contains(&format!("charts = {}\n", defaults - 1)),
+                && text.contains(&format!("charts = {defaults}\n")),
             "{text}"
         );
         let mut h2 = new();

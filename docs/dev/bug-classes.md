@@ -2220,6 +2220,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     limiter shares in words (`limiters::lines`) list at most 6 limiters of 0.5 % or more and count neither the others
     nor the shares under 0.5 %, so that the shares listed can add up to less than 100 % (item 296 rewrites these
     lines as one status line).
+  - Item 298 2026-11-16: the legend of Measurements' lanes item lists every limiter share while there are at most
+    six, else the five largest and "Other (n)", in whole percentages that add up to 100, the largest remainders
+    taking the points the rounding down left (`context::percents`, `context::shares`). Tests:
+    `ui::pages::history::context::tests::the_percentages_add_up_to_100`,
+    `the_legend_lists_every_share_or_an_other_share`; `ui_history_lanes`
+    `more_than_six_shares_end_with_an_other_share_in_both_themes`.
 
 ### BC-136 Result shown against the current inputs instead of the inputs of its request
 
@@ -2683,6 +2689,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     to 720 columns of 120 s) at every frame Now is drawn, and Sessions' energy line (`sessions::energy_line`, up to
     1 024 columns) at every frame a session's detail is drawn: up to about 1 ms per frame each, from the same
     measurement.
+  - Item 298 2026-11-16: Measurements' lanes item drew each run of its Timeline answer as a rectangle widened to a
+    point: 4 096 runs of 5 s at 6 h were 4 096 rectangles per lane, drawn and tessellated at every frame, 2.8 ms of
+    a 7.0-ms frame and 45 000 vertices in a release build (`ui_history_lanes`
+    `slow_the_overview_at_6_h_with_the_lanes_fits_the_frame_budget`). Fixed: one rectangle per point column at most,
+    the fill covering most of the column (`context::by_column`, columns from the epoch so that a range following the
+    clock keeps them), worked out once per answer and column width (`context::columns_kept`), the lanes built once
+    per answer (`context::kept`): 18 000 vertices, 0.5 to 0.6 ms per frame on the whole page. Unit tests
+    `ui::pages::history::context::tests::the_lanes_are_built_once_per_answer`, `a_lane_draws_one_fill_per_column`,
+    `the_columns_of_a_lane_are_ordered_and_bounded`. Checked: Bottlenecks draws the runs of its answer with the same
+    widget and clones its answer at every frame (`timeline.rs`, the review note's residual risks); left to item 297.
 
 ### BC-176 Empty label node exposed to AccessKit
 
@@ -13091,3 +13107,24 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     on one page. All take the catalogue's order now (`Model::adapter_order`, given to the lists by
     `DeviceNames::with_adapters`; a lane's code is mapped to its adapter by the 8 hex digits,
     `DeviceNames::adapter_number_by_code`); the places in the list stay without a catalogue.
+
+### BC-2970 A part's fault boundary that the page's fault checks do not read
+
+- **Class**: a part of a page gets a fault boundary of its own (AGENTS.md section 15: it fails alone, its notice in
+  its place), and the checks that a page draws without a panic (the hostile-data campaigns, a test's "no fault"
+  assertion) read the page's own fault only: a panic caught at the part's boundary passes them.
+- **Seen in**: 2026-11-16, item 298 (`guard::Part::HistoryLanes`, the lanes item of Measurements): `ui_faults`
+  `failed_pages` and `a_page_that_panics_shows_a_notice_while_the_other_pages_keep_working`, `ui_power`
+  `hostile_series_never_break_the_power_views` and `ui_recording` read `App::page_fault(page)`, which never names a
+  part's fault.
+- **Search**: `rg -n "page_fault\(" crates/perfy/tests crates/perfy/src crates/perfy/examples`, and for each check of
+  a page that draws a part with `App::draw_part`, whether it reads the part's faults.
+- **Prevention**: `App::faults_on(page)` gives the page's own fault and those of its parts; the fault checks of a
+  page with parts read it.
+- **Regression test**: `ui_history_lanes`
+  `a_failing_lanes_item_shows_a_notice_while_the_charts_keep_drawing_in_both_themes` (the part's fault is in
+  `faults_on`, the page's own is none), `ui::guard::tests::a_part_of_a_page_fails_alone`.
+- **Instances**:
+  - 2026-11-16 (item 298): fixed before the boundary was committed: `ui_faults` (both checks), `ui_power` (hostile
+    series) and `ui_recording` (the banner on every page) read `faults_on`. Checked, not affected: the checks of
+    Learn, Settings and Components (`ui_learn`, `ui_recording`, `ui_support`), pages without a part boundary.

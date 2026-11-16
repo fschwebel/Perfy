@@ -7,9 +7,10 @@
 //! The runs are those of the range the page shares with Bottlenecks, read from the window's Timeline cache (item 297,
 //! `timeline::cache`): the range as both pages ask it (`HistoryState::timeline_range`), its last 31 days at most (the
 //! most the service answers, SD9), per second up to 6 hours, else per minute, without a workload filter; Bottlenecks
-//! showing the same range asks the same key, so that the service is asked once. An answer for another range stays on
-//! the page until the new one arrives. No answer, an error or a store without runs give a short notice and the charts
-//! below go on.
+//! showing the same range asks the same key, so that the service is asked once. They are asked on that view or while
+//! the page has the lanes item (item 298), which reads them through [`HistoryState::timeline_runs`] and
+//! [`HistoryState::timeline_error`] only. An answer for another range stays on the page until the new one arrives. No
+//! answer, an error or a store without runs give a short notice and the charts below go on.
 
 use super::HistoryState;
 use crate::ui::app::App;
@@ -46,12 +47,25 @@ impl HistoryState {
             _ => None,
         }
     }
+
+    /// Why the latest Timeline request of Measurements failed, if it did (item 298).
+    pub(crate) fn timeline_error(&self) -> Option<&SourceError> {
+        match &self.limiters.answer {
+            Some((_, Err(e))) => Some(e),
+            _ => None,
+        }
+    }
 }
 
 /// Asks the runs of the page range of the window's Timeline cache, unless it holds them or a request of them is in
-/// flight, and keeps the latest answer for the page ([`HistoryState::timeline_runs`]). Not during a burst of wheel
-/// steps, whose range is queried once it settles.
+/// flight, while the page has the lanes item (item 298, any view) or the View row is on "What limited my machine?",
+/// and keeps the latest answer for the page ([`HistoryState::timeline_runs`]). Not during a burst of wheel steps,
+/// whose range is queried once it settles.
 pub(super) fn request(app: &mut App) {
+    let lanes = app.history.charts.iter().any(super::Chart::is_lanes);
+    if !lanes && app.history.current_view(&app.model) != Some(VIEW) {
+        return;
+    }
     if app.history.wheel_until.is_some() {
         return;
     }
@@ -144,14 +158,12 @@ pub fn notes(reply: Option<&TimelineReply>) -> String {
 /// What the scores below mean, one line.
 const SCORES_NOTE: &str = "The chart shows how close each resource came to its limit, from 0 (unused) to 1 (at its limit). It is not a load.";
 
-/// Asks the runs of the page range unless the window holds them, and draws the shares in words; only while the View
-/// row is on "What limited my machine?". `range` is the range shown: longer than 31 days, the line says it counts
-/// its last 31 days (SD9).
+/// Draws the shares in words, only while the View row is on "What limited my machine?" (the runs are asked by
+/// [`request`]). `range` is the range shown: longer than 31 days, the line says it counts its last 31 days (SD9).
 pub(super) fn show(ui: &mut eframe::egui::Ui, app: &mut App, range: Range) {
     if app.history.current_view(&app.model) != Some(VIEW) {
         return;
     }
-    request(app);
     // Item 296: one line, cut to the page's width (the whole text in its node and hover text), its notes on hover.
     let devices = app.model.device_names();
     let l = &app.history.limiters;

@@ -151,6 +151,22 @@ impl SeriesRef {
         *self == SeriesRef::wall_power()
     }
 
+    /// The stored form of Measurements' Bottlenecks lanes item (item 298), alone in its chart: "timeline.lanes window
+    /// timeline". As [`SeriesRef::wall_power`], no series has its key, so a version without the item reads it as a
+    /// series that is gone and drops it without a note.
+    pub fn context_lanes() -> SeriesRef {
+        SeriesRef {
+            metric: "timeline.lanes".to_owned(),
+            entity: "window".to_owned(),
+            source: "timeline".to_owned(),
+        }
+    }
+
+    /// Whether it is [`SeriesRef::context_lanes`].
+    pub fn is_context_lanes(&self) -> bool {
+        *self == SeriesRef::context_lanes()
+    }
+
     /// "metric entity source": none of the three holds a space (entity keys escape it).
     fn text(&self) -> String {
         format!("{} {} {}", self.metric, self.entity, self.source)
@@ -173,9 +189,17 @@ impl SeriesRef {
 pub struct HistoryView {
     /// A key of `app::RANGE_KEYS`; `None`: the default preset.
     pub range: Option<String>,
-    /// `None`: the default charts. The estimated wall power chart is a chart of [`SeriesRef::wall_power`] alone.
+    /// `None`: the default charts. The estimated wall power chart is a chart of [`SeriesRef::wall_power`] alone, the
+    /// Bottlenecks lanes item one of [`SeriesRef::context_lanes`] alone.
     pub charts: Option<Vec<Vec<SeriesRef>>>,
+    /// The form of the stored chart list (`[history] layout`): [`LAYOUT_LANES`] for a list written by a version
+    /// that has the lanes item (item 298), whose list without it is the user's choice; `None` for an earlier list,
+    /// which gets the lanes item once at its top when it equals the Overview of that version.
+    pub layout: Option<i64>,
 }
+
+/// The [`HistoryView::layout`] of a chart list written by a version with the Bottlenecks lanes item (item 298).
+pub const LAYOUT_LANES: i64 = 2;
 
 /// The Bottlenecks page as stored (DEC-131, TIMELINE-TOGGLES): whether "Details" and "Shade by confidence" are on.
 /// Both are off by default; a key that is absent means off.
@@ -554,6 +578,7 @@ impl ViewState {
         view.power = PowerSetting::from_doc(doc, note);
         let h = doc.table("history");
         view.history.range = get_str(h, "range").map(str::to_owned);
+        view.history.layout = get_i64(h, "layout");
         if let Some(n) = get_i64(h, "charts") {
             let n = usize::try_from(n).unwrap_or(0).min(MAX_STORED_CHARTS);
             let mut charts = Vec::new();
@@ -628,6 +653,9 @@ impl ViewState {
         let mut history = Vec::new();
         if let Some(range) = &self.history.range {
             history.push(entry("range", string(&storable(range))));
+        }
+        if let Some(layout) = self.history.layout {
+            history.push(entry("layout", Value::Scalar(Scalar::Integer(layout))));
         }
         if let Some(charts) = &self.history.charts {
             let charts: Vec<&Vec<SeriesRef>> = charts.iter().take(MAX_STORED_CHARTS).collect();
@@ -1053,6 +1081,7 @@ mod tests {
                 history: HistoryView {
                     range: Some("7d".to_owned()),
                     charts,
+                    layout: Some(LAYOUT_LANES),
                 },
                 ..ViewState::default()
             };
@@ -1080,6 +1109,7 @@ mod tests {
             history: HistoryView {
                 range: None,
                 charts: Some(vec![vec![SeriesRef::wall_power()], vec![busy]]),
+                layout: None,
             },
             ..ViewState::default()
         };

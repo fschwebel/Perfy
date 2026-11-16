@@ -18,6 +18,7 @@ mod axis;
 mod chart;
 mod column;
 mod compose;
+mod context;
 mod cpu;
 mod defaults;
 mod gaps;
@@ -34,6 +35,12 @@ mod views;
 pub use axis::{temperature_bounds, time_spacer, time_ticks, value_spacer};
 pub use chart::plot_id;
 pub use compose::{Chart, ChartKind, ChartSize};
+pub use context::{
+    BEYOND_NOTE as LANES_BEYOND_NOTE, BEYOND_TEXT as LANES_BEYOND_TEXT, MAX_SHARES as LANES_SHARES,
+    NAMES as LANE_NAMES, NODE as LANES_NODE, PENDING_TEXT as LANES_PENDING_TEXT,
+    PICKER_NAME as LANES_PICKER_NAME, TITLE as LANES_TITLE, node as lanes_node, percents,
+    session_zoom, share_node as lanes_share_node,
+};
 pub use defaults::DEFAULT_CHARTS;
 pub use legend::{
     LegendAction, LegendRow, RowValues, at_cursor, gap_label, in_sentence, row_values, summary,
@@ -149,10 +156,11 @@ pub struct HistoryState {
     defaults_provisional: bool,
     /// The option of the View row chosen in this session or recognised from the charts (`views`); `None`: custom.
     chosen_view: Option<usize>,
-    /// The series of the charts when the view was chosen or recognised: the view holds while they are unchanged.
-    view_snapshot: Vec<Vec<SeriesId>>,
+    /// The kinds and series of the charts when the view was chosen or recognised: the view holds while they are
+    /// unchanged.
+    view_snapshot: views::Layout,
     /// The list of charts last examined for a view, so that a custom layout is examined once.
-    view_checked: Option<Vec<Vec<SeriesId>>>,
+    view_checked: Option<views::Layout>,
     /// The limiter shares in words of the first view, from the Timeline (`limiters`, H2-18).
     limiters: limiters::Limiters,
     /// The estimated wall power chart's query, answer and plot data (DEC-144, DEC-214).
@@ -161,6 +169,8 @@ pub struct HistoryState {
     /// follow live data, the range both pages show (`HistoryState::fixed`); while following, the range both pages ask
     /// the Timeline for (`HistoryState::timeline_range`).
     pinned: Option<range::Pinned>,
+    /// The lanes item's lanes, built once per answer (item 298).
+    context: context::LanesView,
 }
 
 impl Default for HistoryState {
@@ -200,6 +210,7 @@ impl Default for HistoryState {
             limiters: limiters::Limiters::default(),
             power: power::PowerView::default(),
             pinned: None,
+            context: context::LanesView::default(),
         }
     }
 }
@@ -284,7 +295,7 @@ impl HistoryState {
         // One source per quantity (UIR-21): the one Now shows; and the limits of PPT, TDC, EDC and Tctl (UIR-22).
         self.charts.extend(views::charts(model, 0));
         self.chosen_view = Some(0);
-        self.view_snapshot = self.charts.iter().map(|c| c.series.clone()).collect();
+        self.view_snapshot = self.chart_series();
         self.view_checked = None;
         self.dirty = true;
         self.defaults_provisional = !judged(model);
@@ -301,12 +312,7 @@ impl HistoryState {
             return;
         }
         let charts = views::charts(model, 0);
-        if charts.is_empty()
-            || charts
-                .iter()
-                .map(|c| &c.series)
-                .eq(self.charts.iter().map(|c| &c.series))
-        {
+        if charts.is_empty() || views::layout_of(&charts) == self.chart_series() {
             return;
         }
         self.charts = charts;
@@ -315,9 +321,9 @@ impl HistoryState {
         self.dirty = true;
     }
 
-    /// The series of the charts, in page order.
-    fn chart_series(&self) -> Vec<Vec<SeriesId>> {
-        self.charts.iter().map(|c| c.series.clone()).collect()
+    /// The kinds and series of the charts, in page order.
+    fn chart_series(&self) -> views::Layout {
+        views::layout_of(&self.charts)
     }
 
     /// Shows `charts` instead of the default charts (UIR-37: the shell resolves the charts stored by series key
@@ -348,6 +354,7 @@ fn judged(model: &Model) -> bool {
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     app.history.set_defaults(&app.model);
     app.history.settle_defaults(&app.model);
+    app.history.settle_lanes(&app.model, judged(&app.model));
     power::settle(app);
     ui.heading("Measurements");
     // Without a chart the range has nothing to act on (LUI-15): the bar is shown disabled, with the reason.
@@ -439,6 +446,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 .flat_map(|c| c.series.iter().copied())
                 .collect();
             crate::ui::off::history_lines(ui, &app.model, &charted);
+            limiters::request(app);
             limiters::show(ui, app, (from, to));
             ui.add_space(4.0);
             // Item 293: one time column for every chart, from the value marks of all of them, in view or not; the charts'
@@ -454,9 +462,41 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             let moved =
                 ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_pressed());
             let mut pointer = Pointer::start(&app.history, moved);
+            // Item 298 (SD6): the pointer on the lanes moves the cursor, drawn by every chart; a click holds a second.
+            let mut hold = None;
             let count = app.history.charts.len();
             for (i, spec) in app.history.charts.clone().iter().enumerate() {
                 ui.add_space(6.0);
+                if spec.is_lanes() {
+                    if let Some(a) = context::header(ui, (i, count), spec) {
+                        header = Some((i, a));
+                    }
+                    let page = context::PageView {
+                        range: (from, to),
+                        cursor: pointer.cursor,
+                        column,
+                        follow: app.history.follow,
+                        now,
+                    };
+                    let part = (
+                        crate::ui::guard::Part::HistoryLanes,
+                        context::TITLE,
+                        context::REST,
+                    );
+                    let out = app.draw_part(ui, part, |ui, app| {
+                        context::body(ui, app, spec.collapsed, &page)
+                    });
+                    if let Some(out) = out {
+                        pointer.lanes(out.hover);
+                        hold = hold.or(out.hold);
+                        change = change.or(out.view);
+                    }
+                    continue;
+                }
+                let number = compose::number(&app.history.charts, i);
+                // Item 298: a chart's plot, kept lines and legend are named by its number among the charts, not by its
+                // place in the list, so that adding, moving or removing the lanes item leaves every chart's state.
+                let plot = number.saturating_sub(1);
                 // DEC-214: the estimated wall power chart on the page's time axis, with its own legend and notes.
                 if spec.is_power() {
                     let page = power::PageView {
@@ -467,7 +507,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                         gaps: &page_gaps,
                         column,
                     };
-                    let out = power::chart(ui, app, (i, count), spec, &page);
+                    let out = power::chart(ui, app, (i, count, number), spec, &page);
                     if let Some(a) = out.header {
                         header = Some((i, a));
                     }
@@ -489,7 +529,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                     (None, Some(c)) => c.title(),
                     _ => spec.title(&infos),
                 };
-                if let Some(a) = compose::header(ui, i, count, spec, &title, cpu.is_some()) {
+                if let Some(a) =
+                    compose::header(ui, (i, count, number), spec, &title, cpu.is_some())
+                {
                     header = Some((i, a));
                 }
                 if spec.collapsed {
@@ -548,7 +590,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                             cpu::CpuChart::legend_rows,
                         );
                         let view = chart::ChartView {
-                            index: i,
+                            index: plot,
                             title: &title,
                             height: spec.size.height(),
                             infos: &infos,
@@ -594,7 +636,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                                     .vertical(|ui| {
                                         clicked = legend::table(
                                             ui,
-                                            i,
+                                            plot,
                                             &rows,
                                             data,
                                             out.hover.or(pointer.cursor),
@@ -614,14 +656,14 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                             out = draw(ui);
                             // BC-305: on a narrow page the table drops its min and mean columns, measured as
                             // Now's tables.
-                            let form = legend::form(i);
+                            let form = legend::form(plot);
                             let compact = !form.fits(ui);
                             let basis = ui.available_width();
                             let taken = ui
                                 .scope(|ui| {
                                     clicked = legend::table(
                                         ui,
-                                        i,
+                                        plot,
                                         &rows,
                                         data,
                                         out.hover.or(pointer.cursor),
@@ -665,13 +707,18 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             // its values in the legend tables, as long as the page range holds it. Before, the readout kept the
             // second while the line went and "At cursor" read "-". A placed cursor goes once the pointer, moved or
             // pressed, is on a chart (SD10).
+            // Item 298 (SD6): the pointer on the lanes moves the cursor, which every chart draws, without changing the
+            // held second; a click on a lane holds its second.
             if pointer.hovered {
                 app.history.cursor_held = pointer.cursor;
                 app.history.cursor_placed = false;
             }
+            if hold.is_some() {
+                app.history.cursor_held = hold;
+            }
             let held = app.history.cursor_held.filter(|t| *t >= from && *t <= to);
-            app.history.cursor_pinned = !pointer.hovered && held.is_some();
-            app.history.cursor_x = if pointer.hovered {
+            app.history.cursor_pinned = !pointer.hovered && (pointer.on_lanes || held.is_some());
+            app.history.cursor_x = if pointer.hovered || pointer.on_lanes {
                 pointer.cursor
             } else {
                 held
@@ -708,17 +755,19 @@ fn chart_width(available: f32) -> f32 {
 }
 
 /// The page's cursor while the items of the page are drawn (UIR-14, LD-11, SD10): the cursor the items draw and the
-/// legend tables read, and whether a cursor placed from Bottlenecks holds. Every item that reports the time under the
+/// legend tables read, and whether a cursor placed from Bottlenecks holds. Every chart that reports the time under the
 /// pointer gives it to [`Pointer::hover`], which takes none while the placed cursor holds (BC-2968), so that the rule
-/// is the page's, not each item's (E3 of the review of item 297: an item that set the cursor from its own hover, as
-/// the context lanes of item 298 did, replaced a placed cursor under a resting pointer). The items still draw no
-/// crosshair, hover label or tooltip while it holds (`ChartView::held`, `power::PageView::held`).
+/// is the page's, not each item's (E3 of the review of item 297). The charts still draw no crosshair, hover label or
+/// tooltip while it holds (`ChartView::held`, `power::PageView::held`). The lanes item (item 298, SD6) gives its hover
+/// to [`Pointer::lanes`]: the cursor moves with it on every chart, but the second the readout holds does not.
 #[derive(Debug, Clone, Copy)]
 struct Pointer {
     /// The time under the pointer on an item, else the page's cursor (`HistoryState::cursor_x`).
     cursor: Option<Timestamp>,
-    /// An item took the time under the pointer in this frame.
+    /// A chart took the time under the pointer in this frame.
     hovered: bool,
+    /// The lanes item took the time under the pointer in this frame (item 298, SD6).
+    on_lanes: bool,
     /// A cursor placed from Bottlenecks holds: the pointer has neither moved nor pressed in this frame.
     placed: bool,
 }
@@ -730,6 +779,7 @@ impl Pointer {
         Pointer {
             cursor: h.cursor_x,
             hovered: false,
+            on_lanes: false,
             placed: h.cursor_placed && !moved,
         }
     }
@@ -742,14 +792,24 @@ impl Pointer {
         }
     }
 
-    /// Whether the items draw the cursor of `h` where the pointer is not (LD-11): it stays while no item has the
-    /// pointer.
+    /// Takes `hover`, the time the lanes item reports under the pointer (item 298, SD6), as the cursor every chart
+    /// draws, without making it the second the readout holds.
+    fn lanes(&mut self, hover: Option<Timestamp>) {
+        if let Some(t) = hover {
+            self.cursor = Some(t);
+            self.on_lanes = true;
+        }
+    }
+
+    /// Whether the items draw the cursor of `h` where the pointer is not (LD-11): it stays while no chart has the
+    /// pointer, and follows the pointer on the lanes item (item 298).
     fn pinned(&self, h: &HistoryState) -> bool {
-        h.cursor_pinned && !self.hovered
+        (h.cursor_pinned || self.on_lanes) && !self.hovered
     }
 }
 
-/// The empty state of a page without a chart (LUI-15): what to do, and what the default charts are.
+/// The empty state of a page without a chart (LUI-15): what to do, and what the default charts are, under the
+/// Bottlenecks lanes (item 298).
 pub fn no_chart_text() -> String {
     let titles: Vec<String> = DEFAULT_CHARTS
         .iter()
@@ -772,8 +832,9 @@ pub fn no_chart_text() -> String {
         })
         .collect();
     format!(
-        "No chart: choose \"Add series\", or restore the default charts ({})",
-        titles.join(", ")
+        "No chart: choose \"Add series\", or restore the default charts ({}) under the {}",
+        titles.join(", "),
+        context::TITLE
     )
 }
 
@@ -876,6 +937,22 @@ mod tests {
         app.request_id() - before - 1
     }
 
+    /// The number of charts of series, each queried once per round (item 298: the Overview starts with the lanes
+    /// item, which asks the Timeline instead).
+    fn series_charts(state: &HistoryState) -> u64 {
+        state.charts.iter().filter(|c| c.of_series()).count() as u64
+    }
+
+    /// The series of the first chart of series.
+    fn first_chart(state: &HistoryState) -> Vec<SeriesId> {
+        state
+            .charts
+            .iter()
+            .find(|c| c.of_series())
+            .map(|c| c.series.clone())
+            .expect("a chart of series")
+    }
+
     /// UIR-27 (UIR-D20): the 15-minute preset follows live data and queries again every 15 s on the clock (span /
     /// 60), one query per chart, with a range moved to the clock; the 1-hour preset every 60 s. These periodic
     /// queries do not mark the range line as updating.
@@ -883,7 +960,7 @@ mod tests {
     fn follow_live_queries_again_every_sixtieth_of_the_span() {
         let (mut app, clock) = app_and_clock(fixture());
         app.history.set_defaults(&app.model);
-        let charts = app.history.charts.len() as u64;
+        let charts = series_charts(&app.history);
         assert_eq!(queries(&mut app), charts);
         app.poll();
         assert!(app.history.follows());
@@ -1293,7 +1370,7 @@ mod tests {
                 p.time(to)
             )
         );
-        let chart = h.state().history.charts[0].series.clone();
+        let chart = first_chart(&h.state().history);
         let Some(Ok(data)) = h.state().history.answer(&chart) else {
             panic!("no answer");
         };
@@ -1342,7 +1419,7 @@ mod tests {
     fn wheel_steps_query_once_after_they_settle() {
         let mut app = app(fixture());
         app.history.set_defaults(&app.model);
-        let charts = app.history.charts.len();
+        let charts = series_charts(&app.history);
         query::request(&mut app, 1088);
         app.poll();
         let end = app.model.latest_tick.expect("frames");
@@ -1369,13 +1446,9 @@ mod tests {
         assert_eq!(app.history.settle(10.45), None);
         let before = app.request_id();
         query::request(&mut app, 1088);
-        assert_eq!(
-            app.request_id() - before,
-            charts as u64 + 1,
-            "one query per chart"
-        );
+        assert_eq!(app.request_id() - before, charts + 1, "one query per chart");
         app.poll();
-        let Some(Ok(data)) = app.history.answer(&app.history.charts[0].series) else {
+        let Some(Ok(data)) = app.history.answer(&first_chart(&app.history)) else {
             panic!("no answer");
         };
         assert_eq!((data.from, data.to), (at(400), at(100)));
@@ -1642,7 +1715,7 @@ mod tests {
             .with_pixels_per_point(1.0)
             .build_ui_state(|ui, app: &mut App| app.ui(ui), app);
         h.run();
-        let chart = h.state().history.charts[0].series.clone();
+        let chart = first_chart(&h.state().history);
         let Some(Ok(data)) = h.state().history.answer(&chart) else {
             panic!("no answer");
         };

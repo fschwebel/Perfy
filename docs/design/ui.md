@@ -564,9 +564,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   below). Before, the page stacked the range line, the notes, the limiter shares (a heading, up to ten lines and a
   note), the navigator with its gap lane and gap line, and the cursor's row: the first chart started at 31 % to 48 %
   of a 1 158-point high page (E3 of the 2026-11-16 review note). At 1 158 points high and text size 100 %, the first
-  chart's plot now starts at most 265, 327 and 358 points from the window's top on pages 2 213, 1 350 and 1 090 points
-  wide (286, 348 and 379 on "What limited my machine?"), against 336, 336 and 398 (470, 470 and 532) with item 295's
-  layout. Tests: `ui_history_chart` `the_status_line_keeps_its_shape_across_data_sets_in_both_themes`
+  time element (the first chart's plot; on the Overview, the Bottlenecks lanes item's plot, item 298) now starts at
+  most 265, 327 and 358 points from the window's top on pages 2 213, 1 350 and 1 090 points wide (286, 348 and 379 on
+  "What limited my machine?"), against 336, 336 and 398 (470, 470 and 532) with item 295's layout. Tests:
+  `ui_history_chart` `the_status_line_keeps_its_shape_across_data_sets_in_both_themes`
   (`tests/common/shape.rs`, a sleep and a cursor), `ui_history_views`
   `the_first_chart_starts_under_one_status_line_on_wide_and_narrow_pages`; `readout::tests`.
 - A charted source that is off (DEC-166, `ui::off::history_lines`): one weak line for the page, under the status
@@ -590,17 +591,20 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   Now's "Not connected:" line already says the device is gone and drops the mark: "Not connected: AMD Radeon 780M
   Graphics" (the name as Now heads a GPU), else "Not connected: AMD GPU 1002:13C0". Limiter names of an earlier time
   (Timeline, Advice, Compare, reports) and the Explain trace name a gone GPU by its last-known name too.
-- Views (D10, DEC-134, `pages/history/views.rs`): a "View" row above the charts with Overview (the default charts) and six
-  views, each named by the question it answers: What limited my machine? (the saturation scores, from 0 to 1 as on
-  Bottlenecks, D3: values with two decimals and no percent sign, the axis from 0 to 1 and 5 % of room above it, so
-  that a score of exactly 1.00 is not drawn on the plot's frame, item 291, BC-261), Is it running hot?
+- Views (D10, DEC-134, `pages/history/views.rs`): a "View" row above the charts with Overview (the Bottlenecks lanes
+  item, then the default charts; item 298) and six views, each named by the question it answers: What limited my
+  machine? (the saturation scores, from 0 to 1 as on Bottlenecks, D3: values with two decimals and no percent sign,
+  the axis from 0 to 1 and 5 % of room above it, so that a score of exactly 1.00 is not drawn on the plot's frame,
+  item 291, BC-261), Is it running hot?
   (every temperature), Is the cooling keeping up? (coolant, pump and fans; heat load), Is the CPU held back by its
   limits? (PPT, TDC and EDC with their limits; clock and load), Is memory running out? (memory, commit and its limit,
   hard page-ins; standby and compressed) and Do my games run smoothly? (frame rate and 99th percentile; frame build
   time; GPU load and VRAM). A view uses stored metrics only, at most two units per chart, and leaves out a chart without
   series. Choosing a view replaces the charts; an edit leaves no option chosen ("Custom charts"); the view is derived
-  from the charts, which are stored by series key, so a stored layout that equals a view shows it as chosen. The
-  estimated wall power chart belongs to no view: a layout with it reads "Custom charts" (DEC-214). "Add series"
+  from the charts, which are stored by series key, so a stored layout that equals a view shows it as chosen; a layout
+  is compared by the kind and the series of each item, so that the lanes item and the power chart, which have no
+  series, are told apart. The estimated wall power chart belongs to no view: a layout with it reads "Custom charts"
+  (DEC-214). "Add series"
   ends the row (item 296; it was a line of its own): the options wrap in the room left of it, and it stands
   after them on their first row. On "What limited my machine?" the limiter shares of the range shown, from the
   Timeline's runs (H2-18, `pages/history/limiters.rs`), are one line, "Measurements limiter shares" (item 296; before,
@@ -618,6 +622,77 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `add_series_ends_the_view_row_in_both_themes`; `ui_timeline`
   `what_limited_this_and_the_shares_keep_to_the_last_31_days_of_a_longer_range_in_both_themes` (a custom range of 40
   days); `limiters::tests`.
+- Bottlenecks lanes (item 298 CONTEXT-LANES, DEC-214 step 9, SD6 to SD9, UIR-46, `pages/history/context.rs`): the
+  Workload, Limited by and Not recorded lanes of Bottlenecks (as it draws them with Details off, without shading by
+  confidence) as an item of the chart list (`compose::ChartKind::Lanes`) that is no chart: no number (the first chart
+  under it is chart 1), no size, "+ Series", rename, duplicate or sources item; one per page. It is first in the
+  Overview; it is added from the series picker's first section, "Bottlenecks" (the entry "Workload, Limited by and
+  Not recorded lanes", node "Bottlenecks: Workload, Limited by and Not recorded lanes", at the top of the page
+  whatever the target; checked and greyed, ", on the page", while the page has it). Its header: the title
+  "Bottlenecks lanes", "Lanes menu" ("Collapse lanes" or "Expand lanes", "Move lanes up", "Move lanes down") and
+  "Remove lanes"; collapsed, the title and the cursor row ("At 13:41:07: Gaming · Limited by: GPU, high confidence (86
+  %)", "Last ..." without a cursor; node "Measurements Bottlenecks lanes: cursor row").
+  - Storage: in its place in the `[history]` list of `ui.toml`, as a chart of the one reserved key "timeline.lanes
+    window timeline" (`prefs::SeriesRef::context_lanes`), which no series has, so an earlier version drops it without
+    a note. The list is written with `layout = 2` (`prefs::LAYOUT_LANES`); a list stored without it (by an earlier
+    version) that equals that version's Overview, the Overview without the lanes item, gets the item once at its top
+    (`HistoryState::offer_lanes`, compared once `Model::not_collected` can judge, LE-11); any other list stays as it
+    is, and so does a list from which the item was removed.
+  - Data: the Timeline runs of the page range (per second up to 6 h, per minute beyond, at most 31 days), asked
+    while the page has the item, whatever the view, and read through one accessor, `HistoryState::timeline_runs`
+    (the range the answer covers and the answer). The lanes are built once per answer, theme and inventory and kept
+    (the answer is fingerprinted at each frame, not cloned); a run's segment keeps its whole point columns, and a
+    column where shorter runs meet takes the fill that covers most of it, or none when the time without a run covers
+    more, so a lane draws at most one rectangle per point (`context::by_column`: columns from the epoch, kept while the
+    answer and the column width stay; 4 096 runs of 5 s at 6 h were 4 096 rectangles per lane, each widened to a
+    point, 2.8 ms of a 7-ms frame). Without an answer the item's place reads "Loading", "Waiting for the Perfy
+    service" or "Not available: <cause>" (node "Measurements Bottlenecks lanes: state").
+  - Time column (SD7): the lanes' plot starts and ends where every chart's plot does (`TimeColumn::plot_x`), and the
+    lane names stand whole in the left gutter (below). The plot is one node, "Measurements Bottlenecks lanes", valued
+    by the second under the cursor ("13:41:07: Gaming · Limited by: CPU (all cores), high confidence (80 %)").
+  - Colours and legend (SD8): the Limited by lane keeps the resource families' hues of Bottlenecks (DEC-130) and the
+    Workload lane names the workloads in its runs; the charts keep their positional colours (UIR-29). The legend
+    stands beside the lanes in the legend column above 1 500 points, as the charts' tables do, and under them
+    otherwise: "Limited by, over 7 min 40 s of activity in the range shown:" ("... in the last 31 days of the range:"
+    past 31 days; node "Measurements Bottlenecks lanes: shares"), then one row per limiter or state, the largest
+    first: its swatch in the lane's colour (node "Legend: Memory"), its name and its whole percentage in a cell of
+    fixed width (node "Measurements Bottlenecks lanes share: Memory"). Every share is listed while there are at most
+    six, else the five largest and "Other (n)"; the percentages add up to 100, the largest remainders taking the
+    points the rounding down left (BC-135, `context::percents`); each run counts for its part inside the range shown,
+    idle seconds are left out, and a last row "Idle (not counted)" shows their swatch. Without a counted second:
+    "Limited by: no limited or unconstrained second in the range shown". "The service left out N runs of the range:
+    they are not drawn or counted." when the answer left some out.
+  - Pointer (SD6): the pointer on a lane moves the page's one cursor, which the lanes, every chart (its line and its
+    node, "cursor 13:41:07") and the status line show; when it leaves without a click, the cursor returns to the
+    second held. A click on a lane holds the second under it for "What limited this?"; a click on a workload session
+    in the Workload lane zooms the page to the session with a tenth of its length either side, not after the clock
+    (`context::session_zoom`); Enter or Space on the focused lanes holds the cursor's second. The charts and the heat
+    strip keep their clicks. The hover text gives the run under the pointer field by field, or the time not
+    recorded, and what a click does there.
+  - Range (SD9): past 31 days the lanes cover the last 31 days of the range, the most the Timeline answers: the
+    earlier part is hatched, its hover text says why, and a note under the lanes reads "The lanes cover the last 31
+    days of the range, the most the service answers; the earlier part is hatched." (node "Measurements Bottlenecks
+    lanes: note"). While the page follows live data, or while the answer is for another range, the part of the range
+    it does not cover yet is drawn faint ("Waiting for the service's answer" on hover).
+  - Faults: the item's body is drawn inside a fault boundary of its own (`App::draw_part`, `guard::Part::HistoryLanes`;
+    faults kept by page and part, `guard::Boundary`, with the back-off of a page): a panic shows "Bottlenecks lanes
+    could not be drawn. The charts keep working." with "Try again now" in its place (node "Part failure notice") and
+    every chart keeps drawing; the header stands outside the boundary, so the item can still be removed. The fault
+    tests read `App::faults_on`, a page's own fault and those of its parts (BC-2970).
+  - Charts are named by their number among the charts, not by their place in the list: their plots, kept lines and
+    legend tables keep their state when the lanes item is added, moved or removed.
+  - Frame time (DEC-214 step 10, `ui_history_lanes` `slow_the_overview_at_6_h_with_the_lanes_fits_the_frame_budget`,
+    release build): the Overview at 6 h over 1 s data with 4 096 runs of 5 s in the lanes, in the window of the
+    review's captures (3 840 x 2 054 pixels at 150 %), the harnesses stepped in turn on a PC running three other
+    builds: 3.96 to 4.46 ms per frame at least and 5.68 to 6.06 ms median with the lanes (4.25 to 4.61 and 5.96 to
+    6.32 ms with the pointer on them), 3.59 to 4.15 and 5.25 to 5.70 ms without them; on the whole page, the lanes add
+    0.5 to 0.6 ms (shortest frames). The default charts alone are at the 4 ms budget. A range change sends one
+    QuerySeries per chart of series (7 on the fixture's Overview), one QuerySeriesMeans for the page's gaps and one
+    Timeline: 9 requests.
+  Tests: `ui_history_lanes` (both themes; 640, 1 280 and 2 400 points; the legend's shape as its shares change,
+  BC-600; the faults, hostile answers, storage and migration, the picker, the query count), `history::context::tests`,
+  `history::column::tests`
+  `the_names_widen_the_gutter_within_its_bound`, `guard::tests::a_part_of_a_page_fails_alone`.
 - Estimated wall power (whole PC) (DEC-144, DEC-214 SD2, `pages/history/power.rs`, [sensors.md](sensors.md) §17): a
   chart kind of the chart list (`compose::ChartKind::Power`), not a catalogue series. It is added from the series
   picker's "Power and battery" section, whose first entry it is ("Estimated wall power (W)" under "Whole PC", node
@@ -794,7 +869,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   small chart per core instead (4 per row, 60 points high, 0-100 %, both SMT siblings, linked time axis and cursor;
   nodes "Measurements <title> core <n> chart"); the legend table stays. The estimated wall power chart (DEC-214) has
   the size, "Remove chart n" and a menu with the collapse and the moves only: no "+ Series", rename, duplicate or
-  sources item.
+  sources item. The Bottlenecks lanes item has a header of its own (above); the charts are numbered without it.
 - Two units (UIR-30, UIR-D14): a chart takes at most two units; the second unit's series are dashed and mapped onto
   the left axis, both axes take 4 intervals of a 1-2-2.5-5 step (temperatures on multiples of 5 °C, ratios 0-100 %,
   saturation scores 0-1) so they share their grid lines, and the right axis reads the marks in the second unit, with
@@ -851,7 +926,13 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   an axis only in the visible area: at 7 days the column was at 287.5 pt at the top of the page and 310.7 pt further
   down (E2). The heat strip follows its chart; the per-core small charts, without a value axis, are exempt; the
   estimated wall power chart is a plot of the column like the others, its marks measured from the plot it draws
-  (`power::plot_view`); other time elements of the page take the same column (`TimeColumn::plot_x`). Tests:
+  (`power::plot_view`); other time elements of the page take the same column (`TimeColumn::plot_x`). SD7 (item 298):
+  the left gutter also holds the names of the lanes item's lanes and the heat strip's row labels ("CCD 0 (V-Cache)",
+  "cores 0–7"), in their 12-point font with a 6-point gap, so that it is the widest of the value marks, the lane
+  names and the row labels, at most 200 points; a longer name or label is elided with "…" and whole on hover.
+  Before, the strip's labels were painted past a gutter of the value marks' width and cut under the plot ("CCD 0
+  (V-C" in 64 points). Tests: `ui_history_lanes`
+  `the_gutter_holds_the_lane_names_and_the_strip_labels_whole_in_both_themes`,
   `ui_history_column` `the_time_column_stays_when_the_page_scrolls_in_both_themes` (640, 1 090 and 2 213 points),
   `the_power_chart_stands_in_the_time_column_in_both_themes`,
   `absurd_values_keep_a_finite_bounded_column_in_both_themes`,
@@ -872,9 +953,11 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   "aggregate" and "all N" for a metric on
   4 or more logical processors or cores, series without data in the page range greyed (", no data in range", from
   one-column queries of 64 series each), a target ("New chart" or "Add to <title> (chart n)"; never the estimated
-  wall power chart) and "Add n series". "Power and battery" starts with the estimated wall power chart's entry
-  (DEC-214), listed while the catalogue is known, which "Add n series" adds as a chart of its own after the others,
-  whatever the target, and counts as one; a selection that would pass the page's 10 charts is refused with the reason.
+  wall power chart or the lanes item) and "Add n series". "Power and battery" starts with the estimated wall power
+  chart's entry (DEC-214), listed while the catalogue is known, which "Add n series" adds as a chart of its own after
+  the others, whatever the target, and counts as one; the list starts with a "Bottlenecks" section holding the lanes
+  item's entry (item 298), added at the top of the page and counted as one; a selection that would pass the page's
+  10 items is refused with the reason.
 - A chart none of whose series has a sample in the range counts one "no data" gap over the whole range and draws a
   0-based axis (BC-481, LA-02).
 

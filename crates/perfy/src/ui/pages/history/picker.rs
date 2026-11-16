@@ -16,8 +16,10 @@
 //! - DEC-214: "Power and battery" starts with the estimated wall power of the whole PC, an entry that is no
 //!   catalogue series: checked, it is added as a chart of its own after the charts, whatever the target; while the
 //!   page has that chart, the entry is checked and greyed.
+//! - Item 298: the list starts with a "Bottlenecks" section holding the lanes item's entry, added at the top of the
+//!   page whatever the target, and checked and greyed while the page has it, as the power chart's.
 
-use super::{Chart, HistoryState, MAX_CHARTS, power};
+use super::{Chart, HistoryState, MAX_CHARTS, context, power};
 use crate::ui::app::App;
 use crate::ui::cpu_view::{self, CpuEntity};
 use crate::ui::format::display_scale;
@@ -61,6 +63,8 @@ pub(super) struct Picker {
     pub checked: Vec<SeriesId>,
     /// The estimated wall power chart is checked (DEC-214).
     pub power: bool,
+    /// The lanes item is checked (item 298).
+    pub lanes: bool,
     /// Why the latest "Add" was refused.
     pub note: Option<String>,
     presence: Presence,
@@ -372,7 +376,8 @@ fn target_text(state: &HistoryState, model: &Model, t: Option<usize>) -> String 
                 .iter()
                 .filter_map(|id| model.series.get(id))
                 .collect();
-            format!("Add to {} (chart {})", chart.title(&infos), i + 1)
+            let n = super::compose::number(&state.charts, i);
+            format!("Add to {} (chart {n})", chart.title(&infos))
         }
         None => "New chart".to_owned(),
     }
@@ -387,11 +392,11 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
     let mut add = false;
     let model = &app.model;
     let state = &mut app.history;
-    // The estimated wall power chart takes no series: it is no target (DEC-214).
+    // The estimated wall power chart and the lanes item take no series: they are no target (DEC-214, item 298).
     if state
         .picker
         .target
-        .is_some_and(|t| state.charts.get(t).is_none_or(Chart::is_power))
+        .is_some_and(|t| state.charts.get(t).is_none_or(|c| !c.of_series()))
     {
         state.picker.target = None;
     }
@@ -399,6 +404,10 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
     // The entry is checked only for a page without the chart, and listed only once the catalogue is known.
     if power_shown || model.series.is_empty() {
         state.picker.power = false;
+    }
+    let lanes_shown = state.charts.iter().any(Chart::is_lanes);
+    if lanes_shown || model.series.is_empty() {
+        state.picker.lanes = false;
     }
     // 284: a dialog, closed by its X; no collapse toggle (a collapsed picker left a bare title bar over the charts).
     egui::Window::new("Add series")
@@ -431,7 +440,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
                             .charts
                             .iter()
                             .enumerate()
-                            .filter(|(_, c)| !c.is_power())
+                            .filter(|(_, c)| c.of_series())
                         {
                             let text = target_text(state, model, Some(i));
                             ui.selectable_value(&mut target, Some(i), text);
@@ -449,6 +458,14 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
                 .show(ui, |ui| {
                     let query = state.picker.search.clone();
                     let mut any = false;
+                    // Item 298: the lanes item, first.
+                    if !model.series.is_empty() && matches(&query, context::PICKER_WORDS) {
+                        any = true;
+                        ui.label(RichText::new(context::PICKER_SECTION).strong());
+                        ui.indent(("history-picker", "lanes"), |ui| {
+                            lanes_row(ui, &mut state.picker, lanes_shown);
+                        });
+                    }
                     for domain in Domain::ALL {
                         let groups = rows(model, domain, &query);
                         // DEC-214: the estimated wall power chart, first in "Power and battery".
@@ -485,7 +502,9 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
                     }
                 });
             ui.horizontal(|ui| {
-                let n = state.picker.checked.len() + usize::from(state.picker.power);
+                let n = state.picker.checked.len()
+                    + usize::from(state.picker.power)
+                    + usize::from(state.picker.lanes);
                 let text = if n == 1 {
                     "Add 1 series".to_owned()
                 } else {
@@ -495,6 +514,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
                 if ui.add_enabled(n > 0, egui::Button::new("Clear")).clicked() {
                     state.picker.checked.clear();
                     state.picker.power = false;
+                    state.picker.lanes = false;
                 }
             });
             if let Some(note) = &state.picker.note {
@@ -504,9 +524,13 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
     if add {
         let ids = app.history.picker.checked.clone();
         let h = &mut app.history;
-        // DEC-214: the estimated wall power is a chart of its own, after the charts, whatever the target.
+        // DEC-214: the estimated wall power is a chart of its own, after the charts, whatever the target; item 298:
+        // the lanes item goes to the top of the page.
         let wall = h.picker.power && !h.charts.iter().any(Chart::is_power);
-        let new = usize::from(wall) + usize::from(h.picker.target.is_none() && !ids.is_empty());
+        let lanes = h.picker.lanes && !h.charts.iter().any(Chart::is_lanes);
+        let new = usize::from(wall)
+            + usize::from(lanes)
+            + usize::from(h.picker.target.is_none() && !ids.is_empty());
         let result = if h.charts.len() + new > MAX_CHARTS {
             Err(format!("The page takes at most {MAX_CHARTS} charts"))
         } else {
@@ -515,12 +539,15 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
                 Some(i) => h.add_series(i, &ids, &app.model),
                 None => h.new_chart(&ids, &app.model),
             };
-            series.and_then(|()| if wall { h.add_power_chart() } else { Ok(()) })
+            series
+                .and_then(|()| if wall { h.add_power_chart() } else { Ok(()) })
+                .and_then(|()| if lanes { h.add_lanes() } else { Ok(()) })
         };
         match result {
             Ok(()) => {
                 h.picker.checked.clear();
                 h.picker.power = false;
+                h.picker.lanes = false;
                 h.picker.note = None;
                 open = false;
             }
@@ -558,6 +585,40 @@ fn wall_row(ui: &mut egui::Ui, picker: &mut Picker, shown: bool) {
     r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, !shown, on, &name));
     if r.clicked() && !shown {
         picker.power = !picker.power;
+    }
+}
+
+/// The entry of the lanes item (item 298): a check box showing [`context::PICKER_TEXT`], named
+/// [`context::PICKER_NAME`], whose hover text says what the lanes are; checked and greyed, its name ending with ", on
+/// the page", while the page shows them (`shown`).
+fn lanes_row(ui: &mut egui::Ui, picker: &mut Picker, shown: bool) {
+    let hover = format!(
+        "{}: the workload, the dominant limiter and the time not recorded, from Bottlenecks, over the page range. \
+         Added at the top of the page.",
+        context::TITLE
+    );
+    let (text, name) = if shown {
+        (
+            format!("{} \u{2014} on the page", context::PICKER_TEXT),
+            format!("{}, on the page", context::PICKER_NAME),
+        )
+    } else {
+        (
+            context::PICKER_TEXT.to_owned(),
+            context::PICKER_NAME.to_owned(),
+        )
+    };
+    let on = shown || picker.lanes;
+    let mut value = on;
+    let r = ui.add_enabled(!shown, egui::Checkbox::new(&mut value, text));
+    let r = if shown {
+        r.on_disabled_hover_text(hover)
+    } else {
+        r.on_hover_text(hover)
+    };
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, !shown, on, &name));
+    if r.clicked() && !shown {
+        picker.lanes = !picker.lanes;
     }
 }
 

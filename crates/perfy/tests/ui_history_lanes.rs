@@ -1,0 +1,1212 @@
+//! Item 298 CONTEXT-LANES (DEC-214 steps 9 and 10, SD6 to SD9, UIR-46; docs/design/ui.md §3.2): the Workload,
+//! Limited by and Not recorded lanes of Bottlenecks as an item of Measurements' chart list. First in the Overview,
+//! in the page's time column with the names in its gutter, its legend of limiter shares beside or under it, the page's
+//! one cursor moved by the pointer on it, a click holding a second or zooming to a session, the part of a range past
+//! 31 days hatched, its own fault boundary, added from the picker, moved, collapsed, removed and stored with the
+//! charts. Data: the committed trace and a Timeline answer over its last 15 minutes.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use common::*;
+use eframe::egui;
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use perfy::ui::app::{App, Page};
+use perfy::ui::guard::{PART_NOTICE, Part};
+use perfy::ui::pages::history::{
+    LANE_NAMES, LANES_BEYOND_NOTE, LANES_BEYOND_TEXT, LANES_NODE, LANES_PICKER_NAME, NO_CURSOR,
+    lanes_node, lanes_share_node, session_zoom,
+};
+use perfy::ui::prefs::PrefsStore;
+use perfy::ui::source::session::{Feed, InlineFeed};
+use perfy::ui::source::trace::TraceSource;
+use perfy::ui::source::{Command, Event};
+use perfy_model::time::Timestamp;
+use perfy_wire::timeline::{
+    LabelState, Name, SessionLine, TimelinePer, TimelineReply, TimelineRun,
+};
+use std::sync::{Arc, Mutex};
+
+/// The workload codes of the fixture (analytics.md section 4).
+const GAMING: u8 = 2;
+const COMPILING: u8 = 3;
+
+/// The whole second at or before the trace's last tick, in seconds since the epoch.
+fn end_s() -> i64 {
+    last_tick(&trace()).micros().div_euclid(1_000_000)
+}
+
+/// `s` seconds before the end of the trace (a whole second).
+fn at(s: i64) -> Timestamp {
+    Timestamp::from_secs(end_s() - s)
+}
+
+/// A run from `from` to `to` seconds before the end.
+fn run(
+    from: i64,
+    to: i64,
+    state: LabelState,
+    limiter: Option<&str>,
+    workload: Option<u8>,
+) -> TimelineRun {
+    TimelineRun {
+        from: at(from),
+        to: at(to),
+        seconds: u32::try_from(from - to).expect("in order"),
+        state,
+        limiter: limiter.map(|l| Name::cut(l).expect("a name")),
+        also_on: Vec::new(),
+        workload,
+        confidence: Some(0.8),
+        reason: None,
+        tags: Vec::new(),
+    }
+}
+
+/// A session of `workload` from `from` to `to` seconds before the end.
+fn session(from: i64, to: i64, workload: u8) -> SessionLine {
+    SessionLine {
+        start: at(from),
+        end: at(to),
+        workload,
+        seconds: u32::try_from(from - to).expect("in order"),
+        limiters: Vec::new(),
+        top: Vec::new(),
+        fps_p50: None,
+        fps_p1: None,
+    }
+}
+
+/// A Timeline answer over the last 15 minutes of the trace with `runs` and `sessions`.
+fn reply_of(runs: Vec<TimelineRun>, sessions: Vec<SessionLine>) -> TimelineReply {
+    TimelineReply {
+        from: at(900),
+        to: at(0),
+        per: TimelinePer::Second,
+        workload: None,
+        runs,
+        runs_left_out: 0,
+        episodes: Vec::new(),
+        episodes_left_out: 0,
+        sessions,
+        sessions_left_out: 0,
+        events: Vec::new(),
+        notes: Vec::new(),
+    }
+}
+
+/// Idle, then a Gaming session (CPU, GPU, not limited, capped) and a Compiling one (one thread, 20 s not recorded,
+/// memory): 460 s counted, memory 39 %, CPU (all cores) 17 %, GPU 13 %, capped 13 %, not limited 9 % and CPU (single
+/// thread) 9 % (the largest remainders take the points the rounding down left, BC-135).
+fn reply() -> TimelineReply {
+    use LabelState::{Capped, Idle, Limited, Unconstrained};
+    reply_of(
+        vec![
+            run(600, 480, Idle, None, None),
+            run(480, 400, Limited, Some("CPU_ALL"), Some(GAMING)),
+            run(400, 340, Limited, Some("GPU"), Some(GAMING)),
+            run(340, 300, Unconstrained, None, Some(GAMING)),
+            run(300, 240, Capped, None, Some(GAMING)),
+            run(240, 200, Limited, Some("CPU_1T"), Some(COMPILING)),
+            run(180, 0, Limited, Some("MEM"), Some(COMPILING)),
+        ],
+        vec![session(480, 240, GAMING), session(240, 0, COMPILING)],
+    )
+}
+
+/// Measurements over the fixture and `reply`, in a tall window.
+fn page(reply: TimelineReply, look: Look) -> Harness<'static, App> {
+    let mut h = source_harness(fixture_source().with_timeline(reply), look);
+    open(&mut h, "Measurements");
+    tall(&mut h);
+    h
+}
+
+/// Replaces the text of the field `name` with `text`.
+fn retype(h: &mut Harness<'static, App>, name: &str, text: &str) {
+    let role = egui::accesskit::Role::TextInput;
+    h.get_by_role_and_label(role, name).click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.get_by_role_and_label(role, name).type_text(text);
+    h.run();
+}
+
+/// Shows the custom range of whole local minutes that ends at the minute holding the trace's end and lasts `len`
+/// seconds (a whole number of minutes), as a user types it; returns the range shown.
+fn show_custom(h: &mut Harness<'static, App>, len: i64) -> (Timestamp, Timestamp) {
+    use perfy::ui::pages::history::{custom_text, parse_custom};
+    let to = parse_custom(&zone(), &custom_text(&zone(), at(0))).expect("parses");
+    let from = to.checked_add_micros(-len * 1_000_000).expect("in range");
+    h.get_by_label("Custom").click();
+    h.run();
+    retype(h, "From", &custom_text(&zone(), from));
+    retype(h, "To", &custom_text(&zone(), to));
+    h.get_by_label("Show").click();
+    h.run();
+    h.run();
+    let shown = h.state().history_span().expect("a span");
+    assert_eq!(shown, (from, to));
+    shown
+}
+
+/// Measurements over the fixture and [`reply`] showing the 10 minutes before the minute of the trace's end (a span,
+/// which does not follow the clock), and that range.
+fn page_on_span(look: Look) -> (Harness<'static, App>, (Timestamp, Timestamp)) {
+    let mut h = page(reply(), look);
+    let range = show_custom(&mut h, 600);
+    tall(&mut h);
+    (h, range)
+}
+
+/// The rectangle of the lanes' plot.
+fn plot(h: &Harness<'static, App>) -> egui::Rect {
+    h.get_by_label(LANES_NODE).rect()
+}
+
+/// The point of lane `lane` (0 Workload, 1 Limited by, 2 Not recorded) at `t` of the page range `range`.
+fn point(
+    h: &Harness<'static, App>,
+    lane: usize,
+    t: Timestamp,
+    range: (Timestamp, Timestamp),
+) -> egui::Pos2 {
+    let r = plot(h);
+    let x = perfy::ui::lanes::x_of(
+        t.micros(),
+        (range.0.micros(), range.1.micros()),
+        r.x_range(),
+    );
+    let y = r.top() + perfy::ui::lanes::AXIS + perfy::ui::lanes::ROW * (lane as f32 + 0.5);
+    egui::pos2(x, y)
+}
+
+/// The time the lanes read at `p` in the page range `range`.
+fn time_at(h: &Harness<'static, App>, p: egui::Pos2, range: (Timestamp, Timestamp)) -> Timestamp {
+    let us = perfy::ui::lanes::t_at(p.x, (range.0.micros(), range.1.micros()), plot(h).x_range());
+    Timestamp::from_micros(us)
+}
+
+/// The second holding `t`.
+fn second_of(t: Timestamp) -> Timestamp {
+    Timestamp::from_micros(t.micros().div_euclid(1_000_000) * 1_000_000)
+}
+
+/// A primary click at `p`.
+fn click(h: &mut Harness<'static, App>, p: egui::Pos2) {
+    let button = |pressed| egui::Event::PointerButton {
+        pos: p,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.event(egui::Event::PointerMoved(p));
+    h.run_steps(1);
+    h.event(button(true));
+    h.event(button(false));
+    h.run_steps(2);
+}
+
+/// Moves the pointer to the status line's range cell, off every chart and the lanes.
+fn pointer_away(h: &mut Harness<'static, App>) {
+    let away = h.get_by_label("Measurements range").rect().center();
+    h.event(egui::Event::PointerMoved(away));
+    h.run_steps(2);
+}
+
+/// The values of the chart nodes ("Measurements <title> chart").
+fn chart_values(h: &Harness<'static, App>) -> Vec<String> {
+    h.query_all_by_label_contains("Measurements ")
+        .filter(|n| {
+            n.accesskit_node()
+                .label()
+                .is_some_and(|l| l.ends_with(" chart"))
+        })
+        .map(|n| n.value().unwrap_or_default())
+        .collect()
+}
+
+/// The legend's shares: name and value of each share node, from the top down.
+fn shares(h: &Harness<'static, App>) -> Vec<(String, String)> {
+    let prefix = lanes_share_node("");
+    let mut rows: Vec<(f32, String, String)> = h
+        .query_all_by_label_contains(&prefix)
+        .filter_map(|n| {
+            let label = n.accesskit_node().label()?;
+            let name = label.strip_prefix(&prefix)?.to_owned();
+            Some((n.rect().top(), name, n.value().unwrap_or_default()))
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rows.into_iter().map(|(_, n, v)| (n, v)).collect()
+}
+
+/// The whole percentage in `value` ("39 %").
+fn percent(value: &str) -> u32 {
+    value
+        .split('\u{a0}')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{value:?} is no percentage"))
+}
+
+/// The resource name the lanes give `code` without an inventory.
+fn resource(code: &str) -> String {
+    perfy::ui::pages::timeline::resource_text(
+        code,
+        &perfy::ui::device_names::DeviceNames::default(),
+    )
+    .0
+}
+
+/// SD9 note, DEC-214 step 9: the Overview starts with the lanes item, first and above every chart, its three lanes
+/// named whole in the page's gutter left of its plot; it has its own header ("Lanes menu", "Remove lanes") and no
+/// chart number, so the first chart under it is still chart 1; the View row reads the Overview. In both themes.
+#[test]
+fn the_overview_starts_with_the_lanes_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let h = page(reply(), look);
+        let lanes = plot(&h);
+        let first = history_plot_frames(&h)[0];
+        assert!(lanes.bottom() < first.top(), "{lanes:?} {first:?}");
+        for name in LANE_NAMES {
+            let label = h
+                .query_all_by_label(name)
+                .map(|n| n.rect())
+                .find(|r| {
+                    r.right() <= lanes.left() + 0.5 && r.y_range().intersects(lanes.y_range())
+                })
+                .unwrap_or_else(|| panic!("{name}: no whole name left of the lanes"));
+            assert!(label.width() > 0.0, "{name}");
+        }
+        assert!(h.query_by_label("Lanes menu").is_some());
+        assert!(h.query_by_label("Remove lanes").is_some());
+        assert!(h.query_by_label("Remove chart 1").is_some());
+        assert!(
+            !has_value(&h, "Measurements view"),
+            "the Overview is chosen"
+        );
+    }
+}
+
+/// Item 293's time column, SD7: the lanes' plot starts and ends where every chart's plot does, on the narrowest
+/// window, on a page whose legend tables stand under the charts and on one where they stand beside them; one time
+/// stands at one x on the lanes and on the charts. In both themes.
+#[test]
+fn the_lanes_stand_in_the_time_column_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        for width in [640.0, 1280.0, 2400.0] {
+            let mut h = page(reply(), look);
+            h.set_size(egui::vec2(width, 8000.0));
+            h.run();
+            h.run();
+            let lanes = plot(&h);
+            let frames = history_plot_frames(&h);
+            assert!(!frames.is_empty(), "{width}");
+            for f in frames {
+                assert!(
+                    (f.left() - lanes.left()).abs() < 0.5
+                        && (f.right() - lanes.right()).abs() < 0.5,
+                    "{width}: lanes {lanes:?}, chart {f:?}"
+                );
+            }
+            assert!(lanes.right() <= width + 0.5, "{width}: {lanes:?}");
+        }
+    }
+}
+
+/// The CPU of the V-Cache tests: 2 CCDs of 8 cores of 2 threads each, constant over the last 100 s of the trace, CCD
+/// 0 with the larger L3 ("CCD 0 (V-Cache)").
+fn vcache_source(reply: TimelineReply) -> TraceSource {
+    use perfy_model::identity::EntityKey;
+    use perfy_replay::scenario::{ScenarioBuilder, Signal};
+    use perfy_wire::ui::{InventoryItem, InventoryKey, InventorySnapshot};
+    let start = Timestamp::from_secs(end_s() - 100);
+    let group = perfy_model::frame::GroupId(7);
+    let mut b = ScenarioBuilder::new("ui_lanes", "a V-Cache CPU", start, 100).expect("scenario");
+    b.group(group, 1_000_000).expect("group");
+    let mut add = |metric: &str, entity: EntityKey, v: f64| {
+        let source = perfy_model::metrics::rows(metric)
+            .next()
+            .expect("catalogued")
+            .source;
+        b.series(
+            group,
+            perfy_model::metrics::desc(metric, entity, source).expect("catalogued"),
+            Signal::constant(v),
+        )
+        .expect("series");
+    };
+    for lp in 0..32u16 {
+        let core = lp / 2;
+        add(
+            "cpu.busy",
+            EntityKey::cpu_logical(0, core / 8, core, lp),
+            0.02 * f64::from(lp),
+        );
+    }
+    for ccd in 0..2u16 {
+        add("cpu.busy", EntityKey::cpu_ccd(0, ccd), 0.4);
+        add("cpu.temp.ccd", EntityKey::cpu_ccd(0, ccd), 60.0);
+    }
+    add("cpu.busy", EntityKey::cpu_package(0), 0.38);
+    add("cpu.thread.max_busy", EntityKey::system(), 0.62);
+    let trace = b.build().expect("trace");
+    let mib = 1024 * 1024u64;
+    let items = [(0, 96 * mib), (1, 32 * mib)]
+        .into_iter()
+        .map(|(ccd, bytes)| InventoryItem {
+            key: InventoryKey::new(&format!("cpu.pkg0.ccd{ccd}.l3_bytes")).expect("key"),
+            value: bytes.to_string(),
+        })
+        .collect();
+    TraceSource::new(trace)
+        .with_inventory(InventorySnapshot {
+            taken_at: last_tick(&common::trace()),
+            items,
+        })
+        .with_timeline(reply)
+}
+
+/// SD7: one gutter for the page, the widest of the value marks, the lane names and the heat strip's row labels: the
+/// strip's "CCD 0 (V-Cache)" is drawn whole left of the CPU chart's plot, as the lane names are left of the lanes'.
+/// Before, the gutter was the value marks' 64 points and the label was cut under the plot ("CCD 0 (V-C"). In both
+/// themes.
+#[test]
+fn the_gutter_holds_the_lane_names_and_the_strip_labels_whole_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(vcache_source(reply()), look);
+        open(&mut h, "Measurements");
+        tall(&mut h);
+        let cpu = history_plot_frames(&h)[0];
+        // The strip's row labels: the texts beside its rows (the legend table under it names the CCDs too).
+        let strip = h.get_by_label("Measurements CPU load: heat strip").rect();
+        let in_strip = |r: egui::Rect| strip.y_range().contains(r.center().y);
+        let (labels, texts): (Vec<egui::Rect>, Vec<String>) = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t)
+                    if t.galley.text().starts_with("CCD 0")
+                        && in_strip(t.visual_bounding_rect()) =>
+                {
+                    Some((t.visual_bounding_rect(), t.galley.text().to_owned()))
+                }
+                _ => None,
+            })
+            .unzip();
+        assert!(
+            texts.iter().any(|t| t.starts_with("CCD 0 (V-Cache)")),
+            "{texts:?}"
+        );
+        assert!(!labels.is_empty());
+        for r in labels {
+            assert!(
+                r.right() <= cpu.left() + 0.5,
+                "{r:?} reaches under the plot {cpu:?}"
+            );
+        }
+        let lanes = plot(&h);
+        assert!((lanes.left() - cpu.left()).abs() < 0.5);
+        assert!(cpu.left() - h.get_by_label("Remove chart 1").rect().left() <= 200.0 + 8.0);
+    }
+}
+
+/// SD8, BC-135: the legend lists every limiter share of the range with its colour's swatch, the largest first, in
+/// whole percentages that add up to 100 (memory 39 %, CPU (all cores) 17 %, GPU 13 %, capped 13 %, not limited 9 %,
+/// CPU (single thread) 9 %), and says what it counts; it stands beside the lanes in the legend column on a wide page
+/// and under them on a narrow one. In both themes.
+#[test]
+fn the_legend_lists_the_shares_beside_or_under_the_lanes_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        for (width, beside) in [(2400.0, true), (1280.0, false)] {
+            let mut h = page(reply(), look);
+            h.set_size(egui::vec2(width, 8000.0));
+            h.run();
+            let rows = shares(&h);
+            let named: Vec<(String, u32)> =
+                rows.iter().map(|(n, v)| (n.clone(), percent(v))).collect();
+            assert_eq!(
+                named,
+                [
+                    (resource("MEM"), 39),
+                    (resource("CPU_ALL"), 17),
+                    (resource("GPU"), 13),
+                    ("Capped".to_owned(), 13),
+                    ("Not limited".to_owned(), 9),
+                    (resource("CPU_1T"), 9),
+                ],
+                "{width}"
+            );
+            assert_eq!(named.iter().map(|(_, p)| p).sum::<u32>(), 100);
+            let p = profile(look);
+            assert_eq!(
+                value_of(&h, &lanes_node("shares")),
+                format!(
+                    "Limited by, over {} of activity in the range shown:",
+                    p.duration(460.0)
+                )
+            );
+            let lanes = plot(&h);
+            let share = h.get_by_label(&lanes_share_node(&resource("MEM"))).rect();
+            if beside {
+                assert!(
+                    share.left() >= lanes.right(),
+                    "{width}: {share:?} {lanes:?}"
+                );
+            } else {
+                assert!(
+                    share.top() >= lanes.bottom(),
+                    "{width}: {share:?} {lanes:?}"
+                );
+            }
+            assert!(
+                h.query_by_label(&format!("Legend: {}", resource("MEM")))
+                    .is_some()
+            );
+        }
+    }
+}
+
+/// BC-600: the lanes item keeps its shape when its shares change: the share cells are of one width, so 5 % becoming
+/// 25 % moves no row, swatch or name, and the lanes keep their place. In both themes.
+#[test]
+fn the_lanes_keep_their_shape_when_the_shares_change_in_both_themes() {
+    use LabelState::Limited;
+    let reply = |cpu: i64, gpu: i64| {
+        reply_of(
+            vec![
+                run(100, 100 - cpu, Limited, Some("CPU_ALL"), Some(GAMING)),
+                run(
+                    100 - cpu,
+                    100 - cpu - gpu,
+                    Limited,
+                    Some("GPU"),
+                    Some(GAMING),
+                ),
+                run(100 - cpu - gpu, 0, Limited, Some("MEM"), Some(GAMING)),
+            ],
+            Vec::new(),
+        )
+    };
+    let lanes_shape = |h: &Harness<'static, App>| -> Vec<common::shape::Shape> {
+        common::shape::snapshot(h)
+            .into_iter()
+            .filter(|s| s.label.starts_with(LANES_NODE) || s.label.starts_with("Legend: "))
+            .collect()
+    };
+    for look in [DARK, LIGHT] {
+        let before = page(reply(80, 15), look);
+        let after = page(reply(40, 35), look);
+        assert_eq!(
+            shares(&before)
+                .iter()
+                .map(|(_, v)| percent(v))
+                .collect::<Vec<_>>(),
+            [80, 15, 5]
+        );
+        assert_eq!(
+            shares(&after)
+                .iter()
+                .map(|(_, v)| percent(v))
+                .collect::<Vec<_>>(),
+            [40, 35, 25]
+        );
+        let (a, b) = (lanes_shape(&before), lanes_shape(&after));
+        assert!(a.len() >= 8, "{a:?}");
+        let moved = common::shape::differences(&a, &b);
+        assert!(moved.is_empty(), "{moved:?}");
+    }
+}
+
+/// SD8, BC-135: past six shares, the five largest and "Other (3)" for the rest, still adding up to 100. In both
+/// themes.
+#[test]
+fn more_than_six_shares_end_with_an_other_share_in_both_themes() {
+    use LabelState::{Limited, Unconstrained};
+    let many = reply_of(
+        vec![
+            run(100, 60, Limited, Some("CPU_ALL"), None),
+            run(60, 40, Limited, Some("CPU_1T"), None),
+            run(40, 30, Limited, Some("MEM"), None),
+            run(30, 20, Limited, Some("COMMIT"), None),
+            run(20, 12, Limited, Some("DISK"), None),
+            run(12, 6, Limited, Some("NET"), None),
+            run(6, 2, Limited, Some("MEMBW"), None),
+            run(2, 0, Unconstrained, None, None),
+        ],
+        Vec::new(),
+    );
+    for look in [DARK, LIGHT] {
+        let h = page(many.clone(), look);
+        let rows = shares(&h);
+        assert_eq!(rows.len(), 6, "{rows:?}");
+        let (name, value) = rows.last().expect("rows");
+        assert_eq!((name.as_str(), percent(value)), ("Other (3)", 12));
+        assert_eq!(rows.iter().map(|(_, v)| percent(v)).sum::<u32>(), 100);
+    }
+}
+
+/// SD6: the pointer on the lanes moves the page's one cursor: the lanes name the second under it, the status line
+/// reads it and every chart draws and names it; when the pointer leaves without a click no second is held. In both
+/// themes.
+#[test]
+fn hovering_the_lanes_moves_the_page_cursor_on_every_chart_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, range) = page_on_span(look);
+        let p = point(&h, 1, at(450), range);
+        h.event(egui::Event::PointerMoved(p));
+        h.run_steps(2);
+        let time = profile(look).time(time_at(&h, p, range));
+        assert_eq!(
+            value_of(&h, "Measurements cursor"),
+            format!("Cursor: {time}")
+        );
+        let lanes = h.get_by_label(LANES_NODE).value().unwrap_or_default();
+        assert!(lanes.starts_with(&format!("{time}: Gaming")), "{lanes}");
+        let charts = chart_values(&h);
+        assert!(
+            !charts.is_empty() && charts.iter().all(|v| *v == format!("cursor {time}")),
+            "{charts:?}"
+        );
+        pointer_away(&mut h);
+        assert_eq!(value_of(&h, "Measurements cursor"), NO_CURSOR);
+    }
+}
+
+/// SD6: a click on a run of the Limited by lane holds its second: the status line keeps it once the pointer leaves,
+/// and "What limited this?" opens Bottlenecks on it. In both themes.
+#[test]
+fn a_click_on_a_lane_holds_its_second_for_what_limited_this_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, range) = page_on_span(look);
+        let p = point(&h, 1, at(270), range);
+        let held = second_of(time_at(&h, p, range));
+        click(&mut h, p);
+        pointer_away(&mut h);
+        let time = profile(look).time(held);
+        assert_eq!(
+            value_of(&h, "Measurements cursor"),
+            format!("Cursor: {time}")
+        );
+        assert_eq!(h.state().history_span(), Some(range), "no zoom");
+        h.get_by_label("What limited this?").click();
+        h.run();
+        assert_eq!(h.state().page, Page::Timeline);
+        assert_eq!(value_of(&h, "Explain heading"), time);
+    }
+}
+
+/// UIR-46, SD6: a click on a workload session in the Workload lane zooms to the session with a tenth of its length
+/// either side. In both themes.
+#[test]
+fn a_click_on_a_session_zooms_to_it_with_a_margin_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, range) = page_on_span(look);
+        let p = point(&h, 0, at(360), range);
+        click(&mut h, p);
+        let gaming = session(480, 240, GAMING);
+        let expected = session_zoom(&gaming, Timestamp::from_micros(i64::MAX)).expect("a range");
+        assert_eq!(expected, (at(504), at(216)));
+        assert_eq!(h.state().history_span(), Some(expected));
+    }
+}
+
+/// SD9: past 31 days the lanes cover the last 31 days of the range: the earlier part is hatched, says why on hover,
+/// and a note under the lanes says so. In both themes.
+#[test]
+fn past_31_days_the_earlier_part_is_hatched_with_a_note_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = page(reply(), look);
+        assert!(!has_value(&h, &lanes_node("note")));
+        let range = show_custom(&mut h, 40 * 86_400);
+        tall(&mut h);
+        assert_eq!(value_of(&h, &lanes_node("note")), LANES_BEYOND_NOTE);
+        let head = value_of(&h, &lanes_node("shares"));
+        assert!(
+            head.ends_with(" of activity in the last 31 days of the range:"),
+            "{head}"
+        );
+        let p = point(&h, 1, at(35 * 86_400), range);
+        h.event(egui::Event::PointerMoved(p));
+        h.run_steps(60);
+        assert!(
+            h.query_all_by_label_contains(LANES_BEYOND_TEXT)
+                .next()
+                .is_some(),
+            "the hover text of the hatched part"
+        );
+    }
+}
+
+/// A part hook that makes the lanes item panic.
+fn lanes_panic(_: &mut App, part: Part) {
+    if part == Part::HistoryLanes {
+        panic!("the lanes broke at {}", f64::NAN);
+    }
+}
+
+/// AGENTS.md section 15, item 298: a panic in the lanes item is caught at its own boundary: a notice in its place
+/// says that the charts keep working, the page itself has no fault, every chart draws, and the header outside the
+/// boundary still removes the item. In both themes.
+#[test]
+fn a_failing_lanes_item_shows_a_notice_while_the_charts_keep_drawing_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = page(reply(), look);
+        h.state_mut().set_part_hook(lanes_panic);
+        h.run();
+        let notice = value_of(&h, PART_NOTICE);
+        assert!(
+            notice.contains("Bottlenecks lanes could not be drawn.")
+                && notice.contains("The charts keep working.")
+                && notice.contains("the lanes broke"),
+            "{notice}"
+        );
+        assert!(
+            h.state()
+                .part_fault(Page::History, Part::HistoryLanes)
+                .is_some()
+        );
+        assert!(h.state().page_fault(Page::History).is_none());
+        assert_eq!(h.state().faults_on(Page::History).len(), 1);
+        assert!(h.query_by_label(LANES_NODE).is_none());
+        assert!(history_plot_frames(&h).len() >= 2, "the charts draw");
+        h.get_by_label("Remove lanes").click();
+        h.run();
+        assert!(!has_value(&h, PART_NOTICE));
+        assert!(!history_plot_frames(&h).is_empty());
+    }
+}
+
+/// AGENTS.md section 15: a service without the Timeline gives a line in the item's place, and the charts draw. In
+/// both themes.
+#[test]
+fn an_error_answer_is_a_line_in_place_of_the_lanes_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(fixture_source(), look);
+        open(&mut h, "Measurements");
+        tall(&mut h);
+        let state = value_of(&h, &lanes_node("state"));
+        assert!(state.starts_with("Not available: "), "{state}");
+        assert!(h.query_by_label(LANES_NODE).is_none());
+        assert!(!history_plot_frames(&h).is_empty());
+        assert!(h.state().faults_on(Page::History).is_empty());
+    }
+}
+
+/// An answer without runs draws empty lanes, and the legend says that no second counts. In both themes.
+#[test]
+fn an_answer_without_runs_says_that_no_second_counts_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let h = page(reply_of(Vec::new(), Vec::new()), look);
+        assert!(h.query_by_label(LANES_NODE).is_some());
+        assert_eq!(
+            value_of(&h, &lanes_node("shares")),
+            "Limited by: no limited or unconstrained second in the range shown"
+        );
+        assert!(shares(&h).is_empty());
+    }
+}
+
+/// AGENTS.md section 15: hostile answers (runs, sessions and ranges at any time, absurd numbers and names) never
+/// break the lanes item or the page, in the narrowest window and in both themes.
+#[test]
+fn hostile_answers_keep_the_lanes_and_the_charts_drawing() {
+    perfy_testkit::check("lanes-hostile", 6, |rng, case| {
+        let look = if rng.chance(0.5) { DARK } else { LIGHT };
+        let mut h = page(common::hostile::timeline(rng), look);
+        h.set_size(egui::vec2(640.0, 8000.0));
+        h.run();
+        let p = plot_point(&h);
+        if let Some(p) = p {
+            click(&mut h, p);
+        }
+        let faults: Vec<String> = h
+            .state()
+            .faults_on(Page::History)
+            .iter()
+            .map(|(_, f)| f.message.clone())
+            .collect();
+        if !faults.is_empty() {
+            return Err(format!("case {case}: {faults:?}"));
+        }
+        if history_plot_frames(&h).is_empty() {
+            return Err(format!("case {case}: no chart"));
+        }
+        Ok(())
+    });
+}
+
+/// The middle of the lanes' plot, if it is drawn.
+fn plot_point(h: &Harness<'static, App>) -> Option<egui::Pos2> {
+    h.query_by_label(LANES_NODE).map(|n| n.rect().center())
+}
+
+/// The narrowest window: the lanes, their names and their legend stay within it. In both themes.
+#[test]
+fn the_lanes_fit_the_narrowest_window_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = page(reply(), look);
+        h.set_size(egui::vec2(640.0, 8000.0));
+        h.run();
+        h.run();
+        let parts: Vec<(String, egui::Rect)> = h
+            .query_all_by_label_contains(LANES_NODE)
+            .filter_map(|n| Some((n.accesskit_node().label()?, n.rect())))
+            .collect();
+        assert!(parts.len() >= 7, "{parts:?}");
+        for (name, r) in parts {
+            assert!(r.right() <= 640.0 + 0.5 && r.left() >= 0.0, "{name}: {r:?}");
+        }
+    }
+}
+
+/// Item 298: the lanes item is collapsed to its title and cursor row, expanded, and moved like a chart: at the top
+/// it cannot move up; moved down it stands under chart 1 and the charts are custom. In both themes.
+#[test]
+fn the_lanes_are_collapsed_and_moved_like_a_chart_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = page(reply(), look);
+        h.get_by_label("Lanes menu").click();
+        h.run();
+        assert!(
+            h.get_by_label("Move lanes up")
+                .accesskit_node()
+                .is_disabled()
+        );
+        h.get_by_label("Collapse lanes").click();
+        h.run();
+        assert!(h.query_by_label(LANES_NODE).is_none());
+        let row = value_of(&h, &lanes_node("cursor row"));
+        assert!(row.starts_with("Last "), "{row}");
+        h.get_by_label("Lanes menu").click();
+        h.run();
+        h.get_by_label("Expand lanes").click();
+        h.run();
+        assert!(h.query_by_label(LANES_NODE).is_some());
+        h.get_by_label("Lanes menu").click();
+        h.run();
+        h.get_by_label("Move lanes down").click();
+        h.run();
+        h.run();
+        let lanes = plot(&h);
+        let first = history_plot_frames(&h)[0];
+        assert!(lanes.top() > first.bottom(), "{lanes:?} {first:?}");
+        assert_eq!(value_of(&h, "Measurements view"), "Custom charts");
+    }
+}
+
+/// Item 298: removed, the lanes item is added again from the series picker's first entry, at the top of the page;
+/// while the page has it, the entry is checked and greyed. In both themes.
+#[test]
+fn the_lanes_are_added_from_the_picker_in_both_themes() {
+    use egui::accesskit::Role;
+    for look in [DARK, LIGHT] {
+        let mut h = page(reply(), look);
+        h.get_by_label("Remove lanes").click();
+        h.run();
+        assert!(h.query_by_label(LANES_NODE).is_none());
+        h.get_by_label("Add series").click();
+        h.run();
+        h.get_by_role_and_label(Role::CheckBox, LANES_PICKER_NAME)
+            .click();
+        h.run();
+        h.get_by_label("Add 1 series").click();
+        h.run();
+        h.run();
+        let lanes = plot(&h);
+        assert!(lanes.bottom() < history_plot_frames(&h)[0].top());
+        h.get_by_label("Add series").click();
+        h.run();
+        let name = format!("{LANES_PICKER_NAME}, on the page");
+        let shown = h.get_by_role_and_label(Role::CheckBox, &name);
+        assert!(shown.accesskit_node().is_disabled());
+    }
+}
+
+/// The text of the preferences file at `path`.
+fn stored(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path).expect("preferences written")
+}
+
+/// A harness on the fixture and [`reply`] with its preferences at `path`, on Measurements.
+fn stored_page(path: &std::path::Path, look: Look) -> Harness<'static, App> {
+    let feed = Box::new(InlineFeed::new(fixture_source().with_timeline(reply())));
+    let mut h = harness(app(feed, look, Some(PrefsStore::at(path)), None));
+    h.run();
+    open(&mut h, "Measurements");
+    tall(&mut h);
+    h
+}
+
+/// Item 298: the lanes item is stored with the charts in its place, as one reserved key, with the form of the list
+/// (`layout = 2`); the next session shows it there; an earlier version, which resolves the stored charts by series key
+/// (`resolve_charts`), drops it as a chart whose series are gone, and the file reads without a note. In both themes.
+#[test]
+fn the_lanes_are_stored_in_their_place_and_an_earlier_version_drops_them_in_both_themes() {
+    use perfy::ui::app::{resolve_charts, resolve_layout};
+    for look in [DARK, LIGHT] {
+        let dir = TempDir::new("history-lanes");
+        let path = dir.0.join("Perfy").join("ui.toml");
+        let mut h = stored_page(&path, look);
+        let charts = h.query_all_by_label_contains("Remove chart").count();
+        h.get_by_label("Lanes menu").click();
+        h.run();
+        h.get_by_label("Move lanes down").click();
+        h.run();
+        h.state_mut().save_view();
+        let text = stored(&path);
+        assert!(
+            text.contains("layout = 2\n")
+                && text.contains("chart_1 = [\"timeline.lanes window timeline\"]\n"),
+            "{text}"
+        );
+        let (_, view, note) = PrefsStore::at(&path).load();
+        assert_eq!(note, None);
+        let list = view.history.charts.expect("charts stored");
+        let trace = fixture_trace();
+        let keys = || trace.header.series.iter().map(|s| (s.id, &s.desc.key));
+        assert_eq!(resolve_charts(&list, keys()).len(), charts, "dropped");
+        let layout = resolve_layout(&list, keys());
+        assert!(layout[1].is_lanes(), "{layout:?}");
+        let h = stored_page(&path, look);
+        let lanes = plot(&h);
+        let frames = history_plot_frames(&h);
+        assert!(lanes.top() > frames[0].bottom() && lanes.bottom() < frames[1].top());
+    }
+}
+
+/// Item 298's migration: a chart list stored before the lanes item (no `layout` key) that equals the former Overview
+/// gets the lanes item once at its top; removed, it does not come back; another stored list stays without it. In
+/// both themes.
+#[test]
+fn a_stored_former_overview_gets_the_lanes_once_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let dir = TempDir::new("history-lanes-migration");
+        let path = dir.0.join("Perfy").join("ui.toml");
+        // The former Overview as an earlier version stored it: the charts without the lanes item, no `layout` key.
+        let mut h = stored_page(&path, look);
+        h.get_by_label("Remove lanes").click();
+        h.run();
+        h.state_mut().save_view();
+        let former = stored(&path).replace("layout = 2\n", "");
+        assert!(!former.contains("layout"), "{former}");
+        std::fs::write(&path, &former).expect("an earlier file");
+        let mut h = stored_page(&path, look);
+        assert!(
+            h.query_by_label(LANES_NODE).is_some(),
+            "the lanes item, once"
+        );
+        assert!(plot(&h).bottom() < history_plot_frames(&h)[0].top());
+        assert!(!has_value(&h, "Measurements view"), "the Overview");
+        h.get_by_label("Remove lanes").click();
+        h.run();
+        h.state_mut().save_view();
+        assert!(stored(&path).contains("layout = 2\n"));
+        let h = stored_page(&path, look);
+        assert!(h.query_by_label(LANES_NODE).is_none(), "not again");
+        // Another list stored by an earlier version stays as it is.
+        let mut h = stored_page(&path, look);
+        h.get_by_label("Remove chart 1").click();
+        h.run();
+        h.state_mut().save_view();
+        let other = stored(&path).replace("layout = 2\n", "");
+        std::fs::write(&path, &other).expect("an earlier file");
+        let h = stored_page(&path, look);
+        assert!(h.query_by_label(LANES_NODE).is_none(), "another list stays");
+    }
+}
+
+/// A feed that counts the History requests it forwards, by kind: `QuerySeries`, `QuerySeriesMeans` and `Timeline`.
+struct CountingFeed {
+    inner: InlineFeed<TraceSource>,
+    sent: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl Feed for CountingFeed {
+    fn send(&mut self, command: Command) {
+        let kind = match &command {
+            Command::Query { .. } => Some("QuerySeries"),
+            Command::QueryMeans { .. } => Some("QuerySeriesMeans"),
+            Command::Timeline { .. } => Some("Timeline"),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            self.sent.lock().expect("lock").push(kind);
+        }
+        self.inner.send(command);
+    }
+
+    fn poll(&mut self) -> Vec<Event> {
+        self.inner.poll()
+    }
+}
+
+/// DEC-214 step 10: a range change of the Overview sends one `QuerySeries` per chart of series (7 on the fixture),
+/// one `QuerySeriesMeans` for the page's gaps (item 296) and one `Timeline` for the lanes: 9 requests. The Timeline is
+/// asked once per range, not at every frame.
+#[test]
+fn a_range_change_sends_one_query_per_chart_and_one_timeline() {
+    let sent: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let feed = CountingFeed {
+        inner: InlineFeed::new(fixture_source().with_timeline(reply())),
+        sent: Arc::clone(&sent),
+    };
+    let mut h = harness(app(Box::new(feed), DARK, None, None));
+    h.run();
+    open(&mut h, "Measurements");
+    tall(&mut h);
+    let charts = h.query_all_by_label_contains("Remove chart").count();
+    assert_eq!(charts, 7);
+    sent.lock().expect("lock").clear();
+    h.get_by_label("6 h").click();
+    h.run();
+    h.run();
+    let kinds = sent.lock().expect("lock").clone();
+    let count = |kind: &str| kinds.iter().filter(|k| **k == kind).count();
+    assert_eq!(
+        (
+            count("QuerySeries"),
+            count("QuerySeriesMeans"),
+            count("Timeline")
+        ),
+        (charts, 1, 1),
+        "{kinds:?}"
+    );
+    assert_eq!(kinds.len(), 9);
+    // The page draws on: no request more while the range stays.
+    sent.lock().expect("lock").clear();
+    h.run_steps(10);
+    assert!(sent.lock().expect("lock").is_empty());
+}
+
+/// The fixture stretched to `seconds` of data ending at its last tick: each group's recorded frames repeat, cycling,
+/// at the group's period (1 s for most series), so that every series has a sample every period.
+fn stretched(seconds: i64) -> perfy_replay::trace::Trace {
+    use perfy_model::frame::GroupFrame;
+    let trace = fixture_trace();
+    let mut frames: Vec<GroupFrame> = Vec::new();
+    for group in &trace.header.groups {
+        let period = group.grid.period_micros();
+        let recorded: Vec<&GroupFrame> = trace
+            .frames
+            .iter()
+            .filter(|f| f.group == group.id)
+            .collect();
+        let Some(last) = recorded.last() else {
+            continue;
+        };
+        let count = seconds * 1_000_000 / period;
+        for k in 0..count {
+            let tick = last
+                .tick
+                .checked_add_micros(-(count - 1 - k) * period)
+                .expect("in range");
+            let source = recorded[usize::try_from(k).expect("small") % recorded.len()];
+            frames.push(GroupFrame {
+                group: group.id,
+                tick,
+                samples: source.samples.clone(),
+            });
+        }
+    }
+    frames.sort_by_key(|f| (f.tick, f.group));
+    perfy_replay::trace::Trace {
+        header: trace.header,
+        frames,
+        processes: Vec::new(),
+    }
+}
+
+/// The worst Timeline answer for 6 hours: the wire's most runs (4 096) of 5 s each, states, limiters and workloads
+/// changing at every run so that no two runs merge, and a session every 15 minutes.
+fn six_hours_of_runs() -> TimelineReply {
+    use LabelState::{Capped, Idle, Limited, Unconstrained};
+    let states = [
+        (Limited, Some("CPU_ALL")),
+        (Limited, Some("GPU")),
+        (Unconstrained, None),
+        (Limited, Some("MEM")),
+        (Capped, None),
+        (Idle, None),
+        (Limited, Some("CPU_1T")),
+    ];
+    let workloads = [Some(GAMING), Some(COMPILING), None];
+    let runs = (0..perfy_wire::timeline::MAX_RUNS)
+        .map(|i| {
+            let from = 20_480 - 5 * i as i64;
+            let (state, limiter) = states[i % states.len()];
+            run(
+                from,
+                from - 5,
+                state,
+                limiter,
+                workloads[i % workloads.len()],
+            )
+        })
+        .collect();
+    let sessions = (0..24)
+        .map(|i| {
+            let from = 21_600 - 900 * i;
+            session(
+                from,
+                from - 600,
+                if i % 2 == 0 { GAMING } else { COMPILING },
+            )
+        })
+        .collect();
+    TimelineReply {
+        from: at(21_600),
+        ..reply_of(runs, sessions)
+    }
+}
+
+/// The frame times of one harness: drawn and tessellated, the vertices of its last frame.
+struct Times {
+    times: Vec<std::time::Duration>,
+    vertices: usize,
+}
+
+impl Times {
+    /// The shortest and the median frame time.
+    fn summary(&mut self) -> (std::time::Duration, std::time::Duration) {
+        self.times.sort_unstable();
+        let min = self.times.first().copied().unwrap_or_default();
+        let median = self
+            .times
+            .get(self.times.len() / 2)
+            .copied()
+            .unwrap_or_default();
+        (min, median)
+    }
+}
+
+/// `frames` frames of each of `hs`, drawn and tessellated, the harnesses stepped in turn so that a build running
+/// beside the test slows them alike.
+fn frame_times(hs: &mut [Harness<'static, App>], frames: usize) -> Vec<Times> {
+    let mut out: Vec<Times> = hs
+        .iter_mut()
+        .map(|h| {
+            h.step();
+            Times {
+                times: Vec::with_capacity(frames),
+                vertices: 0,
+            }
+        })
+        .collect();
+    for _ in 0..frames {
+        for (h, t) in hs.iter_mut().zip(out.iter_mut()) {
+            let start = std::time::Instant::now();
+            h.step();
+            let output = h.output();
+            let meshes = h
+                .ctx
+                .tessellate(output.shapes.clone(), output.pixels_per_point);
+            t.times.push(start.elapsed());
+            t.vertices = meshes
+                .iter()
+                .map(|m| match &m.primitive {
+                    egui::epaint::Primitive::Mesh(mesh) => mesh.vertices.len(),
+                    egui::epaint::Primitive::Callback(_) => 0,
+                })
+                .sum::<usize>();
+        }
+    }
+    out
+}
+
+/// Measurements at 6 h over `trace` and `runs` in a window of `size` points at 150 %, answered; without the lanes
+/// item when `lanes` is false.
+fn six_hours(
+    trace: &perfy_replay::trace::Trace,
+    runs: &TimelineReply,
+    size: egui::Vec2,
+    lanes: bool,
+) -> Harness<'static, App> {
+    let source = TraceSource::new(trace.clone()).with_timeline(runs.clone());
+    let app = app(Box::new(InlineFeed::new(source)), DARK, None, None);
+    let mut h = Harness::builder()
+        .with_size(size)
+        .with_pixels_per_point(1.5)
+        .with_os(egui::os::OperatingSystem::Windows)
+        .with_step_dt(1.0 / 60.0)
+        .with_max_steps(64)
+        .build_ui_state(|ui, app: &mut App| app.ui(ui), app);
+    h.run();
+    open(&mut h, "Measurements");
+    h.get_by_label("6 h").click();
+    for _ in 0..20 {
+        h.run();
+        if h.state().history_answered() && h.query_by_label(LANES_NODE).is_some() {
+            break;
+        }
+    }
+    assert!(h.state().history_answered() && h.query_by_label(LANES_NODE).is_some());
+    if !lanes {
+        h.get_by_label("Remove lanes").click_accesskit();
+        h.run();
+    }
+    h
+}
+
+/// DEC-214 step 10, the lanes' frame budget: the Overview at 6 h with the lanes item and the default charts over 1 s
+/// data (the fixture stretched to 6 h 10 min, 4 096 runs of 5 s in the lanes), drawn and tessellated per frame. In
+/// the window of the review's captures (3 840 x 2 054 pixels at 150 %): with the pointer away, with it on the lanes
+/// (the cursor on every chart, the hover text) and without the lanes item; in a window tall enough for the whole page,
+/// with and without the lanes item, for what the lanes add. The harnesses are stepped in turn, and each gives its
+/// shortest and median frame time; the budget is 4 ms per frame in a release build (measured in the commit of item
+/// 298 and in ui.md §3.2). Fails only above 1 s (a hang), so that a loaded machine does not fail it, as the CPU
+/// chart's budget test does (`history::cpu`).
+#[test]
+fn slow_the_overview_at_6_h_with_the_lanes_fits_the_frame_budget() {
+    let trace = stretched(6 * 3_600 + 600);
+    let runs = six_hours_of_runs();
+    let window = egui::vec2(2560.0, 1369.0);
+    let whole = egui::vec2(2560.0, 6000.0);
+    let mut hs = vec![
+        six_hours(&trace, &runs, window, true),
+        six_hours(&trace, &runs, window, true),
+        six_hours(&trace, &runs, window, false),
+        six_hours(&trace, &runs, whole, true),
+        six_hours(&trace, &runs, whole, false),
+    ];
+    if let Some(h) = hs.get_mut(1) {
+        let lanes = plot(h);
+        let on = egui::pos2(
+            lanes.center().x,
+            lanes.top() + perfy::ui::lanes::AXIS + perfy::ui::lanes::ROW * 1.5,
+        );
+        h.event(egui::Event::PointerMoved(on));
+        h.run_steps(2);
+    }
+    let build = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let names = [
+        "review window, the lanes, pointer away",
+        "review window, the lanes, pointer on them",
+        "review window, no lanes",
+        "whole page, the lanes",
+        "whole page, no lanes",
+    ];
+    for (name, mut t) in names.into_iter().zip(frame_times(&mut hs, 100)) {
+        let (min, median) = t.summary();
+        eprintln!(
+            "Measurements Overview at 6 h, {name}: {:.2} ms per frame at least, {:.2} ms median of 100 (draw and \
+             tessellation, {build} build), {} vertices",
+            min.as_secs_f64() * 1e3,
+            median.as_secs_f64() * 1e3,
+            t.vertices
+        );
+        assert!(
+            median < std::time::Duration::from_secs(1),
+            "{name}: {median:?}"
+        );
+    }
+}

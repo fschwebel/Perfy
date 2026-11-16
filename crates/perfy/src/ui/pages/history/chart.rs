@@ -3019,8 +3019,11 @@ mod tests {
                                 column: TimeColumn::default(),
                             };
                             let marks = axis_marks(ui, &view, label_height(ui));
-                            let column =
-                                super::super::column::measure(ui, std::slice::from_ref(&marks));
+                            let column = super::super::column::measure(
+                                ui,
+                                std::slice::from_ref(&marks),
+                                &[],
+                            );
                             let left = ui.available_rect_before_wrap().left();
                             draw_chart(ui, &ChartView { column, ..view });
                             *seen = Some((marks, column, left));

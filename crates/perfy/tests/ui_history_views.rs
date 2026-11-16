@@ -375,11 +375,18 @@ fn page_wide(
     h
 }
 
-/// The top of the first chart's plot, in points from the window's top.
+/// The top of the first time element of the page, in points from the window's top: the lanes item's plot (item 298,
+/// first in the Overview) or the first chart's plot.
 fn first_plot_top(h: &Harness<'static, App>) -> f32 {
+    let lanes = h
+        .query_by_label(perfy::ui::pages::history::LANES_NODE)
+        .map(|n| n.rect().top());
     history_plot_frames(h)
         .first()
         .map(|r| r.top())
+        .into_iter()
+        .chain(lanes)
+        .reduce(f32::min)
         .expect("a plot")
 }
 

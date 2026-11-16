@@ -1,0 +1,477 @@
+//! Unit tests of the lanes item (item 298): the shares of its legend, the parts of the range it does not show, the
+//! zoom to a session, what the lanes are built from and the migration of a stored Overview.
+
+use super::*;
+use perfy_wire::timeline::{LabelState, Name, TimelinePer, TimelineRun};
+
+/// A second `s` after a fixed instant.
+fn at(s: i64) -> Timestamp {
+    Timestamp::from_secs(1_790_000_000 + s)
+}
+
+/// A reply of `runs` (seconds, state, limiter, workload), one after the other from [`at`]`(0)`.
+fn reply_of(runs: &[(u32, LabelState, Option<&str>, Option<u8>)]) -> TimelineReply {
+    let mut clock = 0i64;
+    let runs = runs
+        .iter()
+        .map(|(seconds, state, limiter, workload)| {
+            let run = TimelineRun {
+                from: at(clock),
+                to: at(clock + i64::from(*seconds)),
+                seconds: *seconds,
+                state: *state,
+                limiter: limiter.map(|l| Name::cut(l).expect("a name")),
+                also_on: Vec::new(),
+                workload: *workload,
+                confidence: Some(0.8),
+                reason: None,
+                tags: Vec::new(),
+            };
+            clock += i64::from(*seconds);
+            run
+        })
+        .collect();
+    TimelineReply {
+        from: at(0),
+        to: at(clock.max(1)),
+        per: TimelinePer::Second,
+        workload: None,
+        runs,
+        runs_left_out: 0,
+        episodes: Vec::new(),
+        episodes_left_out: 0,
+        sessions: Vec::new(),
+        sessions_left_out: 0,
+        events: Vec::new(),
+        notes: Vec::new(),
+    }
+}
+
+fn visuals() -> egui::Visuals {
+    crate::ui::visuals(egui::Theme::Dark)
+}
+
+fn grey() -> Fill {
+    Fill::Solid(egui::Color32::GRAY)
+}
+
+/// BC-135: the whole percentages add up to 100 whatever the weights (some of them absurd), and to 0 without a
+/// positive weight.
+#[test]
+fn the_percentages_add_up_to_100() {
+    assert_eq!(percents(&[1.0, 1.0, 1.0]), [34, 33, 33]);
+    assert_eq!(percents(&[60.0, 30.0, 10.0]), [60, 30, 10]);
+    assert_eq!(percents(&[]), Vec::<u32>::new());
+    assert_eq!(percents(&[0.0, -3.0, f64::NAN]), [0, 0, 0]);
+    assert_eq!(percents(&[f64::INFINITY, 1.0]), [0, 100]);
+    perfy_testkit::check("lanes-percents", 2000, |rng, _| {
+        let n = 1 + rng.below(12) as usize;
+        let weights: Vec<f64> = (0..n)
+            .map(|_| {
+                if rng.chance(0.1) {
+                    0.0
+                } else {
+                    rng.unit_f64() * 10f64.powi(rng.below(9) as i32)
+                }
+            })
+            .collect();
+        let p = percents(&weights);
+        let sum: u32 = p.iter().sum();
+        let positive = weights.iter().any(|w| *w > 0.0);
+        if p.len() != n || sum != if positive { 100 } else { 0 } {
+            let list = |v: Vec<String>| v.join(", ");
+            return Err(format!(
+                "[{}] gave [{}]",
+                list(weights.iter().map(f64::to_string).collect()),
+                list(p.iter().map(u32::to_string).collect())
+            ));
+        }
+        Ok(())
+    });
+}
+
+/// SD8, BC-135: the legend lists every share while there are at most six, the largest first, idle seconds left out,
+/// each limiter by its resource's name; past six, the five largest and "Other (n)" for the rest; the shares add up to
+/// 100 in both cases.
+#[test]
+fn the_legend_lists_every_share_or_an_other_share() {
+    use LabelState::{Idle, Limited, Unconstrained};
+    let few = reply_of(&[
+        (600, Idle, None, None),
+        (60, Limited, Some("CPU_ALL"), Some(2)),
+        (30, Limited, Some("CPU_1T"), Some(2)),
+        (10, Unconstrained, None, Some(2)),
+    ]);
+    let devices = DeviceNames::default();
+    let built = build(&few, &devices, &visuals());
+    let (rows, total) = shares(&few, &built, (at(0), at(700)), grey());
+    let names: Vec<(&str, u32)> = rows.iter().map(|r| (r.name.as_str(), r.percent)).collect();
+    assert_eq!(
+        names,
+        [
+            ("CPU (all cores)", 60),
+            ("CPU (single thread)", 30),
+            ("Not limited", 10)
+        ]
+    );
+    assert_eq!(total, 100.0);
+    let many = reply_of(&[
+        (40, Limited, Some("CPU_ALL"), None),
+        (20, Limited, Some("CPU_1T"), None),
+        (10, Limited, Some("MEM"), None),
+        (10, Limited, Some("COMMIT"), None),
+        (8, Limited, Some("DISK"), None),
+        (6, Limited, Some("NET"), None),
+        (4, Limited, Some("MEMBW"), None),
+        (2, Unconstrained, None, None),
+    ]);
+    let built = build(&many, &devices, &visuals());
+    let (rows, _) = shares(&many, &built, (at(0), at(100)), grey());
+    assert_eq!(rows.len(), MAX_SHARES);
+    let last = rows.last().expect("rows");
+    assert_eq!(
+        (last.name.as_str(), last.percent, last.fill),
+        ("Other (3)", 12, grey())
+    );
+    assert_eq!(rows.iter().map(|r| r.percent).sum::<u32>(), 100);
+}
+
+/// SD8: the shares count the runs inside the range shown, a run across its edge for its part inside it.
+#[test]
+fn the_shares_count_the_range_shown() {
+    use LabelState::Limited;
+    let reply = reply_of(&[
+        (100, Limited, Some("CPU_ALL"), None),
+        (100, Limited, Some("GPU"), None),
+    ]);
+    let built = build(&reply, &DeviceNames::default(), &visuals());
+    let (rows, total) = shares(&reply, &built, (at(50), at(200)), grey());
+    assert_eq!(total, 150.0);
+    let names: Vec<(&str, u32)> = rows.iter().map(|r| (r.name.as_str(), r.percent)).collect();
+    assert_eq!(names, [("GPU", 67), ("CPU (all cores)", 33)]);
+    let (none, total) = shares(&reply, &built, (at(500), at(600)), grey());
+    assert!(none.is_empty() && total == 0.0);
+}
+
+/// The lanes are those of Bottlenecks with Details off, named as the time column measures them ([`NAMES`]); touching
+/// runs of one fill and text are one segment; a limited run takes its resource family's colour (DEC-130, SD8).
+#[test]
+fn the_lanes_are_workload_limited_by_and_not_recorded() {
+    use LabelState::{Limited, Unconstrained};
+    let reply = reply_of(&[
+        (10, Limited, Some("GPU"), Some(2)),
+        (10, Limited, Some("GPU"), Some(2)),
+        (10, Unconstrained, None, Some(2)),
+    ]);
+    let v = visuals();
+    let built = build(&reply, &DeviceNames::default(), &v);
+    let names: Vec<&str> = built.lanes.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, NAMES);
+    let limiter = &built.lanes[1];
+    assert_eq!(limiter.segments.len(), 2, "{:?}", limiter.segments);
+    assert_eq!(
+        (limiter.segments[0].from, limiter.segments[0].to),
+        (at(0).micros(), at(20).micros())
+    );
+    let gpu = crate::ui::palette::Family::Gpu.colour(false, v.dark_mode);
+    assert_eq!(limiter.segments[0].fill, Fill::Solid(gpu));
+    assert_eq!(built.lanes[0].segments.len(), 1, "one workload");
+}
+
+/// SD9: past 31 days the part before the last 31 days is hatched; while pending, the rest of the range the answer
+/// does not cover; nothing else; absurd ranges never panic.
+#[test]
+fn the_parts_not_shown_are_beyond_31_days_or_pending() {
+    let day = 86_400i64;
+    let range = (at(0), at(40 * day));
+    let covered = (at(9 * day), at(40 * day - 30));
+    let u = Uncovered::of(range, covered, false);
+    assert_eq!(u.beyond, Some((at(0).micros(), at(9 * day).micros())));
+    assert_eq!(u.pending, [None, None]);
+    assert_eq!(u.text_at(at(day).micros()), Some(BEYOND_TEXT));
+    let live = Uncovered::of(range, covered, true);
+    assert_eq!(
+        live.pending,
+        [
+            None,
+            Some((at(40 * day - 30).micros(), at(40 * day).micros()))
+        ]
+    );
+    assert_eq!(live.text_at(at(40 * day - 10).micros()), Some(PENDING_TEXT));
+    assert_eq!(live.text_at(at(20 * day).micros()), None);
+    let short = Uncovered::of((at(0), at(3_600)), (at(600), at(3_600)), true);
+    assert_eq!(short.beyond, None);
+    assert_eq!(
+        short.pending,
+        [Some((at(0).micros(), at(600).micros())), None]
+    );
+    for (a, b) in [(i64::MIN, i64::MAX), (i64::MAX, i64::MIN), (0, 0)] {
+        let r = (Timestamp::from_micros(a), Timestamp::from_micros(b));
+        let _ = Uncovered::of(r, r, true);
+    }
+}
+
+/// UIR-46: a click on a session zooms to it with a tenth of its length either side, not after the clock; a session of
+/// no length is one second long; absurd times never panic.
+#[test]
+fn a_session_zooms_with_a_ten_percent_margin() {
+    let session = |start: i64, end: i64| SessionLine {
+        start: at(start),
+        end: at(end),
+        workload: 2,
+        seconds: 0,
+        limiters: Vec::new(),
+        top: Vec::new(),
+        fps_p50: None,
+        fps_p1: None,
+    };
+    assert_eq!(
+        session_zoom(&session(1_000, 2_000), at(10_000)),
+        Some((at(900), at(2_100)))
+    );
+    assert_eq!(
+        session_zoom(&session(1_000, 2_000), at(2_050)),
+        Some((at(900), at(2_050)))
+    );
+    assert_eq!(
+        session_zoom(&session(1_000, 1_000), at(10_000)).map(|(a, b)| b.micros_since(a)),
+        Some(1_200_000)
+    );
+    assert_eq!(session_zoom(&session(1_000, 2_000), at(0)), None);
+    let odd = SessionLine {
+        start: Timestamp::from_micros(i64::MIN),
+        end: Timestamp::from_micros(i64::MAX),
+        ..session(0, 0)
+    };
+    let _ = session_zoom(&odd, Timestamp::from_micros(i64::MAX));
+}
+
+/// The fingerprint changes with what the lanes are built from (a run's state, the theme, the inventory) and stays
+/// while it does not (a run's confidence is not drawn without shading).
+#[test]
+fn the_fingerprint_follows_what_the_lanes_are_built_from() {
+    use LabelState::{Limited, Unconstrained};
+    let reply = reply_of(&[
+        (10, Limited, Some("GPU"), Some(2)),
+        (5, Unconstrained, None, None),
+    ]);
+    let base = fingerprint(&reply, true, None);
+    assert_eq!(base, fingerprint(&reply.clone(), true, None));
+    let mut other = reply.clone();
+    other.runs[1].state = LabelState::Capped;
+    assert_ne!(base, fingerprint(&other, true, None));
+    assert_ne!(base, fingerprint(&reply, false, None));
+    assert_ne!(base, fingerprint(&reply, true, Some((at(0), 3))));
+    let mut confidence = reply.clone();
+    confidence.runs[0].confidence = Some(0.1);
+    assert_eq!(base, fingerprint(&confidence, true, None));
+}
+
+/// A segment `[from, to)` of fill `n` (a grey of that level) without text.
+fn seg(from: i64, to: i64, n: u8) -> lanes::Segment {
+    lanes::Segment {
+        from,
+        to,
+        fill: Fill::Solid(egui::Color32::from_gray(n)),
+        text: None,
+    }
+}
+
+/// The spans and fill levels of `segments`.
+fn spans(segments: &[lanes::Segment]) -> Vec<(i64, i64, u8)> {
+    segments
+        .iter()
+        .map(|s| match s.fill {
+            Fill::Solid(c) | Fill::Hatched(c) => (s.from, s.to, c.r()),
+        })
+        .collect()
+}
+
+/// Item 298: a segment keeps the whole columns it covers; a column where segments or a segment and the time without
+/// one meet takes the fill that covers most of it, or none when the time without a segment covers more; touching
+/// columns of one fill are one segment. Columns of 100 µs from the epoch.
+#[test]
+fn a_lane_draws_one_fill_per_column() {
+    // Whole columns stay as they are.
+    assert_eq!(spans(&by_column(&[seg(200, 500, 1)], 100)), [(200, 500, 1)]);
+    // An edge inside a column: the fill covers half of column 1 (it takes it) and a fifth of column 5 (left empty).
+    assert_eq!(spans(&by_column(&[seg(150, 520, 1)], 100)), [(100, 500, 1)]);
+    // Two fills in column 0: the one covering most of it; a fill over a tenth of column 1: none.
+    assert_eq!(
+        spans(&by_column(
+            &[seg(0, 30, 1), seg(30, 90, 2), seg(100, 110, 3)],
+            100
+        )),
+        [(0, 100, 2)]
+    );
+    // Before the epoch too: column -1 is [-100, 0).
+    assert_eq!(spans(&by_column(&[seg(-90, -10, 4)], 100)), [(-100, 0, 4)]);
+    // Thousands of short runs of alternating fills: at most one segment per column (20 480 µs in 1 366 columns).
+    let many: Vec<lanes::Segment> = (0..4_096)
+        .map(|i| seg(i * 5, i * 5 + 5, (i % 3) as u8))
+        .collect();
+    let shown = by_column(&many, 15);
+    assert!(!shown.is_empty() && shown.len() <= 1_366, "{}", shown.len());
+    // A column of no width is one µs wide: every segment as it is.
+    assert_eq!(by_column(&many, 0).len(), many.len());
+    assert!(by_column(&[], 100).is_empty());
+}
+
+/// Item 298, AGENTS.md section 15: whatever the segments (out of order, overlapping, empty, at the limits of time)
+/// and the width, the columns never panic; from ordered segments without overlap they are ordered, without overlap,
+/// at most one per column.
+#[test]
+fn the_columns_of_a_lane_are_ordered_and_bounded() {
+    perfy_testkit::check("lanes-columns", 2_000, |rng, _| {
+        let width = 1 + rng.range_i64(0, 20_000);
+        let mut at = rng.range_i64(-1_000_000, 1_000_000);
+        let first = at.div_euclid(width);
+        let mut segments = Vec::new();
+        for _ in 0..rng.below(300) {
+            at += rng.range_i64(0, 50_000);
+            let len = rng.range_i64(1, 80_000);
+            segments.push(seg(at, at + len, rng.below(4) as u8));
+            at += len;
+        }
+        let columns = at.div_euclid(width) - first + 1;
+        let shown = by_column(&segments, width);
+        if shown.len() as i64 > columns {
+            return Err(format!("{} segments for {columns} columns", shown.len()));
+        }
+        let mut end = i64::MIN;
+        for s in &shown {
+            if s.from < end || s.to <= s.from {
+                return Err(format!("[{}, {}) after {end}", s.from, s.to));
+            }
+            end = s.to;
+        }
+        Ok(())
+    });
+    let odd = [
+        seg(i64::MAX - 5, i64::MAX, 1),
+        seg(i64::MIN, i64::MIN + 5, 2),
+        seg(10, 5, 3),
+        seg(0, i64::MAX, 4),
+        seg(i64::MIN, i64::MAX, 5),
+    ];
+    for width in [i64::MIN, -1, 0, 1, 2, 1_300, i64::MAX] {
+        let _ = by_column(&odd, width);
+    }
+}
+
+/// Item 298: the column of a point of the plot is the page range over the plot's whole points, at least 1 µs; a
+/// width that is not finite or under a point gives one column.
+#[test]
+fn a_column_is_one_point_of_the_plot() {
+    let range = (Timestamp::from_micros(0), Timestamp::from_micros(1_300_000));
+    assert_eq!(column_width(range, 1_300.6), 1_000);
+    assert_eq!(column_width(range, f32::NAN), 1_300_000);
+    assert_eq!(column_width(range, 0.5), 1_300_000);
+    assert_eq!(column_width(range, f32::MAX), 1);
+    assert_eq!(column_width((range.1, range.0), 100.0), 1);
+}
+
+/// A model of the CPU package's Load and Tctl, from the catalogue's first source of each.
+fn model() -> Model {
+    use crate::ui::model::{Domain, SeriesInfo};
+    use perfy_model::identity::{EntityKey, SeriesId};
+    let mut model = Model::default();
+    for (id, metric) in [(1u32, "cpu.busy"), (2, "cpu.tctl")] {
+        let source = perfy_model::metrics::rows(metric)
+            .next()
+            .expect("catalogued")
+            .source;
+        model.series.insert(
+            SeriesId(id),
+            SeriesInfo {
+                id: SeriesId(id),
+                desc: perfy_model::metrics::desc(metric, EntityKey::cpu_package(0), source)
+                    .expect("catalogued"),
+                domain: Domain::Cpu,
+                metric_label: metric.to_owned(),
+                entity_label: "CPU package 0".to_owned(),
+            },
+        );
+    }
+    model
+}
+
+/// Item 298: a list stored before the lanes item that equals the Overview without it gets the item once at its top;
+/// another list stays, and so does the list once the offer is spent (the user removed the item).
+#[test]
+fn a_stored_former_overview_gets_the_lanes_once() {
+    let model = model();
+    let former: Vec<Chart> = views::charts(&model, 0)
+        .into_iter()
+        .filter(|c| !c.is_lanes())
+        .collect();
+    assert!(!former.is_empty());
+    let mut h = HistoryState::default();
+    h.restore_charts(former.clone());
+    h.offer_lanes();
+    h.settle_lanes(&model, false);
+    assert!(h.charts.first().is_some_and(Chart::is_lanes));
+    assert_eq!(h.charts.len(), former.len() + 1);
+    h.charts.remove(0);
+    h.settle_lanes(&model, true);
+    assert!(!h.charts.iter().any(Chart::is_lanes), "once");
+    // Another list: it stays, and the offer lapses once the model can judge.
+    let mut other = HistoryState::default();
+    other.restore_charts(former.iter().rev().cloned().collect());
+    other.offer_lanes();
+    other.settle_lanes(&model, false);
+    assert!(other.context.offered, "waits while the model cannot judge");
+    other.settle_lanes(&model, true);
+    assert!(!other.context.offered);
+    assert!(!other.charts.iter().any(Chart::is_lanes));
+}
+
+/// Item 298 (DEC-214 step 10): Measurements over the committed trace with `reply` as every Timeline answer.
+fn page_with(reply: TimelineReply) -> egui_kittest::Harness<'static, App> {
+    const TRACE: &[u8] =
+        include_bytes!("../../../../../../tests/fixtures/traces/e2e-native-20261004.ptrace");
+    let trace = perfy_replay::trace::Trace::read(TRACE).expect("the trace reads");
+    let end = trace.frames.last().expect("frames").tick;
+    let source = crate::ui::source::trace::TraceSource::new(trace).with_timeline(reply);
+    let mut app = App::new(crate::ui::app::AppConfig {
+        feed: Box::new(crate::ui::source::session::InlineFeed::new(source)),
+        clock: Arc::new(perfy_model::time::ManualClock::new(end)),
+        zone: crate::ui::tz::TimeZone::by_windows_name("W. Europe Standard Time"),
+        prefs_store: None,
+        prefs: crate::ui::prefs::Prefs::default(),
+        local: Box::new(crate::ui::local::FixedLocal::default()),
+        endpoint: None,
+        reconnector: None,
+    });
+    app.page = crate::ui::app::Page::History;
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1280.0, 900.0))
+        .with_pixels_per_point(1.0)
+        .build_ui_state(|ui, app: &mut App| app.ui(ui), app);
+    h.run();
+    h
+}
+
+/// Item 298 (DEC-214 step 10): the lanes are built once per answer, not at every frame, and their columns are kept
+/// while the answer and the column width stay; nothing of the answer is cloned to draw it.
+#[test]
+fn the_lanes_are_built_once_per_answer() {
+    use LabelState::{Limited, Unconstrained};
+    let mut h = page_with(reply_of(&[
+        (10, Limited, Some("GPU"), Some(2)),
+        (5, Unconstrained, None, None),
+    ]));
+    assert_eq!(h.state().history.lanes_builds(), 1);
+    let columns = |h: &egui_kittest::Harness<'static, App>| {
+        h.state()
+            .history
+            .context
+            .drawn
+            .as_ref()
+            .map(|(_, _, l)| Arc::clone(l))
+    };
+    let before = columns(&h).expect("drawn");
+    h.run_steps(20);
+    assert_eq!(h.state().history.lanes_builds(), 1, "once per answer");
+    assert!(Arc::ptr_eq(&before, &columns(&h).expect("drawn")), "kept");
+}

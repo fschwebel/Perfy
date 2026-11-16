@@ -16,6 +16,12 @@
 //! Other time elements of the page take the same column ([`TimeColumn::plot_x`]): the heat strip under the CPU chart
 //! follows its plot; the per-core small charts, which have no value axis, are exempt. The estimated wall power chart
 //! (item 294) is a plot of the column like the others: its marks count, from the plot it draws (`power::plot_view`).
+//!
+//! SD7 (item 298): the left gutter also holds the names of the lanes item's lanes and the heat strip's row labels
+//! ("CCD 0 (V-Cache)", "cores 0–7"), in their 12-point font with the lanes' gap before the plot, so that the gutter is
+//! the widest of the value marks, the lane names and the row labels, at most [`GUTTER_MAX`]; a longer name or label is
+//! elided where it is drawn and shown whole on hover. Before, the strip's labels were cut at the gutter's edge ("CCD 0
+//! (V-C" in a 64-point gutter).
 
 use super::chart::{self, AXIS_MIN, AxisMark, ChartView};
 use super::cpu;
@@ -102,8 +108,9 @@ pub(super) fn cpu_charts(ui: &egui::Ui, app: &App) -> Vec<Option<cpu::CpuChart>>
 }
 
 /// The page's time column for this frame: from the marks every chart of the page will label, in view or not
-/// (collapsed charts, charts without an answer and the per-core view draw no value axis). `cpus` holds the charts'
-/// CPU charts ([`cpu_charts`]); `now` is the page's clock.
+/// (collapsed charts, charts without an answer and the per-core view draw no value axis), the names of the lanes
+/// item's lanes and the heat strip's row labels (SD7). `cpus` holds the charts' CPU charts ([`cpu_charts`]); `now` is
+/// the page's clock.
 pub(super) fn of(
     ui: &egui::Ui,
     app: &App,
@@ -113,17 +120,24 @@ pub(super) fn of(
     let h = &app.history;
     let label = chart::label_height(ui);
     let mut marks = Vec::new();
+    let mut names: Vec<String> = Vec::new();
     for (i, spec) in h.charts.iter().enumerate() {
         if spec.collapsed {
             continue;
         }
+        if spec.is_lanes() {
+            names.extend(super::context::NAMES.iter().map(|n| (*n).to_owned()));
+            continue;
+        }
+        // Item 298: a chart's plot and kept lines are named by its number among the charts, as the page draws it.
+        let plot = super::compose::number(&h.charts, i).saturating_sub(1);
         // DEC-214: the estimated wall power chart has no series answer; its plot is the estimate of its latest answer
         // (`power::plot_view`), from which it draws, so its marks count as the other charts' (BC-2964).
         if spec.is_power() {
             if let Some((info, data)) = super::power::plot_view(app) {
                 let infos = [&info];
                 let view = ChartView {
-                    index: i,
+                    index: plot,
                     title: "",
                     height: spec.size.height(),
                     infos: &infos,
@@ -156,8 +170,11 @@ pub(super) fn of(
         if cpu.is_some() && spec.per_core {
             continue;
         }
+        if let Some(c) = cpu {
+            names.extend(c.strip_labels());
+        }
         let view = ChartView {
-            index: i,
+            index: plot,
             title: "",
             height: spec.size.height(),
             infos: &infos,
@@ -176,28 +193,38 @@ pub(super) fn of(
             None => chart::axis_marks(ui, &view, label),
         });
     }
-    measure(ui, &marks)
+    measure(ui, &marks, &names)
 }
 
-/// The column of `marks`: the widest label of each side with egui_plot's margins (a label whose marks stand closer
-/// than its height is not drawn), bounded ([`TimeColumn::bounded`]), measured with the body font.
-pub(super) fn measure(ui: &egui::Ui, marks: &[ChartMarks]) -> TimeColumn {
+/// The column of `marks` and `names`: the widest label of each side with egui_plot's margins (a label whose marks
+/// stand closer than its height is not drawn), measured with the body font, and on the left the widest of `names` (the
+/// lanes' names and the heat strip's row labels, `lanes::names_width`), bounded ([`TimeColumn::bounded`]).
+pub(super) fn measure(ui: &egui::Ui, marks: &[ChartMarks], names: &[String]) -> TimeColumn {
     let font = egui::TextStyle::Body.resolve(ui.style());
-    measure_with(ui.ctx(), &font, marks, &|text| {
+    let size_of = |text: &str| {
         ui.painter()
             .layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE)
             .size()
-    })
+    };
+    let names_of = |names: &[String]| {
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        crate::ui::lanes::names_width(ui, &names)
+    };
+    measure_with(ui.ctx(), &font, (marks, names), (&size_of, &names_of))
 }
 
-/// [`measure`] with the size of a label from `size_of` (in `font`): the column is kept in egui's memory by the hash of
-/// the texts, their spacing, the font and the scale, so that the labels are laid out again only when one of them
-/// changes, not at every frame.
+/// What measures a label of the time column: the size of a value mark in the column's font, and the room a list of
+/// names takes in the lanes' font with its gap.
+type Measures<'a> = (&'a dyn Fn(&str) -> egui::Vec2, &'a dyn Fn(&[String]) -> f32);
+
+/// [`measure`] with the size of a label from the `measures` (in `font`): the column is kept in egui's memory by the
+/// hash of the texts, their spacing, the names, the font and the scale, so that the labels are laid out again only
+/// when one of them changes, not at every frame.
 fn measure_with(
     ctx: &egui::Context,
     font: &egui::FontId,
-    marks: &[ChartMarks],
-    size_of: &dyn Fn(&str) -> egui::Vec2,
+    (marks, names): (&[ChartMarks], &[String]),
+    (size_of, names_of): Measures<'_>,
 ) -> TimeColumn {
     let key = {
         let mut hasher = std::hash::DefaultHasher::new();
@@ -213,6 +240,7 @@ fn measure_with(
             }
             m.right.is_some().hash(&mut hasher);
         }
+        names.hash(&mut hasher);
         hasher.finish()
     };
     let id = egui::Id::new("history-time-column");
@@ -229,7 +257,12 @@ fn measure_with(
             })
             .fold(0.0, f32::max)
     };
-    let left = marks.iter().map(|m| width(&m.left)).fold(0.0, f32::max);
+    let named = if names.is_empty() {
+        0.0
+    } else {
+        names_of(names)
+    };
+    let left = marks.iter().map(|m| width(&m.left)).fold(named, f32::max);
     let right = marks
         .iter()
         .filter_map(|m| m.right.as_deref().map(width))
@@ -322,8 +355,8 @@ mod tests {
                     ],
                     right: Some(vec![mark("70 °C", 40.0)]),
                 };
-                let one = measure(ui, std::slice::from_ref(&narrow));
-                let both = measure(ui, &[narrow, wide]);
+                let one = measure(ui, std::slice::from_ref(&narrow), &[]);
+                let both = measure(ui, &[narrow, wide], &[]);
                 *seen = Some((one, both, width("4 000 MB/s"), width("70 °C")));
             },
             None,
@@ -334,6 +367,45 @@ mod tests {
         assert!(wide + 2.0 * chart::MARK_MARGIN > AXIS_MIN, "{wide}");
         assert_eq!(both.left, wide + 2.0 * chart::MARK_MARGIN);
         assert_eq!(both.right, (right + 2.0 * chart::MARK_MARGIN).max(AXIS_MIN));
+    }
+
+    /// Item 298 (SD7): the gutter is the widest of the value marks and the names (the lanes' names, the heat strip's
+    /// row labels) with the lanes' gap, at most [`GUTTER_MAX`]: "CCD 0 (V-Cache)" widens a column whose marks fit the
+    /// narrowest gutter, and a name of 300 characters is bounded. Before, the strip's labels were cut at 64 points.
+    #[test]
+    fn the_names_widen_the_gutter_within_its_bound() {
+        type Seen = Option<(TimeColumn, TimeColumn, TimeColumn, f32)>;
+        let mut h = egui_kittest::Harness::builder().build_ui_state(
+            |ui, seen: &mut Seen| {
+                let narrow = ChartMarks {
+                    left: vec![mark("0 %", 76.5), mark("100 %", 76.5)],
+                    right: None,
+                };
+                let label = "CCD 0 (V-Cache)".to_owned();
+                let named = measure(
+                    ui,
+                    std::slice::from_ref(&narrow),
+                    std::slice::from_ref(&label),
+                );
+                let lanes: Vec<String> = ["Workload", "Limited by", "Not recorded"]
+                    .map(str::to_owned)
+                    .to_vec();
+                let lanes = measure(ui, &[], &lanes);
+                let long = measure(ui, &[narrow], &["x".repeat(300)]);
+                let wanted = crate::ui::lanes::names_width(ui, &[label.as_str()]);
+                *seen = Some((named, lanes, long, wanted));
+            },
+            None,
+        );
+        h.run_steps(1);
+        let (named, lanes, long, wanted) = (*h.state()).expect("measured");
+        assert!(wanted > AXIS_MIN, "{wanted}");
+        assert_eq!(named.left, wanted);
+        assert!(
+            lanes.left >= AXIS_MIN && lanes.left < GUTTER_MAX,
+            "{lanes:?}"
+        );
+        assert_eq!(long.left, GUTTER_MAX);
     }
 
     /// Item 293: the labels are laid out again only when one of them changes, not at every frame while the answers
@@ -349,12 +421,19 @@ mod tests {
             |ui, (calls, marks): &mut State| {
                 let font = egui::TextStyle::Body.resolve(ui.style());
                 let counted = std::cell::Cell::new(0usize);
-                measure_with(ui.ctx(), &font, std::slice::from_ref(marks), &|text| {
+                let size_of = |text: &str| {
                     counted.set(counted.get() + 1);
                     ui.painter()
                         .layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE)
                         .size()
-                });
+                };
+                let names_of = |_: &[String]| 0.0;
+                measure_with(
+                    ui.ctx(),
+                    &font,
+                    (std::slice::from_ref(marks), &[]),
+                    (&size_of, &names_of),
+                );
                 *calls += counted.get();
             },
             (0, marks),

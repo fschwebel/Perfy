@@ -86,7 +86,7 @@ fn a_page_that_panics_shows_a_notice_while_the_other_pages_keep_working() {
     ] {
         open(&mut h, page);
         assert!(!has_value(&h, NOTICE), "{page}");
-        assert!(h.state().page_fault(h.state().page).is_none(), "{page}");
+        assert!(h.state().faults_on(h.state().page).is_empty(), "{page}");
     }
     open(&mut h, "Now");
     let expected = expected_now(h.state(), &trace());
@@ -193,8 +193,9 @@ fn failed_pages(h: &mut Harness<'static, App>, width: f32, buttons: usize) -> Ve
         pass(h, 0.2);
         h.run();
         press_buttons(h, buttons);
-        if let Some(fault) = h.state().page_fault(page) {
-            failed.push(format!("{}: {}", page.title(), fault.message));
+        // Item 298: the faults of its parts too (Measurements' lanes item has a boundary of its own).
+        for (part, fault) in h.state().faults_on(page) {
+            failed.push(format!("{} ({part:?}): {}", page.title(), fault.message));
         }
     }
     failed

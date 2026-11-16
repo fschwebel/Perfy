@@ -202,6 +202,12 @@ impl CpuChart {
         TITLE.to_owned()
     }
 
+    /// Each line of the heat strip's row labels ("CCD 0 (V-Cache)", "cores 0–7"), which stand in the page's left
+    /// gutter (SD7, item 298).
+    pub fn strip_labels(&self) -> Vec<String> {
+        heat_strip::history_label_lines(&self.topology)
+    }
+
     /// The legend rows: one per line, in the colours and dashes the lines are drawn with.
     pub fn legend_rows(&self) -> Vec<LegendRow<'_>> {
         self.lines
@@ -1397,7 +1403,7 @@ mod tests {
                     column: super::super::column::TimeColumn::default(),
                 };
                 let marks = chart.axis_marks(ui, &view, chart::label_height(ui));
-                let column = super::super::column::measure(ui, &[marks]);
+                let column = super::super::column::measure(ui, &[marks], &chart.strip_labels());
                 chart.draw(ui, &ChartView { column, ..view });
             });
         h.step();

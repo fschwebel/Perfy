@@ -5,14 +5,24 @@
 //! series for is left out, as the default charts are.
 //!
 //! The view is derived from the charts, which the window stores by series key: a stored layout that equals a view's
-//! charts shows that view as chosen when the window starts.
+//! charts shows that view as chosen when the window starts. A layout is compared by the kind and the series of each
+//! item, so that the power chart and the lanes item, which have no series, are told apart (BC-2964).
+//!
+//! Item 298: the Overview starts with the Bottlenecks lanes item ([`LANES`], a chart definition without metrics,
+//! which stands for the item); a view may hold it too, so that views stay static (stored metrics or chart kinds).
 
-use super::{Chart, HistoryState, defaults};
+use super::{Chart, ChartKind, HistoryState, defaults};
 use crate::ui::app::App;
 use crate::ui::model::{Model, THERMAL_ZONE};
 use crate::ui::widgets;
 use eframe::egui;
 use perfy_model::identity::SeriesId;
+
+/// The items of the chart list as a view is recognised from them: the kind and the series of each, in page order.
+pub(super) type Layout = Vec<(ChartKind, Vec<SeriesId>)>;
+
+/// The Bottlenecks lanes item in a view's charts (item 298): the one definition without metrics.
+pub const LANES: ChartDef = (super::context::TITLE, &[]);
 
 /// The caption of the option row.
 pub const CAPTION: &str = "View";
@@ -118,13 +128,16 @@ pub fn names() -> Vec<&'static str> {
         .collect()
 }
 
-/// The charts of option `index` (0: the default charts) for the series of `model`, one source per quantity and the
-/// limits of PPT, TDC, EDC and Tctl, as the default charts are built; a chart without series is left out. A series the
-/// service no longer collects (`Model::not_collected`: a drive removed, a GPU turned off; the catalogue keeps its
-/// series) is left out too, as on Now (LE-11, BC-2000); its earlier data stays in the picker.
+/// The charts of option `index` (0: the Overview, the lanes item then the default charts) for the series of `model`,
+/// one source per quantity and the limits of PPT, TDC, EDC and Tctl, as the default charts are built; a chart without
+/// series is left out, the lanes item ([`LANES`]) never. A series the service no longer collects
+/// (`Model::not_collected`: a drive removed, a GPU turned off; the catalogue keeps its series) is left out too, as on
+/// Now (LE-11, BC-2000); its earlier data stays in the picker.
 pub fn charts(model: &Model, index: usize) -> Vec<Chart> {
     let table: Vec<(&str, &[&str])> = match index.checked_sub(1) {
-        None => defaults::DEFAULT_CHARTS.to_vec(),
+        None => std::iter::once(LANES)
+            .chain(defaults::DEFAULT_CHARTS)
+            .collect(),
         Some(i) => VIEWS
             .get(i)
             .map_or_else(Vec::new, |(_, charts)| charts.to_vec()),
@@ -132,6 +145,9 @@ pub fn charts(model: &Model, index: usize) -> Vec<Chart> {
     table
         .into_iter()
         .filter_map(|(title, metrics)| {
+            if metrics.is_empty() {
+                return Some(Chart::lanes());
+            }
             let ids: Vec<SeriesId> = model
                 .series
                 .values()
@@ -160,10 +176,15 @@ pub fn charts(model: &Model, index: usize) -> Vec<Chart> {
         .collect()
 }
 
+/// The layout of `charts`: the kind and the series of each, in page order.
+pub(super) fn layout_of(charts: &[Chart]) -> Layout {
+    charts.iter().map(|c| (c.kind, c.series.clone())).collect()
+}
+
 impl HistoryState {
-    /// The series of the charts, in page order.
-    fn series_lists(&self) -> Vec<Vec<SeriesId>> {
-        self.charts.iter().map(|c| c.series.clone()).collect()
+    /// The layout of the charts, in page order.
+    fn series_lists(&self) -> Layout {
+        layout_of(&self.charts)
     }
 
     /// Shows option `index` of the row: replaces the charts with its charts.
@@ -186,9 +207,7 @@ impl HistoryState {
         if self.view_checked.as_ref() != Some(&now) {
             let recognised = (0..=VIEWS.len()).find_map(|i| {
                 let view = charts(model, i);
-                let same = !view.is_empty()
-                    && view.len() == now.len()
-                    && view.iter().zip(&now).all(|(c, series)| &c.series == series);
+                let same = !view.is_empty() && layout_of(&view) == now;
                 same.then_some((i, view))
             });
             self.chosen_view = recognised.as_ref().map(|(i, _)| *i);

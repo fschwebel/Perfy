@@ -171,15 +171,16 @@ impl HistoryState {
     }
 
     /// BC-2964: "All" on a page of power charts only narrows to the span of the estimate, as `narrow_to_data` narrows
-    /// a page with series charts to their data (a power chart has no series answer to read). Once the answer to the
-    /// columns of the fitting round's range is in (`answered`, whose estimate is `d`), the next round is the span of
-    /// its columns with an estimate, within the round: another fitting pass while that span is under a quarter of the
-    /// round's, the last one otherwise. Nothing without an estimate, or for an answer to another range.
+    /// a page with series charts to their data (a power chart has no series answer to read; nor has the lanes item,
+    /// item 298, which may stand beside it). Once the answer to the columns of the fitting round's range is in
+    /// (`answered`, whose estimate is `d`), the next round is the span of its columns with an estimate, within the
+    /// round: another fitting pass while that span is under a quarter of the round's, the last one otherwise. Nothing
+    /// without an estimate, or for an answer to another range.
     fn narrow_to_power(&mut self, answered: &Grid, d: &Derived) {
         let Some(round) = self.round.filter(|r| r.fitting) else {
             return;
         };
-        if self.charts.is_empty() || !self.charts.iter().all(Chart::is_power) {
+        if !self.charts.iter().any(Chart::is_power) || self.charts.iter().any(Chart::of_series) {
             return;
         }
         if grids((round.from, round.to), &self.power.asked).1 != *answered {
@@ -227,12 +228,12 @@ pub(super) fn settle(app: &mut App) {
     }
 }
 
-/// DEC-214: the answer a page of power charts only takes its range line and range from, as it has no series answer:
-/// the latest round's range, at the tier of the power chart's answer (raw samples before one). `None` on a page with
-/// a series chart, or before a round.
+/// DEC-214: the answer a page without a chart of series (the power chart, the lanes item of item 298) takes its range
+/// line and range from, as it has no series answer: the latest round's range, at the tier of the power chart's answer
+/// (raw samples before one, or without a power chart). `None` on a page with a series chart, or before a round.
 pub(super) fn page_data(app: &App) -> Option<HistoryData> {
     let h = &app.history;
-    if h.charts.is_empty() || !h.charts.iter().all(Chart::is_power) {
+    if h.charts.is_empty() || h.charts.iter().any(Chart::of_series) {
         return None;
     }
     let round = h.round?;
@@ -473,14 +474,14 @@ pub(super) fn plot_view(app: &App) -> Option<(SeriesInfo, &HistoryData)> {
     Some((wall_info()?, &drawn.data))
 }
 
-/// Draws power chart `index` of `count` (`spec`): its header, then, unless it is collapsed, its plot and legend table
-/// (beside the plot on a wide page, as the other charts' tables), its notes, its gap line and the energy per day;
-/// collapsed, the header and the cursor row. Without a CPU power series, before an answer and after an error, a line
-/// in the chart's place says so (AGENTS.md section 15: the other charts keep drawing).
+/// Draws power chart `index` of `count` items, chart `number` (`spec`): its header, then, unless it is collapsed, its
+/// plot and legend table (beside the plot on a wide page, as the other charts' tables), its notes, its gap line and
+/// the energy per day; collapsed, the header and the cursor row. Without a CPU power series, before an answer and
+/// after an error, a line in the chart's place says so (AGENTS.md section 15: the other charts keep drawing).
 pub(super) fn chart(
     ui: &mut egui::Ui,
     app: &mut App,
-    (index, count): (usize, usize),
+    (index, count, number): (usize, usize, usize),
     spec: &Chart,
     page: &PageView<'_>,
 ) -> Output {
@@ -488,7 +489,7 @@ pub(super) fn chart(
     if std::mem::take(&mut app.history.power.scroll) {
         ui.scroll_to_cursor(Some(egui::Align::Min));
     }
-    out.header = compose::header(ui, index, count, spec, TITLE, false);
+    out.header = compose::header(ui, (index, count, number), spec, TITLE, false);
     // Item 220: without a power supply chosen the estimate assumes one, says so, and links to Settings.
     let supply = power::supply(&app.view.power.psu, &app.model);
     let s = power::sources(&app.model);
@@ -521,7 +522,9 @@ pub(super) fn chart(
         return out;
     }
     let assumed = supply.assumed.then_some(supply.psu);
-    let (shown, clicks) = draw(ui, app, (index, spec), page, (&d, &s), assumed, &profile);
+    // Item 298: the plot is named by the chart's number, as the other charts' are.
+    let plot = number.saturating_sub(1);
+    let (shown, clicks) = draw(ui, app, (plot, spec), page, (&d, &s), assumed, &profile);
     out.chart = shown;
     if clicks.choose {
         app.page = crate::ui::app::Page::Settings;

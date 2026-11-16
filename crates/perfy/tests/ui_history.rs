@@ -893,7 +893,8 @@ fn history_says_loading_with_the_range_while_a_query_is_pending() {
     );
 }
 
-/// UIR-18: without charts, History says so and restores the default charts on request.
+/// UIR-18: without charts, History says so and restores the default charts on request (item 298: with the lanes item
+/// at their top; the page shows its lanes item alone until that is removed too).
 #[test]
 fn removing_every_chart_offers_the_default_charts_in_both_themes() {
     for look in [DARK, LIGHT] {
@@ -906,6 +907,9 @@ fn removing_every_chart_offers_the_default_charts_in_both_themes() {
             h.get_by_label("Remove chart 1").click();
             h.run();
         }
+        assert!(!has_value(&h, "Measurements state"), "the lanes item stays");
+        h.get_by_label("Remove lanes").click();
+        h.run();
         assert_eq!(
             value_of(&h, "Measurements state"),
             perfy::ui::pages::history::no_chart_text()
@@ -917,6 +921,7 @@ fn removing_every_chart_offers_the_default_charts_in_both_themes() {
             h.query_all_by_label_contains("Remove chart").count(),
             charts
         );
+        assert!(h.query_by_label("Remove lanes").is_some());
         assert!(!has_value(&h, "Measurements state"));
     }
 }
@@ -972,6 +977,9 @@ fn the_range_bar_is_disabled_while_there_is_no_chart_in_both_themes() {
             h.get_by_label("Remove chart 1").click();
             h.run();
         }
+        // Item 298: the lanes item, which follows the range too.
+        h.get_by_label("Remove lanes").click();
+        h.run();
         for name in ["1 h", "Follow live", "Refresh"] {
             assert!(disabled(&h, name), "{name} without a chart");
         }

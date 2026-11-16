@@ -171,7 +171,8 @@ impl Feed for RecordingFeed {
     }
 }
 
-/// History over `source` with its first chart alone (the other default charts removed), and the queries sent.
+/// History over `source` with its first chart alone (the other default charts and the lanes item removed), and the
+/// queries sent.
 fn first_chart_alone(source: TraceSource, look: Look) -> (Harness<'static, App>, Queries) {
     let queries: Queries = Arc::default();
     let feed = RecordingFeed {
@@ -185,6 +186,11 @@ fn first_chart_alone(source: TraceSource, look: Look) -> (Harness<'static, App>,
     // Through AccessKit: a pointer left on a button that the page then moves could rest on a plot and set a cursor.
     while h.query_by_label("Remove chart 2").is_some() {
         h.get_by_label("Remove chart 2").click_accesskit();
+        h.run();
+    }
+    // Item 298: the Overview starts with the Bottlenecks lanes, an item of the list that is no chart.
+    if h.query_by_label("Remove lanes").is_some() {
+        h.get_by_label("Remove lanes").click_accesskit();
         h.run();
     }
     assert!(h.query_by_label("Remove chart 1").is_some());

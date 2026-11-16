@@ -19,6 +19,13 @@ use std::sync::Arc;
 /// What draws one page into `ui` (BC-760).
 pub type PageDrawer = fn(&mut egui::Ui, &mut App, Page);
 
+/// What runs inside the fault boundary of a part of a page before the part draws (item 298): nothing in the window;
+/// a test sets one that panics, to show that the rest of the page keeps drawing (BC-760).
+pub type PartHook = fn(&mut App, guard::Part);
+
+/// The window's [`PartHook`]: nothing.
+fn no_part_hook(_: &mut App, _: guard::Part) {}
+
 /// The pages of the side bar, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -442,7 +449,10 @@ pub struct App {
     pub(crate) prefs_shown_saved: bool,
     /// What draws a page ([`pages::show_page`]; tests replace it to make a page fail, BC-760).
     page_drawer: PageDrawer,
-    /// The pages that panicked while drawing, with their back-off (BC-760).
+    /// What runs inside a part's boundary before it draws ([`App::draw_part`]; tests make a part fail with it).
+    part_hook: PartHook,
+    /// The pages, and the parts of pages with a boundary of their own, that panicked while drawing, with their
+    /// back-off (BC-760, item 298).
     page_faults: PageFaults,
     /// What Now holds while it is paused (NOW-PAUSE); `None` while it shows live values.
     pub(crate) now_pause: Option<pages::now::Pause>,
@@ -538,6 +548,7 @@ impl App {
             page_refresh: false,
             prefs_shown_saved: false,
             page_drawer: pages::show_page,
+            part_hook: no_part_hook,
             page_faults: PageFaults::default(),
             now_pause: None,
             recording: pages::recording::RecordingState::default(),
@@ -556,6 +567,69 @@ impl App {
     /// The fault of `page` if its last draw panicked, `None` once it draws again (BC-760).
     pub fn page_fault(&self, page: Page) -> Option<&PageFault> {
         self.page_faults.get(page)
+    }
+
+    /// Sets what runs inside a part's fault boundary before the part draws, so that a test can make one part of a
+    /// page fail and show that the rest of the page keeps drawing (item 298). The window never calls it.
+    pub fn set_part_hook(&mut self, hook: PartHook) {
+        self.part_hook = hook;
+    }
+
+    /// The fault of `part` of `page` if its last draw panicked, `None` once it draws again (item 298).
+    pub fn part_fault(&self, page: Page, part: guard::Part) -> Option<&PageFault> {
+        self.page_faults.get(guard::Boundary { page, part })
+    }
+
+    /// Every fault on `page`, its own and those of its parts (item 298): a part's boundary catches a panic that the
+    /// page's would otherwise show, so a check of the page's own fault alone misses it.
+    pub fn faults_on(&self, page: Page) -> Vec<(guard::Part, &PageFault)> {
+        self.page_faults.on_page(page)
+    }
+
+    /// Draws `part` of the current page with `draw` inside a fault boundary of its own (item 298, AGENTS.md section
+    /// 15): a panic is caught there, and a notice named [`guard::PART_NOTICE`] takes the part's place, saying that the
+    /// `rest` of the page keeps working, until the back-off ends or "Try again now" is pressed. Returns what `draw`
+    /// returned, `None` while the notice stands.
+    pub(crate) fn draw_part<R>(
+        &mut self,
+        ui: &mut egui::Ui,
+        (part, title, rest): (guard::Part, &str, &str),
+        draw: impl FnOnce(&mut egui::Ui, &mut App) -> R,
+    ) -> Option<R> {
+        let at = guard::Boundary {
+            page: self.page,
+            part,
+        };
+        let now = ui.input(|i| i.time);
+        if let Some(fault) = self.page_faults.waiting(at, now).cloned() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(
+                    fault.retry_in(now).clamp(0.0, guard::MAX_RETRY_S),
+                ));
+            if guard::part_notice(ui, title, rest, &fault, now) {
+                self.page_faults.retry_now(at);
+                ui.ctx().request_repaint();
+            }
+            return None;
+        }
+        let hook = self.part_hook;
+        match guard::catch(|| {
+            hook(self, part);
+            draw(ui, self)
+        }) {
+            Ok(drawn) => {
+                self.page_faults.clear(at);
+                Some(drawn)
+            }
+            Err(message) => {
+                self.page_faults.record(at, now, message);
+                if let Some(fault) = self.page_faults.get(at).cloned() {
+                    guard::part_notice(ui, title, rest, &fault, now);
+                }
+                ui.ctx().request_repaint();
+                None
+            }
+        }
     }
 
     /// Draws the current page; a panic is caught at the page's boundary and a notice takes its place until the
@@ -822,8 +896,10 @@ impl App {
     }
 
     /// Once the catalogue is known: the stored History charts, resolved by series key, replace the defaults
-    /// (UIR-37), the estimated wall power chart in its place (DEC-214). Charts whose series are all gone are dropped;
-    /// if none is left, or none was stored, the defaults apply (BC-325).
+    /// (UIR-37), the estimated wall power chart and the lanes item in their places (DEC-214, item 298). Charts whose
+    /// series are all gone are dropped; if none is left, or none was stored, the defaults apply (BC-325). A list
+    /// stored before the lanes item (no `layout` key) gets it once at its top if it is the former Overview
+    /// (`HistoryState::offer_lanes`).
     fn restore_history_charts(&mut self) {
         if self.charts_known || self.model.series.is_empty() {
             return;
@@ -836,6 +912,9 @@ impl App {
         let charts = resolve_layout(&stored, keys);
         if !charts.is_empty() {
             self.history.restore_charts(charts);
+            if self.view.history.layout.is_none() {
+                self.history.offer_lanes();
+            }
         }
     }
 
@@ -1019,8 +1098,9 @@ impl App {
             .map(|(_, key)| (*key).to_owned());
         // Charts not set this session (no catalogue yet), or none of whose series the current catalogue names (it
         // is empty or was replaced since), keep what was stored; no chart at all is stored as "the defaults"
-        // (BC-325). The estimated wall power chart is stored in its place as its reserved key (DEC-214); a page of
-        // power charts only is stored as it is.
+        // (BC-325). The estimated wall power chart and the lanes item are stored in their places as their reserved keys
+        // (DEC-214, item 298), with the form of the list (`prefs::LAYOUT_LANES`); a page of them only is stored as it
+        // is.
         if self.charts_known {
             use crate::ui::prefs::SeriesRef;
             let charts: Vec<Vec<SeriesRef>> = self
@@ -1030,6 +1110,9 @@ impl App {
                 .map(|chart| {
                     if chart.is_power() {
                         return vec![SeriesRef::wall_power()];
+                    }
+                    if chart.is_lanes() {
+                        return vec![SeriesRef::context_lanes()];
                     }
                     chart
                         .iter()
@@ -1043,18 +1126,19 @@ impl App {
                 })
                 .filter(|chart| !chart.is_empty())
                 .collect();
-            let named = charts
-                .iter()
-                .any(|chart| !matches!(chart.as_slice(), [r] if r.is_wall_power()));
-            let power_only = self
+            let named = charts.iter().any(|chart| {
+                !matches!(chart.as_slice(), [r] if r.is_wall_power() || r.is_context_lanes())
+            });
+            let reserved_only = !self
                 .history
                 .charts
                 .iter()
-                .all(pages::history::Chart::is_power);
+                .any(pages::history::Chart::of_series);
             if self.history.charts.is_empty() {
                 self.view.history.charts = None;
-            } else if named || power_only {
+            } else if named || reserved_only {
                 self.view.history.charts = Some(charts);
+                self.view.history.layout = Some(crate::ui::prefs::LAYOUT_LANES);
             }
         }
         // The place of the window as it was last seen un-maximized, with the maximized flag (WINDOW-PLACE).
@@ -1992,9 +2076,10 @@ pub fn resolve_charts<'a>(
 }
 
 /// The charts stored by series key (UIR-37) as the charts of the page: each chart of series resolved as
-/// [`resolve_charts`] does (a chart left without series is dropped), and a chart of
-/// [`crate::ui::prefs::SeriesRef::wall_power`] alone as the estimated wall power chart, in its place (DEC-214); one
-/// such chart at most.
+/// [`resolve_charts`] does (a chart left without series is dropped), a chart of
+/// [`crate::ui::prefs::SeriesRef::wall_power`] alone as the estimated wall power chart, in its place (DEC-214), and one
+/// of [`crate::ui::prefs::SeriesRef::context_lanes`] alone as the Bottlenecks lanes item (item 298); one of each at
+/// most.
 pub fn resolve_layout<'a>(
     stored: &[Vec<crate::ui::prefs::SeriesRef>],
     catalogue: impl Iterator<
@@ -2011,6 +2096,12 @@ pub fn resolve_layout<'a>(
         if matches!(chart.as_slice(), [r] if r.is_wall_power()) {
             if !charts.iter().any(Chart::is_power) {
                 charts.push(Chart::power());
+            }
+            continue;
+        }
+        if matches!(chart.as_slice(), [r] if r.is_context_lanes()) {
+            if !charts.iter().any(Chart::is_lanes) {
+                charts.push(Chart::lanes());
             }
             continue;
         }

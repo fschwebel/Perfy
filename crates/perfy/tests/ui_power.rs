@@ -1231,10 +1231,10 @@ fn the_power_chart_is_stored_in_its_place_and_an_earlier_version_drops_it() {
     settle(&mut h);
     h.state_mut().save_view();
     let text = std::fs::read_to_string(&path).expect("preferences written");
+    // Item 298: the list starts with the Bottlenecks lanes item, stored as its own reserved key.
     assert!(
         text.contains(&format!(
-            "chart_{} = [\"power.wall window estimate\"]",
-            charts - 1
+            "chart_{charts} = [\"power.wall window estimate\"]"
         )),
         "{text}"
     );
@@ -1245,8 +1245,9 @@ fn the_power_chart_is_stored_in_its_place_and_an_earlier_version_drops_it() {
     let keys = || trace.header.series.iter().map(|s| (s.id, &s.desc.key));
     assert_eq!(resolve_charts(&stored, keys()).len(), charts, "dropped");
     let layout = resolve_layout(&stored, keys());
-    assert_eq!(layout.len(), charts + 1);
-    assert!(layout[charts - 1].is_power(), "{layout:?}");
+    assert_eq!(layout.len(), charts + 2);
+    assert!(layout[0].is_lanes(), "{layout:?}");
+    assert!(layout[charts].is_power(), "{layout:?}");
     let h = new();
     assert_eq!(chart_count(&h), charts + 1);
     assert!(
@@ -1268,7 +1269,8 @@ fn hostile_series_never_break_the_power_views() {
         for page in [Page::Now, Page::History] {
             h.state_mut().page = page;
             settle(&mut h);
-            if let Some(f) = h.state().page_fault(page) {
+            // Item 298: the page's own fault and those of its parts (the lanes item).
+            if let Some((_, f)) = h.state().faults_on(page).first() {
                 return Err(format!("case {case}: {}: {}", page.title(), f.message));
             }
         }

@@ -10,7 +10,9 @@
 //!
 //! DEC-214: a chart is of series, or the estimated wall power of the whole PC ([`ChartKind::Power`], `power`), which
 //! has no series: its header has the size, the collapse, the moves and "Remove chart n", and no "+ Series", rename,
-//! duplicate or sources item.
+//! duplicate or sources item. The list also holds the Bottlenecks lanes ([`ChartKind::Lanes`], `context`, item 298),
+//! an item that is no chart: the charts are numbered without it ("Remove chart 1" is the first chart under it), and
+//! it has a header of its own.
 
 use super::{HistoryState, MAX_CHARTS, chart, defaults};
 use crate::ui::model::{Model, SeriesInfo, metric_label};
@@ -57,6 +59,9 @@ pub enum ChartKind {
     /// The estimated wall power of the whole PC (DEC-144, SD2 of DEC-214), derived in the window from the stored CPU
     /// and graphics card power (`power`): no series of its own, at most one per page.
     Power,
+    /// The Workload, Limited by and Not recorded lanes of Bottlenecks (UIR-46, item 298), from the Timeline's runs
+    /// of the page range (`context`): no series of its own, at most one per page, and no chart number.
+    Lanes,
 }
 
 /// One chart of the page.
@@ -107,12 +112,34 @@ impl Chart {
         self.kind == ChartKind::Power
     }
 
-    /// The chart's title: the estimated wall power's; its own; else the title of the default chart whose metrics
-    /// hold all of its series apart from limits (a default chart restored from the stored series keys, UIR-37); else
-    /// the name of its first quantity without the source ("Tctl", "PPT").
+    /// The Bottlenecks lanes item (item 298), collapsed or not.
+    pub fn lanes() -> Chart {
+        Chart {
+            kind: ChartKind::Lanes,
+            ..Chart::default()
+        }
+    }
+
+    /// Whether it is the Bottlenecks lanes item.
+    pub fn is_lanes(&self) -> bool {
+        self.kind == ChartKind::Lanes
+    }
+
+    /// Whether it is a chart of series, which has a series answer (BC-2964: the power chart and the lanes item have
+    /// none).
+    pub fn of_series(&self) -> bool {
+        self.kind == ChartKind::Series
+    }
+
+    /// The chart's title: the estimated wall power's or the lanes'; its own; else the title of the default chart
+    /// whose metrics hold all of its series apart from limits (a default chart restored from the stored series keys,
+    /// UIR-37); else the name of its first quantity without the source ("Tctl", "PPT").
     pub fn title(&self, infos: &[&SeriesInfo]) -> String {
         if self.is_power() {
             return super::power::TITLE.to_owned();
+        }
+        if self.is_lanes() {
+            return super::context::TITLE.to_owned();
         }
         if let Some(t) = &self.title {
             return t.clone();
@@ -162,26 +189,31 @@ fn rename_key(index: usize) -> egui::Id {
     egui::Id::new(("history-rename", index))
 }
 
+/// The number the item at `index` of `charts` is named by ("Remove chart 2"): its place among the charts, the lanes
+/// item left out (item 298: it is no chart, and named by its own name).
+pub(super) fn number(charts: &[Chart], index: usize) -> usize {
+    charts.iter().take(index).filter(|c| !c.is_lanes()).count() + 1
+}
+
 /// Gives a widget the accessible name `name` instead of its visible text.
 fn named(response: &egui::Response, kind: WidgetType, name: &str) {
     response.widget_info(|| WidgetInfo::labeled(kind, true, name));
 }
 
-/// Draws the header of chart `index` (0-based) of `count` charts, titled `title`, with "Per core" when it is a CPU
-/// chart (`cpu`); returns what was asked for. The estimated wall power chart (DEC-214) has no "+ Series", rename,
-/// duplicate or sources item: it has no series and is one per page.
+/// Draws the header of chart `index` (0-based) of the `count` items of the list, named by its `number` ([`number`]),
+/// titled `title`, with "Per core" when it is a CPU chart (`cpu`); returns what was asked for. The estimated wall
+/// power chart (DEC-214) has no "+ Series", rename, duplicate or sources item: it has no series and is one per page.
 pub(super) fn header(
     ui: &mut egui::Ui,
-    index: usize,
-    count: usize,
+    (index, count, number): (usize, usize, usize),
     chart: &Chart,
     title: &str,
     cpu: bool,
 ) -> Option<HeaderAction> {
-    let n = index + 1;
+    let n = number;
     let mut action = None;
     let key = rename_key(index);
-    let series = !chart.is_power();
+    let series = chart.of_series();
     // A title being renamed belongs to the chart at that place; the power chart taking the place is not renamed.
     let renaming: Option<String> = ui.data(|d| d.get_temp(key)).filter(|_| series);
     ui.horizontal_wrapped(|ui| {
@@ -375,8 +407,8 @@ impl HistoryState {
         let Some(chart) = self.charts.get(index) else {
             return Err("No such chart".to_owned());
         };
-        if chart.is_power() {
-            return Err(format!("{} takes no series", super::power::TITLE));
+        if !chart.of_series() {
+            return Err(format!("{} takes no series", chart.title(&[])));
         }
         let mut series = chart.series.clone();
         for id in ids {
@@ -414,7 +446,8 @@ impl HistoryState {
     }
 
     /// Applies a header's `action` to chart `index`. The estimated wall power chart takes only the size, the
-    /// collapse, the moves and the removal (DEC-214).
+    /// collapse, the moves and the removal (DEC-214); the lanes item (item 298) the collapse, the moves and the
+    /// removal.
     pub(super) fn apply_header(&mut self, index: usize, action: HeaderAction, model: &Model) {
         let Some(chart) = self.charts.get(index) else {
             return;
@@ -427,7 +460,9 @@ impl HistoryState {
                 | HeaderAction::Duplicate
                 | HeaderAction::AllSources(_)
         );
-        if of_series && chart.is_power() {
+        if of_series && !chart.of_series()
+            || matches!(action, HeaderAction::Size(_)) && chart.is_lanes()
+        {
             return;
         }
         match action {

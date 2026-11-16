@@ -1763,14 +1763,12 @@ fn build_lanes(
                 text: Some(workload_text(Some(w))),
             });
         }
-        let fill = match (state_of(r.state), &r.limiter) {
-            (State::Idle, _) => Fill::Solid(c.idle),
-            (State::Unconstrained, _) => Fill::Solid(c.unconstrained),
-            (State::Capped, _) => Fill::Hatched(c.gap),
-            (State::Limited, l) => {
-                let base = l.as_ref().map_or(c.limited, |l| c.resource(l.as_str()));
+        let label = state_of(r.state);
+        let fill = match limiter_fill_in(label, r.limiter.as_ref().map(|l| l.as_str()), c) {
+            Fill::Solid(base) if label == State::Limited => {
                 Fill::Solid(shaded(base, r.confidence, shade))
             }
+            fill => fill,
         };
         let text = match (state_of(r.state), &r.limiter) {
             (State::Limited, Some(l)) => lane_name_with(l.as_str(), &state.devices).0,
@@ -1928,6 +1926,44 @@ fn build_lanes(
     out.extend(tags);
     out.extend([events, not_recorded_lane(reply, c, strips)]);
     out
+}
+
+/// The fill of a second of `state` limited by `limiter` in the Limited by lane, before any shading by confidence:
+/// a limited second in its resource's family colour (DEC-130), the other states neutral.
+fn limiter_fill_in(state: State, limiter: Option<&str>, c: &Colours) -> Fill {
+    match state {
+        State::Idle => Fill::Solid(c.idle),
+        State::Unconstrained => Fill::Solid(c.unconstrained),
+        State::Capped => Fill::Hatched(c.gap),
+        State::Limited => Fill::Solid(limiter.map_or(c.limited, |l| c.resource(l))),
+    }
+}
+
+/// [`limiter_fill_in`] in the theme of `visuals`: the swatches of Measurements' lanes legend (item 298).
+pub(crate) fn limiter_fill(state: State, limiter: Option<&str>, visuals: &egui::Visuals) -> Fill {
+    limiter_fill_in(state, limiter, &Colours::from_visuals(visuals))
+}
+
+/// The Workload, Limited by and Not recorded lanes of `reply` for Measurements' lanes item (item 298, UIR-46): as this
+/// page draws them with Details off and without shading by confidence, from the runs as they are (no strip bins),
+/// without the AI phase lane; `devices` name the GPUs and drives, `visuals` give the theme's colours.
+pub(crate) fn context_lanes(
+    reply: &TimelineReply,
+    devices: &DeviceNames,
+    visuals: &egui::Visuals,
+) -> Vec<Lane> {
+    let state = TimelineState {
+        devices: devices.clone(),
+        ..TimelineState::default()
+    };
+    let lanes = build_lanes(reply, &state, &Colours::from_visuals(visuals), &[]);
+    let last = lanes.len().saturating_sub(1);
+    lanes
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| *i == WORKLOAD_LANE || *i == LIMITER_LANE || *i == last)
+        .map(|(_, lane)| lane)
+        .collect()
 }
 
 /// The workload code of local AI (analytics.md section 4).

@@ -276,6 +276,23 @@ fn group_label_in(t: &Topology, ccd: &crate::ui::cpu_view::Ccd) -> String {
     t.group_cores_label(ccd).replacen(" \u{b7} ", "\n", 1)
 }
 
+/// Each line of the History strip's row-group labels ([`group_label_in`]), in strip order: what the page's left gutter
+/// is measured from (SD7, item 298).
+pub fn history_label_lines(t: &Topology) -> Vec<String> {
+    t.ccds
+        .iter()
+        .flat_map(|ccd| {
+            group_label_in(t, ccd)
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The room between a row-group label and the cells, in points (the lanes' gap before their plot).
+const LABEL_GAP: f32 = 6.0;
+
 /// [`group_label_in`] for a topology of CCDs with the relative V-Cache rule only.
 #[cfg(test)]
 fn group_label(ccd: &crate::ui::cpu_view::Ccd, vcache: Option<u16>) -> String {
@@ -350,9 +367,10 @@ impl HistoryImage {
 }
 
 /// Draws the History layout across the available width: cells between `cells_x` (the screen x range of the
-/// chart's plot), row-group labels left of it. The columns of `image` span the screen x range `columns_x` evenly,
-/// so that each stands under its time. The strip is one AccessKit node named `name` whose value is `summary`
-/// ("busiest: CPU 3, 92 % at 13:42").
+/// chart's plot), row-group labels left of it, each line elided to the room left of the cells and whole on hover
+/// (SD7, item 298: the page's gutter is measured from them, at most 200 points). The columns of `image` span the
+/// screen x range `columns_x` evenly, so that each stands under its time. The strip is one AccessKit node named
+/// `name` whose value is `summary` ("busiest: CPU 3, 92 % at 13:42").
 pub fn history(
     ui: &mut Ui,
     t: &Topology,
@@ -370,19 +388,35 @@ pub fn history(
         rect.left()..=cells_x.min.max(rect.left()),
         rect.y_range().expand(16.0),
     ));
+    let font = FontId::proportional(12.0);
+    let room = cells_x.min - rect.left() - LABEL_GAP;
+    // The labels cut to their room, with the place and the whole text of each one that was cut.
+    let mut cut: Vec<(Rect, String)> = Vec::new();
     for ccd in &t.ccds {
         if let Some((_, y)) = rows
             .iter()
             .find(|(l, _)| (l.package, l.ccd) == (ccd.package, ccd.ccd))
         {
-            label_painter.text(
-                rect.min + vec2(0.0, *y),
-                egui::Align2::LEFT_TOP,
-                group_label_in(t, ccd),
-                FontId::proportional(12.0),
-                text_colour,
-            );
+            let whole = group_label_in(t, ccd);
+            let shown: Vec<String> = ui.ctx().fonts_mut(|f| {
+                whole
+                    .lines()
+                    .map(|line| crate::ui::lanes::elide(f, line, room, &font))
+                    .collect()
+            });
+            let shown = shown.join("\n");
+            let galley = label_painter.layout_no_wrap(shown.clone(), font.clone(), text_colour);
+            let at = rect.min + vec2(0.0, *y);
+            if shown != whole {
+                cut.push((Rect::from_min_size(at, galley.size()), whole));
+            }
+            label_painter.galley(at, galley, text_colour);
         }
+    }
+    if let Some(p) = response.hover_pos()
+        && let Some((_, whole)) = cut.iter().find(|(r, _)| r.contains(p))
+    {
+        response.clone().on_hover_text_at_pointer(whole);
     }
     let cells = Rect::from_x_y_ranges(cells_x, rect.y_range());
     let painter = ui.painter_at(cells.intersect(rect));

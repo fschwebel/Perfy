@@ -379,7 +379,7 @@ fn the_stop_is_confirmed_and_every_page_shows_the_banner_until_recording_is_on()
                 "{}: {banner}",
                 page.title()
             );
-            assert!(h.state().page_fault(page).is_none(), "{}", page.title());
+            assert!(h.state().faults_on(page).is_empty(), "{}", page.title());
         }
         h.state_mut().page = Page::Now;
         h.run();
