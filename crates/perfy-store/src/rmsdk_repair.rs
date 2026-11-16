@@ -1,0 +1,813 @@
+//! The one-time repair of the stored Ryzen Master SDK records (item 301; storage.md §10, sensors.md §3.4).
+//!
+//! Records that the broker's judgement refuses today (`perfy_model::rmsdk::judge`) were stored as readings before it
+//! existed: on the development PC, from 2026-11-06 to 2026-11-10, runs of records of zeros (Tctl 0 °C, PPT 0 W) beside
+//! impossible limits (an EDC limit of 9.8e8 A), and the records of #152 (a PPT limit of 0 or 0.2 W). Their zeros
+//! reach the minute and hour rollups, so Measurements showed a Tctl minimum of 0 °C over 7 and 30 days. The repair
+//! judges every stored record of the `rmsdk` source with the same function and flags IMPLAUSIBLE (DEC-125) the samples
+//! of each record it refuses, and each value it drops (a reading or clock setting of exactly 0, a single limit of
+//! 0); then it writes the minute and hour rollups of the series-days it changed again, from the usable values.
+//!
+//! - **Scope**: the series of source [`SOURCE`] whose metric is a stored field of the record
+//!   (`Field::from_metric`), per sample group and entity ([`Target`]); a record is their samples at one tick of the
+//!   group (the collector writes the ten values of one broker sample at each tick). Only their sealed raw chunks are
+//!   read, and only the chunks holding a sample to flag are written; no other series, table or tier is touched,
+//!   except the rollups of the changed series-days.
+//! - **Flags, not deletion**: a chunk stores its flags in its blob, so flagging rewrites the blob (decode, set the
+//!   flag, encode: the values and the validity do not change), which a deletion (validity off) would cost as well.
+//!   A flagged sample keeps its value: the raw reader returns it with its flag, while queries, exports and analyses
+//!   leave it out (`RawPoint::usable`); and the repair can be undone from the data: an `rmsdk` sample flagged
+//!   IMPLAUSIBLE with a value inside its metric's range was flagged by the repair (the provider and the writer flag
+//!   only values outside it, DEC-125).
+//! - **Cover**: the repair covers the records stored before the first start of a build that has it: the cover is
+//!   the tick after the latest tick of the target groups committed or in the open block at the first maintenance
+//!   pass (which runs before the writer takes any frame), kept in `job_state` (`<done key>/cover`) so that a restart
+//!   keeps it. Records after it come from that build's broker, which judges them. The repair waits until every tick
+//!   of the target groups before the cover is sealed (at most one block, 4 h for the 1 s group), since only sealed
+//!   chunks are rewritten.
+//! - **Steps**, one per maintenance pass at least (`Writer::continue_repair`): the dry run counts what the repair
+//!   will change ([`Progress::Planned`], logged by the host from the writer's status); the next pass starts the
+//!   apply, one transaction per target and UTC day the dry run found something to flag in (the day's chunks and the
+//!   rollups of its changed series); then one transaction writes the done mark ([`done_key`]) with the counts. Each
+//!   pass stops after [`BUDGET`] (and at least one day).
+//! - **Idempotent and crash-safe**: a sample already flagged is not counted or written again, so a repair run twice
+//!   changes nothing the second time; a kill leaves every day either repaired with its rollups or as it was, and,
+//!   the done mark being absent, the next start repairs again what is left.
+//! - **Rollups**: a changed series-day whose rollups are stored gets them written again from its raw samples
+//!   (`jobs::roll_up_series_again`; kept as they were when a row of the day does not decode or is in quarantine,
+//!   counted). A day not rolled up yet is rolled up later from the flagged samples. Days whose raw data retention
+//!   deleted keep their rollups: the repair cannot tell their refused records any more.
+//! - **Version**: the done mark names `perfy_model::rmsdk::VERSION`; a later judgement that refuses more raises it,
+//!   and the repair runs again with its own cover.
+//! - **Bounds**: the memory of one block (the values of its target series as `f64` and one flag each, one decoded
+//!   chunk and the block's blobs: about 10 MB for a day block of 86 400 ticks and ten series), measured per pass
+//!   ([`Progress::Done`] `peak_bytes`).
+//!
+//! Decoding never panics: a row that does not decode skips its day (counted), as the daily job does.
+
+use crate::catalogue;
+use crate::chunk::{ChunkSample, decode_chunk, encode_chunk};
+use crate::failpoint;
+use crate::jobs::{self, JobError};
+use crate::rollup::{DAY_US, day_start};
+use crate::ticks::decode_ticks;
+use perfy_model::frame::{GroupId, SampleFlags};
+use perfy_model::identity::SeriesId;
+use perfy_model::rmsdk::{self, Field, Refusal, Verdict};
+use perfy_model::time::Timestamp;
+use perfy_model::units::Resolution;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use std::collections::BTreeSet;
+use std::fmt;
+use std::time::{Duration, Instant};
+
+/// The source of the repaired series.
+pub const SOURCE: &str = "rmsdk";
+
+/// What one maintenance pass spends on the repair at most (plus one day), as on the blob rewrite: the writer thread
+/// goes back to its frames within about a quarter of a second.
+pub const BUDGET: Duration = Duration::from_millis(200);
+
+/// The `job_state` row that marks the repair of this judgement's version done (`done_until`: its cover, µs).
+pub fn done_key() -> String {
+    format!("repair/rmsdk/v{}", rmsdk::VERSION)
+}
+
+/// A `job_state` row under the done key: `cover` (µs), `refused` and `flagged` (counts), `first` and `last` (µs).
+fn key(part: &str) -> String {
+    format!("{}/{part}", done_key())
+}
+
+#[derive(Debug)]
+pub enum RepairError {
+    Sqlite(rusqlite::Error),
+    Catalogue(catalogue::CatalogueError),
+    Job(JobError),
+}
+
+impl fmt::Display for RepairError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RepairError::Sqlite(e) => write!(f, "SQLite: {e}"),
+            RepairError::Catalogue(e) => write!(f, "{e}"),
+            RepairError::Job(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for RepairError {}
+
+impl From<rusqlite::Error> for RepairError {
+    fn from(e: rusqlite::Error) -> Self {
+        RepairError::Sqlite(e)
+    }
+}
+
+impl From<catalogue::CatalogueError> for RepairError {
+    fn from(e: catalogue::CatalogueError) -> Self {
+        RepairError::Catalogue(e)
+    }
+}
+
+impl From<JobError> for RepairError {
+    fn from(e: JobError) -> Self {
+        RepairError::Job(e)
+    }
+}
+
+impl RepairError {
+    /// Whether the error is SQLITE_FULL: the repair stays where it is and tries again at a later pass.
+    pub fn is_disk_full(&self) -> bool {
+        let sqlite = match self {
+            RepairError::Sqlite(e) => Some(e),
+            RepairError::Job(JobError::Sqlite(e)) => Some(e),
+            _ => None,
+        };
+        sqlite.is_some_and(|e| {
+            matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DiskFull)
+        })
+    }
+}
+
+/// The `rmsdk` series of one sample group and entity: the records of the group's ticks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Target {
+    pub group: GroupId,
+    pub entity: String,
+    /// Each series with the record field it stores and its resolution, by series id.
+    pub series: Vec<(SeriesId, Field, Resolution)>,
+}
+
+/// The targets of the store: the series of source [`SOURCE`] whose metric is a stored field, by group and entity.
+pub fn targets(conn: &Connection) -> Result<Vec<Target>, RepairError> {
+    let mut out: Vec<Target> = Vec::new();
+    for e in catalogue::load(conn)?
+        .into_iter()
+        .filter(|e| e.source == SOURCE)
+    {
+        let (Some(field), Some(resolution)) =
+            (Field::from_metric(&e.metric), Resolution::new(e.scale))
+        else {
+            continue;
+        };
+        match out
+            .iter_mut()
+            .find(|t| t.group == e.group && t.entity == e.entity)
+        {
+            Some(t) => t.series.push((e.id, field, resolution)),
+            None => out.push(Target {
+                group: e.group,
+                entity: e.entity,
+                series: vec![(e.id, field, resolution)],
+            }),
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the repair of this judgement's version is still to do (no done mark).
+pub fn pending(conn: &Connection) -> rusqlite::Result<bool> {
+    Ok(jobs::mark(conn, &done_key())?.is_none())
+}
+
+/// What the repair found (the dry run) or changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Counts {
+    /// Records the judgement refuses, by reason: every reading 0, a low limit (#152), a high limit, a value out of
+    /// its range (item 301).
+    pub unfilled: u64,
+    pub low_limit: u64,
+    pub high_limit: u64,
+    pub out_of_range: u64,
+    /// Values the records it keeps drop: a reading or clock setting of exactly 0, a single limit of 0.
+    pub dropped: u64,
+    /// Samples of those records and values not flagged IMPLAUSIBLE yet: to flag (dry run) or flagged.
+    pub samples: u64,
+    /// Chunks holding such samples.
+    pub chunks: u64,
+    /// Group-days holding a refused record or a dropped value.
+    pub days: u64,
+    /// Series-days whose stored rollups were written again, and those kept as they were (a row of the day does not
+    /// decode or is in quarantine).
+    pub rollups: u64,
+    pub rollups_kept: u64,
+    /// Group-days skipped because one of their rows does not decode.
+    pub corrupt_days: u64,
+    /// The first and the last tick of a refused record or a dropped value.
+    pub first: Option<Timestamp>,
+    pub last: Option<Timestamp>,
+}
+
+impl Counts {
+    /// Records refused, every reason.
+    pub fn refused(&self) -> u64 {
+        self.unfilled
+            .saturating_add(self.low_limit)
+            .saturating_add(self.high_limit)
+            .saturating_add(self.out_of_range)
+    }
+
+    fn refusal(&mut self, refusal: &Refusal) {
+        let n = match refusal {
+            Refusal::Unfilled => &mut self.unfilled,
+            Refusal::LowLimit(..) => &mut self.low_limit,
+            Refusal::HighLimit(..) => &mut self.high_limit,
+            Refusal::OutOfRange(..) => &mut self.out_of_range,
+        };
+        *n = n.saturating_add(1);
+    }
+
+    fn seen(&mut self, t: Timestamp) {
+        self.first = Some(self.first.map_or(t, |f| f.min(t)));
+        self.last = Some(self.last.map_or(t, |l| l.max(t)));
+    }
+
+    fn add(&mut self, other: &Counts) {
+        self.unfilled = self.unfilled.saturating_add(other.unfilled);
+        self.low_limit = self.low_limit.saturating_add(other.low_limit);
+        self.high_limit = self.high_limit.saturating_add(other.high_limit);
+        self.out_of_range = self.out_of_range.saturating_add(other.out_of_range);
+        self.dropped = self.dropped.saturating_add(other.dropped);
+        self.samples = self.samples.saturating_add(other.samples);
+        self.chunks = self.chunks.saturating_add(other.chunks);
+        self.days = self.days.saturating_add(other.days);
+        self.rollups = self.rollups.saturating_add(other.rollups);
+        self.rollups_kept = self.rollups_kept.saturating_add(other.rollups_kept);
+        self.corrupt_days = self.corrupt_days.saturating_add(other.corrupt_days);
+        if let Some(t) = other.first {
+            self.seen(t);
+        }
+        if let Some(t) = other.last {
+            self.seen(t);
+        }
+    }
+}
+
+/// Where the repair stands, as the writer's status shows it; the host logs each new state once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Progress {
+    /// Waiting until every tick of the target groups before the cover is sealed.
+    Waiting { cover: Timestamp },
+    /// The dry run is done: what the repair will change, from the next maintenance pass.
+    Planned { cover: Timestamp, plan: Counts },
+    /// Done, the done mark committed (`cover` `None`: the store held no `rmsdk` sample); `peak_bytes`: the most
+    /// memory one block took.
+    Done {
+        cover: Option<Timestamp>,
+        plan: Counts,
+        done: Counts,
+        peak_bytes: u64,
+    },
+    /// Stopped by an error until the next start.
+    Failed { error: String },
+}
+
+/// One unit of work: a UTC day of a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Unit {
+    target: usize,
+    day: Timestamp,
+}
+
+#[derive(Debug)]
+enum Stage {
+    /// The cover is read or set at the first pass.
+    Start,
+    /// Until every tick of the target groups before the cover is sealed.
+    Wait,
+    /// The dry run, at unit `at`.
+    Plan { at: usize, plan: Counts },
+    /// The dry run is done; the apply starts at the next pass.
+    Planned { plan: Counts },
+    /// The apply, at unit `at`.
+    Apply {
+        at: usize,
+        plan: Counts,
+        done: Counts,
+    },
+    /// Done, failed, or nothing to do.
+    Finished,
+}
+
+/// The repair's state across the writer's maintenance passes.
+#[derive(Debug)]
+pub struct Repair {
+    stage: Stage,
+    cover: Option<Timestamp>,
+    targets: Vec<Target>,
+    /// The days the dry run reads, then the days it found something to flag in, which the apply writes.
+    units: Vec<Unit>,
+    affected: Vec<Unit>,
+    progress: Option<Progress>,
+    peak_bytes: u64,
+}
+
+impl Default for Repair {
+    fn default() -> Self {
+        Repair::new()
+    }
+}
+
+impl Repair {
+    pub fn new() -> Repair {
+        Repair {
+            stage: Stage::Start,
+            cover: None,
+            targets: Vec::new(),
+            units: Vec::new(),
+            affected: Vec::new(),
+            progress: None,
+            peak_bytes: 0,
+        }
+    }
+
+    /// Where the repair stands (`None` before its first pass).
+    pub fn progress(&self) -> Option<&Progress> {
+        self.progress.as_ref()
+    }
+
+    /// Whether the repair has nothing left to do in this process (done, or stopped by an error).
+    pub fn is_finished(&self) -> bool {
+        matches!(self.stage, Stage::Finished)
+    }
+
+    /// Stops the repair until the next start, with the error that stopped it.
+    pub fn fail(&mut self, error: String) {
+        self.stage = Stage::Finished;
+        self.progress = Some(Progress::Failed { error });
+    }
+
+    /// One maintenance pass of at most `budget` (and at least one day): `unsealed` gives the first and the last tick
+    /// of a group that are not sealed yet (the writer's open block). On an error the repair stays where it was; the
+    /// caller decides whether it tries again ([`RepairError::is_disk_full`]) or stops ([`Repair::fail`]).
+    pub fn pass(
+        &mut self,
+        conn: &Connection,
+        budget: Duration,
+        unsealed: impl Fn(GroupId) -> Option<(Timestamp, Timestamp)>,
+    ) -> Result<(), RepairError> {
+        let started = Instant::now();
+        loop {
+            match &mut self.stage {
+                Stage::Start => {
+                    self.targets = targets(conn)?;
+                    // The open block at the first pass holds the stage rows of the build before (the pass runs
+                    // before the writer takes any frame): they are covered too.
+                    let open = self
+                        .targets
+                        .iter()
+                        .filter_map(|t| unsealed(t.group).map(|(_, last)| last))
+                        .max();
+                    let cover = match jobs::mark(conn, &key("cover"))? {
+                        Some(cover) => cover,
+                        None => match latest_stored(conn)?.max(open) {
+                            Some(latest) => {
+                                let cover =
+                                    Timestamp::from_micros(latest.micros().saturating_add(1));
+                                jobs::set_mark(conn, &key("cover"), cover)?;
+                                cover
+                            }
+                            None => {
+                                // Nothing stored from the source: nothing to repair, ever, with this judgement.
+                                finish(conn, None, &Counts::default())?;
+                                self.stage = Stage::Finished;
+                                self.progress = Some(Progress::Done {
+                                    cover: None,
+                                    plan: Counts::default(),
+                                    done: Counts::default(),
+                                    peak_bytes: 0,
+                                });
+                                return Ok(());
+                            }
+                        },
+                    };
+                    self.cover = Some(cover);
+                    self.stage = Stage::Wait;
+                }
+                Stage::Wait => {
+                    let cover = self.cover.unwrap_or(Timestamp::from_micros(i64::MAX));
+                    if self
+                        .targets
+                        .iter()
+                        .any(|t| unsealed(t.group).is_some_and(|(first, _)| first < cover))
+                    {
+                        self.progress = Some(Progress::Waiting { cover });
+                        return Ok(());
+                    }
+                    self.units = units(conn, &self.targets, cover)?;
+                    self.stage = Stage::Plan {
+                        at: 0,
+                        plan: Counts::default(),
+                    };
+                }
+                Stage::Plan { at, plan } => {
+                    let cover = self.cover.unwrap_or(Timestamp::from_micros(i64::MAX));
+                    let mut steps = 0u32;
+                    while let Some(unit) = self.units.get(*at) {
+                        if steps > 0 && started.elapsed() >= budget {
+                            return Ok(());
+                        }
+                        let Some(target) = self.targets.get(unit.target) else {
+                            break;
+                        };
+                        let (counts, peak) = scan_day(conn, target, unit.day, cover)?;
+                        self.peak_bytes = self.peak_bytes.max(peak);
+                        if counts.samples > 0 {
+                            self.affected.push(*unit);
+                        }
+                        plan.add(&counts);
+                        *at = at.saturating_add(1);
+                        steps = steps.saturating_add(1);
+                    }
+                    let plan = *plan;
+                    if plan.samples == 0 {
+                        // Nothing to flag (an earlier run did it all, or the store holds no refused record).
+                        finish(conn, Some(cover), &plan)?;
+                        self.stage = Stage::Finished;
+                        self.progress = Some(Progress::Done {
+                            cover: Some(cover),
+                            plan,
+                            done: Counts::default(),
+                            peak_bytes: self.peak_bytes,
+                        });
+                    } else {
+                        self.stage = Stage::Planned { plan };
+                        self.progress = Some(Progress::Planned { cover, plan });
+                    }
+                    // The apply starts at the next pass, after the host logged the dry run.
+                    return Ok(());
+                }
+                Stage::Planned { plan } => {
+                    self.stage = Stage::Apply {
+                        at: 0,
+                        plan: *plan,
+                        done: Counts::default(),
+                    };
+                }
+                Stage::Apply { at, plan, done } => {
+                    let cover = self.cover.unwrap_or(Timestamp::from_micros(i64::MAX));
+                    let mut steps = 0u32;
+                    while let Some(unit) = self.affected.get(*at) {
+                        if steps > 0 && started.elapsed() >= budget {
+                            return Ok(());
+                        }
+                        let Some(target) = self.targets.get(unit.target) else {
+                            break;
+                        };
+                        let (counts, peak) = apply_day(conn, target, unit.day, cover)?;
+                        self.peak_bytes = self.peak_bytes.max(peak);
+                        done.add(&counts);
+                        *at = at.saturating_add(1);
+                        steps = steps.saturating_add(1);
+                    }
+                    let (plan, done) = (*plan, *done);
+                    finish(conn, Some(cover), &done)?;
+                    self.stage = Stage::Finished;
+                    self.progress = Some(Progress::Done {
+                        cover: Some(cover),
+                        plan,
+                        done,
+                        peak_bytes: self.peak_bytes,
+                    });
+                    return Ok(());
+                }
+                Stage::Finished => return Ok(()),
+            }
+        }
+    }
+}
+
+/// The latest committed tick of a stored `rmsdk` sample (`series.last_ts`), `None` when there is none.
+fn latest_stored(conn: &Connection) -> Result<Option<Timestamp>, RepairError> {
+    let mut latest: Option<Timestamp> = None;
+    for e in catalogue::load(conn)?
+        .into_iter()
+        .filter(|e| e.source == SOURCE && Field::from_metric(&e.metric).is_some())
+    {
+        latest = latest.max(e.last_ts);
+    }
+    Ok(latest)
+}
+
+/// Writes the done mark with the counts of what was changed, in one transaction.
+fn finish(conn: &Connection, cover: Option<Timestamp>, done: &Counts) -> Result<(), RepairError> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let count = |n: u64| Timestamp::from_micros(i64::try_from(n).unwrap_or(i64::MAX));
+    jobs::set_mark(&tx, &key("refused"), count(done.refused()))?;
+    jobs::set_mark(&tx, &key("flagged"), count(done.samples))?;
+    for (part, t) in [("first", done.first), ("last", done.last)] {
+        if let Some(t) = t {
+            jobs::set_mark(&tx, &key(part), t)?;
+        }
+    }
+    jobs::set_mark(&tx, &done_key(), cover.unwrap_or(Timestamp::from_micros(0)))?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The UTC days of each target with a sealed block that starts before the cover, in order.
+fn units(
+    conn: &Connection,
+    targets: &[Target],
+    cover: Timestamp,
+) -> Result<Vec<Unit>, RepairError> {
+    let mut out = Vec::new();
+    let mut st = conn.prepare(
+        "SELECT block_start FROM raw_ticks WHERE sample_group = ?1 AND block_start < ?2 ORDER BY block_start",
+    )?;
+    for (i, t) in targets.iter().enumerate() {
+        let starts: Vec<i64> = st
+            .query_map((i64::from(t.group.0), cover.micros()), |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut last: Option<Timestamp> = None;
+        for s in starts {
+            let day = day_start(Timestamp::from_micros(s));
+            if last != Some(day) {
+                out.push(Unit { target: i, day });
+                last = Some(day);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The sealed blocks of `group` in the UTC day `day` that start before the cover.
+fn block_starts(
+    conn: &Connection,
+    group: GroupId,
+    day: Timestamp,
+    cover: Timestamp,
+) -> rusqlite::Result<Vec<Timestamp>> {
+    let end = day.micros().saturating_add(DAY_US).min(cover.micros());
+    let mut st = conn.prepare(
+        "SELECT block_start FROM raw_ticks WHERE sample_group = ?1 AND block_start >= ?2 AND block_start < ?3 \
+         ORDER BY block_start",
+    )?;
+    st.query_map((i64::from(group.0), day.micros(), end), |r| {
+        r.get(0).map(Timestamp::from_micros)
+    })?
+    .collect()
+}
+
+/// One sealed block of a target as the repair reads it.
+struct Block {
+    ticks: Vec<Timestamp>,
+    /// The stored chunk of each series of the target, in the target's order (`None`: no chunk).
+    blobs: Vec<Option<Vec<u8>>>,
+}
+
+/// Reads a block (`Ok(None)`: gone); `Err` with the reason for a row that does not decode.
+fn read_block(
+    conn: &Connection,
+    target: &Target,
+    start: Timestamp,
+) -> Result<Result<Option<Block>, String>, RepairError> {
+    let row: Option<(Vec<u8>, i64)> = conn
+        .query_row(
+            "SELECT data, tick_count FROM raw_ticks WHERE sample_group = ?1 AND block_start = ?2",
+            (i64::from(target.group.0), start.micros()),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((ticks_blob, tick_count)) = row else {
+        return Ok(Ok(None));
+    };
+    let ticks = match decode_ticks(&ticks_blob) {
+        Ok(t) => t,
+        Err(e) => return Ok(Err(format!("ticks: {e}"))),
+    };
+    if i64::try_from(ticks.len()).ok() != Some(tick_count) {
+        return Ok(Err(format!(
+            "{} ticks for a row of {tick_count}",
+            ticks.len()
+        )));
+    }
+    let mut chunk =
+        conn.prepare("SELECT data FROM raw_chunk WHERE series = ?1 AND block_start = ?2")?;
+    let mut blobs = Vec::with_capacity(target.series.len());
+    for (series, _, _) in &target.series {
+        let blob: Option<Vec<u8>> = chunk
+            .query_row((i64::from(series.0), start.micros()), |r| r.get(0))
+            .optional()?;
+        blobs.push(blob);
+    }
+    Ok(Ok(Some(Block { ticks, blobs })))
+}
+
+/// The samples of a block to flag: per series of the target, the tick indexes.
+type Fix = Vec<Vec<usize>>;
+
+/// Judges every record of a block: counts what the judgement refuses and drops into `counts`, and returns the
+/// samples to flag and the bytes the block took; `Err` with the reason for a chunk that does not decode or does
+/// not match the block.
+fn judge_block(target: &Target, block: &Block, counts: &mut Counts) -> Result<(Fix, u64), String> {
+    let n = block.ticks.len();
+    // Per series: the value of each tick (NaN: none; the store holds finite values only) and whether it is flagged
+    // IMPLAUSIBLE already.
+    let mut columns: Vec<(Vec<f64>, Vec<bool>)> = Vec::with_capacity(target.series.len());
+    let mut decoded_bytes = 0usize;
+    for ((_, _, resolution), blob) in target.series.iter().zip(&block.blobs) {
+        let column = match blob {
+            None => (vec![f64::NAN; n], vec![false; n]),
+            Some(b) => {
+                let samples = decode_chunk(b).map_err(|e| format!("chunk: {e}"))?;
+                if samples.len() != n {
+                    return Err(format!("{} samples for {n} ticks", samples.len()));
+                }
+                decoded_bytes = decoded_bytes.max(samples.capacity() * size_of::<ChunkSample>());
+                samples
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.value.map_or(f64::NAN, |q| resolution.dequantize(q)),
+                            !s.flags.is_usable(),
+                        )
+                    })
+                    .unzip()
+            }
+        };
+        columns.push(column);
+    }
+    let blob_bytes: usize = block.blobs.iter().flatten().map(Vec::len).sum();
+    let column_bytes = target
+        .series
+        .len()
+        .saturating_mul(n)
+        .saturating_mul(size_of::<f64>() + size_of::<bool>());
+    let bytes = column_bytes
+        .saturating_add(decoded_bytes)
+        .saturating_add(blob_bytes);
+    let mut fix: Fix = vec![Vec::new(); target.series.len()];
+    let mut affected = false;
+    for (i, tick) in block.ticks.iter().enumerate() {
+        let mut record = [None; rmsdk::COUNT];
+        for ((_, field, _), (values, _)) in target.series.iter().zip(&columns) {
+            if let (Some(slot), Some(v)) = (record.get_mut(field.index()), values.get(i))
+                && !v.is_nan()
+            {
+                *slot = Some(*v);
+            }
+        }
+        let verdict = rmsdk::judge(&record);
+        let flag_if = |field: Field| match &verdict {
+            Verdict::Refuse(_) => true,
+            Verdict::Keep(dropped) => dropped.contains(field),
+        };
+        match &verdict {
+            Verdict::Keep(dropped) if dropped.is_empty() => continue,
+            Verdict::Keep(dropped) => {
+                counts.dropped = counts
+                    .dropped
+                    .saturating_add(u64::try_from(dropped.fields().count()).unwrap_or(u64::MAX));
+            }
+            Verdict::Refuse(refusal) => counts.refusal(refusal),
+        }
+        counts.seen(*tick);
+        affected = true;
+        for (((_, field, _), (values, flagged)), to_flag) in
+            target.series.iter().zip(&columns).zip(fix.iter_mut())
+        {
+            let has_value = values.get(i).is_some_and(|v| !v.is_nan());
+            let already = flagged.get(i).copied().unwrap_or(true);
+            if has_value && !already && flag_if(*field) {
+                to_flag.push(i);
+                counts.samples = counts.samples.saturating_add(1);
+            }
+        }
+    }
+    if affected {
+        counts.days = counts.days.saturating_add(1);
+    }
+    counts.chunks = counts
+        .chunks
+        .saturating_add(u64::try_from(fix.iter().filter(|f| !f.is_empty()).count()).unwrap_or(0));
+    Ok((fix, u64::try_from(bytes).unwrap_or(u64::MAX)))
+}
+
+/// The dry run of one day of a target: what the repair would change (read only), and the most bytes a block took.
+fn scan_day(
+    conn: &Connection,
+    target: &Target,
+    day: Timestamp,
+    cover: Timestamp,
+) -> Result<(Counts, u64), RepairError> {
+    let mut counts = Counts::default();
+    let mut day_counts = Counts::default();
+    let mut peak = 0u64;
+    for start in block_starts(conn, target.group, day, cover)? {
+        let block = match read_block(conn, target, start)? {
+            Ok(Some(b)) => b,
+            Ok(None) => continue,
+            Err(_) => {
+                counts.corrupt_days = 1;
+                return Ok((counts, peak));
+            }
+        };
+        match judge_block(target, &block, &mut day_counts) {
+            Ok((_, bytes)) => peak = peak.max(bytes),
+            Err(_) => {
+                counts.corrupt_days = 1;
+                return Ok((counts, peak));
+            }
+        }
+    }
+    // A day counts once, however many blocks hold it.
+    day_counts.days = day_counts.days.min(1);
+    counts.add(&day_counts);
+    Ok((counts, peak))
+}
+
+/// Repairs one day of a target in one transaction: flags the samples of its blocks and writes the stored rollups of
+/// the changed series again. Returns what it changed and the most bytes a block took; a day with a row that does not
+/// decode is left as it is (counted).
+fn apply_day(
+    conn: &Connection,
+    target: &Target,
+    day: Timestamp,
+    cover: Timestamp,
+) -> Result<(Counts, u64), RepairError> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let mut counts = Counts::default();
+    let mut peak = 0u64;
+    let mut changed: BTreeSet<SeriesId> = BTreeSet::new();
+    let skip = |mut counts: Counts| {
+        counts.corrupt_days = 1;
+        counts
+    };
+    for start in block_starts(&tx, target.group, day, cover)? {
+        let block = match read_block(&tx, target, start)? {
+            Ok(Some(b)) => b,
+            Ok(None) => continue,
+            Err(_) => return Ok((skip(Counts::default()), peak)),
+        };
+        let (fix, bytes) = match judge_block(target, &block, &mut counts) {
+            Ok(f) => f,
+            Err(_) => return Ok((skip(Counts::default()), peak)),
+        };
+        peak = peak.max(bytes);
+        for (((series, _, _), blob), indexes) in target.series.iter().zip(&block.blobs).zip(&fix) {
+            let Some(blob) = blob.as_ref().filter(|_| !indexes.is_empty()) else {
+                continue;
+            };
+            let Ok(mut samples) = decode_chunk(blob) else {
+                return Ok((skip(Counts::default()), peak));
+            };
+            for i in indexes {
+                if let Some(s) = samples.get_mut(*i) {
+                    s.flags = s.flags.with(SampleFlags::IMPLAUSIBLE);
+                }
+            }
+            // IMPLAUSIBLE samples stay in the blob but leave the count, minimum and maximum (R27-F03, as the seal).
+            let (valid, min, max) = samples.iter().filter_map(ChunkSample::usable).fold(
+                (0i64, None, None),
+                |(n, lo, hi), v| {
+                    (
+                        n.saturating_add(1),
+                        Some(lo.map_or(v, |l: i64| l.min(v))),
+                        Some(hi.map_or(v, |h: i64| h.max(v))),
+                    )
+                },
+            );
+            let Ok(encoded) = encode_chunk(&samples) else {
+                return Ok((skip(Counts::default()), peak));
+            };
+            tx.execute(
+                "UPDATE raw_chunk SET valid_count = ?3, min_value = ?4, max_value = ?5, data = ?6 \
+                 WHERE series = ?1 AND block_start = ?2",
+                (
+                    i64::from(series.0),
+                    start.micros(),
+                    valid,
+                    min,
+                    max,
+                    encoded,
+                ),
+            )?;
+            changed.insert(*series);
+        }
+    }
+    for series in &changed {
+        let stored: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM rollup WHERE series = ?1 AND day = ?2)",
+            (i64::from(series.0), day.micros()),
+            |r| r.get(0),
+        )?;
+        if !stored {
+            // Not rolled up yet: the daily job rolls the day up from the flagged samples.
+            continue;
+        }
+        if jobs::roll_up_series_again(&tx, *series, day)? {
+            counts.rollups = counts.rollups.saturating_add(1);
+        } else {
+            counts.rollups_kept = counts.rollups_kept.saturating_add(1);
+        }
+    }
+    counts.days = counts.days.min(1);
+    failpoint::hit(failpoint::REPAIR_BEFORE_COMMIT);
+    tx.commit()?;
+    Ok((counts, peak))
+}
+
+#[cfg(test)]
+#[path = "rmsdk_repair_tests.rs"]
+mod tests;

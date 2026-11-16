@@ -189,6 +189,9 @@ pub struct WriterStatus {
     pub last_stage_commit: Option<Timestamp>,
     /// Process sections and rows received, and those dropped.
     pub processes: ProcStats,
+    /// Where the one-time repair of the stored Ryzen Master records stands (item 301; `None`: done before the
+    /// thread started, or no maintenance pass yet).
+    pub repair: Option<crate::rmsdk_repair::Progress>,
 }
 
 struct State {
@@ -349,6 +352,11 @@ impl State {
                 self.last_error = Some(format!("maintenance: {e}"));
                 crate::migrate::Report::default()
             });
+        // Item 301: the one-time repair of the stored Ryzen Master records, best effort as the rewrite; its
+        // progress reaches the host through the status.
+        if let Err(e) = self.writer.continue_repair(crate::rmsdk_repair::BUDGET) {
+            self.last_error = Some(format!("maintenance: {e}"));
+        }
         Ok(Maintenance {
             blocks_sealed: self.writer.sealed_blocks() - before,
             daily,
@@ -419,6 +427,7 @@ impl State {
             last_error: self.last_error.clone(),
             last_stage_commit: self.last_stage_commit,
             processes: self.writer.proc_stats(),
+            repair: self.writer.repair_progress(),
         }
     }
 

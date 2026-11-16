@@ -41,6 +41,7 @@ pub mod query;
 pub mod reader;
 pub mod relabel;
 pub mod retention;
+pub mod rmsdk_repair;
 pub mod rollup;
 pub mod seal;
 pub mod sealed_days;

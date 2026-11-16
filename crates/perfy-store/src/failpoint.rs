@@ -45,6 +45,8 @@ pub const PROC_DAY_MID: &str = "proc_day.before_commit";
 pub const LABEL_ROLLUP_MID: &str = "label_rollup.before_commit";
 /// Inside the transaction of one relabelled block (RELABEL, DEC-153), before the commit.
 pub const RELABEL_BEFORE_COMMIT: &str = "relabel.before_commit";
+/// Inside the transaction of one repaired day of the Ryzen Master records (item 301), before the commit.
+pub const REPAIR_BEFORE_COMMIT: &str = "repair.before_commit";
 
 /// The failpoints of the write path (the writer's crash harness).
 pub const WRITE_PATH: [&str; 4] = [
@@ -68,7 +70,7 @@ pub const JOBS: [&str; 6] = [
 pub const HISTORY_JOBS: [&str; 2] = [RETENTION_L2_MID, RETENTION_HISTORY_MID];
 
 /// Every failpoint name.
-pub const ALL: [&str; 14] = [
+pub const ALL: [&str; 15] = [
     STAGE_BEFORE_COMMIT,
     STAGE_AFTER_COMMIT,
     SEAL_BEFORE_DELETE,
@@ -81,6 +83,7 @@ pub const ALL: [&str; 14] = [
     LABEL_ROLLUP_MID,
     MIGRATE_BEFORE_COMMIT,
     RELABEL_BEFORE_COMMIT,
+    REPAIR_BEFORE_COMMIT,
     RETENTION_L2_MID,
     RETENTION_HISTORY_MID,
 ];

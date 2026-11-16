@@ -548,14 +548,71 @@ Resolution = max(sensor LSB, analysis step):
   current day is computed on the fly from raw data and the open block (`label_rollup::load`,
   `StoreView::label_rollups`). Tested: L2 buckets are the sums of their L1 buckets, the blob round-trips and
   survives 10^5 arbitrary inputs, the stored rollup equals the live one.
-- Relabel (RELABEL, DEC-153, [analytics.md](analytics.md) §11.3): after a raise of the classifier version, the
-  only rewrite of sealed raw rows besides compaction and the blob migration. Per sealed block of the `labels`
-  group, one transaction replaces its `label.*` chunks (same keys; the ticks row is checked, not rewritten), the
+- Relabel (RELABEL, DEC-153, [analytics.md](analytics.md) §11.3): after a raise of the classifier version, one of
+  the rewrites of sealed raw rows besides compaction and the blob migration (the other is the repair below). Per
+  sealed block of the `labels` group, one transaction replaces its `label.*` chunks (same keys; the ticks row is
+  checked, not rewritten), the
   older-version episodes and sessions that start at its relabelled seconds, and that day's label rollups and the
   numeric rollups of its rewritten `label.*` series when the daily job already wrote them and every row they read
   decodes (otherwise the stored rollups stay). No schema change: the pending blocks are those whose
   `label.version` chunk has a minimum below the version; `job_state` rows `relabel/kept/<block start µs>/<tick
   count>` record blocks that keep older seconds because their inputs are gone.
+- Repair of the stored Ryzen Master records (item 301, `rmsdk_repair.rs`, BC-2998): records that the judgement of
+  [sensors.md](sensors.md) §3.4 refuses (`perfy_model::rmsdk::judge`) were stored as readings before it existed (on
+  the development PC, 2026-11-06 to 2026-11-10: the records of #152 and the records of zeros of item 292, which kept
+  the Tctl minimum of Measurements at 0 °C over 7 and 30 days). A one-time repair, run by the writer's maintenance
+  passes from the first start of a build that has it, flags IMPLAUSIBLE (DEC-125) the samples of each stored record
+  the judgement refuses and each value it drops, then writes the minute and hour rollups of the series-days it
+  changed again from the usable values.
+  - Scope: the series of source `rmsdk` whose metric is a stored field of the record, per sample group and entity; a
+    record is their samples at one tick. Only sealed raw chunks are read, and only those holding a sample to flag are
+    written, with their row's count, minimum and maximum (which leave IMPLAUSIBLE samples out, as the seal does); of
+    the rollups, only those of the changed series-days.
+  - Flags, not deletion: a chunk keeps its flags in its blob (§7), so flagging rewrites the blob (decoded, the flag
+    set, encoded again; the values and the validity do not change), which deleting the samples (validity off) would
+    cost as well. Flags are reversible and auditable: a flagged sample keeps its value (the raw reader returns it
+    with its flag; queries, exports and analyses leave it out, §11), and an `rmsdk` sample flagged IMPLAUSIBLE with a
+    value inside its metric's range was flagged by the repair (the provider and the writer flag only values outside
+    it).
+  - Cover: the repair covers what was stored before the first start of a build that has it: at the first
+    maintenance pass, which runs before the writer takes any frame, the tick after the latest tick of the target
+    groups committed or in the open block, kept in `job_state` (`repair/rmsdk/v1/cover`) so that a restart keeps it.
+    Later records come from that build's broker. Only sealed chunks are rewritten, so the repair waits until every
+    tick of the target groups before the cover is sealed (at most one 4 h block).
+  - Steps: the dry run counts the records the judgement refuses (by reason), the values it drops, the samples to
+    flag, the chunks, the days, the first and the last refused record; the host logs it (`WriterStatus::repair`), and
+    the apply starts at the next maintenance pass (60 s later): one transaction per group and UTC day with something
+    to flag (its chunks and the rollups of its changed series; failpoint `repair.before_commit`), then one
+    transaction with the done mark `repair/rmsdk/v1` (its cover) and the counts (`.../refused`, `.../flagged`,
+    `.../first`, `.../last`); the host logs what changed. No event kind of §4 fits a repair of stored data (they
+    record the machine, the collector's gaps and the readers' marks), so the log and these rows record it.
+  - Crash safety and idempotence: a kill leaves each day either repaired whole, its chunks with its rollups, or as it
+    was, and no done mark; the next start repairs what is left. A sample flagged already is neither counted nor
+    written again, so a run after a complete one changes nothing. A day with a row that does not decode is skipped
+    and counted; a changed day whose sealed rows do not all decode, or include a quarantined one, keeps its rollups
+    (counted).
+  - Rollups: a changed series-day whose rollups are stored gets both levels written again from its raw samples
+    (`jobs::roll_up_series_again`); a day not rolled up yet is rolled up by the daily job from the flagged samples.
+    Days whose raw data retention deleted keep their rollups as they are, with the refused records' values: the
+    repair cannot tell those records any more. With the default 30 raw days, the raw data of 2026-11-06 to
+    2026-11-10 leaves the raw tier from 2026-12-06 to 2026-12-10, so the build must ship before then; the minute
+    rollups of those days are kept 365 days and the hour rollups forever.
+  - Version: `perfy_model::rmsdk::VERSION` names the judgement in the done mark; a later judgement that refuses more
+    raises it, and the repair runs again with a cover of its own.
+  - Bounds: 200 ms per maintenance pass (`rmsdk_repair::BUDGET`) and at least one day; one block in memory at a time
+    (the values of its target series as `f64` with a flag each, one decoded chunk and the block's blobs). Measured
+    (`slow_the_repair_of_30_days_of_raw_data`, release build, beside other builds): 30 days of raw data at 1 Hz (day
+    blocks of 86 400 ticks; the ten series and the `pawnio` Tctl; rolled up) with 31 312 refused records on 4 days:
+    4 passes (3 for the dry run), the longest 250 ms, 770 ms in all, 9.9 MB for one block at most.
+  - Tested (`rmsdk_repair_tests.rs`): the dry run's counts against the judgement of the fixture's records, and that
+    it writes nothing; the flags of the refused records and the dropped values, the values unchanged, every other
+    series byte for byte; Tctl's rollup minimum (45 °C instead of 0) and the other series' rollups unchanged; the
+    done mark and its counts, no repair at the next start; a second run that changes nothing; the wait for the seal
+    of the cover; a store without `rmsdk` samples; a row that does not decode; absurd values; a kill inside each
+    day's transaction (failpoint) and at seeded random points (6 in the default tier; 60 in
+    `slow_kill_harness_of_the_repair_60_iterations`, 50 of which left some days repaired and others not), each day
+    repaired whole or as it was, no done mark before the last day, and the end state an uninterrupted repair's; the
+    host's log of each state (`host::tests::the_rmsdk_repair_is_logged_once_per_state`).
 - Daily process aggregates (`proc_day`). Implementation (M1b.21, `proc_jobs.rs`, part of the daily job after day
   compaction): per completed UTC day and image name, the instances seen, the stored rows, the CPU time (sum and
   largest row, 100 ns), the largest private bytes and working set and the I/O bytes read and written (bytes), from
@@ -965,7 +1022,7 @@ Resolution = max(sensor LSB, analysis step):
   destructors, the database is not closed). Points: `stage.before_commit`, `stage.after_commit`,
   `seal.before_delete` (inside the seal transaction), `seal.after_commit`; `rollup.after_batch` and
   `retention.before_commit` (M1b.3); `compact.before_commit` and `vacuum.after_step` (M1b.4);
-  `proc_day.before_commit` (M1b.21); `label_rollup.before_commit` (M6b); `migrate.before_commit` (M2c.19, in each rewrite transaction; registered and crash-tested since BC-660); `relabel.before_commit` (RELABEL, in each relabelled block's transaction; crash-tested by `relabel::tests`). The job test
+  `proc_day.before_commit` (M1b.21); `label_rollup.before_commit` (M6b); `migrate.before_commit` (M2c.19, in each rewrite transaction; registered and crash-tested since BC-660); `relabel.before_commit` (RELABEL, in each relabelled block's transaction; crash-tested by `relabel::tests`); `repair.before_commit` (item 301, in each repaired day's transaction; crash-tested by `rmsdk_repair::tests`). The job test
   (`jobs::tests::a_crash_in_the_daily_job_resumes_exactly`) stops a child running the daily job at two random hits
   of each job point and checks `integrity_check`, that the next run rolls up exactly the remaining series-days, and
   that the end state, process blobs, instances and aggregates included, equals an uninterrupted run's (its fixture

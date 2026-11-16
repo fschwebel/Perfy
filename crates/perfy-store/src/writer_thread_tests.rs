@@ -143,6 +143,7 @@ fn the_status_counts_frames_pending_samples_and_every_seal() {
             last_error: None,
             last_stage_commit: Some(ts(BASE)),
             processes: Default::default(),
+            repair: None,
         }
     );
     handle.shutdown().expect("shutdown");

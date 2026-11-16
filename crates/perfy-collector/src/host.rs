@@ -1493,8 +1493,8 @@ fn published(statuses: Vec<ProviderStatus>, held: bool) -> Vec<ProviderStatus> {
         .collect()
 }
 
-/// Logs the writer thread's errors and disk-full transitions once each (the store thread itself has no logger;
-/// its status carries them).
+/// Logs the writer thread's errors and disk-full transitions once each, and each state of the repair of the stored
+/// Ryzen Master records (the store thread itself has no logger; its status carries them).
 #[derive(Default)]
 struct StoreWatch {
     last_error: Option<String>,
@@ -1503,6 +1503,8 @@ struct StoreWatch {
     last_stage_commit: Option<perfy_model::time::Timestamp>,
     /// The day of the last daily job seen; `None` until the first status (a job done before it is not a change).
     daily_done: Option<Option<perfy_model::time::Timestamp>>,
+    /// Item 301: the repair's state last logged.
+    repair: Option<perfy_store::rmsdk_repair::Progress>,
 }
 
 impl StoreWatch {
@@ -1532,8 +1534,80 @@ impl StoreWatch {
             }
             self.disk_full = full;
         }
+        if st.repair != self.repair {
+            if let Some(progress) = &st.repair {
+                log_repair(progress, log);
+            }
+            self.repair.clone_from(&st.repair);
+        }
         daily
     }
+}
+
+/// The log record of a state of the one-time repair of the stored Ryzen Master records (item 301, storage.md §10):
+/// its dry run, one maintenance pass before it changes anything, then what it changed, with the span of the records
+/// it refused.
+fn log_repair(progress: &perfy_store::rmsdk_repair::Progress, log: &Logger) {
+    use perfy_store::rmsdk_repair::{Counts, Progress};
+    let time =
+        |t: Option<perfy_model::time::Timestamp>| t.map_or_else(|| "none".to_owned(), format::utc);
+    let counts = |c: &Counts| {
+        vec![
+            ("refused", c.refused().to_string()),
+            ("every_reading_0", c.unfilled.to_string()),
+            ("low_limit", c.low_limit.to_string()),
+            ("high_limit", c.high_limit.to_string()),
+            ("out_of_range", c.out_of_range.to_string()),
+            ("dropped", c.dropped.to_string()),
+            ("samples", c.samples.to_string()),
+            ("chunks", c.chunks.to_string()),
+            ("days", c.days.to_string()),
+            ("corrupt_days", c.corrupt_days.to_string()),
+            ("first", time(c.first)),
+            ("last", time(c.last)),
+        ]
+    };
+    let (message, fields): (&str, Vec<(&str, String)>) = match progress {
+        Progress::Waiting { cover } => (
+            "rmsdk repair: waiting until the records stored before the cover are sealed",
+            vec![("cover", format::utc(*cover))],
+        ),
+        Progress::Planned { cover, plan } => {
+            let mut fields = counts(plan);
+            fields.push(("cover", format::utc(*cover)));
+            (
+                "rmsdk repair, dry run: stored records to refuse and samples to flag IMPLAUSIBLE",
+                fields,
+            )
+        }
+        Progress::Done {
+            cover,
+            plan,
+            done,
+            peak_bytes,
+        } => {
+            let mut fields = counts(done);
+            fields.extend([
+                ("planned_samples", plan.samples.to_string()),
+                ("rollups", done.rollups.to_string()),
+                ("rollups_kept", done.rollups_kept.to_string()),
+                ("peak_bytes", peak_bytes.to_string()),
+                ("cover", time(*cover)),
+            ]);
+            ("rmsdk repair done: samples flagged IMPLAUSIBLE", fields)
+        }
+        Progress::Failed { error } => (
+            "rmsdk repair stopped until the next start",
+            vec![("error", error.clone())],
+        ),
+    };
+    let level = if matches!(progress, Progress::Failed { .. }) {
+        Level::Warn
+    } else {
+        Level::Info
+    };
+    let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    log.log(level, "store", message, &fields);
 }
 
 /// Whether `[vendors] presentmon` lets the classifier name frame targets (SG4-F13).
@@ -2600,6 +2674,87 @@ pub(crate) mod tests {
                 "ERROR store: disk I/O error",
                 "WARN  store: disk space is back: samples are written again",
             ]
+        );
+    }
+
+    /// Item 301: each state of the repair of the stored Ryzen Master records is logged once, the dry run with its
+    /// counts and span before the record of what was changed.
+    #[test]
+    fn the_rmsdk_repair_is_logged_once_per_state() {
+        use perfy_model::time::Timestamp;
+        use perfy_store::rmsdk_repair::{Counts, Progress};
+        let memory = perfy_model::log::Memory::default();
+        let log = crate::logging::null();
+        log.set_level(Level::Debug);
+        log.add_target(Box::new(memory.clone()), Level::Debug, false);
+        let mut watch = StoreWatch::default();
+        let mut st = perfy_store::writer_thread::WriterStatus::default();
+        let cover = Timestamp::from_secs(1_794_000_000);
+        let plan = Counts {
+            unfilled: 1_239,
+            high_limit: 1,
+            samples: 11_152,
+            chunks: 9,
+            days: 1,
+            first: Some(Timestamp::from_secs(1_793_900_000)),
+            last: Some(Timestamp::from_secs(1_793_901_239)),
+            ..Counts::default()
+        };
+        for progress in [
+            Progress::Waiting { cover },
+            Progress::Planned { cover, plan },
+            Progress::Done {
+                cover: Some(cover),
+                plan,
+                done: Counts { rollups: 9, ..plan },
+                peak_bytes: 9_926_806,
+            },
+            Progress::Failed {
+                error: "SQLite: disk I/O error".to_owned(),
+            },
+        ] {
+            st.repair = Some(progress);
+            watch.check(&st, &log);
+            watch.check(&st, &log);
+        }
+        let lines: Vec<String> = memory
+            .lines()
+            .iter()
+            .map(|l| {
+                l.split_once(' ')
+                    .map(|(_, r)| r.to_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(lines.len(), 4, "{lines:#?}");
+        assert!(
+            lines[0].starts_with("INFO  store: rmsdk repair: waiting")
+                && lines[0].ends_with("cover=2026-11-06T21:20:00Z"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with("INFO  store: rmsdk repair, dry run")
+                && lines[1].contains(" refused=1240 every_reading_0=1239 ")
+                && lines[1].contains(" samples=11152 chunks=9 days=1 ")
+                && lines[1].contains(" first=2026-11-05T17:33:20Z last=2026-11-05T17:53:59Z"),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            lines[2].starts_with("INFO  store: rmsdk repair done")
+                && lines[2].contains(" samples=11152 ")
+                && lines[2].contains(
+                    " planned_samples=11152 rollups=9 rollups_kept=0 peak_bytes=9926806 "
+                ),
+            "{}",
+            lines[2]
+        );
+        assert!(
+            lines[3].starts_with("WARN  store: rmsdk repair stopped until the next start")
+                && lines[3].contains("error=\"SQLite: disk I/O error\""),
+            "{}",
+            lines[3]
         );
     }
 

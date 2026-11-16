@@ -1,0 +1,1107 @@
+//! Tests of the one-time repair of the stored Ryzen Master records (item 301): the dry run, the flags of refused
+//! records and dropped values, the rollups written again, untouched series, the done mark, idempotence, a crash
+//! inside a day's transaction and kills at every commit, the wait for the seal of the cover, corrupt and absurd rows,
+//! and the cost on 30 days of raw data (slow tier).
+
+use super::*;
+use crate::db::{self, Access};
+use crate::jobs::JobPolicy;
+use crate::reader::read_series;
+use crate::rollup::Level;
+use crate::testutil::{BASE, DAY, HOUR, SECOND, fixture, frame, ts};
+use crate::writer::{StagePolicy, Writer};
+use perfy_model::identity::EntityKey;
+use perfy_model::metrics::{desc, plausibility, plausible_range};
+use perfy_testkit::TestDir;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// The sample group of the records (the fixture's 1 Hz group).
+const GROUP: GroupId = GroupId(1);
+/// Seconds between two stored records (keeps the fixture small: 8 640 records a day).
+const STEP: i64 = 10 * SECOND;
+/// The stored fields in the collector's order, with the value of a record of readings.
+const GOOD: [(&str, f64); 10] = [
+    ("cpu.tctl", 47.875),
+    ("cpu.ppt", 45.5),
+    ("cpu.ppt.limit", 200.0),
+    ("cpu.tdc", 31.2),
+    ("cpu.tdc.limit", 160.0),
+    ("cpu.edc", 52.4),
+    ("cpu.edc.limit", 225.0),
+    ("cpu.htc.limit", 95.0),
+    ("cpu.voltage.core", 1.244),
+    ("cpu.voltage.soc", 1.025),
+];
+
+/// A record: the value of each stored field (`None`: absent).
+type Rec = [Option<f64>; 10];
+
+fn good(t: i64) -> Rec {
+    // Tctl moves between 45 and 60 °C, so the rollups' minimum is a reading.
+    let wave = ((t - BASE) / STEP % 120) as f64 / 8.0;
+    let mut r = GOOD.map(|(_, v)| Some(v));
+    r[0] = Some(45.0 + wave);
+    r
+}
+
+fn with(mut r: Rec, changes: &[(usize, Option<f64>)]) -> Rec {
+    for (i, v) in changes {
+        r[*i] = *v;
+    }
+    r
+}
+
+/// A record of zeros as stored on 2026-11-10, beside an impossible EDC limit.
+fn zeros(t: i64) -> Rec {
+    let mut r = good(t);
+    for i in [0, 1, 3, 5, 8, 9] {
+        r[i] = Some(0.0);
+    }
+    r[4] = Some(3_910.9);
+    r[6] = Some(983_112_450.0);
+    r
+}
+
+/// The records of the fixture: day 0 and day 1 to 21:00, one every [`STEP`].
+fn record(t: i64) -> Rec {
+    let day0 = |h: i64, m: i64| BASE + h * HOUR + m * 60 * SECOND;
+    let day1 = |h: i64, m: i64| BASE + DAY + h * HOUR + m * 60 * SECOND;
+    if (day0(1, 0)..day0(1, 10)).contains(&t) || (day1(20, 30)..day1(20, 31)).contains(&t) {
+        zeros(t)
+    } else if t == day0(1, 10) {
+        // Only a PPT limit of 7.8e8 W (2026-11-10).
+        [
+            None,
+            None,
+            Some(7.8e8),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]
+    } else if t == day0(2, 0) {
+        // A Tctl of 0 among readings: dropped, the rest kept.
+        with(good(t), &[(0, Some(0.0))])
+    } else if t == day0(3, 0) {
+        // A SoC voltage outside its range (2026-11-06): the whole record refused.
+        with(good(t), &[(9, Some(2.34))])
+    } else if (day1(12, 0)..day1(12, 1)).contains(&t) {
+        // #152: a PPT limit of 0.2 W, TDC and cHTC limits of 0, every value 0.
+        [
+            Some(0.0),
+            Some(0.0),
+            Some(0.2),
+            Some(0.0),
+            Some(0.0),
+            Some(0.0),
+            Some(193.3),
+            Some(0.0),
+            Some(0.0),
+            Some(0.0),
+        ]
+    } else {
+        good(t)
+    }
+}
+
+/// The fixture's series: the ten `rmsdk` series, then the `pawnio` Tctl, which the repair must not touch.
+struct Store {
+    w: Writer,
+    rmsdk: Vec<(String, SeriesId)>,
+    pawnio: SeriesId,
+    /// The fixture's own series of the group (source `test`).
+    others: Vec<SeriesId>,
+}
+
+fn register(w: &mut Writer) -> (Vec<(String, SeriesId)>, SeriesId) {
+    let entity = EntityKey::cpu_package(0);
+    let rmsdk = GOOD
+        .iter()
+        .map(|(m, _)| {
+            let d = desc(m, entity.clone(), SOURCE).expect("catalogued");
+            (
+                (*m).to_owned(),
+                w.register_series(&d, GROUP, ts(BASE)).expect("series"),
+            )
+        })
+        .collect();
+    let d = desc("cpu.tctl", entity, "pawnio").expect("catalogued");
+    let pawnio = w.register_series(&d, GROUP, ts(BASE)).expect("series");
+    (rmsdk, pawnio)
+}
+
+/// Writes the records of `[from, to)` as the collector writes them: a value out of its metric's range flagged
+/// IMPLAUSIBLE (DEC-125), the `pawnio` Tctl a reading at every tick (0.5 °C under the record's when it has one),
+/// and the fixture's own series.
+fn write(store: &mut Store, from: i64, to: i64, records: impl Fn(i64) -> Rec) {
+    let mut t = from;
+    while t < to {
+        let r = records(t);
+        let mut samples: Vec<(SeriesId, Option<f64>, SampleFlags)> = store
+            .rmsdk
+            .iter()
+            .zip(r)
+            .filter_map(|((m, id), v)| {
+                let (value, flags) = plausibility(plausible_range(m), v?);
+                Some((*id, value, flags))
+            })
+            .collect();
+        samples.push((store.pawnio, Some(52.5), SampleFlags::NONE));
+        for (i, id) in store.others.iter().enumerate() {
+            samples.push((
+                *id,
+                Some(i as f64 + (t - BASE) as f64 / 1e9),
+                SampleFlags::NONE,
+            ));
+        }
+        assert!(store.w.accept(&frame(GROUP, t, &samples)).expect("frame"));
+        t += STEP;
+    }
+}
+
+/// Day 0 rolled up and compacted into one day block; day 1 sealed in 4 h blocks to 20:00, 20:00 to 21:00 in the
+/// open block (its records of zeros at 20:30 are not sealed yet).
+fn store_in(dir: &Path) -> Store {
+    let policy = StagePolicy {
+        interval_us: HOUR,
+        ..StagePolicy::default()
+    };
+    let (mut w, series) = fixture(dir, policy);
+    let (rmsdk, pawnio) = register(&mut w);
+    let others = series.get(&GROUP).cloned().unwrap_or_default();
+    let mut store = Store {
+        w,
+        rmsdk,
+        pawnio,
+        others,
+    };
+    write(&mut store, BASE, BASE + DAY, record);
+    store
+        .w
+        .run_daily(ts(BASE + DAY + HOUR), &JobPolicy::default())
+        .expect("daily");
+    write(&mut store, BASE + DAY, BASE + DAY + 21 * HOUR, record);
+    store.w.seal_due(ts(BASE + DAY + 21 * HOUR)).expect("seal");
+    store
+}
+
+/// Every chunk blob of the store by (series, block start).
+fn chunks(w: &Writer) -> BTreeMap<(i64, i64), Vec<u8>> {
+    let mut st = w
+        .connection()
+        .prepare("SELECT series, block_start, data FROM raw_chunk")
+        .expect("prepare");
+    st.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+/// Every rollup blob of the store by (level, series, day).
+fn rollups(w: &Writer) -> BTreeMap<(i64, i64, i64), Vec<u8>> {
+    let mut st = w
+        .connection()
+        .prepare("SELECT level, series, day, data FROM rollup")
+        .expect("prepare");
+    st.query_map([], |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+/// Runs maintenance passes of the repair with an unlimited budget until it is finished (at most `max` passes);
+/// returns the progress after each pass.
+fn passes(w: &mut Writer, max: usize) -> Vec<Progress> {
+    let mut seen = Vec::new();
+    for _ in 0..max {
+        w.continue_repair(Duration::MAX).expect("pass");
+        seen.extend(w.repair_progress());
+        if matches!(
+            seen.last(),
+            Some(Progress::Done { .. } | Progress::Failed { .. })
+        ) {
+            break;
+        }
+    }
+    seen
+}
+
+/// Starts a new block of the group at the start of day 2, which seals day 1's last block (and with it the records
+/// stored before the repair's cover).
+fn seal_day_1(store: &mut Store) {
+    write(store, BASE + 2 * DAY, BASE + 2 * DAY + STEP, good);
+}
+
+/// The cover of the fixture: the tick after its last record (day 1 20:59:50).
+const COVER: i64 = BASE + DAY + 21 * HOUR - STEP + 1;
+
+/// What a start of the service does: the first maintenance pass sets the cover and waits (day 1's 20:00 to 21:00 is
+/// in the open block), then the new build's first frame of day 2 seals day 1.
+fn start(store: &mut Store) {
+    store.w.continue_repair(Duration::MAX).expect("pass");
+    assert_eq!(
+        store.w.repair_progress(),
+        Some(Progress::Waiting { cover: ts(COVER) })
+    );
+    seal_day_1(store);
+}
+
+/// What the judgement makes of the fixture's records over `[from, to)`: refused records by reason (every reading 0,
+/// low limit, high limit, out of range), dropped values, and the samples to flag (present and not out of range).
+fn oracle(from: i64, to: i64) -> ([u64; 4], u64, u64) {
+    let mut refused = [0u64; 4];
+    let (mut dropped, mut samples) = (0u64, 0u64);
+    let mut t = from;
+    while t < to {
+        let r = record(t);
+        let mut values = [None; rmsdk::COUNT];
+        for ((m, _), v) in GOOD.iter().zip(r) {
+            values[Field::from_metric(m).expect("field").index()] = v;
+        }
+        let stored_flagged = |i: usize| {
+            let (m, _) = GOOD[i];
+            r[i].is_some_and(|v| plausibility(plausible_range(m), v).1 != SampleFlags::NONE)
+        };
+        match rmsdk::judge(&values) {
+            Verdict::Keep(d) => {
+                for (i, (m, _)) in GOOD.iter().enumerate() {
+                    if d.contains(Field::from_metric(m).expect("field")) {
+                        dropped += 1;
+                        samples += u64::from(!stored_flagged(i));
+                    }
+                }
+            }
+            Verdict::Refuse(reason) => {
+                refused[match reason {
+                    Refusal::Unfilled => 0,
+                    Refusal::LowLimit(..) => 1,
+                    Refusal::HighLimit(..) => 2,
+                    Refusal::OutOfRange(..) => 3,
+                }] += 1;
+                samples += (0..10)
+                    .filter(|i| r[*i].is_some() && !stored_flagged(*i))
+                    .count() as u64;
+            }
+        }
+        t += STEP;
+    }
+    (refused, dropped, samples)
+}
+
+#[test]
+fn the_dry_run_counts_what_the_repair_changes_and_writes_nothing() {
+    let dir = TestDir::new("rmsdk-repair-plan");
+    let mut store = store_in(dir.path());
+    start(&mut store);
+    let before = (chunks(&store.w), rollups(&store.w));
+    store.w.continue_repair(Duration::MAX).expect("pass");
+    let Some(Progress::Planned { cover, plan }) = store.w.repair_progress() else {
+        panic!("planned: {:?}", store.w.repair_progress());
+    };
+    // The cover: the tick after the last record stored or in the open block at the first pass (day 1 20:59:50).
+    assert_eq!(cover, ts(COVER));
+    let (refused, dropped, samples) = oracle(BASE, BASE + DAY + 21 * HOUR);
+    assert_eq!(
+        [
+            plan.unfilled,
+            plan.low_limit,
+            plan.high_limit,
+            plan.out_of_range
+        ],
+        refused
+    );
+    assert_eq!(refused, [60 + 6, 6, 1, 1], "the fixture's refused records");
+    assert_eq!((plan.dropped, plan.samples), (dropped, samples));
+    assert_eq!(plan.days, 2);
+    // Nine series hold a sample to flag in day 0 (one day block) and in the 12:00 and 20:00 blocks of day 1: the
+    // SoC voltages of those records are flagged already (0 V and 2.34 V lie outside its range).
+    assert_eq!(plan.chunks, 9 + 9 + 9);
+    assert_eq!(plan.first, Some(ts(BASE + HOUR)));
+    assert_eq!(
+        plan.last,
+        Some(ts(BASE + DAY + 20 * HOUR + 30 * 60 * SECOND + 5 * STEP))
+    );
+    assert_eq!(
+        (chunks(&store.w), rollups(&store.w)),
+        before,
+        "a dry run writes nothing"
+    );
+    assert_eq!(
+        jobs::mark(store.w.connection(), &done_key()).expect("mark"),
+        None
+    );
+}
+
+#[test]
+fn the_repair_flags_the_refused_records_and_the_dropped_values_only() {
+    let dir = TestDir::new("rmsdk-repair-flags");
+    let mut store = store_in(dir.path());
+    start(&mut store);
+    let before = chunks(&store.w);
+    let seen = passes(&mut store.w, 8);
+    let Some(Progress::Done { plan, done, .. }) = seen.last().cloned() else {
+        panic!("done: {seen:?}");
+    };
+    assert!(
+        matches!(seen.first(), Some(Progress::Planned { .. })),
+        "the dry run comes first, in its own pass: {seen:?}"
+    );
+    assert_eq!(done.samples, plan.samples);
+    assert_eq!(done.chunks, plan.chunks);
+    assert_eq!(done.refused(), plan.refused());
+    let conn = store.w.connection();
+    let (from, to) = (BASE, BASE + DAY + 21 * HOUR);
+    for (i, (m, id)) in store.rmsdk.iter().enumerate() {
+        let read = read_series(conn, Some(store.w.block()), *id, ts(from), ts(to)).expect("read");
+        for p in &read.points {
+            let t = p.ts.micros();
+            let r = record(t);
+            let mut values = [None; rmsdk::COUNT];
+            for ((metric, _), v) in GOOD.iter().zip(r) {
+                values[Field::from_metric(metric).expect("field").index()] = v;
+            }
+            let field = Field::from_metric(m).expect("field");
+            let out_of_range =
+                r[i].is_some_and(|v| plausibility(plausible_range(m), v).1 != SampleFlags::NONE);
+            let expected = match rmsdk::judge(&values) {
+                Verdict::Refuse(_) => r[i].is_some(),
+                Verdict::Keep(d) => d.contains(field) || out_of_range,
+            };
+            assert_eq!(
+                p.flags.contains(SampleFlags::IMPLAUSIBLE),
+                expected,
+                "{m} at {t}: {r:?}"
+            );
+            // The values themselves are kept as stored.
+            let stored = r[i].map(|v| {
+                let res = desc(m, EntityKey::cpu_package(0), SOURCE)
+                    .expect("d")
+                    .resolution;
+                match res.quantize(v) {
+                    perfy_model::units::Quantized::Value(q) => res.dequantize(q),
+                    _ => f64::NAN,
+                }
+            });
+            assert_eq!(p.value, stored, "{m} at {t}");
+        }
+    }
+    // Every chunk of another series is byte for byte as it was.
+    let after = chunks(&store.w);
+    let rmsdk: Vec<i64> = store.rmsdk.iter().map(|(_, id)| i64::from(id.0)).collect();
+    for (key, blob) in &before {
+        if !rmsdk.contains(&key.0) {
+            assert_eq!(
+                after.get(key),
+                Some(blob),
+                "series {} block {}",
+                key.0,
+                key.1
+            );
+        }
+    }
+    assert_eq!(after.len(), before.len(), "no chunk added or removed");
+}
+
+#[test]
+fn the_rollups_are_written_again_from_the_usable_values_and_the_others_kept() {
+    let dir = TestDir::new("rmsdk-repair-rollups");
+    let mut store = store_in(dir.path());
+    start(&mut store);
+    let tctl = store.rmsdk[0].1;
+    let min_of = |w: &Writer, id: SeriesId, level: Level, day: i64| {
+        let stored =
+            crate::rollup::load(w.connection(), id, level, ts(day), ts(day + DAY)).expect("load");
+        stored
+            .days
+            .iter()
+            .flat_map(|(_, r)| r.rows.iter().filter(|row| row.count > 0).map(|row| row.min))
+            .min()
+    };
+    assert_eq!(
+        min_of(&store.w, tctl, Level::L1, BASE),
+        Some(0),
+        "the zeros reached the rollups"
+    );
+    assert_eq!(min_of(&store.w, tctl, Level::L2, BASE), Some(0));
+    let before = rollups(&store.w);
+    let seen = passes(&mut store.w, 8);
+    let Some(Progress::Done { done, .. }) = seen.last() else {
+        panic!("{seen:?}");
+    };
+    // Day 0 is rolled up: the rollups of its nine changed series are written again (the SoC voltage's samples were
+    // flagged already); day 1 is not rolled up yet.
+    assert_eq!((done.rollups, done.rollups_kept), (9, 0));
+    for level in [Level::L1, Level::L2] {
+        // Tctl 45 °C at 0.125 °C per LSB.
+        assert_eq!(min_of(&store.w, tctl, level, BASE), Some(360), "{level:?}");
+    }
+    let after = rollups(&store.w);
+    let rmsdk: Vec<i64> = store.rmsdk.iter().map(|(_, id)| i64::from(id.0)).collect();
+    for (key, blob) in &before {
+        if !rmsdk.contains(&key.1) {
+            assert_eq!(
+                after.get(key),
+                Some(blob),
+                "rollup {key:?} of another series"
+            );
+        }
+    }
+    // Day 1 is rolled up later from the flagged samples.
+    store
+        .w
+        .run_daily(ts(BASE + 2 * DAY + HOUR), &JobPolicy::default())
+        .expect("daily");
+    assert_eq!(min_of(&store.w, tctl, Level::L1, BASE + DAY), Some(360));
+    let ppt_limit = store.rmsdk[2].1;
+    let low = min_of(&store.w, ppt_limit, Level::L2, BASE + DAY);
+    assert_eq!(
+        low,
+        Some(2_000),
+        "the PPT limit of 0.2 W of #152 left the hour rollups"
+    );
+}
+
+#[test]
+fn the_done_mark_records_the_counts_and_stops_the_repair() {
+    let dir = TestDir::new("rmsdk-repair-mark");
+    let mut store = store_in(dir.path());
+    start(&mut store);
+    let seen = passes(&mut store.w, 8);
+    let Some(Progress::Done { cover, done, .. }) = seen.last().cloned() else {
+        panic!("{seen:?}");
+    };
+    let conn = store.w.connection();
+    let mark = |k: &str| jobs::mark(conn, k).expect("mark").map(Timestamp::micros);
+    assert_eq!(mark(&done_key()), cover.map(Timestamp::micros));
+    assert_eq!(mark(&key("cover")), cover.map(Timestamp::micros));
+    assert_eq!(mark(&key("refused")), Some(done.refused() as i64));
+    assert_eq!(mark(&key("flagged")), Some(done.samples as i64));
+    assert_eq!(mark(&key("first")), done.first.map(Timestamp::micros));
+    assert_eq!(mark(&key("last")), done.last.map(Timestamp::micros));
+    assert_eq!(done_key(), format!("repair/rmsdk/v{}", rmsdk::VERSION));
+    // A new writer does not repair again.
+    let path = dir.join("perfy.db");
+    drop(store);
+    let conn = db::open(&path, Access::ReadWrite).expect("open");
+    let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    assert!(!pending(w.connection()).expect("pending"));
+    w.continue_repair(Duration::MAX).expect("pass");
+    assert_eq!(w.repair_progress(), None);
+}
+
+/// A repair that ran to its last day but not to its done mark (a kill between the two) runs again at the next start
+/// and changes nothing.
+#[test]
+fn a_second_run_changes_nothing() {
+    let dir = TestDir::new("rmsdk-repair-twice");
+    let mut store = store_in(dir.path());
+    start(&mut store);
+    passes(&mut store.w, 8);
+    let done = (chunks(&store.w), rollups(&store.w));
+    store
+        .w
+        .connection()
+        .execute("DELETE FROM job_state WHERE name = ?1", [done_key()])
+        .expect("delete");
+    let path = dir.join("perfy.db");
+    drop(store);
+    let conn = db::open(&path, Access::ReadWrite).expect("open");
+    let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    let seen = passes(&mut w, 8);
+    let Some(Progress::Done {
+        plan, done: again, ..
+    }) = seen.last()
+    else {
+        panic!("{seen:?}");
+    };
+    assert_eq!(
+        (plan.samples, again.samples),
+        (0, 0),
+        "nothing left to flag"
+    );
+    assert!(plan.refused() > 0, "the refused records are still counted");
+    assert_eq!((chunks(&w), rollups(&w)), done);
+    assert!(!pending(w.connection()).expect("pending"));
+}
+
+#[test]
+fn the_repair_waits_until_the_ticks_before_its_cover_are_sealed() {
+    let dir = TestDir::new("rmsdk-repair-wait");
+    let mut store = store_in(dir.path());
+    let before = chunks(&store.w);
+    store.w.continue_repair(Duration::MAX).expect("pass");
+    let cover = ts(COVER);
+    assert_eq!(store.w.repair_progress(), Some(Progress::Waiting { cover }));
+    store.w.continue_repair(Duration::MAX).expect("pass");
+    assert_eq!(store.w.repair_progress(), Some(Progress::Waiting { cover }));
+    assert_eq!(chunks(&store.w), before);
+    // Ticks after the cover come from the build that judges its records; those of a block that starts before the
+    // cover are judged with it (these records of zeros stand for a broker that judged less).
+    write(
+        &mut store,
+        BASE + DAY + 21 * HOUR,
+        BASE + DAY + 22 * HOUR,
+        zeros,
+    );
+    seal_day_1(&mut store);
+    let seen = passes(&mut store.w, 8);
+    let Some(Progress::Done {
+        cover: Some(c),
+        done,
+        ..
+    }) = seen.last()
+    else {
+        panic!("{seen:?}");
+    };
+    assert_eq!(*c, cover, "the cover set at the first pass is kept");
+    // The zeros written after the cover share the sealed block: judged as well.
+    assert_eq!(done.unfilled, 60 + 6 + 360);
+}
+
+#[test]
+fn a_store_without_rmsdk_samples_is_done_at_the_first_pass() {
+    let dir = TestDir::new("rmsdk-repair-empty");
+    let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    register(&mut w);
+    w.continue_repair(Duration::MAX).expect("pass");
+    assert_eq!(
+        w.repair_progress(),
+        Some(Progress::Done {
+            cover: None,
+            plan: Counts::default(),
+            done: Counts::default(),
+            peak_bytes: 0
+        })
+    );
+    assert!(!pending(w.connection()).expect("pending"));
+}
+
+/// Only sealed chunks of the source `rmsdk` with a stored field are targets: another source's Tctl, an unknown
+/// `rmsdk` metric and a series of another entity or group are not judged as one record.
+#[test]
+fn the_targets_are_the_rmsdk_series_of_a_group_and_entity() {
+    let dir = TestDir::new("rmsdk-repair-targets");
+    let mut store = store_in(dir.path());
+    let entity = EntityKey::cpu_package(1);
+    let d = desc("cpu.tctl", entity, SOURCE).expect("d");
+    let other = store
+        .w
+        .register_series(&d, GROUP, ts(BASE))
+        .expect("series");
+    let mut odd = desc("cpu.ppt", EntityKey::cpu_package(0), SOURCE).expect("d");
+    odd.key.metric = perfy_model::identity::MetricName::new("cpu.ppt.extra").expect("name");
+    store
+        .w
+        .register_series(&odd, GROUP, ts(BASE))
+        .expect("series");
+    let found = targets(store.w.connection()).expect("targets");
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].series.len(), 10);
+    assert_eq!(
+        found[1]
+            .series
+            .iter()
+            .map(|(id, ..)| *id)
+            .collect::<Vec<_>>(),
+        [other]
+    );
+    assert!(found.iter().all(|t| t.group == GROUP));
+}
+
+/// AGENTS.md §15: a chunk that does not decode skips its day (counted), never a panic; the other days are repaired.
+#[test]
+fn a_day_with_a_row_that_does_not_decode_is_skipped_and_the_others_repaired() {
+    let dir = TestDir::new("rmsdk-repair-corrupt");
+    let mut store = store_in(dir.path());
+    start(&mut store);
+    let ppt = store.rmsdk[1].1;
+    store
+        .w
+        .connection()
+        .execute(
+            "UPDATE raw_chunk SET data = x'50460200ff' WHERE series = ?1 AND block_start = ?2",
+            (i64::from(ppt.0), BASE),
+        )
+        .expect("corrupt");
+    let seen = passes(&mut store.w, 8);
+    let Some(Progress::Done { plan, done, .. }) = seen.last() else {
+        panic!("{seen:?}");
+    };
+    assert_eq!((plan.corrupt_days, plan.days), (1, 1));
+    assert_eq!(done.days, 1);
+    assert_eq!(done.low_limit, 6, "day 1 repaired");
+    let conn = store.w.connection();
+    let tctl = read_series(
+        conn,
+        None,
+        store.rmsdk[0].1,
+        ts(BASE + HOUR),
+        ts(BASE + HOUR + STEP),
+    )
+    .expect("read");
+    assert!(
+        tctl.points
+            .iter()
+            .all(|p| !p.flags.contains(SampleFlags::IMPLAUSIBLE)),
+        "day 0 left as it was"
+    );
+}
+
+/// Absurd values are judged, never a panic: a clamped huge value, a negative one and a record missing most fields.
+#[test]
+fn absurd_and_absent_values_are_judged_without_a_panic() {
+    let dir = TestDir::new("rmsdk-repair-absurd");
+    let policy = StagePolicy {
+        interval_us: HOUR,
+        ..StagePolicy::default()
+    };
+    let (mut w, _) = fixture(dir.path(), policy);
+    let (rmsdk, pawnio) = register(&mut w);
+    let mut store = Store {
+        w,
+        rmsdk,
+        pawnio,
+        others: Vec::new(),
+    };
+    let absurd = |t: i64| match (t - BASE) / STEP % 5 {
+        0 => with(good(t), &[(0, Some(1e300))]),
+        1 => with(good(t), &[(1, Some(-5.0))]),
+        2 => [
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(1.1),
+            None,
+        ],
+        3 => [None; 10],
+        _ => good(t),
+    };
+    write(&mut store, BASE, BASE + 4 * HOUR, absurd);
+    // The first pass sets the cover after 03:59:50; the frame at 04:00 seals the block before it.
+    store.w.continue_repair(Duration::MAX).expect("pass");
+    write(&mut store, BASE + 4 * HOUR, BASE + 4 * HOUR + STEP, good);
+    let seen = passes(&mut store.w, 8);
+    let Some(Progress::Done { done, .. }) = seen.last() else {
+        panic!("{seen:?}");
+    };
+    // Every fifth record clamped (Tctl beyond the quantum range, flagged CLAMPED and IMPLAUSIBLE when stored) and
+    // every fifth with a negative PPT: refused out of range.
+    assert_eq!(done.out_of_range, 2 * 1440 / 5);
+    assert_eq!(done.unfilled + done.low_limit + done.high_limit, 0);
+}
+
+const CHILD_DB: &str = "PERFY_STORE_REPAIR_DB";
+const CHILD_TEST: &str = "rmsdk_repair::tests::repair_child";
+
+/// The child of the crash tests: runs the repair of the database named by `PERFY_STORE_REPAIR_DB` to its end.
+#[test]
+fn repair_child() {
+    let Ok(target) = std::env::var(CHILD_DB) else {
+        return; // Only the crash tests run this as their child.
+    };
+    let conn = db::open(Path::new(&target), Access::ReadWrite).expect("open");
+    let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    passes(&mut w, 16);
+}
+
+/// Runs the child on `path` with the failpoint `repair.before_commit` armed at its `hit`-th hit; returns its exit code.
+fn run_child(path: &Path, hit: u32) -> Option<i32> {
+    std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([CHILD_TEST, "--exact", "--nocapture", "--test-threads", "1"])
+        .env(CHILD_DB, path)
+        .env(
+            crate::failpoint::ENV,
+            format!("{}@{hit}", crate::failpoint::REPAIR_BEFORE_COMMIT),
+        )
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("child")
+        .code()
+}
+
+fn integrity(w: &Writer) -> String {
+    w.connection()
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .expect("integrity")
+}
+
+/// A kill inside each day's transaction (failpoint `repair.before_commit` at its first and second hit) leaves a
+/// consistent store with that day as it was and no done mark; the next start repairs what is left, and the end
+/// state equals an uninterrupted repair's.
+#[test]
+fn a_kill_before_each_commit_leaves_the_day_as_it_was_and_the_next_start_ends_the_repair() {
+    let reference = TestDir::new("rmsdk-repair-kill-ref");
+    let mut store = store_in(reference.path());
+    start(&mut store);
+    passes(&mut store.w, 8);
+    let expected = (chunks(&store.w), rollups(&store.w));
+    drop(store);
+    for hit in [1, 2] {
+        let dir = TestDir::new(&format!("rmsdk-repair-kill-{hit}"));
+        let mut store = store_in(dir.path());
+        start(&mut store);
+        let before = (chunks(&store.w), rollups(&store.w));
+        drop(store);
+        let path = dir.join("perfy.db");
+        assert_eq!(run_child(&path, hit), Some(crate::failpoint::EXIT_CODE));
+        let conn = db::open(&path, Access::ReadWrite).expect("open");
+        let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+        assert_eq!(integrity(&w), "ok");
+        assert!(
+            pending(w.connection()).expect("pending"),
+            "no done mark after a kill"
+        );
+        let now = (chunks(&w), rollups(&w));
+        if hit == 1 {
+            assert_eq!(now, before, "the first day's transaction never committed");
+        } else {
+            assert_ne!(now, before, "the first day committed");
+            assert_ne!(now, expected, "the second day did not");
+        }
+        let seen = passes(&mut w, 8);
+        assert!(
+            matches!(seen.last(), Some(Progress::Done { .. })),
+            "{seen:?}"
+        );
+        assert_eq!((chunks(&w), rollups(&w)), expected, "hit {hit}");
+    }
+}
+
+/// A store of `days` days, one record every [`STEP`], with a run of 60 records of zeros at 01:00 of each day; every
+/// day rolled up and compacted, nothing in the open block.
+fn days_in(dir: &Path, days: i64) -> Store {
+    let policy = StagePolicy {
+        interval_us: HOUR,
+        ..StagePolicy::default()
+    };
+    let (mut w, series) = fixture(dir, policy);
+    let (rmsdk, pawnio) = register(&mut w);
+    let others = series.get(&GROUP).cloned().unwrap_or_default();
+    let mut store = Store {
+        w,
+        rmsdk,
+        pawnio,
+        others,
+    };
+    let daily = |t: i64| {
+        let in_day = (t - BASE).rem_euclid(DAY);
+        if (HOUR..HOUR + 10 * 60 * SECOND).contains(&in_day) {
+            zeros(t)
+        } else {
+            good(t)
+        }
+    };
+    write(&mut store, BASE, BASE + days * DAY, daily);
+    store
+        .w
+        .run_daily(ts(BASE + days * DAY + HOUR), &JobPolicy::default())
+        .expect("daily");
+    store
+}
+
+/// The store's chunks and rollups by UTC day.
+type Days = BTreeMap<i64, (BTreeMap<(i64, i64), Vec<u8>>, BTreeMap<(i64, i64), Vec<u8>>)>;
+
+fn by_day(w: &Writer) -> Days {
+    let mut out = Days::new();
+    for ((series, start), blob) in chunks(w) {
+        let day = day_start(ts(start)).micros();
+        out.entry(day).or_default().0.insert((series, start), blob);
+    }
+    for ((level, series, day), blob) in rollups(w) {
+        out.entry(day).or_default().1.insert((level, series), blob);
+    }
+    out
+}
+
+const STEP_CHILD_DB: &str = "PERFY_STORE_REPAIR_STEP_DB";
+const STEP_CHILD_TEST: &str = "rmsdk_repair::tests::repair_step_child";
+
+/// The child of the kill harness: runs the repair of the database named by `PERFY_STORE_REPAIR_STEP_DB` one day per
+/// pass (a zero budget), printing `PASS` after each pass, until it is done.
+#[test]
+fn repair_step_child() {
+    use std::io::Write as _;
+    let Ok(target) = std::env::var(STEP_CHILD_DB) else {
+        return; // Only the kill harness runs this as its child.
+    };
+    let conn = db::open(Path::new(&target), Access::ReadWrite).expect("open");
+    let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    let mut out = std::io::stdout();
+    for _ in 0..64 {
+        w.continue_repair(Duration::ZERO).expect("pass");
+        let _ = writeln!(out, "PASS");
+        let _ = out.flush();
+        if matches!(w.repair_progress(), Some(Progress::Done { .. })) {
+            break;
+        }
+    }
+}
+
+/// Kills a child running the repair `iterations` times at seeded random points (after a random number of passes and
+/// a random spin, so that some kills land inside a day's transaction): after each kill the store is consistent and
+/// each day is either repaired whole, its chunks with its rollups, or as it was; the next child goes on, from the
+/// original store again once a child has ended the repair; at least `min_partial` kills leave some days repaired and
+/// others not, and the end state equals an uninterrupted repair's. `PERFY_TEST_SEED` replays a run.
+fn kill_harness(label: &str, iterations: usize, min_partial: usize) {
+    use std::io::{BufRead, BufReader};
+    let seed = std::env::var("PERFY_TEST_SEED")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0x5245_5041_4952);
+    let mut rng = perfy_testkit::Rng::new(seed);
+    let reference = TestDir::new(&format!("{label}-ref"));
+    let mut store = days_in(reference.path(), 6);
+    passes(&mut store.w, 8);
+    let repaired = by_day(&store.w);
+    drop(store);
+    let dir = TestDir::new(label);
+    let store = days_in(dir.path(), 6);
+    let original = by_day(&store.w);
+    drop(store);
+    assert_ne!(original, repaired);
+    let path = dir.join("perfy.db");
+    db::checkpoint_truncate(&path).expect("checkpoint");
+    let pristine = dir.join("pristine.db");
+    std::fs::copy(&path, &pristine).expect("copy");
+    let restore = || {
+        for log in ["perfy.db-wal", "perfy.db-shm"] {
+            let _ = std::fs::remove_file(dir.join(log));
+        }
+        std::fs::copy(&pristine, &path).expect("restore");
+    };
+    let (mut partial, mut restarts) = (0usize, 0usize);
+    for iteration in 0..iterations {
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                STEP_CHILD_TEST,
+                "--exact",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(STEP_CHILD_DB, &path)
+            .env_remove(crate::failpoint::ENV)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("child");
+        let stdout = child.stdout.take().expect("stdout");
+        let mut lines = BufReader::new(stdout).lines();
+        for _ in 0..rng.below(12) {
+            if !matches!(lines.next(), Some(Ok(_))) {
+                break;
+            }
+        }
+        for _ in 0..rng.below(2_000_000) {
+            std::hint::spin_loop();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let conn = db::open(&path, Access::ReadWrite).expect("open");
+        let w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+        let fail =
+            |m: String| panic!("{m} at iteration {iteration}; replay: PERFY_TEST_SEED={seed}");
+        if integrity(&w) != "ok" {
+            fail("integrity".to_owned());
+        }
+        let now = by_day(&w);
+        for (day, state) in &now {
+            if Some(state) != original.get(day) && Some(state) != repaired.get(day) {
+                fail(format!("day {day} is neither as it was nor repaired whole"));
+            }
+        }
+        if now.len() != repaired.len() {
+            fail("a day appeared or went".to_owned());
+        }
+        let done = now
+            .iter()
+            .filter(|(day, state)| {
+                repaired.get(day) == Some(state) && original.get(day) != Some(state)
+            })
+            .count();
+        if done > 0 && done < now.len() {
+            partial += 1;
+        }
+        let finished = !pending(w.connection()).expect("pending");
+        if finished && done != now.len() {
+            fail("the done mark is written before every day is repaired".to_owned());
+        }
+        drop(w);
+        if finished {
+            restarts += 1;
+            restore();
+        }
+    }
+    println!(
+        "{label}: {iterations} kill(s), {partial} between two repaired days, {restarts} after the end of the repair"
+    );
+    assert!(
+        partial >= min_partial,
+        "{partial} kill(s) between two repaired days, {min_partial} expected (seed {seed})"
+    );
+    let conn = db::open(&path, Access::ReadWrite).expect("open");
+    let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    let seen = passes(&mut w, 8);
+    assert!(
+        matches!(seen.last(), Some(Progress::Done { .. }) | None),
+        "{seen:?} (seed {seed})"
+    );
+    assert_eq!(by_day(&w), repaired, "seed {seed}");
+    assert!(!pending(w.connection()).expect("pending"));
+}
+
+#[test]
+fn kills_at_random_points_leave_each_day_repaired_whole_or_as_it_was() {
+    kill_harness("rmsdk-repair-kills", 6, 0);
+}
+
+#[test]
+fn slow_kill_harness_of_the_repair_60_iterations() {
+    kill_harness("rmsdk-repair-kills-slow", 60, 5);
+}
+
+/// The records of the 30-day store, one per second: day 8 holds 30 000 records of #152 from 08:00, days 10, 11 and
+/// 12 runs of 70, 2 and 1 239 records of zeros at 01:00, day 12 then one record holding only a PPT limit of 7.8e8 W
+/// (the development PC's stored records of 2026-11-06 to 2026-11-10, in size).
+fn record_1hz(t: i64) -> Rec {
+    let (day, in_day) = ((t - BASE) / DAY, (t - BASE) % DAY);
+    let run = |from: i64, seconds: i64| (from..from + seconds * SECOND).contains(&in_day);
+    match day {
+        8 if run(8 * HOUR, 30_000) => record(BASE + DAY + 12 * HOUR),
+        10 if run(HOUR, 70) => zeros(t),
+        11 if run(HOUR, 2) => zeros(t),
+        12 if run(HOUR, 1_239) => zeros(t),
+        12 if in_day == HOUR + 1_239 * SECOND => record(BASE + HOUR + 10 * 60 * SECOND),
+        _ => good(t),
+    }
+}
+
+/// Item 301's bound: the repair of a store of 30 days of raw data at 1 Hz (day blocks of 86 400 ticks; the ten
+/// `rmsdk` series, the `pawnio` Tctl, rolled up), with [`BUDGET`] per pass as the writer thread runs it. Prints the
+/// passes, their longest, the total time and the most memory one block took; checks the counts and that no rollup
+/// minimum of Tctl is 0 afterwards. Measure it optimized:
+/// `cargo nextest run -p perfy-store --profile slow --cargo-profile release --no-capture -E 'test(/slow_the_repair_of_30_days/)'`.
+#[test]
+fn slow_the_repair_of_30_days_of_raw_data() {
+    const DAYS: i64 = 30;
+    let dir = TestDir::new("rmsdk-repair-30-days");
+    let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    let (rmsdk, pawnio) = register(&mut w);
+    let started = Instant::now();
+    let tctl_res = desc("cpu.tctl", EntityKey::cpu_package(0), "pawnio")
+        .expect("d")
+        .resolution;
+    for d in 0..DAYS {
+        let day = BASE + d * DAY;
+        let ticks: Vec<Timestamp> = (0..86_400).map(|k| ts(day + k * SECOND)).collect();
+        let records: Vec<Rec> = ticks.iter().map(|t| record_1hz(t.micros())).collect();
+        let mut columns = crate::open_block::Columns::new();
+        for (i, (m, id)) in rmsdk.iter().enumerate() {
+            let res = desc(m, EntityKey::cpu_package(0), SOURCE)
+                .expect("d")
+                .resolution;
+            let column = records
+                .iter()
+                .map(|r| {
+                    let (value, flags) = r[i].map_or((None, SampleFlags::NONE), |v| {
+                        plausibility(plausible_range(m), v)
+                    });
+                    crate::open_block::quantize_sample(res, value, flags)
+                })
+                .collect();
+            columns.insert(*id, column);
+        }
+        let reading = crate::open_block::quantize_sample(tctl_res, Some(52.5), SampleFlags::NONE);
+        columns.insert(pawnio, vec![reading; ticks.len()]);
+        let block = crate::seal::encode_block(GROUP, ts(day), &ticks, &columns).expect("encode");
+        crate::seal::insert_block(w.connection(), &block).expect("insert");
+    }
+    let conn = w.connection();
+    jobs::set_mark(
+        conn,
+        &crate::seal::sealed_until_key(GROUP),
+        ts(BASE + DAYS * DAY),
+    )
+    .expect("mark");
+    for id in rmsdk.iter().map(|(_, id)| *id).chain([pawnio]) {
+        conn.execute(
+            "UPDATE series SET first_ts = ?2, last_ts = ?3 WHERE id = ?1",
+            (i64::from(id.0), BASE, BASE + DAYS * DAY - SECOND),
+        )
+        .expect("span");
+    }
+    let path = dir.join("perfy.db");
+    drop(w);
+    let conn = db::open(&path, Access::ReadWrite).expect("open");
+    let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    w.run_daily(ts(BASE + DAYS * DAY + HOUR), &JobPolicy::default())
+        .expect("daily");
+    println!(
+        "30-day store built and rolled up in {:?}",
+        started.elapsed()
+    );
+    let mut times = Vec::new();
+    let mut planned = None;
+    let all = Instant::now();
+    while times.len() < 1_000 {
+        let pass = Instant::now();
+        w.continue_repair(BUDGET).expect("pass");
+        times.push(pass.elapsed());
+        match w.repair_progress() {
+            Some(Progress::Planned { .. }) if planned.is_none() => planned = Some(times.len()),
+            Some(Progress::Done { .. }) => break,
+            _ => {}
+        }
+    }
+    let total = all.elapsed();
+    let Some(Progress::Done {
+        plan,
+        done,
+        peak_bytes,
+        ..
+    }) = w.repair_progress()
+    else {
+        panic!("not done after {} passes", times.len());
+    };
+    let longest = times.iter().max().copied().unwrap_or_default();
+    println!(
+        "repair of {DAYS} days: {} pass(es) ({} for the dry run), longest {longest:?}, total {total:?}, \
+         peak {peak_bytes} B for one block; {} record(s) refused, {} sample(s) flagged in {} chunk(s), \
+         {} series-day(s) of rollups written again",
+        times.len(),
+        planned.unwrap_or(0),
+        done.refused(),
+        done.samples,
+        done.chunks,
+        done.rollups
+    );
+    assert_eq!(plan.refused(), 30_000 + 70 + 2 + 1_239 + 1);
+    assert_eq!(done.samples, plan.samples);
+    assert_eq!(done.days, 4);
+    // Ten series of 86 400 values and one flag each, one decoded chunk and the blobs: about 10 MB.
+    assert!(peak_bytes < 16 << 20, "{peak_bytes} B");
+    let tctl = rmsdk[0].1;
+    for level in [Level::L1, Level::L2] {
+        let stored =
+            crate::rollup::load(w.connection(), tctl, level, ts(BASE), ts(BASE + DAYS * DAY))
+                .expect("load");
+        assert_eq!(stored.days.len(), 30);
+        let min = stored
+            .days
+            .iter()
+            .flat_map(|(_, r)| r.rows.iter().filter(|row| row.count > 0).map(|row| row.min))
+            .min();
+        assert_eq!(min, Some(360), "{level:?}: Tctl 45 °C, no 0 left");
+    }
+}

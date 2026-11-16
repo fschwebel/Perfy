@@ -12329,3 +12329,34 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     field from its own sensor, a missing one as 0xFF, `board::kraken::status`), the PawnIO board samples (one
     register read per value), NVML (one call and one result per value), ADLX `GetCurrentGPUMetrics` (a support flag
     and a result per metric; no false success seen).
+
+### BC-2998 Stored data kept as an older rule stored it
+
+- **Class**: a judgement or a plausible range changes where values are read, and the samples stored under the older
+  rule stay as they were: 30 days in the raw tier, a year in the minute rollups and forever in the hour rollups, so
+  charts, minima and advice keep values that the new rule refuses (or leave out values it accepts).
+- **Numbering**: recorded as BC-2980 on item 301's track, the number that main gave meanwhile to "A COMMIT whose
+  failure is returned without a ROLLBACK" (item 264, a38610ee); renumbered when the track was replayed onto main.
+- **Seen in**: item 301 (2026-11-16): after item 292 made the broker refuse records of zeros, the stored ones of
+  2026-11-08 to 2026-11-10 kept the Tctl minimum of Measurements at 0 °C over 7 and 30 days.
+- **Search**: the changes of what a reader stores, `git log -G "Plausible::new\(" --
+  crates/perfy-model/src/metrics.rs` and the judges of vendor records (`rg -n "fn judge" crates`); for each, are the
+  samples stored before it judged again?
+- **Prevention**: a change of what is stored comes with a repair of the stored samples, versioned
+  (`perfy_model::rmsdk::VERSION` for `perfy-store` `rmsdk_repair`) and shipped before the raw data concerned leaves
+  its tier, or with the reason none is needed.
+- **Regression test**: `perfy-store` `rmsdk_repair::tests`
+  (`the_rollups_are_written_again_from_the_usable_values_and_the_others_kept`: Tctl's minimum 0 before the repair
+  and 45 °C after; `a_second_run_changes_nothing`;
+  `kills_at_random_points_leave_each_day_repaired_whole_or_as_it_was`); `perfy-collector`
+  `host::tests::the_rmsdk_repair_is_logged_once_per_state`.
+- **Instances**:
+  - 2026-11-16 (item 301): the Ryzen Master records that #152, item 292 and item 301 refuse, stored before them:
+    repaired once after an upgrade (`rmsdk_repair`, [storage.md](../design/storage.md) §10).
+  - DEC-181 (SOC-SANE, 2026-11-07): the range of `cpu.voltage.soc` became 0.5 to 2 V, and the SoC voltages of 0 V
+    to 0.04 V stored before stay unflagged; the source `rmsdk` alone writes the metric, and the repair flags them:
+    a SoC voltage of 0 is dropped and one outside its range refuses its record.
+  - CP.1 (3ee39c8a): the range of `gpu.fan.duty` widened from 1.05 to 2 (NVML's intended speed may exceed 100 %),
+    so a duty above 1.05 stored before stays flagged and out of the rollups; not repaired, not checked on stored data
+    (no NVIDIA GPU on the development PC). Checked, not affected: the other changes of the ranges add the ranges of
+    new metrics (33f60ef3, 11209f59, 26cc1e9d, 389aa056; fdc1f3c6 set the first ranges).

@@ -117,6 +117,9 @@ pub enum WriterError {
     Rewrite(String),
     /// The relabel of a block failed (RELABEL; nothing of the block was written).
     Relabel(String),
+    /// A pass of the Ryzen Master records' repair failed (item 301; the repair stops until the next start, and its
+    /// day under way was not written).
+    Repair(String),
     /// Process rows that cannot be encoded.
     Procs(ProcBlockError),
 }
@@ -137,6 +140,7 @@ impl fmt::Display for WriterError {
             WriterError::Vacuum(e) => write!(f, "vacuum: {e}"),
             WriterError::Rewrite(e) => write!(f, "blob rewrite: {e}"),
             WriterError::Relabel(e) => write!(f, "relabel: {e}"),
+            WriterError::Repair(e) => write!(f, "rmsdk repair: {e}"),
             WriterError::Procs(e) => write!(f, "{e}"),
         }
     }
@@ -298,6 +302,9 @@ pub struct Writer {
     /// Where the rewrite of older blobs stands (R2-F02), while the store may hold blobs older than this build
     /// writes: maintenance passes continue it ([`Writer::continue_rewrite`]).
     rewrite: Option<crate::migrate::Cursor>,
+    /// The one-time repair of the stored Ryzen Master records (item 301), while its done mark is missing:
+    /// maintenance passes continue it ([`Writer::continue_repair`]).
+    repair: Option<crate::rmsdk_repair::Repair>,
     /// Blocks sealed since the writer was opened.
     sealed: u64,
     /// Stage rows committed since the writer was opened.
@@ -333,6 +340,7 @@ impl Writer {
             latest_tick: None,
             vacuum_pending: false,
             rewrite: None,
+            repair: None,
             sealed: 0,
             stage_commits: 0,
             left_open: 0,
@@ -1048,6 +1056,10 @@ impl Writer {
                 .is_none_or(|vacuum| vacuum < daily),
             None => false,
         };
+        // Item 301: until its done mark is written, maintenance passes repair the stored Ryzen Master records.
+        if crate::rmsdk_repair::pending(&w.conn)? {
+            w.repair = Some(crate::rmsdk_repair::Repair::new());
+        }
         Ok(w)
     }
 
@@ -1169,6 +1181,36 @@ impl Writer {
             Err(e) if e.is_disk_full() => Err(WriterError::DiskFull),
             Err(e) => Err(WriterError::Relabel(e.to_string())),
         }
+    }
+
+    /// Continues the one-time repair of the stored Ryzen Master records (item 301, [`crate::rmsdk_repair`]): one pass
+    /// within `budget` (and at least one day), not while the disk is full. A pass that meets a full disk leaves the
+    /// repair where it was, for a later pass; any other error stops it until the next start.
+    pub fn continue_repair(&mut self, budget: std::time::Duration) -> Result<(), WriterError> {
+        if self.disk_full().is_some() {
+            return Ok(());
+        }
+        let Some(repair) = self.repair.as_mut() else {
+            return Ok(());
+        };
+        if repair.is_finished() {
+            return Ok(());
+        }
+        let block = &self.block;
+        match repair.pass(&self.conn, budget, |group| block.tick_range(group)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.is_disk_full() => Ok(()),
+            Err(e) => {
+                repair.fail(e.to_string());
+                Err(WriterError::Repair(e.to_string()))
+            }
+        }
+    }
+
+    /// Where the repair of the stored Ryzen Master records stands (`None`: done before this writer was opened, or
+    /// no pass yet).
+    pub fn repair_progress(&self) -> Option<crate::rmsdk_repair::Progress> {
+        self.repair.as_ref().and_then(|r| r.progress().cloned())
     }
 
     /// True while blobs older than this build's may wait for the rewrite of the next maintenance passes.

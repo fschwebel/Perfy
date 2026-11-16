@@ -205,6 +205,7 @@ mod tests {
             last_error: Some("x".to_owned()),
             last_stage_commit: None,
             processes: Default::default(),
+            repair: None,
         };
         assert_eq!(
             status_line(&st, after_midnight(), 3661),
