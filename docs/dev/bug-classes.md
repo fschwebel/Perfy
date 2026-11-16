@@ -12294,3 +12294,38 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `ui_shell` `an_agent_that_ends_at_start_says_why` (3 is reported as a code). Searched: the codes the supervisors
     read as the child's own: the broker supervisor's `OK` 0 and `FAILED` 6; the agent supervisor's `OK` 0 and
     `REFUSED`; the window's codes only choose its note.
+
+### BC-2997 A vendor record judged value by value
+
+- **Class**: a vendor call that fills a whole record can return success without filling it; a judgement that drops
+  or flags each impossible value alone keeps the record's other values as readings, although that one value shows
+  that the record was not filled.
+- **Numbering**: recorded as BC-2979 on item 301's track, the number that main gave meanwhile to "A shared resource
+  whose lock a call that can hang holds, with no way to replace it" (item 259, a38610ee); renumbered when the track
+  was replayed onto main.
+- **Seen in**: item 301 (2026-11-16), the development PC's stored Ryzen Master records of 2026-11-06 to 2026-11-10:
+  SoC voltages of 0.001 V to 0.04 V (which DEC-181 has flagged alone since 2026-11-07) with the Tctl, PPT and
+  limits of the same records kept; a TDC limit of 5.0e4 A, an EDC limit of 1.8e6 A and a PPT limit of 7.8e8 W inside
+  the store's limit range (up to 1e9) kept beside other values; item 292's review L3 dropped a limit above its
+  ceiling and kept the rest of the record.
+- **Search**: the vendor readers whose one call fills several values:
+  `rg -n "fn judge|from_raw|GetCPUParameters|GetCurrentGPUMetrics|fn status" crates/perfy-broker/src/broker
+  crates/perfy-gpu-amd/src crates/perfy-gpu-nvidia/src crates/perfy-agent/src crates/perfy-model/src/board.rs`; for
+  each, does an impossible value drop or flag that value only, while the others are stored?
+- **Prevention**: judge such a record as a whole, with one function the reader and the store share
+  (`perfy_model::rmsdk::judge`): any physically impossible value refuses the record, and the exceptions are named
+  (a value of 0 that the caller's zeroing left, a single limit of 0); records stored under an older judgement are
+  repaired (BC-2998).
+- **Regression test**: `perfy-model` `rmsdk::tests` (`a_reading_or_setting_outside_its_range_refuses_the_record`,
+  `a_limit_above_the_ceiling_of_its_unit_refuses_the_record`,
+  `a_single_limit_of_0_is_dropped_and_any_other_value_below_1_refuses`, `the_verdict_follows_the_rule_on_any_record`,
+  20 000 seeded records with absurd values); `perfy-collector`
+  `broker_client::tests::the_series_are_the_stored_fields_of_the_record_judgement` (the wire's fields and the stored
+  series map to the judgement's fields).
+- **Instances**:
+  - 2026-11-16 (item 301): the Ryzen Master record. Fixed in `perfy_model::rmsdk::judge`; the broker's
+    `rmsdk_helper::judge` applies its #152 and item 292 checks until it calls it (integration with the follow-up of
+    item 292), and the stored records are repaired (BC-2998). Checked, not affected: the Kraken status report (each
+    field from its own sensor, a missing one as 0xFF, `board::kraken::status`), the PawnIO board samples (one
+    register read per value), NVML (one call and one result per value), ADLX `GetCurrentGPUMetrics` (a support flag
+    and a result per metric; no false success seen).

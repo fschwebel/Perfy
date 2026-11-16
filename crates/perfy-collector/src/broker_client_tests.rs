@@ -519,6 +519,24 @@ fn cores24() -> CoreEntities {
     )
 }
 
+/// Item 301: the store's one-time repair judges the stored `rmsdk` series with `perfy_model::rmsdk::judge`, which
+/// must see each value in its own field: the wire's record order is the model's (variants of the same names), and
+/// the provider stores exactly the model's stored fields, each from the wire field of the same name.
+#[test]
+fn the_series_are_the_stored_fields_of_the_record_judgement() {
+    use perfy_model::rmsdk::{FIELDS, Field};
+    assert_eq!(
+        RmField::ALL.map(|f| format!("{f:?}")),
+        FIELDS.map(|f| format!("{f:?}"))
+    );
+    for (metric, field) in SERIES {
+        let model = Field::from_metric(metric).unwrap_or_else(|| panic!("{metric}"));
+        assert_eq!(format!("{model:?}"), format!("{field:?}"), "{metric}");
+    }
+    let stored: Vec<&str> = FIELDS.into_iter().filter_map(Field::metric).collect();
+    assert_eq!(SERIES.map(|(metric, _)| metric).to_vec(), stored);
+}
+
 /// M9.7: every input of every group maps to a catalogued series of source `pawnio` (chip inputs named
 /// `chip/nct6687d-r.<kind><n>` and `chip/spd5118-5X`, Intel cores on the collector's core entity of their rank),
 /// and indexes beyond a group's capacity map to none.

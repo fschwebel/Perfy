@@ -245,6 +245,38 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   from 2026-11-08 to 2026-11-10, in runs of up to 21 minutes, records with Tctl 0 °C, PPT 0 W, TDC and EDC 0 A and
   core voltage 0 V, some beside a TDC limit of 3 910.9 A or an EDC limit of 9.8e8 A, were stored, and the 7-day CPU
   temperature chart of Measurements fell to 0 °C).
+- Judgement of a record (item 301, `perfy_model::rmsdk::judge`, BC-2997). Rule (2026-11-16): a record that holds any
+  physically impossible value is not readings and is refused whole, since one impossible value shows that the SDK
+  did not fill the record. A value of exactly 0 is the one exception: a reading or clock setting of 0 is a field the
+  SDK did not fill and is dropped, as is a single limit of 0 other than the PPT limit (a limit the CPU does not
+  have). The checks, in this order (the order only decides which reason a refused record gives):
+  1. the limits below 1 (W, A, °C; #152): a PPT limit below 1, two or more limits below 1, or a single other limit
+     below 1 that is not 0 refuse the record;
+  2. a record whose every reading present is 0 is refused ("every reading 0", item 292);
+  3. a limit above the ceiling of its unit refuses the record: 3 000 W for the PPT limit, 3 000 A for the TDC and EDC
+     limits, 200 °C for the cHTC limit. They are the bounds of the store's ranges for the power, current and
+     temperature readings (DEC-125): no desktop or laptop CPU package draws 3 000 W, more than a desktop power
+     supply delivers; 3 000 A is 3 000 W at a core voltage of 1 V; silicon shuts down far below 200 °C. The highest
+     setting found is the PPT limit of 1 000 W that boards set for PBO limits "Motherboard" *(forum reports)*. A
+     reading or clock setting outside its physical range refuses the record too: the store's range of its quantity
+     (Tctl -40 to 200 °C; the PPT, VDD and SoC powers 0 to 3 000 W; TDC and EDC 0 to 3 000 A; the core voltages 0
+     to 3 V; the SoC voltage 0.5 to 2 V, DEC-181; the clocks 0 to 15 000 MHz), as does a value that is not finite.
+
+  A refusal's detail names the field and its value in at most 46 printable ASCII characters (`not readings (EDC
+  limit 9.8e8 A)`), which the broker's status detail holds after `GetCPUParameters: `. `rmsdk::VERSION` (1) is
+  raised when the judgement refuses or drops more, so that the store's one-time repair of the records stored before
+  runs again ([storage.md](storage.md) §10). The broker's `rmsdk_helper::judge` applies checks 1 and 2 and drops
+  the readings of 0 until it calls this judgement. Checked on the development PC's stored records of 2026-10-17 to
+  2026-11-16 (`perfy export` of the ten series, the `perfy-model` example `rmsdk_judge`; 1 073 065 records): 31 469
+  refused, on 2026-11-06 (30 027: 28 723 low limits during #152, 1 296 records of zeros, 3 limits above their
+  ceiling, 5 SoC voltages below 0.5 V), 2026-11-08 (82 records of zeros), 2026-11-09 (120 records of zeros) and
+  2026-11-10 (1 239 records of zeros and the record holding only a PPT limit of 7.8e8 W); none of the 1 035 217
+  records of the 15 other days with data, each of which holds the ten fields (the export leaves out flagged
+  samples, so none of those was flagged). Kept although they are not readings, open: records of a few fields with
+  values inside their ranges, on 2026-11-06 1 680 records of a PPT of 4.4 W beside a Tctl and core and SoC voltages
+  of 0 (dropped), on 2026-11-08 116 records of PPT 141 W above a PPT limit of 116.5 W and TDC 458 A above a TDC
+  limit of 386 A, on 2026-11-09 91 records of a PPT of 2 979.6 W and 58 of a Tctl alone, on 2026-11-10 4 413
+  records of a PPT of 8 W alone.
 - Shim (feature `rmsdk`, `perfy-broker`): `build.rs` reads `PERFY_RMSDK_DIR` (a development build input, never read at
   runtime); a missing folder or header with the feature on is a build error. `rm_shim.cpp` defines `RMRONLYSDK` before
   the SDK headers and asserts the layout of the public SDK 3.1.1.5478 headers, read at M0b.3:

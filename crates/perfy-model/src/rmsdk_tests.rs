@@ -1,0 +1,539 @@
+//! Tests of the Ryzen Master record judgement (item 301): the records and values of the development PC's stored
+//! data (2026-11-06 to 2026-11-10), the rule's edges, absurd values and the details.
+
+#![allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::unwrap_used
+)]
+
+use super::*;
+use perfy_testkit::check;
+
+/// A record of the given fields, the others absent.
+fn record(pairs: &[(Field, f64)]) -> Values {
+    let mut values = [None; COUNT];
+    for (field, value) in pairs {
+        values[field.index()] = Some(*value);
+    }
+    values
+}
+
+/// A record of a desktop CPU at work: every field filled with a value of its range (Tctl 47.875 °C, PPT 45.5 W of a
+/// 200 W limit, TDC 160 A and EDC 225 A limits, cHTC 95 °C, the stock limits of sensors.md §3.4).
+const DESKTOP: [(Field, f64); COUNT] = [
+    (Field::Temperature, 47.875),
+    (Field::PptValue, 45.5),
+    (Field::PptLimit, 200.0),
+    (Field::TdcValue, 31.2),
+    (Field::TdcLimit, 160.0),
+    (Field::EdcValue, 52.4),
+    (Field::EdcLimit, 225.0),
+    (Field::HtcLimit, 95.0),
+    (Field::PeakCoreVoltage, 1.244),
+    (Field::AvgCoreVoltage, 1.012),
+    (Field::SocVoltage, 1.025),
+    (Field::PeakSpeed, 5_512.0),
+    (Field::VddPower, 33.1),
+    (Field::SocPower, 9.8),
+    (Field::FclkFreq, 2_100.0),
+    (Field::CclkFmax, 5_750.0),
+];
+
+/// The desktop record with `changes` applied.
+fn desktop_with(changes: &[(Field, f64)]) -> Values {
+    let mut values = record(&DESKTOP);
+    for (field, value) in changes {
+        values[field.index()] = Some(*value);
+    }
+    values
+}
+
+/// The desktop record without `fields`.
+fn desktop_without(fields: &[Field]) -> Values {
+    let mut values = record(&DESKTOP);
+    for field in fields {
+        values[field.index()] = None;
+    }
+    values
+}
+
+/// The stored readings set to 0, as the records of 2026-11-08 to 2026-11-10 held them, beside `limits`.
+fn zeros_beside(limits: &[(Field, f64)]) -> Values {
+    let mut pairs: Vec<(Field, f64)> = FIELDS
+        .into_iter()
+        .filter(|f| f.kind() == Kind::Reading && f.metric().is_some())
+        .map(|f| (f, 0.0))
+        .collect();
+    pairs.extend_from_slice(limits);
+    record(&pairs)
+}
+
+#[test]
+fn a_record_of_readings_is_kept_whole() {
+    assert_eq!(judge(&record(&DESKTOP)), Verdict::Keep(Dropped::NONE));
+    // Only the 10 fields the collector stores, as the store's repair judges them.
+    let stored: Vec<(Field, f64)> = DESKTOP
+        .into_iter()
+        .filter(|(f, _)| f.metric().is_some())
+        .collect();
+    assert_eq!(judge(&record(&stored)), Verdict::Keep(Dropped::NONE));
+}
+
+/// Item 292: the stored records of 2026-11-08 to 2026-11-10 (every stored reading 0), alone, beside the impossible
+/// limits some of them held and beside filled clock settings, and the record of #152 without its low limits.
+#[test]
+fn a_record_whose_every_reading_is_0_is_refused_whatever_its_limits_and_settings() {
+    let cases = [
+        zeros_beside(&[]),
+        zeros_beside(&[(Field::TdcLimit, 3_910.9)]),
+        zeros_beside(&[(Field::EdcLimit, 983_112_450.0)]),
+        zeros_beside(&[(Field::PptLimit, 7.8e8), (Field::HtcLimit, 95.0)]),
+        zeros_beside(&[(Field::FclkFreq, 2_100.0), (Field::CclkFmax, 5_750.0)]),
+        zeros_beside(&[(Field::PptLimit, 200.0), (Field::HtcLimit, 0.0)]),
+        record(&[(Field::Temperature, -0.0), (Field::VddPower, 0.0)]),
+    ];
+    for values in cases {
+        assert_eq!(
+            judge(&values),
+            Verdict::Refuse(Refusal::Unfilled),
+            "{values:?}"
+        );
+    }
+}
+
+/// #152: a PPT limit below 1 W, or two limits below 1, refuse the record (2026-11-06: a PPT limit of 0.2 W, TDC and
+/// cHTC limits of 0 and every value 0); the first such limit is named.
+#[test]
+fn a_low_ppt_limit_or_two_low_limits_refuse_the_record() {
+    for (changes, named) in [
+        (vec![(Field::PptLimit, 0.99)], (Field::PptLimit, 0.99)),
+        (vec![(Field::PptLimit, 0.0)], (Field::PptLimit, 0.0)),
+        (vec![(Field::PptLimit, -3.0e38)], (Field::PptLimit, -3.0e38)),
+        (
+            vec![(Field::TdcLimit, 0.0), (Field::HtcLimit, 0.0)],
+            (Field::TdcLimit, 0.0),
+        ),
+        (
+            vec![(Field::HtcLimit, 0.5), (Field::EdcLimit, 0.0)],
+            (Field::EdcLimit, 0.0),
+        ),
+    ] {
+        assert_eq!(
+            judge(&desktop_with(&changes)),
+            Verdict::Refuse(Refusal::LowLimit(named.0, named.1)),
+            "{changes:?}"
+        );
+    }
+    // The record of #152: its low limits name it before its zeros.
+    let first = zeros_beside(&[
+        (Field::PptLimit, 0.2),
+        (Field::TdcLimit, 0.0),
+        (Field::HtcLimit, 0.0),
+        (Field::EdcLimit, 193.3),
+    ]);
+    assert_eq!(
+        judge(&first),
+        Verdict::Refuse(Refusal::LowLimit(Field::PptLimit, 0.2))
+    );
+}
+
+/// #152 review M1: a CPU may report a limit it does not have as 0, so a single limit of 0 other than the PPT limit is
+/// dropped and the rest kept; any other single limit below 1 is impossible and refuses the record (item 301).
+#[test]
+fn a_single_limit_of_0_is_dropped_and_any_other_value_below_1_refuses() {
+    for field in [Field::TdcLimit, Field::EdcLimit, Field::HtcLimit] {
+        for zero in [0.0, -0.0] {
+            assert_eq!(
+                judge(&desktop_with(&[(field, zero)])),
+                Verdict::Keep(Dropped::NONE.with(field)),
+                "{field:?} {zero}"
+            );
+        }
+        for low in [0.5, 0.999, -1.0e-3, -5.0, -3.0e38] {
+            assert_eq!(
+                judge(&desktop_with(&[(field, low)])),
+                Verdict::Refuse(Refusal::LowLimit(field, low)),
+                "{field:?} {low}"
+            );
+        }
+    }
+}
+
+/// Item 301: a limit above the ceiling of its unit is impossible, and refuses the record whose other values are
+/// readings: the limits stored beside the records of zeros of item 292 (a TDC limit of 3 910.9 A, an EDC limit of
+/// 9.8e8 A, a PPT limit of 7.8e8 W), the record that held only a PPT limit of 7.8e8 W, and a cHTC limit of 250 °C.
+#[test]
+fn a_limit_above_the_ceiling_of_its_unit_refuses_the_record() {
+    for (field, value) in [
+        (Field::TdcLimit, 3_910.9),
+        (Field::EdcLimit, 983_112_450.0),
+        (Field::PptLimit, 7.8e8),
+        (Field::HtcLimit, 250.0),
+        (Field::PptLimit, MAX_LIMIT_W + 0.1),
+        (Field::TdcLimit, MAX_LIMIT_A + 0.1),
+        (Field::EdcLimit, f64::MAX),
+        (Field::HtcLimit, MAX_LIMIT_C + 0.1),
+    ] {
+        assert_eq!(
+            judge(&desktop_with(&[(field, value)])),
+            Verdict::Refuse(Refusal::HighLimit(field, value)),
+            "{field:?} {value}"
+        );
+    }
+    assert_eq!(
+        judge(&record(&[(Field::PptLimit, 7.8e8)])),
+        Verdict::Refuse(Refusal::HighLimit(Field::PptLimit, 7.8e8))
+    );
+}
+
+/// Every limit up to the ceiling of its unit is kept: a limit at its ceiling, PBO limits set to "Motherboard" (PPT
+/// 1 000 W, TDC and EDC 540 A), a desktop CPU's stock limits and a handheld's PPT limit of a few watts.
+#[test]
+fn limits_from_1_to_the_ceiling_of_their_unit_are_kept() {
+    for (field, value) in [
+        (Field::PptLimit, MAX_LIMIT_W),
+        (Field::TdcLimit, MAX_LIMIT_A),
+        (Field::EdcLimit, MAX_LIMIT_A),
+        (Field::HtcLimit, MAX_LIMIT_C),
+        (Field::PptLimit, 1_000.0),
+        (Field::TdcLimit, 540.0),
+        (Field::EdcLimit, 540.0),
+        (Field::PptLimit, 6.0),
+        (Field::PptLimit, MIN_LIMIT),
+        (Field::HtcLimit, 95.0),
+    ] {
+        assert_eq!(
+            judge(&desktop_with(&[(field, value)])),
+            Verdict::Keep(Dropped::NONE),
+            "{field:?} {value}"
+        );
+    }
+}
+
+/// Item 301: a reading or a clock setting outside its physical range refuses the whole record, its other values
+/// being as wrong (2026-11-06, while AMD Software held the SDK: SoC voltages of 0.05 V and 2.34 V, DEC-181).
+#[test]
+fn a_reading_or_setting_outside_its_range_refuses_the_record() {
+    for (field, value) in [
+        (Field::SocVoltage, 0.05),
+        (Field::SocVoltage, 2.34),
+        (Field::Temperature, -40.125),
+        (Field::Temperature, 200.125),
+        (Field::PptValue, -0.1),
+        (Field::PptValue, 3_000.1),
+        (Field::TdcValue, 3_910.9),
+        (Field::EdcValue, -1.0),
+        (Field::PeakCoreVoltage, 3.001),
+        (Field::AvgCoreVoltage, -0.001),
+        (Field::VddPower, 1.0e9),
+        (Field::SocPower, -2.0),
+        (Field::PeakSpeed, 15_000.5),
+        (Field::FclkFreq, -100.0),
+        (Field::CclkFmax, 1.0e12),
+    ] {
+        assert_eq!(
+            judge(&desktop_with(&[(field, value)])),
+            Verdict::Refuse(Refusal::OutOfRange(field, value)),
+            "{field:?} {value}"
+        );
+    }
+}
+
+/// The edges of each range are values of a running CPU, kept as read (a sub-zero Tctl included, DEC-125).
+#[test]
+fn values_at_the_edges_of_their_ranges_are_kept() {
+    for field in FIELDS {
+        let (min, max) = field.range();
+        for value in [min.max(MIN_LIMIT.min(max)), max, -0.125, 0.5, 1.0] {
+            let in_range = min <= value && value <= max && value != 0.0;
+            if !in_range || (field.kind() == Kind::Limit && value < MIN_LIMIT) {
+                continue;
+            }
+            let values = desktop_with(&[(field, value)]);
+            assert_eq!(
+                judge(&values),
+                Verdict::Keep(Dropped::NONE),
+                "{field:?} {value}"
+            );
+        }
+    }
+    assert_eq!(
+        judge(&desktop_with(&[(Field::Temperature, -12.5)])),
+        Verdict::Keep(Dropped::NONE)
+    );
+}
+
+/// Item 292: in a record of readings, a reading or clock setting of exactly 0 is a field the SDK did not fill: it is
+/// dropped and the rest kept, a SoC voltage of 0 V (outside its range) included.
+#[test]
+fn each_reading_or_setting_of_exactly_0_is_dropped_and_the_rest_kept() {
+    for field in FIELDS.into_iter().filter(|f| f.kind() != Kind::Limit) {
+        for zero in [0.0, -0.0] {
+            assert_eq!(
+                judge(&desktop_with(&[(field, zero)])),
+                Verdict::Keep(Dropped::NONE.with(field)),
+                "{field:?}"
+            );
+        }
+    }
+    let several = desktop_with(&[
+        (Field::SocVoltage, 0.0),
+        (Field::FclkFreq, 0.0),
+        (Field::Temperature, 0.0),
+        (Field::HtcLimit, 0.0),
+    ]);
+    let Verdict::Keep(dropped) = judge(&several) else {
+        panic!("kept");
+    };
+    assert_eq!(
+        dropped.fields().collect::<Vec<_>>(),
+        [
+            Field::Temperature,
+            Field::HtcLimit,
+            Field::SocVoltage,
+            Field::FclkFreq
+        ]
+    );
+    // A zero is dropped, never a reason to refuse; a value out of range beside it still refuses.
+    assert_eq!(
+        judge(&desktop_with(&[
+            (Field::Temperature, 0.0),
+            (Field::SocVoltage, 2.34)
+        ])),
+        Verdict::Refuse(Refusal::OutOfRange(Field::SocVoltage, 2.34))
+    );
+}
+
+#[test]
+fn absent_fields_are_not_judged() {
+    assert_eq!(judge(&[None; COUNT]), Verdict::Keep(Dropped::NONE));
+    assert_eq!(
+        judge(&record(&[
+            (Field::PptLimit, 200.0),
+            (Field::HtcLimit, 95.0)
+        ])),
+        Verdict::Keep(Dropped::NONE),
+        "limits without readings"
+    );
+    assert_eq!(
+        judge(&desktop_without(&[Field::Temperature, Field::SocVoltage])),
+        Verdict::Keep(Dropped::NONE)
+    );
+    // A record without readings is not a record of zeros.
+    assert_eq!(
+        judge(&record(&[(Field::FclkFreq, 0.0), (Field::PptLimit, 200.0)])),
+        Verdict::Keep(Dropped::NONE.with(Field::FclkFreq))
+    );
+}
+
+#[test]
+fn a_value_that_is_not_finite_refuses_the_record() {
+    for field in FIELDS {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let verdict = judge(&desktop_with(&[(field, value)]));
+            let Verdict::Refuse(refusal) = verdict else {
+                panic!("{field:?} {value}: {verdict:?}");
+            };
+            assert_eq!(refusal.field(), Some(field), "{field:?} {value}");
+        }
+    }
+}
+
+/// The details fit the broker's status detail after `GetCPUParameters: ` and name the field and its value.
+#[test]
+fn the_details_are_short_printable_ascii_and_name_the_value() {
+    assert_eq!(Refusal::Unfilled.detail(), "not readings (every reading 0)");
+    assert_eq!(
+        Refusal::LowLimit(Field::PptLimit, 0.2).detail(),
+        "not readings (PPT limit 0.2 W)"
+    );
+    assert_eq!(
+        Refusal::HighLimit(Field::EdcLimit, 983_112_450.0).detail(),
+        "not readings (EDC limit 9.8e8 A)"
+    );
+    assert_eq!(
+        Refusal::OutOfRange(Field::SocVoltage, 2.34).detail(),
+        "not readings (SoC voltage 2.3 V)"
+    );
+    let values = [
+        0.0,
+        -0.0,
+        0.2,
+        9_999.9,
+        1.0e4,
+        -1.0e4,
+        f64::MAX,
+        f64::MIN,
+        f64::MIN_POSITIVE,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for field in FIELDS {
+        for value in values {
+            for refusal in [
+                Refusal::LowLimit(field, value),
+                Refusal::HighLimit(field, value),
+                Refusal::OutOfRange(field, value),
+            ] {
+                let detail = refusal.detail();
+                assert!(
+                    detail.len() <= MAX_DETAIL,
+                    "{detail} ({} bytes)",
+                    detail.len()
+                );
+                assert!(
+                    detail.bytes().all(|b| (b' '..=b'~').contains(&b)),
+                    "{detail}"
+                );
+                assert!(
+                    detail.starts_with(NOT_READINGS) && detail.ends_with(')'),
+                    "{detail}"
+                );
+                assert!(detail.contains(field.name()), "{detail}");
+            }
+        }
+    }
+}
+
+/// The ranges of the readings are the store's (DEC-125), and each limit's ceiling is the store's bound for the
+/// readings of its unit (item 292 review L3).
+#[test]
+fn the_ranges_are_the_catalogues_and_the_ceilings_its_bounds() {
+    let bound = |metric: &str| {
+        let r = crate::metrics::plausible_range(metric).expect("catalogued");
+        (r.min, r.max)
+    };
+    for field in FIELDS {
+        if let Some(metric) = field.metric()
+            && field.kind() == Kind::Reading
+        {
+            assert_eq!(field.range(), bound(metric), "{field:?}");
+        }
+    }
+    assert_eq!(MAX_LIMIT_W, bound("cpu.ppt").1);
+    assert_eq!(MAX_LIMIT_A, bound("cpu.tdc").1);
+    assert_eq!(MAX_LIMIT_A, bound("cpu.edc").1);
+    assert_eq!(MAX_LIMIT_C, bound("cpu.tctl").1);
+    assert_eq!(Field::PeakSpeed.range(), (0.0, 15_000.0));
+    assert_eq!(Field::SocVoltage.range(), (0.5, 2.0));
+    for field in FIELDS {
+        let (min, max) = field.range();
+        assert!(min.is_finite() && max.is_finite() && min < max, "{field:?}");
+    }
+}
+
+/// The fields follow the record order, and the stored ones are exactly the catalogue's `rmsdk` metrics.
+#[test]
+fn the_stored_fields_are_the_catalogues_rmsdk_metrics() {
+    for (i, field) in FIELDS.into_iter().enumerate() {
+        assert_eq!(field.index(), i);
+        if let Some(metric) = field.metric() {
+            assert_eq!(Field::from_metric(metric), Some(field));
+            assert!(crate::metrics::spec(metric, "rmsdk").is_some(), "{metric}");
+        }
+    }
+    let catalogued: Vec<&str> = crate::metrics::METRICS
+        .iter()
+        .filter(|m| m.source == "rmsdk")
+        .map(|m| m.metric)
+        .collect();
+    let stored: Vec<&str> = FIELDS.into_iter().filter_map(Field::metric).collect();
+    assert_eq!(catalogued, stored);
+    assert_eq!(Field::from_metric("cpu.temp.ccd"), None);
+}
+
+/// Over random records, with absurd values among them: a kept record keeps only values of their ranges (or a dropped
+/// 0), a refused record holds a value the rule refuses, and judging again gives the same verdict.
+#[test]
+fn the_verdict_follows_the_rule_on_any_record() {
+    let absurd = [
+        0.0,
+        -0.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::MAX,
+        f64::MIN,
+        f64::MIN_POSITIVE,
+        -1.0,
+        0.999,
+        1.0,
+        3_000.0,
+        3_000.1,
+        7.8e8,
+    ];
+    check("rmsdk-verdict", 20_000, |rng, _| {
+        let mut values = [None; COUNT];
+        for (slot, field) in values.iter_mut().zip(FIELDS) {
+            *slot = match rng.below(4) {
+                0 => None,
+                1 => Some(absurd[rng.below(absurd.len() as u64) as usize]),
+                2 => Some(0.0),
+                _ => {
+                    let (min, max) = field.range();
+                    let (lo, hi) = (min.max(-1e4), max.min(1e4));
+                    Some(lo + rng.unit_f64() * (hi - lo))
+                }
+            };
+        }
+        let verdict = judge(&values);
+        // Compared as text: a refusal of a NaN holds a NaN, which equals nothing.
+        if format!("{:?}", judge(&values)) != format!("{verdict:?}") {
+            return Err(format!("not deterministic: {values:?}"));
+        }
+        let present = |f: Field| values[f.index()];
+        let ok = |f: Field, v: f64| {
+            let (min, max) = f.range();
+            v.is_finite() && min <= v && v <= max
+        };
+        match verdict {
+            Verdict::Keep(dropped) => {
+                for field in FIELDS {
+                    let Some(v) = present(field) else {
+                        if dropped.contains(field) {
+                            return Err(format!("{field:?} absent and dropped"));
+                        }
+                        continue;
+                    };
+                    let kept_ok = if dropped.contains(field) {
+                        v == 0.0
+                    } else {
+                        ok(field, v) && (field.kind() == Kind::Limit || v != 0.0)
+                    };
+                    if !kept_ok {
+                        return Err(format!("{field:?} {v} kept: {values:?}"));
+                    }
+                }
+                let limits_dropped = dropped.fields().filter(|f| f.kind() == Kind::Limit).count();
+                if limits_dropped > 1 || dropped.contains(Field::PptLimit) {
+                    return Err(format!("limits dropped {dropped:?}: {values:?}"));
+                }
+            }
+            Verdict::Refuse(Refusal::Unfilled) => {
+                let readings: Vec<f64> = FIELDS
+                    .into_iter()
+                    .filter(|f| f.kind() == Kind::Reading)
+                    .filter_map(present)
+                    .collect();
+                if readings.is_empty() || readings.iter().any(|v| *v != 0.0) {
+                    return Err(format!("unfilled: {values:?}"));
+                }
+            }
+            Verdict::Refuse(refusal) => {
+                let Some(field) = refusal.field() else {
+                    return Err(format!("{refusal:?}"));
+                };
+                let Some(v) = present(field) else {
+                    return Err(format!("{refusal:?} names an absent field"));
+                };
+                let low_limit = field.kind() == Kind::Limit && v < MIN_LIMIT;
+                if ok(field, v) && !low_limit {
+                    return Err(format!("{refusal:?} names a value of its range"));
+                }
+            }
+        }
+        Ok(())
+    });
+}
