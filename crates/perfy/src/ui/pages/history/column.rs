@@ -82,9 +82,33 @@ pub(super) struct ChartMarks {
     pub right: Option<Vec<AxisMark>>,
 }
 
+/// The CPU chart (UIR-13) of each chart of the page, in page order, `None` for an ordinary chart: built once per frame
+/// for the time column ([`of`]) and the charts, since building one reads the inventory's CPU facts and every CPU series
+/// of the catalogue.
+pub(super) fn cpu_charts(ui: &egui::Ui, app: &App) -> Vec<Option<cpu::CpuChart>> {
+    app.history
+        .charts
+        .iter()
+        .map(|spec| {
+            let infos: Vec<&SeriesInfo> = spec
+                .series
+                .iter()
+                .filter_map(|id| app.model.series.get(id))
+                .collect();
+            cpu::CpuChart::of(ui, &infos, &app.model)
+        })
+        .collect()
+}
+
 /// The page's time column for this frame: from the marks every chart of the page will label, in view or not
-/// (collapsed charts, charts without an answer and the per-core view draw no value axis). `now` is the page's clock.
-pub(super) fn of(ui: &egui::Ui, app: &App, now: Timestamp) -> TimeColumn {
+/// (collapsed charts, charts without an answer and the per-core view draw no value axis). `cpus` holds the charts'
+/// CPU charts ([`cpu_charts`]); `now` is the page's clock.
+pub(super) fn of(
+    ui: &egui::Ui,
+    app: &App,
+    cpus: &[Option<cpu::CpuChart>],
+    now: Timestamp,
+) -> TimeColumn {
     let h = &app.history;
     let label = chart::label_height(ui);
     let mut marks = Vec::new();
@@ -103,7 +127,7 @@ pub(super) fn of(ui: &egui::Ui, app: &App, now: Timestamp) -> TimeColumn {
         let Some(Ok(data)) = h.answer(&spec.series) else {
             continue;
         };
-        let cpu = cpu::CpuChart::of(ui, &infos, &app.model);
+        let cpu = cpus.get(i).and_then(Option::as_ref);
         if cpu.is_some() && spec.per_core {
             continue;
         }
@@ -121,7 +145,7 @@ pub(super) fn of(ui: &egui::Ui, app: &App, now: Timestamp) -> TimeColumn {
             live: h.follow.then_some(&app.model.live),
             column: TimeColumn::default(),
         };
-        marks.push(match &cpu {
+        marks.push(match cpu {
             Some(c) => c.axis_marks(ui, &view, label),
             None => chart::axis_marks(ui, &view, label),
         });

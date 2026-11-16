@@ -89,10 +89,10 @@ fn style(colour: Color32, width: f32, dash: Dash) -> Style {
 impl CpuChart {
     /// The CPU chart of `infos`, or `None` when they are not the series of one (see the module documentation);
     /// The inventory's CPU facts (`model`) name the core groups in the lines' labels and the strip's row labels: the
-    /// V-Cache CCD is marked, an Intel part reads "P-cores" and "E-cores 1".
+    /// V-Cache CCD is marked, an Intel part reads "P-cores" and "E-cores 1". The facts are read only once the series are
+    /// known to be a CPU chart's: reading them goes through every CPU series of the catalogue and the inventory, and
+    /// every chart of the page is asked at every frame.
     pub fn of(ui: &egui::Ui, infos: &[&SeriesInfo], model: &Model) -> Option<CpuChart> {
-        let vcache = model.vcache_ccd();
-        let facts = model.cpu_facts();
         if !infos
             .iter()
             .all(|i| i.metric() == LOAD || i.metric() == BUSIEST)
@@ -118,6 +118,8 @@ impl CpuChart {
         if packages.is_empty() {
             return None;
         }
+        let vcache = model.vcache_ccd();
+        let facts = model.cpu_facts();
         packages.sort_by_key(|(p, _)| *p);
         ccds.sort_by_key(|(k, _)| *k);
         logical.sort_by_key(|(lp, _)| *lp);

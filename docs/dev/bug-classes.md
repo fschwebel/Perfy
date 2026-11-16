@@ -2559,6 +2559,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `slow_the_cpu_chart_of_36_series_and_2048_columns_fits_the_frame_budget` (`slow` tier).
 - **Instances**:
   - UIR-38 2026-10-06: History CPU chart and ordinary History charts (fixed; 2.5-3.2 ms after).
+  - 2026-11-16 (item 293, review of the track): Measurements built the CPU chart of each chart twice per frame (for
+    the time column, `column::of`, and in the chart loop), and `cpu::CpuChart::of` read the inventory's CPU facts
+    and every CPU series of the catalogue (`Model::cpu_facts`, `Model::vcache_ccd`) before telling an ordinary
+    chart from a CPU chart: 63-83 µs per pass over the fixture's 7 default charts (85 series) in a debug build, two
+    passes per frame. Fixed: the facts are read once the series are a CPU chart's, and the CPU charts are built once
+    per frame for the column and the charts (`column::cpu_charts`): 12.5-14.3 µs per pass, one pass per frame
+    (measured with a temporary test timing 300 passes over the page's charts, before and after).
+  - Checked: the other readers of the CPU facts read them once per frame where a page needs them (Now's CPU card,
+    its lines of absent sources, the power estimate's sources) or once per catalogue (`Model::mark_vcache`).
 
 ### BC-176 Empty label node exposed to AccessKit
 

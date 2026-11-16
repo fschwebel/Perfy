@@ -426,8 +426,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             let nav_change =
                 navigator::show(ui, &app.history, (from, to), now, &profile, &page_gaps);
             readout::show(ui, app, (from, to), &profile);
-            // Item 293: one time column for every chart, from the value marks of all of them, in view or not.
-            let column = column::of(ui, app, now);
+            // Item 293: one time column for every chart, from the value marks of all of them, in view or not; the charts'
+            // CPU charts are built once for the column and the charts.
+            let mut cpus = column::cpu_charts(ui, app);
+            let column = column::of(ui, app, &cpus, now);
             let mut header = None;
             let mut action = None;
             let mut change = nav_change;
@@ -447,7 +449,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                     continue;
                 }
                 // The CPU chart (UIR-13) draws its own lines, band, heat strip and legend rows.
-                let cpu = cpu::CpuChart::of(ui, &infos, &app.model);
+                let cpu = cpus.get_mut(i).and_then(Option::take);
                 let title = match (&spec.title, &cpu) {
                     (None, Some(c)) => c.title(),
                     _ => spec.title(&infos),
