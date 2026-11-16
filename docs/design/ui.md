@@ -547,8 +547,11 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   drops it as a chart whose series are gone (`app::resolve_charts`). A Power (estimated) section stored open by an
   earlier version (`[sections] history_power = true`) becomes one power chart after the charts, once, when the
   charts are set; the key is no longer written. A page whose only chart is the power chart takes its range from the
-  latest round (`power::page_data`). As any change of the charts, adding it in the first seconds of a connection
-  keeps default charts built then as they are (LE-11).
+  latest round (`power::page_data`); on "All" it narrows to the span of the chart's estimate as the series charts
+  narrow to their data (BC-2964, `HistoryState::narrow_to_power`): the fitting round's columns with an estimate,
+  within the round, with another fitting pass while that span is under a quarter of the round's (366 days of hourly
+  columns, then 10 s columns over the hour or two found, then the span itself). As any change of the charts, adding
+  it in the first seconds of a connection keeps default charts built then as they are (LE-11).
   Its plot is the charts' own (`chart::draw_chart`): it shares the linked time axis and cursor, the selection, wheel
   and Back, and the axis widths of the page (BC-601). The estimate of each column is the line of one series no
   catalogue holds (`power::WALL`, one value per column, so no band); each run of columns without an estimate before the
@@ -570,8 +573,13 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `the_power_chart_is_sized_collapsed_and_moved_like_any_chart_in_both_themes`,
   `the_power_chart_fits_the_narrowest_window_in_both_themes`,
   `an_open_power_section_becomes_one_power_chart_once_in_both_themes`,
-  `the_power_chart_is_stored_in_its_place_and_an_earlier_version_drops_it`), `ui_faults`.
-  It is asked only while such a chart is drawn: one `QuerySeriesMeans` of the estimate's inputs over the page range in at most 1 024 columns of 10 s to an hour,
+  `the_power_chart_is_stored_in_its_place_and_an_earlier_version_drops_it`,
+  `all_narrows_a_page_of_the_power_chart_alone_to_its_estimate_in_both_themes`,
+  `refresh_asks_the_power_chart_again_on_an_unchanged_range_in_both_themes`), `ui_faults`.
+  It is asked only while such a chart is drawn, when its columns or inputs change and after "Refresh" or F5 on an
+  unchanged range, as the other charts are queried again (BC-221, `PowerView::refreshed`; the former answer stays
+  drawn until the new one arrives): one `QuerySeriesMeans` of the estimate's inputs over the page range in at most
+  1 024 columns of 10 s to an hour,
   else in up to 16 384 columns of an hour (682 days, so the 366-day "All" range too; the session asks over 8 192
   columns in two parts on column boundaries, `source::query_means_in_parts`, POWER-COVERAGE) or, beyond, of 2 h
   (`power::Grid`; N6 F7: no day columns, which would start on UTC midnight). Columns are aligned on the Unix epoch, so they start on local midnight in every zone

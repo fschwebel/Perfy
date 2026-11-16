@@ -996,18 +996,73 @@ fn the_power_legend_keeps_its_shape_as_the_cursor_moves() {
 #[test]
 fn a_page_of_the_power_chart_alone_shows_it_in_both_themes() {
     for look in [DARK, LIGHT] {
-        let (mut h, _) = measurements(fixture_trace(), look, false);
-        while h.query_by_label("Remove chart 1").is_some() {
-            h.get_by_label("Remove chart 1").click();
-            h.run();
-        }
-        h.state_mut().open_power_chart();
-        settle(&mut h);
-        assert_eq!(chart_count(&h), 1);
+        let (h, _) = power_alone(look);
         assert!(has_value(&h, "Measurements range"));
         let energy = value_of(&h, &power_line("energy"));
         assert!(energy.starts_with("Energy over the range: "), "{energy}");
         assert!(h.query_by_label(&power_plot()).is_some());
+    }
+}
+
+/// A harness on Measurements whose only chart is the power chart, as in
+/// [`a_page_of_the_power_chart_alone_shows_it_in_both_themes`], and the count of the `QueryMeans` it sent.
+fn power_alone(
+    look: Look,
+) -> (
+    egui_kittest::Harness<'static, perfy::ui::app::App>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let (mut h, sent) = measurements(fixture_trace(), look, false);
+    while h.query_by_label("Remove chart 1").is_some() {
+        h.get_by_label("Remove chart 1").click();
+        h.run();
+    }
+    h.state_mut().open_power_chart();
+    settle(&mut h);
+    assert_eq!(chart_count(&h), 1);
+    (h, sent)
+}
+
+/// DEC-214, BC-2964: "All" on a page whose only chart is the power chart narrows to the span of its estimate, as it
+/// narrows the series charts to their data: under 2 minutes of the 90 s trace (the estimate starts with the graphics
+/// card's series), not the year "All" first looks back over (the fitting passes read only the series answers, so the
+/// page kept 366 days of hourly columns with the data in a sliver). The passes end: once the range is set, nothing
+/// more is asked. In both themes.
+#[test]
+fn all_narrows_a_page_of_the_power_chart_alone_to_its_estimate_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, sent) = power_alone(look);
+        h.get_by_label("All").click();
+        for _ in 0..4 {
+            settle(&mut h);
+        }
+        let range = value_of(&h, "Measurements range");
+        assert!(range.contains("(1\u{a0}min"), "{range}");
+        let asked = sent_now(&sent);
+        settle(&mut h);
+        assert_eq!(sent_now(&sent), asked, "the passes end");
+        let energy = value_of(&h, &power_line("energy"));
+        assert!(energy.starts_with("Energy over the range: "), "{energy}");
+    }
+}
+
+/// BC-221, BC-2964: "Refresh" asks the power chart again on a range that has not moved (a preset that does not
+/// follow live data, then a span), as it queries the series charts: its query, keyed by its columns, had been
+/// answered, so nothing was sent. In both themes.
+#[test]
+fn refresh_asks_the_power_chart_again_on_an_unchanged_range_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, sent) = measurements(fixture_trace(), look, false);
+        h.state_mut().open_power_chart();
+        settle(&mut h);
+        for step in ["7 days", "Earlier"] {
+            h.get_by_label(step).click();
+            settle(&mut h);
+            let before = sent_now(&sent);
+            h.get_by_label("Refresh").click();
+            settle(&mut h);
+            assert_eq!(sent_now(&sent), before + 1, "{step}");
+        }
     }
 }
 

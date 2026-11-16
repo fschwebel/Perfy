@@ -2746,6 +2746,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `refresh_queries_the_charts_again_on_an_unchanged_range_in_both_themes` (default tier).
 - **Instances**:
   - UIR-27 2026-10-06: History "Refresh" (fixed).
+  - Item 294 2026-11-16: Measurements' estimated wall power chart, whose query is keyed by its columns and was not
+    part of the page's rounds (fixed: `PowerView::refreshed`; BC-2964; `ui_power`
+    `refresh_asks_the_power_chart_again_on_an_unchanged_range_in_both_themes`).
 
 ### BC-222 Texture sized from data beyond the renderer's largest side
 
@@ -11796,3 +11799,40 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     before it when the labels were wider than half their spacing, as `HH:mm:ss` labels at 12 points on marks 90
     points apart). Checked, not affected: the axes of the charts and of the per-core charts (egui_plot), the heat
     strip (row labels, one per row), the row texts of `kit`, Advice, Components and Sensors (no marks).
+
+### BC-2964 A page-wide pass over the charts that reads only their series answers
+
+- **Class**: a pass of Measurements over its charts (the narrowing of "All", "Refresh", the time column, the page's
+  gaps, the updating state) reads only the series queries and their answers (`HistoryState::answer`, `answers`,
+  `pending`), so a chart kind with its own query path and no series, the estimated wall power chart
+  (`power::PowerView`, DEC-214), is left out: the page acts as if it had no chart, or that chart misses what the
+  others get.
+- **Seen in**: 2026-11-16, review of item 294: "All" on a page whose only chart is the power chart kept the 366 days
+  it first looks back over (`narrow_to_data` reads the series answers only), so the chart asked, drew and derived
+  8 784 hourly columns with the data in a sliver at the right; "Refresh" sent no query for the power chart on an
+  unchanged range (its query is keyed by its columns, BC-221); item 293's time column (`column::of`, not yet
+  integrated) measures the value marks of the charts with series only.
+- **Search**: `rg -n "answer\(&|answers\.|pending\.|infos\.is_empty|series\.is_empty"` in
+  `crates/perfy/src/ui/pages/history` and, for each pass over `charts`, whether a power chart (`Chart::is_power`)
+  takes part through `app.history.power`.
+- **Prevention**: a page-wide pass says what it does with a power chart: a page of power charts only narrows on
+  the chart's estimate (`HistoryState::narrow_to_power`, as `narrow_to_data` on the series answers); the chart's
+  query follows the page's refresh count (`PowerView::refreshed`).
+- **Regression test**: `ui_power` `all_narrows_a_page_of_the_power_chart_alone_to_its_estimate_in_both_themes`
+  (failed: "(366 d 00 h), UTC+02:00, 1-hour rollups"),
+  `refresh_asks_the_power_chart_again_on_an_unchanged_range_in_both_themes` (failed: no query after "Refresh" on
+  "7 days"); unit test `ui::pages::history::power::tests::all_narrows_to_the_columns_with_an_estimate`.
+- **Instances**:
+  - 2026-11-16 (item 294): fixed: the narrowing of "All" and "Refresh" (also BC-221) for the power chart.
+  - To fix where item 293 (the time column, not yet integrated) is integrated: its pre-pass (`column::of`) skips
+    the power chart (no series), so the chart's value marks do not widen the page's gutter.
+  - Checked, not affected: the range line of a page of power charts only (`power::page_data`, the round), the views
+    (a layout with the power chart is "Custom charts"), the stored layout (`App::save_view` stores a page of power
+    charts only), the rebuild of the default charts (LE-11, compares the charts' series), `prune_answers`;
+    `App::history_answered` stays false on a page of power charts only and is read only by tests of the default
+    charts.
+  - Checked, not changed: the page's gaps (PA-10, `gaps::page_lacking`) read the series answers only, and item 296
+    (not yet integrated) takes them from the collector's own gaps whatever the charts shown; the range line's
+    ", updating" counts the series queries only, so on a page of power charts only it is not shown while the
+    chart's answer is on its way (one round trip to the local service), and counting the chart's request would show
+    it every 10 s on a range that follows live data, whose columns move with the clock.

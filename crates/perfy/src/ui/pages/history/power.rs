@@ -103,6 +103,9 @@ pub struct PowerView {
     asked: power::Asked,
     /// How many answers the chart took: a new one derives the plot's data again.
     replies: u64,
+    /// The page's refresh count when the chart last asked: "Refresh" (and F5) asks it again on an unchanged range, as
+    /// it queries the series charts again (BC-221).
+    refreshed: u64,
     /// The plot's data and what it was derived from.
     drawn: Option<Drawn>,
     /// A power chart is to be added at the end once the charts are set ([`HistoryState::want_power_chart`]).
@@ -150,6 +153,41 @@ impl HistoryState {
     pub(crate) fn want_power_chart(&mut self) {
         self.power.wanted = true;
         self.power.scroll = true;
+    }
+
+    /// BC-2964: "All" on a page of power charts only narrows to the span of the estimate, as `narrow_to_data` narrows
+    /// a page with series charts to their data (a power chart has no series answer to read). Once the answer to the
+    /// columns of the fitting round's range is in (`answered`, whose estimate is `d`), the next round is the span of
+    /// its columns with an estimate, within the round: another fitting pass while that span is under a quarter of the
+    /// round's, the last one otherwise. Nothing without an estimate, or for an answer to another range.
+    fn narrow_to_power(&mut self, answered: &Grid, d: &Derived) {
+        let Some(round) = self.round.filter(|r| r.fitting) else {
+            return;
+        };
+        if self.charts.is_empty() || !self.charts.iter().all(Chart::is_power) {
+            return;
+        }
+        if grids((round.from, round.to), &self.power.asked).1 != *answered {
+            return;
+        }
+        let (Some((first, _)), Some((last, _))) = (d.points.first(), d.points.last()) else {
+            return;
+        };
+        let from = (*first).max(round.from.micros());
+        let to = last
+            .saturating_add(answered.width_us)
+            .min(round.to.micros());
+        if from >= to {
+            return;
+        }
+        let span = i128::from(round.to.micros()) - i128::from(round.from.micros());
+        let again = (i128::from(to) - i128::from(from)) * 4 < span;
+        self.narrow = Some((
+            Timestamp::from_micros(from),
+            Timestamp::from_micros(to),
+            again,
+        ));
+        self.dirty = true;
     }
 }
 
@@ -226,27 +264,34 @@ enum Got {
     Ready(Box<Derived>),
 }
 
-/// Asks the store for the estimate's inputs over the columns of `range` when they or the inputs changed
-/// (`power::Grid`, at most [`MAX_COLUMNS`]; N6 F3: once the store answered the range from a tier coarser than its
-/// columns, in columns at least one bucket wide), and derives the estimate of `range` from the latest answer with
-/// `psu`. A new answer or another power supply derives the plot's data again ([`plot_data`]).
+/// The columns the chart asks `range` in: the base grid of the range ([`Grid::of`], at most [`MAX_COLUMNS`]) and the
+/// grid asked, in columns at least one bucket wide once the store answered the range from a tier coarser than its
+/// columns (N6 F3, [`power::Asked::floor_us`]).
+fn grids(range: (Timestamp, Timestamp), asked: &power::Asked) -> (Grid, Grid) {
+    let (from, to) = range;
+    let base = Grid::of(from, to, MAX_COLUMNS);
+    let grid = Grid::at_least(from, to, MAX_COLUMNS, asked.floor_us(&base));
+    (base, grid)
+}
+
+/// Asks the store for the estimate's inputs over the columns of `range` ([`grids`]) when they or the inputs changed,
+/// or "Refresh" was used since the last request (BC-221), and derives the estimate of `range` from the latest answer
+/// with `psu`. A new answer or another power supply derives the plot's data again ([`plot_data`]); a new answer to the
+/// fitting round of "All" narrows a page of power charts only (`HistoryState::narrow_to_power`).
 fn ask(app: &mut App, range: (Timestamp, Timestamp), psu: &Psu, s: &Sources) -> Got {
     if s.cpu.is_empty() {
         return Got::NoCpu(power::missing_text(Missing::NoValue(Input::Cpu), s));
     }
-    let (from, to) = range;
-    let base = Grid::of(from, to, MAX_COLUMNS);
-    let grid = Grid::at_least(
-        from,
-        to,
-        MAX_COLUMNS,
-        app.history.power.asked.floor_us(&base),
-    );
+    let (base, grid) = grids(range, &app.history.power.asked);
     let key: power::Key = (grid, s.all_ids());
-    if app.model.is_connected() && app.history.power.asked.wants(&key) {
+    let refresh = app.history.refresh;
+    let view = &app.history.power;
+    if app.model.is_connected() && (view.asked.wants(&key) || view.refreshed != refresh) {
         let request = app.request_id();
         let query = grid.query(&key.1);
-        app.history.power.asked.sent(request, key, base);
+        let view = &mut app.history.power;
+        view.asked.sent(request, key, base);
+        view.refreshed = refresh;
         app.send(Command::QueryMeans { request, query });
     }
     let view = &app.history.power;
@@ -260,16 +305,18 @@ fn ask(app: &mut App, range: (Timestamp, Timestamp), psu: &Psu, s: &Sources) -> 
     let Some(((answered, _), answer)) = view.asked.answer() else {
         return Got::Loading;
     };
+    let answered = *answered;
     match answer {
         Err(e) => Got::Failed(e.clone()),
         Ok((data, means)) => {
-            let d = power::derive(psu, s, answered, range, data, means, &profile);
+            let d = power::derive(psu, s, &answered, range, data, means, &profile);
             if let Some(request) = fresh {
                 view.drawn = Some(Drawn {
                     replies: view.replies,
                     psu: *psu,
-                    data: plot_data(request, answered, data, &d, s),
+                    data: plot_data(request, &answered, data, &d, s),
                 });
+                app.history.narrow_to_power(&answered, &d);
             }
             Got::Ready(Box::new(d))
         }
@@ -926,6 +973,100 @@ mod tests {
         assert_eq!(
             [none.at_cursor, none.min, none.mean, none.max],
             ["\u{2013}"; 4].map(str::to_owned)
+        );
+    }
+
+    /// BC-2964: the fitting round of "All" on a page of the power chart alone narrows to its columns with an estimate,
+    /// within the round, with another fitting pass while that span is under a quarter of the round's; not without an
+    /// estimate, for an answer to another range, beside a series chart or after the last pass; absurd column starts
+    /// stay within the round, without a panic.
+    #[test]
+    fn all_narrows_to_the_columns_with_an_estimate() {
+        const HOUR: i64 = 3_600_000_000;
+        let round = |hours: i64, fitting: bool| super::super::query::Round {
+            from: Timestamp::from_micros(0),
+            to: Timestamp::from_micros(hours * HOUR),
+            px: perfy_wire::ui::MAX_QUERY_PX,
+            fitting,
+            refresh: 0,
+        };
+        let state = |charts: Vec<Chart>, round| HistoryState {
+            charts,
+            round: Some(round),
+            dirty: false,
+            ..HistoryState::default()
+        };
+        let estimate = |starts: &[i64]| Derived {
+            points: starts.iter().map(|s| (*s, 300.0)).collect(),
+            ..Derived::default()
+        };
+        let narrowed = |charts: Vec<Chart>, round: super::super::query::Round, answered, d| {
+            let mut h = state(charts, round);
+            h.narrow_to_power(answered, &d);
+            (
+                h.narrow
+                    .map(|(a, b, again)| (a.micros(), b.micros(), again)),
+                h.dirty,
+            )
+        };
+        let year = round(366 * 24, true);
+        // One hour columns over the year: two hours of estimate on its last day, then another pass over them.
+        let hourly = Grid::of(year.from, year.to, MAX_COLUMNS);
+        assert_eq!(hourly.width_us, HOUR);
+        let last_day = 365 * 24 * HOUR;
+        assert_eq!(
+            narrowed(
+                vec![Chart::power()],
+                year,
+                &hourly,
+                estimate(&[last_day, last_day + HOUR])
+            ),
+            (Some((last_day, last_day + 2 * HOUR, true)), true)
+        );
+        // Ten-second columns over two hours, 90 minutes of estimate: the last pass.
+        let two = round(2, true);
+        let fine = Grid::of(two.from, two.to, MAX_COLUMNS);
+        assert_eq!(
+            narrowed(
+                vec![Chart::power()],
+                two,
+                &fine,
+                estimate(&[0, 90 * 60_000_000 - fine.width_us])
+            ),
+            (Some((0, 90 * 60_000_000, false)), true)
+        );
+        // Absurd column starts: the whole round, as the last pass.
+        assert_eq!(
+            narrowed(
+                vec![Chart::power()],
+                year,
+                &hourly,
+                estimate(&[i64::MIN, i64::MAX])
+            ),
+            (Some((0, year.to.micros(), false)), true)
+        );
+        let unchanged = (None, false);
+        assert_eq!(
+            narrowed(vec![Chart::power()], year, &hourly, estimate(&[])),
+            unchanged
+        );
+        assert_eq!(
+            narrowed(vec![Chart::power()], year, &fine, estimate(&[0])),
+            unchanged
+        );
+        let series = Chart::of(vec![SeriesId(1)]);
+        assert_eq!(
+            narrowed(vec![series, Chart::power()], year, &hourly, estimate(&[0])),
+            unchanged
+        );
+        assert_eq!(
+            narrowed(
+                vec![Chart::power()],
+                round(366 * 24, false),
+                &hourly,
+                estimate(&[0])
+            ),
+            unchanged
         );
     }
 
