@@ -668,6 +668,32 @@ impl TimelineState {
         self.pending.is_some()
     }
 
+    /// Forgets the request `request`, which the session did not send because a newer one of its kind replaced it
+    /// (BC-2960: Measurements' limiter shares ask the Timeline too): the Timeline is asked again as the page draws, and
+    /// so is the Explain of the selected second, whose panel stays "Explaining" meanwhile. `false` if the request is
+    /// not ours.
+    pub fn superseded(&mut self, request: u64) -> bool {
+        if self.pending == Some(request) {
+            self.pending = None;
+            self.asked = None;
+            return true;
+        }
+        if self.explain_pending.is_some_and(|(id, _)| id == request) {
+            self.explain_pending = None;
+            return true;
+        }
+        false
+    }
+
+    /// The second whose Explain is to be asked again: the panel waits for it ("Explaining") while no request of it is
+    /// in flight, after [`TimelineState::superseded`].
+    fn explain_again(&self) -> Option<Timestamp> {
+        match self.explain {
+            Some(ExplainView::Pending(at)) if self.explain_pending.is_none() => Some(at),
+            _ => None,
+        }
+    }
+
     fn settings(&self, connection: Option<Timestamp>) -> Asked {
         Asked {
             span: self.span,
@@ -872,11 +898,16 @@ fn explain(app: &mut App, at: Timestamp) {
         scores::ask(app, at, scores::Scope::Minute);
         return;
     }
+    ask_explain(app, at);
+    scores::ask(app, at, scores::Scope::Second);
+}
+
+/// Sends the Explain request of `at`; the panel says "Explaining" until its answer.
+fn ask_explain(app: &mut App, at: Timestamp) {
     let id = app.request_id();
     app.timeline.explain_pending = Some((id, at));
     app.timeline.explain = Some(ExplainView::Pending(at));
     app.send(Command::Explain { request: id, at });
-    scores::ask(app, at, scores::Scope::Second);
 }
 
 /// Half of the range "What limited this?" opens Bottlenecks on around a second, in seconds.
@@ -2476,6 +2507,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         let settings = app.timeline.settings(app.model.connected_at);
         if app.timeline.asked != Some(settings) {
             request(app);
+        }
+        // BC-2960: an Explain that a newer one replaced unsent is asked again.
+        if let Some(at) = app.timeline.explain_again() {
+            ask_explain(app, at);
         }
     }
     let per = app.timeline.per();

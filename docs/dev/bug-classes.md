@@ -11521,3 +11521,39 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     the glossary (the collector's 30-day relabel window), the lessons on the 30-day throughput percentile and
     cool-start clock (analysis windows), the 31-day Timeline limit `MAX_RANGE_S` (a protocol limit), History's
     30-day range preset.
+
+### BC-2960 A coalesced or dropped request leaves its owner pending
+
+- **Class**: a request queue that sends only the newest request of a kind drops the older ones without an answer;
+  when two owners send that kind, the owner whose request was dropped waits for an answer that never comes, and an
+  owner that asks only while nothing is pending never asks again.
+- **Seen in**: 2026-11-16, review of the Measurements and Bottlenecks revamp (D1, item 289): `Session::superseded`
+  skipped a queued Timeline request when a newer one waited and sent no event. Measurements' limiter shares
+  (`pages/history/limiters.rs`) and Bottlenecks (`pages/timeline.rs`) both send Timeline requests: a limiter request
+  replaced by Bottlenecks' left the shares of the new range unasked until the window restarted, and a Bottlenecks
+  request replaced by the limiter's left the page "Updating".
+- **Search**: every place a request is dropped, replaced or merged before it is answered (`rg -n
+  "superseded|retain\(|pop_front|dedup" crates/perfy/src/ui/source`); every request kind with more than one owner
+  (`rg -n "Command::[A-Za-z]+ \{" crates/perfy/src/ui/pages crates/perfy/src/ui/app.rs`); for each owner, whether every
+  answer path (an answer, an error, a time-out given up, a lost connection, a request replaced) clears its pending
+  state.
+- **Prevention**: the session answers every request it does not send with `Event::Superseded { request }`, neither
+  an answer nor an error and never shown; its owner clears its pending state and asks again while it still needs the
+  answer (`HistoryState::limiters_superseded`, `TimelineState::superseded` with `explain_again`,
+  `SessionsState::superseded`). `Settings` and `HistorySpan` name no request: the newest answer answers them all.
+- **Regression test**: `perfy` `ui::source::session::tests::`
+  `a_timeline_replaced_by_another_pages_newer_one_is_answered_as_superseded`,
+  `every_request_replaced_in_the_queue_is_answered`;
+  `ui::pages::sessions::tests::a_request_replaced_unsent_is_asked_again`;
+  `ui_timeline` `superseded::the_limiter_shares_ask_again_after_bottlenecks_replaced_their_request_in_both_themes`,
+  `superseded::bottlenecks_asks_again_after_the_limiter_shares_replaced_its_request_in_both_themes`,
+  `superseded::an_explain_replaced_by_another_callers_is_asked_again_in_both_themes` (the three failed before the
+  fix: the range or the second was never asked again).
+- **Instances**:
+  - 2026-11-16 (item 289): fixed: the Timeline requests of Measurements' limiter shares and of Bottlenecks.
+  - Checked, not affected: Explain, Sessions and episodes (`SessionDetail`) have one owner each, which keeps only its
+    newest request (now answered too, and asked again if ever pending); `Query` (History charts, navigator, picker
+    presence, the explained second's record, the score lanes), `QueryMeans` and the coverage answer (Measurements'
+    and Now's power, a session's energy, the minute record), `Compare` and `Advice` are never replaced in the queue,
+    and every answer path clears their owner's pending state; `Settings`, `HistorySpan`, `Health` and
+    `AdviceStatus` name no request and are asked again on a timer.

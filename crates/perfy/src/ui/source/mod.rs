@@ -714,6 +714,13 @@ pub enum Event {
         change: SettingsChange,
         result: Result<SettingsReply, SourceError>,
     },
+    /// `request` (a [`Command::Timeline`], [`Command::Explain`], [`Command::Sessions`] or [`Command::SessionDetail`])
+    /// was not sent: a newer request of its kind waited behind it, and only the newest is sent. Not an answer and not
+    /// an error: the owner of `request` stops waiting for it and asks again while it still needs the answer (BC-2960:
+    /// Measurements' limiter shares and Bottlenecks both ask the Timeline).
+    Superseded {
+        request: u64,
+    },
 }
 
 /// What the UI asks a session for.
@@ -736,13 +743,14 @@ pub enum Command {
         query: perfy_wire::advice::CompareRequest,
     },
     /// A `Timeline` request; the answer comes back as [`Event::Timeline`] with the same `request`. A newer
-    /// `Timeline` queued behind it replaces it unsent.
+    /// `Timeline` queued behind it replaces it unsent, which [`Event::Superseded`] says.
     Timeline {
         request: u64,
         query: perfy_wire::timeline::TimelineRequest,
     },
     /// An `Explain` request for the second `at`; the answer comes back as [`Event::Explain`] with the same
-    /// `request`. A newer `Explain` queued behind it replaces it unsent (one Explain in flight, UIR-40).
+    /// `request`. A newer `Explain` queued behind it replaces it unsent (one Explain in flight, UIR-40), which
+    /// [`Event::Superseded`] says.
     Explain {
         request: u64,
         at: perfy_model::time::Timestamp,
@@ -752,22 +760,23 @@ pub enum Command {
     /// An `AdviceStatus` request (v5); the answer comes back as [`Event::AdviceStatus`].
     AdviceStatus,
     /// A `Sessions` request (v4); the answer comes back as [`Event::Sessions`]. A newer one queued behind it
-    /// replaces it unsent.
+    /// replaces it unsent, which [`Event::Superseded`] says.
     Sessions {
         request: u64,
         query: perfy_wire::sessions::SessionsRequest,
     },
     /// The `Timeline` of one session's span for the Sessions page's episodes; the answer comes back as
-    /// [`Event::SessionDetail`], never as [`Event::Timeline`], and neither kind replaces the other in the queue.
+    /// [`Event::SessionDetail`], never as [`Event::Timeline`], and neither kind replaces the other in the queue. A
+    /// newer one queued behind it replaces it unsent, which [`Event::Superseded`] says.
     SessionDetail {
         request: u64,
         query: perfy_wire::timeline::TimelineRequest,
     },
     /// A `Settings` request (v7); the answer comes back as [`Event::Settings`]. A newer one queued behind it
-    /// replaces it unsent.
+    /// replaces it unsent; its answer, which names no request, answers both.
     Settings,
     /// A `HistorySpan` request (v8, item 219); the answer comes back as [`Event::HistorySpan`]. A newer one queued
-    /// behind it replaces it unsent.
+    /// behind it replaces it unsent; its answer, which names no request, answers both.
     HistorySpan,
     /// A `SetRetention` or `SetRecording` request (v7); the answer comes back as [`Event::SettingsChanged`].
     ChangeSettings(SettingsChange),

@@ -2,8 +2,9 @@
 //! Diagnostics, Inventory, the process top-N; a time-out there keeps the pipe and the subscription, LE-24), forwards
 //! live pushes, refreshes status every [`REFRESH`], answers the UI's
 //! commands, and reconnects with exponential backoff (1 s to [`MAX_BACKOFF`]) after any connection failure. Of
-//! several queued Timeline or Explain commands only the newest is sent (UIR-40: one Explain in flight; a newer
-//! click replaces an older one that has not left yet).
+//! several queued Timeline, Explain, Sessions or SessionDetail commands only the newest of each kind is sent (UIR-40:
+//! one Explain in flight; a newer click replaces an older one that has not left yet), and each one not sent is
+//! answered with [`Event::Superseded`] (BC-2960).
 //!
 //! [`ThreadFeed`] runs a session on a worker thread (production: rendering never waits on the pipe, ui.md §1);
 //! [`InlineFeed`] runs it on the caller's thread (tests and screenshots: deterministic, no sleeping).
@@ -208,7 +209,7 @@ impl<S: DataSource> Session<S> {
                     out.push(Event::Compare { request, result });
                 }
                 Command::Timeline { request, query } => {
-                    if self.superseded(|c| matches!(c, Command::Timeline { .. })) {
+                    if self.superseded(request, |c| matches!(c, Command::Timeline { .. }), out) {
                         continue;
                     }
                     let mut result = self.source.timeline(&query);
@@ -231,7 +232,7 @@ impl<S: DataSource> Session<S> {
                     }
                 }
                 Command::Explain { request, at } => {
-                    if self.superseded(|c| matches!(c, Command::Explain { .. })) {
+                    if self.superseded(request, |c| matches!(c, Command::Explain { .. }), out) {
                         continue;
                     }
                     let mut result = self.source.explain(at);
@@ -253,7 +254,7 @@ impl<S: DataSource> Session<S> {
                     }
                 }
                 Command::Sessions { request, query } => {
-                    if self.superseded(|c| matches!(c, Command::Sessions { .. })) {
+                    if self.superseded(request, |c| matches!(c, Command::Sessions { .. }), out) {
                         continue;
                     }
                     let mut result = self.source.sessions(&query);
@@ -276,7 +277,8 @@ impl<S: DataSource> Session<S> {
                     }
                 }
                 Command::SessionDetail { request, query } => {
-                    if self.superseded(|c| matches!(c, Command::SessionDetail { .. })) {
+                    let newer = |c: &Command| matches!(c, Command::SessionDetail { .. });
+                    if self.superseded(request, newer, out) {
                         continue;
                     }
                     let mut result = self.source.timeline(&query);
@@ -327,7 +329,8 @@ impl<S: DataSource> Session<S> {
                     }
                 }
                 Command::Settings => {
-                    if self.superseded(|c| matches!(c, Command::Settings)) {
+                    // The newer request's answer names no request: it answers this one too.
+                    if self.commands.iter().any(|c| matches!(c, Command::Settings)) {
                         continue;
                     }
                     let mut result = self.source.settings();
@@ -344,7 +347,12 @@ impl<S: DataSource> Session<S> {
                     }
                 }
                 Command::HistorySpan => {
-                    if self.superseded(|c| matches!(c, Command::HistorySpan)) {
+                    // As for Settings: the newer answer answers this one too.
+                    if self
+                        .commands
+                        .iter()
+                        .any(|c| matches!(c, Command::HistorySpan))
+                    {
                         continue;
                     }
                     let mut result = self.source.history_span();
@@ -428,10 +436,21 @@ impl<S: DataSource> Session<S> {
         Duration::ZERO
     }
 
-    /// Whether a command matching `newer` waits behind the one being served, which it replaces: only the newest
-    /// Timeline and Explain requests are sent (the UI keeps only the answer to its latest one).
-    fn superseded(&self, newer: impl Fn(&Command) -> bool) -> bool {
-        self.commands.iter().any(newer)
+    /// Whether a command matching `newer` waits behind `request`, the one being served, which it replaces: only the
+    /// newest Timeline, Explain, Sessions and SessionDetail requests are sent. A request replaced is answered with
+    /// [`Event::Superseded`] (BC-2960): two pages ask the Timeline, and a page whose request was replaced by the other
+    /// page's would otherwise wait for its answer until the window restarts.
+    fn superseded(
+        &self,
+        request: u64,
+        newer: impl Fn(&Command) -> bool,
+        out: &mut Vec<Event>,
+    ) -> bool {
+        let replaced = self.commands.iter().any(newer);
+        if replaced {
+            out.push(Event::Superseded { request });
+        }
+        replaced
     }
 
     /// Pushes the answer to a request; after an error that ends the connection, drops it too and returns `true`.
@@ -1164,6 +1183,145 @@ mod tests {
             })
             .collect();
         assert_eq!(answered, [3]);
+    }
+
+    /// What each request was answered with, in order: "superseded", or the kind of its answer and whether it is Ok.
+    fn answers(out: &[Event]) -> Vec<(u64, String)> {
+        out.iter()
+            .filter_map(|e| match e {
+                Event::Superseded { request } => Some((*request, "superseded".to_owned())),
+                Event::Timeline { request, result } => {
+                    Some((*request, format!("timeline {}", result.is_ok())))
+                }
+                Event::Explain { request, result } => {
+                    Some((*request, format!("explain {}", result.is_ok())))
+                }
+                Event::Sessions { request, result } => {
+                    Some((*request, format!("sessions {}", result.is_ok())))
+                }
+                Event::SessionDetail { request, result } => {
+                    Some((*request, format!("detail {}", result.is_ok())))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// D1 (item 289), BC-2960: Measurements' limiter shares and Bottlenecks both ask the Timeline. When the second
+    /// page's request is queued behind the first's, only the newest is sent, and both pages hear back: the first
+    /// with `Superseded`, the second with its reply.
+    #[test]
+    fn a_timeline_replaced_by_another_pages_newer_one_is_answered_as_superseded() {
+        use perfy_wire::timeline::{TimelinePer, TimelineReply, TimelineRequest};
+        let at = |s: i64| Timestamp::from_secs(1_790_000_000 + s);
+        let reply = TimelineReply {
+            from: at(0),
+            to: at(3_600),
+            per: TimelinePer::Second,
+            workload: None,
+            runs: Vec::new(),
+            runs_left_out: 0,
+            episodes: Vec::new(),
+            episodes_left_out: 0,
+            sessions: Vec::new(),
+            sessions_left_out: 0,
+            events: Vec::new(),
+            notes: Vec::new(),
+        };
+        let source = TraceSource::from_bytes(E2E)
+            .expect("reads")
+            .with_timeline(reply);
+        let mut session = Session::new(source);
+        session.pump(Duration::ZERO, Duration::ZERO, &mut Vec::new());
+        assert!(session.is_connected());
+        for (request, from) in [(1, 2_700), (2, 0)] {
+            session.push_command(Command::Timeline {
+                request,
+                query: TimelineRequest {
+                    from: at(from),
+                    to: at(3_600),
+                    per: TimelinePer::Second,
+                    workload: None,
+                },
+            });
+        }
+        let mut out = Vec::new();
+        session.pump(Duration::ZERO, Duration::ZERO, &mut out);
+        assert_eq!(
+            answers(&out),
+            [
+                (1, "superseded".to_owned()),
+                (2, "timeline true".to_owned())
+            ]
+        );
+    }
+
+    /// BC-2960: Explain, Sessions and SessionDetail replace an older request of their kind too; every request not
+    /// sent is answered with `Superseded` and the newest with its answer. Settings name no request: the newest
+    /// answer answers every Settings request queued.
+    #[test]
+    fn every_request_replaced_in_the_queue_is_answered() {
+        let mut session = explaining(ErrorKind::Server);
+        let at = |s: i64| Timestamp::from_secs(1_790_000_000 + s);
+        let sessions = perfy_wire::sessions::SessionsRequest {
+            from: at(0),
+            to: at(3_600),
+            workload: None,
+        };
+        let detail = perfy_wire::timeline::TimelineRequest {
+            from: at(0),
+            to: at(3_600),
+            per: perfy_wire::timeline::TimelinePer::Minute,
+            workload: None,
+        };
+        for command in [
+            Command::Explain {
+                request: 1,
+                at: at(10),
+            },
+            Command::Explain {
+                request: 2,
+                at: at(20),
+            },
+            Command::Sessions {
+                request: 3,
+                query: sessions,
+            },
+            Command::Sessions {
+                request: 4,
+                query: sessions,
+            },
+            Command::SessionDetail {
+                request: 5,
+                query: detail,
+            },
+            Command::SessionDetail {
+                request: 6,
+                query: detail,
+            },
+            Command::Settings,
+            Command::Settings,
+        ] {
+            session.push_command(command);
+        }
+        let mut out = Vec::new();
+        session.pump(Duration::ZERO, Duration::ZERO, &mut out);
+        assert_eq!(
+            answers(&out),
+            [
+                (1, "superseded".to_owned()),
+                (2, "explain true".to_owned()),
+                (3, "superseded".to_owned()),
+                (4, "sessions false".to_owned()),
+                (5, "superseded".to_owned()),
+                (6, "detail false".to_owned()),
+            ]
+        );
+        let settings = out
+            .iter()
+            .filter(|e| matches!(e, Event::Settings(_)))
+            .count();
+        assert_eq!(settings, 1);
     }
 
     /// A source without Timeline answers Unsupported and keeps the connection; a Health request that loses the

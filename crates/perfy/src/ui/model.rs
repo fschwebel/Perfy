@@ -938,7 +938,8 @@ impl Model {
             | Event::Timeline { .. }
             | Event::Explain { .. }
             | Event::Sessions { .. }
-            | Event::SessionDetail { .. }) => {
+            | Event::SessionDetail { .. }
+            | Event::Superseded { .. }) => {
                 return Some(other);
             }
         }

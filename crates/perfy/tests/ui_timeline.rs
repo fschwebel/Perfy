@@ -3638,3 +3638,191 @@ fn absurd_or_absent_scores_keep_the_page_rendering() {
     assert!(all_lane_names(&h).iter().all(|n| !n.contains(" sc")));
     assert!(has_value(&h, "Visible period"));
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// D1 (item 289, BC-2960): a request that a newer one of its kind replaced in the session's queue.
+
+mod superseded {
+    use super::*;
+    use perfy::ui::source::session::{Feed, InlineFeed};
+    use perfy::ui::source::{Command, Event};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A feed over the real session whose rounds run only while `open` is set: the commands sent meanwhile wait in
+    /// the session's queue, as they do while it serves a long request or waits out a busy service. `others` are
+    /// another caller's commands, queued after the window's at the next round.
+    struct Gated {
+        feed: InlineFeed<Labelled>,
+        open: Arc<AtomicBool>,
+        others: Arc<Mutex<Vec<Command>>>,
+    }
+
+    impl Feed for Gated {
+        fn send(&mut self, command: Command) {
+            self.feed.send(command);
+        }
+        fn poll(&mut self) -> Vec<Event> {
+            if !self.open.load(Ordering::SeqCst) {
+                return Vec::new();
+            }
+            for command in self.others.lock().expect("lock").drain(..) {
+                self.feed.send(command);
+            }
+            self.feed.poll()
+        }
+    }
+
+    struct Gate {
+        open: Arc<AtomicBool>,
+        others: Arc<Mutex<Vec<Command>>>,
+    }
+
+    impl Gate {
+        fn hold(&self) {
+            self.open.store(false, Ordering::SeqCst);
+        }
+        fn release(&self) {
+            self.open.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The window over the gated session, connected, with the label series in the catalogue (the scores chart of
+    /// "What limited my machine?").
+    fn gated(look: Look) -> (Harness<'static, App>, Arc<Mutex<Asked>>, Gate) {
+        let (mut source, asked) = Labelled::new(seconds());
+        source.records.insert(t(100).micros(), cpu_second());
+        let gate = Gate {
+            open: Arc::new(AtomicBool::new(true)),
+            others: Arc::default(),
+        };
+        let feed = Gated {
+            feed: InlineFeed::new(source),
+            open: Arc::clone(&gate.open),
+            others: Arc::clone(&gate.others),
+        };
+        let mut h = harness(app(Box::new(feed), look, None, None));
+        h.run();
+        (h, asked, gate)
+    }
+
+    /// Measurements on "What limited my machine?", its limiter shares answered.
+    fn limiter_view(h: &mut Harness<'static, App>) {
+        open(h, "Measurements");
+        tall(h);
+        h.get_by_role_and_label(
+            egui::accesskit::Role::RadioButton,
+            "What limited my machine?",
+        )
+        .click();
+        h.run();
+        h.run();
+        assert!(has_value(h, "Measurements limiter share 1"), "answered");
+    }
+
+    /// The Timeline requests the service was asked that end at least `before` µs before the trace's end and last
+    /// `length` µs, about (within a minute).
+    fn asked_ending_before(asked: &Arc<Mutex<Asked>>, before: i64, length: i64) -> usize {
+        let end = last_tick(&trace());
+        asked
+            .lock()
+            .expect("lock")
+            .timelines
+            .iter()
+            .filter(|r| {
+                end.micros_since(r.to) >= before
+                    && (r.to.micros_since(r.from) - length).abs() <= 60_000_000
+            })
+            .count()
+    }
+
+    /// The limiter shares of Measurements and Bottlenecks both ask the Timeline. A limiter request still queued when
+    /// Bottlenecks asks is replaced by Bottlenecks' (only the newest is sent); the limiter shares hear of it and ask
+    /// the range again when Measurements is shown, instead of waiting for an answer until the window restarts.
+    #[test]
+    fn the_limiter_shares_ask_again_after_bottlenecks_replaced_their_request_in_both_themes() {
+        for look in [DARK, LIGHT] {
+            let (mut h, asked, gate) = gated(look);
+            limiter_view(&mut h);
+            gate.hold();
+            // "Earlier" moves the 15-minute range 7.5 minutes back: the limiter asks that range.
+            h.get_by_label("Earlier").click();
+            h.run();
+            open(&mut h, "Bottlenecks");
+            gate.release();
+            h.run();
+            assert!(has_value(&h, "Visible period"), "Bottlenecks is answered");
+            open(&mut h, "Measurements");
+            h.run();
+            h.run();
+            assert_eq!(
+                asked_ending_before(&asked, 5 * 60_000_000, 15 * 60_000_000),
+                1,
+                "the stepped range of the limiter shares is asked of the service"
+            );
+        }
+    }
+
+    /// The other way round: a Bottlenecks request replaced by the limiter shares' is asked again when Bottlenecks is
+    /// shown, instead of "Updating" until the window restarts.
+    #[test]
+    fn bottlenecks_asks_again_after_the_limiter_shares_replaced_its_request_in_both_themes() {
+        for look in [DARK, LIGHT] {
+            let (mut h, asked, gate) = gated(look);
+            limiter_view(&mut h);
+            open(&mut h, "Bottlenecks");
+            assert!(has_value(&h, "Visible period"), "Bottlenecks is answered");
+            gate.hold();
+            // "Earlier" moves the hour 30 minutes back: Bottlenecks asks that range.
+            h.get_by_label("Earlier").click();
+            h.run();
+            open(&mut h, "Measurements");
+            h.get_by_label("Earlier").click();
+            h.run();
+            gate.release();
+            h.run();
+            open(&mut h, "Bottlenecks");
+            h.run();
+            h.run();
+            assert_eq!(
+                asked_ending_before(&asked, 20 * 60_000_000, 3_600_000_000),
+                1,
+                "the stepped hour of Bottlenecks is asked of the service"
+            );
+            assert!(
+                !has_value(&h, "Bottlenecks status"),
+                "{}",
+                value_of(&h, "Bottlenecks status")
+            );
+        }
+    }
+
+    /// An Explain of the clicked second replaced by another caller's newer Explain is asked again, instead of
+    /// "Explaining" until the next click.
+    #[test]
+    fn an_explain_replaced_by_another_callers_is_asked_again_in_both_themes() {
+        for look in [DARK, LIGHT] {
+            let (mut h, asked, gate) = gated(look);
+            open(&mut h, "Bottlenecks");
+            gate.hold();
+            click_lanes(&mut h);
+            gate.others.lock().expect("lock").push(Command::Explain {
+                request: u64::MAX,
+                at: t(10),
+            });
+            gate.release();
+            h.run();
+            h.run();
+            let explains = asked.lock().expect("lock").explains.clone();
+            assert_eq!(explains.len(), 2, "{explains:?}");
+            assert_eq!(explains[0], t(10), "the other caller's");
+            assert!(
+                (t(64)..t(180)).contains(&explains[1]),
+                "the clicked second, asked again: {explains:?}"
+            );
+            assert!(
+                !has_value(&h, "Explain status") || value_of(&h, "Explain status") != "Explaining",
+                "the panel shows the answer"
+            );
+        }
+    }
+}

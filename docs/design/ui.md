@@ -116,6 +116,12 @@ All pages read through one trait, so the same UI code runs against production an
 - Large ranges are answered from the right storage tier with M4 envelopes (first/min/max/last per pixel column), so
   the UI never receives millions of points; egui_plot has no decimation of its own.
 - Errors are typed (unavailable, denied, timeout, protocol mismatch) and shown on the page, never as a crash.
+- Of several queued `Timeline`, `Explain`, `Sessions` or episodes requests the session (`source::session`) sends only
+  the newest of each kind and answers each one it does not send with `Superseded`, which is neither an answer nor an
+  error and is never shown: its owner stops waiting and asks again while it still needs the answer. Measurements'
+  limiter shares and Bottlenecks both ask the Timeline; before item 289 a page whose request the other page's replaced
+  waited for it until the window restarted (D1, BC-2960). `Settings` and `HistorySpan` name no request: the newest
+  answer answers every one queued.
 - The window renders whatever it gets (AGENTS.md section 15, BC-760 to BC-765). Every time of an answer or a push is
   brought within +-2^60 µs of the epoch before a page sees it (`ui::sane`, at `App::poll`), so that the pages'
   arithmetic with seconds, days and ranges cannot overflow. A page that panics while it draws is caught at its

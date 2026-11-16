@@ -229,6 +229,21 @@ impl SessionsState {
         self.pending.is_some()
     }
 
+    /// Forgets the Sessions or episodes request `request`, which the session did not send because a newer one of its
+    /// kind replaced it (BC-2960): it is asked again as the page draws. `false` if the request is not ours.
+    pub fn superseded(&mut self, request: u64) -> bool {
+        if self.pending == Some(request) {
+            self.pending = None;
+            self.asked = None;
+            return true;
+        }
+        if self.detail_pending.is_some_and(|(id, _)| id == request) {
+            self.detail_pending = None;
+            return true;
+        }
+        false
+    }
+
     /// Whether the episodes of the open session are being asked.
     pub fn detail_is_pending(&self) -> bool {
         self.detail_pending.is_some()
@@ -1045,6 +1060,33 @@ fn events_part(ui: &mut egui::Ui, app: &App, reply: &SessionsReply) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// BC-2960: a Sessions or episodes request that a newer one replaced unsent is forgotten, so that the page asks
+    /// again as it draws (`asked` cleared, the episodes not pending); a request of another owner is not ours.
+    #[test]
+    fn a_request_replaced_unsent_is_asked_again() {
+        let t = |s: i64| Timestamp::from_secs(1_790_000_040 + s);
+        let key: SessionKey = (t(0), t(900), 2);
+        let mut state = SessionsState {
+            pending: Some(3),
+            asked: Some(Asked {
+                span: Span::Day7,
+                view: None,
+                workload: None,
+                refresh: 0,
+                connection: None,
+            }),
+            detail_pending: Some((4, key)),
+            ..SessionsState::default()
+        };
+        assert!(!state.superseded(9));
+        assert!(state.superseded(3));
+        assert!(!state.is_pending() && state.asked.is_none());
+        assert!(state.detail_is_pending());
+        assert!(state.superseded(4));
+        assert!(!state.detail_is_pending());
+        assert!(!state.superseded(4), "answered once");
+    }
 
     /// N6 F3: the energy answer of a session past the raw retention, from minute buckets on 10 s columns, is not
     /// kept, and the session is asked again in columns of at least 60 s; an answer that fits its columns is kept.

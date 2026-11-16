@@ -51,6 +51,17 @@ impl HistoryState {
             _ => false,
         }
     }
+
+    /// Forgets the limiter request `request`, which the session did not send because a newer Timeline request
+    /// replaced it (BC-2960: Bottlenecks asks the Timeline too): the shares are asked again while the view is shown.
+    /// `false` if the request is not ours.
+    pub fn limiters_superseded(&mut self, request: u64) -> bool {
+        let ours = self.limiters.pending.is_some_and(|(id, _)| id == request);
+        if ours {
+            self.limiters.pending = None;
+        }
+        ours
+    }
 }
 
 /// The range of the request for the range shown: both ends rounded down to a unit of the resolution (10 s per second,
