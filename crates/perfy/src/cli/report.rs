@@ -281,7 +281,10 @@ pub fn render(input: &ReportInput<'_>) -> String {
     let a = input.advice;
     let mut w = Writer {
         advice: a,
-        devices: crate::ui::device_names::DeviceNames::from_snapshot(input.inventory),
+        // CR-R10-F01: an adapter's alias is the user's free text, which the window shows and the report does not
+        // (item 302: a network limiter reads "Network").
+        devices: crate::ui::device_names::DeviceNames::from_snapshot(input.inventory)
+            .without_aliases(),
         out: String::new(),
         redactor: input.redactor,
     };

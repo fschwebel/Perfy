@@ -218,7 +218,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `ui_tiles`). The hardware-support notice is one row: dot, text, then "Show hardware support" and "Dismiss" at its
   right; the text wraps in the room left of the buttons. Test: `ui_now`
   `the_status_is_one_line_on_a_wide_page_and_two_below`.
-- The live limiter line, in the top bar and on Now (DEC-128): labelled fields "Workload: <name>   Limited by: <resource>   <High|Medium|Low> confidence"; a limiting drive reads "Disk D: (HDD)" (letter and medium, the model in the hover text); idle "Workload: none   Not limited (idle)", unconstrained "Not limited", capped "Capped by vsync (<n> fps)". The hover text of "Limited by" says: "The component that set the pace of this second. See Bottlenecks for its history."
+- The live limiter line, in the top bar and on Now (DEC-128): labelled fields "Workload: <name>   Limited by: <resource>   <High|Medium|Low> confidence"; a limiting drive reads "Disk D: (HDD)" (letter and medium, the model in the hover text); idle "Workload: none   Not limited (idle)", unconstrained "Not limited", capped "Capped by vsync (<n> fps)". The hover text of "Limited by" says: "The component that set the pace of this second. See Bottlenecks for its history." The line's hover text gives the classifier's codes ("Dominant resource: Disk (DISK)") and the device's name ("Device: D: ST8000DM004-2CX188 (HDD)", the model of a drive the inventory does not list), never the entity key, which holds a drive's serial number (item 302, BC-2999).
+- Limiter and share codes name their device wherever they are shown (lanes, verdicts, Sessions & events, Compare, Advice, Measurements' limiter shares; `glossary::share_name_with`): a GPU by its inventory name, a drive by its letters, model and medium, a network adapter by its alias, found by the first 8 hex digits of its GUID that the collector writes (`NET {65616a6e...}` reads "Network Wi-Fi"; item 302, BC-2999); a device the inventory does not name reads as its resource ("GPU", "Network"), the code in the hover text, and two network lanes that would read the same are numbered ("Network adapter 1", "Network adapter 2"). `perfy report` names adapters "Network" only: an alias is the user's free text (CR-R10-F01).
 - Workloads read by their plain names everywhere the user sees them (DEC-129): Gaming, Compiling, Local AI, VR, Virtual machine, Media, General use (`glossary::workload`); the codes stay in hover texts and Explain.
 - Where several sources measure one quantity, Now shows the preferred source's value with no note and the others in the hover text. Sources are compared (DEC-127) only for temperatures, VRAM and voltages, never utilisation, over 60-second means with 3 °C, 5 % or 64 MiB, and 3 % as tolerances; a gap that lasts the whole window is reported on Components, in the row of the component it belongs to ("Sources that differ" under What Perfy reads: both sources, both values, §3.6), never on Now.
 - A value flagged IMPLAUSIBLE (DEC-125) reads "<value>, implausible" (a dash when it has none), weak, with "outside the plausible range <range>" in its hover text; it is in no statistic, sparkline or gauge (BC-560).
@@ -815,7 +816,17 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     on hover), a bar on a 0-1 track with a tick at 0.6, in the resource's family colour and shade of the Limited by
     lane (DEC-130; at least 3:1 against the track in both themes), and the role word from `label.role` ("limiter",
     "on", "not counted", none while off). No number is drawn; each row is one AccessKit node "Explain score GPU"
-    valued "0.97, limiter", with the same words on hover. CPU (all cores), CPU (single thread), memory and each
+    valued "0.97, limiter", with the same words on hover. A resource is named as the Limited by lane and the verdict
+    name its device (item 302, BC-2999, `scores::resource_names`): the kind alone when the record holds one resource
+    of that kind, else a drive the inventory lists with letters by its letters and medium ("Disk D: (HDD)", as its
+    lane, LD-08) and any other device by its name ("GPU AMD Radeon RX 9070", "Network Wi-Fi"); the hover text gives
+    the full name ("Disk D: ST8000DM004-2CX188 (HDD)"), a drive the inventory does not list by the model its key
+    holds ("Disk CBM Flash Disk"), a device known by identifiers only by its PCI ids ("GPU 1002:7550") or its place
+    among those of its kind ("Network adapter 2"); never by the entity key, which holds a drive's escaped model and
+    serial number (the list read "Disk CBM%20Flash%20Disk/<serial>"). A device the inventory no longer lists (a USB
+    drive unplugged since; BC-2952, decided before any of its facts is read; an inventory without devices of the
+    kind leaves them all in) has no row and is not in the fold below, unless it is the second's limiter, which the
+    verdict names; such a GPU is not taken as discrete. CPU (all cores), CPU (single thread), memory and each
     discrete GPU and its VRAM always have a row; memory bandwidth only while on; any other resource (commit, disks,
     adapters, an integrated GPU) while on or at 0.4 and above. Rows are sorted by score, highest first; equal scores
     (at the stored 0.001) keep the catalogue order (CPU (all cores), CPU (single thread), memory, each GPU and its
@@ -832,12 +843,15 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     (`QuerySeriesMeans`): "Saturation (minute means)", rows without role words, and the verdict stays the run's. A
     failed read says so in one line ("Explain scores status"). The "Shade by confidence" opacity is not applied to
     the bars. Tests: `timeline::scores::tests` (order, ties, absurd values, minute means, why lines, the record's
-    verdict, stale parts, contrast), `ui_timeline` `the_seconds_record_gives_the_verdict_and_the_score_rows_in_both_themes`,
+    verdict, stale parts, contrast, names without keys, devices no longer connected, numbered devices),
+    `device_names::tests` (`a_device_is_listed_by_the_inventory_or_left_in_without_one`,
+    `a_resources_device_is_named_without_its_key`), `ui_timeline` `the_seconds_record_gives_the_verdict_and_the_score_rows_in_both_themes`,
     `two_seconds_with_different_leaders_order_their_rows_differently`,
     `a_capped_second_gives_its_headroom_and_an_idle_one_no_rows_in_both_themes`,
     `past_the_raw_retention_the_rows_are_the_minutes_means`, `a_record_of_more_than_64_series_is_asked_in_parts`,
     `the_why_line_and_the_tags_come_from_the_record_in_both_themes`,
-    `resources_without_a_score_are_not_listed_in_both_themes`.
+    `resources_without_a_score_are_not_listed_in_both_themes`,
+    `explain_names_drives_by_their_device_and_leaves_out_unplugged_ones_in_both_themes`.
   - One "how long" row, a weak name in a label column and its value: the limiter's episode when one covers the
     second ("GPU episode" and "Explain episode", its span and length; the episode's own confidence, "sustained" (60 s
     or more), workload and tags, then "Same label:" with the run's span and "Labelled:" in its hover text; the
@@ -903,14 +917,17 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   6 h, per minute beyond: the Timeline's own resolution), asked again when the range changes; with Details off
   nothing is asked. Each column takes the resource's family colour (DEC-130), more opaque the higher its highest
   score (in tenths; touching columns of one level are one segment); a column without a finite value or under 0.05
-  is not drawn, a score out of 0-1 is clamped. The lane's name has the meaning on hover ("saturation score, 0 to 1,
+  is not drawn, a score out of 0-1 is clamped. A lane is named as the resource's Saturation row (item 302,
+  BC-2999: "Disk D: (HDD) score", never the entity key), its full name in the hover text; a device the inventory no
+  longer lists has no lane (BC-2952). The lane's name has the meaning on hover ("saturation score, 0 to 1,
   not a utilisation, the highest of each column; darker is higher"); hovering a lane names the value under the
   pointer first ("GPU score: 0.97", or "GPU score: highest 0.97 over 13:30:00–13:30:04" for a longer column). The
   legend adds "Score lanes: Low score, Score 1" while they are drawn. The text equivalent is the lane names and
   the Explain panel's Saturation rows of the second explained. A failed read says so in one line ("Bottlenecks
   scores status") and the other lanes stay. The gallery's scene `timeline-full-details` shows them. Tests:
   `timeline::score_lanes::tests`; `ui_timeline` `score_lanes_appear_with_details_on_only_in_both_themes`,
-  `a_score_lane_names_its_value_on_hover`, `absurd_or_absent_scores_keep_the_page_rendering`.
+  `a_score_lane_names_its_value_on_hover`, `absurd_or_absent_scores_keep_the_page_rendering`,
+  `score_lanes_name_drives_by_their_device_and_leave_out_unplugged_ones_in_both_themes`.
 - Strip selector (TL-AGG): "Per second", "1 min", "5 min", "30 min" under the range bar. "Per second" asks the service
   per second and is offered for ranges up to 6 h (disabled, with the reason as hover text, beyond); the default is per
   second up to 6 h, else 1 min, and the choice is kept for the session only. The other sizes ask per minute; 5 and
@@ -1182,7 +1199,10 @@ over per-section summary cards.
   since a driver install or update renames the adapter at its PCI id ("GPU 1: name Microsoft Basic Display Adapter ->
   AMD Radeon RX 9070; kind integrated -> discrete; ..."). Indexes whose identity has no event keep their rows by
   index, memory slots are positional, and network adapters stay per index (their identity is an interface GUID). The
-  Sessions and Timeline lists keep one line per key (H6).
+  Sessions and Timeline lists keep one line per key (H6). An adapter's identifier (`net.N.entity`, its interface
+  GUID) is no name: a row leaves its values out, the alias naming the adapter ("Network adapter 3: alias Wi-Fi ->
+  Wi-Fi 4", "Network adapter 5 added: Ethernet"), and a row of the identifier alone reads "Network adapter 6:
+  identifier changed" (item 302, BC-2999; the row keeps the key, which Compare leaves out, LC-05).
 - Telemetry items: "Show in Measurements" opens Measurements on the reply's telemetry window (30 days; the exact range
   of one item is not on the wire). The trend of an item's share and the peak VRAM (by game for GAME, by AI
   process for AI) are notes and evidence lines of the item ([advisor.md](advisor.md) 12.2a).

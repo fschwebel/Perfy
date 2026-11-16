@@ -8,7 +8,7 @@
 //! Every value read from the pipe may be absent, NaN, infinite or out of range: a column without a finite value is
 //! not drawn and a score is clamped to 0-1 (section 15 of AGENTS.md).
 
-use super::scores::{self, resource_name};
+use super::scores;
 use crate::ui::app::App;
 use crate::ui::device_names::DeviceNames;
 use crate::ui::format::FormatProfile;
@@ -200,7 +200,8 @@ fn column_span(key: Key, index: u16) -> (Timestamp, Timestamp) {
 
 /// The score lanes of `data`, in the catalogue order of their resources (`series` names them), each a column per
 /// segment in its family colour, more opaque the higher its highest score. A series without a drawn column has no
-/// lane.
+/// lane, nor has a device the inventory no longer lists (item 302, BC-2952); a lane names its resource as the
+/// Saturation rows do (`scores::resource_names`, never the entity key: BC-2999).
 pub fn lanes(
     data: &(Key, Columns),
     series: &BTreeMap<SeriesId, SeriesInfo>,
@@ -217,9 +218,13 @@ pub fn lanes(
         })
         .collect();
     found.sort_by_key(|(k, e, _)| scores::catalogue_rank(*k, e));
-    let several = |kind: ResourceKind| found.iter().filter(|(k, _, _)| *k == kind).count() > 1;
+    let list: Vec<(ResourceKind, &EntityKey)> = found.iter().map(|(k, e, _)| (*k, e)).collect();
+    let names = scores::resource_names(&list, devices);
     let mut out = Vec::new();
-    for (kind, entity, cols) in &found {
+    for ((kind, entity, cols), named) in found.iter().zip(names) {
+        if !devices.lists_device(entity.as_str()) {
+            continue;
+        }
         let colour = scores::row_colour(*kind, dark);
         // Touching columns of the same level (tenths) are one segment: fewer shapes, and no seams between
         // translucent columns on a scaled display.
@@ -249,19 +254,14 @@ pub fn lanes(
         if segments.is_empty() {
             continue;
         }
-        let full = resource_name(*kind, entity, devices);
-        let short = if several(*kind) {
-            full.clone()
-        } else {
-            crate::ui::glossary::resource(*kind).to_owned()
-        };
-        let name = format!("{short} score");
+        let name = format!("{} score", named.name);
         out.push(ScoreLane {
             lane: Lane {
                 name: name.clone(),
                 hover: Some(format!(
-                    "{full}: saturation score, 0 to 1 (not a utilisation), the highest of each column; darker is \
-                     higher"
+                    "{}: saturation score, 0 to 1 (not a utilisation), the highest of each column; darker is \
+                     higher",
+                    named.full
                 )),
                 segments,
                 ..Lane::default()

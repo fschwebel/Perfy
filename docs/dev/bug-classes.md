@@ -11678,11 +11678,22 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: a device absent from the current inventory is "not connected now", decided before any fact-keyed
   filter; an inventory without devices leaves every device in.
 - **Regression test**: `perfy-analyze` `advice::rules::facts_tests::d11_leaves_out_a_drive_no_longer_connected`,
-  `d11_without_inventory_disks_judges_every_drive`.
+  `d11_without_inventory_disks_judges_every_drive`; `perfy` (item 302)
+  `ui::pages::timeline::scores::tests::devices_no_longer_connected_are_not_listed`,
+  `ui::device_names::tests::a_device_is_listed_by_the_inventory_or_left_in_without_one`,
+  `ui::pages::timeline::score_lanes::tests::lanes_name_drives_by_their_device_and_skip_drives_no_longer_connected`;
+  `ui_timeline` `explain_names_drives_by_their_device_and_leaves_out_unplugged_ones_in_both_themes`,
+  `score_lanes_name_drives_by_their_device_and_leave_out_unplugged_ones_in_both_themes`.
 - **Instances**:
   - 2026-11-15: D11's removable and virtual disk filter (fixed, item 273). Checked, not affected: the collector's
     `advice_drive::hard_disk` (it only decides whether a drive's writes are read; D11 then leaves the drive out),
     D11's volume and NAND lookups (now reached for connected drives only), GAME.disk's NVMe presence test.
+  - 2026-11-16 (item 302): fixed: the Explain panel's Saturation block listed the drives of every label series of
+    the catalogue, connected or not (USB drives and a virtual disk unplugged since), and
+    took a GPU the inventory no longer lists as discrete (`scores::saturation`, whose first rows are keyed on the
+    inventory's `gpu.N.kind`); the score lanes drew a lane for a drive unplugged since (`score_lanes::lanes`).
+    `DeviceNames::lists_device` now decides first: such a device has no row, no place in the "Not saturated" fold
+    and no lane, except the row of the second's limiter, which the verdict names.
 
 ### BC-2953 A test's lower time bound started after the instant the product counts from
 
@@ -12685,3 +12696,61 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-17 (item 301 integration): the repair's cover (fixed). Checked, not affected: the other conversions to
     the maximum in `perfy-store` and `perfy-collector` are counts, ages, durations and limits of reads, not
     bounds of what a task changes; retention's cut-off for data kept forever is `i64::MIN`, which deletes nothing.
+
+### BC-2999 A device named by its entity key
+
+- **Class**: a text of the window names a device by its entity key or a part of it, built from an `EntityKey` or an
+  entity string where no name was found. A drive's key (`disk/<model>/<serial>`) holds its URL-escaped model and its
+  serial number, an adapter's (`net/{guid}`) its interface GUID: neither is a name, and the serial number is an
+  identifier the window never needs to show (AGENTS.md section 8).
+- **Numbering**: recorded as BC-2981 on item 302's track, the number that main gave meanwhile to "A loop that empties
+  a queue before periodic work, which a fast producer never lets end" (item 260, a38610ee); renumbered when the track
+  was replayed onto main.
+- **Seen in**: 2026-11-16, the Explain panel of Bottlenecks on the development PC (0.2.635): the line under the
+  Saturation rows named every drive the inventory does not name by the tail of its key, escaped model and serial
+  number ("Disk <Model%20Name>/<serial>"; `scores::saturation`, item 282, took the tail as the instance that tells
+  two drives apart).
+- **Search**: every text of the window built from an entity key or a code that carries one
+  (`rg -n "entity\.as_str\(\)|split_once\('/'\)|entity_label|entity_short|share_name_with|of_share|resource_label"
+  crates/perfy/src`), and for each: can it show the key, its tail, or an identifier the collector put in a code?
+- **Prevention**: a classifier resource is named by `scores::resource_name` and `scores::resource_names`: the
+  device as `DeviceNames::resource_device` names it, as the Limited-by lane and the verdict do ("Disk D:
+  ST8000DM004-2CX188 (HDD)"; a drive the inventory does not list by the model its key holds), and a device known by
+  identifiers only by its PCI ids or its place among those of its kind ("Network adapter 2"). A catalogue entity
+  keeps `model::entity_label` (a drive's model, "Network adapter N", a GPU's name or PCI ids). A code's identifier
+  goes to the hover text only (`glossary::share_name_with`: a GPU's PCI ids, an adapter's GUID digits), and an
+  inventory identifier (`glossary::id_change`) is no value of a change row.
+- **Regression test**: `ui_timeline` `explain_names_drives_by_their_device_and_leaves_out_unplugged_ones_in_both_themes`
+  (AccessKit, both themes; failed with the earlier naming: "Disk CBM%20Flash%20Disk/S3R1AL-T35T-0002" in the list
+  of the resources left out), `score_lanes_name_drives_by_their_device_and_leave_out_unplugged_ones_in_both_themes`
+  (failed: a lane "Disk score" for the drive unplugged since); `perfy`
+  `ui::pages::timeline::scores::tests::drives_are_named_by_their_device_never_by_their_key`,
+  `devices_without_a_name_are_numbered`, `ui::device_names::tests::a_resources_device_is_named_without_its_key`,
+  `ui::pages::timeline::score_lanes::tests::lanes_name_drives_by_their_device_and_skip_drives_no_longer_connected`,
+  `ui::glossary::tests::the_limiter_hover_never_shows_an_entity_key`, `network_codes_name_the_adapter_never_its_guid`,
+  `adapter_rows_never_show_an_interface_guid`, `ui::pages::timeline::tests::network_lanes_read_the_alias_or_a_number`;
+  `report` `a_network_limiter_is_named_without_its_alias_in_the_report`.
+- **Instances**:
+  - 2026-11-16 (item 302): fixed: the Saturation rows and their list of the resources left out
+    (`scores::saturation`: the tail of the key of a drive the inventory does not name); the score lanes' names and
+    hover texts (`score_lanes::lanes`: every drive the inventory does not name read "Disk score", now named as its
+    row); the hover text of the live limiter line, on the top bar and Now ("Dominant resource: Disk (DISK,
+    disk/<model>/<serial>)", `glossary::label_hover_with`); a network limiter or share code, which the collector
+    writes with the first 8 hex digits of the adapter's GUID (`NET {90d4b67a...}`), read "Network {90d4b67a...}" in
+    the Limited by and resource lanes, the verdicts, Sessions & events, Compare, Advice and Measurements' limiter
+    shares (`glossary::share_name_with`, `DeviceNames::of_share`: now the adapter's alias, else "Network"; the report
+    keeps "Network", an alias being the user's free text, CR-R10-F01), and two such lanes were told apart by those
+    digits (`timeline::lane_names_with`: now "Network adapter 1", "Network adapter 2"); the change rows of an adapter
+    showed its identifier ("Network adapter 3: ...; entity net/{90d4b67a…} -> net/{6ac814cb…}" in Sessions & events,
+    the Events lane and Compare's list; `glossary::change_row`, `event_text`: its values left out, "identifier
+    changed" alone). Aligned: the verdict of a second's own record, when the run's limiter is of another kind, names
+    the device as the Limited by lane does (`scores::record_verdict` gave the short "Disk D: (HDD)"). Checked, not
+    affected: Measurements' legends and picker, Components' rows and drive health, Now's cards and tiles (the
+    catalogue's `model::entity_label`: a drive's model, "Network adapter N", a GPU's name or PCI ids; its last arm
+    returns the key only for a key of no known shape, which `EntityKey::parse` refuses); the live limiter line itself
+    (`DeviceNames::entity_short`); the classifier trace under Explain (the collector writes drives by model and
+    adapters by 8 hex digits, which `timeline::adapter_names` replaces with the adapter's name); the hardware report
+    copied from Support (counts of entities only); the support report's connected adapters and the preferences file
+    (keys compared or stored, never shown). Left as designed: the raw `key = value` lines of an inventory row,
+    shown in its hover text and accessible description on Components (`sensors::inventory_rows`, UIR-41), hold
+    `net.N.entity`; the hover text of a lane or a share keeps the collector's code ("NET {90d4b67a...}").

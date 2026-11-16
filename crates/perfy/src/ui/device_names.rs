@@ -188,6 +188,15 @@ impl DeviceNames {
         names
     }
 
+    /// The devices without the aliases of the adapters, the user's free text (CR-R10-F01), for a text that leaves the
+    /// window (`perfy report`): an adapter is then named by its resource only, "Network" (item 302).
+    pub fn without_aliases(mut self) -> DeviceNames {
+        for n in self.nets.iter_mut().chain(self.gone_nets.iter_mut()) {
+            n.alias = None;
+        }
+        self
+    }
+
     /// The CPU facts of the snapshot, which name its core groups ("CCD 0", "P-cores"); without facts the
     /// words of a CPU with CCDs, as every page reads an old snapshot.
     pub fn cpu(&self) -> &CpuFacts {
@@ -295,6 +304,60 @@ impl DeviceNames {
         Some(name)
     }
 
+    /// The label of the drive `key` (`disk/<model>/<serial>`) as its resource lane reads (LD-08): its letters and
+    /// medium, "Disk D: (HDD)", for a drive the inventory lists with drive letters; `None` otherwise.
+    pub fn disk_label(&self, key: &str) -> Option<String> {
+        let short = self.disk_short(&disk_model_of(key)?)?;
+        short.contains(':').then_some(short)
+    }
+
+    /// Whether the inventory lists the device of the entity key `key`, decided before any fact of the device is read
+    /// (BC-2952): a GPU by its PCI ids, a drive by the model its key holds, an adapter by its key. An inventory that
+    /// lists no device of the kind (no GPU ids, no drive models, no adapters; no inventory at all) leaves every device
+    /// of that kind in, and an entity that is no device (the CPU, memory) is always in.
+    pub fn lists_device(&self, key: &str) -> bool {
+        match key.split('/').next() {
+            Some("gpu") => {
+                !self.gpus.iter().any(|g| g.device.is_some())
+                    || gpu_pci_id(key).is_some_and(|pci| self.lists_gpu(&pci))
+            }
+            Some("disk") => {
+                !self.disks.iter().any(|d| d.model.is_some())
+                    || disk_model_of(key).is_some_and(|model| {
+                        let model = model.trim();
+                        self.disks.iter().any(|d| d.model.as_deref() == Some(model))
+                    })
+            }
+            Some("net") => !self.nets.iter().any(|n| n.entity.is_some()) || self.lists_net(key),
+            _ => true,
+        }
+    }
+
+    /// The device of the classifier's resource `kind` on the entity `key`, as the Limited-by lane and Explain's
+    /// verdict name it after the resource's word (`glossary::share_name_with` on the collector's code, BC-2999): a GPU
+    /// by its inventory name, "AMD Radeon RX 9070" (one the inventory no longer lists by its last-known name, LE-11);
+    /// a drive by its letters, model and medium, "D: ST8000DM004-2CX188 (HDD)", or by the model its key holds when the
+    /// inventory does not list it, "CBM Flash Disk", never by its serial number; an adapter by its alias, "Wi-Fi".
+    /// `None` for a device the window knows by an identifier only (a GPU by its PCI ids, an adapter by its interface
+    /// GUID), for a resource that is no device, and for a key of another kind of device.
+    pub fn resource_device(
+        &self,
+        kind: perfy_analyze::score::ResourceKind,
+        key: &str,
+    ) -> Option<String> {
+        use perfy_analyze::score::ResourceKind as K;
+        match (kind, key.split('/').next()?) {
+            (K::Gpu | K::Vram, "gpu") | (K::Net, "net") => self.entity(key),
+            (K::Disk, "disk") => {
+                let model = disk_model_of(key)?;
+                self.disk_by_model(&model).or_else(|| {
+                    Some(sanitize::text(model.trim(), MAX_NAME)).filter(|m| !m.is_empty())
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// The name of the limiting device in the limiter line: a GPU as [`DeviceNames::entity`] with its resource
     /// ("GPU AMD Radeon RX 9070"), a disk by letter and medium ("Disk D: (HDD)"), an adapter by its alias with
     /// "Network"; `None` for other entities and unnamed devices.
@@ -360,7 +423,8 @@ impl DeviceNames {
     }
 
     /// The name of the device a share or limiter code names after its resource code: a PCI id (`1002:7550`) for a
-    /// GPU or VRAM share (a GPU the snapshot no longer lists by its last-known name, LE-11), a model for a disk share
+    /// GPU or VRAM share (a GPU the snapshot no longer lists by its last-known name, LE-11), a model for a disk share,
+    /// the first 8 hex digits of an interface GUID for a network share (`{90d4b67a...}`, [`DeviceNames::net_by_code`])
     /// (`ResourceKind` is the caller's).
     pub fn of_share(&self, kind: perfy_analyze::score::ResourceKind, rest: &str) -> Option<String> {
         use perfy_analyze::score::ResourceKind;
@@ -370,8 +434,34 @@ impl DeviceNames {
                 Some(Self::gpu_name_with(name, integrated, None))
             }),
             ResourceKind::Disk => self.disk_by_model(rest),
+            ResourceKind::Net => self.net_by_code(rest),
             _ => None,
         }
+    }
+
+    /// The alias of the adapter a network code names by the first 8 hex digits of its interface GUID, the collector's
+    /// identifier-free label (`NET {90d4b67a...}`, `perfy_collector::timeline::entity_label`): the adapter of the
+    /// snapshot with those digits, else one it no longer lists (LE-11), when a single adapter has them (BC-2999: the
+    /// digits are no name). `None` otherwise.
+    fn net_by_code(&self, rest: &str) -> Option<String> {
+        let hex = rest.trim().strip_prefix('{')?.strip_suffix("...}")?;
+        if hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let prefix = format!("net/{{{}", hex.to_ascii_lowercase());
+        let alias = |list: &[Net]| {
+            let mut found = list.iter().filter(|n| {
+                n.entity
+                    .as_deref()
+                    .is_some_and(|e| e.to_ascii_lowercase().starts_with(&prefix))
+            });
+            let one = found.next()?;
+            if found.next().is_some() {
+                return None;
+            }
+            one.alias.clone()
+        };
+        alias(&self.nets).or_else(|| alias(&self.gone_nets))
     }
 
     /// Whether the inventory named no device at all.
@@ -787,5 +877,88 @@ mod tests {
             empty.gone(gone.as_str()).as_deref(),
             Some("NVIDIA GPU 10DE:2684 (not present)")
         );
+    }
+
+    /// A drive's entity key holds its escaped model and its serial number (synthetic here).
+    fn drive(model: &str) -> EntityKey {
+        EntityKey::disk(model, "S3R1AL-T35T-0001").expect("disk")
+    }
+
+    /// BC-2952 (item 302): a device is listed while the inventory lists it, a GPU by its PCI ids, a drive by its model,
+    /// an adapter by its key; an inventory without devices of a kind, or no inventory, leaves every device of that
+    /// kind in; the CPU and memory are always in.
+    #[test]
+    fn a_device_is_listed_by_the_inventory_or_left_in_without_one() {
+        let n = names();
+        let gpu = |id: &str| {
+            EntityKey::gpu(&format!(r"PCI\VEN_{id}&SUBSYS_00000000&REV_C0\4&1")).expect("gpu")
+        };
+        assert!(n.lists_device(drive("WDC WD80EAZZ-00BKLB0").as_str()));
+        assert!(!n.lists_device(drive("CBM Flash Disk").as_str()));
+        assert!(n.lists_device(gpu("1002&DEV_7550").as_str()));
+        assert!(!n.lists_device(gpu("10DE&DEV_2684").as_str()));
+        assert!(n.lists_device("net/{65616a6e-0000-0000-0000-000000000000}"));
+        assert!(!n.lists_device("net/{0000000a-0000-0000-0000-000000000000}"));
+        assert!(n.lists_device("cpu/pkg0") && n.lists_device("mem"));
+        let none = DeviceNames::default();
+        assert!(none.lists_device(drive("CBM Flash Disk").as_str()));
+        assert!(none.lists_device(gpu("10DE&DEV_2684").as_str()));
+        let gpus_only = DeviceNames::from_items([("gpu.0.device", "1002:7550")]);
+        assert!(gpus_only.lists_device(drive("CBM Flash Disk").as_str()));
+        assert!(gpus_only.lists_device("net/{0000000a-0000-0000-0000-000000000000}"));
+        assert!(!gpus_only.lists_device(gpu("10DE&DEV_2684").as_str()));
+    }
+
+    /// BC-2999 (item 302): a resource's device as the Limited-by lane names it; a drive the inventory does not list
+    /// by the model its key holds, unescaped and escaped for display, never by its key or serial number ("CBM%20Flash
+    /// %20Disk/<serial>"); a GPU known by its PCI ids only, an adapter without an alias and a resource that is no
+    /// device by nothing.
+    #[test]
+    fn a_resources_device_is_named_without_its_key() {
+        use perfy_analyze::score::ResourceKind as K;
+        let n = DeviceNames::from_items([
+            ("gpu.0.device", "1002:7550"),
+            ("gpu.0.name", "AMD Radeon RX 9070"),
+            ("disk.0.model", "ST8000DM004-2CX188"),
+            ("disk.0.class", "hdd"),
+            ("disk.0.volumes", "D:"),
+            ("net.0.entity", "net/{65616a6e-0000-0000-0000-000000000000}"),
+            ("net.0.alias", "Wi-Fi"),
+        ]);
+        let gpu = EntityKey::gpu(r"PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_C0\4&1").expect("gpu");
+        let other =
+            EntityKey::gpu(r"PCI\VEN_10DE&DEV_2684&SUBSYS_00000000&REV_A1\4&1").expect("gpu");
+        let usb = drive("CBM Flash Disk");
+        assert!(usb.as_str().contains("%20"), "{usb:?}");
+        let device = |kind, key: &EntityKey| n.resource_device(kind, key.as_str());
+        assert_eq!(
+            device(K::Disk, &drive("ST8000DM004-2CX188")).as_deref(),
+            Some("D: ST8000DM004-2CX188 (HDD)")
+        );
+        assert_eq!(device(K::Disk, &usb).as_deref(), Some("CBM Flash Disk"));
+        assert_eq!(
+            device(K::Disk, &drive("Odd\u{202e}Disk")).as_deref(),
+            Some("Odd\\u{202e}Disk")
+        );
+        assert_eq!(device(K::Gpu, &gpu).as_deref(), Some("AMD Radeon RX 9070"));
+        assert_eq!(device(K::Vram, &gpu).as_deref(), Some("AMD Radeon RX 9070"));
+        assert_eq!(device(K::Gpu, &other), None);
+        assert_eq!(
+            n.resource_device(K::Net, "net/{65616a6e-0000-0000-0000-000000000000}")
+                .as_deref(),
+            Some("Wi-Fi")
+        );
+        assert_eq!(
+            n.resource_device(K::Net, "net/{0000000a-0000-0000-0000-000000000000}"),
+            None
+        );
+        assert_eq!(n.resource_device(K::CpuAll, "cpu/pkg0"), None);
+        assert_eq!(device(K::Gpu, &usb), None, "a key of another kind");
+        assert_eq!(
+            n.disk_label(drive("ST8000DM004-2CX188").as_str())
+                .as_deref(),
+            Some("Disk D: (HDD)")
+        );
+        assert_eq!(n.disk_label(usb.as_str()), None);
     }
 }

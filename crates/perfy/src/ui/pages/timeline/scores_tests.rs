@@ -166,6 +166,166 @@ fn two_unnamed_gpus_are_told_apart() {
     assert_eq!(names(&b), ["GPU 1002:7550", "GPU 1002:13C0"]);
 }
 
+/// A drive's resource: its model and a serial number (synthetic) in its entity key.
+fn drive(model: &str, score: f64, role: Role) -> StoredResource {
+    StoredResource {
+        kind: ResourceKind::Disk,
+        entity: EntityKey::disk(model, "S3R1AL-T35T-0001").expect("key"),
+        score: Some(score),
+        role: Some(role),
+    }
+}
+
+/// The inventory of the drive tests: the GPU 1002:7550 and two drives with letters.
+fn drives_inventory() -> DeviceNames {
+    DeviceNames::from_items([
+        ("gpu.0.device", "1002:7550"),
+        ("gpu.0.name", "AMD Radeon RX 9070"),
+        ("gpu.0.kind", "discrete"),
+        ("disk.0.model", "ST8000DM004-2CX188"),
+        ("disk.0.class", "hdd"),
+        ("disk.0.volumes", "D:"),
+        ("disk.1.model", "WD_BLACK SN850X 4000GB"),
+        ("disk.1.class", "nvme"),
+        ("disk.1.volumes", "C:"),
+    ])
+}
+
+/// Every text of a block: the rows' names and full names, and the not-saturated list.
+fn texts(b: &Saturation) -> Vec<String> {
+    b.rows
+        .iter()
+        .flat_map(|r| [r.name.clone(), r.full.clone()])
+        .chain(b.off.iter().cloned())
+        .collect()
+}
+
+/// No text holds an entity key or a part of one: the escaped model, the serial number, the key's prefix.
+fn assert_no_key(texts: &[String]) {
+    for t in texts {
+        assert!(
+            !t.contains("%20") && !t.contains("S3R1AL") && !t.contains("disk/"),
+            "{t}"
+        );
+    }
+}
+
+/// BC-2999 (item 302): the rows, the not-saturated list and their hover texts name a drive as the Limited-by lane
+/// does, by its letters, model and medium ("Disk D: ST8000DM004-2CX188 (HDD)"; "Disk D: (HDD)" in its row, as its
+/// lane), or by its model without an inventory; never by its entity key, which holds the escaped model and the
+/// serial number. On the development PC the list read "Disk CBM%20Flash%20Disk/<serial>".
+#[test]
+fn drives_are_named_by_their_device_never_by_their_key() {
+    use ResourceKind as K;
+    let second = vec![
+        res(K::CpuAll, Some(0.3), Role::Off),
+        res(K::Gpu, Some(0.97), Role::Dominant),
+        drive("ST8000DM004-2CX188", 0.55, Role::Off),
+        drive("WD_BLACK SN850X 4000GB", 0.1, Role::Off),
+    ];
+    let b = saturation(&second, false, &drives_inventory());
+    assert_eq!(names(&b), ["GPU", "Disk D: (HDD)", "CPU (all cores)"]);
+    assert_eq!(b.rows[0].full, "GPU AMD Radeon RX 9070");
+    assert_eq!(b.rows[1].full, "Disk D: ST8000DM004-2CX188 (HDD)");
+    assert_eq!(b.off, ["Disk C: (NVMe)"]);
+    assert_no_key(&texts(&b));
+    let b = saturation(&second, false, &DeviceNames::default());
+    assert_eq!(
+        names(&b),
+        ["GPU", "Disk ST8000DM004-2CX188", "CPU (all cores)"]
+    );
+    assert_eq!(b.off, ["Disk WD_BLACK SN850X 4000GB"]);
+    assert_no_key(&texts(&b));
+    // The verdict names a limiting drive of the second's own record the same way.
+    let mut limited = second.clone();
+    limited[1].role = Some(Role::On);
+    limited.push(drive("CBM Flash Disk", 0.99, Role::Dominant));
+    let v = record_verdict(
+        &label(State::Limited, None, limited),
+        None,
+        &p(),
+        &drives_inventory(),
+    )
+    .expect("a verdict");
+    assert_eq!(
+        v.limit,
+        "Limited by: Disk CBM Flash Disk, high confidence (91\u{a0}%)"
+    );
+}
+
+/// BC-2952 (item 302): a device the inventory no longer lists (a USB drive unplugged since, an integrated GPU turned
+/// off) is not listed: no row and no place in the not-saturated list, unless it is the second's limiter, which the
+/// verdict names; such a GPU is not judged discrete by its absence. An inventory without drives leaves every drive in.
+#[test]
+fn devices_no_longer_connected_are_not_listed() {
+    use ResourceKind as K;
+    let mut igpu = res(K::Gpu, Some(0.1), Role::Off);
+    igpu.entity = gpu("13C0");
+    let second = vec![
+        res(K::CpuAll, Some(0.3), Role::Off),
+        res(K::Gpu, Some(0.5), Role::On),
+        igpu,
+        drive("ST8000DM004-2CX188", 0.1, Role::Off),
+        drive("CBM Flash Disk", 0.2, Role::Off),
+        drive("General USB Flash Disk", 0.7, Role::On),
+    ];
+    let b = saturation(&second, false, &drives_inventory());
+    assert_eq!(names(&b), ["GPU AMD Radeon RX 9070", "CPU (all cores)"]);
+    assert_eq!(b.off, ["Disk D: (HDD)"]);
+    let mut limited = second.clone();
+    limited.push(drive("Kingston DT 100 G2", 0.99, Role::Dominant));
+    let b = saturation(&limited, false, &drives_inventory());
+    assert_eq!(b.rows[0].name, "Disk Kingston DT 100 G2");
+    assert_eq!(b.rows[0].role_word(), Some("limiter"));
+    assert_eq!(b.rows.len(), 3, "{:?}", names(&b));
+    assert_no_key(&texts(&b));
+    // Past the raw retention no role is known: a device no longer listed has no row.
+    let b = saturation(&limited, true, &drives_inventory());
+    assert!(texts(&b).iter().all(|t| !t.contains("Kingston")));
+    let gpus_only =
+        DeviceNames::from_items([("gpu.0.device", "1002:7550"), ("gpu.0.kind", "discrete")]);
+    let b = saturation(&second, false, &gpus_only);
+    assert_eq!(
+        names(&b),
+        [
+            "Disk General USB Flash Disk",
+            "GPU 1002:7550",
+            "CPU (all cores)"
+        ]
+    );
+    assert_eq!(b.off, ["Disk CBM Flash Disk", "Disk ST8000DM004-2CX188"]);
+}
+
+/// BC-2999: a device the window knows by an identifier only reads as its kind with its place among those of its
+/// kind ("Network adapter 2", "GPU 2"), a GPU with PCI ids by them; the verdict, which names one device, by the kind
+/// alone ("Network"); never by the adapter's interface GUID.
+#[test]
+fn devices_without_a_name_are_numbered() {
+    use ResourceKind as K;
+    let net = |guid: &str| EntityKey::net(guid).expect("net");
+    let a = net("{0000000a-0000-0000-0000-000000000000}");
+    let b = net("{0000000b-0000-0000-0000-000000000000}");
+    let odd = EntityKey::gpu("ROOT\\BASICDISPLAY\\0000").expect("gpu");
+    let list = [(K::Net, &a), (K::Net, &b), (K::Gpu, &odd)];
+    let named = resource_names(&list, &DeviceNames::default());
+    let full: Vec<&str> = named.iter().map(|n| n.full.as_str()).collect();
+    assert_eq!(full, ["Network adapter 1", "Network adapter 2", "GPU 1"]);
+    assert_eq!(named[2].name, "GPU", "alone of its kind");
+    assert_eq!(
+        resource_name(K::Net, &a, &DeviceNames::default(), None),
+        "Network"
+    );
+    let wifi = DeviceNames::from_items([("net.0.entity", a.as_str()), ("net.0.alias", "Wi-Fi")]);
+    assert_eq!(resource_name(K::Net, &a, &wifi, None), "Network Wi-Fi");
+    for n in &named {
+        let (name, full) = (&n.name, &n.full);
+        assert!(
+            !full.contains("0000000") && !name.contains('{'),
+            "{name}, {full}"
+        );
+    }
+}
+
 /// The "why" line, at most one: a tie, a higher bar not counted, quantised frames, a lead under 0.3; a resource on
 /// but not counted when the second is not limited; nothing when the bars explain the verdict.
 #[test]

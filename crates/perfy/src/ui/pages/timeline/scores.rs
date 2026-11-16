@@ -11,6 +11,10 @@
 //! "Not saturated (n)", collapsed by default (item 302); a resource without a score this second is not listed. An
 //! idle or unlabelled second has no scores (none are stored) and no block.
 //!
+//! Item 302: a resource is named as the Limited-by lane and the verdict name its device ([`resource_name`]: "Disk
+//! D: ST8000DM004-2CX188 (HDD)", "GPU AMD Radeon RX 9070"), never by its entity key, which holds a drive's escaped
+//! model and serial number (BC-2999); a device the inventory no longer lists is not listed (BC-2952).
+//!
 //! Every value read from the pipe may be absent, NaN, infinite or out of range: a score is clamped to 0-1 and a
 //! value that is not finite counts as no data (section 15 of AGENTS.md).
 
@@ -325,13 +329,77 @@ pub(super) fn catalogue_rank(kind: ResourceKind, entity: &EntityKey) -> (u8, Str
     }
 }
 
-/// The resource of an entity in words, with its device as the inventory names it ("GPU AMD Radeon RX 9070",
-/// "Disk D: (HDD)", "Network Wi-Fi"); the kind alone for the CPU and memory, or a device the inventory does not
-/// name.
-pub fn resource_name(kind: ResourceKind, entity: &EntityKey, devices: &DeviceNames) -> String {
-    devices
-        .entity_short(entity.as_str(), kind)
-        .unwrap_or_else(|| crate::ui::glossary::resource(kind).to_owned())
+/// The full name of the resource `kind` on `entity`, as the Limited-by lane and Explain's verdict name it (BC-2999):
+/// the kind's word with its device ([`DeviceNames::resource_device`]: "GPU AMD Radeon RX 9070", "Disk D:
+/// ST8000DM004-2CX188 (HDD)", "Disk CBM Flash Disk" for a drive the inventory does not list, "Network Wi-Fi"), the
+/// word alone for the CPU, memory, commit and memory bandwidth. A device the window knows by an identifier only reads
+/// as its kind: in a list (`place`, its place among the resources of its kind there, from 1) a GPU by its PCI ids,
+/// which name a model and not a unit ("GPU 1002:7550"), any other by its place ("Disk 2", "Network adapter 1");
+/// alone, by the word ("Network"). Never by the entity key, which holds a drive's serial number and an adapter's
+/// interface GUID.
+pub fn resource_name(
+    kind: ResourceKind,
+    entity: &EntityKey,
+    devices: &DeviceNames,
+    place: Option<usize>,
+) -> String {
+    let word = glossary::resource(kind);
+    if let Some(device) = devices.resource_device(kind, entity.as_str()) {
+        return format!("{word} {device}");
+    }
+    let Some(n) = place else {
+        return word.to_owned();
+    };
+    match kind {
+        ResourceKind::Gpu | ResourceKind::Vram => {
+            match crate::ui::device_names::gpu_pci_id(entity.as_str()) {
+                Some(pci) => format!("{word} {pci}"),
+                None => format!("{word} {n}"),
+            }
+        }
+        ResourceKind::Disk => format!("{word} {n}"),
+        ResourceKind::Net => format!("Network adapter {n}"),
+        _ => word.to_owned(),
+    }
+}
+
+/// A resource's names in a list: `name` for its row, its entry or its lane, `full` for its hover text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Named {
+    pub name: String,
+    pub full: String,
+}
+
+/// The names of the resources `list` shown together, in its order (the rows and the not-saturated list of one second,
+/// the score lanes of a range; BC-2999): `full` by [`resource_name`] with each one's place among those of its kind;
+/// `name` the kind's word alone when the list holds one resource of the kind (item 282), else a drive the inventory
+/// lists with drive letters by its letters and medium when no other has that label ("Disk D: (HDD)", as its resource
+/// lane reads, LD-08), else `full`.
+pub fn resource_names(list: &[(ResourceKind, &EntityKey)], devices: &DeviceNames) -> Vec<Named> {
+    let count = |kind: ResourceKind| list.iter().filter(|(k, _)| *k == kind).count();
+    let labels: Vec<Option<String>> = list
+        .iter()
+        .map(|(kind, entity)| match kind {
+            ResourceKind::Disk => devices.disk_label(entity.as_str()),
+            _ => None,
+        })
+        .collect();
+    list.iter()
+        .enumerate()
+        .zip(&labels)
+        .map(|((i, (kind, entity)), label)| {
+            let place = list.iter().take(i + 1).filter(|(k, _)| k == kind).count();
+            let full = resource_name(*kind, entity, devices, Some(place));
+            let name = match label {
+                _ if count(*kind) == 1 => glossary::resource(*kind).to_owned(),
+                Some(l) if labels.iter().filter(|o| o.as_ref() == Some(l)).count() == 1 => {
+                    l.clone()
+                }
+                _ => full.clone(),
+            };
+            Named { name, full }
+        })
+        .collect()
 }
 
 /// Whether a GPU's entity is an integrated GPU (the inventory says so).
@@ -342,50 +410,44 @@ fn integrated(entity: &EntityKey, devices: &DeviceNames) -> bool {
 
 /// The rows of `resources`: a row for CPU (all cores), CPU (single thread), memory and each discrete GPU and its
 /// VRAM whenever they have a score; memory bandwidth only while on (its score is inferred, 1 while a rule holds);
-/// any other resource (commit, disks, adapters, an integrated GPU) only while on or at [`OFF_LEVEL`] and above. Past
+/// any other resource (commit, disks, adapters, an integrated GPU or one the inventory no longer lists) only while on
+/// or at [`OFF_LEVEL`] and above. Past
 /// the raw retention (`minute`) no role is known: a resource other than the first ones gets a row at
 /// [`OFF_LEVEL`] and above. Rows are sorted by score, highest first; equal scores (at the stored 0.001) keep the
 /// catalogue order. The resources with a score and no row are listed in [`Saturation::off`]; a resource without a
-/// score this second is left out (item 302). The names of a kind that has several entities carry their device.
+/// score this second is left out (item 302). A device the inventory no longer lists ([`DeviceNames::lists_device`],
+/// a drive unplugged since) is left out of both, unless it is the second's limiter, which the verdict names (item
+/// 302, BC-2952). Names come from [`resource_names`] over every resource of the record (BC-2999).
 pub fn saturation(resources: &[StoredResource], minute: bool, devices: &DeviceNames) -> Saturation {
     let mut out = Saturation::default();
     let mut sorted: Vec<&StoredResource> = resources.iter().collect();
     sorted.sort_by_key(|r| catalogue_rank(r.kind, &r.entity));
-    let several = |kind: ResourceKind| resources.iter().filter(|r| r.kind == kind).count() > 1;
-    for r in sorted {
-        let kind_name = crate::ui::glossary::resource(r.kind);
-        let mut full = resource_name(r.kind, &r.entity, devices);
-        if several(r.kind) && full == kind_name {
-            // Two devices the inventory does not name: the instance tells them apart ("GPU 1002:7550").
-            let instance =
-                crate::ui::device_names::gpu_pci_id(r.entity.as_str()).unwrap_or_else(|| {
-                    let tail = r.entity.as_str().split_once('/').map_or("", |(_, t)| t);
-                    super::safe(tail)
-                });
-            full = format!("{kind_name} {instance}");
-        }
-        let name = if several(r.kind) {
-            full.clone()
-        } else {
-            kind_name.to_owned()
-        };
+    let list: Vec<(ResourceKind, &EntityKey)> =
+        sorted.iter().map(|r| (r.kind, &r.entity)).collect();
+    let names = resource_names(&list, devices);
+    for (r, named) in sorted.into_iter().zip(names) {
         // Item 302: a resource without a score this second (a drive not connected, a source not read) is not
         // listed.
         let Some(score) = r.score.filter(|s| s.is_finite()).map(|s| s.clamp(0.0, 1.0)) else {
             continue;
         };
         let role = if minute { None } else { r.role };
+        // BC-2952: whether the device is connected now is decided before any fact of the inventory is read.
+        let present = devices.lists_device(r.entity.as_str());
+        if !present && role != Some(Role::Dominant) {
+            continue;
+        }
         let row = ScoreRow {
             kind: r.kind,
             entity: r.entity.clone(),
-            name,
-            full,
+            name: named.name,
+            full: named.full,
             score,
             role,
         };
         let first = match r.kind {
             ResourceKind::CpuAll | ResourceKind::Cpu1T | ResourceKind::Mem => true,
-            ResourceKind::Gpu | ResourceKind::Vram => !integrated(&r.entity, devices),
+            ResourceKind::Gpu | ResourceKind::Vram => present && !integrated(&r.entity, devices),
             _ => false,
         };
         let shown = if first {
@@ -649,7 +711,8 @@ pub const HEADROOM_HOVER: &str = "The share of the frame time that the busier of
                                   (1 - the busier one's time / the frame time).";
 
 /// The verdict of a second from its own record (`label`): its state, the limiter (the resource whose role is
-/// limiter; named as the run names it when the run's limiter is of the same kind), the second's own confidence
+/// limiter; named as the run names it when the run's limiter is of the same kind, else by [`resource_name`], never
+/// by its entity key), the second's own confidence
 /// ("low confidence (42 %): few signals" when coverage made it low), its workload, tags and, while capped, the
 /// frame headroom. `None` for a record without a state (an unlabelled second, a minute's means), whose verdict
 /// stays the run's.
@@ -670,7 +733,7 @@ pub fn record_verdict(
             .filter(|l| l.as_str().split(' ').next() == Some(dominant.kind.name()));
         Some(match from_run {
             Some(l) => super::resource_text(l.as_str(), devices).0,
-            None => resource_name(dominant.kind, &dominant.entity, devices),
+            None => resource_name(dominant.kind, &dominant.entity, devices, None),
         })
     });
     let confidence = label

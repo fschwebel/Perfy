@@ -103,13 +103,17 @@ pub fn event_kind(k: EventKind) -> &'static str {
 /// The text of an event as shown: a change event names its inventory key in words and writes its values as a
 /// change ("memory.0.configured_speed: 4800 MT/s -> 6000 MT/s" reads "Memory module 1 configured speed: 4800 MT/s
 /// -> 6000 MT/s", BC-262; "game_mode: on -> (absent)" reads "Game Mode: on -> not recorded"); other texts are
-/// unchanged. `text` is already escaped.
+/// unchanged. An identifier's values are not shown ([`ID_CHANGED`], BC-2999). `text` is already escaped.
 pub fn event_text(kind: EventKind, text: &str) -> String {
     let Some((key, rest)) = text.split_once(": ") else {
         return text.to_owned();
     };
     if kind != EventKind::Change || !is_inventory_key(key) {
         return text.to_owned();
+    }
+    if id_change(key) {
+        let (subject, _, _, _) = crate::ui::pages::sensors::key_subject(key);
+        return format!("{subject}: {ID_CHANGED}");
     }
     let values = match rest.split_once(" -> ") {
         Some((old, new)) => format!("{} -> {}", change_value(old), change_value(new)),
@@ -622,21 +626,36 @@ fn identity_rows(
     (consumed, rows)
 }
 
-/// The text, the summary and the facts of a change row.
+/// The words of a change row whose fields are identifiers only (an adapter's interface GUID, `net.N.entity`): their
+/// values are no names and are not shown (item 302, BC-2999).
+pub const ID_CHANGED: &str = "identifier changed";
+
+/// The text, the summary and the facts of a change row. The values of an identifier ([`id_change`]) are left out of
+/// the text: another field names the device, and a row of identifiers only reads [`ID_CHANGED`] (BC-2999); the facts
+/// keep them for Compare, which leaves them out too (LC-05).
 fn change_row(subject: &str, instance: bool, parts: &[Part]) -> (String, String, Vec<Fact>) {
     const NOT: &str = "not recorded";
+    let shown: Vec<&Part> = parts.iter().filter(|p| !id_change(&p.key)).collect();
     let values = |of: fn(&Part) -> Option<&String>| {
-        parts
+        shown
             .iter()
+            .copied()
             .filter_map(of)
             .map(String::as_str)
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let with = |summary: &str, values: String| {
+        if values.is_empty() {
+            summary.to_owned()
+        } else {
+            format!("{summary}: {values}")
+        }
+    };
     if instance && parts.iter().all(|p| p.old.is_none()) {
         let summary = format!("{subject} added");
         return (
-            format!("{summary}: {}", values(|p| p.new.as_ref())),
+            with(&summary, values(|p| p.new.as_ref())),
             summary,
             Vec::new(),
         );
@@ -644,12 +663,12 @@ fn change_row(subject: &str, instance: bool, parts: &[Part]) -> (String, String,
     if instance && parts.iter().all(|p| p.new.is_none()) {
         let summary = format!("{subject} removed");
         return (
-            format!("{summary}: {}", values(|p| p.old.as_ref())),
+            with(&summary, values(|p| p.old.as_ref())),
             summary,
             Vec::new(),
         );
     }
-    let changes: Vec<String> = parts
+    let mut changes: Vec<String> = shown
         .iter()
         .map(|p| {
             format!(
@@ -660,6 +679,9 @@ fn change_row(subject: &str, instance: bool, parts: &[Part]) -> (String, String,
             )
         })
         .collect();
+    if changes.is_empty() {
+        changes.push(ID_CHANGED.to_owned());
+    }
     let summary = if instance {
         subject.to_owned()
     } else {
@@ -814,16 +836,16 @@ fn is_pci_id(text: &str) -> bool {
 
 /// A share or limiter name written by the collector, as the window shows it, and the code behind it for the hover
 /// text: a state code (`LIMITED` → "Limited"), a resource code with its instance (`CPU_ALL` → "CPU (all cores)",
-/// `DISK nvme0` → "Disk nvme0"; a GPU's PCI id goes to the hover text only, `GPU 1002:7550` → "GPU"). Any other
-/// text is returned as it is, with no hover text. The caller escapes the text first. [`share_name_with`] names the
-/// device from the inventory.
+/// `DISK nvme0` → "Disk nvme0"; a GPU's PCI id and an adapter's GUID digits go to the hover text only, `GPU
+/// 1002:7550` → "GPU", `NET {90d4b67a...}` → "Network", BC-2999). Any other text is returned as it is, with no hover
+/// text. The caller escapes the text first. [`share_name_with`] names the device from the inventory.
 pub fn share_name(code: &str) -> (String, Option<String>) {
     share_name_with(code, &DeviceNames::default())
 }
 
 /// [`share_name`] with the device named from the inventory (LUI-07, LUI-30): `GPU 1002:7550` → "GPU AMD Radeon RX
-/// 9070", `DISK WDC WD80EAZZ-00BKLB0` → "Disk WDC WD80EAZZ-00BKLB0 (HDD)"; a device the inventory does not name
-/// keeps [`share_name`]'s text.
+/// 9070", `DISK WDC WD80EAZZ-00BKLB0` → "Disk WDC WD80EAZZ-00BKLB0 (HDD)", `NET {65616a6e...}` → "Network Wi-Fi"
+/// (item 302); a device the inventory does not name keeps [`share_name`]'s text.
 pub fn share_name_with(code: &str, devices: &DeviceNames) -> (String, Option<String>) {
     if let Some(s) = state_by_name(code) {
         return (state(s).to_owned(), Some(code.to_owned()));
@@ -834,7 +856,9 @@ pub fn share_name_with(code: &str, devices: &DeviceNames) -> (String, Option<Str
     };
     let name = match devices.of_share(kind, rest) {
         Some(device) => format!("{} {device}", resource(kind)),
-        None if rest.is_empty() || is_pci_id(rest) => resource(kind).to_owned(),
+        None if rest.is_empty() || is_pci_id(rest) || kind == ResourceKind::Net => {
+            resource(kind).to_owned()
+        }
         None => format!("{} {rest}", resource(kind)),
     };
     (name, Some(code.to_owned()))
@@ -1134,7 +1158,8 @@ pub fn label_hover(label: &LiveLabel) -> String {
     label_hover_with(label, &DeviceNames::default())
 }
 
-/// [`label_hover`] with the full name of the limiting device (its model) from the inventory.
+/// [`label_hover`] with the full name of the limiting device (its model) from the inventory. The device is never
+/// named by its entity key, which holds a drive's serial number (BC-2999).
 pub fn label_hover_with(label: &LiveLabel, devices: &DeviceNames) -> String {
     let mut lines = vec![format!(
         "State: {} ({})",
@@ -1146,12 +1171,11 @@ pub fn label_hover_with(label: &LiveLabel, devices: &DeviceNames) -> String {
     }
     if let Some((kind, entity)) = &label.dominant {
         lines.push(format!(
-            "Dominant resource: {} ({}, {})",
+            "Dominant resource: {} ({})",
             resource(*kind),
-            kind.name(),
-            entity.as_str()
+            kind.name()
         ));
-        if let Some(device) = devices.entity(entity.as_str()) {
+        if let Some(device) = devices.resource_device(*kind, entity.as_str()) {
             lines.push(format!("Device: {device}"));
         }
     }
@@ -1317,6 +1341,76 @@ mod tests {
         assert_eq!(share_name_with("LIMITED", &devices).0, "Limited");
     }
 
+    /// BC-2999 (item 302): a network code names its adapter by its alias, found by the first 8 hex digits of its
+    /// interface GUID that the collector writes (`NET {65616a6e...}`), an adapter the snapshot no longer lists by its
+    /// last-known alias; an adapter the inventory does not name, digits two adapters share and a malformed code read
+    /// "Network". The digits stay in the hover text's code only; they read "Network {65616a6e...}".
+    #[test]
+    fn network_codes_name_the_adapter_never_its_guid() {
+        let devices = DeviceNames::from_items([
+            ("net.0.entity", "net/{65616a6e-0000-0000-0000-000000000000}"),
+            ("net.0.alias", "Wi-Fi"),
+            ("net.1.entity", "net/{12345678-0000-0000-0000-000000000001}"),
+            ("net.1.alias", "Ethernet"),
+            ("net.2.entity", "net/{12345678-0000-0000-0000-000000000002}"),
+            ("net.2.alias", "Ethernet 2"),
+            (
+                "gone.net.0.entity",
+                "net/{0000000a-0000-0000-0000-000000000000}",
+            ),
+            ("gone.net.0.alias", "USB Ethernet"),
+        ]);
+        assert_eq!(
+            share_name_with("NET {65616a6e...}", &devices),
+            (
+                "Network Wi-Fi".to_owned(),
+                Some("NET {65616a6e...}".to_owned())
+            )
+        );
+        assert_eq!(
+            share_name_with("NET {65616A6E...}", &devices).0,
+            "Network Wi-Fi"
+        );
+        assert_eq!(
+            share_name_with("NET {0000000a...}", &devices).0,
+            "Network USB Ethernet"
+        );
+        for code in [
+            "NET {12345678...}",
+            "NET {ffffffff...}",
+            "NET {6561...}",
+            "NET {65616a6e}",
+            "NET",
+        ] {
+            assert_eq!(share_name_with(code, &devices).0, "Network", "{code}");
+        }
+        assert_eq!(share_name("NET {65616a6e...}").0, "Network");
+    }
+
+    /// BC-2999 (item 302): the live limiter line's hover text names the limiting resource by its code and its device,
+    /// never by its entity key; it read "Dominant resource: Disk (DISK, disk/<model>/<serial>)".
+    #[test]
+    fn the_limiter_hover_never_shows_an_entity_key() {
+        let mut limited = label(State::Limited);
+        let drive = perfy_model::identity::EntityKey::disk("CBM Flash Disk", "S3R1AL-T35T-0001")
+            .expect("key");
+        limited.dominant = Some((ResourceKind::Disk, drive));
+        let listed =
+            DeviceNames::from_items([("disk.0.model", "CBM Flash Disk"), ("disk.0.volumes", "F:")]);
+        for (devices, device) in [
+            (DeviceNames::default(), "Device: CBM Flash Disk"),
+            (listed, "Device: F: CBM Flash Disk"),
+        ] {
+            let hover = label_hover_with(&limited, &devices);
+            assert!(hover.contains("Dominant resource: Disk (DISK)"), "{hover}");
+            assert!(hover.contains(device), "{hover}");
+            for part in ["S3R1AL", "%20", "disk/"] {
+                assert!(!hover.contains(part), "{hover}");
+            }
+        }
+        assert!(!label_hover(&limited).contains("disk/"));
+    }
+
     /// H3-07 (BC-1055, BC-1091): the number of events a cap left out is read from the service's note, whatever the
     /// other lines say; a number that does not start a line, a note without a number and a hostile count are not
     /// read as one.
@@ -1467,9 +1561,11 @@ mod tests {
             e("net.0.alias: Wi-Fi 3 -> Wi-Fi"),
             "Network adapter 1 alias: Wi-Fi 3 -> Wi-Fi"
         );
+        // BC-2999 (item 302): an adapter's identifier is no name; it read "Network adapter 2 entity: net/{90d4b67a…} ->
+        // not recorded".
         assert_eq!(
             e("net.1.entity: net/{90d4b67a-7e60-48e3-81de-72c9b142a576} -> (absent)"),
-            "Network adapter 2 entity: net/{90d4b67a\u{2026}} -> not recorded"
+            "Network adapter 2: identifier changed"
         );
         assert_eq!(
             // Built at run time: no literal of the window names a milestone (BC-156).
@@ -1492,6 +1588,53 @@ mod tests {
             list.iter()
                 .map(|(at, k, t)| (Timestamp::from_micros(*at), *k, *t)),
         )
+    }
+
+    /// BC-2999 (item 302): the change rows of a network adapter leave the values of its identifier out, its alias
+    /// naming it, and a row of the identifier alone says that it changed; they read "Network adapter 3: alias Wi-Fi ->
+    /// Wi-Fi 4; entity net/{90d4b67a…} -> net/{6ac814cb…}". The row keeps the key, which Compare leaves out (LC-05).
+    #[test]
+    fn adapter_rows_never_show_an_interface_guid() {
+        let c = EventKind::Change;
+        let t = 1_000_000_000_000;
+        let list = rows(&[
+            (t, c, "net.2.alias: Wi-Fi -> Wi-Fi 4"),
+            (
+                t,
+                c,
+                "net.2.entity: net/{90d4b67a-7e60-48e3-81de-72c9b142a576} -> net/{6ac814cb-0000-0000-0000-000000000003}",
+            ),
+            (t, c, "net.4.alias: (absent) -> Ethernet"),
+            (
+                t,
+                c,
+                "net.4.entity: (absent) -> net/{00000000-0000-0000-0000-000000000004}",
+            ),
+            (
+                t,
+                c,
+                "net.5.entity: net/{00000000-0000-0000-0000-000000000005} -> net/{00000000-0000-0000-0000-000000000006}",
+            ),
+            (
+                t,
+                c,
+                "net.6.entity: net/{00000000-0000-0000-0000-000000000007} -> (absent)",
+            ),
+        ]);
+        let texts: Vec<&str> = list.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Network adapter 3: alias Wi-Fi -> Wi-Fi 4",
+                "Network adapter 5 added: Ethernet",
+                "Network adapter 6: identifier changed",
+                "Network adapter 7 removed"
+            ]
+        );
+        assert!(list[0].keys.iter().any(|k| k == "net.2.entity"));
+        for r in &list {
+            assert!(!r.text.contains('{') && !r.summary.contains('{'), "{r:?}");
+        }
     }
 
     /// LUI-09, LUI-46: the changes of one second are grouped by device or component, a device whose fields all

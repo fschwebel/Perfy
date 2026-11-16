@@ -982,15 +982,21 @@ pub fn lane_names(codes: &[String]) -> Vec<String> {
 }
 
 /// [`lane_names`] with the devices named from the inventory: a GPU lane reads the GPU's name, so two GPUs the
-/// inventory names need no PCI id.
+/// inventory names need no PCI id. Network lanes that would read the same are numbered, "Network adapter 2": the
+/// instance of their codes is the first digits of the adapter's GUID, no name (item 302, BC-2999).
 pub fn lane_names_with(codes: &[String], devices: &DeviceNames) -> Vec<String> {
     let names: Vec<String> = codes.iter().map(|c| lane_name_with(c, devices).0).collect();
     names
         .iter()
         .zip(codes)
-        .map(|(name, code)| {
+        .enumerate()
+        .map(|(i, (name, code))| {
             let twice = names.iter().filter(|n| *n == name).count() > 1;
             match code.split_once(' ') {
+                Some(("NET", _)) if twice => {
+                    let n = names.iter().take(i + 1).filter(|n| *n == name).count();
+                    format!("Network adapter {n}")
+                }
                 Some((_, instance)) if twice && !name.ends_with(instance) => {
                     format!("{name} {}", safe(instance))
                 }
@@ -4095,6 +4101,32 @@ mod tests {
         assert_eq!(
             lane_names_with(&codes(&["GPU 1002:7550", "GPU 10DE:2684"]), &devices),
             ["GPU AMD Radeon RX 9070", "GPU"]
+        );
+    }
+
+    /// BC-2999 (item 302): a network lane reads its adapter's alias; two the inventory does not name are numbered,
+    /// never told apart by the GUID digits of their codes ("Network {0000000a...}").
+    #[test]
+    fn network_lanes_read_the_alias_or_a_number() {
+        let codes = |c: &[&str]| c.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            lane_names(&codes(&[
+                "NET {0000000a...}",
+                "NET {0000000b...}",
+                "CPU_ALL"
+            ])),
+            ["Network adapter 1", "Network adapter 2", "CPU (all cores)"]
+        );
+        let devices = DeviceNames::from_items([
+            ("net.0.entity", "net/{0000000a-0000-0000-0000-000000000000}"),
+            ("net.0.alias", "Wi-Fi"),
+        ]);
+        assert_eq!(
+            lane_names_with(
+                &codes(&["NET {0000000a...}", "NET {0000000b...}"]),
+                &devices
+            ),
+            ["Network Wi-Fi", "Network"]
         );
     }
 

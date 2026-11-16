@@ -225,8 +225,8 @@ const KINDS: [&str; 9] = [
 ];
 
 /// The label series of the fixtures: the system series, the score and role of each kind, and those of `disks`
-/// more disks.
-fn label_series(disks: usize) -> Vec<(SeriesId, SeriesDesc)> {
+/// more disks and of the drives `drives`.
+fn label_series(disks: usize, drives: &[EntityKey]) -> Vec<(SeriesId, SeriesDesc)> {
     let mut out: Vec<(String, EntityKey)> = [
         "label.state",
         "label.workload",
@@ -247,6 +247,10 @@ fn label_series(disks: usize) -> Vec<(SeriesId, SeriesDesc)> {
         out.push(("label.score.disk".to_owned(), e.clone()));
         out.push(("label.role.disk".to_owned(), e));
     }
+    for e in drives {
+        out.push(("label.score.disk".to_owned(), e.clone()));
+        out.push(("label.role.disk".to_owned(), e.clone()));
+    }
     out.into_iter()
         .enumerate()
         .map(|(i, (m, e))| {
@@ -259,7 +263,7 @@ fn label_series(disks: usize) -> Vec<(SeriesId, SeriesDesc)> {
 }
 
 /// One stored second: the codes of state, workload and reason, the confidence, headroom and tags, and per kind its
-/// score and role (0 off, 1 on, 2 not counted, 3 limiter).
+/// score and role (0 off, 1 on, 2 not counted, 3 limiter); `entities` overrides them on one entity (a drive).
 #[derive(Clone, Default)]
 struct Stored {
     state: f32,
@@ -269,10 +273,19 @@ struct Stored {
     headroom: Option<f32>,
     tags: f32,
     resources: Vec<(&'static str, f32, f32)>,
+    entities: Vec<(EntityKey, f32, f32)>,
 }
 
 impl Stored {
-    fn value(&self, metric: &str) -> Option<f32> {
+    fn value(&self, metric: &str, entity: &EntityKey) -> Option<f32> {
+        if let Some((_, s, r)) = self.entities.iter().find(|(e, _, _)| e == entity) {
+            if metric.starts_with("label.score.") {
+                return Some(*s);
+            }
+            if metric.starts_with("label.role.") {
+                return Some(*r);
+            }
+        }
         match metric {
             "label.state" => Some(self.state),
             "label.workload" => self.workload,
@@ -316,6 +329,7 @@ fn gpu_second() -> Stored {
             ("disk", 0.02, 0.0),
             ("net", 0.01, 0.0),
         ],
+        entities: Vec::new(),
     }
 }
 
@@ -368,11 +382,13 @@ struct Labelled {
     minutes: std::collections::BTreeMap<i64, Stored>,
     /// More disks in the catalogue, for a record of more than 64 series.
     disks: usize,
+    /// Drives of their own keys in the catalogue (item 302).
+    drives: Vec<EntityKey>,
 }
 
 impl Labelled {
     fn label_desc(&self, id: SeriesId) -> Option<SeriesDesc> {
-        label_series(self.disks)
+        label_series(self.disks, &self.drives)
             .into_iter()
             .find(|(i, _)| *i == id)
             .map(|(_, d)| d)
@@ -399,6 +415,7 @@ impl Labelled {
                 records: std::collections::BTreeMap::new(),
                 minutes: std::collections::BTreeMap::new(),
                 disks: 0,
+                drives: Vec::new(),
             },
             asked,
         )
@@ -461,7 +478,7 @@ impl DataSource for Labelled {
             return Ok(CatalogReply::Unchanged { epoch });
         }
         series.extend(
-            label_series(self.disks)
+            label_series(self.disks, &self.drives)
                 .into_iter()
                 .map(|(id, desc)| perfy_wire::ui::CatalogEntry { id, desc }),
         );
@@ -490,14 +507,16 @@ impl DataSource for Labelled {
                 .ids
                 .iter()
                 .map(|id| {
-                    let metric = self
-                        .label_desc(*id)
-                        .map(|d| d.key.metric.as_str().to_owned());
+                    let desc = self.label_desc(*id);
                     let columns = (0..px)
                         .filter_map(|c| {
                             let mid = q.from.micros() + span * (2 * c + 1) / (2 * px);
                             let second = mid.div_euclid(1_000_000) * 1_000_000;
-                            let v = self.records.get(&second)?.value(metric.as_deref()?)?;
+                            let d = desc.as_ref()?;
+                            let v = self
+                                .records
+                                .get(&second)?
+                                .value(d.key.metric.as_str(), &d.key.entity)?;
                             let mut col = column(v);
                             col.index = u16::try_from(c).ok()?;
                             Some(col)
@@ -532,7 +551,7 @@ impl DataSource for Labelled {
                 let desc = self.label_desc(*id);
                 let v = stored
                     .zip(desc)
-                    .and_then(|(s, d)| s.value(d.key.metric.as_str()));
+                    .and_then(|(s, d)| s.value(d.key.metric.as_str(), &d.key.entity));
                 perfy_wire::ui::SeriesEnvelope {
                     id: *id,
                     columns: v.map(column).into_iter().collect(),
@@ -561,7 +580,7 @@ impl DataSource for Labelled {
             .map(|id| {
                 stored
                     .zip(self.label_desc(*id))
-                    .and_then(|(s, d)| s.value(d.key.metric.as_str()))
+                    .and_then(|(s, d)| s.value(d.key.metric.as_str(), &d.key.entity))
             })
             .collect();
         let data = SeriesData {
@@ -3404,6 +3423,182 @@ fn resources_without_a_score_are_not_listed_in_both_themes() {
             value_of(&h, "Explain not saturated"),
             "Commit charge, Memory bandwidth, Disk, Network"
         );
+    }
+}
+
+/// Item 302 (BC-2999): a drive the inventory lists on E:, its key with its escaped model and a serial number
+/// (synthetic).
+fn listed_drive() -> EntityKey {
+    EntityKey::disk("ST8000DM004-2CX188", "S3R1AL-T35T-0001").expect("key")
+}
+
+/// Item 302 (BC-2999): a USB drive unplugged since, its key with its escaped model and a serial number (synthetic).
+fn unplugged_drive() -> EntityKey {
+    EntityKey::disk("CBM Flash Disk", "S3R1AL-T35T-0002").expect("key")
+}
+
+/// The inventory of the drive fixtures: the discrete GPU of `gpu_inventory`, the fixtures' own disk on D: and the
+/// listed drive on E:; not the unplugged drive.
+fn drives_inventory() -> InventorySnapshot {
+    let mut inventory = gpu_inventory();
+    for (k, v) in [
+        ("disk.count", "2"),
+        ("disk.0.model", "WDC WD80EAZZ-00BKLB0"),
+        ("disk.0.class", "hdd"),
+        ("disk.0.volumes", "D:"),
+        ("disk.1.model", "ST8000DM004-2CX188"),
+        ("disk.1.class", "hdd"),
+        ("disk.1.volumes", "E:"),
+    ] {
+        inventory.items.push(perfy_wire::ui::InventoryItem {
+            key: perfy_wire::ui::InventoryKey::new(k).expect("key"),
+            value: v.to_owned(),
+        });
+    }
+    inventory
+}
+
+/// `gpu_source` with the two drives in the catalogue: every second the listed drive at 0.55 and the unplugged one at
+/// 0.2, both off; at 150 s the unplugged drive limits (it was connected then) and the GPU is on.
+fn drives_source(look: Look) -> Harness<'static, App> {
+    let mut reply = seconds();
+    reply.runs[2].limiter = Some(name("GPU 1002:7550"));
+    reply.runs[2].workload = Some(2);
+    let (mut source, _) = Labelled::new(reply);
+    source.inner = trace_source().with_inventory(drives_inventory());
+    source.drives = vec![listed_drive(), unplugged_drive()];
+    for s in 64..180 {
+        let mut second = gpu_second();
+        second.entities = vec![(listed_drive(), 0.55, 0.0), (unplugged_drive(), 0.2, 0.0)];
+        if s == 150 {
+            second.entities[1] = (unplugged_drive(), 0.99, 3.0);
+            if let Some(gpu) = second.resources.iter_mut().find(|r| r.0 == "gpu") {
+                gpu.2 = 1.0;
+            }
+        }
+        source.records.insert(t(s).micros(), second);
+    }
+    timeline_harness(source, look)
+}
+
+/// Every label and value of the window as AccessKit reads it.
+fn window_texts(h: &Harness<'static, App>) -> Vec<String> {
+    let mut texts = Vec::new();
+    all_texts(&h.root().accesskit_node(), &mut texts);
+    texts
+}
+
+/// No text holds a drive's entity key or a part of one: its escaped model, its serial number, the key's prefix.
+fn assert_no_drive_key(texts: &[String]) {
+    assert!(texts.len() > 20, "the tree is read");
+    for text in texts {
+        for part in ["%20", "S3R1AL", "disk/"] {
+            assert!(!text.contains(part), "{part} in {text}");
+        }
+    }
+}
+
+/// Item 302 (BC-2999, BC-2952): the Explain panel names a drive as the Limited-by lane does, by its letters and
+/// medium in its row ("Disk E: (HDD)") and by its letters, model and medium on hover, never by its entity key, which
+/// holds the escaped model and the serial number (the list read "Disk CBM%20Flash%20Disk/<serial>" on the
+/// development PC); a drive the inventory no longer lists is in no row and no list, unless it limited the second
+/// explained, where the verdict and its row name it by its model. In both themes.
+#[test]
+fn explain_names_drives_by_their_device_and_leaves_out_unplugged_ones_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = drives_source(look);
+        explain_at(&mut h, 100);
+        // The fold opened whatever its count, so that its list is read too.
+        h.get_by_label_contains(perfy::ui::pages::timeline::scores::NOT_SATURATED)
+            .click();
+        h.run();
+        let texts = window_texts(&h);
+        assert_no_drive_key(&texts);
+        assert!(
+            texts.iter().all(|t| !t.contains("CBM")),
+            "the unplugged drive is not listed"
+        );
+        assert_eq!(
+            score_rows(&h),
+            [
+                "GPU",
+                "VRAM",
+                "Disk E: (HDD)",
+                "CPU (single thread)",
+                "CPU (all cores)",
+                "Memory"
+            ]
+        );
+        assert_eq!(fold_open(&h, 4), Some(true));
+        assert_eq!(
+            value_of(&h, "Explain not saturated"),
+            "Commit charge, Memory bandwidth, Disk D: (HDD), Network"
+        );
+        h.get_by_label("Explain score Disk E: (HDD)").hover();
+        h.run_steps(60);
+        assert!(
+            h.query_all_by_label_contains("Disk E: ST8000DM004-2CX188 (HDD): ")
+                .next()
+                .is_some(),
+            "the full name on hover"
+        );
+        assert_no_drive_key(&window_texts(&h));
+        explain_at(&mut h, 150);
+        assert_eq!(
+            value_of(&h, "Explain verdict"),
+            "Limited by: Disk CBM Flash Disk, high confidence (91\u{a0}%)"
+        );
+        assert_eq!(score_rows(&h)[0], "Disk CBM Flash Disk");
+        assert_eq!(
+            value_of(&h, "Explain score Disk CBM Flash Disk"),
+            format!("{}, limiter", profile(look).number(0.99, 2))
+        );
+        assert_no_drive_key(&window_texts(&h));
+    }
+}
+
+/// Item 302 (BC-2999, BC-2952): with Details on, a drive's score lane reads as its row ("Disk E: (HDD) score"), its
+/// letters, model and medium in the lane's hover text, never its entity key; the drive unplugged since has no lane
+/// although it has scores in the range. In both themes.
+#[test]
+fn score_lanes_name_drives_by_their_device_and_leave_out_unplugged_ones_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = drives_source(look);
+        show_details(&mut h);
+        h.run_steps(3);
+        let names = all_lane_names(&h);
+        // The score lanes follow the resource lanes, the last of which is the network's.
+        let drives: Vec<&String> = names
+            .iter()
+            .skip_while(|n| *n != "Network")
+            .skip(1)
+            .take_while(|n| *n != "Events")
+            .filter(|n| n.starts_with("Disk"))
+            .collect();
+        assert_eq!(drives.len(), 1, "one drive lane: {names:?}");
+        // Its name, cut with an ellipsis where the name column ends.
+        assert!(
+            drives[0].starts_with("Disk E:")
+                && "Disk E: (HDD) score".starts_with(drives[0].trim_end_matches('\u{2026}')),
+            "{names:?}"
+        );
+        assert_no_drive_key(&window_texts(&h));
+        let plot = h.get_by_label("Bottlenecks lanes").rect();
+        h.query_all_by_role(egui::accesskit::Role::Label)
+            .find(|n| {
+                n.rect().right() <= plot.left() + 0.5
+                    && n.value().is_some_and(|v| v.starts_with("Disk E:"))
+            })
+            .expect("the drive's lane name")
+            .hover();
+        h.run_steps(60);
+        assert!(
+            h.query_all_by_label_contains("Disk E: ST8000DM004-2CX188 (HDD): saturation score")
+                .next()
+                .is_some(),
+            "the full name on hover"
+        );
+        assert_no_drive_key(&window_texts(&h));
     }
 }
 

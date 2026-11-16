@@ -118,6 +118,90 @@ fn lanes_draw_finite_scores_in_catalogue_order() {
     );
 }
 
+/// BC-2999, BC-2952 (item 302): a lane names its drive as the Saturation rows do, by its letters and medium with its
+/// full name on hover, or by its model without an inventory; never by its entity key (escaped model, serial number).
+/// A drive the inventory no longer lists has no lane, whatever its scores.
+#[test]
+fn lanes_name_drives_by_their_device_and_skip_drives_no_longer_connected() {
+    let key = Key {
+        from: t(0),
+        to: t(4),
+        px: 4,
+    };
+    let drive = |model: &str| EntityKey::disk(model, "S3R1AL-T35T-0001").expect("key");
+    let series: BTreeMap<SeriesId, SeriesInfo> = [
+        drive("ST8000DM004-2CX188"),
+        drive("CBM Flash Disk"),
+        drive("WD_BLACK SN850X 4000GB"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, e)| {
+        let id = SeriesId(u32::try_from(i).expect("few") + 1);
+        let desc =
+            perfy_model::metrics::desc("label.score.disk", e, "analytics").expect("a series");
+        (
+            id,
+            SeriesInfo {
+                id,
+                desc,
+                domain: crate::ui::model::Domain::Disk,
+                metric_label: String::new(),
+                entity_label: String::new(),
+            },
+        )
+    })
+    .collect();
+    let columns = vec![
+        (SeriesId(1), vec![col(0, 0.8)]),
+        (SeriesId(2), vec![col(0, 0.9)]),
+        (SeriesId(3), vec![col(1, 0.3)]),
+    ];
+    let devices = DeviceNames::from_items([
+        ("disk.0.model", "ST8000DM004-2CX188"),
+        ("disk.0.class", "hdd"),
+        ("disk.0.volumes", "D:"),
+        ("disk.1.model", "WD_BLACK SN850X 4000GB"),
+        ("disk.1.class", "nvme"),
+        ("disk.1.volumes", "C:"),
+    ]);
+    let made = lanes(&(key, columns.clone()), &series, &devices, true);
+    let names: Vec<&str> = made.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["Disk D: (HDD) score", "Disk C: (NVMe) score"]);
+    assert_eq!(
+        made[0].lane.hover.as_deref(),
+        Some(
+            "Disk D: ST8000DM004-2CX188 (HDD): saturation score, 0 to 1 (not a utilisation), the highest of each \
+             column; darker is higher"
+        )
+    );
+    let p = FormatProfile::en_us();
+    assert_eq!(
+        made[0]
+            .value_at(t(0).micros() + 500_000, &p, false)
+            .as_deref(),
+        Some("Disk D: (HDD) score: 0.80")
+    );
+    let unlisted = lanes(&(key, columns), &series, &DeviceNames::default(), true);
+    let names: Vec<&str> = unlisted.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "Disk CBM Flash Disk score",
+            "Disk ST8000DM004-2CX188 score",
+            "Disk WD_BLACK SN850X 4000GB score"
+        ]
+    );
+    for l in made.iter().chain(&unlisted) {
+        for text in [Some(&l.name), l.lane.hover.as_ref()].into_iter().flatten() {
+            assert!(
+                !text.contains("%20") && !text.contains("S3R1AL") && !text.contains("disk/"),
+                "{text}"
+            );
+        }
+    }
+}
+
 /// The answer is complete once every part has arrived; an answer to an older request is not taken; an error is kept.
 #[test]
 fn the_lanes_take_their_parts_and_ignore_others() {
