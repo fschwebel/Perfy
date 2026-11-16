@@ -337,6 +337,131 @@ fn the_first_view_states_the_limiter_shares_in_words() {
     }
 }
 
+/// Two saturation scores over the last 100 s of the committed trace: CPU (all cores) at 0.62 and memory at 0.25.
+fn scores_trace() -> Trace {
+    use perfy_model::metrics::{desc, rows};
+    use perfy_replay::scenario::{ScenarioBuilder, Signal};
+    let end = trace().frames.last().expect("frames").tick;
+    let start =
+        perfy_model::time::Timestamp::from_micros((end.micros() / 1_000_000 - 100) * 1_000_000);
+    let group = perfy_model::frame::GroupId(7);
+    let mut b =
+        ScenarioBuilder::new("ui_scores", "two saturation scores", start, 100).expect("scenario");
+    b.group(group, 1_000_000).expect("group");
+    for (metric, entity, value) in [
+        ("label.score.cpu_all", EntityKey::cpu_package(0), 0.62),
+        ("label.score.mem", EntityKey::memory(), 0.25),
+    ] {
+        let source = rows(metric).next().expect("catalogued").source;
+        b.series(
+            group,
+            desc(metric, entity, source).expect("catalogued"),
+            Signal::constant(value),
+        )
+        .expect("series");
+    }
+    b.build().expect("trace")
+}
+
+/// The texts painted left of chart `index`'s plot, at most 12 points from it and beside it: its value marks.
+fn left_axis_texts(h: &Harness<'static, App>, index: usize) -> Vec<String> {
+    let frame = *egui_plot::PlotMemory::load(&h.ctx, perfy::ui::pages::history::plot_id(index))
+        .expect("plot memory")
+        .transform()
+        .frame();
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) => {
+                let r = t.visual_bounding_rect();
+                let beside = r.right() <= frame.left() + 0.5
+                    && r.right() >= frame.left() - 12.0
+                    && frame.y_range().expand(12.0).contains(r.center().y);
+                beside.then(|| t.galley.text().to_owned())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The picker's check boxes of the series that `words` finds.
+fn picker_boxes(h: &mut Harness<'static, App>, words: &str) -> Vec<String> {
+    h.get_by_label("Add series").click();
+    h.run();
+    h.run();
+    let role = egui::accesskit::Role::TextInput;
+    h.get_by_role_and_label(role, "Search:").click();
+    h.run();
+    h.get_by_role_and_label(role, "Search:").type_text(words);
+    h.run();
+    h.query_all_by_role(egui::accesskit::Role::CheckBox)
+        .filter_map(|n| n.accesskit_node().label())
+        .collect()
+}
+
+/// D3 (BC-2961): Measurements shows the saturation scores on the 0 to 1 scale of Bottlenecks (Explain's "Saturation"
+/// rows, the score lanes), two decimals and no percent sign: the legend's values, the value axis (bounds 0 to 1, marks
+/// without a unit), the cursor row of the collapsed chart and the picker's unit; in both themes. Before, they read
+/// "62,0 %" on a 0-100 % axis.
+#[test]
+fn the_saturation_scores_read_from_0_to_1_without_a_percent_sign_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(TraceSource::new(scores_trace()), look);
+        open(&mut h, "Measurements");
+        tall(&mut h);
+        pick(&mut h, "What limited my machine?");
+        h.run();
+        let p = profile(look);
+        let score = |v: f64| p.number(v, 2);
+        let cell = |h: &Harness<'static, App>, name: &str| {
+            let label = h
+                .query_all_by_label_contains(name)
+                .filter_map(|n| n.accesskit_node().label())
+                .find(|l| l.starts_with("Measurements ") && l.ends_with(name))
+                .unwrap_or_else(|| panic!("no legend cell {name}"));
+            value_of(h, &label)
+        };
+        assert_eq!(cell(&h, "CPU (all cores) score max"), score(0.62));
+        assert_eq!(cell(&h, "Memory score min"), score(0.25));
+        // The value axis: 0 to 1, its marks numbers from 0 to 1 without a unit.
+        let t = egui_plot::PlotMemory::load(&h.ctx, perfy::ui::pages::history::plot_id(0))
+            .expect("plot memory")
+            .transform();
+        assert_eq!((t.bounds().min()[1], t.bounds().max()[1]), (0.0, 1.0));
+        let marks = left_axis_texts(&h, 0);
+        assert!(marks.len() >= 2, "{marks:?}");
+        for m in &marks {
+            let v: f64 = m
+                .replace(',', ".")
+                .parse()
+                .unwrap_or_else(|_| panic!("{m:?} is not a plain number"));
+            assert!((0.0..=1.0).contains(&v), "{m}");
+        }
+        // The collapsed chart's cursor row.
+        h.get_by_label("Chart 1 menu").click();
+        h.run();
+        h.get_by_label("Collapse chart 1").click();
+        h.run();
+        h.run();
+        let row = value_of(&h, "Measurements Saturation scores: cursor row");
+        assert!(
+            row.contains(&format!("CPU (all cores) score {}", score(0.62))) && !row.contains('%'),
+            "{row}"
+        );
+        // The picker names a score's scale instead of a unit.
+        let boxes: Vec<String> = picker_boxes(&mut h, "score")
+            .into_iter()
+            .filter(|b| b.contains(" score"))
+            .collect();
+        assert_eq!(boxes.len(), 2, "{boxes:?}");
+        assert!(
+            boxes.iter().all(|b| b.ends_with("score (0 to 1)")),
+            "{boxes:?}"
+        );
+    }
+}
+
 /// H2-18, failure isolation: a service without a timeline gives a notice, not an error, and the charts stay.
 #[test]
 fn the_limiter_shares_say_when_they_are_not_available() {

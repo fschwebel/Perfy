@@ -164,10 +164,13 @@ pub fn matches(query: &str, haystack: &str) -> bool {
     })
 }
 
-/// The display unit of a series for the picker (`°C`, `W`, `GiB`, ...); empty for counts and states.
+/// The display unit of a series for the picker (`°C`, `W`, `GiB`, ...); a saturation score's scale, "0 to 1"; empty
+/// for counts and states.
 pub fn unit_hint(info: &SeriesInfo) -> &'static str {
     use perfy_model::units::Unit;
     match info.desc.unit {
+        // D3: a score has no unit; its scale, as Bottlenecks words it, tells it from a utilisation.
+        Unit::Ratio if crate::ui::format::is_score(info.metric()) => "0 to 1",
         // Memory switches between MiB and GiB with the value; network rates between kbit/s and Gbit/s.
         Unit::Byte => "MiB, GiB",
         Unit::BytePerSecond if info.metric().starts_with("net.") => "bit/s",

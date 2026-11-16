@@ -265,10 +265,12 @@ pub(super) fn header(
     action
 }
 
-/// The unit of a series as a refusal names it ("W", "°C", "count").
+/// The unit of a series as a refusal names it ("W", "°C", "count", "score").
 fn unit_text(info: &SeriesInfo) -> String {
     let symbol = crate::ui::format::display_scale(info.desc.unit, info.metric(), 0.0).symbol;
-    if symbol.is_empty() {
+    if crate::ui::format::is_score(info.metric()) {
+        "score".to_owned()
+    } else if symbol.is_empty() {
         "count".to_owned()
     } else {
         symbol.to_owned()
@@ -479,6 +481,36 @@ mod tests {
             chart.iter().copied().collect::<Vec<_>>(),
             [SeriesId(1), SeriesId(2)]
         );
+    }
+
+    /// UIR-D14, D3: a third unit refused is named by the unit its marks show; a saturation score, whose marks have no
+    /// unit, is named "score", not "count".
+    #[test]
+    fn a_refused_score_is_named_a_score() {
+        use perfy_model::identity::EntityKey;
+        let mut model = Model::default();
+        for (id, metric) in [(1, "cpu.ppt"), (2, "cpu.tctl"), (3, "label.score.cpu_all")] {
+            let source = perfy_model::metrics::rows(metric)
+                .next()
+                .expect("catalogued")
+                .source;
+            let info = SeriesInfo {
+                id: SeriesId(id),
+                desc: perfy_model::metrics::desc(metric, EntityKey::cpu_package(0), source)
+                    .expect("catalogued"),
+                domain: crate::ui::model::Domain::Cpu,
+                metric_label: metric.to_owned(),
+                entity_label: "CPU package 0".to_owned(),
+            };
+            model.series.insert(SeriesId(id), info);
+        }
+        let why = unit_refusal(&model, "Power", &[SeriesId(1), SeriesId(2), SeriesId(3)])
+            .expect("a third unit");
+        assert!(
+            why.starts_with("A chart takes at most two units: Power has W and °C"),
+            "{why}"
+        );
+        assert!(why.ends_with("(score)"), "{why}");
     }
 
     #[test]

@@ -449,7 +449,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   Graphics" (the name as Now heads a GPU), else "Not connected: AMD GPU 1002:13C0". Limiter names of an earlier time
   (Timeline, Advice, Compare, reports) and the Explain trace name a gone GPU by its last-known name too.
 - Views (D10, DEC-134, `pages/history/views.rs`): a "View" row above the charts with Overview (the default charts) and six
-  views, each named by the question it answers: What limited my machine? (the saturation scores), Is it running hot?
+  views, each named by the question it answers: What limited my machine? (the saturation scores, from 0 to 1 as on
+  Bottlenecks, D3: values with two decimals and no percent sign, the axis from 0 to 1), Is it running hot?
   (every temperature), Is the cooling keeping up? (coolant, pump and fans; heat load), Is the CPU held back by its
   limits? (PPT, TDC and EDC with their limits; clock and load), Is memory running out? (memory, commit and its limit,
   hard page-ins; standby and compressed) and Do my games run smoothly? (frame rate and 99th percentile; frame build
@@ -530,9 +531,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   small chart per core instead (4 per row, 60 points high, 0-100 %, both SMT siblings, linked time axis and cursor;
   nodes "Measurements <title> core <n> chart"); the legend table stays.
 - Two units (UIR-30, UIR-D14): a chart takes at most two units; the second unit's series are dashed and mapped onto
-  the left axis, both axes take 4 intervals of a 1-2-2.5-5 step (temperatures on multiples of 5 °C, ratios 0-100 %)
-  so they share their grid lines, and the right axis reads the marks in the second unit. A third unit is refused with
-  a message naming the chart's units.
+  the left axis, both axes take 4 intervals of a 1-2-2.5-5 step (temperatures on multiples of 5 °C, ratios 0-100 %,
+  saturation scores 0-1) so they share their grid lines, and the right axis reads the marks in the second unit. A
+  saturation score is a unit of its own beside the ratios read in percent (D3), keyed "score". A third unit is refused
+  with a message naming the chart's units.
 - Axis keys (UIR-30, item 275): a chart with two units has a strip one and a half text lines high above its plot,
   with a key over each value axis on its first line (the half line under it keeps the keys apart from the top mark's
   label, centred on the plot's top edge): the unit as its marks write it (the display unit of the format profile:
@@ -553,7 +555,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   "Off", the effective power mode by Windows' name, "Battery saver" to "Mixed reality"; no Now card, LAP-D2) with a
   search field (words in any order in section, caption, unit, source and metric; a word also finds its synonyms
   as whole words, "processor" the CPU, "storage" the disks, 285), the series by
-  section and entity as check boxes named "<caption> (<unit>)", one row with "aggregate" and "all N" for a metric on
+  section and entity as check boxes named "<caption> (<unit>)" (a saturation score "(0 to 1)", D3), one row with
+  "aggregate" and "all N" for a metric on
   4 or more logical processors or cores, series without data in the page range greyed (", no data in range", from
   one-column queries of 64 series each), a target ("New chart" or "Add to <title> (chart n)") and "Add n series".
 - A chart none of whose series has a sample in the range counts one "no data" gap over the whole range and draws a
@@ -1624,6 +1627,7 @@ proposals, 2026-11-05); the shared components that read them are in `ui::kit`. T
 | Quantity | Display unit | Stored resolution |
 |---|---|---|
 | Utilisation | % | 0.1 % |
+| Saturation score (`label.score.*`) | none: 0 to 1 with 2 decimals, as Bottlenecks writes it (D3, `format::is_score`) | 0.001 |
 | Temperature | °C | 0.1 °C |
 | Power | W | 0.1 W |
 | Current | A | 0.1 A |

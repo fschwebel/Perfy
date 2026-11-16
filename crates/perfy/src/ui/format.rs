@@ -544,6 +544,12 @@ pub fn shown_scale(unit: Unit, metric: &str, typical: f64) -> DisplayScale {
     display_scale(unit, metric, typical)
 }
 
+/// Whether `metric` is one of the classifier's saturation scores (`label.score.*`): a score from 0 to 1, not a
+/// utilisation, which the window writes as Bottlenecks does (D3).
+pub fn is_score(metric: &str) -> bool {
+    metric.starts_with("label.score.")
+}
+
 /// The display scale for values of magnitude around `typical` (stored units). Memory switches between MiB and GiB,
 /// network rates between bit/s, kbit/s, Mbit/s and Gbit/s. Its decimals suit axis ticks; a value written as text
 /// goes through [`scale_value`], which also caps them at the metric's resolution.
@@ -554,6 +560,9 @@ pub fn display_scale(unit: Unit, metric: &str, typical: f64) -> DisplayScale {
         symbol,
     };
     match unit {
+        // D3 (BC-2961): a saturation score reads from 0 to 1 with two decimals and no unit, as Bottlenecks' Explain
+        // panel and score lanes write it; in percent it read as a utilisation.
+        Unit::Ratio if is_score(metric) => ds(1.0, 2, ""),
         // A duty is set in whole percent steps (or 1/255): "Duty 100 %", not "100.0 %" (LUI-27).
         Unit::Ratio if metric.ends_with(".duty") => ds(100.0, 0, "%"),
         Unit::Ratio => ds(100.0, 1, "%"),
@@ -1015,6 +1024,39 @@ mod tests {
             "100\u{a0}%"
         );
         assert_eq!(p.quantity(Unit::Ratio, "cpu.busy", 0.996), "99.6\u{a0}%");
+    }
+
+    /// D3 (BC-2961): a saturation score reads from 0 to 1 with two decimals and no percent sign, as Bottlenecks writes
+    /// it; the other ratios that are not utilisations (confidence, frame headroom) stay in percent, as Bottlenecks
+    /// writes them too.
+    #[test]
+    fn saturation_scores_read_from_0_to_1_and_other_ratios_in_percent() {
+        let p = FormatProfile::en_us();
+        assert_eq!(p.quantity(Unit::Ratio, "label.score.gpu", 0.62), "0.62");
+        assert_eq!(p.quantity(Unit::Ratio, "label.score.cpu_all", 1.0), "1.00");
+        assert_eq!(p.quantity(Unit::Ratio, "label.score.mem", 0.0004), "0.00");
+        let comma = FormatProfile::with_style(NumberStyle::Comma, TimeZone::utc());
+        assert_eq!(
+            comma.quantity(Unit::Ratio, "label.score.disk", 0.25),
+            "0,25"
+        );
+        assert_eq!(
+            display_scale(Unit::Ratio, "label.score.net", 0.5),
+            DisplayScale {
+                factor: 1.0,
+                decimals: 2,
+                symbol: ""
+            }
+        );
+        assert_eq!(
+            p.quantity(Unit::Ratio, "label.confidence", 0.86),
+            "86.0\u{a0}%"
+        );
+        assert_eq!(
+            p.quantity(Unit::Ratio, "label.headroom", 0.45),
+            "45.0\u{a0}%"
+        );
+        assert!(is_score("label.score.vram") && !is_score("label.scores") && !is_score("cpu.busy"));
     }
 
     /// UIR-24 (UIR-D6): clocks in GHz with 2 decimals; MHz without decimals where the per-core table asks.

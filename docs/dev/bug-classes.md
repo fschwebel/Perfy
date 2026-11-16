@@ -11618,3 +11618,31 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     Now's tile charts (`tile::chart_runs`: a fill per run, a run ends at a hole of 2.5 usual sample gaps), the
     Bottlenecks lanes (a segment per run, joined only when runs touch; the score lanes skip a column without a
     value), Compare and Sessions (no plots).
+
+### BC-2961 A quantity shown on different scales on two pages
+
+- **Class**: one quantity is written on one page in its own scale and on another through a generic rule of its
+  stored unit (a 0-1 score through the percent rule of every ratio), so the two pages give the same value in two
+  forms and one of them reads as another quantity (a score as a utilisation).
+- **Seen in**: 2026-11-16, Measurements review D3
+  ([measurements-bottlenecks-options-2026-11-16.md](../design/review-notes/measurements-bottlenecks-options-2026-11-16.md)):
+  Measurements drew the saturation scores (`label.score.*`, stored as ratios) on a 0-100 % axis with "62,0 %"
+  values, while its own note, Bottlenecks' Explain panel (item 282) and the score lanes (item 283) give a score from
+  0 to 1.
+- **Search**: the metrics of a stored unit whose generic display rule does not fit them (`rg -n "Unit::Ratio"
+  crates/perfy-model/src/metrics.rs`: the ratios that are not utilisations), and for each: how every page writes it
+  (`rg -n "<metric>|quantity\(|display_scale\(" crates/perfy/src/ui`), with the lessons and the glossary.
+- **Prevention**: a quantity with a scale of its own has its rule in `format::display_scale` (`format::is_score`), so
+  that every page that writes it through `FormatProfile::quantity` agrees; its chart axis is a unit of its own
+  (`chart::Reading::Score`) with bounds from its full scale (`chart::y_bounds`, `axis::shared_axis`).
+- **Regression test**: `perfy` `ui::format::tests::saturation_scores_read_from_0_to_1_and_other_ratios_in_percent`,
+  `ui::pages::history::chart::tests::saturation_scores_are_bounded_from_0_to_1_on_an_axis_of_their_own`,
+  `ui::pages::history::compose::tests::a_refused_score_is_named_a_score`; `ui_history_views`
+  `the_saturation_scores_read_from_0_to_1_without_a_percent_sign_in_both_themes` (failed before the fix: "62,0 %").
+- **Instances**:
+  - 2026-11-16 (item 291): the saturation scores on Measurements: legend values, "At cursor", the collapsed cursor
+    row, the value axis and its bounds, a two-unit chart's axis key, the picker's unit and a refusal's unit (fixed).
+  - Checked, the same scale on every page: `label.confidence` (percent on Bottlenecks and Measurements),
+    `label.headroom` (percent in Explain and Measurements), `frame.capture.cpu` (percent on Now and Measurements),
+    the disk wear and spare, `cpu.performance`, the duties, the battery charge, the disk fill and the page file
+    usage (all through `display_scale`); the lessons and analytics.md give the scores from 0 to 1.

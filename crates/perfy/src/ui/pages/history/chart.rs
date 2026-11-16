@@ -117,13 +117,29 @@ pub(super) fn limit_style(visuals: &egui::Visuals) -> Style {
     }
 }
 
-/// The unit of a series as a chart's axis shows it: the stored unit, with network rates (bit/s) apart from storage
-/// rates (MB/s).
-pub(super) type UnitKey = (Unit, bool);
+/// How an axis reads a stored unit: as most series of the unit, network rates in bits (bit/s, apart from storage
+/// rates in MB/s), or saturation scores from 0 to 1 (apart from the ratios read in percent, D3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reading {
+    Plain,
+    Network,
+    Score,
+}
+
+/// The unit of a series as a chart's axis shows it: the stored unit and how it is read.
+pub(super) type UnitKey = (Unit, Reading);
 
 /// The axis unit of a series.
 pub(super) fn unit_key(info: &SeriesInfo) -> UnitKey {
-    (info.desc.unit, info.metric().starts_with("net."))
+    let metric = info.metric();
+    let reading = if metric.starts_with("net.") {
+        Reading::Network
+    } else if crate::ui::format::is_score(metric) {
+        Reading::Score
+    } else {
+        Reading::Plain
+    };
+    (info.desc.unit, reading)
 }
 
 /// The distinct axis units of a chart's series, in chart order: at most two (UIR-D14).
@@ -348,8 +364,8 @@ pub(super) fn chart_axes(
     let (lo1, hi1) = value_range(&first, data, scale.factor);
     let (lo2, hi2) = value_range(&second, data, right_scale.factor);
     let dual = DualAxis {
-        left: shared_axis(left_unit.desc.unit, lo1, hi1),
-        right: shared_axis(right_unit.desc.unit, lo2, hi2),
+        left: shared_axis(left_unit.desc.unit, scale.factor, lo1, hi1),
+        right: shared_axis(right_unit.desc.unit, right_scale.factor, lo2, hi2),
         right_scale,
     };
     (scale, Some(dual))
@@ -598,14 +614,21 @@ pub(super) fn emphasised(
 }
 
 /// The fixed value bounds of a chart of `unit` whose drawn values span `min` to `max`, or `None` when the plot
-/// fits its data: temperatures bounded out to multiples of 5 °C (UIR-16); ratios fixed at 0-100 %, above 100 %
-/// only when a value exceeds it (UIR-15, in display units).
-pub(super) fn y_bounds(unit: Unit, min: f64, max: f64) -> Option<(f64, f64)> {
+/// fits its data: temperatures bounded out to multiples of 5 °C (UIR-16); ratios fixed from 0 to `full`, the display
+/// value of a stored 1 (100 %, or 1 for a saturation score, D3), above it only when a value exceeds it, on a tenth
+/// of it (UIR-15, in display units).
+pub(super) fn y_bounds(unit: Unit, full: f64, min: f64, max: f64) -> Option<(f64, f64)> {
     if unit == Unit::Ratio {
-        let top = if max.is_finite() && max > 100.0 {
-            (max / 10.0).ceil() * 10.0
+        let full = if full.is_finite() && full > 0.0 {
+            full
         } else {
             100.0
+        };
+        let tenth = full / 10.0;
+        let top = if max.is_finite() && max > full {
+            (max / tenth).ceil() * tenth
+        } else {
+            full
         };
         return Some((0.0, top));
     }
@@ -712,8 +735,9 @@ pub(super) fn draw_chart(ui: &mut egui::Ui, view: &ChartView<'_>) -> ChartOutput
             .1
     });
     let (out, transform) = plot(ui, view, series, &scale, &lines, dual.as_ref(), &map_of);
-    if let (Some(d), Some(strip)) = (dual, strip) {
-        draw_axis_keys(ui, view, strip, *transform.frame(), axis_keys(&scale, &d));
+    if let (Some(d), Some(strip), [first, second, ..]) = (dual, strip, drawable.as_slice()) {
+        let keys = axis_keys(&scale, &d, [*first, *second]);
+        draw_axis_keys(ui, view, strip, *transform.frame(), keys);
     }
     out
 }
@@ -724,7 +748,8 @@ pub(super) fn draw_chart(ui: &mut egui::Ui, view: &ChartView<'_>) -> ChartOutput
 pub(super) struct AxisKey {
     /// "left" or "right".
     pub side: &'static str,
-    /// The unit symbol of the axis's marks, as the value formatter writes it ("" for a plain count).
+    /// The unit symbol of the axis's marks, as the value formatter writes it ("" for a plain count), or "score" for
+    /// saturation scores, whose marks have no unit (D3).
     pub symbol: &'static str,
     pub dash: Dash,
 }
@@ -746,18 +771,30 @@ impl AxisKey {
     }
 }
 
-/// The keys of the left and right axes of a chart whose first unit is shown at `scale` and whose axes are `dual`:
-/// the units the marks use ([`y_formatter`], [`right_formatter`]) and the dashes [`styles`] gives their series.
-pub(super) fn axis_keys(scale: &DisplayScale, dual: &DualAxis) -> [AxisKey; 2] {
+/// The keys of the left and right axes of a chart whose first unit is shown at `scale`, whose axes are `dual` and
+/// whose units are `units`: the units the marks use ([`y_formatter`], [`right_formatter`]), "score" for an axis of
+/// saturation scores (D3), and the dashes [`styles`] gives their series.
+pub(super) fn axis_keys(
+    scale: &DisplayScale,
+    dual: &DualAxis,
+    units: [UnitKey; 2],
+) -> [AxisKey; 2] {
+    let symbol = |symbol: &'static str, unit: UnitKey| {
+        if unit.1 == Reading::Score {
+            "score"
+        } else {
+            symbol
+        }
+    };
     [
         AxisKey {
             side: "left",
-            symbol: scale.symbol,
+            symbol: symbol(scale.symbol, units[0]),
             dash: Dash::Solid,
         },
         AxisKey {
             side: "right",
-            symbol: dual.right_scale.symbol,
+            symbol: symbol(dual.right_scale.symbol, units[1]),
             dash: Dash::Dashed,
         },
     ]
@@ -901,7 +938,7 @@ pub(super) fn plot(
     let (min, max) = drawn_range(&series);
     // With two units both axes are fixed to their shared grid (UIR-30).
     let fixed_y = dual.map_or_else(
-        || y_bounds(first_unit, min, max),
+        || y_bounds(first_unit, scale.factor, min, max),
         |d| Some((d.left.start, d.left.end())),
     );
     // UIR-29: the series under the pointer at the previous frame is drawn wider and the others dimmed.
@@ -1462,7 +1499,11 @@ mod tests {
             right: shared,
             right_scale: scale("°C"),
         };
-        let [left, right] = axis_keys(&scale("W"), &dual);
+        let units = [
+            (Unit::Watt, Reading::Plain),
+            (Unit::Celsius, Reading::Plain),
+        ];
+        let [left, right] = axis_keys(&scale("W"), &dual, units);
         assert_eq!(
             (left.side, left.value()),
             ("left", "W (solid lines)".to_owned())
@@ -1471,7 +1512,8 @@ mod tests {
             (right.side, right.value()),
             ("right", "°C (dashed lines)".to_owned())
         );
-        let [count, _] = axis_keys(&scale(""), &dual);
+        let counts = [(Unit::Count, Reading::Plain), units[1]];
+        let [count, _] = axis_keys(&scale(""), &dual, counts);
         assert_eq!(count.value(), "no unit (solid lines)");
     }
 
@@ -2029,30 +2071,84 @@ mod tests {
     /// UIR-16: temperature charts are bounded out to multiples of 5 °C; other units fit their data.
     #[test]
     fn temperature_bounds_are_multiples_of_5() {
-        assert_eq!(y_bounds(Unit::Celsius, 58.2, 73.9), Some((55.0, 75.0)));
-        assert_eq!(y_bounds(Unit::Celsius, 60.0, 60.0), Some((60.0, 65.0)));
+        assert_eq!(y_bounds(Unit::Celsius, 1.0, 58.2, 73.9), Some((55.0, 75.0)));
+        assert_eq!(y_bounds(Unit::Celsius, 1.0, 60.0, 60.0), Some((60.0, 65.0)));
         assert_eq!(
-            y_bounds(Unit::Celsius, f64::INFINITY, f64::NEG_INFINITY),
+            y_bounds(Unit::Celsius, 1.0, f64::INFINITY, f64::NEG_INFINITY),
             None
         );
-        assert_eq!(y_bounds(Unit::Watt, 3.0, 90.0), None);
+        assert_eq!(y_bounds(Unit::Watt, 1.0, 3.0, 90.0), None);
         // UIR-15: ratios stay at 0-100 % unless a value exceeds 100 %, even without data.
-        assert_eq!(y_bounds(Unit::Ratio, 2.0, 95.0), Some((0.0, 100.0)));
-        assert_eq!(y_bounds(Unit::Ratio, 2.0, 104.0), Some((0.0, 110.0)));
+        assert_eq!(y_bounds(Unit::Ratio, 100.0, 2.0, 95.0), Some((0.0, 100.0)));
+        assert_eq!(y_bounds(Unit::Ratio, 100.0, 2.0, 104.0), Some((0.0, 110.0)));
         assert_eq!(
-            y_bounds(Unit::Ratio, f64::INFINITY, f64::NEG_INFINITY),
+            y_bounds(Unit::Ratio, 100.0, f64::INFINITY, f64::NEG_INFINITY),
             Some((0.0, 100.0))
         );
+    }
+
+    /// D3 (BC-2961): a chart of saturation scores is bounded from 0 to 1, above it only when a value exceeds it, on a
+    /// tenth; a score is a unit of its own beside a load in percent, so that a chart of both reads each on its axis.
+    #[test]
+    fn saturation_scores_are_bounded_from_0_to_1_on_an_axis_of_their_own() {
+        assert_eq!(y_bounds(Unit::Ratio, 1.0, 0.1, 0.62), Some((0.0, 1.0)));
+        let (lo, hi) = y_bounds(Unit::Ratio, 1.0, 0.0, 1.24).expect("bounds");
+        assert_eq!(lo, 0.0);
+        assert!((hi - 1.3).abs() < 1e-9, "{hi}");
+        assert_eq!(
+            y_bounds(Unit::Ratio, 1.0, f64::NAN, f64::INFINITY),
+            Some((0.0, 1.0))
+        );
+        let score = SeriesInfo {
+            id: SeriesId(9),
+            desc: perfy_model::metrics::desc(
+                "label.score.cpu_all",
+                EntityKey::cpu_package(0),
+                perfy_model::metrics::rows("label.score.cpu_all")
+                    .next()
+                    .expect("catalogued")
+                    .source,
+            )
+            .expect("catalogued"),
+            domain: crate::ui::model::Domain::Cpu,
+            metric_label: "CPU (all cores) score".to_owned(),
+            entity_label: "CPU package 0".to_owned(),
+        };
+        let load = info(1);
+        assert_eq!(
+            units(&[&load, &score]),
+            [(Unit::Ratio, Reading::Plain), (Unit::Ratio, Reading::Score)]
+        );
+        let mut data = answer(&[1]);
+        data.envelopes.insert(
+            SeriesId(9),
+            SeriesEnvelope {
+                id: SeriesId(9),
+                columns: answer(&[1]).envelopes[&SeriesId(1)].columns.clone(),
+                gaps: Vec::new(),
+            },
+        );
+        let (scale, dual) = chart_axes(&[&load, &score], &data);
+        let dual = dual.expect("two axes");
+        assert_eq!(scale.symbol, "%");
+        assert_eq!(
+            (dual.right_scale.factor, dual.right_scale.symbol),
+            (1.0, "")
+        );
+        assert_eq!((dual.right.start, dual.right.end()), (0.0, 1.0));
+        let [left, right] = axis_keys(&scale, &dual, [unit_key(&load), unit_key(&score)]);
+        assert_eq!(left.value(), "% (solid lines)");
+        assert_eq!(right.value(), "score (dashed lines)");
     }
 
     /// BC-261: the CPU temperatures chart with its HTC limit of 95 °C: the limit lies inside the plot, under its
     /// top, not on the frame; on a chart with two units too.
     #[test]
     fn a_limit_on_a_multiple_of_5_lies_inside_the_temperature_bounds() {
-        let (lo, hi) = y_bounds(Unit::Celsius, 56.2, 95.0).expect("bounds");
+        let (lo, hi) = y_bounds(Unit::Celsius, 1.0, 56.2, 95.0).expect("bounds");
         assert!(lo < 56.2 && 95.0 < hi, "{lo} to {hi}");
         for max in [90.0, 95.0, 100.0] {
-            let axis = shared_axis(Unit::Celsius, 50.0, max);
+            let axis = shared_axis(Unit::Celsius, 1.0, 50.0, max);
             assert!(max < axis.end(), "{max}: {axis:?}");
         }
     }

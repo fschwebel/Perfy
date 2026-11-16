@@ -426,11 +426,12 @@ impl SharedAxis {
 }
 
 /// The axis of `unit` for drawn values from `lo` to `hi` on a chart with two units: the smallest 1-2-2.5-5 step
-/// whose [`DUAL_INTERVALS`] intervals from a multiple of it cover the values. Ratios span 0-100 % unless a value
-/// exceeds it; units that start at zero include it; temperatures take steps of 5 °C or more, so that both ends fall
-/// on multiples of 5 °C (UIR-16), and end above the greatest value, so that a limit is not drawn on the frame
-/// (BC-261). The two axes share their grid lines, so each of the other axis's marks reads a whole step of this one.
-pub fn shared_axis(unit: perfy_model::units::Unit, lo: f64, hi: f64) -> SharedAxis {
+/// whose [`DUAL_INTERVALS`] intervals from a multiple of it cover the values. Ratios span 0 to `full`, the display
+/// value of a stored 1 (100 %, or 1 for a saturation score, D3), unless a value exceeds it; units that start at zero
+/// include it; temperatures take steps of 5 °C or more, so that both ends fall on multiples of 5 °C (UIR-16), and end
+/// above the greatest value, so that a limit is not drawn on the frame (BC-261). The two axes share their grid lines,
+/// so each of the other axis's marks reads a whole step of this one.
+pub fn shared_axis(unit: perfy_model::units::Unit, full: f64, lo: f64, hi: f64) -> SharedAxis {
     use perfy_model::units::Unit;
     let (mut lo, mut hi) = if lo.is_finite() && hi.is_finite() && lo <= hi {
         (lo, hi)
@@ -439,7 +440,11 @@ pub fn shared_axis(unit: perfy_model::units::Unit, lo: f64, hi: f64) -> SharedAx
     };
     if unit == Unit::Ratio {
         lo = 0.0;
-        hi = hi.max(100.0);
+        hi = hi.max(if full.is_finite() && full > 0.0 {
+            full
+        } else {
+            100.0
+        });
     } else if from_zero(unit) {
         lo = lo.min(0.0);
         hi = hi.max(0.0);
@@ -790,15 +795,17 @@ mod tests {
     }
 
     /// UIR-30: each axis of a two-unit chart has 4 intervals on a 1-2-2.5-5 step covering its values; ratios span
-    /// 0-100 %, power starts at zero, temperatures end on multiples of 5 °C.
+    /// 0-100 % and saturation scores 0-1 (D3), power starts at zero, temperatures end on multiples of 5 °C.
     #[test]
     fn shared_axes_cover_their_values_on_round_steps() {
         use perfy_model::units::Unit;
         let a = |u, lo, hi| {
-            let s = shared_axis(u, lo, hi);
+            let s = shared_axis(u, 100.0, lo, hi);
             (s.start, s.step)
         };
         assert_eq!(a(Unit::Ratio, 12.0, 80.0), (0.0, 25.0));
+        let score = shared_axis(Unit::Ratio, 1.0, 0.12, 0.8);
+        assert_eq!((score.start, score.step), (0.0, 0.25));
         assert_eq!(a(Unit::Watt, 3.0, 90.0), (0.0, 25.0));
         assert_eq!(a(Unit::Celsius, 58.2, 73.9), (55.0, 5.0));
         assert_eq!(a(Unit::Celsius, 41.0, 95.0), (40.0, 20.0));
@@ -807,7 +814,7 @@ mod tests {
             let lo = rng.unit_f64() * 200.0 - 50.0;
             let hi = lo + rng.unit_f64() * 300.0;
             for unit in [Unit::Celsius, Unit::Watt, Unit::Volt] {
-                let s = shared_axis(unit, lo, hi);
+                let s = shared_axis(unit, 1.0, lo, hi);
                 if !(s.start <= lo + 1e-9 && s.end() >= hi - 1e-9) {
                     return Err(format!("{unit:?} {lo}..{hi}: {s:?}"));
                 }
