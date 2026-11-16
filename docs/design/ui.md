@@ -1917,7 +1917,13 @@ repeated local hour visible.
    tree, to `docs/screenshots/<page>-<theme>.png`. GitHub scales README images down to its text column, so
    the 1280-pixel width keeps the text larger there than a wider window would.
 4. eframe's `__screenshot` feature is never enabled (it writes files driven by the `EFRAME_SCREENSHOT_TO` environment
-   variable).
+   variable). A scene's clicks and hovers are pointer events injected at the positions AccessKit queries find on an
+   egui_kittest twin of the same size and scale, which draws the app over the whole window as eframe does
+   (`whole_window`, BC-2973): egui_kittest draws an app 8 points in from each edge, and a twin drawn there wrapped the
+   View row of Measurements before another option than the window, so that the README scene chose "Do my games run
+   smoothly?" instead of "Is memory running out?" (item 296). Test: the gallery example's
+   `the_readme_measurements_scene_chooses_its_view_in_the_window`, which draws the scene as eframe does and injects
+   the click found on the twin.
 5. Review the images by eye. The README embeds the dark versions right after its intro paragraph (dark theme, English).
    Keep each file under 400 KB: when one is larger, recompress it losslessly (RGB instead of the screenshot's opaque
    RGBA, zlib level 9, for example Pillow's `optimize=True`) and check that the pixels are unchanged.

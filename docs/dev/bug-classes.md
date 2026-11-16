@@ -12805,3 +12805,27 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     on one page. All take the catalogue's order now (`Model::adapter_order`, given to the lists by
     `DeviceNames::with_adapters`; a lane's code is mapped to its adapter by the 8 hex digits,
     `DeviceNames::adapter_number_by_code`); the places in the list stay without a catalogue.
+
+### BC-2973 A test harness's layout taken for the window's
+
+- **Class**: positions or sizes found on an egui_kittest harness are used as the window's, while egui_kittest draws a
+  `build_ui_state` app in a frame 8 points in from each edge (0.36.2, `AppKind::run_ui`): the app has 16 points less
+  room each way than the harness, and stands 8 points right of and below where the window draws it, so that a row
+  that wraps wraps elsewhere and a position found on the harness misses its target in the window.
+- **Seen in**: 2026-11-16, the README scene of Measurements (item 296): the gallery located "Is memory running out?"
+  on its kittest twin, whose View row, ended by "Add series", wrapped before "Is the CPU held back by its limits?",
+  and clicked there in the 1280 x 800 window, whose row wraps after it: the window chose "Do my games run
+  smoothly?".
+- **Search**: every harness whose positions or sizes are used outside it, or stated as the window's
+  (`rg -n "build_ui_state|Harness::builder" crates`); for each: does the app get the harness's whole area?
+- **Prevention**: the gallery's twin draws the app over the whole harness (`whole_window` in
+  `examples/gallery/main.rs`), so that its positions are the window's.
+- **Regression test**: the gallery example's test `the_readme_measurements_scene_chooses_its_view_in_the_window`:
+  draws the scene as eframe does (`Context::run_ui` over the whole window), injects the click located on the twin at
+  every gallery size and checks the option chosen (failed at 1280 x 800 with "Do my games run smoothly?").
+- **Instances**:
+  - 2026-11-16: the gallery's twin (fixed: every scene's clicks and hovers landed 8 points right of and below their
+    targets; the View row's wrap made it visible). Not changed: the UI tests' harness (`tests/common/mod.rs`
+    `harness`, `ui_widths`), whose app has 16 points less room each way than the harness size: a check at a stated
+    width runs 16 points narrower (stricter), and a position measured from the harness's top includes its 8 points
+    (the first chart's top at 265, 327 and 358 points of item 296's test). Changing it moves every UI test.

@@ -1797,7 +1797,18 @@ fn locate(
     twin(scene, size, theme, data).map(|(_, inputs)| inputs)
 }
 
-/// A kittest twin of the scene at `size`, after its actions, with the inputs that performed them.
+/// Draws `app` over the whole window, as eframe 0.36.2 does (`Context::run_ui`: a root `Ui` over the viewport's
+/// rectangle). egui_kittest draws a `build_ui_state` app in a frame with an outer margin of 8 points (egui_kittest
+/// 0.36.2, `AppKind::run_ui`): a twin drawn there had 16 points less room each way than the window and stood 8 points
+/// in, so that a row that wraps (the View row, which "Add series" ends since item 296) wrapped before another item,
+/// and a click located on the twin chose another option in the window (BC-2973).
+fn whole_window(ui: &mut egui::Ui, app: &mut App) {
+    let window = ui.ctx().viewport_rect();
+    ui.scope_builder(egui::UiBuilder::new().max_rect(window), |ui| app.ui(ui));
+}
+
+/// A kittest twin of the scene at `size`, after its actions, with the inputs that performed them. The app is drawn
+/// over the whole harness ([`whole_window`]), so that the twin's positions are the window's.
 fn twin(
     scene: &Scene,
     size: &Size,
@@ -1810,10 +1821,7 @@ fn twin(
         .with_pixels_per_point(size.scale)
         .with_os(egui::os::OperatingSystem::Windows)
         .with_step_dt(1.0 / 60.0)
-        .build_ui_state(
-            |ui, app: &mut App| app.ui(ui),
-            build_app(scene, theme, data),
-        );
+        .build_ui_state(whole_window, build_app(scene, theme, data));
     h.run_steps(20);
     if scene.readme {
         h.state_mut().dismiss_support_for_screenshots();
@@ -2584,6 +2592,94 @@ mod tests {
         )
         .expect("the scene's actions")
         .0
+    }
+
+    /// The AccessKit nodes of `scene` drawn as the gallery's window draws it: `Context::run_ui` over the whole window
+    /// of `size` (eframe's root `Ui`, no kittest frame), the page opened as `Step::Page` opens it, then `inputs`
+    /// injected frame by frame as `Step::Act` injects them, at 60 frames a second with animations on.
+    fn window_nodes(
+        scene: &Scene,
+        size: &Size,
+        inputs: &[Input],
+        data: &Data,
+    ) -> Vec<egui::accesskit::Node> {
+        let ctx = egui::Context::default();
+        ctx.set_os(egui::os::OperatingSystem::Windows);
+        ctx.enable_accesskit();
+        let mut app = build_app(scene, egui::ThemePreference::Dark, data);
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size.points())),
+            ..Default::default()
+        };
+        if let Some(root) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            root.native_pixels_per_point = Some(size.scale);
+        }
+        let mut frame = 0u32;
+        let mut nodes = Vec::new();
+        let mut run = |app: &mut App, events: Vec<Event>| {
+            let mut raw = input.clone();
+            raw.time = Some(f64::from(frame) / 60.0);
+            raw.predicted_dt = 1.0 / 60.0;
+            raw.events = events;
+            let mut out = ctx.run_ui(raw, |ui| app.ui(ui));
+            // No renderer takes the textures.
+            out.textures_delta.clear();
+            if let Some(update) = out.platform_output.accesskit_update {
+                nodes = update.nodes.into_iter().map(|(_, n)| n).collect();
+            }
+            frame += 1;
+        };
+        for _ in 0..20 {
+            run(&mut app, Vec::new());
+        }
+        app.page = scene.page;
+        for _ in 0..20 {
+            run(&mut app, Vec::new());
+        }
+        for input in inputs {
+            for events in input_frames(*input) {
+                run(&mut app, events);
+            }
+            for _ in 0..20 {
+                run(&mut app, Vec::new());
+            }
+        }
+        nodes
+    }
+
+    /// Item 296 (BC-2973): the twin lays a page out as the window does, so that a click located on it lands on its
+    /// target in the window: the README scene of Measurements chooses the view it names, "Is memory running out?", at
+    /// the README size and at the narrowest gallery size (960 x 1000 at 150 %, 640 points). Before, egui_kittest drew
+    /// the twin in a frame 8 points in from each edge: at 1280 x 800 its View row, which "Add series" ends, wrapped
+    /// before another option than the window's, and the click located on the twin chose "Do my games run smoothly?"
+    /// in the window.
+    #[test]
+    fn the_readme_measurements_scene_chooses_its_view_in_the_window() {
+        let data = data();
+        let scene = scenes()
+            .into_iter()
+            .find(|s| s.page_token == "history" && s.state_token == "full-1h-memory")
+            .expect("the README scene of Measurements");
+        for size in SIZES
+            .iter()
+            .filter(|s| ["1280x800", "960x1000s150"].contains(&s.token))
+        {
+            let inputs = locate(&scene, size, egui::ThemePreference::Dark, &data)
+                .unwrap_or_else(|e| panic!("{}: {e}", size.token));
+            let chosen: Vec<String> = window_nodes(&scene, size, &inputs, &data)
+                .iter()
+                .filter(|n| {
+                    n.role() == egui::accesskit::Role::RadioButton
+                        && n.toggled() == Some(egui::accesskit::Toggled::True)
+                })
+                .filter_map(|n| n.label().map(str::to_owned))
+                .collect();
+            assert!(
+                chosen.iter().any(|l| l == "Is memory running out?"),
+                "{}: {chosen:?}",
+                size.token
+            );
+        }
     }
 
     /// #205: the README shows the memory profile among the free fixes, not the PATH hygiene item, and Measurements
