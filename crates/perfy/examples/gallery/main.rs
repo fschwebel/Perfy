@@ -432,6 +432,17 @@ fn scenes() -> Vec<Scene> {
         },
         Scene {
             range: Some(RangePreset::Hour1),
+            actions: &[Action::Click("What limited my machine?")],
+            ..scene(
+                History,
+                "history",
+                Full,
+                "full-1h-limited",
+                "Measurements, full data, range 1 h, the view 'What limited my machine?' (saturation scores from 0 to 1, the limiter shares in one line)",
+            )
+        },
+        Scene {
+            range: Some(RangePreset::Hour1),
             actions: &[Action::Click("Add series")],
             scroll: false,
             ..scene(
