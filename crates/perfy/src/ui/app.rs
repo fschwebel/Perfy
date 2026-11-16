@@ -659,6 +659,8 @@ impl App {
                     if ours == crate::ui::pages::timeline::scores::Next::NotOurs
                         && !self.history.power.accept(request, &result)
                         && !self.now_power.accept(request, &result)
+                        // Item 295: the overview of Measurements' whole history.
+                        && !self.history.accept_navigator(request, &result)
                     {
                         self.sessions.accept_energy(request, &result);
                     }

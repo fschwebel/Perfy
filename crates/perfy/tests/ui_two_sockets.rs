@@ -388,8 +388,8 @@ fn a_processor_without_power_is_left_out_and_named_in_both_themes() {
     }
 }
 
-/// A feed over the fixture that records the series of the navigator's queries (UIR-27: [`NAV_PX`] or [`FIT_PX`]
-/// columns).
+/// A feed over the fixture that records the series of the navigator's queries (UIR-27, item 295: column means of
+/// [`NAV_PX`] or [`FIT_PX`] columns).
 struct NavigatorFeed {
     inner: perfy::ui::source::session::InlineFeed<TraceSource>,
     asked: std::sync::Arc<std::sync::Mutex<Vec<Vec<perfy_model::identity::SeriesId>>>>,
@@ -398,8 +398,8 @@ struct NavigatorFeed {
 impl perfy::ui::source::session::Feed for NavigatorFeed {
     fn send(&mut self, command: perfy::ui::source::Command) {
         use perfy::ui::pages::history::{FIT_PX, NAV_PX};
-        if let perfy::ui::source::Command::Query { query, .. } = &command
-            && (query.px == NAV_PX || query.px == FIT_PX)
+        if let perfy::ui::source::Command::QueryMeans { query, .. } = &command
+            && (query.px <= NAV_PX + 1 || query.px == FIT_PX)
         {
             self.asked.lock().expect("lock").push(query.ids.clone());
         }

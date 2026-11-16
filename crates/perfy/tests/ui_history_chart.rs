@@ -11,7 +11,9 @@ use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use perfy::ui::app::App;
-use perfy::ui::pages::history::plot_id;
+use perfy::ui::pages::history::{
+    GAPS_NAME, OVERVIEW_HEIGHT, OVERVIEW_INSET, OVERVIEW_NAME, plot_id,
+};
 use perfy::ui::source::Command;
 use perfy::ui::source::session::{Feed, InlineFeed};
 use perfy::ui::source::trace::TraceSource;
@@ -135,7 +137,7 @@ fn a_chart_without_samples_is_one_gap_over_the_range_on_a_0_based_axis() {
         open(&mut h, "Measurements");
         h.run();
         let gaps = value_of(&h, "Measurements Frame rate: gaps");
-        let page = value_of(&h, "Measurements navigator: gaps");
+        let page = value_of(&h, GAPS_NAME);
         assert!(gaps.starts_with("Gaps in range: 1 no data ("), "{gaps}");
         assert_ne!(gaps, page);
         let (lo, hi) = y_bounds(&h, chart_index(&h, "Frame rate"));
@@ -147,7 +149,8 @@ fn a_chart_without_samples_is_one_gap_over_the_range_on_a_0_based_axis() {
     }
 }
 
-/// A feed over a trace that records the History queries it forwards.
+/// A feed over a trace that records the History queries it forwards: every `QuerySeries` (the navigator asks
+/// `QuerySeriesMeans` since item 295, so these are the charts' and the picker's).
 struct RecordingFeed {
     inner: InlineFeed<TraceSource>,
     queries: Queries,
@@ -155,17 +158,9 @@ struct RecordingFeed {
 
 type Queries = Arc<Mutex<Vec<SeriesQuery>>>;
 
-/// Whether `query` is one of the navigator's (UIR-27): one series at its width or at the fitting width.
-fn is_navigator(query: &SeriesQuery) -> bool {
-    use perfy::ui::pages::history::{FIT_PX, NAV_PX};
-    query.ids.len() == 1 && (query.px == NAV_PX || query.px == FIT_PX)
-}
-
 impl Feed for RecordingFeed {
     fn send(&mut self, command: Command) {
-        if let Command::Query { query, .. } = &command
-            && !is_navigator(query)
-        {
+        if let Command::Query { query, .. } = &command {
             self.queries.lock().expect("lock").push(query.clone());
         }
         self.inner.send(command);
@@ -263,8 +258,7 @@ fn ctrl_wheel_zooms_time_only_and_queries_once_in_both_themes() {
         let all = queries.lock().expect("lock").clone();
         let sent: Vec<SeriesQuery> = all[before..].to_vec();
         assert_eq!(sent.len(), 1, "{sent:?}");
-        // The chart's previous query: the one of its range (the navigator may query the same series over the
-        // retained span, at its own width).
+        // The chart's previous query: the one of its range.
         let off = |q: &SeriesQuery| {
             (q.from.micros() as f64 / 1e6 - x0).abs() + (q.to.micros() as f64 / 1e6 - x1).abs()
         };
@@ -861,26 +855,69 @@ fn f5_queries_the_history_charts_again_in_both_themes() {
     }
 }
 
-/// UIR-27: dragging the navigator's brush pans the range and keeps its length; dragging its start resizes it; the
-/// range no longer follows live data, in both themes.
+/// The bars of the overview of the whole history (item 295): the top [`OVERVIEW_HEIGHT`] points of its node (the
+/// marks and their labels are under them), less the room kept at each end for the brush's handles.
+fn overview_track(h: &Harness<'static, App>) -> egui::Rect {
+    let node = h.get_by_label(OVERVIEW_NAME).rect();
+    egui::Rect::from_min_max(
+        egui::pos2(node.left() + OVERVIEW_INSET, node.top()),
+        egui::pos2(node.right() - OVERVIEW_INSET, node.top() + OVERVIEW_HEIGHT),
+    )
+}
+
+/// Opens the overview of the whole history from the range row.
+fn open_overview(h: &mut Harness<'static, App>) {
+    if h.query_by_label(OVERVIEW_NAME).is_none() {
+        h.get_by_label("Whole history").click();
+        h.run_steps(4);
+    }
+}
+
+/// UIR-27, item 295: on the overview of the whole history, dragging the brush pans the range and keeps its length,
+/// dragging its start's handle resizes it, and a click outside it centres the range there; the range applies on
+/// release, and it no longer follows live data, in both themes.
 #[test]
-fn dragging_the_navigator_brush_sets_the_range_in_both_themes() {
+fn the_overviews_brush_pans_resizes_and_centres_the_range_in_both_themes() {
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
     for look in [DARK, LIGHT] {
         let (mut h, _) = first_chart_alone(trace_source(), look);
-        // Half the range earlier: the 15-minute range ends 450 s before the navigator's end.
+        // Half the range earlier: the 15-minute range ends 450 s before the overview's end.
         h.get_by_label("Earlier").click();
         h.run_steps(6);
-        let nav = h.get_by_label("Measurements navigator").rect();
+        open_overview(&mut h);
+        let track = overview_track(&h);
         let (x0, x1) = x_bounds(&h, 0);
-        // The navigator spans the range's start less a quarter of its length (the trace holds only 90 s) to the end.
+        // The overview spans the range's start less a quarter of its length (the trace holds only 90 s) to the end.
         let end = x1 + 450.0;
         let lo = x0 - 225.0;
-        let seconds_per_point = (end - lo) / f64::from(nav.width());
-        let x_at = |t: f64| nav.left() + ((t - lo) / seconds_per_point) as f32;
-        // Pan: from the middle of the brush, 100 points to the right.
-        let a = egui::pos2(x_at((x0 + x1) / 2.0), nav.center().y);
-        drag(&mut h, a, a + egui::vec2(100.0, 0.0));
-        h.run_steps(4);
+        let seconds_per_point = (end - lo) / f64::from(track.width());
+        let x_at = |t: f64| track.left() + ((t - lo) / seconds_per_point) as f32;
+        // Pan: from the middle of the brush, 100 points to the right; nothing changes before the release.
+        let range = value_of(&h, "Measurements range");
+        let a = egui::pos2(x_at((x0 + x1) / 2.0), track.center().y);
+        let b = a + egui::vec2(100.0, 0.0);
+        h.event(egui::Event::PointerMoved(a));
+        h.event(button(a, true));
+        h.event(egui::Event::PointerMoved(a + egui::vec2(50.0, 0.0)));
+        h.event(egui::Event::PointerMoved(b));
+        h.run_steps(2);
+        assert_eq!(
+            value_of(&h, "Measurements range"),
+            range,
+            "before the release"
+        );
+        assert_ne!(
+            value_of(&h, OVERVIEW_NAME),
+            "",
+            "the overview names its span and range"
+        );
+        h.event(button(b, false));
+        h.run_steps(6);
         let (p0, p1) = x_bounds(&h, 0);
         assert!(((p1 - p0) - 900.0).abs() < 1e-3, "{p0}..{p1}");
         let moved = p0 - x0;
@@ -889,12 +926,13 @@ fn dragging_the_navigator_brush_sets_the_range_in_both_themes() {
             "{moved}"
         );
         assert!(!ticked(&h, "Follow live"));
-        // Resize: the brush's start, 50 points to the left.
+        assert_ne!(value_of(&h, "Measurements range"), range);
+        // Resize: the handle at the brush's start, 50 points to the left.
         let lo = p0 - 225.0;
-        let seconds_per_point = (end - lo) / f64::from(nav.width());
+        let seconds_per_point = (end - lo) / f64::from(track.width());
         let a = egui::pos2(
-            nav.left() + ((p0 - lo) / seconds_per_point) as f32,
-            nav.center().y,
+            track.left() + ((p0 - lo) / seconds_per_point) as f32,
+            track.center().y,
         );
         drag(&mut h, a, a - egui::vec2(50.0, 0.0));
         h.run_steps(4);
@@ -904,6 +942,186 @@ fn dragging_the_navigator_brush_sets_the_range_in_both_themes() {
             ((p0 - r0) - 50.0 * seconds_per_point).abs() < 2.0 * seconds_per_point,
             "{r0}"
         );
+        // A click outside the brush, near the overview's start, centres the range there, as far as the span allows.
+        let lo = r0 - (r1 - r0) / 4.0;
+        let seconds_per_point = (end - lo) / f64::from(track.width());
+        let c = egui::pos2(track.left() + 3.0, track.center().y);
+        h.event(egui::Event::PointerMoved(c));
+        h.event(button(c, true));
+        h.event(button(c, false));
+        h.run_steps(6);
+        let (c0, c1) = x_bounds(&h, 0);
+        assert!(((c1 - c0) - (r1 - r0)).abs() < 1e-3, "the length stays");
+        assert!(
+            (c0 - lo).abs() < 2.0 * seconds_per_point,
+            "starts at the overview's start: {c0} for {lo}"
+        );
+    }
+}
+
+/// Item 295: the range row's "Whole history" toggle opens the overview of the whole history under the row, above
+/// the View row and as wide as the page, and closes it; closed by default; the toggle is a Tab stop that Space
+/// opens and closes; its node names the stored span and the page range, in both themes.
+#[test]
+fn whole_history_opens_and_closes_the_overview_under_the_range_row_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, _) = first_chart_alone(trace_source(), look);
+        assert!(
+            h.query_by_label(OVERVIEW_NAME).is_none(),
+            "closed by default"
+        );
+        assert!(!ticked(&h, "Whole history"));
+        h.get_by_label("Whole history").click();
+        h.run_steps(4);
+        assert!(ticked(&h, "Whole history"));
+        let overview = h.get_by_label(OVERVIEW_NAME).rect();
+        let toggle = h.get_by_label("Whole history").rect();
+        let view = h
+            .get_by_role_and_label(egui::accesskit::Role::RadioButton, "Overview")
+            .rect();
+        assert!(
+            overview.top() >= toggle.bottom() && overview.bottom() <= view.top(),
+            "{overview:?} between {toggle:?} and {view:?}"
+        );
+        let frame = transform(&h, 0).frame().width();
+        assert!(overview.width() >= frame, "{overview:?} for {frame}");
+        // "<start> to <end>, range <from> to <to>": the stored span, then the page range on it.
+        let p = profile(look);
+        let (x0, x1) = x_bounds(&h, 0);
+        let at = |x: f64| Timestamp::from_micros((x * 1e6).round() as i64);
+        let named = value_of(&h, OVERVIEW_NAME);
+        assert!(
+            named.contains(&format!(", range {} to ", p.date_time(at(x0)))),
+            "{named}"
+        );
+        assert!(named.ends_with(&p.date_time(at(x1))), "{named}");
+        // The keyboard: the toggle takes the focus and Space closes the overview, then opens it again.
+        h.get_by_label("Whole history").focus();
+        h.run();
+        h.key_press(egui::Key::Space);
+        h.run_steps(3);
+        assert!(h.query_by_label(OVERVIEW_NAME).is_none(), "closed by Space");
+        h.key_press(egui::Key::Space);
+        h.run_steps(3);
+        assert!(h.query_by_label(OVERVIEW_NAME).is_some(), "opened by Space");
+        // Bottlenecks keeps its range row without the toggle.
+        open(&mut h, "Bottlenecks");
+        h.run();
+        assert!(h.query_by_label("Earlier").is_some());
+        assert!(h.query_by_label("Whole history").is_none());
+    }
+}
+
+/// Item 295: the overview's open state is kept in ui.toml's `[sections]`, so that the next session opens it as it
+/// was left.
+#[test]
+fn the_overviews_state_is_kept_for_the_next_session() {
+    use perfy::ui::prefs::PrefsStore;
+    let dir = TempDir::new("history-overview");
+    let path = dir.0.join("Perfy").join("ui.toml");
+    let new = || {
+        let feed = Box::new(InlineFeed::new(trace_source()));
+        let mut h = harness(app(feed, DARK, Some(PrefsStore::at(&path)), None));
+        h.run();
+        open(&mut h, "Measurements");
+        h.run();
+        h
+    };
+    let mut h = new();
+    open_overview(&mut h);
+    h.state_mut().save_view();
+    let stored = std::fs::read_to_string(&path).expect("ui.toml");
+    assert!(stored.contains("history_overview = true"), "{stored}");
+    let h2 = new();
+    assert!(h2.query_by_label(OVERVIEW_NAME).is_some(), "open again");
+}
+
+/// A feed over the trace whose `QuerySeriesMeans` fail (a service that cannot answer them), the rest answered.
+struct FailingMeans {
+    inner: InlineFeed<TraceSource>,
+    failed: Vec<perfy::ui::source::Event>,
+}
+
+impl Feed for FailingMeans {
+    fn send(&mut self, command: Command) {
+        use perfy::ui::source::{ErrorKind, Event, SourceError};
+        match command {
+            Command::QueryMeans { request, .. } => self.failed.push(Event::SeriesMeans {
+                request,
+                result: Err(SourceError::new(ErrorKind::Unsupported, "column means")),
+            }),
+            other => self.inner.send(other),
+        }
+    }
+
+    fn poll(&mut self) -> Vec<perfy::ui::source::Event> {
+        let mut out = self.inner.poll();
+        out.append(&mut self.failed);
+        out
+    }
+}
+
+/// Item 295, BC-305: at the window's narrowest width (640 points) the open overview lies within the window and the
+/// page has no layout fault; with an error answer or absurd loads (NaN, infinities, negatives, huge numbers) it keeps
+/// its height and the page keeps rendering, in both themes.
+#[test]
+fn the_overview_fits_the_narrowest_window_and_any_answer_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, _) = first_chart_alone(trace_source(), look);
+        open_overview(&mut h);
+        let height = h.get_by_label(OVERVIEW_NAME).rect().height();
+        h.set_size(egui::vec2(640.0, SIZE[1]));
+        h.run_steps(4);
+        let overview = h.get_by_label(OVERVIEW_NAME).rect();
+        let window = h.ctx.viewport_rect();
+        assert!(
+            overview.left() >= window.left() && overview.right() <= window.right(),
+            "{overview:?} in {window:?}"
+        );
+        assert_eq!(overview.height(), height);
+        let faults = common::layout::faults(&h);
+        assert!(faults.is_empty(), "{faults:#?}");
+        // Absurd loads: the overview draws them clamped, with its height.
+        let mut trace = trace();
+        let busy: Vec<_> = trace
+            .header
+            .series
+            .iter()
+            .filter(|s| s.desc.key.metric.as_str() == "cpu.busy")
+            .map(|s| s.id)
+            .collect();
+        for (i, f) in trace.frames.iter_mut().enumerate() {
+            for (id, s) in &mut f.samples {
+                if busy.contains(id) {
+                    s.value = Some(common::hostile::ABSURD[i % common::hostile::ABSURD.len()]);
+                }
+            }
+        }
+        let (mut h, _) = first_chart_alone(TraceSource::new(trace), look);
+        open_overview(&mut h);
+        h.set_size(egui::vec2(640.0, SIZE[1]));
+        h.run_steps(4);
+        assert_eq!(h.get_by_label(OVERVIEW_NAME).rect().height(), height);
+        assert!(has_value(&h, "Measurements range"), "the page renders");
+        // An error answer: said in the overview, which keeps its height.
+        let feed = FailingMeans {
+            inner: InlineFeed::new(trace_source()),
+            failed: Vec::new(),
+        };
+        let mut h = harness(app(Box::new(feed), look, None, None));
+        h.run();
+        open(&mut h, "Measurements");
+        h.run();
+        open_overview(&mut h);
+        let failed = h.get_by_label(OVERVIEW_NAME);
+        assert!(
+            failed
+                .value()
+                .is_some_and(|v| v.starts_with("Not available: ")),
+            "{:?}",
+            failed.value()
+        );
+        assert_eq!(failed.rect().height(), height);
     }
 }
 
@@ -949,10 +1167,10 @@ fn the_cursor_in_a_gap_reads_its_cause_span_and_duration_in_both_themes() {
     }
 }
 
-/// UIR-28: the gap lane under the navigator counts the collector's own gaps (those of the package's Load) per cause
-/// once for the whole page, in both themes.
+/// UIR-28: the page's gap line counts the collector's own gaps (those of the package's Load) per cause once for the
+/// whole page, in both themes.
 #[test]
-fn the_navigator_lane_counts_the_collectors_gaps_in_both_themes() {
+fn the_page_gap_line_counts_the_collectors_gaps_once_in_both_themes() {
     let trace = trace();
     let busy = trace
         .header
@@ -970,12 +1188,9 @@ fn the_navigator_lane_counts_the_collectors_gaps_in_both_themes() {
     };
     for look in [DARK, LIGHT] {
         let (h, _) = first_chart_alone(trace_source().with_gap(busy, gap), look);
-        let gaps = value_of(&h, "Measurements navigator: gaps");
+        let gaps = value_of(&h, GAPS_NAME);
         assert!(gaps.contains("1 sleep (10\u{a0}s)"), "{gaps}");
-        assert_eq!(
-            h.query_all_by_label("Measurements navigator: gaps").count(),
-            1
-        );
+        assert_eq!(h.query_all_by_label(GAPS_NAME).count(), 1);
     }
 }
 

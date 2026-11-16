@@ -72,7 +72,7 @@ pub fn shown_note(chart: &[SeriesId]) -> Option<String> {
 impl HistoryState {
     /// Takes the answer of a query sent by this page; `false` if the request is not ours or was superseded.
     pub fn accept(&mut self, request: u64, result: &Result<SeriesData, SourceError>) -> bool {
-        if self.nav.accept(request, result) || self.picker.accept(request, result) {
+        if self.picker.accept(request, result) {
             return true;
         }
         let Some((chart, round)) = self.pending.remove(&request) else {

@@ -8,10 +8,10 @@
 //! each quantity from one source (`defaults`, UIR-21).
 //!
 //! Modules (ui-review-2026-10-06.md §6): this one holds the page state and the page layout; `range` the page range,
-//! its presets and the range bar; `navigator` the strip of the retained span under it; `query` the request and its
-//! answer, `chart` one plot, `column` the time column every plot stands in (item 293), `gaps` the gaps drawn by
-//! cause, `axis` the time and value axes, `legend` the series names, gap causes and summaries, `cpu` the CPU chart of
-//! section 3.1, and `defaults` what the default charts take.
+//! its presets and the range bar; `navigator` the overview of the whole history that the range bar opens under it
+//! (item 295); `query` the request and its answer, `chart` one plot, `column` the time column every plot stands in
+//! (item 293), `gaps` the gaps drawn by cause, `axis` the time and value axes, `legend` the series names, gap causes
+//! and summaries, `cpu` the CPU chart of section 3.1, and `defaults` what the default charts take.
 
 mod axis;
 mod chart;
@@ -37,7 +37,9 @@ pub use defaults::DEFAULT_CHARTS;
 pub use legend::{
     LegendAction, LegendRow, RowValues, at_cursor, gap_label, in_sentence, row_values, summary,
 };
-pub use navigator::NAV_PX;
+pub use navigator::{
+    HEIGHT as OVERVIEW_HEIGHT, INSET as OVERVIEW_INSET, NAME as OVERVIEW_NAME, NAV_PX,
+};
 pub use power::{
     ASSUMED_NAME as POWER_ASSUMED_NAME, CHOOSE_LINK as POWER_CHOOSE_LINK,
     MAX_COLUMNS as POWER_COLUMNS, TITLE as POWER_TITLE,
@@ -184,6 +186,9 @@ impl Default for HistoryState {
 
 /// Half of the range "Show in Measurements" shows around a second, in seconds.
 pub const AROUND_S: i64 = 300;
+
+/// The name of the page's gap line: the page's gaps per cause over the page range (PA-10).
+pub const GAPS_NAME: &str = "Measurements gaps";
 
 /// Most charts on the page.
 pub const MAX_CHARTS: usize = 10;
@@ -423,8 +428,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                     .filter_map(|a| a.as_ref().ok()),
                 from,
             );
-            let nav_change =
-                navigator::show(ui, &app.history, (from, to), now, &profile, &page_gaps);
+            if let Some(text) = legend::gap_summary(&page_gaps, from, to, &profile) {
+                widgets::named_value(ui, GAPS_NAME, &text, false);
+            }
             readout::show(ui, app, (from, to), &profile);
             // Item 293: one time column for every chart, from the value marks of all of them, in view or not; the charts'
             // CPU charts are built once for the column and the charts.
@@ -432,7 +438,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             let column = column::of(ui, app, &cpus, now);
             let mut header = None;
             let mut action = None;
-            let mut change = nav_change;
+            let mut change = None;
             let mut show = None;
             // The cursor of the chart under the pointer, shown by every legend table from that chart on (UIR-14).
             let mut cursor = app.history.cursor_x;

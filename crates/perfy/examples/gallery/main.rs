@@ -748,6 +748,18 @@ fn scenes() -> Vec<Scene> {
                 "Measurements 7 days with the pointer over the CPU load chart",
             )
         },
+        Scene {
+            range: Some(RangePreset::Day1),
+            actions: &[Action::Click("Whole history")],
+            scroll: false,
+            ..scene(
+                History,
+                "history",
+                Week,
+                "24h-whole-history",
+                "Measurements, range 24 h, the whole history (a week at 1 sample/min) open under the range row",
+            )
+        },
         scene(
             Now,
             "now",

@@ -2375,6 +2375,8 @@ fn range_bar(ui: &mut egui::Ui, app: &mut App) {
         can_back: !t.back.is_empty(),
         follow: t.follow,
         custom_hint: history::CUSTOM_HINT,
+        // Item 295: the overview of the whole history is Measurements' only.
+        overview: None,
     };
     let zone = app.profile.zone.clone();
     for action in range_bar::show(ui, &bar, true) {
@@ -2395,6 +2397,8 @@ fn range_bar(ui: &mut egui::Ui, app: &mut App) {
                 }
             }
             range_bar::Action::Refresh => t.refresh(),
+            // Not offered here (`overview: None`).
+            range_bar::Action::ToggleOverview => {}
         }
     }
     let t = &mut app.timeline;

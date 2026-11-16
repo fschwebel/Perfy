@@ -2,12 +2,14 @@
 //! controls with the same labels, step sizes and keys.
 //!
 //! - The presets in one Tab stop (`option_row`), then "Custom", which opens the "From" and "To" fields.
+//! - On a page that has one (Measurements, item 295), "Whole history", a toggle that opens the overview of the whole
+//!   stored history under the row ([`Bar::overview`]); Bottlenecks has none.
 //! - "Earlier" and "Later" move the range by half its length (keys `[` and `]`), "Zoom out" doubles it (key `-`),
 //!   "Back" returns to the previous range, "Now" keeps the length and ends the range now (key End).
 //! - "Follow live" keeps a range that ends now moving with the clock; "Refresh" (F5) asks again.
 //!
-//! The page owns its range; this module draws the bar, reads its keys and says what was asked ([`Action`]).
-//! [`stepped`] is the arithmetic of the steps.
+//! The page owns its range and draws the overview; this module draws the bar, reads its keys and says what was asked
+//! ([`Action`]). [`stepped`] is the arithmetic of the steps.
 
 use crate::ui::widgets::option_row::option_row;
 use eframe::egui;
@@ -98,13 +100,24 @@ pub struct Bar<'a> {
     pub follow: bool,
     /// The hover text of "Custom".
     pub custom_hint: &'a str,
+    /// The overview toggle ([`OVERVIEW`]) and whether the overview is open; `None` on a page without one.
+    pub overview: Option<bool>,
 }
+
+/// The label of the toggle that opens the overview of the whole stored history under the row (item 295).
+pub const OVERVIEW: &str = "Whole history";
+
+/// The hover text of [`OVERVIEW`].
+pub const OVERVIEW_HINT: &str = "Show the whole stored history under this row: the load, the gaps and the range \
+                                 shown; drag on it to choose a range";
 
 /// What the user asked on the bar this frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Preset(usize),
     ToggleCustom,
+    /// Open or close the overview ([`Bar::overview`]).
+    ToggleOverview,
     Step(Step),
     Back,
     Follow(bool),
@@ -132,6 +145,15 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar<'_>, keys: bool) -> Vec<Action> {
             .clicked()
         {
             out.push(Action::ToggleCustom);
+        }
+        // Item 295: a toggle, reached with Tab like "Custom"; selected while the overview is open.
+        if let Some(open) = bar.overview
+            && ui
+                .selectable_label(open, OVERVIEW)
+                .on_hover_text(OVERVIEW_HINT)
+                .clicked()
+        {
+            out.push(Action::ToggleOverview);
         }
         ui.separator();
         let steps = [

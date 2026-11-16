@@ -1,27 +1,32 @@
-//! The History navigator (UIR-27): a strip 36 points high under the range bar that shows the whole machine's Load
-//! over the retained span, from one query of [`NAV_PX`] columns, with its gaps shaded: on several processors (#186,
-//! DEC-190) each column is the mean of the processors' Load weighted by their logical processors, a processor without
-//! a value in the column left out; one processor draws its Load as before. The page range is a brush on
-//! it: dragging the brush pans the range, dragging one of its edges resizes it, dragging outside it selects a new
+//! The navigator of Measurements (UIR-27; item 295 NAV-RANGE, DEC-214): the overview of the whole stored history,
+//! opened under the range row by its "Whole history" toggle (`range::bar`; closed by default, its state kept in
+//! ui.toml's `[sections]`). Over the retained span it shows the whole machine's Load per column: the column mean as
+//! the bar and the column maximum as a light band above it, from one `QuerySeriesMeans` of at most [`NAV_PX`]
+//! columns. Before, the strip stood under the range line on the page, each bar was the column maximum (so that most
+//! bars were full height), its two date labels were painted over the bars and nothing marked the days between them
+//! (E4 of the 2026-11-16 review note). On several processors (#186, DEC-190) each column is the mean of the
+//! processors' Load weighted by their logical processors, a processor without a value in the column left out; one
+//! processor's Load is drawn as it is.
+//!
+//! Over the bars: the gaps of its series by cause, as on the charts (UIR-28), and the page range as a brush with a
+//! handle at each end, the time outside it dimmed. Under the bars: time marks (local days, weeks over long spans,
+//! hours over short ones: the steps of the charts' axes, `axis::time_ticks`) with their labels, outside the bars.
+//! Dragging the brush pans the range, dragging one of its handles resizes it, dragging outside it selects a new
 //! range, and a click outside it centres the range there. The range chosen applies on release, as a selection on a
 //! chart does (`ViewChange::Select`).
 //!
-//! The retained span is not known in advance: like "All", the navigator first looks one year back at
-//! [`FIT_PX`] columns and narrows to the first column with data, then queries from there to the clock at
-//! [`NAV_PX`] columns. It queries again every [`REFRESH_S`] seconds.
-//!
-//! Under the strip, a lane [`LANE_HEIGHT`] points high shows the gaps of the navigator's series by cause (UIR-28):
-//! the package's Load is sampled whenever the collector runs, so its gaps are the collector's own (sleep, service
-//! stopped, crash), shown once for the whole page. The named value "Measurements navigator: gaps" counts the page's gaps
-//! per cause over the page range, from the charts' answers as each chart's line counts its own (PA-10).
+//! The retained span is not known in advance: like "All", the navigator first looks one year back at [`FIT_PX`]
+//! columns and narrows to the first column with data, then queries from there to the clock on a fixed grid
+//! ([`on_grid`]). It queries again every [`REFRESH_S`] seconds while Measurements is shown, whether the overview is
+//! open or not, so that it opens at once.
 
+use super::axis::{time_marks_at, time_step, time_ticks};
 use super::query::FIT_PX;
-use super::{HistoryData, HistoryState, ViewChange, gaps, legend};
+use super::{HistoryData, HistoryState, ViewChange, gaps};
 use crate::ui::app::App;
 use crate::ui::cpu_view::{CpuEntity, Topology, parse_entity, weighted_mean};
 use crate::ui::model::Domain;
-use crate::ui::source::{Command, SourceError};
-use crate::ui::widgets;
+use crate::ui::source::{ColumnMeans, Command, SourceError};
 use eframe::egui;
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
@@ -31,11 +36,11 @@ use std::collections::BTreeMap;
 /// The columns of the navigator's query.
 pub const NAV_PX: u16 = 400;
 
-/// The navigator's height, in points.
-pub const HEIGHT: f32 = 36.0;
+/// The height of the overview's bars, in points.
+pub const HEIGHT: f32 = 40.0;
 
-/// The height of the gap lane under the navigator, in points (UIR-28).
-pub const LANE_HEIGHT: f32 = 10.0;
+/// The name of the overview's node: the span, and the page range on it.
+pub const NAME: &str = "Measurements whole history";
 
 /// Seconds between two queries of the navigator.
 pub const REFRESH_S: i64 = 300;
@@ -52,6 +57,21 @@ const GRIP: f32 = 5.0;
 /// The shortest range the brush makes, in microseconds.
 const MIN_SPAN_US: i64 = 10_000_000;
 
+/// The room kept at each end of the bars for the brush's handles, in points.
+pub const INSET: f32 = 6.0;
+
+/// The narrowest brush drawn, in points: a 15-minute range over six weeks is a fraction of a point wide.
+const MIN_BRUSH: f32 = 4.0;
+
+/// The width of the brush's handles, in points.
+const HANDLE: f32 = 6.0;
+
+/// The length of a time mark under the bars, in points.
+const TICK: f32 = 4.0;
+
+/// The least distance between two unlabelled day marks, in points.
+const MIN_DAY_GAP: f32 = 4.0;
+
 /// One query of the navigator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NavRound {
@@ -62,7 +82,23 @@ struct NavRound {
     fitting: bool,
 }
 
-/// The navigator's queries and latest answer.
+/// The Load the overview draws in one column (#186): its mean and its maximum, each combined over the processors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ColumnLoad {
+    index: u16,
+    /// The mean of the column; `None` when the answer carried no mean for it.
+    mean: Option<f64>,
+    max: f64,
+}
+
+/// An answered navigator query: the envelopes and the Load of each column with data.
+#[derive(Debug, Clone)]
+struct Answer {
+    data: HistoryData,
+    loads: Vec<ColumnLoad>,
+}
+
+/// The navigator's queries, latest answer and open state.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Navigator {
     /// The query awaiting its answer.
@@ -72,41 +108,54 @@ pub(super) struct Navigator {
     /// Fitting passes made since the last answer shown.
     fits: u8,
     /// The latest answer shown.
-    answer: Option<Result<HistoryData, SourceError>>,
+    answer: Option<Result<Answer, SourceError>>,
     /// When the next refresh is due.
     due: Option<Timestamp>,
     /// The logical processors of each processor's Load series, the weight of its Load in the machine's (#186).
     weights: Vec<(SeriesId, usize)>,
+    /// Whether the overview is open under the range row (item 295).
+    open: bool,
 }
 
 impl Navigator {
-    /// The latest answer shown, if any.
-    pub(super) fn answer(&self) -> Option<&Result<HistoryData, SourceError>> {
-        self.answer.as_ref()
+    /// Whether the overview is open under the range row.
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Opens or closes the overview.
+    pub(super) fn set_open(&mut self, open: bool) {
+        self.open = open;
     }
 
     /// Takes the answer of a navigator query; `false` if the request is not the navigator's.
-    pub(super) fn accept(
+    fn accept(
         &mut self,
         request: u64,
-        result: &Result<SeriesData, SourceError>,
+        result: &Result<(SeriesData, ColumnMeans), SourceError>,
     ) -> bool {
         let Some((_, round)) = self.pending.filter(|(id, _)| *id == request) else {
             return false;
         };
         self.pending = None;
-        let data = result.clone().map(|d| HistoryData {
-            request,
-            from: round.from,
-            to: round.to,
-            px: round.px,
-            tier: d.tier,
-            envelopes: d.series.into_iter().map(|e| (e.id, e)).collect(),
-        });
-        match data {
-            Ok(data) if round.fitting && self.fits < MAX_FITS => {
+        let answer = match result {
+            Ok((data, means)) => Ok(Answer {
+                data: HistoryData {
+                    request,
+                    from: round.from,
+                    to: round.to,
+                    px: round.px,
+                    tier: data.tier,
+                    envelopes: data.series.iter().map(|e| (e.id, e.clone())).collect(),
+                },
+                loads: column_loads(data, means, &self.weights),
+            }),
+            Err(e) => Err(e.clone()),
+        };
+        match answer {
+            Ok(a) if round.fitting && self.fits < MAX_FITS => {
                 self.fits += 1;
-                self.next = Some(narrowed(&data, round));
+                self.next = Some(narrowed(&a.data, round));
             }
             other => {
                 self.fits = 0;
@@ -114,6 +163,17 @@ impl Navigator {
             }
         }
         true
+    }
+}
+
+impl HistoryState {
+    /// Takes the answer of a navigator query (a `QuerySeriesMeans`); `false` if the request is not the navigator's.
+    pub fn accept_navigator(
+        &mut self,
+        request: u64,
+        result: &Result<(SeriesData, ColumnMeans), SourceError>,
+    ) -> bool {
+        self.nav.accept(request, result)
     }
 }
 
@@ -132,7 +192,7 @@ fn narrowed(data: &HistoryData, round: NavRound) -> NavRound {
     let span = i128::from(round.to.micros_since(round.from));
     let from = i128::from(round.from.micros()) + i128::from(lo) * span / i128::from(round.px);
     let from = Timestamp::from_micros(i64::try_from(from).unwrap_or(round.from.micros()));
-    let fitting = lo > 0 && i128::from(round.px - lo) < i128::from(round.px) / 4;
+    let fitting = lo > 0 && i128::from(round.px.saturating_sub(lo)) < i128::from(round.px) / 4;
     if fitting {
         NavRound {
             from,
@@ -207,32 +267,44 @@ pub(super) fn series(app: &App) -> Vec<(SeriesId, usize)> {
         .collect()
 }
 
-/// The Load the strip draws in each column of `data` (#186): the column maximum of each processor's Load, as one
-/// processor's was drawn, combined over the processors weighted by their logical processors
-/// (`cpu_view::weighted_mean`); a processor without the column is left out, and one processor's value is drawn as
-/// it is. In column order.
-fn column_loads(data: &HistoryData, weights: &[(SeriesId, usize)]) -> Vec<(u16, f64)> {
-    let mut by_column: BTreeMap<u16, Vec<(f64, usize)>> = BTreeMap::new();
-    for env in data.envelopes.values() {
+/// The Load the overview draws in each column of an answer (#186): the column mean (the bar) and the column maximum
+/// (the light band) of each processor's Load, each combined over the processors weighted by their logical processors
+/// (`cpu_view::weighted_mean`); a processor without the column is left out, one processor's value is drawn as it is,
+/// and a value that is not finite counts as none. `means` holds each series' column means in the order of `data`'s
+/// envelopes and columns. In column order; a column without a finite maximum is left out.
+fn column_loads(
+    data: &SeriesData,
+    means: &ColumnMeans,
+    weights: &[(SeriesId, usize)],
+) -> Vec<ColumnLoad> {
+    type Values = Vec<(f64, usize)>;
+    let mut by_column: BTreeMap<u16, (Values, Values)> = BTreeMap::new();
+    for (i, env) in data.series.iter().enumerate() {
         let weight = weights
             .iter()
             .find(|(id, _)| *id == env.id)
             .map_or(0, |(_, w)| *w);
-        for c in &env.columns {
-            by_column
-                .entry(c.index)
-                .or_default()
-                .push((f64::from(c.max), weight));
+        let column_means = means.means.get(i).map_or(&[][..], Vec::as_slice);
+        for (j, c) in env.columns.iter().enumerate() {
+            let (mean, max) = by_column.entry(c.index).or_default();
+            max.push((f64::from(c.max), weight));
+            if let Some(m) = column_means.get(j) {
+                mean.push((f64::from(*m), weight));
+            }
         }
     }
+    let combine = |values: &[(f64, usize)]| match values {
+        [(v, _)] => Some(*v).filter(|v| v.is_finite()),
+        _ => weighted_mean(values),
+    };
     by_column
         .into_iter()
-        .filter_map(|(c, values)| {
-            let load = match values.as_slice() {
-                [(v, _)] => Some(*v),
-                _ => weighted_mean(&values),
-            };
-            load.map(|l| (c, l))
+        .filter_map(|(index, (mean, max))| {
+            Some(ColumnLoad {
+                index,
+                mean: combine(&mean),
+                max: combine(&max)?,
+            })
         })
         .collect()
 }
@@ -261,7 +333,7 @@ pub(super) fn request(app: &mut App) {
             fitting: true,
         },
         None if nav.due.is_some_and(|due| now >= due) => match &nav.answer {
-            Some(Ok(data)) => on_grid(data.from, now),
+            Some(Ok(answer)) => on_grid(answer.data.from, now),
             // After an error, start again.
             _ => {
                 nav.answer = None;
@@ -276,7 +348,7 @@ pub(super) fn request(app: &mut App) {
     let request = app.request_id();
     app.history.nav.pending = Some((request, round));
     app.history.nav.weights = series;
-    app.send(Command::Query {
+    app.send(Command::QueryMeans {
         request,
         query: SeriesQuery {
             ids,
@@ -312,13 +384,20 @@ pub(super) fn dragged(
     let at = at.clamp(lo, hi);
     let us = Timestamp::from_micros;
     match grip {
-        Grip::Left => (at.min(us(to.micros() - MIN_SPAN_US)).max(lo), to),
-        Grip::Right => (from, at.max(us(from.micros() + MIN_SPAN_US)).min(hi)),
+        Grip::Left => (
+            at.min(us(to.micros().saturating_sub(MIN_SPAN_US))).max(lo),
+            to,
+        ),
+        Grip::Right => (
+            from,
+            at.max(us(from.micros().saturating_add(MIN_SPAN_US)))
+                .min(hi),
+        ),
         Grip::Pan => {
             let len = to.micros_since(from);
-            let start = from.micros() + at.micros_since(origin);
-            let start = start.min(hi.micros() - len).max(lo.micros());
-            (us(start), us(start + len))
+            let start = from.micros().saturating_add(at.micros_since(origin));
+            let start = start.min(hi.micros().saturating_sub(len)).max(lo.micros());
+            (us(start), us(start.saturating_add(len)))
         }
         Grip::New => {
             let origin = origin.clamp(lo, hi);
@@ -332,13 +411,26 @@ pub(super) fn dragged(
     }
 }
 
-/// The grip of a press at screen x `x` on a brush drawn from `x0` to `x1`.
+/// The grip of a press at screen x `x` on a brush drawn from `x0` to `x1`: within [`GRIP`] points of an edge, that
+/// edge; inside, the whole brush; else a new range. On a brush narrower than two grips, a press inside pans it and a
+/// press just outside an edge takes that edge, so that a short range can still be moved.
 pub(super) fn grip_at(x: f32, x0: f32, x1: f32) -> Grip {
-    if (x - x0).abs() <= GRIP {
+    let inside = x0 < x && x < x1;
+    if x1 - x0 <= 2.0 * GRIP {
+        if inside {
+            Grip::Pan
+        } else if x <= x0 && x0 - x <= GRIP {
+            Grip::Left
+        } else if x >= x1 && x - x1 <= GRIP {
+            Grip::Right
+        } else {
+            Grip::New
+        }
+    } else if (x - x0).abs() <= GRIP {
         Grip::Left
     } else if (x - x1).abs() <= GRIP {
         Grip::Right
-    } else if x0 < x && x < x1 {
+    } else if inside {
         Grip::Pan
     } else {
         Grip::New
@@ -353,116 +445,145 @@ struct Drag {
     range: (Timestamp, Timestamp),
 }
 
-/// Draws the navigator for the page range `range` at `now`, with the line counting the page's gaps `page_gaps`
-/// (`gaps::page_lacking`), and returns the range a released drag or a click chose.
-pub(super) fn show(
-    ui: &mut egui::Ui,
-    state: &HistoryState,
-    range: (Timestamp, Timestamp),
-    now: Timestamp,
-    profile: &crate::ui::format::FormatProfile,
-    page_gaps: &[gaps::Interval],
-) -> Option<ViewChange> {
-    let Some(Ok(data)) = state.nav.answer() else {
-        return None;
-    };
-    // The retained span, and room for a quarter of the range before it when the range starts earlier, so that its
-    // start can still be dragged earlier.
-    let room = range
-        .0
-        .checked_add_micros(-range.1.micros_since(range.0) / 4)
-        .unwrap_or(range.0);
-    let lo = data.from.min(room).max(super::range::OLDEST);
-    let hi = now.max(range.1);
-    let span = hi.micros_since(lo).max(1) as f32;
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), HEIGHT),
+/// The screen x range `(a, b)` of a brush drawn at least [`MIN_BRUSH`] points wide around its middle, within
+/// `(left, right)`.
+fn brush_span((a, b): (f32, f32), (left, right): (f32, f32)) -> (f32, f32) {
+    if b - a >= MIN_BRUSH || !(a.is_finite() && b.is_finite()) {
+        return (a, b);
+    }
+    let half = MIN_BRUSH / 2.0;
+    let centre = ((a + b) / 2.0).clamp(left + half, (right - half).max(left + half));
+    (centre - half, centre + half)
+}
+
+/// Draws the overview under the range row: the bars, the gaps, the marks and the brush of the page range, and
+/// returns the range a released drag or a click chose. Without an answer it keeps its height and says why.
+pub(super) fn show(ui: &mut egui::Ui, app: &App) -> Option<ViewChange> {
+    let now = app.range_end();
+    let state = &app.history;
+    // UIR-19: the labels are body text, as every informational text of the window.
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let marks_height = TICK + ui.text_style_height(&egui::TextStyle::Body);
+    let (outer, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), HEIGHT + marks_height),
         egui::Sense::click_and_drag(),
     );
-    let x_of = |t: Timestamp| rect.left() + rect.width() * t.micros_since(lo) as f32 / span;
+    let bars = egui::Rect::from_min_size(outer.min, egui::vec2(outer.width(), HEIGHT));
+    ui.painter()
+        .rect_filled(bars, 2.0, ui.visuals().extreme_bg_color);
+    let answer = match state.nav.answer.as_ref() {
+        Some(Ok(answer)) => answer,
+        other => {
+            let text = match other {
+                Some(Err(e)) => format!("Not available: {}", e.cause_text()),
+                _ if app.model.is_connected() => "Loading the whole history".to_owned(),
+                _ => "Waiting for the Perfy service".to_owned(),
+            };
+            ui.painter().text(
+                bars.center(),
+                egui::Align2::CENTER_CENTER,
+                &text,
+                egui::TextStyle::Body.resolve(ui.style()),
+                ui.visuals().weak_text_color(),
+            );
+            response.widget_info(|| {
+                let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, NAME);
+                info.current_text_value = Some(text.clone());
+                info
+            });
+            return None;
+        }
+    };
+    let data = &answer.data;
+    let range = state.current(now);
+    // The retained span, and room for a quarter of the range before it when the range starts earlier, so that its
+    // start can still be dragged earlier.
+    let room = range.map_or(data.from, |(from, to)| {
+        from.checked_add_micros(-to.micros_since(from) / 4)
+            .unwrap_or(from)
+    });
+    let lo = data.from.min(room).max(super::range::OLDEST);
+    let hi = now
+        .max(range.map_or(now, |(_, to)| to))
+        .max(Timestamp::from_micros(lo.micros().saturating_add(1)));
+    let span = hi.micros_since(lo).max(1) as f64;
+    let track = egui::Rect::from_x_y_ranges(
+        bars.left() + INSET..=(bars.right() - INSET).max(bars.left() + INSET + 1.0),
+        bars.y_range(),
+    );
+    let x_of =
+        |t: Timestamp| track.left() + track.width() * (t.micros_since(lo) as f64 / span) as f32;
     let t_of = |x: f32| {
-        let share = f64::from(((x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0));
-        Timestamp::from_micros(lo.micros() + (share * f64::from(span)) as i64)
+        let share = f64::from(((x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0));
+        Timestamp::from_micros(lo.micros().saturating_add((share * span) as i64))
     };
     let key = response.id.with("drag");
     let mut chosen = None;
     let mut brush = range;
-    if response.drag_started_by(egui::PointerButton::Primary)
-        && let Some(p) = ui.input(|i| i.pointer.press_origin())
-    {
-        let drag = Drag {
-            grip: grip_at(p.x, x_of(range.0), x_of(range.1)),
-            origin: t_of(p.x),
-            range,
-        };
-        ui.data_mut(|d| d.insert_temp(key, drag));
-    }
-    let drag: Option<Drag> = ui.data(|d| d.get_temp(key));
-    if let (Some(drag), Some(p)) = (drag, ui.input(|i| i.pointer.latest_pos())) {
-        brush = dragged(drag.grip, drag.range, drag.origin, t_of(p.x), (lo, hi));
-        if response.drag_stopped() {
-            ui.data_mut(|d| d.remove::<Drag>(key));
-            if brush != range {
-                chosen = Some(ViewChange::Select {
-                    from: brush.0,
-                    to: brush.1,
-                });
-            }
+    if let Some(range) = range {
+        let drawn = brush_span(
+            (x_of(range.0), x_of(range.1)),
+            (track.left(), track.right()),
+        );
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && let Some(p) = ui.input(|i| i.pointer.press_origin())
+        {
+            let drag = Drag {
+                grip: grip_at(p.x, drawn.0, drawn.1),
+                origin: t_of(p.x),
+                range,
+            };
+            ui.data_mut(|d| d.insert_temp(key, drag));
         }
-    } else if response.clicked()
-        && let Some(p) = response.interact_pointer_pos()
-        && grip_at(p.x, x_of(range.0), x_of(range.1)) == Grip::New
-    {
-        // A click outside the brush centres the range there.
-        let half = range.1.micros_since(range.0) / 2;
-        let centre = t_of(p.x);
-        let origin = Timestamp::from_micros(range.0.micros() + half);
-        let (from, to) = dragged(Grip::Pan, range, origin, centre, (lo, hi));
-        chosen = Some(ViewChange::Select { from, to });
-        brush = (from, to);
+        let drag: Option<Drag> = ui.data(|d| d.get_temp(key));
+        if let (Some(drag), Some(p)) = (drag, ui.input(|i| i.pointer.latest_pos())) {
+            let moved = dragged(drag.grip, drag.range, drag.origin, t_of(p.x), (lo, hi));
+            brush = Some(moved);
+            if response.drag_stopped() {
+                ui.data_mut(|d| d.remove::<Drag>(key));
+                if moved != range {
+                    chosen = Some(ViewChange::Select {
+                        from: moved.0,
+                        to: moved.1,
+                    });
+                }
+            }
+        } else if response.clicked()
+            && let Some(p) = response.interact_pointer_pos()
+            && grip_at(p.x, drawn.0, drawn.1) == Grip::New
+        {
+            // A click outside the brush centres the range there.
+            let half = range.1.micros_since(range.0) / 2;
+            let centre = t_of(p.x);
+            let origin = Timestamp::from_micros(range.0.micros().saturating_add(half));
+            let (from, to) = dragged(Grip::Pan, range, origin, centre, (lo, hi));
+            chosen = Some(ViewChange::Select { from, to });
+            brush = Some((from, to));
+        }
     }
-    paint(ui, rect, (data, &state.nav.weights), x_of, brush);
-    // The strip's start and end, at its top corners.
-    let painter = ui.painter().with_clip_rect(rect);
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let text = ui.visuals().text_color();
-    for (pos, align, t) in [
-        (
-            rect.left_top() + egui::vec2(4.0, 1.0),
-            egui::Align2::LEFT_TOP,
-            lo,
-        ),
-        (
-            rect.right_top() + egui::vec2(-4.0, 1.0),
-            egui::Align2::RIGHT_TOP,
-            hi,
-        ),
-    ] {
-        painter.text(pos, align, profile.date_time(t), font.clone(), text);
+    if ui.is_rect_visible(outer) {
+        let marks = egui::Rect::from_min_max(egui::pos2(outer.left(), bars.bottom()), outer.max);
+        paint_marks(ui, (track, marks), (lo, hi), &font, &app.profile);
+        paint_bars(ui, track, answer, x_of);
+        gaps::paint_all(ui, track, &lacking(data), x_of);
+        if let Some(brush) = brush {
+            paint_brush(ui, (bars, track), (x_of(brush.0), x_of(brush.1)));
+        }
     }
+    let profile = &app.profile;
     response.widget_info(|| {
-        let mut info =
-            egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Measurements navigator");
-        info.current_text_value = Some(format!(
-            "{} to {}, range {} to {}",
-            profile.date_time(lo),
-            profile.date_time(hi),
-            profile.date_time(brush.0),
-            profile.date_time(brush.1)
-        ));
+        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, NAME);
+        let shown = format!("{} to {}", profile.date_time(lo), profile.date_time(hi));
+        info.current_text_value = Some(match brush {
+            Some((a, b)) => format!(
+                "{shown}, range {} to {}",
+                profile.date_time(a),
+                profile.date_time(b)
+            ),
+            None => shown,
+        });
         info
     });
-    // UIR-28: the gap lane, the collector's own gaps once for the whole page, and their count per cause.
-    let (lane, _) =
-        ui.allocate_exact_size(egui::vec2(rect.width(), LANE_HEIGHT), egui::Sense::hover());
-    ui.painter()
-        .rect_filled(lane, 0.0, ui.visuals().faint_bg_color);
-    gaps::paint_all(ui, lane, &lacking(data), x_of);
-    // PA-10: the line counts the page's gaps over the page range, as each chart's line does (the lane shows the
-    // navigator's own over the retained span).
-    if let Some(text) = legend::gap_summary(page_gaps, range.0, range.1, profile) {
-        widgets::named_value(ui, "Measurements navigator: gaps", &text, false);
-    }
     chosen
 }
 
@@ -478,54 +599,125 @@ fn lacking(data: &HistoryData) -> Vec<gaps::Interval> {
     out
 }
 
-/// Paints the strip: the machine's Load per column from the bottom ([`column_loads`]), the gaps by cause, and the
-/// brush.
-fn paint(
-    ui: &egui::Ui,
-    rect: egui::Rect,
-    (data, weights): (&HistoryData, &[(SeriesId, usize)]),
-    x_of: impl Fn(Timestamp) -> f32,
-    brush: (Timestamp, Timestamp),
-) {
-    let painter = ui.painter().with_clip_rect(rect);
-    let visuals = ui.visuals();
-    painter.rect_filled(rect, 2.0, visuals.extreme_bg_color);
+/// Paints the machine's Load per column from the bottom of `track` ([`column_loads`]): the column maximum as a light
+/// band, the column mean as the bar in front of it.
+fn paint_bars(ui: &egui::Ui, track: egui::Rect, answer: &Answer, x_of: impl Fn(Timestamp) -> f32) {
+    let painter = ui.painter().with_clip_rect(track);
+    let text = ui.visuals().text_color();
+    let (band, bar) = (text.gamma_multiply(0.3), text.gamma_multiply(0.75));
+    let data = &answer.data;
     let span = i128::from(data.to.micros_since(data.from));
     let column_time = |c: i128| {
         let us = i128::from(data.from.micros()) + c * span / i128::from(data.px.max(1));
         Timestamp::from_micros(i64::try_from(us).unwrap_or(i64::MAX))
     };
-    let colour = visuals.text_color().gamma_multiply(0.5);
-    for (index, load) in column_loads(data, weights) {
+    let top = |v: f64| track.bottom() - track.height() * (v as f32).clamp(0.0, 1.0);
+    for load in &answer.loads {
         let (a, b) = (
-            x_of(column_time(i128::from(index))),
-            x_of(column_time(i128::from(index) + 1)),
+            x_of(column_time(i128::from(load.index))),
+            x_of(column_time(i128::from(load.index) + 1)),
         );
-        let top = rect.bottom() - rect.height() * (load as f32).clamp(0.0, 1.0);
+        let x = a..=b.max(a + 1.0);
         painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(a, top),
-                egui::pos2(b.max(a + 1.0), rect.bottom()),
-            ),
+            egui::Rect::from_x_y_ranges(x.clone(), top(load.max)..=track.bottom()),
             0.0,
-            colour,
+            band,
+        );
+        if let Some(mean) = load.mean {
+            painter.rect_filled(
+                egui::Rect::from_x_y_ranges(x, top(mean)..=track.bottom()),
+                0.0,
+                bar,
+            );
+        }
+    }
+}
+
+/// Paints the time marks of `(lo, hi)`: a faint line through the bars at each labelled mark ([`time_ticks`], the
+/// steps of the charts' axes: local days, weeks on Mondays over long spans), a short mark under the bars at each mark
+/// and at each local midnight between them while they are at least [`MIN_DAY_GAP`] points apart, and the labels of
+/// the labelled marks under the bars, kept within the overview.
+fn paint_marks(
+    ui: &egui::Ui,
+    (track, marks): (egui::Rect, egui::Rect),
+    (lo, hi): (Timestamp, Timestamp),
+    font: &egui::FontId,
+    profile: &crate::ui::format::FormatProfile,
+) {
+    let painter = ui.painter();
+    let visuals = ui.visuals();
+    let weak = visuals.weak_text_color();
+    let span_s = hi.micros_since(lo).max(1) as f64 / 1e6;
+    let x_at = |us: i64| {
+        track.left()
+            + track.width() * ((us.saturating_sub(lo.micros())) as f64 / 1e6 / span_s) as f32
+    };
+    let tick = |x: f32| {
+        painter.line_segment(
+            [
+                egui::pos2(x, marks.top()),
+                egui::pos2(x, marks.top() + TICK),
+            ],
+            egui::Stroke::new(1.0, weak),
+        );
+    };
+    let points_per_second = f64::from(track.width()) / span_s;
+    if time_step(points_per_second) > 86_400
+        && 86_400.0 * points_per_second >= f64::from(MIN_DAY_GAP)
+    {
+        let (a, b) = (lo.micros() as f64 / 1e6, hi.micros() as f64 / 1e6);
+        for t in time_marks_at(&profile.zone, a, b, 86_400) {
+            tick(x_at(t.saturating_mul(1_000_000)));
+        }
+    }
+    let line = egui::Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color);
+    for (us, label) in time_ticks(profile, (lo, hi), track.width()) {
+        let x = x_at(us);
+        painter.line_segment(
+            [egui::pos2(x, track.top()), egui::pos2(x, track.bottom())],
+            line,
+        );
+        tick(x);
+        let galley = painter.layout_no_wrap(label, font.clone(), visuals.text_color());
+        let width = galley.size().x;
+        let left = (x - width / 2.0)
+            .min(marks.right() - width)
+            .max(marks.left());
+        painter.galley(
+            egui::pos2(left, marks.top() + TICK),
+            galley,
+            visuals.text_color(),
         );
     }
-    // UIR-28: the series' gaps by cause, as on the charts.
-    gaps::paint_all(ui, rect, &lacking(data), &x_of);
-    let (a, b) = (x_of(brush.0), x_of(brush.1));
-    let brush_rect = egui::Rect::from_x_y_ranges(a..=b.max(a + 2.0), rect.y_range());
-    painter.rect_filled(
-        brush_rect,
-        0.0,
-        visuals.selection.bg_fill.gamma_multiply(0.2),
-    );
+}
+
+/// Paints the brush drawn from screen x `a` to `b`: the time outside it dimmed, its frame, and a handle at each end.
+fn paint_brush(ui: &egui::Ui, (bars, track): (egui::Rect, egui::Rect), (a, b): (f32, f32)) {
+    let painter = ui.painter().with_clip_rect(bars);
+    let visuals = ui.visuals();
+    let (a, b) = brush_span((a, b), (track.left(), track.right()));
+    let dim = visuals.extreme_bg_color.gamma_multiply(0.55);
+    for x in [bars.left()..=a, b..=bars.right()] {
+        if x.end() > x.start() {
+            painter.rect_filled(egui::Rect::from_x_y_ranges(x, bars.y_range()), 0.0, dim);
+        }
+    }
+    let frame = egui::Rect::from_x_y_ranges(a..=b, bars.y_range());
+    painter.rect_filled(frame, 0.0, visuals.selection.bg_fill.gamma_multiply(0.15));
     painter.rect_stroke(
-        brush_rect,
+        frame,
         0.0,
         visuals.selection.stroke,
         egui::StrokeKind::Inside,
     );
+    let height = bars.height() * 0.6;
+    for x in [a, b] {
+        let handle = egui::Rect::from_center_size(
+            egui::pos2(x, bars.center().y),
+            egui::vec2(HANDLE, height),
+        );
+        painter.rect_filled(handle, 2.0, visuals.selection.stroke.color);
+    }
 }
 
 #[cfg(test)]
@@ -579,6 +771,29 @@ mod tests {
         assert_eq!(grip_at(196.0, 100.0, 200.0), Grip::Right);
         assert_eq!(grip_at(150.0, 100.0, 200.0), Grip::Pan);
         assert_eq!(grip_at(50.0, 100.0, 200.0), Grip::New);
+    }
+
+    /// Item 295: a brush narrower than two grips (a short range over weeks) pans from inside and takes an edge from
+    /// just outside it; before, every press near it took its start.
+    #[test]
+    fn a_narrow_brush_pans_from_inside_and_resizes_from_its_edges() {
+        assert_eq!(grip_at(102.0, 100.0, 104.0), Grip::Pan);
+        assert_eq!(grip_at(97.0, 100.0, 104.0), Grip::Left);
+        assert_eq!(grip_at(107.0, 100.0, 104.0), Grip::Right);
+        assert_eq!(grip_at(120.0, 100.0, 104.0), Grip::New);
+        assert_eq!(grip_at(80.0, 100.0, 104.0), Grip::New);
+    }
+
+    /// Item 295: a brush of a fraction of a point is drawn [`MIN_BRUSH`] points wide around its middle, within the
+    /// track; a wider one as it is.
+    #[test]
+    fn a_short_range_is_drawn_as_a_visible_brush() {
+        assert_eq!(brush_span((50.0, 50.5), (0.0, 100.0)), (48.25, 52.25));
+        assert_eq!(brush_span((0.0, 0.5), (0.0, 100.0)), (0.0, 4.0));
+        assert_eq!(brush_span((99.8, 100.0), (0.0, 100.0)), (96.0, 100.0));
+        assert_eq!(brush_span((10.0, 30.0), (0.0, 100.0)), (10.0, 30.0));
+        let (a, b) = brush_span((f32::NAN, f32::NAN), (0.0, 100.0));
+        assert!(a.is_nan() && b.is_nan(), "left as it is");
     }
 
     /// A fitting pass narrows to the first column with data and fits again while that is under a quarter of the
@@ -654,52 +869,108 @@ mod tests {
         });
     }
 
-    /// #186 (BC-2927, DEC-190): the strip draws the whole machine's Load: each column the processors' Load weighted
-    /// by their logical processors (8 at 100 % and 24 at 0 % read 25 %), a processor without the column left out,
-    /// and one processor's Load as it is. Failed before the fix: the first processor's 100 %.
+    /// One series' envelope of `(column, mean, max)` and its column means.
+    fn series_of(
+        id: u32,
+        columns: &[(u16, f32, f32)],
+    ) -> (perfy_wire::ui::SeriesEnvelope, Vec<f32>) {
+        use perfy_wire::ui::{Column, SeriesEnvelope};
+        (
+            SeriesEnvelope {
+                id: SeriesId(id),
+                columns: columns
+                    .iter()
+                    .map(|&(index, _, max)| Column {
+                        index,
+                        first: max,
+                        min: 0.0,
+                        max,
+                        last: max,
+                    })
+                    .collect(),
+                gaps: Vec::new(),
+            },
+            columns.iter().map(|&(_, mean, _)| mean).collect(),
+        )
+    }
+
+    /// An answer of `series` with their column means.
+    fn answer_of(
+        series: Vec<(perfy_wire::ui::SeriesEnvelope, Vec<f32>)>,
+    ) -> (SeriesData, ColumnMeans) {
+        let (series, means): (Vec<_>, Vec<_>) = series.into_iter().unzip();
+        (
+            SeriesData {
+                tier: perfy_wire::ui::Tier::Raw,
+                series,
+            },
+            ColumnMeans::means_only(means),
+        )
+    }
+
+    /// #186 (BC-2927, DEC-190): the overview draws the whole machine's Load: each column the processors' Load
+    /// weighted by their logical processors (8 at 100 % and 24 at 0 % read 25 %), a processor without the column left
+    /// out, and one processor's Load as it is; item 295: the mean as the bar and the maximum as the band, combined the
+    /// same way. Failed before #186: the first processor's 100 %.
     #[test]
-    fn the_strip_draws_the_machines_load_weighted_by_logical_processors() {
-        use perfy_wire::ui::{Column, SeriesEnvelope, Tier};
-        let envelope = |id: u32, columns: &[(u16, f32)]| {
-            (
-                SeriesId(id),
-                SeriesEnvelope {
-                    id: SeriesId(id),
-                    columns: columns
-                        .iter()
-                        .map(|&(index, v)| Column {
-                            index,
-                            first: v,
-                            min: v,
-                            max: v,
-                            last: v,
-                        })
-                        .collect(),
-                    gaps: Vec::new(),
-                },
-            )
-        };
-        let data = |envelopes: Vec<(SeriesId, SeriesEnvelope)>| HistoryData {
-            request: 1,
-            from: t(0),
-            to: t(400),
-            px: NAV_PX,
-            tier: Tier::Raw,
-            envelopes: envelopes.into_iter().collect(),
-        };
-        let two = data(vec![
-            envelope(1, &[(0, 1.0), (1, 1.0), (2, 0.5)]),
-            envelope(2, &[(0, 0.0), (1, 0.25)]),
+    fn the_overview_draws_the_machines_mean_and_highest_load_by_logical_processors() {
+        let (data, means) = answer_of(vec![
+            series_of(1, &[(0, 0.5, 1.0), (1, 0.5, 1.0), (2, 0.25, 0.5)]),
+            series_of(2, &[(0, 0.0, 0.0), (1, 0.25, 0.25)]),
         ]);
         let weights = [(SeriesId(1), 8), (SeriesId(2), 24)];
+        let load = |index, mean, max| ColumnLoad {
+            index,
+            mean: Some(mean),
+            max,
+        };
         assert_eq!(
-            column_loads(&two, &weights),
-            [(0, 0.25), (1, 0.4375), (2, 0.5)]
+            column_loads(&data, &means, &weights),
+            [
+                load(0, 0.125, 0.25),
+                load(1, 0.3125, 0.4375),
+                load(2, 0.25, 0.5)
+            ]
         );
-        let one = data(vec![envelope(1, &[(0, 0.3)])]);
+        let (one, one_means) = answer_of(vec![series_of(1, &[(0, 0.25, 0.75)])]);
         assert_eq!(
-            column_loads(&one, &[(SeriesId(1), 8)]),
-            [(0, f64::from(0.3f32))]
+            column_loads(&one, &one_means, &[(SeriesId(1), 8)]),
+            [load(0, 0.25, 0.75)]
+        );
+    }
+
+    /// AGENTS.md §15: a reply without the means of some columns draws their band without a bar; a value that is not
+    /// finite counts as none, and a column without a finite maximum is left out.
+    #[test]
+    fn missing_or_absurd_means_leave_the_band_or_the_column_out() {
+        let (data, mut means) = answer_of(vec![series_of(
+            1,
+            &[(0, 0.5, 1.0), (1, f32::NAN, 0.5), (2, 0.5, f32::INFINITY)],
+        )]);
+        let loads = column_loads(&data, &means, &[(SeriesId(1), 8)]);
+        assert_eq!(
+            loads,
+            [
+                ColumnLoad {
+                    index: 0,
+                    mean: Some(0.5),
+                    max: 1.0
+                },
+                ColumnLoad {
+                    index: 1,
+                    mean: None,
+                    max: 0.5
+                }
+            ]
+        );
+        means.means[0].truncate(1);
+        let short = column_loads(&data, &means, &[(SeriesId(1), 8)]);
+        assert_eq!(short.get(1).map(|l| l.mean), Some(None));
+        means.means.clear();
+        assert!(
+            column_loads(&data, &means, &[])
+                .iter()
+                .all(|l| l.mean.is_none())
         );
     }
 }

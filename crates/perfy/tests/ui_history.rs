@@ -10,6 +10,7 @@ mod common;
 use common::*;
 use eframe::egui;
 use egui_kittest::kittest::{NodeT, Queryable};
+use perfy::ui::pages::history::GAPS_NAME;
 use perfy::ui::source::trace::TraceSource;
 use perfy_model::identity::SeriesId;
 use perfy_replay::trace::Trace;
@@ -585,22 +586,22 @@ fn a_chart_counts_its_gaps_per_cause_on_one_line_in_both_themes() {
         open(&mut h, "Measurements");
         h.run();
         // The two no-data gaps and the range before the trace's first tick (PA-10), then the sleep; the other
-        // charts count the range before the first tick only, as the navigator's line.
+        // charts count the range before the first tick only, as the page's line.
         let gaps = value_of(&h, "Measurements CPU temperatures: gaps");
         assert!(gaps.starts_with("Gaps in range: 3 no data ("), "{gaps}");
         assert!(gaps.ends_with("), 1 sleep (2\u{a0}s)"), "{gaps}");
-        let page = value_of(&h, "Measurements navigator: gaps");
+        let page = value_of(&h, GAPS_NAME);
         assert!(page.starts_with("Gaps in range: 1 no data ("), "{page}");
         assert_eq!(value_of(&h, "Measurements Frame rate: gaps"), page);
     }
 }
 
-/// PA-10: the navigator's gap line and each chart's gap line count the same gaps over the page range, the time
-/// before the first sample included: a sleep the collector reports for every series, and the start of the range
-/// before the trace's first tick. Before, the navigator counted its own series over the retained span and the
-/// charts their reported gaps only, so that the lines disagreed for the same window.
+/// PA-10: the page's gap line and each chart's gap line count the same gaps over the page range, the time before
+/// the first sample included: a sleep the collector reports for every series, and the start of the range before the
+/// trace's first tick. Before, the navigator counted its own series over the retained span and the charts their
+/// reported gaps only, so that the lines disagreed for the same window.
 #[test]
-fn the_navigator_and_every_chart_count_the_same_gaps_in_both_themes() {
+fn the_page_and_every_chart_count_the_same_gaps_in_both_themes() {
     let trace = trace();
     let end = trace.frames.last().expect("frames").tick;
     let at = |s: i64| end.checked_add_micros(-s * 1_000_000).expect("in range");
@@ -620,15 +621,14 @@ fn the_navigator_and_every_chart_count_the_same_gaps_in_both_themes() {
         let mut h = source_harness(source(), look);
         open(&mut h, "Measurements");
         h.run();
-        let overview = value_of(&h, "Measurements navigator: gaps");
+        let overview = value_of(&h, GAPS_NAME);
         assert!(overview.contains("1 sleep (10\u{a0}s)"), "{overview}");
         assert!(overview.contains("1 no data ("), "{overview}");
         let charts: Vec<(String, String)> = h
             .query_all_by_label_contains(": gaps")
             .filter_map(|n| {
                 let name = n.accesskit_node().label()?;
-                (name != "Measurements navigator: gaps")
-                    .then(|| (name, n.value().unwrap_or_default()))
+                (name != GAPS_NAME).then(|| (name, n.value().unwrap_or_default()))
             })
             .collect();
         assert!(charts.len() >= 3, "{charts:?}");

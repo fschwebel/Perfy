@@ -410,8 +410,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   (#185, [sensors.md](sensors.md) §17); a processor without a value is left out of the estimate, named in a tile line
   "Left out" ("The CPU power of processor 2 has no value; the estimate leaves it out", also in the hover), in
   Measurements ("Left out for 5 min of it: the CPU power of processor 2 has no value") and in the session's energy
-  line ("; left out for 5 min: ..."). The Measurements navigator draws the machine's Load (#186). One processor:
-  nothing changes.
+  line ("; left out for 5 min: ..."). Measurements' whole history (the navigator) draws the machine's Load (#186).
+  One processor: nothing changes.
   Tests: `ui_two_sockets`, unit tests in `cpu_view` (`two_processors_mark_every_group_and_core`,
   `the_keys_alone_tell_two_processors_and_one_stays_unmarked`).
 - Memory tile (M5.316): "64.0 GiB installed, 2.4 GiB reserved" from the inventory's `memory.N.size`, the usable
@@ -423,10 +423,39 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 
 ### 3.2 Measurements (M5)
 
-- Range presets from 15 min to all, plus custom; a navigator strip (the whole machine's Load: on several processors,
-  #186, each column is the processors' Load weighted by their logical processors, as Now's headline, DEC-190); synced
-  stacked charts (linked axes and cursor);
-  min/max bands when data is aggregated; drag and wheel zoom.
+- Range presets from 15 min to all, plus custom; synced stacked charts (linked axes and cursor); min/max bands when
+  data is aggregated; drag and wheel zoom.
+- Whole history (item 295 NAV-RANGE, DEC-214 SD1, `pages/history/navigator.rs`): the toggle "Whole history" in the
+  range row, after "Custom" (a Tab stop that Space or Enter toggles, drawn selected while open), opens the overview of
+  the whole stored history under the row, above the View row, as wide as the page. It is closed by default and its
+  state is kept in ui.toml's `[sections]` as `history_overview`. Bottlenecks' range row has no such toggle (the shared
+  `widgets::range_bar` takes the overview as an optional part, `Bar::overview`). The overview is 40 points of bars over
+  the retained span and a row of time marks under them:
+  - per column, the whole machine's Load (on several processors, #186, the processors' Load weighted by their logical
+    processors, as Now's headline, DEC-190): the column mean as the bar and the column maximum as a light band above
+    it, from one `QuerySeriesMeans` of at most 401 columns. Before, the overview was a 36-point strip with a 10-point
+    gap lane under the range line, each bar the column maximum (most bars were full height), its two dates painted
+    over the bars and no mark between them (E4 of the
+    [2026-11-16 review note](review-notes/measurements-bottlenecks-options-2026-11-16.md));
+  - the gaps of its series by cause, in the patterns of the charts (UIR-28);
+  - time marks under the bars, labelled outside them, at the steps of the charts' axes (`axis::time_ticks`: local days,
+    every second day, weeks on Mondays over long spans, hours over short ones), and an unlabelled mark at each local
+    midnight between the labelled ones while they are at least 4 points apart;
+  - the page range as a brush at least 4 points wide, with a handle at each end, the time outside it dimmed.
+
+  Dragging the brush pans the range, dragging a handle resizes it, dragging outside it draws a new range, and a click
+  outside it centres the range there; the range applies on release, as a selection on a chart does
+  (`ViewChange::Select`). On a brush narrower than 10 points a press inside it pans and a press just outside an edge
+  takes that edge. The node "Measurements whole history" is valued "<start> to <end>, range <from> to <to>"; without
+  an answer the overview keeps its height and reads "Loading the whole history", "Waiting for the Perfy service" or
+  "Not available: <cause>" (a service without column means, protocol 2). The query runs while Measurements is shown,
+  open or not, so that the overview opens at once: one year back first to find where the data starts, then from
+  there every 5 minutes on a fixed grid (item 238). Tests: `ui_history_chart`
+  `whole_history_opens_and_closes_the_overview_under_the_range_row_in_both_themes`,
+  `the_overviews_brush_pans_resizes_and_centres_the_range_in_both_themes`,
+  `the_overviews_state_is_kept_for_the_next_session`,
+  `the_overview_fits_the_narrowest_window_and_any_answer_in_both_themes`; `ui_two_sockets`
+  `the_navigator_reads_every_processors_load_in_both_themes`; `navigator::tests`.
 - A charted source that is off (DEC-166, `ui::off::history_lines`): one weak line for the page, under the range
   line, whatever the number of its series: "Board sensors (PawnIO) are off: their series have no data since Perfy
   switched PawnIO off." (for a source turned off in the configuration, "... while they are turned off in the
@@ -498,9 +527,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   entities with a non-zero value in the range come first (an active drive before the idle ones), each entity's rows
   together.
 - Gap lines (UIR-02, UIR-28, PA-10): "Gaps in range: 1 no data (13 min 30 s), 1 sleep (10 s)", per cause over the
-  page range. The navigator's line counts the page's gaps (`gaps::page_lacking`): the time from the start of the
-  range to the first sample of any charted series, and the gaps the collector reports for every series. Each
-  chart's line counts those with its own series' reported gaps, merged, so that the lines agree for the same gap.
+  page range. The page's line ("Measurements gaps", under the range line) counts the page's gaps
+  (`gaps::page_lacking`): the time from the start of the range to the first sample of any charted series, and the
+  gaps the collector reports for every series. Each chart's line counts those with its own series' reported gaps,
+  merged, so that the lines agree for the same gap.
 - Cursor readout and link to Bottlenecks (N25, `pages/history/readout.rs`): a row above the charts reads "Cursor:
   14:03:22" (the second under the pointer, with the date when the range spans days; "Cursor: point at a chart" before
   any) with the button "What limited this?". The readout keeps the latest second the pointer was on, so that the

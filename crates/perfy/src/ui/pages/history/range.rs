@@ -297,7 +297,7 @@ impl HistoryState {
     }
 
     /// The range shown at `now`, if any range was queried or chosen yet.
-    fn current(&self, now: Timestamp) -> Option<(Timestamp, Timestamp)> {
+    pub(super) fn current(&self, now: Timestamp) -> Option<(Timestamp, Timestamp)> {
         let answered = self.view.or(self.round.map(|r| (r.from, r.to)))?;
         Some(self.shown(now, answered))
     }
@@ -367,9 +367,18 @@ impl HistoryState {
     }
 }
 
-/// The range bar (`widgets::range_bar`, shared with the Timeline, LUI-40): the presets, "Custom", the steps,
-/// "Back", "Follow live" and "Refresh"; the keys of the steps, read only while the page has a chart (`charted`).
+/// The key of the overview's open state in ui.toml's `[sections]` (item 295).
+const OVERVIEW_SECTION: &str = "history_overview";
+
+/// The range control (`widgets::range_bar`, shared with the Timeline, LUI-40): the presets, "Custom", "Whole
+/// history", the steps, "Back", "Follow live" and "Refresh", the keys of the steps (read only while the page has a
+/// chart, `charted`), and under the row, while "Whole history" is open, the overview of the whole stored history
+/// (`navigator`, item 295), whose drag or click chooses the range. The overview is closed by default and its state is
+/// kept in `[sections]`.
 pub(super) fn bar(ui: &mut egui::Ui, app: &mut App, charted: bool) {
+    if let Some(open) = app.section_initial(OVERVIEW_SECTION) {
+        app.history.nav.set_open(open);
+    }
     let now = app.range_end();
     let labels = RangePreset::ALL.map(RangePreset::label);
     let h = &app.history;
@@ -384,6 +393,7 @@ pub(super) fn bar(ui: &mut egui::Ui, app: &mut App, charted: bool) {
         can_back: !h.back.is_empty(),
         follow: h.follow,
         custom_hint: CUSTOM_HINT,
+        overview: Some(h.nav.is_open()),
     };
     // F5 is the page's "Refresh" (UIR-09); History did not read it before (BC-220).
     let mut refresh = app.take_page_refresh();
@@ -399,6 +409,10 @@ pub(super) fn bar(ui: &mut egui::Ui, app: &mut App, charted: bool) {
                 }
             }
             range_bar::Action::ToggleCustom => h.toggle_custom(&zone, now),
+            range_bar::Action::ToggleOverview => {
+                let open = !h.nav.is_open();
+                h.nav.set_open(open);
+            }
             range_bar::Action::Step(step) => h.step(step, now),
             range_bar::Action::Back => h.apply_view(ViewChange::Back, ui.input(|i| i.time)),
             range_bar::Action::Follow(on) => h.set_follow(on),
@@ -409,6 +423,13 @@ pub(super) fn bar(ui: &mut egui::Ui, app: &mut App, charted: bool) {
         app.history.narrow = None;
         app.history.refresh += 1;
         app.history.dirty = true;
+    }
+    app.section_record(OVERVIEW_SECTION, app.history.nav.is_open());
+    if app.history.nav.is_open()
+        && let Some(change) = super::navigator::show(ui, app)
+    {
+        app.history.apply_view(change, ui.input(|i| i.time));
+        ui.ctx().request_repaint();
     }
 }
 

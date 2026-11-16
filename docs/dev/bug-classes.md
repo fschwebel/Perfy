@@ -4318,7 +4318,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   range.
 - **Prevention**: one function over the page range (`legend::gap_summary`) from one set (`gaps::page_lacking`;
   `gaps::chart_lacking` adds a chart's own).
-- **Regression test**: `ui_history` `the_navigator_and_every_chart_count_the_same_gaps_in_both_themes`;
+- **Regression test**: `ui_history` `the_page_and_every_chart_count_the_same_gaps_in_both_themes`;
   `gaps::tests::the_page_and_its_charts_count_the_shared_gaps_alike`.
 - **Instances**:
   - 2026-10-10: History navigator and chart gap lines (fixed).
@@ -10277,7 +10277,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `the_power_estimate_adds_every_processors_cpu_power_in_both_themes`,
   `a_processor_without_power_is_left_out_and_named_in_both_themes`; #186:
   `the_navigator_reads_every_processors_load_in_both_themes`); `navigator::tests::
-  the_strip_draws_the_machines_load_weighted_by_logical_processors`; `power::tests`
+  the_overview_draws_the_machines_mean_and_highest_load_by_logical_processors`; `power::tests`
   `several_processors_add_their_cpu_power_and_one_without_a_value_is_left_out`,
   `the_load_of_several_processors_is_the_machines`, `a_range_on_two_processors_adds_both_and_names_the_one_left_out`;
   `cpu_view::tests::two_processors_mark_every_group_and_core`,
