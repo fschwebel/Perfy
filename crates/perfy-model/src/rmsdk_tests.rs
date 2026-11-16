@@ -161,12 +161,14 @@ fn a_single_limit_of_0_is_dropped_and_any_other_value_below_1_refuses() {
 }
 
 /// Item 301: a limit above the ceiling of its unit is impossible, and refuses the record whose other values are
-/// readings: the limits stored beside the records of zeros of item 292 (a TDC limit of 3 910.9 A, an EDC limit of
-/// 9.8e8 A, a PPT limit of 7.8e8 W), the record that held only a PPT limit of 7.8e8 W, and a cHTC limit of 250 °C.
+/// readings: the limits stored beside other values on 2026-11-06 (a TDC limit of 5.0e4 A, an EDC limit of 1.8e6 A),
+/// beside the records of zeros of item 292 (an EDC limit of 9.8e8 A, a PPT limit of 7.8e8 W), the record that held
+/// only a PPT limit of 7.8e8 W, and a cHTC limit of 250 °C.
 #[test]
 fn a_limit_above_the_ceiling_of_its_unit_refuses_the_record() {
     for (field, value) in [
-        (Field::TdcLimit, 3_910.9),
+        (Field::TdcLimit, 5.0e4),
+        (Field::EdcLimit, 1.8e6),
         (Field::EdcLimit, 983_112_450.0),
         (Field::PptLimit, 7.8e8),
         (Field::HtcLimit, 250.0),
@@ -187,8 +189,9 @@ fn a_limit_above_the_ceiling_of_its_unit_refuses_the_record() {
     );
 }
 
-/// Every limit up to the ceiling of its unit is kept: a limit at its ceiling, PBO limits set to "Motherboard" (PPT
-/// 1 000 W, TDC and EDC 540 A), a desktop CPU's stock limits and a handheld's PPT limit of a few watts.
+/// Every limit up to the ceiling of its unit is kept: a limit at its ceiling, the PPT limit of 1 000 W of PBO
+/// "Motherboard", raised TDC and EDC limits of 540 A, a desktop CPU's stock limits and a handheld's PPT limit of a few
+/// watts.
 #[test]
 fn limits_from_1_to_the_ceiling_of_their_unit_are_kept() {
     for (field, value) in [
@@ -209,6 +212,26 @@ fn limits_from_1_to_the_ceiling_of_their_unit_are_kept() {
             "{field:?} {value}"
         );
     }
+}
+
+/// Item 301 review F1: limits are settings, and a ceiling that refused a real setting would refuse every record of the
+/// machine (limits rarely change). Every PPT, TDC and EDC limit up to ten times the highest setting found (PBO
+/// "Motherboard", PPT 1 000 W) keeps the record: 1 000 W and A, 9 999 W and A, and a TDC limit of 3 910.9 A, which a
+/// ceiling of 3 000 A refused.
+#[test]
+fn limits_up_to_ten_times_the_highest_setting_found_are_kept() {
+    for limit in [1_000.0, 3_000.1, 3_910.9, 9_999.0, 10_000.0] {
+        let values = desktop_with(&[
+            (Field::PptLimit, limit),
+            (Field::TdcLimit, limit),
+            (Field::EdcLimit, limit),
+        ]);
+        assert_eq!(judge(&values), Verdict::Keep(Dropped::NONE), "{limit}");
+    }
+    assert_eq!(
+        judge(&desktop_with(&[(Field::EdcLimit, 10_000.5)])),
+        Verdict::Refuse(Refusal::HighLimit(Field::EdcLimit, 10_000.5))
+    );
 }
 
 /// Item 301: a reading or a clock setting outside its physical range refuses the whole record, its other values
@@ -397,10 +420,12 @@ fn the_details_are_short_printable_ascii_and_name_the_value() {
     }
 }
 
-/// The ranges of the readings are the store's (DEC-125), and each limit's ceiling is the store's bound for the
-/// readings of its unit (item 292 review L3).
+/// The ranges of the readings are the store's (DEC-125). The PPT, TDC and EDC ceilings lie above the store's bound
+/// for the readings of their unit (a limit may be set above anything the CPU draws) and inside the store's range of
+/// the limit, so a limit the judgement keeps is never flagged by the writer; the cHTC ceiling is the store's bound for
+/// temperatures (item 292 review L3, item 301 review F1).
 #[test]
-fn the_ranges_are_the_catalogues_and_the_ceilings_its_bounds() {
+fn the_ranges_are_the_catalogues_and_the_ceilings_lie_inside_the_stored_ranges() {
     let bound = |metric: &str| {
         let r = crate::metrics::plausible_range(metric).expect("catalogued");
         (r.min, r.max)
@@ -412,9 +437,17 @@ fn the_ranges_are_the_catalogues_and_the_ceilings_its_bounds() {
             assert_eq!(field.range(), bound(metric), "{field:?}");
         }
     }
-    assert_eq!(MAX_LIMIT_W, bound("cpu.ppt").1);
-    assert_eq!(MAX_LIMIT_A, bound("cpu.tdc").1);
-    assert_eq!(MAX_LIMIT_A, bound("cpu.edc").1);
+    for (ceiling, reading, limit) in [
+        (MAX_LIMIT_W, "cpu.ppt", "cpu.ppt.limit"),
+        (MAX_LIMIT_A, "cpu.tdc", "cpu.tdc.limit"),
+        (MAX_LIMIT_A, "cpu.edc", "cpu.edc.limit"),
+    ] {
+        assert!(
+            bound(reading).1 < ceiling && ceiling <= bound(limit).1,
+            "{limit}"
+        );
+    }
+    assert_eq!(MAX_LIMIT_C, bound("cpu.htc.limit").1);
     assert_eq!(MAX_LIMIT_C, bound("cpu.tctl").1);
     assert_eq!(Field::PeakSpeed.range(), (0.0, 15_000.0));
     assert_eq!(Field::SocVoltage.range(), (0.5, 2.0));
@@ -462,6 +495,8 @@ fn the_verdict_follows_the_rule_on_any_record() {
         1.0,
         3_000.0,
         3_000.1,
+        10_000.0,
+        10_000.1,
         7.8e8,
     ];
     check("rmsdk-verdict", 20_000, |rng, _| {

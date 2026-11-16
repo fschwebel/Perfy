@@ -12315,9 +12315,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: judge such a record as a whole, with one function the reader and the store share
   (`perfy_model::rmsdk::judge`): any physically impossible value refuses the record, and the exceptions are named
   (a value of 0 that the caller's zeroing left, a single limit of 0); records stored under an older judgement are
-  repaired (BC-2998).
+  repaired (BC-2998). A bound on a setting (a limit) lies far above every setting found, ten times the highest: a
+  setting rarely changes, so a bound that refused a real one would refuse every record of that machine (item 301
+  review F1).
 - **Regression test**: `perfy-model` `rmsdk::tests` (`a_reading_or_setting_outside_its_range_refuses_the_record`,
-  `a_limit_above_the_ceiling_of_its_unit_refuses_the_record`,
+  `a_limit_above_the_ceiling_of_its_unit_refuses_the_record`, `limits_up_to_ten_times_the_highest_setting_found_are_kept`,
   `a_single_limit_of_0_is_dropped_and_any_other_value_below_1_refuses`, `the_verdict_follows_the_rule_on_any_record`,
   20 000 seeded records with absurd values); `perfy-collector`
   `broker_client::tests::the_series_are_the_stored_fields_of_the_record_judgement` (the wire's fields and the stored

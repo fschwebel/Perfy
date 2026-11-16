@@ -253,14 +253,16 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   1. the limits below 1 (W, A, °C; #152): a PPT limit below 1, two or more limits below 1, or a single other limit
      below 1 that is not 0 refuse the record;
   2. a record whose every reading present is 0 is refused ("every reading 0", item 292);
-  3. a limit above the ceiling of its unit refuses the record: 3 000 W for the PPT limit, 3 000 A for the TDC and EDC
-     limits, 200 °C for the cHTC limit. They are the bounds of the store's ranges for the power, current and
-     temperature readings (DEC-125): no desktop or laptop CPU package draws 3 000 W, more than a desktop power
-     supply delivers; 3 000 A is 3 000 W at a core voltage of 1 V; silicon shuts down far below 200 °C. The highest
-     setting found is the PPT limit of 1 000 W that boards set for PBO limits "Motherboard" *(forum reports)*. A
-     reading or clock setting outside its physical range refuses the record too: the store's range of its quantity
-     (Tctl -40 to 200 °C; the PPT, VDD and SoC powers 0 to 3 000 W; TDC and EDC 0 to 3 000 A; the core voltages 0
-     to 3 V; the SoC voltage 0.5 to 2 V, DEC-181; the clocks 0 to 15 000 MHz), as does a value that is not finite.
+  3. a limit above the ceiling of its unit refuses the record: 10 000 W for the PPT limit, 10 000 A for the TDC and
+     EDC limits, 200 °C for the cHTC limit. A limit is a setting, and "unlimited" settings read high (the store's
+     limit range goes to 1e9, DEC-125), so the PPT ceiling is ten times the highest setting found, the PPT limit of
+     1 000 W that boards set for PBO limits "Motherboard" *(forum reports)*, and the TDC and EDC ceiling is the same
+     number in amperes (10 000 W at 1 V; no TDC or EDC setting of PBO "Motherboard", nor the range a BIOS accepts
+     for manual limits, is documented). Limits rarely change, so a ceiling below a real setting would refuse every
+     record of that machine; silicon shuts down far below 200 °C. A reading or clock setting outside its physical
+     range refuses the record too: the store's range of its quantity (Tctl -40 to 200 °C; the PPT, VDD and SoC
+     powers 0 to 3 000 W; TDC and EDC 0 to 3 000 A; the core voltages 0 to 3 V; the SoC voltage 0.5 to 2 V,
+     DEC-181; the clocks 0 to 15 000 MHz), as does a value that is not finite.
 
   A refusal's detail names the field and its value in at most 46 printable ASCII characters (`not readings (EDC
   limit 9.8e8 A)`), which the broker's status detail holds after `GetCPUParameters: `. `rmsdk::VERSION` (1) is
@@ -272,11 +274,17 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   ceiling, 5 SoC voltages below 0.5 V), 2026-11-08 (82 records of zeros), 2026-11-09 (120 records of zeros) and
   2026-11-10 (1 239 records of zeros and the record holding only a PPT limit of 7.8e8 W); none of the 1 035 217
   records of the 15 other days with data, each of which holds the ten fields (the export leaves out flagged
-  samples, so none of those was flagged). Kept although they are not readings, open: records of a few fields with
-  values inside their ranges, on 2026-11-06 1 680 records of a PPT of 4.4 W beside a Tctl and core and SoC voltages
-  of 0 (dropped), on 2026-11-08 116 records of PPT 141 W above a PPT limit of 116.5 W and TDC 458 A above a TDC
-  limit of 386 A, on 2026-11-09 91 records of a PPT of 2 979.6 W and 58 of a Tctl alone, on 2026-11-10 4 413
-  records of a PPT of 8 W alone.
+  samples, so none of those was flagged). Checked again with the ceilings at 10 000 W and A (a new export of the
+  four days, 2026-11-17): the same 31 469 refusals; the 4 limits above their ceiling are 5.0e4 A (twice), 1.8e6 A
+  and 7.8e8 W. The 6 379 records of those four days that the judgement keeps hold fewer than the ten fields, and
+  the export cannot tell a field the SDK left out (-1) from a sample the writer flagged: the repair also refuses
+  those whose missing value was flagged and is not 0 (a SoC voltage of 0 V, flagged since DEC-181, is dropped).
+  Their count needs a read of the store, which the data folder's DACL gives to the service and administrators
+  only; the repair's dry run logs it at the first start of the build ([storage.md](storage.md) §10). Kept although
+  they are not readings, open: records of a few fields with values inside their ranges, on 2026-11-06 1 680
+  records of a PPT of 4.4 W beside a Tctl and core and SoC voltages of 0 (dropped), on 2026-11-08 116 records of
+  PPT 141 W above a PPT limit of 116.5 W and TDC 458 A above a TDC limit of 386 A, on 2026-11-09 91 records of a
+  PPT of 2 979.6 W and 58 of a Tctl alone, on 2026-11-10 4 413 records of a PPT of 8 W alone.
 - Shim (feature `rmsdk`, `perfy-broker`): `build.rs` reads `PERFY_RMSDK_DIR` (a development build input, never read at
   runtime); a missing folder or header with the feature on is a build error. `rm_shim.cpp` defines `RMRONLYSDK` before
   the SDK headers and asserts the layout of the public SDK 3.1.1.5478 headers, read at M0b.3:

@@ -110,14 +110,16 @@ pub enum Kind {
 /// is several watts; #152).
 pub const MIN_LIMIT: f64 = 1.0;
 
-/// The highest PPT limit a record holds, W: no desktop or laptop CPU package draws 3 000 W, more than a desktop power
-/// supply delivers, and no setting found reaches it (boards set "unlimited" PBO limits to 1 000 W). It is the bound
-/// of the store's power range (`cpu.ppt`, DEC-125).
-pub const MAX_LIMIT_W: f64 = 3_000.0;
+/// The highest PPT limit a record holds, W: ten times the highest setting found, the PPT limit of 1 000 W that boards
+/// set for PBO limits "Motherboard" *(forum reports)*. A limit is a configuration value, and "unlimited" settings
+/// read high (the store's limit range goes to 1e9, DEC-125), so the ceiling sits far above every setting found and
+/// refuses only values no setting reaches: the limits stored beside other values on 2026-11-06 and 2026-11-10
+/// (5.0e4 A, 1.8e6 A, 7.8e8 W) lie above it. A false refusal would be systematic, since limits rarely change.
+pub const MAX_LIMIT_W: f64 = 10_000.0;
 
-/// The highest TDC or EDC limit a record holds, A: 3 000 A is 3 000 W at a core voltage of 1 V. It is the bound of
-/// the store's current range (`cpu.tdc`, `cpu.edc`).
-pub const MAX_LIMIT_A: f64 = 3_000.0;
+/// The highest TDC or EDC limit a record holds, A: the PPT limit's ceiling in amperes (10 000 W at a core voltage of
+/// 1 V), since no TDC or EDC setting of PBO "Motherboard" or range accepted by a BIOS is documented.
+pub const MAX_LIMIT_A: f64 = 10_000.0;
 
 /// The highest cHTC limit a record holds, °C: silicon shuts down far below 200 °C (a CPU throttles at its highest
 /// junction temperature, about 100 °C). It is the bound of the store's temperature range (`cpu.tctl`).
