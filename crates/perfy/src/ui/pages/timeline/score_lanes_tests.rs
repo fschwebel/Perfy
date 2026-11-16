@@ -228,10 +228,10 @@ fn the_lanes_take_their_parts_and_ignore_others() {
             }],
         })
     };
-    assert!(!s.accept(2, &part(1)));
-    assert!(s.accept(3, &part(1)));
+    assert!(!s.accept(2, &part(1), t(0)));
+    assert!(s.accept(3, &part(1), t(0)));
     assert!(s.data.is_none());
-    assert!(s.accept(4, &part(2)));
+    assert!(s.accept(4, &part(2), t(0)));
     assert_eq!(s.data.as_ref().map(|(k, c)| (*k, c.len())), Some((key, 2)));
     assert_eq!(s.last_key(), Some(key));
     s.asked = Some(Asked {
@@ -239,7 +239,75 @@ fn the_lanes_take_their_parts_and_ignore_others() {
         pending: vec![5],
         parts: Vec::new(),
     });
-    assert!(s.accept(5, &Err(SourceError::new(ErrorKind::Server, "x"))));
+    assert!(s.accept(5, &Err(SourceError::new(ErrorKind::Server, "x")), t(0)));
     assert!(s.error.is_some());
     assert!(s.data.is_some(), "the last answer stays");
+}
+
+/// `s` asking `key` with the one request `request`.
+fn asking(s: &mut ScoreLanes, key: Key, request: u64) {
+    s.asked = Some(Asked {
+        key,
+        pending: vec![request],
+        parts: Vec::new(),
+    });
+}
+
+/// BC-91 (item 297): a refused key is not asked again at every frame: it waits 2 s, then twice as long at each refusal
+/// that follows, at most a minute; another key is asked at once; an answer ends the waits. Before, a key refused
+/// without an earlier answer kept was due again at once.
+#[test]
+fn a_refused_key_waits_before_it_is_asked_again() {
+    let key = Key {
+        from: t(0),
+        to: t(60),
+        px: 60,
+    };
+    let other = Key {
+        from: t(60),
+        to: t(120),
+        px: 60,
+    };
+    let refused = Err(SourceError::new(ErrorKind::Server, "BadRequest"));
+    let mut s = ScoreLanes::default();
+    assert!(s.due(key, t(0)));
+    asking(&mut s, key, 1);
+    assert!(!s.due(key, t(0)), "in flight");
+    assert!(s.accept(1, &refused, t(0)));
+    // A frame every 16 ms for the first 2 s: not due.
+    for ms in (0..2_000).step_by(16) {
+        let now = Timestamp::from_micros(t(0).micros() + ms * 1_000);
+        assert!(!s.due(key, now), "{ms} ms after the refusal");
+    }
+    assert!(s.due(key, t(2)));
+    assert!(s.due(other, t(0)), "another key at once");
+    // Refused again: 4 s, then 8 s, ... at most a minute.
+    let mut at = 2;
+    for (request, wait) in (10..).zip([4, 8, 16, 32, 60, 60, 60]) {
+        asking(&mut s, key, request);
+        assert!(s.accept(request, &refused, t(at)));
+        assert!(!s.due(key, t(at + wait - 1)), "{wait} s");
+        assert!(s.due(key, t(at + wait)), "{wait} s");
+        at += wait;
+    }
+    // A clock gone back holds the key a minute at most.
+    assert!(s.due(key, t(-86_400)));
+    // An answer ends the waits: the next refusal waits 2 s again.
+    asking(&mut s, other, 100);
+    assert!(s.accept(
+        100,
+        &Ok(SeriesData {
+            tier: perfy_wire::ui::Tier::Raw,
+            series: Vec::new()
+        }),
+        t(at)
+    ));
+    assert!(s.refused.is_none());
+    asking(&mut s, key, 101);
+    assert!(s.accept(101, &refused, t(at)));
+    assert!(s.due(key, t(at + 2)));
+    // Section 15: a refusal at the end of time does not overflow.
+    asking(&mut s, key, 102);
+    assert!(s.accept(102, &refused, Timestamp::from_micros(i64::MAX)));
+    assert!(!s.due(key, Timestamp::from_micros(i64::MAX - 1)));
 }

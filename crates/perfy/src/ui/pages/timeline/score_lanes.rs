@@ -7,6 +7,10 @@
 //!
 //! Every value read from the pipe may be absent, NaN, infinite or out of range: a column without a finite value is
 //! not drawn and a score is clamped to 0-1 (section 15 of AGENTS.md).
+//!
+//! A refused request is not sent again at every frame (BC-91, item 297): its range waits [`RETRY_FIRST_US`] before it
+//! is asked again, twice as long at each refusal that follows, at most [`RETRY_MAX_US`], until an answer; another
+//! range is asked at once. Before, a range refused while no earlier answer was kept was asked again at each answer.
 
 use super::scores;
 use crate::ui::app::App;
@@ -47,6 +51,31 @@ pub struct ScoreLanes {
     asked: Option<Asked>,
     pub data: Option<(Key, Columns)>,
     pub error: Option<SourceError>,
+    /// The key refused last, until an answer (BC-91).
+    refused: Option<Refused>,
+}
+
+/// A refused key: when it may be asked again, and the refusals in a row, whatever their keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Refused {
+    key: Key,
+    until: Timestamp,
+    count: u32,
+}
+
+/// The wait before a refused key is asked again after the first refusal in a row, µs.
+pub const RETRY_FIRST_US: i64 = 2_000_000;
+
+/// The longest wait before a refused key is asked again, µs.
+pub const RETRY_MAX_US: i64 = 60_000_000;
+
+/// The wait after `count` refusals in a row: [`RETRY_FIRST_US`], twice as long at each further one, at most
+/// [`RETRY_MAX_US`].
+fn retry_us(count: u32) -> i64 {
+    let doublings = count.saturating_sub(1).min(6);
+    RETRY_FIRST_US
+        .saturating_mul(1_i64 << doublings)
+        .min(RETRY_MAX_US)
 }
 
 /// The lowest opacity of a drawn column; a score under [`FAINT`] is not drawn.
@@ -70,8 +99,14 @@ pub fn columns_for(seconds: i64, per: TimelinePer, width: f32) -> u16 {
 }
 
 impl ScoreLanes {
-    /// Takes an answer to a request of the lanes; `false` when it is not one (an older request included).
-    pub fn accept(&mut self, request: u64, result: &Result<SeriesData, SourceError>) -> bool {
+    /// Takes an answer to a request of the lanes at `now`; `false` when it is not one (an older request included). A
+    /// refusal holds its key back ([`RETRY_FIRST_US`]); a complete answer ends the hold.
+    pub fn accept(
+        &mut self,
+        request: u64,
+        result: &Result<SeriesData, SourceError>,
+        now: Timestamp,
+    ) -> bool {
         let Some(asked) = self.asked.as_mut() else {
             return false;
         };
@@ -84,6 +119,12 @@ impl ScoreLanes {
                 .parts
                 .extend(d.series.iter().map(|e| (e.id, e.columns.clone()))),
             Err(e) => {
+                let count = self.refused.map_or(1, |r| r.count.saturating_add(1));
+                self.refused = Some(Refused {
+                    key: asked.key,
+                    until: Timestamp::from_micros(now.micros().saturating_add(retry_us(count))),
+                    count,
+                });
                 self.asked = None;
                 self.error = Some(e.clone());
                 return true;
@@ -93,6 +134,7 @@ impl ScoreLanes {
             && let Some(done) = self.asked.take()
         {
             self.error = None;
+            self.refused = None;
             self.data = Some((done.key, done.parts));
         }
         true
@@ -105,11 +147,21 @@ impl ScoreLanes {
             .map(|a| a.key)
             .or_else(|| self.data.as_ref().map(|(k, _)| *k))
     }
+
+    /// Whether `key` is to be asked at `now`: neither asked nor answered last, nor refused less than its wait ago (a
+    /// clock gone back holds it [`RETRY_MAX_US`] at most).
+    fn due(&self, key: Key, now: Timestamp) -> bool {
+        let held = self.refused.is_some_and(|r| {
+            r.key == key && now < r.until && r.until.micros_since(now) <= RETRY_MAX_US
+        });
+        self.last_key() != Some(key) && !held
+    }
 }
 
-/// Asks the scores of `key` unless they were asked last; nothing when the catalogue holds no score series.
+/// Asks the scores of `key` unless they were asked last or refused less than their wait ago (BC-91); nothing when the
+/// catalogue holds no score series.
 pub fn ask(app: &mut App, key: Key) {
-    if app.timeline.score_lanes.last_key() == Some(key) {
+    if !app.timeline.score_lanes.due(key, app.clock.now_utc()) {
         return;
     }
     let ids: Vec<SeriesId> = app

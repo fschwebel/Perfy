@@ -384,6 +384,8 @@ struct Labelled {
     disks: usize,
     /// Drives of their own keys in the catalogue (item 302).
     drives: Vec<EntityKey>,
+    /// The refusal of every query of the score lanes (a range in columns), if any.
+    score_error: Option<SourceError>,
 }
 
 impl Labelled {
@@ -416,6 +418,7 @@ impl Labelled {
                 minutes: std::collections::BTreeMap::new(),
                 disks: 0,
                 drives: Vec::new(),
+                score_error: None,
             },
             asked,
         )
@@ -500,6 +503,9 @@ impl DataSource for Labelled {
             .label_queries
             .push(q.clone());
         if q.px > 1 {
+            if let Some(e) = &self.score_error {
+                return Err(e.clone());
+            }
             // Item 283: a range in columns (the score lanes), each the record of its middle second.
             let span = q.to.micros() - q.from.micros();
             let px = i64::from(q.px);
@@ -4204,6 +4210,41 @@ fn absurd_or_absent_scores_keep_the_page_rendering() {
     h.run_steps(3);
     assert!(all_lane_names(&h).iter().all(|n| !n.contains(" sc")));
     assert!(has_value(&h, "Visible period"));
+}
+
+/// BC-91 (item 297): a refused query of the score lanes is not sent again at every frame: the page says the scores
+/// could not be loaded, the other lanes stay, and the range is asked again only after a wait (on the test's clock,
+/// which stands still, not at all). Before, a range refused without an earlier answer kept was asked again at each
+/// answer, as fast as the service refused it, in both themes.
+#[test]
+fn a_refused_score_query_is_not_asked_again_at_every_frame_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut source, asked) = Labelled::new(seconds());
+        source.records.insert(t(100).micros(), gpu_second());
+        source.score_error = Some(SourceError::new(
+            ErrorKind::Server,
+            "BadRequest: too many columns",
+        ));
+        let mut h = timeline_harness(source, look);
+        show_details(&mut h);
+        for _ in 0..10 {
+            h.run();
+        }
+        let scored = asked
+            .lock()
+            .expect("lock")
+            .label_queries
+            .iter()
+            .filter(|q| q.px > 1)
+            .count();
+        assert_eq!(scored, 1, "asked once, not at every frame");
+        let status = value_of(&h, "Bottlenecks scores status");
+        assert!(
+            status.starts_with("The saturation scores of the range could not be loaded"),
+            "{status}"
+        );
+        assert!(has_value(&h, "Visible period"), "the other lanes stay");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------

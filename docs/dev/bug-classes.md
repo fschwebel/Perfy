@@ -1729,8 +1729,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `perfy-collect` `a_new_target_does_not_clear_the_hold_after_a_refused_executable`; `perfy`
   `ui::source::session::tests::a_version_mismatch_is_retried_every_minute_or_on_request`,
   `a_source_that_panics_at_each_connection_is_opened_again_less_and_less_often` (failed: waits of 1, 1 and 1 s),
-  `panics_in_a_row_wait_longer_until_a_connection_stays_open`; `perfy-broker`
-  `intel_msr::tests::a_refusing_msr_is_read_eight_times_in_its_first_hour`.
+  `panics_in_a_row_wait_longer_until_a_connection_stays_open`,
+  `ui::pages::timeline::score_lanes::tests::a_refused_key_waits_before_it_is_asked_again`, `ui_timeline`
+  `a_refused_score_query_is_not_asked_again_at_every_frame_in_both_themes` (12 queries in 10 runs of the window
+  before the fix, 1 after); `perfy-broker` `intel_msr::tests::a_refusing_msr_is_read_eight_times_in_its_first_hour`.
 - **Instances**:
   - SG3AR-F03 2026-10-05: the agent's GPU source after a GPU-list mismatch; now 1 s doubling to 60 s.
   - SG4-F17 2026-10-05: the PresentMon supervisor cleared its 60 s hold after a refused executable on a target
@@ -1739,6 +1741,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     (`session::PERMANENT_RETRY`) or on "Reconnect now".
   - N3F-F02 2026-11-01: the PawnIO helper's IntelMSR lane retried a failing MSR every 60 s all session;
     `intel_msr::hold_back` doubles from 60 s to 1 h (62 reads in the first hour before, 8 after).
+  - 2026-11-16 (item 297): Bottlenecks' score lanes (item 283) asked a refused range again at each answer while no
+    earlier answer was kept for it (`ScoreLanes::last_key` named only the key asked or answered); now the refused key
+    waits 2 s doubling to 60 s, reset by an answer, another key at once (`ScoreLanes::due`). Checked in the window's
+    other requests after an error, not affected: the Timeline cache (an error is an answer until "Refresh" or a new
+    connection), the explained second's record (asked once per second explained), the power charts and Now's power
+    tile (`power::Asked::wants` keeps the error under its key), the overview (asked again at its 5-minute refresh,
+    and not at all after a refused first look back), the page's gaps (once per round of the charts), the picker's
+    presence (once per range), Advice (asked again after an error only while the service prepares, on a timer),
+    Health (on a timer), Sessions (once per settings).
   - 2026-11-17 (item 264): the store's writer retried a failed seal or stage commit from the block's last
     tick, so once frames were dropped every frame was a new attempt, also on a full disk (6 955 attempts in
     two hours of a lasting error); an error other than disk full is now retried after 5 s doubling to 60 s

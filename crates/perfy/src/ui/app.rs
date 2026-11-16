@@ -673,7 +673,8 @@ impl App {
                     {
                         Next::NotOurs => {
                             // Item 283: the score lanes of Bottlenecks, else the History page.
-                            if !self.timeline.score_lanes.accept(request, &result) {
+                            let now = self.clock.now_utc();
+                            if !self.timeline.score_lanes.accept(request, &result, now) {
                                 self.history.accept(request, &result);
                             }
                         }
