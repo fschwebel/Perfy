@@ -637,15 +637,7 @@ impl Sdk for ShimSdk {
         };
         match shim.read_cpu() {
             Ok(r) => Ok(RmSample::from_raw(r.cores_reported, &raw_values(&r))),
-            Err(e) => Err(ReadError {
-                fatal: e.is_fatal(),
-                code: match e {
-                    crate::rmsdk::ShimError::Seh(c) => c,
-                    crate::rmsdk::ShimError::Sdk(s) => s as u32,
-                    _ => 0,
-                },
-                detail: format!("GetCPUParameters: {e:?}"),
-            }),
+            Err(e) => Err(read_error(e)),
         }
     }
 
@@ -655,6 +647,23 @@ impl Sdk for ShimSdk {
 
     fn audit(&mut self) -> Result<(), Failure> {
         Ok(())
+    }
+}
+
+/// The failed read of a shim error: fatal when the SDK's state is unknown (a structured exception), with the code
+/// and a detail that names the error. The detail of an SDK status, "GetCPUParameters: Sdk(<status>)", is one the
+/// staged steps allow after a verified start (`Test-PerfyEvidenceOutside`, HELPER-OUTSIDE, BC-2911); that of a
+/// structured exception is not.
+fn read_error(e: crate::rmsdk::ShimError) -> ReadError {
+    use crate::rmsdk::ShimError;
+    ReadError {
+        fatal: e.is_fatal(),
+        code: match e {
+            ShimError::Seh(c) => c,
+            ShimError::Sdk(s) => s as u32,
+            _ => 0,
+        },
+        detail: format!("GetCPUParameters: {e:?}"),
     }
 }
 
@@ -1801,6 +1810,23 @@ mod tests {
         let module = include_str!("../../../../scripts/admin/PerfyAdmin.psm1");
         let allowed = format!("'rmsdk: Unavailable (Transient): {NOT_READINGS}'");
         assert!(module.contains(&allowed), "{allowed}");
+    }
+
+    /// Item 292 review I1, the other prefix of the same list: the staged steps allow an SDK status after a verified
+    /// start by "rmsdk: Unavailable (Transient): GetCPUParameters: Sdk(", the state event of the read error the
+    /// helper gives for `ShimError::Sdk`; the state event of a structured exception, a fatal read, does not start
+    /// with it, so it still fails the steps.
+    #[test]
+    fn the_staged_steps_allow_an_sdk_status_and_not_an_exception() {
+        use crate::rmsdk::ShimError;
+        let module = include_str!("../../../../scripts/admin/PerfyAdmin.psm1");
+        let allowed = "rmsdk: Unavailable (Transient): GetCPUParameters: Sdk(";
+        assert!(module.contains(&format!("'{allowed}'")), "{allowed}");
+        let event = |e: &ReadError| format!("rmsdk: Unavailable (Transient): {}", e.detail);
+        let sdk = read_error(ShimError::Sdk(-1));
+        assert!(!sdk.fatal && event(&sdk).starts_with(allowed), "{sdk:?}");
+        let seh = read_error(ShimError::Seh(0xc000_0005));
+        assert!(seh.fatal && !event(&seh).starts_with(allowed), "{seh:?}");
     }
 
     /// Item 292 (D4, BC-08): beside a reading that is not 0, each reading and clock setting of exactly 0 (or -0) is a
