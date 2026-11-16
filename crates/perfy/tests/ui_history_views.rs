@@ -493,9 +493,9 @@ fn picker_boxes(h: &mut Harness<'static, App>, words: &str) -> Vec<String> {
 }
 
 /// D3 (BC-2961): Measurements shows the saturation scores on the 0 to 1 scale of Bottlenecks (Explain's "Saturation"
-/// rows, the score lanes), two decimals and no percent sign: the legend's values, the value axis (bounds 0 to 1, marks
-/// without a unit), the cursor row of the collapsed chart and the picker's unit; in both themes. Before, they read
-/// "62,0 %" on a 0-100 % axis.
+/// rows, the score lanes), two decimals and no percent sign: the legend's values, the value axis (bounds 0 to 1 with
+/// room above, marks without a unit and with one number of decimals, item 291), the cursor row of the collapsed chart
+/// and the picker's unit; in both themes. Before, they read "62,0 %" on a 0-100 % axis.
 #[test]
 fn the_saturation_scores_read_from_0_to_1_without_a_percent_sign_in_both_themes() {
     for look in [DARK, LIGHT] {
@@ -516,11 +516,13 @@ fn the_saturation_scores_read_from_0_to_1_without_a_percent_sign_in_both_themes(
         };
         assert_eq!(cell(&h, "CPU (all cores) score max"), score(0.62));
         assert_eq!(cell(&h, "Memory score min"), score(0.25));
-        // The value axis: 0 to 1, its marks numbers from 0 to 1 without a unit.
+        // The value axis: 0 to 1 with room above (item 291, BC-261), its marks numbers from 0 to 1 without a unit,
+        // all with the same decimals (BC-2957: "1", "0,50" and "0" before).
         let t = egui_plot::PlotMemory::load(&h.ctx, perfy::ui::pages::history::plot_id(0))
             .expect("plot memory")
             .transform();
-        assert_eq!((t.bounds().min()[1], t.bounds().max()[1]), (0.0, 1.0));
+        let (lo, hi) = (t.bounds().min()[1], t.bounds().max()[1]);
+        assert!(lo == 0.0 && hi > 1.0 && hi < 1.1, "{lo} to {hi}");
         let marks = left_axis_texts(&h, 0);
         assert!(marks.len() >= 2, "{marks:?}");
         for m in &marks {
@@ -530,6 +532,12 @@ fn the_saturation_scores_read_from_0_to_1_without_a_percent_sign_in_both_themes(
                 .unwrap_or_else(|_| panic!("{m:?} is not a plain number"));
             assert!((0.0..=1.0).contains(&v), "{m}");
         }
+        let decimals = |m: &String| m.split([',', '.']).nth(1).map_or(0, str::len);
+        assert!(
+            marks.iter().all(|m| decimals(m) == decimals(&marks[0])) && decimals(&marks[0]) > 0,
+            "{marks:?}"
+        );
+        assert!(marks.iter().any(|m| m.starts_with("1")), "{marks:?}");
         // The collapsed chart's cursor row.
         h.get_by_label("Chart 1 menu").click();
         h.run();

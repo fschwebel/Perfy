@@ -3080,6 +3080,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   tier); `ui_history_chart` `the_temperature_chart_is_bounded_on_multiples_of_5_degrees_in_both_themes`.
 - **Instances**:
   - M5.231 2026-10-06: `pages/history/axis.rs` (fixed; temperature charts, single and with two units).
+  - 2026-11-16 (item 291): the saturation score axis of Measurements ended exactly at 1, so a score of 1.00 lay on
+    the plot's top frame (fixed: `chart::SCORE_ROOM`, 5 % of the height above the top, on one axis and on the shared
+    top of a chart with two units, `DualAxis::score`; test
+    `chart::tests::saturation_scores_are_bounded_from_0_to_1_on_an_axis_of_their_own`). Ratio axes in percent stay
+    at 0-100 % (UIR-15).
 
 ### BC-262 Raw identifier shown as a label
 
@@ -12877,3 +12882,22 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     overview shades the gaps of the Load it draws, which is its own series; the status line without the collector's
     answer (`gaps::page_lacking` over the charts' answers, an older service) counts where every charted series lacks
     data, the gaps of one source only when the page shows one chart of one source.
+
+### BC-2957 Marks of one axis written with different numbers of decimals
+
+- **Class**: the marks of a value axis are written one by one, each with the decimals its own value needs (a whole
+  mark without any, the others with the unit's), so that one axis reads "1 / 0.50 / 0" or "70 °C / 72.5 °C / 75 °C":
+  the marks look of different precision, and a mark rounded to the unit's decimals can read like its neighbour.
+- **Seen in**: 2026-11-16, review of item 291: the saturation score axis of Measurements read "1", "0.50" and "0".
+- **Search**: every formatter of axis marks (`rg -n "x_axis_formatter|y_axis_formatter|fn .*formatter|mark_text"
+  crates/perfy/src/ui`): does a mark's number of decimals come from the axis (its step), or from the mark's value?
+- **Prevention**: `axis::step_decimals`: the marks of an axis take the decimals of its step, the fewest (at most two)
+  that write the step, for the left axis, the right axis of a chart with two units and the page's time column, which
+  measures the same texts.
+- **Regression test**: `perfy` `axis::tests::the_marks_of_an_axis_share_the_decimals_of_its_step`;
+  `ui_history_views` `the_saturation_scores_read_from_0_to_1_without_a_percent_sign_in_both_themes` (the painted
+  marks of the score axis).
+- **Instances**:
+  - 2026-11-16 (item 291): the value axes of the Measurements charts (`axis::y_formatter`, `axis::right_formatter`;
+    fixed). Checked, not affected: the time axes of the charts and of Bottlenecks' lanes and the overview's labels
+    (times and dates, `axis::time_label`), the CPU heat strip (row names); Now's tile charts write no value marks.

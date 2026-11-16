@@ -533,7 +533,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   (Timeline, Advice, Compare, reports) and the Explain trace name a gone GPU by its last-known name too.
 - Views (D10, DEC-134, `pages/history/views.rs`): a "View" row above the charts with Overview (the default charts) and six
   views, each named by the question it answers: What limited my machine? (the saturation scores, from 0 to 1 as on
-  Bottlenecks, D3: values with two decimals and no percent sign, the axis from 0 to 1), Is it running hot?
+  Bottlenecks, D3: values with two decimals and no percent sign, the axis from 0 to 1 and 5 % of room above it, so
+  that a score of exactly 1.00 is not drawn on the plot's frame, item 291, BC-261), Is it running hot?
   (every temperature), Is the cooling keeping up? (coolant, pump and fans; heat load), Is the CPU held back by its
   limits? (PPT, TDC and EDC with their limits; clock and load), Is memory running out? (memory, commit and its limit,
   hard page-ins; standby and compressed) and Do my games run smoothly? (frame rate and 99th percentile; frame build
@@ -707,7 +708,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   sources item.
 - Two units (UIR-30, UIR-D14): a chart takes at most two units; the second unit's series are dashed and mapped onto
   the left axis, both axes take 4 intervals of a 1-2-2.5-5 step (temperatures on multiples of 5 °C, ratios 0-100 %,
-  saturation scores 0-1) so they share their grid lines, and the right axis reads the marks in the second unit. A
+  saturation scores 0-1) so they share their grid lines, and the right axis reads the marks in the second unit, with
+  the decimals of its own step; with a saturation score on either axis the plot keeps 5 % of its height above the
+  shared top (item 291). A
   flat range reaches one unit above its value, a millionth of its magnitude for an absurd value (BC-2962: a Tctl at
   `f32::MAX` in every column made Measurements fail). A saturation score is a unit of its own beside the ratios read
   in percent (D3), keyed "score". A third unit is refused with a message naming the chart's units. A chart that holds
@@ -729,6 +732,12 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   have no axis to tell apart, so a key would only repeat the marks and take a line of height. Tests: `chart`
   `the_axis_keys_stand_over_their_axes`, `a_two_unit_chart_keys_its_axes_with_no_data_and_absurd_values`,
   `ui_history` `a_two_unit_chart_keys_its_axes_in_both_themes_and_the_narrowest_window`.
+- Value marks (UIR-D13, item 291, `axis::y_formatter`, `axis::right_formatter`): each mark carries its unit after a
+  no-break space, and the marks of one axis share one number of decimals, the fewest that write its step
+  (`axis::step_decimals`, at most two): "0.00" to "1.00" by 0.25, "0.0" to "1.0" by 0.5, "70.0 °C" and "72.5 °C" by
+  2.5 °C, "70 °C" by 5 °C. Before, a whole mark had none and the others the unit's: the score axis read "1", "0.50"
+  and "0" (BC-2957). Tests: `axis::tests::the_marks_of_an_axis_share_the_decimals_of_its_step`; `ui_history_views`
+  `the_saturation_scores_read_from_0_to_1_without_a_percent_sign_in_both_themes`.
 - Time column (item 293, DEC-214 step 5, `pages/history/column.rs`; BC-601): every chart of the page lays its plot
   out in one column, after a left gutter for the value marks and before a right gutter for the right axis of the
   charts with two units (left empty by the others), so that one time stands at one x on every chart, in view or not,

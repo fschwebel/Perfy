@@ -262,6 +262,19 @@ pub(super) struct DualAxis {
     pub left: SharedAxis,
     pub right: SharedAxis,
     pub right_scale: DisplayScale,
+    /// One of the units is a saturation score (D3), whose axis ends at 1: the plot keeps room above it
+    /// ([`SCORE_ROOM`]).
+    pub score: bool,
+}
+
+/// The room a chart of saturation scores keeps above its axis's top, as a share of its height (item 291, BC-261): a
+/// score of exactly 1.00 is drawn under the plot's top frame, not on it.
+pub(super) const SCORE_ROOM: f64 = 0.05;
+
+/// Whether `full`, the display value of a stored 1 of a ratio, is a saturation score's (D3: 1, where a load reads
+/// 100 %).
+fn is_score_full(full: f64) -> bool {
+    (full - 1.0).abs() < 1e-12
 }
 
 impl DualAxis {
@@ -314,6 +327,9 @@ pub(super) fn chart_axes(
         left: shared_axis(left_unit.desc.unit, scale.factor, lo1, hi1),
         right: shared_axis(right_unit.desc.unit, right_scale.factor, lo2, hi2),
         right_scale,
+        score: [left_unit, right_unit]
+            .iter()
+            .any(|u| crate::ui::format::is_score(u.metric())),
     };
     (scale, Some(dual))
 }
@@ -583,7 +599,8 @@ pub(super) fn emphasised(
 /// The fixed value bounds of a chart of `unit` whose drawn values span `min` to `max`, or `None` when the plot
 /// fits its data: temperatures bounded out to multiples of 5 °C (UIR-16); ratios fixed from 0 to `full`, the display
 /// value of a stored 1 (100 %, or 1 for a saturation score, D3), above it only when a value exceeds it, on a tenth
-/// of it (UIR-15, in display units).
+/// of it (UIR-15, in display units); a chart of saturation scores keeps [`SCORE_ROOM`] of its height above that top,
+/// so that a score of exactly 1.00 is not drawn on the plot's frame (item 291, BC-261).
 pub(super) fn y_bounds(unit: Unit, full: f64, min: f64, max: f64) -> Option<(f64, f64)> {
     if unit == Unit::Ratio {
         let full = if full.is_finite() && full > 0.0 {
@@ -597,7 +614,12 @@ pub(super) fn y_bounds(unit: Unit, full: f64, min: f64, max: f64) -> Option<(f64
         } else {
             full
         };
-        return Some((0.0, top));
+        let room = if is_score_full(full) {
+            top * SCORE_ROOM
+        } else {
+            0.0
+        };
+        return Some((0.0, top + room));
     }
     if !(min.is_finite() && max.is_finite() && min <= max) {
         return None;
@@ -754,8 +776,9 @@ pub(super) struct ValueBounds {
 
 /// The value bounds of a chart whose first unit is `unit`, a stored 1 of it shown as `full`, whose axes are `dual`,
 /// whose series draw from `min` to `max` (lines and bands) and whose live samples span `tails`, on a plot spanning
-/// `span` seconds: a chart with two units has both axes fixed to their shared grid (UIR-30); ratios and temperatures
-/// are fixed ([`y_bounds`]); a chart with nothing to draw has a 0-based axis (LA-02), not egui_plot's default
+/// `span` seconds: a chart with two units has both axes fixed to their shared grid (UIR-30), with [`SCORE_ROOM`] above
+/// it when one of them reads saturation scores; ratios and temperatures are fixed ([`y_bounds`]); a chart with nothing
+/// to draw has a 0-based axis (LA-02), not egui_plot's default
 /// symmetric one around 0 ("-250 fps" for a frame rate). Bounds of no height at their magnitude (an absurd reading
 /// of 1e30 in every column, where egui_plot's widening by the time span is lost) are fixed a millionth of their
 /// magnitude either side instead: egui_plot takes them for invalid and its debug build asserts (BC-2962).
@@ -769,7 +792,15 @@ pub(super) fn value_bounds(
 ) -> ValueBounds {
     let fixed = dual.map_or_else(
         || y_bounds(unit, full, min, max),
-        |d| Some((d.left.start, d.left.end())),
+        |d| {
+            // Item 291: room above the shared top when one of the axes reads saturation scores.
+            let room = if d.score {
+                (d.left.end() - d.left.start) * SCORE_ROOM
+            } else {
+                0.0
+            };
+            Some((d.left.start, d.left.end() + room))
+        },
     );
     let empty = fixed.is_none() && !(min.is_finite() && max.is_finite()) && tails.is_none();
     let zero = (empty || from_zero(unit)) && dual.is_none();
@@ -885,16 +916,9 @@ pub(super) fn marks_of(
     let all = tails.map_or(drawn, |(a, b)| (drawn.0.min(a), drawn.1.max(b)));
     let range = shown_bounds(&bounds, all, span);
     let grid = value_grid_of(dual);
-    let left = y_formatter(view.profile.clone(), scale.decimals, scale.symbol);
-    let right = dual.map(|d| {
-        right_formatter(
-            view.profile.clone(),
-            d.right_scale.decimals,
-            d.right_scale.symbol,
-            d.left,
-            d.right,
-        )
-    });
+    let left = y_formatter(view.profile.clone(), scale.symbol);
+    let right =
+        dual.map(|d| right_formatter(view.profile.clone(), d.right_scale.symbol, d.left, d.right));
     let mut marks = ChartMarks {
         left: Vec::new(),
         right: right.as_ref().map(|_| Vec::new()),
@@ -967,18 +991,12 @@ fn paint_axes(
     let rows = frame
         .y_range()
         .expand(ui.text_style_height(&egui::TextStyle::Body));
-    let format = y_formatter(view.profile.clone(), scale.decimals, scale.symbol);
+    let format = y_formatter(view.profile.clone(), scale.symbol);
     let marks = labelled_marks(range, frame.height(), &grid, &|m| format(m, &shown));
     let gutter = egui::Rect::from_x_y_ranges(left..=frame.left(), rows);
     paint_marks(ui, transform, &marks, false, gutter);
     if let Some(d) = dual {
-        let format = right_formatter(
-            view.profile.clone(),
-            d.right_scale.decimals,
-            d.right_scale.symbol,
-            d.left,
-            d.right,
-        );
+        let format = right_formatter(view.profile.clone(), d.right_scale.symbol, d.left, d.right);
         let marks = labelled_marks(range, frame.height(), &grid, &|m| format(m, &shown));
         let gutter =
             egui::Rect::from_x_y_ranges(frame.right()..=frame.right() + view.column.right, rows);
@@ -1826,6 +1844,7 @@ mod tests {
             left: shared,
             right: shared,
             right_scale: scale("°C"),
+            score: false,
         };
         let units = [
             (Unit::Watt, Reading::Plain),
@@ -2419,17 +2438,21 @@ mod tests {
     }
 
     /// D3 (BC-2961): a chart of saturation scores is bounded from 0 to 1, above it only when a value exceeds it, on a
-    /// tenth; a score is a unit of its own beside a load in percent, so that a chart of both reads each on its axis.
+    /// tenth, with 5 % of room above (item 291, BC-261: a score of exactly 1.00 lay on the plot's top frame); a score
+    /// is a unit of its own beside a load in percent, so that a chart of both reads each on its axis, and keeps the
+    /// room above their shared top.
     #[test]
     fn saturation_scores_are_bounded_from_0_to_1_on_an_axis_of_their_own() {
-        assert_eq!(y_bounds(Unit::Ratio, 1.0, 0.1, 0.62), Some((0.0, 1.0)));
+        assert_eq!(y_bounds(Unit::Ratio, 1.0, 0.1, 1.0), Some((0.0, 1.05)));
         let (lo, hi) = y_bounds(Unit::Ratio, 1.0, 0.0, 1.24).expect("bounds");
         assert_eq!(lo, 0.0);
-        assert!((hi - 1.3).abs() < 1e-9, "{hi}");
+        assert!((hi - 1.3 * 1.05).abs() < 1e-9, "{hi}");
         assert_eq!(
             y_bounds(Unit::Ratio, 1.0, f64::NAN, f64::INFINITY),
-            Some((0.0, 1.0))
+            Some((0.0, 1.05))
         );
+        // A load in percent keeps 0-100 % (UIR-15).
+        assert_eq!(y_bounds(Unit::Ratio, 100.0, 2.0, 100.0), Some((0.0, 100.0)));
         let score = SeriesInfo {
             id: SeriesId(9),
             desc: perfy_model::metrics::desc(
@@ -2470,6 +2493,14 @@ mod tests {
         let [left, right] = axis_keys(&scale, &dual, [unit_key(&load), unit_key(&score)]);
         assert_eq!(left.value(), "% (solid lines)");
         assert_eq!(right.value(), "score (dashed lines)");
+        let bounds = value_bounds(Unit::Ratio, 100.0, Some(&dual), (0.0, 100.0), None, 900.0);
+        assert_eq!(bounds.fixed, Some((0.0, 105.0)));
+        let plain = DualAxis {
+            score: false,
+            ..dual
+        };
+        let bounds = value_bounds(Unit::Ratio, 100.0, Some(&plain), (0.0, 100.0), None, 900.0);
+        assert_eq!(bounds.fixed, Some((0.0, 100.0)));
     }
 
     /// BC-261: the CPU temperatures chart with its HTC limit of 95 °C: the limit lies inside the plot, under its
@@ -2669,7 +2700,7 @@ mod tests {
     /// bounds that are not finite or have no height, and a bounded number for absurd ones.
     #[test]
     fn the_labelled_marks_are_the_grid_marks_far_enough_apart() {
-        let format = y_formatter(FormatProfile::en_us(), 1, "%");
+        let format = y_formatter(FormatProfile::en_us(), "%");
         let grid = value_spacer();
         let marks = labelled_marks((0.0, 100.0), 153.0, &grid, &|m| format(m, &(0.0..=100.0)));
         let texts: Vec<&str> = marks.iter().map(|m| m.text.as_str()).collect();
