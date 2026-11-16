@@ -11,7 +11,10 @@ use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use perfy::ui::app::App;
+use perfy::ui::prefs::PrefsStore;
+use perfy::ui::source::session::InlineFeed;
 use perfy::ui::source::trace::TraceSource;
+use perfy_model::identity::EntityKey;
 use perfy_model::time::Timestamp;
 
 /// The window widths of the tests: the narrowest window, a 1 920-pixel screen at 175 % and the review's captures.
@@ -20,45 +23,56 @@ const WIDTHS: [f32; 3] = [640.0, 1090.0, 2213.0];
 /// The window height: short enough that the last chart is out of view at the top of the page.
 const HEIGHT: f32 = 640.0;
 
-/// The last 100 s of the committed trace: the CPU package at 40 % Load, 20 GB of memory used and a drive reading
-/// 4 GB/s. The default charts are CPU load (marks up to "100 %"), Memory ("15 GiB") and, last, Disk throughput
-/// ("4 000 MB/s"), whose marks are the widest.
-fn column_trace() -> perfy_replay::trace::Trace {
-    use perfy_model::identity::EntityKey;
-    use perfy_model::metrics::{desc, rows};
+/// The source of `metric` in the scenarios: `source`, else the catalogue's first.
+fn source_of<'a>(metric: &str, source: &'a str) -> &'a str {
+    if source.is_empty() {
+        perfy_model::metrics::rows(metric)
+            .next()
+            .expect("catalogued")
+            .source
+    } else {
+        source
+    }
+}
+
+/// The last 100 s of the committed trace with `series` (metric, entity, source or "" for the catalogue's first, and
+/// a constant value).
+fn scenario(
+    name: &'static str,
+    series: Vec<(&str, EntityKey, &str, f64)>,
+) -> perfy_replay::trace::Trace {
+    use perfy_model::metrics::desc;
     use perfy_replay::scenario::{ScenarioBuilder, Signal};
     let end = trace().frames.last().expect("frames").tick;
     let start = Timestamp::from_micros((end.micros() / 1_000_000 - 100) * 1_000_000);
     let group = perfy_model::frame::GroupId(7);
-    let mut b = ScenarioBuilder::new(
-        "ui_time_column",
-        "charts of narrow and wide marks",
-        start,
-        100,
-    )
-    .expect("scenario");
+    let mut b = ScenarioBuilder::new(name, "constant series", start, 100).expect("scenario");
     b.group(group, 1_000_000).expect("group");
-    let drive = EntityKey::disk("Test NVMe 4TB", "S1").expect("key");
-    let series = [
-        ("cpu.busy", EntityKey::cpu_package(0), "pdh-cpu", 0.4),
-        ("mem.used", EntityKey::memory(), "", 2.0e10),
-        ("disk.read.bytes", drive.clone(), "pdh", 4.0e9),
-        ("disk.write.bytes", drive, "pdh", 1.0e8),
-    ];
     for (metric, entity, source, value) in series {
-        let source = if source.is_empty() {
-            rows(metric).next().expect("catalogued").source
-        } else {
-            source
-        };
         b.series(
             group,
-            desc(metric, entity, source).expect("catalogued"),
+            desc(metric, entity, source_of(metric, source)).expect("catalogued"),
             Signal::constant(value),
         )
         .expect("series");
     }
     b.build().expect("trace")
+}
+
+/// The last 100 s of the committed trace: the CPU package at 40 % Load, 20 GB of memory used and a drive reading
+/// 4 GB/s. The default charts are CPU load (marks up to "100 %"), Memory ("15 GiB") and, last, Disk throughput
+/// ("4 000 MB/s"), whose marks are the widest.
+fn column_trace() -> perfy_replay::trace::Trace {
+    let drive = EntityKey::disk("Test NVMe 4TB", "S1").expect("key");
+    scenario(
+        "ui_time_column",
+        vec![
+            ("cpu.busy", EntityKey::cpu_package(0), "pdh-cpu", 0.4),
+            ("mem.used", EntityKey::memory(), "", 2.0e10),
+            ("disk.read.bytes", drive.clone(), "pdh", 4.0e9),
+            ("disk.write.bytes", drive, "pdh", 1.0e8),
+        ],
+    )
 }
 
 /// `trace` with every sample mapped through `f`.
@@ -77,6 +91,37 @@ fn mapped(
 /// Measurements over `trace` in a window `width` points wide, at the top of the page.
 fn page(trace: perfy_replay::trace::Trace, look: Look, width: f32) -> Harness<'static, App> {
     let mut h = source_harness(TraceSource::new(trace), look);
+    h.set_size(egui::vec2(width, HEIGHT));
+    h.run();
+    open(&mut h, "Measurements");
+    h.run_steps(6);
+    h
+}
+
+/// The stored key of a series (UIR-37): "metric entity source", with the catalogue's first source of the metric.
+fn stored(metric: &str, entity: &EntityKey) -> String {
+    format!("{metric} {} {}", entity.as_str(), source_of(metric, ""))
+}
+
+/// Measurements over `trace` with `charts` (their series by stored key) stored in the window's preferences under
+/// `dir`, as a former session leaves them, in a window `width` points wide, at the top of the page.
+fn stored_page(
+    trace: perfy_replay::trace::Trace,
+    charts: &[Vec<String>],
+    look: Look,
+    width: f32,
+    dir: &TempDir,
+) -> Harness<'static, App> {
+    let path = dir.0.join("Perfy").join("ui.toml");
+    std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+    let mut text = format!("[history]\ncharts = {}\n", charts.len());
+    for (i, chart) in charts.iter().enumerate() {
+        let series: Vec<String> = chart.iter().map(|s| format!("\"{s}\"")).collect();
+        text.push_str(&format!("chart_{i} = [{}]\n", series.join(", ")));
+    }
+    std::fs::write(&path, text).expect("stored charts");
+    let feed = Box::new(InlineFeed::new(TraceSource::new(trace)));
+    let mut h = harness(app(feed, look, Some(PrefsStore::at(&path)), None));
     h.set_size(egui::vec2(width, HEIGHT));
     h.run();
     open(&mut h, "Measurements");
@@ -190,25 +235,29 @@ fn without_frames() -> perfy_replay::trace::Trace {
     trace
 }
 
-/// Asserts that the page over `trace` has one finite column at every width, bounded: the plots start 64 to 200 points
+/// Asserts that the page of `h` draws every chart and has one finite column, bounded: the plots start 64 to 200 points
 /// after the page's left edge.
+fn assert_bounded(h: &Harness<'static, App>, what: &str) {
+    // The page's guard (BC-760) did not have to catch a failure: every chart is drawn.
+    assert!(
+        h.query_by_label_contains("could not be drawn").is_none(),
+        "{what}: the page failed"
+    );
+    let (left, right) = assert_one_column(h, None, what);
+    let page = page_left(h);
+    assert!(
+        left - page >= 64.0 - 0.5 && left - page <= 200.0 + 0.5,
+        "{what}: the column starts {} points after the page",
+        left - page
+    );
+    assert!(right > left, "{what}");
+}
+
+/// Asserts that the page over `trace` has one finite column at every width, bounded ([`assert_bounded`]).
 fn assert_bounded_column(name: &str, trace: &perfy_replay::trace::Trace, look: Look) {
     for width in WIDTHS {
         let h = page(trace.clone(), look, width);
-        let what = format!("{name} at {width} points, {:?}", look.theme);
-        // The page's guard (BC-760) did not have to catch a failure: every chart is drawn.
-        assert!(
-            h.query_by_label_contains("could not be drawn").is_none(),
-            "{what}: the page failed"
-        );
-        let (left, right) = assert_one_column(&h, None, &what);
-        let page = page_left(&h);
-        assert!(
-            left - page >= 64.0 - 0.5 && left - page <= 200.0 + 0.5,
-            "{what}: the column starts {} points after the page",
-            left - page
-        );
-        assert!(right > left, "{what}");
+        assert_bounded(&h, &format!("{name} at {width} points, {:?}", look.theme));
     }
 }
 
@@ -223,6 +272,48 @@ fn absurd_values_keep_a_finite_bounded_column_in_both_themes() {
         &mapped(fixture_trace(), |v| -v * 1e30),
         LIGHT,
     );
+}
+
+/// BC-2962, AGENTS.md section 15: charts of two units stored by a former session, PPT with Tctl and Tctl with the CPU
+/// package's Load, whose Tctl reads `f32::MAX` in every column, are drawn with both axes, and the column stays finite,
+/// the same for every plot and bounded, at 640, 1 090 and 2 213 points, in both themes. Before, the flat range of the
+/// °C axis had no height at that magnitude and the exponent of its step overflowed: the page's guard caught the panic
+/// and Measurements "could not be drawn".
+#[test]
+fn two_unit_charts_of_a_flat_absurd_value_keep_a_finite_bounded_column_in_both_themes() {
+    let package = EntityKey::cpu_package(0);
+    let trace = scenario(
+        "ui_two_units_absurd",
+        vec![
+            ("cpu.ppt", package.clone(), "", 80.0),
+            ("cpu.tctl", package.clone(), "", f64::from(f32::MAX)),
+            ("cpu.busy", package.clone(), "", 0.4),
+            ("mem.used", EntityKey::memory(), "", 2.0e10),
+        ],
+    );
+    let (ppt, tctl, load) = (
+        stored("cpu.ppt", &package),
+        stored("cpu.tctl", &package),
+        stored("cpu.busy", &package),
+    );
+    let charts = [
+        vec![ppt, tctl.clone()],
+        vec![tctl, load],
+        vec![stored("mem.used", &EntityKey::memory())],
+    ];
+    for look in [DARK, LIGHT] {
+        for width in WIDTHS {
+            let dir = TempDir::new("two-units-absurd");
+            let h = stored_page(trace.clone(), &charts, look, width, &dir);
+            let what = format!("two units at {width} points, {:?}", look.theme);
+            assert_bounded(&h, &what);
+            assert_eq!(
+                h.query_all_by_label_contains(": right axis").count(),
+                2,
+                "{what}: both charts keep their right axis"
+            );
+        }
+    }
 }
 
 /// Item 293, LA-02: with a chart without data (the frame rate of a trace without frame timing) the column stays

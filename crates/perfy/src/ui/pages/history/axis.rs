@@ -276,9 +276,10 @@ pub(super) fn x_formatter(
     move |mark, _| time_label(&profile, &minutes, long, mark)
 }
 
-/// The value steps: 1, 2, 2.5 and 5 times a power of ten.
+/// The value steps: 1, 2, 2.5 and 5 times a power of ten; the exponent saturates, so that no `around` (0, not finite)
+/// overflows it (BC-2962).
 fn value_steps(around: f64) -> impl Iterator<Item = f64> {
-    let base = 10f64.powi(around.log10().floor() as i32 - 1);
+    let base = 10f64.powi((around.log10().floor() as i32).saturating_sub(1));
     (0..4).flat_map(move |k| {
         let p = base * 10f64.powi(k);
         [p, 2.0 * p, 2.5 * p, 5.0 * p]
@@ -425,12 +426,19 @@ impl SharedAxis {
     }
 }
 
+/// The largest magnitude of a bound [`shared_axis`] covers, either way: far beyond any reading (an `f32` reading times
+/// a display factor stays below 1e42), and low enough that the axis's arithmetic stays finite.
+const AXIS_LIMIT: f64 = 1e300;
+
 /// The axis of `unit` for drawn values from `lo` to `hi` on a chart with two units: the smallest 1-2-2.5-5 step
 /// whose [`DUAL_INTERVALS`] intervals from a multiple of it cover the values. Ratios span 0 to `full`, the display
 /// value of a stored 1 (100 %, or 1 for a saturation score, D3), unless a value exceeds it; units that start at zero
 /// include it; temperatures take steps of 5 °C or more, so that both ends fall on multiples of 5 °C (UIR-16), and end
 /// above the greatest value, so that a limit is not drawn on the frame (BC-261). The two axes share their grid lines,
-/// so each of the other axis's marks reads a whole step of this one.
+/// so each of the other axis's marks reads a whole step of this one. A flat range reaches one unit above its value, or
+/// a millionth of its magnitude where one unit is lost in the rounding of a float that large (BC-2962: a stuck reading
+/// of 1e30 left the range without height and the exponent of its step overflowed); bounds beyond [`AXIS_LIMIT`] are
+/// taken at it. The start, the step and the top are therefore finite, the step positive, for any bounds.
 pub fn shared_axis(unit: perfy_model::units::Unit, full: f64, lo: f64, hi: f64) -> SharedAxis {
     use perfy_model::units::Unit;
     let (mut lo, mut hi) = if lo.is_finite() && hi.is_finite() && lo <= hi {
@@ -449,12 +457,16 @@ pub fn shared_axis(unit: perfy_model::units::Unit, full: f64, lo: f64, hi: f64) 
         lo = lo.min(0.0);
         hi = hi.max(0.0);
     }
+    let (lo, mut hi) = (
+        lo.clamp(-AXIS_LIMIT, AXIS_LIMIT),
+        hi.clamp(-AXIS_LIMIT, AXIS_LIMIT),
+    );
     if hi - lo < 1e-9 {
-        hi = lo + 1.0;
+        hi = lo + (lo.abs() * 1e-6).max(1.0);
     }
     let n = f64::from(DUAL_INTERVALS);
     let around = (hi - lo) / n;
-    let base = 10f64.powi(around.log10().floor() as i32 - 1);
+    let base = 10f64.powi((around.log10().floor() as i32).saturating_sub(1));
     let steps = (0..6).flat_map(|k| {
         let p = base * 10f64.powi(k);
         [p, 2.0 * p, 2.5 * p, 5.0 * p]
@@ -828,6 +840,100 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    /// BC-2962: a flat range of an absurd value on a unit that does not start at zero (a stuck sensor at 1e30 or
+    /// `f32::MAX`, a single sample of 1e16 or more) gets an axis of some height that covers it, with a finite positive
+    /// step. Before, the unit added above a flat range was lost in the float's rounding at that magnitude, the step's
+    /// exponent was taken of 0 and overflowed: a panic, in release builds too, and Measurements "could not be drawn".
+    #[test]
+    fn a_flat_absurd_range_gets_an_axis_of_some_height() {
+        use perfy_model::units::Unit;
+        for (unit, v) in [
+            (Unit::Celsius, 1e30),
+            (Unit::Volt, -1e30),
+            (Unit::Celsius, f64::from(f32::MAX)),
+            (Unit::Hertz, 1e16),
+            (Unit::DecibelMilliwatt, -f64::from(f32::MAX)),
+        ] {
+            let s = shared_axis(unit, 1.0, v, v);
+            assert!(
+                s.start.is_finite() && s.step.is_finite() && s.step > 0.0,
+                "{unit:?} {v}: {s:?}"
+            );
+            assert!(
+                s.end() > s.start && s.start <= v && s.end() >= v,
+                "{unit:?} {v}: {s:?}"
+            );
+        }
+    }
+
+    /// BC-2962, AGENTS.md section 15: any two bounds, absurd or not, give an axis with a finite start, a finite
+    /// positive step and a top above its start, that covers the bounds when they are finite, in order and within
+    /// [`AXIS_LIMIT`] (a ratio from 0; within a relative rounding of their magnitude).
+    #[test]
+    fn shared_axes_of_any_bounds_are_finite_with_a_positive_step() {
+        use perfy_model::units::Unit;
+        let values = [
+            f64::NAN,
+            f64::NEG_INFINITY,
+            -f64::MAX,
+            -1e300,
+            -f64::from(f32::MAX),
+            -1e30,
+            -1e16,
+            -1.0,
+            -f64::MIN_POSITIVE,
+            0.0,
+            5e-324,
+            1e-300,
+            0.5,
+            9_007_199_254_740_993.0,
+            1e16,
+            1e30,
+            f64::from(f32::MAX),
+            1e300,
+            f64::MAX,
+            f64::INFINITY,
+        ];
+        let units = [
+            Unit::Celsius,
+            Unit::Volt,
+            Unit::Hertz,
+            Unit::DecibelMilliwatt,
+            Unit::Watt,
+            Unit::Ratio,
+        ];
+        for unit in units {
+            for full in [1.0, 100.0, 0.0, -1.0, f64::NAN, f64::MAX] {
+                for lo in values {
+                    for hi in values {
+                        let s = shared_axis(unit, full, lo, hi);
+                        let what = format!("{unit:?} {full} {lo}..{hi}: {s:?}");
+                        assert!(
+                            s.start.is_finite() && s.step.is_finite() && s.step > 0.0,
+                            "{what}"
+                        );
+                        assert!(s.end().is_finite() && s.end() > s.start, "{what}");
+                        let inside = |v: f64| v.is_finite() && v.abs() <= AXIS_LIMIT;
+                        if inside(lo) && inside(hi) && lo <= hi {
+                            let tol = 1e-9 * lo.abs().max(hi.abs()).max(1.0);
+                            let from = if unit == Unit::Ratio { 0.0 } else { lo };
+                            assert!(s.start <= from + tol && s.end() >= hi - tol, "{what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// BC-2962: the value steps of any span are made without overflowing the exponent of their base, 0 and spans that
+    /// are not finite included (`value_grid` asks for none of them, a later caller might).
+    #[test]
+    fn value_steps_of_any_span_do_not_overflow() {
+        for around in [0.0, -1.0, f64::NAN, f64::INFINITY, 5e-324, 1.0, f64::MAX] {
+            assert_eq!(value_steps(around).count(), 16, "{around}");
+        }
     }
 
     /// UIR-30: the right axis reads the left axis's marks in its own unit.

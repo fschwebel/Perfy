@@ -11657,23 +11657,44 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 
 ### BC-2962 Plot bounds of no height at their magnitude reach egui_plot
 
-- **Class**: the value bounds given to egui_plot, or the ones it derives, have no height once rounded at their
-  magnitude: with every value at an absurd 1e30, egui_plot's widening of a flat line by the time span (half of it
-  either side) is lost, so its transform is invalid; its debug build asserts ("Bad final plot bounds") and a release
-  build divides by a height of 0.
+- **Class**: the value bounds given to egui_plot, the ones it derives, or an axis computed from them, have no height
+  once rounded at their magnitude: with every value at an absurd 1e30, egui_plot's widening of a flat line by the
+  time span (half of it either side) is lost, so its transform is invalid; its debug build asserts ("Bad final plot
+  bounds") and a release build divides by a height of 0. An axis that widens a flat range by a constant loses the
+  constant the same way, and an exponent taken of the range's height (`log10(0) as i32 - 1`) overflows.
 - **Seen in**: 2026-11-16, item 293's test with every sample times 1e30: Measurements failed in a debug build at
   the fixed bounds 1e30 to 1e30 of a temperature chart, and the page's guard (BC-760) showed "could not be drawn".
 - **Search**: every `set_plot_bounds_y`, `include_y` and automatic value bounds of an egui_plot plot (`rg -n
   "set_plot_bounds|include_y|set_auto_bounds|Plot::new" crates/perfy/src`): can they have no height at the magnitude
-  of an absurd value?
+  of an absurd value? Every widening of a flat range by a constant and every exponent taken of a span (`rg -n
+  "log10\(\)|\+ 1\.0" crates/perfy/src/ui`): is the constant lost at the magnitude of an absurd value, can the span be
+  0, does the integer exponent overflow?
 - **Prevention**: `chart::value_bounds` checks the bounds egui_plot will show (`chart::shown_bounds`) and fixes
-  bounds of no height a millionth of their magnitude either side.
+  bounds of no height a millionth of their magnitude either side; `axis::shared_axis` (the axes of a chart with two
+  units) widens a flat range by a millionth of its magnitude where one unit is lost, takes bounds beyond
+  `axis::AXIS_LIMIT` (1e300) at it and saturates its exponent, so that its start, step and top are finite, the step
+  positive, for any bounds.
 - **Regression test**: `perfy` `ui::pages::history::chart::tests::bounds_of_no_height_at_their_magnitude_get_one`;
-  `ui_history_column` `absurd_values_keep_a_finite_bounded_column_in_both_themes` (both failed without the rule).
+  `ui_history_column` `absurd_values_keep_a_finite_bounded_column_in_both_themes` (both failed without the rule);
+  `ui::pages::history::axis::tests::a_flat_absurd_range_gets_an_axis_of_some_height`,
+  `shared_axes_of_any_bounds_are_finite_with_a_positive_step`, `value_steps_of_any_span_do_not_overflow`;
+  `ui_history_column` `two_unit_charts_of_a_flat_absurd_value_keep_a_finite_bounded_column_in_both_themes` (the
+  first two and the last failed before the fix: "attempt to subtract with overflow", "could not be drawn").
 - **Instances**:
   - 2026-11-16 (item 293): the Measurements charts' value bounds (fixed temperature bounds and automatic bounds of
     flat absurd values; fixed).
+  - 2026-11-16 (item 293, review of the track): `axis::shared_axis`, the axes of a chart with two units (PPT with
+    Tctl, coolant °C with rpm): a unit that does not start at zero (°C, V, Hz, dBm) reading the same absurd value in
+    every column (`f32::MAX`, or 1e16 or more) kept a flat range, since the one unit added above it was lost in the
+    rounding, and the step's exponent overflowed: a panic in release builds too, caught by the page's guard, so that
+    Measurements "could not be drawn" while that answer was shown, from the time column (`column::of`) on (fixed).
+    The same exponent in `axis::value_steps` cannot overflow for the spans `value_grid` asks (never 0) and saturates
+    as well now.
   - Checked, not affected: the per-core charts (fixed at 0-100), the Power (estimated) plot (from 0 to its values,
     `include_y(0.0)`; nothing drawn is widened by the time span around 0), Now's tile charts
     (`tile::sparkline_range` takes the smallest range that exists beyond the precision of a float), the Timeline
-    lanes and score lanes (no value axis).
+    lanes and score lanes (no value axis). Exponents of a span: `tile::nice_step_ceil` (positive finite values only,
+    saturating), `format::resolution_decimals` (a positive finite step, a float exponent), `learn::slots_more`
+    `two_digits` (positive values, clamped), `recording::history_size` (sizes of 1 MB or more, a float exponent);
+    widenings by a constant in screen points (`gaps::paint`, `b.max(a + 1.0)`, cut to the plot's rectangle: a gap
+    far off the plot, where the point is lost, draws nothing).

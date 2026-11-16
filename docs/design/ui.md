@@ -533,8 +533,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 - Two units (UIR-30, UIR-D14): a chart takes at most two units; the second unit's series are dashed and mapped onto
   the left axis, both axes take 4 intervals of a 1-2-2.5-5 step (temperatures on multiples of 5 °C, ratios 0-100 %,
   saturation scores 0-1) so they share their grid lines, and the right axis reads the marks in the second unit. A
-  saturation score is a unit of its own beside the ratios read in percent (D3), keyed "score". A third unit is refused
-  with a message naming the chart's units.
+  flat range reaches one unit above its value, a millionth of its magnitude for an absurd value (BC-2962: a Tctl at
+  `f32::MAX` in every column made Measurements fail). A saturation score is a unit of its own beside the ratios read
+  in percent (D3), keyed "score". A third unit is refused with a message naming the chart's units.
 - Axis keys (UIR-30, item 275): a chart with two units has a strip one and a half text lines high above its plot,
   with a key over each value axis on its first line (the half line under it keeps the keys apart from the top mark's
   label, centred on the plot's top edge): the unit as its marks write it (the display unit of the format profile:
@@ -564,6 +565,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   elements of the page take the same column (`TimeColumn::plot_x`). Tests: `ui_history_column`
   `the_time_column_stays_when_the_page_scrolls_in_both_themes` (640, 1 090 and 2 213 points),
   `absurd_values_keep_a_finite_bounded_column_in_both_themes`,
+  `two_unit_charts_of_a_flat_absurd_value_keep_a_finite_bounded_column_in_both_themes`,
   `a_chart_without_data_keeps_a_finite_bounded_column_in_both_themes`; `chart`
   `a_chart_labels_the_marks_the_column_measured_in_both_themes`, `the_shown_bounds_are_those_egui_plot_shows`.
 - Series picker (UIR-31, `pages/history/picker.rs`): "Add series" (new chart) or a chart's "+ Series" opens a
