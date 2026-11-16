@@ -685,7 +685,7 @@ impl App {
                     self.sessions.accept_detail(request, result);
                 }
                 Some(Event::Superseded { request }) => {
-                    // BC-2960: a request a newer one of its kind replaced unsent; its owner asks again.
+                    // BC-2963: a request a newer one of its kind replaced unsent; its owner asks again.
                     let _ = self.history.limiters_superseded(request)
                         || self.timeline.superseded(request)
                         || self.sessions.superseded(request);

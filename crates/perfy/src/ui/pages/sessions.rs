@@ -230,7 +230,7 @@ impl SessionsState {
     }
 
     /// Forgets the Sessions or episodes request `request`, which the session did not send because a newer one of its
-    /// kind replaced it (BC-2960): it is asked again as the page draws. `false` if the request is not ours.
+    /// kind replaced it (BC-2963): it is asked again as the page draws. `false` if the request is not ours.
     pub fn superseded(&mut self, request: u64) -> bool {
         if self.pending == Some(request) {
             self.pending = None;
@@ -1061,7 +1061,7 @@ fn events_part(ui: &mut egui::Ui, app: &App, reply: &SessionsReply) {
 mod tests {
     use super::*;
 
-    /// BC-2960: a Sessions or episodes request that a newer one replaced unsent is forgotten, so that the page asks
+    /// BC-2963: a Sessions or episodes request that a newer one replaced unsent is forgotten, so that the page asks
     /// again as it draws (`asked` cleared, the episodes not pending); a request of another owner is not ours.
     #[test]
     fn a_request_replaced_unsent_is_asked_again() {

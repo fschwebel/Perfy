@@ -669,7 +669,7 @@ impl TimelineState {
     }
 
     /// Forgets the request `request`, which the session did not send because a newer one of its kind replaced it
-    /// (BC-2960: Measurements' limiter shares ask the Timeline too): the Timeline is asked again as the page draws, and
+    /// (BC-2963: Measurements' limiter shares ask the Timeline too): the Timeline is asked again as the page draws, and
     /// so is the Explain of the selected second, whose panel stays "Explaining" meanwhile. `false` if the request is
     /// not ours.
     pub fn superseded(&mut self, request: u64) -> bool {
@@ -2508,7 +2508,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         if app.timeline.asked != Some(settings) {
             request(app);
         }
-        // BC-2960: an Explain that a newer one replaced unsent is asked again.
+        // BC-2963: an Explain that a newer one replaced unsent is asked again.
         if let Some(at) = app.timeline.explain_again() {
             ask_explain(app, at);
         }

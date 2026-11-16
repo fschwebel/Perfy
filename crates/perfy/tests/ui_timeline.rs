@@ -3640,7 +3640,7 @@ fn absurd_or_absent_scores_keep_the_page_rendering() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// D1 (item 289, BC-2960): a request that a newer one of its kind replaced in the session's queue.
+// D1 (item 289, BC-2963): a request that a newer one of its kind replaced in the session's queue.
 
 mod superseded {
     use super::*;

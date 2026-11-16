@@ -11522,7 +11522,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     cool-start clock (analysis windows), the 31-day Timeline limit `MAX_RANGE_S` (a protocol limit), History's
     30-day range preset.
 
-### BC-2960 A coalesced or dropped request leaves its owner pending
+### BC-2963 A coalesced or dropped request leaves its owner pending
 
 - **Class**: a request queue that sends only the newest request of a kind drops the older ones without an answer;
   when two owners send that kind, the owner whose request was dropped waits for an answer that never comes, and an

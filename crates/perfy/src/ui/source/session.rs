@@ -4,7 +4,7 @@
 //! commands, and reconnects with exponential backoff (1 s to [`MAX_BACKOFF`]) after any connection failure. Of
 //! several queued Timeline, Explain, Sessions or SessionDetail commands only the newest of each kind is sent (UIR-40:
 //! one Explain in flight; a newer click replaces an older one that has not left yet), and each one not sent is
-//! answered with [`Event::Superseded`] (BC-2960).
+//! answered with [`Event::Superseded`] (BC-2963).
 //!
 //! [`ThreadFeed`] runs a session on a worker thread (production: rendering never waits on the pipe, ui.md §1);
 //! [`InlineFeed`] runs it on the caller's thread (tests and screenshots: deterministic, no sleeping).
@@ -438,7 +438,7 @@ impl<S: DataSource> Session<S> {
 
     /// Whether a command matching `newer` waits behind `request`, the one being served, which it replaces: only the
     /// newest Timeline, Explain, Sessions and SessionDetail requests are sent. A request replaced is answered with
-    /// [`Event::Superseded`] (BC-2960): two pages ask the Timeline, and a page whose request was replaced by the other
+    /// [`Event::Superseded`] (BC-2963): two pages ask the Timeline, and a page whose request was replaced by the other
     /// page's would otherwise wait for its answer until the window restarts.
     fn superseded(
         &self,
@@ -1207,7 +1207,7 @@ mod tests {
             .collect()
     }
 
-    /// D1 (item 289), BC-2960: Measurements' limiter shares and Bottlenecks both ask the Timeline. When the second
+    /// D1 (item 289), BC-2963: Measurements' limiter shares and Bottlenecks both ask the Timeline. When the second
     /// page's request is queued behind the first's, only the newest is sent, and both pages hear back: the first
     /// with `Superseded`, the second with its reply.
     #[test]
@@ -1256,7 +1256,7 @@ mod tests {
         );
     }
 
-    /// BC-2960: Explain, Sessions and SessionDetail replace an older request of their kind too; every request not
+    /// BC-2963: Explain, Sessions and SessionDetail replace an older request of their kind too; every request not
     /// sent is answered with `Superseded` and the newest with its answer. Settings name no request: the newest
     /// answer answers every Settings request queued.
     #[test]

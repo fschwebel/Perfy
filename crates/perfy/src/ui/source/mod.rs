@@ -716,7 +716,7 @@ pub enum Event {
     },
     /// `request` (a [`Command::Timeline`], [`Command::Explain`], [`Command::Sessions`] or [`Command::SessionDetail`])
     /// was not sent: a newer request of its kind waited behind it, and only the newest is sent. Not an answer and not
-    /// an error: the owner of `request` stops waiting for it and asks again while it still needs the answer (BC-2960:
+    /// an error: the owner of `request` stops waiting for it and asks again while it still needs the answer (BC-2963:
     /// Measurements' limiter shares and Bottlenecks both ask the Timeline).
     Superseded {
         request: u64,
