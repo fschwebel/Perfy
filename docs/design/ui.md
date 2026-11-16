@@ -731,8 +731,13 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   Bottlenecks on the hour around the second). The same cursor is placed the other way round: "Show in Measurements"
   on Bottlenecks' Explain panel calls `HistoryState::show_second`, which keeps the shared range (before item 297, it
   selected the 10 minutes around the second), puts the cursor on the second, draws its line on every chart and fills
-  the legend tables' "At cursor" column; the cursor stays until the
-  pointer is on a chart. When the pointer leaves the charts, the cursor stays on the second the readout names (LD-11:
+  the legend tables' "At cursor" column. A cursor placed so (the link, or a second selected on Bottlenecks) holds
+  until the pointer moves on a chart or a pointer button is pressed (SD10, BC-2968, `HistoryState::cursor_placed`,
+  `ChartView::held`): a pointer at rest on a plot, where the button of the other page was, is no cursor; the plots,
+  the CPU chart's heat strip and per-core charts draw the placed cursor and no crosshair, hover label or tooltip under
+  it. Before, the plot under a pointer at rest replaced the placed cursor at once. Test: `ui_timeline`
+  `a_placed_cursor_holds_until_the_pointer_moves_on_a_chart_or_clicks_in_both_themes`. When the pointer leaves the
+  charts, the cursor stays on the second the readout names (LD-11:
   the latest the pointer was on, set by a click or by pointing, or the one a link placed): its line on every chart,
   the chart's node value "cursor 14:03:22" and the "At cursor" values, while the page range holds it; before, the
   readout kept the second while the line went and "At cursor" read "-". The value at the cursor is its pixel column's,

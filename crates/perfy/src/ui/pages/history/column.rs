@@ -133,6 +133,7 @@ pub(super) fn of(
                     profile: &app.profile,
                     cursor: None,
                     pinned: false,
+                    held: false,
                     live: None,
                     column: TimeColumn::default(),
                 };
@@ -166,6 +167,7 @@ pub(super) fn of(
             profile: &app.profile,
             cursor: None,
             pinned: false,
+            held: false,
             live: h.follow.then_some(&app.model.live),
             column: TimeColumn::default(),
         };

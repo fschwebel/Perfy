@@ -316,7 +316,8 @@ impl CpuChart {
             &format!("Measurements {TITLE}: heat strip"),
             &summary,
         );
-        let hover = drawn.hovered.map(|(_, x)| {
+        // A pointer at rest under a placed cursor is no pointer (SD10).
+        let hover = drawn.hovered.filter(|_| !view.held).map(|(_, x)| {
             timestamp_of(
                 transform
                     .value_from_position(egui::pos2(x, frame.center().y))
@@ -408,6 +409,7 @@ impl CpuChart {
                         .allow_double_click_reset(false)
                         .show_x(false)
                         .show_y(false)
+                        .show_crosshair(!view.held)
                         .show_axes([false, false])
                         .show(ui, |plot| {
                             plot.set_plot_bounds_x(x0..=x1);
@@ -438,7 +440,7 @@ impl CpuChart {
                         egui::TextStyle::Body.resolve(ui.style()),
                         ui.visuals().text_color(),
                     );
-                    if let Some(p) = r.hover_pos() {
+                    if let Some(p) = r.hover_pos().filter(|_| !view.held) {
                         out.hover = Some(timestamp_of(response.transform.value_from_position(p).x));
                     }
                 }
@@ -1390,6 +1392,7 @@ mod tests {
                     profile: &profile,
                     cursor: None,
                     pinned: false,
+                    held: false,
                     live: None,
                     column: super::super::column::TimeColumn::default(),
                 };

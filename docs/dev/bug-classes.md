@@ -13002,3 +13002,27 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     Checked, not affected: the top bar (one row that does not wrap), and the separators between blocks of the side
     bar, About, Advice, Components, Know your PC, Settings, Sensors and the support card (vertical layouts or rows
     that do not wrap).
+
+### BC-2968 A pointer left at rest by a page switch read as a hover
+
+- **Class**: a page that sets lasting state from where the pointer is (a chart cursor, a selected point) reads the
+  pointer where a click on the previous page left it: after a link switches pages, a pointer at rest over a plot of
+  the new page counts as pointing there and replaces what the link placed, although it never moved.
+- **Seen in**: 2026-11-16, item 297 (SD10 of the Measurements and Bottlenecks review note): after "Show in
+  Measurements" on Bottlenecks' Explain panel, the pointer left where the button was could rest on a plot of
+  Measurements, whose hover moved the cursor the link had placed on the second (the link's test clicked through
+  AccessKit to keep the pointer away).
+- **Search**: every lasting state set from a hover position (`rg -n "hover_pos\(\)|hovered\(\)" crates/perfy/src/ui`);
+  for each, whether a click on another page or a widget that moves away can leave the pointer at rest over it, and
+  whether what it sets outlasts the frame. Not instances: hover looks (`kit` cards, Advice and Components rows, the
+  legend row's emphasis), the lanes' hover texts (`lanes.rs`), the overview's brush (set by a press and a drag only).
+- **Prevention**: a point placed by a link holds while the pointer rests (`HistoryState::cursor_placed`,
+  `ChartView::held`): until the pointer moves on a chart or a pointer button is pressed, the charts, the CPU chart's
+  heat strip and per-core charts and the power chart take no hover from it and draw the placed cursor, without a
+  crosshair, hover label or tooltip under the pointer.
+- **Regression test**: `perfy` `ui_timeline`
+  `a_placed_cursor_holds_until_the_pointer_moves_on_a_chart_or_clicks_in_both_themes` (failed before the fix: the
+  readout named the second under the resting pointer, four and a half minutes from the placed one).
+- **Instances**:
+  - 2026-11-16 (item 297): fixed: Measurements' cursor after "Show in Measurements" or a second selected on
+    Bottlenecks.

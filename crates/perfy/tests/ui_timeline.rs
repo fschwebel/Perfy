@@ -3108,6 +3108,80 @@ fn what_limited_this_keeps_the_shared_range_with_explain_open_in_both_themes() {
     }
 }
 
+/// The cursor values the charts of Measurements name ("cursor 10:24:23"), one per chart that draws a cursor.
+fn chart_cursors(h: &Harness<'static, App>) -> Vec<String> {
+    h.query_all_by_label_contains("Measurements ")
+        .filter_map(|n| n.value())
+        .filter(|v| v.starts_with("cursor "))
+        .collect()
+}
+
+/// SD10 (item 297): after "Show in Measurements", a pointer at rest on a plot of Measurements (where the button of
+/// Bottlenecks was) neither moves the cursor placed on the second nor draws one of its own: every chart names the
+/// placed second; the cursor goes to the pointer once it moves on a chart, or after a press of its button, in both
+/// themes. Before, the plot under the resting pointer replaced the placed cursor at once.
+#[test]
+fn a_placed_cursor_holds_until_the_pointer_moves_on_a_chart_or_clicks_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, asked) = Labelled::new(recent());
+        let mut h = source_harness(source, look);
+        open(&mut h, "Measurements");
+        measurements_answered(&mut h);
+        let rest = history_plot_frames(&h)[0].center();
+        open(&mut h, "Bottlenecks");
+        for press in [false, true] {
+            click_lanes(&mut h);
+            let at = asked
+                .lock()
+                .expect("lock")
+                .explains
+                .last()
+                .copied()
+                .expect("a second");
+            let placed = format!("Cursor: {}", profile(look).time(at));
+            // The pointer stands where a plot of Measurements will be; the link is clicked without moving it.
+            h.event(egui::Event::PointerMoved(rest));
+            h.run();
+            h.get_by_label(perfy::ui::pages::timeline::SHOW_IN_MEASUREMENTS)
+                .click_accesskit();
+            h.run_steps(4);
+            assert_eq!(h.state().page, perfy::ui::app::Page::History);
+            assert_eq!(
+                value_of(&h, "Measurements cursor"),
+                placed,
+                "held while the pointer rests"
+            );
+            let drawn = chart_cursors(&h);
+            assert!(
+                !drawn.is_empty()
+                    && drawn
+                        .iter()
+                        .all(|c| *c == format!("cursor {}", profile(look).time(at))),
+                "{drawn:?}"
+            );
+            if press {
+                for pressed in [true, false] {
+                    h.event(egui::Event::PointerButton {
+                        pos: rest,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+            } else {
+                h.event(egui::Event::PointerMoved(rest + egui::vec2(6.0, 0.0)));
+            }
+            h.run_steps(4);
+            let pointed = value_of(&h, "Measurements cursor");
+            assert!(
+                pointed.starts_with("Cursor: ") && pointed != placed,
+                "{press}: the pointer's second, {pointed}"
+            );
+            open(&mut h, "Bottlenecks");
+        }
+    }
+}
+
 /// Item 297 (DEC-214): Measurements and Bottlenecks share one range, "Follow live", "Back" and selected second:
 /// switching pages keeps them, whichever page changed them, in both themes.
 #[test]

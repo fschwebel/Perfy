@@ -1043,6 +1043,10 @@ pub(super) struct ChartView<'a> {
     /// Whether `cursor` stays while the pointer is away, placed by a link (N25) or left by the pointer (LD-11), and is
     /// drawn on every plot, not only under the pointer.
     pub pinned: bool,
+    /// Whether `cursor` was placed from Bottlenecks and holds while the pointer rests (SD10, BC-2968): the pointer is
+    /// no cursor, so that a pointer left where a button of the other page was does not move it; no crosshair, hover
+    /// label or tooltip is drawn under it.
+    pub held: bool,
     /// While the range follows live data: the live samples, drawn after the answer's end ([`live_tail`]).
     pub live: Option<&'a BTreeMap<SeriesId, Live>>,
     /// The page's time column (item 293): the gutters before and after the plot, the same on every chart.
@@ -1389,6 +1393,7 @@ pub(super) fn plot(
                     .allow_axis_zoom_drag(false)
                     .allow_double_click_reset(false)
                     .show_y(false)
+                    .show_crosshair(!view.held)
                     .x_grid_spacer(time_spacer(profile.zone.clone()))
                     .x_axis_formatter(x_formatter(profile.clone(), long))
                     .show(ui, move |plot| {
@@ -1428,9 +1433,11 @@ pub(super) fn plot(
         .inner;
     let transform = response.transform;
     paint_axes(ui, view, &transform, scale, dual, row.left());
-    // The line under the pointer is emphasised at the next frame; the legend table may name a row instead.
+    // The line under the pointer is emphasised at the next frame; the legend table may name a row instead. A pointer
+    // at rest under a placed cursor is no pointer (SD10).
     let hovered = response
         .hovered_plot_item
+        .filter(|_| !view.held)
         .and_then(|item| drawn.iter().copied().find(|id| line_id(*id) == item));
     set_emphasis(ui.ctx(), view.index, Pointer::Plot, hovered);
     // UIR-28: the intervals where all series lack data, by cause, over the plot.
@@ -1442,6 +1449,7 @@ pub(super) fn plot(
     let r = &response.response;
     let hover = r
         .hover_pos()
+        .filter(|_| !view.held)
         .map(|p| timestamp_of(transform.value_from_position(p).x));
     let label = hover.map(|t| cursor_label(profile, t, view.range));
     // LD-11: the cursor drawn where the pointer is not (`pinned`) is named by the chart's node as well.
@@ -1956,6 +1964,7 @@ mod tests {
                         profile: &profile,
                         cursor: None,
                         pinned: false,
+                        held: false,
                         live: None,
                         column: TimeColumn::default(),
                     };
@@ -2130,6 +2139,7 @@ mod tests {
                         profile: &profile,
                         cursor: None,
                         pinned: false,
+                        held: false,
                         live: None,
                         column: TimeColumn::default(),
                     };
@@ -2380,6 +2390,7 @@ mod tests {
                     profile: &profile,
                     cursor: None,
                     pinned: false,
+                    held: false,
                     live: None,
                     column: TimeColumn::default(),
                 };
@@ -3003,6 +3014,7 @@ mod tests {
                                 profile: &profile,
                                 cursor: None,
                                 pinned: false,
+                                held: false,
                                 live: None,
                                 column: TimeColumn::default(),
                             };

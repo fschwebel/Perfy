@@ -251,11 +251,13 @@ pub(super) fn page_data(app: &App) -> Option<HistoryData> {
 }
 
 /// What the page gives a power chart: the range it shows, its cursor, whether the cursor is held (drawn where the
-/// pointer is not, LD-11), the page's gaps (PA-10) and the page's time column (item 293).
+/// pointer is not, LD-11), whether it was placed from Bottlenecks and holds under a pointer at rest (SD10), the
+/// page's gaps (PA-10) and the page's time column (item 293).
 pub(super) struct PageView<'a> {
     pub range: (Timestamp, Timestamp),
     pub cursor: Option<Timestamp>,
     pub pinned: bool,
+    pub held: bool,
     pub gaps: &'a [Interval],
     pub column: TimeColumn,
 }
@@ -568,6 +570,7 @@ fn draw(
         profile: p,
         cursor: page.cursor,
         pinned: page.pinned,
+        held: page.held,
         live: None,
         column: page.column,
     };

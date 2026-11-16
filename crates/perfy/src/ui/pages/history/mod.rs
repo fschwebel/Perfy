@@ -116,6 +116,10 @@ pub struct HistoryState {
     /// The latest second the cursor was on, kept while the pointer is away so that the readout's button can be
     /// reached (`readout`).
     cursor_held: Option<Timestamp>,
+    /// The cursor was placed from Bottlenecks (a link, a second selected there; SD10) and holds while the pointer
+    /// rests: a pointer left where a button of the other page was may stand on a plot. It goes once the pointer moves
+    /// on a chart or a button is pressed (BC-2968).
+    cursor_placed: bool,
     /// Series hidden through the legend tables (UIR-14).
     hidden: BTreeSet<SeriesId>,
     /// The range, width and kind of the latest round of queries (one query per chart, UIR-04).
@@ -170,6 +174,7 @@ impl Default for HistoryState {
             cursor_x: None,
             cursor_pinned: false,
             cursor_held: None,
+            cursor_placed: false,
             hidden: BTreeSet::new(),
             round: None,
             pending: BTreeMap::new(),
@@ -438,6 +443,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             // The cursor of the chart under the pointer, shown by every legend table from that chart on (UIR-14).
             let mut cursor = app.history.cursor_x;
             let mut hovered = false;
+            // SD10 (BC-2968): a cursor placed from Bottlenecks holds while the pointer rests, the charts ignoring it.
+            let placed = app.history.cursor_placed
+                && cursor.is_some()
+                && !ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_pressed());
             let count = app.history.charts.len();
             for (i, spec) in app.history.charts.clone().iter().enumerate() {
                 ui.add_space(6.0);
@@ -448,6 +457,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                         range: (from, to),
                         cursor,
                         pinned,
+                        held: placed,
                         gaps: &page_gaps,
                         column,
                     };
@@ -545,6 +555,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                             profile: &profile,
                             cursor,
                             pinned: app.history.cursor_pinned && !hovered,
+                            held: placed,
                             live: app.history.follow.then_some(&app.model.live),
                             column,
                         };
@@ -652,9 +663,11 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             // LD-11: the cursor follows the pointer on a chart; when the pointer leaves the charts, the cursor stays on
             // the second the readout names (the latest the pointer was on, or the one a link placed), drawn and with
             // its values in the legend tables, as long as the page range holds it. Before, the readout kept the
-            // second while the line went and "At cursor" read "-".
+            // second while the line went and "At cursor" read "-". A placed cursor goes once the pointer, moved or
+            // pressed, is on a chart (SD10).
             if hovered {
                 app.history.cursor_held = cursor;
+                app.history.cursor_placed = false;
             }
             let held = app.history.cursor_held.filter(|t| *t >= from && *t <= to);
             app.history.cursor_pinned = !hovered && held.is_some();

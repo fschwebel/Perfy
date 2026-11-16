@@ -368,11 +368,13 @@ impl HistoryState {
     }
 
     /// Selects `at` from Bottlenecks (a click on the lanes, a key, a link; item 297): Measurements places its cursor
-    /// there and holds it (N25, LD-11).
+    /// there and holds it (N25, LD-11), also under a pointer at rest on a plot until it moves on a chart or a button
+    /// is pressed (SD10, BC-2968).
     pub(crate) fn select_second(&mut self, at: Timestamp) {
         self.cursor_x = Some(at);
         self.cursor_pinned = true;
         self.cursor_held = Some(at);
+        self.cursor_placed = true;
     }
 
     /// Drops the selected second on both pages ("Now", item 297; Bottlenecks' cursor went with "Now" before).
@@ -380,6 +382,7 @@ impl HistoryState {
         self.cursor_x = None;
         self.cursor_pinned = false;
         self.cursor_held = None;
+        self.cursor_placed = false;
     }
 
     /// Opens "Custom" with the range shown at `now`, or closes it.
