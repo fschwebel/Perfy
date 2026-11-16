@@ -1306,9 +1306,11 @@ fn the_status_line_keeps_its_shape_across_data_sets_in_both_themes() {
 }
 
 /// Item 296 (CH14 of the 2026-11-16 review note): a chart's gap line counts its value series only, not the HTC limit
-/// drawn with Tctl, and shows only where it differs from the status line's: a gap of the HTC limit alone gives the
-/// CPU temperatures chart no line, a gap of Tctl gives it one, and the charts whose gaps are the page's have none, in
-/// both themes. Before, the limit's gap was the chart's, and every chart repeated the page's line.
+/// drawn with Tctl, and shows only where it differs from the status line's: a gap of the HTC limit alone leaves the
+/// CPU temperatures chart's line as it is without it (the vendor fixture's series start at the trace's first
+/// multiple of 10 s, a few seconds after the page's data, which the line counts, BC-2974), a gap of Tctl adds one, and
+/// the charts of the trace's own series, whose gaps are the page's, have none, in both themes. Before, the limit's gap
+/// was the chart's, and every chart repeated the page's line.
 #[test]
 fn a_chart_gap_line_counts_its_values_and_shows_only_where_it_differs_in_both_themes() {
     let trace = fixture_trace();
@@ -1329,11 +1331,24 @@ fn a_chart_gap_line_counts_its_values_and_shows_only_where_it_differs_in_both_th
         to: at(30),
         reason: perfy_wire::ui::GapReason::Unknown,
     };
+    let line = |source: TraceSource| {
+        let mut h = source_harness(source, DARK);
+        open(&mut h, "Measurements");
+        h.run();
+        value_of(&h, "Measurements CPU temperatures: gaps")
+    };
+    // The CPU temperatures chart's own start (the vendor fixture's first multiple of 10 s), a few seconds after the
+    // page's data, is its line without any gap.
+    let without = line(TraceSource::new(trace.clone()));
+    assert!(
+        without.starts_with("Gaps in range: 1 no data ("),
+        "{without}"
+    );
     for look in [DARK, LIGHT] {
         let mut h = source_harness(TraceSource::new(trace.clone()).with_gap(htc, gap), look);
         open(&mut h, "Measurements");
         h.run();
-        assert!(!has_value(&h, "Measurements CPU temperatures: gaps"));
+        assert_eq!(value_of(&h, "Measurements CPU temperatures: gaps"), without);
         let mut h = source_harness(TraceSource::new(trace.clone()).with_gap(tctl, gap), look);
         open(&mut h, "Measurements");
         h.run();
@@ -1341,12 +1356,60 @@ fn a_chart_gap_line_counts_its_values_and_shows_only_where_it_differs_in_both_th
         let page = value_of(&h, GAPS_NAME);
         assert!(chart.starts_with("Gaps in range: 2 no data ("), "{chart}");
         assert!(page.starts_with("Gaps in range: 1 no data ("), "{page}");
-        for title in ["CPU load", "Frame rate", "Memory"] {
+        for title in ["CPU load", "Memory"] {
             assert!(
                 !has_value(&h, &format!("Measurements {title}: gaps")),
                 "{title}"
             );
         }
+    }
+}
+
+/// Item 296 (BC-2974): a chart whose series start after the page's data counts the span before its first sample in
+/// its gap line, as its plot shades it: the frame rate starts a few seconds after the trace (the vendor fixture's
+/// series start at its first multiple of 10 s), and captured from 30 s into the trace it starts later still; each
+/// time the Frame rate chart's line is one "no data" span from the range's start to its first sample, longer than the
+/// status line's, while the charts of the trace's own series, which start with the page's data, have none, in both
+/// themes. Before, the line counted only the gaps the series reported, so it equalled the status line's and was left
+/// out while the plot shaded those seconds.
+#[test]
+fn a_chart_counts_the_span_before_its_first_sample_in_both_themes() {
+    let trace = fixture_trace();
+    let first = trace.frames.first().expect("frames").tick;
+    let fps = trace
+        .header
+        .series
+        .iter()
+        .find(|s| s.desc.key.metric.as_str() == "frame.fps")
+        .expect("frame.fps")
+        .id;
+    let start = first.checked_add_micros(30_000_000).expect("in range");
+    let mut late = trace.clone();
+    for frame in &mut late.frames {
+        if frame.tick < start {
+            frame.samples.retain(|(id, _)| *id != fps);
+        }
+    }
+    for look in [DARK, LIGHT] {
+        let mut lines = Vec::new();
+        for t in [&trace, &late] {
+            let mut h = source_harness(TraceSource::new(t.clone()), look);
+            open(&mut h, "Measurements");
+            h.run();
+            let page = value_of(&h, GAPS_NAME);
+            assert!(page.starts_with("Gaps in range: 1 no data ("), "{page}");
+            let chart = value_of(&h, "Measurements Frame rate: gaps");
+            assert!(chart.starts_with("Gaps in range: 1 no data ("), "{chart}");
+            assert_ne!(chart, page);
+            for title in ["CPU load", "Memory"] {
+                assert!(
+                    !has_value(&h, &format!("Measurements {title}: gaps")),
+                    "{title}"
+                );
+            }
+            lines.push(chart);
+        }
+        assert_ne!(lines[0], lines[1], "the later start is counted");
     }
 }
 

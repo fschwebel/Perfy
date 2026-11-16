@@ -213,8 +213,10 @@ fn value_series<'a>(infos: &[&'a SeriesInfo]) -> Vec<&'a SeriesInfo> {
 
 /// The gaps of a chart (UIR-02, PA-10): the page's gaps `page` and the gaps reported for each of its value series
 /// with data in the answer ([`value_series`]: not the limits drawn with them), merged, so that a gap several series
-/// share is one interval. A chart none of whose value series has a sample in the answer is one gap over the answer's
-/// whole range (LA-02: it read as data with the page's gap of a few seconds).
+/// share is one interval; and the span before the first sample of its value series when it is more than one column
+/// longer than the page's at the answer's start ([`leading`], item 296, BC-2974), as no data. A chart none of whose
+/// value series has a sample in the answer is one gap over the answer's whole range (LA-02: it read as data with the
+/// page's gap of a few seconds).
 pub fn chart_lacking(
     infos: &[&SeriesInfo],
     data: &HistoryData,
@@ -230,8 +232,70 @@ pub fn chart_lacking(
         let whole = (data.from.micros(), data.to.micros(), GapReason::Unknown);
         return merge(page.iter().copied().chain([whole]).collect());
     }
-    let own = with_data.into_iter().flat_map(reported);
-    merge(page.iter().copied().chain(own).collect())
+    let own = with_data.iter().copied().flat_map(reported);
+    let counted = merge(page.iter().copied().chain(own).collect());
+    match leading(&with_data, data, page) {
+        Some(span) => with_uncovered(counted, span),
+        None => counted,
+    }
+}
+
+/// The span before the first sample of a chart's value series `with_data` in `data` that the page's gaps `page` do
+/// not cover at the answer's start, as (from, to) in µs, when it is longer than one column (item 296, BC-2974): the
+/// chart shades it ([`chart_gaps`]), so its gap line counts it (the first minutes of the saturation scores, a frame
+/// rate captured from later on). Within one column it is the place of a sample in its column, not a gap: the page's
+/// series and the chart's fall in neighbouring columns.
+fn leading(
+    with_data: &[&SeriesEnvelope],
+    data: &HistoryData,
+    page: &[Interval],
+) -> Option<(i64, i64)> {
+    let first = with_data
+        .iter()
+        .filter_map(|e| first_sample(e, data))
+        .min()?;
+    let from = data.from.micros();
+    let covered = page
+        .iter()
+        .filter(|(a, b, _)| *a <= from && from < *b)
+        .map(|(_, b, _)| *b)
+        .max()
+        .unwrap_or(from);
+    let column = data.to.micros_since(data.from) / i64::from(data.px.max(1));
+    (first.saturating_sub(covered) > column).then_some((covered, first))
+}
+
+/// `counted` (sorted and merged) with the parts of `(a, b)` it does not cover, as no data: a part next to an interval
+/// of the same cause joins it, and one beside another cause stays apart, so that a sleep inside the span keeps its
+/// cause and its length.
+fn with_uncovered(counted: Vec<Interval>, (a, b): (i64, i64)) -> Vec<Interval> {
+    let mut parts = Vec::new();
+    let mut at = a;
+    for &(x, y, _) in &counted {
+        if at >= b {
+            break;
+        }
+        if y <= at {
+            continue;
+        }
+        if x > at {
+            parts.push((at, x.min(b), GapReason::Unknown));
+        }
+        at = at.max(y);
+    }
+    if at < b {
+        parts.push((at, b, GapReason::Unknown));
+    }
+    let mut all: Vec<Interval> = counted.into_iter().chain(parts).collect();
+    all.sort_by_key(|i| (i.0, i.1));
+    let mut out: Vec<Interval> = Vec::with_capacity(all.len());
+    for (x, y, r) in all {
+        match out.last_mut() {
+            Some(last) if x <= last.1 && r == last.2 => last.1 = last.1.max(y),
+            _ => out.push((x, y, r)),
+        }
+    }
+    out
 }
 
 /// The grey of the gap patterns, at `alpha`.
@@ -474,6 +538,51 @@ mod tests {
         assert_eq!(
             chart_gaps(&[&tctl, &htc], &value_gap),
             [(s(40), s(50), GapReason::Unknown)]
+        );
+    }
+
+    /// Item 296 (BC-2974): a chart counts the span before its first sample, which it shades, when it is more than one
+    /// column longer than the page's at the answer's start; a sleep of the page inside it keeps its cause and length,
+    /// and the no data before and after it are counted apart. Within one column it is no gap of the chart's.
+    #[test]
+    fn a_chart_counts_the_span_before_its_first_sample() {
+        let infos = [info(1)];
+        let refs: Vec<&SeriesInfo> = infos.iter().collect();
+        let starting = |column: u16| {
+            let mut data = answer(&[(1, Vec::new())]);
+            data.envelopes
+                .get_mut(&SeriesId(1))
+                .expect("series 1")
+                .columns[0]
+                .index = column;
+            data
+        };
+        // The page has no gap: the 30 s before the first sample are the chart's own, as its shading has them.
+        let late = starting(30);
+        assert_eq!(
+            chart_lacking(&refs, &late, &[]),
+            [(0, s(30), GapReason::Unknown)]
+        );
+        assert_eq!(chart_lacking(&refs, &late, &[]), chart_gaps(&refs, &late));
+        // One column after the start: the place of a sample in its column, no gap.
+        assert_eq!(chart_lacking(&refs, &starting(1), &[]), []);
+        // The page's own start without data is extended to the chart's first sample, as one span.
+        let page = [(0, s(20), GapReason::Unknown)];
+        assert_eq!(
+            chart_lacking(&refs, &late, &page),
+            [(0, s(30), GapReason::Unknown)]
+        );
+        // Within one column of the page's, the chart's line is the page's.
+        assert_eq!(chart_lacking(&refs, &starting(21), &page), page);
+        // A sleep of the page inside the span keeps its cause; the no data around it are two spans.
+        let sleep = [(s(10), s(15), GapReason::Suspend)];
+        assert_eq!(
+            chart_lacking(&refs, &late, &sleep),
+            [
+                (0, s(10), GapReason::Unknown),
+                (s(10), s(15), GapReason::Suspend),
+                (s(15), s(30), GapReason::Unknown)
+            ]
         );
     }
 

@@ -653,11 +653,16 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   weeks it comes from hour rollups, whose gaps are whole empty hours. Each chart's line counts the page's gaps with
   those its value series report, merged (`gaps::chart_lacking`): a limit drawn with them (the HTC limit with Tctl,
   the PPT, TDC and EDC limits; UIR-22) is context, not counted, unless the chart holds only limits (CH14); and the
-  line is drawn only where it differs from the page's (at 7 days, 3 of 6 chart lines repeated it). The estimated
+  span before the first sample of its value series, which its plot shades, where it is more than one column longer
+  than the page's at the range's start (the first minutes of the saturation scores, a frame rate captured later),
+  as no data, a gap of the page inside it keeping its cause (BC-2974; within one column it is the place of a sample
+  in its column); and the line is drawn only where it differs from the page's (at 7 days, 3 of 6 chart lines
+  repeated it). The estimated
   wall power chart's line follows the same rule over the gaps of its estimate, whole columns of 10 s to 2 h, so
   where a column ends a gap later than the page's samples do (13 min 18 s against 13 min 17 s at 15 min), its line
   stays. Tests: `ui_history_chart`
   `a_chart_gap_line_counts_its_values_and_shows_only_where_it_differs_in_both_themes`,
+  `a_chart_counts_the_span_before_its_first_sample_in_both_themes`,
   `the_page_gaps_do_not_depend_on_the_charts_shown_in_both_themes`,
   `without_the_collectors_gaps_the_status_line_counts_the_charts_in_both_themes`; `ui_history`
   `the_page_and_every_chart_count_the_same_gaps_in_both_themes`; `ui_power`

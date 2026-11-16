@@ -588,15 +588,17 @@ fn a_chart_counts_its_gaps_per_cause_on_one_line_in_both_themes() {
         let mut h = source_harness(source(), look);
         open(&mut h, "Measurements");
         h.run();
-        // The two no-data gaps and the range before the trace's first tick (PA-10), then the sleep; the other
-        // charts count the range before the first tick only, as the page's line, which they do not repeat (item
-        // 296).
+        // The two no-data gaps and the range before the first sample of the chart's series (PA-10, item 296), then
+        // the sleep; a chart of the trace's own series counts the range before the trace's first tick only, as the
+        // page's line, which it does not repeat (item 296). The vendor fixture's series start at the trace's first
+        // multiple of 10 s (`fixture::overlay`), so the CPU temperatures chart's first no data is a little longer
+        // than the page's (BC-2974).
         let gaps = value_of(&h, "Measurements CPU temperatures: gaps");
         assert!(gaps.starts_with("Gaps in range: 3 no data ("), "{gaps}");
         assert!(gaps.ends_with("), 1 sleep (2\u{a0}s)"), "{gaps}");
         let page = value_of(&h, GAPS_NAME);
         assert!(page.starts_with("Gaps in range: 1 no data ("), "{page}");
-        assert!(!has_value(&h, "Measurements Frame rate: gaps"));
+        assert!(!has_value(&h, "Measurements Memory: gaps"));
     }
 }
 

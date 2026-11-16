@@ -12832,10 +12832,34 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `examples/gallery/main.rs`), so that its positions are the window's.
 - **Regression test**: the gallery example's test `the_readme_measurements_scene_chooses_its_view_in_the_window`:
   draws the scene as eframe does (`Context::run_ui` over the whole window), injects the click located on the twin at
-  every gallery size and checks the option chosen (failed at 1280 x 800 with "Do my games run smoothly?").
+  1280 x 800 and at 960 x 1000 at 150 % and checks the option chosen (failed at 1280 x 800 with "Do my games run
+  smoothly?").
 - **Instances**:
   - 2026-11-16: the gallery's twin (fixed: every scene's clicks and hovers landed 8 points right of and below their
     targets; the View row's wrap made it visible). Not changed: the UI tests' harness (`tests/common/mod.rs`
     `harness`, `ui_widths`), whose app has 16 points less room each way than the harness size: a check at a stated
     width runs 16 points narrower (stricter), and a position measured from the harness's top includes its 8 points
     (the first chart's top at 265, 327 and 358 points of item 296's test). Changing it moves every UI test.
+
+### BC-2974 A gap line that counts other intervals than those its chart or page lacks data in
+
+- **Class**: a line that counts gaps ("Gaps in range: ...") is built from another set of intervals than the time its
+  chart or page has no data, the set its plot shades or its readers take it for: a span the chart shades is left out
+  of its line, or a span where it has data is counted in it.
+- **Seen in**: 2026-11-16, review of item 296: a chart whose series start after the range's start (the first minutes
+  of the saturation scores) shaded that span, from the intervals of `gaps::chart_gaps` (each series' reported gaps
+  and the span before its first sample), while its line, from `gaps::chart_lacking`, counted the reported gaps only:
+  the line equalled the status line's "No gaps in range" and was left out.
+- **Search**: every place that counts or names gaps and every place that shades them in `crates/perfy/src/ui`
+  (`rg -n "chart_lacking|chart_gaps|page_lacking|collector_lacking|gap_summary|paint_all" crates/perfy/src/ui`);
+  for each count: is its set the one shaded for the same chart, and the time the chart or page has no data?
+- **Prevention**: `gaps::chart_lacking` counts the span before the first sample of the chart's value series where it
+  is more than one column longer than the page's at the answer's start (`gaps::leading`), as no data, a gap of the
+  page inside it kept apart with its cause (`gaps::with_uncovered`).
+- **Regression test**: `perfy` `gaps::tests::a_chart_counts_the_span_before_its_first_sample`; `ui_history_chart`
+  `a_chart_counts_the_span_before_its_first_sample_in_both_themes` (failed: no line on the Frame rate chart).
+- **Instances**:
+  - 2026-11-16 (item 296): the chart gap lines (fixed). Checked, not affected: the estimated wall power chart (each run
+    of columns without an estimate before the last with one is a reported gap, so its start is counted), the CPU
+    chart (its line and its shading go through the same two functions), the status line (`gaps::collector_lacking`
+    counts the span before the first sample), the overview (shades, counts nothing).
