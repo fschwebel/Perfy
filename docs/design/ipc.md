@@ -816,7 +816,10 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   restarts after 1 s, doubling to 60 s; 5 failures in a row give `Unavailable{CrashLoop}` (still retried, every
   10 minutes from then on, #150; a system resume shortens that wait to 60 s); a run of 60 s resets the count; a
   failure the helper explains with a configuration reason (allow-list, signature, ACL, missing file, `Init` false)
-  waits 10 minutes and is not a crash.
+  waits 10 minutes and is not a crash. The helper explains its end only with its last status followed by an exit
+  code of its own, 0 (`OK`) or 6 (`FAILED`); any other exit code is a crash with that code ("the helper exited with
+  code 0x..."), whatever status came before, so a configuration reason reported before a crash neither resets the
+  count nor waits 10 minutes (item 292 review L2; `supervisor::ends_itself`).
 - Implemented (M4b.1): `perfy_win::helper::spawn_piped` creates the two pipes (records: helper to broker; commands:
   broker to helper) with the descriptor `O:<broker user>D:P(A;;FA;;;<broker user>)`, non-inheritable, then marks
   only the helper's two ends inheritable (the broker's ends never are, BC-2610) and passes exactly those in

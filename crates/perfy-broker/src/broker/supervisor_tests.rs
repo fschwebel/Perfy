@@ -1047,6 +1047,73 @@ fn configuration_failures_are_not_crashes() {
     s.stop();
 }
 
+/// Review L2 of item 292: a helper that crashes after a status of its own (here `NotSupported`, a configuration
+/// reason) is a crash: the status names its exit code, and the helper is restarted with backoff and counted toward
+/// `CrashLoop`, not retried as a configuration failure. Before the fix the last status explained any end: the
+/// status stayed "NotSupported: fake", the exit code was lost and the next start waited `config_retry`.
+#[test]
+fn a_crash_after_a_status_is_a_crash_with_its_exit_code() {
+    let machine = FakeMachine::default();
+    // A configuration retry longer than the test: only a crash is restarted within it.
+    let timings = Timings {
+        config_retry: Duration::from_secs(600),
+        ..FAST
+    };
+    let (s, hub) = start_with("exit-after-status:3221225477", &machine, timings);
+    let st = wait_for(
+        &hub,
+        "crash loop",
+        is(State::Unavailable, Some(ReasonCode::CrashLoop)),
+    );
+    assert_eq!(
+        st.detail, "the helper exited with code 0xc0000005",
+        "{st:?}"
+    );
+    assert!(st.code >= FAST.crash_loop_after, "{st:?}");
+    s.stop();
+}
+
+/// Review L2 of item 292: the helper's own end after a status keeps that status: `FAILED` (6) after a configuration
+/// reason is a configuration failure, retried after `config_retry` and never a crash loop, as the end of a fake
+/// helper with 0 (`OK`) is in `configuration_failures_are_not_crashes`.
+#[test]
+fn the_helpers_own_exit_after_a_status_keeps_that_status() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start("exit-after-status:6", &machine);
+    wait_for(
+        &hub,
+        "not supported",
+        is(State::Unavailable, Some(ReasonCode::NotSupported)),
+    );
+    std::thread::sleep(FAST.config_retry * 4);
+    let st = hub.current(Source::Rmsdk).unwrap();
+    assert_ne!(st.reason, Some(ReasonCode::CrashLoop), "{st:?}");
+    assert!(!st.detail.contains("exited with code"), "{st:?}");
+    assert!(machine.lock().preflights >= 2, "retried");
+    s.stop();
+}
+
+/// Review L2 of item 292: only `OK` and `FAILED` let the helper's last status explain its end; the codes the helper
+/// gives before it loads vendor code (`USAGE`, `BUILT_WITHOUT_FEATURE`, also the CRT's `abort` code 3), a panic in
+/// the main thread (101), an exception, a fail-fast and an unread exit are crashes.
+#[test]
+fn only_the_helpers_own_exit_codes_let_its_status_explain_the_end() {
+    use crate::broker::rmsdk_helper::exit;
+    for (code, own) in [
+        (u32::from(exit::OK), true),
+        (u32::from(exit::FAILED), true),
+        (u32::from(exit::USAGE), false),
+        (u32::from(exit::BUILT_WITHOUT_FEATURE), false),
+        (1, false),
+        (101, false),
+        (0xc000_0005, false),
+        (0xc000_0409, false),
+        (u32::MAX, false),
+    ] {
+        assert_eq!(ends_itself(code), own, "{code:#x}");
+    }
+}
+
 /// Resume (DEC-91): the services settle, the helper re-initialises on command, the snapshots are taken again
 /// around it, and a change after the settled reference (during the re-initialisation) is still a side effect.
 #[test]
@@ -2248,6 +2315,20 @@ fn fake_helper() {
                 status(State::Unavailable, Some(ReasonCode::NotSupported)),
             );
             return;
+        }
+        other if other.starts_with("exit-after-status:") => {
+            // Review L2 of item 292: a status of the helper's own, then an end with the given exit code.
+            let code: u32 = other
+                .trim_start_matches("exit-after-status:")
+                .parse()
+                .unwrap();
+            send(&mut channel, &mut seq, status(State::Starting, None));
+            send(
+                &mut channel,
+                &mut seq,
+                status(State::Unavailable, Some(ReasonCode::NotSupported)),
+            );
+            std::process::exit(i32::from_ne_bytes(code.to_ne_bytes()));
         }
         "ok" | "resume-fail" => {
             send(&mut channel, &mut seq, status(State::Starting, None));

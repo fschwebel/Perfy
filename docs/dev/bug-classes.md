@@ -12136,3 +12136,32 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `records_of_zeros_between_failed_reads_neither_count_nor_reset_them` (failed: 5 reads instead of 8).
 - **Instances**:
   - 2026-11-16 (item 292, review L1): the Ryzen Master helper's records of zeros (fixed).
+
+### BC-2996 A child's end explained by a report it sent before the end
+
+- **Class**: a supervisor takes the last status a child process sent as the cause of whatever end follows, without
+  its exit code: a crash after a status (an exception in vendor code, a fail-fast, a kill) is counted as the failure
+  the status explained, the exit code is lost, and a configuration reason before the crash resets the failure count
+  and waits the long configuration retry instead of the backoff that leads to `CrashLoop`.
+- **Numbering**: recorded as BC-2978 on item 292's track, the number that main gave meanwhile to "A retry that waits
+  until several independent back-off timers are idle at the same time" (item 261, a38610ee); renumbered when the
+  track was replayed onto main.
+- **Seen in**: item 292, security review L2 (2026-11-16): the broker supervisor set `explained = last.is_some()` at
+  the helper's end; after item 292 the Ryzen Master helper sends a status for each record of zeros, so a crash
+  during such a run was reported as "every reading 0".
+- **Search**: every place that classifies the end of a supervised process and what it reads besides the exit code
+  (`rg -n "Msg::End|try_wait\(|\.wait\(|fn after\(" crates/perfy-broker/src crates/perfy-agent/src
+  crates/perfy-collect/src crates/perfy/src`). Checked: the broker supervisor serves both helpers (fixed once); the
+  agent supervisor decides by the worker's exit code alone (`supervisor::after`), and the window's agent start and
+  the staged probes only report a code. Exit codes a crash can also give: 3 is the code of the CRT's `_exit(3)`
+  after an `abort` without fault reporting; the broker no longer reads it as the helper's own, while the agent's
+  `REFUSED` is 3 (an open point of the agent: a vendor library's such `abort` in the worker would end the agent
+  supervisor instead of restarting the worker).
+- **Prevention**: a status explains an end only with an exit code the child gives itself after that status
+  (`supervisor::ends_itself`: `OK`, `FAILED`); any other code is a crash reported with that code.
+- **Regression test**: `perfy-broker` `broker::supervisor::tests::a_crash_after_a_status_is_a_crash_with_its_exit_code`
+  (failed before the fix: the status stayed "NotSupported: fake" for 30 s, no restart),
+  `the_helpers_own_exit_after_a_status_keeps_that_status`,
+  `only_the_helpers_own_exit_codes_let_its_status_explain_the_end`.
+- **Instances**:
+  - 2026-11-16 (item 292, review L2): the broker supervisor's `Msg::End` (fixed).

@@ -40,6 +40,9 @@
 //!    [`Timings::crash_loop_retry`], #150; a system resume shortens that wait to [`Timings::backoff_max`]). A run
 //!    that stayed up for [`Timings::stable_run`] resets the count. A failure the helper explains with a
 //!    configuration reason (an allow-list, signature or ACL refusal, a missing file, `Init` returning false) is retried after [`Timings::config_retry`] instead and is not a crash.
+//!    The helper explains its end only with its last status and an exit code of its own, `OK` or `FAILED`
+//!    ([`ends_itself`], item 292 review L2): any other exit code is a crash reported with that code, whatever status
+//!    came before.
 //! 7. Flood limit (B1): a helper's samples and board samples reach the hub through a token bucket of
 //!    [`SampleBucket::RATE`] a second with a burst of [`SampleBucket::BURST`] (the helpers send at most about 4
 //!    a second); the excess is dropped and counted, and the first drop of a run writes one error event. So a
@@ -495,6 +498,21 @@ impl Settled {
         }
         text
     }
+}
+
+/// Whether a helper's exit `code` is one the helper gives itself after its last status (item 292 review L2): `OK`
+/// (stopped, or the broker's end closed) or `FAILED` (a failure it reported), from [`super::rmsdk_helper::exit`],
+/// which the PawnIO helper shares. Only then does that status explain the end. Any other code is a crash, whatever
+/// the helper reported before: an exception (the job's die-on-unhandled-exception limit ends the process with the
+/// exception code, such as 0xc0000005), a panic of the main thread (101), a fail-fast (0xc0000409: a CRT or Rust
+/// `abort`), the CRT's `_exit(3)` after an `abort` without fault reporting, an exit called by vendor code, a kill,
+/// or `u32::MAX` when the exit could not be read. `USAGE` and `BUILT_WITHOUT_FEATURE` are left out: the helper gives
+/// them before it loads any vendor code, for arguments the broker builds and for a build the supervisor's own gate
+/// stops first, so after a status they mean a broker defect, which is reported with its code (the status itself was
+/// published and logged); and 3 is also the code of that CRT `abort`.
+fn ends_itself(code: u32) -> bool {
+    use super::rmsdk_helper::exit;
+    code == u32::from(exit::OK) || code == u32::from(exit::FAILED)
 }
 
 /// Configuration reasons: retried after [`Timings::config_retry`], not counted as crashes.
@@ -1202,15 +1220,21 @@ impl Run {
                             u32::MAX
                         }
                     };
-                    let explained = last.is_some();
-                    let (reason, detail) = last.unwrap_or((
-                        ReasonCode::Transient,
-                        format!("the helper exited with code {code:#x}"),
-                    ));
+                    // Item 292 review L2: the last status explains the end only with an exit code of the helper's
+                    // own; any other code is a crash with that code, so that a configuration reason reported before a
+                    // crash neither resets the failure count nor hides the code.
+                    let explained = last.filter(|_| ends_itself(code));
+                    let crash = explained.is_none();
+                    let (reason, detail) = explained.unwrap_or_else(|| {
+                        (
+                            ReasonCode::Transient,
+                            format!("the helper exited with code {code:#x}"),
+                        )
+                    });
                     return Outcome::Failed {
                         reason: Some(reason),
                         detail,
-                        crash: !explained,
+                        crash,
                         ran_for: ran_for(),
                     };
                 }
