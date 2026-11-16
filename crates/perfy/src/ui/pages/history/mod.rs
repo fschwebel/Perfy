@@ -47,6 +47,7 @@ pub use power::{
     node as power_node,
 };
 pub use query::{FIT_PX, QUERY_PX};
+pub(crate) use range::shared_bar;
 pub use range::{
     BACK_DEPTH, CUSTOM_HINT, CUSTOM_PATTERN, PageRange, RangePreset, ViewChange, WHEEL_SETTLE,
     custom_range, custom_text, live_interval_us, parse_custom,
@@ -146,6 +147,8 @@ pub struct HistoryState {
     limiters: limiters::Limiters,
     /// The estimated wall power chart's query, answer and plot data (DEC-144, DEC-214).
     pub(crate) power: power::PowerView,
+    /// The range both pages ask the Timeline for, once taken (`HistoryState::timeline_range`, item 297).
+    pinned: Option<range::Pinned>,
 }
 
 impl Default for HistoryState {
@@ -182,12 +185,10 @@ impl Default for HistoryState {
             view_checked: None,
             limiters: limiters::Limiters::default(),
             power: power::PowerView::default(),
+            pinned: None,
         }
     }
 }
-
-/// Half of the range "Show in Measurements" shows around a second, in seconds.
-pub const AROUND_S: i64 = 300;
 
 /// The name of the page's gap line: the page's gaps per cause over the page range (PA-10).
 pub const GAPS_NAME: &str = "Measurements gaps";
@@ -226,21 +227,13 @@ impl HistoryState {
         self.view
     }
 
-    /// Shows the 10 minutes around the second `at` (not after `now`), with the cursor on it: the link from
-    /// Bottlenecks' Explain panel (N25). `time` is the egui time.
-    pub fn show_second(&mut self, at: Timestamp, now: Timestamp, time: f64) {
-        let around = AROUND_S.saturating_mul(1_000_000);
+    /// Puts the cursor on the second `at` and holds it there, on the range the page shares with Bottlenecks: the link
+    /// from Bottlenecks' Explain panel (N25, DEC-214 SD10). Before item 297, the link showed the 10 minutes around
+    /// the second instead.
+    pub fn show_second(&mut self, at: Timestamp) {
         let at =
             Timestamp::from_micros(at.micros().div_euclid(1_000_000).saturating_mul(1_000_000));
-        let from = Timestamp::from_micros(at.micros().saturating_sub(around));
-        let after = Timestamp::from_micros(at.micros().saturating_add(1_000_000));
-        let to = Timestamp::from_micros(at.micros().saturating_add(around))
-            .min(now)
-            .max(after);
-        self.apply_view(ViewChange::Select { from, to }, time);
-        self.cursor_x = Some(at);
-        self.cursor_pinned = true;
-        self.cursor_held = Some(at);
+        self.select_second(at);
     }
 
     /// Applies a click in the legend table of `chart`: a click shows or hides a series, Ctrl + click shows it

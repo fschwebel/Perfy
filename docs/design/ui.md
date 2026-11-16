@@ -453,6 +453,36 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `no_separator_starts_a_row_of_the_toolbar_or_the_legend_at_any_width_in_both_themes`; `ui_now`
   `no_separator_starts_a_row_of_the_status_lines_at_any_width_in_both_themes` (640 to 2 000 points, both arrangements
   of the status lines; `common::layout::row_lefts` reads a wrapped label by the rows of its text).
+- One time context with Bottlenecks (item 297 SHARED-TIME, DEC-214 step 9, `pages/history/range.rs`): the range (a
+  preset or a span), "Follow live", the ranges kept for "Back", the "Custom" fields and the selected second belong to
+  both pages (`HistoryState`), so that switching pages keeps them, whichever page changed them; Bottlenecks draws the
+  same range bar without "Whole history" (`history::shared_bar`). ui.toml's `[history] range` stays the stored
+  preset. The selected second is the cursor's second on Measurements (the latest the pointer was on, or one a link or
+  Bottlenecks placed) and the second Bottlenecks selects and explains; "Now" (End) drops it on both pages, as
+  Bottlenecks' "Now" did. Before, Bottlenecks kept its own range (presets of 15 min to 30 days, 1 h by default),
+  "Follow live", "Back" and selected second, and the links between the pages zoomed (E10 of the
+  [2026-11-16 review note](review-notes/measurements-bottlenecks-options-2026-11-16.md)). Both pages ask the
+  classifier's runs for one concrete range, `HistoryState::timeline_range`: in whole seconds, taken at the first ask
+  after a change of the range ("Refresh" and "Now" included) and kept, taken again while following live data once
+  the live interval of the charts has passed (a sixtieth of the range, 10 s to 10 min), so that a preset that does
+  not follow keeps the end it was given; of a range longer than the 31 days the service answers, its last 31 days
+  (SD9, `timeline::asked_part`). The runs come from one Timeline cache for the window (`pages/timeline/cache.rs`):
+  answers kept by key, the range as the service accepts it (`timeline::service_range`), the resolution and the
+  workload filter, for Bottlenecks, the limiter shares of "What limited my machine?" and the context lanes (item 298;
+  Measurements reads them through `HistoryState::timeline_runs`). A key answered on the current connection or in
+  flight is not asked again, whichever page needs it; a request the session replaced unsent with a newer Timeline
+  request (item 289, BC-2963) is forgotten and asked again by the next page that needs its key; "Refresh" or F5 on
+  either page and a new connection make every answer stale, asked again as a page needs it and readable until its
+  new answer arrives; an error is an answer, not asked again until stale (BC-91); at most 16 keys are kept, the least
+  recently asked one without a request in flight leaving first. Tests: `ui_timeline`
+  `switching_pages_keeps_the_range_follow_live_and_the_second_in_both_themes`,
+  `one_timeline_request_per_key_serves_both_pages_in_both_themes`,
+  `a_shared_range_over_31_days_shows_its_last_31_days_on_bottlenecks_in_both_themes`,
+  `superseded::the_limiter_shares_ask_again_after_bottlenecks_replaced_their_request_in_both_themes`,
+  `superseded::bottlenecks_asks_again_after_the_limiter_shares_replaced_its_request_in_both_themes`;
+  `timeline::cache::tests`; `range::tests`
+  `the_timeline_range_is_kept_until_the_range_changes_or_the_live_interval_passes`,
+  `now_takes_the_timeline_range_again_and_drops_the_selected_second`.
 - Whole history (item 295 NAV-RANGE, DEC-214 SD1, `pages/history/navigator.rs`): the toggle "Whole history" in the
   range row, after "Custom" (a Tab stop that Space or Enter toggles, drawn selected while open), opens the overview of
   the whole stored history under the row, above the View row, as wide as the page. It is closed by default and its
@@ -556,7 +586,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   a heading, up to six share lines, a line of activity and a note): "Limited by, over the range shown: CPU (all cores)
   60 %, CPU (single thread) 30 %, Not limited 10 % over 1 min 40 s of activity", a limiter by its resource's name,
   the largest share first, at most six, a share that rounds to 0 % left out; "... : no limited or unconstrained
-  second", "... : waiting for the service's answer" or "... : not available, <cause>". It is cut with an ellipsis to
+  second", "... : waiting for the service's answer" or "... : not available, <cause>". The runs are those of the
+  shared Timeline range from the window's cache (item 297, see the time context above: the key Bottlenecks asks for
+  the same range without a filter, so that the service is asked once); over a range shown longer than 31 days the
+  line starts "Limited by, over the last 31 days of the range shown" (SD9). It is cut with an ellipsis to
   the page's width (the whole text in its node and on hover); its hover text adds what it leaves out (idle seconds;
   the runs the service left out of its answer) and what the scores of the view's chart are. Tests:
   `ui_history_views` `the_first_view_states_the_limiter_shares_in_one_line`,
@@ -691,11 +724,14 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 - Cursor readout and link to Bottlenecks (N25, `pages/history/readout.rs`): the status line's last cell reads "Cursor:
   14:03:22" (the second under the pointer, with the date when the range spans days; "Cursor: point at a chart" before
   any) with the button "What limited this?" at its end. The readout keeps the latest second the pointer was on, so
-  that the pointer can leave the charts and reach the button; it disables the button before any second. A click opens
-  Bottlenecks on the hour around that second, with the second selected and Explain open (`timeline::open_second`).
-  The same cursor is placed the other way round: "Show in Measurements" on Bottlenecks' Explain panel calls
-  `HistoryState::show_second`, which selects the 10 minutes around the second (not after the clock), puts the cursor
-  on it, draws its line on every chart and fills the legend tables' "At cursor" column; the cursor stays until the
+  that the pointer can leave the charts and reach the button; it disables the button before any second, and, on a
+  range longer than 31 days, for a second before its last 31 days, which Bottlenecks does not show ("Bottlenecks
+  shows the last 31 days of this range: point at a second within them", SD9). A click switches to Bottlenecks on the
+  shared range with the second selected and Explain open (`timeline::open_second`; SD10, item 297: before, it opened
+  Bottlenecks on the hour around the second). The same cursor is placed the other way round: "Show in Measurements"
+  on Bottlenecks' Explain panel calls `HistoryState::show_second`, which keeps the shared range (before item 297, it
+  selected the 10 minutes around the second), puts the cursor on the second, draws its line on every chart and fills
+  the legend tables' "At cursor" column; the cursor stays until the
   pointer is on a chart. When the pointer leaves the charts, the cursor stays on the second the readout names (LD-11:
   the latest the pointer was on, set by a click or by pointing, or the one a link placed): its line on every chart,
   the chart's node value "cursor 14:03:22" and the "At cursor" values, while the page range holds it; before, the
@@ -707,8 +743,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   s, SATA SMART every 10 min); "no data" is shown inside a gap or farther from any sample. The CPU heat strip's hover
   reads its cells the same way. Tests:
   `ui_timeline`
-  `show_in_measurements_opens_the_minutes_around_the_second_with_the_cursor_on_it`,
-  `what_limited_this_opens_bottlenecks_on_the_cursor_second_with_explain_open`,
+  `show_in_measurements_keeps_the_shared_range_with_the_cursor_on_the_second_in_both_themes`,
+  `what_limited_this_keeps_the_shared_range_with_explain_open_in_both_themes`,
   `the_readout_keeps_the_second_the_pointer_left_and_its_button_opens_bottlenecks`, `ui_history_chart`
   `a_cursor_set_on_a_chart_stays_drawn_and_filled_when_the_pointer_leaves_in_both_themes`.
 - Chart header (UIR-30, `pages/history/compose.rs`): the title ("CPU load", "CPU temperatures", "GPU temperatures",
@@ -824,22 +860,34 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   ..." with raw data kept forever; item 281, BC-2959). Tests: `timeline`
   `the_raw_retention_follows_the_services_choice`, `the_raw_cutoff_counts_whole_utc_days_before_today`;
   `ui_timeline` `the_raw_retention_is_the_one_of_the_history_size_in_both_themes`.
-- Implemented (UIR-40, wire v3 `Timeline` and `Explain`; `pages/timeline.rs`, `lanes.rs`): Measurements' range bar
-  (`widgets::range_bar`, LUI-40: presets of 15 min to 30 days without "All", "Custom" up to 31 days, Earlier and
-  Later by half the range, Zoom out, Back, Now, Follow live, Refresh, the same keys; per second up to 6 h, per
-  minute beyond), a workload filter, shading by confidence and "Details" (DEC-131, TIMELINE-TOGGLES: a toggle button first in the Workload row, "Details: off" or "Details: on", a button with a toggled state for AccessKit, followed by a small gap; DETAILS-TOGGLE: on, it is drawn in the selection style (filled with the selection colour, as the selected range button is), off, as a framed button with the inactive fill, strong text in both, at least 4.5:1 on the fill in both themes (`details_look`; tests `timeline` `the_details_toggle_differs_on_and_off_and_keeps_its_contrast`, `ui_timeline` `the_details_toggle_is_filled_when_on_and_framed_when_off_in_both_themes`); "Shade by confidence" is the row's check box; both off by default, each kept in ui.toml `[timeline]` as `details = true` and `shade = true`, an absent key meaning off, so an older file opens with both off; details off, only the Workload, Limited by and Not recorded lanes; on, also the resource lanes, the score lanes (item 283), the tag lanes and Events); lanes for workload (neutral, the
+- Implemented (UIR-40, wire v3 `Timeline` and `Explain`; `pages/timeline.rs`, `lanes.rs`): the range bar of the range
+  shared with Measurements (item 297, §3.2 "One time context"; `history::shared_bar` over `widgets::range_bar`,
+  LUI-40: presets of 15 min to All, 15 min by default, "Custom", Earlier and Later by half the range, Zoom out, Back,
+  Now, Follow live, Refresh, the same keys, without "Whole history"; per second up to 6 h, per minute beyond; before,
+  a range of its own, 15 min to 30 days without "All", 1 h by default, "Custom" refused past 31 days). The service
+  answers 31 days at most: on a longer range (SD9: "All", a custom range, "Zoom out") the page asks and draws its last
+  31 days (`timeline::asked_part`) and says so under the range line, "Bottlenecks range note": "The range is longer
+  than 31 days: Bottlenecks shows its last 31 days, the most the service answers."; the shared range is not changed.
+  The note follows the range shown, so that "All" stands for its year until Measurements has found where the data
+  starts. The runs come from the window's Timeline cache (§3.2): a key answered already, by this page or by
+  Measurements' limiter shares, is drawn without a request; the answer of another key stays drawn, "Updating", until
+  the new one arrives. A workload filter, shading by confidence and "Details" (DEC-131, TIMELINE-TOGGLES: a toggle button first in the Workload row, "Details: off" or "Details: on", a button with a toggled state for AccessKit, followed by a small gap; DETAILS-TOGGLE: on, it is drawn in the selection style (filled with the selection colour, as the selected range button is), off, as a framed button with the inactive fill, strong text in both, at least 4.5:1 on the fill in both themes (`details_look`; tests `timeline` `the_details_toggle_differs_on_and_off_and_keeps_its_contrast`, `ui_timeline` `the_details_toggle_is_filled_when_on_and_framed_when_off_in_both_themes`); "Shade by confidence" is the row's check box; both off by default, each kept in ui.toml `[timeline]` as `details = true` and `shade = true`, an absent key meaning off, so an older file opens with both off; details off, only the Workload, Limited by and Not recorded lanes; on, also the resource lanes, the score lanes (item 283), the tag lanes and Events); lanes for workload (neutral, the
   name in the bar), limiter (by resource family, see below), each resource with an ON second (the reply carries ON and dominant, not S̃: solid
   dominant, light on), one lane per tag named in words, events and unrecorded seconds, with a legend; a click or
   Enter explains one second (a worded summary, then the reply's text lines collapsed, in local time; one Explain
-  in flight); Left and Right move by run, Shift by episode (the panel follows each step), End returns to now. Over protocol 2 the page shows the "older service" sentence. Not yet: opening Compare
+  in flight); Left and Right move by run, Shift by episode (the panel follows each step), End returns to now and
+  drops the selected second. The selected second is the shared one (item 297): a second selected on Measurements
+  (its cursor) is selected on the lanes and explained when Bottlenecks shows it and its lanes hold it, once per
+  second (compared with the second last asked, not with the answer's own). Over protocol 2 the page shows the "older service" sentence. Not yet: opening Compare
   from a segment (the per-resource S̃ bars are in the Explain panel, item 282).
 - Details on click (DEC-139, TL-NO-LISTS): the page has no Runs, Episodes or Sessions list under the lanes (the full
   lists are on Sessions & events). A click or Enter on the lanes, or a Left, Right or Shift step, explains the second
   and the Explain panel (the lanes' text equivalent for AccessKit; item 280, EXPLAIN-LAYOUT) shows each fact once,
   in order:
   - A header row that wraps when narrow: "Explain heading" (the second), then two small buttons "Measurements"
-    (accessible name "Show in Measurements", N25: Measurements on the 10 minutes around the second, the cursor on
-    it, §3.2) and "Sessions & events" (accessible name "Open in Sessions & events", not in a gap: that page on the
+    (accessible name "Show in Measurements", N25, SD10: Measurements on the shared range, the cursor placed and held
+    on the second, §3.2; before item 297, the 10 minutes around it) and "Sessions & events" (accessible name "Open in
+    Sessions & events", not in a gap: that page on the
     covering session, which it opens, else on the run's span, "Bottlenecks selection" in its range row); the full
     actions are their hover texts.
   - "Explain workload" ("Workload: Compiling"; "Workload: none" while idle or without a workload, as Now's limiter

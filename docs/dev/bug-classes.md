@@ -4890,12 +4890,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: `rg -n "TimelineRequest|CompareRequest|SeriesQuery" crates/perfy/src` against
   `rg -n "MAX_.*RANGE|MAX_COMPARE_WINDOW" crates/perfy-collector/src/ipc`. Not instances: Compare (windows of at most
   30 days, checked without rounding) and History's series queries (bounded by answer size).
-- **Prevention**: `timeline::service_range` is the one place that builds the range sent (`request_range`); it applies
-  the service's rounding before the limit.
+- **Prevention**: `timeline::service_range` is the one place that builds the range sent (`request_range`; since item
+  297, `timeline::cache::Key::of` through `timeline::runs_key`, for Bottlenecks and Measurements' limiter shares); it
+  applies the service's rounding before the limit.
 - **Regression test**:
   `timeline::tests::the_requested_range_is_within_the_collectors_limit_at_every_second_of_the_minute`,
   `the_service_range_is_accepted_loses_only_its_beginning_and_never_panics`; `ui_timeline`
-  `a_custom_range_across_a_clock_change_is_asked_within_the_limit_or_refused_in_both_themes`.
+  `a_custom_range_across_a_clock_change_is_asked_within_the_limit_in_both_themes`.
 - **Instances**:
   - 2026-10-12: Timeline request (fixed).
   - 2026-11-17 (item 301, integration security review I1): the broker judged each Ryzen Master value as read, and the
@@ -12092,8 +12093,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   state.
 - **Prevention**: the session answers every request it does not send with `Event::Superseded { request }`, neither
   an answer nor an error and never shown; its owner clears its pending state and asks again while it still needs the
-  answer (`HistoryState::limiters_superseded`, `TimelineState::superseded` with `explain_again`,
-  `SessionsState::superseded`). `Settings` and `HistorySpan` name no request: the newest answer answers them all.
+  answer (`HistoryState::limiters_superseded` until item 297, then `TimelineCache::superseded`, the one owner of the
+  window's Timeline requests; `TimelineState::superseded` with `explain_again`; `SessionsState::superseded`).
+  `Settings` and `HistorySpan` name no request: the newest answer answers them all.
 - **Regression test**: `perfy` `ui::source::session::tests::`
   `a_timeline_replaced_by_another_pages_newer_one_is_answered_as_superseded`,
   `every_request_replaced_in_the_queue_is_answered`;
@@ -12101,9 +12103,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `ui_timeline` `superseded::the_limiter_shares_ask_again_after_bottlenecks_replaced_their_request_in_both_themes`,
   `superseded::bottlenecks_asks_again_after_the_limiter_shares_replaced_its_request_in_both_themes`,
   `superseded::an_explain_replaced_by_another_callers_is_asked_again_in_both_themes` (the three failed before the
-  fix: the range or the second was never asked again).
+  fix: the range or the second was never asked again); `timeline::cache::tests::a_superseded_request_is_asked_again`.
 - **Instances**:
   - 2026-11-16 (item 289): fixed: the Timeline requests of Measurements' limiter shares and of Bottlenecks.
+  - 2026-11-16 (item 297): the two owners became one, the window's Timeline cache, whose keys can still replace each
+    other in the queue (a range stepped twice, a strip or filter changed while the session is busy): a key replaced
+    unsent is forgotten and asked again by the next page that needs it.
   - Checked, not affected: Explain, Sessions and episodes (`SessionDetail`) have one owner each, which keeps only its
     newest request (now answered too, and asked again if ever pending); `Query` (History charts, navigator, picker
     presence, the explained second's record, the score lanes), `QueryMeans` and the coverage answer (Measurements'

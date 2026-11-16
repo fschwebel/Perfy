@@ -693,9 +693,11 @@ fn the_timeline_shows_the_range_the_period_and_no_lists_in_both_themes() {
                 .is_disabled(),
             "the side-bar entry is enabled"
         );
+        // Item 297: the range Measurements and Bottlenecks share, 15 minutes by default.
         let range = value_of(&h, "Bottlenecks range");
         assert!(range.ends_with(", UTC+02:00, per second"), "{range}");
-        assert!(range.contains("(1\u{a0}h\u{a0}00\u{a0}min)"), "{range}");
+        assert!(range.contains("(15\u{a0}min\u{a0}00\u{a0}s)"), "{range}");
+        assert!(!has_value(&h, "Bottlenecks range note"), "within 31 days");
         // DEC-139: no Runs, Episodes or Sessions lists under the lanes.
         for gone in ["Run 1", "Run 3", "Episode 1", "Session 1"] {
             assert!(!has_value(&h, gone), "{gone}");
@@ -752,7 +754,8 @@ fn the_range_line_says_when_the_service_is_not_running_in_both_themes() {
     }
 }
 
-/// UIR-40: the page asks for the hour ending now per second, and for 24 h per minute.
+/// UIR-40: the page asks for the range ending now (the 15 minutes Measurements and Bottlenecks share by default, item
+/// 297) per second, and for 24 h per minute.
 #[test]
 fn the_page_asks_the_range_ending_now_at_the_resolution_of_its_length() {
     let (source, asked) = Labelled::new(seconds());
@@ -762,7 +765,7 @@ fn the_page_asks_the_range_ending_now_at_the_resolution_of_its_length() {
         let a = asked.lock().expect("lock");
         let r = a.timelines.last().expect("a Bottlenecks request");
         assert_eq!(r.per, TimelinePer::Second);
-        assert_eq!(r.to.micros_since(r.from), 3_600_000_000);
+        assert_eq!(r.to.micros_since(r.from), 900_000_000);
         assert!(r.to >= Timestamp::from_micros(end.micros() / 1_000_000 * 1_000_000));
         assert_eq!(r.workload, None);
     }
@@ -1395,8 +1398,9 @@ fn the_opened_trace_takes_the_pages_height_under_the_lanes() {
     }
 }
 
-/// LUI-40: the Timeline's range bar is History's: the same presets (without "All"), "Custom", the steps by half
-/// the range, "Zoom out", "Back", "Now", "Follow live" and "Refresh", in both themes.
+/// LUI-40, item 297: Bottlenecks' range bar is Measurements': the same presets ("All" included), "Custom", the steps
+/// by half the range, "Zoom out", "Back", "Now", "Follow live" and "Refresh", on the range both pages share (15
+/// minutes by default), in both themes.
 #[test]
 fn the_range_bar_is_historys_in_both_themes() {
     for look in [DARK, LIGHT] {
@@ -1409,6 +1413,7 @@ fn the_range_bar_is_historys_in_both_themes() {
             "24 h",
             "7 days",
             "30 days",
+            "All",
             "Custom",
             "Earlier",
             "Later",
@@ -1427,9 +1432,10 @@ fn the_range_bar_is_historys_in_both_themes() {
             (r.from, r.to)
         };
         let (from, to) = last(&asked);
+        assert_eq!(to.micros_since(from), 900_000_000, "the shared 15 minutes");
         h.get_by_label("Earlier").click();
         h.run();
-        let half = 1_800_000_000;
+        let half = 450_000_000;
         assert_eq!(
             last(&asked),
             (
@@ -1441,19 +1447,42 @@ fn the_range_bar_is_historys_in_both_themes() {
         h.get_by_label("Zoom out").click();
         h.run();
         let (a, b) = last(&asked);
-        assert_eq!(b.micros_since(a), 7_200_000_000, "twice the range");
+        assert_eq!(b.micros_since(a), 1_800_000_000, "twice the range");
         h.get_by_label("Back").click();
         h.run();
         h.get_by_label("Back").click();
         h.run();
-        assert_eq!(last(&asked).1.micros_since(last(&asked).0), 3_600_000_000);
+        assert!(chosen(&h, "15 min"), "back to the preset");
+        assert!(ticked(&h, "Follow live"));
     }
 }
 
-/// LUI-40: "Custom" opens the fields of History; a range is asked as typed, one longer than 31 days is refused with
-/// the reason, in both themes.
+/// Whether the range preset `label` is the chosen one (a radio button of the range row).
+fn chosen(h: &Harness<'static, App>, label: &str) -> bool {
+    h.get_by_role_and_label(egui::accesskit::Role::RadioButton, label)
+        .accesskit_node()
+        .toggled()
+        == Some(egui::accesskit::Toggled::True)
+}
+
+/// Whether the check box `label` is ticked.
+fn ticked(h: &Harness<'static, App>, label: &str) -> bool {
+    h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+}
+
+/// Whether the service's 31 days per minute take `(from, to)` once rounded out to whole minutes (TL-31D).
+fn within_31_days((from, to): (Timestamp, Timestamp)) -> bool {
+    let minute = 60_000_000;
+    let rounded = (to.micros() + minute - 1).div_euclid(minute) * minute
+        - from.micros().div_euclid(minute) * minute;
+    rounded <= 31 * 86_400 * 1_000_000
+}
+
+/// LUI-40, SD9 (item 297): "Custom" opens the fields of Measurements; a range is asked as typed, and one longer than
+/// the 31 days the service answers becomes the shared range, of which Bottlenecks asks and shows the last 31 days
+/// with a note (before, Bottlenecks refused it), in both themes.
 #[test]
-fn a_custom_range_is_asked_or_refused_in_both_themes() {
+fn a_custom_range_is_asked_whole_or_as_its_last_31_days_in_both_themes() {
     let retype = |h: &mut Harness<'static, App>, name: &str, text: &str| {
         let role = egui::accesskit::Role::TextInput;
         h.get_by_role_and_label(role, name).click();
@@ -1479,13 +1508,30 @@ fn a_custom_range_is_asked_or_refused_in_both_themes() {
             assert_eq!((r.from, r.to), (t(0), t(7200)));
             assert_eq!(r.per, TimelinePer::Second);
         }
+        assert!(!has_value(&h, "Bottlenecks range note"));
         retype(&mut h, "From", &text(t(-40 * 86_400)));
         h.get_by_label("Show").click();
         h.run();
+        assert!(!has_value(&h, "Bottlenecks custom range"), "not refused");
+        let r = asked
+            .lock()
+            .expect("lock")
+            .timelines
+            .last()
+            .copied()
+            .expect("a request");
+        assert_eq!(r.per, TimelinePer::Minute);
+        assert_eq!(r.to, t(7200), "the range's end");
+        assert_eq!(r.to.micros_since(r.from), 31 * 86_400 * 1_000_000);
         assert_eq!(
-            value_of(&h, "Bottlenecks custom range"),
-            "The Bottlenecks page shows at most 31 days"
+            value_of(&h, "Bottlenecks range note"),
+            perfy::ui::pages::timeline::RANGE_NOTE
         );
+        // The shared range keeps its 40 days and 2 hours: Measurements shows them.
+        open(&mut h, "Measurements");
+        measurements_answered(&mut h);
+        let range = value_of(&h, "Measurements range");
+        assert!(range.contains("(40\u{a0}d\u{a0}02\u{a0}h)"), "{range}");
     }
 }
 
@@ -1998,33 +2044,42 @@ fn a_followed_timeline_asks_again_as_the_clock_moves() {
     assert_eq!(asked.lock().expect("lock").timelines.len(), count);
 }
 
-/// TL-AGG: the "Strip" selector exists in both themes, "Per second" is the default for an hour, and each choice
-/// changes the resolution of the request: 1 min, 5 min and 30 min ask per minute.
+/// TL-AGG: the "Strip" selector exists in both themes, "Per second" is the default for the 15 minutes, and each
+/// choice changes the resolution of the request: 1 min, 5 min and 30 min ask per minute. Item 297: a resolution
+/// answered already is not asked again (one request per key of the window's Timeline cache).
 #[test]
 fn the_strip_selector_changes_the_resolution_of_the_request_in_both_themes() {
     for look in [DARK, LIGHT] {
         let (source, asked) = Labelled::new(minutes());
         let mut h = timeline_harness(source, look);
-        let per = |asked: &Arc<Mutex<Asked>>| {
+        let pers = |asked: &Arc<Mutex<Asked>>| -> Vec<TimelinePer> {
             asked
                 .lock()
                 .expect("lock")
                 .timelines
-                .last()
-                .expect("a request")
-                .per
+                .iter()
+                .map(|r| r.per)
+                .collect()
         };
-        assert_eq!(per(&asked), TimelinePer::Second);
+        assert_eq!(pers(&asked), [TimelinePer::Second]);
         for size in ["1 min", "5 min", "30 min"] {
             h.get_by_role_and_label(egui::accesskit::Role::Button, size)
                 .click();
             h.run();
-            assert_eq!(per(&asked), TimelinePer::Minute, "{size}");
+            assert_eq!(
+                pers(&asked),
+                [TimelinePer::Second, TimelinePer::Minute],
+                "{size}: per minute, asked once"
+            );
+            let range = value_of(&h, "Bottlenecks range");
+            assert!(range.ends_with(", per minute"), "{range}");
         }
         h.get_by_role_and_label(egui::accesskit::Role::Button, "Per second")
             .click();
         h.run();
-        assert_eq!(per(&asked), TimelinePer::Second);
+        assert_eq!(pers(&asked).len(), 2, "per second is answered already");
+        let range = value_of(&h, "Bottlenecks range");
+        assert!(range.ends_with(", per second"), "{range}");
     }
 }
 
@@ -2533,10 +2588,11 @@ fn show_details_adds_the_resource_and_tag_lanes_and_is_kept_in_both_themes() {
 }
 
 /// BC-602 (TL-31D): a Custom range of 31 local calendar days is 31 days less an hour across the spring change and 31
-/// days and an hour across the autumn change. The first is asked within the service's limit (31 days per minute once
-/// the service rounds it to whole minutes); the second is refused by the window with the reason, never sent.
+/// days and an hour across the autumn change. Both are asked within the service's limit (31 days per minute once the
+/// service rounds it to whole minutes): the first whole, the second as its last 31 days with a note (SD9, item 297;
+/// before, the window refused it).
 #[test]
-fn a_custom_range_across_a_clock_change_is_asked_within_the_limit_or_refused_in_both_themes() {
+fn a_custom_range_across_a_clock_change_is_asked_within_the_limit_in_both_themes() {
     let retype = |h: &mut Harness<'static, App>, name: &str, text: &str| {
         let role = egui::accesskit::Role::TextInput;
         h.get_by_role_and_label(role, name).click();
@@ -2559,25 +2615,23 @@ fn a_custom_range_across_a_clock_change_is_asked_within_the_limit_or_refused_in_
         h.get_by_label("Show").click();
         h.run();
         let r = last(&asked).expect("a request");
-        let minute = 60_000_000;
-        let rounded = (r.to.micros() + minute - 1).div_euclid(minute) * minute
-            - r.from.micros().div_euclid(minute) * minute;
         assert_eq!(r.per, TimelinePer::Minute);
-        assert!(rounded <= 31 * 86_400 * 1_000_000, "{rounded} us asked");
+        assert!(within_31_days((r.from, r.to)), "{:?} asked", (r.from, r.to));
+        assert!(!has_value(&h, "Bottlenecks range note"), "the whole range");
         // 2025-10-26 03:00 -> 02:00: 31 local days are 31 days and an hour.
         let before = asked.lock().expect("lock").timelines.len();
         retype(&mut h, "From", "2025-10-15 00:00");
         retype(&mut h, "To", "2025-11-15 00:00");
         h.get_by_label("Show").click();
         h.run();
+        assert!(!has_value(&h, "Bottlenecks custom range"), "not refused");
+        assert_eq!(asked.lock().expect("lock").timelines.len(), before + 1);
+        let r = last(&asked).expect("a request");
+        assert_eq!(r.per, TimelinePer::Minute);
+        assert!(within_31_days((r.from, r.to)), "{:?} asked", (r.from, r.to));
         assert_eq!(
-            value_of(&h, "Bottlenecks custom range"),
-            "The Bottlenecks page shows at most 31 days"
-        );
-        assert_eq!(
-            asked.lock().expect("lock").timelines.len(),
-            before,
-            "nothing was sent"
+            value_of(&h, "Bottlenecks range note"),
+            perfy::ui::pages::timeline::RANGE_NOTE
         );
     }
 }
@@ -2925,12 +2979,40 @@ fn measurements_answered(h: &mut Harness<'static, App>) {
     assert!(h.state().history_answered(), "Measurements has its answer");
 }
 
-/// N25: "Show in Measurements" on the Explain panel opens Measurements on the minutes around the selected second,
-/// with the cursor on that second, in both themes.
+/// `reply` moved by `by` µs: its range, runs, episodes, sessions and events.
+fn shifted(mut reply: TimelineReply, by: i64) -> TimelineReply {
+    let s = |t: Timestamp| Timestamp::from_micros(t.micros() + by);
+    (reply.from, reply.to) = (s(reply.from), s(reply.to));
+    for r in &mut reply.runs {
+        (r.from, r.to) = (s(r.from), s(r.to));
+    }
+    for e in &mut reply.episodes {
+        (e.start, e.end) = (s(e.start), s(e.end));
+    }
+    for x in &mut reply.sessions {
+        (x.start, x.end) = (s(x.start), s(x.end));
+    }
+    for e in &mut reply.events {
+        e.at = s(e.at);
+    }
+    reply
+}
+
+/// The `seconds` reply moved into the 15 minutes Measurements and Bottlenecks share by default (item 297): its 4
+/// minutes end a minute before the trace's last whole second, so that a second selected on one page lies in the
+/// range of the other.
+fn recent() -> TimelineReply {
+    let end = last_tick(&trace()).micros().div_euclid(1_000_000) * 1_000_000;
+    shifted(seconds(), end - 300_000_000 - t(0).micros())
+}
+
+/// N25, SD10 (item 297): "Show in Measurements" on the Explain panel switches to Measurements on the range both pages
+/// share (before, it chose the 10 minutes around the second), with the cursor placed and held on the selected
+/// second, in both themes.
 #[test]
-fn show_in_measurements_opens_the_minutes_around_the_second_with_the_cursor_on_it() {
+fn show_in_measurements_keeps_the_shared_range_with_the_cursor_on_the_second_in_both_themes() {
     for look in [DARK, LIGHT] {
-        let (source, asked) = Labelled::new(seconds());
+        let (source, asked) = Labelled::new(recent());
         let mut h = timeline_harness(source, look);
         // Nothing is selected yet: no link.
         assert!(
@@ -2945,8 +3027,7 @@ fn show_in_measurements_opens_the_minutes_around_the_second_with_the_cursor_on_i
             .last()
             .copied()
             .expect("a second");
-        // Through AccessKit: a pointer left where the button was can rest on a plot of Measurements once the page
-        // switches, and the plot under it then sets the cursor.
+        // Through AccessKit, so that no pointer rests on a plot of Measurements once the page switches.
         h.get_by_label(perfy::ui::pages::timeline::SHOW_IN_MEASUREMENTS)
             .click_accesskit();
         h.run();
@@ -2956,12 +3037,16 @@ fn show_in_measurements_opens_the_minutes_around_the_second_with_the_cursor_on_i
             value_of(&h, "Measurements cursor"),
             format!("Cursor: {}", profile(look).time(at))
         );
-        let (from, to) = h.state().history_span().expect("a chosen span");
-        assert_eq!(from.micros(), at.micros() - 300_000_000);
-        assert!(
-            to > at && to.micros() <= at.micros() + 300_000_000,
-            "{to:?}"
-        );
+        // The shared preset, following live data, not a span around the second.
+        assert_eq!(h.state().history_span(), None);
+        assert!(chosen(&h, "15 min"));
+        assert!(ticked(&h, "Follow live"));
+        // The cursor is drawn and named on the charts while the pointer is away.
+        let chart = h
+            .query_all_by_label_contains("Measurements ")
+            .filter_map(|n| n.value())
+            .find(|v| v.starts_with("cursor "));
+        assert_eq!(chart, Some(format!("cursor {}", profile(look).time(at))));
         // The button of the readout is there to go back.
         assert!(
             !h.get_by_role_and_label(egui::accesskit::Role::Button, "What limited this?")
@@ -2971,12 +3056,13 @@ fn show_in_measurements_opens_the_minutes_around_the_second_with_the_cursor_on_i
     }
 }
 
-/// N25: "What limited this?" on the cursor's readout opens Bottlenecks on the hour around that second, with the
-/// second selected and Explain open (and asked), in both themes.
+/// N25, SD10 (item 297): "What limited this?" on the cursor's readout switches to Bottlenecks on the range both pages
+/// share (before, the hour around the second), with the second selected and Explain open (and asked); the runs of
+/// the range are answered already, so that no Timeline request is sent, in both themes.
 #[test]
-fn what_limited_this_opens_bottlenecks_on_the_cursor_second_with_explain_open() {
+fn what_limited_this_keeps_the_shared_range_with_explain_open_in_both_themes() {
     for look in [DARK, LIGHT] {
-        let (source, asked) = Labelled::new(seconds());
+        let (source, asked) = Labelled::new(recent());
         let mut h = timeline_harness(source, look);
         click_lanes(&mut h);
         let at = asked
@@ -2991,6 +3077,7 @@ fn what_limited_this_opens_bottlenecks_on_the_cursor_second_with_explain_open() 
             .click_accesskit();
         h.run();
         measurements_answered(&mut h);
+        let timelines = asked.lock().expect("lock").timelines.clone();
         asked.lock().expect("lock").explains.clear();
         h.get_by_label("What limited this?").click();
         h.run();
@@ -3000,15 +3087,187 @@ fn what_limited_this_opens_bottlenecks_on_the_cursor_second_with_explain_open() 
             asked.lock().expect("lock").explains.last().copied(),
             Some(at)
         );
-        let request = asked
+        assert!(
+            value_of(&h, "Bottlenecks lanes").starts_with(&profile(look).time(at)),
+            "the second is selected on the lanes"
+        );
+        assert_eq!(
+            asked.lock().expect("lock").timelines,
+            timelines,
+            "the shared range, answered already"
+        );
+        let range = value_of(&h, "Bottlenecks range");
+        assert!(range.contains("(15\u{a0}min\u{a0}00\u{a0}s)"), "{range}");
+        assert!(chosen(&h, "15 min"));
+    }
+}
+
+/// Item 297 (DEC-214): Measurements and Bottlenecks share one range, "Follow live", "Back" and selected second:
+/// switching pages keeps them, whichever page changed them, in both themes.
+#[test]
+fn switching_pages_keeps_the_range_follow_live_and_the_second_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, asked) = Labelled::new(recent());
+        let mut h = timeline_harness(source, look);
+        h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "1 h")
+            .click();
+        h.run();
+        click_lanes(&mut h);
+        let at = asked
+            .lock()
+            .expect("lock")
+            .explains
+            .last()
+            .copied()
+            .expect("a second");
+        let explains = asked.lock().expect("lock").explains.len();
+        open(&mut h, "Measurements");
+        measurements_answered(&mut h);
+        assert!(chosen(&h, "1 h"));
+        assert!(ticked(&h, "Follow live"));
+        let range = value_of(&h, "Measurements range");
+        assert!(range.contains("(1\u{a0}h\u{a0}00\u{a0}min)"), "{range}");
+        assert_eq!(
+            value_of(&h, "Measurements cursor"),
+            format!("Cursor: {}", profile(look).time(at))
+        );
+        // Back on Bottlenecks: the same range, and the second still selected and explained, not asked again.
+        open(&mut h, "Bottlenecks");
+        assert!(chosen(&h, "1 h"));
+        assert!(ticked(&h, "Follow live"));
+        assert!(value_of(&h, "Bottlenecks lanes").starts_with(&profile(look).time(at)));
+        assert_eq!(value_of(&h, "Explain heading"), profile(look).time(at));
+        assert_eq!(asked.lock().expect("lock").explains.len(), explains);
+        // "Earlier" on Bottlenecks: a span of the hour 30 minutes back, which does not follow, on both pages.
+        let before = asked
             .lock()
             .expect("lock")
             .timelines
             .last()
             .copied()
             .expect("a request");
-        assert!(request.from <= at && request.to >= at);
-        assert_eq!(request.to.micros_since(request.from), 3600 * 1_000_000);
+        h.get_by_label("Earlier").click();
+        h.run();
+        let stepped = asked
+            .lock()
+            .expect("lock")
+            .timelines
+            .last()
+            .copied()
+            .expect("a request");
+        assert_eq!(before.to.micros_since(stepped.to), 1_800_000_000);
+        open(&mut h, "Measurements");
+        measurements_answered(&mut h);
+        assert!(!ticked(&h, "Follow live"));
+        assert!(!chosen(&h, "1 h"), "a span replaces the preset");
+        assert_eq!(h.state().history_span(), Some((stepped.from, stepped.to)));
+        // "Back" on Measurements returns both pages to the hour that follows live data.
+        h.get_by_label("Back").click();
+        h.run();
+        open(&mut h, "Bottlenecks");
+        assert!(chosen(&h, "1 h"));
+        assert!(ticked(&h, "Follow live"));
+    }
+}
+
+/// SD9 (item 297): Measurements reaches a year ("All") while the service answers at most 31 days: on such a range
+/// Bottlenecks asks its last 31 days, per minute and within the service's limit, with a note, and the shared range
+/// stays as chosen, in both themes.
+#[test]
+fn a_shared_range_over_31_days_shows_its_last_31_days_on_bottlenecks_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, asked) = Labelled::new(seconds());
+        let mut h = timeline_harness(source, look);
+        assert!(!has_value(&h, "Bottlenecks range note"));
+        h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "All")
+            .click();
+        h.run();
+        let r = asked
+            .lock()
+            .expect("lock")
+            .timelines
+            .last()
+            .copied()
+            .expect("a request");
+        assert_eq!(r.per, TimelinePer::Minute);
+        assert!(within_31_days((r.from, r.to)), "{:?}", (r.from, r.to));
+        assert!(
+            r.to.micros_since(r.from) > 30 * 86_400 * 1_000_000,
+            "the last 31 days"
+        );
+        assert!(
+            r.to >= Timestamp::from_micros(last_tick(&trace()).micros() / 1_000_000 * 1_000_000),
+            "ending now"
+        );
+        assert_eq!(
+            value_of(&h, "Bottlenecks range note"),
+            perfy::ui::pages::timeline::RANGE_NOTE
+        );
+        // 31 days less the seconds to the next whole minute, which the service would add.
+        let range = value_of(&h, "Bottlenecks range");
+        assert!(range.ends_with(", per minute"), "{range}");
+        assert!(chosen(&h, "All"), "the shared range is not changed");
+        assert!(has_value(&h, "Visible period"), "the lanes are drawn");
+        // The narrowest window: the presets with "All" and the note fit.
+        h.set_size(egui::vec2(640.0, 900.0));
+        h.run_steps(3);
+        assert!(has_value(&h, "Bottlenecks range note"));
+        let faults = common::layout::faults(&h);
+        assert!(faults.is_empty(), "{look:?} 640: {faults:#?}");
+        h.set_size(egui::Vec2::from(SIZE));
+        h.run_steps(3);
+        open(&mut h, "Measurements");
+        measurements_answered(&mut h);
+        assert!(chosen(&h, "All"));
+    }
+}
+
+/// Item 297: one Timeline cache serves Measurements' limiter shares and Bottlenecks: a key (range, resolution and
+/// workload filter) is asked once whichever page needs it, another filter is another key, and "Refresh" asks the
+/// page's key once more, in both themes.
+#[test]
+fn one_timeline_request_per_key_serves_both_pages_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut source, asked) = Labelled::new(recent());
+        source.records.insert(t(100).micros(), cpu_second());
+        let mut h = source_harness(source, look);
+        let count = |asked: &Arc<Mutex<Asked>>| asked.lock().expect("lock").timelines.len();
+        open(&mut h, "Measurements");
+        tall(&mut h);
+        h.get_by_role_and_label(
+            egui::accesskit::Role::RadioButton,
+            "What limited my machine?",
+        )
+        .click();
+        h.run();
+        h.run();
+        let shares = value_of(&h, "Measurements limiter shares");
+        assert!(
+            shares.starts_with("Limited by, over the range shown: "),
+            "{shares}"
+        );
+        assert_eq!(count(&asked), 1, "the limiter shares' key");
+        open(&mut h, "Bottlenecks");
+        assert!(
+            has_value(&h, "Visible period"),
+            "the lanes, from the same answer"
+        );
+        assert_eq!(count(&asked), 1, "Bottlenecks reads the same key");
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Compiling")
+            .click();
+        h.run();
+        assert_eq!(count(&asked), 2, "a workload filter is another key");
+        h.get_by_label("(All)").click();
+        h.run();
+        open(&mut h, "Measurements");
+        h.run();
+        assert_eq!(count(&asked), 2, "both keys are answered");
+        h.get_by_label("Refresh").click();
+        h.run();
+        h.run();
+        assert_eq!(count(&asked), 3, "Refresh asks the page's key again, once");
+        open(&mut h, "Bottlenecks");
+        assert_eq!(count(&asked), 3, "answered again for both pages");
     }
 }
 
@@ -4033,51 +4292,65 @@ mod superseded {
         );
     }
 
-    /// The Timeline requests the service was asked that end at least `before` µs before the trace's end and last
-    /// `length` µs, about (within a minute).
-    fn asked_ending_before(asked: &Arc<Mutex<Asked>>, before: i64, length: i64) -> usize {
-        let end = last_tick(&trace());
+    /// The Timeline requests the service was asked at `per` for the 15 minutes ending `before` µs before the end of
+    /// the shared range at the trace's end (within 2 s).
+    fn asked_ending_before(asked: &Arc<Mutex<Asked>>, before: i64, per: TimelinePer) -> usize {
+        let end = last_tick(&trace()).micros() + 1_000_000;
         asked
             .lock()
             .expect("lock")
             .timelines
             .iter()
             .filter(|r| {
-                end.micros_since(r.to) >= before
-                    && (r.to.micros_since(r.from) - length).abs() <= 60_000_000
+                r.per == per
+                    && (end - r.to.micros() - before).abs() <= 2_000_000
+                    && r.to.micros_since(r.from) == 15 * 60_000_000
             })
             .count()
     }
 
-    /// The limiter shares of Measurements and Bottlenecks both ask the Timeline. A limiter request still queued when
-    /// Bottlenecks asks is replaced by Bottlenecks' (only the newest is sent); the limiter shares hear of it and ask
-    /// the range again when Measurements is shown, instead of waiting for an answer until the window restarts.
+    /// Item 297: the limiter shares and Bottlenecks read one Timeline cache. A key of the limiter shares still queued
+    /// when Bottlenecks asks another key (its "1 min" strip) is replaced by it (only the newest is sent); the cache
+    /// hears of it and the limiter shares ask the key again when Measurements is shown, instead of waiting for an
+    /// answer until the window restarts.
     #[test]
     fn the_limiter_shares_ask_again_after_bottlenecks_replaced_their_request_in_both_themes() {
         for look in [DARK, LIGHT] {
             let (mut h, asked, gate) = gated(look);
             limiter_view(&mut h);
             gate.hold();
-            // "Earlier" moves the 15-minute range 7.5 minutes back: the limiter asks that range.
+            // "Earlier" moves the 15-minute range 7.5 minutes back: the limiter asks that range per second.
             h.get_by_label("Earlier").click();
             h.run();
             open(&mut h, "Bottlenecks");
+            // The same range per minute: another key, sent after the limiter's.
+            h.get_by_role_and_label(egui::accesskit::Role::Button, "1 min")
+                .click();
+            h.run();
             gate.release();
             h.run();
             assert!(has_value(&h, "Visible period"), "Bottlenecks is answered");
+            assert_eq!(
+                asked_ending_before(&asked, 450_000_000, TimelinePer::Second),
+                0,
+                "replaced unsent"
+            );
             open(&mut h, "Measurements");
             h.run();
             h.run();
             assert_eq!(
-                asked_ending_before(&asked, 5 * 60_000_000, 15 * 60_000_000),
+                asked_ending_before(&asked, 450_000_000, TimelinePer::Second),
                 1,
                 "the stepped range of the limiter shares is asked of the service"
             );
+            let shares = value_of(&h, "Measurements limiter shares");
+            assert!(!shares.contains("waiting"), "{shares}");
         }
     }
 
-    /// The other way round: a Bottlenecks request replaced by the limiter shares' is asked again when Bottlenecks is
-    /// shown, instead of "Updating" until the window restarts.
+    /// The other way round: a key Bottlenecks asked, replaced by the limiter shares' newer key while the session is
+    /// busy, is asked again when Bottlenecks shows its range again ("Back"), instead of "Updating" until the window
+    /// restarts.
     #[test]
     fn bottlenecks_asks_again_after_the_limiter_shares_replaced_its_request_in_both_themes() {
         for look in [DARK, LIGHT] {
@@ -4086,21 +4359,33 @@ mod superseded {
             open(&mut h, "Bottlenecks");
             assert!(has_value(&h, "Visible period"), "Bottlenecks is answered");
             gate.hold();
-            // "Earlier" moves the hour 30 minutes back: Bottlenecks asks that range.
+            // "Earlier" moves the 15 minutes 7.5 minutes back: Bottlenecks asks that range.
             h.get_by_label("Earlier").click();
             h.run();
             open(&mut h, "Measurements");
+            // Again on Measurements, whose limiter shares ask the range 15 minutes back.
             h.get_by_label("Earlier").click();
             h.run();
             gate.release();
             h.run();
+            h.run();
+            assert_eq!(
+                asked_ending_before(&asked, 450_000_000, TimelinePer::Second),
+                0,
+                "replaced unsent"
+            );
+            assert_eq!(
+                asked_ending_before(&asked, 900_000_000, TimelinePer::Second),
+                1
+            );
             open(&mut h, "Bottlenecks");
+            h.get_by_label("Back").click();
             h.run();
             h.run();
             assert_eq!(
-                asked_ending_before(&asked, 20 * 60_000_000, 3_600_000_000),
+                asked_ending_before(&asked, 450_000_000, TimelinePer::Second),
                 1,
-                "the stepped hour of Bottlenecks is asked of the service"
+                "the stepped range of Bottlenecks is asked of the service"
             );
             assert!(
                 !has_value(&h, "Bottlenecks status"),

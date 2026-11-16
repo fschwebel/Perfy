@@ -477,7 +477,9 @@ fn scenes() -> Vec<Scene> {
                 "Measurements opened on its estimated wall power chart, as a click on Now's Power (estimated) tile does: the chart added after the charts and scrolled into view (DEC-214)",
             )
         },
+        // Item 297: Bottlenecks shows the range it shares with Measurements, here the hour of `timeline_hour`.
         Scene {
+            range: Some(RangePreset::Hour1),
             actions: &[Action::Click("Bottlenecks lanes")],
             scroll: false,
             ..scene(
@@ -489,6 +491,7 @@ fn scenes() -> Vec<Scene> {
             )
         },
         Scene {
+            range: Some(RangePreset::Hour1),
             actions: &[
                 Action::Click("Details: off"),
                 Action::Click("Bottlenecks lanes"),

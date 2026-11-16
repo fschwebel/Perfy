@@ -11,8 +11,9 @@
 //! The row wraps on narrow pages between its groups without a separator at the start of a row
 //! (`widgets::separate`, item 295, BC-2994).
 //!
-//! The page owns its range and draws the overview; this module draws the bar, reads its keys and says what was asked
-//! ([`Action`]). [`stepped`] is the arithmetic of the steps.
+//! The pages own the range (one range for Measurements and Bottlenecks, item 297) and Measurements draws the overview;
+//! this module draws the bar, reads its keys and says what was asked ([`Action`]). [`stepped`] is the arithmetic of
+//! the steps.
 
 use crate::ui::widgets::{self, option_row::option_row};
 use eframe::egui;

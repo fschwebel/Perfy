@@ -7,6 +7,12 @@
 //! answer and, after its end, the live samples of the 15-minute ring (`chart::live_tail`); the page queries again
 //! every [`live_interval_us`]. Presets of 24 h or less follow when chosen; any other change of the range (a
 //! selection, the wheel, "Back" to a span) stops following, and the "Follow live" box turns it on or off.
+//!
+//! One time context (item 297 SHARED-TIME, DEC-214): the range (preset or span), "Follow live", the ranges kept for
+//! "Back", the custom fields and the selected second are Measurements' and Bottlenecks' both. Bottlenecks draws the
+//! same bar ([`shared_bar`], without the overview), so that switching pages keeps them; ui.toml's `[history] range`
+//! stores the preset. Both pages ask the classifier's runs for one concrete range, [`HistoryState::timeline_range`],
+//! so that they ask the same keys of the window's Timeline cache (`timeline::cache`).
 
 use super::HistoryState;
 use super::axis::utc_of_local;
@@ -17,6 +23,16 @@ use crate::ui::widgets::{self, range_bar};
 use eframe::egui;
 use perfy_model::time::Timestamp;
 use perfy_wire::ui::Tier;
+
+/// One second, µs.
+const SECOND_US: i64 = 1_000_000;
+
+/// The concrete range both pages ask the Timeline for (item 297), and the clock reading it was taken at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Pinned {
+    range: (Timestamp, Timestamp),
+    at: Timestamp,
+}
 
 /// The range presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,6 +228,7 @@ impl HistoryState {
             }
         }
         self.narrow = None;
+        self.pinned = None;
     }
 
     /// Whether the page range follows live data.
@@ -226,6 +243,7 @@ impl HistoryState {
             return;
         }
         self.follow = on;
+        self.pinned = None;
         if on {
             if self.view.is_none()
                 && self.range == RangePreset::All
@@ -296,10 +314,72 @@ impl HistoryState {
         }
     }
 
-    /// The range shown at `now`, if any range was queried or chosen yet.
-    pub(super) fn current(&self, now: Timestamp) -> Option<(Timestamp, Timestamp)> {
-        let answered = self.view.or(self.round.map(|r| (r.from, r.to)))?;
-        Some(self.shown(now, answered))
+    /// The range shown at `now`: a chosen span, else the range the charts were last queried for; a preset not queried
+    /// since it was chosen (on Bottlenecks, item 297, or before the first query) stands for the preset ending `now`.
+    pub(crate) fn current(&self, now: Timestamp) -> (Timestamp, Timestamp) {
+        let queried = self.round.filter(|_| !self.dirty).map(|r| (r.from, r.to));
+        let answered = self.view.or(queried).unwrap_or_else(|| {
+            let len = self.range.seconds().saturating_mul(SECOND_US);
+            (now.checked_add_micros(-len).unwrap_or(now), now)
+        });
+        self.shown(now, answered)
+    }
+
+    /// The length of the page range, µs: the span's, else the preset's ("All": the year it first looks back over).
+    fn length_us(&self) -> i64 {
+        self.view.map_or_else(
+            || self.range.seconds().saturating_mul(SECOND_US),
+            |(from, to)| to.micros_since(from),
+        )
+    }
+
+    /// The page range as both pages ask the Timeline for it at `now` (item 297), in whole seconds: a span that does
+    /// not follow live data as it is; otherwise the range's length ending at the clock. It is taken when first asked
+    /// for after a change of the range ("Refresh" included) and kept, so that Measurements' limiter shares and
+    /// context lanes and Bottlenecks ask one key; while following live data it is taken again once
+    /// [`live_interval_us`] has passed (as the charts are queried again), so that a preset that does not follow
+    /// keeps the end it was given. Never panics, whatever the clock or the range.
+    pub(crate) fn timeline_range(&mut self, now: Timestamp) -> (Timestamp, Timestamp) {
+        let len = self.length_us().max(SECOND_US);
+        if let Some(p) = self.pinned
+            && !(self.follow && (now < p.at || now.micros_since(p.at) >= live_interval_us(len)))
+        {
+            return p.range;
+        }
+        let whole = |t: Timestamp| {
+            Timestamp::from_micros(t.micros().div_euclid(SECOND_US).saturating_mul(SECOND_US))
+        };
+        let range = match self.view {
+            Some((from, to)) if !self.follow => (whole(from), whole(to)),
+            _ => {
+                let to = whole(now);
+                (Timestamp::from_micros(to.micros().saturating_sub(len)), to)
+            }
+        };
+        self.pinned = Some(Pinned { range, at: now });
+        range
+    }
+
+    /// The selected second, shared by Measurements and Bottlenecks (item 297): the latest second the cursor was on
+    /// (the pointer on a chart, or a second placed from Bottlenecks), which Measurements' readout names while the
+    /// page range holds it; the second Bottlenecks explains.
+    pub(crate) fn selected_second(&self) -> Option<Timestamp> {
+        self.cursor_held
+    }
+
+    /// Selects `at` from Bottlenecks (a click on the lanes, a key, a link; item 297): Measurements places its cursor
+    /// there and holds it (N25, LD-11).
+    pub(crate) fn select_second(&mut self, at: Timestamp) {
+        self.cursor_x = Some(at);
+        self.cursor_pinned = true;
+        self.cursor_held = Some(at);
+    }
+
+    /// Drops the selected second on both pages ("Now", item 297; Bottlenecks' cursor went with "Now" before).
+    fn clear_second(&mut self) {
+        self.cursor_x = None;
+        self.cursor_pinned = false;
+        self.cursor_held = None;
     }
 
     /// Opens "Custom" with the range shown at `now`, or closes it.
@@ -308,11 +388,7 @@ impl HistoryState {
             self.custom_error = None;
             return;
         }
-        let (from, to) = self.current(now).unwrap_or((
-            now.checked_add_micros(-RangePreset::Min15.seconds() * 1_000_000)
-                .unwrap_or(now),
-            now,
-        ));
+        let (from, to) = self.current(now);
         self.custom = Some((custom_text(zone, from), custom_text(zone, to)));
     }
 
@@ -335,21 +411,25 @@ impl HistoryState {
 
     /// Whether "Later" can move the range: it ends before `now`.
     pub(super) fn can_step_later(&self, now: Timestamp) -> bool {
-        self.current(now).is_some_and(|(_, to)| to < now)
+        self.current(now).1 < now
     }
 
     /// Applies a step of the range bar at `now` (UIR-27). "Earlier", "Later" and "Zoom out" make the stepped range a
-    /// span that no longer follows live data, kept for "Back"; "Now" makes the range end at the clock and follow.
+    /// span that no longer follows live data, kept for "Back"; "Now" makes the range end at the clock and follow, and
+    /// drops the selected second (item 297: the second of both pages, as Bottlenecks' "Now" did).
     pub fn step(&mut self, step: Step, now: Timestamp) {
+        if step == Step::Now {
+            self.clear_second();
+            // The range both pages ask the Timeline for ends at the clock again.
+            self.pinned = None;
+        }
         if step == Step::Now && self.view.is_none() {
             // A preset ends at the clock when it is queried.
             self.set_follow(true);
             self.dirty = true;
             return;
         }
-        let Some(current) = self.current(now) else {
-            return;
-        };
+        let current = self.current(now);
         let (from, to) = stepped(current, step, now);
         if (from, to) == current && step != Step::Now {
             return;
@@ -370,35 +450,39 @@ impl HistoryState {
 /// The key of the overview's open state in ui.toml's `[sections]` (item 295).
 const OVERVIEW_SECTION: &str = "history_overview";
 
-/// The range control (`widgets::range_bar`, shared with the Timeline, LUI-40): the presets, "Custom", "Whole
-/// history", the steps, "Back", "Follow live" and "Refresh", the keys of the steps (read only while the page has a
-/// chart, `charted`), and under the row, while "Whole history" is open, the overview of the whole stored history
-/// (`navigator`, item 295), whose drag or click chooses the range. The overview is closed by default and its state is
-/// kept in `[sections]`.
-pub(super) fn bar(ui: &mut egui::Ui, app: &mut App, charted: bool) {
-    if let Some(open) = app.section_initial(OVERVIEW_SECTION) {
-        app.history.nav.set_open(open);
-    }
-    let now = app.range_end();
-    let labels = RangePreset::ALL.map(RangePreset::label);
-    let h = &app.history;
-    let shown = range_bar::Bar {
-        presets: &labels,
+/// What the range bar shows of the shared range at `now` (item 297: Measurements and Bottlenecks draw the same), with
+/// the overview's toggle where `overview` gives its state.
+fn bar_state<'a>(
+    h: &HistoryState,
+    now: Timestamp,
+    labels: &'a [&'a str],
+    overview: Option<bool>,
+) -> range_bar::Bar<'a> {
+    range_bar::Bar {
+        presets: labels,
         current: RangePreset::ALL
             .iter()
             .position(|p| h.page_range() == PageRange::Preset(*p)),
         custom_open: h.custom.is_some(),
-        known: h.current(now).is_some(),
+        known: true,
         can_later: h.can_step_later(now),
         can_back: !h.back.is_empty(),
         follow: h.follow,
         custom_hint: CUSTOM_HINT,
-        overview: Some(h.nav.is_open()),
-    };
-    // F5 is the page's "Refresh" (UIR-09); History did not read it before (BC-220).
-    let mut refresh = app.take_page_refresh();
+        overview,
+    }
+}
+
+/// Applies what was asked on a range bar to the shared range at `now` (egui time `time`); `refresh` when F5 asked it
+/// already.
+fn apply(
+    app: &mut App,
+    actions: Vec<range_bar::Action>,
+    (now, time): (Timestamp, f64),
+    mut refresh: bool,
+) {
     let zone = app.profile.zone.clone();
-    for action in range_bar::show(ui, &shown, charted) {
+    for action in actions {
         let h = &mut app.history;
         match action {
             range_bar::Action::Preset(i) => {
@@ -414,16 +498,44 @@ pub(super) fn bar(ui: &mut egui::Ui, app: &mut App, charted: bool) {
                 h.nav.set_open(open);
             }
             range_bar::Action::Step(step) => h.step(step, now),
-            range_bar::Action::Back => h.apply_view(ViewChange::Back, ui.input(|i| i.time)),
+            range_bar::Action::Back => h.apply_view(ViewChange::Back, time),
             range_bar::Action::Follow(on) => h.set_follow(on),
             range_bar::Action::Refresh => refresh = true,
         }
     }
     if refresh {
-        app.history.narrow = None;
-        app.history.refresh += 1;
-        app.history.dirty = true;
+        refresh_range(app);
     }
+}
+
+/// "Refresh" or F5 on either page (item 297): the charts are queried again (BC-221), the Timeline range is taken
+/// again at the next frame (a preset that does not follow ends at the clock again), and the window's Timeline
+/// answers are asked again as the pages need them.
+fn refresh_range(app: &mut App) {
+    let h = &mut app.history;
+    h.narrow = None;
+    h.refresh += 1;
+    h.dirty = true;
+    h.pinned = None;
+    app.timelines.refresh();
+}
+
+/// The range control (`widgets::range_bar`, shared with Bottlenecks, LUI-40, item 297): the presets, "Custom", "Whole
+/// history", the steps, "Back", "Follow live" and "Refresh", the keys of the steps (read only while the page has a
+/// chart, `charted`), and under the row, while "Whole history" is open, the overview of the whole stored history
+/// (`navigator`, item 295), whose drag or click chooses the range. The overview is closed by default and its state is
+/// kept in `[sections]`.
+pub(super) fn bar(ui: &mut egui::Ui, app: &mut App, charted: bool) {
+    if let Some(open) = app.section_initial(OVERVIEW_SECTION) {
+        app.history.nav.set_open(open);
+    }
+    let now = app.range_end();
+    let labels = RangePreset::ALL.map(RangePreset::label);
+    let shown = bar_state(&app.history, now, &labels, Some(app.history.nav.is_open()));
+    // F5 is the page's "Refresh" (UIR-09); History did not read it before (BC-220).
+    let refresh = app.take_page_refresh();
+    let actions = range_bar::show(ui, &shown, charted);
+    apply(app, actions, (now, ui.input(|i| i.time)), refresh);
     app.section_record(OVERVIEW_SECTION, app.history.nav.is_open());
     if app.history.nav.is_open()
         && let Some(change) = super::navigator::show(ui, app)
@@ -433,12 +545,30 @@ pub(super) fn bar(ui: &mut egui::Ui, app: &mut App, charted: bool) {
     }
 }
 
+/// Bottlenecks' range control (item 297, DEC-214): the bar of the range it shares with Measurements, without the
+/// overview of the whole history (item 295), its keys read, F5 as its "Refresh", and the row of "Custom" while it is
+/// open, a refused range named `custom_name`.
+pub(crate) fn shared_bar(ui: &mut egui::Ui, app: &mut App, custom_name: &str) {
+    let now = app.range_end();
+    let labels = RangePreset::ALL.map(RangePreset::label);
+    let shown = bar_state(&app.history, now, &labels, None);
+    let refresh = app.take_page_refresh();
+    let actions = range_bar::show(ui, &shown, true);
+    apply(app, actions, (now, ui.input(|i| i.time)), refresh);
+    custom_fields(ui, app, custom_name);
+}
+
 /// The hover text of "Custom".
 pub const CUSTOM_HINT: &str = "Choose the start and end (yyyy-MM-dd HH:mm, local time)";
 
 /// The row of "Custom", while it is open: the "From" and "To" fields, "Show" (or Enter in a field), and why the range
 /// was refused, as the named value "Measurements custom range".
 pub(super) fn custom_row(ui: &mut egui::Ui, app: &mut App) {
+    custom_fields(ui, app, "Measurements custom range");
+}
+
+/// The row of "Custom" with a refused range named `name`.
+fn custom_fields(ui: &mut egui::Ui, app: &mut App, name: &str) {
     let now = app.range_end();
     let zone = app.profile.zone.clone();
     let h = &mut app.history;
@@ -449,7 +579,7 @@ pub(super) fn custom_row(ui: &mut egui::Ui, app: &mut App) {
         h.apply_custom(&zone, now);
     }
     if let Some(e) = &h.custom_error {
-        widgets::named_value(ui, "Measurements custom range", e, false);
+        widgets::named_value(ui, name, e, false);
     }
 }
 
@@ -644,6 +774,92 @@ mod tests {
                 from: t(700),
                 to: t(1_300)
             }
+        );
+    }
+
+    /// Item 297: the range both pages ask the Timeline for is taken once after a change of the range and kept: a span
+    /// as it is (in whole seconds), a preset that does not follow at the end it was given; while following, it is
+    /// taken again at the clock once the live interval (a sixtieth of the range) has passed; "Refresh" takes it again.
+    #[test]
+    fn the_timeline_range_is_kept_until_the_range_changes_or_the_live_interval_passes() {
+        let mut s = HistoryState::default();
+        let first = s.timeline_range(t(10_000));
+        assert_eq!(first, (t(10_000 - 900), t(10_000)), "15 min, following");
+        assert_eq!(s.timeline_range(t(10_014)), first, "within 15 s");
+        assert_eq!(s.timeline_range(t(10_015)), (t(10_015 - 900), t(10_015)));
+        s.set_range(PageRange::Preset(RangePreset::Day7), true);
+        let week = s.timeline_range(t(20_000));
+        assert_eq!(week, (t(20_000 - 7 * 86_400), t(20_000)));
+        assert_eq!(s.timeline_range(t(90_000)), week, "7 days does not follow");
+        s.pinned = None;
+        assert_eq!(s.timeline_range(t(90_000)).1, t(90_000), "taken again");
+        let half = Timestamp::from_micros(t(100).micros() + 500_000);
+        s.apply_view(
+            ViewChange::Select {
+                from: half,
+                to: t(700),
+            },
+            0.0,
+        );
+        assert_eq!(s.timeline_range(t(90_000)), (t(100), t(700)));
+        s.set_follow(true);
+        let (from, to) = s.timeline_range(t(90_000));
+        assert_eq!(
+            to,
+            t(90_000),
+            "following: the span's length ends at the clock"
+        );
+        assert_eq!(to.micros_since(from), t(700).micros_since(half));
+        // A clock gone back, or at the ends of time: taken again, without a panic.
+        assert_eq!(s.timeline_range(t(80_000)).1, t(80_000));
+        for at in [i64::MIN, i64::MAX, 0] {
+            let _ = s.timeline_range(Timestamp::from_micros(at));
+        }
+    }
+
+    /// Item 297: "Now" returns the shared range to the clock, following it, takes the range both pages ask the
+    /// Timeline for again, and drops the selected second of both pages.
+    #[test]
+    fn now_takes_the_timeline_range_again_and_drops_the_selected_second() {
+        let mut s = HistoryState::with_range(RangePreset::Day7);
+        assert_eq!(s.timeline_range(t(10_000)).1, t(10_000));
+        s.select_second(t(9_000));
+        assert_eq!(s.selected_second(), Some(t(9_000)));
+        s.step(Step::Now, t(20_000));
+        assert!(s.follows());
+        assert_eq!(s.selected_second(), None);
+        assert_eq!(s.readout_second((t(0), t(20_000))), None);
+        assert_eq!(
+            s.timeline_range(t(20_000)),
+            (t(20_000 - 7 * 86_400), t(20_000))
+        );
+    }
+
+    /// Item 297: Bottlenecks steps the shared range before Measurements has queried it; a round sent for an earlier
+    /// range is not the range shown.
+    #[test]
+    fn a_step_before_any_query_moves_the_preset_ending_now() {
+        let mut s = HistoryState::with_range(RangePreset::Hour1);
+        s.step(Step::Earlier, t(10_000));
+        assert_eq!(
+            s.page_range(),
+            PageRange::Span {
+                from: t(10_000 - 5_400),
+                to: t(10_000 - 1_800)
+            }
+        );
+        s.round = Some(super::super::query::Round {
+            from: t(0),
+            to: t(900),
+            px: 64,
+            fitting: false,
+            refresh: 0,
+        });
+        s.set_range(PageRange::Preset(RangePreset::Day7), true);
+        s.dirty = true;
+        assert_eq!(
+            s.current(t(10_000_000)),
+            (t(10_000_000 - 7 * 86_400), t(10_000_000))
         );
     }
 

@@ -35,6 +35,10 @@ pub const WHAT_LIMITED: &str = "What limited this?";
 /// The readout's text before the pointer was on a chart.
 pub const NO_CURSOR: &str = "Cursor: point at a chart";
 
+/// Why "What limited this?" is disabled on a second before the last 31 days of the range (SD9).
+pub const OUTSIDE_BOTTLENECKS: &str =
+    "Bottlenecks shows the last 31 days of this range: point at a second within them";
+
 /// The text of the gaps cell when the page range has none.
 pub const NO_GAPS: &str = "No gaps in range";
 
@@ -206,10 +210,16 @@ pub(super) fn show(
                 .max_rect(place)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
+        // SD9: Bottlenecks shows the last 31 days of a longer range.
+        let shown = at.is_some_and(|t| t >= timeline::asked_part(range).0.0);
         clicked = child
-            .add_enabled(at.is_some(), egui::Button::new(WHAT_LIMITED))
+            .add_enabled(shown, egui::Button::new(WHAT_LIMITED))
             .on_hover_text("Open Bottlenecks on this second, with its explanation")
-            .on_disabled_hover_text("Point at a chart to choose a second")
+            .on_disabled_hover_text(if at.is_some() {
+                OUTSIDE_BOTTLENECKS
+            } else {
+                "Point at a chart to choose a second"
+            })
             .clicked();
     });
     if clicked && let Some(at) = at {

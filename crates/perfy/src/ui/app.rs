@@ -400,6 +400,8 @@ pub struct App {
     /// The rows the card's "Copy these lines" last copied (HR-2); `None` before the first copy.
     pub(crate) support_copied: Option<usize>,
     pub(crate) timeline: pages::timeline::TimelineState,
+    /// The window's Timeline answers, which Bottlenecks and Measurements read (item 297, one request per key).
+    pub(crate) timelines: pages::timeline::cache::TimelineCache,
     pub(crate) sessions: pages::sessions::SessionsState,
     /// The inputs of the estimated power over the local day so far, for the energy of today on the Power (estimated)
     /// tile of Now (DEC-144).
@@ -511,6 +513,7 @@ impl App {
             report: crate::ui::report_save::ReportSave::default(),
             support_copied: None,
             timeline: pages::timeline::TimelineState::with_view(timeline_view),
+            timelines: pages::timeline::cache::TimelineCache::default(),
             sessions: pages::sessions::SessionsState::default(),
             now_power: crate::ui::power::Asked::default(),
             local: config.local,
@@ -616,7 +619,8 @@ impl App {
         matches!(self.history.data, Some(Ok(_)))
     }
 
-    /// The span chosen on the Measurements page (a selection, a link or a custom range); `None` for a preset.
+    /// The span of the range Measurements and Bottlenecks share (a selection, a step or a custom range); `None` for a
+    /// preset.
     pub fn history_span(&self) -> Option<(Timestamp, Timestamp)> {
         self.history.span()
     }
@@ -698,10 +702,10 @@ impl App {
                     self.compare.accept(request, result);
                 }
                 Some(Event::Timeline { request, result }) => {
-                    // The first History view asks for the runs of its range too (H2-18).
-                    if !self.history.accept_limiters(request, &result) {
-                        self.timeline.accept(request, result);
-                    }
+                    // Item 297: one cache for Bottlenecks and Measurements' limiter shares and lanes.
+                    let _ = self
+                        .timelines
+                        .accept(request, result, self.model.connected_at);
                 }
                 Some(Event::Explain { request, result }) => {
                     self.timeline.accept_explain(request, result);
@@ -714,7 +718,7 @@ impl App {
                 }
                 Some(Event::Superseded { request }) => {
                     // BC-2963: a request a newer one of its kind replaced unsent; its owner asks again.
-                    let _ = self.history.limiters_superseded(request)
+                    let _ = self.timelines.superseded(request)
                         || self.timeline.superseded(request)
                         || self.sessions.superseded(request);
                 }
@@ -1184,6 +1188,7 @@ impl App {
             self.advice = pages::advice::AdviceState::default();
             self.compare = pages::compare::CompareState::default();
             self.timeline = pages::timeline::TimelineState::default();
+            self.timelines = pages::timeline::cache::TimelineCache::default();
             self.sessions = pages::sessions::SessionsState::default();
             self.now_power = crate::ui::power::Asked::default();
             self.recording.reset();

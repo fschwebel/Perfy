@@ -4,21 +4,23 @@
 //! shown: "Limited by, over the range shown: GPU 62 %, CPU (all cores) 20 %, ... over 2 h 08 min of activity", over
 //! the seconds that were not idle; what it leaves out and what the scores are in its hover text.
 //!
-//! The runs are asked of the service with the Timeline command (per second up to 6 hours, else per minute, at most 31
-//! days, the range rounded as the service rounds it, TL-31D) whenever the range shown changes by more than a unit; an
-//! answer for another range stays on the page until the new one arrives. No answer, an error or a store without runs
-//! give a short notice and the charts below go on.
+//! The runs are those of the range the page shares with Bottlenecks, read from the window's Timeline cache (item 297,
+//! `timeline::cache`): the range as both pages ask it (`HistoryState::timeline_range`), its last 31 days at most (the
+//! most the service answers, SD9), per second up to 6 hours, else per minute, without a workload filter; Bottlenecks
+//! showing the same range asks the same key, so that the service is asked once. An answer for another range stays on
+//! the page until the new one arrives. No answer, an error or a store without runs give a short notice and the charts
+//! below go on.
 
 use super::HistoryState;
 use crate::ui::app::App;
 use crate::ui::device_names::DeviceNames;
 use crate::ui::format::{FormatProfile, with_unit};
-use crate::ui::pages::timeline::{per_of, service_range, share_key, state_of};
-use crate::ui::source::{Command, SourceError};
+use crate::ui::pages::timeline::{self, cache, share_key, state_of};
+use crate::ui::source::SourceError;
 use crate::ui::widgets;
 use perfy_analyze::label::State;
 use perfy_model::time::Timestamp;
-use perfy_wire::timeline::{TimelinePer, TimelineReply, TimelineRequest};
+use perfy_wire::timeline::TimelineReply;
 
 /// The index of the view in the View row's options (0 is the Overview).
 const VIEW: usize = 1;
@@ -28,60 +30,37 @@ const MAX_ROWS: usize = 6;
 
 type Range = (Timestamp, Timestamp);
 
-/// The request in flight and the latest answer.
+/// The latest answer read from the window's Timeline cache, with the range it was asked for.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Limiters {
-    pending: Option<(u64, Range)>,
-    answer: Option<(Range, Result<TimelineReply, SourceError>)>,
+    answer: Option<(Range, Result<std::sync::Arc<TimelineReply>, SourceError>)>,
 }
 
 impl HistoryState {
-    /// Takes the answer of the limiter request of this page; `false` if the request is not ours.
-    pub fn accept_limiters(
-        &mut self,
-        request: u64,
-        result: &Result<TimelineReply, SourceError>,
-    ) -> bool {
-        match self.limiters.pending {
-            Some((id, range)) if id == request => {
-                self.limiters.pending = None;
-                self.limiters.answer = Some((range, result.clone()));
-                true
-            }
-            _ => false,
+    /// The Timeline runs of the page range (the seam of item 298's context lanes): the range the latest answer was
+    /// asked for (the page range's last 31 days at most) and the answer, kept while a newer range is asked; `None`
+    /// before an answer and after an error.
+    pub(crate) fn timeline_runs(&self) -> Option<((Timestamp, Timestamp), &TimelineReply)> {
+        match &self.limiters.answer {
+            Some((range, Ok(reply))) => Some((*range, reply)),
+            _ => None,
         }
-    }
-
-    /// Forgets the limiter request `request`, which the session did not send because a newer Timeline request
-    /// replaced it (BC-2963: Bottlenecks asks the Timeline too): the shares are asked again while the view is shown.
-    /// `false` if the request is not ours.
-    pub fn limiters_superseded(&mut self, request: u64) -> bool {
-        let ours = self.limiters.pending.is_some_and(|(id, _)| id == request);
-        if ours {
-            self.limiters.pending = None;
-        }
-        ours
     }
 }
 
-/// The range of the request for the range shown: both ends rounded down to a unit of the resolution (10 s per second,
-/// 1 min per minute) so that a range that follows the clock is not asked for every frame, then as the service accepts
-/// it. Never panics, whatever the range.
-pub fn request_range((from, to): Range) -> (Range, TimelinePer) {
-    let seconds = to.micros_since(from).max(0) / 1_000_000;
-    let per = per_of(seconds);
-    let unit: i64 = match per {
-        TimelinePer::Second => 10_000_000,
-        TimelinePer::Minute => 60_000_000,
-    };
-    let floor = |t: Timestamp| t.micros().div_euclid(unit).saturating_mul(unit);
-    let start = floor(from);
-    let end = floor(to).max(start.saturating_add(unit));
-    let range = service_range(
-        (Timestamp::from_micros(start), Timestamp::from_micros(end)),
-        per,
-    );
-    (range, per)
+/// Asks the runs of the page range of the window's Timeline cache, unless it holds them or a request of them is in
+/// flight, and keeps the latest answer for the page ([`HistoryState::timeline_runs`]). Not during a burst of wheel
+/// steps, whose range is queried once it settles.
+pub(super) fn request(app: &mut App) {
+    if app.history.wheel_until.is_some() {
+        return;
+    }
+    let range = app.history.timeline_range(app.range_end());
+    let key = timeline::runs_key(range, None, None);
+    cache::ask(app, key);
+    if let Some(answer) = app.timelines.answer(&key) {
+        app.history.limiters.answer = Some((key.range(), answer.clone()));
+    }
 }
 
 /// The seconds of each limiter or state over the runs of `reply`, idle seconds left out, the largest first, with the
@@ -108,17 +87,26 @@ pub fn shares(reply: &TimelineReply, devices: &DeviceNames) -> (Vec<(String, u64
 /// The start of the shares' line, which says what it counts.
 pub const HEAD: &str = "Limited by, over the range shown";
 
+/// The start of the shares' line over a range longer than the 31 days the service answers (SD9).
+pub const HEAD_LAST: &str = "Limited by, over the last 31 days of the range shown";
+
 /// The node of the shares' line.
 pub const NAME: &str = "Measurements limiter shares";
 
-/// The shares in one line (item 296): "Limited by, over the range shown: CPU (all cores) 60 %, CPU (single thread)
-/// 30 %, Not limited 10 % over 1 min 40 s of activity": a limiter by its resource's name (the line starts with
-/// "Limited by"), the other states by theirs, the largest share first, at most [`MAX_ROWS`] of them; a share that
-/// rounds to 0 % is left out. Before, each share was a line of its own under a heading, up to ten lines.
-pub fn line(profile: &FormatProfile, reply: &TimelineReply, devices: &DeviceNames) -> String {
+/// The shares in one line (item 296), after `head` ([`HEAD`] or [`HEAD_LAST`]): "Limited by, over the range shown: CPU
+/// (all cores) 60 %, CPU (single thread) 30 %, Not limited 10 % over 1 min 40 s of activity": a limiter by its
+/// resource's name (the line starts with "Limited by"), the other states by theirs, the largest share first, at most
+/// [`MAX_ROWS`] of them; a share that rounds to 0 % is left out. Before, each share was a line of its own under a
+/// heading, up to ten lines.
+pub fn line(
+    profile: &FormatProfile,
+    reply: &TimelineReply,
+    devices: &DeviceNames,
+    head: &str,
+) -> String {
     let (rows, total) = shares(reply, devices);
     if total == 0 {
-        return format!("{HEAD}: no limited or unconstrained second");
+        return format!("{head}: no limited or unconstrained second");
     }
     let parts: Vec<String> = rows
         .iter()
@@ -133,7 +121,7 @@ pub fn line(profile: &FormatProfile, reply: &TimelineReply, devices: &DeviceName
         })
         .collect();
     format!(
-        "{HEAD}: {} over {} of activity",
+        "{head}: {} over {} of activity",
         parts.join(", "),
         profile.duration(total as f64)
     )
@@ -156,35 +144,27 @@ pub fn notes(reply: Option<&TimelineReply>) -> String {
 /// What the scores below mean, one line.
 const SCORES_NOTE: &str = "The chart shows how close each resource came to its limit, from 0 (unused) to 1 (at its limit). It is not a load.";
 
-/// Asks the runs of `range` if they are not asked for it, and draws the shares in words; only while the View row is on
-/// "What limited my machine?".
+/// Asks the runs of the page range unless the window holds them, and draws the shares in words; only while the View
+/// row is on "What limited my machine?". `range` is the range shown: longer than 31 days, the line says it counts
+/// its last 31 days (SD9).
 pub(super) fn show(ui: &mut eframe::egui::Ui, app: &mut App, range: Range) {
     if app.history.current_view(&app.model) != Some(VIEW) {
         return;
     }
-    let (key, per) = request_range(range);
-    let l = &app.history.limiters;
-    let asked = l.pending.is_some_and(|(_, r)| r == key)
-        || l.answer.as_ref().is_some_and(|(r, _)| *r == key);
-    if app.model.is_connected() && !asked && l.pending.is_none() {
-        let id = app.request_id();
-        app.history.limiters.pending = Some((id, key));
-        app.send(Command::Timeline {
-            request: id,
-            query: TimelineRequest {
-                from: key.0,
-                to: key.1,
-                per,
-                workload: None,
-            },
-        });
-    }
+    request(app);
     // Item 296: one line, cut to the page's width (the whole text in its node and hover text), its notes on hover.
     let devices = app.model.device_names();
-    let (text, reply) = match &app.history.limiters.answer {
-        None => (format!("{HEAD}: waiting for the service's answer"), None),
-        Some((_, Err(e))) => (format!("{HEAD}: not available, {}", e.cause_text()), None),
-        Some((_, Ok(reply))) => (line(&app.profile, reply, &devices), Some(reply)),
+    let l = &app.history.limiters;
+    let head = if timeline::asked_part(range).1 {
+        HEAD_LAST
+    } else {
+        HEAD
+    };
+    // The runs through the page's one accessor (item 297), which the context lanes read too.
+    let (text, reply) = match (app.history.timeline_runs(), &l.answer) {
+        (Some((_, reply)), _) => (line(&app.profile, reply, &devices, head), Some(reply)),
+        (None, Some((_, Err(e)))) => (format!("{head}: not available, {}", e.cause_text()), None),
+        (None, _) => (format!("{head}: waiting for the service's answer"), None),
     };
     widgets::named_value_truncated(ui, NAME, &text, false).on_hover_text(notes(reply));
 }
@@ -192,24 +172,7 @@ pub(super) fn show(ui: &mut eframe::egui::Ui, app: &mut App, range: Range) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The request is rounded to the resolution, never longer than the service accepts, and never panics.
-    #[test]
-    fn the_request_range_is_whole_units_within_the_service_limit() {
-        let t = |s: i64| Timestamp::from_micros(1_790_000_000_000_000 + s * 1_000_000 + 123_456);
-        let ((from, to), per) = request_range((t(0), t(3_600)));
-        assert_eq!(per, TimelinePer::Second);
-        assert_eq!(from.micros() % 10_000_000, 0);
-        assert_eq!(to.micros() % 10_000_000, 0);
-        assert!(from < to);
-        let ((from, to), per) = request_range((t(0), t(40 * 86_400)));
-        assert_eq!(per, TimelinePer::Minute);
-        assert!(to.micros() - from.micros() <= 31 * 86_400 * 1_000_000);
-        for (a, b) in [(i64::MIN, i64::MAX), (i64::MAX, i64::MIN), (0, 0), (-1, 1)] {
-            let (range, _) = request_range((Timestamp::from_micros(a), Timestamp::from_micros(b)));
-            let _ = range;
-        }
-    }
+    use perfy_wire::timeline::TimelinePer;
 
     /// A reply of `runs`: (seconds, state, limiter), one after the other, and `left_out` runs left out.
     fn reply_of(
@@ -286,7 +249,7 @@ mod tests {
             0,
         );
         assert_eq!(
-            line(&p, &reply, &devices),
+            line(&p, &reply, &devices, HEAD),
             "Limited by, over the range shown: CPU (all cores) 60\u{a0}%, CPU (single thread) 30\u{a0}%, Not \
              limited 10\u{a0}% over 1\u{a0}min\u{a0}40\u{a0}s of activity"
         );
@@ -294,8 +257,12 @@ mod tests {
         assert!(notes(Some(&reply)).ends_with(SCORES_NOTE));
         let idle = reply_of(&[(600, Idle, None)], 0);
         assert_eq!(
-            line(&p, &idle, &devices),
+            line(&p, &idle, &devices, HEAD),
             "Limited by, over the range shown: no limited or unconstrained second"
         );
+        // SD9: over a range longer than 31 days, the line says it counts the last 31 days.
+        assert!(line(&p, &reply, &devices, HEAD_LAST).starts_with(
+            "Limited by, over the last 31 days of the range shown: CPU (all cores) 60"
+        ));
     }
 }

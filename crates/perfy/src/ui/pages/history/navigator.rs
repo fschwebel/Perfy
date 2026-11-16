@@ -629,7 +629,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &App) -> Option<ViewChange> {
         }
     };
     let data = &answer.data;
-    let range = state.current(now);
+    let range = Some(state.current(now));
     // The retained span, and room for a quarter of the range before it when the range starts earlier, so that its
     // start can still be dragged earlier.
     let room = range.map_or(data.from, |(from, to)| {

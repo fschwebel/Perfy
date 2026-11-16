@@ -1,12 +1,14 @@
 //! Timeline + Explain (docs/design/ui.md §3.3, ui-review-2026-10-06.md UIR-40, wireframe §4.5), over the wire v3
 //! `Timeline` and `Explain` requests.
 //!
-//! - Range bar: History's (`widgets::range_bar`, LUI-40): presets of 15 min to 30 days ending now, "Custom" (at
-//!   most [`MAX_RANGE_S`]), "Earlier" and "Later" by half the range (`[`, `]`), "Zoom out" (`-`), "Back", "Now"
-//!   (End), "Follow live" (presets of a day or less follow when chosen and are asked again as History's are) and
-//!   "Refresh" (F5). History's "All" is left out: the collector answers at most 31 days. Ranges up to 6 h are asked
-//!   per second, longer ones per minute (the collector's limits: 6 h per second, 31 days per minute). The range
-//!   line carries the UTC offset (UIR-42, UIR-D17).
+//! - Range bar: Measurements' range, shared (item 297 SHARED-TIME, DEC-214; `history::shared_bar`, LUI-40): the
+//!   presets of 15 min to "All", "Custom", "Earlier" and "Later" by half the range (`[`, `]`), "Zoom out" (`-`),
+//!   "Back", "Now" (End), "Follow live" (presets of a day or less follow when chosen) and "Refresh" (F5); one range,
+//!   "Follow live", "Back" and selected second for both pages, so that switching pages keeps them. The collector
+//!   answers at most 31 days: of a longer range the page shows the last 31 days with a note ([`asked_part`], SD9),
+//!   the shared range unchanged. Ranges up to 6 h are asked per second, longer ones per minute (the collector's
+//!   limits: 6 h per second, 31 days per minute), through the window's Timeline cache ([`cache`]), which
+//!   Measurements' limiter shares read too. The range line carries the UTC offset (UIR-42, UIR-D17).
 //! - Filter: one workload or all, shading by confidence (opacity follows the run's mean confidence), and "Show all
 //!   lanes" (resources without an ON second in the period).
 //! - Lanes ([`crate::ui::lanes`]): workload (neutral, the name in the bar), limiter (DEC-130: Limited in the colour of the
@@ -43,8 +45,8 @@ use crate::ui::pages::advice;
 use crate::ui::pages::history;
 use crate::ui::palette;
 use crate::ui::source::{Command, ErrorKind, SourceError, older_service};
-use crate::ui::widgets::range_bar::{Step, stepped};
-use crate::ui::widgets::{self, range_bar};
+use crate::ui::widgets;
+use crate::ui::widgets::range_bar::Step;
 use eframe::egui::{self, Color32, RichText};
 use perfy_analyze::label::{LabelReason, State};
 use perfy_model::retention::Choice;
@@ -53,10 +55,10 @@ use perfy_model::time::Timestamp;
 use perfy_wire::advice::Share;
 use perfy_wire::settings::SettingsReply;
 use perfy_wire::timeline::{
-    EpisodeLine, ExplainReply, LabelState, SessionLine, TimelinePer, TimelineReply,
-    TimelineRequest, TimelineRun,
+    EpisodeLine, ExplainReply, LabelState, SessionLine, TimelinePer, TimelineReply, TimelineRun,
 };
 
+pub mod cache;
 pub mod score_lanes;
 pub mod scores;
 
@@ -65,8 +67,8 @@ const SECOND_US: i64 = 1_000_000;
 pub const PER_SECOND_MAX_S: i64 = 6 * 3600;
 /// The longest range the Timeline asks (the collector answers 31 days per minute at most).
 pub const MAX_RANGE_S: i64 = 31 * 86_400;
-/// Previous ranges kept for "Back".
-const BACK_DEPTH: usize = 20;
+/// The note under the range line while the shared range is longer than [`MAX_RANGE_S`] (SD9).
+pub const RANGE_NOTE: &str = "The range is longer than 31 days: Bottlenecks shows its last 31 days, the most the service answers.";
 /// Width of the Explain panel beside the lanes, in points.
 pub const EXPLAIN_WIDTH: f32 = 360.0;
 /// Below this page width the Explain panel goes under the lanes, in points.
@@ -147,66 +149,54 @@ fn percent(p: &FormatProfile, value: f64) -> String {
     with_unit(&p.number(value, 0), "%")
 }
 
-/// The range presets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Span {
-    Min15,
-    Hour1,
-    Hour6,
-    Day1,
-    Day7,
-    Day30,
-}
-
-impl Span {
-    pub const ALL: [Span; 6] = [
-        Span::Min15,
-        Span::Hour1,
-        Span::Hour6,
-        Span::Day1,
-        Span::Day7,
-        Span::Day30,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Span::Min15 => "15 min",
-            Span::Hour1 => "1 h",
-            Span::Hour6 => "6 h",
-            Span::Day1 => "24 h",
-            Span::Day7 => "7 days",
-            Span::Day30 => "30 days",
-        }
-    }
-
-    pub fn seconds(self) -> i64 {
-        match self {
-            Span::Min15 => 15 * 60,
-            Span::Hour1 => 3600,
-            Span::Hour6 => 6 * 3600,
-            Span::Day1 => 86_400,
-            Span::Day7 => 7 * 86_400,
-            Span::Day30 => 30 * 86_400,
-        }
-    }
-
-    /// Per second up to [`PER_SECOND_MAX_S`], else per minute.
-    pub fn per(self) -> TimelinePer {
-        per_of(self.seconds())
-    }
-
-    /// Whether the preset follows live data when chosen (as History's presets): a day or less.
-    pub fn follows(self) -> bool {
-        self.seconds() <= 86_400
-    }
-}
-
 /// The resolution of a range `seconds` long: per second up to [`PER_SECOND_MAX_S`], else per minute.
 pub fn per_of(seconds: i64) -> TimelinePer {
     if seconds <= PER_SECOND_MAX_S {
         TimelinePer::Second
     } else {
         TimelinePer::Minute
+    }
+}
+
+/// The part of the page range `range` the Timeline is asked for (SD9, DEC-214): its last [`MAX_RANGE_S`] (31 days),
+/// the most the service answers, and whether that leaves out its beginning. Measurements reaches a year ("All"); the
+/// shared range is not changed. Never panics, whatever the range.
+pub fn asked_part((from, to): (Timestamp, Timestamp)) -> ((Timestamp, Timestamp), bool) {
+    let earliest = Timestamp::from_micros(to.micros().saturating_sub(MAX_RANGE_S * SECOND_US));
+    if from < earliest {
+        ((earliest, to), true)
+    } else {
+        ((from, to), false)
+    }
+}
+
+/// The Timeline key of the page range `range` (item 297): its last 31 days ([`asked_part`]), at the resolution of the
+/// strip `strip` chose for that length ([`strip_size`]; `None`: per second up to 6 h, else per minute), for
+/// `workload`. Measurements' limiter shares and Bottlenecks without a strip choice or workload filter ask one key.
+pub fn runs_key(
+    range: (Timestamp, Timestamp),
+    strip: Option<StripSize>,
+    workload: Option<u8>,
+) -> cache::Key {
+    let (part, _) = asked_part(range);
+    let per = strip_size(strip, part.1.micros_since(part.0)).per();
+    cache::Key::of(part, per, workload)
+}
+
+/// Whether the service answers a range `len_us` long per second.
+pub fn per_second_allowed(len_us: i64) -> bool {
+    len_us / SECOND_US <= PER_SECOND_MAX_S
+}
+
+/// The strip size in effect for a range `len_us` long: `chosen`, except "Per second" beyond 6 h; without a choice,
+/// per second up to 6 h and 1 min beyond.
+pub fn strip_size(chosen: Option<StripSize>, len_us: i64) -> StripSize {
+    let per_second = per_second_allowed(len_us);
+    match chosen {
+        Some(StripSize::Second) if !per_second => StripSize::Min1,
+        Some(size) => size,
+        None if per_second => StripSize::Second,
+        None => StripSize::Min1,
     }
 }
 
@@ -528,34 +518,10 @@ impl ExplainView {
     }
 }
 
-/// The settings of the latest request: the page asks again when one changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Asked {
-    span: Span,
-    view: Option<(Timestamp, Timestamp)>,
-    workload: Option<u8>,
-    per: TimelinePer,
-    refresh: u64,
-    /// The connection it went over (`Model::connected_at`): a new connection asks again.
-    connection: Option<Timestamp>,
-}
-
-/// The Timeline page's state.
-#[derive(Debug, Clone)]
+/// The Timeline page's state. The range, "Follow live", "Back" and the selected second are the time context it
+/// shares with Measurements (`HistoryState`, item 297); its answers are the window's Timeline cache's ([`cache`]).
+#[derive(Debug, Clone, Default)]
 pub struct TimelineState {
-    /// The preset, when `view` is `None`.
-    pub span: Span,
-    /// A range chosen with the steps or "Custom"; `None`: the preset ending now.
-    pub view: Option<(Timestamp, Timestamp)>,
-    /// Previous ranges for "Back".
-    back: Vec<(Span, Option<(Timestamp, Timestamp)>)>,
-    /// The range ends at the clock and is asked again as it moves.
-    pub follow: bool,
-    /// The "Custom" fields while open, and why the latest custom range was refused.
-    custom: Option<(String, String)>,
-    custom_error: Option<String>,
-    /// When the latest request went out (the clock), for "Follow live".
-    asked_at: Option<Timestamp>,
     pub workload: Option<u8>,
     pub shade: bool,
     /// "Show details" (DEC-131): the resource and tag lanes and the events lane; off, only the workload, limiter and
@@ -563,14 +529,13 @@ pub struct TimelineState {
     pub details: bool,
     /// The strip size chosen this session (not persisted); `None`: the default of the range's length.
     pub strip: Option<StripSize>,
-    refresh: u64,
-    asked: Option<Asked>,
-    pending: Option<u64>,
-    /// The range of the latest request.
-    pub range: Option<(Timestamp, Timestamp)>,
-    pub data: Option<Result<TimelineReply, SourceError>>,
-    /// The selected second.
-    pub cursor: Option<Timestamp>,
+    /// The key of the answer shown (`data`): the page's key once answered; a former key while the new one loads.
+    shown: Option<cache::Key>,
+    /// The answer shown, read from the window's Timeline cache.
+    pub data: Option<cache::Answer>,
+    /// The second last explained (asked, or found past the raw retention), whatever its answer: the selected second
+    /// of the shared time context is explained when it is another (item 297).
+    explained: Option<Timestamp>,
     explain_pending: Option<(u64, Timestamp)>,
     pub explain: Option<ExplainView>,
     /// The stored record of the explained second (item 282).
@@ -600,46 +565,7 @@ impl TimelineState {
     }
 }
 
-impl Default for TimelineState {
-    fn default() -> Self {
-        TimelineState {
-            span: Span::Hour1,
-            view: None,
-            back: Vec::new(),
-            follow: Span::Hour1.follows(),
-            custom: None,
-            custom_error: None,
-            asked_at: None,
-            workload: None,
-            shade: false,
-            details: false,
-            strip: None,
-            refresh: 0,
-            asked: None,
-            pending: None,
-            range: None,
-            data: None,
-            cursor: None,
-            explain_pending: None,
-            explain: None,
-            second: scores::SecondRecord::default(),
-            score_lanes: score_lanes::ScoreLanes::default(),
-            devices: std::sync::Arc::default(),
-        }
-    }
-}
-
 impl TimelineState {
-    /// Takes the answer to the latest Timeline request; others are ignored.
-    pub fn accept(&mut self, request: u64, result: Result<TimelineReply, SourceError>) -> bool {
-        if self.pending != Some(request) {
-            return false;
-        }
-        self.pending = None;
-        self.data = Some(result);
-        true
-    }
-
     /// Takes the answer to the latest Explain request; others are ignored. "No stored data" from the collector is
     /// the raw-expired case.
     pub fn accept_explain(
@@ -664,20 +590,10 @@ impl TimelineState {
         true
     }
 
-    pub fn is_pending(&self) -> bool {
-        self.pending.is_some()
-    }
-
-    /// Forgets the request `request`, which the session did not send because a newer one of its kind replaced it
-    /// (BC-2963: Measurements' limiter shares ask the Timeline too): the Timeline is asked again as the page draws, and
-    /// so is the Explain of the selected second, whose panel stays "Explaining" meanwhile. `false` if the request is
-    /// not ours.
+    /// Forgets the Explain request `request`, which the session did not send because a newer one replaced it
+    /// (BC-2963): the Explain of the selected second is asked again as the page draws, and its panel stays
+    /// "Explaining" meanwhile. `false` if the request is not ours (the Timeline requests are the cache's, item 297).
     pub fn superseded(&mut self, request: u64) -> bool {
-        if self.pending == Some(request) {
-            self.pending = None;
-            self.asked = None;
-            return true;
-        }
         if self.explain_pending.is_some_and(|(id, _)| id == request) {
             self.explain_pending = None;
             return true;
@@ -694,157 +610,16 @@ impl TimelineState {
         }
     }
 
-    fn settings(&self, connection: Option<Timestamp>) -> Asked {
-        Asked {
-            span: self.span,
-            view: if self.follow { None } else { self.view },
-            workload: self.workload,
-            per: self.per(),
-            refresh: self.refresh,
-            connection,
-        }
-    }
-
-    /// The length of the range, µs: the chosen range's, else the preset's.
-    fn length_us(&self) -> i64 {
-        self.view
-            .map_or(self.span.seconds() * SECOND_US, |(f, t)| t.micros_since(f))
-    }
-
-    /// The range at `now`, floored to whole seconds: the chosen range, else the preset; while following, the same
-    /// length ending at `now`.
-    pub fn range_at(&self, now: Timestamp) -> (Timestamp, Timestamp) {
-        let floor =
-            |t: Timestamp| Timestamp::from_micros(t.micros().div_euclid(SECOND_US) * SECOND_US);
-        match self.view {
-            Some((from, to)) if !self.follow => (floor(from), floor(to)),
-            _ => {
-                let to = floor(now);
-                (Timestamp::from_micros(to.micros() - self.length_us()), to)
-            }
-        }
-    }
-
-    /// The range sent to the service at `now` (TL-31D): [`TimelineState::range_at`] kept within what the service
-    /// accepts once it rounds the range out to whole units ([`service_range`]).
-    pub fn request_range(&self, now: Timestamp) -> (Timestamp, Timestamp) {
-        service_range(self.range_at(now), self.per())
-    }
-
-    /// Whether the service answers the current range per second.
-    pub fn per_second_allowed(&self) -> bool {
-        self.length_us() / SECOND_US <= PER_SECOND_MAX_S
-    }
-
-    /// The strip size in effect: the chosen one, except "Per second" beyond 6 h; without a choice, per second up
-    /// to 6 h and 1 min beyond.
-    pub fn strip_size(&self) -> StripSize {
-        match self.strip {
-            Some(StripSize::Second) if !self.per_second_allowed() => StripSize::Min1,
-            Some(size) => size,
-            None if self.per_second_allowed() => StripSize::Second,
-            None => StripSize::Min1,
-        }
-    }
-
-    /// The resolution asked of the service for the current range.
-    pub fn per(&self) -> TimelinePer {
-        self.strip_size().per()
-    }
-
-    /// Makes `view` (or the preset `span` ending now) the range, keeping the former one for "Back".
-    fn set_range(&mut self, span: Span, view: Option<(Timestamp, Timestamp)>) {
-        let former = (self.span, self.view);
-        if former != (span, view) {
-            self.back.push(former);
-            if self.back.len() > BACK_DEPTH {
-                self.back.remove(0);
-            }
-        }
-        self.span = span;
-        self.view = view;
-    }
-
-    /// Chooses a preset ending now; it follows live data when [`Span::follows`].
-    pub fn choose(&mut self, span: Span) {
-        self.set_range(span, None);
-        self.follow = span.follows();
-    }
-
-    /// Applies a step of the range bar at `now` (as History's, LUI-40): "Earlier", "Later" and "Zoom out" make the
-    /// stepped range a chosen range that does not follow live data, at most [`MAX_RANGE_S`] long; "Now" keeps the
-    /// length, ends the range now and follows it; the cursor goes.
-    pub fn step(&mut self, step: Step, now: Timestamp) {
-        let current = self.range.unwrap_or_else(|| self.range_at(now));
-        let (from, to) = stepped(current, step, now);
-        let from = from.max(Timestamp::from_micros(
-            to.micros() - MAX_RANGE_S * SECOND_US,
-        ));
-        if step == Step::Now {
-            self.cursor = None;
-            self.follow = true;
-            self.refresh += 1;
-            if self.view.is_some() {
-                self.set_range(self.span, Some((from, to)));
-            }
-            return;
-        }
-        if (from, to) != current {
-            self.set_range(self.span, Some((from, to)));
-            self.follow = false;
-        }
-    }
-
-    /// Back to the previous range.
-    pub fn back(&mut self) {
-        if let Some((span, view)) = self.back.pop() {
-            self.span = span;
-            self.view = view;
-            self.follow = view.is_none() && span.follows();
-        }
-    }
-
-    /// Opens "Custom" with the range shown at `now`, or closes it.
-    fn toggle_custom(&mut self, zone: &crate::ui::tz::TimeZone, now: Timestamp) {
-        if self.custom.take().is_some() {
-            self.custom_error = None;
-            return;
-        }
-        let (from, to) = self.range.unwrap_or_else(|| self.range_at(now));
-        self.custom = Some((
-            history::custom_text(zone, from),
-            history::custom_text(zone, to),
-        ));
-    }
-
-    /// Shows the range of the custom fields at `now`, or keeps the range and says why it is refused.
-    fn apply_custom(&mut self, zone: &crate::ui::tz::TimeZone, now: Timestamp) {
-        let Some((from, to)) = &self.custom else {
-            return;
-        };
-        match history::custom_range(zone, (from, to), now) {
-            Ok((from, to)) if to.micros_since(from) > MAX_RANGE_S * SECOND_US => {
-                self.custom_error = Some("The Bottlenecks page shows at most 31 days".to_owned());
-            }
-            Ok((from, to)) => {
-                self.custom_error = None;
-                self.set_range(self.span, Some((from, to)));
-                self.follow = false;
-            }
-            Err(e) => self.custom_error = Some(e),
-        }
-    }
-
-    /// Asks again with the same settings (Refresh, F5).
-    pub fn refresh(&mut self) {
-        self.refresh += 1;
+    /// The strip size in effect for a range `len_us` long ([`strip_size`]).
+    pub fn strip_size(&self, len_us: i64) -> StripSize {
+        strip_size(self.strip, len_us)
     }
 }
 
 /// `range` as the service accepts it for `per` (TL-31D): the service rounds `from` down and `to` up to whole seconds or
-/// minutes before it checks the limit, so a range of exactly the limit (31 days per minute, where "Zoom out" and the
-/// steps stop) that does not begin on a whole minute is refused with "BadRequest: a timeline per minute covers at
-/// most 31 days". A range whose rounded span is over the limit loses its beginning, to a whole unit; any other
+/// minutes before it checks the limit, so a range of exactly the limit (31 days per minute, the part of a longer
+/// range the page asks, [`asked_part`]) that does not begin on a whole minute is refused with "BadRequest: a timeline
+/// per minute covers at most 31 days". A range whose rounded span is over the limit loses its beginning, to a whole unit; any other
 /// range is returned as it is. Never panics or overflows, whatever the range.
 pub fn service_range(
     (from, to): (Timestamp, Timestamp),
@@ -867,30 +642,17 @@ pub fn service_range(
     (Timestamp::from_micros(rounded_to.saturating_sub(max)), to)
 }
 
-/// Sends the Timeline request of the current settings.
-fn request(app: &mut App) {
-    let now = app.range_end();
-    let (from, to) = app.timeline.request_range(now);
-    let query = TimelineRequest {
-        from,
-        to,
-        per: app.timeline.per(),
-        workload: app.timeline.workload,
-    };
-    let id = app.request_id();
-    let state = &mut app.timeline;
-    state.asked = Some(state.settings(app.model.connected_at));
-    state.pending = Some(id);
-    state.range = Some((from, to));
-    state.asked_at = Some(now);
-    app.send(Command::Timeline { request: id, query });
+/// `at` floored to its second.
+fn whole_second(at: Timestamp) -> Timestamp {
+    Timestamp::from_micros(at.micros().div_euclid(SECOND_US).saturating_mul(SECOND_US))
 }
 
-/// Selects `at` (floored to its second) and explains it, unless its raw data has expired; asks its stored record
-/// too (its minute's means past the raw retention, item 282).
+/// Selects `at` (floored to its second) on both pages (item 297) and explains it, unless its raw data has expired;
+/// asks its stored record too (its minute's means past the raw retention, item 282).
 fn explain(app: &mut App, at: Timestamp) {
-    let at = Timestamp::from_micros(at.micros().div_euclid(SECOND_US) * SECOND_US);
-    app.timeline.cursor = Some(at);
+    let at = whole_second(at);
+    app.history.select_second(at);
+    app.timeline.explained = Some(at);
     let cutoff = raw_cutoff(app.clock.now_utc(), raw_days(app.model.settings.as_ref()));
     if cutoff.is_some_and(|c| at < c) {
         app.timeline.explain_pending = None;
@@ -910,22 +672,10 @@ fn ask_explain(app: &mut App, at: Timestamp) {
     app.send(Command::Explain { request: id, at });
 }
 
-/// Half of the range "What limited this?" opens Bottlenecks on around a second, in seconds.
-pub const AROUND_S: i64 = 30 * 60;
-
-/// Opens the page on the hour around `at` (not after the clock), with that second selected and explained, and no
-/// workload filter that could hide it: the link from Measurements' cursor readout (N25).
+/// Opens the page on the range it shares with Measurements, with `at` selected and explained, and no workload filter
+/// that could hide it: the link from Measurements' cursor readout (N25, DEC-214 SD10). Before item 297, the link
+/// opened the page on the hour around the second instead.
 pub fn open_second(app: &mut App, at: Timestamp) {
-    let at = Timestamp::from_micros(at.micros().div_euclid(SECOND_US).saturating_mul(SECOND_US));
-    let around = AROUND_S.saturating_mul(SECOND_US);
-    let from = Timestamp::from_micros(at.micros().saturating_sub(around));
-    let after = Timestamp::from_micros(at.micros().saturating_add(SECOND_US));
-    let to = Timestamp::from_micros(at.micros().saturating_add(around))
-        .min(app.range_end())
-        .max(after);
-    let span = app.timeline.span;
-    app.timeline.set_range(span, Some((from, to)));
-    app.timeline.follow = false;
     app.timeline.workload = None;
     explain(app, at);
     app.page = crate::ui::app::Page::Timeline;
@@ -2382,67 +2132,8 @@ pub fn details_look(visuals: &egui::Visuals, on: bool) -> ToggleLook {
     }
 }
 
-fn range_bar(ui: &mut egui::Ui, app: &mut App) {
-    let now = app.range_end();
-    let labels = Span::ALL.map(Span::label);
-    let t = &app.timeline;
-    let (_, to) = t.range.unwrap_or_else(|| t.range_at(now));
-    let bar = range_bar::Bar {
-        presets: &labels,
-        current: t
-            .view
-            .is_none()
-            .then(|| Span::ALL.iter().position(|s| *s == t.span))
-            .flatten(),
-        custom_open: t.custom.is_some(),
-        known: true,
-        can_later: !t.follow && to < now,
-        can_back: !t.back.is_empty(),
-        follow: t.follow,
-        custom_hint: history::CUSTOM_HINT,
-        // Item 295: the overview of the whole history is Measurements' only.
-        overview: None,
-    };
-    let zone = app.profile.zone.clone();
-    for action in range_bar::show(ui, &bar, true) {
-        let t = &mut app.timeline;
-        match action {
-            range_bar::Action::Preset(i) => {
-                if let Some(span) = Span::ALL.get(i) {
-                    t.choose(*span);
-                }
-            }
-            range_bar::Action::ToggleCustom => t.toggle_custom(&zone, now),
-            range_bar::Action::Step(step) => t.step(step, now),
-            range_bar::Action::Back => t.back(),
-            range_bar::Action::Follow(on) => {
-                t.follow = on;
-                if on {
-                    t.refresh();
-                }
-            }
-            range_bar::Action::Refresh => t.refresh(),
-            // Not offered here (`overview: None`).
-            range_bar::Action::ToggleOverview => {}
-        }
-    }
-    let t = &mut app.timeline;
-    if let Some((from, to)) = t.custom.as_mut()
-        && range_bar::custom_row(ui, (from, to), history::CUSTOM_PATTERN)
-    {
-        t.apply_custom(&zone, now);
-    }
-    if let Some(e) = &t.custom_error {
-        widgets::named_value(ui, "Bottlenecks custom range", e, false);
-    }
-    // Following live data: asked again as History's charts are, a sixtieth of the range, 10 s to 10 min apart.
-    if t.follow
-        && let Some(at) = t.asked_at
-        && !t.is_pending()
-        && now.micros_since(at) >= history::live_interval_us(t.length_us())
-    {
-        t.refresh();
-    }
+/// The row of "Details", the workload filter and "Shade by confidence".
+fn view_row(ui: &mut egui::Ui, app: &mut App) {
     // H2-11: only the workloads Perfy has seen (DEC-143's rule), and the current choice.
     advice::ensure_loaded(app);
     let seen = advice::seen_workloads(app);
@@ -2485,13 +2176,12 @@ fn range_bar(ui: &mut egui::Ui, app: &mut App) {
         widgets::separate(ui, next);
         ui.checkbox(&mut state.shade, "Shade by confidence");
     });
-    strip_row(ui, &mut app.timeline);
 }
 
-/// The "Strip" selector (TL-AGG): "Per second" only where the service answers per second.
-fn strip_row(ui: &mut egui::Ui, t: &mut TimelineState) {
-    let current = t.strip_size();
-    let per_second = t.per_second_allowed();
+/// The "Strip" selector (TL-AGG) for a range `len_us` long: "Per second" only where the service answers per second.
+fn strip_row(ui: &mut egui::Ui, t: &mut TimelineState, len_us: i64) {
+    let current = t.strip_size(len_us);
+    let per_second = per_second_allowed(len_us);
     ui.horizontal_wrapped(|ui| {
         ui.label("Strip:");
         for size in StripSize::ALL {
@@ -2526,32 +2216,53 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     // (kept by the model, `Model::device_names`).
     app.timeline.devices = app.model.device_names();
     ui.heading("Bottlenecks");
-    if app.take_page_refresh() {
-        app.timeline.refresh();
-    }
-    range_bar(ui, app);
+    // Item 297: the range control of the range shared with Measurements (F5 is its "Refresh").
+    history::shared_bar(ui, app, "Bottlenecks custom range");
+    view_row(ui, app);
+    // The range both pages ask the Timeline for, taken once for both and again as live data moves on; of a range
+    // longer than the service answers, its last 31 days (SD9), with a note while the range shown is that long ("All"
+    // stands for its year until Measurements has found where the data starts).
+    let now = app.range_end();
+    let range = app.history.timeline_range(now);
+    let ((from, to), _) = asked_part(range);
+    let clipped = asked_part(app.history.current(now)).1;
+    strip_row(ui, &mut app.timeline, to.micros_since(from));
+    let size = app.timeline.strip_size(to.micros_since(from));
     if let Connection::Connected { ack, .. } = &app.model.connection
         && let Some(text) = older_service(ack, 3, WHAT)
     {
         status(ui, &text);
         return;
     }
+    let key = runs_key(range, app.timeline.strip, app.timeline.workload);
     if app.model.is_connected() {
-        let settings = app.timeline.settings(app.model.connected_at);
-        if app.timeline.asked != Some(settings) {
-            request(app);
-        }
+        // One request per key for the window: Measurements' limiter shares of the same range read the same answer.
+        cache::ask(app, key);
         // BC-2963: an Explain that a newer one replaced unsent is asked again.
         if let Some(at) = app.timeline.explain_again() {
             ask_explain(app, at);
         }
     }
-    let per = app.timeline.per();
-    if let Some(range) = app.timeline.range {
-        let text = range_text(&app.profile, range, per);
+    if let Some(answer) = app.timelines.answer(&key) {
+        app.timeline.data = Some(answer.clone());
+        app.timeline.shown = Some(key);
+    }
+    // The answer of another key stays drawn until this one's arrives; so does a stale one asked again ("Refresh").
+    let updating = app.timeline.shown != Some(key) || app.timelines.is_pending(&key);
+    // While the collector is away, the line names the range of the answer drawn (DEC-119).
+    let line = if app.model.is_connected() {
+        Some(key)
+    } else {
+        app.timeline.shown
+    };
+    if let Some(line) = line {
+        let text = range_text(&app.profile, line.range(), line.per);
         let shown = widgets::named_value(ui, "Bottlenecks range", &text, false);
-        if app.timeline.is_pending() {
+        if updating && app.model.is_connected() {
             shown.on_hover_text("Loading");
+        }
+        if clipped {
+            widgets::named_value(ui, "Bottlenecks range note", RANGE_NOTE, false);
         }
         // The lanes keep the last answer while the collector is away (DEC-119).
         if let Some(note) = crate::ui::app::disconnected_note(&app.model.connection) {
@@ -2580,8 +2291,18 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         }
         Some(Ok(r)) => r,
     };
-    if app.timeline.is_pending() {
+    if updating && app.model.is_connected() {
         status(ui, "Updating");
+    }
+    // Item 297: the second selected on either page is the one explained here, once the lanes hold it; compared with
+    // the second last asked, not with the answer's own, so that an answer naming another second asks nothing again.
+    if app.model.is_connected()
+        && let Some(at) = app.history.selected_second().map(whole_second)
+        && reply.from <= at
+        && at < reply.to
+        && app.timeline.explained != Some(at)
+    {
+        explain(app, at);
     }
     for (i, n) in reply.notes.iter().enumerate() {
         widgets::named_value(
@@ -2599,7 +2320,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             let lanes = ui
                 .vertical(|ui| {
                     ui.set_width(left);
-                    lanes_part(ui, app, &reply);
+                    lanes_part(ui, app, &reply, size);
                 })
                 .response
                 .rect
@@ -2610,18 +2331,23 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             });
         });
     } else {
-        lanes_part(ui, app, &reply);
+        lanes_part(ui, app, &reply, size);
         explain_panel(ui, app, &reply, None);
     }
     ui.add_space(8.0);
     events_part(ui, app, &reply);
 }
 
-/// The lanes, their keyboard and pointer handling, and the visible period's line.
-fn lanes_part(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply) {
+/// The lanes in strips of `size`, their keyboard and pointer handling, and the visible period's line.
+fn lanes_part(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, size: StripSize) {
     let colours = Colours::of(ui);
     let p = app.profile.clone();
-    let size = app.timeline.strip_size();
+    // Item 297: the second selected on either page, while the lanes hold it.
+    let selected = app
+        .history
+        .selected_second()
+        .map(whole_second)
+        .filter(|t| reply.from <= *t && *t < reply.to);
     let strips = if size.seconds() >= 300 {
         strips(reply, size.seconds(), &p.zone)
     } else {
@@ -2670,7 +2396,7 @@ fn lanes_part(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply) {
     let view = lanes::View {
         from: reply.from.micros(),
         to: reply.to.micros(),
-        cursor: app.timeline.cursor.map(|c| c.micros() + SECOND_US / 2),
+        cursor: selected.map(|c| c.micros().saturating_add(SECOND_US / 2)),
         // The plot's width: the page less the lane names (at most a fifth of it).
         ticks: ticks(
             &p,
@@ -2679,13 +2405,7 @@ fn lanes_part(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply) {
         ),
     };
     let stopped = app.model.recording_stopped();
-    let value = cursor_text(
-        reply,
-        app.timeline.cursor,
-        &p,
-        &app.timeline.devices,
-        stopped,
-    );
+    let value = cursor_text(reply, selected, &p, &app.timeline.devices, stopped);
     let out = lanes::show(ui, "Bottlenecks lanes", &value, &lanes, &view);
     if let Some(t) = out.clicked_at {
         // A bin of any lane selects its first second.
@@ -2693,7 +2413,7 @@ fn lanes_part(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply) {
         explain(app, Timestamp::from_micros(at));
     } else if out.response.clicked() {
         // Enter or Space on the focused lanes, or an AccessKit click: explain the cursor's second.
-        let at = app.timeline.cursor.or_else(|| {
+        let at = selected.or_else(|| {
             reply
                 .runs
                 .last()
@@ -2712,10 +2432,11 @@ fn lanes_part(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply) {
                 i.key_pressed(egui::Key::End),
             )
         });
-        // The range bar's keys are not read while a widget has the focus: End ("Now") on the focused lanes.
+        // The range bar's keys are not read while a widget has the focus: End ("Now") on the focused lanes, on the
+        // shared range (item 297).
         if end {
             let now = app.range_end();
-            app.timeline.step(Step::Now, now);
+            app.history.step(Step::Now, now);
         } else if left || right {
             let starts: Vec<Timestamp> = if shift {
                 reply.episodes.iter().map(|e| e.start).collect()
@@ -2723,7 +2444,7 @@ fn lanes_part(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply) {
                 reply.runs.iter().map(|r| r.from).collect()
             };
             // DEC-139: the Explain panel follows the step.
-            if let Some(t) = next_start(&starts, app.timeline.cursor, right) {
+            if let Some(t) = next_start(&starts, selected, right) {
                 explain(app, t);
             }
         }
@@ -3312,15 +3033,14 @@ fn explain_panel(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, lanes:
             .filter(|_| gap.is_none());
         ui.horizontal_wrapped(|ui| {
             widgets::named_value(ui, "Explain heading", &when(&p, at, dated), true);
-            // N25: the values around this second, with the cursor on it.
+            // N25, SD10: Measurements on the range both pages share, with the cursor on this second.
             if short_button(
                 ui,
                 "Measurements",
                 SHOW_IN_MEASUREMENTS,
-                "Show in Measurements: the minutes around this second, with the cursor on it",
+                "Show in Measurements: the values of this range, with the cursor on this second",
             ) {
-                let (now, time) = (app.range_end(), ui.input(|i| i.time));
-                app.history.show_second(at, now, time);
+                app.history.show_second(at);
                 app.page = crate::ui::app::Page::History;
             }
             if let Some((from, to, key)) = target
@@ -4065,41 +3785,48 @@ mod tests {
     /// TL-AGG: "Per second" is the default up to 6 h and falls back to 1 min beyond, keeping the choice.
     #[test]
     fn per_second_is_the_default_up_to_6_h_and_falls_back_to_one_minute() {
+        let (hour, day) = (3600 * SECOND_US, 86_400 * SECOND_US);
         let mut state = TimelineState::default();
-        assert_eq!(state.strip_size(), StripSize::Second);
-        state.choose(Span::Day1);
-        assert_eq!(state.strip_size(), StripSize::Min1);
+        assert_eq!(state.strip_size(hour), StripSize::Second);
+        assert_eq!(state.strip_size(day), StripSize::Min1);
         state.strip = Some(StripSize::Second);
-        assert_eq!(state.strip_size(), StripSize::Min1);
-        assert_eq!(state.per(), TimelinePer::Minute);
-        state.choose(Span::Hour1);
-        assert_eq!(state.strip_size(), StripSize::Second);
+        assert_eq!(state.strip_size(day), StripSize::Min1);
+        assert_eq!(state.strip_size(day).per(), TimelinePer::Minute);
+        assert_eq!(state.strip_size(hour), StripSize::Second);
         state.strip = Some(StripSize::Min30);
-        assert_eq!(state.per(), TimelinePer::Minute);
+        assert_eq!(state.strip_size(hour).per(), TimelinePer::Minute);
     }
 
-    /// LUI-40: the steps are History's (half the range, twice it), a range is never longer than the collector
-    /// answers, "Now" follows live data again, and "Back" returns to the preset.
+    /// SD9 (item 297): of a range longer than the 31 days the service answers, the last 31 days are asked, per minute;
+    /// a shorter range is asked whole, per second up to 6 h; Measurements' limiter shares and Bottlenecks without a
+    /// strip choice or filter ask one key.
     #[test]
-    fn steps_follow_historys_and_stay_within_31_days() {
-        let now = t(100 * 86_400);
-        let mut s = TimelineState::default();
-        s.choose(Span::Day30);
-        assert!(!s.follow, "30 days does not follow");
-        s.step(Step::ZoomOut, now);
-        let (from, to) = s.range_at(now);
-        assert!(to.micros_since(from) <= MAX_RANGE_S * SECOND_US);
-        assert_eq!(s.per(), TimelinePer::Minute);
-        s.back();
-        assert_eq!((s.span, s.view), (Span::Day30, None));
-        s.choose(Span::Hour1);
-        assert!(s.follow);
-        s.step(Step::Earlier, now);
-        assert!(!s.follow);
-        assert_eq!(s.range_at(now).1, t(100 * 86_400 - 1800));
-        s.step(Step::Now, now);
-        assert!(s.follow);
-        assert_eq!(s.range_at(t(100 * 86_400 + 60)).1, t(100 * 86_400 + 60));
+    fn the_timeline_asks_the_last_31_days_of_a_longer_range() {
+        let year = (t(0), t(366 * 86_400));
+        let ((from, to), clipped) = asked_part(year);
+        assert!(clipped);
+        assert_eq!((from, to), (t(335 * 86_400), t(366 * 86_400)));
+        let key = runs_key(year, None, None);
+        assert_eq!((key.range(), key.per), ((from, to), TimelinePer::Minute));
+        assert_eq!(asked_part((t(0), t(3600))), ((t(0), t(3600)), false));
+        assert_eq!(
+            runs_key((t(0), t(3600)), None, None).per,
+            TimelinePer::Second
+        );
+        assert_eq!(
+            runs_key((t(0), t(3600)), None, None),
+            runs_key((t(0), t(3600)), Some(StripSize::Second), None)
+        );
+        assert_ne!(
+            runs_key((t(0), t(3600)), None, None),
+            runs_key((t(0), t(3600)), None, Some(3)),
+            "a workload filter is another key"
+        );
+        // Never panics, whatever the range.
+        for (a, b) in [(i64::MIN, i64::MAX), (i64::MAX, i64::MIN), (0, 0), (-1, 1)] {
+            let range = (Timestamp::from_micros(a), Timestamp::from_micros(b));
+            let _ = runs_key(range, Some(StripSize::Min30), None);
+        }
     }
 
     /// LUI-07: two GPUs are not two lanes named "GPU"; a lone GPU keeps the short name.
@@ -4243,10 +3970,8 @@ mod tests {
 
     #[test]
     fn ranges_up_to_6_h_are_asked_per_second() {
-        assert_eq!(Span::Hour6.per(), TimelinePer::Second);
-        assert_eq!(Span::Day1.per(), TimelinePer::Minute);
-        // The longest preset stays within the collector's 31 days per minute.
-        assert!(Span::Day30.seconds() <= 31 * 86_400);
+        assert_eq!(per_of(6 * 3600), TimelinePer::Second);
+        assert_eq!(per_of(86_400), TimelinePer::Minute);
     }
 
     #[test]
@@ -4703,14 +4428,11 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_to_an_older_request_is_ignored() {
+    fn an_explain_answer_to_an_older_request_is_ignored() {
         let mut s = TimelineState {
-            pending: Some(2),
             explain_pending: Some((5, t(10))),
             ..TimelineState::default()
         };
-        assert!(!s.accept(1, Ok(reply(Vec::new()))));
-        assert!(s.accept(2, Ok(reply(Vec::new()))));
         assert!(!s.accept_explain(4, Err(SourceError::new(ErrorKind::Server, "x"))));
         assert!(s.accept_explain(
             5,
@@ -4734,15 +4456,15 @@ mod tests {
     }
 
     /// BC-602 (TL-31D): the range sent to the service is within its limit after the service rounds it out to whole
-    /// minutes, whatever second of the minute `now` is: the longest preset, and the steps that stop at 31 days (a
-    /// 31-day range at 12:00:17 is 31 days and 60 seconds once widened).
+    /// minutes, whatever second of the minute `now` is: the 30-day preset, "All", and the steps beyond 31 days, whose
+    /// last 31 days are asked (SD9; a 31-day range at 12:00:17 is 31 days and 60 seconds once widened).
     #[test]
     fn the_requested_range_is_within_the_collectors_limit_at_every_second_of_the_minute() {
+        use crate::ui::pages::history::{HistoryState, RangePreset};
         for second in 0..60 {
             let now = t(100 * 86_400 + second);
-            let mut cases: Vec<TimelineState> = Vec::new();
-            let mut longest = TimelineState::default();
-            longest.choose(Span::Day30);
+            let mut cases: Vec<HistoryState> = vec![HistoryState::with_range(RangePreset::All)];
+            let longest = HistoryState::with_range(RangePreset::Day30);
             cases.push(longest.clone());
             for steps in [
                 &[Step::ZoomOut][..],
@@ -4756,13 +4478,13 @@ mod tests {
                 }
                 cases.push(s);
             }
-            for s in cases {
-                let (from, to) = s.request_range(now);
+            for mut s in cases {
+                let key = runs_key(s.timeline_range(now), None, None);
                 assert!(
-                    collector_accepts((from, to), s.per()),
+                    collector_accepts(key.range(), key.per),
                     "at second {second}: {} s per {:?}",
-                    to.micros_since(from) / SECOND_US,
-                    s.per()
+                    key.to.micros_since(key.from) / SECOND_US,
+                    key.per
                 );
             }
         }
