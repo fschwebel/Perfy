@@ -30,10 +30,10 @@ pub const NOT_SET_HINT: &str = "Choose your power supply in Settings";
 /// The headline while an input is missing; the line under it names it.
 pub const NO_ESTIMATE: &str = "No estimate";
 
-/// The click target of the tile while no power supply is set, and once it is (Measurements, on its estimated wall
-/// power chart, added when the page has none, DEC-214).
+/// The click target of the tile while no power supply is set, and once it is: Measurements, on its estimated wall
+/// power chart, added when the page has none (DEC-214), named by the chart's title (`pages::history::POWER_TITLE`).
 pub const OPEN_SETTINGS: &str = "Open Settings, Power supply";
-pub const OPEN_HISTORY: &str = "Open Measurements, Power (estimated)";
+pub const OPEN_HISTORY: &str = "Open Measurements, Estimated wall power (whole PC)";
 
 const DASH: &str = "\u{2013}";
 
@@ -343,4 +343,22 @@ pub fn tile(model: &Model, profile: &FormatProfile, setting: &PowerSetting, toda
         });
     }
     with_sparkline(t, (model, profile), Unit::Watt, "power.wall", ring, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DEC-214, BC-2965: once a power supply is set, the click target names the Measurements chart the click opens
+    /// on by its title; it named the former "Power (estimated)" section, which the chart replaced.
+    #[test]
+    fn the_click_target_names_the_chart_it_opens() {
+        assert_eq!(
+            OPEN_HISTORY,
+            format!(
+                "Open Measurements, {}",
+                crate::ui::pages::history::POWER_TITLE
+            )
+        );
+    }
 }

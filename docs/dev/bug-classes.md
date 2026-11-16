@@ -11836,3 +11836,23 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     ", updating" counts the series queries only, so on a page of power charts only it is not shown while the
     chart's answer is on its way (one round trip to the local service), and counting the chart's request would show
     it every 10 s on a range that follows live data, whose columns move with the clock.
+
+### BC-2965 A click target named after an element its destination no longer has
+
+- **Class**: a button, link or tile names where its click leads ("Open <page>, <element>") with the element's name
+  written as a literal; once that element is renamed or replaced, the name points to an element that no longer
+  exists, so a screen reader user, and a test that finds the target by its name, is told of a destination that is
+  not there.
+- **Seen in**: 2026-11-16, review of item 294: Now's Power (estimated) tile, once a power supply is set, kept the
+  target "Open Measurements, Power (estimated)", the Measurements section the chart "Estimated wall power (whole
+  PC)" replaced.
+- **Search**: `rg -noE '"Open [A-Z][A-Za-z &]+, [^"]+"' crates/perfy/src` and, for each target, whether its page has
+  an element of that name.
+- **Prevention**: a target names its destination by the destination's title constant, and a unit test ties the two
+  when the target is a constant.
+- **Regression test**: `perfy` unit test `ui::pages::now::power_tile::tests::the_click_target_names_the_chart_it_opens`
+  (failed with the former name).
+- **Instances**:
+  - 2026-11-16 (item 294): fixed: the Power (estimated) tile's target once a power supply is set.
+  - Checked, not affected: "Open About, Sources" (About's Sources card), "Open Settings, Power supply" (the card
+    "Power supply (estimated power)"), "Open Bottlenecks on this second, with its explanation" (Explain).

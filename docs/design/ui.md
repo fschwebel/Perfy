@@ -260,9 +260,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   the inventory); the tile shows the estimate's headline and the one line "Choose your power supply in Settings" (as
   short as before), and its hover text names the assumption ("Assumed power supply: 750 W 80 PLUS Gold."), the split
   and any reason; Measurements' power chart names the assumed supply with a link "Choose your power supply in Settings". A dash while disconnected (DEC-119). The tile has no card to scroll to: its
-  click opens Settings while no power supply is set, Measurements otherwise (accessible names "Open Settings, Power supply" and "Open Measurements, Power
-  (estimated)"), scrolled to its estimated wall power chart, which the click adds after the charts when the page has
-  none and room (DEC-214, `App::open_power_chart`). Today's energy is derived in the window from `QuerySeriesMeans` of the CPU and graphics card power
+  click opens Settings while no power supply is set, Measurements otherwise (accessible names "Open Settings, Power
+  supply" and "Open Measurements, Estimated wall power (whole PC)", the chart's title, BC-2965), scrolled to its
+  estimated wall power chart, which the click adds after the charts when the page has none and room (DEC-214,
+  `App::open_power_chart`). Today's energy is derived in the window from `QuerySeriesMeans` of the CPU and graphics card power
   over the local day so far (120 s columns, asked again when the columns or the inputs change, and only with a power
   supply set). The strip keeps its shape rules: seven tiles of equal width in one row from 1 400 points of content
   (DEC-177 (2); 1 000 before), below it two rows of four and three; the tiles of a row have one height and no
