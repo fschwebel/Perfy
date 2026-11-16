@@ -433,6 +433,14 @@ fn wall_info() -> Option<SeriesInfo> {
     })
 }
 
+/// The power chart's plot as the charts draw it: the series the estimate is drawn as ([`wall_info`]) and the plot's
+/// data of the latest answer; `None` before an answer. The chart draws from it, and so does a pass over the page's
+/// plots that reads the charts' answers, the power chart having no series answer (BC-2964).
+pub(super) fn plot_view(app: &App) -> Option<(SeriesInfo, &HistoryData)> {
+    let drawn = app.history.power.drawn.as_ref()?;
+    Some((wall_info()?, &drawn.data))
+}
+
 /// Draws power chart `index` of `count` (`spec`): its header, then, unless it is collapsed, its plot and legend table
 /// (beside the plot on a wide page, as the other charts' tables), its notes, its gap line and the energy per day;
 /// collapsed, the header and the cursor row. Without a CPU power series, before an answer and after an error, a line
@@ -514,11 +522,10 @@ fn draw(
 ) -> (chart::ChartOutput, Clicks) {
     let mut out = chart::ChartOutput::default();
     let mut clicks = Clicks::default();
-    let (Some(drawn), Some(info)) = (&app.history.power.drawn, wall_info()) else {
+    let Some((info, data)) = plot_view(app) else {
         return (out, clicks);
     };
     let shown = !app.history.hidden.contains(&WALL);
-    let data = &drawn.data;
     let infos = [&info];
     let view = chart::ChartView {
         index,
@@ -900,10 +907,16 @@ mod tests {
                 (at(50), at(80), GapReason::Unknown)
             ]
         );
-        // The line breaks at both gaps.
+        // The line breaks at both gaps, and no band is drawn.
         let (segments, band) = chart::envelope_lines(env, &data, chart::Map::factor(1.0));
         assert_eq!(segments.len(), 3, "{segments:?}");
-        assert!(band.is_empty());
+        assert!(no_band(band));
+    }
+
+    /// Whether the band `chart::envelope_lines` gives for a series holds nothing to draw, whatever collection of
+    /// bands it comes in (one optional band, or several split at the gaps).
+    fn no_band<B>(band: impl IntoIterator<Item = B>) -> bool {
+        band.into_iter().next().is_none()
     }
 
     /// AGENTS.md section 15: no estimate at all, a grid of one column and absurd column starts give empty data,

@@ -11817,7 +11817,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   takes part through `app.history.power`.
 - **Prevention**: a page-wide pass says what it does with a power chart: a page of power charts only narrows on
   the chart's estimate (`HistoryState::narrow_to_power`, as `narrow_to_data` on the series answers); the chart's
-  query follows the page's refresh count (`PowerView::refreshed`).
+  query follows the page's refresh count (`PowerView::refreshed`); a pass over the plots reads the power chart's
+  plot from `power::plot_view`, from which the chart draws.
 - **Regression test**: `ui_power` `all_narrows_a_page_of_the_power_chart_alone_to_its_estimate_in_both_themes`
   (failed: "(366 d 00 h), UTC+02:00, 1-hour rollups"),
   `refresh_asks_the_power_chart_again_on_an_unchanged_range_in_both_themes` (failed: no query after "Refresh" on
@@ -11825,7 +11826,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-16 (item 294): fixed: the narrowing of "All" and "Refresh" (also BC-221) for the power chart.
   - To fix where item 293 (the time column, not yet integrated) is integrated: its pre-pass (`column::of`) skips
-    the power chart (no series), so the chart's value marks do not widen the page's gutter.
+    the power chart (no series), so the chart's value marks do not widen the page's gutter; the pass is to measure
+    the chart's plot from `power::plot_view`.
   - Checked, not affected: the range line of a page of power charts only (`power::page_data`, the round), the views
     (a layout with the power chart is "Custom charts"), the stored layout (`App::save_view` stores a page of power
     charts only), the rebuild of the default charts (LE-11, compares the charts' series), `prune_answers`;
