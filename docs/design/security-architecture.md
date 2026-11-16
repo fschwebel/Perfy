@@ -269,10 +269,12 @@ Runtime order:
 9. **Sampling**: `GetCPUParameters` only, at most once per second (the SMU is shared with board vendor utilities, AMD
    Software and HWiNFO); fields that return -1 are unavailable; a record whose PPT limit, or two of its limits, are below 1
    W, A or °C is a failed read, a single other such limit is dropped (#152); a record whose every reading present (the
-   fields that are neither limits nor the two clock settings) is 0 is a failed read too, and in any other record a
-   reading or clock setting of exactly 0 is dropped (item 292); 5 failed reads in a row end the helper, and the
-   supervisor's restarts (backoff, then `CrashLoop`) each initialise the SDK again; results go to the broker as
-   fixed-layout records. Exception for
+   fields that are neither limits nor the two clock settings) is 0 is skipped: no sample, an `Unavailable{Transient}`
+   status per record ("every reading 0"), and neither a failed read nor one that ends a run of them, so the helper
+   keeps its initialisation while the SDK fills its record again (item 292, review L1: a run lasted 1 239 s on
+   2026-11-10; TM-57); in any other record a reading or clock setting of exactly 0 is dropped (item 292); 5 failed
+   reads in a row end the helper, and the supervisor's restarts (backoff, then `CrashLoop`) each initialise the SDK
+   again; results go to the broker as fixed-layout records. Exception for
    the staged probe only (#148): `rm_probe` also calls the CPU device's read-only identity getters (`GetCoreCount`,
    `GetFamily`, `GetModel`, `GetStepping`) once and reads `GetCPUParameters` with the shim's diagnostics; a source
    scan keeps the broker from calling either export (`rmsdk::tests`), and the release builds compile the shim only

@@ -22,7 +22,8 @@
 //!    SDK's SMN accesses with the PawnIO helper's and other tools'; a wait longer than [`LOCK_WAIT`] skips the
 //!    sample and retries after [`CONTENDED_RETRY`]; while samples are skipped the helper sends an `Unavailable`
 //!    status with reason `Contended` and the skipped count at the first skip and then once per [`MIN_PERIOD`],
-//!    and `Running` at the next sample, CR-R11-F01/F02), and sends each sample as a fixed-layout record; the
+//!    and `Running` at the next sample, CR-R11-F01/F02), and sends each sample as a fixed-layout record (a record
+//!    of zeros is skipped too, with a `Transient` status per record, item 292: [`judge`]); the
 //!    samples and statuses are the broker's heartbeat; audits the modules
 //!    every [`AUDIT_EVERY`] while it samples (SG3A-F06: the SDK can load modules after the audit of step 6), and a
 //!    foreign module ends the helper with the reason;
@@ -296,6 +297,8 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
     let mut skipped = 0u64;
     let mut contended = false;
     let mut next_contended_status = out.clock.now();
+    // Item 292 (review L1): the last record read was one of zeros, skipped.
+    let mut unfilled = false;
     loop {
         if let Some(bytes) = out.channel.poll()? {
             match Command::decode(&bytes) {
@@ -306,6 +309,7 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
                         return Ok(exit::FAILED);
                     }
                     failures = 0;
+                    unfilled = false;
                     // The SDK was just initialised: the next read waits a full period.
                     next_read = out.clock.now() + MIN_PERIOD;
                     next_audit = out.clock.now() + AUDIT_EVERY;
@@ -336,15 +340,32 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
         // At most one call per MIN_PERIOD: the next one is due a full period after this one started.
         next_read = now + MIN_PERIOD;
         let read = match lock.with_pci(|| sdk.read()) {
-            // #152 (BC-2909): a record the SDK returns as a success with limits no CPU has is a failed read, never
-            // a sample.
-            Ok(read) => read.and_then(|s| {
-                judge(s).map_err(|detail| ReadError {
+            Ok(Ok(record)) => match judge(record) {
+                Ok(sample) => Ok(sample),
+                // #152 (BC-2909): a record the SDK returns as a success with limits no CPU has is a failed read,
+                // never a sample.
+                Err(Refusal::Implausible(detail)) => Err(ReadError {
                     fatal: false,
                     code: 0,
                     detail,
-                })
-            }),
+                }),
+                // Item 292 (review L1): a record of zeros is skipped as a sample on a held PCI mutex is: no sample,
+                // and neither a failed read nor a read that ends a run of them. The SDK fills its record again on
+                // its own (runs of up to 21 minutes, 2026-11-08 to 2026-11-10); ending the helper would run the
+                // SDK's `Init` again, outside the PCI mutex (TM-57), at every restart. One status per skipped
+                // record, at most one a second (the reads' period), keeps the broker's heartbeat.
+                Err(refusal @ Refusal::Unfilled) => {
+                    unfilled = true;
+                    out.status(
+                        State::Unavailable,
+                        Some(ReasonCode::Transient),
+                        0,
+                        refusal.detail(),
+                    )?;
+                    continue;
+                }
+            },
+            Ok(Err(e)) => Err(e),
             Err(why) => {
                 // Another tool held the PCI mutex: no SDK call was made; the sample is skipped. The status keeps
                 // the broker's heartbeat (3 s) satisfied while the hold lasts, so a long hold is shown as
@@ -366,11 +387,12 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
         };
         match read {
             Ok(sample) => {
-                if failures > 0 || contended {
+                if failures > 0 || contended || unfilled {
                     out.status(State::Running, None, 0, "")?;
                 }
                 failures = 0;
                 contended = false;
+                unfilled = false;
                 out.record(Body::Sample(sample))?;
             }
             Err(e) if e.fatal => {
@@ -428,20 +450,46 @@ const READINGS: [RmField; 10] = [
 /// record of zeros with them filled is still not readings.
 const CLOCK_SETTINGS: [RmField; 2] = [RmField::FclkFreq, RmField::CclkFmax];
 
+/// The status detail of a skipped record of zeros ([`Refusal::Unfilled`]).
+pub const UNFILLED: &str = "GetCPUParameters: not readings (every reading 0)";
+
+/// Why [`judge`] refused a record. Each detail starts with "GetCPUParameters: not readings (", which the staged
+/// steps know (`Test-PerfyEvidenceOutside`, HELPER-OUTSIDE).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// Values no CPU has (#152): a failed read; the detail names the first one.
+    Implausible(String),
+    /// Every reading present is 0 (item 292): the SDK did not fill its record. Skipped, not a failed read (review
+    /// L1).
+    Unfilled,
+}
+
+impl Refusal {
+    /// The status detail.
+    pub fn detail(&self) -> &str {
+        match self {
+            Refusal::Implausible(detail) => detail,
+            Refusal::Unfilled => UNFILLED,
+        }
+    }
+}
+
 /// Judges a record (#152, BC-2909): the limits it reports (absent ones are not judged) below [`MIN_LIMIT`]. A PPT
-/// limit below it, or two or more such limits, make the record values that are not readings: `Err` with the first
-/// one named (seen 2026-11-06 after AMD Software's own SDK client had run: success with a PPT limit of 0.2 W, TDC
-/// and HTC limits of 0 and every value 0). A single other limit below it is dropped and the record kept (review
-/// M1: a CPU might report a limit it does not have as 0 rather than -1, and must keep its other readings).
+/// limit below it, or two or more such limits, make the record values that are not readings:
+/// [`Refusal::Implausible`] with the first one named, a failed read (seen 2026-11-06 after AMD Software's own SDK
+/// client had run: success with a PPT limit of 0.2 W, TDC and HTC limits of 0 and every value 0). A single other
+/// limit below it is dropped and the record kept (review M1: a CPU might report a limit it does not have as 0 rather
+/// than -1, and must keep its other readings).
 ///
 /// Then its zeros (item 292, D4, BC-08): the shim zeroes the SDK's `CPUParameters` before each call, so a field the
 /// SDK did not fill reads exactly 0, and no reading or clock setting of a running CPU is exactly 0 (a Tctl of
 /// 0.000 °C needs sub-zero cooling). A record whose every reading present ([`READINGS`]) is 0 is not readings,
-/// whatever its limits and clock settings: `Err` (stored 2026-11-08 to 2026-11-10 in runs of up to 21 minutes: Tctl
-/// 0 °C, PPT 0 W, TDC and EDC 0 A and core voltage 0 V, some beside a TDC limit of 3 910.9 A or an EDC limit of
-/// 9.8e8 A; the CPU temperature chart fell to 0 °C). In any other record, each reading and clock setting of exactly
-/// 0 is dropped and the rest kept; any other value, a sub-zero Tctl included, is kept as read (DEC-125).
-pub fn judge(mut sample: RmSample) -> Result<RmSample, String> {
+/// whatever its limits and clock settings: [`Refusal::Unfilled`], which the helper skips (stored 2026-11-08 to
+/// 2026-11-10 in runs of up to 21 minutes: Tctl 0 °C, PPT 0 W, TDC and EDC 0 A and core voltage 0 V, some beside a
+/// TDC limit of 3 910.9 A or an EDC limit of 9.8e8 A; the CPU temperature chart fell to 0 °C). In any other record,
+/// each reading and clock setting of exactly 0 is dropped and the rest kept; any other value, a sub-zero Tctl
+/// included, is kept as read (DEC-125).
+pub fn judge(mut sample: RmSample) -> Result<RmSample, Refusal> {
     let bad: Vec<(usize, &str, &str, f32)> = LIMITS
         .iter()
         .filter_map(|(field, name, unit)| {
@@ -462,9 +510,9 @@ pub fn judge(mut sample: RmSample) -> Result<RmSample, String> {
             } else {
                 format!("{v:.1e}")
             };
-            return Err(format!(
+            return Err(Refusal::Implausible(format!(
                 "GetCPUParameters: not readings ({name} {shown} {unit})"
-            ));
+            )));
         }
         Some((at, _, _, _)) => {
             if let Some(slot) = sample.values.get_mut(*at) {
@@ -474,7 +522,7 @@ pub fn judge(mut sample: RmSample) -> Result<RmSample, String> {
     }
     let mut readings = READINGS.iter().filter_map(|f| sample.get(*f)).peekable();
     if readings.peek().is_some() && readings.all(|v| v == 0.0) {
-        return Err("GetCPUParameters: not readings (every reading 0)".to_owned());
+        return Err(Refusal::Unfilled);
     }
     for (slot, field) in sample.values.iter_mut().zip(RmField::ALL) {
         if *slot == Some(0.0) && (READINGS.contains(&field) || CLOCK_SETTINGS.contains(&field)) {
@@ -1463,7 +1511,9 @@ mod tests {
         ] {
             let judged = judge(with(&pairs));
             assert_eq!(judged.is_err(), refused, "{pairs:?}: {judged:?}");
-            if let Err(detail) = judged {
+            if let Err(refusal) = judged {
+                assert!(matches!(refusal, Refusal::Implausible(_)), "{refusal:?}");
+                let detail = refusal.detail();
                 assert!(detail.len() <= 64 && detail.is_ascii(), "{detail}");
                 assert!(detail.ends_with(')'), "{detail}");
             }
@@ -1586,19 +1636,18 @@ mod tests {
 
     /// Item 292 (D4, BC-2909): a record whose every reading present is 0 is not readings, whatever its limits and its
     /// clock settings: every record of 2026-11-08 to 2026-11-10, whatever the fields the store does not show held, is
-    /// refused, and so is a record of zeros with a clock setting filled; the detail fits the wire.
+    /// refused as unfilled (the helper skips it, review L1), and so is a record of zeros with a clock setting filled;
+    /// the detail fits the wire.
     #[test]
     fn a_record_whose_every_reading_is_0_is_refused() {
         let mut records = every_record_of_2026_11_08_to_10();
         records.extend(CLOCK_FIELDS.map(|f| zeros_but(f, 2_000.0)));
         for record in records {
-            let judged = judge(record.clone());
-            let Err(detail) = judged else {
-                panic!("kept: {record:?}");
-            };
-            assert!(detail.contains("not readings"), "{detail}");
-            assert!(detail.len() <= 64 && detail.is_ascii(), "{detail}");
+            assert_eq!(judge(record.clone()), Err(Refusal::Unfilled), "{record:?}");
         }
+        let detail = Refusal::Unfilled.detail();
+        assert!(detail.contains("not readings"), "{detail}");
+        assert!(detail.len() <= 64 && detail.is_ascii(), "{detail}");
         // A record without any reading present (every field -1) is not judged by its readings (#152).
         let none = RmSample::from_raw(4, &[-1.0; RmField::COUNT]);
         assert_eq!(judge(none.clone()), Ok(none));
@@ -1648,8 +1697,9 @@ mod tests {
         assert_eq!(garbage.get(RmField::PptValue), Some(3.0e38));
     }
 
-    /// Item 292 (D4): no value of 0 reaches a sample. The records of 2026-11-08 to 2026-11-10 are failed reads,
-    /// reported as such; a record with a reading that is not 0 among zeros is sent without its zeros, after Running.
+    /// Item 292 (D4): no value of 0 reaches a sample. The records of 2026-11-08 to 2026-11-10 are skipped, each
+    /// reported by a status (review L1); a record with a reading that is not 0 among zeros is sent without its zeros,
+    /// after Running.
     #[test]
     fn the_helper_sends_no_reading_of_0() {
         let clock = FakeClock::new();
@@ -1669,7 +1719,7 @@ mod tests {
         ]);
         for record in &refused {
             sdk.reads.push_back(Ok(record.clone()));
-            // One after each refused record, so that the failed reads never reach MAX_READ_FAILURES in a row.
+            // One after each skipped record: sent without its zeros.
             sdk.reads.push_back(Ok(partly.clone()));
         }
         assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::OK);
@@ -1695,14 +1745,90 @@ mod tests {
             })
             .count();
         assert_eq!(partial, refused.len());
-        let failed = channel
+        let skipped = channel
             .sent
             .iter()
             .filter(
                 |(_, r)| matches!(&r.body, Body::Status(s) if s.detail.contains("not readings")),
             )
             .count();
-        assert_eq!(failed, refused.len());
+        assert_eq!(skipped, refused.len());
+    }
+
+    /// The first kind of record stored 2026-11-08 to 2026-11-10: Tctl 0 °C, PPT 0 W, TDC and EDC 0 A, core voltage
+    /// 0 V.
+    fn a_record_of_zeros() -> RmSample {
+        record_of(&the_records_of_2026_11_08_to_10()[0])
+    }
+
+    /// Item 292, review L1: a run of records of zeros longer than MAX_READ_FAILURES (one lasted 1 239 s on
+    /// 2026-11-10) is skipped record by record: no sample and no failed read, so the helper keeps running on its one
+    /// initialisation and the SDK's `Init` does not run again (outside the PCI mutex, TM-57); each skipped record
+    /// sends the "every reading 0" status, so no gap reaches the broker's heartbeat; the first record with readings
+    /// after the run follows Running. Before the fix the fifth record of zeros ended the helper (exit FAILED), and each
+    /// restart by the supervisor initialised the SDK again.
+    #[test]
+    fn a_run_of_records_of_zeros_is_skipped_and_the_helper_keeps_running() {
+        let zeros = 4 * MAX_READ_FAILURES;
+        let clock = FakeClock::new();
+        // Reads at 0 s (readings), 1 s to `zeros` s (zeros), then three with readings before the stop.
+        let mut channel = FakeChannel::new(&clock).at(f64::from(zeros) + 3.5, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        sdk.reads.push_back(Ok(a_sample()));
+        for _ in 0..zeros {
+            sdk.reads.push_back(Ok(a_record_of_zeros()));
+        }
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::OK);
+        assert_eq!(
+            (sdk.init_calls, sdk.shutdowns, sdk.read_calls),
+            (1, 1, zeros + 4),
+            "one initialisation for every read"
+        );
+        let skipped = (State::Unavailable, Some(ReasonCode::Transient));
+        let mut expected = vec![(State::Starting, None), (State::Running, None)];
+        expected.extend(std::iter::repeat_n(skipped, zeros as usize));
+        expected.push((State::Running, None));
+        assert_eq!(channel.states(), expected);
+        let details: Vec<&str> = channel
+            .sent
+            .iter()
+            .filter_map(|(_, r)| match &r.body {
+                Body::Status(s) if s.state == State::Unavailable => Some(s.detail.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            details
+                .iter()
+                .all(|d| *d == "GetCPUParameters: not readings (every reading 0)"),
+            "{details:?}"
+        );
+        assert_eq!(channel.sample_times().len(), 4, "the readings only");
+        let heartbeat = crate::broker::supervisor::Timings::PRODUCTION.heartbeat;
+        let times: Vec<Duration> = channel.sent.iter().map(|(t, _)| *t).collect();
+        let longest = times.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        assert!(longest < heartbeat, "a gap of {longest:?} between records");
+    }
+
+    /// Item 292, review L1: records of zeros between failed reads neither count as failed reads nor reset their count,
+    /// as a sample skipped on a held PCI mutex does not: four records with limits no CPU has, three records of
+    /// zeros, then a fifth record with such limits end the helper at that fifth failed read. Before the fix the first
+    /// record of zeros was the fifth failed read.
+    #[test]
+    fn records_of_zeros_between_failed_reads_neither_count_nor_reset_them() {
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock).at(60.0, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        for _ in 1..MAX_READ_FAILURES {
+            sdk.reads.push_back(Ok(the_record_of_2026_11_06()));
+        }
+        for _ in 0..3 {
+            sdk.reads.push_back(Ok(a_record_of_zeros()));
+        }
+        sdk.reads.push_back(Ok(the_record_of_2026_11_06()));
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::FAILED);
+        assert_eq!(sdk.read_calls, MAX_READ_FAILURES + 3);
+        assert!(channel.sample_times().is_empty());
     }
 
     #[test]

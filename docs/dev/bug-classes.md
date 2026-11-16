@@ -12109,3 +12109,30 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - open: `DiskHealth::rebuild` takes its slots and its departed reads across the seek-penalty query of an
     arriving ATA disk; after a panic there the count of reads still out is lost, so more than `MAX_OUTSTANDING`
     read threads can exist.
+
+### BC-2995 A vendor state that ends on its own counted toward the limit that restarts the vendor code
+
+- **Class**: a helper counts a vendor result that the vendor corrects by itself (a record it has not filled yet)
+  as a failed read toward the limit that ends the helper; a long run of such results ends it again and again, and
+  each restart by the supervisor runs the vendor's initialisation and shutdown once more (for the Ryzen Master SDK
+  outside the bus mutex, TM-57), once per run.
+- **Numbering**: recorded as BC-2977 on item 292's track, the number that main gave meanwhile to "A kept answer
+  refused while the back-off of its refresh runs" (item 254, a38610ee); renumbered when the track was replayed onto
+  main.
+- **Seen in**: item 292, security review L1 (2026-11-16): the Ryzen Master helper counted each record of zeros,
+  refused by the judge of item 292, toward `MAX_READ_FAILURES`; one run of such records lasted 1 239 s on
+  2026-11-10.
+- **Search**: the give-up counters of the helpers and what each one counts
+  (`rg -n "MAX_READ_FAILURES|MAX_FAILED_CYCLES|FAIL_LIMIT|failures >=" crates/perfy-broker/src`), and the vendor
+  library loops of the agent (`rg -n "in a row|consecutive" crates/perfy-agent/src`). Checked, not instances: the
+  PawnIO helper counts call errors and an all-0xFF Super I/O image (SG5-F05) toward `MAX_FAILED_CYCLES`, after which
+  it detects the chips again; the Intel MSR reads are held back with a growing wait (`FAIL_LIMIT`), not restarted;
+  the agent reopens the GPU libraries on a GPU-list mismatch on purpose (SG3AR-F03).
+- **Prevention**: a result the vendor ends by itself is skipped with a status, as a sample on a held bus mutex is,
+  and neither counts toward the limit nor resets it (`rmsdk_helper::Refusal::Unfilled`); only failed reads count.
+- **Regression test**: `perfy-broker`
+  `broker::rmsdk_helper::tests::a_run_of_records_of_zeros_is_skipped_and_the_helper_keeps_running` (failed before
+  the fix: the helper exited after the fifth record of zeros),
+  `records_of_zeros_between_failed_reads_neither_count_nor_reset_them` (failed: 5 reads instead of 8).
+- **Instances**:
+  - 2026-11-16 (item 292, review L1): the Ryzen Master helper's records of zeros (fixed).
