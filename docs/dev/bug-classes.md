@@ -11779,6 +11779,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     its upper bound on purpose), the legend rows (a limit has its own row), the note of a chart of more than 64
     series (`query::shown_note`: the query holds the limits too), the recognition of a view (`views::charts` adds
     the limits as the default charts do).
+  - Checked at the integration of items 294 and 296, not affected: the estimated wall power chart's gap line and
+    shading count its one series, the estimate, a value series (`power::draw` through `gaps::chart_lacking`, the
+    plot through `chart::draw_chart`); its gap line now stands only where it differs from the page's, as the
+    other charts' (`ui_power` `the_power_chart_gap_line_shows_only_where_it_differs_from_the_page_in_both_themes`,
+    which failed with the power chart's "1 no data (6 d 23 h)" beside the page's same line).
 
 ### BC-2967 Axis labels drawn at every mark without a check against their neighbours
 
@@ -11847,11 +11852,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     charts only), the rebuild of the default charts (LE-11, compares the charts' series), `prune_answers`;
     `App::history_answered` stays false on a page of power charts only and is read only by tests of the default
     charts.
-  - Checked, not changed: the page's gaps (PA-10, `gaps::page_lacking`) read the series answers only, and item 296
-    (not yet integrated) takes them from the collector's own gaps whatever the charts shown; the range line's
-    ", updating" counts the series queries only, so on a page of power charts only it is not shown while the
-    chart's answer is on its way (one round trip to the local service), and counting the chart's request would show
-    it every 10 s on a range that follows live data, whose columns move with the clock.
+  - Checked, not changed: the page's gaps are the collector's own since item 296 (`navigator::page_gaps`, over the
+    charts' round), whatever the charts shown; their fallback (PA-10, `gaps::page_lacking`) reads the series
+    answers only; the range line's ", updating" counts the series queries only, so on a page of power charts only
+    it is not shown while the chart's answer is on its way (one round trip to the local service), and counting the
+    chart's request would show it every 10 s on a range that follows live data, whose columns move with the clock.
 
 ### BC-2965 A click target named after an element its destination no longer has
 

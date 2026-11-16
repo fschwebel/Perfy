@@ -619,10 +619,15 @@ fn draw(
         }
     }
     clicks.choose = notes(ui, app, (d, s), assumed, p);
+    // Item 296: the gap line counts the estimate's gaps (its one value series) and stands only where it says
+    // something the status line's count of the page's gaps does not.
     legend::gap_line(
         ui,
         TITLE,
-        (gaps::chart_lacking(&infos, data, page.gaps).as_slice(), &[]),
+        (
+            gaps::chart_lacking(&infos, data, page.gaps).as_slice(),
+            page.gaps,
+        ),
         page.range,
         p,
     );

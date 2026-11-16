@@ -1066,6 +1066,96 @@ fn refresh_asks_the_power_chart_again_on_an_unchanged_range_in_both_themes() {
     }
 }
 
+/// 100 s of a CPU package at 60 W and 40 % Load, sampled each second, without the PPT samples of seconds 40 to 59.
+fn package_trace_with_a_hole() -> perfy_replay::trace::Trace {
+    use perfy_model::identity::EntityKey;
+    use perfy_model::metrics::desc;
+    use perfy_model::time::Timestamp;
+    use perfy_replay::scenario::{ScenarioBuilder, Signal};
+    let end = fixture_trace().frames.last().expect("frames").tick;
+    let start = Timestamp::from_micros((end.micros() / 1_000_000 - 100) * 1_000_000);
+    let group = perfy_model::frame::GroupId(7);
+    let mut b = ScenarioBuilder::new("ui_power_gaps", "one package", start, 100).expect("scenario");
+    b.group(group, 1_000_000).expect("group");
+    let package = EntityKey::cpu_package(0);
+    for (metric, source, value) in [("cpu.ppt", "rmsdk", 60.0), ("cpu.busy", "pdh-cpu", 0.4)] {
+        b.series(
+            group,
+            desc(metric, package.clone(), source).expect("catalogued"),
+            Signal::constant(value),
+        )
+        .expect("series");
+    }
+    let mut trace = b.build().expect("trace");
+    let ppt = trace
+        .header
+        .series
+        .iter()
+        .find(|s| s.desc.key.metric.as_str() == "cpu.ppt")
+        .expect("cpu.ppt")
+        .id;
+    for frame in &mut trace.frames {
+        if (40..60).contains(&((frame.tick.micros() - start.micros()) / 1_000_000)) {
+            frame.samples.retain(|(id, _)| *id != ppt);
+        }
+    }
+    trace
+}
+
+/// Item 294 with item 296 (CH14, E5 of the 2026-11-16 review note): the power chart's gap line, like every chart's,
+/// is shown only where it says something the status line's count of the page's gaps does not. Over 100 s of a
+/// package whose power misses 20 s: on "7 days" the hole is inside the power chart's columns, and its gaps read as
+/// the page's (the days before the samples), so it has no line; on "15 min", in columns of 10 s, its line counts the
+/// hole too, and the page's line stays as it was. In both themes. Before, the power chart repeated the page's line.
+#[test]
+fn the_power_chart_gap_line_shows_only_where_it_differs_from_the_page_in_both_themes() {
+    let line = format!(
+        "Measurements {}: gaps",
+        perfy::ui::pages::history::POWER_TITLE
+    );
+    for look in [DARK, LIGHT] {
+        let source = perfy::ui::source::trace::TraceSource::new(package_trace_with_a_hole());
+        let feed = perfy::ui::source::session::InlineFeed::new(source);
+        let mut app = app(Box::new(feed), look, None, None);
+        app.set_power_setting(titanium_1000());
+        app.page = perfy::ui::app::Page::History;
+        let mut h = harness(app);
+        h.run();
+        tall(&mut h);
+        settle(&mut h);
+        h.state_mut().open_power_chart();
+        settle(&mut h);
+        for (range, chart) in [
+            ("7 days", None),
+            ("15 min", Some("Gaps in range: 2 no data (")),
+        ] {
+            h.get_by_label(range).click();
+            settle(&mut h);
+            let energy = value_of(&h, &power_line("energy"));
+            assert!(
+                energy.starts_with("Energy over the range: "),
+                "{range}: {energy}"
+            );
+            let page = value_of(&h, perfy::ui::pages::history::GAPS_NAME);
+            assert!(
+                page.starts_with("Gaps in range: 1 no data ("),
+                "{range}: {page}"
+            );
+            match chart {
+                None => assert!(
+                    !has_value(&h, &line),
+                    "{range}: {} beside {page}",
+                    value_of(&h, &line)
+                ),
+                Some(start) => {
+                    let text = value_of(&h, &line);
+                    assert!(text.starts_with(start), "{range}: {text}");
+                }
+            }
+        }
+    }
+}
+
 /// DEC-214: an open "Power (estimated)" section stored by an earlier version (`[sections] history_power = true`)
 /// becomes one power chart after the charts; its key is no longer written, and the next session shows the chart
 /// once, from the stored charts. A closed section adds nothing. In both themes.

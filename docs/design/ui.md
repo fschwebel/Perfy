@@ -566,8 +566,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   about 0.99 EUR (estimated, covers 6 h 10 min)" (with "approximate until the Perfy service restarts" when it applies),
   "No estimate for 5 min of it: <the missing input>", "Left out for 5 min of it: <the processor>" (#185), "No estimate
   in this range" when no column has an estimate, "Assumed power supply: 750 W 80 PLUS Gold." with the link "Choose
-  your power supply in Settings" (item 220), the chart's gap line and, when the range spans several local days, a
-  fold "Energy per day", closed by default, with one line per day; nodes "Measurements Estimated wall power (whole PC):
+  your power supply in Settings" (item 220), the chart's gap line (the estimate's gaps with the page's, drawn only
+  where it differs from the status line's count, as every chart's; see Gap lines) and, when the range spans several
+  local days, a fold "Energy per day", closed by default, with one line per day; nodes "Measurements Estimated wall power (whole PC):
   energy" (`power::node`). Without a CPU power series its place reads "No estimate: Perfy has no CPU power reading on
   this PC (...)" and nothing is asked; "Loading" before an answer; a refused query "This chart could not be loaded:
   ...". Tests: `ui_power` (`the_power_chart_is_asked_only_while_it_is_on_the_page_in_both_themes`,
@@ -577,7 +578,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `an_open_power_section_becomes_one_power_chart_once_in_both_themes`,
   `the_power_chart_is_stored_in_its_place_and_an_earlier_version_drops_it`,
   `all_narrows_a_page_of_the_power_chart_alone_to_its_estimate_in_both_themes`,
-  `refresh_asks_the_power_chart_again_on_an_unchanged_range_in_both_themes`), `ui_faults`.
+  `refresh_asks_the_power_chart_again_on_an_unchanged_range_in_both_themes`,
+  `the_power_chart_gap_line_shows_only_where_it_differs_from_the_page_in_both_themes`), `ui_faults`.
   It is asked only while such a chart is drawn, when its columns or inputs change and after "Refresh" or F5 on an
   unchanged range, as the other charts are queried again (BC-221, `PowerView::refreshed`; the former answer stays
   drawn until the new one arrives): one `QuerySeriesMeans` of the estimate's inputs over the page range in at most
@@ -633,8 +635,12 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   weeks it comes from hour rollups, whose gaps are whole empty hours. Each chart's line counts the page's gaps with
   those its value series report, merged (`gaps::chart_lacking`): a limit drawn with them (the HTC limit with Tctl,
   the PPT, TDC and EDC limits; UIR-22) is context, not counted, unless the chart holds only limits (CH14); and the
-  line is drawn only where it differs from the page's (at 7 days, 3 of 6 chart lines repeated it). Tests:
+  line is drawn only where it differs from the page's (at 7 days, 3 of 6 chart lines repeated it). The estimated
+  wall power chart's line follows the same rule over the gaps of its estimate, whole columns of 10 s to 2 h, so
+  where a column ends a gap later than the page's samples do (13 min 18 s against 13 min 17 s at 15 min), its line
+  stays. Tests:
   `ui_history_chart` `a_chart_gap_line_counts_its_values_and_shows_only_where_it_differs_in_both_themes`,
+  `ui_power` `the_power_chart_gap_line_shows_only_where_it_differs_from_the_page_in_both_themes`,
   `the_page_gaps_do_not_depend_on_the_charts_shown_in_both_themes`,
   `without_the_collectors_gaps_the_status_line_counts_the_charts_in_both_themes`; `ui_history`
   `the_page_and_every_chart_count_the_same_gaps_in_both_themes`; `gaps::tests`.
