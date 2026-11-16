@@ -481,3 +481,110 @@ fn the_limiter_shares_say_when_they_are_not_available() {
         assert!(!chart_titles(&h).is_empty());
     }
 }
+
+/// The CPU package over the last 100 s of the committed trace: Load at 40 %, the CPU (all cores) saturation score at
+/// 0.62, and PPT at 80 W with its limit at 142 W.
+fn three_units_trace() -> Trace {
+    use perfy_model::metrics::{desc, rows};
+    use perfy_replay::scenario::{ScenarioBuilder, Signal};
+    let end = trace().frames.last().expect("frames").tick;
+    let start =
+        perfy_model::time::Timestamp::from_micros((end.micros() / 1_000_000 - 100) * 1_000_000);
+    let group = perfy_model::frame::GroupId(7);
+    let mut b = ScenarioBuilder::new("ui_three_units", "a load, a score and a power", start, 100)
+        .expect("scenario");
+    b.group(group, 1_000_000).expect("group");
+    for (metric, value) in [
+        ("cpu.busy", 0.4),
+        ("label.score.cpu_all", 0.62),
+        ("cpu.ppt", 80.0),
+        ("cpu.ppt.limit", 142.0),
+    ] {
+        let source = rows(metric).next().expect("catalogued").source;
+        b.series(
+            group,
+            desc(metric, EntityKey::cpu_package(0), source).expect("catalogued"),
+            Signal::constant(value),
+        )
+        .expect("series");
+    }
+    b.build().expect("trace")
+}
+
+/// BC-135, D3: a chart stored by an earlier session with a load in percent, a saturation score and PPT with its limit
+/// (two units until the scores became a unit of their own) draws its first two units and names the series it does not
+/// draw: "A chart takes at most two units: <title> has % and score; not drawn: <PPT> (W), <PPT limit> (W)"; a stored
+/// chart of two units has no such note; in both themes. Before, the PPT lines were left out without a word while their
+/// legend rows stayed.
+#[test]
+fn a_stored_chart_of_three_units_names_the_series_it_does_not_draw_in_both_themes() {
+    use perfy::ui::prefs::PrefsStore;
+    use perfy::ui::source::session::InlineFeed;
+    let key = |metric: &str| {
+        let source = perfy_model::metrics::rows(metric)
+            .next()
+            .expect("catalogued")
+            .source;
+        format!(
+            "\"{metric} {} {source}\"",
+            EntityKey::cpu_package(0).as_str()
+        )
+    };
+    let stored = format!(
+        "[history]\ncharts = 2\nchart_0 = [{}, {}, {}, {}]\nchart_1 = [{}, {}, {}]\n",
+        key("cpu.busy"),
+        key("label.score.cpu_all"),
+        key("cpu.ppt"),
+        key("cpu.ppt.limit"),
+        key("cpu.busy"),
+        key("cpu.ppt"),
+        key("cpu.ppt.limit"),
+    );
+    for look in [DARK, LIGHT] {
+        let dir = TempDir::new("three-units");
+        let path = dir.0.join("Perfy").join("ui.toml");
+        std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+        std::fs::write(&path, &stored).expect("stored charts");
+        let feed = Box::new(InlineFeed::new(TraceSource::new(three_units_trace())));
+        let mut h = harness(app(feed, look, Some(PrefsStore::at(&path)), None));
+        h.run();
+        open(&mut h, "Measurements");
+        tall(&mut h);
+        assert_eq!(chart_titles(&h).len(), 2, "{:?}", chart_titles(&h));
+        let notes: Vec<(String, String)> = h
+            .query_all_by_label_contains(": units")
+            .filter_map(|n| Some((n.accesskit_node().label()?, n.value()?)))
+            .collect();
+        assert_eq!(notes.len(), 1, "one chart has three units: {notes:?}");
+        let (label, note) = &notes[0];
+        let title = label
+            .strip_prefix("Measurements ")
+            .and_then(|l| l.strip_suffix(": units"))
+            .unwrap_or_else(|| panic!("{label}"));
+        let caption = |metric: &str| {
+            h.state()
+                .model
+                .series
+                .values()
+                .find(|s| s.metric() == metric)
+                .map(|s| s.caption())
+                .unwrap_or_else(|| panic!("{metric}"))
+        };
+        assert_eq!(
+            note,
+            &format!(
+                "A chart takes at most two units: {title} has % and score; not drawn: {} (W), {} (W)",
+                caption("cpu.ppt"),
+                caption("cpu.ppt.limit")
+            )
+        );
+        // In the narrowest window the note wraps within the page.
+        h.set_size(egui::vec2(640.0, 8000.0));
+        h.run();
+        let rect = h.get_by_label(label).rect();
+        assert!(
+            rect.width() > 0.0 && rect.right() <= 640.0 + 0.5,
+            "{rect:?}"
+        );
+    }
+}

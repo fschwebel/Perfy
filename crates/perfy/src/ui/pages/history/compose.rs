@@ -277,13 +277,11 @@ fn unit_text(info: &SeriesInfo) -> String {
     }
 }
 
-/// Why `series` cannot be one chart titled `title`: more than [`chart::MAX_UNITS`] units (UIR-D14).
-fn unit_refusal(model: &Model, title: &str, series: &[SeriesId]) -> Option<String> {
-    let infos: Vec<&SeriesInfo> = series
-        .iter()
-        .filter_map(|id| model.series.get(id))
-        .collect();
-    let all = chart::units(&infos);
+/// The units of `infos` past the [`chart::MAX_UNITS`] a chart takes (UIR-D14), in chart order: the units it takes, as
+/// their first series' unit reads ("W and °C"), and the series of the other units ("<caption> (<unit>)", joined by
+/// commas); `None` within the limit.
+fn units_past(infos: &[&SeriesInfo]) -> Option<(String, String)> {
+    let all = chart::units(infos);
     if all.len() <= chart::MAX_UNITS {
         return None;
     }
@@ -293,15 +291,35 @@ fn unit_refusal(model: &Model, title: &str, series: &[SeriesId]) -> Option<Strin
         .iter()
         .filter_map(|k| first_of(*k).map(|i| unit_text(i)))
         .collect();
-    let refused: Vec<String> = infos
+    let past: Vec<String> = infos
         .iter()
         .filter(|i| !taken.contains(&chart::unit_key(i)))
         .map(|i| format!("{} ({})", i.caption(), unit_text(i)))
         .collect();
+    Some((kept.join(" and "), past.join(", ")))
+}
+
+/// Why `series` cannot be one chart titled `title`: more than [`chart::MAX_UNITS`] units (UIR-D14).
+fn unit_refusal(model: &Model, title: &str, series: &[SeriesId]) -> Option<String> {
+    let infos: Vec<&SeriesInfo> = series
+        .iter()
+        .filter_map(|id| model.series.get(id))
+        .collect();
+    let (kept, past) = units_past(&infos)?;
     Some(format!(
-        "A chart takes at most two units: {title} has {}; not added: {}",
-        kept.join(" and "),
-        refused.join(", ")
+        "A chart takes at most two units: {title} has {kept}; not added: {past}"
+    ))
+}
+
+/// The note of chart `title` whose series `infos` have more units than a chart takes: the picker refuses a third unit,
+/// but a chart stored before a unit was split holds one (a load in percent, a saturation score and a power were two
+/// units until the scores became a unit of their own, D3). The chart draws the series of its first two units
+/// (`chart::drawable`); the note names the others in the words of the refusal, so that no line is left out without a
+/// word (BC-135). `None` within the limit.
+pub(super) fn unit_note(title: &str, infos: &[&SeriesInfo]) -> Option<String> {
+    let (kept, past) = units_past(infos)?;
+    Some(format!(
+        "A chart takes at most two units: {title} has {kept}; not drawn: {past}"
     ))
 }
 
@@ -483,13 +501,12 @@ mod tests {
         );
     }
 
-    /// UIR-D14, D3: a third unit refused is named by the unit its marks show; a saturation score, whose marks have no
-    /// unit, is named "score", not "count".
-    #[test]
-    fn a_refused_score_is_named_a_score() {
+    /// A model of `series` (id and metric) of the CPU package, each from the catalogue's first source of its metric and
+    /// labelled by its metric.
+    fn package_model(series: &[(u32, &str)]) -> Model {
         use perfy_model::identity::EntityKey;
         let mut model = Model::default();
-        for (id, metric) in [(1, "cpu.ppt"), (2, "cpu.tctl"), (3, "label.score.cpu_all")] {
+        for &(id, metric) in series {
             let source = perfy_model::metrics::rows(metric)
                 .next()
                 .expect("catalogued")
@@ -504,6 +521,14 @@ mod tests {
             };
             model.series.insert(SeriesId(id), info);
         }
+        model
+    }
+
+    /// UIR-D14, D3: a third unit refused is named by the unit its marks show; a saturation score, whose marks have no
+    /// unit, is named "score", not "count".
+    #[test]
+    fn a_refused_score_is_named_a_score() {
+        let model = package_model(&[(1, "cpu.ppt"), (2, "cpu.tctl"), (3, "label.score.cpu_all")]);
         let why = unit_refusal(&model, "Power", &[SeriesId(1), SeriesId(2), SeriesId(3)])
             .expect("a third unit");
         assert!(
@@ -511,6 +536,33 @@ mod tests {
             "{why}"
         );
         assert!(why.ends_with("(score)"), "{why}");
+    }
+
+    /// BC-135, D3: a chart of three units (a load in percent, a saturation score and PPT with its limit, as stored
+    /// before the scores became a unit of their own) names the series past its first two units, which it does not
+    /// draw, in the words of the picker's refusal; a chart within two units, or without series, has no note.
+    #[test]
+    fn a_chart_of_three_units_names_the_series_it_does_not_draw() {
+        let model = package_model(&[
+            (1, "cpu.busy"),
+            (2, "label.score.cpu_all"),
+            (3, "cpu.ppt"),
+            (4, "cpu.ppt.limit"),
+        ]);
+        let infos = |ids: &[u32]| -> Vec<&SeriesInfo> {
+            ids.iter()
+                .filter_map(|id| model.series.get(&SeriesId(*id)))
+                .collect()
+        };
+        assert_eq!(
+            unit_note("Load", &infos(&[1, 2, 3, 4])).as_deref(),
+            Some(
+                "A chart takes at most two units: Load has % and score; not drawn: CPU package 0: cpu.ppt (W), \
+                 CPU package 0: cpu.ppt.limit (W)"
+            )
+        );
+        assert_eq!(unit_note("Load", &infos(&[1, 3, 4])), None);
+        assert_eq!(unit_note("Load", &infos(&[])), None);
     }
 
     #[test]

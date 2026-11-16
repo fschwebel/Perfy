@@ -482,6 +482,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                         false,
                     );
                 }
+                // BC-135: a chart stored with a third unit draws two and names the series it leaves out.
+                if let Some(note) = compose::unit_note(&title, &infos) {
+                    widgets::named_value(ui, &format!("Measurements {title}: units"), &note, false);
+                }
                 match app.history.answer(chart) {
                     None => {
                         widgets::named_value(

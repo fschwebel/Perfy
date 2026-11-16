@@ -535,7 +535,12 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   saturation scores 0-1) so they share their grid lines, and the right axis reads the marks in the second unit. A
   flat range reaches one unit above its value, a millionth of its magnitude for an absurd value (BC-2962: a Tctl at
   `f32::MAX` in every column made Measurements fail). A saturation score is a unit of its own beside the ratios read
-  in percent (D3), keyed "score". A third unit is refused with a message naming the chart's units.
+  in percent (D3), keyed "score". A third unit is refused with a message naming the chart's units. A chart that holds
+  one anyway (stored before the scores became a unit of their own: a load in percent, a score and PPT were two units)
+  draws the series of its first two units and names the others above its plot, in the words of the refusal: "A chart
+  takes at most two units: Load has % and score; not drawn: CPU package 0: PPT (W), CPU package 0: PPT limit (W)"
+  (node "Measurements <title>: units", BC-135; test `ui_history_views`
+  `a_stored_chart_of_three_units_names_the_series_it_does_not_draw_in_both_themes`).
 - Axis keys (UIR-30, item 275): a chart with two units has a strip one and a half text lines high above its plot,
   with a key over each value axis on its first line (the half line under it keeps the keys apart from the top mark's
   label, centred on the plot's top edge): the unit as its marks write it (the display unit of the format profile:

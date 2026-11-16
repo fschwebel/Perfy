@@ -2107,16 +2107,29 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   "other" bucket, or that the cap is on the characters of a label.
 - **Prevention**: the shown subset and the remainder come from one function (`pages::now::other_count`); a request
   is split at its wire cap per unit the user sees (one query per chart); a cut that cannot be folded says "n of m
-  shown".
+  shown"; a chart that draws only the series of its first two units names the others (`history::compose::unit_note`).
 - **Regression test**: `crates/perfy/tests/ui_now.rs` `rows_beyond_the_top_eight_count_as_other_processes`
   (kittest, default tier); unit tests
   `pages::now::cards::tests::rows_beyond_the_shown_ones_count_as_other_processes`,
   `pages::history` `eight_charts_of_90_series_get_every_series_in_one_query_each`,
   `a_chart_of_70_series_says_64_are_shown` (kittest) and
-  `a_chart_queries_its_first_64_distinct_series_in_chart_order` (default tier).
+  `a_chart_queries_its_first_64_distinct_series_in_chart_order` (default tier);
+  `pages::history::compose::tests::a_chart_of_three_units_names_the_series_it_does_not_draw`, `ui_history_views`
+  `a_stored_chart_of_three_units_names_the_series_it_does_not_draw_in_both_themes` (failed before the fix: no note).
 - **Instances**:
   - UIR-01 2026-10-06: Now's process table (fixed).
   - UIF-18 2026-10-06: History query (fixed: one query per chart, UIR-04; "64 of N series shown").
+  - 2026-11-16 (item 291, review of the track): a Measurements chart of more than two units, stored before the
+    saturation scores became a unit of their own (D3: a load in percent, a score and PPT with its limit, two units
+    until then), drew the series of its first two units only (`chart::drawable`, `chart::chart_axes`); the others kept
+    their legend rows and nothing said why their lines were missing, since the picker's refusal runs only when series
+    are added (fixed: the chart names them, "A chart takes at most two units: ...; not drawn: ...", from the function
+    that words the refusal, `compose::units_past`).
+  - Checked on Measurements: the query's 64 ids ("64 of N series shown"), the 10 charts (refused with a message),
+    the hover tooltip's five highest values (titled "Highest at"; the legend table lists every value). Open: the
+    limiter shares in words (`limiters::lines`) list at most 6 limiters of 0.5 % or more and count neither the others
+    nor the shares under 0.5 %, so that the shares listed can add up to less than 100 % (item 296 rewrites these
+    lines as one status line).
 
 ### BC-136 Result shown against the current inputs instead of the inputs of its request
 
