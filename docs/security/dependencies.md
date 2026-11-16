@@ -333,7 +333,7 @@ sub-milestone end and before each gate.
 | `[graph]` | `targets` | `["x86_64-pc-windows-msvc"]` | same platform filter as cargo-vet |
 | `[graph]` | `all-features` | `true` | feature-gated code (`rmsdk`, `failpoints`) is checked too; builds never use `--all-features` |
 | `[licenses]` | `allow` | `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `MPL-2.0` | permissive only; anything else fails, the GPL, AGPL and LGPL families included |
-| `[licenses]` | `exceptions` | `clipboard-win` 5.4.1 and `error-code` 3.4.0: `BSL-1.0`; `epaint_default_fonts` 0.36.2: `OFL-1.1` and `Ubuntu-font-1.0` (written M5.0.2, exact versions) | crate-scoped (decision DEC-59); the font licence texts go into `THIRD-PARTY-NOTICES` and Settings / About |
+| `[licenses]` | `exceptions` | `clipboard-win` 5.4.3 and `error-code` 3.4.0: `BSL-1.0`; `epaint_default_fonts` 0.36.2: `OFL-1.1` and `Ubuntu-font-1.0` (written M5.0.2, exact versions) | crate-scoped (decision DEC-59); the font licence texts go into `THIRD-PARTY-NOTICES` and Settings / About |
 | `[licenses.private]` | `ignore` | `true` | the first-party members (`publish = false`) are Perfy itself, GPL-3.0-or-later (DEC-155, `LICENSE`); the allow-list above stays a list of third-party licences, so a GPL dependency still fails |
 | `[bans]` | `allow` | exactly the crates of §10 | true allow-list: any other crate fails |
 | `[bans]` | `deny` | networking crates (`reqwest`, `hyper`, `ureq`, `isahc`, `curl`, `native-tls`, `rustls`), `duckdb`, `bincode`, each with its reason (§10.7) | explicit, although the allow-list already excludes them |
@@ -518,6 +518,7 @@ lists the crates of other platforms (348 entries at M5.0.2).
 | 2026-10-03 | M0b.2 | 13 | `windows-sys` 0.61.2 and `windows-link` 0.2.1 (trusted publisher kennykerr, end 2027-09-30); features enabled as code needs them, today `Win32_Foundation` and `Win32_System_LibraryLoader` |
 | 2026-10-04 | M5.0.1 | 13 | `bitflags` 2.11.1 → 2.13.2 (published 2026-09-10; imported audits to 2.11.1 plus own delta audit), required by `egui` 0.36.2 |
 | 2026-10-04 | M4a.0 | 148 | `amd-adlx` 0.1.0 at git `6c16577f11aff8e8f9f349ee4dc725a8a681b51c` (own full audit; cargo vet: 99 fully audited, 1 partially, 48 exempted) |
+| 2026-11-16 | 288 | 148 | `clipboard-win` 5.4.1 → 5.4.3 (published 2026-10-23, past the 14-day cooldown): 5.4.1 was yanked, which `cargo deny`'s advisories check refuses; the exemption (§3.6) moved to 5.4.3 after the delta was read: the HTML fragment read from the clipboard is copied through a bounds-checked slice (5.4.1 checked its size, not its start, before `ptr::copy_nonoverlapping`), a 5 ms sleep between attempts to open the clipboard, documentation; no `unsafe`, build script or dependency added |
 
 ### 10.2 Direct crates: identity
 
@@ -598,7 +599,7 @@ graph test allows it in the agent only).
 - The minimal eframe feature set still forces egui-winit's `clipboard` feature (`arboard`, `clipboard-win`,
   `error-code`) and a non-optional `image`/png stack. `epaint` 0.36.2 always pulls `vello_cpu`, `peniko`, `kurbo`,
   `skrifa`, `read-fonts` and `harfrust`.
-- Licences outside the allow-list: `clipboard-win` 5.4.1 and `error-code` 3.4.0 are BSL-1.0; `epaint_default_fonts`
+- Licences outside the allow-list: `clipboard-win` 5.4.3 and `error-code` 3.4.0 are BSL-1.0; `epaint_default_fonts`
   0.36.2 is `(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0` (crate-scoped exceptions, §4).
 - glow uses `ApiPreference::FallbackEgl`, whose EGL path loads `libEGL.dll` and `atioglxx.dll` by name with
   `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` (§2: admin-only install directory).
@@ -664,7 +665,7 @@ dates from the crates.io API (generic User-Agent), 2026-10-04; all on or before 
 | `byteorder-lite` | 0.1.0 | 2024-04-07 | Unlicense OR MIT | fintelia | - | UI | exemption (safe-to-deploy) |
 | `cfg-if` | 1.0.4 | 2025-10-15 | MIT OR Apache-2.0 | rust-lang-owner | build time | UI | imported (bytecode-alliance, isrg) |
 | `cfg_aliases` | 0.2.2 | 2026-07-16 | MIT | zicklag | build time | UI | imported (embark-studios, mozilla) |
-| `clipboard-win` | 5.4.1 | 2025-07-17 | BSL-1.0 | DoumanAsh | - | UI | exemption (safe-to-deploy) |
+| `clipboard-win` | 5.4.3 | 2026-10-23 | BSL-1.0 | DoumanAsh | - | UI | exemption (safe-to-deploy) |
 | `color` | 0.3.3 | 2026-05-05 | Apache-2.0 OR MIT | tomcur | - | UI | exemption (safe-to-deploy) |
 | `crc32fast` | 1.4.2 | 2024-05-20 | MIT OR Apache-2.0 | srijs | - | UI | imported (google) |
 | `cursor-icon` | 1.2.0 | 2025-05-25 | MIT OR Apache-2.0 OR Zlib | kchibisov | - | UI | exemption (safe-to-deploy) |

@@ -62,9 +62,9 @@ criteria = "safe-to-deploy"
 notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through image. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
 
 [[exemptions.clipboard-win]]
-version = "5.4.1"
+version = "5.4.3"
 criteria = "safe-to-deploy"
-notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through arboard. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through arboard. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Moved from 5.4.1, yanked, to 5.4.3 on 2026-11-16 after reading the delta: a bounds-checked copy of an HTML fragment read from the clipboard (5.4.1 copied it with ptr::copy_nonoverlapping after checking its size only, not its start), a 5 ms sleep between attempts to open the clipboard, documentation; no unsafe, build script or dependency added."
 
 [[exemptions.color]]
 version = "0.3.3"

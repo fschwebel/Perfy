@@ -30,7 +30,7 @@ unused-allowed-license = "allow"
 # Crate-scoped exceptions (DEC-59), UI only: BSL-1.0 for clipboard-win and error-code (clipboard support of
 # egui-winit through arboard), OFL-1.1 and Ubuntu-font-1.0 for epaint_default_fonts (egui's default fonts).
 exceptions = [
-    { crate = "clipboard-win@=5.4.1", allow = ["BSL-1.0"] },
+    { crate = "clipboard-win@=5.4.3", allow = ["BSL-1.0"] },
     { crate = "error-code@=3.4.0", allow = ["BSL-1.0"] },
     { crate = "epaint_default_fonts@=0.36.2", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
 ]
@@ -96,7 +96,7 @@ allow = [
     { crate = "byteorder-lite@=0.1.0", reason = "perfy.exe; exemption (safe-to-deploy)" },
     { crate = "cfg-if@=1.0.4", reason = "perfy.exe, build time; imported (bytecode-alliance, isrg)" },
     { crate = "cfg_aliases@=0.2.2", reason = "perfy.exe, build time; imported (embark-studios, mozilla)" },
-    { crate = "clipboard-win@=5.4.1", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "clipboard-win@=5.4.3", reason = "perfy.exe; exemption (safe-to-deploy)" },
     { crate = "color@=0.3.3", reason = "perfy.exe; exemption (safe-to-deploy)" },
     { crate = "crc32fast@=1.4.2", reason = "perfy.exe; imported (google)" },
     { crate = "cursor-icon@=1.2.0", reason = "perfy.exe; exemption (safe-to-deploy)" },
