@@ -2471,7 +2471,9 @@ fn range_bar(ui: &mut egui::Ui, app: &mut App) {
             state.details = !state.details;
         }
         ui.add_space(6.0);
-        ui.separator();
+        // BC-2994: no separator starts a row of a narrow page.
+        let next = widgets::item_width(ui, "Workload:", 0.0);
+        widgets::separate(ui, next);
         ui.label("Workload:");
         ui.selectable_value(&mut state.workload, None, "(All)");
         for code in WORKLOAD_FILTER {
@@ -2479,7 +2481,8 @@ fn range_bar(ui: &mut egui::Ui, app: &mut App) {
                 ui.selectable_value(&mut state.workload, Some(code), workload_text(Some(code)));
             }
         }
-        ui.separator();
+        let next = widgets::checkbox_width(ui, "Shade by confidence");
+        widgets::separate(ui, next);
         ui.checkbox(&mut state.shade, "Shade by confidence");
     });
     strip_row(ui, &mut app.timeline);
@@ -2826,7 +2829,9 @@ fn legend(ui: &mut egui::Ui, reply: &TimelineReply, c: &Colours, scores: bool) {
                 ),
             );
         }
-        ui.separator();
+        // BC-2994: no separator starts a row of a narrow page.
+        let next = widgets::item_width(ui, "State:", 0.0);
+        widgets::separate(ui, next);
         ui.label(RichText::new("State:").weak());
         for (fill, name, colour) in [
             (Fill::Solid(c.unconstrained), "Not limited", "light grey"),
@@ -2844,7 +2849,8 @@ fn legend(ui: &mut egui::Ui, reply: &TimelineReply, c: &Colours, scores: bool) {
                 "very faint grey",
             );
         }
-        ui.separator();
+        let next = widgets::item_width(ui, "Resource lanes:", 0.0);
+        widgets::separate(ui, next);
         ui.label(RichText::new("Resource lanes:").weak());
         for (fill, name, colour) in [
             (
@@ -2863,7 +2869,8 @@ fn legend(ui: &mut egui::Ui, reply: &TimelineReply, c: &Colours, scores: bool) {
         }
         // Item 283: the score lanes, while drawn.
         if scores {
-            ui.separator();
+            let next = widgets::item_width(ui, "Score\u{a0}lanes:", 0.0);
+            widgets::separate(ui, next);
             ui.label(RichText::new("Score\u{a0}lanes:").weak());
             let family = palette::Family::Gpu.colour(false, c.dark);
             for (fill, name, colour) in [

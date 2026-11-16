@@ -1520,6 +1520,102 @@ fn without_the_collectors_gaps_the_status_line_counts_the_charts_in_both_themes(
     }
 }
 
+/// The items of the range bar after its presets, in their order.
+const RANGE_ITEMS: [&str; 9] = [
+    "Custom",
+    "Whole history",
+    "Earlier",
+    "Later",
+    "Zoom out",
+    "Back",
+    "Now",
+    "Follow live",
+    "Refresh",
+];
+
+/// The range bar of the page shown, row by row: the left edge of each row after the caption's that starts with one of
+/// [`RANGE_ITEMS`] (a row of wrapped presets starts after the caption), and the bar's left edge, the caption's (the
+/// label "Range:", which kittest leaves out unless asked, as it labels the presets' group).
+fn range_rows(h: &Harness<'static, App>) -> (Vec<f32>, f32) {
+    let caption = h
+        .root()
+        .query_all(egui_kittest::kittest::by().label("Range:").include_labels())
+        .map(|n| n.rect())
+        .reduce(|a, b| if a.left() <= b.left() { a } else { b })
+        .expect("the range bar's caption");
+    let last = h
+        .query_all_by_label("Refresh")
+        .map(|n| n.rect())
+        .find(|r| r.left() >= caption.left() - 1.0)
+        .expect("the range bar's Refresh");
+    let in_bar = |r: egui::Rect| {
+        r.left() >= caption.left() - 1.0
+            && r.center().y >= caption.top() - 2.0
+            && r.center().y <= last.bottom()
+    };
+    // (rect, whether it is one of RANGE_ITEMS)
+    let mut items: Vec<(egui::Rect, bool)> = h
+        .query_all_by_role(egui::accesskit::Role::RadioButton)
+        .map(|n| (n.rect(), false))
+        .chain(
+            RANGE_ITEMS
+                .iter()
+                .flat_map(|l| h.query_all_by_label(l))
+                .map(|n| (n.rect(), true)),
+        )
+        .filter(|(r, _)| in_bar(*r))
+        .collect();
+    items.sort_by(|(a, _), (b, _)| a.center().y.total_cmp(&b.center().y));
+    // Rows of items whose centres lie within 4 points of the row's first, the caption's row first.
+    let mut rows: Vec<(f32, Vec<(egui::Rect, bool)>)> = vec![(caption.center().y, Vec::new())];
+    for (r, item) in items {
+        match rows.last_mut() {
+            Some((y, row)) if (r.center().y - *y).abs() <= 4.0 => row.push((r, item)),
+            _ => rows.push((r.center().y, vec![(r, item)])),
+        }
+    }
+    let starts = rows
+        .into_iter()
+        .skip(1)
+        .filter_map(|(_, row)| {
+            row.into_iter()
+                .min_by(|(a, _), (b, _)| a.left().total_cmp(&b.left()))
+                .filter(|(_, item)| *item)
+                .map(|(r, _)| r.left())
+        })
+        .collect();
+    (starts, caption.left())
+}
+
+/// Item 295 (BC-2994): the range bar of Measurements and of Bottlenecks wraps between its groups without a separator
+/// at the start of a row: every row after the first starts at the bar's left edge, at window widths from the
+/// narrowest (640 points) to 1 600 points every 10 points, in both themes. Before, a row started 14 points in, after
+/// a separator, at 660 points ("| Follow live").
+#[test]
+fn no_separator_starts_a_row_of_the_range_bar_at_any_width_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        for page in ["Measurements", "Bottlenecks"] {
+            let mut h = trace_harness(look);
+            open(&mut h, page);
+            h.run();
+            let mut wrapped = 0;
+            for width in (640..=1600).step_by(10) {
+                h.set_size(egui::vec2(width as f32, SIZE[1]));
+                h.run_steps(3);
+                let (starts, left) = range_rows(&h);
+                wrapped += starts.len();
+                for start in starts {
+                    assert!(
+                        (start - left).abs() < 1.0,
+                        "{page} at {width}: a row starts at {start}, the bar at {left}"
+                    );
+                }
+            }
+            assert!(wrapped > 0, "{page}: the bar never wrapped");
+        }
+    }
+}
+
 /// Item 296: "Add series" ends the View row: after its options, on their first row, whether they take one row (a
 /// 2 000-point window) or wrap (1 280 and 640 points), and within the window, in both themes.
 #[test]

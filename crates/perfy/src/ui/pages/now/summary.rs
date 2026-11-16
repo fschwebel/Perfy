@@ -21,7 +21,9 @@ pub(super) fn show(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
     if ui.available_width() >= ONE_STATUS_LINE {
         ui.horizontal_wrapped(|ui| {
             age_and_limiter(ui, model, profile);
-            ui.separator();
+            // BC-2994: no separator starts a row when the line wraps.
+            let next = widgets::item_width(ui, "Session:", 0.0);
+            widgets::separate(ui, next);
             session_line(ui, model, profile);
         });
     } else {
@@ -46,7 +48,8 @@ fn age_and_limiter(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
         });
         r.on_hover_text(whole.as_str());
         if model.has_label_series() {
-            ui.separator();
+            let next = widgets::item_width(ui, "Workload:", 0.0);
+            widgets::separate(ui, next);
             limiter_line(ui, model);
         }
     }
@@ -146,7 +149,8 @@ fn session_line(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
         .enumerate()
         {
             if named || i > 0 {
-                ui.separator();
+                let next = widgets::item_width(ui, name, 0.0);
+                widgets::separate(ui, next);
             }
             ui.label(RichText::new(name).color(ui.visuals().weak_text_color()));
             // BC-331: a value within 2.5 periods, so that one missed sample does not read as an absence.
@@ -172,7 +176,8 @@ fn session_line(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
         if !named {
             for info in model.series_of("proc.count") {
                 if let Some(v) = model.last_value(info.id) {
-                    ui.separator();
+                    let next = widgets::item_width(ui, "Process count", 0.0);
+                    widgets::separate(ui, next);
                     ui.label(RichText::new("Process count").color(ui.visuals().weak_text_color()));
                     let shown = profile.quantity(info.desc.unit, info.metric(), v);
                     widgets::named_value(ui, &info.caption(), &shown, false);

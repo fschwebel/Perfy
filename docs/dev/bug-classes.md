@@ -12907,3 +12907,27 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-16 (item 291): the value axes of the Measurements charts (`axis::y_formatter`, `axis::right_formatter`;
     fixed). Checked, not affected: the time axes of the charts and of Bottlenecks' lanes and the overview's labels
     (times and dates, `axis::time_label`), the CPU heat strip (row names); Now's tile charts write no value marks.
+
+### BC-2994 A separator of a wrapped row that wraps to the start of a row
+
+- **Class**: a `horizontal_wrapped` row puts a separator (`ui.separator()`, a dot, a bar) between groups of items; on
+  a narrow page the row wraps wherever the next item does not fit, so a separator can start a row ("| Follow live")
+  or end one, separating nothing.
+- **Numbering**: recorded as BC-2976 on item 295's track, the number that main gave meanwhile to "A kept value shown
+  after its input changed" (item 256, a38610ee); renumbered when the track was replayed onto main.
+- **Seen in**: 2026-11-16, review of item 295: the range row of Measurements on narrow pages read "| Follow live" at
+  the start of its last row.
+- **Search**: every separator drawn inside a wrapped row (`rg -n -B30 "ui.separator\(\)" crates/perfy/src/ui` within
+  `horizontal_wrapped`): can the row wrap just before or just after it?
+- **Prevention**: `widgets::separate`: a separator is drawn only when the item after it, measured from its text
+  (`widgets::item_width`, `button_width`, `checkbox_width`), fits on the same row, and the row is ended there
+  otherwise, so that the next group starts the next row without one.
+- **Regression test**: `ui_history_chart` `no_separator_starts_a_row_of_the_range_bar_at_any_width_in_both_themes`
+  (Measurements and Bottlenecks, window widths from 640 to 1 600 points; failed at 660 points: a row started 14
+  points in, after a separator).
+- **Instances**:
+  - 2026-11-16 (item 295): the range row of Measurements and Bottlenecks (`widgets::range_bar::show`), the toolbar
+    and the legend row of Bottlenecks (`pages::timeline`), the status lines of Now (`pages::now::summary`) (fixed).
+    Checked, not affected: the top bar (one row that does not wrap), and the separators between blocks of the side
+    bar, About, Advice, Components, Know your PC, Settings, Sensors and the support card (vertical layouts or rows
+    that do not wrap).

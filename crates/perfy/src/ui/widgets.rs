@@ -402,6 +402,39 @@ pub fn spaced_labels(wanted: &[(f32, f32)], (lo, hi): (f32, f32), space: f32) ->
         .collect()
 }
 
+/// The room a separator takes in a row of items, in points: egui 0.36.2's `SeparatorStyle` spacing.
+const SEPARATOR_SPACING: f32 = 6.0;
+
+/// The width of an item showing `text` in the body font (a label, or the text of a button or check box: the look
+/// gives the button text the body's font), with `extra` points of its own, in points ([`separate`]).
+pub fn item_width(ui: &Ui, text: &str, extra: f32) -> f32 {
+    (live::texts_width(ui, [text]) + extra).ceil()
+}
+
+/// The width of a button showing `text`: its text and its padding on both sides ([`separate`]).
+pub fn button_width(ui: &Ui, text: &str) -> f32 {
+    item_width(ui, text, 2.0 * ui.spacing().button_padding.x)
+}
+
+/// The width of a check box showing `text`: its box, the gap after it and its text ([`separate`]).
+pub fn checkbox_width(ui: &Ui, text: &str) -> f32 {
+    let spacing = ui.spacing();
+    item_width(ui, text, spacing.icon_width + spacing.icon_spacing)
+}
+
+/// In a wrapped row (`horizontal_wrapped`), a separator before the next item, `next` points wide, when both fit in
+/// what is left of the row; else the row ends there, so that the next item starts the next row without a separator
+/// before it (item 295, BC-2994: "| Follow live" started the last row of the range bar on narrow pages). A separator
+/// thus never starts a row; it ends one only when the next item is wider than measured.
+pub fn separate(ui: &mut Ui, next: f32) {
+    let spacing = ui.spacing().item_spacing.x;
+    if ui.available_size_before_wrap().x >= SEPARATOR_SPACING + spacing + next {
+        ui.separator();
+    } else {
+        ui.end_row();
+    }
+}
+
 /// A grid cell `width` points wide whose texts wrap within it (LD-01, BC-305): a long text makes its row taller,
 /// never its column wider. Its content starts at the top of the row.
 pub fn wrapped_cell<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {

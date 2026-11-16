@@ -8,10 +8,13 @@
 //!   "Back" returns to the previous range, "Now" keeps the length and ends the range now (key End).
 //! - "Follow live" keeps a range that ends now moving with the clock; "Refresh" (F5) asks again.
 //!
+//! The row wraps on narrow pages between its groups without a separator at the start of a row
+//! (`widgets::separate`, item 295, BC-2994).
+//!
 //! The page owns its range and draws the overview; this module draws the bar, reads its keys and says what was asked
 //! ([`Action`]). [`stepped`] is the arithmetic of the steps.
 
-use crate::ui::widgets::option_row::option_row;
+use crate::ui::widgets::{self, option_row::option_row};
 use eframe::egui;
 use perfy_model::time::Timestamp;
 
@@ -155,7 +158,9 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar<'_>, keys: bool) -> Vec<Action> {
         {
             out.push(Action::ToggleOverview);
         }
-        ui.separator();
+        // Item 295 (BC-2994): no separator starts a row of a narrow page.
+        let next = widgets::button_width(ui, "Earlier");
+        widgets::separate(ui, next);
         let steps = [
             (
                 Step::Earlier,
@@ -194,7 +199,8 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar<'_>, keys: bool) -> Vec<Action> {
         {
             out.push(Action::Step(Step::Now));
         }
-        ui.separator();
+        let next = widgets::checkbox_width(ui, "Follow live");
+        widgets::separate(ui, next);
         let mut follow = bar.follow;
         if ui.checkbox(&mut follow, "Follow live").changed() {
             out.push(Action::Follow(follow));
