@@ -424,12 +424,23 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
 /// handheld's PPT limit is several watts).
 pub const MIN_LIMIT: f32 = 1.0;
 
-/// The limits judged, with their names and units (ASCII: the wire's status detail is printable ASCII).
-const LIMITS: [(RmField, &str, &str); 4] = [
-    (RmField::PptLimit, "PPT limit", "W"),
-    (RmField::TdcLimit, "TDC limit", "A"),
-    (RmField::EdcLimit, "EDC limit", "A"),
-    (RmField::HtcLimit, "HTC limit", "C"),
+/// The highest power limit a record keeps, W (item 292 review L3): no desktop or laptop CPU package draws 3 000 W,
+/// more than a desktop power supply delivers. The bound of the store's power range (`P_POWER`, DEC-125).
+pub const MAX_LIMIT_W: f32 = 3_000.0;
+/// The highest current limit a record keeps, A: 3 000 A is 3 000 W at a core voltage of 1 V. The bound of the
+/// store's current range (`P_CURRENT`).
+pub const MAX_LIMIT_A: f32 = 3_000.0;
+/// The highest temperature limit a record keeps, °C: silicon shuts down far below 200 °C (a CPU throttles at its
+/// highest junction temperature, about 100 °C). The bound of the store's temperature range (`P_TEMP`).
+pub const MAX_LIMIT_C: f32 = 200.0;
+
+/// The limits judged, with their names and units (ASCII: the wire's status detail is printable ASCII) and the
+/// highest value a record keeps.
+const LIMITS: [(RmField, &str, &str, f32); 4] = [
+    (RmField::PptLimit, "PPT limit", "W", MAX_LIMIT_W),
+    (RmField::TdcLimit, "TDC limit", "A", MAX_LIMIT_A),
+    (RmField::EdcLimit, "EDC limit", "A", MAX_LIMIT_A),
+    (RmField::HtcLimit, "HTC limit", "C", MAX_LIMIT_C),
 ];
 
 /// The readings of a record: what the SDK measures, neither a limit nor a clock setting.
@@ -474,12 +485,19 @@ impl Refusal {
     }
 }
 
-/// Judges a record (#152, BC-2909): the limits it reports (absent ones are not judged) below [`MIN_LIMIT`]. A PPT
-/// limit below it, or two or more such limits, make the record values that are not readings:
-/// [`Refusal::Implausible`] with the first one named, a failed read (seen 2026-11-06 after AMD Software's own SDK
-/// client had run: success with a PPT limit of 0.2 W, TDC and HTC limits of 0 and every value 0). A single other
-/// limit below it is dropped and the record kept (review M1: a CPU might report a limit it does not have as 0 rather
-/// than -1, and must keep its other readings).
+/// Judges a record (#152, BC-2909). First the limits it reports (absent ones are not judged) above the ceiling of
+/// their unit ([`MAX_LIMIT_W`], [`MAX_LIMIT_A`], [`MAX_LIMIT_C`]): each is dropped, and the record judged without it
+/// (item 292 review L3: the SDK failure of item 292 stored a TDC limit of 3 910.9 A, an EDC limit of 9.8e8 A and a
+/// PPT limit of 7.8e8 W). A high limit is never a reason to refuse the record, as a low one is: a limit set to
+/// "unlimited" reads high too (users report PBO limits set to "Motherboard" reading 1 000 W), and the same setting
+/// raises the PPT, TDC and EDC limits together, so neither a high PPT limit nor several high limits mark a record
+/// that is not readings, and refusing would turn such a setting into failed reads and helper restarts.
+///
+/// Then the limits below [`MIN_LIMIT`]. A PPT limit below it, or two or more such limits, make the record values
+/// that are not readings: [`Refusal::Implausible`] with the first one named, a failed read (seen 2026-11-06 after AMD
+/// Software's own SDK client had run: success with a PPT limit of 0.2 W, TDC and HTC limits of 0 and every value 0).
+/// A single other limit below it is dropped and the record kept (review M1: a CPU might report a limit it does not
+/// have as 0 rather than -1, and must keep its other readings).
 ///
 /// Then its zeros (item 292, D4, BC-08): the shim zeroes the SDK's `CPUParameters` before each call, so a field the
 /// SDK did not fill reads exactly 0, and no reading or clock setting of a running CPU is exactly 0 (a Tctl of
@@ -490,9 +508,19 @@ impl Refusal {
 /// each reading and clock setting of exactly 0 is dropped and the rest kept; any other value, a sub-zero Tctl
 /// included, is kept as read (DEC-125).
 pub fn judge(mut sample: RmSample) -> Result<RmSample, Refusal> {
+    for (field, _, _, max) in LIMITS {
+        if let Some(slot) = RmField::ALL
+            .iter()
+            .position(|f| *f == field)
+            .and_then(|at| sample.values.get_mut(at))
+            && slot.is_some_and(|v| v > max)
+        {
+            *slot = None;
+        }
+    }
     let bad: Vec<(usize, &str, &str, f32)> = LIMITS
         .iter()
-        .filter_map(|(field, name, unit)| {
+        .filter_map(|(field, name, unit, _)| {
             let at = RmField::ALL.iter().position(|f| f == field)?;
             sample
                 .get(*field)
@@ -1536,6 +1564,85 @@ mod tests {
             raw[at(*field)] = *value;
         }
         RmSample::from_raw(16, &raw)
+    }
+
+    /// Item 292 review L3: a limit above the ceiling of its unit is no limit of a desktop or laptop CPU: it is
+    /// dropped and the readings beside it are kept. The limits the SDK failure of item 292 stored (a TDC limit of
+    /// 3 910.9 A, an EDC limit of 9.8e8 A, a PPT limit of 7.8e8 W), and an HTC limit of 250 °C, each beside readings
+    /// that are not 0, alone and all together. Before the fix the judge kept each of them.
+    #[test]
+    fn a_limit_above_the_ceiling_of_its_unit_is_dropped_and_the_readings_kept() {
+        let observed = [
+            (RmField::TdcLimit, 3_910.9),
+            (RmField::EdcLimit, 983_112_450.0),
+            (RmField::PptLimit, 7.8e8),
+            (RmField::HtcLimit, 250.0),
+        ];
+        let readings = [(RmField::Temperature, 47.875), (RmField::PptValue, 45.5)];
+        let records = observed
+            .iter()
+            .map(|limit| vec![*limit])
+            .chain([observed.to_vec()]);
+        for limits in records {
+            let judged = judge(record_of(
+                &[readings.as_slice(), limits.as_slice()].concat(),
+            ))
+            .expect("kept");
+            for (field, _) in &limits {
+                assert_eq!(judged.get(*field), None, "{field:?} in {limits:?}");
+            }
+            for (field, value) in readings {
+                assert_eq!(
+                    judged.get(field).map(f64::from),
+                    Some(value),
+                    "{field:?} beside {limits:?}"
+                );
+            }
+        }
+    }
+
+    /// Item 292 review L3: every limit up to the ceiling of its unit is kept: a limit at its ceiling, the PBO limits
+    /// set to "Motherboard" that users report (PPT 1 000 W, TDC and EDC 540 A), and a desktop CPU's own limits.
+    #[test]
+    fn limits_up_to_the_ceiling_of_their_unit_are_kept() {
+        for (field, value) in [
+            (RmField::PptLimit, f64::from(MAX_LIMIT_W)),
+            (RmField::TdcLimit, f64::from(MAX_LIMIT_A)),
+            (RmField::EdcLimit, f64::from(MAX_LIMIT_A)),
+            (RmField::HtcLimit, f64::from(MAX_LIMIT_C)),
+            (RmField::PptLimit, 1_000.0),
+            (RmField::TdcLimit, 540.0),
+            (RmField::EdcLimit, 540.0),
+            (RmField::PptLimit, 200.0),
+            (RmField::TdcLimit, 160.0),
+            (RmField::EdcLimit, 225.0),
+            (RmField::HtcLimit, 95.0),
+        ] {
+            let judged =
+                judge(record_of(&[(RmField::Temperature, 47.875), (field, value)])).expect("kept");
+            assert_eq!(judged.get(field).map(f64::from), Some(value), "{field:?}");
+        }
+    }
+
+    /// Item 292 review L3: the ceiling of each limit is the bound the store applies to the readings of its unit
+    /// (DEC-125): the PPT limit's is that of the PPT, the TDC and EDC limits' that of their currents, the HTC
+    /// limit's that of Tctl.
+    #[test]
+    fn the_ceiling_of_each_limit_is_the_stores_bound_for_its_reading() {
+        for (limit, reading) in [
+            (RmField::PptLimit, "cpu.ppt"),
+            (RmField::TdcLimit, "cpu.tdc"),
+            (RmField::EdcLimit, "cpu.edc"),
+            (RmField::HtcLimit, "cpu.tctl"),
+        ] {
+            let ceiling = LIMITS
+                .iter()
+                .find(|(field, ..)| *field == limit)
+                .map(|(.., max)| f64::from(*max));
+            let bound = perfy_model::metrics::plausible_range(reading).map(|range| range.max);
+            assert!(ceiling.is_some(), "{limit:?} is judged");
+            assert_eq!(ceiling, bound, "{limit:?} against {reading}");
+        }
     }
 
     /// The readings of a record, as the tests name them: Tctl, PPT, TDC, EDC, the core and SoC voltages, the peak

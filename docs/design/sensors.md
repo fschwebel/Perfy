@@ -214,7 +214,13 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   client had run, `GetCPUParameters` returned success with a PPT limit of 0.2 W and every value 0; DEC-125's
   per-value ranges hold 0, so those values were stored as readings). It counts as one of the helper's failed reads
   (`MAX_READ_FAILURES`, then the supervisor's restarts and `CrashLoop`), its detail naming the limit
-  (`rmsdk_helper::judge`). The shim zeroes `CPUParameters` before each call, so a field the SDK does not fill reads
+  (`rmsdk_helper::judge`). A limit above the ceiling of its unit, 3 000 W, 3 000 A or 200 °C (the bounds of the
+  store's ranges for power, current and temperature readings, DEC-125), is dropped before that judgement and the rest
+  of the record kept (item 292 review L3: the SDK failure of item 292 stored a TDC limit of 3 910.9 A, an EDC limit of
+  9.8e8 A and a PPT limit of 7.8e8 W). A high limit never refuses the record: a limit set to "unlimited" reads high
+  too (users report PBO limits set to "Motherboard" reading 1 000 W *(unverified here)*), and the same setting
+  raises several limits together. The shim
+  zeroes `CPUParameters` before each call, so a field the SDK does not fill reads
   exactly 0, and no reading or clock setting of a running CPU is exactly 0 (a Tctl of 0.000 °C needs sub-zero
   cooling). A record whose every reading present is 0 is not readings ("every reading 0"), whatever its limits
   and its clock settings: the readings are the fields that are neither limits nor the clock settings `fFCLKP0Freq`

@@ -10251,12 +10251,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: judge the record where it is read, on facts no hardware breaks (a PPT limit of at least 1 W; no
   reading or clock setting of a running CPU is exactly 0), and turn a failed record into a failed read with its
   reason; a fact one CPU might lack (one other limit at 0) drops that value only, as does a reading of exactly 0
-  beside readings that are not 0 (a Tctl of 0.000 °C needs sub-zero cooling).
+  beside readings that are not 0 (a Tctl of 0.000 °C needs sub-zero cooling). Judge a value from both sides: a
+  limit above any CPU's (the store's bound for its unit) drops that value only, since a setting can raise a limit
+  that high too.
 - **Regression test**: `rmsdk_helper` tests `a_record_with_impossible_limits_is_a_failed_read_not_a_sample`,
   `a_record_is_refused_on_a_low_ppt_limit_or_two_low_limits`, `a_record_whose_every_reading_is_0_is_refused`,
   `each_reading_of_exactly_0_is_dropped_and_any_other_kept`, `the_helper_sends_no_reading_of_0` (item 292; the
   three fail on the judge before the fix, and on one that drops only a Tctl of 0 and counts the clock settings as
-  readings).
+  readings); `a_limit_above_the_ceiling_of_its_unit_is_dropped_and_the_readings_kept` (item 292 review L3, fails
+  before the fix), `limits_up_to_the_ceiling_of_their_unit_are_kept`,
+  `the_ceiling_of_each_limit_is_the_stores_bound_for_its_reading`.
 - **Instances**:
   - 2026-11-06: the Ryzen Master SDK record (`rmsdk_helper::judge`, fixed).
   - 2026-11-16 (item 292, D4): records stored 2026-11-08 to 2026-11-10 in runs of up to 21 minutes: Tctl 0 °C,
@@ -10277,6 +10281,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     CCDs, DIMMs (SPD5118), the Kraken coolant, ADLX and D3DKMT GPU temperatures, NVMe and SATA drives; the 12
     unnamed NCT6687D-R inputs (`board.temp`, temp4 to temp15) read 0 throughout: unconnected inputs, BC-286, which
     Now and Components hide (`Model::is_unconnected`).
+  - 2026-11-16 (item 292, security review L3): the limits were judged from below only (`MIN_LIMIT`; the store's
+    `P_LIMIT` reaches 1e9), so the same SDK failure stored a TDC limit of 3 910.9 A, an EDC limit of 9.8e8 A and a
+    PPT limit of 7.8e8 W. Fixed in `rmsdk_helper::judge`: a limit above the store's bound for its unit (3 000 W,
+    3 000 A, 200 °C) is dropped. Checked, not instances: the Intel PL1 and PL2 limits and the PL1 time window are
+    decoded from fields of fixed width (`board::msr::pkg_power_limit`), which `P_LIMIT` covers.
 
 ### BC-2912 A layout whose shape depends on what an earlier pass measured
 
