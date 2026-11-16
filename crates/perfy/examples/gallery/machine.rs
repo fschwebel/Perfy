@@ -4,12 +4,13 @@
 //! `ScenarioBuilder`. Device names are generic placeholders and every serial number is a run of zeros.
 //!
 //! - [`live_hour`]: one hour at 1 s while a game runs, with the M5.10 vendor-source fixture overlaid
-//!   (`perfy::ui::fixture`) and the placeholder game in the foreground.
+//!   (`perfy::ui::fixture`) from a game started a minute before the hour, and the placeholder game in the foreground.
 //! - [`week`]: seven days at one sample per minute with a day and night pattern, night gaps (sleep) and one
-//!   service stop, for the 7-day History range.
+//!   service stop, for the 7-day History range; a frame rate only during the evening games, as the collector writes
+//!   none without a game.
 
 use perfy_model::frame::GroupId;
-use perfy_model::identity::{EntityKey, SeriesDesc};
+use perfy_model::identity::{EntityKey, SeriesDesc, SeriesId};
 use perfy_model::metrics;
 use perfy_model::process::{
     Activity, GpuUse, OtherBucket, ProcessRow, ProcessSection, ProcessTick,
@@ -24,6 +25,9 @@ use std::sync::Arc;
 pub const END_S: i64 = 1_791_115_200;
 /// Length of the live trace.
 pub const LIVE_S: u32 = 3600;
+/// How long before the live hour the game started (`fixture::overlay_running`): past its loading seconds and the
+/// fixture's warm-up ramps.
+const GAME_LEAD_S: u32 = 60;
 /// The 1 s group of the base series.
 const FAST: GroupId = GroupId(1);
 /// The 1 min group of the week.
@@ -410,7 +414,8 @@ fn processes(tick: Timestamp) -> ProcessSection {
     }
 }
 
-/// One hour at 1 s while the placeholder game runs, with the vendor-source fixture overlaid.
+/// One hour at 1 s while the placeholder game runs, with the vendor-source fixture overlaid from a game started
+/// [`GAME_LEAD_S`] seconds before the hour.
 pub fn live_hour() -> Trace {
     live_hour_with(false)
 }
@@ -460,11 +465,21 @@ fn live_hour_with(relabel: bool) -> Trace {
         .filter(|f| f.group == FAST && f.tick.micros().rem_euclid(5_000_000) == 0)
         .map(|f| processes(f.tick))
         .collect();
-    let merged = perfy::ui::fixture::overlay(base).unwrap_or_else(|e| panic!("overlay: {e:?}"));
+    // The game loaded a minute before the hour: its loading seconds (0 fps) and warm-up ramps are not in the images
+    // (item 296).
+    let merged = perfy::ui::fixture::overlay_running(base, GAME_LEAD_S)
+        .unwrap_or_else(|e| panic!("overlay: {e:?}"));
     perfy::ui::fixture::with_foreground(merged, Timestamp::from_micros(0))
 }
 
-/// Seven days at one sample per minute ending at [`END_S`], with gaps (as a store has them) and their causes.
+/// Whether `t` falls in the week's evening game, 19:00 to 23:00 UTC ([`Pattern::Day`]).
+pub fn in_evening_game(t: Timestamp) -> bool {
+    let hour = t.micros().div_euclid(1_000_000).rem_euclid(86_400) / 3600;
+    (19..23).contains(&hour)
+}
+
+/// Seven days at one sample per minute ending at [`END_S`], with gaps (as a store has them) and their causes; the
+/// frame rate only during the evening games.
 pub fn week() -> (Trace, Vec<Gap>) {
     const NAMES: [&str; 8] = [
         "ui_gallery_week_0",
@@ -513,6 +528,20 @@ pub fn week() -> (Trace, Vec<Gap>) {
         let s = f.tick.micros().div_euclid(1_000_000);
         s >= from && s < END_S && !gaps.iter().any(|(a, b, _)| s >= *a && s < *b)
     });
+    // A frame rate only while the evening game runs: without a target the collector writes no frame data, never
+    // 0 fps (`perfy_collect::frametiming::provider`; item 296, BC-139).
+    let fps: Vec<SeriesId> = trace
+        .header
+        .series
+        .iter()
+        .filter(|s| s.desc.key.metric.as_str() == "frame.fps")
+        .map(|s| s.id)
+        .collect();
+    for f in &mut trace.frames {
+        if !in_evening_game(f.tick) {
+            f.samples.retain(|(id, _)| !fps.contains(id));
+        }
+    }
     let gaps = gaps
         .into_iter()
         .filter(|(a, _, _)| *a >= from && *a < END_S)

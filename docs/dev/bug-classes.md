@@ -2255,11 +2255,21 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: the fixture uses the product's rule, ported with its constants and a unit test on the documented
   thresholds (`trace::tier_for_span`); bounded synthetic signals are clamped.
 - **Regression test**: `perfy` `ui::source::trace::tests::the_tier_follows_the_store_rule`,
-  `rollup_columns_carry_the_bucket_mean_as_first_and_last`, `ui::fixture::tests::the_frame_rate_is_never_negative`;
-  kittest `ui_shell` `the_gallery_inventory_uses_the_collectors_keys`.
+  `rollup_columns_carry_the_bucket_mean_as_first_and_last`, `ui::fixture::tests::the_frame_rate_is_never_negative`,
+  `ui::fixture::tests::the_running_overlay_starts_with_the_game_loaded`; kittest `ui_shell`
+  `the_gallery_inventory_uses_the_collectors_keys`; the gallery example's
+  `the_live_hour_holds_the_running_games_frame_rate_from_its_first_second` and
+  `the_week_has_a_frame_rate_only_during_its_evening_games`.
 - **Instances**:
   - UIR-20 2026-10-06: `TraceSource` tier, gallery BIOS version and gallery frame rate (fixed).
   - M5.102 2026-10-06: `after_load(60.0).jitter(0.2)` in `crates/perfy/src/ui/fixture.rs` clamped to 0-1 000 fps.
+  - 2026-11-16 (item 296): the gallery's hour, described as a game running through it, started with the vendor
+    fixture's loading seconds (0 fps for 5 s) and warm-up ramps, so that the 1-hour Frame rate chart fell to 0 fps
+    at its left edge (Min 0.0 fps) and the GPU temperatures rose from it (fixed: `fixture::overlay_running` starts
+    the scenario a minute before the hour; `live_hour_relabel` shares it). The gallery's week wrote 0 fps for the 20
+    hours of each day without its evening game, while the collector writes no frame data without a game (fixed: a
+    frame rate from 19:00 to 23:00 only, `machine::in_evening_game`). Checked: the laptop's discharge is what its
+    scene describes.
   - UIR-36 2026-10-06: the gallery inventory used keys the collector never writes (fixed: `perfy_collect::inventory`
     keys). Open: `pages/sensors.rs` still labels `cpu.N.{cores,threads}`, `memory.N.capacity`, `gpu.N.driver`
     and `os.*`, which no producer writes.

@@ -639,6 +639,29 @@ pub fn overlay(base: Trace) -> Result<Trace, ScenarioError> {
     merged(base, extra)
 }
 
+/// [`overlay`] with the game already running when `base` starts: the scenario starts `lead` seconds earlier (a whole
+/// multiple of 10 s, so that every fixture group keeps its grid), so that its loading seconds (0 fps for 5 s, the
+/// classifier's first label), its warm-up ramps (40 s) and their jitter's start fall before `base`, and only its
+/// frames within `base`'s span are kept. The review gallery's hour shows a game that runs through it (item 296: its
+/// 1-hour Frame rate chart read 0 fps at its left edge); the UI tests keep [`overlay`], whose span starts with the
+/// loading.
+pub fn overlay_running(base: Trace, lead: u32) -> Result<Trace, ScenarioError> {
+    if !lead.is_multiple_of(10) {
+        return Err(invalid("the lead is not a whole multiple of 10 s"));
+    }
+    let (start, seconds) = span(&base)?;
+    let gpu = adlx_gpu(&base)?;
+    let early = start
+        .checked_add_micros(-(i64::from(lead) * SECOND))
+        .ok_or_else(|| invalid("the lead starts before the earliest time"))?;
+    let longer = seconds
+        .checked_add(lead)
+        .ok_or_else(|| invalid("the lead makes the scenario too long"))?;
+    let mut extra = scenario(early, longer, &gpu)?.build()?;
+    extra.frames.retain(|f| f.tick >= start);
+    merged(base, extra)
+}
+
 /// Group of the laptop's battery and power-mode series (LAP-04, LAP-03: the collector reads them every second).
 pub const BATTERY: GroupId = GroupId(44);
 
@@ -928,6 +951,52 @@ mod tests {
         assert_eq!(merged.processes.len(), base.processes.len());
         assert!(merged.processes.iter().all(|p| p.data.foreground.is_some()));
         merged.to_bytes().expect("the merged trace encodes");
+    }
+
+    /// The frame rates of `trace`, in time order.
+    fn frame_rates(trace: &Trace) -> Vec<f64> {
+        let fps: BTreeSet<SeriesId> = trace
+            .header
+            .series
+            .iter()
+            .filter(|s| s.desc.key.metric.as_str() == "frame.fps")
+            .map(|s| s.id)
+            .collect();
+        trace
+            .frames
+            .iter()
+            .flat_map(|f| &f.samples)
+            .filter(|(id, _)| fps.contains(id))
+            .filter_map(|(_, s)| s.value)
+            .collect()
+    }
+
+    /// Item 296 (BC-139): with a lead, the overlay holds the running game from the first second of the base: the
+    /// series of [`overlay`], no frame outside the base's span, and no frame rate of the loading seconds. The plain
+    /// overlay starts with them (0 fps), which the gallery's 1-hour Frame rate chart showed at its left edge.
+    #[test]
+    fn the_running_overlay_starts_with_the_game_loaded() {
+        let base = Trace::read(E2E).expect("the committed trace reads");
+        let plain = overlay(base.clone()).expect("overlay");
+        let running = overlay_running(base.clone(), 60).expect("running overlay");
+        assert_eq!(running.header.series, plain.header.series);
+        let (first, last) = (
+            base.frames[0].tick,
+            base.frames.last().expect("frames").tick,
+        );
+        assert!(
+            running
+                .frames
+                .iter()
+                .all(|f| f.tick >= first && f.tick <= last)
+        );
+        let lowest = |t: &Trace| frame_rates(t).into_iter().fold(f64::INFINITY, f64::min);
+        assert!(lowest(&plain) < 1.0, "the plain overlay starts loading");
+        let rates = frame_rates(&running);
+        assert_eq!(rates.len(), frame_rates(&plain).len());
+        assert!(lowest(&running) > 55.0, "lowest {}", lowest(&running));
+        running.to_bytes().expect("the running overlay encodes");
+        assert!(overlay_running(base, 5).is_err(), "off the 10 s grid");
     }
 
     /// UIF-63 (BC-139): the jitter on the 0 fps of the loading seconds gave -0.1 fps; a frame rate is never

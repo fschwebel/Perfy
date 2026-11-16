@@ -2069,7 +2069,10 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   pawnio, adlx, adl, kraken, agent, presentmon and the classifier's state), built with `ScenarioBuilder` from the
   metric catalogue, never from a recording; `overlay` adds them over the span of a recorded trace (new groups and
   series ids) and `with_foreground` adds a placeholder `game.exe` foreground row. The UI tests use the committed
-  E2E trace with this overlay, and so does the screenshot example, so the README images show the new sources.
+  E2E trace with this overlay, so that its span starts with the game's loading (5 s at 0 fps, then warm-up ramps
+  over 40 s). The screenshot example overlays its hour with `overlay_running`, whose scenario starts a minute
+  before the hour, so that the README and review images show a game running through it (item 296: the 1-hour Frame
+  rate chart read a minimum of 0 fps at its left edge).
 - **Now with the vendor sources** (M5.11, `pages::now`): cards CPU (Tctl from rmsdk and pawnio, CCD
   temperatures, PPT, TDC and EDC as value / limit and % of the limit, HTC limit, voltages), Memory (DIMM
   temperatures), GPU (ADLX edge, hotspot and memory temperatures, board power, clocks, fan, VRAM in MiB or GiB, ADL

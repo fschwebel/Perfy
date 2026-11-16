@@ -2682,6 +2682,60 @@ mod tests {
         }
     }
 
+    /// Item 296 (BC-139): the live hour shows a game that runs through it: its frame rate is the running game's from
+    /// the hour's first second. Before, the vendor fixture's scenario started with the hour, and its 5 loading seconds
+    /// at 0 fps drew the 1-hour Frame rate chart down to 0 at its left edge (Min 0.0 fps).
+    #[test]
+    fn the_live_hour_holds_the_running_games_frame_rate_from_its_first_second() {
+        let trace = machine::live_hour();
+        let fps = trace
+            .header
+            .series
+            .iter()
+            .find(|s| s.desc.key.metric.as_str() == "frame.fps")
+            .expect("a frame rate")
+            .id;
+        let rates: Vec<(Timestamp, f64)> = trace
+            .frames
+            .iter()
+            .flat_map(|f| f.samples.iter().map(move |(id, s)| (f.tick, *id, s.value)))
+            .filter(|(_, id, _)| *id == fps)
+            .filter_map(|(t, _, v)| Some((t, v?)))
+            .collect();
+        let start = Timestamp::from_secs(machine::END_S - i64::from(machine::LIVE_S));
+        assert_eq!(rates.first().map(|(t, _)| *t), Some(start));
+        let low = rates.iter().map(|(_, v)| *v).fold(f64::INFINITY, f64::min);
+        assert!(low > 55.0, "lowest frame rate {low}");
+    }
+
+    /// Item 296 (BC-139): the week has a frame rate only while its evening game runs, as the collector writes no frame
+    /// data without a game (`perfy_collect::frametiming::provider`). Before, it read 0 fps for the other 20 hours of
+    /// every day.
+    #[test]
+    fn the_week_has_a_frame_rate_only_during_its_evening_games() {
+        let (trace, _) = machine::week();
+        let fps = trace
+            .header
+            .series
+            .iter()
+            .find(|s| s.desc.key.metric.as_str() == "frame.fps")
+            .expect("a frame rate")
+            .id;
+        let rates: Vec<(Timestamp, f64)> = trace
+            .frames
+            .iter()
+            .flat_map(|f| f.samples.iter().map(move |(id, s)| (f.tick, *id, s.value)))
+            .filter(|(_, id, _)| *id == fps)
+            .filter_map(|(t, _, v)| Some((t, v?)))
+            .collect();
+        assert!(rates.len() >= 6 * 4 * 60, "{} samples", rates.len());
+        let outside: Vec<&(Timestamp, f64)> = rates
+            .iter()
+            .filter(|(t, v)| !machine::in_evening_game(*t) || *v < 50.0)
+            .collect();
+        assert!(outside.is_empty(), "{:?}", outside.first());
+    }
+
     /// #205: the README shows the memory profile among the free fixes, not the PATH hygiene item, and Measurements
     /// over one hour on the memory view.
     #[test]
