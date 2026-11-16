@@ -12849,17 +12849,31 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Seen in**: 2026-11-16, review of item 296: a chart whose series start after the range's start (the first minutes
   of the saturation scores) shaded that span, from the intervals of `gaps::chart_gaps` (each series' reported gaps
   and the span before its first sample), while its line, from `gaps::chart_lacking`, counted the reported gaps only:
-  the line equalled the status line's "No gaps in range" and was left out.
+  the line equalled the status line's "No gaps in range" and was left out. And the page's gaps, "the collector's
+  own", were those of the processors' Load alone: a hole of the Load while every other series sampled was the status
+  line's "no data", and the CPU load chart's line, which counts the page's gaps, equalled it and was left out.
 - **Search**: every place that counts or names gaps and every place that shades them in `crates/perfy/src/ui`
   (`rg -n "chart_lacking|chart_gaps|page_lacking|collector_lacking|gap_summary|paint_all" crates/perfy/src/ui`);
-  for each count: is its set the one shaded for the same chart, and the time the chart or page has no data?
+  for each count: is its set the one shaded for the same chart, and the time the chart or page has no data, not one
+  source's?
 - **Prevention**: `gaps::chart_lacking` counts the span before the first sample of the chart's value series where it
-  is more than one column longer than the page's at the answer's start (`gaps::leading`), as no data, a gap of the
-  page inside it kept apart with its cause (`gaps::with_uncovered`).
-- **Regression test**: `perfy` `gaps::tests::a_chart_counts_the_span_before_its_first_sample`; `ui_history_chart`
-  `a_chart_counts_the_span_before_its_first_sample_in_both_themes` (failed: no line on the Frame rate chart).
+  is longer than the page's at the answer's start by more than a column and 5 s, the collector's providers' start
+  skew (`gaps::leading`), as no data, a gap of the page inside it kept apart with its cause (`gaps::with_uncovered`),
+  and leaves out a gap of the page in which its value series have a sample more than a column and 5 s from its ends
+  (`gaps::holds_data`). The page's gaps come from the collector's witnesses, the Load, the memory in use and its own
+  working set, three providers (`navigator::page_series`): where all of them lack data, or a gap of a cause of the
+  collector's (`gaps::collector_lacking`).
+- **Regression test**: `perfy` `gaps::tests::a_chart_counts_the_span_before_its_first_sample`,
+  `one_witness_hole_is_no_gap_of_the_collector`, `a_chart_counts_no_page_gap_its_series_sample_in`;
+  `ui_history_chart` `a_chart_counts_the_span_before_its_first_sample_in_both_themes` (failed: no line on the Frame
+  rate chart), `a_hole_in_the_load_alone_is_no_gap_of_the_page_in_both_themes` (failed: "2 no data" on the status
+  line, no line on the CPU load chart).
 - **Instances**:
   - 2026-11-16 (item 296): the chart gap lines (fixed). Checked, not affected: the estimated wall power chart (each run
     of columns without an estimate before the last with one is a reported gap, so its start is counted), the CPU
     chart (its line and its shading go through the same two functions), the status line (`gaps::collector_lacking`
     counts the span before the first sample), the overview (shades, counts nothing).
+  - 2026-11-16 (item 296): the status line's gaps, from the Load alone (fixed: the collector's witnesses). Checked: the
+    overview shades the gaps of the Load it draws, which is its own series; the status line without the collector's
+    answer (`gaps::page_lacking` over the charts' answers, an older service) counts where every charted series lacks
+    data, the gaps of one source only when the page shows one chart of one source.

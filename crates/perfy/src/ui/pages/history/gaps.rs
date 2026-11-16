@@ -174,13 +174,28 @@ pub fn page_lacking<'a>(
     merge(out)
 }
 
-/// The collector's own gaps in `data`, an answer of the navigator's series (the processors' Load, which the collector
-/// samples whenever it runs) over the page range (item 296): the gaps it reports for every one of them and the time
-/// from the answer's start to their first sample ([`page_lacking`]); when none of them has a sample, the gaps they
-/// all report, else the whole answer without data.
+/// The collector's own gaps in `data`, an answer of its witness series over the page range (item 296,
+/// `navigator::page_series`: the processors' Load, the memory in use and the collector's own working set, read by
+/// different providers whenever the collector records): where every one of them with a sample in the answer lacks
+/// data, with the time from the answer's start to their first sample ([`page_lacking`]), and the gaps whose cause is
+/// the collector's (sleep, recording stopped, a full disk, a clock change) whichever of them reports one. A hole of one
+/// of them alone, a provider that failed for a while, is not the collector's (BC-2974: it was the status line's "no
+/// data" while the other series sampled). When none of them has a sample, the gaps they all report, else the whole
+/// answer without data.
 pub fn collector_lacking(data: &HistoryData) -> Vec<Interval> {
     if data.envelopes.values().any(|e| !e.columns.is_empty()) {
-        return page_lacking([data], data.from);
+        let causes = data
+            .envelopes
+            .values()
+            .flat_map(|e| e.gaps.iter())
+            .filter(|g| g.reason != GapReason::Unknown)
+            .map(|g| (g.from.micros(), g.to.micros(), g.reason));
+        return merge(
+            page_lacking([data], data.from)
+                .into_iter()
+                .chain(causes)
+                .collect(),
+        );
     }
     let reported = data
         .envelopes
@@ -211,12 +226,13 @@ fn value_series<'a>(infos: &[&'a SeriesInfo]) -> Vec<&'a SeriesInfo> {
     }
 }
 
-/// The gaps of a chart (UIR-02, PA-10): the page's gaps `page` and the gaps reported for each of its value series
-/// with data in the answer ([`value_series`]: not the limits drawn with them), merged, so that a gap several series
-/// share is one interval; and the span before the first sample of its value series when it is more than one column
-/// longer than the page's at the answer's start ([`leading`], item 296, BC-2974), as no data. A chart none of whose
-/// value series has a sample in the answer is one gap over the answer's whole range (LA-02: it read as data with the
-/// page's gap of a few seconds).
+/// The gaps of a chart (UIR-02, PA-10): the page's gaps `page` in which its value series have no sample
+/// ([`holds_data`], item 296, BC-2974), and the gaps reported for each of its value series with data in the answer
+/// ([`value_series`]: not the limits drawn with them), merged, so that a gap several series share is one interval;
+/// and the span before the first sample of its value series when it is longer than the page's at the answer's start
+/// by more than a column and 5 s ([`leading`], item 296, BC-2974), as no data. A chart none of whose value series has
+/// a sample in the answer is one gap over the answer's whole range (LA-02: it read as data with the page's gap of a
+/// few seconds).
 pub fn chart_lacking(
     infos: &[&SeriesInfo],
     data: &HistoryData,
@@ -232,19 +248,53 @@ pub fn chart_lacking(
         let whole = (data.from.micros(), data.to.micros(), GapReason::Unknown);
         return merge(page.iter().copied().chain([whole]).collect());
     }
+    // AGENTS.md section 15: a gap of the page in which the chart's own series sample is not the chart's.
+    let page: Vec<Interval> = page
+        .iter()
+        .copied()
+        .filter(|&(a, b, _)| !holds_data(&with_data, data, (a, b)))
+        .collect();
     let own = with_data.iter().copied().flat_map(reported);
     let counted = merge(page.iter().copied().chain(own).collect());
-    match leading(&with_data, data, page) {
+    match leading(&with_data, data, &page) {
         Some(span) => with_uncovered(counted, span),
         None => counted,
     }
 }
 
+/// The least time, in µs, between a sample of a chart's series and an end of a gap of the page for the gap to hold
+/// that sample ([`holds_data`]): after a sleep or a stop of the collector, its providers start again within a second
+/// or two of each other.
+const INSIDE_US: i64 = 5_000_000;
+
+/// Whether one of `with_data` has a column in `data` that starts inside `(a, b)`, more than one column and
+/// [`INSIDE_US`] from its ends: the chart has data in that gap of the page, which is then not the chart's (AGENTS.md
+/// section 15, BC-2974). The columns are in index order, as the store writes them; out of order, a column may be
+/// missed, never a panic.
+fn holds_data(with_data: &[&SeriesEnvelope], data: &HistoryData, (a, b): (i64, i64)) -> bool {
+    let from = i128::from(data.from.micros());
+    let span = i128::from(data.to.micros_since(data.from));
+    let px = i128::from(data.px.max(1));
+    if span <= 0 {
+        return false;
+    }
+    let margin = (span / px).max(i128::from(INSIDE_US));
+    let (lo, hi) = (i128::from(a) + margin, i128::from(b) - margin);
+    if lo >= hi {
+        return false;
+    }
+    let start = |index: u16| from + i128::from(index) * span / px;
+    with_data.iter().any(|e| {
+        let i = e.columns.partition_point(|c| start(c.index) < lo);
+        e.columns.get(i).is_some_and(|c| start(c.index) < hi)
+    })
+}
+
 /// The span before the first sample of a chart's value series `with_data` in `data` that the page's gaps `page` do
-/// not cover at the answer's start, as (from, to) in µs, when it is longer than one column (item 296, BC-2974): the
-/// chart shades it ([`chart_gaps`]), so its gap line counts it (the first minutes of the saturation scores, a frame
-/// rate captured from later on). Within one column it is the place of a sample in its column, not a gap: the page's
-/// series and the chart's fall in neighbouring columns.
+/// not cover at the answer's start, as (from, to) in µs, when it is longer than one column and than [`INSIDE_US`]
+/// (item 296, BC-2974): the chart shades it ([`chart_gaps`]), so its gap line counts it (the first minutes of the
+/// saturation scores, a frame rate captured from later on). Shorter, it is the place of a sample in its column, or a
+/// provider that started a second after the one that ends the page's span (the memory's a second before the Load's).
 fn leading(
     with_data: &[&SeriesEnvelope],
     data: &HistoryData,
@@ -262,7 +312,7 @@ fn leading(
         .max()
         .unwrap_or(from);
     let column = data.to.micros_since(data.from) / i64::from(data.px.max(1));
-    (first.saturating_sub(covered) > column).then_some((covered, first))
+    (first.saturating_sub(covered) > column.max(INSIDE_US)).then_some((covered, first))
 }
 
 /// `counted` (sorted and merged) with the parts of `(a, b)` it does not cover, as no data: a part next to an interval
@@ -541,9 +591,10 @@ mod tests {
         );
     }
 
-    /// Item 296 (BC-2974): a chart counts the span before its first sample, which it shades, when it is more than one
-    /// column longer than the page's at the answer's start; a sleep of the page inside it keeps its cause and length,
-    /// and the no data before and after it are counted apart. Within one column it is no gap of the chart's.
+    /// Item 296 (BC-2974): a chart counts the span before its first sample, which it shades, when it is longer than
+    /// the page's at the answer's start by more than one column and 5 s; a sleep of the page inside it keeps its cause
+    /// and length, and the no data before and after it are counted apart. Within one column, or within the 5 s by
+    /// which the collector's providers start apart, it is no gap of the chart's.
     #[test]
     fn a_chart_counts_the_span_before_its_first_sample() {
         let infos = [info(1)];
@@ -564,8 +615,10 @@ mod tests {
             [(0, s(30), GapReason::Unknown)]
         );
         assert_eq!(chart_lacking(&refs, &late, &[]), chart_gaps(&refs, &late));
-        // One column after the start: the place of a sample in its column, no gap.
+        // One column after the start: the place of a sample in its column, no gap; 4 s after it, a provider that
+        // started a little later.
         assert_eq!(chart_lacking(&refs, &starting(1), &[]), []);
+        assert_eq!(chart_lacking(&refs, &starting(4), &[]), []);
         // The page's own start without data is extended to the chart's first sample, as one span.
         let page = [(0, s(20), GapReason::Unknown)];
         assert_eq!(
@@ -615,6 +668,58 @@ mod tests {
             env.gaps.clear();
         }
         assert_eq!(collector_lacking(&data), [(0, s(100), GapReason::Unknown)]);
+    }
+
+    /// Item 296 (BC-2974): over the collector's witnesses (the Load, the memory, the collector's own series), a hole of
+    /// one of them alone is no gap of the collector's, a hole they all share is, and so is a gap whose cause is the
+    /// collector's (a sleep) whichever of them reports it.
+    #[test]
+    fn one_witness_hole_is_no_gap_of_the_collector() {
+        let shared = gap(40, 50, GapReason::Unknown);
+        let data = answer(&[
+            (1, vec![gap(10, 20, GapReason::Unknown), shared]),
+            (2, vec![shared]),
+            (3, vec![shared, gap(70, 75, GapReason::Suspend)]),
+        ]);
+        assert_eq!(
+            collector_lacking(&data),
+            [
+                (s(40), s(50), GapReason::Unknown),
+                (s(70), s(75), GapReason::Suspend)
+            ]
+        );
+    }
+
+    /// An answer over 100 s in 100 columns where series 1 has a sample in each of `columns`.
+    fn sampled(columns: impl IntoIterator<Item = u16>) -> HistoryData {
+        let mut data = answer(&[(1, Vec::new())]);
+        let env = data.envelopes.get_mut(&SeriesId(1)).expect("series 1");
+        env.columns = columns
+            .into_iter()
+            .map(|index| Column {
+                index,
+                first: 0.5,
+                min: 0.5,
+                max: 0.5,
+                last: 0.5,
+            })
+            .collect();
+        data
+    }
+
+    /// Item 296 (AGENTS.md section 15, BC-2974): a chart counts a gap of the page only where its value series have no
+    /// sample: one its series sample in, more than a column and 5 s from its ends, is not the chart's; samples within 5
+    /// s of its ends (a provider that starts a second later) and none at all leave it the chart's.
+    #[test]
+    fn a_chart_counts_no_page_gap_its_series_sample_in() {
+        let infos = [info(1)];
+        let refs: Vec<&SeriesInfo> = infos.iter().collect();
+        let page = [(s(30), s(60), GapReason::Unknown)];
+        assert_eq!(chart_lacking(&refs, &sampled(0..100), &page), []);
+        let around = (0..100).filter(|c| !(33..57).contains(c));
+        assert_eq!(chart_lacking(&refs, &sampled(around), &page), page);
+        let short = [(s(30), s(38), GapReason::Suspend)];
+        assert_eq!(chart_lacking(&refs, &sampled(0..100), &short), short);
     }
 
     /// Overlapping gaps shade their common part, named by the more specific cause; a series without data in the

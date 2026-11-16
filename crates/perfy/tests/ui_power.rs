@@ -579,8 +579,9 @@ fn add_power_chart(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>) 
 
 /// A feed over a trace that counts the power chart's `QueryMeans` it is sent and, with `refuse`, answers each with
 /// the service's refusal instead of passing it on. Measurements also asks the processors' Load as column means
-/// (the overview of the whole history, item 295, and the page's gaps, item 296); those queries hold nothing but
-/// series of `loads` and pass on uncounted (the power chart's query holds the Load too, beside the powers).
+/// (the overview of the whole history, item 295), and with it the memory in use and the collector's own working set
+/// (the page's gaps, item 296); those queries hold nothing but series of `loads` and pass on uncounted (the power
+/// chart's query holds the Load too, beside the powers).
 struct MeansFeed {
     inner: perfy::ui::source::session::InlineFeed<perfy::ui::source::trace::TraceSource>,
     loads: Vec<perfy_model::identity::SeriesId>,
@@ -632,7 +633,12 @@ fn measurements(
         .header
         .series
         .iter()
-        .filter(|s| s.desc.key.metric.as_str() == "cpu.busy")
+        .filter(|s| {
+            matches!(
+                s.desc.key.metric.as_str(),
+                "cpu.busy" | "mem.used" | "self.mem.working_set"
+            )
+        })
         .map(|s| s.id)
         .collect();
     let source = perfy::ui::source::trace::TraceSource::new(trace).with_inventory(gpu_inventory());

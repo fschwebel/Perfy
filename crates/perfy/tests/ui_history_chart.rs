@@ -1413,6 +1413,53 @@ fn a_chart_counts_the_span_before_its_first_sample_in_both_themes() {
     }
 }
 
+/// Item 296 (AGENTS.md section 15, BC-2974): a hole in the processors' Load alone is no gap of the page: while the
+/// memory and the other series sample through it, the status line counts what it counts without the hole, the CPU
+/// load chart's line names the hole, and the other charts have no line and draw their values there (the Memory
+/// legend reads a value at a cursor inside the hole), in both themes. Before, the page's gaps were those of the Load
+/// alone, so its hole was the status line's "no data" and every chart's line counted it.
+#[test]
+fn a_hole_in_the_load_alone_is_no_gap_of_the_page_in_both_themes() {
+    let trace = fixture_trace();
+    let first = trace.frames.first().expect("frames").tick;
+    let at = |s: i64| first.checked_add_micros(s * 1_000_000).expect("in range");
+    let busy = trace
+        .header
+        .series
+        .iter()
+        .find(|s| s.desc.key.metric.as_str() == "cpu.busy")
+        .expect("cpu.busy")
+        .id;
+    let mut holed = trace.clone();
+    for frame in &mut holed.frames {
+        if frame.tick >= at(30) && frame.tick < at(60) {
+            frame.samples.retain(|(id, _)| *id != busy);
+        }
+    }
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(TraceSource::new(trace.clone()), look);
+        open(&mut h, "Measurements");
+        h.run();
+        let quiet = value_of(&h, GAPS_NAME);
+        let mut h = source_harness(TraceSource::new(holed.clone()), look);
+        open(&mut h, "Measurements");
+        h.run();
+        assert_eq!(value_of(&h, GAPS_NAME), quiet);
+        let cpu = value_of(&h, "Measurements CPU load: gaps");
+        assert!(cpu.starts_with("Gaps in range: 2 no data ("), "{cpu}");
+        assert!(!has_value(&h, "Measurements Memory: gaps"));
+        // A cursor inside the hole: the Load has no value there, the memory has one.
+        let p =
+            transform(&h, 0).position_from_point(&egui_plot::PlotPoint::new(x_of(at(45)), 50.0));
+        h.event(egui::Event::PointerMoved(p));
+        h.run_steps(2);
+        let load = value_of(&h, "Measurements CPU package 0: Load at cursor");
+        assert!(load.starts_with("no data"), "{load}");
+        let used = value_of(&h, "Measurements Memory: Used at cursor");
+        assert!(!used.starts_with("no data") && used != "\u{2013}", "{used}");
+    }
+}
+
 /// Item 296 (E5 of the 2026-11-16 review note): the page's gaps are the collector's own, whatever the charts shown: a
 /// stop of the frame-rate capture is the Frame rate chart's gap, not the page's, with every default chart and with
 /// the Frame rate chart alone, in both themes. Before, the page counted the gaps every charted series shared, so

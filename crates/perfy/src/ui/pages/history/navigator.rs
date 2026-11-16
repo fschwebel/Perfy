@@ -21,11 +21,13 @@
 //! ([`on_grid`]). It queries again every [`REFRESH_S`] seconds while Measurements is shown, whether the overview is
 //! open or not, so that it opens at once.
 //!
-//! The same series give the status line the page's gaps (item 296, [`page_gaps`]): with each round of the charts'
+//! The same series, with the memory in use and the collector's own working set as further witnesses
+//! ([`page_series`]), give the status line the page's gaps (item 296, [`page_gaps`]): with each round of the charts'
 //! queries the navigator asks them over the round's range in the round's columns ([`request_page`]), so that the
 //! status line counts the collector's own gaps (sleep, the service stopped, the time before its first sample) at the
-//! charts' resolution, whatever the charts shown. The retained span's answer cannot serve: over weeks it comes from
-//! hour rollups, whose gaps are whole empty hours, so a sleep of minutes is not in it.
+//! charts' resolution, whatever the charts shown, and never one provider's hole (BC-2974). The retained span's answer
+//! cannot serve: over weeks it comes from hour rollups, whose gaps are whole empty hours, so a sleep of minutes is not
+//! in it.
 
 use super::axis::{TIME_LABEL_GAP, time_marks_at, time_step, time_ticks, utc_of_local};
 use super::query::FIT_PX;
@@ -441,10 +443,36 @@ pub(super) fn request(app: &mut App) {
     });
 }
 
-/// Item 296: asks the navigator's series over the range of the charts' latest round, in its columns, once per round
-/// (a new range, width, live refresh or "Refresh"), as a `QuerySeriesMeans` (its answer comes back with the
-/// overview's); a fitting pass of "All" waits for the range it narrows to. A query of an earlier round still in
-/// flight is left unanswered: its answer is not this page's any more.
+/// The witnesses of the collector's own gaps besides the processors' Load (item 296, BC-2974), as (metric, source):
+/// the memory in use (any source) and the collector's own working set (its self-cost, `collector`), each read by
+/// another provider than the Load, every second whenever the collector records.
+const WITNESSES: [(&str, Option<&str>); 2] = [
+    ("mem.used", None),
+    ("self.mem.working_set", Some("collector")),
+];
+
+/// The series whose gaps are the collector's own (item 296, BC-2974): the processors' Load ([`series`]) and the first
+/// series of each of the [`WITNESSES`] the catalogue has. Where every one of them lacks data the collector did not
+/// record (not running, asleep, recording stopped); a hole of one of them alone, a provider that failed for a while,
+/// is not the page's (`gaps::collector_lacking`).
+fn page_series(app: &App) -> Vec<SeriesId> {
+    let mut ids: Vec<SeriesId> = series(app).into_iter().map(|(id, _)| id).collect();
+    for (metric, source) in WITNESSES {
+        let witness = app
+            .model
+            .series_of(metric)
+            .find(|s| source.is_none_or(|src| s.desc.key.source.as_str() == src));
+        if let Some(s) = witness {
+            ids.push(s.id);
+        }
+    }
+    ids
+}
+
+/// Item 296: asks the collector's witness series ([`page_series`]) over the range of the charts' latest round, in its
+/// columns, once per round (a new range, width, live refresh or "Refresh"), as a `QuerySeriesMeans` (its answer comes
+/// back with the overview's); a fitting pass of "All" waits for the range it narrows to. A query of an earlier round
+/// still in flight is left unanswered: its answer is not this page's any more.
 pub(super) fn request_page(app: &mut App) {
     if !app.model.is_connected() {
         return;
@@ -459,7 +487,7 @@ pub(super) fn request_page(app: &mut App) {
     if app.history.nav.page.asked.as_ref().is_some_and(asked) {
         return;
     }
-    let ids: Vec<SeriesId> = series(app).into_iter().map(|(id, _)| id).collect();
+    let ids = page_series(app);
     if ids.is_empty() {
         return;
     }
@@ -483,8 +511,8 @@ pub(super) fn request_page(app: &mut App) {
     app.send(Command::QueryMeans { request, query });
 }
 
-/// The page's gaps for the status line (item 296): the collector's own gaps in the latest answer of the navigator's
-/// series over the page range (`gaps::collector_lacking`); `None` before an answer or after an error (the page then
+/// The page's gaps for the status line (item 296): the collector's own gaps in the latest answer of its witness series
+/// over the page range (`gaps::collector_lacking`); `None` before an answer or after an error (the page then
 /// counts the charts' shared gaps). While a new range is asked, the answer of the former one still counts what it
 /// covers, and the status line counts it over the range shown, so that nothing outside an answer is counted.
 pub(super) fn page_gaps(state: &HistoryState) -> Option<Vec<gaps::Interval>> {

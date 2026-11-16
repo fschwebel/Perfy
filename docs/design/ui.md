@@ -642,27 +642,34 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 - Gap lines (UIR-02, UIR-28, PA-10): "Gaps in range: 1 no data (13 min 30 s), 1 sleep (10 s)", per cause over the
   page range. The page's line is the status line's gaps cell ("Measurements gaps"): the collector's own gaps over the
   page range (item 296, `navigator::page_gaps`, `gaps::collector_lacking`), whatever the charts shown. With each round
-  of the charts' queries the page asks the navigator's series (the processors' Load, which the collector samples
-  whenever it runs) over the round's range in its columns (one `QuerySeriesMeans`, `navigator::request_page`); the
-  line counts the gaps the collector reports for all of them (sleep, the service stopped) and the time from the
-  start of the range to their first sample. Until that answer is there, or when it fails (a service without column
+  of the charts' queries the page asks the collector's witness series (`navigator::page_series`: the processors'
+  Load, the memory in use and the collector's own working set, read by three providers whenever the collector
+  records) over the round's range in its columns (one `QuerySeriesMeans`, `navigator::request_page`); the line counts
+  where all of them lack data (sleep, the service stopped), the gaps of a cause of the collector's (sleep, recording
+  stopped, a full disk, a clock change) whichever of them reports one, and the time from the start of the range to
+  their first sample. A hole of one of them alone, a provider that failed for a while, is not the page's (BC-2974:
+  a hole of the Load alone was the status line's "no data", and every chart's line, which counts the page's gaps,
+  equalled it and was left out). Until that answer is there, or when it fails (a service without column
   means), it counts the gaps every charted series reports and the time before the first sample of any of them, as
   before (`gaps::page_lacking`). Before, the page's line came from the charts' answers only, so that it depended on
   the charts shown (at 6 h, "1 no data (5 s)" on the Overview, "2 no data (24 min 54 s)" on "What limited my
   machine?"; E5 of the 2026-11-16 review note); the navigator's answer over the retained span cannot serve, as over
   weeks it comes from hour rollups, whose gaps are whole empty hours. Each chart's line counts the page's gaps with
-  those its value series report, merged (`gaps::chart_lacking`): a limit drawn with them (the HTC limit with Tctl,
-  the PPT, TDC and EDC limits; UIR-22) is context, not counted, unless the chart holds only limits (CH14); and the
-  span before the first sample of its value series, which its plot shades, where it is more than one column longer
-  than the page's at the range's start (the first minutes of the saturation scores, a frame rate captured later),
-  as no data, a gap of the page inside it keeping its cause (BC-2974; within one column it is the place of a sample
-  in its column); and the line is drawn only where it differs from the page's (at 7 days, 3 of 6 chart lines
-  repeated it). The estimated
+  those its value series report, merged (`gaps::chart_lacking`): a gap of the page in which its value series have a
+  sample more than a column and 5 s from its ends is not the chart's (AGENTS.md section 15, BC-2974); a limit drawn
+  with them (the HTC limit with Tctl, the PPT, TDC and EDC limits; UIR-22) is context, not counted, unless the chart
+  holds only limits (CH14); and the span before the first sample of its value series, which its plot shades, where
+  it is longer than the page's at the range's start by more than a column and 5 s (the first minutes of the
+  saturation scores, a frame rate captured later), as no data, a gap of the page inside it keeping its cause
+  (BC-2974; shorter, it is the place of a sample in its column, or a provider that started a second or two after
+  the others: the memory a second before the Load); and the line is drawn only where it differs from the page's (at
+  7 days, 3 of 6 chart lines repeated it). The estimated
   wall power chart's line follows the same rule over the gaps of its estimate, whole columns of 10 s to 2 h, so
   where a column ends a gap later than the page's samples do (13 min 18 s against 13 min 17 s at 15 min), its line
   stays. Tests: `ui_history_chart`
   `a_chart_gap_line_counts_its_values_and_shows_only_where_it_differs_in_both_themes`,
   `a_chart_counts_the_span_before_its_first_sample_in_both_themes`,
+  `a_hole_in_the_load_alone_is_no_gap_of_the_page_in_both_themes`,
   `the_page_gaps_do_not_depend_on_the_charts_shown_in_both_themes`,
   `without_the_collectors_gaps_the_status_line_counts_the_charts_in_both_themes`; `ui_history`
   `the_page_and_every_chart_count_the_same_gaps_in_both_themes`; `ui_power`
