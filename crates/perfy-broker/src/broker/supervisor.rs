@@ -42,7 +42,9 @@
 //!    configuration reason (an allow-list, signature or ACL refusal, a missing file, `Init` returning false) is retried after [`Timings::config_retry`] instead and is not a crash.
 //!    The helper explains its end only with its last status and an exit code of its own, `OK` or `FAILED`
 //!    ([`ends_itself`], item 292 review L2): any other exit code is a crash reported with that code, whatever status
-//!    came before.
+//!    came before. The end of a run is a state event when its text differs from the last state event ([`Note`]):
+//!    the helper's statuses are written only when their state or reason changes, so a crash after its own
+//!    `Unavailable{Transient}` statuses would otherwise leave no event (item 292 follow-up review L-1).
 //! 7. Flood limit (B1): a helper's samples and board samples reach the hub through a token bucket of
 //!    [`SampleBucket::RATE`] a second with a burst of [`SampleBucket::BURST`] (the helpers send at most about 4
 //!    a second); the excess is dropped and counted, and the first drop of a run writes one error event. So a
@@ -350,6 +352,21 @@ enum Outcome {
     },
 }
 
+/// When a status is written as a state event (SG3B-F05), always within the budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Note {
+    /// When its state or reason differs from the last state event's: the helper's statuses during a run (a count in
+    /// a `Contended` detail changes every second) and the gates.
+    Change,
+    /// When its text differs from the last state event's: the end of a run, whose cause the helper's statuses before
+    /// it do not give when only their detail differs (item 292 follow-up review L-1: a crash during a run of records
+    /// of zeros, both `Unavailable{Transient}`). An end that repeats the last event is not written again (the
+    /// helper's own failure before its exit, the same crash again before any other event).
+    NewText,
+    /// Always: the evidence of a verified start and the end of a settle phase.
+    Always,
+}
+
 /// Most changes a settle phase keeps for its log line.
 const SETTLE_CHANGES_KEPT: usize = 20;
 
@@ -602,6 +619,7 @@ impl Supervisor {
                     spawn_reader,
                     generation: 0,
                     noted: None,
+                    noted_text: String::new(),
                     budget: Budget::new(),
                     settle: Some(AFTER_BROKER_START),
                     listening: Listening::new(Instant::now(), hub_audience),
@@ -650,8 +668,10 @@ struct Run {
     /// Starts each helper's record reader ([`spawn_reader`]).
     spawn_reader: ReaderSpawn,
     generation: u64,
-    /// The state and reason of the last state event.
+    /// The state and reason of the last state event (written, or left out by the budget).
     noted: Option<(State, Option<ReasonCode>)>,
+    /// The text of that event ([`Note::NewText`]).
+    noted_text: String,
     budget: Budget,
     /// The next helper start settles first, after what (DEC-103: no start was attempted by this process yet; RS-3:
     /// a resume while idle).
@@ -681,6 +701,18 @@ impl Run {
     /// Publishes the source's status and, for every state but `Starting`, writes a state event when the state or
     /// the reason changed (SG3B-F05: the staged upgrade reads them as evidence).
     fn publish(&mut self, state: State, reason: Option<ReasonCode>, code: u32, detail: &str) {
+        self.publish_as(state, reason, code, detail, Note::Change);
+    }
+
+    /// [`Self::publish`], the state event written by `rule`.
+    fn publish_as(
+        &mut self,
+        state: State,
+        reason: Option<ReasonCode>,
+        code: u32,
+        detail: &str,
+        rule: Note,
+    ) {
         self.hub
             .status(self.source, Status::new(state, reason, code, detail));
         if state != State::Starting {
@@ -691,16 +723,22 @@ impl Run {
             } else {
                 format!("{name}: {state:?}{why}: {detail}")
             };
-            self.note(state, reason, false, &text);
+            self.note(state, reason, rule, &text);
         }
     }
 
-    /// Writes a state event within the budget; `always`: even when the state and reason are the noted ones.
-    fn note(&mut self, state: State, reason: Option<ReasonCode>, always: bool, text: &str) {
-        if !always && self.noted == Some((state, reason)) {
+    /// Writes a state event within the budget, when `rule` says so.
+    fn note(&mut self, state: State, reason: Option<ReasonCode>, rule: Note, text: &str) {
+        let repeated = match rule {
+            Note::Change => self.noted == Some((state, reason)),
+            Note::NewText => self.noted_text == text,
+            Note::Always => false,
+        };
+        if repeated {
             return;
         }
         self.noted = Some((state, reason));
+        text.clone_into(&mut self.noted_text);
         match self.budget.take(Instant::now()) {
             Some(0) => self.machine.info_event(text),
             Some(n) => self
@@ -902,7 +940,15 @@ impl Run {
                     (wait, (reason, detail))
                 }
             };
-            self.publish(State::Unavailable, Some(status.0), failures, &status.1);
+            // Item 292 follow-up review L-1: the end of a run is written when its text differs from the last state
+            // event, so that a crash after the helper's own `Transient` statuses keeps its exit code in the log.
+            self.publish_as(
+                State::Unavailable,
+                Some(status.0),
+                failures,
+                &status.1,
+                Note::NewText,
+            );
             let after_resume =
                 (status.0 == ReasonCode::CrashLoop).then_some(self.timings.backoff_max);
             if self.idle_resumable(wait, after_resume) {
@@ -1051,7 +1097,7 @@ impl Run {
                     self.note(
                         State::Starting,
                         None,
-                        true,
+                        Note::Always,
                         &settled.text(self.source.name(), after),
                     );
                     return Some(settled.reference);
@@ -1141,7 +1187,7 @@ impl Run {
                                 self.note(
                                     State::Starting,
                                     None,
-                                    true,
+                                    Note::Always,
                                     &settled.text(self.source.name(), AFTER_RESUME),
                                 );
                                 *before = Some(settled.reference);
@@ -1281,7 +1327,7 @@ impl Run {
                                     self.note(
                                         State::Running,
                                         None,
-                                        true,
+                                        Note::Always,
                                         &format!(
                                             "{}: Running after a passed side-effect check ({}){}",
                                             self.source.name(),

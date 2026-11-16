@@ -12197,10 +12197,23 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `REFUSED` is 3 (an open point of the agent: a vendor library's such `abort` in the worker would end the agent
   supervisor instead of restarting the worker).
 - **Prevention**: a status explains an end only with an exit code the child gives itself after that status
-  (`supervisor::ends_itself`: `OK`, `FAILED`); any other code is a crash reported with that code.
+  (`supervisor::ends_itself`: `OK`, `FAILED`); any other code is a crash reported with that code. The log of the
+  end is judged by the end's own text, not deduplicated against the child's statuses by their state and reason
+  (`supervisor::Note::NewText`).
 - **Regression test**: `perfy-broker` `broker::supervisor::tests::a_crash_after_a_status_is_a_crash_with_its_exit_code`
   (failed before the fix: the status stayed "NotSupported: fake" for 30 s, no restart),
   `the_helpers_own_exit_after_a_status_keeps_that_status`,
-  `only_the_helpers_own_exit_codes_let_its_status_explain_the_end`.
+  `only_the_helpers_own_exit_codes_let_its_status_explain_the_end`;
+  `a_crash_after_a_record_of_zeros_writes_its_exit_code` and
+  `an_end_the_helper_explains_after_a_status_left_out_is_written` (follow-up review L-1, both failed before the fix:
+  no event after "every reading 0"), `an_end_that_repeats_the_last_state_event_is_not_written_again`.
 - **Instances**:
   - 2026-11-16 (item 292, review L2): the broker supervisor's `Msg::End` (fixed).
+  - 2026-11-16 (item 292 follow-up review L-1): the state event of the same end. The supervisor wrote a state event
+    only when the state or reason changed, and a crash is `Unavailable{Transient}` as the helper's own "every reading
+    0" status is, so a crash during a run of records of zeros left no event with its exit code (only a fifth crash
+    in a row, `CrashLoop`, did); the helper's own end after a failed read whose status was left out the same way
+    left none either. Fixed: the end of a run is written when its text differs from the last state event. Searched:
+    the other logs of a supervised end. The agent supervisor logs every end of its worker with its code; the
+    collector's provider notes (`perfy-collect` `assembler::set_status`) are judged by kind and interval, each
+    provider's end noted at once (BC-782).

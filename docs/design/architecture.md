@@ -1315,8 +1315,10 @@ broker keeps one listening instance of `Perfy.Broker.v1`, so 2 or more instances
 connected client, which its DACL limits to `NT SERVICE\Perfy`; up to 90 s for the collector's backoff), the
 `PerfyBroker` events since the new broker process's start (R4-F05; step `broker-start` fails when that start
 time cannot be read, R6-F03) (SG3B-F05, Q4 option B: Information event 1 is the Ryzen Master source's state,
-written as `rmsdk: Running after a passed side-effect check (modules=<n>; privileges=<list>)` at each verified start
-and otherwise when the state or reason changes, at most 30 per hour; event 2 is an admitted collector connection;
+written as `rmsdk: Running after a passed side-effect check (modules=<n>; privileges=<list>)` at each verified start,
+when the state or reason changes, and at the end of a helper run when its text differs from the last state event
+(a crash after the helper's own `Transient` statuses, item 292 follow-up review L-1), at most 30 per hour; event 2 is
+an admitted collector connection;
 event 3 an error). Step `helper-running` fails when the pinned driver runs and no verified start was written within
 60 s, when the helper holds any privilege but SeChangeNotifyPrivilege (SG3b-03), or when the newest rmsdk state after
 the verified start is not Running (SG5-F10; each source's evidence reads only its own `<source>: ` events, which

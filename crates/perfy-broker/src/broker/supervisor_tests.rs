@@ -510,6 +510,7 @@ fn test_run(machine: &FakeMachine) -> Run {
         spawn_reader,
         generation: 0,
         noted: None,
+        noted_text: String::new(),
         budget: Budget::new(),
         settle: None,
         listening: Listening::new(Instant::now(), Audience::default()),
@@ -1091,6 +1092,14 @@ fn the_helpers_own_exit_after_a_status_keeps_that_status() {
     assert!(!st.detail.contains("exited with code"), "{st:?}");
     assert!(machine.lock().preflights >= 2, "retried");
     s.stop();
+    // Item 292 follow-up review L-1: the retries repeat the first run's state event, so they write none.
+    let m = machine.lock();
+    let not_supported = m
+        .infos
+        .iter()
+        .filter(|t| t.as_str() == "rmsdk: Unavailable (NotSupported): fake")
+        .count();
+    assert_eq!(not_supported, 1, "{:?}", m.infos);
 }
 
 /// Review L2 of item 292: only `OK` and `FAILED` let the helper's last status explain its end; the codes the helper
@@ -1112,6 +1121,80 @@ fn only_the_helpers_own_exit_codes_let_its_status_explain_the_end() {
     ] {
         assert_eq!(ends_itself(code), own, "{code:#x}");
     }
+}
+
+/// The state events of one run of the fake helper in `mode`, once the hub's status satisfies `ended` (the restart
+/// waits longer than the test).
+fn state_events_of_one_run(mode: &str, ended: impl Fn(&Status) -> bool) -> Vec<String> {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        backoff_base: Duration::from_secs(30),
+        backoff_max: Duration::from_secs(30),
+        ..FAST
+    };
+    let (s, hub) = start_with(mode, &machine, timings);
+    wait_for(&hub, "the end of the run", ended);
+    // The stop joins the supervisor thread: every event of the run is written.
+    s.stop();
+    machine.lock().infos.clone()
+}
+
+/// The state events of a verified start and of a skipped record of zeros (item 292), after the settle phase.
+const VERIFIED_THEN_ZEROS: [&str; 2] = [
+    "rmsdk: Running after a passed side-effect check (fake)",
+    "rmsdk: Unavailable (Transient): GetCPUParameters: not readings (every reading 0)",
+];
+
+/// Item 292 follow-up review L-1: a crash during a run of records of zeros writes one state event with its exit code.
+/// The helper's "every reading 0" status and the crash are both `Unavailable{Transient}`; before the fix the crash's
+/// event was left out as a repeat of the noted state and reason, and the log went on with the restart's evidence.
+#[test]
+fn a_crash_after_a_record_of_zeros_writes_its_exit_code() {
+    let events = state_events_of_one_run("zeros-then-exit:3221225477", |s| {
+        s.detail == "the helper exited with code 0xc0000005"
+    });
+    assert!(
+        events[0].starts_with("rmsdk: the services settled "),
+        "{events:?}"
+    );
+    assert_eq!(
+        events[1..],
+        [
+            VERIFIED_THEN_ZEROS[0],
+            VERIFIED_THEN_ZEROS[1],
+            "rmsdk: Unavailable (Transient): the helper exited with code 0xc0000005"
+        ],
+        "{events:?}"
+    );
+}
+
+/// Item 292 follow-up review L-1: the helper's own end after a failed read whose status was left out (its state and
+/// reason were those of the records of zeros before it) is written at the end, with that read's detail. Before the
+/// fix no event said why the helper ended.
+#[test]
+fn an_end_the_helper_explains_after_a_status_left_out_is_written() {
+    let events = state_events_of_one_run("zeros-then-exit:6:GetCPUParameters: Sdk(-1)", |s| {
+        s.detail == "GetCPUParameters: Sdk(-1)" && s.code == 1
+    });
+    assert_eq!(
+        events[1..],
+        [
+            VERIFIED_THEN_ZEROS[0],
+            VERIFIED_THEN_ZEROS[1],
+            "rmsdk: Unavailable (Transient): GetCPUParameters: Sdk(-1)"
+        ],
+        "{events:?}"
+    );
+}
+
+/// Item 292 follow-up review L-1: an end that repeats the last state event (the helper's own end after its "every
+/// reading 0" status) is not written again.
+#[test]
+fn an_end_that_repeats_the_last_state_event_is_not_written_again() {
+    let events = state_events_of_one_run("zeros-then-exit:6", |s| {
+        s.detail == crate::broker::rmsdk_helper::UNFILLED && s.code == 1
+    });
+    assert_eq!(events[1..], VERIFIED_THEN_ZEROS, "{events:?}");
 }
 
 /// Resume (DEC-91): the services settle, the helper re-initialises on command, the snapshots are taken again
@@ -2328,6 +2411,32 @@ fn fake_helper() {
                 &mut seq,
                 status(State::Unavailable, Some(ReasonCode::NotSupported)),
             );
+            std::process::exit(i32::from_ne_bytes(code.to_ne_bytes()));
+        }
+        other if other.starts_with("zeros-then-exit:") => {
+            // Item 292 follow-up review L-1: Running, the status of a skipped record of zeros, optionally one more
+            // `Unavailable{Transient}` status with the given detail, then an end with the given exit code (four
+            // statuses: the supervisor's status burst).
+            let mut parts = other.splitn(3, ':').skip(1);
+            let code: u32 = parts.next().unwrap().parse().unwrap();
+            send(&mut channel, &mut seq, status(State::Starting, None));
+            send(&mut channel, &mut seq, status(State::Running, None));
+            let transient = |detail: &str| {
+                Body::Status(Status::new(
+                    State::Unavailable,
+                    Some(ReasonCode::Transient),
+                    0,
+                    detail,
+                ))
+            };
+            send(
+                &mut channel,
+                &mut seq,
+                transient(crate::broker::rmsdk_helper::UNFILLED),
+            );
+            if let Some(detail) = parts.next() {
+                send(&mut channel, &mut seq, transient(detail));
+            }
             std::process::exit(i32::from_ne_bytes(code.to_ne_bytes()));
         }
         "ok" | "resume-fail" => {

@@ -4,7 +4,7 @@
 //!
 //! | id | level | text |
 //! |---|---|---|
-//! | [`id::STATE`] | Information | `rmsdk: Running after a passed side-effect check (<helper evidence>)`, or `rmsdk: <state> (<reason>): <detail>` when the source's state or reason changes |
+//! | [`id::STATE`] | Information | `rmsdk: Running after a passed side-effect check (<helper evidence>)`, or `rmsdk: <state> (<reason>): <detail>` when the source's state or reason changes, and at the end of a helper run when that text differs from the last state event |
 //! | [`id::CLIENT`] | Information | `broker: client admitted (protocol <n>, build <id>)` |
 //! | [`id::ERROR`] | Error | a side effect, a disabled state that cannot be persisted, a refused start, a helper run ended or limited by a flood |
 //!
