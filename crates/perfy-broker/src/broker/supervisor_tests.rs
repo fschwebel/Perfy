@@ -1051,7 +1051,8 @@ fn configuration_failures_are_not_crashes() {
 /// Review L2 of item 292: a helper that crashes after a status of its own (here `NotSupported`, a configuration
 /// reason) is a crash: the status names its exit code, and the helper is restarted with backoff and counted toward
 /// `CrashLoop`, not retried as a configuration failure. Before the fix the last status explained any end: the
-/// status stayed "NotSupported: fake", the exit code was lost and the next start waited `config_retry`.
+/// status stayed "NotSupported: fake", the exit code was lost and the next start waited `config_retry`. Follow-up
+/// review I-1: the detail keeps the configuration reason through `CrashLoop` (before, the exit code alone).
 #[test]
 fn a_crash_after_a_status_is_a_crash_with_its_exit_code() {
     let machine = FakeMachine::default();
@@ -1067,11 +1068,71 @@ fn a_crash_after_a_status_is_a_crash_with_its_exit_code() {
         is(State::Unavailable, Some(ReasonCode::CrashLoop)),
     );
     assert_eq!(
-        st.detail, "the helper exited with code 0xc0000005",
+        st.detail, "NotSupported, then exited with code 0xc0000005",
         "{st:?}"
     );
     assert!(st.code >= FAST.crash_loop_after, "{st:?}");
     s.stop();
+}
+
+/// Follow-up review I-1 of item 292: an end the helper did not explain (an exit with a code not its own, or nothing
+/// sent in time) names the configuration reason before it, and every configuration reason with any code fits the
+/// wire's detail; after any other reason, or none, the detail is the end alone, as before.
+#[test]
+fn an_unexplained_end_keeps_the_configuration_reason_before_it() {
+    let mut configuration = 0;
+    for reason in ReasonCode::all().iter().copied() {
+        let ends = [0, 9, 0xc000_0005, u32::MAX]
+            .map(Unexplained::Exit)
+            .into_iter()
+            .chain(["before", "after"].map(Unexplained::Silent));
+        for how in ends {
+            let detail = unexplained_detail(Some(reason), how);
+            assert!(
+                detail.len() <= perfy_wire::broker::DETAIL_LEN,
+                "{reason:?}: {detail}"
+            );
+            let expected = match (is_configuration(reason), how) {
+                (true, Unexplained::Exit(code)) => {
+                    format!("{reason:?}, then exited with code {code:#x}")
+                }
+                (true, Unexplained::Silent(_)) => {
+                    format!("{reason:?}, then did not exit and was stopped")
+                }
+                (false, how) => unexplained_detail(None, how),
+            };
+            assert_eq!(detail, expected);
+        }
+        configuration += usize::from(is_configuration(reason));
+    }
+    assert_eq!(configuration, 7, "the configuration reasons");
+    assert_eq!(
+        unexplained_detail(None, Unexplained::Exit(0xc000_0409)),
+        "the helper exited with code 0xc0000409"
+    );
+    assert_eq!(
+        unexplained_detail(None, Unexplained::Silent("after")),
+        "the helper sent nothing in time (after Running) and was stopped"
+    );
+}
+
+/// Follow-up review I-1 of item 292: a helper that reports a configuration reason and then does not exit (a vendor DLL
+/// that hangs as it unloads) is stopped at its deadline and reported `Hung` with that reason. Before the fix the detail
+/// said only that it sent nothing in time.
+#[test]
+fn a_helper_silent_after_a_configuration_reason_is_hung_with_that_reason() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        init_timeout: Duration::from_millis(800),
+        ..FAST
+    };
+    let (s, hub) = start_with("config-then-silent", &machine, timings);
+    let st = wait_for(&hub, "hung", is(State::Unavailable, Some(ReasonCode::Hung)));
+    s.stop();
+    assert_eq!(
+        st.detail, "NotSupported, then did not exit and was stopped",
+        "{st:?}"
+    );
 }
 
 /// Review L2 of item 292: the helper's own end after a status keeps that status: `FAILED` (6) after a configuration
@@ -2284,6 +2345,16 @@ fn fake_helper() {
         }
         "silent" => {
             send(&mut channel, &mut seq, status(State::Starting, None));
+        }
+        "config-then-silent" => {
+            // Follow-up review I-1 of item 292: a configuration reason, then no exit (a vendor DLL that hangs as it
+            // unloads).
+            send(&mut channel, &mut seq, status(State::Starting, None));
+            send(
+                &mut channel,
+                &mut seq,
+                status(State::Unavailable, Some(ReasonCode::NotSupported)),
+            );
         }
         "flood" | "flood-long" => {
             send(&mut channel, &mut seq, status(State::Starting, None));

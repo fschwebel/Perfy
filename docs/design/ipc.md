@@ -819,7 +819,10 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   waits 10 minutes and is not a crash. The helper explains its end only with its last status followed by an exit
   code of its own, 0 (`OK`) or 6 (`FAILED`); any other exit code is a crash with that code ("the helper exited with
   code 0x..."), whatever status came before, so a configuration reason reported before a crash neither resets the
-  count nor waits 10 minutes (item 292 review L2; `supervisor::ends_itself`). The helper's statuses are state events
+  count nor waits 10 minutes (item 292 review L2; `supervisor::ends_itself`); the crash's detail keeps that reason,
+  "NotSupported, then exited with code 0x...", as does a hang after it ("NotSupported, then did not exit and was
+  stopped": the helper exits right after a configuration reason), so that Sensors & coverage still names it through
+  `CrashLoop` (follow-up review I-1, `supervisor::unexplained_detail`). The helper's statuses are state events
   when their state or reason changes; the end of a run is one when its text differs from the last state event, so a
   crash after the helper's own `Unavailable{Transient}` statuses (records of zeros) keeps its exit code in the
   Application log, and an end that repeats the last event (a configuration retry) writes none (item 292 follow-up

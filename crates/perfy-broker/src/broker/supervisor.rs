@@ -42,7 +42,9 @@
 //!    configuration reason (an allow-list, signature or ACL refusal, a missing file, `Init` returning false) is retried after [`Timings::config_retry`] instead and is not a crash.
 //!    The helper explains its end only with its last status and an exit code of its own, `OK` or `FAILED`
 //!    ([`ends_itself`], item 292 review L2): any other exit code is a crash reported with that code, whatever status
-//!    came before. The end of a run is a state event when its text differs from the last state event ([`Note`]):
+//!    came before, and with the configuration reason it followed, if any, as is a helper silent past its deadline
+//!    ([`unexplained_detail`], follow-up review I-1).
+//!    The end of a run is a state event when its text differs from the last state event ([`Note`]):
 //!    the helper's statuses are written only when their state or reason changes, so a crash after its own
 //!    `Unavailable{Transient}` statuses would otherwise leave no event (item 292 follow-up review L-1).
 //! 7. Flood limit (B1): a helper's samples and board samples reach the hub through a token bucket of
@@ -530,6 +532,35 @@ impl Settled {
 fn ends_itself(code: u32) -> bool {
     use super::rmsdk_helper::exit;
     code == u32::from(exit::OK) || code == u32::from(exit::FAILED)
+}
+
+/// How a run ended that the helper's last status does not explain (item 292 review L2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unexplained {
+    /// An exit with a code that is not one of the helper's own after a status ([`ends_itself`]).
+    Exit(u32),
+    /// Nothing sent in time, "before" or "after" `Running`; the helper was killed.
+    Silent(&'static str),
+}
+
+/// The detail of a run that ended `how`, after the configuration reason the helper reported last if any (item 292
+/// follow-up review I-1: an `Init` that returned false on an unsupported CPU, then a fault or a hang as the vendor DLL
+/// unloads), so that the status, `Transient` or `Hung` and then `CrashLoop`, still says why the source cannot run
+/// (AGENTS.md §15). The helper exits right after a configuration reason, so its silence then is an exit that did not
+/// come. Each detail fits the wire's 64 characters.
+fn unexplained_detail(last: Option<ReasonCode>, how: Unexplained) -> String {
+    match (last.filter(|reason| is_configuration(*reason)), how) {
+        (Some(reason), Unexplained::Exit(code)) => {
+            format!("{reason:?}, then exited with code {code:#x}")
+        }
+        (Some(reason), Unexplained::Silent(_)) => {
+            format!("{reason:?}, then did not exit and was stopped")
+        }
+        (None, Unexplained::Exit(code)) => format!("the helper exited with code {code:#x}"),
+        (None, Unexplained::Silent(phase)) => {
+            format!("the helper sent nothing in time ({phase} Running) and was stopped")
+        }
+    }
 }
 
 /// Configuration reasons: retried after [`Timings::config_retry`], not counted as crashes.
@@ -1155,9 +1186,11 @@ impl Run {
                     Ok(_) | Err(TryRecvError::Empty) => {
                         child.kill();
                         let phase = if verified { "after" } else { "before" };
+                        // Follow-up review I-1: after a configuration reason, the detail keeps it.
                         return failed(
-                            format!(
-                                "the helper sent nothing in time ({phase} Running) and was stopped"
+                            unexplained_detail(
+                                last.as_ref().map(|(reason, _)| *reason),
+                                Unexplained::Silent(phase),
                             ),
                             Some(ReasonCode::Hung),
                         );
@@ -1268,15 +1301,21 @@ impl Run {
                     };
                     // Item 292 review L2: the last status explains the end only with an exit code of the helper's
                     // own; any other code is a crash with that code, so that a configuration reason reported before a
-                    // crash neither resets the failure count nor hides the code.
-                    let explained = last.filter(|_| ends_itself(code));
-                    let crash = explained.is_none();
-                    let (reason, detail) = explained.unwrap_or_else(|| {
-                        (
-                            ReasonCode::Transient,
-                            format!("the helper exited with code {code:#x}"),
-                        )
-                    });
+                    // crash neither resets the failure count nor hides the code. The crash's detail keeps that
+                    // reason (follow-up review I-1).
+                    let (crash, (reason, detail)) = match last {
+                        Some(status) if ends_itself(code) => (false, status),
+                        last => (
+                            true,
+                            (
+                                ReasonCode::Transient,
+                                unexplained_detail(
+                                    last.map(|(reason, _)| reason),
+                                    Unexplained::Exit(code),
+                                ),
+                            ),
+                        ),
+                    };
                     return Outcome::Failed {
                         reason: Some(reason),
                         detail,

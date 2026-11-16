@@ -12217,3 +12217,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     the other logs of a supervised end. The agent supervisor logs every end of its worker with its code; the
     collector's provider notes (`perfy-collect` `assembler::set_status`) are judged by kind and interval, each
     provider's end noted at once (BC-782).
+  - 2026-11-16 (item 292 follow-up review I-1): the same end's detail. A crash after a configuration reason
+    (`NotSupported` from an `Init` that returned false, then a fault as the vendor DLL unloads) was published as
+    "the helper exited with code 0x..." with `Transient` and then `CrashLoop`, so Sensors & coverage no longer said
+    why the source cannot run (AGENTS.md §15). Searched: the other ends the supervisor builds after a status. A hang
+    after a configuration reason (the same DLL hanging as it unloads, so the helper never exits) gave `Hung` with
+    "sent nothing in time" alone; a malformed record, a flood or a record out of order is the helper's own breach,
+    reported as such. Fixed both: the detail keeps the reason, "NotSupported, then exited with code 0x..." and
+    "NotSupported, then did not exit and was stopped" (`supervisor::unexplained_detail`, within the wire's 64
+    characters); still counted as a crash or a hang. Tests: `a_crash_after_a_status_is_a_crash_with_its_exit_code`
+    and `a_helper_silent_after_a_configuration_reason_is_hung_with_that_reason` (each failed before the fix: the end
+    alone), `an_unexplained_end_keeps_the_configuration_reason_before_it`.
