@@ -498,16 +498,31 @@ pub fn roll_up_days(
     report: &mut LabelJobReport,
     corrupt: &mut Vec<CorruptRow>,
 ) -> Result<(), JobError> {
+    roll_up_days_within(conn, today, report, corrupt, &crate::jobs::Deadline::none()).map(|_| ())
+}
+
+/// [`roll_up_days`] until `deadline`, asked before each day: false when it passed before every day was done (the
+/// `label_rollup` mark says where the next call goes on).
+pub(crate) fn roll_up_days_within(
+    conn: &Connection,
+    today: Timestamp,
+    report: &mut LabelJobReport,
+    corrupt: &mut Vec<CorruptRow>,
+    deadline: &crate::jobs::Deadline,
+) -> Result<bool, JobError> {
     loop {
         let day = match mark(conn, LABEL_ROLLUP_KEY)? {
             Some(day) => day,
             None => match next_label_day(conn, None)? {
                 Some(first) => first,
-                None => return Ok(()),
+                None => return Ok(true),
             },
         };
         if day >= today {
-            return Ok(());
+            return Ok(true);
+        }
+        if deadline.stop() {
+            return Ok(false);
         }
         let end = Timestamp::from_micros(day.micros() + DAY_US);
         let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -517,6 +532,7 @@ pub fn roll_up_days(
         failpoint::hit(failpoint::LABEL_ROLLUP_MID);
         tx.commit()?;
         report.days.push(day);
+        deadline.worked();
     }
 }
 

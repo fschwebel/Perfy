@@ -168,14 +168,16 @@ fn retention_keeps_raw_30_days_l1_365_days_and_l2_forever() {
     let today = BASE + days * DAY;
     // Without rollups, retention deletes nothing.
     let mut report = JobReport::default();
-    retain(
+    let done = retain(
         w.connection(),
         ts(today + HOUR),
         &JobPolicy::default(),
         &Keep::default(),
         &mut report,
+        &Deadline::none(),
     )
     .expect("retain");
+    assert!(done);
     assert_eq!(report, JobReport::default());
     let report = w
         .run_daily(ts(today + HOUR), &JobPolicy::default())
@@ -513,6 +515,12 @@ fn jobs_child() {
 
 /// A database with 40 days of sealed random data (the same for every call).
 fn crash_fixture(dir: &Path) {
+    sealed_fixture(dir, 40);
+}
+
+/// A database with `days` days of sealed random data with process rows and label series (the same for every
+/// call).
+fn sealed_fixture(dir: &Path, days: i64) {
     let policy = StagePolicy {
         interval_us: HOUR,
         ..StagePolicy::default()
@@ -531,8 +539,8 @@ fn crash_fixture(dir: &Path) {
         series.entry(GroupId(1)).or_default().push(id);
     }
     let mut rng = Rng::new(0x4a4f_4253);
-    fill(&mut rng, &mut w, &series, 40, 0.05, true);
-    w.seal_due(ts(BASE + 40 * DAY)).expect("seal");
+    fill(&mut rng, &mut w, &series, days, 0.05, true);
+    w.seal_due(ts(BASE + days * DAY)).expect("seal");
 }
 
 /// Copies the database files of `from` into `to` (the writer of `from` is closed).
@@ -811,4 +819,79 @@ fn the_daily_job_on_a_full_disk_leaves_the_vacuum_pending() {
         ),
         (0, true, free, None, false)
     );
+}
+
+/// P-F19 of the 0.2.4 audit: a daily job with a time budget stops between two transactions and goes on at the
+/// next call. Five days of sealed random data with process rows and label series, under a policy that deletes in
+/// every tier. With a budget of zero each call does one unit of work of the first step that is not done; the
+/// `daily` mark is set by the last call only; and the calls together do what one call without a budget does:
+/// the same series-days and raw days, the same rows.
+#[test]
+fn a_daily_job_with_a_budget_goes_on_from_call_to_call() {
+    let now = BASE + 5 * DAY + 5 * MINUTE;
+    let policy = JobPolicy {
+        raw_days: Some(2),
+        l1_days: Some(3),
+        history_days: Some(4),
+        ..crash_policy()
+    };
+    let template = TestDir::new("jobs-budget-template");
+    sealed_fixture(template.path(), 5);
+    let reference = TestDir::new("jobs-budget-reference");
+    copy_db(template.path(), reference.path());
+    let (expected, whole) = {
+        let conn = open(&reference.join("perfy.db"), Access::ReadWrite).expect("open");
+        let report = run_daily(&conn, ts(now), &policy).expect("run");
+        assert!(!report.pending);
+        assert!(
+            report.raw_days_deleted > 0
+                && report.l1_rows_deleted > 0
+                && report.history.history_days_deleted > 0
+                && report.compact.group_days > 0,
+            "{report:?}"
+        );
+        (dump(&conn), report)
+    };
+    let dir = TestDir::new("jobs-budget");
+    copy_db(template.path(), dir.path());
+    let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+    let budgeted = JobPolicy {
+        pass_budget: Some(std::time::Duration::ZERO),
+        ..policy
+    };
+    let (mut calls, mut series_days, mut raw_days) = (0u32, 0u64, 0u64);
+    loop {
+        let report = run_daily(&conn, ts(now), &budgeted).expect("pass");
+        calls += 1;
+        series_days += report.series_days;
+        raw_days += report.raw_days_deleted;
+        let marked = mark(&conn, DAILY_KEY).expect("mark").is_some();
+        assert_eq!(marked, !report.pending, "call {calls}: the daily mark");
+        if !report.pending {
+            break;
+        }
+        assert!(calls < 10_000, "the job does not end");
+    }
+    assert!(calls > 20, "{calls} calls");
+    assert_eq!(
+        (series_days, raw_days),
+        (whole.series_days, whole.raw_days_deleted)
+    );
+    assert_eq!(dump(&conn), expected);
+}
+
+/// The deadline of a call is shared by the steps of the job: a call stops before its next unit of work once it
+/// did one and the deadline passed, whichever step did it; without a budget it never stops.
+#[test]
+fn a_deadline_stops_a_call_only_after_one_unit_of_work() {
+    let spent = Deadline::after(Some(std::time::Duration::ZERO));
+    assert!(!spent.stop(), "the first unit of a call is always done");
+    spent.worked();
+    assert!(spent.stop());
+    let none = Deadline::none();
+    none.worked();
+    assert!(!none.stop());
+    let far = Deadline::after(Some(std::time::Duration::from_secs(3600)));
+    far.worked();
+    assert!(!far.stop());
 }

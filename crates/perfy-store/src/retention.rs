@@ -190,9 +190,15 @@ fn days_before(
     Ok(days)
 }
 
-/// Runs `pass` up to `cutoff`: one transaction per UTC day with rows, committed with the mark. Returns the days
-/// and the rows deleted.
-fn run_pass(conn: &Connection, pass: &Pass, cutoff: i64) -> Result<(u64, u64), JobError> {
+/// Runs `pass` up to `cutoff`: one transaction per UTC day with rows, committed with the mark, until `deadline`
+/// (asked before each day). Returns the days and the rows deleted, and false when the deadline passed before the
+/// last day (the next call lists the days that are left from the rows).
+fn run_pass(
+    conn: &Connection,
+    pass: &Pass,
+    cutoff: i64,
+    deadline: &crate::jobs::Deadline,
+) -> Result<(u64, u64, bool), JobError> {
     let (mut days, mut rows) = (0u64, 0u64);
     let keep = if pass.keeps_recording_state {
         recording_in_force(conn, cutoff)?
@@ -200,6 +206,9 @@ fn run_pass(conn: &Connection, pass: &Pass, cutoff: i64) -> Result<(u64, u64), J
         None
     };
     for day in days_before(conn, pass, cutoff, keep)? {
+        if deadline.stop() {
+            return Ok((days, rows, false));
+        }
         let end = day.saturating_add(DAY_US);
         let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         for sql in pass.delete {
@@ -212,8 +221,9 @@ fn run_pass(conn: &Connection, pass: &Pass, cutoff: i64) -> Result<(u64, u64), J
         failpoint::hit(pass.point);
         tx.commit()?;
         days = days.saturating_add(1);
+        deadline.worked();
     }
-    Ok((days, rows))
+    Ok((days, rows, true))
 }
 
 /// Deletes the image names that no instance and no process aggregate names, except `keep`.
@@ -237,25 +247,36 @@ fn delete_unnamed_images(conn: &Connection, keep: &BTreeSet<i64>) -> rusqlite::R
     Ok(deleted)
 }
 
-/// The history-tier passes of one daily run (the caller checked that the tier is bounded).
+/// The history-tier passes of one daily run (the caller checked that the tier is bounded), until `deadline`:
+/// false when it passed before they were done.
 pub(crate) fn retain_history(
     conn: &Connection,
     cutoffs: &Cutoffs,
     keep_images: &BTreeSet<i64>,
     report: &mut HistoryReport,
-) -> Result<(), JobError> {
-    let (_, rows) = run_pass(conn, &LABEL_L1, cutoffs.label_l1)?;
+    deadline: &crate::jobs::Deadline,
+) -> Result<bool, JobError> {
+    let (_, rows, done) = run_pass(conn, &LABEL_L1, cutoffs.label_l1, deadline)?;
     report.label_l1_rows_deleted = report.label_l1_rows_deleted.saturating_add(rows);
-    let (days, rows) = run_pass(conn, &L2, cutoffs.history)?;
+    if !done {
+        return Ok(false);
+    }
+    let (days, rows, done) = run_pass(conn, &L2, cutoffs.history, deadline)?;
     report.l2_days_deleted = report.l2_days_deleted.saturating_add(days);
     report.l2_rows_deleted = report.l2_rows_deleted.saturating_add(rows);
-    let (days, rows) = run_pass(conn, &HISTORY, cutoffs.history)?;
+    if !done {
+        return Ok(false);
+    }
+    let (days, rows, done) = run_pass(conn, &HISTORY, cutoffs.history, deadline)?;
     report.history_days_deleted = report.history_days_deleted.saturating_add(days);
     report.history_rows_deleted = report.history_rows_deleted.saturating_add(rows);
+    if !done {
+        return Ok(false);
+    }
     report.images_deleted = report
         .images_deleted
         .saturating_add(delete_unnamed_images(conn, keep_images)?);
-    Ok(())
+    Ok(true)
 }
 
 /// Whether `a` keeps at least `b` days (`None`: forever).

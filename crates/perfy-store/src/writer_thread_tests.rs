@@ -493,3 +493,43 @@ fn a_flush_or_policy_on_a_full_queue_is_refused_without_waiting() {
     );
     assert!(waited < Duration::from_secs(1), "waited {waited:?}");
 }
+
+/// P-F19 of the 0.2.4 audit: a timed pass gives the daily job its budget, and the job goes on at the next pass,
+/// which follows at once after the commands that wait. Three days of hourly samples, a budget of zero (one
+/// unit of work per pass) and an interval of one hour: the job is done within seconds, not after the hours its
+/// passes would take at that interval, and the frame sent meanwhile is stored.
+#[test]
+fn a_timed_pass_gives_the_daily_job_its_budget_and_goes_on_at_once() {
+    let dir = TestDir::new("thread-budget");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&G1][0];
+    for hour in 0..3 * 24 {
+        assert!(w.accept(&one(s, BASE + hour * HOUR)).expect("accept"));
+    }
+    let now = BASE + 3 * DAY + HOUR;
+    let clock = clock_at(now);
+    let config = ThreadConfig {
+        daily_pass_budget: Some(Duration::ZERO),
+        ..config(&clock, Some(Duration::from_secs(3600)))
+    };
+    let handle = spawn(w, config).expect("spawn");
+    handle.send(one(s, now)).expect("today");
+    let deadline = Instant::now() + STATUS_WAIT;
+    let mut status = handle.status(STATUS_WAIT).expect("status");
+    while status.daily_done.is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        status = handle.status(STATUS_WAIT).expect("status");
+    }
+    assert_eq!(status.daily_done, Some(ts(BASE + 3 * DAY)), "{status:?}");
+    assert_eq!((status.frames_accepted, status.frames_rejected), (1, 0));
+    assert_eq!(status.last_error, None);
+    handle.shutdown().expect("shutdown");
+    // The three days are rolled up (one row per day and level for the series), and the frame of today is
+    // staged, by a pass of the job or by the shutdown.
+    let conn = crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadOnly).expect("open");
+    let rows = |table: &str| -> i64 {
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .expect("count")
+    };
+    assert_eq!((rows("rollup"), rows("stage")), (6, 1));
+}

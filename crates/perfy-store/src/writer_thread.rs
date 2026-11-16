@@ -38,6 +38,10 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_CAPACITY: usize = 1024;
 /// Time between two maintenance passes.
 pub const DEFAULT_MAINTENANCE_EVERY: Duration = Duration::from_secs(60);
+/// What a timed maintenance pass may spend in the daily job before the thread goes back to its queue (P-F19 of
+/// the 0.2.4 audit: a job of seconds held every frame behind it). The job goes on at the next pass, which
+/// follows at once.
+pub const DEFAULT_DAILY_PASS_BUDGET: Duration = Duration::from_millis(200);
 
 const STOPPED: &str = "the writer thread has stopped";
 /// The error of a `try_` request that the full queue refused (a stalled writer): callers that keep the request for a
@@ -57,11 +61,14 @@ pub struct ThreadConfig {
     /// A retention change still in its grace when the thread starts (RS-1; the collector keeps it across a
     /// restart): until it ends, retention keeps at least what its policy keeps.
     pub grace: Option<Grace>,
+    /// What a timed maintenance pass may spend in the daily job ([`JobPolicy::pass_budget`]); `None`: the whole
+    /// job in one pass. A pass on request ([`WriterHandle::maintain`]) always runs the whole job.
+    pub daily_pass_budget: Option<Duration>,
 }
 
 impl ThreadConfig {
     /// The defaults: a queue of [`DEFAULT_CAPACITY`] commands, maintenance every
-    /// [`DEFAULT_MAINTENANCE_EVERY`], the default job policy.
+    /// [`DEFAULT_MAINTENANCE_EVERY`], the default job policy, [`DEFAULT_DAILY_PASS_BUDGET`] per timed pass.
     pub fn new(clock: Arc<dyn Clock>) -> ThreadConfig {
         ThreadConfig {
             capacity: DEFAULT_CAPACITY,
@@ -69,6 +76,7 @@ impl ThreadConfig {
             maintenance_every: Some(DEFAULT_MAINTENANCE_EVERY),
             jobs: JobPolicy::default(),
             grace: None,
+            daily_pass_budget: Some(DEFAULT_DAILY_PASS_BUDGET),
         }
     }
 }
@@ -188,6 +196,8 @@ struct State {
     clock: Arc<dyn Clock>,
     jobs: JobPolicy,
     grace: Option<Grace>,
+    /// What a timed pass may spend in the daily job.
+    daily_pass_budget: Option<Duration>,
     accepted: u64,
     rejected: u64,
     last_error: Option<String>,
@@ -242,10 +252,11 @@ impl State {
         })
     }
 
-    fn maintain(&mut self) -> Result<Maintenance, String> {
+    /// A maintenance pass; the daily job, when due, works at most `daily_budget` (`None`: until it is done).
+    fn maintain(&mut self, daily_budget: Option<Duration>) -> Result<Maintenance, String> {
         let now = self.clock.now_utc();
         let before = self.writer.sealed_blocks();
-        let (daily, vacuumed_pages) = self.maintain_at(now).map_err(|e| {
+        let (daily, vacuumed_pages) = self.maintain_at(now, daily_budget).map_err(|e| {
             let e = format!("maintenance: {e}");
             self.last_error = Some(e.clone());
             e
@@ -268,12 +279,19 @@ impl State {
     }
 
     /// Seals due blocks, then runs the daily job if it is due, or else continues its vacuum (T4-F05).
-    fn maintain_at(&mut self, now: Timestamp) -> Result<(Option<JobReport>, u64), WriterError> {
+    fn maintain_at(
+        &mut self,
+        now: Timestamp,
+        daily_budget: Option<Duration>,
+    ) -> Result<(Option<JobReport>, u64), WriterError> {
         self.writer.seal_due(now)?;
         if jobs::is_due(self.writer.connection(), now)? {
-            let policy = retention::policy_in_force(&self.jobs, self.grace.as_ref(), now);
+            let policy = JobPolicy {
+                pass_budget: daily_budget,
+                ..retention::policy_in_force(&self.jobs, self.grace.as_ref(), now)
+            };
             let report = self.writer.run_daily(now, &policy)?;
-            if self.grace.is_some_and(|g| !g.holds_at(now)) {
+            if !report.pending && self.grace.is_some_and(|g| !g.holds_at(now)) {
                 // This run applied the new policy alone: the grace is over.
                 self.grace = None;
             }
@@ -325,80 +343,101 @@ impl State {
         }
     }
 
-    fn run(mut self, receiver: mpsc::Receiver<Command>, every: Option<Duration>) {
-        let mut next = every.map(|every| {
-            let _ = self.maintain();
+    /// Applies one command; true when it was the shutdown.
+    fn handle(&mut self, command: Command) -> bool {
+        match command {
+            Command::Frame(frame) => {
+                self.accept(&frame);
+                self.note_commits();
+            }
+            Command::Processes(section) => self.processes(*section),
+            Command::Event(event) => self.writer.record(event),
+            Command::Episode(e) => {
+                if !self.writer.record_episode(*e) {
+                    self.last_error = Some("an episode that cannot be stored was dropped".into());
+                }
+            }
+            Command::Session(s) => {
+                if !self.writer.record_session(*s) {
+                    self.last_error = Some("a session that cannot be stored was dropped".into());
+                }
+            }
+            Command::Inventory(snapshot) => {
+                if let Err(e) = self.writer.record_inventory(&snapshot) {
+                    self.last_error = Some(format!("inventory: {e}"));
+                }
+            }
+            Command::InventoryFamilies(reading) => {
+                if let Err(e) = self.writer.record_inventory_families(&reading) {
+                    self.last_error = Some(format!("inventory: {e}"));
+                }
+            }
+            Command::Flush(answer) => {
+                let report = self.flush();
+                self.note_commits();
+                let _ = answer.send(report);
+            }
+            Command::Status(answer) => {
+                let _ = answer.send(self.status());
+            }
+            Command::Maintain(answer) => {
+                // On request: the whole daily job, so that the answer says what the pass did.
+                let _ = answer.send(self.maintain(None));
+            }
+            Command::Shutdown(answer) => {
+                let _ = answer.send(self.flush());
+                return true;
+            }
+            Command::Register(desc, group, answer) => {
+                let now = self.clock.now_utc();
+                let _ = answer.send(
+                    self.writer
+                        .register_series(&desc, group, now)
+                        .map_err(|e| e.to_string()),
+                );
+            }
+            Command::SetPolicy(policy, not_before, answer) => {
+                let _ = answer.send(Ok(self.set_policy(policy, not_before)));
+            }
+            Command::Relabel(rewrite, answer) => {
+                let applied = self.writer.relabel_block(&rewrite).map_err(|e| match e {
+                    WriterError::DiskFull => RelabelRefusal::DiskFull,
+                    other => RelabelRefusal::Failed(other.to_string()),
+                });
+                if let Err(e) = &applied {
+                    self.last_error = Some(format!("relabel: {e}"));
+                }
+                let _ = answer.send(applied);
+            }
+        }
+        false
+    }
+
+    /// A timed maintenance pass; returns when the next one is due: after `every`, or at once when the daily job
+    /// stopped at its budget (the commands that are waiting go first, see [`State::run`]).
+    fn timed_pass(&mut self, every: Duration) -> Instant {
+        let unfinished = self
+            .maintain(self.daily_pass_budget)
+            .is_ok_and(|pass| pass.daily.is_some_and(|daily| daily.pending));
+        if unfinished {
+            Instant::now()
+        } else {
             Instant::now() + every
-        });
+        }
+    }
+
+    fn run(mut self, receiver: mpsc::Receiver<Command>, every: Option<Duration>) {
+        let mut next = every.map(|every| self.timed_pass(every));
         loop {
             let message = match next {
                 Some(at) => receiver.recv_timeout(at.saturating_duration_since(Instant::now())),
                 None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match message {
-                Ok(Command::Frame(frame)) => {
-                    self.accept(&frame);
-                    self.note_commits();
-                }
-                Ok(Command::Processes(section)) => self.processes(*section),
-                Ok(Command::Event(event)) => self.writer.record(event),
-                Ok(Command::Episode(e)) => {
-                    if !self.writer.record_episode(*e) {
-                        self.last_error =
-                            Some("an episode that cannot be stored was dropped".into());
+                Ok(command) => {
+                    if self.handle(command) {
+                        return;
                     }
-                }
-                Ok(Command::Session(s)) => {
-                    if !self.writer.record_session(*s) {
-                        self.last_error =
-                            Some("a session that cannot be stored was dropped".into());
-                    }
-                }
-                Ok(Command::Inventory(snapshot)) => {
-                    if let Err(e) = self.writer.record_inventory(&snapshot) {
-                        self.last_error = Some(format!("inventory: {e}"));
-                    }
-                }
-                Ok(Command::InventoryFamilies(reading)) => {
-                    if let Err(e) = self.writer.record_inventory_families(&reading) {
-                        self.last_error = Some(format!("inventory: {e}"));
-                    }
-                }
-                Ok(Command::Flush(answer)) => {
-                    let report = self.flush();
-                    self.note_commits();
-                    let _ = answer.send(report);
-                }
-                Ok(Command::Status(answer)) => {
-                    let _ = answer.send(self.status());
-                }
-                Ok(Command::Maintain(answer)) => {
-                    let _ = answer.send(self.maintain());
-                }
-                Ok(Command::Shutdown(answer)) => {
-                    let _ = answer.send(self.flush());
-                    return;
-                }
-                Ok(Command::Register(desc, group, answer)) => {
-                    let now = self.clock.now_utc();
-                    let _ = answer.send(
-                        self.writer
-                            .register_series(&desc, group, now)
-                            .map_err(|e| e.to_string()),
-                    );
-                }
-                Ok(Command::SetPolicy(policy, not_before, answer)) => {
-                    let _ = answer.send(Ok(self.set_policy(policy, not_before)));
-                }
-                Ok(Command::Relabel(rewrite, answer)) => {
-                    let applied = self.writer.relabel_block(&rewrite).map_err(|e| match e {
-                        WriterError::DiskFull => RelabelRefusal::DiskFull,
-                        other => RelabelRefusal::Failed(other.to_string()),
-                    });
-                    if let Err(e) = &applied {
-                        self.last_error = Some(format!("relabel: {e}"));
-                    }
-                    let _ = answer.send(applied);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
@@ -410,8 +449,14 @@ impl State {
             if let (Some(at), Some(every)) = (next, every)
                 && Instant::now() >= at
             {
-                let _ = self.maintain();
-                next = Some(Instant::now() + every);
+                // The commands that arrived meanwhile go first: a daily job that goes on pass after pass must
+                // not hold the frames that wait behind it.
+                while let Ok(command) = receiver.try_recv() {
+                    if self.handle(command) {
+                        return;
+                    }
+                }
+                next = Some(self.timed_pass(every));
             }
         }
     }
@@ -633,6 +678,7 @@ pub fn spawn(writer: Writer, config: ThreadConfig) -> std::io::Result<WriterHand
         clock: config.clock,
         jobs: config.jobs,
         grace: config.grace,
+        daily_pass_budget: config.daily_pass_budget,
         accepted: 0,
         rejected: 0,
         last_error: None,

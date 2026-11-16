@@ -272,6 +272,18 @@ pub fn compact_days(
     today: Timestamp,
     oldest: Timestamp,
 ) -> rusqlite::Result<CompactReport> {
+    compact_days_within(conn, today, oldest, &crate::jobs::Deadline::none())
+        .map(|(report, _)| report)
+}
+
+/// [`compact_days`] until `deadline`, asked before each day (the `compact` mark moves past whole days): the
+/// report, and false when the deadline passed before every day was done.
+pub(crate) fn compact_days_within(
+    conn: &Connection,
+    today: Timestamp,
+    oldest: Timestamp,
+    deadline: &crate::jobs::Deadline,
+) -> rusqlite::Result<(CompactReport, bool)> {
     let mut report = CompactReport::default();
     let groups = compactable_groups(conn)?;
     let start = match crate::jobs::mark(conn, COMPACT_KEY)? {
@@ -281,7 +293,7 @@ pub fn compact_days(
                 conn.query_row("SELECT min(block_start) FROM raw_ticks", [], |r| r.get(0))?;
             match first {
                 Some(t) => day_start(Timestamp::from_micros(t)),
-                None => return Ok(report),
+                None => return Ok((report, true)),
             }
         }
     };
@@ -293,6 +305,9 @@ pub fn compact_days(
                 crate::jobs::set_mark(conn, COMPACT_KEY, today)?;
                 break;
             }
+        }
+        if deadline.stop() {
+            return Ok((report, false));
         }
         for group in &groups {
             match compact_group_day(conn, *group, day, &mut report.corrupt)? {
@@ -307,8 +322,9 @@ pub fn compact_days(
         }
         day = Timestamp::from_micros(day.micros() + DAY_US);
         crate::jobs::set_mark(conn, COMPACT_KEY, day)?;
+        deadline.worked();
     }
-    Ok(report)
+    Ok((report, true))
 }
 
 /// Pages on the free list.

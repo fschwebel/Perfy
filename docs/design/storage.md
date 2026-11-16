@@ -297,8 +297,15 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   accepted and rejected, series, pending samples, blocks sealed since the writer was opened by any path, the day
   of the last daily job, the disk-full episode, the last error) and `Maintain`. Maintenance runs once at start
   and then at a fixed interval (default 60 s on the monotonic clock; UTC from an injected `Clock`): `seal_due(now)`,
-  then `run_daily(now)` when `jobs::is_due(now)`. A daily job holds the queue while it runs (frames wait, up to
-  the queue capacity, then the senders block).
+  then `run_daily(now)` when `jobs::is_due(now)`. A timed pass gives the daily job a time budget
+  (`DEFAULT_DAILY_PASS_BUDGET`, 200 ms; `JobPolicy::pass_budget`; P-F19 of the 0.2.4 audit, 2026-11-15): the steps share
+  it, and before each unit of work (a committed transaction, or a day of a step) the pass stops once the budget
+  is spent and it did one unit, so every pass makes progress and overruns its budget by one unit at most. Each
+  step goes on from its own `job_state` mark, so a pass that stopped, or a kill between two units, leaves what a
+  crash at that point always left. The `daily` mark is set by the pass that ends the job (with the vacuum), and
+  the next pass follows at once, after the commands that wait in the queue. A pass on request runs the whole job. Before, the job held
+  the queue for its whole run (322 ms for 50 series, about 2.6 s at 400; frames waited, up to the queue
+  capacity, then the senders blocked).
 - Loss bound: ≤ 5 s on a process crash (tested). On a BSOD or power loss, the loss is bounded by the last fsynced stage
   commit, given `synchronous=FULL` and a drive that honours flushes; this cannot be tested here.
 - Disk full: sampling continues in memory, a gap and an event are recorded, and writing resumes when space returns.

@@ -134,16 +134,31 @@ pub fn aggregate_days(
     report: &mut ProcJobReport,
     corrupt: &mut Vec<CorruptRow>,
 ) -> rusqlite::Result<()> {
+    aggregate_days_within(conn, today, report, corrupt, &crate::jobs::Deadline::none()).map(|_| ())
+}
+
+/// [`aggregate_days`] until `deadline`, asked before each day: false when it passed before every day was done
+/// (the `proc_day` mark says where the next call goes on).
+pub(crate) fn aggregate_days_within(
+    conn: &Connection,
+    today: Timestamp,
+    report: &mut ProcJobReport,
+    corrupt: &mut Vec<CorruptRow>,
+    deadline: &crate::jobs::Deadline,
+) -> rusqlite::Result<bool> {
     loop {
         let day = match mark(conn, PROC_DAY_KEY)? {
             Some(day) => day,
             None => match next_proc_day(conn, None)? {
                 Some(first) => first,
-                None => return Ok(()),
+                None => return Ok(true),
             },
         };
         if day >= today {
-            return Ok(());
+            return Ok(true);
+        }
+        if deadline.stop() {
+            return Ok(false);
         }
         let (aggregates, mut bad) = aggregate_day(conn, day)?;
         corrupt.append(&mut bad);
@@ -177,6 +192,7 @@ pub fn aggregate_days(
         failpoint::hit(failpoint::PROC_DAY_MID);
         tx.commit()?;
         report.days_aggregated.push(day);
+        deadline.worked();
     }
 }
 

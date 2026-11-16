@@ -32,8 +32,10 @@ use crate::rollup::{self, DAY_US, Level, StoreError, day_start};
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::time::{Duration, Instant};
 
 pub const ROLLUP_KEY: &str = "rollup";
 pub const ROLLUP_CURSOR_KEY: &str = "rollup/next_series";
@@ -72,6 +74,47 @@ pub struct JobPolicy {
     /// [`REWRITE_BUDGET_ROWS`] rows or [`REWRITE_BUDGET_TIME`], so that the writer thread goes back to its
     /// frames within about a quarter of a second.
     pub rewrite_budget: crate::migrate::Budget,
+    /// The time one call of the daily job may work before it returns with the job unfinished
+    /// ([`JobReport::pending`]); the next call continues from the marks. `None`: the whole job in one call. The
+    /// writer thread gives its timed maintenance passes a budget, so that frames do not wait behind a job of
+    /// seconds (P-F19 of the 0.2.4 audit).
+    pub pass_budget: Option<Duration>,
+}
+
+/// Until when one call of the daily job may work (no instant: until the job is done), shared by its steps. Each
+/// step asks [`Deadline::stop`] before a unit of work (one transaction, or one day) and calls
+/// [`Deadline::worked`] after it: a call that finds work always does one unit, and stops before the next one
+/// once the deadline has passed, so it overruns its budget by one unit at most, whichever step the units
+/// belong to.
+#[derive(Debug)]
+pub(crate) struct Deadline {
+    at: Option<Instant>,
+    worked: Cell<bool>,
+}
+
+impl Deadline {
+    /// No deadline.
+    pub(crate) fn none() -> Deadline {
+        Deadline::after(None)
+    }
+
+    /// `budget` from now (no deadline without a budget).
+    pub(crate) fn after(budget: Option<Duration>) -> Deadline {
+        Deadline {
+            at: budget.and_then(|b| Instant::now().checked_add(b)),
+            worked: Cell::new(false),
+        }
+    }
+
+    /// True when the call must stop before its next unit of work: it did one already, and the deadline passed.
+    pub(crate) fn stop(&self) -> bool {
+        self.worked.get() && self.at.is_some_and(|at| Instant::now() >= at)
+    }
+
+    /// Notes a unit of work done (committed).
+    pub(crate) fn worked(&self) {
+        self.worked.set(true);
+    }
 }
 
 /// Rows scanned per maintenance pass by the blob rewrite at most.
@@ -93,6 +136,7 @@ impl Default for JobPolicy {
                 rows: REWRITE_BUDGET_ROWS,
                 time: REWRITE_BUDGET_TIME,
             },
+            pass_budget: None,
         }
     }
 }
@@ -168,6 +212,9 @@ pub struct JobReport {
     pub procs: ProcJobReport,
     /// Label rollups (M6b).
     pub labels: crate::label_rollup::LabelJobReport,
+    /// The call stopped at its budget ([`JobPolicy::pass_budget`]) before the job was done: the `daily` mark is
+    /// not set, and the next call continues.
+    pub pending: bool,
 }
 
 /// A `job_state` mark.
@@ -239,14 +286,11 @@ pub fn run_daily_keeping(
     disk_full: bool,
 ) -> Result<JobReport, JobError> {
     let mut report = JobReport::default();
-    roll_up(conn, now, policy, &mut report)?;
-    let today = day_start(now);
-    let oldest = Timestamp::from_micros(cutoff(today.micros(), policy.raw_days));
-    report.compact = compact::compact_days(conn, today, oldest)?;
-    report.corrupt.append(&mut report.compact.corrupt);
-    proc_jobs::aggregate_days(conn, today, &mut report.procs, &mut report.corrupt)?;
-    crate::label_rollup::roll_up_days(conn, today, &mut report.labels, &mut report.corrupt)?;
-    retain(conn, now, policy, keep, &mut report)?;
+    let deadline = Deadline::after(policy.pass_budget);
+    if !steps(conn, now, policy, keep, &mut report, &deadline)? {
+        report.pending = true;
+        return Ok(report);
+    }
     if disk_full {
         // The vacuum writes its relocated pages to the WAL first: it would fail too. The writer continues
         // it once commits succeed again.
@@ -256,6 +300,42 @@ pub fn run_daily_keeping(
     }
     set_mark(conn, DAILY_KEY, day_start(now))?;
     Ok(report)
+}
+
+/// The steps of the daily job before the vacuum, each from its own mark, until `deadline`: false when it passed
+/// before they were done.
+fn steps(
+    conn: &Connection,
+    now: Timestamp,
+    policy: &JobPolicy,
+    keep: &Keep,
+    report: &mut JobReport,
+    deadline: &Deadline,
+) -> Result<bool, JobError> {
+    if !roll_up(conn, now, policy, report, deadline)? {
+        return Ok(false);
+    }
+    let today = day_start(now);
+    let oldest = Timestamp::from_micros(cutoff(today.micros(), policy.raw_days));
+    let (compacted, done) = compact::compact_days_within(conn, today, oldest, deadline)?;
+    report.compact = compacted;
+    report.corrupt.append(&mut report.compact.corrupt);
+    Ok(done
+        && proc_jobs::aggregate_days_within(
+            conn,
+            today,
+            &mut report.procs,
+            &mut report.corrupt,
+            deadline,
+        )?
+        && crate::label_rollup::roll_up_days_within(
+            conn,
+            today,
+            &mut report.labels,
+            &mut report.corrupt,
+            deadline,
+        )?
+        && retain(conn, now, policy, keep, report, deadline)?)
 }
 
 /// One best-effort pass of the incremental vacuum (T4-F04, T4-F05): its pages, or its error, go to
@@ -356,12 +436,15 @@ fn store_series_day(
     Ok(())
 }
 
+/// Rolls up the completed days from the `rollup` mark on, a batch of series per transaction, until `deadline`:
+/// false when it passed before every day was rolled up (the cursor says where the next call goes on).
 fn roll_up(
     conn: &Connection,
     now: Timestamp,
     policy: &JobPolicy,
     report: &mut JobReport,
-) -> Result<(), JobError> {
+    deadline: &Deadline,
+) -> Result<bool, JobError> {
     let today = day_start(now);
     let batch = policy.rollup_batch.max(1);
     loop {
@@ -369,11 +452,14 @@ fn roll_up(
             Some(day) => day,
             None => match next_raw_day(conn, None)? {
                 Some(first) => first,
-                None => return Ok(()),
+                None => return Ok(true),
             },
         };
         if day >= today {
-            return Ok(());
+            return Ok(true);
+        }
+        if deadline.stop() {
+            return Ok(false);
         }
         let next = mark(conn, ROLLUP_CURSOR_KEY)?.map_or(0, Timestamp::micros);
         let series = series_batch(conn, day, next, batch)?;
@@ -400,6 +486,7 @@ fn roll_up(
             tx.commit()?;
             report.days_rolled_up.push(day);
         }
+        deadline.worked();
     }
 }
 
@@ -409,13 +496,16 @@ fn cutoff(today: i64, days: Option<i64>) -> i64 {
     days.map_or(i64::MIN, |d| today.saturating_sub(d.saturating_mul(DAY_US)))
 }
 
+/// Deletes what the policy no longer keeps, one UTC day per transaction, until `deadline`: false when it passed
+/// before the retention was done (each tier's mark says where the next call goes on).
 fn retain(
     conn: &Connection,
     now: Timestamp,
     policy: &JobPolicy,
     keep: &Keep,
     report: &mut JobReport,
-) -> Result<(), JobError> {
+    deadline: &Deadline,
+) -> Result<bool, JobError> {
     let today = day_start(now).micros();
     // Raw data: only days that have their rollups, their process aggregates and their label rollups.
     let rolled = mark(conn, ROLLUP_KEY)?.map_or(i64::MIN, Timestamp::micros);
@@ -433,6 +523,9 @@ fn retain(
         if day.micros() >= raw_cutoff {
             break;
         }
+        if deadline.stop() {
+            return Ok(false);
+        }
         let end = day.micros() + DAY_US;
         let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         let chunks = tx.execute(
@@ -449,6 +542,7 @@ fn retain(
         tx.commit()?;
         report.raw_days_deleted += 1;
         report.raw_rows_deleted += (chunks + ticks) as u64;
+        deadline.worked();
     }
     // L1 rollups: one transaction per day.
     let l1_cutoff = cutoff(today, policy.l1_days);
@@ -462,6 +556,9 @@ fn retain(
         let Some(day) = first.filter(|d| *d < l1_cutoff) else {
             break;
         };
+        if deadline.stop() {
+            return Ok(false);
+        }
         let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         let n = tx.execute(
             "DELETE FROM rollup WHERE level = ?1 AND day = ?2",
@@ -471,6 +568,7 @@ fn retain(
         failpoint::hit(failpoint::RETENTION_MID);
         tx.commit()?;
         report.l1_rows_deleted += n as u64;
+        deadline.worked();
     }
     // The history tier (#87): only when it is bounded, and only days that are rolled up, aggregated and labelled
     // (a later rollup would write rows again that the tier already deleted).
@@ -480,9 +578,15 @@ fn retain(
             label_l1: l1_cutoff.min(done),
             history: today.saturating_sub(days.saturating_mul(DAY_US)).min(done),
         };
-        crate::retention::retain_history(conn, &cutoffs, &keep.images, &mut report.history)?;
+        return crate::retention::retain_history(
+            conn,
+            &cutoffs,
+            &keep.images,
+            &mut report.history,
+            deadline,
+        );
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
