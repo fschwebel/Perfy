@@ -217,14 +217,15 @@ pub(super) fn legend_rows<'a>(
         .collect()
 }
 
-/// A min-max band: x, min and max per column.
+/// A min-max band, or one part of it between gaps: x, min and max per column.
 pub(super) type Band = (Vec<f64>, Vec<f64>, Vec<f64>);
 
 /// The line segments of a series between its gaps, in plot coordinates.
 pub(super) type Segments = Vec<Vec<PlotPoint>>;
 
-/// What one series draws: its line segments between gaps and, when columns aggregate samples, the min-max band.
-/// Both are owned, or borrowed from what a chart keeps per answer so that a frame copies none of them (UIR-38).
+/// What one series draws: its line segments between gaps and, when columns aggregate samples, the min-max band in
+/// parts between the same gaps (each part one filled area, D2). Both are owned, or borrowed from what a chart keeps
+/// per answer so that a frame copies none of them (UIR-38).
 #[derive(Debug, Clone)]
 pub(super) struct ChartSeries<'a> {
     /// The series drawn, `None` for a band computed across series; its live samples continue the line while the
@@ -233,11 +234,13 @@ pub(super) struct ChartSeries<'a> {
     pub name: String,
     pub style: Style,
     pub segments: Cow<'a, [Vec<PlotPoint>]>,
-    pub band: Option<Cow<'a, Band>>,
+    /// The band's parts; empty without a band.
+    pub bands: Cow<'a, [Band]>,
 }
 
 impl ChartSeries<'_> {
-    /// The name of the band: never the line's own name, so that no two plot items share one (BC-165).
+    /// The name of the band's parts: never the line's own name, so that no item of the band carries the line's
+    /// (BC-165); the parts share it, as the line's segments share the line's.
     pub fn band_name(&self) -> String {
         format!("{} (range in each column)", self.name)
     }
@@ -372,15 +375,17 @@ pub(super) fn maps(
         .collect()
 }
 
-/// The line segments of an envelope between its gaps, and its min-max band when a column aggregates samples;
-/// values through `map` (the display scale, and the second unit's mapping).
+/// The line segments of an envelope between its gaps, and, when a column aggregates samples, its min-max band in
+/// parts that end and start at the same gaps as the segments (D2, BC-2960: one band over every column was drawn
+/// across the time without data, where the line breaks); values through `map` (the display scale, and the second
+/// unit's mapping).
 pub(super) fn envelope_lines(
     env: &SeriesEnvelope,
     data: &HistoryData,
     map: Map,
-) -> (Segments, Option<Band>) {
+) -> (Segments, Vec<Band>) {
     let mut segments: Segments = vec![Vec::new()];
-    let mut band = (Vec::new(), Vec::new(), Vec::new());
+    let mut bands: Vec<Band> = vec![(Vec::new(), Vec::new(), Vec::new())];
     let mut aggregated = false;
     for c in &env.columns {
         let x = column_x(data, c.index);
@@ -394,21 +399,28 @@ pub(super) fn envelope_lines(
         });
         if in_gap {
             segments.push(Vec::new());
+            bands.push((Vec::new(), Vec::new(), Vec::new()));
         }
         if let Some(s) = segments.last_mut() {
             s.push(PlotPoint::new(x, map.y(f64::from(c.last))));
         }
         aggregated |= c.min < c.max;
-        band.0.push(x);
-        band.1.push(map.y(f64::from(c.min)));
-        band.2.push(map.y(f64::from(c.max)));
+        if let Some(b) = bands.last_mut() {
+            b.0.push(x);
+            b.1.push(map.y(f64::from(c.min)));
+            b.2.push(map.y(f64::from(c.max)));
+        }
     }
     segments.retain(|s| !s.is_empty());
-    (segments, aggregated.then_some(band))
+    bands.retain(|b| !b.0.is_empty());
+    if !aggregated {
+        bands.clear();
+    }
+    (segments, bands)
 }
 
-/// The line segments and min-max band of every series of an answer, values times `factor`.
-pub(super) type AnswerLines = BTreeMap<SeriesId, (Segments, Option<Band>)>;
+/// The line segments and min-max band parts of every series of an answer, values times `factor`.
+pub(super) type AnswerLines = BTreeMap<SeriesId, (Segments, Vec<Band>)>;
 
 /// The lines of every series of `data`, values times `factor`.
 pub(super) fn answer_lines(data: &HistoryData, factor: f64) -> AnswerLines {
@@ -468,13 +480,13 @@ pub(super) fn chart_series<'d>(
         .zip(styles(infos, visuals))
         .filter(|(info, _)| !hidden.contains(&info.id))
         .filter_map(|(info, style)| {
-            let (segments, band) = lines.get(&info.id)?;
+            let (segments, bands) = lines.get(&info.id)?;
             Some(ChartSeries {
                 id: Some(info.id),
                 name: format!("{} {}", info.entity_label, in_sentence(&info.metric_label)),
                 style,
                 segments: Cow::Borrowed(segments),
-                band: band.as_ref().map(Cow::Borrowed),
+                bands: Cow::Borrowed(bands),
             })
         })
         .collect()
@@ -611,7 +623,7 @@ fn drawn_range(series: &[ChartSeries<'_>]) -> (f64, f64) {
     let values = series.iter().flat_map(|s| {
         let line = s.segments.iter().flatten().map(|p| p.y);
         let band = s
-            .band
+            .bands
             .iter()
             .flat_map(|b| b.1.iter().chain(b.2.iter()).copied());
         line.chain(band)
@@ -1365,21 +1377,18 @@ pub(super) fn reachable(
         .collect()
 }
 
-/// Adds a series to a plot showing `window` with fixed value bounds `y`: its band first, then its line segments
-/// over it. Solid segments are drawn from the borrowed points, without a copy; dashed and dotted ones from their
-/// [`reachable`] points.
+/// Adds a series to a plot showing `window` with fixed value bounds `y`: its band first, one filled area per part
+/// (D2: never one across a gap), then its line segments over it. Solid segments are drawn from the borrowed points,
+/// without a copy; dashed and dotted ones from their [`reachable`] points.
 pub(super) fn add_series<'a>(
     plot: &mut PlotUi<'a>,
     s: ChartSeries<'a>,
     window: (f64, f64),
     y: Option<(f64, f64)>,
 ) {
-    if let Some(band) = &s.band {
-        let (xs, lo, hi) = &**band;
-        plot.add(
-            FilledArea::new(s.band_name(), xs, lo, hi)
-                .fill_color(s.style.colour.gamma_multiply(0.25)),
-        );
+    let fill = s.style.colour.gamma_multiply(0.25);
+    for (xs, lo, hi) in s.bands.iter() {
+        plot.add(FilledArea::new(s.band_name(), xs, lo, hi).fill_color(fill));
     }
     let points: Vec<PlotPoints<'a>> = match s.segments {
         _ if s.style.dash != Dash::Solid => s
@@ -1411,7 +1420,7 @@ pub(super) fn add_series<'a>(
 mod tests {
     use super::*;
     use perfy_model::identity::EntityKey;
-    use perfy_wire::ui::{Column, Tier};
+    use perfy_wire::ui::{Column, Gap, GapReason, Tier};
 
     /// BC-2857 (found by the hostile campaign with the laptop overlay, LAP-06): a cursor label wider than its plot
     /// starts at the plot's left edge; `f32::clamp` panicked ("min > max, min = 486.0, max = 484.6875"). A label that
@@ -1619,6 +1628,212 @@ mod tests {
         }
     }
 
+    /// 20 columns of 1 s, each aggregating samples (0.2 to 0.6, line 0.4), none in the gap of 5 s to 15 s that the
+    /// store reports for the series; and the gap.
+    fn gapped() -> (HistoryData, SeriesEnvelope, Gap) {
+        let s = |k: i64| Timestamp::from_micros(k * 1_000_000);
+        let gap = Gap {
+            from: s(5),
+            to: s(15),
+            reason: GapReason::Suspend,
+        };
+        let env = SeriesEnvelope {
+            id: SeriesId(1),
+            columns: (0..20u16)
+                .filter(|c| !(5..15).contains(c))
+                .map(|index| Column {
+                    index,
+                    first: 0.4,
+                    min: 0.2,
+                    max: 0.6,
+                    last: 0.4,
+                })
+                .collect(),
+            gaps: vec![gap],
+        };
+        let data = HistoryData {
+            request: 1,
+            from: s(0),
+            to: s(20),
+            px: 20,
+            tier: Tier::Raw,
+            envelopes: [(SeriesId(1), env.clone())].into_iter().collect(),
+        };
+        (data, env, gap)
+    }
+
+    /// Whether a band part has a column before `gap` and one after it.
+    fn spans(part: &Band, gap: &Gap) -> bool {
+        let (a, b) = (x_of(gap.from), x_of(gap.to));
+        part.0.first().is_some_and(|x| *x < a) && part.0.last().is_some_and(|x| *x >= b)
+    }
+
+    /// D2 (BC-2960): a series' min-max band splits at the gaps where its line splits, one part per line segment over
+    /// the same columns, so that no part spans the time without data. Before, `envelope_lines` built one band over
+    /// every column, drawn as one filled area across the gap (Frame rate at 7 days: across 6 d 11 h without data).
+    #[test]
+    fn a_band_splits_at_the_gaps_of_its_line() {
+        let (data, env, gap) = gapped();
+        let (segments, bands) = envelope_lines(&env, &data, Map::factor(100.0));
+        assert_eq!(segments.len(), 2, "the line splits at the gap");
+        assert_eq!(bands.len(), segments.len(), "{bands:?}");
+        for (part, segment) in bands.iter().zip(&segments) {
+            let xs: Vec<f64> = segment.iter().map(|p| p.x).collect();
+            assert_eq!(part.0, xs);
+            assert!(!spans(part, &gap), "{part:?}");
+        }
+    }
+
+    /// The x ranges of the meshes in `shapes` (the bands' filled areas), nested shapes included.
+    fn mesh_spans(shapes: &[egui::Shape], out: &mut Vec<(f32, f32)>) {
+        for shape in shapes {
+            match shape {
+                egui::Shape::Mesh(m) if !m.vertices.is_empty() => {
+                    let xs = m.vertices.iter().map(|v| v.pos.x);
+                    let left = xs.clone().fold(f32::INFINITY, f32::min);
+                    out.push((left, xs.fold(f32::NEG_INFINITY, f32::max)));
+                }
+                egui::Shape::Vec(inner) => mesh_spans(inner, out),
+                _ => {}
+            }
+        }
+    }
+
+    /// D2 (BC-2960): drawn, the band of a series with a gap is two filled areas, one on each side of the gap, in both
+    /// themes; none reaches across it. Before, one area spanned the gap.
+    #[test]
+    fn no_band_is_drawn_across_a_gap_in_both_themes() {
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let (data, _, gap) = gapped();
+            let infos = [info(1)];
+            let profile = FormatProfile::day_first();
+            let hidden = BTreeSet::new();
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(800.0, 400.0))
+                .with_pixels_per_point(1.0)
+                .with_theme(theme)
+                .build_ui(move |ui| {
+                    let refs: Vec<&SeriesInfo> = infos.iter().collect();
+                    let view = ChartView {
+                        index: 0,
+                        title: "Load",
+                        height: 170.0,
+                        infos: &refs,
+                        data: &data,
+                        hidden: &hidden,
+                        range: (data.from, data.to),
+                        profile: &profile,
+                        cursor: None,
+                        pinned: false,
+                        live: None,
+                    };
+                    draw_chart(ui, &view);
+                });
+            h.step();
+            h.step();
+            let t = egui_plot::PlotMemory::load(&h.ctx, plot_id(0))
+                .expect("plot memory")
+                .transform();
+            let x = |at: Timestamp| t.position_from_point(&PlotPoint::new(x_of(at), 0.0)).x;
+            let (a, b) = (x(gap.from), x(gap.to));
+            let shapes: Vec<egui::Shape> =
+                h.output().shapes.iter().map(|c| c.shape.clone()).collect();
+            let mut meshes = Vec::new();
+            mesh_spans(&shapes, &mut meshes);
+            assert_eq!(meshes.len(), 2, "{theme:?}: {meshes:?}");
+            for (left, right) in meshes {
+                assert!(
+                    right <= a + 0.5 || left >= b - 0.5,
+                    "{theme:?}: a band from {left} to {right} across the gap from {a} to {b}"
+                );
+            }
+        }
+    }
+
+    /// D2 (BC-2960): for any columns and gaps, the band's parts are the line's segments: as many, over the same
+    /// columns, every column in one part, and no two neighbouring columns of a part on both sides of a gap.
+    #[test]
+    fn band_parts_follow_the_line_segments_for_any_gaps() {
+        perfy_testkit::check("history-band-gaps", 300, |rng, _| {
+            let s = Timestamp::from_micros;
+            let px = 48u16;
+            let mut columns = Vec::new();
+            for index in 0..px {
+                if rng.chance(0.7) {
+                    let (a, b) = (rng.unit_f64() as f32, rng.unit_f64() as f32);
+                    columns.push(Column {
+                        index,
+                        first: a,
+                        min: a.min(b),
+                        max: a.max(b),
+                        last: b,
+                    });
+                }
+            }
+            let gaps: Vec<Gap> = (0..rng.below(4))
+                .map(|_| {
+                    let start = rng.below(48) as i64 * 1_000_000 + rng.below(1_000_000) as i64;
+                    let len = 1 + rng.below(8_000_000) as i64;
+                    Gap {
+                        from: s(start),
+                        to: s(start + len),
+                        reason: GapReason::Unknown,
+                    }
+                })
+                .collect();
+            let env = SeriesEnvelope {
+                id: SeriesId(1),
+                columns,
+                gaps: gaps.clone(),
+            };
+            let data = HistoryData {
+                request: 1,
+                from: s(0),
+                to: s(i64::from(px) * 1_000_000),
+                px,
+                tier: Tier::Raw,
+                envelopes: BTreeMap::new(),
+            };
+            let (segments, bands) = envelope_lines(&env, &data, Map::factor(1.0));
+            if !env.columns.iter().any(|c| c.min < c.max) {
+                return if bands.is_empty() {
+                    Ok(())
+                } else {
+                    Err("a band without a column of several samples".to_owned())
+                };
+            }
+            if bands.len() != segments.len() {
+                return Err(format!(
+                    "{} parts for {} segments",
+                    bands.len(),
+                    segments.len()
+                ));
+            }
+            for (part, segment) in bands.iter().zip(&segments) {
+                let xs: Vec<f64> = segment.iter().map(|p| p.x).collect();
+                if part.0 != xs || part.1.len() != xs.len() || part.2.len() != xs.len() {
+                    return Err(format!("part {part:?} for segment {xs:?}"));
+                }
+                for g in &gaps {
+                    let (a, b) = (x_of(g.from), x_of(g.to));
+                    if part.0.windows(2).any(|w| w[0] < a && w[1] >= b) {
+                        return Err(format!("part {:?} across {g:?}", part.0));
+                    }
+                }
+            }
+            let all: Vec<f64> = env
+                .columns
+                .iter()
+                .map(|c| column_x(&data, c.index))
+                .collect();
+            let flat: Vec<f64> = bands.iter().flat_map(|b| b.0.iter().copied()).collect();
+            if flat != all {
+                return Err(format!("columns {flat:?} != {all:?}"));
+            }
+            Ok(())
+        });
+    }
+
     /// UIR-03 (UIF-04, BC-165): the legend row of a banded series has the colour of its line and band, the colour
     /// is opaque, and the band's name differs from the line's.
     #[test]
@@ -1631,7 +1846,7 @@ mod tests {
         let series = chart_series(&refs, &lines, &BTreeSet::new(), &visuals);
         let rows = legend_rows(&refs, &visuals);
         assert_eq!(series.len(), 2);
-        assert!(series[0].band.is_none() && series[1].band.is_some());
+        assert!(series[0].bands.is_empty() && !series[1].bands.is_empty());
         for (s, row) in series.iter().zip(&rows) {
             assert_eq!(s.style.colour, row.colour);
             assert_eq!(s.style.dash, row.dash);

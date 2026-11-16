@@ -11591,3 +11591,30 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     and Now's power, a session's energy, the minute record), `Compare` and `Advice` are never replaced in the queue,
     and every answer path clears their owner's pending state; `Settings`, `HistorySpan`, `Health` and
     `AdviceStatus` name no request and are asked again on a timer.
+
+### BC-2960 A filled shape joined across a span without data
+
+- **Class**: a band, area or mesh drawn from columns or samples is built as one shape over all of them while its line
+  breaks at the gaps, so it is filled across the time without data as if values were recorded there.
+- **Seen in**: 2026-11-16, Measurements review D2
+  ([measurements-bottlenecks-options-2026-11-16.md](../design/review-notes/measurements-bottlenecks-options-2026-11-16.md)):
+  the Frame rate chart at 7 days drew its min-max band across 6 d 11 h without data; `chart::envelope_lines` built
+  one band over all columns, drawn as one `FilledArea`.
+- **Search**: `rg -n "FilledArea|Shape::mesh|Mesh::default|convex_polygon|rect_filled" crates/perfy/src`; for each
+  shape drawn from columns or samples: does it end where its line or its data breaks (a gap of the series, a missing
+  column, a hole of several sample periods)?
+- **Prevention**: a band is built in parts with its line (`chart::envelope_lines` gives one part per line segment,
+  `cpu::spread_band` one part per gap) and `chart::add_series` draws one filled area per part.
+- **Regression test**: `perfy` `ui::pages::history::chart::tests::a_band_splits_at_the_gaps_of_its_line`,
+  `band_parts_follow_the_line_segments_for_any_gaps`, `no_band_is_drawn_across_a_gap_in_both_themes` (the three
+  failed before the fix: one part across the gap).
+- **Instances**:
+  - 2026-11-16 (item 290): the min-max band of every ordinary Measurements chart and the CPU package's own band
+    (`envelope_lines`; fixed).
+  - Checked, not affected: the CPU band across logical processors (`cpu::spread_band`, already in parts), the
+    per-core charts (lines only), the CPU heat strip (a cell per column; a column without a sample is filled only
+    within its sample period and never where a gap touches it), the navigator (a bar per column with data), the
+    Power (estimated) plot (a line broken at a missing column), the live tail (lines broken after 2.5 periods),
+    Now's tile charts (`tile::chart_runs`: a fill per run, a run ends at a hole of 2.5 usual sample gaps), the
+    Bottlenecks lanes (a segment per run, joined only when runs touch; the score lanes skip a column without a
+    value), Compare and Sessions (no plots).

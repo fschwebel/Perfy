@@ -482,6 +482,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 - A chart of PPT, TDC, EDC, Tctl or Intel's package temperature also draws the limit of the same entity (PPT, TDC
   and EDC limits; the HTC limit for Tctl, TjMax for the package temperature, CP2-11) as a dashed line in the
   neutral weak-text colour, with its own legend row (UIR-22).
+- Min-max bands (`chart::envelope_lines`): where a column holds several samples, a series draws its columns' range as
+  a band in its colour at 25 % opacity, in parts that end and start where its line does, at the gaps of the series
+  (D2, BC-2960: one band over every column was filled across the time without data, 6 d 11 h on Frame rate at
+  7 days); the CPU chart's band across logical processors splits at the gaps of the chart's series.
 - Colours (UIR-29, `ui/palette.rs`): six categorical colours per theme derived from Okabe-Ito, tested to stay at
   least ΔE76 20 apart under simulated protanopia, deuteranopia and tritanopia (Machado 2009) and in normal vision,
   at 3:1 or more against the plot background and away from the ok and error hues. Beyond six series a colour

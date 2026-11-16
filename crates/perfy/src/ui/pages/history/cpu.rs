@@ -234,18 +234,19 @@ impl CpuChart {
     }
 
     /// The series to plot: the band first, then the visible lines, borrowed from `derived`. A package keeps its own
-    /// min-max band only when no logical processor has data (no band across them).
+    /// min-max band only when no logical processor has data (no band across them); both bands are in parts between
+    /// gaps (D2).
     fn series<'d>(&self, view: &ChartView<'_>, derived: &'d Derived) -> Vec<ChartSeries<'d>> {
         let bands = &derived.bands;
         let mut series: Vec<ChartSeries<'d>> = Vec::new();
-        if !self.choices.band_hidden {
-            series.extend(bands.iter().map(|b| ChartSeries {
+        if !self.choices.band_hidden && !bands.is_empty() {
+            series.push(ChartSeries {
                 id: None,
                 name: BAND.to_owned(),
                 style: style(self.neutral, 0.0, Dash::Solid),
                 segments: Cow::Borrowed(&[]),
-                band: Some(Cow::Borrowed(b)),
-            }));
+                bands: Cow::Borrowed(bands),
+            });
         }
         for (info, style) in &self.lines {
             if view.hidden.contains(&info.id) {
@@ -260,7 +261,11 @@ impl CpuChart {
                 name: info.caption(),
                 style: *style,
                 segments: Cow::Borrowed(segments),
-                band: own.as_ref().filter(|_| keep_own).map(Cow::Borrowed),
+                bands: if keep_own {
+                    Cow::Borrowed(own)
+                } else {
+                    Cow::Borrowed(&[])
+                },
             });
         }
         series
