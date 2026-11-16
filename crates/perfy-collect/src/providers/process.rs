@@ -23,7 +23,9 @@
 //! roots whose process has exited.
 //!
 //! Deltas need a previous snapshot of the same instance: the first sample after construction or resume, a new
-//! instance and a counter that went backwards give no value, with RESET (BC-02, BC-05). Intervals come from the
+//! instance and a counter that went backwards give no value, with RESET (BC-02, BC-05). The previous times of
+//! the threads are kept per instance, in the snapshot's order, and found in that order (item 259, [`Finder`]):
+//! no map of every thread of the system is filled each second. Intervals come from the
 //! monotonic clock read right after each snapshot, never from wall-clock time. The idle process (PID 0) is left out
 //! of every count and of the thread metrics: its threads' "busy" time is idle time.
 
@@ -115,6 +117,88 @@ struct Instance {
     cpu_time: i64,
     read_bytes: u64,
     write_bytes: u64,
+    /// Its threads in [`Tracker::thread_times`]: the position of the first and their count.
+    threads: (usize, usize),
+}
+
+/// The cumulative user and kernel time of one thread at the previous snapshot. A thread is (TID, CreateTime): a
+/// reused TID has another CreateTime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThreadBase {
+    id: u64,
+    create_time: i64,
+    time: i64,
+}
+
+/// Finds the baseline of each thread of one instance among its threads of the previous snapshot (item 259,
+/// P-F16: every thread of the system was looked up in, and inserted into, one map of about 9 000 keys each
+/// second).
+///
+/// A snapshot lists the threads of a process in the same order from one tick to the next, the new ones at the
+/// end and the exited ones gone, so the thread asked for is almost always the next one of the previous list, or
+/// a few entries further when threads in between exited: one comparison, no hashing. When it is not there (an
+/// order that changed, many exits), the previous threads of this instance are put in a map once, and the search
+/// goes on in it, so every thread that was in the previous snapshot is found whatever the order, at a cost that
+/// stays linear in the instance's threads.
+struct Finder<'a> {
+    before: &'a [ThreadBase],
+    /// The entry after the one found last.
+    next: usize,
+    /// Entries passed over: threads that exited, or that come later in this snapshot.
+    passed: usize,
+    /// (TID, CreateTime) to position in `before`, filled at the first search that needs it.
+    index: &'a mut Map<(u64, i64), usize>,
+    indexed: bool,
+}
+
+/// How far ahead of the expected entry a thread is looked for before the instance's threads are indexed.
+const LOOK_AHEAD: usize = 4;
+
+impl<'a> Finder<'a> {
+    fn new(before: &'a [ThreadBase], index: &'a mut Map<(u64, i64), usize>) -> Finder<'a> {
+        Finder {
+            before,
+            next: 0,
+            passed: 0,
+            index,
+            indexed: false,
+        }
+    }
+
+    /// The time of thread (`id`, `create_time`) at the previous snapshot, if it was in it.
+    fn find(&mut self, id: u64, create_time: i64) -> Option<i64> {
+        let ahead = self.before.get(self.next..).unwrap_or(&[]);
+        let near = ahead
+            .iter()
+            .take(LOOK_AHEAD.saturating_add(1))
+            .position(|b| b.id == id && b.create_time == create_time);
+        if let Some(k) = near {
+            let found = ahead.get(k)?;
+            self.passed = self.passed.saturating_add(k);
+            self.next = self.next.saturating_add(k).saturating_add(1);
+            return Some(found.time);
+        }
+        // Nothing left that was not found already: a new thread.
+        if ahead.is_empty() && self.passed == 0 {
+            return None;
+        }
+        if !self.indexed {
+            self.index.clear();
+            self.index.extend(
+                self.before
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| ((b.id, b.create_time), i)),
+            );
+            self.indexed = true;
+        }
+        let at = *self.index.get(&(id, create_time))?;
+        if at >= self.next {
+            self.passed = self.passed.saturating_add(at.saturating_sub(self.next));
+            self.next = at.saturating_add(1);
+        }
+        self.before.get(at).map(|b| b.time)
+    }
 }
 
 /// System-wide values of one tick; `None` where no value exists (rates without a baseline).
@@ -190,11 +274,16 @@ pub fn select_top(rows: &[ProcessRow], n: usize) -> Vec<usize> {
 #[derive(Debug, Default)]
 pub struct Tracker {
     instances: Map<InstanceKey, Instance>,
-    /// Thread (TID, CreateTime) → user + kernel time.
-    threads: Map<(u64, i64), i64>,
-    /// The previous tick's maps, cleared and refilled next tick so that their memory is reused.
+    /// The threads of every instance of the previous snapshot, instance after instance, each in the snapshot's
+    /// order ([`Instance::threads`] is an instance's part).
+    thread_times: Vec<ThreadBase>,
+    /// The previous tick's map and list, cleared and refilled next tick so that their memory is reused.
     spare_instances: Map<InstanceKey, Instance>,
-    spare_threads: Map<(u64, i64), i64>,
+    spare_thread_times: Vec<ThreadBase>,
+    /// The index of one instance's previous threads, for a [`Finder`] that needs it (reused, usually empty).
+    thread_index: Map<(u64, i64), usize>,
+    /// Instances of the last tick whose threads had to be indexed (the others were found in order).
+    indexed_instances: u32,
     perf: Option<SystemPerformance>,
     /// A previous snapshot exists, so deltas over the next interval are valid.
     primed: bool,
@@ -212,7 +301,7 @@ impl Tracker {
     /// Forgets every baseline (resume): the next tick has counts but no deltas.
     pub fn reset(&mut self) {
         self.instances.clear();
-        self.threads.clear();
+        self.thread_times.clear();
         self.perf = None;
         self.primed = false;
     }
@@ -220,6 +309,12 @@ impl Tracker {
     /// The per-process data of the last successful tick.
     pub fn last_tick(&self) -> &ProcessTick {
         &self.last
+    }
+
+    /// Instances of the last tick whose threads were not all found in the order of the snapshot before, so that
+    /// their previous threads were indexed (a cost figure for the tests).
+    pub fn indexed_instances(&self) -> u32 {
+        self.indexed_instances
     }
 
     /// The open `perfy run` roots that the next update marks the trees of.
@@ -248,10 +343,11 @@ impl Tracker {
         let mut instances = std::mem::take(&mut self.spare_instances);
         instances.clear();
         instances.reserve(self.instances.len().saturating_add(32));
-        let mut threads = std::mem::take(&mut self.spare_threads);
+        let mut threads = std::mem::take(&mut self.spare_thread_times);
         threads.clear();
-        threads.reserve(self.threads.len().saturating_add(512));
+        threads.reserve(self.thread_times.len().saturating_add(512));
         let mut rows = Vec::with_capacity(self.instances.len().saturating_add(32));
+        let mut indexed = 0u32;
         let mut v = TickValues::default();
         // Busiest thread: (fraction, index of its process in `rows`).
         let mut busiest: Option<(f64, usize)> = None;
@@ -269,11 +365,21 @@ impl Tracker {
             }
             let key = (i.pid, i.create_time);
             let cpu_time = i.user_time.saturating_add(i.kernel_time);
-            let prev = self.instances.get(&key).filter(|_| dt.is_some());
-            let image = match self.instances.get(&key) {
+            let known = self.instances.get(&key);
+            let prev = known.filter(|_| dt.is_some());
+            let image = match known {
                 Some(known) => Arc::clone(&known.image),
                 None => Arc::from(p.image_name()),
             };
+            // This instance's threads at the previous snapshot; none for a new instance.
+            let before = known
+                .and_then(|k| {
+                    let end = k.threads.0.checked_add(k.threads.1)?;
+                    self.thread_times.get(k.threads.0..end)
+                })
+                .unwrap_or(&[]);
+            let mut finder = Finder::new(before, &mut self.thread_index);
+            let first = threads.len();
             let mut max_thread: Option<(f64, u64)> = None;
             let mut saturated = 0u32;
             for t in p.threads() {
@@ -281,9 +387,10 @@ impl Tracker {
                     v.ready_threads = v.ready_threads.saturating_add(1);
                 }
                 let time = t.user_time.saturating_add(t.kernel_time);
-                let tkey = (t.thread_id, t.create_time);
                 if let Some(per) = per_interval
-                    && let Some(d) = self.threads.get(&tkey).and_then(|&p| forward_i64(p, time))
+                    && let Some(d) = finder
+                        .find(t.thread_id, t.create_time)
+                        .and_then(|p| forward_i64(p, time))
                 {
                     let f = d as f64 / per;
                     if f >= SATURATED {
@@ -293,8 +400,14 @@ impl Tracker {
                         max_thread = Some((f, t.thread_id));
                     }
                 }
-                threads.insert(tkey, time);
+                threads.push(ThreadBase {
+                    id: t.thread_id,
+                    create_time: t.create_time,
+                    time,
+                });
             }
+            let thread_part = (first, threads.len().saturating_sub(first));
+            indexed = indexed.saturating_add(u32::from(finder.indexed));
             if let Some((f, _)) = max_thread
                 && busiest.is_none_or(|(b, _)| f > b)
             {
@@ -326,6 +439,7 @@ impl Tracker {
                     cpu_time,
                     read_bytes: i.read_bytes,
                     write_bytes: i.write_bytes,
+                    threads: thread_part,
                 },
             );
         }
@@ -381,7 +495,8 @@ impl Tracker {
             foreground: None,
         };
         self.spare_instances = std::mem::replace(&mut self.instances, instances);
-        self.spare_threads = std::mem::replace(&mut self.threads, threads);
+        self.spare_thread_times = std::mem::replace(&mut self.thread_times, threads);
+        self.indexed_instances = indexed;
         self.perf = perf;
         self.primed = true;
         Ok(v)

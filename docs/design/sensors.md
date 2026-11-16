@@ -309,7 +309,15 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
 - Fallback: PDH `Process V2(*)` (instances `name:pid`; 6.6 ms per collection, measured).
 - Implemented (M2a.8, `providers::process`, source `nt-proc`, 1 s): one provider owns the snapshot, so it is not
   shared through `TickCtx`. The class-2 counters are read just before it, and intervals come from the monotonic
-  clock read right after it. Series, all Gauge:
+  clock read right after it. Thread baselines (item 259, P-F16): the previous time of each thread is kept per
+  process instance, in the snapshot's order, and found in that order, since a snapshot lists the threads of a
+  process in the same order from tick to tick (new ones at the end, exited ones gone); an instance where a
+  thread is not among the next five previous entries while some are left (another order, more than four exits
+  in a row, or a new thread while the last previous ones exited) has its previous threads indexed once for that
+  tick. Before, every thread of the system was looked up in one map and inserted into another each second.
+  Measured (release, the development PC loaded by other builds, about 6 200 threads,
+  `slow_bench_thread_baselines`, three runs): 62 to 67 µs per tick against 192 to 207 µs; no instance of about
+  410 needed the index in three runs of `os_sample_cost_is_reported`. Series, all Gauge:
 
   | Metric | Entity | Unit | Resolution | Content |
   |---|---|---|---|---|

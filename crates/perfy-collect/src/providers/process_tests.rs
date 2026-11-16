@@ -576,25 +576,31 @@ fn os_sample_cost_is_reported() {
     let mut tr = Tracker::new();
     let (mut query, mut derive) = (Vec::new(), Vec::new());
     let mut last = None;
+    // Instances whose previous threads had to be indexed (item 259), the most in one tick, and the processes.
+    let (mut indexed, mut processes) = (0, 0);
     for _ in 0..10 {
         std::thread::sleep(std::time::Duration::from_millis(60));
         let t0 = Instant::now();
         let snap = reader.snapshot().unwrap();
         let t1 = Instant::now();
         let dt = last.map(|l: Instant| t1.duration_since(l).as_secs_f64());
-        tr.update(&snap, None, None, dt).unwrap();
+        let v = tr.update(&snap, None, None, dt).unwrap();
         last = Some(t1);
         query.push(t1 - t0);
         derive.push(t1.elapsed());
+        indexed = indexed.max(tr.indexed_instances());
+        processes = v.processes;
     }
     query.sort();
     derive.sort();
     eprintln!(
-        "process snapshot: median {:?}, max {:?}; derivation: median {:?}, max {:?}",
+        "process snapshot: median {:?}, max {:?}; derivation: median {:?}, max {:?}; {} threads; at most \
+         {indexed} of {processes} instances per tick had their threads indexed",
         query[query.len() / 2],
         query[query.len() - 1],
         derive[derive.len() / 2],
-        derive[derive.len() - 1]
+        derive[derive.len() - 1],
+        tr.thread_times.len()
     );
     // The GPU Engine query of M8.12: collection, array read and aggregation per PID.
     if let Some(mut gpu) = ProcessGpu::new() {
@@ -673,5 +679,261 @@ fn the_rows_of_a_render_run_are_marked_render() {
     assert!(
         tr.last_tick().rows.iter().all(|r| !r.run_render),
         "a build run"
+    );
+}
+
+// --- Thread baselines per instance (item 259, P-F16) --------------------------------------------------------
+
+/// The previous threads `ids` of one instance: CreateTime 100 + id, time 1 000 x id.
+fn bases(ids: &[u64]) -> Vec<ThreadBase> {
+    ids.iter()
+        .map(|&id| ThreadBase {
+            id,
+            create_time: 100 + id as i64,
+            time: 1_000 * id as i64,
+        })
+        .collect()
+}
+
+/// What a finder over `before` gives for the threads `ids` asked in turn, and whether it indexed `before`.
+fn found(before: &[ThreadBase], ids: &[u64]) -> (Vec<Option<i64>>, bool) {
+    let mut index = Map::default();
+    let mut finder = Finder::new(before, &mut index);
+    let times = ids
+        .iter()
+        .map(|&id| finder.find(id, 100 + id as i64))
+        .collect();
+    (times, finder.indexed)
+}
+
+#[test]
+fn threads_in_the_order_of_the_snapshot_before_are_found_without_an_index() {
+    let (times, indexed) = found(&bases(&[1, 2, 3, 4]), &[1, 2, 3, 4]);
+    assert_eq!(times, [Some(1_000), Some(2_000), Some(3_000), Some(4_000)]);
+    assert!(!indexed);
+}
+
+#[test]
+fn threads_that_exited_are_passed_over_without_an_index() {
+    // 2, 3 and 6 exited.
+    let (times, indexed) = found(&bases(&[1, 2, 3, 4, 5, 6, 7]), &[1, 4, 5, 7]);
+    assert_eq!(times, [Some(1_000), Some(4_000), Some(5_000), Some(7_000)]);
+    assert!(!indexed);
+}
+
+#[test]
+fn new_threads_at_the_end_are_not_found_and_need_no_index() {
+    let (times, indexed) = found(&bases(&[1, 2]), &[1, 2, 9, 10]);
+    assert_eq!(times, [Some(1_000), Some(2_000), None, None]);
+    assert!(!indexed);
+}
+
+#[test]
+fn threads_listed_in_another_order_are_all_found() {
+    let ids: Vec<u64> = (1..=40).collect();
+    let reversed: Vec<u64> = ids.iter().rev().copied().collect();
+    let (times, indexed) = found(&bases(&ids), &reversed);
+    let want: Vec<Option<i64>> = reversed.iter().map(|&id| Some(1_000 * id as i64)).collect();
+    assert_eq!(times, want);
+    assert!(indexed, "found through the index");
+}
+
+#[test]
+fn many_exits_in_a_row_are_passed_over_through_the_index() {
+    // More threads exited between two that stay than the look-ahead covers.
+    let ids: Vec<u64> = (1..=30).collect();
+    let (times, indexed) = found(&bases(&ids), &[1, 20, 30]);
+    assert_eq!(times, [Some(1_000), Some(20_000), Some(30_000)]);
+    assert!(indexed);
+}
+
+#[test]
+fn a_thread_id_used_again_is_a_new_thread() {
+    let before = bases(&[5, 6]);
+    let mut index = Map::default();
+    let mut finder = Finder::new(&before, &mut index);
+    assert_eq!(finder.find(5, 999), None, "another CreateTime");
+    assert_eq!(
+        finder.find(6, 106),
+        Some(6_000),
+        "the others are still found"
+    );
+}
+
+/// The finder gives, for every thread and whatever the order, the exits and the arrivals, what a map of the
+/// instance's previous threads gives (the lookup it replaces).
+#[test]
+fn the_baselines_found_are_those_of_a_map_of_the_previous_threads() {
+    check("thread_finder", 3_000, |rng, _| {
+        let n = rng.below(80) as usize;
+        let before: Vec<ThreadBase> = (0..n)
+            .map(|i| ThreadBase {
+                id: 4 * (i as u64 + 1),
+                create_time: rng.range_i64(1, 1_000),
+                time: rng.range_i64(0, 1_000_000),
+            })
+            .collect();
+        // The snapshot after: most threads stay, some exit, some are new, one TID is used again; the order
+        // is kept in three cases out of four.
+        let mut now: Vec<(u64, i64)> = before
+            .iter()
+            .filter(|_| rng.below(5) != 0)
+            .map(|b| (b.id, b.create_time))
+            .collect();
+        for k in 0..rng.below(6) {
+            now.push((1_000_000 + k, 7));
+        }
+        if let Some(b) = before.first() {
+            now.push((b.id, b.create_time + 1));
+        }
+        if rng.below(4) == 0 {
+            for i in (1..now.len()).rev() {
+                now.swap(i, rng.below(i as u64 + 1) as usize);
+            }
+        }
+        let reference: std::collections::HashMap<(u64, i64), i64> = before
+            .iter()
+            .map(|b| ((b.id, b.create_time), b.time))
+            .collect();
+        let mut index = Map::default();
+        let mut finder = Finder::new(&before, &mut index);
+        for (id, create_time) in now {
+            let got = finder.find(id, create_time);
+            let want = reference.get(&(id, create_time)).copied();
+            if got != want {
+                return Err(format!(
+                    "thread ({id}, {create_time}): {got:?}, not {want:?}"
+                ));
+            }
+        }
+        Ok(())
+    });
+}
+
+/// A process whose threads all changed between two snapshots (short-lived threads) costs one index of its
+/// previous threads, built at the first thread not found in order, not a search of them per thread.
+#[test]
+fn an_instance_whose_threads_all_changed_is_indexed_once() {
+    let ids: Vec<u64> = (1..=5_000).collect();
+    let before = bases(&ids);
+    let mut index = Map::default();
+    let mut finder = Finder::new(&before, &mut index);
+    assert_eq!(finder.find(10_001, 10_101), None);
+    assert!(finder.indexed, "indexed at the first thread not in order");
+    // Every further thread is a lookup in that index: the scan never moved past the first entry.
+    for id in 10_002..=15_000u64 {
+        assert_eq!(finder.find(id, 100 + id as i64), None);
+    }
+    assert_eq!((finder.next, finder.passed), (0, 0));
+}
+
+#[test]
+fn the_deltas_of_the_threads_survive_exits_arrivals_and_another_order() {
+    // p has threads 1 to 6; in the next snapshot 2 and 3 exited, 7 is new and the rest is listed backwards.
+    let mut p = proc("p.exe", 40);
+    p.threads = (1..=6)
+        .map(|tid| thread(tid, 0, THREAD_STATE_WAITING))
+        .collect();
+    let mut later = p.clone();
+    later.threads = [7, 6, 5, 4, 1]
+        .iter()
+        .map(|&tid| {
+            thread(
+                tid,
+                if tid == 5 { 9_000_000 } else { 1_000_000 },
+                THREAD_STATE_WAITING,
+            )
+        })
+        .collect();
+    let mut tr = Tracker::new();
+    tick(&mut tr, &[p], None, None);
+    let v = tick(&mut tr, &[later], None, Some(1.0));
+    assert_eq!(
+        v.max_thread_busy,
+        Some(0.9),
+        "thread 5, found although the order changed"
+    );
+    assert_eq!(row(&tr, 40).busiest_thread_id, Some(5));
+    assert_eq!(tr.indexed_instances(), 1);
+}
+
+/// Item 259 (P-F16): the time to find the baseline of every thread of the real process list and to keep the new
+/// ones, per tick, per instance in the order of the snapshot before (this build) against one map of all the
+/// threads of the system (before it), on the same snapshots, 40 ticks 50 ms apart after a first one. Both find
+/// the same threads. Prints the medians; slow tier. Run with `--cargo-profile release` for docs/dev/overhead.md.
+#[test]
+fn slow_bench_thread_baselines() {
+    let Ok(mut reader) = ProcessReader::new() else {
+        return;
+    };
+    let mut map: Map<(u64, i64), i64> = Map::default();
+    let mut spare_map: Map<(u64, i64), i64> = Map::default();
+    let mut instances: Map<InstanceKey, (usize, usize)> = Map::default();
+    let mut spare_instances: Map<InstanceKey, (usize, usize)> = Map::default();
+    let mut times: Vec<ThreadBase> = Vec::new();
+    let mut spare_times: Vec<ThreadBase> = Vec::new();
+    let mut index = Map::default();
+    let (mut one_map, mut per_instance) = (Vec::new(), Vec::new());
+    for round in 0..41 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let snap = reader.snapshot().unwrap();
+        let start = Instant::now();
+        let mut found_in_map = 0u64;
+        spare_map.clear();
+        for view in snap.iter() {
+            let p = view.unwrap();
+            if p.info.pid == 0 {
+                continue;
+            }
+            for t in p.threads() {
+                let key = (t.thread_id, t.create_time);
+                found_in_map += u64::from(map.contains_key(&key));
+                spare_map.insert(key, t.user_time.saturating_add(t.kernel_time));
+            }
+        }
+        std::mem::swap(&mut map, &mut spare_map);
+        let with_map = start.elapsed();
+        let start = Instant::now();
+        let mut found_in_order = 0u64;
+        spare_times.clear();
+        spare_instances.clear();
+        for view in snap.iter() {
+            let p = view.unwrap();
+            if p.info.pid == 0 {
+                continue;
+            }
+            let key = (p.info.pid, p.info.create_time);
+            let before = instances
+                .get(&key)
+                .and_then(|&(first, count)| times.get(first..first + count))
+                .unwrap_or(&[]);
+            let mut finder = Finder::new(before, &mut index);
+            let first = spare_times.len();
+            for t in p.threads() {
+                found_in_order += u64::from(finder.find(t.thread_id, t.create_time).is_some());
+                spare_times.push(ThreadBase {
+                    id: t.thread_id,
+                    create_time: t.create_time,
+                    time: t.user_time.saturating_add(t.kernel_time),
+                });
+            }
+            spare_instances.insert(key, (first, spare_times.len() - first));
+        }
+        std::mem::swap(&mut times, &mut spare_times);
+        std::mem::swap(&mut instances, &mut spare_instances);
+        let in_order = start.elapsed();
+        assert_eq!(found_in_order, found_in_map, "both find the same threads");
+        if round > 0 {
+            one_map.push(with_map);
+            per_instance.push(in_order);
+        }
+    }
+    one_map.sort();
+    per_instance.sort();
+    println!(
+        "thread baselines of {} threads per tick: per instance, median {:?}; one map of all threads, median {:?}",
+        times.len(),
+        per_instance[per_instance.len() / 2],
+        one_map[one_map.len() / 2]
     );
 }
