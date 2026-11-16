@@ -438,9 +438,16 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     over the bars and no mark between them (E4 of the
     [2026-11-16 review note](review-notes/measurements-bottlenecks-options-2026-11-16.md));
   - the gaps of its series by cause, in the patterns of the charts (UIR-28);
-  - time marks under the bars, labelled outside them, at the steps of the charts' axes (`axis::time_ticks`: local days,
-    every second day, weeks on Mondays over long spans, hours over short ones), and an unlabelled mark at each local
-    midnight between the labelled ones while they are at least 4 points apart;
+  - time marks under the bars, labelled outside them (`navigator::overview_marks`, BC-2967): while marks a week apart
+    are at least 90 points apart, at the steps of the charts' axes (`axis::time_ticks`: hours over short spans, local
+    days, every second day, weeks on Mondays), a local midnight read with its month ("Mon 05 Oct"); over longer spans,
+    at the start of every 1, 2, 3 or 6 months or of every 1, 2, 5 or 10 years, the first step whose marks stay 90
+    points apart, read "Oct 2026" (a year on a 1 090-point page: every second month). An unlabelled mark stands at
+    each local midnight, or else each Monday, between the labelled ones while they are at least 4 points apart. Each
+    label is centred on its mark and kept within the overview; one that would come within 6 points of the label
+    before it (a label moved in from an end, or text wider than its spacing) is left out, its mark kept
+    (`widgets::spaced_labels`). Before, a week was the longest step: a year of history put a label every 20.6 points
+    on a 1 090-point page, and no label named a month;
   - the page range as a brush at least 4 points wide, with a handle at each end, the time outside it dimmed.
 
   Dragging the brush pans the range, dragging a handle resizes it, dragging outside it draws a new range, and a click
@@ -454,7 +461,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `whole_history_opens_and_closes_the_overview_under_the_range_row_in_both_themes`,
   `the_overviews_brush_pans_resizes_and_centres_the_range_in_both_themes`,
   `the_overviews_state_is_kept_for_the_next_session`,
-  `the_overview_fits_the_narrowest_window_and_any_answer_in_both_themes`; `ui_two_sockets`
+  `the_overview_fits_the_narrowest_window_and_any_answer_in_both_themes`,
+  `the_overview_of_more_than_a_year_renders_at_any_width_in_both_themes`; `ui_two_sockets`
   `the_navigator_reads_every_processors_load_in_both_themes`; `navigator::tests`.
 - Status line (item 296 STATUS-LINE, DEC-214, `pages/history/readout.rs`): between the View row and the charts, one
   weak line in cells of a fixed width (BC-600), so that a text changing with the clock, the data or the pointer
@@ -673,7 +681,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 
 - Lanes from top to bottom: workload lane; dominant-limiter band (fixed colour per resource; IDLE grey, UNCONSTRAINED
   light, CAPPED hatched); one heat lane of S̃ per resource with episode outlines and tag markers; change-event markers
-  and annotations.
+  and annotations. The time axis above them takes the marks of Measurements' charts (`history::time_ticks`); each
+  label starts 2 points after its mark, stays within the plot, and is left out where it would come within 6 points of
+  the label before it (item 295, BC-2967; before, a label near the end was drawn before its mark, over its neighbour).
 - Confidence is drawn as opacity; Low is hatched.
 - Time-share summary for the visible period; a click on a segment explains it in the Explain panel, with an "Open
   in Sessions & events" link (DEC-139).

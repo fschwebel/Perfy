@@ -142,6 +142,15 @@ pub fn x_of(t: i64, (from, to): (i64, i64), x: Rangef) -> f32 {
     x.min + x.span() * (t.saturating_sub(from) as f64 / span) as f32
 }
 
+/// The left edge of each label of the time axis, for marks at `(x, label width)` in order (item 295, BC-2967): 2
+/// points after its mark, moved in from the plot's right end, or `None` where it would come within
+/// `widgets::LABEL_SPACE` points of the label before it. Before, a label within 60 points of the end was drawn before
+/// its mark, over the label before it when the labels were wider than half their spacing.
+fn label_lefts(marks: &[(f32, f32)], x: Rangef) -> Vec<Option<f32>> {
+    let wanted: Vec<(f32, f32)> = marks.iter().map(|&(at, width)| (at + 2.0, width)).collect();
+    crate::ui::widgets::spaced_labels(&wanted, (x.min, x.max), crate::ui::widgets::LABEL_SPACE)
+}
+
 /// The time at `px` on `x` for the range `[from, to)`, clamped into the range (its last µs at most).
 pub fn t_at(px: f32, (from, to): (i64, i64), x: Rangef) -> i64 {
     let f = f64::from(((px - x.min) / x.span().max(1.0)).clamp(0.0, 1.0));
@@ -351,7 +360,8 @@ fn plot(
     let visuals = ui.visuals();
     let text_colour = visuals.text_color();
     let weak = visuals.weak_text_color();
-    // The axis.
+    // The axis: a label after each mark, left out where it would touch the label before it (BC-2967).
+    let mut labels = Vec::new();
     for (t, label) in &view.ticks {
         let x = x_of(*t, range, xr);
         if !(xr.min..=xr.max).contains(&x) {
@@ -364,18 +374,16 @@ fn plot(
             ],
             Stroke::new(1.0, visuals.faint_bg_color),
         );
-        let anchor = if x > xr.max - 60.0 {
-            egui::Align2::RIGHT_TOP
-        } else {
-            egui::Align2::LEFT_TOP
-        };
-        painter.text(
-            Pos2::new(x + 2.0, rect.top()),
-            anchor,
-            label,
-            font.clone(),
-            text_colour,
-        );
+        labels.push((
+            x,
+            painter.layout_no_wrap(label.clone(), font.clone(), text_colour),
+        ));
+    }
+    let marks: Vec<(f32, f32)> = labels.iter().map(|(x, g)| (*x, g.size().x)).collect();
+    for ((_, galley), left) in labels.into_iter().zip(label_lefts(&marks, xr)) {
+        if let Some(left) = left {
+            painter.galley(Pos2::new(left, rect.top()), galley, text_colour);
+        }
     }
     for (i, lane) in lanes.iter().enumerate() {
         let top = lane_top(i);
@@ -715,5 +723,26 @@ mod tests {
             }
         }
         assert_eq!(cover((0, 10), &[(i64::MIN, i64::MAX)]).len(), 1);
+    }
+
+    /// Item 295 (BC-2967): each label of the time axis starts 2 points after its mark and stays within the plot, and
+    /// a label that would touch the one before it is left out: "13:03:30" labels (about 52 points at 12 points) on
+    /// marks 90 points apart, the last 20 points from the end of a 300-point plot. Before, that last label was drawn
+    /// before its mark, from 230 to 282 points, over the one before it (192 to 244).
+    #[test]
+    fn axis_labels_never_overlap() {
+        let x = Rangef::new(0.0, 300.0);
+        assert_eq!(
+            label_lefts(
+                &[(10.0, 52.0), (100.0, 52.0), (190.0, 52.0), (280.0, 52.0)],
+                x
+            ),
+            [Some(12.0), Some(102.0), Some(192.0), None]
+        );
+        // With room, a label at the end moves in.
+        assert_eq!(
+            label_lefts(&[(10.0, 40.0), (280.0, 40.0)], x),
+            [Some(12.0), Some(260.0)]
+        );
     }
 }

@@ -9,8 +9,9 @@
 //! processor's Load is drawn as it is.
 //!
 //! Over the bars: the gaps of its series by cause, as on the charts (UIR-28), and the page range as a brush with a
-//! handle at each end, the time outside it dimmed. Under the bars: time marks (local days, weeks over long spans,
-//! hours over short ones: the steps of the charts' axes, `axis::time_ticks`) with their labels, outside the bars.
+//! handle at each end, the time outside it dimmed. Under the bars: time marks with their labels, outside the bars
+//! ([`overview_marks`]): the steps of the charts' axes (hours, local days, weeks), a midnight read with its month,
+//! and over long spans the starts of months or years; a label that would touch the one before it is left out.
 //! Dragging the brush pans the range, dragging one of its handles resizes it, dragging outside it selects a new
 //! range, and a click outside it centres the range there. The range chosen applies on release, as a selection on a
 //! chart does (`ViewChange::Select`).
@@ -26,13 +27,16 @@
 //! charts' resolution, whatever the charts shown. The retained span's answer cannot serve: over weeks it comes from
 //! hour rollups, whose gaps are whole empty hours, so a sleep of minutes is not in it.
 
-use super::axis::{time_marks_at, time_step, time_ticks};
+use super::axis::{TIME_LABEL_GAP, time_marks_at, time_step, time_ticks, utc_of_local};
 use super::query::FIT_PX;
 use super::{HistoryData, HistoryState, ViewChange, gaps};
 use crate::ui::app::App;
 use crate::ui::cpu_view::{CpuEntity, Topology, parse_entity, weighted_mean};
+use crate::ui::format::FormatProfile;
 use crate::ui::model::Domain;
 use crate::ui::source::{ColumnMeans, Command, SourceError};
+use crate::ui::tz::{TimeZone, civil, days_from_civil};
+use crate::ui::widgets;
 use eframe::egui;
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
@@ -75,8 +79,41 @@ const HANDLE: f32 = 6.0;
 /// The length of a time mark under the bars, in points.
 const TICK: f32 = 4.0;
 
-/// The least distance between two unlabelled day marks, in points.
+/// The least distance between two unlabelled day or week marks, in points.
 const MIN_DAY_GAP: f32 = 4.0;
+
+/// Seconds in a day and in a week.
+const DAY_S: i64 = 86_400;
+const WEEK_S: i64 = 7 * DAY_S;
+
+/// The longest step of [`MONTH_STEPS`], taken when no step keeps its marks [`TIME_LABEL_GAP`] points apart.
+const DECADE: (i64, i64) = (120, 3_652);
+
+/// The steps of the overview's labelled marks past a week (item 295, BC-2967): the months from one mark to the next,
+/// counted from January of year 0 (12 is every January, 24 every January of an even year), with the fewest days
+/// between two of its marks (February of a common year for 1 month, January and February for 2, January to March
+/// for 3, January to June for 6, common years beyond).
+const MONTH_STEPS: [(i64, i64); 8] = [
+    (1, 28),
+    (2, 59),
+    (3, 90),
+    (6, 181),
+    (12, 365),
+    (24, 730),
+    (60, 1_825),
+    DECADE,
+];
+
+/// The most month marks of one overview: a bound against a degenerate span (BC-763).
+const MAX_MONTH_MARKS: i64 = 2_000;
+
+/// The largest magnitude of a bound treated as a time, in seconds (about 125 000 years, as `axis` takes it).
+const MAX_TIME_S: f64 = 4e12;
+
+/// The names of the months in the overview's labels, from January.
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 /// One query of the navigator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -731,24 +768,132 @@ fn paint_bars(ui: &egui::Ui, track: egui::Rect, answer: &Answer, x_of: impl Fn(T
     }
 }
 
-/// Paints the time marks of `(lo, hi)`: a faint line through the bars at each labelled mark ([`time_ticks`], the
-/// steps of the charts' axes: local days, weeks on Mondays over long spans), a short mark under the bars at each mark
-/// and at each local midnight between them while they are at least [`MIN_DAY_GAP`] points apart, and the labels of
-/// the labelled marks under the bars, kept within the overview.
+/// The time marks of the overview (item 295): the labelled ones as (µs since 1970, label), and the unlabelled ones
+/// between them (µs since 1970).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Marks {
+    labelled: Vec<(i64, String)>,
+    unlabelled: Vec<i64>,
+}
+
+/// The overview's time marks over `(lo, hi)` on a track `width` points wide (item 295, BC-2967). While two marks a
+/// week apart are at least [`TIME_LABEL_GAP`] points apart, the labelled marks are those of the charts' axes
+/// ([`time_ticks`]: hours, local days, every second day, weeks on Mondays), a local midnight read with its month
+/// ("Mon 05 Oct"); past that, the local start of every 1, 2, 3 or 6 months or of every 1, 2, 5 or 10 years
+/// ([`MONTH_STEPS`]), the first step whose marks stay [`TIME_LABEL_GAP`] points apart, read "Oct 2026". The
+/// unlabelled marks are the local midnights, or else the Mondays, between the labelled ones while they are at least
+/// [`MIN_DAY_GAP`] points apart. Before, a week was the longest step and a midnight read "Mon 05": a year of history
+/// on a 1 078-point track had a labelled mark every 20.6 points, and no label named its month.
+fn overview_marks(profile: &FormatProfile, (lo, hi): (Timestamp, Timestamp), width: f32) -> Marks {
+    let (a, b) = (lo.micros() as f64 / 1e6, hi.micros() as f64 / 1e6);
+    if !(b > a && width > 0.0 && width.is_finite()) {
+        return Marks::default();
+    }
+    let pps = f64::from(width) / (b - a);
+    let apart = |seconds: i64| seconds as f64 * pps;
+    let (labelled, step) = if apart(WEEK_S) >= TIME_LABEL_GAP {
+        let labelled = time_ticks(profile, (lo, hi), width)
+            .into_iter()
+            .map(|(us, label)| match month_of_midnight(profile, us) {
+                Some(month) => (us, format!("{label} {month}")),
+                None => (us, label),
+            })
+            .collect();
+        (labelled, time_step(pps))
+    } else {
+        // The marks of a step are its days apart, an hour less across a change to daylight time.
+        let (months, days) = MONTH_STEPS
+            .iter()
+            .copied()
+            .find(|&(_, days)| apart(days * DAY_S - 3_600) >= TIME_LABEL_GAP)
+            .unwrap_or(DECADE);
+        let labelled = month_marks(&profile.zone, (a, b), months)
+            .into_iter()
+            .map(|t| {
+                let us = t.saturating_mul(1_000_000);
+                (us, month_label(profile, us))
+            })
+            .collect();
+        (labelled, days * DAY_S)
+    };
+    let unlabelled = [DAY_S, WEEK_S]
+        .into_iter()
+        .find(|&s| s < step && apart(s) >= f64::from(MIN_DAY_GAP))
+        .map(|s| {
+            time_marks_at(&profile.zone, a, b, s)
+                .into_iter()
+                .map(|t| t.saturating_mul(1_000_000))
+                .collect()
+        })
+        .unwrap_or_default();
+    Marks {
+        labelled,
+        unlabelled,
+    }
+}
+
+/// The name of the month of `us` when it is a local midnight; `None` at another time.
+fn month_of_midnight(profile: &FormatProfile, us: i64) -> Option<&'static str> {
+    let local = civil(profile.zone.to_local_us(us));
+    ((local.hour, local.minute, local.second) == (0, 0, 0)).then(|| month_name(local.month))
+}
+
+/// The name of month `month` (1 is January); empty outside 1 to 12.
+fn month_name(month: i64) -> &'static str {
+    usize::try_from(month.saturating_sub(1))
+        .ok()
+        .and_then(|i| MONTHS.get(i))
+        .copied()
+        .unwrap_or("")
+}
+
+/// The label of a month mark at `us`: "Oct 2026".
+fn month_label(profile: &FormatProfile, us: i64) -> String {
+    let local = civil(profile.zone.to_local_us(us));
+    format!("{} {}", month_name(local.month), local.year)
+}
+
+/// The instants, in seconds since 1970, between `a` and `b` where a local month starts whose number since January of
+/// year 0 is a multiple of `months`: at most [`MAX_MONTH_MARKS`] of them, and none over bounds that are not times
+/// (BC-763; within [`MAX_TIME_S`] the arithmetic below stays far from the ends of `i64`).
+fn month_marks(zone: &TimeZone, (a, b): (f64, f64), months: i64) -> Vec<i64> {
+    if !(a.is_finite() && b.is_finite())
+        || b < a
+        || months <= 0
+        || a.abs().max(b.abs()) > MAX_TIME_S
+    {
+        return Vec::new();
+    }
+    let start = civil(zone.to_local_us((a.floor() as i64).saturating_mul(1_000_000)));
+    let first = (start.year * 12 + start.month - 1).div_euclid(months) * months;
+    (0..MAX_MONTH_MARKS)
+        .map(|k| first + k * months)
+        .map(|m| {
+            let local_s = days_from_civil(m.div_euclid(12), m.rem_euclid(12) + 1, 1) * DAY_S;
+            utc_of_local(zone, local_s)
+        })
+        .take_while(|&t| t as f64 <= b)
+        .filter(|&t| t as f64 >= a)
+        .collect()
+}
+
+/// Paints the overview's time marks over `(lo, hi)` ([`overview_marks`]): a faint line through the bars and a short
+/// mark under them at each labelled mark, a short mark at each unlabelled one, and the labels under the bars, each
+/// centred on its mark, kept within the overview and left out where it would come within `widgets::LABEL_SPACE`
+/// points of the label before it (`widgets::spaced_labels`, BC-2967).
 fn paint_marks(
     ui: &egui::Ui,
     (track, marks): (egui::Rect, egui::Rect),
     (lo, hi): (Timestamp, Timestamp),
     font: &egui::FontId,
-    profile: &crate::ui::format::FormatProfile,
+    profile: &FormatProfile,
 ) {
     let painter = ui.painter();
     let visuals = ui.visuals();
     let weak = visuals.weak_text_color();
-    let span_s = hi.micros_since(lo).max(1) as f64 / 1e6;
+    let span = hi.micros_since(lo).max(1) as f64;
     let x_at = |us: i64| {
-        track.left()
-            + track.width() * ((us.saturating_sub(lo.micros())) as f64 / 1e6 / span_s) as f32
+        track.left() + track.width() * (us.saturating_sub(lo.micros()) as f64 / span) as f32
     };
     let tick = |x: f32| {
         painter.line_segment(
@@ -759,33 +904,41 @@ fn paint_marks(
             egui::Stroke::new(1.0, weak),
         );
     };
-    let points_per_second = f64::from(track.width()) / span_s;
-    if time_step(points_per_second) > 86_400
-        && 86_400.0 * points_per_second >= f64::from(MIN_DAY_GAP)
-    {
-        let (a, b) = (lo.micros() as f64 / 1e6, hi.micros() as f64 / 1e6);
-        for t in time_marks_at(&profile.zone, a, b, 86_400) {
-            tick(x_at(t.saturating_mul(1_000_000)));
-        }
+    let Marks {
+        labelled,
+        unlabelled,
+    } = overview_marks(profile, (lo, hi), track.width());
+    for us in unlabelled {
+        tick(x_at(us));
     }
     let line = egui::Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color);
-    for (us, label) in time_ticks(profile, (lo, hi), track.width()) {
-        let x = x_at(us);
-        painter.line_segment(
-            [egui::pos2(x, track.top()), egui::pos2(x, track.bottom())],
-            line,
-        );
-        tick(x);
-        let galley = painter.layout_no_wrap(label, font.clone(), visuals.text_color());
-        let width = galley.size().x;
-        let left = (x - width / 2.0)
-            .min(marks.right() - width)
-            .max(marks.left());
-        painter.galley(
-            egui::pos2(left, marks.top() + TICK),
-            galley,
-            visuals.text_color(),
-        );
+    let labels: Vec<(f32, std::sync::Arc<egui::Galley>)> = labelled
+        .into_iter()
+        .map(|(us, label)| {
+            let x = x_at(us);
+            painter.line_segment(
+                [egui::pos2(x, track.top()), egui::pos2(x, track.bottom())],
+                line,
+            );
+            tick(x);
+            let galley = painter.layout_no_wrap(label, font.clone(), visuals.text_color());
+            (x, galley)
+        })
+        .collect();
+    let wanted: Vec<(f32, f32)> = labels
+        .iter()
+        .map(|(x, galley)| (x - galley.size().x / 2.0, galley.size().x))
+        .collect();
+    let lefts =
+        widgets::spaced_labels(&wanted, (marks.left(), marks.right()), widgets::LABEL_SPACE);
+    for ((_, galley), left) in labels.into_iter().zip(lefts) {
+        if let Some(left) = left {
+            painter.galley(
+                egui::pos2(left, marks.top() + TICK),
+                galley,
+                visuals.text_color(),
+            );
+        }
     }
 }
 
@@ -1094,5 +1247,96 @@ mod tests {
                 .iter()
                 .all(|l| l.mean.is_none())
         );
+    }
+
+    /// A UTC instant: `h` o'clock on a UTC date.
+    fn utc(y: i64, mo: i64, d: i64, h: i64) -> Timestamp {
+        let days = days_from_civil(y, mo, d);
+        Timestamp::from_micros((days * 86_400 + h * 3_600) * 1_000_000)
+    }
+
+    /// The x of `us` on a track `width` points wide over `(lo, hi)`, as `paint_marks` places it.
+    fn x_on(us: i64, (lo, hi): (Timestamp, Timestamp), width: f32) -> f64 {
+        f64::from(width) * (us - lo.micros()) as f64 / hi.micros_since(lo) as f64
+    }
+
+    /// Checks that the labelled marks of `marks` over `span` on a track `width` points wide are at least
+    /// [`TIME_LABEL_GAP`] points apart and that each label names its month, and that the unlabelled marks are at
+    /// least [`MIN_DAY_GAP`] points apart.
+    fn assert_spaced_with_months(marks: &Marks, span: (Timestamp, Timestamp), width: f32) {
+        assert!(marks.labelled.len() >= 2, "{width}: {marks:?}");
+        for pair in marks.labelled.windows(2) {
+            let gap = x_on(pair[1].0, span, width) - x_on(pair[0].0, span, width);
+            assert!(gap >= TIME_LABEL_GAP, "{gap} points on {width}: {pair:?}");
+        }
+        for (_, label) in &marks.labelled {
+            assert!(MONTHS.iter().any(|m| label.contains(m)), "{label}");
+        }
+        for pair in marks.unlabelled.windows(2) {
+            let gap = x_on(pair[1], span, width) - x_on(pair[0], span, width);
+            assert!(gap >= f64::from(MIN_DAY_GAP), "unlabelled {gap} on {width}");
+        }
+    }
+
+    /// Item 295 (BC-2967): a year of history (the navigator's first look back) on the tracks of pages 1 090, 1 350
+    /// and 2 213 points wide is labelled at the starts of months, at least 90 points apart, each label naming its
+    /// month and year, with unlabelled marks on Mondays or local midnights; in the day-first and the en-US profiles.
+    /// Before, every Monday was labelled "Mon 05": 20.6, 25.6 and 42 points apart.
+    #[test]
+    fn a_year_of_history_is_labelled_by_months_at_least_90_points_apart() {
+        let span = (utc(2025, 11, 15, 12), utc(2026, 11, 16, 12));
+        for profile in [FormatProfile::day_first(), FormatProfile::en_us()] {
+            for width in [1_078.0, 1_338.0, 2_201.0] {
+                assert_spaced_with_months(&overview_marks(&profile, span, width), span, width);
+            }
+            let narrow = overview_marks(&profile, span, 1_078.0);
+            let labels: Vec<&str> = narrow.labelled.iter().map(|(_, l)| l.as_str()).collect();
+            assert_eq!(
+                labels,
+                [
+                    "Jan 2026", "Mar 2026", "May 2026", "Jul 2026", "Sep 2026", "Nov 2026"
+                ]
+            );
+            assert_eq!(overview_marks(&profile, span, 1_338.0).labelled.len(), 12);
+        }
+    }
+
+    /// Item 295 (BC-2967): the 42 days of history of the development PC are labelled every second local midnight on
+    /// a 2 201-point track and on Mondays on a 1 078-point track, at least 90 points apart, each label with its month
+    /// ("Tue 06 Oct"). Before, they read "Tue 06", and nothing on the overview named a month.
+    #[test]
+    fn weeks_of_history_are_labelled_by_days_with_their_month() {
+        let span = (utc(2026, 10, 5, 12), utc(2026, 11, 16, 12));
+        for profile in [FormatProfile::day_first(), FormatProfile::en_us()] {
+            for width in [1_078.0, 2_201.0] {
+                assert_spaced_with_months(&overview_marks(&profile, span, width), span, width);
+            }
+            let first = |width| {
+                overview_marks(&profile, span, width)
+                    .labelled
+                    .first()
+                    .map(|(_, l)| l.clone())
+            };
+            assert_eq!(first(2_201.0).as_deref(), Some("Tue 06 Oct"));
+            assert_eq!(first(1_078.0).as_deref(), Some("Mon 12 Oct"));
+        }
+    }
+
+    /// AGENTS.md section 15, BC-763: spans and widths that cannot be drawn give no marks or a bounded few, at once.
+    #[test]
+    fn absurd_spans_and_widths_give_bounded_marks() {
+        let profile = FormatProfile::day_first();
+        let times = [i64::MIN, -1, 0, 1_790_000_000_000_000, i64::MAX].map(Timestamp::from_micros);
+        for lo in times {
+            for hi in times {
+                for width in [f32::NAN, f32::INFINITY, -1.0, 0.0, 1e-3, 640.0, 1e9] {
+                    let marks = overview_marks(&profile, (lo, hi), width);
+                    assert!(
+                        marks.labelled.len() <= 10_001 && marks.unlabelled.len() <= 10_001,
+                        "{lo:?}..{hi:?} on {width}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -11763,3 +11763,34 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     its upper bound on purpose), the legend rows (a limit has its own row), the note of a chart of more than 64
     series (`query::shown_note`: the query holds the limits too), the recognition of a view (`views::charts` adds
     the limits as the default charts do).
+
+### BC-2967 Axis labels drawn at every mark without a check against their neighbours
+
+- **Class**: a painter writes the label of every mark of an axis, or moves a label in from an end so that it is not
+  cut (BC-260), without checking that it clears the label before it: marks closer than their labels, and a label
+  moved in from an end, put text over text.
+- **Seen in**: 2026-11-16, a review of item 295: the overview of Measurements wrote the label of every mark of
+  `axis::time_ticks`, whose longest step is a week; a year of history on the 1 078-point track of a 1 090-point page
+  put a label ("Mon 05", about 45 points wide) every 20.6 points, and the labels moved in from the ends were not
+  checked against their neighbours. No label named a month.
+- **Search**: every painter of axis text in `crates/perfy/src/ui`
+  (`rg -n "time_ticks|ticks\(|layout_no_wrap|painter\.text\(" crates/perfy/src/ui`), and for each label written at a
+  mark: can two marks come closer than their labels are wide, and is a label moved in from an end checked against
+  its neighbour? The charts' axes are egui_plot's, which leaves out a label whose marks are 60 points apart or less,
+  or which is wider than its spacing (egui_plot 0.37.0 `axis.rs`, `add_tick_labels`).
+- **Prevention**: `widgets::spaced_labels` keeps each label within its axis and leaves out a label that would come
+  within `widgets::LABEL_SPACE` (6 points) of the label kept before it, its mark kept; the overview's steps go on
+  past a week to months and years (`navigator::overview_marks`).
+- **Regression test**: `perfy`
+  `ui::pages::history::navigator::tests::a_year_of_history_is_labelled_by_months_at_least_90_points_apart` (failed
+  with the earlier marks: 20.6 points apart), `weeks_of_history_are_labelled_by_days_with_their_month` (failed:
+  "Mon 12" without its month), `absurd_spans_and_widths_give_bounded_marks`,
+  `ui::widgets::tests::labels_that_would_touch_the_one_before_are_left_out`,
+  `ui::lanes::tests::axis_labels_never_overlap` (failed with the earlier rule: the last label over the one before
+  it); `ui_history_chart` `the_overview_of_more_than_a_year_renders_at_any_width_in_both_themes`.
+- **Instances**:
+  - 2026-11-16 (item 295): fixed: the overview's labels (`navigator::paint_marks`); the time axis of Bottlenecks'
+    lanes (`lanes::plot`: a label within 60 points of the plot's end was drawn before its mark and covered the label
+    before it when the labels were wider than half their spacing, as `HH:mm:ss` labels at 12 points on marks 90
+    points apart). Checked, not affected: the axes of the charts and of the per-core charts (egui_plot), the heat
+    strip (row labels, one per row), the row texts of `kit`, Advice, Components and Sensors (no marks).

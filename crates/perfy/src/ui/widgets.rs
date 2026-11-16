@@ -304,6 +304,33 @@ fn water_fill(demand: &[f32], budget: f32) -> Vec<f32> {
     demand.iter().map(|d| d.min(level)).collect()
 }
 
+/// The least space between two labels of an axis, in points (item 295, BC-2967).
+pub const LABEL_SPACE: f32 = 6.0;
+
+/// The labels of an axis that fit (item 295, BC-2967): for labels wanted at `wanted` (each its left edge and its
+/// width, in points, in the order of their marks), the left edge of each label kept, moved within `(lo, hi)` where it
+/// would cross an end, or `None` for a label that would come closer than `space` points to the label kept before it,
+/// or whose position or width is not a size: its mark stays, without text. Before, the overview of Measurements and
+/// the lanes of Bottlenecks wrote every label, so that marks closer than their labels, and a label moved in from an
+/// end, put text over text.
+pub fn spaced_labels(wanted: &[(f32, f32)], (lo, hi): (f32, f32), space: f32) -> Vec<Option<f32>> {
+    let mut end = f32::NEG_INFINITY;
+    wanted
+        .iter()
+        .map(|&(left, width)| {
+            if !(left.is_finite() && width.is_finite() && width >= 0.0) {
+                return None;
+            }
+            let left = left.min(hi - width).max(lo);
+            if left < end + space {
+                return None;
+            }
+            end = left + width;
+            Some(left)
+        })
+        .collect()
+}
+
 /// A grid cell `width` points wide whose texts wrap within it (LD-01, BC-305): a long text makes its row taller,
 /// never its column wider. Its content starts at the top of the row.
 pub fn wrapped_cell<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -846,6 +873,46 @@ mod tests {
         // Absurd widths count as nothing.
         let w = fit_columns(&[f32::NAN, f32::INFINITY, -5.0], &[], f32::NAN);
         assert_eq!(w, vec![0.0, 0.0, 0.0]);
+    }
+
+    /// Item 295 (BC-2967): a label stays within its axis, and a label that would come within the space of the one
+    /// kept before it is left out, also one moved in from an end; a label without a usable position or width is left
+    /// out, and labels that fit stay where they are wanted.
+    #[test]
+    fn labels_that_would_touch_the_one_before_are_left_out() {
+        // Labels 50 points wide centred on marks at 0, 40, 100, 230 and 290 of a 300-point axis: the first moves in
+        // from the start, the second would touch it, the last moves in from the end onto the fourth.
+        let wanted = [
+            (-25.0, 50.0),
+            (15.0, 50.0),
+            (75.0, 50.0),
+            (205.0, 50.0),
+            (265.0, 50.0),
+        ];
+        assert_eq!(
+            spaced_labels(&wanted, (0.0, 300.0), 6.0),
+            [Some(0.0), None, Some(75.0), Some(205.0), None]
+        );
+        let apart = [(10.0, 50.0), (100.0, 50.0), (190.0, 50.0)];
+        assert_eq!(
+            spaced_labels(&apart, (0.0, 300.0), 6.0),
+            [Some(10.0), Some(100.0), Some(190.0)]
+        );
+        let absurd = [
+            (f32::NAN, 10.0),
+            (20.0, f32::INFINITY),
+            (40.0, f32::NAN),
+            (60.0, -5.0),
+            (80.0, 10.0),
+        ];
+        assert_eq!(
+            spaced_labels(&absurd, (0.0, 300.0), 6.0),
+            [None, None, None, None, Some(80.0)]
+        );
+        assert_eq!(
+            spaced_labels(&[(10.0, 50.0)], (f32::NAN, f32::NAN), 6.0),
+            [Some(10.0)]
+        );
     }
 
     #[test]

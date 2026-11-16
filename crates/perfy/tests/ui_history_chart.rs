@@ -1126,6 +1126,39 @@ fn the_overview_fits_the_narrowest_window_and_any_answer_in_both_themes() {
     }
 }
 
+/// Item 295 (BC-2967): the overview of a range that reaches more than a year back marks the starts of months (the
+/// steps past a week) on a wide and on the narrowest window, in both themes: at its height, within the window and
+/// without a layout fault.
+#[test]
+fn the_overview_of_more_than_a_year_renders_at_any_width_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, _) = first_chart_alone(trace_source(), look);
+        h.get_by_label("30 days").click();
+        h.run_steps(4);
+        for _ in 0..4 {
+            h.get_by_label("Zoom out").click();
+            h.run_steps(4);
+        }
+        let (x0, x1) = x_bounds(&h, 0);
+        assert!(x1 - x0 > 366.0 * 86_400.0, "{x0}..{x1}");
+        open_overview(&mut h);
+        let height = h.get_by_label(OVERVIEW_NAME).rect().height();
+        for width in [2_400.0, 640.0] {
+            h.set_size(egui::vec2(width, SIZE[1]));
+            h.run_steps(4);
+            let overview = h.get_by_label(OVERVIEW_NAME).rect();
+            let window = h.ctx.viewport_rect();
+            assert!(
+                overview.left() >= window.left() && overview.right() <= window.right(),
+                "{overview:?} in {window:?}"
+            );
+            assert_eq!(overview.height(), height, "at {width}");
+            let faults = common::layout::faults(&h);
+            assert!(faults.is_empty(), "at {width}: {faults:#?}");
+        }
+    }
+}
+
 /// Whether the check box `name` is ticked.
 fn ticked(h: &Harness<'static, App>, name: &str) -> bool {
     h.get_by_label(name).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
