@@ -562,16 +562,17 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   other tables (its check box "Show Wall power (estimated)" hides and shows the line), beside the plot above 1 500
   points as they are, under it otherwise and without its Min and Mean columns on a narrow page (BC-305), gives At
   cursor, Min, Mean (the energy over the covered time, N6 F5) and Max in whole watts in cells of fixed width
-  (BC-600), a dash without a value; nodes "Measurements Wall power (estimated) mean" (`power::cell`). Under it stand "Energy over the range: 3.21 kWh,
-  about 0.99 EUR (estimated, covers 6 h 10 min)" (with "approximate until the Perfy service restarts" when it applies),
-  "No estimate for 5 min of it: <the missing input>", "Left out for 5 min of it: <the processor>" (#185), "No estimate
-  in this range" when no column has an estimate, "Assumed power supply: 750 W 80 PLUS Gold." with the link "Choose
-  your power supply in Settings" (item 220), the chart's gap line (the estimate's gaps with the page's, drawn only
-  where it differs from the status line's count, as every chart's; see Gap lines) and, when the range spans several
-  local days, a fold "Energy per day", closed by default, with one line per day; nodes "Measurements Estimated wall power (whole PC):
-  energy" (`power::node`). Without a CPU power series its place reads "No estimate: Perfy has no CPU power reading on
-  this PC (...)" and nothing is asked; "Loading" before an answer; a refused query "This chart could not be loaded:
-  ...". Tests: `ui_power` (`the_power_chart_is_asked_only_while_it_is_on_the_page_in_both_themes`,
+  (BC-600), a dash without a value; nodes "Measurements Wall power (estimated) mean" (`power::cell`). Under it
+  stand "Energy over the range: 3.21 kWh, about 0.99 EUR (estimated, covers 6 h 10 min)" (with "approximate until
+  the Perfy service restarts" when it applies), "No estimate for 5 min of it: <the missing input>", "Left out for 5
+  min of it: <the processor>" (#185), "No estimate in this range" when no column has an estimate, "Assumed power
+  supply: 750 W 80 PLUS Gold." with the link "Choose your power supply in Settings" (item 220), the chart's gap line
+  (the estimate's gaps with the page's, drawn only where it differs from the status line's count, as every chart's;
+  see Gap lines) and, when the range spans several local days, a fold "Energy per day", closed by default, with one
+  line per day; nodes "Measurements Estimated wall power (whole PC): energy" (`power::node`). Without a CPU power
+  series its place reads "No estimate: Perfy has no CPU power reading on this PC (...)" and nothing is asked;
+  "Loading" before an answer; a refused query "This chart could not be loaded: ...". Tests: `ui_power`
+  (`the_power_chart_is_asked_only_while_it_is_on_the_page_in_both_themes`,
   `the_power_chart_derives_the_estimated_power_of_the_range_in_both_themes`,
   `the_power_chart_is_sized_collapsed_and_moved_like_any_chart_in_both_themes`,
   `the_power_chart_fits_the_narrowest_window_in_both_themes`,
@@ -583,13 +584,12 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   It is asked only while such a chart is drawn, when its columns or inputs change and after "Refresh" or F5 on an
   unchanged range, as the other charts are queried again (BC-221, `PowerView::refreshed`; the former answer stays
   drawn until the new one arrives): one `QuerySeriesMeans` of the estimate's inputs over the page range in at most
-  1 024 columns of 10 s to an hour,
-  else in up to 16 384 columns of an hour (682 days, so the 366-day "All" range too; the session asks over 8 192
-  columns in two parts on column boundaries, `source::query_means_in_parts`, POWER-COVERAGE) or, beyond, of 2 h
-  (`power::Grid`; N6 F7: no day columns, which would start on UTC midnight). Columns are aligned on the Unix epoch, so they start on local midnight in every zone
-  whose offset the width divides: up to 15 min a quarter hour, an hour every whole-hour offset (CET and CEST), 2 h
-  only an even-hour offset. An
-  answer from a tier coarser than the columns (the minute or hour rollups of a range past the raw retention) is not
+  1 024 columns of 10 s to an hour, else in up to 16 384 columns of an hour (682 days, so the 366-day "All" range
+  too; the session asks over 8 192 columns in two parts on column boundaries, `source::query_means_in_parts`,
+  POWER-COVERAGE) or, beyond, of 2 h (`power::Grid`; N6 F7: no day columns, which would start on UTC midnight).
+  Columns are aligned on the Unix epoch, so they start on local midnight in every zone whose offset the width
+  divides: up to 15 min a quarter hour, an hour every whole-hour offset (CET and CEST), 2 h only an even-hour offset.
+  An answer from a tier coarser than the columns (the minute or hour rollups of a range past the raw retention) is not
   used: the range is asked again in columns at least one bucket wide (N6 F3, `power::Asked::floor_us`; one more
   round trip, for old ranges only). It derives each column's wall power from the column means in the window, and
   the energy of the range and of each local day from them, once for each answer, range, power supply and set of
@@ -638,12 +638,12 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   line is drawn only where it differs from the page's (at 7 days, 3 of 6 chart lines repeated it). The estimated
   wall power chart's line follows the same rule over the gaps of its estimate, whole columns of 10 s to 2 h, so
   where a column ends a gap later than the page's samples do (13 min 18 s against 13 min 17 s at 15 min), its line
-  stays. Tests:
-  `ui_history_chart` `a_chart_gap_line_counts_its_values_and_shows_only_where_it_differs_in_both_themes`,
-  `ui_power` `the_power_chart_gap_line_shows_only_where_it_differs_from_the_page_in_both_themes`,
+  stays. Tests: `ui_history_chart`
+  `a_chart_gap_line_counts_its_values_and_shows_only_where_it_differs_in_both_themes`,
   `the_page_gaps_do_not_depend_on_the_charts_shown_in_both_themes`,
   `without_the_collectors_gaps_the_status_line_counts_the_charts_in_both_themes`; `ui_history`
-  `the_page_and_every_chart_count_the_same_gaps_in_both_themes`; `gaps::tests`.
+  `the_page_and_every_chart_count_the_same_gaps_in_both_themes`; `ui_power`
+  `the_power_chart_gap_line_shows_only_where_it_differs_from_the_page_in_both_themes`; `gaps::tests`.
 - Cursor readout and link to Bottlenecks (N25, `pages/history/readout.rs`): the status line's last cell reads "Cursor:
   14:03:22" (the second under the pointer, with the date when the range spans days; "Cursor: point at a chart" before
   any) with the button "What limited this?" at its end. The readout keeps the latest second the pointer was on, so
