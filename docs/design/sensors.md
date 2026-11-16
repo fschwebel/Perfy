@@ -196,7 +196,15 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   client had run, `GetCPUParameters` returned success with a PPT limit of 0.2 W and every value 0; DEC-125's
   per-value ranges hold 0, so those values were stored as readings). It counts as one of the helper's failed reads
   (`MAX_READ_FAILURES`, then the supervisor's restarts and `CrashLoop`), its detail naming the limit
-  (`rmsdk_helper::judge`).
+  (`rmsdk_helper::judge`). The shim zeroes `CPUParameters` before each call, so a field the SDK does not fill reads
+  exactly 0, and no reading or clock setting of a running CPU is exactly 0 (a Tctl of 0.000 °C needs sub-zero
+  cooling). A record whose every reading present is 0 is a failed read too ("every reading 0"), whatever its limits
+  and its clock settings: the readings are the fields that are neither limits nor the clock settings `fFCLKP0Freq`
+  and `fCCLK_Fmax`, which the collector does not store. In any other record, each reading and clock setting of
+  exactly 0 is dropped and the rest kept; any other value, a sub-zero Tctl included, is kept as read (item 292, D4:
+  from 2026-11-08 to 2026-11-10, in runs of up to 21 minutes, records with Tctl 0 °C, PPT 0 W, TDC and EDC 0 A and
+  core voltage 0 V, some beside a TDC limit of 3 910.9 A or an EDC limit of 9.8e8 A, were stored, and the 7-day CPU
+  temperature chart of Measurements fell to 0 °C).
 - Shim (feature `rmsdk`, `perfy-broker`): `build.rs` reads `PERFY_RMSDK_DIR` (a development build input, never read at
   runtime); a missing folder or header with the feature on is a build error. `rm_shim.cpp` defines `RMRONLYSDK` before
   the SDK headers and asserts the layout of the public SDK 3.1.1.5478 headers, read at M0b.3:

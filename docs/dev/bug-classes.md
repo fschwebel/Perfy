@@ -238,6 +238,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - R3-F01 2026-10-06: an NCT6687D image turning all ones mid-cycle still decoded; each all-ones input is absent.
   - N4-AFX-01, N4-AFX-02 2026-11-01 (with BC-04): SMBIOS placeholders ("Unknown", "Undefined", "NOT AVAILABLE") read
     as values; `devices::PLACEHOLDERS`; `watch::starts_watch` treats a placeholder as a key not read.
+  - Item 292 (D4) 2026-11-16 (with BC-2909): the shim zeroes the Ryzen Master `CPUParameters` before each call, so
+    0 is its "not filled"; Tctl 0 °C, PPT 0 W, TDC and EDC 0 A and core voltage 0 V were stored as readings.
+    `rmsdk_helper::judge` drops each reading and clock setting of exactly 0 and refuses a record whose readings are
+    all 0 (`rmsdk_helper` tests `a_record_whose_every_reading_is_0_is_refused`,
+    `each_reading_of_exactly_0_is_dropped_and_any_other_kept`, `the_helper_sends_no_reading_of_0`).
 
 ### BC-09 Blocking calls on the 1 Hz path
 
@@ -10132,14 +10137,43 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: vendor readers whose record carries values that cannot all be possible together (limits, a sum and its
   parts): `rg -n "fn read|from_raw" crates/perfy-broker/src/broker crates/perfy-gpu-amd/src
   crates/perfy-gpu-nvidia/src`: can a record of zeros pass? Not judged yet: ADLX and NVML records and PawnIO chip
-  reads (zeros are possible readings there); follow up when one returns a false success.
-- **Prevention**: judge the record where it is read, on facts no hardware breaks (a PPT limit of at least 1 W), and
-  turn a failed record into a failed read with its reason; a fact one CPU might lack (one other limit at 0) drops that
-  value only.
+  reads (zeros are possible readings there); follow up when one returns a false success. A judge on one kind of
+  nonsense misses the others: a record that a caller zeroes before the call holds 0 in every field the vendor did
+  not fill, so judge every one of its readings as well as its limits, not one field, and judge the readings apart
+  from the fields that are not readings (clock settings), so that a filled setting cannot make a record of zeros
+  pass. Zero-initialised vendor records:
+  `rg -n "memset|zeroed\(\)" crates/perfy-broker/shim crates/perfy-broker/src crates/perfy-gpu-amd/src
+  crates/perfy-gpu-nvidia/src`. For temperatures, check where 0 is the value of "not read"
+  (`rg -n "temperature|deci|kelvin" crates/perfy-collect/src/providers crates/perfy-model/src/board.rs`).
+- **Prevention**: judge the record where it is read, on facts no hardware breaks (a PPT limit of at least 1 W; no
+  reading or clock setting of a running CPU is exactly 0), and turn a failed record into a failed read with its
+  reason; a fact one CPU might lack (one other limit at 0) drops that value only, as does a reading of exactly 0
+  beside readings that are not 0 (a Tctl of 0.000 °C needs sub-zero cooling).
 - **Regression test**: `rmsdk_helper` tests `a_record_with_impossible_limits_is_a_failed_read_not_a_sample`,
-  `a_record_is_refused_on_a_low_ppt_limit_or_two_low_limits`.
+  `a_record_is_refused_on_a_low_ppt_limit_or_two_low_limits`, `a_record_whose_every_reading_is_0_is_refused`,
+  `each_reading_of_exactly_0_is_dropped_and_any_other_kept`, `the_helper_sends_no_reading_of_0` (item 292; the
+  three fail on the judge before the fix, and on one that drops only a Tctl of 0 and counts the clock settings as
+  readings).
 - **Instances**:
   - 2026-11-06: the Ryzen Master SDK record (`rmsdk_helper::judge`, fixed).
+  - 2026-11-16 (item 292, D4): records stored 2026-11-08 to 2026-11-10 in runs of up to 21 minutes: Tctl 0 °C,
+    PPT 0 W, TDC and EDC 0 A and core voltage 0 V, some beside a TDC limit of 3 910.9 A or an EDC limit of 9.8e8 A,
+    which the low-limit judge let through; the 7-day CPU temperature chart of Measurements fell to 0 °C (found with
+    `perfy export` of `cpu.tctl` over 7 days: only the `rmsdk` source held zeros, the `pawnio` Tctl none; the
+    rollups and the window only showed them). The collector stores 10 of the record's 16 fields, so the exports
+    do not show the clock settings and four readings of those records. Fixed in `rmsdk_helper::judge`: a record
+    whose every reading is 0 is a failed read whatever its limits and clock settings, and in any other record each
+    reading and clock setting of exactly 0 is dropped. Other zero-initialised records: ADL `AdapterInfo` and NVML
+    `PciInfo` (identity, not readings), the shim's identity and diagnostics records (staged probe), and its own
+    `CpuRecord`, which it fills field by field from `CPUParameters`. Checked in the code, not affected: D3DKMT GPU
+    temperatures (0 is the "not
+    reported" sentinel, absent), the NVMe composite temperature (0 K absent), CCD temperatures (valid bit 11),
+    Intel core temperatures (valid bit 31), ACPI thermal zones (0 K is out of range, flagged IMPLAUSIBLE), NVML (an
+    error code, not 0, when not read). Checked in 8 days of stored data (2026-11-08 to 2026-11-15, every stored
+    temperature series of the development PC): no value at or below 0.5 °C from the `pawnio` Tctl (lowest 42.5),
+    CCDs, DIMMs (SPD5118), the Kraken coolant, ADLX and D3DKMT GPU temperatures, NVMe and SATA drives; the 12
+    unnamed NCT6687D-R inputs (`board.temp`, temp4 to temp15) read 0 throughout: unconnected inputs, BC-286, which
+    Now and Components hide (`Model::is_unconnected`).
 
 ### BC-2912 A layout whose shape depends on what an earlier pass measured
 

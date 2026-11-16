@@ -410,11 +410,37 @@ const LIMITS: [(RmField, &str, &str); 4] = [
     (RmField::HtcLimit, "HTC limit", "C"),
 ];
 
+/// The readings of a record: what the SDK measures, neither a limit nor a clock setting.
+const READINGS: [RmField; 10] = [
+    RmField::Temperature,
+    RmField::PptValue,
+    RmField::TdcValue,
+    RmField::EdcValue,
+    RmField::PeakCoreVoltage,
+    RmField::AvgCoreVoltage,
+    RmField::SocVoltage,
+    RmField::PeakSpeed,
+    RmField::VddPower,
+    RmField::SocPower,
+];
+
+/// The clock settings of a record: the fabric clock at P0 and the highest core clock. They are not readings, so a
+/// record of zeros with them filled is still not readings.
+const CLOCK_SETTINGS: [RmField; 2] = [RmField::FclkFreq, RmField::CclkFmax];
+
 /// Judges a record (#152, BC-2909): the limits it reports (absent ones are not judged) below [`MIN_LIMIT`]. A PPT
 /// limit below it, or two or more such limits, make the record values that are not readings: `Err` with the first
 /// one named (seen 2026-11-06 after AMD Software's own SDK client had run: success with a PPT limit of 0.2 W, TDC
 /// and HTC limits of 0 and every value 0). A single other limit below it is dropped and the record kept (review
 /// M1: a CPU might report a limit it does not have as 0 rather than -1, and must keep its other readings).
+///
+/// Then its zeros (item 292, D4, BC-08): the shim zeroes the SDK's `CPUParameters` before each call, so a field the
+/// SDK did not fill reads exactly 0, and no reading or clock setting of a running CPU is exactly 0 (a Tctl of
+/// 0.000 °C needs sub-zero cooling). A record whose every reading present ([`READINGS`]) is 0 is not readings,
+/// whatever its limits and clock settings: `Err` (stored 2026-11-08 to 2026-11-10 in runs of up to 21 minutes: Tctl
+/// 0 °C, PPT 0 W, TDC and EDC 0 A and core voltage 0 V, some beside a TDC limit of 3 910.9 A or an EDC limit of
+/// 9.8e8 A; the CPU temperature chart fell to 0 °C). In any other record, each reading and clock setting of exactly
+/// 0 is dropped and the rest kept; any other value, a sub-zero Tctl included, is kept as read (DEC-125).
 pub fn judge(mut sample: RmSample) -> Result<RmSample, String> {
     let bad: Vec<(usize, &str, &str, f32)> = LIMITS
         .iter()
@@ -428,7 +454,7 @@ pub fn judge(mut sample: RmSample) -> Result<RmSample, String> {
         .collect();
     let ppt = bad.iter().any(|(_, name, _, _)| *name == "PPT limit");
     match bad.first() {
-        None => Ok(sample),
+        None => {}
         Some((_, name, unit, v)) if ppt || bad.len() > 1 => {
             // Scientific notation for a huge value, so that the detail keeps within the wire's 64 characters.
             let shown = if v.abs() < 1.0e4 {
@@ -436,17 +462,26 @@ pub fn judge(mut sample: RmSample) -> Result<RmSample, String> {
             } else {
                 format!("{v:.1e}")
             };
-            Err(format!(
+            return Err(format!(
                 "GetCPUParameters: not readings ({name} {shown} {unit})"
-            ))
+            ));
         }
         Some((at, _, _, _)) => {
             if let Some(slot) = sample.values.get_mut(*at) {
                 *slot = None;
             }
-            Ok(sample)
         }
     }
+    let mut readings = READINGS.iter().filter_map(|f| sample.get(*f)).peekable();
+    if readings.peek().is_some() && readings.all(|v| v == 0.0) {
+        return Err("GetCPUParameters: not readings (every reading 0)".to_owned());
+    }
+    for (slot, field) in sample.values.iter_mut().zip(RmField::ALL) {
+        if *slot == Some(0.0) && (READINGS.contains(&field) || CLOCK_SETTINGS.contains(&field)) {
+            *slot = None;
+        }
+    }
+    Ok(sample)
 }
 
 /// The raw SDK values of a shim record, in [`RmField::ALL`] order.
@@ -1442,6 +1477,232 @@ mod tests {
         assert_eq!(kept.get(RmField::HtcLimit), None);
         assert_eq!(kept.get(RmField::PptLimit), Some(200.0));
         assert_eq!(kept.get(RmField::Temperature), Some(60.0));
+    }
+
+    /// A record of the given fields, the others absent (-1).
+    fn record_of(pairs: &[(RmField, f64)]) -> RmSample {
+        let mut raw = [-1.0; RmField::COUNT];
+        for (field, value) in pairs {
+            raw[at(*field)] = *value;
+        }
+        RmSample::from_raw(16, &raw)
+    }
+
+    /// The readings of a record, as the tests name them: Tctl, PPT, TDC, EDC, the core and SoC voltages, the peak
+    /// core clock, and the VDD and SoC powers.
+    const READING_FIELDS: [RmField; 10] = [
+        RmField::Temperature,
+        RmField::PptValue,
+        RmField::TdcValue,
+        RmField::EdcValue,
+        RmField::PeakCoreVoltage,
+        RmField::AvgCoreVoltage,
+        RmField::SocVoltage,
+        RmField::PeakSpeed,
+        RmField::VddPower,
+        RmField::SocPower,
+    ];
+
+    /// The clock settings of a record: the fabric clock at P0 and the highest core clock.
+    const CLOCK_FIELDS: [RmField; 2] = [RmField::FclkFreq, RmField::CclkFmax];
+
+    /// Item 292 (D4): the five kinds of record stored from 2026-11-08 to 2026-11-10 (`perfy export` of the CPU
+    /// series; the collector stores 10 of the 16 fields, and a stored field not listed here was absent): in runs of
+    /// up to 21 minutes, `GetCPUParameters` returned success with Tctl 0 °C, PPT 0 W, TDC and EDC 0 A and core
+    /// voltage 0 V, or some of them, in two kinds beside an EDC limit of 9.8e8 A or a TDC limit of 3 910.9 A; the
+    /// 7-day CPU temperature chart fell to 0 °C.
+    fn the_records_of_2026_11_08_to_10() -> [Vec<(RmField, f64)>; 5] {
+        [
+            vec![
+                (RmField::Temperature, 0.0),
+                (RmField::PptValue, 0.0),
+                (RmField::TdcValue, 0.0),
+                (RmField::EdcValue, 0.0),
+                (RmField::PeakCoreVoltage, 0.0),
+            ],
+            vec![(RmField::PeakCoreVoltage, 0.0)],
+            vec![
+                (RmField::Temperature, 0.0),
+                (RmField::EdcLimit, 983_112_450.0),
+            ],
+            vec![
+                (RmField::Temperature, 0.0),
+                (RmField::TdcValue, 0.0),
+                (RmField::EdcValue, 0.0),
+            ],
+            vec![(RmField::Temperature, 0.0), (RmField::TdcLimit, 3_910.9)],
+        ]
+    }
+
+    /// What the six fields the collector does not store may have held in those records: nothing (absent); 0 (not
+    /// filled); the clock settings filled (fabric clock 2 000 MHz, highest core clock 5 700 MHz) beside the four
+    /// readings at 0, or beside the four readings absent.
+    fn the_fields_not_stored() -> [Vec<(RmField, f64)>; 4] {
+        let readings = |v: f64| {
+            [
+                RmField::AvgCoreVoltage,
+                RmField::PeakSpeed,
+                RmField::VddPower,
+                RmField::SocPower,
+            ]
+            .map(|f| (f, v))
+        };
+        let clocks = |fclk: f64, cclk: f64| [(RmField::FclkFreq, fclk), (RmField::CclkFmax, cclk)];
+        [
+            Vec::new(),
+            [readings(0.0).as_slice(), clocks(0.0, 0.0).as_slice()].concat(),
+            [
+                readings(0.0).as_slice(),
+                clocks(2_000.0, 5_700.0).as_slice(),
+            ]
+            .concat(),
+            clocks(2_000.0, 5_700.0).to_vec(),
+        ]
+    }
+
+    /// Every kind of record of 2026-11-08 to 2026-11-10 with every content of the fields the store does not show.
+    fn every_record_of_2026_11_08_to_10() -> Vec<RmSample> {
+        let mut records = Vec::new();
+        for stored in the_records_of_2026_11_08_to_10() {
+            for not_stored in the_fields_not_stored() {
+                records.push(record_of(
+                    &[stored.as_slice(), not_stored.as_slice()].concat(),
+                ));
+            }
+        }
+        records
+    }
+
+    /// A record with every reading and clock setting 0 but `field`, which reads `value`, and a PPT limit of 200 W.
+    fn zeros_but(field: RmField, value: f64) -> RmSample {
+        let mut raw = [-1.0; RmField::COUNT];
+        for f in READING_FIELDS.iter().chain(&CLOCK_FIELDS) {
+            raw[at(*f)] = 0.0;
+        }
+        raw[at(RmField::PptLimit)] = 200.0;
+        raw[at(field)] = value;
+        RmSample::from_raw(16, &raw)
+    }
+
+    /// Item 292 (D4, BC-2909): a record whose every reading present is 0 is not readings, whatever its limits and its
+    /// clock settings: every record of 2026-11-08 to 2026-11-10, whatever the fields the store does not show held, is
+    /// refused, and so is a record of zeros with a clock setting filled; the detail fits the wire.
+    #[test]
+    fn a_record_whose_every_reading_is_0_is_refused() {
+        let mut records = every_record_of_2026_11_08_to_10();
+        records.extend(CLOCK_FIELDS.map(|f| zeros_but(f, 2_000.0)));
+        for record in records {
+            let judged = judge(record.clone());
+            let Err(detail) = judged else {
+                panic!("kept: {record:?}");
+            };
+            assert!(detail.contains("not readings"), "{detail}");
+            assert!(detail.len() <= 64 && detail.is_ascii(), "{detail}");
+        }
+        // A record without any reading present (every field -1) is not judged by its readings (#152).
+        let none = RmSample::from_raw(4, &[-1.0; RmField::COUNT]);
+        assert_eq!(judge(none.clone()), Ok(none));
+    }
+
+    /// Item 292 (D4, BC-08): beside a reading that is not 0, each reading and clock setting of exactly 0 (or -0) is a
+    /// field the SDK did not fill: dropped, the rest kept; any other value, a sub-zero Tctl and a value out of every
+    /// range included, is kept as read (DEC-125).
+    #[test]
+    fn each_reading_of_exactly_0_is_dropped_and_any_other_kept() {
+        for kept in READING_FIELDS {
+            let judged = judge(zeros_but(kept, 1.25)).expect("kept");
+            for field in READING_FIELDS.iter().chain(&CLOCK_FIELDS) {
+                let expected = (*field == kept).then_some(1.25);
+                assert_eq!(judged.get(*field), expected, "{kept:?}: {field:?}");
+            }
+            assert_eq!(judged.get(RmField::PptLimit), Some(200.0), "{kept:?}");
+        }
+        let with_tctl = |t: f64| {
+            record_of(&[
+                (RmField::Temperature, t),
+                (RmField::PptValue, 45.5),
+                (RmField::PeakCoreVoltage, -0.0),
+                (RmField::CclkFmax, 5_700.0),
+            ])
+        };
+        for t in [0.0, -0.0] {
+            let judged = judge(with_tctl(t)).expect("kept");
+            assert_eq!(judged.get(RmField::Temperature), None, "{t}");
+            assert_eq!(judged.get(RmField::PeakCoreVoltage), None, "-0 V");
+            assert_eq!(judged.get(RmField::CclkFmax), Some(5_700.0));
+        }
+        for t in [-5.5, 0.125, 47.875, 95.0] {
+            let judged = judge(with_tctl(t)).expect("kept");
+            #[allow(clippy::cast_possible_truncation)]
+            let expected = t as f32;
+            assert_eq!(judged.get(RmField::Temperature), Some(expected), "{t}");
+        }
+        // Beside a value out of every range (kept, flagged by the collector), the 0 °C goes.
+        let garbage = judge(record_of(&[
+            (RmField::Temperature, 0.0),
+            (RmField::PptValue, 3.0e38),
+            (RmField::TdcLimit, 3_910.9),
+        ]))
+        .expect("kept");
+        assert_eq!(garbage.get(RmField::Temperature), None);
+        assert_eq!(garbage.get(RmField::PptValue), Some(3.0e38));
+    }
+
+    /// Item 292 (D4): no value of 0 reaches a sample. The records of 2026-11-08 to 2026-11-10 are failed reads,
+    /// reported as such; a record with a reading that is not 0 among zeros is sent without its zeros, after Running.
+    #[test]
+    fn the_helper_sends_no_reading_of_0() {
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock).at(60.0, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        let refused = every_record_of_2026_11_08_to_10();
+        // The first kind of record had the SDK filled the peak core clock: its zeros go, the other values stay.
+        let partly = record_of(&[
+            (RmField::Temperature, 0.0),
+            (RmField::PptValue, 0.0),
+            (RmField::TdcValue, 0.0),
+            (RmField::EdcValue, 0.0),
+            (RmField::PeakCoreVoltage, 0.0),
+            (RmField::PeakSpeed, 4_500.0),
+            (RmField::FclkFreq, 0.0),
+            (RmField::CclkFmax, 5_700.0),
+        ]);
+        for record in &refused {
+            sdk.reads.push_back(Ok(record.clone()));
+            // One after each refused record, so that the failed reads never reach MAX_READ_FAILURES in a row.
+            sdk.reads.push_back(Ok(partly.clone()));
+        }
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::OK);
+        let samples: Vec<&RmSample> = channel
+            .sent
+            .iter()
+            .filter_map(|(_, r)| match &r.body {
+                Body::Sample(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            samples
+                .iter()
+                .all(|s| s.values.iter().all(|v| *v != Some(0.0))),
+            "{samples:?}"
+        );
+        let partial = samples
+            .iter()
+            .filter(|s| {
+                s.get(RmField::PeakSpeed) == Some(4_500.0)
+                    && s.get(RmField::CclkFmax) == Some(5_700.0)
+            })
+            .count();
+        assert_eq!(partial, refused.len());
+        let failed = channel
+            .sent
+            .iter()
+            .filter(
+                |(_, r)| matches!(&r.body, Body::Status(s) if s.detail.contains("not readings")),
+            )
+            .count();
+        assert_eq!(failed, refused.len());
     }
 
     #[test]
