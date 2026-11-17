@@ -575,10 +575,17 @@ Resolution = max(sensor LSB, analysis step):
     value inside its metric's range was flagged by the repair (the provider and the writer flag only values outside
     it).
   - Cover: the repair covers what was stored before the first start of a build that has it: at the first
-    maintenance pass, which runs before the writer takes any frame, the tick after the latest tick of the target
-    groups committed or in the open block, kept in `job_state` (`repair/rmsdk/v1/cover`) so that a restart keeps it.
-    Later records come from that build's broker. Only sealed chunks are rewritten, so the repair waits until every
-    tick of the target groups before the cover is sealed (at most one 4 h block).
+    maintenance pass that reaches the repair, the tick after the latest tick of the target groups committed or in
+    the open block, kept in `job_state` (`repair/rmsdk/v1/cover`) so that a restart keeps it. That pass is normally
+    the one at start, before the writer takes any frame; after a pass that failed or while the disk is full, a later
+    one, whose cover then also covers the frames taken meanwhile. Only the records before the cover are judged: a
+    block that holds ticks on both sides of it (the 4 h block of the upgrade, or the day block of that day once the
+    daily job compacted it) is judged up to it. The records after it are the broker's: this build's broker applies
+    checks 1 and 2 of the judgement and drops the readings of 0 ([sensors.md](sensors.md) §3.4), so the change that
+    makes it refuse more raises `perfy_model::rmsdk::VERSION`, and the repair runs again, with a cover of its own,
+    over the records stored until then (the `perfy-broker` test
+    `the_repair_version_is_raised_when_the_broker_refuses_more` fails otherwise). Only sealed chunks are rewritten,
+    so the repair waits until every tick of the target groups before the cover is sealed (at most one 4 h block).
   - Steps: the dry run counts the records the judgement refuses (by reason), the values it drops, the samples to
     flag, the chunks, the days, the first and the last refused record; the host logs it (`WriterStatus::repair`), and
     the apply starts at the next maintenance pass (60 s later): one transaction per group and UTC day with something
@@ -608,11 +615,13 @@ Resolution = max(sensor LSB, analysis step):
     it writes nothing; the flags of the refused records and the dropped values, the values unchanged, every other
     series byte for byte; Tctl's rollup minimum (45 °C instead of 0) and the other series' rollups unchanged; the
     done mark and its counts, no repair at the next start; a second run that changes nothing; the wait for the seal
-    of the cover; a store without `rmsdk` samples; a row that does not decode; absurd values; a kill inside each
-    day's transaction (failpoint) and at seeded random points (6 in the default tier; 60 in
+    of the cover; the records after the cover neither counted nor flagged, in the cover's block and in a day
+    compacted before the repair read it; a store without `rmsdk` samples; a row that does not decode; absurd values;
+    a kill inside each day's transaction (failpoint) and at seeded random points (6 in the default tier; 60 in
     `slow_kill_harness_of_the_repair_60_iterations`, 50 of which left some days repaired and others not), each day
     repaired whole or as it was, no done mark before the last day, and the end state an uninterrupted repair's; the
-    host's log of each state (`host::tests::the_rmsdk_repair_is_logged_once_per_state`).
+    host's log of each state (`host::tests::the_rmsdk_repair_is_logged_once_per_state`); the version raised by a
+    broker that refuses more (`perfy-broker` `rmsdk_version_tests`).
 - Daily process aggregates (`proc_day`). Implementation (M1b.21, `proc_jobs.rs`, part of the daily job after day
   compaction): per completed UTC day and image name, the instances seen, the stored rows, the CPU time (sum and
   largest row, 100 ns), the largest private bytes and working set and the I/O bytes read and written (bytes), from

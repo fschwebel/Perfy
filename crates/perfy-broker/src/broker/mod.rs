@@ -28,6 +28,10 @@ pub mod server;
 pub mod settings;
 pub mod supervisor;
 
+/// Item 301 review F3: the store's repair version follows what the helper's judgement refuses.
+#[cfg(test)]
+mod rmsdk_version_tests;
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

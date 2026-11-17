@@ -12362,3 +12362,24 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     so a duty above 1.05 stored before stays flagged and out of the rollups; not repaired, not checked on stored data
     (no NVIDIA GPU on the development PC). Checked, not affected: the other changes of the ranges add the ranges of
     new metrics (33f60ef3, 11209f59, 26cc1e9d, 389aa056; fdc1f3c6 set the first ranges).
+
+### BC-2985 A bound inside a block applied to whole blocks
+
+- **Class**: a task bounded at a time inside the stored blocks (a cover, a cut-off) selects the blocks by their start
+  and then processes every tick of each, so the ticks of a block that holds both sides of the bound are handled as
+  if they lay before it; a day compaction widens the block to the whole day.
+- **Seen in**: item 301 review F3 (2026-11-17): the Ryzen Master records' repair selected the blocks starting before
+  its cover and judged every tick of them, so the records that the new build's broker stored after the cover, in
+  the cover's 4 h block or in its compacted day block, were judged and flagged as well.
+- **Search**: `rg -n "block_start (<|<=|>|>=) \?" crates/perfy-store/src crates/perfy-collector/src`; for each
+  query, is the bound a day or block boundary, and are the ticks of the blocks read filtered by it?
+- **Prevention**: a bound inside a block is applied to the ticks after the read (`rmsdk_repair::judge_block` stops
+  at the cover); day and block boundaries are the only bounds applied to whole blocks.
+- **Regression test**: `perfy-store` `rmsdk_repair::tests`
+  (`the_records_after_the_cover_in_its_block_are_not_judged`,
+  `a_day_compacted_before_the_repair_is_judged_up_to_the_cover`).
+- **Instances**:
+  - 2026-11-17 (item 301): the repair's cover (fixed). Checked, not affected: the day compaction, the retention and
+    the process retention (day bounds, blocks day-aligned), the reader and the process query (ticks filtered by the
+    range after the read), the relabel (a version per tick, no bound inside a block), the label rollups and the
+    totals scan (day bounds).

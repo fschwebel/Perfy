@@ -21,10 +21,17 @@
 //!   only values outside it, DEC-125).
 //! - **Cover**: the repair covers the records stored before the first start of a build that has it: the cover is
 //!   the tick after the latest tick of the target groups committed or in the open block at the first maintenance
-//!   pass (which runs before the writer takes any frame), kept in `job_state` (`<done key>/cover`) so that a restart
-//!   keeps it. Records after it come from that build's broker, which judges them. The repair waits until every tick
-//!   of the target groups before the cover is sealed (at most one block, 4 h for the 1 s group), since only sealed
-//!   chunks are rewritten.
+//!   pass that reaches the repair, kept in `job_state` (`<done key>/cover`) so that a restart keeps it. That pass
+//!   is normally the one at start, before the writer takes any frame; after a pass that failed or while the disk is
+//!   full, a later one, whose cover then also covers the frames taken meanwhile. Only the records before the cover
+//!   are judged: a block that holds ticks on both sides of it (the 4 h block of the upgrade, or the day block of
+//!   that day once the daily job compacted it) is judged up to it. The records after it are the broker's: this
+//!   build's broker applies checks 1 and 2 of the judgement and drops the readings of 0 (sensors.md §3.4), so the
+//!   change that makes it refuse more raises `perfy_model::rmsdk::VERSION`, and the repair runs again, with a cover
+//!   of its own, over the records stored until then (`perfy-broker` test
+//!   `the_repair_version_is_raised_when_the_broker_refuses_more`). The repair waits until every tick of the target
+//!   groups before the cover is sealed (at most one block, 4 h for the 1 s group), since only sealed chunks are
+//!   rewritten.
 //! - **Steps**, one per maintenance pass at least (`Writer::continue_repair`): the dry run counts what the repair
 //!   will change ([`Progress::Planned`], logged by the host from the writer's status); the next pass starts the
 //!   apply, one transaction per target and UTC day the dry run found something to flag in (the day's chunks and the
@@ -597,10 +604,15 @@ fn read_block(
 /// The samples of a block to flag: per series of the target, the tick indexes.
 type Fix = Vec<Vec<usize>>;
 
-/// Judges every record of a block: counts what the judgement refuses and drops into `counts`, and returns the
-/// samples to flag and the bytes the block took; `Err` with the reason for a chunk that does not decode or does
-/// not match the block.
-fn judge_block(target: &Target, block: &Block, counts: &mut Counts) -> Result<(Fix, u64), String> {
+/// Judges every record of a block before the cover (module documentation, Cover: the records at or after it are the
+/// broker's): counts what the judgement refuses and drops into `counts`, and returns the samples to flag and the
+/// bytes the block took; `Err` with the reason for a chunk that does not decode or does not match the block.
+fn judge_block(
+    target: &Target,
+    block: &Block,
+    cover: Timestamp,
+    counts: &mut Counts,
+) -> Result<(Fix, u64), String> {
     let n = block.ticks.len();
     // Per series: the value of each tick (NaN: none; the store holds finite values only) and whether it is flagged
     // IMPLAUSIBLE already.
@@ -639,7 +651,13 @@ fn judge_block(target: &Target, block: &Block, counts: &mut Counts) -> Result<(F
         .saturating_add(blob_bytes);
     let mut fix: Fix = vec![Vec::new(); target.series.len()];
     let mut affected = false;
-    for (i, tick) in block.ticks.iter().enumerate() {
+    // The ticks are in order: the records before the cover come first.
+    for (i, tick) in block
+        .ticks
+        .iter()
+        .enumerate()
+        .take_while(|(_, t)| **t < cover)
+    {
         let mut record = [None; rmsdk::COUNT];
         for ((_, field, _), (values, _)) in target.series.iter().zip(&columns) {
             if let (Some(slot), Some(v)) = (record.get_mut(field.index()), values.get(i))
@@ -703,7 +721,7 @@ fn scan_day(
                 return Ok((counts, peak));
             }
         };
-        match judge_block(target, &block, &mut day_counts) {
+        match judge_block(target, &block, cover, &mut day_counts) {
             Ok((_, bytes)) => peak = peak.max(bytes),
             Err(_) => {
                 counts.corrupt_days = 1;
@@ -740,7 +758,7 @@ fn apply_day(
             Ok(None) => continue,
             Err(_) => return Ok((skip(Counts::default()), peak)),
         };
-        let (fix, bytes) = match judge_block(target, &block, &mut counts) {
+        let (fix, bytes) = match judge_block(target, &block, cover, &mut counts) {
             Ok(f) => f,
             Err(_) => return Ok((skip(Counts::default()), peak)),
         };

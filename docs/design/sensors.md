@@ -268,23 +268,25 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   limit 9.8e8 A)`), which the broker's status detail holds after `GetCPUParameters: `. `rmsdk::VERSION` (1) is
   raised when the judgement refuses or drops more, so that the store's one-time repair of the records stored before
   runs again ([storage.md](storage.md) §10). The broker's `rmsdk_helper::judge` applies checks 1 and 2 and drops
-  the readings of 0 until it calls this judgement. Checked on the development PC's stored records of 2026-10-17 to
-  2026-11-16 (`perfy export` of the ten series, the `perfy-model` example `rmsdk_judge`; 1 073 065 records): 31 469
-  refused, on 2026-11-06 (30 027: 28 723 low limits during #152, 1 296 records of zeros, 3 limits above their
-  ceiling, 5 SoC voltages below 0.5 V), 2026-11-08 (82 records of zeros), 2026-11-09 (120 records of zeros) and
-  2026-11-10 (1 239 records of zeros and the record holding only a PPT limit of 7.8e8 W); none of the 1 035 217
-  records of the 15 other days with data, each of which holds the ten fields (the export leaves out flagged
-  samples, so none of those was flagged). Checked again with the ceilings at 10 000 W and A (a new export of the
-  four days, 2026-11-17): the same 31 469 refusals; the 4 limits above their ceiling are 5.0e4 A (twice), 1.8e6 A
-  and 7.8e8 W. The 6 379 records of those four days that the judgement keeps hold fewer than the ten fields, and
-  the export cannot tell a field the SDK left out (-1) from a sample the writer flagged: the repair also refuses
-  those whose missing value was flagged and is not 0 (a SoC voltage of 0 V, flagged since DEC-181, is dropped).
-  Their count needs a read of the store, which the data folder's DACL gives to the service and administrators
-  only; the repair's dry run logs it at the first start of the build ([storage.md](storage.md) §10). Kept although
-  they are not readings, open: records of a few fields with values inside their ranges, on 2026-11-06 1 680
-  records of a PPT of 4.4 W beside a Tctl and core and SoC voltages of 0 (dropped), on 2026-11-08 116 records of
-  PPT 141 W above a PPT limit of 116.5 W and TDC 458 A above a TDC limit of 386 A, on 2026-11-09 91 records of a
-  PPT of 2 979.6 W and 58 of a Tctl alone, on 2026-11-10 4 413 records of a PPT of 8 W alone.
+  the readings of 0 until it calls this judgement; the change that makes it refuse more raises `rmsdk::VERSION` too,
+  since the repair judges only the records stored before the first start of its build (`perfy-broker` test
+  `the_repair_version_is_raised_when_the_broker_refuses_more`). Checked on the development PC's stored records of
+  2026-10-17 to 2026-11-16 (`perfy export` of the ten series, the `perfy-model` example `rmsdk_judge`; 1 073 065
+  records): 31 469 refused, on 2026-11-06 (30 027: 28 723 low limits during #152, 1 296 records of zeros, 3 limits
+  above their ceiling, 5 SoC voltages below 0.5 V), 2026-11-08 (82 records of zeros), 2026-11-09 (120 records of
+  zeros) and 2026-11-10 (1 239 records of zeros and the record holding only a PPT limit of 7.8e8 W); none of the
+  1 035 217 records of the 15 other days with data, each of which holds the ten fields (the export leaves out
+  flagged samples, so none of those was flagged). Checked again with the ceilings at 10 000 W and A (a new export
+  of the four days, 2026-11-17): the same 31 469 refusals; the 4 limits above their ceiling are 5.0e4 A (twice),
+  1.8e6 A and 7.8e8 W. The 6 379 records of those four days that the judgement keeps hold fewer than the ten
+  fields, and the export cannot tell a field the SDK left out (-1) from a sample the writer flagged: the repair also
+  refuses those whose missing value was flagged and is not 0 (a SoC voltage of 0 V, flagged since DEC-181, is
+  dropped). Their count needs a read of the store, which the data folder's DACL gives to the service and
+  administrators only; the repair's dry run logs it at the first start of the build ([storage.md](storage.md) §10).
+  Kept although they are not readings, open: records of a few fields with values inside their ranges, on
+  2026-11-06 1 680 records of a PPT of 4.4 W beside a Tctl and core and SoC voltages of 0 (dropped), on 2026-11-08
+  116 records of PPT 141 W above a PPT limit of 116.5 W and TDC 458 A above a TDC limit of 386 A, on 2026-11-09 91
+  records of a PPT of 2 979.6 W and 58 of a Tctl alone, on 2026-11-10 4 413 records of a PPT of 8 W alone.
 - Shim (feature `rmsdk`, `perfy-broker`): `build.rs` reads `PERFY_RMSDK_DIR` (a development build input, never read at
   runtime); a missing folder or header with the feature on is a build error. `rm_shim.cpp` defines `RMRONLYSDK` before
   the SDK headers and asserts the layout of the public SDK 3.1.1.5478 headers, read at M0b.3:

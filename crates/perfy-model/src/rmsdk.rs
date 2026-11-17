@@ -33,7 +33,10 @@
 pub const COUNT: usize = 16;
 
 /// The version of the judgement. Raised when it refuses or drops more, so that the store's one-time repair of the
-/// records stored before (`perfy-store` `rmsdk_repair`) runs again with the new judgement.
+/// records stored before (`perfy-store` `rmsdk_repair`) runs again with the new judgement. Raised as well by the
+/// change that makes the broker refuse more (its helper applies checks 1 and 2 today): the repair judges only the
+/// records stored before the first start of its build, and the broker stored the later ones (`perfy-broker` test
+/// `the_repair_version_is_raised_when_the_broker_refuses_more`).
 pub const VERSION: u32 = 1;
 
 /// The fields of a record, in the order of the shim's record of `GetCPUParameters` (the broker's

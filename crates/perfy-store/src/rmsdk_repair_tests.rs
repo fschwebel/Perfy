@@ -1,7 +1,8 @@
 //! Tests of the one-time repair of the stored Ryzen Master records (item 301): the dry run, the flags of refused
 //! records and dropped values, the rollups written again, untouched series, the done mark, idempotence, a crash
-//! inside a day's transaction and kills at every commit, the wait for the seal of the cover, corrupt and absurd rows,
-//! and the cost on 30 days of raw data (slow tier).
+//! inside a day's transaction and kills at every commit, the wait for the seal of the cover, the records after the
+//! cover left to the broker (in the cover's block and in a compacted day), corrupt and absurd rows, and the cost on
+//! 30 days of raw data (slow tier).
 
 use super::*;
 use crate::db::{self, Access};
@@ -163,8 +164,8 @@ fn write(store: &mut Store, from: i64, to: i64, records: impl Fn(i64) -> Rec) {
     }
 }
 
-/// Day 0 rolled up and compacted into one day block; day 1 sealed in 4 h blocks to 20:00, 20:00 to 21:00 in the
-/// open block (its records of zeros at 20:30 are not sealed yet).
+/// Day 0 rolled up (the daily job keeps its 4 h blocks: a day block of this data would not be smaller); day 1 sealed
+/// in 4 h blocks to 20:00, 20:00 to 21:00 in the open block (its records of zeros at 20:30 are not sealed yet).
 fn store_in(dir: &Path) -> Store {
     let policy = StagePolicy {
         interval_us: HOUR,
@@ -317,7 +318,7 @@ fn the_dry_run_counts_what_the_repair_changes_and_writes_nothing() {
     assert_eq!(refused, [60 + 6, 6, 1, 1], "the fixture's refused records");
     assert_eq!((plan.dropped, plan.samples), (dropped, samples));
     assert_eq!(plan.days, 2);
-    // Nine series hold a sample to flag in day 0 (one day block) and in the 12:00 and 20:00 blocks of day 1: the
+    // Nine series hold a sample to flag in the 00:00 block of day 0 and in the 12:00 and 20:00 blocks of day 1: the
     // SoC voltages of those records are flagged already (0 V and 2.34 V lie outside its range).
     assert_eq!(plan.chunks, 9 + 9 + 9);
     assert_eq!(plan.first, Some(ts(BASE + HOUR)));
@@ -539,14 +540,6 @@ fn the_repair_waits_until_the_ticks_before_its_cover_are_sealed() {
     store.w.continue_repair(Duration::MAX).expect("pass");
     assert_eq!(store.w.repair_progress(), Some(Progress::Waiting { cover }));
     assert_eq!(chunks(&store.w), before);
-    // Ticks after the cover come from the build that judges its records; those of a block that starts before the
-    // cover are judged with it (these records of zeros stand for a broker that judged less).
-    write(
-        &mut store,
-        BASE + DAY + 21 * HOUR,
-        BASE + DAY + 22 * HOUR,
-        zeros,
-    );
     seal_day_1(&mut store);
     let seen = passes(&mut store.w, 8);
     let Some(Progress::Done {
@@ -558,8 +551,137 @@ fn the_repair_waits_until_the_ticks_before_its_cover_are_sealed() {
         panic!("{seen:?}");
     };
     assert_eq!(*c, cover, "the cover set at the first pass is kept");
-    // The zeros written after the cover share the sealed block: judged as well.
-    assert_eq!(done.unfilled, 60 + 6 + 360);
+    assert_eq!(done.unfilled, 60 + 6);
+}
+
+/// A record of readings with an EDC limit above its ceiling: the judgement refuses it, and this build's broker,
+/// which applies checks 1 and 2 only, stores it.
+fn high_limit(t: i64) -> Rec {
+    with(good(t), &[(6, Some(1.8e6))])
+}
+
+/// Every `rmsdk` series holds samples in `[from, to)`, none of them flagged.
+fn unflagged(w: &Writer, rmsdk: &[(String, SeriesId)], from: i64, to: i64) {
+    for (m, id) in rmsdk {
+        let read = read_series(w.connection(), None, *id, ts(from), ts(to)).expect("read");
+        assert!(!read.points.is_empty(), "{m}");
+        assert!(
+            read.points
+                .iter()
+                .all(|p| !p.flags.contains(SampleFlags::IMPLAUSIBLE)),
+            "{m}"
+        );
+    }
+}
+
+/// Item 301 review F3: the new build's records land in the block of the cover (day 1 20:00 to 24:00, theirs from
+/// 21:00): the block is judged up to the cover, and the records after it, the broker's, are neither counted nor
+/// flagged.
+#[test]
+fn the_records_after_the_cover_in_its_block_are_not_judged() {
+    let dir = TestDir::new("rmsdk-repair-cover-block");
+    let mut store = store_in(dir.path());
+    store.w.continue_repair(Duration::MAX).expect("pass");
+    write(
+        &mut store,
+        BASE + DAY + 21 * HOUR,
+        BASE + DAY + 22 * HOUR,
+        high_limit,
+    );
+    seal_day_1(&mut store);
+    let seen = passes(&mut store.w, 8);
+    let Some(Progress::Done { plan, done, .. }) = seen.last() else {
+        panic!("{seen:?}");
+    };
+    let (refused, dropped, samples) = oracle(BASE, COVER);
+    assert_eq!(
+        [
+            plan.unfilled,
+            plan.low_limit,
+            plan.high_limit,
+            plan.out_of_range
+        ],
+        refused
+    );
+    assert_eq!((plan.dropped, done.samples), (dropped, samples));
+    assert!(done.last.is_some_and(|t| t < ts(COVER)), "{done:?}");
+    unflagged(&store.w, &store.rmsdk, COVER, BASE + DAY + 22 * HOUR);
+}
+
+/// Item 301 review F3: a day that the daily job compacted before the repair read it is one block holding the records
+/// of both sides of the cover; only those before it are judged, and the day's rollups are written again. The block
+/// is built as the compaction leaves it (one day block of the group; this fixture's 4 h blocks are kept by the
+/// daily job, a day block of their data not being smaller): the records of the build before to 10:00, with the
+/// cover its successor set there, then the new build's, ten minutes of them with an EDC limit the judgement
+/// refuses.
+#[test]
+fn a_day_compacted_before_the_repair_is_judged_up_to_the_cover() {
+    let dir = TestDir::new("rmsdk-repair-cover-day");
+    let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    let (rmsdk, _) = register(&mut w);
+    let cover = BASE + 10 * HOUR - STEP + 1;
+    let records = |t: i64| {
+        if t < cover {
+            record(t)
+        } else if (BASE + 12 * HOUR..BASE + 12 * HOUR + 10 * 60 * SECOND).contains(&t) {
+            high_limit(t)
+        } else {
+            good(t)
+        }
+    };
+    let ticks: Vec<Timestamp> = (0..DAY / STEP).map(|k| ts(BASE + k * STEP)).collect();
+    let mut columns = crate::open_block::Columns::new();
+    for (i, (m, id)) in rmsdk.iter().enumerate() {
+        let res = desc(m, EntityKey::cpu_package(0), SOURCE)
+            .expect("d")
+            .resolution;
+        let column = ticks
+            .iter()
+            .map(|t| {
+                let (value, flags) = records(t.micros())[i]
+                    .map_or((None, SampleFlags::NONE), |v| {
+                        plausibility(plausible_range(m), v)
+                    });
+                crate::open_block::quantize_sample(res, value, flags)
+            })
+            .collect();
+        columns.insert(*id, column);
+    }
+    let block = crate::seal::encode_block(GROUP, ts(BASE), &ticks, &columns).expect("encode");
+    let conn = w.connection();
+    crate::seal::insert_block(conn, &block).expect("insert");
+    jobs::set_mark(conn, &crate::seal::sealed_until_key(GROUP), ts(BASE + DAY)).expect("mark");
+    jobs::set_mark(conn, &key("cover"), ts(cover)).expect("cover");
+    for (_, id) in &rmsdk {
+        conn.execute(
+            "UPDATE series SET first_ts = ?2, last_ts = ?3 WHERE id = ?1",
+            (i64::from(id.0), BASE, BASE + DAY - STEP),
+        )
+        .expect("span");
+    }
+    let path = dir.join("perfy.db");
+    drop(w);
+    let conn = db::open(&path, Access::ReadWrite).expect("open");
+    let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    w.run_daily(ts(BASE + DAY + HOUR), &JobPolicy::default())
+        .expect("daily");
+    let seen = passes(&mut w, 8);
+    let Some(Progress::Done { plan, done, .. }) = seen.last() else {
+        panic!("{seen:?}");
+    };
+    let (refused, dropped, samples) = oracle(BASE, cover);
+    assert_eq!(
+        [
+            plan.unfilled,
+            plan.low_limit,
+            plan.high_limit,
+            plan.out_of_range
+        ],
+        refused
+    );
+    assert_eq!((plan.dropped, done.samples), (dropped, samples));
+    assert_eq!((done.rollups, done.rollups_kept), (9, 0));
+    unflagged(&w, &rmsdk, cover, BASE + DAY);
 }
 
 #[test]
@@ -778,7 +900,7 @@ fn a_kill_before_each_commit_leaves_the_day_as_it_was_and_the_next_start_ends_th
 }
 
 /// A store of `days` days, one record every [`STEP`], with a run of 60 records of zeros at 01:00 of each day; every
-/// day rolled up and compacted, nothing in the open block.
+/// day rolled up, nothing in the open block.
 fn days_in(dir: &Path, days: i64) -> Store {
     let policy = StagePolicy {
         interval_us: HOUR,
