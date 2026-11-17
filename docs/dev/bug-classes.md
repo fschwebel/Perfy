@@ -2009,6 +2009,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     rollups' and retention's follow the stored days (a clock behind deletes less), and none ends a job for good. Test:
     `rmsdk_repair::tests::a_clock_behind_the_stored_records_keeps_no_cover_until_it_passes_them`; `perfy-collector`
     `host::tests::the_rmsdk_repair_is_logged_once_per_state`.
+  - 2026-11-17 (item 301, integration follow-up review SR-04): that check saw only a sealed block that starts after
+    the clock, so a clock inside the last sealed block, behind records sealed in it, with no tick after it in the open
+    block (the newest ticks sealed before a stop), capped the cover at the clock, and the done mark ended the repair
+    without judging the records after it (less than one block). Fixed: the clock is behind the stored records when a
+    target group's sealed-until mark lies after it (`seal::sealed_until`, the bound the writer refuses frames
+    before). Searched: the store's other comparisons of stored ticks with the writer's clock: the cover's latest tick
+    (`series.last_ts` and the open block, review I5 and I2) and the wait for the seal (the open block's first tick);
+    the writer and the replay of the stage rows compare each tick with the mark itself. Test:
+    `rmsdk_repair::tests::a_clock_inside_the_last_sealed_block_keeps_no_cover_until_it_passes_the_seal`.
 
 ### BC-125 Fatal call error swallowed by a skip-on-error branch
 

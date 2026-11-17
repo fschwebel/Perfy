@@ -1155,6 +1155,47 @@ fn a_clock_behind_the_stored_records_keeps_no_cover_until_it_passes_them() {
     assert_eq!(done.refused(), 66 + 6 + 1 + 1);
 }
 
+/// Integration follow-up review SR-04 (BC-124): a clock inside the last sealed block, behind records sealed in it (the
+/// newest ticks sealed before a stop, nothing in the open block), is behind records actually stored: a pass keeps no
+/// cover (`Progress::ClockBehind`) while the group's sealed-until mark lies after the clock, the bound the writer refuses
+/// frames before; once the clock passes it, the repair covers and judges every stored record, the records of zeros of
+/// day 1 at 20:30, after the earlier clock, among them. Before, only a sealed block that starts after the clock counted:
+/// the pass capped the cover at the clock, and the done mark ended this version's repair without judging the records
+/// after it.
+#[test]
+fn a_clock_inside_the_last_sealed_block_keeps_no_cover_until_it_passes_the_seal() {
+    let dir = TestDir::new("rmsdk-repair-clock-in-seal");
+    let mut store = store_in(dir.path());
+    // Day 1's last block sealed with nothing after it: its records from 20:00 to 20:59:50, zeros at 20:30.
+    store.w.seal_due(ts(BASE + 2 * DAY)).expect("seal");
+    let behind = ts(BASE + DAY + 20 * HOUR + 15 * 60 * SECOND);
+    store
+        .w
+        .continue_repair(behind, Duration::MAX)
+        .expect("pass");
+    assert_eq!(
+        store.w.repair_progress(),
+        Some(Progress::ClockBehind {
+            latest: ts(COVER - 1)
+        })
+    );
+    assert_eq!(
+        jobs::mark(store.w.connection(), &key("cover")).expect("mark"),
+        None
+    );
+    let seen = passes(&mut store.w, 8);
+    let Some(Progress::Done {
+        cover: Some(cover),
+        done,
+        ..
+    }) = seen.last()
+    else {
+        panic!("{seen:?}");
+    };
+    assert_eq!(*cover, ts(COVER));
+    assert_eq!(done.refused(), 66 + 6 + 1 + 1);
+}
+
 /// Item 301 review I6: a real SQLITE_FULL inside a day's apply (`PRAGMA max_page_count` at the database's size, the
 /// free pages released first) rolls the day back: no chunk or rollup changes, no done mark, and the repair stays at
 /// the same day for the next pass instead of stopping (the writer itself is not failing: its commits still fit). Once

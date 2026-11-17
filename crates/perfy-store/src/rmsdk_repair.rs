@@ -26,8 +26,10 @@
 //!   the tick after the latest tick of the target groups committed or in the open block at the first maintenance
 //!   pass that reaches the repair, at most the writer's clock plus 1 µs ([`Progress::Capped`], review I5: a stored
 //!   tick after the clock would cover the broker's records to come), kept in `job_state` (`<done key>/cover`) so
-//!   that a restart keeps it; a clock behind records actually stored (a block after it) keeps no cover and judges
-//!   nothing until a pass whose clock lies after them ([`Progress::ClockBehind`], integration security review I2); a
+//!   that a restart keeps it; a clock behind records actually stored (a tick of the open block after it, or a target
+//!   group's sealed-until mark after it, the bound the writer refuses frames before) keeps no cover and judges nothing
+//!   until a pass whose clock lies after them ([`Progress::ClockBehind`], integration security review I2, integration
+//!   follow-up review SR-04); a
 //!   stage that judges records without a cover judges nothing and fails ([`RepairError::NoCover`], review I4). That
 //!   pass is normally the one at start, before the writer takes any frame; a later one when that pass ran the daily job
 //!   or the rewrite of older blobs (the repair takes a pass of its own, BC-2990), failed, or met failing commits (the
@@ -299,8 +301,10 @@ pub enum Progress {
     /// would also cover the broker's records to come. The repair goes on at the next pass.
     Capped { cover: Timestamp, latest: Timestamp },
     /// The writer's clock lies before records stored (integration security review I2: the service started before the
-    /// clock was set, a dead RTC battery, or a clock set back past them): a block of the target groups, sealed or
-    /// open, holds ticks after it; `latest` is the latest stored tick. Nothing is judged and no cover is kept: each
+    /// clock was set, a dead RTC battery, or a clock set back past them): the open block of a target group holds a
+    /// tick after it, or the group's sealed-until mark lies after it, so that a sealed block may hold ticks after it
+    /// (integration follow-up review SR-04: the bound the writer refuses frames before); `latest` is the latest stored
+    /// tick. Nothing is judged and no cover is kept: each
     /// pass looks again, and the first one whose clock lies after them sets the cover as at a start. A cover capped at
     /// that clock would have covered none of the stored records, and the done mark would have ended this version's
     /// repair for good.
@@ -433,9 +437,9 @@ impl Repair {
                                 // broker's records to come.
                                 let ceiling =
                                     Timestamp::from_micros(now.micros().saturating_add(1));
-                                // Integration security review I2: a clock behind records actually stored (a block
-                                // after it, not a damaged `last_ts` alone) keeps no cover; the stage stays here and
-                                // the next pass looks again.
+                                // Integration security review I2: a clock behind records actually stored (a tick of
+                                // the open block after it, or a sealed-until mark after it, SR-04; not a damaged
+                                // `last_ts` alone) keeps no cover; the stage stays here and the next pass looks again.
                                 if after > ceiling
                                     && (open.is_some_and(|last| last > now)
                                         || stored_after(conn, &self.targets, now)?)
@@ -598,19 +602,19 @@ fn latest_stored(conn: &Connection) -> Result<Option<Timestamp>, RepairError> {
     Ok(latest)
 }
 
-/// Whether a sealed block of the target groups starts after `now` (integration security review I2).
+/// Whether the sealed ticks of a target group may lie after `now`: its sealed-until mark lies after it (integration
+/// security review I2; integration follow-up review SR-04). Every tick before the mark is sealed, so a sealed block that
+/// starts before the clock may hold ticks after it, and the writer refuses every frame before the mark
+/// (`Writer::accept`): the repair waits as long as the writer does. Before, only a sealed block that starts after the
+/// clock counted, and a clock inside the last sealed block (the newest ticks sealed before a stop) capped the cover
+/// before the records after it.
 fn stored_after(
     conn: &Connection,
     targets: &[Target],
     now: Timestamp,
 ) -> Result<bool, RepairError> {
-    let mut st = conn.prepare(
-        "SELECT EXISTS(SELECT 1 FROM raw_ticks WHERE sample_group = ?1 AND block_start > ?2)",
-    )?;
     for t in targets {
-        if st.query_row((i64::from(t.group.0), now.micros()), |r| {
-            r.get::<_, bool>(0)
-        })? {
+        if crate::seal::sealed_until(conn, t.group)?.is_some_and(|mark| mark > now) {
             return Ok(true);
         }
     }
