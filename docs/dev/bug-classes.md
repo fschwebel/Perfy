@@ -1887,9 +1887,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     clippy `--all-targets` and met no other break.
   - 2026-11-17 (same replay): 151bc4c4, the clean pick of the lanes' point-column commit (item 298), called
     `context::build` with a `DeviceNames` value in its new test, where the replay's 35cc423b takes the model's `Arc`;
-    the lib tests of perfy did not build until the next commit. The earlier search covered only the clean picks made
-    before 35cc423b. Searched: the clean picks after it (61c55a6b to b1b13008); `cargo clippy --workspace
+    the lib tests of perfy did not build until 57dece33, six commits later. The earlier search covered only the clean
+    picks made before 35cc423b. Searched: the clean picks after it (fbb24a93 to 4c5c815e); `cargo clippy --workspace
     --all-targets` met no other break.
+  - 2026-11-17 (same replay), every commit checked: `cargo check --workspace --all-targets --locked` on each of the
+    replay's 97 commits that change code (after 755260cd up to 6ac2826b; the other 9 change only documents and
+    keep their parent's state) fails on 3e2bdad0, 151bc4c4, ffb0993b, ee78c9ef, e655f22f and b1b13008 only. With
+    60ee7dc1 (documents only, after e655f22f), seven commits of the replay do not build the workspace's targets; a
+    bisect skips them (`git bisect skip`). They stay as made, since a commit is never rewritten. Prevention for a
+    replay: after a pick that adapts code to a type changed on main, check each later clean pick with `cargo check
+    --workspace --all-targets` before the next pick.
 
 ### BC-120 Hardware left selected on an error path
 
