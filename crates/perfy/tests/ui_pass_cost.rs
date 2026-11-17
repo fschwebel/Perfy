@@ -17,6 +17,7 @@ mod machine;
 use common::*;
 use eframe::egui;
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use perfy::ui::app::{App, AppConfig, Page};
 use perfy::ui::format::NumberStyle;
 use perfy::ui::prefs::Prefs;
@@ -25,6 +26,10 @@ use perfy::ui::source::session::InlineFeed;
 use perfy::ui::source::trace::TraceSource;
 use perfy_model::frame::GroupFrame;
 use perfy_model::time::{ManualClock, Timestamp};
+use perfy_wire::advice::{EventKind, EventLine, Line};
+use perfy_wire::timeline::{
+    EpisodeLine, LabelState, Name, TimelinePer, TimelineReply, TimelineRun,
+};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -46,6 +51,11 @@ struct Bench {
 }
 
 fn bench(size: egui::Vec2) -> Bench {
+    bench_with(size, None)
+}
+
+/// [`bench`] whose service answers `timeline` to every Timeline request.
+fn bench_with(size: egui::Vec2, timeline: Option<TimelineReply>) -> Bench {
     let trace = machine::live_hour();
     let end = Timestamp::from_secs(machine::END_S);
     let cycle_start = end.micros() - CYCLE_US;
@@ -60,6 +70,10 @@ fn bench(size: egui::Vec2) -> Bench {
         .with_inventory(machine::inventory())
         .with_advice(docs::advice())
         .with_comparison(docs::comparison());
+    let source = match timeline {
+        Some(reply) => source.with_timeline(reply),
+        None => source,
+    };
     let app = App::new(AppConfig {
         feed: Box::new(InlineFeed::new(source)),
         clock: clock.clone(),
@@ -152,28 +166,133 @@ fn slow_bench_pass_cost_per_page() {
     );
     assert!(ring > 800, "the live rings hold 15 minutes: {ring}");
     for page in Page::ALL {
-        let label = page.title();
         b.h.state_mut().page = page;
-        b.h.run();
-        // Warm-up: galleys, textures and what the page keeps between passes.
-        for _ in 0..10 {
-            b.pass();
-        }
-        let (mut first, mut repeated) = (Vec::new(), Vec::new());
-        let mut shapes = 0;
-        for _ in 0..ROUNDS {
-            b.one_more_second();
-            let (ms, n) = b.pass();
-            first.push(ms);
-            shapes = n;
-            repeated.push(b.pass().0);
-        }
-        let (first, first_least) = median_and_least(first);
-        let (repeated, repeated_least) = median_and_least(repeated);
-        println!(
-            "BENCH pass {label}: first pass of a second {first:.2} ms (least {first_least:.2}), repeated pass \
-             {repeated:.2} ms (least {repeated_least:.2}), {shapes} shapes"
-        );
-        assert!(shapes > 0, "{label} draws");
+        time_page(&mut b, page.title());
     }
+}
+
+/// Times [`ROUNDS`] rounds of the page shown and prints them under `label`.
+fn time_page(b: &mut Bench, label: &str) {
+    b.h.run();
+    // Warm-up: galleys, textures and what the page keeps between passes.
+    for _ in 0..10 {
+        b.pass();
+    }
+    let (mut first, mut repeated) = (Vec::new(), Vec::new());
+    let mut shapes = 0;
+    for _ in 0..ROUNDS {
+        b.one_more_second();
+        let (ms, n) = b.pass();
+        first.push(ms);
+        shapes = n;
+        repeated.push(b.pass().0);
+    }
+    let (first, first_least) = median_and_least(first);
+    let (repeated, repeated_least) = median_and_least(repeated);
+    println!(
+        "BENCH pass {label}: first pass of a second {first:.2} ms (least {first_least:.2}), repeated pass \
+         {repeated:.2} ms (least {repeated_least:.2}), {shapes} shapes"
+    );
+    assert!(shapes > 0, "{label} draws");
+}
+
+/// The resources the runs of [`large_timeline`] are limited by, the gallery desktop's devices.
+const LIMITERS: [&str; 6] = [
+    "GPU 1002:7550",
+    "CPU_ALL",
+    "VRAM 1002:7550",
+    "CPU_1T",
+    "MEM",
+    "GPU 1002:13C0",
+];
+
+/// A Timeline answer as large as the service sends (`MAX_RUNS`, 4 096 runs) over the 6 hours before the trace's
+/// end, the most it answers per second: runs of 3 to 7 seconds of every state, workload, limiter, resource on and
+/// tag, a gap every 64 runs, an episode every 16 runs and an event every 32 runs.
+fn large_timeline() -> TimelineReply {
+    let end = machine::END_S;
+    let from = end - 6 * 3600;
+    let n = |x: &str| Name::cut(x).expect("name");
+    let (mut runs, mut episodes, mut events) = (Vec::new(), Vec::new(), Vec::new());
+    let mut at = from;
+    for i in 0..perfy_wire::timeline::MAX_RUNS {
+        let len = 3 + (i % 5) as i64;
+        if i % 64 == 63 {
+            at += 30;
+        }
+        let state = [
+            LabelState::Limited,
+            LabelState::Limited,
+            LabelState::Unconstrained,
+            LabelState::Idle,
+            LabelState::Capped,
+        ][i % 5];
+        let limiter = (state == LabelState::Limited).then(|| n(LIMITERS[i % LIMITERS.len()]));
+        let workload = (i % 7 != 6).then_some((i / 40 % 5 + 1) as u8);
+        runs.push(TimelineRun {
+            from: Timestamp::from_secs(at),
+            to: Timestamp::from_secs(at + len),
+            seconds: len as u32,
+            state,
+            limiter,
+            also_on: vec![n(LIMITERS[(i + 2) % LIMITERS.len()])],
+            workload,
+            confidence: Some(0.5 + (i % 50) as f32 / 100.0),
+            reason: (state != LabelState::Limited).then(|| n("DOMINANT_MAX")),
+            tags: match i % 3 {
+                0 => vec![n("thermal_limit")],
+                1 => vec![n("stutter")],
+                _ => Vec::new(),
+            },
+        });
+        if i % 16 == 0 {
+            episodes.push(EpisodeLine {
+                start: Timestamp::from_secs(at),
+                end: Timestamp::from_secs(at + 40),
+                resource: n(LIMITERS[i % LIMITERS.len()]),
+                sustained: true,
+                confidence: 0.8,
+                workload,
+                tags: Vec::new(),
+                top: Vec::new(),
+            });
+        }
+        if i % 32 == 0 {
+            events.push(EventLine {
+                at: Timestamp::from_secs(at),
+                kind: EventKind::Annotation,
+                text: Line::cut("mark"),
+            });
+        }
+        at += len;
+    }
+    TimelineReply {
+        from: Timestamp::from_secs(from),
+        to: Timestamp::from_secs(end),
+        per: TimelinePer::Second,
+        workload: None,
+        runs,
+        runs_left_out: 0,
+        episodes,
+        episodes_left_out: 0,
+        sessions: Vec::new(),
+        sessions_left_out: 0,
+        events,
+        notes: Vec::new(),
+    }
+}
+
+/// P-F21: the cost of a pass of Bottlenecks over an answer of 4 096 runs, as drawn per second, with "Details" on,
+/// and in strips of 5 minutes with "Details" on.
+#[test]
+fn slow_bench_pass_cost_bottlenecks_4096_runs() {
+    let mut b = bench_with(egui::vec2(SIZE[0], SIZE[1]), Some(large_timeline()));
+    b.h.state_mut().page = Page::Timeline;
+    time_page(&mut b, "Bottlenecks, 4096 runs, per second");
+    b.h.get_by_label("Details: off").click();
+    time_page(&mut b, "Bottlenecks, 4096 runs, per second, Details");
+    b.h.get_by_label("5 min").click();
+    time_page(&mut b, "Bottlenecks, 4096 runs, 5 min strips, Details");
+    let period = value_of(&b.h, "Visible period");
+    assert!(period.starts_with("Visible period (6"), "{period}");
 }
