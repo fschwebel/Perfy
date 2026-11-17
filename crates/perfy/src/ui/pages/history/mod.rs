@@ -715,8 +715,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             // second while the line went and "At cursor" read "-". A placed cursor goes once the pointer, moved or
             // pressed, is on a chart (SD10).
             // Item 298 (SD6): the pointer on the lanes moves the cursor, which every chart draws, without changing the
-            // held second; a click on a lane holds its second. A placed cursor goes once the pointer, moved or pressed,
-            // is on the lanes too.
+            // held second; a click on a lane selects its second on both pages (item 297): the readout holds it and
+            // Bottlenecks explains it. A placed cursor goes once the pointer, moved or pressed, is on the lanes too.
             if pointer.hovered {
                 app.history.cursor_held = pointer.cursor;
                 app.history.cursor_placed = false;
@@ -724,8 +724,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             if pointer.on_lanes {
                 app.history.cursor_placed = false;
             }
-            if hold.is_some() {
-                app.history.cursor_held = hold;
+            if let Some(at) = hold {
+                app.history.select_clicked_second(at);
             }
             let held = app.history.cursor_held.filter(|t| *t >= from && *t <= to);
             app.history.cursor_pinned = !pointer.hovered && (pointer.on_lanes || held.is_some());

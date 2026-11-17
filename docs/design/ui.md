@@ -458,8 +458,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   both pages (`HistoryState`), so that switching pages keeps them, whichever page changed them; Bottlenecks draws the
   same range bar without "Whole history" (`history::shared_bar`). ui.toml's `[history] range` stays the stored
   preset. The selected second (`HistoryState::selected_second`) is set only by a selection: a click or a key on
-  Bottlenecks' lanes, "What limited this?" on Measurements, "Show in Measurements" on Bottlenecks' Explain panel
-  (SD6, SD10). Bottlenecks selects and explains it, and Measurements places its cursor on it (held, see the cursor
+  Bottlenecks' lanes, a click on Measurements' lanes item (item 298), "What limited this?" on Measurements, "Show
+  in Measurements" on Bottlenecks' Explain panel (SD6, SD10). Bottlenecks selects and explains it once its lanes
+  hold it, and Measurements places its cursor on it (held, see the cursor
   readout below); the pointer on Measurements' charts moves the cursor only, and the second Bottlenecks explains
   stays (E2 of the item's review, BC-2969: before, the selected second was the latest second of Measurements'
   cursor, so that a pointer passed over a chart changed the second Bottlenecks explained once shown again, with an
@@ -672,10 +673,15 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     "The service left out N runs of the range: they are not drawn or counted." when the answer left some out.
   - Pointer (SD6): the pointer on a lane moves the page's one cursor, which the lanes, every chart (its line and its
     node, "cursor 13:41:07") and the status line show; when it leaves without a click, the cursor returns to the
-    second held. A click on a lane holds the second under it for "What limited this?"; a click on a workload session
-    in the Workload lane zooms the page to the session with a tenth of its length either side, not after the clock
-    (`context::session_zoom`); Enter or Space on the focused lanes holds the cursor's second. The charts and the heat
-    strip keep their clicks. The hover text gives the run under the pointer field by field, or the time not
+    second held. A click on a lane selects the second under it on both pages (item 297,
+    `HistoryState::select_clicked_second`): the readout holds it for "What limited this?" and Bottlenecks explains
+    it, as a second selected there, without placing the cursor, which follows the pointer on the lanes (E2 of the
+    review of item 297, BC-2969: before, the click held it for Measurements' readout only, and Bottlenecks kept
+    explaining the second selected before; test `ui_timeline`
+    `a_click_on_the_lanes_of_measurements_selects_the_second_for_bottlenecks_in_both_themes`). A click on a workload
+    session in the Workload lane zooms the page to the session with a tenth of its length either side, not after the
+    clock (`context::session_zoom`); Enter or Space on the focused lanes selects the cursor's second. The charts and
+    the heat strip keep their clicks. The hover text gives the run under the pointer field by field, or the time not
     recorded, and what a click does there. The lanes' hover goes through the page's one rule (`history::Pointer`,
     `Pointer::lanes`): while a cursor placed from Bottlenecks holds, a pointer at rest on the lanes moves nothing and
     gets no hover text, and a move or a press on them ends the placed cursor, as on a chart (SD10, BC-2968; see the

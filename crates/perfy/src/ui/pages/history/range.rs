@@ -422,6 +422,16 @@ impl HistoryState {
         self.cursor_placed = true;
     }
 
+    /// Selects `at` on both pages from a click on Measurements' lanes item (item 298, SD6): the second Bottlenecks
+    /// explains and the readout holds for "What limited this?", as [`HistoryState::select_second`] does, without
+    /// placing the cursor: the pointer is on the lanes, where the second was clicked, so that the cursor follows it
+    /// there and comes back to `at` when it leaves them. Before, the click held the second for the readout only, and
+    /// Bottlenecks kept the second selected before (E2 of the review of item 297, BC-2969).
+    pub(super) fn select_clicked_second(&mut self, at: Timestamp) {
+        self.selected = Some(at);
+        self.cursor_held = Some(at);
+    }
+
     /// Drops the selected second on both pages ("Now", item 297; Bottlenecks' cursor went with "Now" before).
     fn clear_second(&mut self) {
         self.selected = None;

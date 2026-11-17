@@ -3332,6 +3332,54 @@ fn a_pointer_moved_on_the_lanes_ends_a_placed_cursor_in_both_themes() {
     }
 }
 
+/// SD6, SD10 (items 297 and 298; E2 of the review of item 297): a click on a lane of Measurements' lanes item selects
+/// its second on both pages, as a click on Bottlenecks' lanes does: the readout holds it for "What limited this?" and
+/// Bottlenecks, shown next, explains it, in both themes. Before, the click held the second for Measurements' readout
+/// only, and Bottlenecks explained nothing new.
+#[test]
+fn a_click_on_the_lanes_of_measurements_selects_the_second_for_bottlenecks_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, asked) = Labelled::new(recent());
+        let mut h = source_harness(source, look);
+        tall(&mut h);
+        open(&mut h, "Measurements");
+        measurements_answered(&mut h);
+        let lanes = h.get_by_label(perfy::ui::pages::history::LANES_NODE).rect();
+        // The Limited by lane (no session zoom there), four fifths of the way along: within the runs of the reply,
+        // which Bottlenecks explains (a second its lanes do not hold is not explained).
+        click_at(
+            &mut h,
+            egui::pos2(
+                lanes.left() + lanes.width() * 0.8,
+                lanes.top() + perfy::ui::lanes::AXIS + perfy::ui::lanes::ROW * 1.5,
+            ),
+        );
+        h.event(egui::Event::PointerMoved(egui::pos2(2.0, 2.0)));
+        h.run_steps(3);
+        let held = value_of(&h, "Measurements cursor");
+        let before = asked.lock().expect("lock").explains.len();
+        open(&mut h, "Bottlenecks");
+        h.run();
+        let explains = asked.lock().expect("lock").explains.clone();
+        assert_eq!(
+            explains.len(),
+            before + 1,
+            "{look:?}: Bottlenecks explains the second clicked on Measurements"
+        );
+        let at = explains.last().copied().expect("an Explain request");
+        assert_eq!(
+            held,
+            format!("Cursor: {}", profile(look).time(at)),
+            "{look:?}"
+        );
+        assert_eq!(
+            value_of(&h, "Explain heading"),
+            profile(look).time(at),
+            "{look:?}"
+        );
+    }
+}
+
 /// Item 297 (DEC-214): Measurements and Bottlenecks share one range, "Follow live", "Back" and selected second:
 /// switching pages keeps them, whichever page changed them, in both themes.
 #[test]

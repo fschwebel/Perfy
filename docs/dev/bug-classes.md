@@ -12395,8 +12395,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   Timeline range of both pages (`timeline_range`) and the range shown (`current`); the range "All" is narrowed to
   replaces it (`HistoryState::keep`); turning "Follow live" off stops the range at the clock for both pages. Only a
   range that follows live data is taken by each page at its own cadence. The selected second is a value of its own
-  (`HistoryState::selected_second`), set by a selection only (`select_second`); Measurements' cursor, which the
-  pointer moves, stays Measurements' own.
+  (`HistoryState::selected_second`), set by a selection only (`select_second`; a click on Measurements' lanes item,
+  `select_clicked_second`); Measurements' cursor, which the pointer moves, stays Measurements' own.
 - **Regression test**: `perfy` `ui_timeline`
   `a_range_that_does_not_follow_ends_at_one_second_on_both_pages_in_both_themes` (failed before the fix:
   "2026-10-04 10:33:16" against "2026-10-04 11:27:22"),
@@ -12404,7 +12404,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   panel named 10:23:20, the second pointed at, instead of the selected 10:24:22),
   `ui::pages::history::range::tests::a_range_that_does_not_follow_is_taken_once_for_both_pages`,
   `ui::pages::history::tests::a_query_of_the_same_range_keeps_the_range_shown` (failed: the year "All" first looks
-  over instead of the range it was narrowed to).
+  over instead of the range it was narrowed to),
+  `a_click_on_the_lanes_of_measurements_selects_the_second_for_bottlenecks_in_both_themes` (failed before its fix:
+  no Explain request for the second clicked).
 - **Instances**:
   - 2026-11-17 (E1, E5 of the review of item 297): fixed: the charts' query of a preset that does not follow,
     Bottlenecks' range, the limiter shares' range, the range shown and its steps, Bottlenecks' 31-day note, "All"
@@ -12418,6 +12420,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     sets are Measurements' own cursor and readout (`cursor_x`, `cursor_held`), the lanes' and the heat strip's hover
     texts, the legend row's emphasis; the range, "Follow live", "Back" and the custom fields change by clicks and keys
     only, and the overview's brush by a press and a drag.
+  - 2026-11-17 (join of items 297 and 298, E2 of the review of item 297): fixed: a click on a lane of Measurements'
+    lanes item (item 298, SD6), and Enter or Space on it, held the second for Measurements' readout only
+    (`cursor_held`), so that Bottlenecks kept explaining the second selected before; the click now selects it on
+    both pages (`HistoryState::select_clicked_second`, which does not place the cursor: the pointer is on the
+    lanes). Checked, not affected: the lanes' hover (Measurements' own cursor) and their click on a workload
+    session (a zoom of the shared range).
 
 ### BC-2973 A test harness's layout taken for the window's
 

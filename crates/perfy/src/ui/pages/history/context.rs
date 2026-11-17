@@ -18,9 +18,9 @@
 //!   100 % (BC-135); the workloads are named in the Workload lane's runs. The charts keep their positional colours.
 //! - Pointer (SD6): hovering a lane moves the page's one cursor, drawn through the lanes and every chart, through the
 //!   page's rule (`history::Pointer`): while a cursor placed from Bottlenecks holds, a pointer at rest on the lanes is
-//!   no hover and gets no tooltip (SD10, BC-2968); a click on a lane holds its second for "What limited this?"; a click
-//!   on a workload session zooms to the session with a margin of 10 % either side (UIR-46); the charts and the heat
-//!   strip keep their clicks.
+//!   no hover and gets no tooltip (SD10, BC-2968); a click on a lane selects its second on both pages (item 297): held
+//!   for "What limited this?" and explained by Bottlenecks; a click on a workload session zooms to the session with a
+//!   margin of 10 % either side (UIR-46); the charts and the heat strip keep their clicks.
 //! - Range (SD9): past 31 days the lanes cover the last 31 days (the service's limit) and the earlier part is hatched,
 //!   with a note; while following live data, the end not yet answered is drawn as pending.
 //! - Faults: the body is drawn inside a fault boundary of its own (`App::draw_part`, `guard::Part::HistoryLanes`): a
@@ -603,7 +603,8 @@ pub(super) struct PageView {
 pub(super) struct Output {
     /// The time under the pointer on a lane: the page's cursor (SD6).
     pub hover: Option<Timestamp>,
-    /// A second a click held for "What limited this?" (SD6).
+    /// A second a click selects on both pages (SD6, item 297): held for "What limited this?" and explained by
+    /// Bottlenecks (`HistoryState::select_clicked_second`).
     pub hold: Option<Timestamp>,
     /// A zoom to a session (UIR-46).
     pub view: Option<ViewChange>,
