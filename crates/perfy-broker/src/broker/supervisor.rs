@@ -38,7 +38,11 @@
 //!    re-initialise and the comparison is repeated at its next `Running`. The data gap is the settle time plus the
 //!    re-initialisation, about 2-3 s. A resume that no running helper takes (one during a backoff or a gate's
 //!    wait), and one whose settle phase the run did not finish, make the next start settle first (item 292 security
-//!    review F1).
+//!    review F1), and so does a wait between runs that ends later than due by more than the heartbeat (a sleep of the
+//!    PC, which `Instant` counts), before the `Resume` event comes (integration follow-up review SR-02). Not detected
+//!    (residuals, BC-2906): a sleep during the helper's `Init`, whose `Resume` comes before the first `Running` and is
+//!    dropped, and a sleep longer than the settle cap during a settle phase, which may then end at the wake, before
+//!    the `Resume` event.
 //! 6. A helper that ended is restarted with exponential backoff ([`Timings::backoff`]); after
 //!    [`Timings::crash_loop_after`] failures in a row the status is `Unavailable{CrashLoop}` (still retried, every
 //!    [`Timings::crash_loop_retry`], #150; a system resume shortens that wait to [`Timings::backoff_max`]). A run
@@ -80,8 +84,9 @@
 //!    driver not running) and a backoff wait are kept: they run no vendor code, and the failure count survives an
 //!    idle period. No byte from a client is read for this: only the count of authenticated connections.
 //!
-//! The machine facts (settings, pre-flight, snapshots, the disabled state, the event log) come through
-//! [`Machine`], so tests run the real loop and real helper processes against a scripted machine.
+//! The machine facts (settings, pre-flight, snapshots, the disabled state, the event log, the clock of the waits
+//! between runs) come through [`Machine`], so tests run the real loop and real helper processes against a scripted
+//! machine.
 //!
 //! The same loop supervises the PawnIO helper (M9.6): [`Machine::source`] names the helper's source, whose records
 //! alone are accepted (Ryzen Master samples from `rmsdk`, board samples from `pawnio`), and whose name, vendor and
@@ -183,6 +188,12 @@ pub trait Machine: Send {
     /// The helper's source (`rmsdk` unless the machine says otherwise).
     fn source(&self) -> Source {
         Source::Rmsdk
+    }
+    /// The clock of the supervisor's waits between runs (`Run::idle_resumable`, `Run::wait_for_listener`):
+    /// `Instant::now()`, which counts a sleep of the PC; tests move it forward to stand for one (integration follow-up
+    /// review SR-02).
+    fn now(&self) -> Instant {
+        Instant::now()
     }
 }
 
@@ -865,12 +876,15 @@ impl Run {
 
     /// As [`Self::idle`]; with `after_resume`, a system resume also shortens what is left of the wait to at most
     /// that (#150 review L1: a crash loop's 10-minute wait, so that a driver repaired by a restart or an update is
-    /// tried again soon after the wake, not at once: the services settle first, BC-2906).
+    /// tried again soon after the wake, not at once: the services settle first, BC-2906). A wait that ends a heartbeat
+    /// late spanned a sleep of the PC ([`Self::woke`]).
     fn idle_resumable(&mut self, d: Duration, after_resume: Option<Duration>) -> bool {
-        let mut deadline = Instant::now() + d;
+        let mut deadline = self.machine.now() + d;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let now = self.machine.now();
+            let left = deadline.saturating_duration_since(now);
             if left.is_zero() {
+                self.woke(deadline, now, AFTER_RESUME);
                 return false;
             }
             match self.events.recv_timeout(left) {
@@ -878,13 +892,29 @@ impl Run {
                 Ok(Event::Control(Control::Resume)) => {
                     self.settle.get_or_insert(AFTER_RESUME);
                     if let Some(shorter) = after_resume {
-                        deadline = deadline.min(Instant::now() + shorter);
+                        deadline = deadline.min(self.machine.now() + shorter);
                     }
                 }
                 Ok(_) => {}
-                Err(RecvTimeoutError::Timeout) => return false,
+                Err(RecvTimeoutError::Timeout) => {
+                    let now = self.machine.now();
+                    self.woke(deadline, now, AFTER_RESUME);
+                    return false;
+                }
                 Err(RecvTimeoutError::Disconnected) => return true,
             }
+        }
+    }
+
+    /// Integration follow-up review SR-02 (BC-2906): a wait due to end at `due` that ended at `now`, later by more than
+    /// the heartbeat, spanned a sleep of the PC (`Instant` counts it), so the next start settles first (`after`), as
+    /// after a resume. The `Resume` event may come only after such a wait: the start would then have taken its
+    /// snapshot right before the spawn, while devices re-enumerate after the wake, and the event, reaching the start
+    /// window before the first `Running`, would be dropped. Nothing holds the supervisor inside these waits, so such a
+    /// late end is a sleep (or a thread kept off the processors as long, which costs a settle phase only).
+    fn woke(&mut self, due: Instant, now: Instant, after: &'static str) {
+        if now.saturating_duration_since(due) > self.timings.heartbeat {
+            self.settle.get_or_insert(after);
         }
     }
 
@@ -897,7 +927,8 @@ impl Run {
     /// RS-3: no subscriber listened for [`Timings::idle_after`] and no helper runs. Publishes the idle status, then
     /// waits until a subscriber is seen (the hub looked at every [`Timings::listener_check`]). A resume meanwhile
     /// makes the next start settle first (DEC-91: the devices may still re-enumerate when a collector connects
-    /// soon after the wake). Returns `true` on a stop.
+    /// soon after the wake), and so does a look a heartbeat later than due ([`Self::woke`]: a sleep of the PC, whose
+    /// `Resume` event may come after the collector). Returns `true` on a stop.
     fn wait_for_listener(&mut self) -> bool {
         // A subscriber that came while the helper was being stopped: no idle status, the gates and the start.
         if self.wanted() {
@@ -909,6 +940,7 @@ impl Run {
             0,
             &idle_detail(self.timings.idle_after),
         );
+        let mut due = self.machine.now() + self.timings.listener_check;
         loop {
             match self.events.recv_timeout(self.timings.listener_check) {
                 Ok(Event::Control(Control::Stop)) | Err(RecvTimeoutError::Disconnected) => {
@@ -920,6 +952,9 @@ impl Run {
                 // A stale helper's message: no helper runs.
                 Ok(Event::Helper(..)) | Err(RecvTimeoutError::Timeout) => {}
             }
+            let now = self.machine.now();
+            self.woke(due, now, AFTER_IDLE_RESUME);
+            due = now + self.timings.listener_check;
             if self.wanted() {
                 return false;
             }

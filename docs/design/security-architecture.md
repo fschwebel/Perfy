@@ -376,8 +376,12 @@ before the spawn: the broker has then been up for at least the first settle phas
 initialisation only, and a settle phase there would lengthen every restart without a device cause. The exception is
 a start after a resume that no running helper took (one during a backoff or a gate's wait) or whose settle phase the
 run did not finish (the helper ended meanwhile): it settles first, worded "after a resume" (item 292 security review
-F1). The Ryzen Master series starts about one interval (1 s) later when nothing changes, up to 30 s later while
-drivers keep changing. A sleep of the PC is not silence: a step of the supervisor's loop longer than the heartbeat
+F1). So does a start after a wait between runs that ended later than due by more than the heartbeat (a sleep of the
+PC, which `Instant` counts), whose `Resume` event may come only after it (integration follow-up review SR-02). Not
+detected: a sleep during the helper's `Init`, whose `Resume` comes before the first `Running` and is dropped, and a
+sleep longer than the settle cap during a settle phase, which may then end at the wake (residuals, TM-20). The Ryzen
+Master series starts about one interval (1 s) later when nothing changes, up to 30 s later while drivers keep
+changing. A sleep of the PC is not silence: a step of the supervisor's loop longer than the heartbeat
 (a sleep, which `Instant` counts, or a supervisor held that long) moves the helper's deadline forward by that step,
 so the helper is not killed as `Hung` at the wake (item 292 security review F2).
 

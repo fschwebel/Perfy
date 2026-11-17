@@ -40,6 +40,10 @@ struct Script {
     failing_writes: u32,
     /// The writes of the disabled state tried.
     writes: u32,
+    /// How far the clock of the waits between runs is ahead of `Instant` (a sleep of the PC, integration follow-up
+    /// review SR-02), and how often that clock was read.
+    skew: Duration,
+    clock_reads: u32,
 }
 
 #[derive(Clone, Default)]
@@ -105,6 +109,20 @@ impl Machine for Machined {
     }
     fn info_event(&mut self, text: &str) {
         self.shared.lock().infos.push(text.to_owned());
+    }
+    fn now(&self) -> Instant {
+        let mut s = self.shared.lock();
+        s.clock_reads += 1;
+        Instant::now() + s.skew
+    }
+}
+
+/// Waits up to 30 s for `f`.
+fn wait_until(what: &str, f: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !f() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -2460,6 +2478,64 @@ fn a_run_that_ends_while_the_services_settle_makes_the_next_start_settle() {
     assert_eq!(
         starts, 2,
         "the settle phase of the second start, not the run's"
+    );
+}
+
+/// Integration follow-up review SR-02 (BC-2906): a wait between runs that ends later than due by more than the
+/// heartbeat spanned a sleep of the PC, which `Instant` counts, so the next start settles first, before the `Resume`
+/// event comes. Here the clock of the waits moves 5 s forward during a backoff wait of 2 s, as a sleep moves it, and no
+/// resume is sent. Before, the wait ended at the wake without a trace, the next start took its snapshot right before
+/// the spawn, and a `Resume` that came then reached its start window, where it is dropped.
+#[test]
+fn a_backoff_wait_that_ends_a_heartbeat_late_makes_the_next_start_settle() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        backoff_base: Duration::from_secs(2),
+        backoff_max: Duration::from_secs(2),
+        crash_loop_after: 100,
+        ..FAST
+    };
+    let (s, hub) = start_with("crash", &machine, timings);
+    wait_for(&hub, "the first crash", |st| {
+        st.detail == "the helper exited with code 0x9"
+    });
+    // The backoff wait has read its clock for its deadline (no earlier part of the loop reads it): the PC sleeps.
+    wait_until("the backoff wait", || machine.lock().clock_reads > 0);
+    machine.lock().skew = Duration::from_secs(5);
+    let starts = wait_for_a_settle_after_a_resume(&machine);
+    s.stop();
+    assert_eq!(starts, 2, "the settle phase of the second start");
+}
+
+/// Integration follow-up review SR-02 (RS-3, BC-2906): while idle, a look at the hub later than due by more than the
+/// heartbeat spanned a sleep of the PC, so the start for a subscriber that comes at the wake settles first, before the
+/// `Resume` event comes. Here the clock of the waits moves 5 s forward while idle, and no resume is sent.
+#[test]
+fn a_sleep_while_idle_makes_the_next_start_settle() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start_with("ok", &machine, IDLE_FAST);
+    wait_for(&hub, "idle", idle);
+    wait_until("the idle wait", || machine.lock().clock_reads > 0);
+    let reads = {
+        let mut m = machine.lock();
+        m.skew = Duration::from_secs(5);
+        m.clock_reads
+    };
+    // The first look after the sleep has been judged once the next one reads the clock.
+    wait_until("two looks after the sleep", || {
+        machine.lock().clock_reads >= reads + 2
+    });
+    let (_, _rx) = hub.subscribe();
+    wait_for(&hub, "running again", is(State::Running, None));
+    s.stop();
+    let m = machine.lock();
+    assert!(
+        m.infos
+            .iter()
+            .any(|i| i.starts_with("rmsdk: the services settled ")
+                && i.contains(" after a resume while idle (")),
+        "{:?}",
+        m.infos
     );
 }
 

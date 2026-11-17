@@ -10475,7 +10475,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `a_moved_image_or_account_or_a_related_service_still_disables`,
   `a_new_driver_disables_and_a_new_unrelated_win32_service_does_not`; `supervisor_tests`
   `a_resume_during_a_backoff_wait_makes_the_next_start_settle`,
-  `a_run_that_ends_while_the_services_settle_makes_the_next_start_settle`.
+  `a_run_that_ends_while_the_services_settle_makes_the_next_start_settle`,
+  `a_backoff_wait_that_ends_a_heartbeat_late_makes_the_next_start_settle`,
+  `a_sleep_while_idle_makes_the_next_start_settle`.
 - **Instances**:
   - 2026-11-05: `broker::effects::compare` (fixed, DEC-176). Earlier partial fixes: BC-2512, BC-2731.
   - 2026-11-17 (item 292 security review F1): the supervisor's start after a resume that no running helper took (a
@@ -10484,6 +10486,17 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     re-enumerate after the wake (DEC-91). Fixed: such a resume makes the next start settle first. Searched: every
     wait of the supervisor that receives a `Resume` (`idle_resumable`, `wait_for_listener`, `settle_before_start`,
     `supervise`); the others already settle again or start the phase again.
+  - 2026-11-17 (integration follow-up review SR-02): a `Resume` that came before the helper's first `Running` was
+    dropped, on the premise that the initialisation follows the resume. It did not after a backoff, recheck or idle
+    wait that ended between the wake and the `Resume` event (the wait's timeout expired during the sleep): the start
+    took its snapshot right before the spawn, and its side-effect check compared it with a snapshot taken while the
+    devices re-enumerate. Fixed: a wait between runs that ends later than due by more than the heartbeat (`Instant`
+    counts the sleep; `Run::woke`) makes the next start settle first (`idle_resumable`, `wait_for_listener`).
+    Searched: the supervisor's other waits. Residuals, not detected (TM-20): a sleep during the helper's `Init` (the
+    start window: its reference is from before the sleep, its `Resume` is dropped), and a sleep longer than the
+    settle cap during a settle phase (`settle_before_start`, a run's phase after a resume), which may end at the wake
+    with a reference taken then, before the `Resume` event restarts it. `hold_not_supported` waits for a `Resume`, and
+    a run's heartbeat deadline is item 292 security review F2's (BC-2680).
 
 ### BC-2907 A diagnostic run in another configuration than the code it diagnoses
 
