@@ -1768,8 +1768,10 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   (`perfy_wire::ui::ADVICE_PREPARING`, a busy refusal) and starts an evaluation before the first result, and for
   the first request after a pause (no client present) that finds the result out of date and either more than 10
   minutes old or behind a configuration change, until that evaluation ended: a reader thus still gets a result
-  that is at most 10 minutes old or whose inputs did not change, and that holds every configuration change. When
-  the evaluations so far failed, the refusal carries their error and the minutes until the retry.
+  that is at most 10 minutes old or whose inputs did not change, and that holds every configuration change.
+  Exception: while the back-off of a failed evaluation holds the next one (up to 60 minutes), such a request is
+  answered from the kept result, which is older than that rule allows, instead of being refused until the retry.
+  When the evaluations so far failed, the refusal carries their error and the minutes until the retry.
   `Advice` with a time is evaluated by the same worker
   (ADVICE-PARTS; on the query pool it timed out on a large store): each time goes in a slot of its own (TIMED-SLOT, at
   most 4; with all four waiting, running or holding an answer not yet read, a request for a fifth time is refused

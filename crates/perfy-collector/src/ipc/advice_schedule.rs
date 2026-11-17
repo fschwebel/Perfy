@@ -175,7 +175,10 @@ impl Kept {
         let old = self
             .fresh_at
             .is_none_or(|t| now.saturating_duration_since(t) >= pace.telemetry_gap);
-        if !attended && (configuration || old) {
+        // While the back-off of a failed evaluation holds the next one (up to `Schedule::every`), the reader gets
+        // the kept result instead of waiting that long for an evaluation that may fail again.
+        let held = self.failures > 0 && self.floor(pace.min_gap, pace).is_some_and(|at| at > now);
+        if !attended && (configuration || old) && !held {
             self.catching_up = true;
         }
         let moved = if self.running {
@@ -580,6 +583,31 @@ mod tests {
         sim.advance_to(7 * MIN + 5 * S);
         assert_eq!(sim.request(), Asked::Kept);
         assert_eq!(sim.runs.get(1), Some(&(7 * MIN, "settings change")));
+    }
+
+    /// A client that comes back while the back-off of failed evaluations holds the next one gets the kept result
+    /// (it was told "being prepared" until the retry, up to an hour later); once the back-off is over, the first
+    /// request waits for its evaluation as after any pause.
+    #[test]
+    fn a_request_during_a_back_off_after_a_pause_gets_the_kept_result() {
+        let mut sim = Sim::new();
+        sim.takes = Duration::ZERO;
+        sim.client(Duration::ZERO, 10 * MIN);
+        sim.fails = true;
+        sim.advance_to(30 * MIN);
+        sim.change(Change::Configuration);
+        // Seven failures up to minute 93; the next retry is an hour later.
+        sim.client(30 * MIN, 2 * HOUR);
+        sim.advance_to(130 * MIN);
+        let during = sim.request();
+        sim.advance_to(200 * MIN);
+        let after = sim.request();
+        assert_eq!(
+            (during, after),
+            (Asked::Kept, Asked::Preparing),
+            "{:?}",
+            sim.runs
+        );
     }
 
     /// Episodes that end every 30 s while a client asks are evaluated every 10 minutes, as often as before item 254
