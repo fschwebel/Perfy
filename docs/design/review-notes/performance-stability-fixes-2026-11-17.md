@@ -2,7 +2,8 @@
 
 What was changed after the [audit of 2026-11-15](performance-stability-audit-0.2.4-2026-11-15.md) (items 254 to
 265 of [PROGRESS.md](../../dev/PROGRESS.md)), what was measured, what a security review of the changes found, and
-what stays open. 34 commits between 2026-11-15 and 2026-11-17; 8 of them fix findings of the security review.
+what stays open. 50 commits between 2026-11-15 and 2026-11-17 in two series; 10 of them fix findings of
+the two security reviews. Sections 2 to 4 describe the first series (34 commits), section 7 the second.
 
 Status: on main; `cargo xtask check --full` passes (6 458 tests). Not yet in a release package and not yet run as
 the installed service. Open parts: section 5.
@@ -109,13 +110,13 @@ rows, which holds while snapshots are never deleted; a retention of snapshots mu
 | Item | Part | Reason |
 |---|---|---|
 | 254 | Recommendation 3 (stress-tool hours kept across runs, label series by column) | Its gain shrank with recommendation 1; needs a cache that the daily job and retention invalidate |
-| 255 | Pipe polls of the connection threads (50 ms) and of the broker client (200 ms); the broker's accept loop; recommendations 5 (agent) and 6 (broker and helpers) | Need a pipe read that ends on a wake-up event; the broker is privileged code and needs a staged run |
+| 255 | Recommendation 6 (the broker's accept loop and its helpers); the console host's stop flag; the agent's cooler drain | The broker is privileged code and needs a staged run; the rest is small (section 7 did the connection threads and the agent) |
 | 256 | No pass while the window is fully covered; Now's tiles and the power estimate kept until the next data second | Needs a visibility probe; not started |
 | 257 | Super I/O reads (Q2) | Option A needs a staged hardware run; option B a decision |
 | 258 | Recommendations 13 and 14, the Catalog part of 16 | Not started |
-| 259 | The rest of 19 (own-process row, kept PDH buffer, borrowed names); 20 (agent sources) | Not started |
+| 259 | The rest of 19 (kept PDH buffer, borrowed names); 20 (agent sources) | Not started |
 | 260 | Recommendations 22 (relabel decode), 23 (per-answer page caches, started and parked), 24 (thin LTO), 25 (the window's memory limit, Q3) | Not started; 24 and 25 are decisions |
-| 261 | The agent's side (ADLX, ADL, NVML), vendor sessions at suspend, the crash budget of the agent worker; three D3DKMT enumerations outside the settle gate; a GPU whose read fails at a device change stays out until the next change | Not started |
+| 261 | The agent's side (ADLX, ADL, NVML), vendor sessions at suspend, the crash budget of the agent worker | Not started (section 7 did the collector's remaining enumerations) |
 | 262 | Broker: board and chassis check, helpers at suspend, stop before kill, no restart loop | Privileged code: hardware-safety review and a staged run; the default stays (DEC-216) |
 | 263 | Display-off and standby hold | Needs a Modern Standby laptop |
 | 264 | Bounded start failures (action 30), the free-space floor, delayed start (a visible change), one deadline for the stop (action 34); the 60 s retry of a failed daily job has no back-off | Not started |
@@ -134,3 +135,36 @@ rows, which holds while snapshots are never deleted; a retention of snapshots mu
 - On a full or failing data volume the log names the reason and the dropped frames, memory stays bounded, and
   recording resumes without a restart.
 - The console host reacts to Ctrl+C within 250 ms.
+
+## 7. Second series, 2026-11-17
+
+16 commits after the first report: the waits of the agent and of the connection threads (recommendation 5 and the
+rest of 4), the collector's remaining D3DKMT enumerations behind the settle gate, and the fixes of a second
+security review. `cargo xtask check --full` passes on the series.
+
+| Item | Change | Commits | Measured or verified |
+|---|---|---|---|
+| 255, rec. 5 | Each agent source sleeps until its next due time; the worker, the supervisor and the link's retry wait end on a stop event; the supervisor waits on its worker's process handle | 55ef521c, d604a79d, 32ec412c, 2dcdbcd7 | A source due every 300 ms: 5 wake-ups in 1.5 s against 15; a stop ends a source that waits for an hour at once. The audit calculated -1.2 to -1.3 ms/s of the agent's 3.0; not measured live |
+| 255, rec. 4 | The connection threads of the collector (window and agent pipes), the broker client's connected read and the agent's link wait for a frame, a wake-up from whoever has something to push, or the stop; the window's single-instance stand-in waits without a time-out | 679e6a67, 1bf52313, b1e3e9f7, 78658f87, c7d5aca7, b603ab89 | Loop turns of an idle connection over 1.5 s: 0 against about 30 (window pipe), 7 (broker client) and 15 (agent link); pushed frames arrive in order; the audit calculated 0.20 to 0.03 ms/s per connection |
+| 259, rec. 19 | The self-cost takes its thread count from the process provider's snapshot row of the same tick | a6eb1a2c | 0.011 to 0.012 ms per reading against 0.075 to 0.084 (-0.07 ms/s; the audit estimated 0.15 to 0.2) |
+| 261 | Every D3DKMT enumeration of the collector goes through the settle gate: the GPU providers at construction, the inventory's GPU part, the reference of the agent's GPU cross-check, the check of an agent's GPU declaration; a GPU whose read fails at a device change is retried | 2055087d, 1ae192bd, 91f821a1 | Tests with scripted sources; each new test of a fault fails on the code before |
+
+Security review of the second series (one independent reviewer, the 12 commits up to b603ab89, read without
+building): no high finding and no defect in the new `unsafe` waits of `perfy-win`, in the wake-up and stop paths or
+in what a pipe client can cause; no change of the wire format, a DACL, logging, dependencies or hardware access.
+
+| # | Severity | Finding | Fix |
+|---|---|---|---|
+| 9 | Medium | An inventory snapshot taken during a settle time was stored without its GPU facts; the store records that as every GPU fact removed (markers in Timeline, Sessions & events and Compare), and on a PC whose GPU read is slow every time the facts stayed missing | 5720eb12 |
+| 10 | Low | The retry of that snapshot had no bound: a whole snapshot every 12 to 62 s while the GPU part could not be read | 5720eb12 |
+| 11 | Medium, found while integrating | The cross-check of the agent's GPU values ended an exclusion whenever its D3DKMT reference was missing, which since 1ae192bd includes every settle time (BC-2983) | 72f01142 |
+
+Not reviewed by the independent reviewer: 5720eb12, 1ae192bd, 91f821a1 and 72f01142, which came after its
+range. 91f821a1 and 72f01142 change two controls of the agent pipe (SG3A, SG3a-03): the declaration check
+accepts a GPU of the last successful enumeration while enumerations fail and never one that no enumeration listed;
+the cross-check keeps its verdict for 120 ticks without a reference. Both are to be confirmed at the next security
+gate before a release.
+
+What a person using Perfy notices from the second series: nothing in normal use. After a display driver reset or a
+busy driver at logon, the GPU values from the agent and the GPU part of the inventory come back by themselves
+within 10 to 60 s, without false "GPU removed" markers.

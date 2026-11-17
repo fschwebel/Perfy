@@ -1709,6 +1709,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     two hours of a lasting error); an error other than disk full is now retried after 5 s doubling to 60 s
     (`COMMIT_RETRY_MAX_US`), disk full every stage interval (at most 260 attempts in the same two hours).
     Regression tests: `perfy-store` `writer_fail_tests`. Open: a failed daily job is retried every 60 s.
+  - 2026-11-17 (item 261): the inventory thread took a whole snapshot again after every settle time while
+    its GPU part could not be read; 3 retries within 5 minutes, then the next scheduled snapshot.
+    Regression test: `perfy-collect` `the_retries_stop_after_the_bound_and_the_hourly_period_resumes`.
 
 ### BC-96 Staleness check over files the artefact is not built from
 
@@ -5455,6 +5458,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     list for good after a D3DKMT enumeration that failed; it learns only from an enumeration that
     succeeded. The PDH GPU provider dropped a device change whose enumeration failed and retries it now.
     Regression test: `perfy-collect` `an_unknown_luid_is_not_ignored_after_an_enumeration_that_failed`.
+  - 2026-11-17 (item 261): a GPU whose read failed at a device change was left out until the next change, and
+    a failed enumeration at construction left the GPU providers unavailable until a restart; the inventory
+    stored a GPU part it could not read as the GPU facts removed; the agent cross-check's D3DKMT reference
+    kept an empty adapter list after one failed enumeration; the hub cached a failed enumeration as "no
+    GPU known" and refused an agent's GPUs for the whole connection. All fixed; each keeps only what an
+    enumeration that succeeded gave. Regression tests: `perfy-collect` `gpu_temperature_tests` and
+    `inventory_tests` (`a_snapshot_during_a_settle_time_carries_the_last_gpu_facts`), `perfy-collector`
+    `a_failed_first_enumeration_is_asked_again_and_then_gives_the_reference`,
+    `a_failed_enumeration_never_makes_a_declared_gpu_unknown_and_it_is_judged_again`. Open candidate:
+    `CoreEntities::of_this_machine` (`broker_client.rs`) after one failed CPU topology read.
 
 ### BC-790 A per-caller limit kept in per-connection state, refilled by reconnecting
 
@@ -11941,10 +11954,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     (fixed, item 255).
   - 2026-11-17: the accept thread of `perfy-ipc` (fixed, item 255; test
     `os_a_stop_ends_an_accept_thread_that_waits_for_a_client`).
-  - open (item 255): the pipe polls of the collector's connection threads (50 ms) and of the broker client's
-    connected read (200 ms), which need a pipe read that also ends on a wake-up event; the accept loop of
-    `perfy-broker` (50 ms); the console host's stop flag (250 ms); the agent's sources and both
-    agent processes (100 ms); the broker's helpers (100 ms).
+  - 2026-11-17: the agent's source threads, the worker's and the supervisor's windows, the link's retry wait,
+    the supervisor's wait for its worker; the connection threads of the collector (window and agent pipes),
+    the broker client's connected read, the agent's link, the window's single-instance stand-in (fixed,
+    item 255; tests of the loop turns of an idle connection and of the wake-ups of a source).
+  - open (item 255): the accept loop of `perfy-broker` (50 ms) and the broker's helpers (100 ms); the
+    console host's stop flag (250 ms); the agent's cooler drain (100 ms while a Kraken is open).
   - left as they are, since they exist only while something runs: the 50 ms slices of a running Advice
     evaluation, `read_turns::take_relabel`, the 2 to 10 ms polls of the stop paths.
 
@@ -12051,3 +12066,20 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-17: `DiskHealth::sample` and `on_event` (fixed). Open: the enumeration and the seek-penalty query of
     an arriving ATA disk are not timed.
+
+### BC-2983 A check that a missing input switches off
+
+- **Class**: a check compares a value with a reference and treats "no reference now" as "nothing to compare", so
+  whatever makes the reference unavailable for a while also ends the check's verdict.
+- **Seen in**: 2026-11-17, item 261: the cross-check of the agent's GPU values (SG3a-03) dropped its count and its
+  exclusion at the first tick without a D3DKMT reference; once the reference was read through the settle gate,
+  every settle time ended an exclusion.
+- **Search**: the judgements of `perfy-collector` that depend on a gated or failing read (the cross-check, the
+  declaration check of `agent_hub`).
+- **Prevention**: a verdict reached with the input is kept for a bounded time without it; only a subject that
+  never had the input is treated as not checkable.
+- **Regression test**: `perfy-collector`
+  `agent_gpu::tests::an_excluded_gpu_stays_excluded_while_its_reference_cannot_be_read`,
+  `ticks_without_a_reference_do_not_reset_the_disagreement_count`.
+- **Instances**:
+  - 2026-11-17: `GpuProvider::judge` (fixed).
