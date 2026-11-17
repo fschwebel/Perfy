@@ -550,6 +550,63 @@ fn the_lanes_keep_their_shape_when_the_shares_change_in_both_themes() {
     }
 }
 
+/// F6 of the review of item 298, BC-766: the lanes item keeps its height as limiters enter or leave the range: the
+/// legend keeps a row for each of the six shares it can list, so a range of two shares and one of six put the lanes
+/// and the first chart under the item at the same place, with the legend beside the lanes and under them. Before,
+/// each share was one row more and moved every chart below, which a range that follows live data can do at each
+/// refresh. In both themes.
+#[test]
+fn the_lanes_item_keeps_its_height_whatever_the_number_of_shares_in_both_themes() {
+    use LabelState::Limited;
+    let limited = |runs: &[(i64, &str)]| {
+        let mut to = 0;
+        let mut out: Vec<TimelineRun> = runs
+            .iter()
+            .rev()
+            .map(|(len, code)| {
+                let run = run(to + len, to, Limited, Some(code), None);
+                to += len;
+                run
+            })
+            .collect();
+        out.reverse();
+        reply_of(out, Vec::new())
+    };
+    let two = limited(&[(50, "CPU_ALL"), (50, "GPU")]);
+    let six = limited(&[
+        (20, "CPU_ALL"),
+        (20, "CPU_1T"),
+        (20, "MEM"),
+        (20, "COMMIT"),
+        (20, "DISK"),
+        (20, "GPU"),
+    ]);
+    for look in [DARK, LIGHT] {
+        for width in [2400.0, 1280.0] {
+            let place = |reply: &TimelineReply| {
+                let mut h = page(reply.clone(), look);
+                h.set_size(egui::vec2(width, 8000.0));
+                h.run();
+                h.run();
+                (shares(&h).len(), plot(&h), history_plot_frames(&h)[0])
+            };
+            let ((two_rows, two_lanes, two_chart), (six_rows, six_lanes, six_chart)) =
+                (place(&two), place(&six));
+            assert_eq!((two_rows, six_rows), (2, 6), "{width}");
+            assert!(
+                (two_lanes.top() - six_lanes.top()).abs() < 0.5,
+                "{width}: {two_lanes:?} {six_lanes:?}"
+            );
+            assert!(
+                (two_chart.top() - six_chart.top()).abs() < 0.5,
+                "{width}: the first chart at {} with two shares, {} with six",
+                two_chart.top(),
+                six_chart.top()
+            );
+        }
+    }
+}
+
 /// SD8, BC-135: past six shares, the five largest and "Other (3)" for the rest, still adding up to 100. In both
 /// themes.
 #[test]

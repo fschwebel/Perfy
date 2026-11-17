@@ -662,9 +662,12 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     fixed width (node "Measurements Bottlenecks lanes share: Memory"). Every share is listed while there are at most
     six, else the five largest and "Other (n)"; the percentages add up to 100, the largest remainders taking the
     points the rounding down left (BC-135, `context::percents`); each run counts for its part inside the range shown,
-    idle seconds are left out, and a last row "Idle (not counted)" shows their swatch. Without a counted second:
-    "Limited by: no limited or unconstrained second in the range shown". "The service left out N runs of the range:
-    they are not drawn or counted." when the answer left some out.
+    idle seconds are left out, and a row "Idle (not counted)" shows their swatch. Without a counted second:
+    "Limited by: no limited or unconstrained second in the range shown". The legend keeps one height whatever the
+    shares (BC-766): its first line is one line, cut with an ellipsis on a narrow page (the whole text in its node and
+    hover text), and an empty row is kept for each of the six shares the range does not have, so that a limiter
+    entering or leaving the range (at each refresh of a range that follows live data) moves no chart below the item.
+    "The service left out N runs of the range: they are not drawn or counted." when the answer left some out.
   - Pointer (SD6): the pointer on a lane moves the page's one cursor, which the lanes, every chart (its line and its
     node, "cursor 13:41:07") and the status line show; when it leaves without a click, the cursor returns to the
     second held. A click on a lane holds the second under it for "What limited this?"; a click on a workload session

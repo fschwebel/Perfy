@@ -5411,6 +5411,17 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `the_sentences_of_now_keep_their_footprint`; `ui_history_chart` `the_history_legend_keeps_its_shape_as_values_change`.
 - **Instances**:
   - 2026-10-12: summary tiles, History legend, "n other processes", Frame state (fixed).
+  - 2026-11-17 (item 298, F6 of its review): the legend of Measurements' lanes item had one row per share of the
+    range (one to six) and a first line that wrapped on a narrow page: beside the lanes from three shares on, and
+    under them always, the item's height followed the shares, so a limiter entering or leaving the range moved every
+    chart below by a row, at each refresh of a range that follows live data (370 against 474 points for the first
+    chart with two and six shares at 2 400 points). Fixed: the first line is one line (`named_value_truncated`) and
+    an empty row is kept for each share the range does not have (`context::legend`). Searched: the other lines of
+    Measurements whose number follows an answer: the item's "left out" line (only past the wire's 4 096 runs) and
+    the charts' gap lines (item 296: shown where a chart's gaps differ from the page's) say a new fact when they
+    appear; left. Test: `ui_history_lanes`
+    `the_lanes_item_keeps_its_height_whatever_the_number_of_shares_in_both_themes` (two shares against six, the
+    legend beside and under the lanes; failed before).
 
 ### BC-740 A record kind left out of a flood bound because dropping it would be wrong
 

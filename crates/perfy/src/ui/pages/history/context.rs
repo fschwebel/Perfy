@@ -945,9 +945,12 @@ pub(super) fn body(ui: &mut egui::Ui, app: &mut App, collapsed: bool, page: &Pag
     out
 }
 
+/// The size of a swatch of the legend, in points.
+const SWATCH: egui::Vec2 = egui::vec2(16.0, 11.0);
+
 /// A swatch of `fill`, named "Legend: <name>" for AccessKit.
 fn swatch(ui: &mut egui::Ui, fill: Fill, name: &str) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 11.0), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(SWATCH, egui::Sense::hover());
     response
         .widget_info(|| WidgetInfo::labeled(WidgetType::Other, true, format!("Legend: {name}")));
     if ui.is_rect_visible(rect) {
@@ -974,7 +977,10 @@ fn swatch(ui: &mut egui::Ui, fill: Fill, name: &str) {
 /// The legend of the Limited by lane (SD8): what the shares count (over the range shown, or its last 31 days when it is
 /// longer, `beyond`), then one row per share, its swatch in the lane's colour, its name and its whole percentage
 /// (cells of one width, BC-600), and the idle seconds' swatch, which the shares leave out. Without a counted second,
-/// one line says so.
+/// one line says so. Its height is the same whatever the shares (BC-766): the first line is one line, cut with an
+/// ellipsis on a narrow page (the whole text in its node and hover text), and a row is kept for each of the
+/// [`MAX_SHARES`] shares the range does not have, so that a limiter entering or leaving the range moves nothing below
+/// the item.
 fn legend(
     ui: &mut egui::Ui,
     (rows, total, beyond): (&[ShareRow], f64, bool),
@@ -994,7 +1000,7 @@ fn legend(
     } else {
         format!("Limited by: no limited or unconstrained second in {over}")
     };
-    widgets::named_value(ui, &node("shares"), &head, false);
+    widgets::named_value_truncated(ui, &node("shares"), &head, false);
     let cell = widgets::live::texts_width(ui, [with_unit("100", "%").as_str()]);
     egui::Grid::new("history-lanes-legend")
         .num_columns(3)
@@ -1013,6 +1019,14 @@ fn legend(
             ui.label(RichText::new("Idle (not counted)").weak());
             widgets::empty_cell(ui);
             ui.end_row();
+            // The rows of the shares the range does not have, empty: as high as a share's (a swatch and a cell of one
+            // line), without a node.
+            for _ in rows.len()..MAX_SHARES {
+                ui.allocate_space(SWATCH);
+                widgets::empty_cell(ui);
+                widgets::live::cell(ui, cell, |_| ());
+                ui.end_row();
+            }
         });
 }
 
