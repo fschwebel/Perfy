@@ -12257,6 +12257,171 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     points apart). Checked, not affected: the axes of the charts and of the per-core charts (egui_plot), the heat
     strip (row labels, one per row), the row texts of `kit`, Advice, Components and Sensors (no marks).
 
+### BC-2968 A pointer left at rest by a page switch read as a hover
+
+- **Class**: a page that sets lasting state from where the pointer is (a chart cursor, a selected point) reads the
+  pointer where a click on the previous page left it: after a link switches pages, a pointer at rest over a plot of
+  the new page counts as pointing there and replaces what the link placed, although it never moved.
+- **Seen in**: 2026-11-16, item 297 (SD10 of the Measurements and Bottlenecks review note): after "Show in
+  Measurements" on Bottlenecks' Explain panel, the pointer left where the button was could rest on a plot of
+  Measurements, whose hover moved the cursor the link had placed on the second (the link's test clicked through
+  AccessKit to keep the pointer away).
+- **Search**: every lasting state set from a hover position (`rg -n "hover_pos\(\)|hovered\(\)" crates/perfy/src/ui`);
+  for each, whether a click on another page or a widget that moves away can leave the pointer at rest over it, and
+  whether what it sets outlasts the frame. Not instances: hover looks (`kit` cards, Advice and Components rows, the
+  legend row's emphasis), the lanes' hover texts (`lanes.rs`), the overview's brush (set by a press and a drag only).
+- **Prevention**: a point placed by a link holds while the pointer rests (`HistoryState::cursor_placed`,
+  `ChartView::held`): until the pointer moves, or a pointer button is pressed, on a chart, the charts, the CPU
+  chart's heat strip and per-core charts and the power chart take no hover from it and draw the placed cursor,
+  without a crosshair, hover label or tooltip under the pointer; a press elsewhere leaves it placed. Every item of the
+  page reports the time under the pointer through one gate (`history::Pointer::hover`), which takes none while the
+  placed cursor holds, so that an item added to the page later cannot set the cursor from its own hover.
+- **Regression test**: `perfy` `ui_timeline`
+  `a_placed_cursor_holds_until_the_pointer_moves_or_presses_on_a_chart_in_both_themes` (failed before the fix: the
+  readout named the second under the resting pointer, four and a half minutes from the placed one),
+  `a_placed_second_outside_the_range_holds_under_a_resting_pointer_in_both_themes` (failed before its fix: "Cursor:
+  10:12:26" instead of "Cursor: point at a chart").
+- **Instances**:
+  - 2026-11-16 (item 297): fixed: Measurements' cursor after "Show in Measurements" or a second selected on
+    Bottlenecks.
+  - 2026-11-17 (E1 of the review of item 297): fixed: the hold required a drawn cursor, so that it ended at the
+    second frame when the range did not hold the placed second (the shared range moved after it was explained),
+    and the resting pointer's second replaced it (`placed` now follows `cursor_placed` alone).
+  - 2026-11-17 (E3 of the review of item 297): open until the join of item 298: its context lanes (not on this
+    branch) set the page's cursor from their own hover, which a pointer resting on the lanes after "Show in
+    Measurements" would turn into the cursor of every chart. The hold is now the page's rule (`history::Pointer`,
+    test `ui_timeline` `a_placed_cursor_holds_under_a_pointer_resting_on_any_chart_in_both_themes`, every plot of the
+    page; `history::tests::no_item_moves_a_placed_cursor_under_a_resting_pointer`); the lanes item reports its hover
+    through it and takes the hold as the charts do when it joins.
+
+### BC-2969 A time context shared by two pages, held by each as its own transient state
+
+- **Class**: two pages share a time context (a range relative to the clock such as "the last 7 days", a selected
+  second) but each turns it into concrete values from its own transient state, such as the clock reading of its own
+  first query or where its pointer is, so that the pages show different ranges or seconds for the same choice, or
+  the pointer on one page replaces what was selected on the other.
+- **Seen in**: 2026-11-17, review of item 297 (E1, E5): Measurements ended a preset that does not follow live data
+  at its first query (on the column grid of item 238) and Bottlenecks at its own first frame: "7 days" chosen on
+  Measurements, with Bottlenecks opened an hour later, ended at 10:33:16 on one page and 11:27:22 on the other, so
+  that a second of Bottlenecks' last hour got no cursor on Measurements, the 31-day note and "What limited this?"
+  referred to a range Bottlenecks did not draw, and Bottlenecks' steps started from Measurements' query; turning
+  "Follow live" off left each page its own end as well. The range shown (`current`) was read from the charts' query,
+  which a further query of the same range (a fitting pass of "All", a change of the charts) marked as not sent, so
+  that the preset ending now stood for it until Measurements was drawn again (E5). The selected second was the latest
+  second of Measurements' cursor, which the pointer sets on every chart it passes over: back on Bottlenecks, the
+  second explained there was replaced by the one last pointed at, and an Explain was asked that nobody asked for
+  (E2).
+- **Search**: every value of `HistoryState` that Bottlenecks reads (`rg -n "app\.history\."
+  crates/perfy/src/ui/pages/timeline.rs crates/perfy/src/ui/pages/timeline`), every clock reading that makes a
+  range of the shared one (`rg -n "range_end\(\)|now_utc\(\)" crates/perfy/src/ui/pages/history
+  crates/perfy/src/ui/pages/timeline.rs crates/perfy/src/ui/pages/timeline`) and every value a hover sets
+  (`rg -n "hover_pos\(\)|hovered|\.hover\b" crates/perfy/src/ui/pages/history crates/perfy/src/ui/pages/timeline.rs`):
+  is the concrete value taken once, set only by a deliberate act, and read by both pages?
+- **Prevention**: a range that does not follow live data is taken once, by the first page that needs it after a
+  change (`HistoryState::fixed`), kept (`range::Pinned`) and read by the charts' query (`query::round_at`), the
+  Timeline range of both pages (`timeline_range`) and the range shown (`current`); the range "All" is narrowed to
+  replaces it (`HistoryState::keep`); turning "Follow live" off stops the range at the clock for both pages. Only a
+  range that follows live data is taken by each page at its own cadence. The selected second is a value of its own
+  (`HistoryState::selected_second`), set by a selection only (`select_second`); Measurements' cursor, which the
+  pointer moves, stays Measurements' own.
+- **Regression test**: `perfy` `ui_timeline`
+  `a_range_that_does_not_follow_ends_at_one_second_on_both_pages_in_both_themes` (failed before the fix:
+  "2026-10-04 10:33:16" against "2026-10-04 11:27:22"),
+  `pointing_at_a_chart_keeps_the_second_selected_on_bottlenecks_in_both_themes` (failed before its fix: the Explain
+  panel named 10:23:20, the second pointed at, instead of the selected 10:24:22),
+  `ui::pages::history::range::tests::a_range_that_does_not_follow_is_taken_once_for_both_pages`,
+  `ui::pages::history::tests::a_query_of_the_same_range_keeps_the_range_shown` (failed: the year "All" first looks
+  over instead of the range it was narrowed to).
+- **Instances**:
+  - 2026-11-17 (E1, E5 of the review of item 297): fixed: the charts' query of a preset that does not follow,
+    Bottlenecks' range, the limiter shares' range, the range shown and its steps, Bottlenecks' 31-day note, "All"
+    turned to follow (it took the charts' last query, possibly of another range chosen on Bottlenecks), "Follow
+    live" turned off. Checked, not affected: the power chart, the series picker's presence and the page's gaps read
+    the charts' query (`round`); the score lanes ask the range of the Timeline answer; the overview of the whole
+    history asks a range of its own; Sessions & events, Compare and Advice keep ranges that no other page shows, and
+    Advice's "Show in Measurements" sets a span.
+  - 2026-11-17 (E2 of the review of item 297): fixed: the selected second that Bottlenecks explains and draws on its
+    lanes (`selected_second` returned Measurements' `cursor_held`). Checked, not affected: the other values a hover
+    sets are Measurements' own cursor and readout (`cursor_x`, `cursor_held`), the lanes' and the heat strip's hover
+    texts, the legend row's emphasis; the range, "Follow live", "Back" and the custom fields change by clicks and keys
+    only, and the overview's brush by a press and a drag.
+
+### BC-2973 A test harness's layout taken for the window's
+
+- **Class**: positions or sizes found on an egui_kittest harness are used as the window's, while egui_kittest draws a
+  `build_ui_state` app in a frame 8 points in from each edge (0.36.2, `AppKind::run_ui`): the app has 16 points less
+  room each way than the harness, and stands 8 points right of and below where the window draws it, so that a row
+  that wraps wraps elsewhere and a position found on the harness misses its target in the window.
+- **Seen in**: 2026-11-16, the README scene of Measurements (item 296): the gallery located "Is memory running out?"
+  on its kittest twin, whose View row, ended by "Add series", wrapped before "Is the CPU held back by its limits?",
+  and clicked there in the 1280 x 800 window, whose row wraps after it: the window chose "Do my games run
+  smoothly?".
+- **Search**: every harness whose positions or sizes are used outside it, or stated as the window's
+  (`rg -n "build_ui_state|Harness::builder" crates`); for each: does the app get the harness's whole area?
+- **Prevention**: the gallery's twin draws the app over the whole harness (`whole_window` in
+  `examples/gallery/main.rs`), so that its positions are the window's.
+- **Regression test**: the gallery example's test `the_readme_measurements_scene_chooses_its_view_in_the_window`:
+  draws the scene as eframe does (`Context::run_ui` over the whole window), injects the click located on the twin at
+  1280 x 800 and at 960 x 1000 at 150 % and checks the option chosen (failed at 1280 x 800 with "Do my games run
+  smoothly?").
+- **Instances**:
+  - 2026-11-16: the gallery's twin (fixed: every scene's clicks and hovers landed 8 points right of and below their
+    targets; the View row's wrap made it visible). Not changed: the UI tests' harness (`tests/common/mod.rs`
+    `harness`, `ui_widths`), whose app has 16 points less room each way than the harness size: a check at a stated
+    width runs 16 points narrower (stricter), and a position measured from the harness's top includes its 8 points
+    (the first chart's top at 265, 327 and 358 points of item 296's test). Changing it moves every UI test.
+
+### BC-2974 A gap line that counts other intervals than those its chart or page lacks data in
+
+- **Class**: a line that counts gaps ("Gaps in range: ...") is built from another set of intervals than the time its
+  chart or page has no data, the set its plot shades or its readers take it for: a span the chart shades is left out
+  of its line, or a span where it has data is counted in it.
+- **Seen in**: 2026-11-16, review of item 296: a chart whose series start after the range's start (the first minutes
+  of the saturation scores) shaded that span, from the intervals of `gaps::chart_gaps` (each series' reported gaps
+  and the span before its first sample), while its line, from `gaps::chart_lacking`, counted the reported gaps only:
+  the line equalled the status line's "No gaps in range" and was left out. And the page's gaps, "the collector's
+  own", were those of the processors' Load alone: a hole of the Load while every other series sampled was the status
+  line's "no data", and the CPU load chart's line, which counts the page's gaps, equalled it and was left out.
+- **Search**: every place that counts or names gaps and every place that shades them in `crates/perfy/src/ui`
+  (`rg -n "chart_lacking|chart_gaps|page_lacking|collector_lacking|gap_summary|paint_all" crates/perfy/src/ui`);
+  for each count: is its set the one shaded for the same chart, and the time the chart or page has no data, not one
+  source's? Where gaps of several series are combined (`rg -n "flat_map\(\|e\| e\.gaps" crates/perfy/src/ui`): does a
+  gap of one series stand for the others, which have data there, or does a series without a sample count?
+- **Prevention**: `gaps::chart_lacking` counts the span before the first sample of the chart's value series where it
+  is longer than the page's at the answer's start by more than a column and 5 s, the collector's providers' start
+  skew (`gaps::leading`), as no data, a gap of the page inside it kept apart with its cause (`gaps::with_uncovered`),
+  and leaves out a gap of the page in which its value series have a sample more than a column and 5 s from its ends
+  (`gaps::holds_data`). The page's gaps come from the collector's witnesses, the Load, the memory in use and its own
+  working set, three providers (`navigator::page_series`): where all of them with a sample in the answer lack data,
+  each piece by the most specific cause they report (`gaps::collector_lacking`); a gap of one of them alone never
+  counts, whatever its cause, as the store names a series' gap after any event inside it.
+- **Regression test**: `perfy` `gaps::tests::a_chart_counts_the_span_before_its_first_sample`,
+  `one_witness_hole_is_no_gap_of_the_collector`, `a_witness_without_samples_is_no_gap_of_the_collector`,
+  `a_long_hole_of_one_witness_leaves_the_collector_the_sleep_they_share` (failed: the whole hole as a sleep),
+  `a_chart_counts_no_page_gap_its_series_sample_in`; `ui_history_chart`
+  `a_chart_counts_the_span_before_its_first_sample_in_both_themes` (failed: no line on the Frame rate chart),
+  `a_hole_in_the_load_alone_is_no_gap_of_the_page_in_both_themes` (failed: "2 no data" on the status line, no line
+  on the CPU load chart), `a_witness_without_samples_is_no_gap_of_the_page_in_both_themes` (failed: "1 sleep
+  (15 min 00 s)" over the 15-minute range).
+- **Instances**:
+  - 2026-11-16 (item 296): the chart gap lines (fixed). Checked, not affected: the estimated wall power chart (each run
+    of columns without an estimate before the last with one is a reported gap, so its start is counted), the CPU
+    chart (its line and its shading go through the same two functions), the status line (`gaps::collector_lacking`
+    counts the span before the first sample), the overview (shades, counts nothing).
+  - 2026-11-16 (item 296): the status line's gaps, from the Load alone (fixed: the collector's witnesses). Checked: the
+    overview shades the gaps of the Load it draws, which is its own series; the status line without the collector's
+    answer (`gaps::page_lacking` over the charts' answers, an older service) counts where every charted series lacks
+    data, the gaps of one source only when the page shows one chart of one source.
+  - 2026-11-17 (item 296): `gaps::collector_lacking` added every gap of a cause other than "no data" that any witness
+    reported, at its full length, witnesses without a sample included: a witness without a sample over a week with one
+    sleep made the status line "1 sleep (7 d 00 h)", and a hole of the Load of 3 h around a sleep of 10 s a sleep of
+    3 h (fixed: only what every witness with a sample lacks). The tests had put a sleep in the Load alone; they put it
+    in every series now, as the store reports it (`common::with_collector_gap`). Checked: the chart lines count each
+    value series' gaps by design (a chart lacks a series' data in its gap); the CPU chart splits its band at any
+    series' gap, a drawing rule, not a count. Not fixed here: the store names a series' gap after any event inside it
+    (`perfy_store::event::gap_cause`), so a chart's line and shading, the cursor read-out and the estimated wall
+    power's missing columns still name a hole of one series of 3 h around a sleep of 10 s a sleep of 3 h.
+
 ### BC-2975 A thread that wakes on a fixed time-out to read a flag or a state whose writer could wake it
 
 - **Class**: a loop sleeps or waits a fixed short time (20 to 250 ms) and then reads a stop flag, a queue or a
@@ -12431,197 +12596,6 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - open: `DiskHealth::rebuild` takes its slots and its departed reads across the seek-penalty query of an
     arriving ATA disk; after a panic there the count of reads still out is lost, so more than `MAX_OUTSTANDING`
     read threads can exist.
-
-### BC-2995 A vendor state that ends on its own counted toward the limit that restarts the vendor code
-
-- **Class**: a helper counts a vendor result that the vendor corrects by itself (a record it has not filled yet)
-  as a failed read toward the limit that ends the helper; a long run of such results ends it again and again, and
-  each restart by the supervisor runs the vendor's initialisation and shutdown once more (for the Ryzen Master SDK
-  outside the bus mutex, TM-57), once per run.
-- **Numbering**: recorded as BC-2977 on item 292's track, the number that main gave meanwhile to "A kept answer
-  refused while the back-off of its refresh runs" (item 254, a38610ee); renumbered when the track was replayed onto
-  main.
-- **Seen in**: item 292, security review L1 (2026-11-16): the Ryzen Master helper counted each record of zeros,
-  refused by the judge of item 292, toward `MAX_READ_FAILURES`; one run of such records lasted 1 239 s on
-  2026-11-10.
-- **Search**: the give-up counters of the helpers and what each one counts
-  (`rg -n "MAX_READ_FAILURES|MAX_FAILED_CYCLES|FAIL_LIMIT|failures >=" crates/perfy-broker/src`), and the vendor
-  library loops of the agent (`rg -n "in a row|consecutive" crates/perfy-agent/src`). Checked, not instances: the
-  PawnIO helper counts call errors and an all-0xFF Super I/O image (SG5-F05) toward `MAX_FAILED_CYCLES`, after which
-  it detects the chips again; the Intel MSR reads are held back with a growing wait (`FAIL_LIMIT`), not restarted;
-  the agent reopens the GPU libraries on a GPU-list mismatch on purpose (SG3AR-F03).
-- **Prevention**: a result the vendor ends by itself is skipped with a status, as a sample on a held bus mutex is,
-  and neither counts toward the limit nor resets it (`perfy_model::rmsdk::Refusal::Unfilled`, and since item 301 a
-  record out of range, in the same run); only failed reads count.
-  The skip is bounded in awake time (BC-2680), beyond the longest run seen (`rmsdk_helper::UNFILLED_LIMIT`): at the
-  bound the helper ends with a status that says so, so that a state the vendor does not end by itself still gets a new
-  initialisation, at most one per bound.
-- **Regression test**: `perfy-broker`
-  `broker::rmsdk_helper::tests::a_run_of_records_of_zeros_is_skipped_and_the_helper_keeps_running` (failed before
-  the fix: the helper exited after the fifth record of zeros),
-  `records_of_zeros_between_failed_reads_neither_count_nor_reset_them` (failed: 5 reads instead of 8);
-  `a_run_of_records_of_zeros_ends_the_helper_at_its_limit` (follow-up review L-3, failed before the fix: the helper
-  sampled on until the stop) and `runs_of_records_of_zeros_below_the_limit_keep_the_helper_running`.
-- **Instances**:
-  - 2026-11-16 (item 292, review L1): the Ryzen Master helper's records of zeros (fixed).
-  - 2026-11-16 (item 292 follow-up review L-3): the converse, the same skip without a bound. A run of records of
-    zeros was skipped for as long as it lasted, and the SDK was initialised again only when something else ended
-    the helper (a resume, a broker restart, an idle stop, five failed reads); a state that only a new `Init` clears
-    would have left the CPU series without readings indefinitely. Fixed: a run that lasts 30 minutes, its last
-    record read that long after its first without a sample between them, ends the helper with "every reading 0 for
-    1800 s"; failed reads and samples skipped on a held PCI mutex do not end the run. Searched: the other skips of
-    the helpers (a sample on a held PCI or SMBus mutex, the contended PawnIO cycles): each ends when the other tool
-    releases the bus, and a hold the helper cannot end is the other tool's, shown as `Contended`.
-  - 2026-11-17 (item 301, integration security review M1): the converse once more. Records refused for a value out
-    of range joined the same run, so a refusal that lasts (a CPU whose normal value leaves a range of the judgement)
-    ended the helper every 30 minutes and its restart initialised the SDK again, 48 times a day for as long as the
-    broker ran, each start a side-effect window, while texts stated that a false refusal never restarts the helper
-    (review L1). Fixed: the end of such a run names the field of its last record by its status code
-    (`rmsdk_helper::refusal_code`), and two runs in a row that end on the same field hold the source
-    `Unavailable{NotSupported}` with that record's field and value until a resume or the next broker start
-    (`supervisor::Run::hold_not_supported`); a field the collector does not store no longer refuses (BC-1054). Runs
-    that end on records of zeros are restarted as before, a state a new `Init` may clear. Searched: the other bounded
-    skips and give-up counters of the helpers (this class's search): the PawnIO helper's failed cycles detect the
-    chips again in the same process, the Intel MSR reads wait longer and longer; neither restarts vendor code. Tests:
-    `supervisor_tests` `two_runs_that_end_on_the_same_refused_field_hold_the_source_not_supported`,
-    `runs_that_end_on_records_of_zeros_are_restarted`,
-    `a_refused_end_is_the_end_of_a_run_out_of_range_with_a_fields_code`; `rmsdk_helper`
-    `the_end_of_a_run_names_the_field_of_its_last_record_by_its_code`.
-
-### BC-2996 A child's end explained by a report it sent before the end
-
-- **Class**: a supervisor takes the last status a child process sent as the cause of whatever end follows, without
-  its exit code: a crash after a status (an exception in vendor code, a fail-fast, a kill) is counted as the failure
-  the status explained, the exit code is lost, and a configuration reason before the crash resets the failure count
-  and waits the long configuration retry instead of the backoff that leads to `CrashLoop`.
-- **Numbering**: recorded as BC-2978 on item 292's track, the number that main gave meanwhile to "A retry that waits
-  until several independent back-off timers are idle at the same time" (item 261, a38610ee); renumbered when the
-  track was replayed onto main.
-- **Seen in**: item 292, security review L2 (2026-11-16): the broker supervisor set `explained = last.is_some()` at
-  the helper's end; after item 292 the Ryzen Master helper sends a status for each record of zeros, so a crash
-  during such a run was reported as "every reading 0".
-- **Search**: every place that classifies the end of a supervised process and what it reads besides the exit code
-  (`rg -n "Msg::End|try_wait\(|\.wait\(|fn after\(" crates/perfy-broker/src crates/perfy-agent/src
-  crates/perfy-collect/src crates/perfy/src`). Checked: the broker supervisor serves both helpers (fixed once); the
-  agent supervisor decides by the worker's exit code alone (`supervisor::after`), and the window's agent start and
-  the staged probes only report a code. Exit codes a crash can also give: 3 is the code of the CRT's `_exit(3)`
-  after an `abort` without fault reporting; the broker no longer reads it as the helper's own, and the agent's
-  `REFUSED` was 3 too (fixed with follow-up review I-8, below).
-- **Prevention**: a status explains an end only with an exit code the child gives itself after that status
-  (`supervisor::ends_itself`: `OK`, `FAILED`); any other code is a crash reported with that code. The log of the
-  end is judged by the end's own text, not deduplicated against the child's statuses by their state and reason
-  (`supervisor::Note::NewText`). A code that stops a supervisor's restarts is one no runtime gives (not 3, the CRT's
-  `abort`; not 101, a Rust panic; not an NTSTATUS).
-- **Regression test**: `perfy-broker` `broker::supervisor::tests::a_crash_after_a_status_is_a_crash_with_its_exit_code`
-  (failed before the fix: the status stayed "NotSupported: fake" for 30 s, no restart),
-  `the_helpers_own_exit_after_a_status_keeps_that_status`,
-  `only_the_helpers_own_exit_codes_let_its_status_explain_the_end`;
-  `a_crash_after_a_record_of_zeros_writes_its_exit_code` and
-  `an_end_the_helper_explains_after_a_status_left_out_is_written` (follow-up review L-1, both failed before the fix:
-  no event after "every reading 0"), `an_end_that_repeats_the_last_state_event_is_not_written_again`.
-- **Instances**:
-  - 2026-11-16 (item 292, review L2): the broker supervisor's `Msg::End` (fixed).
-  - 2026-11-16 (item 292 follow-up review L-1): the state event of the same end. The supervisor wrote a state event
-    only when the state or reason changed, and a crash is `Unavailable{Transient}` as the helper's own "every reading
-    0" status is, so a crash during a run of records of zeros left no event with its exit code (only a fifth crash
-    in a row, `CrashLoop`, did); the helper's own end after a failed read whose status was left out the same way
-    left none either. Fixed: the end of a run is written when its text differs from the last state event. Searched:
-    the other logs of a supervised end. The agent supervisor logs every end of its worker with its code; the
-    collector's provider notes (`perfy-collect` `assembler::set_status`) are judged by kind and interval, each
-    provider's end noted at once (BC-782).
-  - 2026-11-16 (item 292 follow-up review I-1): the same end's detail. A crash after a configuration reason
-    (`NotSupported` from an `Init` that returned false, then a fault as the vendor DLL unloads) was published as
-    "the helper exited with code 0x..." with `Transient` and then `CrashLoop`, so Sensors & coverage no longer said
-    why the source cannot run (AGENTS.md §15). Searched: the other ends the supervisor builds after a status. A hang
-    after a configuration reason (the same DLL hanging as it unloads, so the helper never exits) gave `Hung` with
-    "sent nothing in time" alone; a malformed record, a flood or a record out of order is the helper's own breach,
-    reported as such. Fixed both: the detail keeps the reason, "NotSupported, then exited with code 0x..." and
-    "NotSupported, then did not exit and was stopped" (`supervisor::unexplained_detail`, within the wire's 64
-    characters); still counted as a crash or a hang. Tests: `a_crash_after_a_status_is_a_crash_with_its_exit_code`
-    and `a_helper_silent_after_a_configuration_reason_is_hung_with_that_reason` (each failed before the fix: the end
-    alone), `an_unexplained_end_keeps_the_configuration_reason_before_it`.
-  - 2026-11-16 (item 292 follow-up review I-8): the agent supervisor ended, without restarting it, a worker that
-    exited with `REFUSED`, which was 3, also the code of the CRT's `abort` without fault reporting: such an abort in
-    a vendor library of the worker (ADLX, ADL, NVML) ended the agent's restarts until the next sign-in. Fixed:
-    `REFUSED` is 5, and the window's `AGENT_EXIT_REFUSED` follows it. Tests: `perfy-agent`
-    `supervisor::tests::a_runtime_abort_code_restarts_the_worker` (failed with 3: the supervisor ended), `perfy`
-    `ui_shell` `an_agent_that_ends_at_start_says_why` (3 is reported as a code). Searched: the codes the supervisors
-    read as the child's own: the broker supervisor's `OK` 0 and `FAILED` 6; the agent supervisor's `OK` 0 and
-    `REFUSED`; the window's codes only choose its note.
-
-### BC-2997 A vendor record judged value by value
-
-- **Class**: a vendor call that fills a whole record can return success without filling it; a judgement that drops
-  or flags each impossible value alone keeps the record's other values as readings, although that one value shows
-  that the record was not filled.
-- **Numbering**: recorded as BC-2979 on item 301's track, the number that main gave meanwhile to "A shared resource
-  whose lock a call that can hang holds, with no way to replace it" (item 259, a38610ee); renumbered when the track
-  was replayed onto main.
-- **Seen in**: item 301 (2026-11-16), the development PC's stored Ryzen Master records of 2026-11-06 to 2026-11-10:
-  SoC voltages of 0.001 V to 0.04 V (which DEC-181 has flagged alone since 2026-11-07) with the Tctl, PPT and
-  limits of the same records kept; a TDC limit of 5.0e4 A, an EDC limit of 1.8e6 A and a PPT limit of 7.8e8 W inside
-  the store's limit range (up to 1e9) kept beside other values; item 292's review L3 dropped a limit above its
-  ceiling and kept the rest of the record.
-- **Search**: the vendor readers whose one call fills several values:
-  `rg -n "fn judge|from_raw|GetCPUParameters|GetCurrentGPUMetrics|fn status" crates/perfy-broker/src/broker
-  crates/perfy-gpu-amd/src crates/perfy-gpu-nvidia/src crates/perfy-agent/src crates/perfy-model/src/board.rs`; for
-  each, does an impossible value drop or flag that value only, while the others are stored?
-- **Prevention**: judge such a record as a whole, with one function the reader and the store share
-  (`perfy_model::rmsdk::judge`): any physically impossible value refuses the record, and the exceptions are named (a
-  value of 0 that the caller's zeroing left, a single limit below 1 other than the PPT limit, a value outside its range
-  in a field the store does not hold, BC-1054), each value judged as the store keeps it (BC-602); records stored under
-  an older judgement are repaired (BC-2998). A bound on a setting (a limit) lies far above every setting found, ten
-  times the highest: a setting rarely changes, so a bound that refused a real one would refuse every record of that
-  machine (item 301 review F1).
-- **Regression test**: `perfy-model` `rmsdk::tests` (`a_stored_reading_outside_its_range_refuses_the_record`,
-  `a_value_outside_its_range_in_a_field_the_store_does_not_hold_is_dropped`,
-  `each_stored_value_is_judged_as_the_store_keeps_it`,
-  `a_limit_above_the_ceiling_of_its_unit_refuses_the_record`, `limits_up_to_ten_times_the_highest_setting_found_are_kept`,
-  `a_single_limit_below_1_other_than_the_ppt_limit_is_dropped`, `the_verdict_follows_the_rule_on_any_record`,
-  20 000 seeded records with absurd values); `perfy-collector`
-  `broker_client::tests::the_series_are_the_stored_fields_of_the_record_judgement` (the wire's fields and the stored
-  series map to the judgement's fields).
-- **Instances**:
-  - 2026-11-16 (item 301): the Ryzen Master record. Fixed in `perfy_model::rmsdk::judge`, which the broker's
-    `rmsdk_helper::judge` calls since the integration with the follow-up of item 292 (2026-11-17, `rmsdk::VERSION`
-    2: the helper skips the records refused for a high limit or a value out of range as it skips the records of
-    zeros, `perfy-broker` `broker::rmsdk_version_tests`), and the stored records are repaired (BC-2998). At the
-    integration the judgement took the helper's order and exception: the records of zeros are judged before the
-    limits, and a single limit below 1 other than the PPT limit is dropped whatever its value. Checked, not affected:
-    the Kraken status report (each field from its own sensor, a missing one as 0xFF, `board::kraken::status`), the
-    PawnIO board samples (one register read per value), NVML (one call and one result per value), ADLX
-    `GetCurrentGPUMetrics` (a support flag and a result per metric; no false success seen).
-
-### BC-2998 Stored data kept as an older rule stored it
-
-- **Class**: a judgement or a plausible range changes where values are read, and the samples stored under the older
-  rule stay as they were: 30 days in the raw tier, a year in the minute rollups and forever in the hour rollups, so
-  charts, minima and advice keep values that the new rule refuses (or leave out values it accepts).
-- **Numbering**: recorded as BC-2980 on item 301's track, the number that main gave meanwhile to "A COMMIT whose
-  failure is returned without a ROLLBACK" (item 264, a38610ee); renumbered when the track was replayed onto main.
-- **Seen in**: item 301 (2026-11-16): after item 292 made the broker refuse records of zeros, the stored ones of
-  2026-11-08 to 2026-11-10 kept the Tctl minimum of Measurements at 0 °C over 7 and 30 days.
-- **Search**: the changes of what a reader stores, `git log -G "Plausible::new\(" --
-  crates/perfy-model/src/metrics.rs` and the judges of vendor records (`rg -n "fn judge" crates`); for each, are the
-  samples stored before it judged again?
-- **Prevention**: a change of what is stored comes with a repair of the stored samples, versioned
-  (`perfy_model::rmsdk::VERSION` for `perfy-store` `rmsdk_repair`) and shipped before the raw data concerned leaves
-  its tier, or with the reason none is needed.
-- **Regression test**: `perfy-store` `rmsdk_repair::tests`
-  (`the_rollups_are_written_again_from_the_usable_values_and_the_others_kept`: Tctl's minimum 0 before the repair
-  and 45 °C after; `a_second_run_changes_nothing`;
-  `kills_at_random_points_leave_each_day_repaired_whole_or_as_it_was`); `perfy-collector`
-  `host::tests::the_rmsdk_repair_is_logged_once_per_state`.
-- **Instances**:
-  - 2026-11-16 (item 301): the Ryzen Master records that #152, item 292 and item 301 refuse, stored before them:
-    repaired once after an upgrade (`rmsdk_repair`, [storage.md](../design/storage.md) §10).
-  - DEC-181 (SOC-SANE, 2026-11-07): the range of `cpu.voltage.soc` became 0.5 to 2 V, and the SoC voltages of 0 V
-    to 0.04 V stored before stay unflagged; the source `rmsdk` alone writes the metric, and the repair flags them:
-    a SoC voltage of 0 is dropped and one outside its range refuses its record.
-  - CP.1 (3ee39c8a): the range of `gpu.fan.duty` widened from 1.05 to 2 (NVML's intended speed may exceed 100 %),
-    so a duty above 1.05 stored before stays flagged and out of the rollups; not repaired, not checked on stored data
-    (no NVIDIA GPU on the development PC). Checked, not affected: the other changes of the ranges add the ranges of
-    new metrics (33f60ef3, 11209f59, 26cc1e9d, 389aa056; fdc1f3c6 set the first ranges).
 
 ### BC-2985 A bound inside a block applied to whole blocks
 
@@ -12814,6 +12788,228 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     the maximum in `perfy-store` and `perfy-collector` are counts, ages, durations and limits of reads, not
     bounds of what a task changes; retention's cut-off for data kept forever is `i64::MIN`, which deletes nothing.
 
+### BC-2994 A separator of a wrapped row that wraps to the start of a row
+
+- **Class**: a `horizontal_wrapped` row puts a separator (`ui.separator()`, a dot, a bar) between groups of items; on
+  a narrow page the row wraps wherever the next item does not fit, so a separator can start a row ("| Follow live")
+  or end one, separating nothing.
+- **Numbering**: recorded as BC-2976 on item 295's track, the number that main gave meanwhile to "A kept value shown
+  after its input changed" (item 256, a38610ee); renumbered when the track was replayed onto main.
+- **Seen in**: 2026-11-16, review of item 295: the range row of Measurements on narrow pages read "| Follow live" at
+  the start of its last row.
+- **Search**: every separator drawn inside a wrapped row (`rg -n -B30 "ui.separator\(\)" crates/perfy/src/ui` within
+  `horizontal_wrapped`): can the row wrap just before or just after it?
+- **Prevention**: `widgets::separate`: a separator is drawn only when the item after it, measured from its text
+  (`widgets::item_width`, `button_width`, `checkbox_width`), fits on the same row, and the row is ended there
+  otherwise, so that the next group starts the next row without one.
+- **Regression test**: `ui_history_chart` `no_separator_starts_a_row_of_the_range_bar_at_any_width_in_both_themes`
+  (Measurements and Bottlenecks, window widths from 640 to 1 600 points; failed at 660 points: a row started 14
+  points in, after a separator); `ui_timeline`
+  `no_separator_starts_a_row_of_the_toolbar_or_the_legend_at_any_width_in_both_themes` (640 to 1 600 points; with a
+  separator before every group, fails from 1 213 to 1 226 points on the toolbar and in five spans from 696 to 1 539
+  on the legend); `ui_now` `no_separator_starts_a_row_of_the_status_lines_at_any_width_in_both_themes` (640 to 2 000
+  points, both arrangements; a foreground name of 45 characters, since with the fixture's "game.exe" no width puts a
+  separator at the end of a row; fails from 735 to 750 points). A sweep reads each row's first item through
+  `common::layout::row_lefts`, a wrapped label or named value by the rows of its text: its box starts in the row
+  before. Each failing span covers 11 to 16 consecutive widths, so a step of 10 points finds each.
+- **Instances**:
+  - 2026-11-16 (item 295): the range row of Measurements and Bottlenecks (`widgets::range_bar::show`), the toolbar
+    and the legend row of Bottlenecks (`pages::timeline`), the status lines of Now (`pages::now::summary`) (fixed).
+    Checked, not affected: the top bar (one row that does not wrap), and the separators between blocks of the side
+    bar, About, Advice, Components, Know your PC, Settings, Sensors and the support card (vertical layouts or rows
+    that do not wrap).
+
+### BC-2995 A vendor state that ends on its own counted toward the limit that restarts the vendor code
+
+- **Class**: a helper counts a vendor result that the vendor corrects by itself (a record it has not filled yet)
+  as a failed read toward the limit that ends the helper; a long run of such results ends it again and again, and
+  each restart by the supervisor runs the vendor's initialisation and shutdown once more (for the Ryzen Master SDK
+  outside the bus mutex, TM-57), once per run.
+- **Numbering**: recorded as BC-2977 on item 292's track, the number that main gave meanwhile to "A kept answer
+  refused while the back-off of its refresh runs" (item 254, a38610ee); renumbered when the track was replayed onto
+  main.
+- **Seen in**: item 292, security review L1 (2026-11-16): the Ryzen Master helper counted each record of zeros,
+  refused by the judge of item 292, toward `MAX_READ_FAILURES`; one run of such records lasted 1 239 s on
+  2026-11-10.
+- **Search**: the give-up counters of the helpers and what each one counts
+  (`rg -n "MAX_READ_FAILURES|MAX_FAILED_CYCLES|FAIL_LIMIT|failures >=" crates/perfy-broker/src`), and the vendor
+  library loops of the agent (`rg -n "in a row|consecutive" crates/perfy-agent/src`). Checked, not instances: the
+  PawnIO helper counts call errors and an all-0xFF Super I/O image (SG5-F05) toward `MAX_FAILED_CYCLES`, after which
+  it detects the chips again; the Intel MSR reads are held back with a growing wait (`FAIL_LIMIT`), not restarted;
+  the agent reopens the GPU libraries on a GPU-list mismatch on purpose (SG3AR-F03).
+- **Prevention**: a result the vendor ends by itself is skipped with a status, as a sample on a held bus mutex is,
+  and neither counts toward the limit nor resets it (`perfy_model::rmsdk::Refusal::Unfilled`, and since item 301 a
+  record out of range, in the same run); only failed reads count.
+  The skip is bounded in awake time (BC-2680), beyond the longest run seen (`rmsdk_helper::UNFILLED_LIMIT`): at the
+  bound the helper ends with a status that says so, so that a state the vendor does not end by itself still gets a new
+  initialisation, at most one per bound.
+- **Regression test**: `perfy-broker`
+  `broker::rmsdk_helper::tests::a_run_of_records_of_zeros_is_skipped_and_the_helper_keeps_running` (failed before
+  the fix: the helper exited after the fifth record of zeros),
+  `records_of_zeros_between_failed_reads_neither_count_nor_reset_them` (failed: 5 reads instead of 8);
+  `a_run_of_records_of_zeros_ends_the_helper_at_its_limit` (follow-up review L-3, failed before the fix: the helper
+  sampled on until the stop) and `runs_of_records_of_zeros_below_the_limit_keep_the_helper_running`.
+- **Instances**:
+  - 2026-11-16 (item 292, review L1): the Ryzen Master helper's records of zeros (fixed).
+  - 2026-11-16 (item 292 follow-up review L-3): the converse, the same skip without a bound. A run of records of
+    zeros was skipped for as long as it lasted, and the SDK was initialised again only when something else ended
+    the helper (a resume, a broker restart, an idle stop, five failed reads); a state that only a new `Init` clears
+    would have left the CPU series without readings indefinitely. Fixed: a run that lasts 30 minutes, its last
+    record read that long after its first without a sample between them, ends the helper with "every reading 0 for
+    1800 s"; failed reads and samples skipped on a held PCI mutex do not end the run. Searched: the other skips of
+    the helpers (a sample on a held PCI or SMBus mutex, the contended PawnIO cycles): each ends when the other tool
+    releases the bus, and a hold the helper cannot end is the other tool's, shown as `Contended`.
+  - 2026-11-17 (item 301, integration security review M1): the converse once more. Records refused for a value out
+    of range joined the same run, so a refusal that lasts (a CPU whose normal value leaves a range of the judgement)
+    ended the helper every 30 minutes and its restart initialised the SDK again, 48 times a day for as long as the
+    broker ran, each start a side-effect window, while texts stated that a false refusal never restarts the helper
+    (review L1). Fixed: the end of such a run names the field of its last record by its status code
+    (`rmsdk_helper::refusal_code`), and two runs in a row that end on the same field hold the source
+    `Unavailable{NotSupported}` with that record's field and value until a resume or the next broker start
+    (`supervisor::Run::hold_not_supported`); a field the collector does not store no longer refuses (BC-1054). Runs
+    that end on records of zeros are restarted as before, a state a new `Init` may clear. Searched: the other bounded
+    skips and give-up counters of the helpers (this class's search): the PawnIO helper's failed cycles detect the
+    chips again in the same process, the Intel MSR reads wait longer and longer; neither restarts vendor code. Tests:
+    `supervisor_tests` `two_runs_that_end_on_the_same_refused_field_hold_the_source_not_supported`,
+    `runs_that_end_on_records_of_zeros_are_restarted`,
+    `a_refused_end_is_the_end_of_a_run_out_of_range_with_a_fields_code`; `rmsdk_helper`
+    `the_end_of_a_run_names_the_field_of_its_last_record_by_its_code`.
+
+### BC-2996 A child's end explained by a report it sent before the end
+
+- **Class**: a supervisor takes the last status a child process sent as the cause of whatever end follows, without
+  its exit code: a crash after a status (an exception in vendor code, a fail-fast, a kill) is counted as the failure
+  the status explained, the exit code is lost, and a configuration reason before the crash resets the failure count
+  and waits the long configuration retry instead of the backoff that leads to `CrashLoop`.
+- **Numbering**: recorded as BC-2978 on item 292's track, the number that main gave meanwhile to "A retry that waits
+  until several independent back-off timers are idle at the same time" (item 261, a38610ee); renumbered when the
+  track was replayed onto main.
+- **Seen in**: item 292, security review L2 (2026-11-16): the broker supervisor set `explained = last.is_some()` at
+  the helper's end; after item 292 the Ryzen Master helper sends a status for each record of zeros, so a crash
+  during such a run was reported as "every reading 0".
+- **Search**: every place that classifies the end of a supervised process and what it reads besides the exit code
+  (`rg -n "Msg::End|try_wait\(|\.wait\(|fn after\(" crates/perfy-broker/src crates/perfy-agent/src
+  crates/perfy-collect/src crates/perfy/src`). Checked: the broker supervisor serves both helpers (fixed once); the
+  agent supervisor decides by the worker's exit code alone (`supervisor::after`), and the window's agent start and
+  the staged probes only report a code. Exit codes a crash can also give: 3 is the code of the CRT's `_exit(3)`
+  after an `abort` without fault reporting; the broker no longer reads it as the helper's own, and the agent's
+  `REFUSED` was 3 too (fixed with follow-up review I-8, below).
+- **Prevention**: a status explains an end only with an exit code the child gives itself after that status
+  (`supervisor::ends_itself`: `OK`, `FAILED`); any other code is a crash reported with that code. The log of the
+  end is judged by the end's own text, not deduplicated against the child's statuses by their state and reason
+  (`supervisor::Note::NewText`). A code that stops a supervisor's restarts is one no runtime gives (not 3, the CRT's
+  `abort`; not 101, a Rust panic; not an NTSTATUS).
+- **Regression test**: `perfy-broker` `broker::supervisor::tests::a_crash_after_a_status_is_a_crash_with_its_exit_code`
+  (failed before the fix: the status stayed "NotSupported: fake" for 30 s, no restart),
+  `the_helpers_own_exit_after_a_status_keeps_that_status`,
+  `only_the_helpers_own_exit_codes_let_its_status_explain_the_end`;
+  `a_crash_after_a_record_of_zeros_writes_its_exit_code` and
+  `an_end_the_helper_explains_after_a_status_left_out_is_written` (follow-up review L-1, both failed before the fix:
+  no event after "every reading 0"), `an_end_that_repeats_the_last_state_event_is_not_written_again`.
+- **Instances**:
+  - 2026-11-16 (item 292, review L2): the broker supervisor's `Msg::End` (fixed).
+  - 2026-11-16 (item 292 follow-up review L-1): the state event of the same end. The supervisor wrote a state event
+    only when the state or reason changed, and a crash is `Unavailable{Transient}` as the helper's own "every reading
+    0" status is, so a crash during a run of records of zeros left no event with its exit code (only a fifth crash
+    in a row, `CrashLoop`, did); the helper's own end after a failed read whose status was left out the same way
+    left none either. Fixed: the end of a run is written when its text differs from the last state event. Searched:
+    the other logs of a supervised end. The agent supervisor logs every end of its worker with its code; the
+    collector's provider notes (`perfy-collect` `assembler::set_status`) are judged by kind and interval, each
+    provider's end noted at once (BC-782).
+  - 2026-11-16 (item 292 follow-up review I-1): the same end's detail. A crash after a configuration reason
+    (`NotSupported` from an `Init` that returned false, then a fault as the vendor DLL unloads) was published as
+    "the helper exited with code 0x..." with `Transient` and then `CrashLoop`, so Sensors & coverage no longer said
+    why the source cannot run (AGENTS.md §15). Searched: the other ends the supervisor builds after a status. A hang
+    after a configuration reason (the same DLL hanging as it unloads, so the helper never exits) gave `Hung` with
+    "sent nothing in time" alone; a malformed record, a flood or a record out of order is the helper's own breach,
+    reported as such. Fixed both: the detail keeps the reason, "NotSupported, then exited with code 0x..." and
+    "NotSupported, then did not exit and was stopped" (`supervisor::unexplained_detail`, within the wire's 64
+    characters); still counted as a crash or a hang. Tests: `a_crash_after_a_status_is_a_crash_with_its_exit_code`
+    and `a_helper_silent_after_a_configuration_reason_is_hung_with_that_reason` (each failed before the fix: the end
+    alone), `an_unexplained_end_keeps_the_configuration_reason_before_it`.
+  - 2026-11-16 (item 292 follow-up review I-8): the agent supervisor ended, without restarting it, a worker that
+    exited with `REFUSED`, which was 3, also the code of the CRT's `abort` without fault reporting: such an abort in
+    a vendor library of the worker (ADLX, ADL, NVML) ended the agent's restarts until the next sign-in. Fixed:
+    `REFUSED` is 5, and the window's `AGENT_EXIT_REFUSED` follows it. Tests: `perfy-agent`
+    `supervisor::tests::a_runtime_abort_code_restarts_the_worker` (failed with 3: the supervisor ended), `perfy`
+    `ui_shell` `an_agent_that_ends_at_start_says_why` (3 is reported as a code). Searched: the codes the supervisors
+    read as the child's own: the broker supervisor's `OK` 0 and `FAILED` 6; the agent supervisor's `OK` 0 and
+    `REFUSED`; the window's codes only choose its note.
+
+### BC-2997 A vendor record judged value by value
+
+- **Class**: a vendor call that fills a whole record can return success without filling it; a judgement that drops
+  or flags each impossible value alone keeps the record's other values as readings, although that one value shows
+  that the record was not filled.
+- **Numbering**: recorded as BC-2979 on item 301's track, the number that main gave meanwhile to "A shared resource
+  whose lock a call that can hang holds, with no way to replace it" (item 259, a38610ee); renumbered when the track
+  was replayed onto main.
+- **Seen in**: item 301 (2026-11-16), the development PC's stored Ryzen Master records of 2026-11-06 to 2026-11-10:
+  SoC voltages of 0.001 V to 0.04 V (which DEC-181 has flagged alone since 2026-11-07) with the Tctl, PPT and
+  limits of the same records kept; a TDC limit of 5.0e4 A, an EDC limit of 1.8e6 A and a PPT limit of 7.8e8 W inside
+  the store's limit range (up to 1e9) kept beside other values; item 292's review L3 dropped a limit above its
+  ceiling and kept the rest of the record.
+- **Search**: the vendor readers whose one call fills several values:
+  `rg -n "fn judge|from_raw|GetCPUParameters|GetCurrentGPUMetrics|fn status" crates/perfy-broker/src/broker
+  crates/perfy-gpu-amd/src crates/perfy-gpu-nvidia/src crates/perfy-agent/src crates/perfy-model/src/board.rs`; for
+  each, does an impossible value drop or flag that value only, while the others are stored?
+- **Prevention**: judge such a record as a whole, with one function the reader and the store share
+  (`perfy_model::rmsdk::judge`): any physically impossible value refuses the record, and the exceptions are named (a
+  value of 0 that the caller's zeroing left, a single limit below 1 other than the PPT limit, a value outside its range
+  in a field the store does not hold, BC-1054), each value judged as the store keeps it (BC-602); records stored under
+  an older judgement are repaired (BC-2998). A bound on a setting (a limit) lies far above every setting found, ten
+  times the highest: a setting rarely changes, so a bound that refused a real one would refuse every record of that
+  machine (item 301 review F1).
+- **Regression test**: `perfy-model` `rmsdk::tests` (`a_stored_reading_outside_its_range_refuses_the_record`,
+  `a_value_outside_its_range_in_a_field_the_store_does_not_hold_is_dropped`,
+  `each_stored_value_is_judged_as_the_store_keeps_it`,
+  `a_limit_above_the_ceiling_of_its_unit_refuses_the_record`, `limits_up_to_ten_times_the_highest_setting_found_are_kept`,
+  `a_single_limit_below_1_other_than_the_ppt_limit_is_dropped`, `the_verdict_follows_the_rule_on_any_record`,
+  20 000 seeded records with absurd values); `perfy-collector`
+  `broker_client::tests::the_series_are_the_stored_fields_of_the_record_judgement` (the wire's fields and the stored
+  series map to the judgement's fields).
+- **Instances**:
+  - 2026-11-16 (item 301): the Ryzen Master record. Fixed in `perfy_model::rmsdk::judge`, which the broker's
+    `rmsdk_helper::judge` calls since the integration with the follow-up of item 292 (2026-11-17, `rmsdk::VERSION`
+    2: the helper skips the records refused for a high limit or a value out of range as it skips the records of
+    zeros, `perfy-broker` `broker::rmsdk_version_tests`), and the stored records are repaired (BC-2998). At the
+    integration the judgement took the helper's order and exception: the records of zeros are judged before the
+    limits, and a single limit below 1 other than the PPT limit is dropped whatever its value. Checked, not affected:
+    the Kraken status report (each field from its own sensor, a missing one as 0xFF, `board::kraken::status`), the
+    PawnIO board samples (one register read per value), NVML (one call and one result per value), ADLX
+    `GetCurrentGPUMetrics` (a support flag and a result per metric; no false success seen).
+
+### BC-2998 Stored data kept as an older rule stored it
+
+- **Class**: a judgement or a plausible range changes where values are read, and the samples stored under the older
+  rule stay as they were: 30 days in the raw tier, a year in the minute rollups and forever in the hour rollups, so
+  charts, minima and advice keep values that the new rule refuses (or leave out values it accepts).
+- **Numbering**: recorded as BC-2980 on item 301's track, the number that main gave meanwhile to "A COMMIT whose
+  failure is returned without a ROLLBACK" (item 264, a38610ee); renumbered when the track was replayed onto main.
+- **Seen in**: item 301 (2026-11-16): after item 292 made the broker refuse records of zeros, the stored ones of
+  2026-11-08 to 2026-11-10 kept the Tctl minimum of Measurements at 0 °C over 7 and 30 days.
+- **Search**: the changes of what a reader stores, `git log -G "Plausible::new\(" --
+  crates/perfy-model/src/metrics.rs` and the judges of vendor records (`rg -n "fn judge" crates`); for each, are the
+  samples stored before it judged again?
+- **Prevention**: a change of what is stored comes with a repair of the stored samples, versioned
+  (`perfy_model::rmsdk::VERSION` for `perfy-store` `rmsdk_repair`) and shipped before the raw data concerned leaves
+  its tier, or with the reason none is needed.
+- **Regression test**: `perfy-store` `rmsdk_repair::tests`
+  (`the_rollups_are_written_again_from_the_usable_values_and_the_others_kept`: Tctl's minimum 0 before the repair
+  and 45 °C after; `a_second_run_changes_nothing`;
+  `kills_at_random_points_leave_each_day_repaired_whole_or_as_it_was`); `perfy-collector`
+  `host::tests::the_rmsdk_repair_is_logged_once_per_state`.
+- **Instances**:
+  - 2026-11-16 (item 301): the Ryzen Master records that #152, item 292 and item 301 refuse, stored before them:
+    repaired once after an upgrade (`rmsdk_repair`, [storage.md](../design/storage.md) §10).
+  - DEC-181 (SOC-SANE, 2026-11-07): the range of `cpu.voltage.soc` became 0.5 to 2 V, and the SoC voltages of 0 V
+    to 0.04 V stored before stay unflagged; the source `rmsdk` alone writes the metric, and the repair flags them:
+    a SoC voltage of 0 is dropped and one outside its range refuses its record.
+  - CP.1 (3ee39c8a): the range of `gpu.fan.duty` widened from 1.05 to 2 (NVML's intended speed may exceed 100 %),
+    so a duty above 1.05 stored before stays flagged and out of the rollups; not repaired, not checked on stored data
+    (no NVIDIA GPU on the development PC). Checked, not affected: the other changes of the ranges add the ranges of
+    new metrics (33f60ef3, 11209f59, 26cc1e9d, 389aa056; fdc1f3c6 set the first ranges).
+
 ### BC-2999 A device named by its entity key
 
 - **Class**: a text of the window names a device by its entity key or a part of it, built from an `EntityKey` or an
@@ -12895,199 +13091,3 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     on one page. All take the catalogue's order now (`Model::adapter_order`, given to the lists by
     `DeviceNames::with_adapters`; a lane's code is mapped to its adapter by the 8 hex digits,
     `DeviceNames::adapter_number_by_code`); the places in the list stay without a catalogue.
-
-### BC-2973 A test harness's layout taken for the window's
-
-- **Class**: positions or sizes found on an egui_kittest harness are used as the window's, while egui_kittest draws a
-  `build_ui_state` app in a frame 8 points in from each edge (0.36.2, `AppKind::run_ui`): the app has 16 points less
-  room each way than the harness, and stands 8 points right of and below where the window draws it, so that a row
-  that wraps wraps elsewhere and a position found on the harness misses its target in the window.
-- **Seen in**: 2026-11-16, the README scene of Measurements (item 296): the gallery located "Is memory running out?"
-  on its kittest twin, whose View row, ended by "Add series", wrapped before "Is the CPU held back by its limits?",
-  and clicked there in the 1280 x 800 window, whose row wraps after it: the window chose "Do my games run
-  smoothly?".
-- **Search**: every harness whose positions or sizes are used outside it, or stated as the window's
-  (`rg -n "build_ui_state|Harness::builder" crates`); for each: does the app get the harness's whole area?
-- **Prevention**: the gallery's twin draws the app over the whole harness (`whole_window` in
-  `examples/gallery/main.rs`), so that its positions are the window's.
-- **Regression test**: the gallery example's test `the_readme_measurements_scene_chooses_its_view_in_the_window`:
-  draws the scene as eframe does (`Context::run_ui` over the whole window), injects the click located on the twin at
-  1280 x 800 and at 960 x 1000 at 150 % and checks the option chosen (failed at 1280 x 800 with "Do my games run
-  smoothly?").
-- **Instances**:
-  - 2026-11-16: the gallery's twin (fixed: every scene's clicks and hovers landed 8 points right of and below their
-    targets; the View row's wrap made it visible). Not changed: the UI tests' harness (`tests/common/mod.rs`
-    `harness`, `ui_widths`), whose app has 16 points less room each way than the harness size: a check at a stated
-    width runs 16 points narrower (stricter), and a position measured from the harness's top includes its 8 points
-    (the first chart's top at 265, 327 and 358 points of item 296's test). Changing it moves every UI test.
-
-### BC-2974 A gap line that counts other intervals than those its chart or page lacks data in
-
-- **Class**: a line that counts gaps ("Gaps in range: ...") is built from another set of intervals than the time its
-  chart or page has no data, the set its plot shades or its readers take it for: a span the chart shades is left out
-  of its line, or a span where it has data is counted in it.
-- **Seen in**: 2026-11-16, review of item 296: a chart whose series start after the range's start (the first minutes
-  of the saturation scores) shaded that span, from the intervals of `gaps::chart_gaps` (each series' reported gaps
-  and the span before its first sample), while its line, from `gaps::chart_lacking`, counted the reported gaps only:
-  the line equalled the status line's "No gaps in range" and was left out. And the page's gaps, "the collector's
-  own", were those of the processors' Load alone: a hole of the Load while every other series sampled was the status
-  line's "no data", and the CPU load chart's line, which counts the page's gaps, equalled it and was left out.
-- **Search**: every place that counts or names gaps and every place that shades them in `crates/perfy/src/ui`
-  (`rg -n "chart_lacking|chart_gaps|page_lacking|collector_lacking|gap_summary|paint_all" crates/perfy/src/ui`);
-  for each count: is its set the one shaded for the same chart, and the time the chart or page has no data, not one
-  source's? Where gaps of several series are combined (`rg -n "flat_map\(\|e\| e\.gaps" crates/perfy/src/ui`): does a
-  gap of one series stand for the others, which have data there, or does a series without a sample count?
-- **Prevention**: `gaps::chart_lacking` counts the span before the first sample of the chart's value series where it
-  is longer than the page's at the answer's start by more than a column and 5 s, the collector's providers' start
-  skew (`gaps::leading`), as no data, a gap of the page inside it kept apart with its cause (`gaps::with_uncovered`),
-  and leaves out a gap of the page in which its value series have a sample more than a column and 5 s from its ends
-  (`gaps::holds_data`). The page's gaps come from the collector's witnesses, the Load, the memory in use and its own
-  working set, three providers (`navigator::page_series`): where all of them with a sample in the answer lack data,
-  each piece by the most specific cause they report (`gaps::collector_lacking`); a gap of one of them alone never
-  counts, whatever its cause, as the store names a series' gap after any event inside it.
-- **Regression test**: `perfy` `gaps::tests::a_chart_counts_the_span_before_its_first_sample`,
-  `one_witness_hole_is_no_gap_of_the_collector`, `a_witness_without_samples_is_no_gap_of_the_collector`,
-  `a_long_hole_of_one_witness_leaves_the_collector_the_sleep_they_share` (failed: the whole hole as a sleep),
-  `a_chart_counts_no_page_gap_its_series_sample_in`; `ui_history_chart`
-  `a_chart_counts_the_span_before_its_first_sample_in_both_themes` (failed: no line on the Frame rate chart),
-  `a_hole_in_the_load_alone_is_no_gap_of_the_page_in_both_themes` (failed: "2 no data" on the status line, no line
-  on the CPU load chart), `a_witness_without_samples_is_no_gap_of_the_page_in_both_themes` (failed: "1 sleep
-  (15 min 00 s)" over the 15-minute range).
-- **Instances**:
-  - 2026-11-16 (item 296): the chart gap lines (fixed). Checked, not affected: the estimated wall power chart (each run
-    of columns without an estimate before the last with one is a reported gap, so its start is counted), the CPU
-    chart (its line and its shading go through the same two functions), the status line (`gaps::collector_lacking`
-    counts the span before the first sample), the overview (shades, counts nothing).
-  - 2026-11-16 (item 296): the status line's gaps, from the Load alone (fixed: the collector's witnesses). Checked: the
-    overview shades the gaps of the Load it draws, which is its own series; the status line without the collector's
-    answer (`gaps::page_lacking` over the charts' answers, an older service) counts where every charted series lacks
-    data, the gaps of one source only when the page shows one chart of one source.
-  - 2026-11-17 (item 296): `gaps::collector_lacking` added every gap of a cause other than "no data" that any witness
-    reported, at its full length, witnesses without a sample included: a witness without a sample over a week with one
-    sleep made the status line "1 sleep (7 d 00 h)", and a hole of the Load of 3 h around a sleep of 10 s a sleep of
-    3 h (fixed: only what every witness with a sample lacks). The tests had put a sleep in the Load alone; they put it
-    in every series now, as the store reports it (`common::with_collector_gap`). Checked: the chart lines count each
-    value series' gaps by design (a chart lacks a series' data in its gap); the CPU chart splits its band at any
-    series' gap, a drawing rule, not a count. Not fixed here: the store names a series' gap after any event inside it
-    (`perfy_store::event::gap_cause`), so a chart's line and shading, the cursor read-out and the estimated wall
-    power's missing columns still name a hole of one series of 3 h around a sleep of 10 s a sleep of 3 h.
-
-### BC-2994 A separator of a wrapped row that wraps to the start of a row
-
-- **Class**: a `horizontal_wrapped` row puts a separator (`ui.separator()`, a dot, a bar) between groups of items; on
-  a narrow page the row wraps wherever the next item does not fit, so a separator can start a row ("| Follow live")
-  or end one, separating nothing.
-- **Numbering**: recorded as BC-2976 on item 295's track, the number that main gave meanwhile to "A kept value shown
-  after its input changed" (item 256, a38610ee); renumbered when the track was replayed onto main.
-- **Seen in**: 2026-11-16, review of item 295: the range row of Measurements on narrow pages read "| Follow live" at
-  the start of its last row.
-- **Search**: every separator drawn inside a wrapped row (`rg -n -B30 "ui.separator\(\)" crates/perfy/src/ui` within
-  `horizontal_wrapped`): can the row wrap just before or just after it?
-- **Prevention**: `widgets::separate`: a separator is drawn only when the item after it, measured from its text
-  (`widgets::item_width`, `button_width`, `checkbox_width`), fits on the same row, and the row is ended there
-  otherwise, so that the next group starts the next row without one.
-- **Regression test**: `ui_history_chart` `no_separator_starts_a_row_of_the_range_bar_at_any_width_in_both_themes`
-  (Measurements and Bottlenecks, window widths from 640 to 1 600 points; failed at 660 points: a row started 14
-  points in, after a separator); `ui_timeline`
-  `no_separator_starts_a_row_of_the_toolbar_or_the_legend_at_any_width_in_both_themes` (640 to 1 600 points; with a
-  separator before every group, fails from 1 213 to 1 226 points on the toolbar and in five spans from 696 to 1 539
-  on the legend); `ui_now` `no_separator_starts_a_row_of_the_status_lines_at_any_width_in_both_themes` (640 to 2 000
-  points, both arrangements; a foreground name of 45 characters, since with the fixture's "game.exe" no width puts a
-  separator at the end of a row; fails from 735 to 750 points). A sweep reads each row's first item through
-  `common::layout::row_lefts`, a wrapped label or named value by the rows of its text: its box starts in the row
-  before. Each failing span covers 11 to 16 consecutive widths, so a step of 10 points finds each.
-- **Instances**:
-  - 2026-11-16 (item 295): the range row of Measurements and Bottlenecks (`widgets::range_bar::show`), the toolbar
-    and the legend row of Bottlenecks (`pages::timeline`), the status lines of Now (`pages::now::summary`) (fixed).
-    Checked, not affected: the top bar (one row that does not wrap), and the separators between blocks of the side
-    bar, About, Advice, Components, Know your PC, Settings, Sensors and the support card (vertical layouts or rows
-    that do not wrap).
-
-### BC-2968 A pointer left at rest by a page switch read as a hover
-
-- **Class**: a page that sets lasting state from where the pointer is (a chart cursor, a selected point) reads the
-  pointer where a click on the previous page left it: after a link switches pages, a pointer at rest over a plot of
-  the new page counts as pointing there and replaces what the link placed, although it never moved.
-- **Seen in**: 2026-11-16, item 297 (SD10 of the Measurements and Bottlenecks review note): after "Show in
-  Measurements" on Bottlenecks' Explain panel, the pointer left where the button was could rest on a plot of
-  Measurements, whose hover moved the cursor the link had placed on the second (the link's test clicked through
-  AccessKit to keep the pointer away).
-- **Search**: every lasting state set from a hover position (`rg -n "hover_pos\(\)|hovered\(\)" crates/perfy/src/ui`);
-  for each, whether a click on another page or a widget that moves away can leave the pointer at rest over it, and
-  whether what it sets outlasts the frame. Not instances: hover looks (`kit` cards, Advice and Components rows, the
-  legend row's emphasis), the lanes' hover texts (`lanes.rs`), the overview's brush (set by a press and a drag only).
-- **Prevention**: a point placed by a link holds while the pointer rests (`HistoryState::cursor_placed`,
-  `ChartView::held`): until the pointer moves, or a pointer button is pressed, on a chart, the charts, the CPU
-  chart's heat strip and per-core charts and the power chart take no hover from it and draw the placed cursor,
-  without a crosshair, hover label or tooltip under the pointer; a press elsewhere leaves it placed. Every item of the
-  page reports the time under the pointer through one gate (`history::Pointer::hover`), which takes none while the
-  placed cursor holds, so that an item added to the page later cannot set the cursor from its own hover.
-- **Regression test**: `perfy` `ui_timeline`
-  `a_placed_cursor_holds_until_the_pointer_moves_or_presses_on_a_chart_in_both_themes` (failed before the fix: the
-  readout named the second under the resting pointer, four and a half minutes from the placed one),
-  `a_placed_second_outside_the_range_holds_under_a_resting_pointer_in_both_themes` (failed before its fix: "Cursor:
-  10:12:26" instead of "Cursor: point at a chart").
-- **Instances**:
-  - 2026-11-16 (item 297): fixed: Measurements' cursor after "Show in Measurements" or a second selected on
-    Bottlenecks.
-  - 2026-11-17 (E1 of the review of item 297): fixed: the hold required a drawn cursor, so that it ended at the
-    second frame when the range did not hold the placed second (the shared range moved after it was explained),
-    and the resting pointer's second replaced it (`placed` now follows `cursor_placed` alone).
-  - 2026-11-17 (E3 of the review of item 297): open until the join of item 298: its context lanes (not on this
-    branch) set the page's cursor from their own hover, which a pointer resting on the lanes after "Show in
-    Measurements" would turn into the cursor of every chart. The hold is now the page's rule (`history::Pointer`,
-    test `ui_timeline` `a_placed_cursor_holds_under_a_pointer_resting_on_any_chart_in_both_themes`, every plot of the
-    page; `history::tests::no_item_moves_a_placed_cursor_under_a_resting_pointer`); the lanes item reports its hover
-    through it and takes the hold as the charts do when it joins.
-
-### BC-2969 A time context shared by two pages, held by each as its own transient state
-
-- **Class**: two pages share a time context (a range relative to the clock such as "the last 7 days", a selected
-  second) but each turns it into concrete values from its own transient state, such as the clock reading of its own
-  first query or where its pointer is, so that the pages show different ranges or seconds for the same choice, or
-  the pointer on one page replaces what was selected on the other.
-- **Seen in**: 2026-11-17, review of item 297 (E1, E5): Measurements ended a preset that does not follow live data
-  at its first query (on the column grid of item 238) and Bottlenecks at its own first frame: "7 days" chosen on
-  Measurements, with Bottlenecks opened an hour later, ended at 10:33:16 on one page and 11:27:22 on the other, so
-  that a second of Bottlenecks' last hour got no cursor on Measurements, the 31-day note and "What limited this?"
-  referred to a range Bottlenecks did not draw, and Bottlenecks' steps started from Measurements' query; turning
-  "Follow live" off left each page its own end as well. The range shown (`current`) was read from the charts' query,
-  which a further query of the same range (a fitting pass of "All", a change of the charts) marked as not sent, so
-  that the preset ending now stood for it until Measurements was drawn again (E5). The selected second was the latest
-  second of Measurements' cursor, which the pointer sets on every chart it passes over: back on Bottlenecks, the
-  second explained there was replaced by the one last pointed at, and an Explain was asked that nobody asked for
-  (E2).
-- **Search**: every value of `HistoryState` that Bottlenecks reads (`rg -n "app\.history\."
-  crates/perfy/src/ui/pages/timeline.rs crates/perfy/src/ui/pages/timeline`), every clock reading that makes a
-  range of the shared one (`rg -n "range_end\(\)|now_utc\(\)" crates/perfy/src/ui/pages/history
-  crates/perfy/src/ui/pages/timeline.rs crates/perfy/src/ui/pages/timeline`) and every value a hover sets
-  (`rg -n "hover_pos\(\)|hovered|\.hover\b" crates/perfy/src/ui/pages/history crates/perfy/src/ui/pages/timeline.rs`):
-  is the concrete value taken once, set only by a deliberate act, and read by both pages?
-- **Prevention**: a range that does not follow live data is taken once, by the first page that needs it after a
-  change (`HistoryState::fixed`), kept (`range::Pinned`) and read by the charts' query (`query::round_at`), the
-  Timeline range of both pages (`timeline_range`) and the range shown (`current`); the range "All" is narrowed to
-  replaces it (`HistoryState::keep`); turning "Follow live" off stops the range at the clock for both pages. Only a
-  range that follows live data is taken by each page at its own cadence. The selected second is a value of its own
-  (`HistoryState::selected_second`), set by a selection only (`select_second`); Measurements' cursor, which the
-  pointer moves, stays Measurements' own.
-- **Regression test**: `perfy` `ui_timeline`
-  `a_range_that_does_not_follow_ends_at_one_second_on_both_pages_in_both_themes` (failed before the fix:
-  "2026-10-04 10:33:16" against "2026-10-04 11:27:22"),
-  `pointing_at_a_chart_keeps_the_second_selected_on_bottlenecks_in_both_themes` (failed before its fix: the Explain
-  panel named 10:23:20, the second pointed at, instead of the selected 10:24:22),
-  `ui::pages::history::range::tests::a_range_that_does_not_follow_is_taken_once_for_both_pages`,
-  `ui::pages::history::tests::a_query_of_the_same_range_keeps_the_range_shown` (failed: the year "All" first looks
-  over instead of the range it was narrowed to).
-- **Instances**:
-  - 2026-11-17 (E1, E5 of the review of item 297): fixed: the charts' query of a preset that does not follow,
-    Bottlenecks' range, the limiter shares' range, the range shown and its steps, Bottlenecks' 31-day note, "All"
-    turned to follow (it took the charts' last query, possibly of another range chosen on Bottlenecks), "Follow
-    live" turned off. Checked, not affected: the power chart, the series picker's presence and the page's gaps read
-    the charts' query (`round`); the score lanes ask the range of the Timeline answer; the overview of the whole
-    history asks a range of its own; Sessions & events, Compare and Advice keep ranges that no other page shows, and
-    Advice's "Show in Measurements" sets a span.
-  - 2026-11-17 (E2 of the review of item 297): fixed: the selected second that Bottlenecks explains and draws on its
-    lanes (`selected_second` returned Measurements' `cursor_held`). Checked, not affected: the other values a hover
-    sets are Measurements' own cursor and readout (`cursor_x`, `cursor_held`), the lanes' and the heat strip's hover
-    texts, the legend row's emphasis; the range, "Follow live", "Back" and the custom fields change by clicks and keys
-    only, and the overview's brush by a press and a drag.
