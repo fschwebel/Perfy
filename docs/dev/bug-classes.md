@@ -12877,19 +12877,24 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: every place that counts or names gaps and every place that shades them in `crates/perfy/src/ui`
   (`rg -n "chart_lacking|chart_gaps|page_lacking|collector_lacking|gap_summary|paint_all" crates/perfy/src/ui`);
   for each count: is its set the one shaded for the same chart, and the time the chart or page has no data, not one
-  source's?
+  source's? Where gaps of several series are combined (`rg -n "flat_map\(\|e\| e\.gaps" crates/perfy/src/ui`): does a
+  gap of one series stand for the others, which have data there, or does a series without a sample count?
 - **Prevention**: `gaps::chart_lacking` counts the span before the first sample of the chart's value series where it
   is longer than the page's at the answer's start by more than a column and 5 s, the collector's providers' start
   skew (`gaps::leading`), as no data, a gap of the page inside it kept apart with its cause (`gaps::with_uncovered`),
   and leaves out a gap of the page in which its value series have a sample more than a column and 5 s from its ends
   (`gaps::holds_data`). The page's gaps come from the collector's witnesses, the Load, the memory in use and its own
-  working set, three providers (`navigator::page_series`): where all of them lack data, or a gap of a cause of the
-  collector's (`gaps::collector_lacking`).
+  working set, three providers (`navigator::page_series`): where all of them with a sample in the answer lack data,
+  each piece by the most specific cause they report (`gaps::collector_lacking`); a gap of one of them alone never
+  counts, whatever its cause, as the store names a series' gap after any event inside it.
 - **Regression test**: `perfy` `gaps::tests::a_chart_counts_the_span_before_its_first_sample`,
-  `one_witness_hole_is_no_gap_of_the_collector`, `a_chart_counts_no_page_gap_its_series_sample_in`;
-  `ui_history_chart` `a_chart_counts_the_span_before_its_first_sample_in_both_themes` (failed: no line on the Frame
-  rate chart), `a_hole_in_the_load_alone_is_no_gap_of_the_page_in_both_themes` (failed: "2 no data" on the status
-  line, no line on the CPU load chart).
+  `one_witness_hole_is_no_gap_of_the_collector`, `a_witness_without_samples_is_no_gap_of_the_collector`,
+  `a_long_hole_of_one_witness_leaves_the_collector_the_sleep_they_share` (failed: the whole hole as a sleep),
+  `a_chart_counts_no_page_gap_its_series_sample_in`; `ui_history_chart`
+  `a_chart_counts_the_span_before_its_first_sample_in_both_themes` (failed: no line on the Frame rate chart),
+  `a_hole_in_the_load_alone_is_no_gap_of_the_page_in_both_themes` (failed: "2 no data" on the status line, no line
+  on the CPU load chart), `a_witness_without_samples_is_no_gap_of_the_page_in_both_themes` (failed: "1 sleep
+  (15 min 00 s)" over the 15-minute range).
 - **Instances**:
   - 2026-11-16 (item 296): the chart gap lines (fixed). Checked, not affected: the estimated wall power chart (each run
     of columns without an estimate before the last with one is a reported gap, so its start is counted), the CPU
@@ -12899,6 +12904,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     overview shades the gaps of the Load it draws, which is its own series; the status line without the collector's
     answer (`gaps::page_lacking` over the charts' answers, an older service) counts where every charted series lacks
     data, the gaps of one source only when the page shows one chart of one source.
+  - 2026-11-17 (item 296): `gaps::collector_lacking` added every gap of a cause other than "no data" that any witness
+    reported, at its full length, witnesses without a sample included: a witness without a sample over a week with one
+    sleep made the status line "1 sleep (7 d 00 h)", and a hole of the Load of 3 h around a sleep of 10 s a sleep of
+    3 h (fixed: only what every witness with a sample lacks). The tests had put a sleep in the Load alone; they put it
+    in every series now, as the store reports it (`common::with_collector_gap`). Checked: the chart lines count each
+    value series' gaps by design (a chart lacks a series' data in its gap); the CPU chart splits its band at any
+    series' gap, a drawing rule, not a count. Not fixed here: the store names a series' gap after any event inside it
+    (`perfy_store::event::gap_cause`), so a chart's line and shading, the cursor read-out and the estimated wall
+    power's missing columns still name a hole of one series of 3 h around a sleep of 10 s a sleep of 3 h.
 
 ### BC-2957 Marks of one axis written with different numbers of decimals
 

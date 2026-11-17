@@ -1164,17 +1164,11 @@ fn ticked(h: &Harness<'static, App>, name: &str) -> bool {
     h.get_by_label(name).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
 }
 
-/// UIR-28: inside a gap, the cursor read-out names its cause, its span and its duration, in both themes.
+/// UIR-28: inside a gap, the cursor read-out names its cause, its span and its duration, in both themes. The sleep is
+/// in every series, as the store reports it.
 #[test]
 fn the_cursor_in_a_gap_reads_its_cause_span_and_duration_in_both_themes() {
     let trace = trace();
-    let busy = trace
-        .header
-        .series
-        .iter()
-        .find(|s| s.desc.key.metric.as_str() == "cpu.busy")
-        .expect("cpu.busy")
-        .id;
     // Within the 15-minute range, before the trace's first sample.
     let end = last_tick(&trace);
     let at = |s: i64| end.checked_add_micros(-s * 1_000_000).expect("in range");
@@ -1184,7 +1178,7 @@ fn the_cursor_in_a_gap_reads_its_cause_span_and_duration_in_both_themes() {
         reason: perfy_wire::ui::GapReason::Suspend,
     };
     for look in [DARK, LIGHT] {
-        let (mut h, _) = first_chart_alone(trace_source().with_gap(busy, gap), look);
+        let (mut h, _) = first_chart_alone(with_collector_gap(trace_source(), &trace, gap), look);
         let t = transform(&h, 0);
         let p = t.position_from_point(&egui_plot::PlotPoint::new(x_of(at(450)), 50.0));
         h.event(egui::Event::PointerMoved(p));
@@ -1201,18 +1195,11 @@ fn the_cursor_in_a_gap_reads_its_cause_span_and_duration_in_both_themes() {
     }
 }
 
-/// UIR-28: the page's gap line counts the collector's own gaps (those of the package's Load) per cause once for the
-/// whole page, in both themes.
+/// UIR-28: the page's gap line counts the collector's own gaps (where its witness series all lack data: a sleep, which
+/// the store reports in every series) per cause once for the whole page, in both themes.
 #[test]
 fn the_page_gap_line_counts_the_collectors_gaps_once_in_both_themes() {
     let trace = trace();
-    let busy = trace
-        .header
-        .series
-        .iter()
-        .find(|s| s.desc.key.metric.as_str() == "cpu.busy")
-        .expect("cpu.busy")
-        .id;
     let end = last_tick(&trace);
     let at = |s: i64| end.checked_add_micros(-s * 1_000_000).expect("in range");
     let gap = perfy_wire::ui::Gap {
@@ -1221,7 +1208,7 @@ fn the_page_gap_line_counts_the_collectors_gaps_once_in_both_themes() {
         reason: perfy_wire::ui::GapReason::Suspend,
     };
     for look in [DARK, LIGHT] {
-        let (h, _) = first_chart_alone(trace_source().with_gap(busy, gap), look);
+        let (h, _) = first_chart_alone(with_collector_gap(trace_source(), &trace, gap), look);
         let gaps = value_of(&h, GAPS_NAME);
         assert!(gaps.contains("1 sleep (10\u{a0}s)"), "{gaps}");
         assert_eq!(h.query_all_by_label(GAPS_NAME).count(), 1);
@@ -1250,13 +1237,6 @@ fn status_shape(h: &Harness<'static, App>) -> Vec<common::shape::Shape> {
 #[test]
 fn the_status_line_keeps_its_shape_across_data_sets_in_both_themes() {
     let trace = trace();
-    let busy = trace
-        .header
-        .series
-        .iter()
-        .find(|s| s.desc.key.metric.as_str() == "cpu.busy")
-        .expect("cpu.busy")
-        .id;
     let end = last_tick(&trace);
     let at = |s: i64| end.checked_add_micros(-s * 1_000_000).expect("in range");
     let sleep = perfy_wire::ui::Gap {
@@ -1289,7 +1269,7 @@ fn the_status_line_keeps_its_shape_across_data_sets_in_both_themes() {
             .collect();
         assert!(between.is_empty(), "{between:?}");
         assert!(range.top() > view.bottom() && range.bottom() < header.top());
-        let (mut h, _) = first_chart_alone(trace_source().with_gap(busy, sleep), look);
+        let (mut h, _) = first_chart_alone(with_collector_gap(trace_source(), &trace, sleep), look);
         let p =
             transform(&h, 0).position_from_point(&egui_plot::PlotPoint::new(x_of(at(60)), 50.0));
         h.event(egui::Event::PointerMoved(p));
@@ -1457,6 +1437,46 @@ fn a_hole_in_the_load_alone_is_no_gap_of_the_page_in_both_themes() {
         assert!(load.starts_with("no data"), "{load}");
         let used = value_of(&h, "Measurements Memory: Used at cursor");
         assert!(!used.starts_with("no data") && used != "\u{2013}", "{used}");
+    }
+}
+
+/// Item 296 (BC-2974): a witness of the collector without a sample in the range is left out of the page's gaps,
+/// whatever gap the store answers for it (one gap over the whole range, named after any event in it): the memory in
+/// use without a sample, with a sleep over the whole range, leaves the status line as it reads without that gap, in
+/// both themes. Before, the page took every gap of the collector's causes from any witness, so the status line read
+/// one sleep over the whole range.
+#[test]
+fn a_witness_without_samples_is_no_gap_of_the_page_in_both_themes() {
+    let mut trace = fixture_trace();
+    let used = trace
+        .header
+        .series
+        .iter()
+        .find(|s| s.desc.key.metric.as_str() == "mem.used")
+        .expect("mem.used")
+        .id;
+    for frame in &mut trace.frames {
+        frame.samples.retain(|(id, _)| *id != used);
+    }
+    let first = trace.frames.first().expect("frames").tick;
+    let last = trace.frames.last().expect("frames").tick;
+    let day = 86_400_000_000;
+    let whole = perfy_wire::ui::Gap {
+        from: first.checked_add_micros(-day).expect("in range"),
+        to: last.checked_add_micros(day).expect("in range"),
+        reason: perfy_wire::ui::GapReason::Suspend,
+    };
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(TraceSource::new(trace.clone()), look);
+        open(&mut h, "Measurements");
+        h.run();
+        let quiet = value_of(&h, GAPS_NAME);
+        let mut h = source_harness(TraceSource::new(trace.clone()).with_gap(used, whole), look);
+        open(&mut h, "Measurements");
+        h.run();
+        let gaps = value_of(&h, GAPS_NAME);
+        assert_eq!(gaps, quiet);
+        assert!(!gaps.contains("sleep"), "{gaps}");
     }
 }
 

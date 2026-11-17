@@ -177,25 +177,16 @@ pub fn page_lacking<'a>(
 /// The collector's own gaps in `data`, an answer of its witness series over the page range (item 296,
 /// `navigator::page_series`: the processors' Load, the memory in use and the collector's own working set, read by
 /// different providers whenever the collector records): where every one of them with a sample in the answer lacks
-/// data, with the time from the answer's start to their first sample ([`page_lacking`]), and the gaps whose cause is
-/// the collector's (sleep, recording stopped, a full disk, a clock change) whichever of them reports one. A hole of one
-/// of them alone, a provider that failed for a while, is not the collector's (BC-2974: it was the status line's "no
-/// data" while the other series sampled). When none of them has a sample, the gaps they all report, else the whole
-/// answer without data.
+/// data, each piece named by the most specific cause they report for it, with the time from the answer's start to
+/// their first sample ([`page_lacking`]). A sleep, a stop of recording, a full disk or a clock change leaves every
+/// witness without data, so it is in what they share. A hole of one of them alone, a provider that failed for a while,
+/// is not the collector's, whatever its cause (BC-2974): the store names a series' gap after any event inside it, so
+/// that a witness without a sample over a week with one sleep, or a hole of the Load of three hours around a sleep of
+/// 10 s, reads as a sleep over its whole length. When none of them has a sample, the gaps they all report, else the
+/// whole answer without data.
 pub fn collector_lacking(data: &HistoryData) -> Vec<Interval> {
     if data.envelopes.values().any(|e| !e.columns.is_empty()) {
-        let causes = data
-            .envelopes
-            .values()
-            .flat_map(|e| e.gaps.iter())
-            .filter(|g| g.reason != GapReason::Unknown)
-            .map(|g| (g.from.micros(), g.to.micros(), g.reason));
-        return merge(
-            page_lacking([data], data.from)
-                .into_iter()
-                .chain(causes)
-                .collect(),
-        );
+        return page_lacking([data], data.from);
     }
     let reported = data
         .envelopes
@@ -671,15 +662,24 @@ mod tests {
     }
 
     /// Item 296 (BC-2974): over the collector's witnesses (the Load, the memory, the collector's own series), a hole of
-    /// one of them alone is no gap of the collector's, a hole they all share is, and so is a gap whose cause is the
-    /// collector's (a sleep) whichever of them reports it.
+    /// one of them alone is no gap of the collector's, whatever cause the store gives it (a sleep), and a hole they all
+    /// share is, named by the most specific cause they report for it: a sleep inside a longer hole of one of them is
+    /// a sleep of its own length.
     #[test]
     fn one_witness_hole_is_no_gap_of_the_collector() {
         let shared = gap(40, 50, GapReason::Unknown);
+        let sleep = gap(70, 75, GapReason::Suspend);
         let data = answer(&[
-            (1, vec![gap(10, 20, GapReason::Unknown), shared]),
-            (2, vec![shared]),
-            (3, vec![shared, gap(70, 75, GapReason::Suspend)]),
+            (1, vec![gap(10, 20, GapReason::Unknown), shared, sleep]),
+            (2, vec![shared, sleep]),
+            (
+                3,
+                vec![
+                    shared,
+                    gap(60, 80, GapReason::Suspend),
+                    gap(85, 95, GapReason::Suspend),
+                ],
+            ),
         ]);
         assert_eq!(
             collector_lacking(&data),
@@ -687,6 +687,42 @@ mod tests {
                 (s(40), s(50), GapReason::Unknown),
                 (s(70), s(75), GapReason::Suspend)
             ]
+        );
+    }
+
+    /// Item 296 (BC-2974): a witness without a sample in the answer is left out, whatever the gap the store answers for
+    /// it: one gap over the whole range, named after any event in it. The memory without a sample while the Load and
+    /// the collector's working set sample is no gap of the collector's. Before, a gap of the collector's causes
+    /// reported by any witness was the page's, and a week with a sleep of 10 s read "1 sleep (7 d 00 h)".
+    #[test]
+    fn a_witness_without_samples_is_no_gap_of_the_collector() {
+        let mut data = answer(&[
+            (1, Vec::new()),
+            (2, vec![gap(0, 100, GapReason::Suspend)]),
+            (3, Vec::new()),
+        ]);
+        data.envelopes
+            .get_mut(&SeriesId(2))
+            .expect("series 2")
+            .columns
+            .clear();
+        assert_eq!(collector_lacking(&data), []);
+    }
+
+    /// Item 296 (BC-2974): a hole of the Load of an hour, which the store names after the sleep of 10 s inside it, gives
+    /// the collector that sleep alone, which every witness reports. Before, the hour was the page's sleep.
+    #[test]
+    fn a_long_hole_of_one_witness_leaves_the_collector_the_sleep_they_share() {
+        let sleep = gap(1_000, 1_010, GapReason::Suspend);
+        let mut data = answer(&[
+            (1, vec![gap(600, 4_200, GapReason::Suspend)]),
+            (2, vec![sleep]),
+            (3, vec![sleep]),
+        ]);
+        data.to = Timestamp::from_micros(s(7_200));
+        assert_eq!(
+            collector_lacking(&data),
+            [(s(1_000), s(1_010), GapReason::Suspend)]
         );
     }
 

@@ -580,7 +580,8 @@ fn history_tabulates_each_series_and_names_gap_causes() {
         to: first.checked_add_micros(12_000_000).expect("in range"),
         reason: GapReason::Suspend,
     };
-    let mut h = source_harness(trace_source().with_gap(busy, gap), DARK);
+    // A sleep, which the store reports in every series.
+    let mut h = source_harness(with_collector_gap(trace_source(), &trace, gap), DARK);
     open(&mut h, "Measurements");
     h.run();
     let p = profile(DARK);
@@ -589,9 +590,9 @@ fn history_tabulates_each_series_and_names_gap_causes() {
     let min = values.iter().copied().fold(f32::INFINITY, f32::min);
     let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     assert_eq!(min_max(&h, "CPU package 0: Load"), (q(min), q(max)));
-    // The range starts before the trace's first tick (PA-10: that time is a gap too). The package's Load is the
-    // collector's own series: its sleep is the page's, in the status line, and the CPU load chart, whose line would
-    // repeat it, has none (item 296).
+    // The range starts before the trace's first tick (PA-10: that time is a gap too). The sleep leaves the collector's
+    // witnesses (the package's Load, the memory in use) without data: it is the page's, in the status line, and the
+    // CPU load chart, whose line would repeat it, has none (item 296).
     let gaps = value_of(&h, GAPS_NAME);
     assert!(gaps.starts_with("Gaps in range: 1 no data ("), "{gaps}");
     assert!(gaps.ends_with("), 1 sleep (2\u{a0}s)"), "{gaps}");

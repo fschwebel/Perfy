@@ -650,11 +650,15 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   of the charts' queries the page asks the collector's witness series (`navigator::page_series`: the processors'
   Load, the memory in use and the collector's own working set, read by three providers whenever the collector
   records) over the round's range in its columns (one `QuerySeriesMeans`, `navigator::request_page`); the line counts
-  where all of them lack data (sleep, the service stopped), the gaps of a cause of the collector's (sleep, recording
-  stopped, a full disk, a clock change) whichever of them reports one, and the time from the start of the range to
-  their first sample. A hole of one of them alone, a provider that failed for a while, is not the page's (BC-2974:
-  a hole of the Load alone was the status line's "no data", and every chart's line, which counts the page's gaps,
-  equalled it and was left out). Until that answer is there, or when it fails (a service without column
+  where all of them with a sample in the answer lack data, each piece by the most specific cause they report for it
+  (a sleep, a stop of recording, a full disk or a clock change leaves every one of them without data), and the time
+  from the start of the range to their first sample. A hole of one of them alone, a provider that failed for a
+  while, is not the page's, whatever its cause, and a witness without a sample in the answer is left out (BC-2974: a
+  hole of the Load alone was the status line's "no data", and every chart's line, which counts the page's gaps,
+  equalled it and was left out; then a gap of the collector's causes from any witness was the page's, and as the
+  store names a series' gap after any event inside it, a witness without a sample over a week with one sleep read
+  "1 sleep (7 d 00 h)", and a hole of the Load of 3 h around a sleep of 10 s a sleep of 3 h). Until that answer is
+  there, or when it fails (a service without column
   means), it counts the gaps every charted series reports and the time before the first sample of any of them, as
   before (`gaps::page_lacking`). Before, the page's line came from the charts' answers only, so that it depended on
   the charts shown (at 6 h, "1 no data (5 s)" on the Overview, "2 no data (24 min 54 s)" on "What limited my
@@ -675,6 +679,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `a_chart_gap_line_counts_its_values_and_shows_only_where_it_differs_in_both_themes`,
   `a_chart_counts_the_span_before_its_first_sample_in_both_themes`,
   `a_hole_in_the_load_alone_is_no_gap_of_the_page_in_both_themes`,
+  `a_witness_without_samples_is_no_gap_of_the_page_in_both_themes`,
   `the_page_gaps_do_not_depend_on_the_charts_shown_in_both_themes`,
   `without_the_collectors_gaps_the_status_line_counts_the_charts_in_both_themes`; `ui_history`
   `the_page_and_every_chart_count_the_same_gaps_in_both_themes`; `ui_power`

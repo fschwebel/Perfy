@@ -645,25 +645,18 @@ fn absurd_answers_are_drawn() {
 }
 
 /// #88: Measurements names the gap of a stop in its gap line: the page's, in the status line (item 296), since the
-/// stop is the collector's own gap, which its package Load shows.
+/// stop is the collector's own gap, which the store reports in every series and so in its witnesses.
 #[test]
 fn measurements_names_the_gap_of_a_stop_in_both_themes() {
     let trace = trace();
     let first = trace.frames.first().expect("frames").tick;
-    let busy = trace
-        .header
-        .series
-        .iter()
-        .find(|s| s.desc.key.metric.as_str() == "cpu.busy")
-        .expect("cpu.busy")
-        .id;
     let gap = Gap {
         from: first.checked_add_micros(10_000_000).expect("in range"),
         to: first.checked_add_micros(12_000_000).expect("in range"),
         reason: GapReason::RecordingStopped,
     };
     for look in [DARK, LIGHT] {
-        let mut h = source_harness(trace_source().with_gap(busy, gap), look);
+        let mut h = source_harness(with_collector_gap(trace_source(), &trace, gap), look);
         open(&mut h, "Measurements");
         h.run();
         let gaps = value_of(&h, perfy::ui::pages::history::GAPS_NAME);

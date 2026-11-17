@@ -56,6 +56,21 @@ pub fn fixture_source() -> TraceSource {
     TraceSource::new(fixture_trace())
 }
 
+/// `source` with `gap` in every series of `trace`: a gap of the collector's own (a sleep, a stop of recording), which
+/// the store reports for every series it records (`perfy_store::event::gap_cause` names each series' gap). A gap
+/// added to one series stands for a hole of that series alone.
+pub fn with_collector_gap(
+    source: TraceSource,
+    trace: &Trace,
+    gap: perfy_wire::ui::Gap,
+) -> TraceSource {
+    trace
+        .header
+        .series
+        .iter()
+        .fold(source, |s, info| s.with_gap(info.id, gap))
+}
+
 /// Window size of every harness, in points (1 pixel per point).
 pub const SIZE: [f32; 2] = [1280.0, 900.0];
 
