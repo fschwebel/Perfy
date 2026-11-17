@@ -17,7 +17,8 @@
 //! can wait for a stop request as well ([`StopEvent`], [`Pipe::connect_until`], [`Pipe::read_until`]): it then
 //! wakes up for the client, the data, the time-out or the stop, and not every 50 ms to look at a flag. A thread
 //! that waits for a delay or for another process or thread to end waits for the stop as well ([`StopEvent::wait`],
-//! [`StopEvent::wait_for`]).
+//! [`StopEvent::wait_for`]). A thread that also has something to do when another thread says so (a frame to push)
+//! waits for a wake-up beside the data and the stop ([`WakeEvent`], [`Pipe::read_or_wake`]).
 
 #![deny(
     clippy::indexing_slicing,
@@ -136,6 +137,87 @@ impl StopEvent {
     pub(crate) fn raw(&self) -> HANDLE {
         self.event.as_raw_handle()
     }
+}
+
+/// A wake-up request for one waiting thread (item 255): an auto-reset event. Whoever changes a state the thread
+/// reads (a frame to push, settings to send) raises it after the change; the thread reads the state after every
+/// wake-up and before every wait ([`Pipe::read_or_wake`]). A wake-up raised before the wait stays up and ends that
+/// wait at once, so none is lost; several raised before the wait count once; the wait that ends on it lowers it.
+#[derive(Debug)]
+pub struct WakeEvent {
+    event: OwnedHandle,
+}
+
+impl WakeEvent {
+    pub fn new() -> Result<WakeEvent> {
+        // SAFETY: no security attributes and no name; an auto-reset event, initially non-signalled.
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if event.is_null() {
+            return Err(Error::last("CreateEventW"));
+        }
+        Ok(WakeEvent {
+            // SAFETY: `event` is a handle just created and owned by nobody else.
+            event: unsafe { OwnedHandle::from_raw_handle(event) },
+        })
+    }
+
+    /// Raises the wake-up: the waiting thread's wait ends, or its next one when it is not waiting.
+    pub fn wake(&self) -> Result<()> {
+        // SAFETY: the event handle is owned by `self` and live.
+        let ok = unsafe { SetEvent(self.event.as_raw_handle()) };
+        if ok == 0 {
+            return Err(Error::last("SetEvent"));
+        }
+        Ok(())
+    }
+}
+
+/// The most handles one `WaitForMultipleObjects` takes (`MAXIMUM_WAIT_OBJECTS`).
+const MAX_WAIT_OBJECTS: u32 = 64;
+
+/// Waits until one of `objects` is signalled, up to `timeout` (`None`: without a time-out): the index of the
+/// signalled one (the lowest when several are), or `None` after the time-out. Only the object that ends the wait has
+/// its state changed (an auto-reset event lowered, a mutex owned); a mutex its owner left counts as signalled.
+fn wait_any(objects: &[BorrowedHandle<'_>], timeout: Option<Duration>) -> Result<Option<usize>> {
+    let handles: Vec<HANDLE> = objects.iter().map(AsRawHandle::as_raw_handle).collect();
+    let count = u32::try_from(handles.len())
+        .ok()
+        .filter(|n| (1..=MAX_WAIT_OBJECTS).contains(n))
+        .ok_or(Error::Malformed {
+            api: "WaitForMultipleObjects",
+            what: "no handle or too many handles to wait for",
+        })?;
+    let ms = timeout.map_or(INFINITE, millis);
+    // SAFETY: every handle is borrowed from its owner for the call (the `BorrowedHandle` lifetimes), so all stay
+    // live; `handles` holds exactly `count` of them; the call waits for any one (no wait-all) and changes no memory.
+    let r = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, ms) };
+    if r == WAIT_TIMEOUT {
+        return Ok(None);
+    }
+    let index = if r.wrapping_sub(WAIT_OBJECT_0) < count {
+        r.wrapping_sub(WAIT_OBJECT_0)
+    } else if r.wrapping_sub(WAIT_ABANDONED_0) < count {
+        r.wrapping_sub(WAIT_ABANDONED_0)
+    } else {
+        return Err(Error::last("WaitForMultipleObjects"));
+    };
+    usize::try_from(index)
+        .map(Some)
+        .map_err(|_| Error::Malformed {
+            api: "WaitForMultipleObjects",
+            what: "index out of range",
+        })
+}
+
+/// How [`Pipe::read_or_wake`] ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadWait<'a> {
+    /// What [`Pipe::read`] gives: data, the time-out (the read stays pending) or the end of the pipe.
+    Read(ReadOutcome<'a>),
+    /// The stop was raised; the read stays pending.
+    Stopped,
+    /// The wake-up was raised (this wait lowered it); the read stays pending.
+    Woken,
 }
 
 /// How a wait for an operation or an object and a [`StopEvent`] ended.
@@ -562,6 +644,35 @@ impl Pipe {
             Waited::Completed => self.end_read().map(Some),
             Waited::TimedOut => Ok(Some(ReadOutcome::TimedOut)),
             Waited::Stopped => Ok(None),
+        }
+    }
+
+    /// [`Pipe::read_until`] that also ends on `wake` (item 255): a connection thread that waits for a request and
+    /// has something to push when another thread says so waits for the request, the time-out (`None`: none), the stop
+    /// or the wake-up, and wakes up for nothing else. A completed read wins over a stop and a wake-up raised at the
+    /// same time, and the stop over the wake-up; what did not end the wait stays raised for the next one. After a
+    /// stop or a wake-up the read stays pending, as after a time-out: the next call continues it (no byte is lost or
+    /// read twice) and dropping the pipe cancels it. Without `wake` it is [`Pipe::read_until`] with an optional
+    /// time-out.
+    pub fn read_or_wake(
+        &mut self,
+        timeout: Option<Duration>,
+        stop: &StopEvent,
+        wake: Option<&WakeEvent>,
+    ) -> Result<ReadWait<'_>> {
+        if self.begin_read()? {
+            return Ok(ReadWait::Read(ReadOutcome::Closed));
+        }
+        let (read, stopped) = (self.read.event.as_handle(), stop.event.as_handle());
+        let waited = match wake {
+            Some(w) => wait_any(&[read, stopped, w.event.as_handle()], timeout)?,
+            None => wait_any(&[read, stopped], timeout)?,
+        };
+        match waited {
+            Some(0) => self.end_read().map(ReadWait::Read),
+            Some(1) => Ok(ReadWait::Stopped),
+            Some(_) => Ok(ReadWait::Woken),
+            None => Ok(ReadWait::Read(ReadOutcome::TimedOut)),
         }
     }
 
@@ -1175,6 +1286,189 @@ mod tests {
             srv.read_until(Duration::from_secs(5), &stop).unwrap(),
             Some(ReadOutcome::Closed)
         );
+    }
+
+    /// What a [`Pipe::read_or_wake`] gave, owned (so that it can leave a test thread).
+    #[derive(Debug, PartialEq, Eq)]
+    enum Got {
+        Data(Vec<u8>),
+        TimedOut,
+        Closed,
+        Stopped,
+        Woken,
+    }
+
+    fn read_waking(
+        p: &mut Pipe,
+        timeout: Option<Duration>,
+        stop: &StopEvent,
+        wake: Option<&WakeEvent>,
+    ) -> Got {
+        match p.read_or_wake(timeout, stop, wake).unwrap() {
+            ReadWait::Read(ReadOutcome::Data(d)) => Got::Data(d.to_vec()),
+            ReadWait::Read(ReadOutcome::TimedOut) => Got::TimedOut,
+            ReadWait::Read(ReadOutcome::Closed) => Got::Closed,
+            ReadWait::Stopped => Got::Stopped,
+            ReadWait::Woken => Got::Woken,
+        }
+    }
+
+    const SHORT: Option<Duration> = Some(Duration::from_millis(20));
+
+    /// Item 255: data that completed the read wins over a stop and a wake-up raised at the same time; the wake-up is
+    /// not lost (it ends the next wait at once) and counts once.
+    #[test]
+    fn os_data_wins_over_a_wake_up_raised_at_the_same_time() {
+        let (mut srv, mut client) = pair();
+        let (stop, wake) = (StopEvent::new().unwrap(), WakeEvent::new().unwrap());
+        assert_eq!(
+            read_waking(&mut srv, SHORT, &stop, Some(&wake)),
+            Got::TimedOut
+        );
+        client.write_all(b"req", Duration::from_secs(5)).unwrap();
+        assert!(srv.read.wait(SOON).unwrap(), "the read completed");
+        wake.wake().unwrap();
+        assert_eq!(
+            read_waking(&mut srv, Some(SOON), &stop, Some(&wake)),
+            Got::Data(b"req".to_vec())
+        );
+        assert_eq!(
+            read_waking(&mut srv, Some(SOON), &stop, Some(&wake)),
+            Got::Woken
+        );
+        assert_eq!(
+            read_waking(&mut srv, SHORT, &stop, Some(&wake)),
+            Got::TimedOut
+        );
+    }
+
+    /// Item 255: wake-ups raised before the wait end it at once and count once; the read stays pending.
+    #[test]
+    fn os_a_wake_up_raised_before_the_wait_is_not_lost() {
+        let (mut srv, _client) = pair();
+        let (stop, wake) = (StopEvent::new().unwrap(), WakeEvent::new().unwrap());
+        wake.wake().unwrap();
+        wake.wake().unwrap();
+        assert_eq!(
+            read_waking(&mut srv, Some(SOON), &stop, Some(&wake)),
+            Got::Woken
+        );
+        assert!(srv.read.pending);
+        assert_eq!(
+            read_waking(&mut srv, SHORT, &stop, Some(&wake)),
+            Got::TimedOut
+        );
+    }
+
+    /// Item 255: a wake-up ends a read that waits without a time-out, and the read stays pending.
+    #[test]
+    fn os_a_wake_up_ends_a_read_that_waits_without_a_time_out() {
+        let (mut srv, _client) = pair();
+        let stop = StopEvent::new().unwrap();
+        let wake = std::sync::Arc::new(WakeEvent::new().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let wake = std::sync::Arc::clone(&wake);
+            std::thread::spawn(move || {
+                let got = read_waking(&mut srv, None, &stop, Some(&wake));
+                let _ = tx.send((got, srv.read.pending));
+            });
+        }
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        wake.wake().unwrap();
+        assert_eq!(rx.recv_timeout(SOON), Ok((Got::Woken, true)));
+    }
+
+    /// Item 255: a read left pending by wake-ups is continued by the next call: every byte written meanwhile arrives
+    /// once, in order.
+    #[test]
+    fn os_a_read_continued_after_wake_ups_delivers_every_byte_once() {
+        let (mut srv, mut client) = pair();
+        let (stop, wake) = (StopEvent::new().unwrap(), WakeEvent::new().unwrap());
+        let mut got = Vec::new();
+        let mut sent = Vec::new();
+        for i in 0..20u8 {
+            wake.wake().unwrap();
+            assert_eq!(
+                read_waking(&mut srv, Some(SOON), &stop, Some(&wake)),
+                Got::Woken
+            );
+            client.write_all(&[i; 3], Duration::from_secs(5)).unwrap();
+            sent.extend_from_slice(&[i; 3]);
+            while got.len() < sent.len() {
+                match read_waking(&mut srv, Some(SOON), &stop, Some(&wake)) {
+                    Got::Data(d) => got.extend_from_slice(&d),
+                    other => panic!("{other:?} after {} bytes", got.len()),
+                }
+            }
+        }
+        assert_eq!(got, sent);
+        assert_eq!(
+            read_waking(&mut srv, SHORT, &stop, Some(&wake)),
+            Got::TimedOut
+        );
+    }
+
+    /// Item 255: the stop ends a read that waits for a wake-up, at once when it was raised before, and wins over a
+    /// wake-up raised with it (which stays up).
+    #[test]
+    fn os_a_stop_ends_a_read_that_waits_for_a_wake_up() {
+        let (mut srv, _client) = pair();
+        let stop = std::sync::Arc::new(StopEvent::new().unwrap());
+        let wake = WakeEvent::new().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let first = read_waking(&mut srv, None, &stop, Some(&wake));
+                wake.wake().unwrap();
+                let second = read_waking(&mut srv, None, &stop, Some(&wake));
+                let third = read_waking(&mut srv, SHORT, &StopEvent::new().unwrap(), Some(&wake));
+                let _ = tx.send((first, second, third, srv.read.pending));
+            });
+        }
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        stop.set().unwrap();
+        assert_eq!(
+            rx.recv_timeout(SOON),
+            Ok((Got::Stopped, Got::Stopped, Got::Woken, true))
+        );
+    }
+
+    /// Item 255: dropping a pipe whose read was left pending by a wake-up cancels the read; the other end sees the
+    /// pipe closed.
+    #[test]
+    fn os_dropping_a_pipe_with_a_read_left_pending_by_a_wake_up_closes_it() {
+        let (mut srv, mut client) = pair();
+        let (stop, wake) = (StopEvent::new().unwrap(), WakeEvent::new().unwrap());
+        wake.wake().unwrap();
+        assert_eq!(
+            read_waking(&mut srv, Some(SOON), &stop, Some(&wake)),
+            Got::Woken
+        );
+        assert!(srv.read.pending);
+        assert_eq!(within(move || drop(srv)), Some(()));
+        assert_eq!(client.read(SOON).unwrap(), ReadOutcome::Closed);
+    }
+
+    /// Without a wake-up event the read ends on data, its time-out or the stop.
+    #[test]
+    fn os_a_read_without_a_wake_up_event_ends_on_data_time_out_or_stop() {
+        let (mut srv, mut client) = pair();
+        let stop = StopEvent::new().unwrap();
+        assert_eq!(read_waking(&mut srv, SHORT, &stop, None), Got::TimedOut);
+        client.write_all(b"x", Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            read_waking(&mut srv, Some(SOON), &stop, None),
+            Got::Data(b"x".to_vec())
+        );
+        stop.set().unwrap();
+        assert_eq!(read_waking(&mut srv, None, &stop, None), Got::Stopped);
+    }
+
+    #[test]
+    fn a_wait_for_no_handle_is_refused() {
+        assert!(wait_any(&[], SHORT).is_err());
     }
 
     #[test]
