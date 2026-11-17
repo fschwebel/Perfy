@@ -21,8 +21,9 @@
 //! later in tick time: once per stage interval while the disk is full (SQLITE_FULL), and after any other error
 //! with a back-off that doubles from one stage interval to [`COMMIT_RETRY_MAX_US`] (S-F06 of the 0.2.4 audit:
 //! such an error was retried at every frame, with no bound on the pending samples). While commits fail, frames
-//! beyond a memory bound are dropped (a gap) and counted ([`Writer::commit_failure`]). The first stage commit
-//! that succeeds ends the episode; an episode with a full disk records a `DiskFull` event (from, until, dropped
+//! beyond a memory bound are dropped (a gap) and counted ([`Writer::commit_failure`]); the bound counts what the
+//! writer took in since the episode began, staged or not. The first stage commit that succeeds while no seal is
+//! owed ends the episode (BC-790); an episode with a full disk records a `DiskFull` event (from, until, dropped
 //! frames). A flush answers with an error while commits fail, so nothing unwritten is acknowledged.
 //!
 //! Quarantine: at startup, a stage row that fails to decode or contradicts the catalogue is moved to the
@@ -235,7 +236,8 @@ pub struct CommitFailure {
     pub reason: String,
 }
 
-/// An episode of failing commits: from the first commit that failed to the first stage commit that succeeds.
+/// An episode of failing commits: from the first commit that failed to the first stage commit that succeeds while
+/// no seal is owed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Failing {
     since: Timestamp,
@@ -481,17 +483,21 @@ impl Writer {
             self.tolerate_failure(Writer::stage)?;
         }
         if let Some(failing) = &mut self.failing {
+            // The bounds count what the writer took in since the episode began, staged or not (BC-790: counting
+            // only the unstaged part let the staged but unsealed ticks grow without bound while a seal kept failing
+            // and the stage commits succeeded).
+            let since = failing.since;
             let samples = self
                 .block
-                .pending_samples()
+                .samples_since(since)
                 .saturating_add(frame.samples.len().max(1));
             if samples > self.policy.max_pending_while_full
-                || self.block.pending_ticks(frame.group) >= stage::MAX_TICKS
+                || self.block.ticks_since(frame.group, since) >= stage::MAX_TICKS
             {
                 failing.dropped_frames = failing.dropped_frames.saturating_add(1);
                 return Ok(false);
             }
-            if section.is_some() && self.block.pending_proc_rows() >= stage::MAX_PROC_ROWS / 2 {
+            if section.is_some() && self.block.proc_rows_since(since) >= stage::MAX_PROC_ROWS / 2 {
                 self.proc_stats.dropped_sections += 1;
                 section = None;
             }
@@ -708,7 +714,10 @@ impl Writer {
 
     fn stage_inner(&mut self) -> Result<usize, WriterError> {
         let span = self.block.pending_span();
-        // While commits fail, a commit is made even with nothing pending: it ends the episode.
+        // The commit ends the episode of failing commits only when no seal is owed (BC-790): a seal that keeps
+        // failing while stage rows commit (a nearly full disk) keeps the episode, and with it the memory bound, open.
+        let ends = !self.seal_owed();
+        // While commits fail, a commit is made even with nothing pending: it may end the episode.
         if span.is_none()
             && self.pending_events.is_empty()
             && self.pending_labels.is_empty()
@@ -747,7 +756,7 @@ impl Writer {
                 LabelRow::Session(s) => labels::insert_session(&tx, s)?,
             }
         }
-        if let Some(failing) = self.failing.as_ref().filter(|f| f.was_full) {
+        if let Some(failing) = self.failing.as_ref().filter(|f| ends && f.was_full) {
             let until = span.map_or(failing.since, |(_, t1)| t1);
             event::insert(
                 &tx,
@@ -765,9 +774,9 @@ impl Writer {
         self.spans.extend(spans);
         self.pending_events.clear();
         self.pending_labels.clear();
-        self.failing = None;
-        // A seal still owed may be what fails: the back-off goes on until it succeeds as well.
-        if !self.seal_owed() {
+        // A seal still owed may be what fails: the episode and its back-off go on until it succeeds as well.
+        if ends {
+            self.failing = None;
             self.failures = 0;
         }
         if let Some(id) = row {

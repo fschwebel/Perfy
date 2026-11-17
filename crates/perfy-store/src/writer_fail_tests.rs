@@ -146,6 +146,62 @@ fn a_transaction_left_open_is_rolled_back_before_the_next_commit() {
     );
 }
 
+/// BC-790: a seal that keeps failing while the stage commits succeed (on a nearly full disk the large seal
+/// transaction fails and the small stage rows still commit) keeps the episode open, and the bound holds for what
+/// the writer took in since it began, staged or not: two hours of frames past the block boundary leave at most
+/// 600 samples (200 ticks) more in memory, every frame beyond is dropped and counted, and once the seal succeeds
+/// every accepted frame is stored.
+#[test]
+fn a_seal_that_keeps_failing_while_stages_succeed_stays_bounded() {
+    let dir = TestDir::new("fail-seal-bound");
+    let mut rng = Rng::new(24);
+    let policy = StagePolicy {
+        max_pending_while_full: 600,
+        ..StagePolicy::default()
+    };
+    let (mut w, series) = fixture(dir.path(), policy);
+    let series = series[&G1].clone();
+    let mut oracle = Oracle::default();
+    let mut clock = BASE + 4 * HOUR - 100 * SECOND;
+    feed(&mut w, &mut rng, &mut oracle, &series, &mut clock, 30);
+    crate::testutil::fail_commits_writing(w.connection(), &["raw_ticks"]);
+    feed_until(
+        &mut w,
+        &mut rng,
+        &mut oracle,
+        &series,
+        &mut clock,
+        true,
+        200,
+    );
+    let held = |w: &Writer| w.block().group(G1).map_or(0, |(ticks, _)| ticks.len());
+    let at_start = held(&w);
+    let frames = 2 * 3600;
+    let accepted = feed(&mut w, &mut rng, &mut oracle, &series, &mut clock, frames);
+    let dropped = w.commit_failure().map(|f| f.dropped_frames);
+    assert_eq!(
+        (dropped, accepted < frames, held(&w) <= at_start + 200),
+        (Some((frames - accepted) as u64), true, true),
+        "{accepted} accepted, {} ticks held, {at_start} at the start",
+        held(&w)
+    );
+    w.connection()
+        .execute_batch(
+            "DROP TRIGGER temp.fail_INSERT_raw_ticks; DROP TRIGGER temp.fail_UPDATE_raw_ticks;",
+        )
+        .expect("the seal can commit again");
+    feed_until(
+        &mut w,
+        &mut rng,
+        &mut oracle,
+        &series,
+        &mut clock,
+        false,
+        61,
+    );
+    assert_eq!(stored(&w), oracle.data, "accepted frames are all stored");
+}
+
 /// S-F06: a failure that persists for two hours, across a block boundary (the seal fails too), keeps the pending
 /// samples under their bound, drops and counts the frames beyond it, and makes about one attempt per minute;
 /// once the error ends every accepted frame is stored.

@@ -33,9 +33,16 @@ enum Segment {
         first: Timestamp,
         last: Timestamp,
         ticks: usize,
+        /// Process rows of the ticks (a tick without rows counts as one), kept so that counting needs no decode.
+        rows: usize,
         bytes: Vec<u8>,
     },
     Raw(Vec<ProcTick>),
+}
+
+/// The rows of `ticks` as the writer's bounds count them: a tick without rows counts as one.
+fn row_count(ticks: &[ProcTick]) -> usize {
+    ticks.iter().map(|t| t.rows.len().max(1)).sum()
 }
 
 impl Segment {
@@ -54,7 +61,15 @@ impl Segment {
             first: first.tick,
             last: last.tick,
             ticks: ticks.len(),
+            rows: row_count(&ticks),
             bytes,
+        }
+    }
+
+    fn rows(&self) -> usize {
+        match self {
+            Segment::Packed { rows, .. } => *rows,
+            Segment::Raw(t) => row_count(t),
         }
     }
 
@@ -178,6 +193,27 @@ impl OpenProcs {
         self.tail
             .get(self.staged.saturating_sub(self.packed)..)
             .unwrap_or_default()
+    }
+
+    /// Process rows (a tick without rows counts as one) of the ticks after `since` or not yet staged; a packed
+    /// segment that ends after `since` counts whole (at most [`SEGMENT_TICKS`] ticks more), so no segment is
+    /// decoded.
+    pub fn rows_since(&self, since: Timestamp) -> usize {
+        let packed: usize = self
+            .segments
+            .iter()
+            .filter(|s| s.bounds().is_some_and(|(_, last)| last > since))
+            .map(|s| s.rows())
+            .sum();
+        let pending = self.staged.saturating_sub(self.packed);
+        let tail: usize = self
+            .tail
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| *i >= pending || t.tick > since)
+            .map(|(_, t)| t.rows.len().max(1))
+            .sum();
+        packed.saturating_add(tail)
     }
 
     /// Marks every tick as staged and packs the full segments of the tail.
@@ -382,6 +418,47 @@ mod tests {
                 if p.pending() != &rest[rest.len() - still_pending..] {
                     return Err("pending after removal differs".into());
                 }
+            }
+            Ok(())
+        });
+    }
+
+    /// BC-790: `rows_since` counts the rows of every tick after the time or not staged, and at most the rest of
+    /// the one packed segment that straddles the time besides, without a decode.
+    #[test]
+    fn rows_since_counts_the_ticks_after_a_time_or_not_staged() {
+        check("open-procs-rows-since", 48, |rng, _case| {
+            let n = 1 + rng.below(400) as usize;
+            let ticks = random_ticks(rng, n);
+            let mut p = OpenProcs::new();
+            let mut staged = 0;
+            for (i, t) in ticks.iter().enumerate() {
+                p.push(t.clone());
+                if rng.chance(0.1) {
+                    p.mark_staged();
+                    staged = i + 1;
+                }
+            }
+            let (first, last) = (ticks[0].tick.micros(), ticks[n - 1].tick.micros());
+            let since = Timestamp::from_micros(rng.range_i64(first - 1, last + 1));
+            let rows = |t: &ProcTick| t.rows.len().max(1);
+            let exact: usize = ticks
+                .iter()
+                .enumerate()
+                .filter(|(i, t)| *i >= staged || t.tick > since)
+                .map(|(_, t)| rows(t))
+                .sum();
+            let slack: usize = ticks
+                .iter()
+                .take(staged)
+                .filter(|t| t.tick <= since)
+                .rev()
+                .take(SEGMENT_TICKS - 1)
+                .map(rows)
+                .sum();
+            let got = p.rows_since(since);
+            if got < exact || got > exact + slack {
+                return Err(format!("{got} rows, {exact} exact, {slack} slack"));
             }
             Ok(())
         });

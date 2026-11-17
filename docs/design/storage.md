@@ -316,7 +316,7 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   open block; commits (completed seals, then the stage row) are retried once per stage interval of tick time. While
   the disk is full, a frame is dropped once the pending samples would exceed `max_pending_while_full` (default half
   the stage-blob limit, 2^19 samples) or a group's pending ticks reach the stage-blob limit (65 536); dropped frames
-  are the gap. The first successful commit records one `DiskFull` event (kind 2; `ts` = latest tick at the first
+  are the gap. The stage commit that ends the episode records one `DiskFull` event (kind 2; `ts` = latest tick at the first
   failure, data = end tick and dropped-frame count). A flush answers with an error while the disk is full, so an
   acknowledgement always means committed.
 - Other commit failures (S-F06 of the 0.2.4 audit, 2026-11-15; before, only SQLITE_FULL was tolerated: any other
@@ -327,11 +327,22 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   frames). After an error other than SQLITE_FULL, the next attempt waits a back-off in tick time that doubles from
   one stage interval up to `COMMIT_RETRY_MAX_US` (60 s; BC-91); SQLITE_FULL keeps its retry once per stage
   interval. Each wait counts from the latest frame, also one dropped at the bound (before, a full disk at its
-  bound retried at every frame). The first stage commit that succeeds ends the episode; the back-off restarts
-  from one interval once no seal is owed any more. The writer thread reports the start, a change of reason and
+  bound retried at every frame). The first stage commit that succeeds while no seal is owed ends the episode, and
+  the back-off restarts from one interval. The writer thread reports the start, a change of reason and
   the end of an episode (with its dropped frames) in `last_error`, which the collector logs; a full disk keeps
   its own status field. Only an episode with SQLITE_FULL records an event. The daily job does not run while a
   seal fails (its days are not final).
+- What the memory bound of an episode bounds (BC-790, 2026-11-17): everything the writer takes in from the start
+  of the episode (the latest tick when its first commit failed, or the first tick not staged if earlier) until
+  it ends, staged or not: at most `max_pending_while_full` samples (2^19), 65 536 ticks per group and half the
+  stage-blob limit of process rows (131 072); frames past the first two are dropped and counted, process sections
+  past the third are dropped and counted. On top of it the writer keeps what the open block held when the episode
+  began (at most the block whose seal fails and the current one, as in normal operation). At 400 series of one
+  1 s group the bound is 1 310 ticks (about 22 minutes): 0.5 to 5.5 MiB of samples in the packed columns (1 to 11
+  bytes each, about 1 in practice) and 10 KiB of ticks, plus up to 131 072 process rows (about 10 to 15 bytes each
+  once staged, about 104 while not). Before, the bound counted only the samples not staged and the episode ended
+  at the first stage commit that succeeded, so a seal that kept failing while the small stage rows still
+  committed (a nearly full disk) let the open block grow by every staged tick until the stage commits failed too.
 - A failed COMMIT never leaves a transaction open (BC-2980, 2026-11-17): SQLite keeps the transaction open after a
   COMMIT that fails at a busy snapshot or a deferred foreign key (tested with the bundled SQLite), and may or may not
   roll it back after SQLITE_FULL or an I/O error. Every COMMIT the crate issues by hand (`db::commit_or_roll_back`:

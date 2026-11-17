@@ -94,6 +94,13 @@ struct GroupState {
     procs: OpenProcs,
 }
 
+impl GroupState {
+    /// The index of the first tick after `since` or not yet staged.
+    fn first_since(&self, since: Timestamp) -> usize {
+        self.ticks.partition_point(|t| *t <= since).min(self.staged)
+    }
+}
+
 /// The stored form of a frame's sample at a series' resolution: an out-of-range value is clamped and flagged
 /// CLAMPED, a non-finite one is invalid and flagged IMPLAUSIBLE (DEC-125: nonsense, not a failed read), a missing
 /// one is invalid with its flags. The relabel (RELABEL) stores its labels the same way.
@@ -296,6 +303,34 @@ impl OpenBlock {
     /// Number of ticks of a group not yet staged.
     pub fn pending_ticks(&self, id: GroupId) -> usize {
         self.groups.get(&id).map_or(0, |g| g.ticks.len() - g.staged)
+    }
+
+    /// Number of samples (ticks times series) of the ticks after `since` or not yet staged: what the writer took
+    /// in since an episode of failing commits began at `since`, staged or not (BC-790).
+    pub fn samples_since(&self, since: Timestamp) -> usize {
+        self.groups
+            .values()
+            .map(|g| {
+                let held = g.ticks.len() - g.first_since(since);
+                held.saturating_mul(g.columns.len().max(1))
+            })
+            .fold(0, usize::saturating_add)
+    }
+
+    /// Number of ticks of a group after `since` or not yet staged.
+    pub fn ticks_since(&self, id: GroupId, since: Timestamp) -> usize {
+        self.groups
+            .get(&id)
+            .map_or(0, |g| g.ticks.len() - g.first_since(since))
+    }
+
+    /// Process rows (a tick without rows counts as one) of the ticks after `since` or not yet staged, counted
+    /// without a decode (a packed segment that ends after `since` counts whole).
+    pub fn proc_rows_since(&self, since: Timestamp) -> usize {
+        self.groups
+            .values()
+            .map(|g| g.procs.rows_since(since))
+            .fold(0, usize::saturating_add)
     }
 
     /// Marks everything returned by [`OpenBlock::pending`] as staged.
@@ -764,6 +799,37 @@ mod tests {
         assert_eq!(second[0].series[0].samples[0].value, Some(20));
         // The stage blob format accepts what the block produces.
         crate::stage::encode_stage(&second).expect("encodable");
+    }
+
+    /// BC-790: the samples and ticks since a time count the ticks after it, staged or not, and every tick not
+    /// staged, also one before it.
+    #[test]
+    fn samples_since_count_the_ticks_after_a_time_or_not_staged() {
+        let mut b = block();
+        for tick in 1..=4 {
+            b.push(&frame(
+                1,
+                tick * 1_000_000,
+                &[(1, Some(1.0)), (2, Some(2.0))],
+            ))
+            .expect("group 1");
+        }
+        b.mark_staged();
+        b.push(&frame(1, 5_000_000, &[(1, Some(1.0))]))
+            .expect("group 1 pending");
+        b.push(&frame(2, 1_000_000, &[(3, Some(3.0))]))
+            .expect("group 2 pending, before the time");
+        let since = Timestamp::from_micros(2_000_000);
+        assert_eq!(
+            (
+                b.samples_since(since),
+                b.ticks_since(GroupId(1), since),
+                b.ticks_since(GroupId(2), since),
+                b.samples_since(Timestamp::from_micros(10_000_000)),
+            ),
+            // Group 1: ticks 3, 4 (staged) and 5 (pending), two series; group 2: its pending tick.
+            (3 * 2 + 1, 3, 1, 2 + 1)
+        );
     }
 
     /// CR-R5-F03: after a seal re-packs the columns ([`OpenBlock::take_front`]), `pending()` still starts at
