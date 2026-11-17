@@ -34,6 +34,10 @@ parallel work in worktrees, long-run records, `security-review` of privileged ch
 - **Integration**: the orchestrator gates the combined tree before committing an integration (BC-100): a branch's own
   gate does not cover the commits made on main since it forked. Commits that each passed their branch's gate may be
   integrated as a batch with one gate, in a scratch integration worktree that main fast-forwards to (DEC-191).
+  A cherry-pick that stops on a conflict drops, at `--continue`, every message line that starts with `#` (an issue
+  number such as `#152`), as a comment: run the pick and its `--continue` both with `git -c core.commentChar=';'`,
+  which keeps such a line and still drops git's own note of the conflicts (checked 2026-11-17 in a scratch
+  repository; two integrated commits of items 292 and 301 lost such a line, integration security review I4).
 - **Bug fixes** state the bug class searched for (an ID from [bug-classes.md](bug-classes.md)), where it was searched,
   and the regression test added. Suggested trailer lines: `Bug class: BC-nn`, `Searched: <scope>`, `Test: <name>`.
 - **Golden files** rewritten with `PERFY_BLESS=1` are reviewed as a diff before staging. A golden change that the
