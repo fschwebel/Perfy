@@ -137,12 +137,16 @@ impl AdapterFilter for Adapters {
 }
 
 impl Adapters {
-    /// The adapters of one enumeration, made once at the start (not gated).
+    /// The adapters of one enumeration at the start, through the settle gate (item 261): during a settle time, or
+    /// after an enumeration that failed or was slow, they are taken by the first collection after it.
     fn load() -> Adapters {
+        Adapters::load_from(gpu::inventory_gated())
+    }
+
+    /// [`Adapters::load`] with what the enumeration through the gate gave (tests give one that is not made).
+    fn load_from(taken: Option<Result<gpu::Inventory, perfy_win::Error>>) -> Adapters {
         let mut a = Adapters::default();
-        if let Ok(inv) = gpu::inventory() {
-            a.adopt(&inv);
-        }
+        a.stale = !a.refresh_from(taken);
         a
     }
 
@@ -395,6 +399,22 @@ mod tests {
         // A collection without any unknown LUID still asks, since the change is not taken yet.
         a.learn_with(&[], |a| a.refresh_from(Some(Ok(inventory_ignoring(&[7])))));
         assert_eq!((a.stale, a.is_hardware(7)), (false, Some(false)));
+    }
+
+    /// Item 261: adapters loaded during a settle time of the D3DKMT calls (no enumeration made), or by an
+    /// enumeration that failed, are taken by the first collection after it, unknown LUIDs or not; until then
+    /// an unknown LUID is not ignored.
+    #[test]
+    fn adapters_loaded_during_a_settle_time_are_taken_after_it() {
+        let failed = Some(Err(perfy_win::Error::Timeout { api: "test" }));
+        let mut seen = Vec::new();
+        for taken in [None, failed] {
+            let mut a = Adapters::load_from(taken);
+            let during = (a.stale, a.is_hardware(7));
+            a.learn_with(&[], |a| a.refresh_from(Some(Ok(inventory_ignoring(&[7])))));
+            seen.push((during, (a.stale, a.is_hardware(7))));
+        }
+        assert_eq!(seen, [((true, None), (false, Some(false))); 2]);
     }
 
     #[test]

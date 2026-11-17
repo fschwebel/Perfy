@@ -417,3 +417,166 @@ fn a_read_that_panics_leaves_the_d3dkmt_calls_possible() {
     assert!(!p.gate.settling());
     assert_eq!(tick(&mut p), [VALUE]);
 }
+
+// --- Item 261: the enumerations at construction and the reads of a device change go through the gate ---------
+
+/// A provider over scripted GPUs at 45.0 °C built after `prepare` set up its gate and script (a settle time that
+/// runs, an enumeration or a read that fails), and the script; the calls of the construction are counted.
+fn built(
+    gpus: &[&'static str],
+    prepare: impl FnOnce(&Gate, &mut Script),
+) -> (GpuTemperature, Arc<Mutex<Script>>) {
+    let script = Arc::new(Mutex::new(Script {
+        gpus: gpus.to_vec(),
+        deci: 450,
+        ..Script::default()
+    }));
+    let gate: &'static Gate = Box::leak(Box::new(Gate::new(BASE, CAP, QUIET)));
+    prepare(gate, &mut script.lock().unwrap());
+    let p = GpuTemperature::with(Box::new(Scripted(Arc::clone(&script))), gate).unwrap();
+    (p, script)
+}
+
+/// One tick: the reason of the `Absent` answer (`None`: `Ok`), and the entry of each described GPU.
+fn sample(p: &mut GpuTemperature) -> (Option<ReasonCode>, Vec<(Option<f64>, SampleFlags)>) {
+    let ctx = TickCtx {
+        tick: Timestamp::from_secs(0),
+        qpc: QpcInstant(0),
+        qpc_frequency: 10_000_000,
+    };
+    let mut out = FrameWriter::new();
+    let reason = match p.sample(&ctx, &mut out) {
+        Ok(()) => None,
+        Err(ProviderError::Absent { reason, .. }) => Some(reason),
+        Err(e) => panic!("{e}"),
+    };
+    let mut entries = out.entries().to_vec();
+    entries.sort_by_key(|e| e.0);
+    (
+        reason,
+        entries.into_iter().map(|(_, v, f)| (v, f)).collect(),
+    )
+}
+
+/// A provider constructed during a settle time makes no D3DKMT call and describes no GPU; the first tick after
+/// the settle time takes the set, described before the next tick, which reads both GPUs.
+#[test]
+fn a_provider_constructed_during_a_settle_time_describes_its_gpus_after_it() {
+    let (mut p, script) = built(&[DGPU, IGPU], |gate, _| gate.start());
+    let at_start = (calls(&script), p.describe().len());
+    let during = sample(&mut p);
+    p.gate.end();
+    let after = sample(&mut p);
+    let changed = p.description_changed();
+    assert_eq!(
+        (at_start, during, after, changed, p.describe().len()),
+        (
+            ((0, 0), 0),
+            (Some(ReasonCode::Transient), vec![]),
+            (None, vec![]),
+            true,
+            2
+        )
+    );
+    assert_eq!(sample(&mut p), (None, vec![VALUE, VALUE]));
+}
+
+/// Fault battery, "error": an enumeration that fails at construction does not make the provider unavailable;
+/// it starts the settle time, and the enumeration is made again after it.
+#[test]
+fn an_enumeration_that_fails_at_construction_is_made_again_after_the_settle_time() {
+    let (mut p, script) = built(&[DGPU], |_, s| s.fail_enumerate = true);
+    assert!(p.gate.settling(), "the failed enumeration started it");
+    for _ in 0..5 {
+        assert_eq!(sample(&mut p), (Some(ReasonCode::Transient), vec![]));
+    }
+    assert_eq!(calls(&script), (0, 1), "no call within the settle time");
+    script.lock().unwrap().fail_enumerate = false;
+    p.gate.end();
+    sample(&mut p);
+    assert!(p.description_changed());
+    assert_eq!(sample(&mut p), (None, vec![VALUE]));
+}
+
+/// A described GPU whose read fails at a device change (its driver still recovers) stays described, is not read
+/// during its own settle time and is read again after it; the other GPU is read on every tick.
+#[test]
+fn a_described_gpu_whose_read_fails_at_a_device_change_is_read_again_after_its_settle_time() {
+    let (mut p, script) = provider(&[DGPU, IGPU]);
+    script.lock().unwrap().fail_read = vec![0];
+    p.on_event(&RuntimeEvent::DeviceChange);
+    assert_eq!(p.describe().len(), 2, "still described");
+    let during: Vec<_> = (0..3).map(|_| tick(&mut p)).collect();
+    assert_eq!(during, vec![vec![ERROR, VALUE]; 3]);
+    assert_eq!(
+        calls(&script).0,
+        2 + 3,
+        "both at the event, then the iGPU only"
+    );
+    script.lock().unwrap().fail_read.clear();
+    p.gpus[0].settle.end();
+    assert_eq!(tick(&mut p), [VALUE, VALUE]);
+}
+
+/// A GPU new at a device change whose read fails (its driver is not up yet) is read again under its own settle
+/// time and joins the set once it answers; the GPU described before is read on every tick meanwhile.
+#[test]
+fn a_new_gpu_whose_read_fails_at_a_device_change_joins_once_it_answers() {
+    let (mut p, script) = provider(&[DGPU]);
+    {
+        let mut s = script.lock().unwrap();
+        s.gpus = vec![DGPU, IGPU];
+        s.fail_read = vec![1];
+    }
+    p.on_event(&RuntimeEvent::DeviceChange);
+    assert_eq!(p.describe().len(), 1);
+    assert_eq!(tick(&mut p), [VALUE], "the iGPU waits for its settle time");
+    script.lock().unwrap().fail_read.clear();
+    p.candidates[0].settle.end();
+    assert_eq!(tick(&mut p), [VALUE]);
+    assert!(p.description_changed(), "the iGPU answered");
+    assert_eq!(tick(&mut p), [VALUE, VALUE]);
+}
+
+/// A GPU whose reads never answer is asked [`CANDIDATE_TRIES`] times, each after its own settle time, then left
+/// out: no further call. Alone, the provider then says that no adapter answers.
+#[test]
+fn a_gpu_that_never_answers_is_left_out_after_its_tries() {
+    let (mut p, script) = built(&[DGPU], |_, s| s.fail_read = vec![0]);
+    let first = sample(&mut p);
+    for _ in 0..10 {
+        for c in &mut p.candidates {
+            c.settle.end();
+        }
+        sample(&mut p);
+    }
+    assert_eq!(
+        (
+            first.0,
+            calls(&script).0,
+            sample(&mut p).0,
+            p.describe().len()
+        ),
+        (
+            Some(ReasonCode::Transient),
+            CANDIDATE_TRIES as usize,
+            Some(ReasonCode::NotSupported),
+            0
+        )
+    );
+}
+
+/// An enumeration that lists no GPU at the start leaves the provider unavailable, as before item 261.
+#[test]
+fn an_enumeration_without_a_gpu_at_construction_is_not_present() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let gate: &'static Gate = Box::leak(Box::new(Gate::new(BASE, CAP, QUIET)));
+    let built = GpuTemperature::with(Box::new(Scripted(script)), gate);
+    assert!(matches!(
+        built,
+        Err(ProviderError::Unavailable {
+            reason: ReasonCode::NotPresent,
+            ..
+        })
+    ));
+}

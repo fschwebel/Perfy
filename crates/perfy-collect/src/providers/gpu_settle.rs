@@ -19,7 +19,9 @@
 //! - [`Gate::global`] covers every D3DKMT call of the providers: the temperature provider's reads and
 //!   enumerations, the PDH GPU provider's enumerations and the process provider's adapter filter. A slow call of
 //!   any kind and a failed enumeration start its settle time, since dxgkrnl or a driver that holds a call, or an
-//!   enumeration that fails, concerns every adapter. The enumerations made once at construction are not gated.
+//!   enumeration that fails, concerns every adapter. The enumerations made at the construction of the providers
+//!   and the inventory snapshot's GPU part go through it too: during a settle time they are postponed to its end,
+//!   never dropped, and one that fails or is slow starts it.
 //! - The temperature provider keeps one [`Settle`] per GPU for the reads that fail quickly: such a failure stops
 //!   the reads of that GPU only ([`Gate::call_timed`]), so a GPU whose read keeps failing does not stop the reads
 //!   of another one whose driver answers.
@@ -93,6 +95,13 @@ impl Settle {
         self.base.saturating_mul(factor).min(self.cap)
     }
 
+    /// The time left of the settle time that runs at `now` (`None`: none runs).
+    pub fn left(&self, now: Instant) -> Option<Duration> {
+        self.until
+            .filter(|until| now < *until)
+            .map(|until| until.saturating_duration_since(now))
+    }
+
     /// Records a call that ended at `now`. An unhealthy one (it failed or was slow) starts a settle time, longer
     /// than the one before; [`Settle::next_wait`] goes back to the base after a quiet run of healthy calls.
     pub fn observe(&mut self, now: Instant, healthy: bool) {
@@ -142,6 +151,18 @@ impl Gate {
     /// Whether a settle time runs: no call is made now.
     pub fn settling(&self) -> bool {
         self.lock().settling(Instant::now())
+    }
+
+    /// The time left of the settle time that runs (`None`: none runs), for a caller that postpones its calls to
+    /// its end (the inventory snapshot's GPU part).
+    pub fn left(&self) -> Option<Duration> {
+        self.lock().left(Instant::now())
+    }
+
+    /// Starts a settle time as an unhealthy call would (tests: a settle time without a scripted call).
+    #[cfg(test)]
+    pub fn start(&self) {
+        self.lock().observe(Instant::now(), false);
     }
 
     /// Runs `call` unless a settle time runs (`None` then, without calling). A call that fails or takes longer

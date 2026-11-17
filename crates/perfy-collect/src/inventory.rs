@@ -26,6 +26,7 @@ pub mod battery;
 pub mod oemtool;
 #[path = "inventory_platform.rs"]
 pub mod platform;
+use crate::providers::gpu_settle::{Gate, SLOW_INVENTORY};
 use perfy_model::inventory::{self, Item, Snapshot};
 use perfy_model::time::{Clock, Timestamp};
 use perfy_win::netpath::{self, NotLocal};
@@ -399,13 +400,53 @@ pub fn gpu_facts(facts: &mut Facts, gpus: &[GpuRead]) {
     }
 }
 
-/// The GPUs of the D3DKMT inventory (compute-only adapters are not GPUs: NPU-EXCLUDE), or `gpu.error`.
+/// The start of `gpu.error` when the GPU part was not read because the D3DKMT calls settle after a slow or failed
+/// call (item 261), or because its own enumeration failed or was slow and started that settle time: the inventory
+/// thread reads the snapshot again after it ([`gpu_retry_after`]).
+pub const GPU_NOT_READ: &str = "not read yet: the D3DKMT calls settle after a slow or failed call";
+
+/// The GPU part through `gate` ([`gpus`]): `read` (the enumeration and the queries of each GPU) is made unless a
+/// settle time runs, and one that fails or takes longer than [`SLOW_INVENTORY`] starts one. A part not read is
+/// `gpu.error` starting with [`GPU_NOT_READ`], with the error when the read failed.
+pub fn gpu_part(
+    facts: &mut Facts,
+    gate: &Gate,
+    read: impl FnOnce() -> Result<Vec<GpuRead>, perfy_win::Error>,
+) {
+    match gate.call(SLOW_INVENTORY, read) {
+        Some(Ok(reads)) => gpu_facts(facts, &reads),
+        Some(Err(e)) => facts.put("gpu.error", &format!("{GPU_NOT_READ}: {e}")),
+        None => facts.put("gpu.error", GPU_NOT_READ),
+    }
+}
+
+/// Whether `snapshot` holds a GPU part not read for a settle time ([`GPU_NOT_READ`]).
+pub fn gpu_not_read(snapshot: &Snapshot) -> bool {
+    snapshot
+        .get("gpu.error")
+        .is_some_and(|e| e.starts_with(GPU_NOT_READ))
+}
+
+/// When to take the snapshot again after one whose GPU part was not read: once the settle time of the D3DKMT
+/// calls is over, plus [`SETTLE`].
+pub fn gpu_retry_after() -> Duration {
+    Gate::global()
+        .left()
+        .unwrap_or(Duration::ZERO)
+        .saturating_add(SETTLE)
+}
+
+/// The GPUs of the D3DKMT inventory (compute-only adapters are not GPUs: NPU-EXCLUDE), through the settle gate of
+/// the D3DKMT calls ([`gpu_part`]).
 fn gpus(facts: &mut Facts) {
-    let found = match crate::providers::gpu::inventory() {
-        Ok(found) => found,
-        Err(e) => return facts.put("gpu.error", &e.to_string()),
-    };
-    let reads: Vec<GpuRead> = found
+    gpu_part(facts, Gate::global(), || {
+        crate::providers::gpu::inventory().map(|found| gpu_reads(&found))
+    });
+}
+
+/// What the inventory reads of each GPU of `found` (D3DKMT queries of its adapter, and its PCI memory ranges).
+fn gpu_reads(found: &crate::providers::gpu::Inventory) -> Vec<GpuRead> {
+    found
         .gpus
         .iter()
         .map(|g| {
@@ -436,8 +477,7 @@ fn gpus(facts: &mut Facts) {
                 name: g.adapter.adapter_name().ok(),
             }
         })
-        .collect();
-    gpu_facts(facts, &reads);
+        .collect()
 }
 
 /// The name of GPU `index` as its driver registers it (UIR-23), escaped (`sanitize::text`) and cut to 256 bytes;
@@ -1334,6 +1374,9 @@ struct Schedule {
     burst: Option<Burst>,
     facts_pending: bool,
     last_facts: Option<Duration>,
+    /// The last snapshot's GPU part was not read (a settle time of the D3DKMT calls, item 261): the next
+    /// snapshot is due then at the latest.
+    retry: Option<Duration>,
 }
 
 impl Schedule {
@@ -1345,7 +1388,13 @@ impl Schedule {
             burst: None,
             facts_pending: false,
             last_facts: None,
+            retry: None,
         }
+    }
+
+    /// The snapshot taken last left its GPU part not read: another is due at `at` at the latest.
+    fn retry_at(&mut self, at: Duration) {
+        self.retry = Some(at);
     }
 
     /// When the next snapshot that agent facts trigger is allowed.
@@ -1380,6 +1429,9 @@ impl Schedule {
         if self.facts_pending {
             at = at.min(self.facts_allowed_at());
         }
+        if let Some(retry) = self.retry {
+            at = at.min(retry);
+        }
         at
     }
 
@@ -1392,6 +1444,7 @@ impl Schedule {
         self.next_periodic = now.saturating_add(self.pacing.period);
         self.burst = None;
         self.facts_pending = false;
+        self.retry = None;
     }
 }
 
@@ -1428,29 +1481,42 @@ impl Waiter for ChannelWaiter {
     }
 }
 
-/// The inventory thread's loop: a snapshot at once, then as [`Schedule`] says, until `Stop`.
+/// The inventory thread's loop: a snapshot at once, then as [`Schedule`] says, until `Stop`. A snapshot whose
+/// GPU part was not read ([`gpu_not_read`]) is followed by another `retry_after()` later (item 261).
 fn run(
     waiter: &mut impl Waiter,
     pacing: Pacing,
     clock: &dyn Clock,
     take: impl Fn(Timestamp) -> Snapshot,
+    retry_after: impl Fn() -> Duration,
     mut sink: impl FnMut(Snapshot),
 ) {
     // AGENTS.md §15: a snapshot that panics (a device or table read on unexpected data) is skipped; the next
-    // one is taken on schedule. The panic hook has logged it.
+    // one is taken on schedule. The panic hook has logged it. Returns whether its GPU part was not read.
     let mut snap = || {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            sink(take(clock.now_utc()));
-        }));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let snapshot = take(clock.now_utc());
+            let not_read = gpu_not_read(&snapshot);
+            sink(snapshot);
+            not_read
+        }))
+        .unwrap_or(false)
     };
-    snap();
+    let not_read = snap();
     let mut schedule = Schedule::new(pacing, waiter.now());
+    if not_read {
+        schedule.retry_at(waiter.now().saturating_add(retry_after()));
+    }
     loop {
         let now = waiter.now();
         let deadline = schedule.deadline();
         if now >= deadline {
-            snap();
-            schedule.taken(waiter.now());
+            let not_read = snap();
+            let taken = waiter.now();
+            schedule.taken(taken);
+            if not_read {
+                schedule.retry_at(taken.saturating_add(retry_after()));
+            }
             continue;
         }
         match waiter.wait(deadline.saturating_sub(now)) {
@@ -1481,7 +1547,7 @@ pub fn spawn_with(
                 queued: thread_queued,
                 start: std::time::Instant::now(),
             };
-            run(&mut waiter, pacing, &*clock, take, sink);
+            run(&mut waiter, pacing, &*clock, take, gpu_retry_after, sink);
         })?;
     Ok(InventoryTask {
         sender,

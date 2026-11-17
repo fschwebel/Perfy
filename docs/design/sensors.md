@@ -523,11 +523,21 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   device change that came meanwhile is taken then by the temperature provider, the PDH provider (§5.2) and the
   process provider's adapter filter (§4.2), each described again before its next tick when its set changed. An
   enumeration that was not made, or failed, teaches nothing: an unknown LUID stays unknown and a device change
-  stays to be taken (BC-784). A healthy source is never paused, and the period of the reads stays 1 s. A GPU
-  whose read fails at a device change is left out of the temperature set until the next one, as at the start
-  *(open)*. Not behind the gate yet *(open)*: the
-  enumerations made once at construction, the inventory snapshot's own enumeration (§12), and the collector's
-  per-GPU query for the agent's facts (`perfy-collector` `agent_gpu`, `agent_hub`).
+  stays to be taken (BC-784). A healthy source is never paused, and the period of the reads stays 1 s.
+  The enumerations at the construction of the providers go through the gate too (`gpu::inventory_gated`): a
+  provider built during a settle time, or whose enumeration fails or is slow (which starts one), describes no GPU,
+  answers `Absent` (`Transient`) and takes its GPUs at the first tick after the settle time, described before the
+  next; an enumeration that lists no GPU still makes it Unavailable (`NotPresent`). In the temperature provider a
+  described GPU whose read fails when the set is taken again (device change) stays described and is read again
+  after its own settle time; a GPU not described yet whose read fails (at the start, or new at a device change: a
+  driver not up yet) is read again under its own settle time and described once it answers, or left out after 5
+  failed reads, about two minutes (`Absent`, `NotSupported` when no GPU is left). The inventory snapshot's GPU
+  part (§12) is read through the gate as well: not read, `gpu.error` starts with "not read yet: the D3DKMT calls
+  settle after a slow or failed call" and the inventory thread takes the snapshot again when the settle time is
+  over, plus 2 s. Not behind the gate yet *(open, `perfy-collector`)*: the per-GPU query for the agent's facts
+  (`agent_gpu::d3dkmt_reference`, `agent_hub`), which should call `gpu::inventory_gated` and ask again later when
+  it gives `None` or an error; `d3dkmt_reference` also keeps an empty adapter list for good after a failed first
+  enumeration (BC-784). The doctor command's one-off `adapter_rows` read stays outside the gate.
 
 ### 5.4 ADLX (agent, M4a)
 

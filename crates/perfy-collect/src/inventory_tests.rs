@@ -848,6 +848,7 @@ fn simulate(end: Duration, triggers: Vec<(Duration, Cause)>) -> Vec<(Duration, u
             record.lock().unwrap().push(*facts.lock().unwrap());
             Snapshot::new(t, Vec::new()).unwrap()
         },
+        || Duration::from_secs(12),
         |_| {},
     );
     taken.lock().unwrap().clone()
@@ -1498,4 +1499,108 @@ fn os_a_refresh_replaces_the_volatile_families_and_keeps_every_other_fact() {
     }
     assert_eq!(fresh.get("path.099.dir"), None, "an old PATH entry is gone");
     assert!(fresh.get("power.plan").is_some() || fresh.get("power.error").is_some());
+}
+
+/// Item 261: the times of the snapshots over `end` of simulated time without triggers, when the first
+/// `not_read` snapshots leave their GPU part not read (a settle time of the D3DKMT calls) and the settle time ends
+/// 12 s after each.
+fn simulate_gpu_not_read(end: Duration, not_read: usize) -> Vec<Duration> {
+    let facts = Arc::new(Mutex::new((Duration::ZERO, 0)));
+    let mut waiter = Simulated {
+        now: Duration::ZERO,
+        end,
+        triggers: std::collections::VecDeque::new(),
+        facts: Arc::clone(&facts),
+    };
+    let times = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&times);
+    let clock = ManualClock::new(Timestamp::from_secs(100));
+    run(
+        &mut waiter,
+        PACING,
+        &clock,
+        move |t| {
+            let mut times = record.lock().unwrap();
+            times.push(facts.lock().unwrap().0);
+            let mut items = Facts::default();
+            items.put("os.build", "26100");
+            if times.len() <= not_read {
+                items.put("gpu.error", GPU_NOT_READ);
+            } else {
+                items.put("gpu.count", "1");
+            }
+            items.into_snapshot(t)
+        },
+        || Duration::from_secs(12),
+        |_| {},
+    );
+    times.lock().unwrap().clone()
+}
+
+/// Item 261: a snapshot taken during a settle time of the D3DKMT calls is followed by another once it is over
+/// (not an hour later), and again while the GPU part is not read; once it is read, the pacing is as before.
+#[test]
+fn a_snapshot_whose_gpu_part_was_not_read_is_taken_again_after_the_settle_time() {
+    let s = Duration::from_secs;
+    let hour = s(3_600);
+    assert_eq!(
+        (
+            simulate_gpu_not_read(s(3_000), 0),
+            simulate_gpu_not_read(s(3_000), 2),
+            simulate_gpu_not_read(hour + s(100), 2).last().copied()
+        ),
+        (vec![s(0)], vec![s(0), s(12), s(24)], Some(hour + s(24))),
+        "one snapshot without it; at 0, 12 and 24 s with it, then hourly"
+    );
+}
+
+/// Item 261: the GPU part during a settle time of the D3DKMT calls makes no call and says why; an enumeration
+/// that fails says so too and starts the settle time; the other facts of the snapshot are written either way.
+#[test]
+fn the_gpu_part_waits_for_the_settle_time_and_the_other_facts_are_read() {
+    use crate::providers::gpu_settle::{BASE, CAP, QUIET};
+    type Seen = (usize, Option<String>, Option<String>, bool, bool);
+    let gate = Gate::new(BASE, CAP, QUIET);
+    let part = |gate: &Gate, read: Result<Vec<GpuRead>, perfy_win::Error>| -> Seen {
+        let calls = std::cell::Cell::new(0);
+        let mut facts = Facts::default();
+        facts.put("os.build", "26100");
+        gpu_part(&mut facts, gate, || {
+            calls.set(calls.get() + 1);
+            read
+        });
+        facts.put("disk.count", "1");
+        let snapshot = facts.into_snapshot(Timestamp::from_secs(1));
+        (
+            calls.get(),
+            snapshot.get("gpu.error").map(str::to_owned),
+            snapshot.get("gpu.count").map(str::to_owned),
+            snapshot.get("os.build").is_some() && snapshot.get("disk.count").is_some(),
+            gpu_not_read(&snapshot),
+        )
+    };
+    let failure = perfy_win::Error::Timeout { api: "test" };
+    let healthy = part(&gate, Ok(Vec::new()));
+    let failed = part(&gate, Err(failure.clone()));
+    let settling = gate.settling();
+    let during = part(&gate, Ok(Vec::new()));
+    gate.end();
+    let after = part(&gate, Ok(Vec::new()));
+    let read: Seen = (1, None, Some("0".to_owned()), true, false);
+    assert_eq!(
+        (healthy, failed, settling, during, after),
+        (
+            read.clone(),
+            (
+                1,
+                Some(format!("{GPU_NOT_READ}: {failure}")),
+                None,
+                true,
+                true
+            ),
+            true,
+            (0, Some(GPU_NOT_READ.to_owned()), None, true, true),
+            read
+        )
+    );
 }
