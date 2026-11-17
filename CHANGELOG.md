@@ -3,6 +3,32 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.2.850 - 2026-11-17
+
+- Measurements and Bottlenecks share one range, Follow live and selected second: switching pages keeps the time
+  you are looking at. Bottlenecks' range row has All and starts at 15 minutes.
+- Measurements: what limited the PC (the Workload, Limited by and Not recorded lanes) is an item of the chart list,
+  first on the Overview; "What limited my machine?" shows it above the processor, graphics, memory and disk charts.
+- Measurements: every chart lines up on one time axis, also while scrolling. Estimated wall power is a chart you add
+  from the picker (Power and battery), with its energy per day.
+- Measurements: one status line replaces the block of text above the charts, and "Whole history" in the range row
+  opens an overview of all the stored history, where a brush picks the range.
+- Measurements: a chart's band breaks at gaps like its line; saturation scores read from 0 to 1; long ranges are
+  labelled by months and years; voltages show three decimals; the picker leaves out board inputs with nothing
+  connected.
+- Bottlenecks: Explain folds the resources that are not saturated under "Not saturated (n)", closed by default, and
+  names every device as the Limited by lane does.
+- Ryzen Master: records the SDK leaves empty (zeros, impossible limits) are refused, and a one-time repair removes
+  those stored before, so the processor temperature no longer shows a minimum of 0 degrees at 7 and 30 days.
+- Advice is no longer computed in the background while no window is open; a window opened after a pause shows
+  "Advice is being prepared" for a few seconds.
+- After a display driver reset or a GPU that stops answering, GPU temperatures and values come back by themselves
+  within 10 to 60 s, without a restart or a false "GPU removed". A disk that stops answering is an error for that
+  disk only, and on a full or failing data volume recording resumes by itself.
+- Lower background cost: the service wakes for work instead of on timers and reuses its buffers (measured without a
+  window: 22 % less processor time), Bottlenecks draws a frame in about half the time, and the columns of Now's
+  process tables no longer move as rows change.
+
 ## 0.2.635 - 2026-11-15
 
 - Components is now the one page about your hardware: one row per component with its device, key values and how
