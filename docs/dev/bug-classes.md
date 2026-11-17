@@ -12972,7 +12972,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   otherwise, so that the next group starts the next row without one.
 - **Regression test**: `ui_history_chart` `no_separator_starts_a_row_of_the_range_bar_at_any_width_in_both_themes`
   (Measurements and Bottlenecks, window widths from 640 to 1 600 points; failed at 660 points: a row started 14
-  points in, after a separator).
+  points in, after a separator); `ui_timeline`
+  `no_separator_starts_a_row_of_the_toolbar_or_the_legend_at_any_width_in_both_themes` (640 to 1 600 points; with a
+  separator before every group, fails from 1 213 to 1 226 points on the toolbar and in five spans from 696 to 1 539
+  on the legend); `ui_now` `no_separator_starts_a_row_of_the_status_lines_at_any_width_in_both_themes` (640 to 2 000
+  points, both arrangements; a foreground name of 45 characters, since with the fixture's "game.exe" no width puts a
+  separator at the end of a row; fails from 735 to 750 points). A sweep reads each row's first item through
+  `common::layout::row_lefts`, a wrapped label or named value by the rows of its text: its box starts in the row
+  before. Each failing span covers 11 to 16 consecutive widths, so a step of 10 points finds each.
 - **Instances**:
   - 2026-11-16 (item 295): the range row of Measurements and Bottlenecks (`widgets::range_bar::show`), the toolbar
     and the legend row of Bottlenecks (`pages::timeline`), the status lines of Now (`pages::now::summary`) (fixed).

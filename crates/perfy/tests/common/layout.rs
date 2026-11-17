@@ -6,7 +6,7 @@
 use eframe::egui;
 use egui::accesskit::Role;
 use egui_kittest::Harness;
-use egui_kittest::kittest::{AccessKitNode, NodeT};
+use egui_kittest::kittest::{AccessKitNode, NodeT, Queryable};
 
 /// Overlap tolerated between siblings, and reach tolerated past the window, in points.
 const SLACK: f32 = 1.0;
@@ -195,4 +195,48 @@ pub fn faults<S>(h: &Harness<'_, S>) -> Vec<String> {
     let mut out = Vec::new();
     faults_under(&h.root().accesskit_node(), ppp, window, false, &mut out);
     out
+}
+
+/// The rows of a wrapped run of items (`horizontal_wrapped`, BC-2994), from the top down: the left edge of each row's
+/// first item. The items are the labelled nodes of `h` with a size (labels, buttons, check boxes, swatches, named
+/// values) whose centres lie from `top` to `bottom` and that start at `left` or after it, a label or a named value by
+/// the rows of its text (AccessKit text runs: a text that wraps to the next row has a box from the row before; a
+/// button's text sits inside its padding, so a button counts by its box); a row holds the items whose centres lie
+/// within 4 points of its first one's.
+pub fn row_lefts<S>(h: &Harness<'_, S>, left: f32, (top, bottom): (f32, f32)) -> Vec<f32> {
+    let ppp = h.ctx.pixels_per_point();
+    let mut items: Vec<egui::Rect> = h
+        .query_all_by_label_contains("")
+        .flat_map(|n| {
+            let node = n.accesskit_node();
+            let runs: Vec<egui::Rect> = if matches!(node.role(), Role::Label | Role::Unknown) {
+                node.children()
+                    .filter(|c| c.role() == Role::TextRun)
+                    .filter_map(|c| rect_of(&c, ppp))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if runs.is_empty() {
+                vec![n.rect()]
+            } else {
+                runs
+            }
+        })
+        .filter(|r| {
+            r.width() > 0.0
+                && r.height() > 0.0
+                && r.left() >= left - SLACK
+                && (top..=bottom).contains(&r.center().y)
+        })
+        .collect();
+    items.sort_by(|a, b| a.center().y.total_cmp(&b.center().y));
+    let mut rows: Vec<(f32, f32)> = Vec::new();
+    for r in items {
+        match rows.last_mut() {
+            Some((y, first)) if (r.center().y - *y).abs() <= 4.0 => *first = first.min(r.left()),
+            _ => rows.push((r.center().y, r.left())),
+        }
+    }
+    rows.into_iter().map(|(_, first)| first).collect()
 }

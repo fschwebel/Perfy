@@ -5071,3 +5071,54 @@ fn the_status_is_one_line_on_a_wide_page_and_two_below() {
         }
     }
 }
+
+/// Item 295 (BC-2994): the status lines of Now wrap without a separator at the start of a row: every row, from the age
+/// down to the session's last value ("Interactive"), starts at the age's left edge, at window widths from 640 to 2 000
+/// points every 10 points, so on pages narrower than `summary::ONE_STATUS_LINE` (two lines: the session under the
+/// age) and wider (one line), in both themes. The foreground application has a name of 45 characters, which does not
+/// break: the session's groups then reach the end of a row at some widths (with "game.exe", at none from 640 to
+/// 2 000 points). With a separator before every group (the code before item 295's fix, `widgets::separate`), a row
+/// started a separator's width in from 735 to 750 points.
+#[test]
+fn no_separator_starts_a_row_of_the_status_lines_at_any_width_in_both_themes() {
+    let mut trace = fixture_trace();
+    for section in &mut trace.processes {
+        for row in &mut section.data.rows {
+            if row.pid == perfy::ui::fixture::GAME_PID {
+                row.image = std::sync::Arc::from("a-game-with-a-much-much-longer-image-name.exe");
+            }
+        }
+    }
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(TraceSource::new(trace.clone()), look);
+        let (mut one_line, mut two_lines) = (false, false);
+        for width in (640..=2000).step_by(10) {
+            h.set_size(egui::vec2(width as f32, SIZE[1]));
+            h.run_steps(2);
+            let age = h.get_by_label("As of").rect();
+            let session = h.get_by_label("Foreground application").rect();
+            if (session.center().y - age.center().y).abs() < age.height() / 2.0 {
+                one_line = true;
+            } else {
+                two_lines = true;
+            }
+            let bottom = h
+                .query_all_by_label("Interactive")
+                .map(|n| n.rect().bottom())
+                .fold(age.bottom(), f32::max);
+            let rows = common::layout::row_lefts(&h, age.left(), (age.top(), bottom));
+            assert!(!rows.is_empty(), "{width}: no row");
+            for (row, start) in rows.iter().enumerate() {
+                assert!(
+                    (start - age.left()).abs() < 1.0,
+                    "{width}: row {row} starts at {start}, the age at {}",
+                    age.left()
+                );
+            }
+        }
+        assert!(
+            one_line && two_lines,
+            "one line seen: {one_line}, two lines seen: {two_lines}"
+        );
+    }
+}

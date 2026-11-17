@@ -448,7 +448,11 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   Bottlenecks) wraps between its groups with no separator at the start of a row: a separator stands only where the
   item after it fits on the same row, else the row ends there (`widgets::separate`, item 295, BC-2994; before, "|
   Follow live" started a row). Bottlenecks' toolbar and legend rows and Now's status lines follow the same rule.
-  Test: `ui_history_chart` `no_separator_starts_a_row_of_the_range_bar_at_any_width_in_both_themes`.
+  Tests, each a sweep of window widths every 10 points in both themes that fails with a separator before every
+  group: `ui_history_chart` `no_separator_starts_a_row_of_the_range_bar_at_any_width_in_both_themes`; `ui_timeline`
+  `no_separator_starts_a_row_of_the_toolbar_or_the_legend_at_any_width_in_both_themes`; `ui_now`
+  `no_separator_starts_a_row_of_the_status_lines_at_any_width_in_both_themes` (640 to 2 000 points, both arrangements
+  of the status lines; `common::layout::row_lefts` reads a wrapped label by the rows of its text).
 - Whole history (item 295 NAV-RANGE, DEC-214 SD1, `pages/history/navigator.rs`): the toggle "Whole history" in the
   range row, after "Custom" (a Tab stop that Space or Enter toggles, drawn selected while open), opens the overview of
   the whole stored history under the row, above the View row, as wide as the page. It is closed by default and its

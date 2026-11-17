@@ -995,6 +995,57 @@ fn the_legend_names_the_colours_of_the_lanes_in_both_themes() {
     }
 }
 
+/// The rectangle of the lowest node labelled `label` (the legend's "Limited by:" is below the top bar's).
+fn lowest(h: &Harness<'static, App>, label: &str) -> egui::Rect {
+    h.query_all_by_label(label)
+        .map(|n| n.rect())
+        .max_by(|a, b| a.top().total_cmp(&b.top()))
+        .unwrap_or_else(|| panic!("no node {label:?}"))
+}
+
+/// Item 295 (BC-2994): the toolbar and the legend of Bottlenecks wrap between their groups without a separator at the
+/// start of a row: every row of the toolbar ("Details", the workload filter, "Shade by confidence") and of the
+/// legend's "Limited by", "State" and "Resource lanes" groups starts at the run's left edge, at window widths from 640
+/// to 1 600 points every 10 points, in both themes. With a separator before every group (the code before item 295's
+/// fix, `widgets::separate`), a row started a separator's width in: of the toolbar from 1 213 to 1 226 points, of the
+/// legend in five spans of 11 to 15 points from 696 to 1 539 points.
+#[test]
+fn no_separator_starts_a_row_of_the_toolbar_or_the_legend_at_any_width_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, _) = Labelled::new(seconds());
+        let mut h = timeline_harness(source, look);
+        let mut wrapped = [0; 2];
+        for width in (640..=1600).step_by(10) {
+            h.set_size(egui::vec2(width as f32, SIZE[1]));
+            h.run_steps(3);
+            let details = h.get_by_label("Details: off").rect();
+            let shade = h.get_by_label("Shade by confidence").rect();
+            let limited = lowest(&h, "Limited by:");
+            let legend = h
+                .query_all_by_label_contains("Legend: ")
+                .map(|n| n.rect())
+                .filter(|r| r.center().y >= limited.top())
+                .fold(limited.bottom(), |bottom, r| bottom.max(r.bottom()));
+            let runs = [
+                ("toolbar", details, shade.bottom()),
+                ("legend", limited, legend),
+            ];
+            for (i, (run, first, bottom)) in runs.into_iter().enumerate() {
+                let rows = common::layout::row_lefts(&h, first.left(), (first.top(), bottom));
+                wrapped[i] += rows.len().saturating_sub(1);
+                for (row, start) in rows.iter().enumerate() {
+                    assert!(
+                        (start - first.left()).abs() < 1.0,
+                        "{run} at {width}: row {row} starts at {start}, the run at {}",
+                        first.left()
+                    );
+                }
+            }
+        }
+        assert!(wrapped.iter().all(|w| *w > 0), "rows wrapped: {wrapped:?}");
+    }
+}
+
 /// Bug class BC-327 (LUI-38): the lanes and the text rows took the full width of the page's scroll area, whose
 /// floating scroll bar is drawn over the last 14 points: the end of every lane and of long lines ran under it.
 /// They end where the bar starts, in both themes.
