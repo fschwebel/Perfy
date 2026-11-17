@@ -573,7 +573,9 @@ Resolution = max(sensor LSB, analysis step):
     cost as well. Flags are reversible and auditable: a flagged sample keeps its value (the raw reader returns it
     with its flag; queries, exports and analyses leave it out, §11), and an `rmsdk` sample flagged IMPLAUSIBLE with a
     value inside its metric's range was flagged by the repair (the provider and the writer flag only values outside
-    it).
+    it). A rewritten chunk takes a new row id, one above the largest of `raw_chunk`, so that a reader that keeps
+    what it computed from the sealed rows of a day, and checks those rows by their count and newest id, sees the
+    rewrite (the count does not change); nothing refers to a chunk's id.
   - Cover: the repair covers what was stored before the first start of a build that has it: at the first
     maintenance pass that reaches the repair, the tick after the latest tick of the target groups committed or in
     the open block, kept in `job_state` (`repair/rmsdk/v1/cover`) so that a restart keeps it. That pass is normally

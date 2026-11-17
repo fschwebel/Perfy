@@ -12383,3 +12383,26 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     the process retention (day bounds, blocks day-aligned), the reader and the process query (ticks filtered by the
     range after the read), the relabel (a version per tick, no bound inside a block), the label rollups and the
     totals scan (day bounds).
+
+### BC-2986 A sealed row rewritten in place under the identity a cache checks
+
+- **Class**: a task rewrites stored rows in place (same row id, same row count) and changes what they decode to,
+  while a reader that keeps what it computed from those rows checks them by their count and newest id, so it keeps
+  serving the values from before the rewrite.
+- **Seen in**: item 301 review F2 (2026-11-17): the Ryzen Master records' repair rewrote chunks with `UPDATE
+  raw_chunk ... WHERE series = ?1 AND block_start = ?2`; the readers' cache of the sealed part of a day (main, item
+  258, `sealed_days`) checks a day by the count and newest id of its ticks and chunk rows, so a day cached before
+  the repair would have kept the refused values (a Tctl minimum of 0 °C) until the group's next seal, up to 4 h.
+- **Search**: `rg -n "UPDATE raw_chunk|UPDATE raw_ticks|DELETE FROM raw_chunk|DELETE FROM raw_ticks"
+  crates/perfy-store/src`; for each rewrite of stored rows, do the decoded values change, and does a cache check
+  those rows by count and id?
+- **Prevention**: a rewrite that changes the decoded values gives each rewritten row a new id above every other
+  (`rmsdk_repair::apply_day`); rows a cache cannot see rewritten stay out of it (the sealed-days cache leaves out
+  the label group, which the relabel rewrites).
+- **Regression test**: `perfy-store` `rmsdk_repair::tests::a_repaired_chunk_takes_a_new_row_id`; at the
+  integration with item 258, a test that a day cached before a repair pass reads the flagged values after it.
+- **Instances**:
+  - 2026-11-17 (item 301): the repair's chunk rewrite (fixed: a new row id). Checked, not affected: the blob
+    migration (rewrites in place, the decoded values unchanged), the relabel (the label group is left out of the
+    cache), the day compaction and the retention (other counts and ids), the rollups written again (the cache holds
+    days without stored rollups).

@@ -18,7 +18,9 @@
 //!   A flagged sample keeps its value: the raw reader returns it with its flag, while queries, exports and analyses
 //!   leave it out (`RawPoint::usable`); and the repair can be undone from the data: an `rmsdk` sample flagged
 //!   IMPLAUSIBLE with a value inside its metric's range was flagged by the repair (the provider and the writer flag
-//!   only values outside it, DEC-125).
+//!   only values outside it, DEC-125). A rewritten chunk takes a new row id, one above the largest of the table, so
+//!   that a reader that keeps what it computed from the sealed rows of a day, and checks those rows by their count
+//!   and newest id, sees the rewrite (its count does not change).
 //! - **Cover**: the repair covers the records stored before the first start of a build that has it: the cover is
 //!   the tick after the latest tick of the target groups committed or in the open block at the first maintenance
 //!   pass that reaches the repair, kept in `job_state` (`<done key>/cover`) so that a restart keeps it. That pass
@@ -789,9 +791,16 @@ fn apply_day(
             let Ok(encoded) = encode_chunk(&samples) else {
                 return Ok((skip(Counts::default()), peak));
             };
+            // A new row id, one above the largest (module documentation, Flags): a reader that keeps what it computed
+            // from a day's sealed rows checks them by their count and newest id. `None` only at the largest id
+            // SQLite allows: the row keeps its own.
+            let newest: i64 =
+                tx.query_row("SELECT coalesce(max(id), 0) FROM raw_chunk", [], |r| {
+                    r.get(0)
+                })?;
             tx.execute(
-                "UPDATE raw_chunk SET valid_count = ?3, min_value = ?4, max_value = ?5, data = ?6 \
-                 WHERE series = ?1 AND block_start = ?2",
+                "UPDATE raw_chunk SET id = coalesce(?7, id), valid_count = ?3, min_value = ?4, max_value = ?5, \
+                 data = ?6 WHERE series = ?1 AND block_start = ?2",
                 (
                     i64::from(series.0),
                     start.micros(),
@@ -799,6 +808,7 @@ fn apply_day(
                     min,
                     max,
                     encoded,
+                    newest.checked_add(1),
                 ),
             )?;
             changed.insert(*series);

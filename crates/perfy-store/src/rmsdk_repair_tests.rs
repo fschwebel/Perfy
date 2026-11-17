@@ -494,6 +494,58 @@ fn the_done_mark_records_the_counts_and_stops_the_repair() {
     assert_eq!(w.repair_progress(), None);
 }
 
+/// The count and newest row id of the chunk rows of each series and UTC day: what a reader that keeps what it
+/// computed from the sealed rows of a day checks them by.
+fn row_identities(w: &Writer) -> BTreeMap<(i64, i64), (i64, i64)> {
+    let mut st = w
+        .connection()
+        .prepare("SELECT series, block_start, id FROM raw_chunk")
+        .expect("prepare");
+    let rows: Vec<(i64, i64, i64)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    let mut out: BTreeMap<(i64, i64), (i64, i64)> = BTreeMap::new();
+    for (series, start, id) in rows {
+        let entry = out
+            .entry((series, day_start(ts(start)).micros()))
+            .or_insert((0, 0));
+        *entry = (entry.0 + 1, entry.1.max(id));
+    }
+    out
+}
+
+/// Item 301 review F2: a reader may keep what it computed from the sealed rows of a day and check those rows by their
+/// count and newest id per series and day. A chunk the repair rewrites takes a new row id above every other, so the
+/// identity of each series-day it rewrote changes (its count does not), and that of every other series-day stays.
+#[test]
+fn a_repaired_chunk_takes_a_new_row_id() {
+    let dir = TestDir::new("rmsdk-repair-row-ids");
+    let mut store = store_in(dir.path());
+    start(&mut store);
+    let (blobs, identities) = (chunks(&store.w), row_identities(&store.w));
+    let newest = identities.values().map(|(_, id)| *id).max().unwrap_or(0);
+    passes(&mut store.w, 8);
+    let rewritten: BTreeSet<(i64, i64)> = chunks(&store.w)
+        .into_iter()
+        .filter(|(key, blob)| blobs.get(key) != Some(blob))
+        .map(|((series, start), _)| (series, day_start(ts(start)).micros()))
+        .collect();
+    assert_eq!(rewritten.len(), 9 + 9, "day 0 and day 1 of nine series");
+    let after = row_identities(&store.w);
+    assert_eq!(after.len(), identities.len());
+    for (key, (count, id)) in &identities {
+        let (count_after, id_after) = after.get(key).copied().unwrap_or_default();
+        if rewritten.contains(key) {
+            assert_eq!(count_after, *count, "{key:?}");
+            assert!(id_after > newest, "{key:?}: {id_after} after {newest}");
+        } else {
+            assert_eq!((count_after, id_after), (*count, *id), "{key:?}");
+        }
+    }
+}
+
 /// A repair that ran to its last day but not to its done mark (a kill between the two) runs again at the next start
 /// and changes nothing.
 #[test]
