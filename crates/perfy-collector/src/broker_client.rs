@@ -40,7 +40,7 @@ use perfy_model::frame::SampleFlags;
 use perfy_model::identity::{EntityKey, SeriesDesc};
 use perfy_model::status::ReasonCode;
 use perfy_model::time::{QpcInstant, qpc_micros_between};
-use perfy_win::pipe::{Pipe, ReadOutcome};
+use perfy_win::pipe::{Pipe, ReadOutcome, ReadWait, StopEvent, WakeEvent};
 use perfy_wire::broker::{
     BoardGroup, BoardSample, Body, CODE_MARK_NOT_WRITTEN, Hello, PIPE_NAME, PROTO_VERSION,
     RECORD_LEN, Record, RmField, RmSample, SERVICE_NAME, Source, State, Status,
@@ -189,6 +189,9 @@ struct Shared {
     boards: Vec<(u64, BoardSample)>,
     /// The latest sample of each group that is not contended, and the contended cycles since (LUI-04).
     measured: Vec<Measured>,
+    /// Turns of the connected read loop so far (item 255, a test seam): a record, the stop, a change of the
+    /// recording switch or the HelloAck deadline, never a timer.
+    turns: u64,
 }
 
 /// A group's latest measured (not contended) sample, its QPC time and the contended cycles that followed it.
@@ -208,6 +211,7 @@ impl Shared {
             pawnio_status: None,
             boards: Vec::new(),
             measured: Vec::new(),
+            turns: 0,
         }
     }
 
@@ -248,6 +252,27 @@ pub fn connect_with(name: &str, check: &ServerCheck) -> Result<Pipe, String> {
 /// is left and connected again (AGENTS.md §15).
 pub const HELLO_ACK_WAIT: Duration = Duration::from_secs(5);
 
+/// The events the connected read waits on besides the pipe (item 255): the client's stop, raised by its drop after
+/// the stop flag, and a wake-up raised by the recording switch after each change.
+#[derive(Debug)]
+struct Events {
+    stop: StopEvent,
+    wake: WakeEvent,
+}
+
+impl Events {
+    fn new() -> perfy_win::Result<Events> {
+        Ok(Events {
+            stop: StopEvent::new()?,
+            wake: WakeEvent::new()?,
+        })
+    }
+}
+
+/// How long a connected read waits at most without [`Events`] (their creation failed): the polled read of before
+/// item 255.
+const READ_POLL: Duration = Duration::from_millis(200);
+
 /// Reads and applies records until the connection ends; returns why, and whether the broker acknowledged the
 /// Hello.
 fn pump(
@@ -255,22 +280,44 @@ fn pump(
     shared: &Mutex<Shared>,
     stop: &AtomicBool,
     recording: &RecordingSwitch,
+    events: Option<&Events>,
 ) -> (String, bool) {
     let mut stream = Stream::default();
-    let why = pump_stream(pipe, shared, stop, recording, &mut stream);
+    let why = pump_stream(pipe, shared, stop, recording, events, &mut stream);
     (why, stream.acked)
 }
 
+/// One read of the connected pipe: with [`Events`], until data, `timeout` (`None`: none), the stop or a change of the
+/// recording switch; without them, at most [`READ_POLL`].
+fn read_once<'p>(
+    pipe: &'p mut Pipe,
+    events: Option<&Events>,
+    timeout: Option<Duration>,
+) -> perfy_win::Result<ReadWait<'p>> {
+    match events {
+        Some(e) => pipe.read_or_wake(timeout, &e.stop, Some(&e.wake)),
+        None => pipe.read(READ_POLL).map(ReadWait::Read),
+    }
+}
+
+/// Item 255 (BC-2975): between two records the thread waits for the next one, the stop or a change of the recording
+/// switch, and wakes for nothing else; its only deadline is the HelloAck wait. It reads the stop flag and the switch
+/// after every wake-up and before every wait (both are set before their event is raised).
 fn pump_stream(
     pipe: &mut Pipe,
     shared: &Mutex<Shared>,
     stop: &AtomicBool,
     recording: &RecordingSwitch,
+    events: Option<&Events>,
     stream: &mut Stream,
 ) -> String {
     let mut buf: Vec<u8> = Vec::with_capacity(4 * RECORD_LEN);
     let connected = std::time::Instant::now();
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
+        {
+            let mut s = lock(shared);
+            s.turns = s.turns.wrapping_add(1);
+        }
         if recording.stopped() {
             // #88: the subscription ends, so the broker idles its helpers after 60 s (RS-3).
             return RECORDING_STOPPED.to_owned();
@@ -281,10 +328,20 @@ fn pump_stream(
                 HELLO_ACK_WAIT.as_secs()
             );
         }
-        match pipe.read(Duration::from_millis(200)) {
-            Ok(ReadOutcome::Data(d)) => buf.extend_from_slice(d),
-            Ok(ReadOutcome::TimedOut) => continue,
-            Ok(ReadOutcome::Closed) => return "the broker closed the connection".to_owned(),
+        // Until just past the HelloAck wait, so that the check above then ends the connection.
+        let timeout = (!stream.acked).then(|| {
+            HELLO_ACK_WAIT
+                .saturating_sub(connected.elapsed())
+                .saturating_add(Duration::from_millis(1))
+        });
+        match read_once(pipe, events, timeout) {
+            Ok(ReadWait::Read(ReadOutcome::Data(d))) => buf.extend_from_slice(d),
+            Ok(ReadWait::Read(ReadOutcome::TimedOut) | ReadWait::Stopped | ReadWait::Woken) => {
+                continue;
+            }
+            Ok(ReadWait::Read(ReadOutcome::Closed)) => {
+                return "the broker closed the connection".to_owned();
+            }
             Err(e) => return format!("the broker pipe failed: {e}"),
         }
         while buf.len() >= RECORD_LEN {
@@ -346,6 +403,9 @@ fn pump_stream(
 pub struct BrokerClient {
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
+    /// The connected read's stop and wake-up events (item 255); `None` when they could not be created: the read then
+    /// polls every [`READ_POLL`] as before.
+    events: Option<Arc<Events>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -374,11 +434,13 @@ impl BrokerClient {
     ) -> Result<BrokerClient, ProviderError> {
         let shared = Arc::new(Mutex::new(Shared::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let events = Events::new().ok().map(Arc::new);
         let thread = {
             let (shared, stop) = (Arc::clone(&shared), Arc::clone(&stop));
+            let events = events.clone();
             spawn(
                 "perfy-broker-client".to_owned(),
-                Box::new(move || run(&target, &shared, &stop, &recording)),
+                Box::new(move || run(&target, &shared, &stop, &recording, events.as_ref())),
             )
             .map_err(|e| ProviderError::Unavailable {
                 reason: ReasonCode::Transient,
@@ -388,6 +450,7 @@ impl BrokerClient {
         Ok(BrokerClient {
             shared,
             stop,
+            events,
             thread: Some(thread),
         })
     }
@@ -441,9 +504,23 @@ pub fn backoff_after(current: Duration, acked: bool) -> (Duration, Duration) {
     (wait, wait.saturating_mul(2).min(MAX_BACKOFF))
 }
 
-fn run(target: &Target, shared: &Mutex<Shared>, stop: &AtomicBool, recording: &RecordingSwitch) {
+fn run(
+    target: &Target,
+    shared: &Mutex<Shared>,
+    stop: &AtomicBool,
+    recording: &RecordingSwitch,
+    events: Option<&Arc<Events>>,
+) {
+    // Item 255: a change of the switch wakes a connected read; set before the first look at the switch.
+    if let Some(events) = events {
+        let events = Arc::clone(events);
+        recording.on_change(Box::new(move || {
+            let _ = events.wake.wake();
+        }));
+    }
+    let events = events.map(|e| &**e);
     run_loop(shared, stop, recording, || match connect(target) {
-        Ok(mut pipe) => pump(&mut pipe, shared, stop, recording),
+        Ok(mut pipe) => pump(&mut pipe, shared, stop, recording, events),
         Err(why) => (why, false),
     });
 }
@@ -454,8 +531,8 @@ const RECORDING_STOPPED: &str = "recording is stopped in Settings";
 /// Runs connection attempts until `stop`, with the backoff between them. A panic in an attempt (a defect in
 /// the record handling, BC-524) is contained: the link is marked down with the reason and the next attempt
 /// follows the backoff, as after a failed check, so the providers never read a frozen `Up` link. While
-/// `recording` is stopped (#88) no attempt is made (the connection in progress ends within 200 ms); once it
-/// restarts, the next attempt follows at once.
+/// `recording` is stopped (#88) no attempt is made (the connection in progress ends at once, woken by the switch);
+/// once it restarts, the next attempt follows at once.
 ///
 /// Item 255 (P-F03): between two attempts and while recording is stopped the thread waits parked, where it woke
 /// every 100 ms to read `stop` and the switch (ten times a second for good on a PC without the broker). A change
@@ -516,6 +593,10 @@ const PAUSED_RECHECK: Duration = Duration::from_secs(60);
 impl Drop for BrokerClient {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // A connected read waits on the stop event (item 255); a failed raise leaves it to its next record.
+        if let Some(events) = &self.events {
+            let _ = events.stop.set();
+        }
         if let Some(t) = self.thread.take() {
             // The thread may wait parked between two attempts (item 255).
             t.thread().unpark();

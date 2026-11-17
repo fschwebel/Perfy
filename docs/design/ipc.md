@@ -136,7 +136,10 @@ Rules for every Perfy pipe server:
    (`ipc::wakers`); each thread reads the ring, the settings and the switch after every wake-up and before every
    wait. Their deadlines are the idle time-out of a UI connection without a subscription, the silence time-out of
    an agent, and 50 ms between two rounds of pushes while a subscription catches up with the ring (the pace of
-   before). A thread whose wake-up event could not be created reads with the 50 ms deadline of before. The accept
+   before). A thread whose wake-up event could not be created reads with the 50 ms deadline of before. The
+   collector's broker client, while connected, waits the same way for the next record, the client's stop event
+   (raised by its drop) or a wake-up raised by the recording switch at each change; its only deadline is the
+   `HelloAck` wait, and without its events it reads with the 200 ms deadline of before. The accept
    loop of the broker still uses the polled form.
 
 ## 4. Pipe clients

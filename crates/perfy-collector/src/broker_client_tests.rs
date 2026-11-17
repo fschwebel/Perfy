@@ -1364,3 +1364,70 @@ fn stopping_recording_ends_the_broker_subscription() {
     assert!(seen.duration_since(stopped) < Duration::from_secs(2));
     broker.join().unwrap();
 }
+
+/// The read loop's turn count once it no longer changes over 300 ms; a loop that turns on a timer never settles, and
+/// the test fails after 20 s.
+fn settled_turns(shared: &Mutex<Shared>) -> u64 {
+    let start = Instant::now();
+    let mut last = lock(shared).turns;
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let now = lock(shared).turns;
+        if now == last {
+            return now;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the turns never settle"
+        );
+        last = now;
+    }
+}
+
+/// Item 255 (BC-2975): a connected read waits for the next record, the stop or a change of the recording switch.
+/// Over 1.5 s without a record it makes no turn (before: a read with a 200 ms deadline, about 7 turns); a record
+/// wakes it; the client's drop ends a read that has no deadline (only the stop event can end it).
+#[test]
+fn a_connected_read_wakes_only_for_a_record_or_the_stop() {
+    let (more_tx, more) = std::sync::mpsc::channel::<()>();
+    let (name, broker) = fake_broker(move |p| {
+        write(p, &ack(0));
+        write(p, &running(1));
+        if more.recv_timeout(Duration::from_secs(20)).is_ok() {
+            write(p, &running(2));
+        }
+        // Until the client leaves.
+        let end = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < end
+            && matches!(
+                p.read(Duration::from_millis(50)),
+                Ok(ReadOutcome::TimedOut | ReadOutcome::Data(_))
+            )
+        {}
+    });
+    let mut p = BrokerClient::start(Target::Console(name), spawn_thread).unwrap();
+    until(&mut p, "connected", |r, _| r.is_ok());
+    let shared = Arc::clone(&p.shared);
+    let before = settled_turns(&shared);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(lock(&shared).turns, before, "no turn while no record comes");
+    more_tx.send(()).unwrap();
+    let start = Instant::now();
+    while lock(&shared).turns == before {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the record woke nothing"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let after = settled_turns(&shared);
+    assert!((1..=3).contains(&(after - before)), "{}", after - before);
+    let (done_tx, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(p);
+        let _ = done_tx.send(());
+    });
+    done.recv_timeout(Duration::from_secs(20))
+        .expect("the drop ends the connected read");
+    broker.join().unwrap();
+}
