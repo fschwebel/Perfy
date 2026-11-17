@@ -398,9 +398,12 @@ fn handle(
             })
         }
         Request::Catalog { epoch } => {
-            let db = ctx.db_path.clone();
+            let (db, kept) = (ctx.db_path.clone(), Arc::clone(&ctx.kept_catalog));
+            let revision = super::lock(&ctx.store)
+                .as_ref()
+                .map(|s| s.catalogue.clone());
             on_pool(ctx, move || {
-                handlers::catalog(&db, epoch).map(Reply::Catalog)
+                handlers::catalog(&db, epoch, &kept, revision.as_ref()).map(Reply::Catalog)
             })
         }
         Request::Inventory => {

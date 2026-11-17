@@ -159,6 +159,8 @@ impl Notes {
 pub struct StoreLink {
     pub sender: perfy_store::writer_thread::FrameSender,
     pub clock: Arc<dyn perfy_model::time::Clock>,
+    /// The writer's catalogue revision: the `Catalog` reply is kept while it does not advance (item 258).
+    pub catalogue: perfy_store::catalogue::Revision,
 }
 
 /// The longest write once the server is stopping.
@@ -303,6 +305,8 @@ pub struct Context {
     pub last_names: Arc<last_names::LastNames>,
     /// The `Inventory` reply kept until the store holds another snapshot (item 258).
     pub kept_inventory: Arc<handlers::KeptInventory>,
+    /// The `Catalog` reply kept while the writer's catalogue revision does not advance (item 258).
+    pub kept_catalog: Arc<handlers::KeptCatalog>,
     /// The last Advice evaluation, for `AdviceStatus` (ADVICE-BG).
     pub advice: Arc<advice_bg::Evaluations>,
     /// The background Advice worker; `None` when its thread did not start (`Advice` is then evaluated on the
@@ -699,6 +703,7 @@ impl IpcServer {
             stored_totals,
             last_names: Arc::default(),
             kept_inventory: Arc::default(),
+            kept_catalog: Arc::default(),
             advice: Arc::default(),
             worker: std::sync::OnceLock::new(),
             refresh: std::sync::OnceLock::new(),

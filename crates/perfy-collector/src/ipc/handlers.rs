@@ -876,22 +876,116 @@ fn entry(e: &SeriesEntry) -> Option<CatalogEntry> {
     })
 }
 
-/// The `Catalog` reply. The catalogue is append-only, so its length is its epoch.
-pub fn catalog(db: &Path, client_epoch: u64) -> Result<CatalogReply, Refusal> {
+/// The catalogue as a `Catalog` reply needs it: its epoch, and its entries by id, or the refusal of a row
+/// without a valid description.
+struct CatalogRead {
+    epoch: u64,
+    series: Result<Arc<[CatalogEntry]>, Refusal>,
+}
+
+impl CatalogRead {
+    /// The reply to a client that holds the catalogue of `client_epoch`.
+    fn reply(&self, client_epoch: u64) -> Result<CatalogReply, Refusal> {
+        let epoch = self.epoch;
+        if epoch == client_epoch {
+            return Ok(CatalogReply::Unchanged { epoch });
+        }
+        match &self.series {
+            Ok(series) => Ok(CatalogReply::Full {
+                epoch,
+                series: series.to_vec(),
+            }),
+            Err(refusal) => Err(refusal.clone()),
+        }
+    }
+}
+
+/// The `Catalog` reply kept while the catalogue does not change (item 258, P-F12 of the 0.2.4 audit). The window
+/// asks for the catalogue in its 5 s refresh; each request loaded every series row to count them, while the
+/// catalogue changes only when a series is added. The reply is kept with the writer's catalogue revision
+/// ([`perfy_store::catalogue::Revision`]: the revision itself and its value, read before the store read the
+/// reply was built from), and a request answers from it, without a store read, while the revision is the same
+/// and has the same value. A read that failed, or that found a series without a valid description, is not kept.
+///
+/// BOUND: one reply, at most the series of the catalogue (the wire's limit is 16 384 entries).
+#[derive(Debug, Default)]
+pub struct KeptCatalog {
+    kept: Mutex<Option<(perfy_store::catalogue::Revision, u64, CatalogRead)>>,
+    /// The store reads of the `Catalog` requests (a test seam).
+    reads: std::sync::atomic::AtomicU64,
+}
+
+impl std::fmt::Debug for CatalogRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogRead")
+            .field("epoch", &self.epoch)
+            .field("series", &self.series.as_ref().map(|s| s.len()))
+            .finish()
+    }
+}
+
+impl KeptCatalog {
+    /// The store reads of the `Catalog` requests answered with this keeper.
+    #[cfg(test)]
+    pub fn reads(&self) -> u64 {
+        self.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The reply to `client_epoch` from the read kept for `revision` at `value`.
+    fn reply(
+        &self,
+        revision: &perfy_store::catalogue::Revision,
+        value: u64,
+        client_epoch: u64,
+    ) -> Option<Result<CatalogReply, Refusal>> {
+        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.as_ref()
+            .filter(|(r, v, _)| r.is(revision) && *v == value)
+            .map(|(_, _, read)| read.reply(client_epoch))
+    }
+}
+
+/// Reads the catalogue from the store.
+fn read_catalog(db: &Path) -> Result<CatalogRead, Refusal> {
     let rows = open(db)?.series().map_err(internal)?;
     let epoch = u64::try_from(rows.len()).unwrap_or(u64::MAX);
-    if epoch == client_epoch {
-        return Ok(CatalogReply::Unchanged { epoch });
+    let series = rows
+        .iter()
+        .map(|row| {
+            entry(row)
+                .ok_or_else(|| internal(format!("series {} has no valid description", row.id.0)))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(|mut series| {
+            series.sort_by_key(|e| e.id);
+            Arc::from(series)
+        });
+    Ok(CatalogRead { epoch, series })
+}
+
+/// The `Catalog` reply. The catalogue is append-only, so its length is its epoch. With the writer's catalogue
+/// `revision` (`None` before the writer thread runs), the reply is kept in `kept` until the revision advances
+/// ([`KeptCatalog`]); its bytes are those of a reply built again.
+pub fn catalog(
+    db: &Path,
+    client_epoch: u64,
+    kept: &KeptCatalog,
+    revision: Option<&perfy_store::catalogue::Revision>,
+) -> Result<CatalogReply, Refusal> {
+    // The value is read before the store: a change committed after it advances the revision past it, so the
+    // read kept for this value is never used after that change.
+    let at = revision.map(|r| (r, r.value()));
+    if let Some(reply) = at.and_then(|(r, v)| kept.reply(r, v, client_epoch)) {
+        return reply;
     }
-    let mut series = Vec::with_capacity(rows.len());
-    for row in &rows {
-        series
-            .push(entry(row).ok_or_else(|| {
-                internal(format!("series {} has no valid description", row.id.0))
-            })?);
+    kept.reads
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let read = read_catalog(db)?;
+    let reply = read.reply(client_epoch);
+    if let (Some((r, v)), true) = (at, read.series.is_ok()) {
+        *kept.kept.lock().unwrap_or_else(PoisonError::into_inner) = Some((r.clone(), v, read));
     }
-    series.sort_by_key(|e| e.id);
-    Ok(CatalogReply::Full { epoch, series })
+    reply
 }
 
 fn wire_tier(t: StoreTier) -> Tier {

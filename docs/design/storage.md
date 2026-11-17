@@ -112,6 +112,13 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
 | `label_rollup` | M6b: level (60 or 3600), UTC day, label rollup blob (§10); UNIQUE(level, day) |
 
 - The series catalogue has an epoch that increases when series are added; clients fetch it with `Catalog{epoch}`.
+  The writer also keeps a catalogue revision in memory (`catalogue::Revision`, item 258): it advances after each
+  registration that added a series row or failed, never for a series already held. The rows a description is read
+  from (`series`, `metric`, `entity`) are never deleted and never change in a field of the description (the other
+  writes are a series' stored span, an entity's last-seen time and a metric's rollup parameters; retention,
+  compaction and the relabel touch chunk, rollup and label rows only), so the collector keeps its `Catalog` reply
+  while the revision does not advance ([ipc.md](ipc.md) §6.5). Code that ever changes or deletes those rows
+  advances the revision after its commit.
 - `user_version` is 0 for v0 and 1 after the freeze.
 - Golden: `crates/perfy-store/tests/golden/schema-v0.sql` holds the schema objects `check` compares (test
   `the_schema_matches_its_golden`). M1b.20 added the `proc_*` tables, their indexes and the `proc_block` origin

@@ -503,7 +503,11 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   version are unchanged: a client that does not know the `gone` family ignores it, and a reply without it (an older
   service, an empty store, a failed read) names a removed GPU by its PCI ids. They are not facts of the snapshot:
   the hardware report and the inventory tables leave them out. `Catalog`'s epoch is the catalogue
-  length (the catalogue is append-only). A `QuerySeries` reply carries the coarsest tier among its series. Gap
+  length (the catalogue is append-only). The `Catalog` reply is kept, shared by the connections, with the
+  writer's catalogue revision ([storage.md](storage.md) §4, item 258): the revision and its value, read before
+  the store read the reply came from; a request answers from it without a store read while both are the same,
+  with the bytes of a reply read again. A failed read, or one that finds a series without a valid description,
+  is not kept, and before the writer thread runs nothing is kept. A `QuerySeries` reply carries the coarsest tier among its series. Gap
   reasons (plan step S6) come from the stored events around each gap after the merge to the wire's cap
   (`StoreView::gap_causes`, [storage.md](storage.md) §4): 7 recording stopped, 2 suspend, 5 disk full, 6 time step,
   otherwise 1 unknown; 3 service stopped and 4 crash are not told apart from unknown, and a failed event read gives

@@ -576,6 +576,8 @@ pub fn run_with(
         ),
         grace: loaded.settings.grace(),
     };
+    // Item 258: the `Catalog` reply is kept while this writer's catalogue revision does not advance.
+    let catalogue = writer.catalogue_revision();
     let store = match (layout.store_spawn)(writer, Arc::clone(&store_clock), cadence, retention) {
         Ok(store) => store,
         Err(e) => {
@@ -603,6 +605,7 @@ pub fn run_with(
         ipc.set_store(crate::ipc::StoreLink {
             sender: store.sender(),
             clock: Arc::clone(&note_clock),
+            catalogue,
         });
         // LC-06: with native sources every evaluation of the advice as of now reads the volatile facts again.
         if inventory {

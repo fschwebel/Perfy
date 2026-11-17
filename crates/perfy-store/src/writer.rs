@@ -311,6 +311,8 @@ pub struct Writer {
     proc_stats: ProcStats,
     /// The keys of the stored inventory snapshots, read once (R18-F01).
     inventory_keys: crate::inventory::KeysSeen,
+    /// Advanced by each registration that added a series or failed (item 258, [`catalogue::Revision`]).
+    catalogue: catalogue::Revision,
 }
 
 impl Writer {
@@ -338,6 +340,7 @@ impl Writer {
             procs: ProcCatalogue::new(),
             proc_stats: ProcStats::default(),
             inventory_keys: crate::inventory::KeysSeen::new(),
+            catalogue: catalogue::Revision::default(),
         }
     }
 
@@ -369,7 +372,13 @@ impl Writer {
         group: GroupId,
         now: Timestamp,
     ) -> Result<SeriesId, WriterError> {
-        let id = catalogue::register_series(&self.conn, desc, group, now)?;
+        let registered = catalogue::register(&self.conn, desc, group, now);
+        // Item 258: after the commit, or after a failure (which may follow a commit), never for a series the
+        // catalogue already held.
+        if !matches!(registered, Ok((_, false))) {
+            self.catalogue.advance();
+        }
+        let (id, _) = registered?;
         if !self.spans.contains_key(&id) {
             let span = catalogue::series_span(&self.conn, id)?;
             self.spans.insert(id, span);
@@ -1205,6 +1214,12 @@ impl Writer {
 
     pub fn connection(&self) -> &Connection {
         &self.conn
+    }
+
+    /// The revision of the catalogue this writer advances ([`catalogue::Revision`]): readers that keep what they
+    /// built from the catalogue (the collector's `Catalog` reply) use it while it has not advanced.
+    pub fn catalogue_revision(&self) -> catalogue::Revision {
+        self.catalogue.clone()
     }
 
     /// Stores an inventory snapshot if its facts changed, with its change events, in a transaction of its

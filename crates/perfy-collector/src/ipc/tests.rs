@@ -914,6 +914,294 @@ fn slow_bench_inventory_reply() {
     );
 }
 
+/// A gauge of `metric` on the system entity, as a catalogue entry describes it.
+fn catalog_desc(metric: &str) -> SeriesDesc {
+    SeriesDesc {
+        key: SeriesKey {
+            metric: MetricName::new(metric).expect("metric"),
+            entity: EntityKey::system(),
+            source: SourceName::new("synthetic").expect("source"),
+        },
+        unit: Unit::Count,
+        kind: SeriesKind::Gauge,
+        resolution: Resolution::new(1.0).expect("lsb"),
+        counter_bits: None,
+    }
+}
+
+/// A writer of the store at `db` with `n` series of group 1 (`test.s0` and on).
+fn catalog_writer(db: &std::path::Path, n: usize) -> Writer {
+    let mut w = Writer::resume(
+        open(db, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    w.register_group(GroupId(1), "1s", 1_000_000)
+        .expect("group");
+    for i in 0..n {
+        w.register_series(
+            &catalog_desc(&format!("test.s{i}")),
+            GroupId(1),
+            Timestamp::from_secs(0),
+        )
+        .expect("series");
+    }
+    w
+}
+
+/// The `Catalog` reply built again from the store, nothing kept.
+fn catalog_unkept(db: &std::path::Path, client_epoch: u64) -> perfy_wire::ui::CatalogReply {
+    handlers::catalog(db, client_epoch, &handlers::KeptCatalog::default(), None).expect("catalog")
+}
+
+/// Item 258, P-F12 (recommendation 16): the `Catalog` reply is kept while the writer's catalogue revision does not
+/// advance: the requests after the first read nothing from the store, whatever epoch the client holds, and their
+/// replies are those of a reply built again. Registering a series the catalogue already holds keeps it too.
+#[test]
+fn a_kept_catalog_reply_is_answered_without_a_store_read() {
+    let dir = TestDir::new("ipc-catalog-kept");
+    let db = dir.join("perfy.db");
+    let mut w = catalog_writer(&db, 3);
+    let revision = w.catalogue_revision();
+    let kept = handlers::KeptCatalog::default();
+    let ask = |epoch| handlers::catalog(&db, epoch, &kept, Some(&revision)).expect("catalog");
+    let first = ask(0);
+    w.register_series(
+        &catalog_desc("test.s1"),
+        GroupId(1),
+        Timestamp::from_secs(5),
+    )
+    .expect("a known series");
+    let again = ask(0);
+    let unchanged = ask(3);
+    assert_eq!(
+        (
+            kept.reads(),
+            &first,
+            again == first,
+            unchanged,
+            first == catalog_unkept(&db, 0)
+        ),
+        (
+            1,
+            &first,
+            true,
+            perfy_wire::ui::CatalogReply::Unchanged { epoch: 3 },
+            true
+        )
+    );
+}
+
+/// Item 258: a new series advances the writer's revision, and the next request reads the store again: its reply
+/// holds the new series and equals a reply built again.
+#[test]
+fn a_new_series_gives_a_fresh_catalog_reply() {
+    let dir = TestDir::new("ipc-catalog-new");
+    let db = dir.join("perfy.db");
+    let mut w = catalog_writer(&db, 2);
+    let revision = w.catalogue_revision();
+    let kept = handlers::KeptCatalog::default();
+    let before = handlers::catalog(&db, 2, &kept, Some(&revision)).expect("catalog");
+    w.register_series(
+        &catalog_desc("test.new"),
+        GroupId(1),
+        Timestamp::from_secs(5),
+    )
+    .expect("a new series");
+    let after = handlers::catalog(&db, 2, &kept, Some(&revision)).expect("catalog");
+    let epoch = |r: &perfy_wire::ui::CatalogReply| match r {
+        perfy_wire::ui::CatalogReply::Unchanged { epoch }
+        | perfy_wire::ui::CatalogReply::Full { epoch, .. } => *epoch,
+    };
+    assert_eq!(
+        (
+            epoch(&before),
+            epoch(&after),
+            kept.reads(),
+            after == catalog_unkept(&db, 2)
+        ),
+        (2, 3, 2, true)
+    );
+}
+
+/// Item 258: a series row changed or removed (no code of this build does either; [`perfy_store::catalogue::Revision`]
+/// says that code which ever does advances the revision after its commit) gives a fresh reply once the revision
+/// advanced, equal to a reply built again.
+#[test]
+fn a_changed_or_removed_series_gives_a_fresh_catalog_reply() {
+    let dir = TestDir::new("ipc-catalog-changed");
+    let db = dir.join("perfy.db");
+    let w = catalog_writer(&db, 3);
+    let revision = w.catalogue_revision();
+    let kept = handlers::KeptCatalog::default();
+    let ask = || handlers::catalog(&db, 0, &kept, Some(&revision)).expect("catalog");
+    let first = ask();
+    let conn = open(&db, Access::ReadWrite).expect("open");
+    conn.execute("UPDATE series SET source = 'changed' WHERE id = 1", [])
+        .expect("change");
+    revision.advance();
+    let changed = ask();
+    let changed_unkept = catalog_unkept(&db, 0);
+    conn.execute("DELETE FROM series WHERE id = 3", [])
+        .expect("remove");
+    revision.advance();
+    let removed = ask();
+    let removed_unkept = catalog_unkept(&db, 0);
+    let sources = |r: &perfy_wire::ui::CatalogReply| match r {
+        perfy_wire::ui::CatalogReply::Full { series, .. } => series
+            .iter()
+            .map(|e| e.desc.key.source.as_str().to_owned())
+            .collect::<Vec<_>>(),
+        perfy_wire::ui::CatalogReply::Unchanged { .. } => Vec::new(),
+    };
+    assert_eq!(
+        (
+            sources(&first),
+            sources(&changed),
+            changed == changed_unkept,
+            sources(&removed),
+            removed == removed_unkept,
+            kept.reads()
+        ),
+        (
+            vec!["synthetic".to_owned(); 3],
+            vec![
+                "changed".to_owned(),
+                "synthetic".to_owned(),
+                "synthetic".to_owned()
+            ],
+            true,
+            vec!["changed".to_owned(), "synthetic".to_owned()],
+            true,
+            3
+        )
+    );
+}
+
+/// Item 258: a request that cannot read the store, or that finds a series without a valid description, keeps
+/// nothing: the next request reads the store again, and once the store reads, its reply is served and kept.
+#[test]
+fn a_catalog_store_error_is_not_kept() {
+    let dir = TestDir::new("ipc-catalog-error");
+    let db = dir.join("perfy.db");
+    let revision = perfy_store::catalogue::Revision::default();
+    let kept = handlers::KeptCatalog::default();
+    let ask = || handlers::catalog(&db, 0, &kept, Some(&revision));
+    let absent = (ask().map_err(|e| e.0), ask().map_err(|e| e.0), kept.reads());
+    let w = catalog_writer(&db, 2);
+    let conn = open(&db, Access::ReadWrite).expect("open");
+    // A scale no build writes (the check is bypassed as a damaged file would).
+    conn.execute_batch(
+        "PRAGMA ignore_check_constraints = ON; UPDATE series SET scale = -1.0 WHERE id = 2; \
+         PRAGMA ignore_check_constraints = OFF;",
+    )
+    .expect("spoil");
+    let invalid = (ask().map_err(|e| e.0), ask().map_err(|e| e.0), kept.reads());
+    conn.execute("UPDATE series SET scale = 1.0 WHERE id = 2", [])
+        .expect("repair");
+    let read = ask().is_ok();
+    let kept_after = (ask().is_ok(), kept.reads());
+    drop(w);
+    assert_eq!(
+        (absent, invalid, read, kept_after),
+        (
+            (Err(ErrorCode::Unavailable), Err(ErrorCode::Unavailable), 2),
+            (Err(ErrorCode::Internal), Err(ErrorCode::Internal), 4),
+            true,
+            (true, 5)
+        )
+    );
+}
+
+/// Item 258: the connections share the kept `Catalog` reply: two clients and three requests read the store once;
+/// a series registered through the writer thread is served at the next request.
+#[test]
+fn os_two_connections_share_the_kept_catalog_reply() {
+    let dir = TestDir::new("ipc-catalog-shared");
+    let db = dir.join("perfy.db");
+    let w = catalog_writer(&db, 2);
+    let catalogue = w.catalogue_revision();
+    let clock = Arc::new(ManualClock::new(Timestamp::from_secs(1_791_100_000)));
+    let store = store_thread::spawn(
+        w,
+        clock.clone(),
+        store_thread::Cadence::Every(store_thread::MAINTENANCE_EVERY),
+    )
+    .expect("writer thread");
+    let (server, name) = start(Limits::default(), LiveRing::default(), db);
+    server.set_store(StoreLink {
+        sender: store.sender(),
+        clock,
+        catalogue,
+    });
+    let (mut a, mut b) = (client(&name), client(&name));
+    let full_a = a.request(Request::Catalog { epoch: 0 }, WAIT).expect("a");
+    let full_b = b.request(Request::Catalog { epoch: 0 }, WAIT).expect("b");
+    let unchanged = a.request(Request::Catalog { epoch: 2 }, WAIT).expect("a");
+    let reads = server.ctx.kept_catalog.reads();
+    store
+        .sender()
+        .register_series(&catalog_desc("test.new"), GroupId(1), WAIT)
+        .expect("register");
+    let after = b.request(Request::Catalog { epoch: 2 }, WAIT).expect("b");
+    let epoch_after = match after {
+        Reply::Catalog(perfy_wire::ui::CatalogReply::Full { epoch, .. }) => Some(epoch),
+        _ => None,
+    };
+    let reads_after = server.ctx.kept_catalog.reads();
+    server.stop();
+    drop(store);
+    assert_eq!(
+        (full_a == full_b, unchanged, reads, epoch_after, reads_after),
+        (
+            true,
+            Reply::Catalog(perfy_wire::ui::CatalogReply::Unchanged { epoch: 2 }),
+            1,
+            Some(3),
+            2
+        )
+    );
+}
+
+/// The cost of one `Catalog` request (item 258): 300 series, a client that holds the current epoch (the window's
+/// 5 s refresh), the reply kept against read again.
+#[test]
+fn slow_bench_catalog_reply() {
+    let dir = TestDir::new("ipc-catalog-bench");
+    let db = dir.join("perfy.db");
+    let w = catalog_writer(&db, 300);
+    let revision = w.catalogue_revision();
+    let median = |reply: &dyn Fn() -> perfy_wire::ui::CatalogReply| {
+        let mut times: Vec<Duration> = (0..200)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                assert_eq!(
+                    reply(),
+                    perfy_wire::ui::CatalogReply::Unchanged { epoch: 300 }
+                );
+                started.elapsed()
+            })
+            .collect();
+        times.sort();
+        times[times.len() / 2].as_secs_f64() * 1e3
+    };
+    let kept = handlers::KeptCatalog::default();
+    let with_kept =
+        median(&|| handlers::catalog(&db, 300, &kept, Some(&revision)).expect("catalog"));
+    let read = median(&|| catalog_unkept(&db, 300));
+    // The request before item 258: every series row loaded to count them.
+    let counted = median(&|| {
+        let rows = StoreView::open(&db).expect("view").series().expect("rows");
+        perfy_wire::ui::CatalogReply::Unchanged {
+            epoch: rows.len() as u64,
+        }
+    });
+    println!(
+        "BENCH catalog reply (300 series, client epoch current, median of 200): kept {with_kept:.4} ms, \
+         read again {read:.3} ms, rows counted (before) {counted:.3} ms"
+    );
+}
+
 /// UIR-23: `Inventory` serves the last stored snapshot (none before the first one, or without a store).
 #[test]
 fn os_inventory_serves_the_last_stored_snapshot() {
@@ -2161,6 +2449,7 @@ fn a_render_start_mark_opens_a_render_root_of_the_caller_only() {
     server.set_store(StoreLink {
         sender: store.sender(),
         clock,
+        catalogue: perfy_store::catalogue::Revision::default(),
     });
     let mut c = client(&name);
     let own = RunRoot {

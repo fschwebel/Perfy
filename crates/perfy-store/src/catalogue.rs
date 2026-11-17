@@ -12,6 +12,8 @@ use perfy_model::identity::{SeriesDesc, SeriesId};
 use perfy_model::time::Timestamp;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug)]
 pub enum CatalogueError {
@@ -111,6 +113,36 @@ pub fn register_group(
     }
 }
 
+/// A revision of the catalogue's series descriptions as the writer of this process changes them (item 258, P-F12
+/// of the 0.2.4 audit): [`crate::writer::Writer`] advances it after each registration that added a series row,
+/// and after one that failed. The rows a series description is read from (`series` with its `metric` and
+/// `entity`) are otherwise never deleted or changed in a field of the description: the only other writes to them
+/// are the stored span of a series ([`extend_spans`]), the last-seen time of an entity and the rollup parameters
+/// of a metric ([`set_rollup_params`]); retention, compaction and the relabel delete and rewrite chunk, rollup
+/// and label rows only. Within one writer (one per data directory, held by the host's lock), an unchanged value
+/// of the same revision therefore means unchanged descriptions; the value starts at 0 for each writer, so a
+/// holder compares the revision itself ([`Revision::is`]) as well. Code that ever changes or deletes those rows
+/// calls [`Revision::advance`] after its commit.
+#[derive(Debug, Clone, Default)]
+pub struct Revision(Arc<AtomicU64>);
+
+impl Revision {
+    /// The current value; read it before the read of the catalogue it identifies.
+    pub fn value(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Whether `other` is this revision (the same writer's), not only an equal value.
+    pub fn is(&self, other: &Revision) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Records a change of the catalogue, after the transaction that made it has committed (or failed).
+    pub fn advance(&self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 /// Registers a series (and its metric and entity if new) and returns its id; `now` updates the entity's
 /// last-seen time.
 pub fn register_series(
@@ -119,6 +151,16 @@ pub fn register_series(
     group: GroupId,
     now: Timestamp,
 ) -> Result<SeriesId, CatalogueError> {
+    register(conn, desc, group, now).map(|(id, _)| id)
+}
+
+/// [`register_series`], and whether it added the series row.
+pub(crate) fn register(
+    conn: &Connection,
+    desc: &SeriesDesc,
+    group: GroupId,
+    now: Timestamp,
+) -> Result<(SeriesId, bool), CatalogueError> {
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let metric_name = desc.key.metric.as_str();
     let key_text = format!(
@@ -176,7 +218,7 @@ pub fn register_series(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let id =
+    let (id, added) =
         match stored {
             Some((id, s, b, g)) => {
                 if s != scale || b != bits || g != i64::from(group.0) {
@@ -185,7 +227,7 @@ pub fn register_series(
                         key: key_text,
                     });
                 }
-                id
+                (id, false)
             }
             None => {
                 tx.execute(
@@ -193,7 +235,7 @@ pub fn register_series(
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 (metric_id, entity_id, source, i64::from(group.0), scale, bits),
             )?;
-                tx.last_insert_rowid()
+                (tx.last_insert_rowid(), true)
             }
         };
     tx.commit()?;
@@ -201,7 +243,7 @@ pub fn register_series(
         what: "series id range",
         key: key_text,
     })?;
-    Ok(SeriesId(id))
+    Ok((SeriesId(id), added))
 }
 
 /// Every stored series, by id.
@@ -387,6 +429,43 @@ mod tests {
             )
             .expect("last seen");
         assert_eq!(last_seen, 30);
+    }
+
+    /// Item 258: the writer's catalogue revision advances for a series it adds and for a registration that fails,
+    /// never for a series the catalogue holds; a writer opened again has a revision of its own.
+    #[test]
+    fn the_writers_catalogue_revision_advances_when_a_series_is_added() {
+        let dir = TestDir::new("catalogue-revision");
+        let path = dir.join("perfy.db");
+        let a = desc("cpu.temperature", EntityKey::cpu_package(0), "rmsdk", 0.1);
+        let b = desc("cpu.temperature", EntityKey::cpu_ccd(0, 1), "rmsdk", 0.1);
+        let mut w = crate::writer::Writer::new(
+            open(&path, Access::ReadWrite).expect("open"),
+            crate::writer::StagePolicy::default(),
+        );
+        w.register_group(GroupId(1), "1 Hz", 1_000_000)
+            .expect("group");
+        let revision = w.catalogue_revision();
+        let mut values = vec![revision.value()];
+        w.register_series(&a, GroupId(1), t(1)).expect("a");
+        values.push(revision.value());
+        w.register_series(&a, GroupId(1), t(2)).expect("a again");
+        values.push(revision.value());
+        w.register_series(&b, GroupId(1), t(3)).expect("b");
+        values.push(revision.value());
+        let mut conflict = b.clone();
+        conflict.resolution = Resolution::new(1.0).expect("resolution");
+        assert!(w.register_series(&conflict, GroupId(1), t(4)).is_err());
+        values.push(revision.value());
+        drop(w);
+        let again = crate::writer::Writer::new(
+            open(&path, Access::ReadWrite).expect("reopen"),
+            crate::writer::StagePolicy::default(),
+        );
+        assert_eq!(
+            (values, revision.is(&again.catalogue_revision())),
+            (vec![0, 1, 1, 2, 3], false)
+        );
     }
 
     #[test]
