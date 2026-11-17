@@ -1472,6 +1472,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     tests. Fixed: the tests use `READINGS` and `CLOCK_SETTINGS`, and
     `every_field_is_one_of_a_limit_a_reading_and_a_clock_setting` checks every field of `RmField::ALL` against
     `LIMITS`, `READINGS` and `CLOCK_SETTINGS`.
+  - 2026-11-16 (item 292 follow-up review I-5): the converse of that fix. Once the tests took their expectations
+    from the production lists, nothing fixed which fields are clock settings: moving `SocVoltage` from `READINGS`
+    into `CLOCK_SETTINGS` changed which records are skipped and every test still passed. Fixed:
+    `the_clock_settings_are_the_fabric_clock_and_the_highest_core_clock` pins the list to sensors.md §3.4 (with the
+    move above, it alone fails). A test that takes its expectations from the code under test needs one independent
+    expectation per list; the limits have theirs in
+    `the_ceiling_of_each_limit_is_the_stores_bound_for_its_reading`.
 
 ### BC-73 Audit evidence not bound to the artefact that is used
 

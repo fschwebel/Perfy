@@ -1726,6 +1726,20 @@ mod tests {
         }
     }
 
+    /// Item 292 follow-up review I-5: which fields are clock settings is fixed here, as sensors.md §3.4 documents
+    /// (`fFCLKP0Freq`, `fCCLK_Fmax`), and not taken from the production list: the tests of the judge take their
+    /// expectations from [`READINGS`] and [`CLOCK_SETTINGS`], so moving a reading into the clock settings would change
+    /// which records are skipped without failing them. The four limits are fixed by
+    /// `the_ceiling_of_each_limit_is_the_stores_bound_for_its_reading`, so with
+    /// `every_field_is_one_of_a_limit_a_reading_and_a_clock_setting` the readings are every other field.
+    #[test]
+    fn the_clock_settings_are_the_fabric_clock_and_the_highest_core_clock() {
+        assert_eq!(
+            CLOCK_SETTINGS.as_slice(),
+            [RmField::FclkFreq, RmField::CclkFmax].as_slice()
+        );
+    }
+
     /// Item 292 (D4): the five kinds of record stored from 2026-11-08 to 2026-11-10 (`perfy export` of the CPU
     /// series; the collector stores 10 of the 16 fields, and a stored field not listed here was absent): in runs of
     /// up to 21 minutes, `GetCPUParameters` returned success with Tctl 0 °C, PPT 0 W, TDC and EDC 0 A and core
