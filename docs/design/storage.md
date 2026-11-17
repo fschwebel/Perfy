@@ -641,7 +641,10 @@ Resolution = max(sensor LSB, analysis step):
   steps are done with: raw days before the `rollup`, `proc_day` and `label_rollup` marks, L1 rows before the
   rollup's day (that day may be half rolled up; its later series would write L1 rows behind `retention/l1`), and
   the history tier before all three marks. Corrupt
-  sealed rows met by the rollups and compaction are reported and moved to quarantine. The incremental vacuum runs
+  sealed rows met by the rollups, compaction and the process and label steps are reported and moved to quarantine,
+  also when a step failed (BC-2509, 2026-11-17: the job's error was returned before the quarantine, and a failed
+  compaction dropped its own report, so the rows that the steps had moved their marks past stayed in place and
+  every read reported them until retention deleted their day). The incremental vacuum runs
   last. Failpoints: `rollup.after_batch`,
   `retention.before_commit`. Tested: rollups equal the rollups of an oracle of accepted frames; a second run changes
   nothing; retention over 400 simulated days; a crash at each failpoint resumes without rolling up a series-day

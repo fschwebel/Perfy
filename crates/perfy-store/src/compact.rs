@@ -272,19 +272,27 @@ pub fn compact_days(
     today: Timestamp,
     oldest: Timestamp,
 ) -> rusqlite::Result<CompactReport> {
-    compact_days_within(conn, today, oldest, &crate::jobs::Deadline::none())
-        .map(|(report, _)| report)
+    let mut report = CompactReport::default();
+    compact_days_within(
+        conn,
+        today,
+        oldest,
+        &crate::jobs::Deadline::none(),
+        &mut report,
+    )?;
+    Ok(report)
 }
 
-/// [`compact_days`] until `deadline`, asked before each day (the `compact` mark moves past whole days): the
-/// report, and false when the deadline passed before every day was done.
+/// [`compact_days`] until `deadline`, asked before each day (the `compact` mark moves past whole days), adding to
+/// `report`, which keeps what the days before an error did (their corrupt rows, BC-2509): false when the
+/// deadline passed before every day was done.
 pub(crate) fn compact_days_within(
     conn: &Connection,
     today: Timestamp,
     oldest: Timestamp,
     deadline: &crate::jobs::Deadline,
-) -> rusqlite::Result<(CompactReport, bool)> {
-    let mut report = CompactReport::default();
+    report: &mut CompactReport,
+) -> rusqlite::Result<bool> {
     let groups = compactable_groups(conn)?;
     let start = match crate::jobs::mark(conn, COMPACT_KEY)? {
         Some(mark) => mark,
@@ -293,7 +301,7 @@ pub(crate) fn compact_days_within(
                 conn.query_row("SELECT min(block_start) FROM raw_ticks", [], |r| r.get(0))?;
             match first {
                 Some(t) => day_start(Timestamp::from_micros(t)),
-                None => return Ok((report, true)),
+                None => return Ok(true),
             }
         }
     };
@@ -307,7 +315,7 @@ pub(crate) fn compact_days_within(
             }
         }
         if deadline.stop() {
-            return Ok((report, false));
+            return Ok(false);
         }
         for group in &groups {
             match compact_group_day(conn, *group, day, &mut report.corrupt)? {
@@ -324,7 +332,7 @@ pub(crate) fn compact_days_within(
         crate::jobs::set_mark(conn, COMPACT_KEY, day)?;
         deadline.worked();
     }
-    Ok((report, true))
+    Ok(true)
 }
 
 /// Pages on the free list.

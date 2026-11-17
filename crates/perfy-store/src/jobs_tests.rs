@@ -1030,3 +1030,33 @@ fn retention_after_a_failed_rollup_keeps_what_the_rollup_still_needs() {
     run_daily(&conn, ts(now), &policy).expect("next run");
     assert_eq!(dump(&conn), expected);
 }
+
+/// BC-2509: the corrupt rows that the steps of a daily job found are quarantined also when a later step fails. A
+/// chunk of the first day is corrupted and compaction is interrupted (the CR-R5-F03 seam): the rollup has moved its
+/// mark past the chunk, so a job that dropped its report with the error left the chunk unquarantined, reported by
+/// every read until retention deleted its day.
+#[test]
+fn a_failed_daily_job_quarantines_the_corrupt_rows_its_steps_found() {
+    let dir = TestDir::new("jobs-fail-quarantine");
+    sealed_fixture(dir.path(), 3);
+    let mut w = Writer::resume(
+        open(&dir.join("perfy.db"), Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("resume");
+    w.connection()
+        .execute(
+            "UPDATE raw_chunk SET data = CAST(substr(data, 1, length(data) - 1) || x'00' AS BLOB) \
+             WHERE id = (SELECT min(id) FROM raw_chunk)",
+            [],
+        )
+        .expect("corrupt");
+    crate::compact::INTERRUPT_CHUNK_READ.with(|c| c.set(Some(1)));
+    let failed = w.run_daily(ts(BASE + 3 * DAY + 5 * MINUTE), &crash_policy());
+    crate::compact::INTERRUPT_CHUNK_READ.with(|c| c.set(None));
+    let quarantined = count(
+        w.connection(),
+        "SELECT count(*) FROM quarantine WHERE origin = 'raw_chunk'",
+    );
+    assert_eq!((failed.is_err(), quarantined), (true, 1));
+}

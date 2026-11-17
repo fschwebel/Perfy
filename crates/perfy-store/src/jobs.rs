@@ -286,20 +286,35 @@ pub fn run_daily_keeping(
     disk_full: bool,
 ) -> Result<JobReport, JobError> {
     let mut report = JobReport::default();
+    run_daily_into(conn, now, policy, keep, disk_full, &mut report)?;
+    Ok(report)
+}
+
+/// [`run_daily_keeping`] into `report`, which keeps what the steps did also when one of them failed: the steps
+/// after a failed one still run and move their marks past the corrupt rows they meet, so the caller quarantines
+/// `report.corrupt` whatever the result (BC-2509).
+pub fn run_daily_into(
+    conn: &Connection,
+    now: Timestamp,
+    policy: &JobPolicy,
+    keep: &Keep,
+    disk_full: bool,
+    report: &mut JobReport,
+) -> Result<(), JobError> {
     let deadline = Deadline::after(policy.pass_budget);
-    if !steps(conn, now, policy, keep, &mut report, &deadline)? {
+    if !steps(conn, now, policy, keep, report, &deadline)? {
         report.pending = true;
-        return Ok(report);
+        return Ok(());
     }
     if disk_full {
         // The vacuum writes its relocated pages to the WAL first: it would fail too. The writer continues
         // it once commits succeed again.
         report.vacuum_pending = true;
     } else {
-        vacuum(conn, now, policy, &mut report);
+        vacuum(conn, now, policy, report);
     }
     set_mark(conn, DAILY_KEY, day_start(now))?;
-    Ok(report)
+    Ok(())
 }
 
 /// The steps of the daily job before the vacuum, each from its own mark, until `deadline`: false when it passed
@@ -322,16 +337,14 @@ fn steps(
     let oldest = Timestamp::from_micros(cutoff(today.micros(), policy.raw_days));
     let mut failed = None;
     let done = settle(roll_up(conn, now, policy, report, deadline), &mut failed)
-        && settle(
-            compact::compact_days_within(conn, today, oldest, deadline)
-                .map(|(mut compacted, done)| {
-                    report.corrupt.append(&mut compacted.corrupt);
-                    report.compact = compacted;
-                    done
-                })
-                .map_err(JobError::from),
-            &mut failed,
-        )
+        && {
+            // Into the job's report, also when it fails: the days before the failure are past the `compact`
+            // mark, with their corrupt rows (BC-2509).
+            let compacted =
+                compact::compact_days_within(conn, today, oldest, deadline, &mut report.compact);
+            report.corrupt.append(&mut report.compact.corrupt);
+            settle(compacted.map_err(JobError::from), &mut failed)
+        }
         && settle(
             proc_jobs::aggregate_days_within(
                 conn,
