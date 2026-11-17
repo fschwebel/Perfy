@@ -1087,7 +1087,7 @@ one ranked list of what to act on, the rest in collapsed groups below it. Chosen
 over per-section summary cards.
 
 - **Header**: one line, "5 to act on · computed 3 min ago, at 14:00:00 · Refresh". The count is the list's (the hover
-  text says how it is ordered); the age is measured on the wall clock (ADVICE-BG) and an answer older than 1 h is led
+  text says how it is ordered); the age is measured on the wall clock (ADVICE-BG) and an answer older than 75 min is led
   by a warning dot, its text plain (LA-06). Refresh asks for the advice as of now (LC-06). Under it, while the service
   relabels the stored seconds, the relabel notice (LD-05), and with a decimal comma the note that the collector's
   texts use a decimal point (UIF-46).
@@ -2119,8 +2119,12 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   ADVICE-BADGE (side-bar count, §3): the shell asks for the advice on every page, not only on Advice: when none is
   known, while the service is preparing (every 3 s), when the known answer came over an earlier connection (it is
   kept for Compare's anchors until the new one arrives), and every `BACKGROUND_PERIOD_US` (2 min) after the last
-  request, so that a result the service computes every 10 minutes reaches the count within 2 minutes. No wire
-  change: it is the same `Advice` request, answered from the service's cache.
+  request. The service evaluates the advice when a client asks for it and its inputs changed (DEC-215: a
+  configuration change within seconds, ended sessions and episodes within about 10 minutes, otherwise 60 minutes
+  after the last evaluation; nothing while no client asks), so a new result reaches the count within 2 minutes;
+  the first request after a pause that finds the result out of date is told "Advice is being prepared" (`PREPARING`,
+  with `PREPARING_NOTE` under it) until the evaluation it started ends. An answer is marked old only after 75 min (`OLD_AFTER_US`: the service's hour and the window's request). No
+  wire change: it is the same `Advice` request, answered from the service's cache.
   Evidence links (SESSIONS-PAGE): each telemetry item has "Show sessions" next to "Show in Measurements", which opens
   Sessions & events on the reply's telemetry window with the item's workload (all workloads for a cross-workload
   item); the exact range of one item is not on the wire. Day-0 cards have none.

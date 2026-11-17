@@ -637,6 +637,32 @@ fn an_old_answer_has_a_warning_dot_and_plain_text() {
     }
 }
 
+/// DEC-215: while a window asks for it, the service evaluates the advice again 60 minutes after its last evaluation
+/// at the latest, and the window asks every 2 minutes, so an answer a few minutes more than an hour old is current:
+/// the warning dot comes after 75 minutes (`OLD_AFTER_US`). After 1 h, a current answer was marked old until the
+/// next result reached the window. In both themes.
+#[test]
+fn an_answer_is_old_after_75_minutes_not_after_an_hour() {
+    use perfy::ui::pages::advice::OLD_AFTER_US;
+    use perfy::ui::tone::Tone;
+    assert_eq!(OLD_AFTER_US, 75 * 60 * 1_000_000);
+    for look in [DARK, LIGHT] {
+        let now = last_tick(&trace());
+        let has_dot = |minutes: i64| {
+            let mut advice = docs::advice();
+            advice.at = now.checked_add_micros(-minutes * 60_000_000).expect("time");
+            let h = reply_harness(advice, look);
+            let warning = Tone::Attention.colour_in(&visuals(&h));
+            dot_before(&h, "Advice count") == Some(warning)
+        };
+        assert!(
+            !has_dot(70),
+            "70 min old: the service's hour and the window's request"
+        );
+        assert!(has_dot(80), "80 min old");
+    }
+}
+
 /// UIF-46: a decimal comma in the window, a decimal point in the collector's texts: the page says so.
 #[test]
 fn a_note_explains_the_decimal_point_of_the_collector_texts() {
@@ -1526,7 +1552,7 @@ impl perfy::ui::source::DataSource for Preparing {
 /// header. In both themes.
 #[test]
 fn the_page_says_the_advice_is_being_prepared_then_shows_it_with_its_age() {
-    use perfy::ui::pages::advice::{PREPARING, PREPARING_RETRY_US};
+    use perfy::ui::pages::advice::{PREPARING, PREPARING_NOTE, PREPARING_RETRY_US};
     use std::sync::atomic::Ordering;
     for look in [DARK, LIGHT] {
         let now = last_tick(&trace());
@@ -1558,6 +1584,10 @@ fn the_page_says_the_advice_is_being_prepared_then_shows_it_with_its_age() {
         open(&mut h, "Advice");
         h.run();
         assert_eq!(value_of(&h, "Advice status"), PREPARING);
+        // DEC-215: the line under it says when the service computes the advice, without the former 10 minutes.
+        assert!(h.query_by_label(PREPARING_NOTE).is_some(), "the note");
+        assert!(PREPARING_NOTE.contains("when a Perfy window asks for it"));
+        assert!(!PREPARING_NOTE.contains("10 minutes") && !PREPARING_NOTE.contains("  "));
         assert!(h.query_by_label("Disconnected banner").is_none());
         assert!(!has_value(&h, "Advice as of"));
         let first = asked.load(Ordering::SeqCst);

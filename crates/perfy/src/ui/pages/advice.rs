@@ -41,13 +41,17 @@ use perfy_wire::advice::{
 /// Longest shown string, bytes.
 const MAX_SHOWN: usize = 1100;
 
-/// An answer older than this shows its age in the warning colour, µs (1 h).
-pub const OLD_AFTER_US: i64 = 3_600_000_000;
+/// An answer older than this is led by a warning dot, µs (75 min). While a window asks for it, the service
+/// evaluates the advice again 60 minutes after its last evaluation at the latest (DEC-215), and the window asks
+/// every [`BACKGROUND_PERIOD_US`]: a current answer can be a few minutes more than an hour old.
+pub const OLD_AFTER_US: i64 = 4_500_000_000;
 /// The page asks again when it opens on an answer older than this, µs (10 min).
 pub const REFRESH_AFTER_US: i64 = 600_000_000;
 
 /// ADVICE-BADGE: the window asks for the advice in the background, on every page, after this long since its last
-/// request, µs (2 min); the service computes a new result every 10 minutes, so the side-bar count follows it within
+/// request, µs (2 min). The service evaluates the advice when a client asks for it and its inputs changed (DEC-215:
+/// a configuration change within seconds, ended sessions and episodes within about 10 minutes, otherwise 60 minutes
+/// after the last evaluation; nothing while no client asks), so the side-bar count follows a new result within
 /// this delay.
 pub const BACKGROUND_PERIOD_US: i64 = 120_000_000;
 
@@ -56,7 +60,9 @@ pub const PREPARING_RETRY_US: i64 = 3_000_000;
 /// What the page says while the service prepares its first result.
 pub const PREPARING: &str = "Advice is being prepared";
 /// The line under it.
-pub const PREPARING_NOTE: &str = "The Perfy service computes the advice in the background, after its start and every 10 minutes; it shows here      when it is ready.";
+pub const PREPARING_NOTE: &str = "The Perfy service computes the advice in the background when a Perfy window asks \
+                                  for it; it shows here when it is ready. While a window is open, it is computed \
+                                  again when what it reads changes, and at least once an hour.";
 
 /// The accessible name of the notice under the answer's age while the service relabels the stored seconds (LD-05).
 pub const RELABEL_NOTICE: &str = "Advice relabel";
