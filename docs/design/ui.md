@@ -2056,6 +2056,12 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   the connection is reported lost ("The window's connection stopped on an internal error") and opened again on the
   backoff, as after a lost pipe (item 289, BC-522; before, the worker ended without a word and every page waited for
   its answers; test `session::tests::a_panic_in_the_source_is_reported_as_a_lost_connection_and_the_session_starts_again`).
+  Panics in a row wait longer each time, 1 s doubling to 30 s, whether or not the connection opened in between, and
+  a connection that stays open for 30 s without one ends the run (`Session::panics`, BC-91: an open reset the
+  backoff, so a panic that came back on the same data, a push decoded after each subscription or a query asked again
+  each round, reconnected every second, each time asking Catalog, Status, Diagnostics, Inventory and the subscription
+  again; tests `session::tests::a_source_that_panics_at_each_connection_is_opened_again_less_and_less_often`,
+  `panics_in_a_row_wait_longer_until_a_connection_stays_open`).
 - **Errors** shown as a banner and in the top line, in the user's word "service" (DEC-119; "collector" stays in
   developer-facing details only): service not running, connection refused (owner or PID check
   failed, nothing sent), access denied (not a reader, or the name held by another account: SG3A-F01), protocol mismatch, timeout, closed, server error, and an internal error of the window's own connection code (item 289).

@@ -8,7 +8,8 @@
 //!
 //! [`ThreadFeed`] runs a session on a worker thread (production: rendering never waits on the pipe, ui.md §1); a
 //! panic in one of its rounds is caught there and reported as a lost connection, which the session opens again on the
-//! backoff (item 289, BC-522, [`Session::panicked`]). [`InlineFeed`] runs it on the caller's thread (tests and
+//! backoff, after a wait that doubles with each panic in a row until a connection stays open for [`MAX_BACKOFF`]
+//! (item 289, BC-522, BC-91, [`Session::panicked`]). [`InlineFeed`] runs it on the caller's thread (tests and
 //! screenshots: deterministic, no sleeping).
 
 use super::{Command, DataSource, ErrorKind, Event, SourceError};
@@ -67,6 +68,14 @@ pub struct Session<S: DataSource> {
     /// The command being served, while it is (item 289): after a panic in its round, its page is answered with the
     /// error ([`Session::panicked`]) instead of waiting for an answer that never comes.
     serving: Option<Command>,
+    /// Panics in a row (item 289, BC-91): the attempt after one waits [`MIN_BACKOFF`] doubled for each panic before it
+    /// in the run, at most [`MAX_BACKOFF`] ([`panic_wait`]). A connection that stays open for [`MAX_BACKOFF`] without
+    /// one ends the run; a connection that opens does not, unlike the backoff of a lost pipe: a panic that comes back
+    /// on the same data (a push decoded after each subscription, a query a page asks again each round) follows every
+    /// open, and reconnected every second.
+    panics: u32,
+    /// When the connection was last opened, in the session's time.
+    opened_at: Duration,
 }
 
 /// What a timed-out query leads to.
@@ -94,6 +103,8 @@ impl<S: DataSource> Session<S> {
             busy_replies: HashMap::new(),
             refresh_with_frame: false,
             serving: None,
+            panics: 0,
+            opened_at: Duration::ZERO,
         }
     }
 
@@ -127,6 +138,10 @@ impl<S: DataSource> Session<S> {
             if !self.connected {
                 return self.next_attempt.saturating_sub(now);
             }
+        }
+        // BC-91: a connection open for MAX_BACKOFF without a panic ends a run of panics.
+        if now.saturating_sub(self.opened_at) >= MAX_BACKOFF {
+            self.panics = 0;
         }
         // BUSY-BANNER: after a time-out the pipe stays open and only the live frames are read until the backoff is
         // over; a "Reconnect now" ends the wait at once.
@@ -533,6 +548,7 @@ impl<S: DataSource> Session<S> {
             return;
         }
         self.connected = true;
+        self.opened_at = now;
         match self.refresh(now, out) {
             Ok(()) => {
                 // Within a busy spell the backoff goes on doubling: a query that times out again is asked less often.
@@ -674,7 +690,8 @@ impl<S: DataSource> Session<S> {
     /// After a panic in a round of [`Session::pump`] (a bug in the source's code or in the session's; AGENTS.md
     /// section 15, BC-522): the command being served is answered with the error, so that its page does not wait for
     /// an answer that never comes, and the connection is dropped and reported lost with `message`, to be opened again
-    /// on the backoff, as after a lost pipe. The source's own cleanup is guarded too.
+    /// on the backoff, as after a lost pipe, and at least [`panic_wait`] later (BC-91: a panic that comes back after
+    /// each open waits longer each time). The source's own cleanup is guarded too.
     pub fn panicked(&mut self, now: Duration, message: &str, out: &mut Vec<Event>) {
         let error = SourceError::new(ErrorKind::Internal, message);
         if let Some(answer) = self.serving.take().and_then(|c| failed(c, &error)) {
@@ -683,6 +700,8 @@ impl<S: DataSource> Session<S> {
         // A cleanup that panics as well leaves the source as it is: the next attempt connects it again.
         let source = &mut self.source;
         let _ = crate::ui::guard::catch(|| source.disconnect());
+        self.backoff = self.backoff.max(panic_wait(self.panics));
+        self.panics = self.panics.saturating_add(1);
         self.dropped(now, error, out);
     }
 
@@ -711,6 +730,14 @@ impl<S: DataSource> Session<S> {
             retry_in: delay,
         });
     }
+}
+
+/// The least wait before the attempt after a panic that follows `before` panics in a row (item 289, BC-91):
+/// [`MIN_BACKOFF`] doubled `before` times, at most [`MAX_BACKOFF`].
+fn panic_wait(before: u32) -> Duration {
+    MIN_BACKOFF
+        .saturating_mul(1_u32 << before.min(16))
+        .min(MAX_BACKOFF)
 }
 
 /// The request kind of the status refresh in [`Session::busy_replies`].
@@ -2468,10 +2495,12 @@ mod tests {
         );
     }
 
-    /// A source over the E2E trace whose first series query panics, as a bug in its decoding would.
+    /// A source over the E2E trace whose first series query panics, as a bug in its decoding would; with `every_push`,
+    /// every read of a live push panics too, as a bug in the decoding of the first push after a subscription would.
     struct Panicking {
         inner: TraceSource,
         panicked: bool,
+        every_push: bool,
     }
 
     impl DataSource for Panicking {
@@ -2510,6 +2539,9 @@ mod tests {
             self.inner.subscribe(s)
         }
         fn next_push(&mut self, t: Duration) -> Result<Option<(u64, Push)>, SourceError> {
+            if self.every_push {
+                panic!("a bug in the decoding of a push");
+            }
             self.inner.next_push(t)
         }
         fn top_processes(
@@ -2572,6 +2604,7 @@ mod tests {
         let source = Panicking {
             inner,
             panicked: false,
+            every_push: false,
         };
         let mut feed = ThreadFeed::spawn(source, |_| {}).expect("worker");
         feed.send(query(1));
@@ -2613,6 +2646,84 @@ mod tests {
                 }
             )),
             "{answered:?}"
+        );
+    }
+
+    /// Item 289 (BC-91): a source that panics at each connection, as a bug in the decoding of the first push after the
+    /// subscription would, is opened again after waits that double (1 s, 2 s, 4 s), although each attempt connects.
+    /// Before, each connection reset the backoff, so the window opened the connection again every second for as long
+    /// as it ran, sending Catalog, Status, Diagnostics, Inventory and the subscription each time.
+    #[test]
+    fn a_source_that_panics_at_each_connection_is_opened_again_less_and_less_often() {
+        let source = Panicking {
+            inner: TraceSource::from_bytes(E2E).expect("reads"),
+            panicked: false,
+            every_push: true,
+        };
+        let started = Instant::now();
+        let mut feed = ThreadFeed::spawn(source, |_| {}).expect("worker");
+        let deadline = started + Duration::from_secs(30);
+        let mut waits = Vec::new();
+        while waits.len() < 3 && Instant::now() < deadline {
+            for event in feed.poll() {
+                if let Event::Disconnected { error, retry_in } = event {
+                    assert_eq!(error.kind, ErrorKind::Internal, "{error:?}");
+                    waits.push(retry_in);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let first: Vec<u64> = waits.iter().take(3).map(Duration::as_secs).collect();
+        assert_eq!(first, [1, 2, 4]);
+        // The third loss comes after the first two waits.
+        assert!(
+            started.elapsed() >= Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Item 289 (BC-91), on the session's own clock: panics in a row wait 1, 2, 4, 8 and 16 s, then 30 s, before the
+    /// next attempt, though each attempt opens the connection, and no attempt comes before its wait is over; a
+    /// connection that stays open for `MAX_BACKOFF` without a panic ends the run, and the next panic waits 1 s again.
+    /// Before, each open reset the wait to 1 s.
+    #[test]
+    fn panics_in_a_row_wait_longer_until_a_connection_stays_open() {
+        let mut session = Session::new(TraceSource::from_bytes(E2E).expect("reads"));
+        let mut now = Duration::ZERO;
+        let mut waits = Vec::new();
+        let mut out = Vec::new();
+        for _ in 0..7 {
+            session.pump(now, Duration::ZERO, &mut out);
+            assert!(session.is_connected(), "not opened at {now:?}");
+            out.clear();
+            session.panicked(now, "a bug in the source's decoding", &mut out);
+            let Some(&Event::Disconnected { retry_in, .. }) = out.last() else {
+                panic!("no lost connection: {out:?}");
+            };
+            waits.push(retry_in.as_secs());
+            session.pump(
+                now + retry_in - Duration::from_millis(1),
+                Duration::ZERO,
+                &mut out,
+            );
+            assert!(!session.is_connected(), "opened before {retry_in:?}");
+            now += retry_in;
+            out.clear();
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
+        session.pump(now, Duration::ZERO, &mut out);
+        session.pump(now + MAX_BACKOFF, Duration::ZERO, &mut out);
+        assert!(session.is_connected());
+        out.clear();
+        session.panicked(
+            now + MAX_BACKOFF,
+            "a bug in the source's decoding",
+            &mut out,
+        );
+        assert!(
+            matches!(out.last(), Some(Event::Disconnected { retry_in, .. }) if *retry_in == MIN_BACKOFF),
+            "{out:?}"
         );
     }
 }

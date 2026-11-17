@@ -1721,11 +1721,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   back off; the lane's `SLOW_SKIP` is not an instance (those reads give values); the UI's immediate reconnect
   follows the user's command only.
 - **Prevention**: a backoff that doubles while the failures follow each other, with a cap of a minute or more, and
-  a reset only after a success (`perfy_agent::link::Backoff`, the supervisors' backoffs).
+  a reset only after a success (`perfy_agent::link::Backoff`, the supervisors' backoffs) that shows the condition
+  gone: an open that succeeds before the failure comes back is none (the window's `Session::panics` is cleared only
+  after a connection stays open for `MAX_BACKOFF`).
 - **Regression test**: `perfy-agent` `gpu::tests::gpu_list_mismatches_in_a_row_back_off_to_a_minute` (default
   tier), `gpu::hw_tests::hw_a_gpu_list_mismatch_does_not_reopen_at_the_next_poll` (hw tier);
   `perfy-collect` `a_new_target_does_not_clear_the_hold_after_a_refused_executable`; `perfy`
-  `ui::source::session::tests::a_version_mismatch_is_retried_every_minute_or_on_request`; `perfy-broker`
+  `ui::source::session::tests::a_version_mismatch_is_retried_every_minute_or_on_request`,
+  `a_source_that_panics_at_each_connection_is_opened_again_less_and_less_often` (failed: waits of 1, 1 and 1 s),
+  `panics_in_a_row_wait_longer_until_a_connection_stays_open`; `perfy-broker`
   `intel_msr::tests::a_refusing_msr_is_read_eight_times_in_its_first_hour`.
 - **Instances**:
   - SG3AR-F03 2026-10-05: the agent's GPU source after a GPU-list mismatch; now 1 s doubling to 60 s.
@@ -1747,6 +1751,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     full disk only, so during an episode of other failing commits it opened its own write transaction at the next
     pass, met the same error and stopped until the next start; it now waits while any commit fails
     (`Writer::continue_repair`). Test: `perfy-store` `rmsdk_repair::tests::the_repair_waits_while_commits_fail`.
+  - 2026-11-17 (item 289): the window's session opened the connection again 1 s after each panic in a round, since
+    the open before it had reset the backoff: a panic that comes back on the same data (a push decoded after each
+    subscription, a query a page asks again each round) reconnected every second, each time asking Catalog, Status,
+    Diagnostics, Inventory and the subscription; now 1 s doubling to 30 s, cleared after 30 s open without a panic
+    (`Session::panics`). Checked: the session's backoff after a lost pipe resets on an open, which shows the pipe
+    back; a page that panics (`guard::PageFaults`) is forgiven after a draw without a panic, and its retry costs a
+    frame, no request.
 
 ### BC-96 Staleness check over files the artefact is not built from
 
