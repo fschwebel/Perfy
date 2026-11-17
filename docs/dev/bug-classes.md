@@ -4940,7 +4940,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `rg -n "MAX_.*RANGE|MAX_COMPARE_WINDOW" crates/perfy-collector/src/ipc`. Not instances: Compare (windows of at most
   30 days, checked without rounding) and History's series queries (bounded by answer size).
 - **Prevention**: `timeline::service_range` is the one place that builds the range sent (`request_range`; since item
-  297, `timeline::cache::Key::of` through `timeline::runs_key`, for Bottlenecks and Measurements' limiter shares); it
+  297, `timeline::cache::Key::of` through `timeline::runs_key`, for Bottlenecks and Measurements' lanes item); it
   applies the service's rounding before the limit.
 - **Regression test**:
   `timeline::tests::the_requested_range_is_within_the_collectors_limit_at_every_second_of_the_minute`,

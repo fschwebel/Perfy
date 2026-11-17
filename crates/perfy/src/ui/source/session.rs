@@ -1355,7 +1355,7 @@ mod tests {
             .collect()
     }
 
-    /// D1 (item 289), BC-2963: Measurements' limiter shares and Bottlenecks both ask the Timeline. When the second
+    /// D1 (item 289), BC-2963: Measurements and Bottlenecks both ask the Timeline. When the second
     /// page's request is queued behind the first's, only the newest is sent, and both pages hear back: the first
     /// with `Superseded`, the second with its reply.
     #[test]

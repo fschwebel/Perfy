@@ -777,7 +777,7 @@ impl App {
                     self.compare.accept(request, result);
                 }
                 Some(Event::Timeline { request, result }) => {
-                    // Item 297: one cache for Bottlenecks and Measurements' limiter shares and lanes.
+                    // Item 297: one cache for Bottlenecks and Measurements' lanes item.
                     let _ = self
                         .timelines
                         .accept(request, result, self.model.connected_at);

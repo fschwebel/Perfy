@@ -1,5 +1,5 @@
-//! One Timeline cache for the window (item 297 SHARED-TIME, DEC-214): Bottlenecks, Measurements' limiter shares and
-//! Measurements' context lanes (item 298) read the classifier's runs from it. The pages share one time context
+//! One Timeline cache for the window (item 297 SHARED-TIME, DEC-214): Bottlenecks and Measurements' lanes item
+//! (item 298, whose legend gives the limiter shares since item 299) read the classifier's runs from it. The pages share one time context
 //! (`HistoryState::timeline_range`), so that they ask the same keys: an answer is kept under its [`Key`], the range
 //! as the service accepts it ([`super::service_range`]), the resolution and the workload filter, and a key answered on
 //! the current connection, or in flight, is not asked again ([`ask`]).

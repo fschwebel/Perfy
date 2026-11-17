@@ -378,8 +378,8 @@ impl HistoryState {
     /// The page range as both pages ask the Timeline for it at `now` (item 297), in whole seconds. A range that does
     /// not follow live data is the one both pages show: a span as it is, a preset as taken for both pages
     /// ([`HistoryState::fixed`]: by the charts' query, or here, whichever comes first after the change, "Refresh"
-    /// included; "All" then as narrowed), so that Measurements' charts, limiter shares and context lanes and
-    /// Bottlenecks show and ask one range. While following live data, the range's length ending at the clock, taken
+    /// included; "All" then as narrowed), so that Measurements' charts and lanes item and Bottlenecks show and
+    /// ask one range. While following live data, the range's length ending at the clock, taken
     /// when first asked for and again once [`live_interval_us`] has passed (as the charts are queried again). Never
     /// panics, whatever the clock or the range.
     pub(crate) fn timeline_range(&mut self, now: Timestamp) -> (Timestamp, Timestamp) {

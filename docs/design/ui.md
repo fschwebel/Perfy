@@ -132,9 +132,10 @@ All pages read through one trait, so the same UI code runs against production an
 - Of several queued `Timeline`, `Explain`, `Sessions` or episodes requests the session (`source::session`) sends only
   the newest of each kind and answers each one it does not send with `Superseded`, which is neither an answer nor an
   error and is never shown: its owner stops waiting and asks again while it still needs the answer. Measurements'
-  limiter shares and Bottlenecks both ask the Timeline; before item 289 a page whose request the other page's replaced
-  waited for it until the window restarted (D1, BC-2963). `Settings` and `HistorySpan` name no request: the newest
-  answer answers every one queued.
+  lanes item and Bottlenecks both ask the Timeline, through one cache since item 297 (`pages/timeline/cache.rs`),
+  which forgets a key replaced unsent so that the next page that needs it asks it again; before item 289 a page whose
+  request the other page's replaced waited for it until the window restarted (D1, BC-2963). `Settings` and
+  `HistorySpan` name no request: the newest answer answers every one queued.
 - The window renders whatever it gets (AGENTS.md section 15, BC-760 to BC-765). Every time of an answer or a push is
   brought within +-2^60 µs of the epoch before a page sees it (`ui::sane`, at `App::poll`), so that the pages'
   arithmetic with seconds, days and ranges cannot overflow. A page that panics while it draws is caught at its
@@ -487,8 +488,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   the service answers, its last 31 days (SD9, `timeline::asked_part`). The runs come from one Timeline cache for
   the window (`pages/timeline/cache.rs`):
   answers kept by key, the range as the service accepts it (`timeline::service_range`), the resolution and the
-  workload filter, for Bottlenecks, the limiter shares of "What limited my machine?" and the context lanes (item 298;
-  Measurements reads them through `HistoryState::timeline_runs`). A key answered on the current connection or in
+  workload filter, for Bottlenecks and Measurements' lanes item (item 298, whose legend gives the limiter shares of
+  "What limited my machine?" since item 299; Measurements reads the runs through `HistoryState::timeline_runs`). A
+  key answered on the current connection or in
   flight is not asked again, whichever page needs it; a request the session replaced unsent with a newer Timeline
   request (item 289, BC-2963) is forgotten and asked again by the next page that needs its key; "Refresh" or F5 on
   either page and a new connection make every answer stale, asked again as a page needs it and readable until its
@@ -641,9 +643,11 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     `Model::not_collected` can judge, LE-11); while the offer waits, the list is saved without `layout`, so that the
     next session offers the item again (BC-2971); any other list stays as it is, and so does a list from which the
     item was removed.
-  - Data: the Timeline runs of the page range (per second up to 6 h, per minute beyond, at most 31 days), asked
-    while the page has the item, whatever the view (`limiters::request`, which gives the item the range asked,
-    `context::PageView::asked`), and read through two accessors, `HistoryState::timeline_runs` (the range the answer
+  - Data: the Timeline runs of the range both pages share, from the window's Timeline cache (item 297, see the time
+    context above: per second up to 6 h, per minute beyond, at most the last 31 days, the key Bottlenecks asks for
+    the same range without a filter), asked while the page has the item, whatever the view (`limiters::request`,
+    which gives the item the range asked, `context::PageView::asked`), and read through two accessors,
+    `HistoryState::timeline_runs` (the range the answer
     covers and the answer) and `HistoryState::timeline_error`. The lanes are built once per answer, theme and
     inventory and kept (the answer is fingerprinted at each frame, not cloned); a run's segment keeps its whole point
     columns, and a column where shorter runs meet takes a gap of the Not recorded lane or a limited run of the Limited
@@ -1025,14 +1029,15 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   than 31 days: Bottlenecks shows its last 31 days, the most the service answers."; the shared range is not changed.
   The note follows the range both pages show (§3.2), so that "All" stands for its year until Measurements has
   narrowed it to where the data is. The runs come from the window's Timeline cache (§3.2): a key answered already,
-  by this page or by Measurements' limiter shares, is drawn without a request; the answer of another key stays drawn,
+  by this page or by Measurements' lanes item, is drawn without a request; the answer of another key stays drawn,
   "Updating", until the new one arrives. A workload filter, shading by confidence and "Details" (DEC-131, TIMELINE-TOGGLES: a toggle button first in the Workload row, "Details: off" or "Details: on", a button with a toggled state for AccessKit, followed by a small gap; DETAILS-TOGGLE: on, it is drawn in the selection style (filled with the selection colour, as the selected range button is), off, as a framed button with the inactive fill, strong text in both, at least 4.5:1 on the fill in both themes (`details_look`; tests `timeline` `the_details_toggle_differs_on_and_off_and_keeps_its_contrast`, `ui_timeline` `the_details_toggle_is_filled_when_on_and_framed_when_off_in_both_themes`); "Shade by confidence" is the row's check box; both off by default, each kept in ui.toml `[timeline]` as `details = true` and `shade = true`, an absent key meaning off, so an older file opens with both off; details off, only the Workload, Limited by and Not recorded lanes; on, also the resource lanes, the score lanes (item 283), the tag lanes and Events); lanes for workload (neutral, the
   name in the bar), limiter (by resource family, see below), each resource with an ON second (the reply carries ON and dominant, not S̃: solid
   dominant, light on), one lane per tag named in words, events and unrecorded seconds, with a legend; a click or
   Enter explains one second (a worded summary, then the reply's text lines collapsed, in local time; one Explain
   in flight); Left and Right move by run, Shift by episode (the panel follows each step), End returns to now and
   drops the selected second. The selected second is the shared one (item 297, §3.2): a second selected from
-  Measurements ("What limited this?") is selected on the lanes and explained when Bottlenecks shows it and its lanes
+  Measurements ("What limited this?", or a click on its lanes item, item 298) is selected on the lanes and explained
+  when Bottlenecks shows it and its lanes
   hold it, once per second (compared with the second last asked, not with the answer's own); the pointer on
   Measurements' charts selects nothing (E2 of the item's review). Over protocol 2 the page shows the "older service"
   sentence. Not yet: opening Compare

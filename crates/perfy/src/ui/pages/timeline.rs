@@ -8,7 +8,7 @@
 //!   answers at most 31 days: of a longer range the page shows the last 31 days with a note ([`asked_part`], SD9),
 //!   the shared range unchanged. Ranges up to 6 h are asked per second, longer ones per minute (the collector's
 //!   limits: 6 h per second, 31 days per minute), through the window's Timeline cache ([`cache`]), which
-//!   Measurements' limiter shares read too. The range line carries the UTC offset (UIR-42, UIR-D17).
+//!   Measurements' lanes item reads too. The range line carries the UTC offset (UIR-42, UIR-D17).
 //! - Filter: one workload or all, shading by confidence (opacity follows the run's mean confidence), and "Show all
 //!   lanes" (resources without an ON second in the period).
 //! - Lanes ([`crate::ui::lanes`]): workload (neutral, the name in the bar), limiter (DEC-130: Limited in the colour of the
@@ -172,7 +172,7 @@ pub fn asked_part((from, to): (Timestamp, Timestamp)) -> ((Timestamp, Timestamp)
 
 /// The Timeline key of the page range `range` (item 297): its last 31 days ([`asked_part`]), at the resolution of the
 /// strip `strip` chose for that length ([`strip_size`]; `None`: per second up to 6 h, else per minute), for
-/// `workload`. Measurements' limiter shares and Bottlenecks without a strip choice or workload filter ask one key.
+/// `workload`. Measurements' lanes item and Bottlenecks without a strip choice or workload filter ask one key.
 pub fn runs_key(
     range: (Timestamp, Timestamp),
     strip: Option<StripSize>,
@@ -2272,7 +2272,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     }
     let key = runs_key(range, app.timeline.strip, app.timeline.workload);
     if app.model.is_connected() {
-        // One request per key for the window: Measurements' limiter shares of the same range read the same answer.
+        // One request per key for the window: Measurements' lanes item of the same range reads the same answer.
         cache::ask(app, key);
         // BC-2963: an Explain that a newer one replaced unsent is asked again.
         if let Some(at) = app.timeline.explain_again() {
@@ -3835,7 +3835,7 @@ mod tests {
     }
 
     /// SD9 (item 297): of a range longer than the 31 days the service answers, the last 31 days are asked, per minute;
-    /// a shorter range is asked whole, per second up to 6 h; Measurements' limiter shares and Bottlenecks without a
+    /// a shorter range is asked whole, per second up to 6 h; Measurements' lanes item and Bottlenecks without a
     /// strip choice or filter ask one key.
     #[test]
     fn the_timeline_asks_the_last_31_days_of_a_longer_range() {
