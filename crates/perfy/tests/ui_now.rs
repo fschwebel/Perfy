@@ -2792,6 +2792,51 @@ fn the_idle_process_is_not_ranked() {
     assert!(!has_value(&h, "Other processes"));
 }
 
+/// BC-600: the columns of the process table do not follow the image names. With the image cell as wide as its name,
+/// rows with other names moved the CPU, Private and I/O values, and a table whose layout changed asks egui for two
+/// more passes at once (P-F05): on a busy PC at each refresh of the rows.
+#[test]
+fn the_process_table_keeps_its_columns_whatever_the_image_names() {
+    use perfy::ui::source::{DataSource, Event};
+    let names = |short: bool| {
+        move |t: &perfy_model::process::ProcessRow| {
+            (1..=8)
+                .map(|i| {
+                    let image = if short {
+                        format!("p{i}.exe")
+                    } else {
+                        format!("a_longer_image_{i}.exe")
+                    };
+                    row(t, 1000 + i, &image, (9 - i as i64) * 1000)
+                })
+                .collect()
+        }
+    };
+    let short = with_process_rows(names(true), 0, Some(8.0));
+    let long = with_process_rows(names(false), 0, Some(8.0));
+    let right = |h: &egui_kittest::Harness<'static, perfy::ui::app::App>, name: &str| {
+        h.get_by_label(name).rect().right()
+    };
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(TraceSource::new(short.clone()), look);
+        let before = right(&h, "Process 1: p1.exe: CPU");
+        // The rows of the next refresh, with longer names: drawn by one pass, the values where they were.
+        let mut source = TraceSource::new(long.clone());
+        source.connect().expect("the trace connects");
+        let rows = source.top_processes();
+        assert!(matches!(rows, Ok(Some(_))), "the trace has process rows");
+        h.state_mut().model.apply(Event::Processes(rows));
+        h.step();
+        let at_once = h
+            .output()
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|v| v.repaint_delay.is_zero());
+        assert!(!at_once, "the changed rows ask for no second pass");
+        assert_eq!(right(&h, "Process 1: a_longer_image_1.exe: CPU"), before);
+    }
+}
+
 /// `trace` with `cpu.busy` catalogued on 32 logical processors (2 CCDs x 8 cores x 2 SMT), without samples: the
 /// recorded trace lists the package only.
 fn with_logical_processors(mut trace: perfy_replay::trace::Trace) -> perfy_replay::trace::Trace {

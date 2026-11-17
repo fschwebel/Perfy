@@ -2960,6 +2960,10 @@ fn process_grid(
                     egui::vec2(widths.image, ui.text_style_height(&egui::TextStyle::Body)),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
+                        // BC-600: the cell takes the column's whole width whatever the name. As wide as its name,
+                        // the column followed the longest name of the rows shown: the values moved when the rows
+                        // changed, and the table, whose layout had changed, asked for two more passes (P-F05).
+                        ui.set_min_width(widths.image);
                         ui.set_max_width(widths.image);
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                         if short == name {

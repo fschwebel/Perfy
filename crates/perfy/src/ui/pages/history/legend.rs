@@ -396,25 +396,22 @@ fn kept_key() -> egui::Id {
 
 /// The width kept for the tables beside their charts: the widest any of them was measured at, at least `least`. One
 /// width for the whole page (BC-601), so that every chart is as wide as the others whatever its own table needs. A
-/// record due to be measured again (BC-2900, `widgets::remeasure`) is dropped, so that the charts widen again once
-/// the widest table is gone or narrower; a table still wider records it again.
+/// record due to be measured again (BC-2900, `widgets::kept_measure`) is dropped, so that the charts widen again
+/// once the widest table is gone or narrower; a table still wider records it again.
 pub(super) fn kept_width(ctx: &egui::Context, least: f32) -> f32 {
-    match ctx.data(|d| d.get_temp::<(f32, f64)>(kept_key())) {
-        Some((_, at)) if widgets::remeasure(ctx, at) => {
-            ctx.data_mut(|d| d.remove::<(f32, f64)>(kept_key()));
-            least
-        }
-        Some((w, _)) => w.max(least),
+    match widgets::kept_measure(ctx, kept_key()) {
+        Some(kept) => kept.width.max(least),
         None => least,
     }
 }
 
 /// Records that a table took `taken` points where `kept` were kept; a wider table is kept from now on, for every
 /// chart, and the pass is discarded (drawn again with the charts narrowed), so that the overflow is never shown.
+/// A table that is as wide again each time the record is measured again is measured less and less often
+/// (`widgets::keep_measure`).
 pub(super) fn keep_width(ctx: &egui::Context, kept: f32, taken: f32) {
     if taken > kept + 0.5 {
-        let now = ctx.input(|i| i.time);
-        ctx.data_mut(|d| d.insert_temp(kept_key(), (taken.ceil(), now)));
+        widgets::keep_measure(ctx, kept_key(), taken.ceil());
         ctx.request_discard("Measurements: a legend table is wider than the width kept for it");
     }
 }

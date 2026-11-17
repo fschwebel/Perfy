@@ -165,9 +165,13 @@ narrow form measures the wide one and, when it does not fit, draws the narrow on
 takes one value per row and its limit rows keep the share without the bar; Measurements' legend table under its chart
 drops its minimum and mean columns, which move to the series name's hover text. Rows of buttons and options wrap.
 These records (the narrow form, Now's columns, the width kept for Measurements' tables beside their charts) are
-measured again after 2 s at the same width (BC-2900, `widgets::remeasure`), while no pointer button is in use, no
+measured again after 2 s at the same width (BC-2900, `widgets::kept_measure`), while no pointer button is in use, no
 popup is open and the pointer is outside the window or moving; a part that was wider for a moment gets its wide
-form or columns back without a resize.
+form or columns back without a resize. A measure that repeats the one before it is kept twice as long, up to 64 s
+(`widgets::keep_measure`): measuring again draws the part in the form that does not fit and discards the pass, and
+the tables that changed form ask for two more passes, so a part that stays too wide is measured less and less
+often, and one that fitted again starts over at 2 s. The image column of Now's process tables has a fixed width
+(BC-600), so rows with other names do not change the tables' layout.
 Now's CPU heat strip wraps to its card (PG-08, `heat_strip::now_layout`): a core group that does not fit beside the
 previous ones starts a new row under them, and a group wider than the card wraps its cores, each core keeping its
 logical processors in one column (24 cores in five groups take 430 points in one row, 96 cores in 12 CCDs 1 666).

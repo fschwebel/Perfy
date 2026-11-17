@@ -177,19 +177,27 @@ pub fn whole_header_name(header: &Response, whole: &str) {
     header.clone().on_hover_text(whole);
 }
 
-/// Age in seconds after which a width measured as too small (BC-305) is measured again at the same width
+/// Age in seconds after which a width measured as too small (BC-305) is first measured again at the same width
 /// (BC-2900): a part that was wider for a moment (values still arriving, a long name gone since) gets its wide
 /// form or its columns back without a resize of the window.
 pub const REMEASURE_AFTER_S: f64 = 2.0;
 
-/// Whether a record measured at input time `at` is measured again now (BC-2900): it is [`REMEASURE_AFTER_S`] old
-/// or more (or the time went backwards), and a pass discarded for it cannot be noticed. The pass after a discard
-/// hit-tests the pointer against the discarded layout, so no pointer button may be pressed, held or released, no
-/// popup may be open, and the pointer is outside the window or moving (a pointer at rest may show a tooltip).
-pub fn remeasure(ctx: &egui::Context, at: f64) -> bool {
+/// The longest a width measured as too small is kept before it is measured again. A measure that gives the same
+/// result as the one before it is kept twice as long ([`keep_measure`]): measuring again draws the part in the
+/// form that does not fit, discards that pass, and the tables that changed form ask for two more passes. Every
+/// [`REMEASURE_AFTER_S`], a card of Now that stays in its narrow form cost three passes out of five (P-F05 of the
+/// 0.2.4 audit, measured on a window 1280 points wide at 150 %); doubled up to this, about one pass a minute.
+pub const REMEASURE_AT_MOST_S: f64 = 64.0;
+
+/// Whether a record measured at input time `at` and kept for `wait` seconds is measured again now (BC-2900): it
+/// is that old or more (or the time went backwards), and a pass discarded for it cannot be noticed. The pass after
+/// a discard hit-tests the pointer against the discarded layout, so no pointer button may be pressed, held or
+/// released, no popup may be open, and the pointer is outside the window or moving (a pointer at rest may show a
+/// tooltip).
+pub fn remeasure(ctx: &egui::Context, at: f64, wait: f64) -> bool {
     let now = ctx.input(|i| i.time);
     let age = now - at;
-    let old = !(0.0..REMEASURE_AFTER_S).contains(&age);
+    let old = !(0.0..wait).contains(&age);
     old && !ctx.any_popup_open()
         && ctx.input(|i| {
             let p = &i.pointer;
@@ -200,9 +208,78 @@ pub fn remeasure(ctx: &egui::Context, at: f64) -> bool {
         })
 }
 
+/// A width measured as too small for a part (BC-305), kept in egui memory under the part's id.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Measure {
+    /// The width that did not fit, or that the part needs, in points.
+    pub width: f32,
+    /// The input time of the measure, seconds.
+    at: f64,
+    /// How long the measure is kept before the part is measured again, seconds.
+    wait: f64,
+}
+
+/// A [`Measure`] dropped to be measured again, kept for the pass that measures: [`keep_measure`] reads from it
+/// whether the new measure repeats it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Dropped {
+    width: f32,
+    wait: f64,
+    /// The input time of the pass that dropped it.
+    at: f64,
+}
+
+/// The measure kept under `id`; `None` without one, and when it is due to be measured again ([`remeasure`]): it
+/// is then dropped, so that the part is drawn as if it had never been measured, and [`keep_measure`] records it
+/// again if it still does not fit.
+pub fn kept_measure(ctx: &egui::Context, id: egui::Id) -> Option<Measure> {
+    let measure = ctx.data(|d| d.get_temp::<Measure>(id))?;
+    if remeasure(ctx, measure.at, measure.wait) {
+        let at = ctx.input(|i| i.time);
+        ctx.data_mut(|d| {
+            d.remove::<Measure>(id);
+            d.insert_temp(
+                id,
+                Dropped {
+                    width: measure.width,
+                    wait: measure.wait,
+                    at,
+                },
+            );
+        });
+        return None;
+    }
+    Some(measure)
+}
+
+/// Keeps `width` under `id` as measured now. It is measured again after [`REMEASURE_AFTER_S`]; when it repeats the
+/// measure that was dropped for this very pass (the same width within half a point), after twice the time that one
+/// was kept, at most [`REMEASURE_AT_MOST_S`]: a part that was wider for a moment is back within seconds, and one
+/// that stays wider is measured less and less often.
+pub fn keep_measure(ctx: &egui::Context, id: egui::Id, width: f32) {
+    let now = ctx.input(|i| i.time);
+    let wait = match ctx.data(|d| d.get_temp::<Dropped>(id)) {
+        Some(dropped) if dropped.at == now && (dropped.width - width).abs() <= 0.5 => {
+            (dropped.wait * 2.0).clamp(REMEASURE_AFTER_S, REMEASURE_AT_MOST_S)
+        }
+        _ => REMEASURE_AFTER_S,
+    };
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            id,
+            Measure {
+                width,
+                at: now,
+                wait,
+            },
+        );
+    });
+}
+
 /// A part of a page with a wide and a narrow form (BC-305): the wide form is drawn while it fits the width it is
 /// offered; once it was measured wider, the pass is discarded and the narrow form is drawn at that width and below,
-/// until the width grows again or the record is [`remeasure`]d. Kept in egui memory under its id.
+/// until the width grows again or the record is measured again ([`kept_measure`]). Kept in egui memory under its
+/// id.
 #[derive(Debug, Clone, Copy)]
 pub struct WideForm(egui::Id);
 
@@ -216,23 +293,17 @@ impl WideForm {
     /// wide form is tried, and [`WideForm::measured`] records it again if it still does not fit.
     pub fn fits(self, ui: &Ui) -> bool {
         let width = ui.available_width();
-        let ctx = ui.ctx();
-        let Some((narrow_from, at)) = ctx.data(|d| d.get_temp::<(f32, f64)>(self.0)) else {
-            return true;
-        };
-        if remeasure(ctx, at) {
-            ctx.data_mut(|d| d.remove::<(f32, f64)>(self.0));
-            return true;
+        match kept_measure(ui.ctx(), self.0) {
+            Some(narrow) => width > narrow.width + 0.5,
+            None => true,
         }
-        width > narrow_from + 0.5
     }
 
     /// Records that the wide form took `taken` points of `offered`; when it did not fit, the narrow form is used
     /// from that width down and the pass is discarded.
     pub fn measured(self, ui: &Ui, offered: f32, taken: f32) {
         if taken > offered + 0.5 {
-            let now = ui.ctx().input(|i| i.time);
-            ui.ctx().data_mut(|d| d.insert_temp(self.0, (offered, now)));
+            keep_measure(ui.ctx(), self.0, offered);
             ui.ctx()
                 .request_discard("A part is wider than the width it is offered");
         }
@@ -913,6 +984,79 @@ mod tests {
             spaced_labels(&[(10.0, 50.0)], (f32::NAN, f32::NAN), 6.0),
             [Some(10.0)]
         );
+    }
+
+    /// The seconds at which a part 100 points wide tried its wide form and found it too wide (the pass is then
+    /// discarded and drawn again in the narrow form), with one pass a second for `seconds`: `taken(second)` is the
+    /// width the wide form takes, `offered(second)` the width the part is offered.
+    fn discarded_tries(
+        seconds: u32,
+        offered: impl Fn(u32) -> f32,
+        taken: impl Fn(u32) -> f32,
+    ) -> Vec<u32> {
+        let ctx = egui::Context::default();
+        let form = WideForm::new("a part with two forms");
+        let mut tries = Vec::new();
+        for second in 0..seconds {
+            let input = egui::RawInput {
+                time: Some(f64::from(second)),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let offered = offered(second);
+                ui.allocate_ui(egui::vec2(offered, 20.0), |ui| {
+                    ui.set_max_width(offered);
+                    if form.fits(ui) {
+                        let taken = taken(second);
+                        if taken > offered + 0.5 && tries.last() != Some(&second) {
+                            tries.push(second);
+                        }
+                        form.measured(ui, offered, taken);
+                    }
+                });
+            });
+            output.textures_delta.clear();
+        }
+        tries
+    }
+
+    /// P-F05: a part that keeps not fitting is measured again after 2 s, then after twice as long each time, at
+    /// most every 64 s. Measured again every 2 s, each try drew the wide form, discarded the pass, and the tables
+    /// that changed form asked for two more passes: three passes out of five on Now.
+    #[test]
+    fn a_part_that_keeps_not_fitting_is_measured_again_less_and_less_often() {
+        let tries = discarded_tries(200, |_| 100.0, |_| 120.0);
+        assert_eq!(tries, [0, 2, 6, 14, 30, 62, 126, 190]);
+    }
+
+    /// BC-2900 holds: a part that fits when it is measured again has its wide form back, and the next time it does
+    /// not fit it is measured again after 2 s, not after the wait it had reached.
+    #[test]
+    fn a_part_that_fitted_again_starts_over_at_two_seconds() {
+        let tries = discarded_tries(
+            60,
+            |_| 100.0,
+            |second| {
+                if (20..40).contains(&second) {
+                    90.0
+                } else {
+                    120.0
+                }
+            },
+        );
+        assert_eq!(tries, [0, 2, 6, 14, 40, 42, 46, 54]);
+    }
+
+    /// A part offered another width is measured at once, and that measure is kept for 2 s: the wait reached at the
+    /// width before does not carry over.
+    #[test]
+    fn another_width_is_measured_at_once_and_again_after_two_seconds() {
+        let tries = discarded_tries(
+            40,
+            |second| if second < 20 { 100.0 } else { 150.0 },
+            |second| if second < 20 { 120.0 } else { 170.0 },
+        );
+        assert_eq!(tries, [0, 2, 6, 14, 20, 22, 26, 34]);
     }
 
     #[test]
