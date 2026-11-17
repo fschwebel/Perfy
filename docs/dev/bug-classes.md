@@ -12440,8 +12440,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: a rewrite that changes the decoded values gives each rewritten row a new id above every other
   (`rmsdk_repair::apply_day`); rows a cache cannot see rewritten stay out of it (the sealed-days cache leaves out
   the label group, which the relabel rewrites).
-- **Regression test**: `perfy-store` `rmsdk_repair::tests::a_repaired_chunk_takes_a_new_row_id`; at the
-  integration with item 258, a test that a day cached before a repair pass reads the flagged values after it.
+- **Regression test**: `perfy-store` `rmsdk_repair::tests::a_repaired_chunk_takes_a_new_row_id` and, since the
+  integration with item 258, `a_day_cached_before_the_repair_reads_the_flagged_values_after_it` (a view on the shared
+  cache answers as one without it after a repair pass, with no Tctl of 0; it fails with the rewrite under the same
+  ids). The cache's module documentation names the repair's new ids.
 - **Instances**:
   - 2026-11-17 (item 301): the repair's chunk rewrite (fixed: a new row id). Checked, not affected: the blob
     migration (rewrites in place, the decoded values unchanged), the relabel (the label group is left out of the

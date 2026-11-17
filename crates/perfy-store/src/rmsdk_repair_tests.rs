@@ -552,6 +552,60 @@ fn a_repaired_chunk_takes_a_new_row_id() {
     }
 }
 
+/// Item 301 review F2 (BC-2986), with the readers' cache of the sealed part of the days computed from raw samples
+/// (item 258, `sealed_days`): a day cached before a repair pass reads the flagged values after it. Day 1 has no stored
+/// rollups, so a query computes it from its sealed blocks, and a view opened on the same shared open block keeps that
+/// part, checked by the count and newest id of the day's rows. Before the repair its Tctl minimum is the 0 °C of the
+/// records of #152; after it, a view with the cache answers as a view without it, with no 0: the rewritten chunks took
+/// new row ids, so the cached day is computed again. With the rewrite in place under the same ids, the cached day kept
+/// the refused values until the group's next seal.
+#[test]
+fn a_day_cached_before_the_repair_reads_the_flagged_values_after_it() {
+    use crate::shared_open::SharedOpenBlock;
+    use crate::view::StoreView;
+    use std::sync::Arc;
+    let dir = TestDir::new("rmsdk-repair-cache");
+    let mut store = store_in(dir.path());
+    start(&mut store);
+    let path = dir.path().join("perfy.db");
+    let tctl = store.rmsdk[0].1;
+    let query = |view: &StoreView| {
+        view.query_series(tctl, ts(BASE + DAY), ts(BASE + DAY + 21 * HOUR), 40)
+            .expect("query")
+    };
+    let lowest = |r: &crate::query::QueryResult| {
+        r.columns
+            .iter()
+            .map(|c| c.min)
+            .fold(f64::INFINITY, f64::min)
+    };
+    let shared = Arc::new(SharedOpenBlock::new());
+    let before = query(&StoreView::open_shared(&path, &shared).expect("view"));
+    assert_eq!(
+        lowest(&before),
+        0.0,
+        "the records of #152 before the repair"
+    );
+    let computed = shared.sealed_day_stats().misses;
+    assert!(computed > 0, "day 1 is computed from its sealed blocks");
+    let seen = passes(&mut store.w, 8);
+    assert!(
+        matches!(seen.last(), Some(Progress::Done { .. })),
+        "{seen:?}"
+    );
+    let cached = query(&StoreView::open_shared(&path, &shared).expect("view"));
+    let plain = query(&StoreView::open(&path).expect("view"));
+    assert_eq!(
+        cached, plain,
+        "the view with the cache answers as one without it"
+    );
+    assert!(lowest(&cached) >= 45.0, "{}", lowest(&cached));
+    assert!(
+        shared.sealed_day_stats().misses > computed,
+        "the cached day is computed again"
+    );
+}
+
 /// A repair that ran to its last day but not to its done mark (a kill between the two) runs again at the next start
 /// and changes nothing.
 #[test]

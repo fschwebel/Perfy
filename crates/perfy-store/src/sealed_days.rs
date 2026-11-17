@@ -12,7 +12,10 @@
 //! sealed-until mark of the series' group, and the same count and newest row id of the day's ticks rows of the
 //! group and of the day's chunk rows of the series. A seal moves the mark; a day compaction, a quarantined row
 //! and a retention pass change a count. The relabel rewrites the chunks of the label group in place, under the
-//! same row ids, so the caller never asks for a series of that group ([`crate::relabel::LABEL_GROUP_ID`]). A
+//! same row ids, so the caller never asks for a series of that group ([`crate::relabel::LABEL_GROUP_ID`]). The
+//! one-time repair of the Ryzen Master records ([`crate::rmsdk_repair`]) rewrites chunks under new row ids, each
+//! above every other, so the newest id of a day it rewrote changes and an entry computed before it is not used
+//! after it (BC-2986). A
 //! read that met a corrupt row is not kept, so every request reports the row until the writer moves it aside.
 //! An entry outlives a row that became corrupt after it was computed, until the next seal or until the writer
 //! moves the row aside (other readers of the row report it).

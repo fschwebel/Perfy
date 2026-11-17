@@ -807,8 +807,9 @@ Resolution = max(sensor LSB, analysis step):
   snapshot that holds the sealed rows it was computed from: the same sealed-until mark, and the same count and
   newest row id of the day's ticks rows of the group and of the day's chunk rows of the series (a seal moves the
   mark; a compaction, a quarantined row and a retention pass change a count). The relabel rewrites the chunks
-  of the label group in place under the same row ids, so series of that group are never kept. A read that met a
-  corrupt row is not kept; an entry outlives a row that became corrupt after it was computed until the next seal
+  of the label group in place under the same row ids, so series of that group are never kept; the repair of the
+  Ryzen Master records (§10) gives each chunk it rewrites a new row id, so a day it rewrote is computed again. A read
+  that met a corrupt row is not kept; an entry outlives a row that became corrupt after it was computed until the next seal
   or until the writer moves the row aside. A day in which no sealed block of the group starts (the days before
   the first data of a store) is not read at all. Without a mark (a store filled without a writer) the day is read
   whole, as before. Bound: 131 072 buckets (4 MiB), the entries stored first leave first. Measured (release build,
