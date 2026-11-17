@@ -2043,10 +2043,14 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   column formula, gaps beyond two periods, injected statuses, inventory and gap causes. A `Session` connects,
   sends Catalog, Status, Diagnostics, Inventory and the process request, subscribes to all series, refreshes every
   5 s and reconnects with backoff 1 s to 30 s; `ThreadFeed` runs it on a worker thread (the window), `InlineFeed`
-  on the UI thread (tests, screenshots).
+  on the UI thread (tests, screenshots). A panic in a round of the worker (a bug in the source's decoding or in the
+  handling of a command) is caught there (`guard::catch`): the command being served is answered with the error, and
+  the connection is reported lost ("The window's connection stopped on an internal error") and opened again on the
+  backoff, as after a lost pipe (item 289, BC-522; before, the worker ended without a word and every page waited for
+  its answers; test `session::tests::a_panic_in_the_source_is_reported_as_a_lost_connection_and_the_session_starts_again`).
 - **Errors** shown as a banner and in the top line, in the user's word "service" (DEC-119; "collector" stays in
   developer-facing details only): service not running, connection refused (owner or PID check
-  failed, nothing sent), access denied (not a reader, or the name held by another account: SG3A-F01), protocol mismatch, timeout, closed, server error.
+  failed, nothing sent), access denied (not a reader, or the name held by another account: SG3A-F01), protocol mismatch, timeout, closed, server error, and an internal error of the window's own connection code (item 289).
 - **Service down** (DEC-119, replaces the thin-barred banner of UIR-18 and the demoted last values of UIR-07): while
   the window is disconnected (any cause of `SourceError::cause`):
   - the banner spans the content width on a filled deep red (`widgets::alert_fill`) with white text, at least

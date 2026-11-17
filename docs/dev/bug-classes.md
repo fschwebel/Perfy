@@ -4690,13 +4690,19 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `perfy-agent` `contain::tests::*`, `nvidia::tests::a_block_survives_a_rebuild_of_the_source`; `perfy-collector`
   `analytics::tests::a_classifier_panic_is_contained_and_the_following_seconds_are_labelled`;
   `frametiming_child::a_supervisor_panic_is_reported_and_makes_the_source_absent`;
-  `inventory::tests::a_panicking_snapshot_is_skipped_and_a_stuck_one_does_not_hold_the_stop`.
+  `inventory::tests::a_panicking_snapshot_is_skipped_and_a_stuck_one_does_not_hold_the_stop`; `perfy`
+  `ui::source::session::tests::a_panic_in_the_source_is_reported_as_a_lost_connection_and_the_session_starts_again`.
 - **Instances**:
   - 2026-10-10: `runtime::Supervisor` sink (fixed: `sink_call`); R28-F05 gives up after `max_sink_panics` (10).
   - 2026-10-10: `perfy-agent` `link::session` polled all sources on one thread (fixed: `contain::Runner` each,
     `gpus::GpuSources`, `nvidia::Block`).
   - 2026-10-10: `perfy-collector` `analytics::Worker::run` (fixed).
   - 2026-10-10: `perfy-collect` `frametiming::supervisor` (fixed: `Absent`), `inventory::run` (fixed: snapshot skipped).
+  - 2026-11-16 (item 289): the window's `session::ThreadFeed` ran `Session::pump` without `catch_unwind`: a panic in
+    the source ended the worker without `Disconnected`, and every page waited for answers that never came (fixed:
+    `guard::catch` around each round; `Session::panicked` answers the command being served and reports the
+    connection lost, opened again on the backoff). Checked: the window's other threads (the local checks, the
+    elevated setup start) are one-shot jobs whose end without an answer is handled.
 
 ### BC-523 One invalid message ends a connection shared by several sources
 

@@ -53,6 +53,9 @@ pub enum ErrorKind {
     Unsupported,
     /// The service prepares its first Advice result in the background (ADVICE-BG): not an error, asked again.
     Preparing,
+    /// The window's own connection code stopped on an internal error (a panic in the source, item 289, BC-522): the
+    /// connection is dropped and opened again on the backoff.
+    Internal,
 }
 
 /// A typed source error with a display-safe detail.
@@ -130,6 +133,7 @@ impl SourceError {
             ErrorKind::Server => "The service reported an error",
             ErrorKind::Unsupported => "Not available over this protocol version",
             ErrorKind::Preparing => "Advice is being prepared",
+            ErrorKind::Internal => "The window's connection stopped on an internal error",
         }
     }
 
@@ -238,6 +242,10 @@ impl SourceError {
             }
             (ErrorKind::Preparing, _) => {
                 "The Perfy service is preparing the advice in the background; it shows here when it is ready."
+                    .to_owned()
+            }
+            (ErrorKind::Internal, _) => {
+                "Perfy's connection to its service stopped on an internal error. Perfy reconnects by itself."
                     .to_owned()
             }
             (ErrorKind::Server | ErrorKind::Unsupported | ErrorKind::ProtocolMismatch, _) => {

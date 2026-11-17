@@ -6,8 +6,10 @@
 //! one Explain in flight; a newer click replaces an older one that has not left yet), and each one not sent is
 //! answered with [`Event::Superseded`] (BC-2963).
 //!
-//! [`ThreadFeed`] runs a session on a worker thread (production: rendering never waits on the pipe, ui.md §1);
-//! [`InlineFeed`] runs it on the caller's thread (tests and screenshots: deterministic, no sleeping).
+//! [`ThreadFeed`] runs a session on a worker thread (production: rendering never waits on the pipe, ui.md §1); a
+//! panic in one of its rounds is caught there and reported as a lost connection, which the session opens again on the
+//! backoff (item 289, BC-522, [`Session::panicked`]). [`InlineFeed`] runs it on the caller's thread (tests and
+//! screenshots: deterministic, no sleeping).
 
 use super::{Command, DataSource, ErrorKind, Event, SourceError};
 use perfy_model::time::{Clock, Timestamp};
@@ -62,6 +64,9 @@ pub struct Session<S: DataSource> {
     /// A live frame arrived in the last round while the refresh was due ([`REFRESH_WITH_FRAME`]): this round asks
     /// the refresh first and does not wait for a push.
     refresh_with_frame: bool,
+    /// The command being served, while it is (item 289): after a panic in its round, its page is answered with the
+    /// error ([`Session::panicked`]) instead of waiting for an answer that never comes.
+    serving: Option<Command>,
 }
 
 /// What a timed-out query leads to.
@@ -88,6 +93,7 @@ impl<S: DataSource> Session<S> {
             busy_last: Duration::ZERO,
             busy_replies: HashMap::new(),
             refresh_with_frame: false,
+            serving: None,
         }
     }
 
@@ -106,6 +112,7 @@ impl<S: DataSource> Session<S> {
     /// One round of work at time `now` (time since the session started). `wait` bounds how long it may block
     /// on a live push. Returns how long the caller may sleep before the next round when nothing is pending.
     pub fn pump(&mut self, now: Duration, wait: Duration, out: &mut Vec<Event>) -> Duration {
+        self.serving = None;
         if !self.connected {
             if now < self.next_attempt {
                 // Commands wait for the connection, except a reconnection request.
@@ -128,6 +135,7 @@ impl<S: DataSource> Session<S> {
             held = false;
         }
         while !held && let Some(command) = self.commands.pop_front() {
+            self.serving = Some(command.clone());
             match command {
                 Command::Query { request, query } => {
                     let mut result = self.source.query_series(&query);
@@ -421,6 +429,7 @@ impl<S: DataSource> Session<S> {
                 }
             }
         }
+        self.serving = None;
         // Once the wait is over with nothing to ask, the status is asked as the probe of a busy service.
         let probe = self.busy_since.is_some();
         // P-F05: the periodic refresh is asked in the round after a live frame's ([`REFRESH_WITH_FRAME`]), and alone
@@ -662,10 +671,30 @@ impl<S: DataSource> Session<S> {
         });
     }
 
+    /// After a panic in a round of [`Session::pump`] (a bug in the source's code or in the session's; AGENTS.md
+    /// section 15, BC-522): the command being served is answered with the error, so that its page does not wait for
+    /// an answer that never comes, and the connection is dropped and reported lost with `message`, to be opened again
+    /// on the backoff, as after a lost pipe. The source's own cleanup is guarded too.
+    pub fn panicked(&mut self, now: Duration, message: &str, out: &mut Vec<Event>) {
+        let error = SourceError::new(ErrorKind::Internal, message);
+        if let Some(answer) = self.serving.take().and_then(|c| failed(c, &error)) {
+            out.push(answer);
+        }
+        // A cleanup that panics as well leaves the source as it is: the next attempt connects it again.
+        let source = &mut self.source;
+        let _ = crate::ui::guard::catch(|| source.disconnect());
+        self.dropped(now, error, out);
+    }
+
     /// Drops the connection after `error`: the next attempt follows the backoff, or [`PERMANENT_RETRY`] when
     /// waiting cannot fix the error.
     fn lose(&mut self, now: Duration, error: SourceError, out: &mut Vec<Event>) {
         self.source.disconnect();
+        self.dropped(now, error, out);
+    }
+
+    /// The connection is closed: the state of a lost connection, the next attempt and the `Disconnected` event.
+    fn dropped(&mut self, now: Duration, error: SourceError, out: &mut Vec<Event>) {
         self.connected = false;
         self.busy_since = None;
         self.busy_replies.clear();
@@ -705,6 +734,57 @@ fn kind_of(command: &Command) -> &'static str {
         Command::ChangeSettings(_) => "settings change",
         Command::Refresh | Command::Reconnect => REFRESH_KIND,
     }
+}
+
+/// The answer of `command` failed with `error`, for the page that sent it ([`Session::panicked`]); `None` for the
+/// commands no page waits on (a refresh, a reconnection).
+fn failed(command: Command, error: &SourceError) -> Option<Event> {
+    fn e<T>(error: &SourceError) -> Result<T, SourceError> {
+        Err(error.clone())
+    }
+    Some(match command {
+        Command::Query { request, .. } => Event::Series {
+            request,
+            result: e(error),
+        },
+        Command::QueryMeans { request, .. } => Event::SeriesMeans {
+            request,
+            result: e(error),
+        },
+        Command::Advice { request, .. } => Event::Advice {
+            request,
+            result: e(error),
+        },
+        Command::Compare { request, .. } => Event::Compare {
+            request,
+            result: e(error),
+        },
+        Command::Timeline { request, .. } => Event::Timeline {
+            request,
+            result: e(error),
+        },
+        Command::Explain { request, .. } => Event::Explain {
+            request,
+            result: e(error),
+        },
+        Command::Sessions { request, .. } => Event::Sessions {
+            request,
+            result: e(error),
+        },
+        Command::SessionDetail { request, .. } => Event::SessionDetail {
+            request,
+            result: e(error),
+        },
+        Command::Health => Event::Health(e(error)),
+        Command::AdviceStatus => Event::AdviceStatus(e(error)),
+        Command::Settings => Event::Settings(e(error)),
+        Command::HistorySpan => Event::HistorySpan(e(error)),
+        Command::ChangeSettings(change) => Event::SettingsChanged {
+            change,
+            result: e(error),
+        },
+        Command::Refresh | Command::Reconnect => return None,
+    })
 }
 
 /// Whether an error ends the connection (anything but a refused request, an unsupported one or a time-out, which
@@ -945,7 +1025,19 @@ impl ThreadFeed {
                 let mut session = Session::new(source);
                 let mut out = Vec::new();
                 while !stopped.load(Ordering::Relaxed) {
-                    let idle = session.pump(start.elapsed(), PUSH_WAIT, &mut out);
+                    let now = start.elapsed();
+                    // Item 289 (BC-522, AGENTS.md section 15): a panic in a round (the source's decoding, the
+                    // handling of a command) is caught here. Before, it ended the worker without an event, and every
+                    // page waited for answers that never came; now the connection is reported lost and opened again
+                    // on the backoff.
+                    let idle =
+                        match crate::ui::guard::catch(|| session.pump(now, PUSH_WAIT, &mut out)) {
+                            Ok(idle) => idle,
+                            Err(message) => {
+                                session.panicked(now, &message, &mut out);
+                                Duration::ZERO
+                            }
+                        };
                     match outbox.forward(&mut out) {
                         Ok(Some(urgency)) => wake(urgency),
                         Ok(None) => {}
@@ -2373,6 +2465,154 @@ mod tests {
         assert_eq!(
             round(&mut session, late + Duration::from_millis(100), 0),
             (0, 0)
+        );
+    }
+
+    /// A source over the E2E trace whose first series query panics, as a bug in its decoding would.
+    struct Panicking {
+        inner: TraceSource,
+        panicked: bool,
+    }
+
+    impl DataSource for Panicking {
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+        fn connect(&mut self) -> Result<perfy_wire::ui::HelloAck, SourceError> {
+            self.inner.connect()
+        }
+        fn disconnect(&mut self) {
+            self.inner.disconnect();
+        }
+        fn status(&mut self) -> Result<perfy_wire::ui::StatusReply, SourceError> {
+            self.inner.status()
+        }
+        fn diagnostics(&mut self) -> Result<perfy_wire::ui::DiagnosticsReply, SourceError> {
+            self.inner.diagnostics()
+        }
+        fn catalog(&mut self, epoch: u64) -> Result<CatalogReply, SourceError> {
+            self.inner.catalog(epoch)
+        }
+        fn inventory(&mut self) -> Result<Option<perfy_wire::ui::InventorySnapshot>, SourceError> {
+            self.inner.inventory()
+        }
+        fn query_series(
+            &mut self,
+            q: &perfy_wire::ui::SeriesQuery,
+        ) -> Result<perfy_wire::ui::SeriesData, SourceError> {
+            if !self.panicked {
+                self.panicked = true;
+                panic!("a bug in the source's decoding");
+            }
+            self.inner.query_series(q)
+        }
+        fn subscribe(&mut self, s: SeriesSelection) -> Result<u64, SourceError> {
+            self.inner.subscribe(s)
+        }
+        fn next_push(&mut self, t: Duration) -> Result<Option<(u64, Push)>, SourceError> {
+            self.inner.next_push(t)
+        }
+        fn top_processes(
+            &mut self,
+        ) -> Result<Option<crate::ui::source::TopProcesses>, SourceError> {
+            self.inner.top_processes()
+        }
+        fn advice(
+            &mut self,
+            at: Option<Timestamp>,
+        ) -> Result<perfy_wire::advice::AdviceReply, SourceError> {
+            self.inner.advice(at)
+        }
+        fn compare(
+            &mut self,
+            r: &perfy_wire::advice::CompareRequest,
+        ) -> Result<perfy_wire::advice::CompareReply, SourceError> {
+            self.inner.compare(r)
+        }
+    }
+
+    /// The events `feed` hands over until one matches `until` or `limit` passes.
+    fn events_until(
+        feed: &mut ThreadFeed,
+        limit: Duration,
+        until: impl Fn(&Event) -> bool,
+    ) -> Vec<Event> {
+        let deadline = Instant::now() + limit;
+        let mut events = Vec::new();
+        while Instant::now() < deadline {
+            let taken = feed.poll();
+            let done = taken.iter().any(&until);
+            events.extend(taken);
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        events
+    }
+
+    /// Item 289 (BC-522, AGENTS.md section 15): a panic in the source ends a round of the worker, not the worker: the
+    /// query being served is answered with the error, the connection is reported lost with the panic's message, it is
+    /// opened again after the backoff, and the next query is answered. Before, the panic ended the worker's thread
+    /// without an event, and every page waited for answers that never came.
+    #[test]
+    fn a_panic_in_the_source_is_reported_as_a_lost_connection_and_the_session_starts_again() {
+        let inner = TraceSource::from_bytes(E2E).expect("reads");
+        let (from, to) = inner.span().expect("a span");
+        let id = inner.trace().header.series.first().expect("a series").id;
+        let query = |request| Command::Query {
+            request,
+            query: perfy_wire::ui::SeriesQuery {
+                ids: vec![id],
+                from,
+                to,
+                px: 10,
+            },
+        };
+        let source = Panicking {
+            inner,
+            panicked: false,
+        };
+        let mut feed = ThreadFeed::spawn(source, |_| {}).expect("worker");
+        feed.send(query(1));
+        let limit = Duration::from_secs(30);
+        let lost = events_until(&mut feed, limit, |e| {
+            matches!(e, Event::Disconnected { .. })
+        });
+        let answer = lost.iter().find_map(|e| match e {
+            Event::Series {
+                request: 1,
+                result: Err(e),
+            } => Some(e.kind),
+            _ => None,
+        });
+        assert_eq!(answer, Some(ErrorKind::Internal), "{lost:?}");
+        let Some(Event::Disconnected { error, .. }) = lost.last() else {
+            panic!("no lost connection: {lost:?}");
+        };
+        assert_eq!(error.kind, ErrorKind::Internal);
+        assert!(
+            error.detail.contains("a bug in the source's decoding"),
+            "{error:?}"
+        );
+        let again = events_until(&mut feed, limit, |e| matches!(e, Event::Connected { .. }));
+        assert!(
+            again.iter().any(|e| matches!(e, Event::Connected { .. })),
+            "{again:?}"
+        );
+        feed.send(query(2));
+        let answered = events_until(&mut feed, limit, |e| {
+            matches!(e, Event::Series { request: 2, .. })
+        });
+        assert!(
+            answered.iter().any(|e| matches!(
+                e,
+                Event::Series {
+                    request: 2,
+                    result: Ok(_)
+                }
+            )),
+            "{answered:?}"
         );
     }
 }
