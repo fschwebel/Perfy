@@ -10866,6 +10866,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     (`$script:PerfyOutOfRangeState`, `$script:PerfyOutOfRangeRecord`), a high limit's text ends with `too high` so
     that it reads apart from a low limit's (#152), and both sides are tied by tests
     (`the_staged_steps_know_the_states_of_the_records_out_of_range`, `MsiUpgrade.Tests.ps1`).
+  - 2026-11-17 (item 301, integration security review I5): the converse. A state of skipped records that lasts
+    passes the upgrade and re-enable steps after a verified start, and only the text of a note in the step's detail
+    said that no reading was proven, although the broker now refuses whole records. Fixed: the result JSON carries
+    `Get-PerfyReadingsProof` ({proven, newestState}: `rmsdkReadings` in the upgrade step, `readings` in the helper
+    re-enable step), so that its reader checks one field. Searched: the callers of `Get-PerfyHelperRunningDetail`
+    (those two steps).
 
 ### BC-2910 A test that takes an asynchronous end for done
 

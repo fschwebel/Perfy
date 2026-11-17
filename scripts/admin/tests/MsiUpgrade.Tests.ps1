@@ -787,6 +787,16 @@ try {
     $pZeros = Get-PerfyRmsdkEvidence -Events @((& $ev 1 'pawnio: Unavailable (Transient): GetCPUParameters: not readings (every reading 0)'), (& $ev 1 'pawnio: Running after a passed side-effect check (modules=24; privileges=SeChangeNotifyPrivilege)')) -Source pawnio
     Assert-That (-not (Test-PerfyEvidenceUnfilled -Evidence $pZeros)) 'records of zeros are the rmsdk helper''s state only'
     Assert-That (-not (Get-PerfyHelperRunningDetail -Evidence (Get-PerfyRmsdkEvidence -Events @($cAdmitted, $cRunning))).Contains('recorded')) 'a running helper has no note'
+    # Integration security review I5: the result says whether a reading is proven, and the newest state when it is not:
+    # a recorded state of skipped records, or of a read failure outside the installation, passes the step.
+    $proof = Get-PerfyReadingsProof -Evidence (Get-PerfyRmsdkEvidence -Events @($cAdmitted, $cRunning))
+    Assert-That ([bool]$proof.proven -and ([string]$proof.newestState).StartsWith('rmsdk: Running', [System.StringComparison]::Ordinal)) 'a running helper proves its readings'
+    foreach ($recorded in @('rmsdk: Unavailable (Transient): GetCPUParameters: not readings (SoC voltage 2.3 V)', 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (every reading 0 for 1800 s)', 'rmsdk: Unavailable (Transient): GetCPUParameters: Sdk(-1)')) {
+        $proof = Get-PerfyReadingsProof -Evidence (Get-PerfyRmsdkEvidence -Events @((& $ev 1 $recorded), $cAdmitted, $cRunning))
+        Assert-That ((-not [bool]$proof.proven) -and ([string]$proof.newestState -ceq $recorded)) ('a recorded state proves no reading: ' + $recorded)
+    }
+    Assert-That (-not [bool](Get-PerfyReadingsProof -Evidence (Get-PerfyRmsdkEvidence -Events @($cAdmitted))).proven) 'no verified start proves no reading'
+    Assert-That (-not [bool](Get-PerfyReadingsProof -Evidence $null).proven) 'no evidence proves no reading'
     $sdkStatus = Get-PerfyRmsdkEvidence -Events @((& $ev 1 'rmsdk: Unavailable (Transient): GetCPUParameters: Sdk(-1)'), $cAdmitted, $cRunning)
     Assert-That (@(Get-PerfyHelperRunningProblem -Evidence $sdkStatus -Driver $cDriverOn).Count -eq 0) 'an SDK error status after a verified start is recorded'
     foreach ($bad in @('CrashLoop): x', 'Hung): x', 'Panicked): x', 'DriverNotRunning): x', 'Transient): GetCPUParameters: Seh(3221225477)', 'Transient): the helper exited with code 0xc0000005', 'Transient): record 7 out of sequence')) {

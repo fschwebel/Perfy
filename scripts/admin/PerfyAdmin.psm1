@@ -5898,6 +5898,25 @@ function Get-PerfyHelperRunningDetail {
     return $detail
 }
 
+function Get-PerfyReadingsProof {
+    <#
+    .SYNOPSIS
+    Integration security review I5: whether a helper's readings are proven by its broker events
+    (Get-PerfyRmsdkEvidence): a verified start and a newest state that is a Running one. A step that records a newest
+    state of records the rmsdk helper skips (Test-PerfyEvidenceUnfilled) or of a read failure outside the installation
+    (Test-PerfyEvidenceOutside) passes with a note, so its result also carries {proven, newestState}, which the reader
+    of the result JSON checks: proven false with the newest state says that the step proved no reading. Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([System.Collections.Specialized.OrderedDictionary])]
+    param([AllowNull()][System.Collections.IDictionary]$Evidence)
+    if ($null -eq $Evidence) { return [ordered]@{ proven = $false; newestState = '' } }
+    $source = if ($Evidence.Contains('source')) { [string]$Evidence.source } else { 'rmsdk' }
+    $state = [string]$Evidence.state
+    $proven = [bool]$Evidence.running -and $state.StartsWith($source + ': Running', [System.StringComparison]::Ordinal)
+    return [ordered]@{ proven = $proven; newestState = $state }
+}
+
 function Test-PerfyEvidenceContended {
     <#
     .SYNOPSIS
@@ -6343,6 +6362,8 @@ function Invoke-PerfyHelperReenableStep {
     elseif (-not [bool]$evidence.running) { 'not proven: the ' + [string]$t.driver + ' driver is ' + $(if ([bool]$driver.exists) { [string]$driver.state } else { 'not installed' }) + ', so the broker starts no helper' }
     else { Get-PerfyHelperRunningDetail -Evidence $evidence }
     Add-PerfyStep -Result $Result -Name $t.running -Ok ($problems.Count -eq 0) -Detail $runningDetail
+    # Integration security review I5: whether a reading is proven, and the newest state when it is not.
+    $Result.readings = Get-PerfyReadingsProof -Evidence $evidence
     $after = & $ReadState
     $Result.after = $after
     $afterOk = [bool]$after.keyExists -and (-not [bool]$after.disabledPresent) -and ([string]$after[$t.dirKey] -ceq [string]$t.dir)
@@ -7552,6 +7573,9 @@ function Invoke-PerfyMsiUpgradeStep {
         if (($helper.Count -eq 0) -and [bool]$waited.zerosSeen -and -not (Test-PerfyEvidenceUnfilled -Evidence $waited.evidence)) { $helperDetail += '; records that are not readings were seen, then a reading (items 292 and 301)' }
         Add-PerfyStep -Result $Result -Name 'helper-running' -Ok ($helper.Count -eq 0) -Detail $helperDetail
     }
+    # Integration security review I5: a recorded state of skipped records passes the step; this field says whether a
+    # reading is proven, and the newest state when it is not.
+    $Result.rmsdkReadings = Get-PerfyReadingsProof -Evidence $waited.evidence
     if ($WithPawnio) {
         # SG5-F11: the upgrade that turns PawnIO on proves that its helper runs, unless PawnioDisabled held it off
         # before and after the upgrade (UPGRADE-PRIOR-OFF: recorded; pawnio-reenable then proves the start).
@@ -7741,7 +7765,7 @@ Export-ModuleMember -Function Test-PerfyReaderSidShape, Get-PerfyReaderSid, Get-
     Invoke-PerfyMsiUninstallStep, ConvertTo-PerfyMsiexecArgumentLine, Get-PerfyMsiexecCommandLine, Get-PerfyServiceControl,
     Get-PerfyBrokerRuntimeProblem, Get-PerfyProcessMitigation, Get-PerfyMitigationProblem, Add-PerfyCollectorMitigationStep, Get-PerfyHelperRole, Test-PerfyBrokerImageName, Get-PerfyBrokerHelper, Get-PerfyBrokerHelperId, Get-PerfyHelperExpectation, Get-PerfyExpectedHelperRole, Invoke-PerfyHelperMitigationCheck, Get-PerfyBrokerEndProblem,
     Get-PerfyPipeInstanceCount, Get-PerfyBrokerPipeProblem, Wait-PerfyBrokerClient, Wait-PerfyServiceStarted, Get-PerfyServiceStartedProblem, Test-PerfyCollectorStartRecord, Get-PerfyUpgradeProblem, Get-PerfyMsiLogProblem, Get-PerfyBrokerEvent,
-    Get-PerfyRmsdkEvidence, Get-PerfyHelperRunningProblem, Test-PerfyEvidenceContended, Test-PerfyEvidenceOutside, Test-PerfyEvidenceUnfilled, Get-PerfyHelperRunningDetail, Wait-PerfyBrokerEvidence, Get-PerfyPawnioDisabledState, Clear-PerfyPawnioDisabled, Get-PerfyDisabledMark, Get-PerfyBrokerHoldEvent, Get-PerfyUnwrittenHoldProblem, Assert-PerfyNoUnwrittenHold, Add-PerfyPriorMarkStep, Get-PerfyPriorMarkHelperJudgement, Add-PerfyMarkedHelperProblem, Add-PerfyLateMarkedHelperProblem, Wait-PerfyPawnioEvidence, Invoke-PerfyPawnioReenableStep, Invoke-PerfyRmsdkReenableStep, Invoke-PerfyHelperReenableStep, Get-PerfyHelperDisabledState, Clear-PerfyHelperDisabled, Wait-PerfyHelperEvidence, Test-PerfyRmsdkFolder, Get-PerfyCpuVendor, Get-PerfyDriverState, Invoke-PerfyMsiUpgradeStep,
+    Get-PerfyRmsdkEvidence, Get-PerfyHelperRunningProblem, Test-PerfyEvidenceContended, Test-PerfyEvidenceOutside, Test-PerfyEvidenceUnfilled, Get-PerfyHelperRunningDetail, Get-PerfyReadingsProof, Wait-PerfyBrokerEvidence, Get-PerfyPawnioDisabledState, Clear-PerfyPawnioDisabled, Get-PerfyDisabledMark, Get-PerfyBrokerHoldEvent, Get-PerfyUnwrittenHoldProblem, Assert-PerfyNoUnwrittenHold, Add-PerfyPriorMarkStep, Get-PerfyPriorMarkHelperJudgement, Add-PerfyMarkedHelperProblem, Add-PerfyLateMarkedHelperProblem, Wait-PerfyPawnioEvidence, Invoke-PerfyPawnioReenableStep, Invoke-PerfyRmsdkReenableStep, Invoke-PerfyHelperReenableStep, Get-PerfyHelperDisabledState, Clear-PerfyHelperDisabled, Wait-PerfyHelperEvidence, Test-PerfyRmsdkFolder, Get-PerfyCpuVendor, Get-PerfyDriverState, Invoke-PerfyMsiUpgradeStep,
     Test-PerfyPawnioFolder, Get-PerfyAgentProcess, Get-PerfyAgentArgument, Get-PerfyInstalledReaderSid, ConvertTo-PerfyReaderList, Get-PerfyAgentSummary, Get-PerfyAgentProblem, Test-PerfyAgentImage,
     Get-PerfyAgentRequest, Get-PerfyAgentUpgradeNote, Read-PerfyAgentAfterUpgrade, Invoke-PerfyAgentConnectedStep, Get-PerfyFrameTimingSkip, Invoke-PerfyFrameTimingStep
 #endregion MSI install and uninstall
