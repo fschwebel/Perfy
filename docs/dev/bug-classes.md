@@ -13022,7 +13022,50 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   crosshair, hover label or tooltip under the pointer.
 - **Regression test**: `perfy` `ui_timeline`
   `a_placed_cursor_holds_until_the_pointer_moves_on_a_chart_or_clicks_in_both_themes` (failed before the fix: the
-  readout named the second under the resting pointer, four and a half minutes from the placed one).
+  readout named the second under the resting pointer, four and a half minutes from the placed one),
+  `a_placed_second_outside_the_range_holds_under_a_resting_pointer_in_both_themes` (failed before its fix: "Cursor:
+  10:12:26" instead of "Cursor: point at a chart").
 - **Instances**:
   - 2026-11-16 (item 297): fixed: Measurements' cursor after "Show in Measurements" or a second selected on
     Bottlenecks.
+  - 2026-11-17 (E1 of the review of item 297): fixed: the hold required a drawn cursor, so that it ended at the
+    second frame when the range did not hold the placed second (the shared range moved after it was explained),
+    and the resting pointer's second replaced it (`placed` now follows `cursor_placed` alone).
+
+### BC-2969 A time context shared by two pages, held by each as its own transient state
+
+- **Class**: two pages share a time context (a range relative to the clock such as "the last 7 days", a selected
+  second) but each turns it into concrete values from its own transient state, such as the clock reading of its own
+  first query, so that the pages show different ranges or seconds for the same choice.
+- **Seen in**: 2026-11-17, review of item 297 (E1, E5): Measurements ended a preset that does not follow live data
+  at its first query (on the column grid of item 238) and Bottlenecks at its own first frame: "7 days" chosen on
+  Measurements, with Bottlenecks opened an hour later, ended at 10:33:16 on one page and 11:27:22 on the other, so
+  that a second of Bottlenecks' last hour got no cursor on Measurements, the 31-day note and "What limited this?"
+  referred to a range Bottlenecks did not draw, and Bottlenecks' steps started from Measurements' query; turning
+  "Follow live" off left each page its own end as well. The range shown (`current`) was read from the charts' query,
+  which a further query of the same range (a fitting pass of "All", a change of the charts) marked as not sent, so
+  that the preset ending now stood for it until Measurements was drawn again (E5).
+- **Search**: every value of `HistoryState` that Bottlenecks reads (`rg -n "app\.history\."
+  crates/perfy/src/ui/pages/timeline.rs crates/perfy/src/ui/pages/timeline`) and every clock reading that makes a
+  range of the shared one (`rg -n "range_end\(\)|now_utc\(\)" crates/perfy/src/ui/pages/history
+  crates/perfy/src/ui/pages/timeline.rs crates/perfy/src/ui/pages/timeline`): is the concrete value taken once and
+  read by both pages?
+- **Prevention**: a range that does not follow live data is taken once, by the first page that needs it after a
+  change (`HistoryState::fixed`), kept (`range::Pinned`) and read by the charts' query (`query::round_at`), the
+  Timeline range of both pages (`timeline_range`) and the range shown (`current`); the range "All" is narrowed to
+  replaces it (`HistoryState::keep`); turning "Follow live" off stops the range at the clock for both pages. Only a
+  range that follows live data is taken by each page at its own cadence.
+- **Regression test**: `perfy` `ui_timeline`
+  `a_range_that_does_not_follow_ends_at_one_second_on_both_pages_in_both_themes` (failed before the fix:
+  "2026-10-04 10:33:16" against "2026-10-04 11:27:22"),
+  `ui::pages::history::range::tests::a_range_that_does_not_follow_is_taken_once_for_both_pages`,
+  `ui::pages::history::tests::a_query_of_the_same_range_keeps_the_range_shown` (failed: the year "All" first looks
+  over instead of the range it was narrowed to).
+- **Instances**:
+  - 2026-11-17 (E1, E5 of the review of item 297): fixed: the charts' query of a preset that does not follow,
+    Bottlenecks' range, the limiter shares' range, the range shown and its steps, Bottlenecks' 31-day note, "All"
+    turned to follow (it took the charts' last query, possibly of another range chosen on Bottlenecks), "Follow
+    live" turned off. Checked, not affected: the power chart, the series picker's presence and the page's gaps read
+    the charts' query (`round`); the score lanes ask the range of the Timeline answer; the overview of the whole
+    history asks a range of its own; Sessions & events, Compare and Advice keep ranges that no other page shows, and
+    Advice's "Show in Measurements" sets a span.

@@ -12,7 +12,9 @@
 //! "Back", the custom fields and the selected second are Measurements' and Bottlenecks' both. Bottlenecks draws the
 //! same bar ([`shared_bar`], without the overview), so that switching pages keeps them; ui.toml's `[history] range`
 //! stores the preset. Both pages ask the classifier's runs for one concrete range, [`HistoryState::timeline_range`],
-//! so that they ask the same keys of the window's Timeline cache (`timeline::cache`).
+//! so that they ask the same keys of the window's Timeline cache (`timeline::cache`). A range that does not follow
+//! live data has one concrete range for both pages: a span is its own; a preset ends where the page that needed it
+//! first after the change took it (`HistoryState::fixed`), and "All" then where it was narrowed to (BC-2969).
 
 use super::HistoryState;
 use super::axis::utc_of_local;
@@ -27,11 +29,24 @@ use perfy_wire::ui::Tier;
 /// One second, µs.
 const SECOND_US: i64 = 1_000_000;
 
-/// The concrete range both pages ask the Timeline for (item 297), and the clock reading it was taken at.
+/// The concrete range of the shared range (item 297), and the clock reading it was taken at: for a preset that does not
+/// follow live data, the range both pages show ([`HistoryState::fixed`]); while following, the range both pages ask
+/// the Timeline for, taken again at the live interval ([`HistoryState::timeline_range`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Pinned {
     range: (Timestamp, Timestamp),
     at: Timestamp,
+}
+
+/// `t` floored to its second.
+fn whole(t: Timestamp) -> Timestamp {
+    Timestamp::from_micros(t.micros().div_euclid(SECOND_US).saturating_mul(SECOND_US))
+}
+
+/// The range `len` µs long that ends at `now` floored to its second.
+fn ending(now: Timestamp, len: i64) -> (Timestamp, Timestamp) {
+    let to = whole(now);
+    (Timestamp::from_micros(to.micros().saturating_sub(len)), to)
 }
 
 /// The range presets.
@@ -236,27 +251,31 @@ impl HistoryState {
         self.follow
     }
 
-    /// Turns following live data on or off. Turned on, the range keeps its length and ends at the clock from the
-    /// next query; "All" becomes the span it was narrowed to, so that it is not fitted again at every query.
-    pub fn set_follow(&mut self, on: bool) {
+    /// Turns following live data on or off at `now`. Turned on, the range keeps its length and ends at the clock from
+    /// the next query; "All" becomes the span it stands for on both pages (the one it was narrowed to, else the year
+    /// it looks over), so that it is not fitted again at every query. Turned off, the range stops at the clock on
+    /// both pages (E1 of the review of item 297, BC-2969): a span keeps its length and ends at `now`, a preset is taken
+    /// at the clock by the page that needs it first, and the charts are asked for it. Before, the charts kept the
+    /// range of their last query and Bottlenecks took its own end when it was next shown.
+    pub fn set_follow(&mut self, on: bool, now: Timestamp) {
         if on == self.follow {
             return;
         }
-        self.follow = on;
-        self.pinned = None;
         if on {
-            if self.view.is_none()
-                && self.range == RangePreset::All
-                && let Some(r) = self.round
-            {
-                self.view = Some((r.from, r.to));
+            if self.view.is_none() && self.range == RangePreset::All {
+                self.view = Some(self.fixed(now));
             }
             self.narrow = None;
             self.wheel_until = None;
-            self.dirty = true;
         } else {
             self.live_due = None;
+            if let Some((from, to)) = self.view {
+                self.view = Some(ending(now, to.micros_since(from)));
+            }
         }
+        self.follow = on;
+        self.pinned = None;
+        self.dirty = true;
     }
 
     /// The range the charts show at `now`, the latest answer covering `answered`: a chosen span, else the answered
@@ -314,15 +333,38 @@ impl HistoryState {
         }
     }
 
-    /// The range shown at `now`: a chosen span, else the range the charts were last queried for; a preset not queried
-    /// since it was chosen (on Bottlenecks, item 297, or before the first query) stands for the preset ending `now`.
+    /// The range shown at `now` on both pages: a chosen span; a preset that does not follow live data, the range taken
+    /// for both pages ([`HistoryState::fixed`]), else, before a page took it, the preset ending `now` as it will be
+    /// taken; while following, the range's length ending `now`. It does not depend on the charts' queries (E5 of the
+    /// review of item 297): before, a query of the same range (a fitting pass of "All", a change of the charts) made
+    /// it the preset ending now until the query was sent, which on Bottlenecks waited for Measurements to be shown.
     pub(crate) fn current(&self, now: Timestamp) -> (Timestamp, Timestamp) {
-        let queried = self.round.filter(|_| !self.dirty).map(|r| (r.from, r.to));
-        let answered = self.view.or(queried).unwrap_or_else(|| {
-            let len = self.range.seconds().saturating_mul(SECOND_US);
-            (now.checked_add_micros(-len).unwrap_or(now), now)
-        });
-        self.shown(now, answered)
+        let range = match (self.view, self.pinned) {
+            (Some(span), _) => span,
+            (None, Some(p)) if !self.follow => p.range,
+            (None, _) => ending(now, self.range.seconds().saturating_mul(SECOND_US)),
+        };
+        self.shown(now, range)
+    }
+
+    /// The range of a preset that does not follow live data (E1 of the review of item 297, BC-2969): the range taken
+    /// for both pages since the range last changed, else the preset ending at `now` in whole seconds, taken now.
+    /// Measurements' charts ask it and Bottlenecks shows it, whichever page needs it first, so that both end at one
+    /// second however far apart their first frames after the change are. Before, each page ended it at its own first
+    /// query.
+    pub(super) fn fixed(&mut self, now: Timestamp) -> (Timestamp, Timestamp) {
+        if let Some(p) = self.pinned {
+            return p.range;
+        }
+        let range = ending(now, self.range.seconds().saturating_mul(SECOND_US));
+        self.pinned = Some(Pinned { range, at: now });
+        range
+    }
+
+    /// Keeps `range`, the charts' range at `now` of a preset that does not follow live data, as the range both pages
+    /// show: the range "All" was narrowed to, or the same range at another width.
+    pub(super) fn keep(&mut self, range: (Timestamp, Timestamp), now: Timestamp) {
+        self.pinned = Some(Pinned { range, at: now });
     }
 
     /// The length of the page range, µs: the span's, else the preset's ("All": the year it first looks back over).
@@ -333,29 +375,29 @@ impl HistoryState {
         )
     }
 
-    /// The page range as both pages ask the Timeline for it at `now` (item 297), in whole seconds: a span that does
-    /// not follow live data as it is; otherwise the range's length ending at the clock. It is taken when first asked
-    /// for after a change of the range ("Refresh" included) and kept, so that Measurements' limiter shares and
-    /// context lanes and Bottlenecks ask one key; while following live data it is taken again once
-    /// [`live_interval_us`] has passed (as the charts are queried again), so that a preset that does not follow
-    /// keeps the end it was given. Never panics, whatever the clock or the range.
+    /// The page range as both pages ask the Timeline for it at `now` (item 297), in whole seconds. A range that does
+    /// not follow live data is the one both pages show: a span as it is, a preset as taken for both pages
+    /// ([`HistoryState::fixed`]: by the charts' query, or here, whichever comes first after the change, "Refresh"
+    /// included; "All" then as narrowed), so that Measurements' charts, limiter shares and context lanes and
+    /// Bottlenecks show and ask one range. While following live data, the range's length ending at the clock, taken
+    /// when first asked for and again once [`live_interval_us`] has passed (as the charts are queried again). Never
+    /// panics, whatever the clock or the range.
     pub(crate) fn timeline_range(&mut self, now: Timestamp) -> (Timestamp, Timestamp) {
+        if !self.follow {
+            let (from, to) = match self.view {
+                Some(span) => span,
+                None => self.fixed(now),
+            };
+            return (whole(from), whole(to));
+        }
         let len = self.length_us().max(SECOND_US);
         if let Some(p) = self.pinned
-            && !(self.follow && (now < p.at || now.micros_since(p.at) >= live_interval_us(len)))
+            && now >= p.at
+            && now.micros_since(p.at) < live_interval_us(len)
         {
             return p.range;
         }
-        let whole = |t: Timestamp| {
-            Timestamp::from_micros(t.micros().div_euclid(SECOND_US).saturating_mul(SECOND_US))
-        };
-        let range = match self.view {
-            Some((from, to)) if !self.follow => (whole(from), whole(to)),
-            _ => {
-                let to = whole(now);
-                (Timestamp::from_micros(to.micros().saturating_sub(len)), to)
-            }
-        };
+        let range = ending(now, len);
         self.pinned = Some(Pinned { range, at: now });
         range
     }
@@ -423,14 +465,15 @@ impl HistoryState {
     pub fn step(&mut self, step: Step, now: Timestamp) {
         if step == Step::Now {
             self.clear_second();
+            if self.view.is_none() {
+                // A preset ends at the clock when it is queried ("All": the span it stands for, following).
+                self.set_follow(true, now);
+                self.pinned = None;
+                self.dirty = true;
+                return;
+            }
             // The range both pages ask the Timeline for ends at the clock again.
             self.pinned = None;
-        }
-        if step == Step::Now && self.view.is_none() {
-            // A preset ends at the clock when it is queried.
-            self.set_follow(true);
-            self.dirty = true;
-            return;
         }
         let current = self.current(now);
         let (from, to) = stepped(current, step, now);
@@ -502,7 +545,7 @@ fn apply(
             }
             range_bar::Action::Step(step) => h.step(step, now),
             range_bar::Action::Back => h.apply_view(ViewChange::Back, time),
-            range_bar::Action::Follow(on) => h.set_follow(on),
+            range_bar::Action::Follow(on) => h.set_follow(on, now),
             range_bar::Action::Refresh => refresh = true,
         }
     }
@@ -714,7 +757,7 @@ mod tests {
         state.apply_view(ViewChange::Select { from, to }, 0.0);
         assert!(!state.follows());
         assert_eq!(state.shown(at(5_000), (from, to)), (from, to));
-        state.set_follow(true);
+        state.set_follow(true, at(5_000));
         assert_eq!(state.shown(at(5_000), (from, to)), (at(4_400), at(5_000)));
         state.apply_view(ViewChange::Back, 0.0);
         assert!(state.follows(), "back to the 15-minute preset");
@@ -805,7 +848,7 @@ mod tests {
             0.0,
         );
         assert_eq!(s.timeline_range(t(90_000)), (t(100), t(700)));
-        s.set_follow(true);
+        s.set_follow(true, t(90_000));
         let (from, to) = s.timeline_range(t(90_000));
         assert_eq!(
             to,
@@ -836,6 +879,54 @@ mod tests {
             s.timeline_range(t(20_000)),
             (t(20_000 - 7 * 86_400), t(20_000))
         );
+    }
+
+    /// E1 of the review of item 297 (BC-2969): a preset that does not follow live data is taken once for both pages,
+    /// by the first that needs it after the change, and "All" is then the range it was narrowed to; turning "Follow
+    /// live" off stops the range at the clock; turned on, "All" follows the range both pages show, not a query of an
+    /// earlier range.
+    #[test]
+    fn a_range_that_does_not_follow_is_taken_once_for_both_pages() {
+        let mut s = HistoryState::with_range(RangePreset::Day7);
+        // Bottlenecks first: the charts' query an hour later asks the same range.
+        let week = s.timeline_range(t(10_000));
+        assert_eq!(week, (t(10_000 - 7 * 86_400), t(10_000)));
+        assert_eq!(s.fixed(t(13_600)), week);
+        assert_eq!(s.current(t(13_600)), week);
+        // "All", narrowed by the charts to the data: the range both pages show, in whole seconds for the Timeline.
+        s.set_range(PageRange::Preset(RangePreset::All), true);
+        assert_eq!(s.fixed(t(20_000)), (t(20_000 - 366 * 86_400), t(20_000)));
+        let data = (
+            t(15_000),
+            Timestamp::from_micros(t(19_000).micros() + 250_000),
+        );
+        s.keep(data, t(20_000));
+        assert_eq!(s.current(t(30_000)), data);
+        assert_eq!(s.timeline_range(t(30_000)), (t(15_000), t(19_000)));
+        // Turned on, "All" follows the length it was narrowed to, whatever round the charts last sent.
+        s.round = Some(super::super::query::Round {
+            from: t(0),
+            to: t(900),
+            px: 64,
+            fitting: false,
+            refresh: 0,
+        });
+        s.set_follow(true, t(30_000));
+        assert_eq!(s.span(), Some(data));
+        // Turned off, the range stops at the clock: a span keeps its length.
+        s.set_follow(false, Timestamp::from_micros(t(40_000).micros() + 700_000));
+        let len = data.1.micros_since(data.0);
+        assert_eq!(
+            s.span(),
+            Some((Timestamp::from_micros(t(40_000).micros() - len), t(40_000)))
+        );
+        // A preset after "Follow live" is turned off: taken at the clock by the first page that needs it, then kept.
+        s.set_range(PageRange::Preset(RangePreset::Hour1), true);
+        assert!(s.follows());
+        s.set_follow(false, t(50_000));
+        assert_eq!(s.timeline_range(t(50_000)), (t(50_000 - 3600), t(50_000)));
+        assert_eq!(s.current(t(60_000)), (t(50_000 - 3600), t(50_000)));
+        assert_eq!(s.fixed(t(60_000)), (t(50_000 - 3600), t(50_000)));
     }
 
     /// Item 297: Bottlenecks steps the shared range before Measurements has queried it; a round sent for an earlier

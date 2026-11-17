@@ -461,12 +461,24 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   Bottlenecks placed) and the second Bottlenecks selects and explains; "Now" (End) drops it on both pages, as
   Bottlenecks' "Now" did. Before, Bottlenecks kept its own range (presets of 15 min to 30 days, 1 h by default),
   "Follow live", "Back" and selected second, and the links between the pages zoomed (E10 of the
-  [2026-11-16 review note](review-notes/measurements-bottlenecks-options-2026-11-16.md)). Both pages ask the
-  classifier's runs for one concrete range, `HistoryState::timeline_range`: in whole seconds, taken at the first ask
-  after a change of the range ("Refresh" and "Now" included) and kept, taken again while following live data once
-  the live interval of the charts has passed (a sixtieth of the range, 10 s to 10 min), so that a preset that does
-  not follow keeps the end it was given; of a range longer than the 31 days the service answers, its last 31 days
-  (SD9, `timeline::asked_part`). The runs come from one Timeline cache for the window (`pages/timeline/cache.rs`):
+  [2026-11-16 review note](review-notes/measurements-bottlenecks-options-2026-11-16.md)). A range that does not
+  follow live data is one concrete range on both pages (E1 of the item's review, BC-2969, `HistoryState::fixed`): a
+  span is its own; a preset (7 days, 30 days, "All", or any preset once "Follow live" is off) ends, in whole seconds,
+  at the clock reading of the first page that needs it after the change ("Refresh" and "Now" included), and the
+  other page shows the same range however much later it is shown; "All" is then the range the charts narrowed it
+  to. Turning "Follow live" off stops the range at the clock on both pages: a span keeps its length and ends then,
+  and the charts are asked for it. Before, each page ended a preset at its own first query (on the column grid of
+  item 238 for the charts): "7 days" chosen on Measurements, with Bottlenecks opened an hour later, ended an hour
+  apart on the two pages, so that a second of Bottlenecks' last hour got no cursor on Measurements, and the 31-day
+  note and "What limited this?" could refer to a range Bottlenecks did not draw. The range shown
+  (`HistoryState::current`: the range bar's steps, "Custom", the overview's brush, Bottlenecks' note) is this range,
+  not the charts' last query (E5: a further query of the same range, a fitting pass of "All" or a change of the
+  charts, made it the preset ending now until the query was sent, which on Bottlenecks waited for Measurements).
+  Both pages ask the classifier's runs for this range, `HistoryState::timeline_range`, in whole seconds; while
+  following live data, the range's length ending at the clock, taken at the first ask and again once the live
+  interval of the charts has passed (a sixtieth of the range, 10 s to 10 min); of a range longer than the 31 days
+  the service answers, its last 31 days (SD9, `timeline::asked_part`). The runs come from one Timeline cache for
+  the window (`pages/timeline/cache.rs`):
   answers kept by key, the range as the service accepts it (`timeline::service_range`), the resolution and the
   workload filter, for Bottlenecks, the limiter shares of "What limited my machine?" and the context lanes (item 298;
   Measurements reads them through `HistoryState::timeline_runs`). A key answered on the current connection or in
@@ -476,13 +488,16 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   new answer arrives; an error is an answer, not asked again until stale (BC-91); at most 16 keys are kept, the least
   recently asked one without a request in flight leaving first. Tests: `ui_timeline`
   `switching_pages_keeps_the_range_follow_live_and_the_second_in_both_themes`,
+  `a_range_that_does_not_follow_ends_at_one_second_on_both_pages_in_both_themes`,
   `one_timeline_request_per_key_serves_both_pages_in_both_themes`,
   `a_shared_range_over_31_days_shows_its_last_31_days_on_bottlenecks_in_both_themes`,
   `superseded::the_limiter_shares_ask_again_after_bottlenecks_replaced_their_request_in_both_themes`,
   `superseded::bottlenecks_asks_again_after_the_limiter_shares_replaced_its_request_in_both_themes`;
   `timeline::cache::tests`; `range::tests`
   `the_timeline_range_is_kept_until_the_range_changes_or_the_live_interval_passes`,
-  `now_takes_the_timeline_range_again_and_drops_the_selected_second`.
+  `a_range_that_does_not_follow_is_taken_once_for_both_pages`,
+  `now_takes_the_timeline_range_again_and_drops_the_selected_second`; `history::tests`
+  `a_query_of_the_same_range_keeps_the_range_shown`.
 - Whole history (item 295 NAV-RANGE, DEC-214 SD1, `pages/history/navigator.rs`): the toggle "Whole history" in the
   range row, after "Custom" (a Tab stop that Space or Enter toggles, drawn selected while open), opens the overview of
   the whole stored history under the row, above the View row, as wide as the page. It is closed by default and its
@@ -735,8 +750,12 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   until the pointer moves on a chart or a pointer button is pressed (SD10, BC-2968, `HistoryState::cursor_placed`,
   `ChartView::held`): a pointer at rest on a plot, where the button of the other page was, is no cursor; the plots,
   the CPU chart's heat strip and per-core charts draw the placed cursor and no crosshair, hover label or tooltip under
-  it. Before, the plot under a pointer at rest replaced the placed cursor at once. Test: `ui_timeline`
-  `a_placed_cursor_holds_until_the_pointer_moves_on_a_chart_or_clicks_in_both_themes`. When the pointer leaves the
+  it. Before, the plot under a pointer at rest replaced the placed cursor at once. It holds also when the range does
+  not hold the second (the shared range moved after the second was explained): no cursor is drawn and the readout
+  asks to point at a chart; before, the hold ended as soon as the placed cursor was not drawn (E1 of the item's
+  review). Tests: `ui_timeline`
+  `a_placed_cursor_holds_until_the_pointer_moves_on_a_chart_or_clicks_in_both_themes`,
+  `a_placed_second_outside_the_range_holds_under_a_resting_pointer_in_both_themes`. When the pointer leaves the
   charts, the cursor stays on the second the readout names (LD-11:
   the latest the pointer was on, set by a click or by pointing, or the one a link placed): its line on every chart,
   the chart's node value "cursor 14:03:22" and the "At cursor" values, while the page range holds it; before, the
@@ -873,8 +892,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   answers 31 days at most: on a longer range (SD9: "All", a custom range, "Zoom out") the page asks and draws its last
   31 days (`timeline::asked_part`) and says so under the range line, "Bottlenecks range note": "The range is longer
   than 31 days: Bottlenecks shows its last 31 days, the most the service answers."; the shared range is not changed.
-  The note follows the range shown, so that "All" stands for its year until Measurements has found where the data
-  starts. The runs come from the window's Timeline cache (§3.2): a key answered already, by this page or by
+  The note follows the range both pages show (§3.2), so that "All" stands for its year until Measurements has
+  narrowed it to where the data is. The runs come from the window's Timeline cache (§3.2): a key answered already, by this page or by
   Measurements' limiter shares, is drawn without a request; the answer of another key stays drawn, "Updating", until
   the new one arrives. A workload filter, shading by confidence and "Details" (DEC-131, TIMELINE-TOGGLES: a toggle button first in the Workload row, "Details: off" or "Details: on", a button with a toggled state for AccessKit, followed by a small gap; DETAILS-TOGGLE: on, it is drawn in the selection style (filled with the selection colour, as the selected range button is), off, as a framed button with the inactive fill, strong text in both, at least 4.5:1 on the fill in both themes (`details_look`; tests `timeline` `the_details_toggle_differs_on_and_off_and_keeps_its_contrast`, `ui_timeline` `the_details_toggle_is_filled_when_on_and_framed_when_off_in_both_themes`); "Shade by confidence" is the row's check box; both off by default, each kept in ui.toml `[timeline]` as `details = true` and `shade = true`, an absent key meaning off, so an older file opens with both off; details off, only the Workload, Limited by and Not recorded lanes; on, also the resource lanes, the score lanes (item 283), the tag lanes and Events); lanes for workload (neutral, the
   name in the bar), limiter (by resource family, see below), each resource with an ON second (the reply carries ON and dominant, not S̃: solid

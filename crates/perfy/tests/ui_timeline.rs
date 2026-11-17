@@ -386,6 +386,9 @@ struct Labelled {
     drives: Vec<EntityKey>,
     /// The refusal of every query of the score lanes (a range in columns), if any.
     score_error: Option<SourceError>,
+    /// The Timeline reply moved to end a minute before the range asked ends, as the service answers the range it is
+    /// asked; otherwise the fixture's own range.
+    anchored: bool,
 }
 
 impl Labelled {
@@ -419,6 +422,7 @@ impl Labelled {
                 disks: 0,
                 drives: Vec::new(),
                 score_error: None,
+                anchored: false,
             },
             asked,
         )
@@ -632,6 +636,10 @@ impl DataSource for Labelled {
         self.asked.lock().expect("lock").timelines.push(*r);
         match &self.timeline_error {
             Some(e) => Err(e.clone()),
+            None if self.anchored => Ok(shifted(
+                self.timeline.clone(),
+                r.to.micros() - 60_000_000 - self.timeline.to.micros(),
+            )),
             None => Ok(self.timeline.clone()),
         }
     }
@@ -3348,6 +3356,166 @@ fn one_timeline_request_per_key_serves_both_pages_in_both_themes() {
         assert_eq!(count(&asked), 3, "Refresh asks the page's key again, once");
         open(&mut h, "Bottlenecks");
         assert_eq!(count(&asked), 3, "answered again for both pages");
+    }
+}
+
+/// A harness over `source` in `look` whose clock the test moves, from the trace's last tick.
+fn clocked(
+    source: Labelled,
+    look: Look,
+) -> (Harness<'static, App>, Arc<perfy_model::time::ManualClock>) {
+    let clock = Arc::new(perfy_model::time::ManualClock::new(last_tick(&trace())));
+    let app = App::new(perfy::ui::app::AppConfig {
+        feed: Box::new(perfy::ui::source::session::InlineFeed::new(source)),
+        clock: Arc::clone(&clock) as Arc<dyn perfy_model::time::Clock>,
+        zone: zone(),
+        prefs_store: None,
+        prefs: perfy::ui::prefs::Prefs {
+            theme: look.theme,
+            number_style: look.numbers,
+        },
+        local: Box::new(perfy::ui::local::FixedLocal::default()),
+        endpoint: None,
+        reconnector: None,
+    });
+    let mut h = harness(app);
+    h.run();
+    (h, clock)
+}
+
+/// The end of a range line, "<from> to <end> (<length>), <offset>, <resolution>", as shown.
+fn line_end(line: &str) -> String {
+    line.split_once(" to ")
+        .and_then(|(_, rest)| rest.split_once(" ("))
+        .map(|(end, _)| end.to_owned())
+        .unwrap_or_else(|| panic!("not a range line: {line}"))
+}
+
+/// The end of the range lines of Measurements and Bottlenecks, each read on its page, Measurements last.
+fn both_ends(h: &mut Harness<'static, App>) -> (String, String) {
+    open(h, "Bottlenecks");
+    h.run_steps(2);
+    let bottlenecks = line_end(&value_of(h, "Bottlenecks range"));
+    open(h, "Measurements");
+    measurements_answered(h);
+    (line_end(&value_of(h, "Measurements range")), bottlenecks)
+}
+
+/// E1 of the review of item 297 (BC-2969): a range that does not follow live data has one end on both pages, taken
+/// by the page that needs it first after the change and kept by the other, however late it is shown: "7 days" chosen
+/// on Measurements or on Bottlenecks, and "1 h" once "Follow live" is turned off, each followed by an hour of the
+/// clock. A run of the last hour of that range, explained on Bottlenecks, is then the cursor of Measurements ("Show
+/// in Measurements"). Before, each page took the end at its own first query, an hour apart, so that the second lay
+/// after the end of Measurements' range and got no cursor. In both themes.
+#[test]
+fn a_range_that_does_not_follow_ends_at_one_second_on_both_pages_in_both_themes() {
+    use perfy_model::time::Clock;
+    const HOUR_US: i64 = 3_600_000_000;
+    for look in [DARK, LIGHT] {
+        for case in [
+            "7 days on Measurements",
+            "7 days on Bottlenecks",
+            "Follow live off",
+        ] {
+            let (mut source, asked) = Labelled::new(seconds());
+            source.anchored = true;
+            let (mut h, clock) = clocked(source, look);
+            match case {
+                "7 days on Bottlenecks" => {
+                    open(&mut h, "Bottlenecks");
+                    h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "7 days")
+                        .click();
+                    h.run();
+                }
+                _ => {
+                    open(&mut h, "Measurements");
+                    measurements_answered(&mut h);
+                    let preset = if case == "Follow live off" {
+                        "1 h"
+                    } else {
+                        "7 days"
+                    };
+                    h.get_by_role_and_label(egui::accesskit::Role::RadioButton, preset)
+                        .click();
+                    h.run();
+                    if case == "Follow live off" {
+                        measurements_answered(&mut h);
+                        h.get_by_label("Follow live").click();
+                        h.run();
+                        assert!(!ticked(&h, "Follow live"));
+                    }
+                    measurements_answered(&mut h);
+                }
+            }
+            clock.advance_micros(HOUR_US);
+            h.run();
+            let (measurements, bottlenecks) = both_ends(&mut h);
+            assert_eq!(measurements, bottlenecks, "{look:?} {case}");
+            if case != "7 days on Measurements" {
+                continue;
+            }
+            // A run of the last hour of the range, explained on Bottlenecks, is Measurements' cursor.
+            open(&mut h, "Bottlenecks");
+            click_lanes(&mut h);
+            let at = asked
+                .lock()
+                .expect("lock")
+                .explains
+                .last()
+                .copied()
+                .expect("a second");
+            // The range ends an hour before the clock: the second lies in its last hour.
+            let ago = clock.now_utc().micros_since(at);
+            assert!(
+                (HOUR_US..2 * HOUR_US).contains(&ago),
+                "a second of the range's last hour, {ago} us ago"
+            );
+            h.get_by_label(perfy::ui::pages::timeline::SHOW_IN_MEASUREMENTS)
+                .click_accesskit();
+            h.run();
+            measurements_answered(&mut h);
+            assert_eq!(
+                value_of(&h, "Measurements cursor"),
+                format!("Cursor: {}", profile(look).date_time(at)),
+                "{look:?}"
+            );
+        }
+    }
+}
+
+/// SD10, BC-2968 (item 297, E1 of its review): a second placed from Bottlenecks outside the range Measurements shows
+/// (the shared range moved after the second was explained) is not drawn, and a pointer at rest on a plot does not
+/// take its place either: the readout asks to point at a chart until the pointer moves on a chart, in both themes.
+/// Before, the hold ended as soon as the placed cursor was not drawn, and the resting pointer's second replaced it.
+#[test]
+fn a_placed_second_outside_the_range_holds_under_a_resting_pointer_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, _) = Labelled::new(recent());
+        let mut h = source_harness(source, look);
+        open(&mut h, "Measurements");
+        measurements_answered(&mut h);
+        let rest = history_plot_frames(&h)[0].center();
+        open(&mut h, "Bottlenecks");
+        click_lanes(&mut h);
+        // Half the 15 minutes earlier: the explained second, in the last 5 minutes, is no longer in the range.
+        h.get_by_label("Earlier").click();
+        h.run();
+        h.event(egui::Event::PointerMoved(rest));
+        h.run();
+        h.get_by_label(perfy::ui::pages::timeline::SHOW_IN_MEASUREMENTS)
+            .click_accesskit();
+        h.run();
+        measurements_answered(&mut h);
+        assert_eq!(
+            value_of(&h, "Measurements cursor"),
+            perfy::ui::pages::history::NO_CURSOR,
+            "{look:?}: held while the pointer rests"
+        );
+        assert!(chart_cursors(&h).is_empty(), "{:?}", chart_cursors(&h));
+        h.event(egui::Event::PointerMoved(rest + egui::vec2(6.0, 0.0)));
+        h.run_steps(4);
+        let pointed = value_of(&h, "Measurements cursor");
+        assert_ne!(pointed, perfy::ui::pages::history::NO_CURSOR, "{look:?}");
     }
 }
 

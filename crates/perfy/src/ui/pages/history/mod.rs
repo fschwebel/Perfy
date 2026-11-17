@@ -151,7 +151,9 @@ pub struct HistoryState {
     limiters: limiters::Limiters,
     /// The estimated wall power chart's query, answer and plot data (DEC-144, DEC-214).
     pub(crate) power: power::PowerView,
-    /// The range both pages ask the Timeline for, once taken (`HistoryState::timeline_range`, item 297).
+    /// The concrete range of the shared range, once taken (item 297, `range::Pinned`): of a preset that does not
+    /// follow live data, the range both pages show (`HistoryState::fixed`); while following, the range both pages ask
+    /// the Timeline for (`HistoryState::timeline_range`).
     pinned: Option<range::Pinned>,
 }
 
@@ -443,9 +445,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             // The cursor of the chart under the pointer, shown by every legend table from that chart on (UIR-14).
             let mut cursor = app.history.cursor_x;
             let mut hovered = false;
-            // SD10 (BC-2968): a cursor placed from Bottlenecks holds while the pointer rests, the charts ignoring it.
+            // SD10 (BC-2968): a cursor placed from Bottlenecks holds while the pointer rests, the charts ignoring it,
+            // also when the range does not hold it (none is drawn then).
             let placed = app.history.cursor_placed
-                && cursor.is_some()
                 && !ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_pressed());
             let count = app.history.charts.len();
             for (i, spec) in app.history.charts.clone().iter().enumerate() {
@@ -895,12 +897,46 @@ mod tests {
         app.poll();
         set_clock(&clock, at(600));
         assert_eq!(queries(&mut app), 0);
-        app.history.set_follow(true);
+        let now = app.range_end();
+        app.history.set_follow(true, now);
         assert!(queries(&mut app) > 0);
         let round = app.history.round.expect("a round");
         assert_eq!(
             (round.from, round.to),
             query::on_grid(at(600), 240_000_000, round.px)
+        );
+    }
+
+    /// E5 of the review of item 297: a further query of the same range (a change of the charts, `views`) keeps the
+    /// range shown: the overview's brush, "Custom" and the steps start from the range "All" was narrowed to, not from
+    /// the year it first looks over, also on Bottlenecks, where Measurements' query is not sent. Before, the range
+    /// shown was the preset ending now until the query was sent.
+    #[test]
+    fn a_query_of_the_same_range_keeps_the_range_shown() {
+        let mut app = app(fixture());
+        app.history.set_defaults(&app.model);
+        app.history
+            .set_range(PageRange::Preset(RangePreset::All), true);
+        app.history.dirty = true;
+        for _ in 0..8 {
+            queries(&mut app);
+            app.poll();
+        }
+        let round = app.history.round.expect("a round");
+        assert!(!round.fitting && !app.history.dirty, "narrowed: {round:?}");
+        let now = app.range_end();
+        assert_eq!(app.history.current(now), (round.from, round.to));
+        // A change of the charts asks the same range again at the next frame.
+        app.history.dirty = true;
+        assert_eq!(app.history.current(now), (round.from, round.to));
+        let half = round.to.micros_since(round.from) / 2;
+        app.history.step(range::Step::Earlier, now);
+        assert_eq!(
+            app.history.page_range(),
+            PageRange::Span {
+                from: Timestamp::from_micros(round.from.micros() - half),
+                to: Timestamp::from_micros(round.to.micros() - half)
+            }
         );
     }
 

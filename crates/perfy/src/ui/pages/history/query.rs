@@ -148,8 +148,9 @@ impl HistoryState {
     }
 
     /// The next round: a further step of "All", the same range at a new width, the span chosen on a chart, or the
-    /// preset ending `now`. While following live data, a span keeps its length and ends at `now`, and a new width
-    /// queries the range ending `now` (UIR-27).
+    /// preset: the range taken for both pages when it does not follow live data (`HistoryState::fixed`, E1 of the
+    /// review of item 297), else ending `now`. While following live data, a span keeps its length and ends at `now`,
+    /// and a new width queries the range ending `now` (UIR-27).
     fn next_round(&mut self, now: Timestamp) -> Round {
         let round = Round {
             refresh: self.refresh,
@@ -169,7 +170,7 @@ impl HistoryState {
         {
             self.view = Some(on_grid(now, to.micros_since(from), self.px));
         }
-        match (narrow, self.view) {
+        let round = match (narrow, self.view) {
             (Some((from, to, fitting)), _) if fitting || !self.follow => Round {
                 from,
                 to,
@@ -185,15 +186,12 @@ impl HistoryState {
                 refresh: 0,
             },
             (_, None) => {
-                let fitting = self.range == RangePreset::All;
-                let len = self.range.seconds().saturating_mul(1_000_000);
-                let (from, to) = if fitting {
-                    let from = now
-                        .checked_add_micros(-len)
-                        .unwrap_or(Timestamp::from_micros(0));
-                    (from, now)
+                // "All" does not follow live data; turned on, it becomes a span (`set_follow`).
+                let fitting = self.range == RangePreset::All && !self.follow;
+                let (from, to) = if self.follow {
+                    on_grid(now, self.range.seconds().saturating_mul(1_000_000), self.px)
                 } else {
-                    on_grid(now, len, self.px)
+                    self.fixed(now)
                 };
                 Round {
                     from,
@@ -203,7 +201,12 @@ impl HistoryState {
                     refresh: 0,
                 }
             }
+        };
+        // E1: the range "All" was narrowed to, or the same range at another width, is the range both pages show.
+        if self.view.is_none() && !self.follow && !round.fitting {
+            self.keep((round.from, round.to), now);
         }
+        round
     }
 }
 

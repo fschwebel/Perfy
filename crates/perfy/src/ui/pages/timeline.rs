@@ -2219,13 +2219,12 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     // Item 297: the range control of the range shared with Measurements (F5 is its "Refresh").
     history::shared_bar(ui, app, "Bottlenecks custom range");
     view_row(ui, app);
-    // The range both pages ask the Timeline for, taken once for both and again as live data moves on; of a range
-    // longer than the service answers, its last 31 days (SD9), with a note while the range shown is that long ("All"
-    // stands for its year until Measurements has found where the data starts).
+    // The range both pages show and ask the Timeline for, taken once for both and again as live data moves on; of a
+    // range longer than the service answers, its last 31 days (SD9), with a note ("All" stands for its year until
+    // Measurements has found where the data starts).
     let now = app.range_end();
     let range = app.history.timeline_range(now);
-    let ((from, to), _) = asked_part(range);
-    let clipped = asked_part(app.history.current(now)).1;
+    let ((from, to), clipped) = asked_part(range);
     strip_row(ui, &mut app.timeline, to.micros_since(from));
     let size = app.timeline.strip_size(to.micros_since(from));
     if let Connection::Connected { ack, .. } = &app.model.connection
