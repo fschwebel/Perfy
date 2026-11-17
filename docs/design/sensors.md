@@ -240,10 +240,17 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   setting of exactly 0 is a field the SDK did not fill (the shim zeroes `CPUParameters` before each call, and no
   reading or clock setting of a running CPU is exactly 0: a Tctl of 0.000 °C needs sub-zero cooling), and a single
   limit below 1 other than the PPT limit is a limit the CPU may not have (a CPU may report one as 0 rather than -1;
-  #152 review M1, as the broker's helper has dropped it since #152). The readings are the fields that are neither
-  limits (PPT, TDC, EDC, cHTC) nor the clock settings `fFCLKP0Freq` and `fCCLK_Fmax`, which the collector does not
-  store. The checks, in this order (the order decides which reason a refused record gives, and with it whether the
-  helper skips it or counts a failed read):
+  #152 review M1, as the broker's helper has dropped it since #152), and a value outside its range in one of the six
+  fields the collector does not store (the average core voltage, the peak core clock, the VDD and SoC powers and the
+  two clock settings) is dropped as if absent (integration security review M1, 2026-11-17: no stored value depends on
+  them, and their ranges rest on 40 samples of one PC, so a range that a CPU's normal value left would refuse every
+  record of that CPU). The readings are the fields that are neither limits (PPT, TDC, EDC, cHTC) nor the clock
+  settings `fFCLKP0Freq` and `fCCLK_Fmax`, which the collector does not store. Each check takes the value the store
+  keeps: a stored field rounded to the resolution of its series (`Field::as_stored`, integration security review I1:
+  a Tctl of 0.05 °C, a step of 0.125 °C, is stored as 0 °C and judged as 0; a SoC voltage of 0.4996 V is stored as
+  0.500 V); a refusal names the value as read. The checks, in this order (the order decides which reason a refused
+  record gives, and with it whether the helper skips it or counts a failed read):
+  0. a value outside its range in a field the collector does not store is dropped, as if absent;
   1. a record whose every reading present is 0, at least one present, is refused ("every reading 0", item 292),
      whatever its limits, low or high, and its clock settings: judged first, so that every record of zeros is skipped
      alike, the record of #152 among them (item 292 follow-up review I-2);
@@ -264,7 +271,8 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   A refusal's detail names the field and its value in at most 46 printable ASCII characters (`not readings (PPT
   limit 0.2 W)`; a limit above its ceiling adds `too high`: `not readings (EDC limit 9.8e8 A too high)`), which the
   broker's status detail holds after `GetCPUParameters: `. The helper and the store's one-time repair apply this one
-  judgement, so they agree on every record. `rmsdk::VERSION` (2 since the helper applies it) is raised when the
+  judgement, so they agree on every record. `rmsdk::VERSION` (3 since the broker judges the stored fields as stored
+  and drops a field it does not store outside its range; 2 since the helper applies it) is raised when the
   judgement or the broker's verdicts refuse or drop more, so that the repair runs again over the records stored
   before ([storage.md](storage.md) §10; `perfy-broker` `broker::rmsdk_version_tests` compares the broker's verdicts
   with the judgement's over 20 000 seeded records and pins the version). Checked on the development PC's stored

@@ -524,8 +524,14 @@ pub fn refusal_detail(refusal: &Refusal) -> String {
 /// Judges a record with the judgement that the store's one-time repair applies to the stored records
 /// (`perfy_model::rmsdk::judge`, sensors.md §3.4, DEC-217; one rule for both, so they agree on every record, and
 /// `rmsdk::VERSION` names it): `Ok` with the record of readings, the fields the judgement drops left out, or the
-/// refusal. In short (the judgement's documentation has the reasons):
+/// refusal. Each check takes the value the store keeps, a stored field rounded to the resolution of its series
+/// (`Field::as_stored`, integration security review I1: a Tctl of 0.05 °C is stored as 0 °C), and a refusal names the
+/// value as read. In short (the judgement's documentation has the reasons):
 ///
+/// 0. a value outside its range in one of the six fields the collector does not store (the average core voltage, the
+///    peak core clock, the VDD and SoC powers, the fabric clock and the highest core clock) is dropped, as if absent
+///    (integration security review M1: their ranges rest on 40 samples of one PC, and a refusal for one of them would
+///    cost every reading of a CPU that leaves its range);
 /// 1. a record whose every reading present is 0, at least one present, is not readings, whatever its limits, low or
 ///    high, and its clock settings (item 292, D4, BC-08: the shim zeroes the SDK's `CPUParameters` before each call,
 ///    so a field the SDK did not fill reads exactly 0, and no reading of a running CPU is exactly 0): judged first, so
@@ -1541,7 +1547,8 @@ mod tests {
         };
         for (pairs, refused) in [
             (vec![(RmField::PptLimit, 9.0)], false),
-            (vec![(RmField::PptLimit, 0.99)], true),
+            // 0.94 W is stored as 0.9 W; from 0.95 W on, as 1.0 W (integration security review I1).
+            (vec![(RmField::PptLimit, 0.94)], true),
             (vec![(RmField::PptLimit, -3.0e38)], true),
             (
                 vec![(RmField::TdcLimit, 0.0), (RmField::HtcLimit, 0.0)],
@@ -1810,7 +1817,7 @@ mod tests {
     #[test]
     fn every_refusal_detail_starts_with_the_prefix_the_staged_steps_allow() {
         let refused = [
-            record_of(&[(RmField::PptLimit, 0.99)]),
+            record_of(&[(RmField::PptLimit, 0.94)]),
             record_of(&[(RmField::PptLimit, -3.0e38)]),
             record_of(&[(RmField::TdcLimit, 0.0), (RmField::HtcLimit, 0.0)]),
             a_record_with_limits_no_cpu_has(),
@@ -2346,6 +2353,62 @@ mod tests {
             at,
             Duration::from_secs(1) + UNFILLED_LIMIT + Duration::from_secs(2 * 3600)
         );
+    }
+
+    /// Integration security review M1: a field the collector does not store that is outside its range on every record
+    /// (a fabric clock of 1e9 MHz, as a CPU that reports it in hertz would give) is dropped and the readings kept: over
+    /// two hours of records, one initialisation, one sample a second without that field, and no status after Running.
+    /// Before, each record was refused and skipped, and every 30 minutes the helper ended for the supervisor's restart
+    /// to initialise the SDK again.
+    #[test]
+    fn a_field_not_stored_out_of_its_range_on_every_record_keeps_the_readings_for_hours() {
+        let records = 2 * 3600u32;
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock).at(f64::from(records) - 0.5, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        let record = record_of(&[
+            (RmField::Temperature, 47.875),
+            (RmField::PptValue, 45.5),
+            (RmField::FclkFreq, 1.0e9),
+        ]);
+        for _ in 0..records {
+            sdk.reads.push_back(Ok(record.clone()));
+        }
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::OK);
+        assert_eq!((sdk.init_calls, sdk.read_calls), (1, records));
+        assert_eq!(
+            channel.states(),
+            [(State::Starting, None), (State::Running, None)]
+        );
+        let samples: Vec<&RmSample> = channel
+            .sent
+            .iter()
+            .filter_map(|(_, r)| match &r.body {
+                Body::Sample(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(samples.len(), usize::try_from(records).unwrap());
+        assert!(
+            samples.iter().all(|s| s.get(RmField::FclkFreq).is_none()
+                && s.get(RmField::Temperature) == Some(47.875)),
+            "{:?}",
+            samples.first()
+        );
+    }
+
+    /// Integration security review I1: a stored field is judged as the store keeps it. A Tctl of 0.05 °C beside other
+    /// readings is stored as 0 °C (a step of 0.125 °C): it is dropped from the sample, as a Tctl of 0 is, instead of
+    /// reaching the store as a 0 °C reading.
+    #[test]
+    fn a_tctl_the_store_keeps_as_0_is_dropped() {
+        let judged = judge(record_of(&[
+            (RmField::Temperature, 0.05),
+            (RmField::PptValue, 45.5),
+        ]))
+        .expect("kept");
+        assert_eq!(judged.get(RmField::Temperature), None);
+        assert_eq!(judged.get(RmField::PptValue), Some(45.5));
     }
 
     /// Records with a value outside its range, as the store held them on 2026-11-06 and 2026-11-10 (item 301): an

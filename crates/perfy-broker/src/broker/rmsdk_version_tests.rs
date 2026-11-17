@@ -12,9 +12,11 @@ use perfy_testkit::check;
 use perfy_testkit::prop::values_in_ranges;
 use perfy_wire::broker::{RmField, RmSample};
 
-/// The version of the judgement at which the broker's verdicts last changed: 2, when its helper started to apply the
-/// whole judgement (a limit above its ceiling or a value outside its range refuses the record, item 301).
-const BROKER_VERDICTS: u32 = 2;
+/// The version of the judgement at which the broker's verdicts last changed: 3, when a value outside its range in a
+/// field the collector does not store was dropped instead of refusing the record, and each stored field was judged as
+/// the store keeps it (integration security review M1 and I1); 2, when its helper started to apply the whole
+/// judgement (a limit above its ceiling or a value outside its range refuses the record, item 301).
+const BROKER_VERDICTS: u32 = 3;
 
 /// A record of a desktop CPU at work with `changes` applied, as the shim gives it (-1: absent).
 fn record(changes: &[(RmField, f64)]) -> RmSample {

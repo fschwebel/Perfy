@@ -117,11 +117,12 @@ fn a_record_whose_every_reading_is_0_is_refused_whatever_its_limits_and_settings
 }
 
 /// #152: beside a reading that is not 0, or with no reading present, a PPT limit below 1 W or two limits below 1
-/// refuse the record; the first such limit is named.
+/// refuse the record; the first such limit is named. Below 1 as stored: 0.94 W is stored as 0.9 W, while from 0.95 W on
+/// a limit is stored as 1.0 W (the 0.1 resolution of the limits, integration security review I1).
 #[test]
 fn a_low_ppt_limit_or_two_low_limits_refuse_the_record() {
     for (changes, named) in [
-        (vec![(Field::PptLimit, 0.99)], (Field::PptLimit, 0.99)),
+        (vec![(Field::PptLimit, 0.94)], (Field::PptLimit, 0.94)),
         (vec![(Field::PptLimit, 0.0)], (Field::PptLimit, 0.0)),
         (vec![(Field::PptLimit, -3.0e38)], (Field::PptLimit, -3.0e38)),
         (
@@ -164,7 +165,7 @@ fn a_low_ppt_limit_or_two_low_limits_refuse_the_record() {
 #[test]
 fn a_single_limit_below_1_other_than_the_ppt_limit_is_dropped() {
     for field in [Field::TdcLimit, Field::EdcLimit, Field::HtcLimit] {
-        for low in [0.0, -0.0, 0.5, 0.999, -1.0e-3, -5.0, -3.0e38] {
+        for low in [0.0, -0.0, 0.5, 0.94, -1.0e-3, -5.0, -3.0e38] {
             assert_eq!(
                 judge(&desktop_with(&[(field, low)])),
                 Verdict::Keep(Dropped::NONE.with(field)),
@@ -248,10 +249,11 @@ fn limits_up_to_ten_times_the_highest_setting_found_are_kept() {
     );
 }
 
-/// Item 301: a reading or a clock setting outside its physical range refuses the whole record, its other values
-/// being as wrong (2026-11-06, while AMD Software held the SDK: SoC voltages of 0.05 V and 2.34 V, DEC-181).
+/// Item 301: a stored reading outside its physical range refuses the whole record, its other values being as wrong
+/// (2026-11-06, while AMD Software held the SDK: SoC voltages of 0.05 V and 2.34 V, DEC-181). The refusal names the
+/// value as read.
 #[test]
-fn a_reading_or_setting_outside_its_range_refuses_the_record() {
+fn a_stored_reading_outside_its_range_refuses_the_record() {
     for (field, value) in [
         (Field::SocVoltage, 0.05),
         (Field::SocVoltage, 2.34),
@@ -262,18 +264,116 @@ fn a_reading_or_setting_outside_its_range_refuses_the_record() {
         (Field::TdcValue, 3_910.9),
         (Field::EdcValue, -1.0),
         (Field::PeakCoreVoltage, 3.001),
-        (Field::AvgCoreVoltage, -0.001),
-        (Field::VddPower, 1.0e9),
-        (Field::SocPower, -2.0),
-        (Field::PeakSpeed, 15_000.5),
-        (Field::FclkFreq, -100.0),
-        (Field::CclkFmax, 1.0e12),
     ] {
         assert_eq!(
             judge(&desktop_with(&[(field, value)])),
             Verdict::Refuse(Refusal::OutOfRange(field, value)),
             "{field:?} {value}"
         );
+    }
+}
+
+/// Integration security review M1: a value outside its range in one of the six fields the store does not hold is
+/// dropped, as if absent, and the record kept: no stored value depends on these fields, and their ranges rest on 40
+/// samples of one PC, so a range that a CPU's normal value left would refuse every record of that CPU. Absent, it is
+/// no reading either: beside stored readings of 0 the record is one of zeros. Before, each such record was refused, and
+/// the broker's helper ended every 30 minutes for its restart to initialise the SDK again.
+#[test]
+fn a_value_outside_its_range_in_a_field_the_store_does_not_hold_is_dropped() {
+    let unheld: Vec<Field> = FIELDS
+        .into_iter()
+        .filter(|f| f.metric().is_none())
+        .collect();
+    assert_eq!(
+        unheld,
+        [
+            Field::AvgCoreVoltage,
+            Field::PeakSpeed,
+            Field::VddPower,
+            Field::SocPower,
+            Field::FclkFreq,
+            Field::CclkFmax
+        ]
+    );
+    for field in unheld {
+        let (min, max) = field.range();
+        for value in [
+            min - 0.001,
+            -100.0,
+            max + 0.5,
+            1.0e12,
+            f64::MAX,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(
+                judge(&desktop_with(&[(field, value)])),
+                Verdict::Keep(Dropped::NONE.with(field)),
+                "{field:?} {value}"
+            );
+            assert_eq!(
+                judge(&zeros_beside(&[(field, value)])),
+                Verdict::Refuse(Refusal::Unfilled),
+                "{field:?} {value} beside stored readings of 0"
+            );
+        }
+    }
+}
+
+/// Integration security review I1: each stored field is judged as the store keeps it, rounded to the resolution of its
+/// series. A Tctl of 0.05 °C or -0.06 °C (a step of 0.125 °C) is stored as 0 °C: dropped beside other readings;
+/// with every stored reading below half its step, the record is one of zeros; a SoC voltage of 0.4996 V is stored as
+/// 0.500 V, inside its range, and one of 0.4994 V as 0.499 V, outside it; a PPT limit of 0.96 W is stored as 1.0 W.
+/// A refusal names the value as read, and a field the store does not hold is judged as read. Before, a Tctl of
+/// 0.05 °C passed as a reading and was stored as 0 °C.
+#[test]
+fn each_stored_value_is_judged_as_the_store_keeps_it() {
+    assert_eq!(Field::Temperature.as_stored(0.05), 0.0);
+    for tiny in [0.05, -0.06] {
+        assert_eq!(
+            judge(&desktop_with(&[(Field::Temperature, tiny)])),
+            Verdict::Keep(Dropped::NONE.with(Field::Temperature)),
+            "{tiny}"
+        );
+    }
+    assert_eq!(
+        judge(&desktop_with(&[(Field::Temperature, 0.07)])),
+        Verdict::Keep(Dropped::NONE),
+        "stored as 0.125 °C"
+    );
+    let below_half_a_step: Vec<(Field, f64)> = FIELDS
+        .into_iter()
+        .filter(|f| f.kind() == Kind::Reading && f.metric().is_some())
+        .map(|f| (f, 4.0e-5))
+        .collect();
+    assert_eq!(
+        judge(&record(&below_half_a_step)),
+        Verdict::Refuse(Refusal::Unfilled)
+    );
+    assert_eq!(
+        judge(&desktop_with(&[(Field::SocVoltage, 0.4996)])),
+        Verdict::Keep(Dropped::NONE)
+    );
+    assert_eq!(
+        judge(&desktop_with(&[(Field::SocVoltage, 0.4994)])),
+        Verdict::Refuse(Refusal::OutOfRange(Field::SocVoltage, 0.4994))
+    );
+    assert_eq!(
+        judge(&desktop_with(&[(Field::PptLimit, 0.96)])),
+        Verdict::Keep(Dropped::NONE)
+    );
+    assert_eq!(Field::PeakSpeed.as_stored(0.04), 0.04);
+    assert_eq!(
+        judge(&desktop_with(&[(Field::PeakSpeed, 0.04)])),
+        Verdict::Keep(Dropped::NONE)
+    );
+    // Stored values are kept as they are: judging a stored record again gives the same verdict.
+    for field in FIELDS.into_iter().filter(|f| f.metric().is_some()) {
+        for value in [0.4996, 47.875, 3_000.1, 7.8e8, -40.06] {
+            let stored = field.as_stored(value);
+            assert_eq!(field.as_stored(stored), stored, "{field:?} {value}");
+        }
     }
 }
 
@@ -364,11 +464,21 @@ fn absent_fields_are_not_judged() {
     );
 }
 
+/// A value that is not finite refuses the record, unless the store does not hold its field (integration security
+/// review M1: dropped).
 #[test]
-fn a_value_that_is_not_finite_refuses_the_record() {
+fn a_value_that_is_not_finite_refuses_the_record_if_the_store_holds_its_field() {
     for field in FIELDS {
         for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let verdict = judge(&desktop_with(&[(field, value)]));
+            if field.metric().is_none() {
+                assert_eq!(
+                    verdict,
+                    Verdict::Keep(Dropped::NONE.with(field)),
+                    "{field:?} {value}"
+                );
+                continue;
+            }
             let Verdict::Refuse(refusal) = verdict else {
                 panic!("{field:?} {value}: {verdict:?}");
             };
@@ -498,9 +608,10 @@ fn the_stored_fields_are_the_catalogues_rmsdk_metrics() {
 
 /// Over random records, with absurd values among them and the edges of each field's range (the records the broker's
 /// tripwire `perfy-broker` `broker::rmsdk_version_tests` draws too, `perfy_testkit::prop::values_in_ranges`): a kept
-/// record keeps only values of their ranges (or a dropped 0, or a single dropped limit below 1 other than the PPT
-/// limit), a refused record holds a value the rule refuses (a low or high limit refusal names a limit), and judging
-/// again gives the same verdict.
+/// record keeps only values whose stored value lies in their range (or a dropped 0, a single dropped limit below 1
+/// other than the PPT limit, or a dropped value outside its range of a field the store does not hold), a refused
+/// record holds a value the rule refuses (a low or high limit refusal names a limit, and no refusal names a field the
+/// store does not hold), and judging again gives the same verdict.
 #[test]
 fn the_verdict_follows_the_rule_on_any_record() {
     let ranges = FIELDS.map(Field::range);
@@ -512,10 +623,10 @@ fn the_verdict_follows_the_rule_on_any_record() {
             return Err(format!("not deterministic: {values:?}"));
         }
         let present = |f: Field| values[f.index()];
-        let ok = |f: Field, v: f64| {
-            let (min, max) = f.range();
-            v.is_finite() && min <= v && v <= max
-        };
+        let stored = |f: Field, v: f64| f.as_stored(v);
+        let ok = |f: Field, v: f64| f.holds(stored(f, v));
+        // Integration security review M1: dropped as absent.
+        let unheld = |f: Field, v: f64| f.metric().is_none() && v != 0.0 && !f.holds(v);
         match verdict {
             Verdict::Keep(dropped) => {
                 for field in FIELDS {
@@ -526,12 +637,15 @@ fn the_verdict_follows_the_rule_on_any_record() {
                         continue;
                     };
                     let kept_ok = if dropped.contains(field) {
-                        match field.kind() {
-                            Kind::Limit => v.is_finite() && v < MIN_LIMIT,
-                            Kind::Reading | Kind::Setting => v == 0.0,
-                        }
+                        unheld(field, v)
+                            || match field.kind() {
+                                Kind::Limit => {
+                                    stored(field, v).is_finite() && stored(field, v) < MIN_LIMIT
+                                }
+                                Kind::Reading | Kind::Setting => stored(field, v) == 0.0,
+                            }
                     } else {
-                        ok(field, v) && (field.kind() == Kind::Limit || v != 0.0)
+                        ok(field, v) && (field.kind() == Kind::Limit || stored(field, v) != 0.0)
                     };
                     if !kept_ok {
                         return Err(format!("{field:?} {v} kept: {values:?}"));
@@ -546,7 +660,7 @@ fn the_verdict_follows_the_rule_on_any_record() {
                 let readings: Vec<f64> = FIELDS
                     .into_iter()
                     .filter(|f| f.kind() == Kind::Reading)
-                    .filter_map(present)
+                    .filter_map(|f| present(f).filter(|v| !unheld(f, *v)).map(|v| stored(f, v)))
                     .collect();
                 if readings.is_empty() || readings.iter().any(|v| *v != 0.0) {
                     return Err(format!("unfilled: {values:?}"));
@@ -564,7 +678,10 @@ fn the_verdict_follows_the_rule_on_any_record() {
                 {
                     return Err(format!("{refusal:?} names a field that is not a limit"));
                 }
-                let low_limit = field.kind() == Kind::Limit && v < MIN_LIMIT;
+                if field.metric().is_none() {
+                    return Err(format!("{refusal:?} names a field the store does not hold"));
+                }
+                let low_limit = field.kind() == Kind::Limit && stored(field, v) < MIN_LIMIT;
                 if ok(field, v) && !low_limit {
                     return Err(format!("{refusal:?} names a value of its range"));
                 }

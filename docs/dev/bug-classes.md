@@ -4851,6 +4851,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `a_custom_range_across_a_clock_change_is_asked_within_the_limit_or_refused_in_both_themes`.
 - **Instances**:
   - 2026-10-12: Timeline request (fixed).
+  - 2026-11-17 (item 301, integration security review I1): the broker judged each Ryzen Master value as read, and the
+    store keeps it rounded to the resolution of its series, so a Tctl of 0.05 °C (a step of 0.125 °C) passed as a
+    reading and was stored as 0 °C, and the broker and the repair could disagree at a range's edge (a SoC voltage of
+    0.4996 V refused, stored as 0.500 V). Fixed: `perfy_model::rmsdk::judge` takes each stored field as the store
+    keeps it (`Field::as_stored`; `each_stored_value_is_judged_as_the_store_keeps_it`,
+    `a_tctl_the_store_keeps_as_0_is_dropped`). Checked, not changed: the collector's DEC-125 flag
+    (`perfy_collect::assembler`, `metrics::plausibility`) is taken on the value as read, so a value within half a step
+    outside its range is flagged although the store keeps it on the range's edge (the range bounds are multiples of
+    the steps); it errs toward the flag.
 
 ### BC-603 A slow answer is treated as a lost connection
 
@@ -6913,6 +6922,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-10-14: `QuerySeries` and `QuerySeriesMeans` gaps (fixed by N4 track svc); the window's trace source stops at
     `MAX_GAPS` silently (test source only, follow-up).
+  - 2026-11-17 (item 301, integration security review M1): `perfy_model::rmsdk::judge` refused a whole Ryzen Master
+    record for a value outside its range in one of the six fields the collector does not store (the average core
+    voltage, the peak core clock, the VDD and SoC powers, the two clock settings), whose ranges rest on 40 samples of
+    one PC; on a CPU whose normal value left such a range every record would be refused, and the broker's helper
+    restarted every 30 minutes. Fixed: such a value is dropped as if absent. Searched: the judgement's other refusals
+    (stored fields: their ranges are the store's, checked on 1 073 065 stored records; limits: ten times the highest
+    setting found). Tests: `perfy-model` `a_value_outside_its_range_in_a_field_the_store_does_not_hold_is_dropped`;
+    `perfy-broker` `a_field_not_stored_out_of_its_range_on_every_record_keeps_the_readings_for_hours`.
 
 ### BC-1055 A capped list read as complete by the page and by another page
 
@@ -12383,13 +12400,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   crates/perfy-gpu-amd/src crates/perfy-gpu-nvidia/src crates/perfy-agent/src crates/perfy-model/src/board.rs`; for
   each, does an impossible value drop or flag that value only, while the others are stored?
 - **Prevention**: judge such a record as a whole, with one function the reader and the store share
-  (`perfy_model::rmsdk::judge`): any physically impossible value refuses the record, and the exceptions are named
-  (a value of 0 that the caller's zeroing left, a single limit below 1 other than the PPT limit); records stored
-  under an older judgement are
-  repaired (BC-2998). A bound on a setting (a limit) lies far above every setting found, ten times the highest: a
-  setting rarely changes, so a bound that refused a real one would refuse every record of that machine (item 301
-  review F1).
-- **Regression test**: `perfy-model` `rmsdk::tests` (`a_reading_or_setting_outside_its_range_refuses_the_record`,
+  (`perfy_model::rmsdk::judge`): any physically impossible value refuses the record, and the exceptions are named (a
+  value of 0 that the caller's zeroing left, a single limit below 1 other than the PPT limit, a value outside its range
+  in a field the store does not hold, BC-1054), each value judged as the store keeps it (BC-602); records stored under
+  an older judgement are repaired (BC-2998). A bound on a setting (a limit) lies far above every setting found, ten
+  times the highest: a setting rarely changes, so a bound that refused a real one would refuse every record of that
+  machine (item 301 review F1).
+- **Regression test**: `perfy-model` `rmsdk::tests` (`a_stored_reading_outside_its_range_refuses_the_record`,
+  `a_value_outside_its_range_in_a_field_the_store_does_not_hold_is_dropped`,
+  `each_stored_value_is_judged_as_the_store_keeps_it`,
   `a_limit_above_the_ceiling_of_its_unit_refuses_the_record`, `limits_up_to_ten_times_the_highest_setting_found_are_kept`,
   `a_single_limit_below_1_other_than_the_ppt_limit_is_dropped`, `the_verdict_follows_the_rule_on_any_record`,
   20 000 seeded records with absurd values); `perfy-collector`

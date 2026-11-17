@@ -586,7 +586,7 @@ Resolution = max(sensor LSB, analysis step):
     maintenance pass that reaches the repair, the tick after the latest tick of the target groups committed or in
     the open block, at most the writer's clock plus 1 µs (a stored tick after the clock, from a damaged or future
     `series.last_ts` or a clock set back, would cover the broker's records to come: the cap is logged at Warn,
-    review I5), kept in `job_state` (`repair/rmsdk/v2/cover`, the version of the judgement in the key) so that a
+    review I5), kept in `job_state` (`repair/rmsdk/v3/cover`, the version of the judgement in the key) so that a
     restart keeps it. A stage that judges records without a cover judges nothing and stops the repair until the
     next start (review I4). That pass is normally the one at start, before the writer takes any frame; a later one when
     that pass ran the daily job or the rewrite of older blobs, failed, or met failing commits (Bounds below), and its
@@ -602,12 +602,12 @@ Resolution = max(sensor LSB, analysis step):
     flag, the chunks, the days, the first and the last refused record, the records judged and the group-days with more
     than half of their records refused; the host logs it (`WriterStatus::repair`). A guard (review L1,
     `rmsdk_repair::held`) holds a plan that refuses more than a quarter of the judged records, or more than half of them
-    on more than three group-days: nothing changes, a held mark (`repair/rmsdk/v2/held`, its cover, with the plan's
+    on more than three group-days: nothing changes, a held mark (`repair/rmsdk/v3/held`, its cover, with the plan's
     counts under `.../held/`) replaces the done mark, so the repair of this version does not run again, and the host
     logs the plan at Warn; a later build, or a decision, acts on it. Otherwise
     the apply starts at the next maintenance pass (60 s later): one transaction per group and UTC day with something
     to flag (its chunks and the rollups of its changed series; failpoint `repair.before_commit`), then one
-    transaction with the done mark `repair/rmsdk/v2` (its cover) and the counts (`.../refused`, `.../flagged`,
+    transaction with the done mark `repair/rmsdk/v3` (its cover) and the counts (`.../refused`, `.../flagged`,
     `.../first`, `.../last`); the host logs what changed and, when samples were flagged, tells the Advice worker that
     the stored telemetry changed (item 254's trigger: a kept Advice result is evaluated again from the flagged
     samples). No event kind of §4 fits a repair of stored data (they

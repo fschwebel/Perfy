@@ -6,11 +6,18 @@
 //! Rule (2026-11-16, item 301, DEC-217): a record that holds any physically impossible value is not readings and is
 //! refused whole, since one impossible value shows that the SDK did not fill the record. The exceptions are the values
 //! a record of readings drops: a reading or clock setting of exactly 0 (the shim zeroes `CPUParameters` before each
-//! call, so a field the SDK did not fill reads 0; item 292), and a single limit below [`MIN_LIMIT`] other than the PPT
+//! call, so a field the SDK did not fill reads 0; item 292), a single limit below [`MIN_LIMIT`] other than the PPT
 //! limit (a CPU may report a limit it does not have as 0 rather than -1; #152 review M1, as the broker's helper has
-//! dropped it since).
+//! dropped it since), and a value outside its range in one of the six fields the store does not hold
+//! ([`Field::metric`] `None`: the average core voltage, the peak core clock, the VDD and SoC powers and the two clock
+//! settings; integration security review M1, 2026-11-17: no stored value depends on them, and their ranges rest on 40
+//! samples of one PC, so a range that a CPU's normal value left would refuse every record of that CPU). Each value is
+//! judged as the store keeps it: a stored field rounded to the resolution of its series ([`Field::as_stored`],
+//! integration security review I1: a Tctl of 0.05 °C is stored as 0 °C, so it is judged as 0); a refusal names the
+//! value as read.
 //!
 //! [`judge`] applies, in this order:
+//! 0. The fields the store does not hold: a value other than 0 outside its range is dropped, as if absent.
 //! 1. The readings (item 292): a record with a reading present, every one of them 0, is refused
 //!    ([`Refusal::Unfilled`]), whatever its limits, low or high, and its clock settings.
 //! 2. The limits below [`MIN_LIMIT`] (#152): a PPT limit below it, or two or more limits below it, refuse the record
@@ -33,6 +40,8 @@
     clippy::unwrap_used
 )]
 
+use crate::units::{Quantized, Resolution};
+
 /// Fields per record.
 pub const COUNT: usize = 16;
 
@@ -41,9 +50,11 @@ pub const COUNT: usize = 16;
 /// change: the repair judges only the records stored before the first start of its build, and the broker judged the
 /// later ones, so a new version runs the repair again, with a cover of its own, over the records stored before it
 /// (`perfy-broker` `broker::rmsdk_version_tests` compares the broker's verdicts with this judgement's and pins the
-/// version). 2: the broker's helper applies this judgement (item 301 integration); 1 was the repair's alone, beside a
+/// version). 3: a value outside its range in a field the store does not hold is dropped, and each stored field is
+/// judged as the store keeps it (integration security review M1 and I1; the broker's verdicts change, the repair's do
+/// not); 2: the broker's helper applies this judgement (item 301 integration); 1 was the repair's alone, beside a
 /// helper that applied only the checks of #152 and item 292.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// The fields of a record, in the order of the shim's record of `GetCPUParameters` (the broker's
 /// `perfy_wire::broker::RmField::ALL`, whose variants carry the same names).
@@ -213,6 +224,27 @@ impl Field {
         FIELDS.into_iter().find(|f| f.metric() == Some(metric))
     }
 
+    /// The value the store keeps of `value` in this field (integration security review I1): rounded to the resolution
+    /// of the field's series (its catalogue row, which the store's writer rounds every sample to, saturated as the
+    /// writer saturates it), so that the judgement of a record read and of the same record stored agree; `value` itself
+    /// for a field the store does not hold, or a value that is not finite.
+    pub fn as_stored(self, value: f64) -> f64 {
+        let resolution = self
+            .metric()
+            .and_then(|metric| crate::metrics::spec(metric, "rmsdk"))
+            .and_then(|spec| Resolution::new(spec.resolution));
+        match resolution.map(|r| (r, r.quantize(value))) {
+            Some((r, Quantized::Value(q) | Quantized::Clamped(q))) => r.dequantize(q),
+            Some((_, Quantized::Invalid)) | None => value,
+        }
+    }
+
+    /// Whether `value` lies in [`Field::range`], its bounds included (a value that is not finite does not).
+    fn holds(self, value: f64) -> bool {
+        let (min, max) = self.range();
+        value.is_finite() && min <= value && value <= max
+    }
+
     /// The values a running CPU's record may hold in this field, inclusive. A limit lies from [`MIN_LIMIT`] to the
     /// ceiling of its unit. A reading or a clock setting lies within the physical range the store applies to its
     /// quantity (DEC-125, `metrics::plausible_range`): Tctl -40 to 200 °C; the PPT, VDD and SoC powers 0 to 3 000
@@ -364,27 +396,39 @@ impl Verdict {
     }
 }
 
-/// Judges a record (module documentation: the rule and the order of the checks).
+/// Judges a record (module documentation: the rule and the order of the checks). Each check takes the value the store
+/// keeps ([`Field::as_stored`]); a refusal names the value as read.
 pub fn judge(values: &Values) -> Verdict {
-    let present = |field: Field| values.get(field.index()).copied().flatten();
+    let read = |field: Field| values.get(field.index()).copied().flatten();
+    // 0. A field the store does not hold, outside its range (0 is left to the steps below): dropped, as if absent
+    // (integration security review M1).
+    let unheld = FIELDS
+        .into_iter()
+        .filter(|f| f.metric().is_none())
+        .filter(|f| read(*f).is_some_and(|v| v != 0.0 && !f.holds(v)))
+        .fold(Dropped::NONE, Dropped::with);
+    let present = |field: Field| read(field).filter(|_| !unheld.contains(field));
     // 1. A record of zeros (item 292), whatever its limits: judged first, so that every record of zeros is skipped
     // alike (item 292 follow-up review I-2).
     let mut readings = FIELDS
         .into_iter()
         .filter(|f| f.kind() == Kind::Reading)
-        .filter_map(present)
+        .filter_map(|f| present(f).map(|v| f.as_stored(v)))
         .peekable();
     if readings.peek().is_some() && readings.all(|v| v == 0.0) {
         return Verdict::Refuse(Refusal::Unfilled);
     }
     // 2. Limits below MIN_LIMIT (#152). A value that is not finite is left to step 3, which refuses it.
-    let mut dropped = Dropped::NONE;
+    let mut dropped = unheld;
     let mut low = FIELDS
         .into_iter()
         .filter(|f| f.kind() == Kind::Limit)
         .filter_map(|f| {
             present(f)
-                .filter(|v| v.is_finite() && *v < MIN_LIMIT)
+                .filter(|v| {
+                    let stored = f.as_stored(*v);
+                    stored.is_finite() && stored < MIN_LIMIT
+                })
                 .map(|v| (f, v))
         });
     if let Some((field, value)) = low.next() {
@@ -402,21 +446,22 @@ pub fn judge(values: &Values) -> Verdict {
         if dropped.contains(field) {
             continue;
         }
+        let stored = field.as_stored(value);
         let (min, max) = field.range();
-        if !value.is_finite() {
+        if !stored.is_finite() {
             return Verdict::Refuse(Refusal::OutOfRange(field, value));
         }
         match field.kind() {
             // Step 2 dealt with the limits below MIN_LIMIT.
             Kind::Limit => {
-                if value > max {
+                if stored > max {
                     return Verdict::Refuse(Refusal::HighLimit(field, value));
                 }
             }
             Kind::Reading | Kind::Setting => {
-                if value == 0.0 {
+                if stored == 0.0 {
                     dropped = dropped.with(field);
-                } else if value < min || value > max {
+                } else if stored < min || stored > max {
                     return Verdict::Refuse(Refusal::OutOfRange(field, value));
                 }
             }
