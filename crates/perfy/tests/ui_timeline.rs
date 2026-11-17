@@ -3537,9 +3537,9 @@ fn a_shared_range_over_31_days_shows_its_last_31_days_on_bottlenecks_in_both_the
     }
 }
 
-/// Item 297: one Timeline cache serves Measurements' limiter shares and Bottlenecks: a key (range, resolution and
-/// workload filter) is asked once whichever page needs it, another filter is another key, and "Refresh" asks the
-/// page's key once more, in both themes.
+/// Item 297: one Timeline cache serves Measurements' lanes item (whose legend gives the limiter shares, item 299) and
+/// Bottlenecks: a key (range, resolution and workload filter) is asked once whichever page needs it, another filter is
+/// another key, and "Refresh" asks the page's key once more, in both themes.
 #[test]
 fn one_timeline_request_per_key_serves_both_pages_in_both_themes() {
     for look in [DARK, LIGHT] {
@@ -3562,7 +3562,7 @@ fn one_timeline_request_per_key_serves_both_pages_in_both_themes() {
             shares.starts_with("Limited by") && shares.contains("the range shown"),
             "{shares}"
         );
-        assert_eq!(count(&asked), 1, "the limiter shares' key");
+        assert_eq!(count(&asked), 1, "the lanes item's key");
         open(&mut h, "Bottlenecks");
         assert!(
             has_value(&h, "Visible period"),
