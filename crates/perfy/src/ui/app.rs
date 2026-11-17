@@ -290,8 +290,27 @@ pub const NOT_AVAILABLE: &str = "Not available yet";
 /// Age beyond which the live label reads "label stale" (the classifier writes one label per second).
 pub const LABEL_STALE_US: i64 = 3_000_000;
 
-/// The longest time between two frames of the window while nothing else asks for one (UIR-07).
+/// The longest time between two frames of the window while nothing else asks for one and no live data arrives
+/// (UIR-07): ages, staleness and the reconnect countdown move with the clock.
 pub const REPAINT_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How much later than [`REPAINT_PERIOD`] the frame after one that drew live data is asked for (P-F05 of the 0.2.4
+/// audit). The service sends a batch of live data every second and each batch asks for its own frame
+/// ([`crate::ui::wake_window`]), so this timer is only what draws the window when a batch does not come. Asked at the
+/// period itself it fired within some milliseconds of the next batch's frame, before or after it, and the window drew
+/// up to two frames per second of data; this much later, a batch up to a quarter of a second late is still drawn by
+/// one frame.
+pub const LIVE_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The delay after which a frame asks for the next one: [`REPAINT_PERIOD`], and [`LIVE_GRACE`] more when live data
+/// arrived since the frame before.
+pub fn repaint_delay(live_data_arrived: bool) -> std::time::Duration {
+    if live_data_arrived {
+        REPAINT_PERIOD.saturating_add(LIVE_GRACE)
+    } else {
+        REPAINT_PERIOD
+    }
+}
 
 /// The countdown text of the disconnected banner, rounded up to whole seconds.
 fn next_attempt_text(retry_in: std::time::Duration) -> String {
@@ -431,6 +450,9 @@ pub struct App {
     settings_asked: Option<Timestamp>,
     /// When the history span was last asked (item 219), while Settings is shown.
     span_asked: Option<Timestamp>,
+    /// Whether a live frame was taken from the feed since the last frame of the window was drawn
+    /// ([`repaint_delay`]).
+    live_since_draw: bool,
 }
 
 impl App {
@@ -518,6 +540,7 @@ impl App {
             recording: pages::recording::RecordingState::default(),
             settings_asked: None,
             span_asked: None,
+            live_since_draw: false,
         }
     }
 
@@ -624,6 +647,9 @@ impl App {
     pub fn poll(&mut self) {
         self.model.set_now(self.clock.now_utc());
         for event in self.feed.poll() {
+            if matches!(event, Event::Frame(_)) {
+                self.live_since_draw = true;
+            }
             if matches!(event, Event::Connected { .. }) {
                 // #87, #88: the settings are asked again on each connection, and nothing asked on the previous one
                 // is waited for.
@@ -1176,8 +1202,11 @@ impl App {
 
     /// Draws one frame of the whole window from the model as [`App::poll`] left it.
     pub fn draw(&mut self, ui: &mut egui::Ui) {
-        // Ages, staleness and the reconnect countdown change without new data: draw at least once a second.
-        ui.ctx().request_repaint_after(REPAINT_PERIOD);
+        // Ages, staleness and the reconnect countdown change without new data: draw at least once a second. While
+        // live data arrives, each second's batch asks for its own frame and this timer waits a little longer, for a
+        // batch that does not come (P-F05).
+        let live = std::mem::take(&mut self.live_since_draw);
+        ui.ctx().request_repaint_after(repaint_delay(live));
         if self.applied_theme.is_none() {
             // DEC-174: the embedded Inter and Lucide fonts (a Windows CJK font last on a CJK display language,
             // PG-09). Here rather than in `ui::run`, so that the gallery and the UI tests draw as the window does.

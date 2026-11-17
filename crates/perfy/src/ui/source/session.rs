@@ -20,6 +20,14 @@ use std::time::{Duration, Instant};
 
 /// Period of the status, diagnostics, catalogue and process refresh.
 pub const REFRESH: Duration = Duration::from_secs(5);
+/// How much before its time the refresh is asked when a live frame arrives then, and how long after its time it
+/// waits for one before it is asked alone (P-F05 of the 0.2.4 audit). The service sends live frames every second,
+/// so one arrives in this window, and the refresh is asked in the round after that frame's: its snapshots reach the
+/// window while it waits to draw the frame (`ui::LIVE_REPAINT_DELAY`), and one pass draws both. Asked at its own
+/// time, the refresh fell between two frames four times out of five, and its snapshots had a pass of their own.
+pub const REFRESH_WITH_FRAME: Duration = Duration::from_millis(500);
+/// How long after its time a refresh without a live frame is asked alone.
+pub const REFRESH_ALONE_AFTER: Duration = Duration::from_secs(1);
 /// First reconnection delay.
 pub const MIN_BACKOFF: Duration = Duration::from_secs(1);
 /// Longest reconnection delay.
@@ -51,6 +59,9 @@ pub struct Session<S: DataSource> {
     /// Consecutive busy or time-out replies per request kind ([`kind_of`]; `"refresh"` for the status refresh), for
     /// [`MAX_QUERY_RETRIES`] (BOUND: one kind's answers never reset another's count).
     busy_replies: HashMap<&'static str, u32>,
+    /// A live frame arrived in the last round while the refresh was due ([`REFRESH_WITH_FRAME`]): this round asks
+    /// the refresh first and does not wait for a push.
+    refresh_with_frame: bool,
 }
 
 /// What a timed-out query leads to.
@@ -76,6 +87,7 @@ impl<S: DataSource> Session<S> {
             busy_since: None,
             busy_last: Duration::ZERO,
             busy_replies: HashMap::new(),
+            refresh_with_frame: false,
         }
     }
 
@@ -411,7 +423,14 @@ impl<S: DataSource> Session<S> {
         }
         // Once the wait is over with nothing to ask, the status is asked as the probe of a busy service.
         let probe = self.busy_since.is_some();
-        if !held && (probe || now.saturating_sub(self.last_refresh) >= REFRESH) {
+        // P-F05: the periodic refresh is asked in the round after a live frame's ([`REFRESH_WITH_FRAME`]), and alone
+        // only when no frame arrived for [`REFRESH_ALONE_AFTER`] past its time.
+        let since_refresh = now.saturating_sub(self.last_refresh);
+        // Not after a refresh asked since the frame (a new connection, a "Refresh" of the window).
+        let with_frame = std::mem::take(&mut self.refresh_with_frame)
+            && since_refresh >= REFRESH.saturating_sub(REFRESH_WITH_FRAME);
+        let overdue = since_refresh >= REFRESH.saturating_add(REFRESH_ALONE_AFTER);
+        if !held && (probe || with_frame || overdue) {
             match self.refresh(now, out) {
                 Ok(()) => self.recovered(out),
                 Err(e) => {
@@ -420,10 +439,16 @@ impl<S: DataSource> Session<S> {
                 }
             }
         }
-        let mut timeout = wait;
+        // After a refresh asked with a frame the round does not wait for a push: its snapshots are handed over at
+        // once, while the window still waits to draw that frame.
+        let mut timeout = if with_frame { Duration::ZERO } else { wait };
+        let mut frames = false;
         for _ in 0..MAX_PUSHES_PER_PUMP {
             match self.source.next_push(timeout) {
-                Ok(Some((_, Push::Frame(frame)))) => out.push(Event::Frame(frame)),
+                Ok(Some((_, Push::Frame(frame)))) => {
+                    frames = true;
+                    out.push(Event::Frame(frame));
+                }
                 Ok(Some((_, Push::Lagged { dropped }))) => out.push(Event::Lagged { dropped }),
                 Ok(None) => break,
                 Err(e) => {
@@ -433,6 +458,10 @@ impl<S: DataSource> Session<S> {
             }
             timeout = Duration::ZERO;
         }
+        self.refresh_with_frame = frames
+            && self.connected
+            && self.busy_since.is_none()
+            && now.saturating_sub(self.last_refresh) >= REFRESH.saturating_sub(REFRESH_WITH_FRAME);
         Duration::ZERO
     }
 
@@ -2201,6 +2230,149 @@ mod tests {
         assert_eq!(
             (kept > 0, dropped > 0, kept as u64 + dropped),
             (true, true, total as u64)
+        );
+    }
+
+    /// The committed trace, pushing after its own frames the live frames a test queues.
+    struct Paced {
+        inner: TraceSource,
+        queued: VecDeque<perfy_model::frame::GroupFrame>,
+    }
+
+    impl DataSource for Paced {
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+        fn connect(&mut self) -> Result<perfy_wire::ui::HelloAck, SourceError> {
+            self.inner.connect()
+        }
+        fn disconnect(&mut self) {
+            self.inner.disconnect();
+        }
+        fn status(&mut self) -> Result<perfy_wire::ui::StatusReply, SourceError> {
+            self.inner.status()
+        }
+        fn diagnostics(&mut self) -> Result<perfy_wire::ui::DiagnosticsReply, SourceError> {
+            self.inner.diagnostics()
+        }
+        fn catalog(&mut self, epoch: u64) -> Result<CatalogReply, SourceError> {
+            self.inner.catalog(epoch)
+        }
+        fn inventory(&mut self) -> Result<Option<perfy_wire::ui::InventorySnapshot>, SourceError> {
+            self.inner.inventory()
+        }
+        fn query_series(
+            &mut self,
+            q: &perfy_wire::ui::SeriesQuery,
+        ) -> Result<perfy_wire::ui::SeriesData, SourceError> {
+            self.inner.query_series(q)
+        }
+        fn subscribe(&mut self, s: SeriesSelection) -> Result<u64, SourceError> {
+            self.inner.subscribe(s)
+        }
+        fn next_push(&mut self, t: Duration) -> Result<Option<(u64, Push)>, SourceError> {
+            match self.inner.next_push(t)? {
+                Some(push) => Ok(Some(push)),
+                None => Ok(self.queued.pop_front().map(|f| (0, Push::Frame(f)))),
+            }
+        }
+        fn top_processes(
+            &mut self,
+        ) -> Result<Option<crate::ui::source::TopProcesses>, SourceError> {
+            self.inner.top_processes()
+        }
+        fn advice(
+            &mut self,
+            at: Option<Timestamp>,
+        ) -> Result<perfy_wire::advice::AdviceReply, SourceError> {
+            self.inner.advice(at)
+        }
+        fn compare(
+            &mut self,
+            r: &perfy_wire::advice::CompareRequest,
+        ) -> Result<perfy_wire::advice::CompareReply, SourceError> {
+            self.inner.compare(r)
+        }
+        fn explain(
+            &mut self,
+            at: Timestamp,
+        ) -> Result<perfy_wire::timeline::ExplainReply, SourceError> {
+            self.inner.explain(at)
+        }
+    }
+
+    /// A connected session over [`Paced`], its first round (the connection's refresh and the trace's frames) done.
+    fn paced() -> Session<Paced> {
+        let mut session = Session::new(Paced {
+            inner: TraceSource::from_bytes(E2E).expect("reads"),
+            queued: VecDeque::new(),
+        });
+        session.pump(Duration::ZERO, Duration::ZERO, &mut Vec::new());
+        assert!(session.is_connected());
+        session
+    }
+
+    /// One round at `at` after `live` frames arrived: (live frames handed over, status snapshots handed over).
+    fn round(session: &mut Session<Paced>, at: Duration, live: usize) -> (usize, usize) {
+        for _ in 0..live {
+            let Event::Frame(frame) = frame(1) else {
+                unreachable!("a frame")
+            };
+            session.source.queued.push_back(frame);
+        }
+        let mut out = Vec::new();
+        session.pump(at, Duration::ZERO, &mut out);
+        let statuses = out.iter().filter(|e| matches!(e, Event::Status(_))).count();
+        (frames(&out), statuses)
+    }
+
+    /// P-F05: the refresh is asked in the round after the live frame nearest to its time, so that the window draws
+    /// the frame and the snapshots in one pass; the round of the frame hands the frame over first.
+    #[test]
+    fn a_due_refresh_is_asked_right_after_a_live_frame() {
+        let mut session = paced();
+        let second = Duration::from_secs(1);
+        // A frame a second, the fifth one 10 ms early: none of the first four brings a refresh.
+        for k in 1..5 {
+            assert_eq!(round(&mut session, second * k, 1), (1, 0), "second {k}");
+            assert_eq!(
+                round(&mut session, second * k, 0),
+                (0, 0),
+                "after second {k}"
+            );
+        }
+        let fifth = REFRESH - Duration::from_millis(10);
+        assert_eq!(round(&mut session, fifth, 1), (1, 0), "the frame first");
+        assert_eq!(round(&mut session, fifth, 0), (0, 1), "then the refresh");
+        assert_eq!(round(&mut session, fifth, 0), (0, 0), "once");
+        // The next one is five frames later.
+        for k in 1..5 {
+            assert_eq!(round(&mut session, fifth + second * k, 1), (1, 0));
+            assert_eq!(round(&mut session, fifth + second * k, 0), (0, 0));
+        }
+        assert_eq!(round(&mut session, fifth + second * 5, 1), (1, 0));
+        assert_eq!(round(&mut session, fifth + second * 5, 0), (0, 1));
+    }
+
+    /// Without a live frame the refresh is asked alone, a second after its time: the status of a source that sends
+    /// nothing is still read.
+    #[test]
+    fn a_refresh_without_a_live_frame_is_asked_a_second_late() {
+        let mut session = paced();
+        let late = REFRESH + REFRESH_ALONE_AFTER;
+        assert_eq!(
+            round(&mut session, late - Duration::from_millis(1), 0),
+            (0, 0)
+        );
+        assert_eq!(round(&mut session, late, 0), (0, 1));
+        // A frame that arrives after that refresh does not bring another one.
+        assert_eq!(
+            round(&mut session, late + Duration::from_millis(100), 1),
+            (1, 0)
+        );
+        assert_eq!(
+            round(&mut session, late + Duration::from_millis(100), 0),
+            (0, 0)
         );
     }
 }

@@ -16,10 +16,10 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use perfy::ui::app::{App, AppConfig};
 use perfy::ui::format::NumberStyle;
 use perfy::ui::prefs::{Prefs, PrefsStore};
-use perfy::ui::source::DataSource;
 use perfy::ui::source::pipe::{Endpoint, PipeSource};
-use perfy::ui::source::session::{InlineFeed, Wake};
+use perfy::ui::source::session::{Feed, InlineFeed, Wake};
 use perfy::ui::source::trace::TraceSource;
+use perfy::ui::source::{Command, DataSource, Event};
 use perfy_ipc::client::{ExpectedOwner, ServerCheck, ServerPid};
 use perfy_model::frame::{GroupFrame, Sample, SampleFlags};
 use perfy_model::identity::{EntityKey, SeriesId};
@@ -2806,4 +2806,179 @@ fn about_is_under_settings_and_sensors_and_coverage_is_gone() {
             assert!(h.query_by_label("Sensors & coverage").is_none(), "{width}");
         }
     }
+}
+
+/// A feed that hands over the committed trace at its first poll and after that the events a test queues, as the
+/// data thread hands over the batches of the service.
+struct QueuedFeed {
+    trace: InlineFeed<TraceSource>,
+    queued: Arc<std::sync::Mutex<Vec<Event>>>,
+}
+
+impl Feed for QueuedFeed {
+    fn send(&mut self, command: Command) {
+        self.trace.send(command);
+    }
+
+    fn poll(&mut self) -> Vec<Event> {
+        let mut events = self.trace.poll();
+        events.append(&mut self.queued.lock().expect("lock"));
+        events
+    }
+}
+
+/// The times, in seconds, at which a window on Now is drawn over `seconds` when one batch of live data arrives at
+/// each time of `batches` (ascending). The window is drawn as eframe draws it: when the earliest repaint asked
+/// since its last pass is due, by the data thread ([`perfy::ui::wake_window`]) or by the pass before.
+fn pass_times(batches: &[f64], seconds: f64) -> Vec<f64> {
+    let last = trace().frames.last().expect("frames").clone();
+    let queued = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let clock = Arc::new(ManualClock::new(last.tick));
+    let mut app = App::new(AppConfig {
+        feed: Box::new(QueuedFeed {
+            trace: InlineFeed::new(trace_source()),
+            queued: Arc::clone(&queued),
+        }),
+        clock: clock.clone(),
+        zone: zone(),
+        prefs_store: None,
+        prefs: Prefs {
+            theme: DARK.theme,
+            number_style: DARK.numbers,
+        },
+        local: Box::new(perfy::ui::local::FixedLocal::default()),
+        endpoint: None,
+        reconnector: None,
+    });
+    let ctx = egui::Context::default();
+    let delays = repaint_delays(&ctx);
+    // The earliest repaint asked since the last call, in seconds from now.
+    let asked = || {
+        let mut delays = delays.lock().expect("lock");
+        let earliest = delays.iter().min().map(std::time::Duration::as_secs_f64);
+        delays.clear();
+        earliest
+    };
+    let mut pass = |at: f64| {
+        let input = egui::RawInput {
+            time: Some(at),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.ui(ui));
+        output.textures_delta.clear();
+    };
+    // The first passes follow each other (fonts, look, layout), until one asks for the next after a delay.
+    let mut next_pass = None;
+    for _ in 0..16 {
+        pass(0.0);
+        next_pass = asked().filter(|delay| *delay > 0.0);
+        if next_pass.is_some() {
+            break;
+        }
+    }
+    assert!(next_pass.is_some(), "the window comes to rest");
+    let mut now = 0.0;
+    let mut passes = Vec::new();
+    let mut batches = batches.iter().copied().peekable();
+    let mut ticks = 0_i64;
+    loop {
+        let batch = batches.peek().copied();
+        let (at, is_batch) = match (batch, next_pass) {
+            (Some(b), Some(p)) if b <= p => (b, true),
+            (Some(b), None) => (b, true),
+            (_, Some(p)) => (p, false),
+            (None, None) => break,
+        };
+        if at > seconds {
+            break;
+        }
+        clock.advance_micros(((at - now) * 1e6).round() as i64);
+        now = at;
+        if is_batch {
+            batches.next();
+            ticks += 1;
+            let mut frame = last.clone();
+            frame.tick = last
+                .tick
+                .checked_add_micros(ticks * 1_000_000)
+                .expect("tick");
+            queued.lock().expect("lock").push(Event::Frame(frame));
+            perfy::ui::wake_window(&ctx, Wake::Soon);
+            if let Some(delay) = asked() {
+                next_pass = Some(next_pass.map_or(now + delay, |p: f64| p.min(now + delay)));
+            }
+        } else {
+            pass(now);
+            passes.push(now);
+            next_pass = asked().map(|delay| now + delay);
+        }
+    }
+    passes
+}
+
+/// P-F05: while a batch of live data arrives every second, the window is drawn once per batch, within
+/// `LIVE_REPAINT_DELAY` of it. With the 1 s timer asked again by every pass, the timer's pass and the batch's pass
+/// came some milliseconds apart and the window was drawn up to twice per second of data.
+#[test]
+fn live_data_every_second_is_drawn_once_a_second() {
+    let batches: Vec<f64> = (0..10).map(|k| 0.5 + f64::from(k)).collect();
+    let passes = pass_times(&batches, 10.0);
+    assert_eq!(passes.len(), batches.len(), "{passes:?}");
+    for (pass, batch) in passes.iter().zip(&batches) {
+        let wait = pass - batch;
+        assert!(
+            wait > 0.0 && wait <= perfy::ui::LIVE_REPAINT_DELAY.as_secs_f64(),
+            "{passes:?}"
+        );
+    }
+}
+
+/// The moments of `passes`: a pass that changes a text with the clock (the workload label turns stale 3 s after
+/// its last sample) is followed at once by the passes that lay the changed text out, at the same moment.
+fn moments(mut passes: Vec<f64>) -> Vec<f64> {
+    passes.dedup();
+    passes
+}
+
+/// UIR-07: without live data the window is still drawn once a second, so that ages, staleness and the reconnect
+/// countdown move with the clock.
+#[test]
+fn without_live_data_the_window_is_drawn_once_a_second() {
+    let passes = moments(pass_times(&[], 10.0));
+    assert_eq!(passes.len(), 10, "{passes:?}");
+    let period = perfy::ui::app::REPAINT_PERIOD.as_secs_f64();
+    let mut before = 0.0;
+    for pass in &passes {
+        assert!(
+            pass - before <= period && pass - before > 0.9 * period,
+            "{passes:?}"
+        );
+        before = *pass;
+    }
+}
+
+/// A batch that comes 0.2 s later or earlier than a second after the one before is still drawn by one pass; when
+/// the batches stop, the timer draws the window `LIVE_GRACE` later than a second after the last batch's pass, then
+/// every second.
+#[test]
+fn a_late_batch_is_drawn_once_and_a_missing_one_by_the_timer() {
+    // Gaps of 1.2 s and 0.8 s in turn, then no batch.
+    let batches = [0.5, 1.7, 2.5, 3.7, 4.5];
+    let passes = pass_times(&batches, 8.0);
+    let (with_data, after): (Vec<f64>, Vec<f64>) = passes.iter().partition(|p| **p < 5.0);
+    let after = moments(after);
+    assert_eq!(with_data.len(), batches.len(), "{passes:?}");
+    let last = with_data.last().copied().expect("a pass");
+    let period = perfy::ui::app::REPAINT_PERIOD.as_secs_f64();
+    let grace = perfy::ui::app::LIVE_GRACE.as_secs_f64();
+    let first_gap = after.first().copied().expect("a timer pass") - last;
+    assert!(
+        first_gap > period && first_gap <= period + grace,
+        "{passes:?}"
+    );
+    assert!(
+        after.windows(2).all(|w| w[1] - w[0] <= period),
+        "{passes:?}"
+    );
+    assert_eq!(after.len(), 3, "{passes:?}");
 }

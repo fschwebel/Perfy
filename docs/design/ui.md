@@ -42,6 +42,12 @@ Explain, Sessions & events, Now limiter line), M7b (Advice page, Compare statist
   (`LIVE_REPAINT_DELAY`) for live data alone, so that the frames and snapshots of one second are drawn in one pass
   (a repaint asked without a delay is two passes in egui 0.36). The UI thread takes them at every repaint request,
   with or without a pass (eframe's `App::logic`), so a minimized window keeps its model current and queues nothing.
+  Each pass asks for the next one after 1 s (`REPAINT_PERIOD`), so that ages, staleness and the reconnect countdown
+  move with the clock; a pass that drew live data asks for it after 1.25 s (`LIVE_GRACE`), so that the next second's
+  batch is drawn by its own pass and the timer's pass comes only when a batch does not. The 5 s refresh of the
+  status, diagnostics, inventory and process rows is asked in the round after the live frame nearest to its time
+  (`session::REFRESH_WITH_FRAME`; alone when no frame came for 1 s past it), so that its snapshots are drawn with
+  that frame: a visible window draws one pass per second of data.
   The channel holds a bounded amount of live data (`session::MAX_QUEUED_SAMPLES`): beyond it the live frames and the
   5 s snapshots are dropped and the frames counted as "live frames dropped" (BC-2944).
 
