@@ -35,7 +35,12 @@ Values measured on this machine during planning are marked "measured"; anything 
   owned `read_array` and `read_raw_array` remain for one-off reads. Every item and name pointer is checked against
   the length PDH reports written; a malformed array is an error and no item. Measured (`slow_bench_array_reads`,
   release, development PC, 2026-11-17), median per read before and after: `GPU Engine` (454 instances) 0.30 and
-  0.11 ms, `GPU Process Memory` (41) 16.5 and 4.1 µs, `Processor Information` (34) 5.0 and 1.4 µs.
+  0.11 ms, `GPU Process Memory` (41) 16.5 and 4.1 µs, `Processor Information` (34) 5.0 and 1.4 µs. The CPU, disk
+  and GPU providers and the shared `GPU Engine` collection (`gpu_engine::Engines` is an `Arc<pdh::Samples>`) read
+  into kept arrays; the memory and thermal-zone providers (one to three instances) keep the owned read. Per
+  `sample()` (`slow_bench_pdh_providers_per_sample`, release, medians of three runs before and after): GPU 1.27-1.32
+  and 0.73-0.92 ms, `process_gpu` 0.91-1.11 and 0.73-0.83 ms; the CPU provider's saving (about 0.04 ms by the
+  read figures) is inside its run-to-run spread (0.4 to 2.2 ms on a loaded PC).
 - Units are SI regardless of `LOCALE_IMEASURE`. Storage resolutions per quantity: [storage.md](storage.md) §9. Metric
   names, units, kinds and resolutions per series: [metrics.md](metrics.md).
 - Budget (V5): mean ≤ 15 ms CPU per second (1.5 % of one core, DEC-81), p95 ≤ 20 ms/s, < 100 MB private bytes per process. Self-cost

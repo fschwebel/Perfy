@@ -258,7 +258,7 @@ pub enum AdapterUtil {
 /// Sums engine items over processes per (LUID, engine ordinal) on physical adapter 0, skipping items with a
 /// non-valid status (BC-03) and unparsable names, and reduces them per adapter. Adapters without any item are
 /// absent: no process uses them, so they are idle.
-pub fn aggregate_engines(items: &[pdh::Sample]) -> HashMap<u64, AdapterUtil> {
+pub fn aggregate_engines(items: &pdh::Samples) -> HashMap<u64, AdapterUtil> {
     struct Engine {
         class: EngineClass,
         sum: f64,
@@ -266,7 +266,7 @@ pub fn aggregate_engines(items: &[pdh::Sample]) -> HashMap<u64, AdapterUtil> {
     let mut engines: HashMap<(u64, u32), Engine> = HashMap::new();
     let mut seen: HashMap<u64, bool> = HashMap::new();
     for item in items {
-        let Some(inst) = parse_engine_instance(&item.instance) else {
+        let Some(inst) = parse_engine_instance(item.instance) else {
             continue;
         };
         if inst.phys != 0 {
@@ -352,8 +352,8 @@ impl ProcessMemory {
 /// grammar, PID 0 or another physical adapter are skipped; a process with no memory is left out. At most
 /// [`MAX_PROCESS_MEMORY_ITEMS`] pairs are considered.
 pub fn top_process_memory(
-    local: &[pdh::Sample],
-    non_local: &[pdh::Sample],
+    local: &pdh::Samples,
+    non_local: &pdh::Samples,
     keep: usize,
 ) -> HashMap<u64, Vec<ProcessMemory>> {
     let mut pairs: HashMap<(u64, u32), ProcessMemory> = HashMap::new();
@@ -364,7 +364,7 @@ pub fn top_process_memory(
             {
                 continue;
             }
-            let Some((pid, luid, 0)) = parse_process_memory_instance(&item.instance) else {
+            let Some((pid, luid, 0)) = parse_process_memory_instance(item.instance) else {
                 continue;
             };
             if pid == 0
@@ -398,11 +398,11 @@ pub fn top_process_memory(
 }
 
 /// Bytes per adapter LUID (physical adapter 0) from a `GPU Adapter Memory` array; invalid items are skipped.
-pub fn adapter_bytes(items: &[pdh::Sample]) -> HashMap<u64, f64> {
+pub fn adapter_bytes(items: &pdh::Samples) -> HashMap<u64, f64> {
     items
         .iter()
         .filter(|s| s.is_valid() && s.value.is_finite() && s.value >= 0.0)
-        .filter_map(|s| match parse_adapter_instance(&s.instance) {
+        .filter_map(|s| match parse_adapter_instance(s.instance) {
             Some((luid, 0)) => Some((luid, s.value)),
             _ => None,
         })
@@ -841,6 +841,9 @@ pub struct GpuPdh {
     /// `GPU Process Memory` local and non-local usage (`None`: PDH refused the counters; the per-process series
     /// are then source errors).
     process_memory: Option<(pdh::CounterId, pdh::CounterId)>,
+    /// The arrays read each tick, kept so that a read allocates nothing per instance (P-F16): adapter memory,
+    /// then process memory local and non-local.
+    arrays: [pdh::Samples; 3],
     /// False until the first collection after construction or resume: rate counters need two (BC-02).
     primed: bool,
     since_inventory: u32,
@@ -896,6 +899,7 @@ impl GpuPdh {
             dedicated,
             shared,
             process_memory,
+            arrays: Default::default(),
             primed: false,
             since_inventory: 0,
             changed: false,
@@ -991,10 +995,11 @@ impl GpuPdh {
         self.ignored.contains(&luid) || self.gpus.iter().any(|g| g.luid == Some(luid))
     }
 
-    fn write_memory(&self, out: &mut FrameWriter, k: usize, counter: pdh::CounterId) {
-        match self.query.read_array(counter) {
-            Ok(items) => {
-                let bytes = adapter_bytes(&items);
+    fn write_memory(&mut self, out: &mut FrameWriter, k: usize, counter: pdh::CounterId) {
+        let [items, ..] = &mut self.arrays;
+        match self.query.read_array_into(counter, items) {
+            Ok(()) => {
+                let bytes = adapter_bytes(items);
                 for g in &self.gpus {
                     match g.luid.and_then(|l| bytes.get(&l)) {
                         Some(&v) => put(out, g.at(k), v, SampleFlags::NONE),
@@ -1011,22 +1016,21 @@ impl GpuPdh {
     }
 
     /// The first and second process by GPU memory on each GPU; a rank without a process has no value.
-    fn write_processes(&self, out: &mut FrameWriter) {
-        let read = self.process_memory.and_then(|(d, s)| {
-            Some((
-                self.query.read_array(d).ok()?,
-                self.query.read_array(s).ok()?,
-            ))
+    fn write_processes(&mut self, out: &mut FrameWriter) {
+        let [_, local, non_local] = &mut self.arrays;
+        let read = self.process_memory.is_some_and(|(d, s)| {
+            self.query.read_array_into(d, local).is_ok()
+                && self.query.read_array_into(s, non_local).is_ok()
         });
-        let Some((local, non_local)) = read else {
+        if !read {
             for g in &self.gpus {
                 for k in PROCESS0..PER_GPU {
                     invalid(out, g.at(k), SampleFlags::SOURCE_ERROR);
                 }
             }
             return;
-        };
-        let top = top_process_memory(&local, &non_local, PROCESSES_KEPT);
+        }
+        let top = top_process_memory(local, non_local, PROCESSES_KEPT);
         for g in &self.gpus {
             let Some(luid) = g.luid else {
                 for k in PROCESS0..PER_GPU {
@@ -1693,6 +1697,10 @@ mod tests {
 
     const VALID: u32 = 0; // PDH_CSTATUS_VALID_DATA
 
+    fn samples(items: &[pdh::Sample]) -> pdh::Samples {
+        items.iter().cloned().collect()
+    }
+
     fn item(instance: &str, value: f64, status: u32) -> pdh::Sample {
         pdh::Sample {
             instance: instance.to_owned(),
@@ -1859,8 +1867,10 @@ mod tests {
                 None => refused += 1,
             }
             let items = [item(&name, g.unit_f64() * 2e10 - 1e9, VALID)];
-            let top = std::panic::catch_unwind(|| top_process_memory(&items, &items, 2))
-                .map_err(|_| format!("top_process_memory panicked on {name:?}"))?;
+            let top = std::panic::catch_unwind(|| {
+                top_process_memory(&samples(&items), &samples(&items), 2)
+            })
+            .map_err(|_| format!("top_process_memory panicked on {name:?}"))?;
             match top
                 .values()
                 .find(|list| list.len() > 2 || list.iter().any(|p| p.pid == 0 || p.total() <= 0.0))
@@ -1930,7 +1940,7 @@ mod tests {
             item(&engine(12, 1, 9, "Video Decode 1"), 12.0, VALID),
             item(&engine(12, 1, 10, "Timer 0"), 1.0, VALID),
         ];
-        let agg = aggregate_engines(&items);
+        let agg = aggregate_engines(&samples(&items));
         let AdapterUtil::Value { busiest, classes } = agg[&1] else {
             panic!("expected a value");
         };
@@ -1951,7 +1961,7 @@ mod tests {
             item(&engine(10, 3, 0, "3D"), f64::NAN, VALID),
             item("_Total", 100.0, VALID),
         ];
-        let agg = aggregate_engines(&items);
+        let agg = aggregate_engines(&samples(&items));
         let AdapterUtil::Value { busiest, .. } = agg[&1] else {
             panic!("expected a value");
         };
@@ -1971,7 +1981,7 @@ mod tests {
             40.0,
             VALID,
         )];
-        assert!(aggregate_engines(&items).is_empty());
+        assert!(aggregate_engines(&samples(&items)).is_empty());
     }
 
     #[test]
@@ -1994,7 +2004,7 @@ mod tests {
             item("luid_0x00000000_0x00000003_phys_0", 5.0, 0xC000_0BBA),
             item("luid_0x00000000_0x00000004_phys_0_part_0", 5.0, VALID),
         ];
-        let b = adapter_bytes(&items);
+        let b = adapter_bytes(&samples(&items));
         assert_eq!(b.len(), 1);
         assert_eq!(b[&1], 2.0e9);
     }
@@ -2112,7 +2122,7 @@ mod tests {
             item(&process_memory(41, 1), f64::NAN, VALID),
             item(&process_memory(41, 1), -1.0, VALID),
         ];
-        let top = top_process_memory(&dedicated, &shared, 2);
+        let top = top_process_memory(&samples(&dedicated), &samples(&shared), 2);
         let pm = |pid, local, non_local| ProcessMemory {
             pid,
             local,
@@ -2136,7 +2146,7 @@ mod tests {
             item(&process_memory(8, 1), 1e9, VALID),
             item(&long, 5e9, VALID),
         ];
-        let top = top_process_memory(&dedicated, &[], 2);
+        let top = top_process_memory(&samples(&dedicated), &pdh::Samples::new(), 2);
         let pids: Vec<u32> = top[&1].iter().map(|p| p.pid).collect();
         assert_eq!(pids, [8, 9]);
     }

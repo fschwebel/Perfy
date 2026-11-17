@@ -186,6 +186,62 @@ pub(crate) fn sum_all(values: impl IntoIterator<Item = Option<f64>>) -> Option<f
 mod tests {
     use super::*;
 
+    /// Item 259 (P-F16): the wall time of one `sample()` of each provider that reads PDH arrays, median and 90th
+    /// percentile of 30 samples 200 ms apart after a first one. Prints a table; slow tier. Run with
+    /// `--cargo-profile release`.
+    #[test]
+    fn slow_bench_pdh_providers_per_sample() {
+        use crate::provider::{Provider, TickCtx};
+        fn time_ms(mut sample: impl FnMut()) -> (f64, f64) {
+            sample();
+            let mut t: Vec<f64> = (0..30)
+                .map(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    let start = std::time::Instant::now();
+                    sample();
+                    start.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            t.sort_by(f64::total_cmp);
+            (t[15], t[27])
+        }
+        let ctx = TickCtx {
+            tick: perfy_model::time::Timestamp::from_secs(1),
+            qpc: perfy_model::time::QpcInstant(0),
+            qpc_frequency: perfy_win::clock::qpc_frequency(),
+        };
+        let mut out = FrameWriter::new();
+        let providers: [(&str, Option<Box<dyn Provider>>); 4] = [
+            (
+                "cpu",
+                cpu::CpuProvider::new().ok().map(|p| Box::new(p) as _),
+            ),
+            (
+                "memory",
+                memory::MemoryProvider::new().ok().map(|p| Box::new(p) as _),
+            ),
+            ("disk", disk::DiskPdh::new().ok().map(|p| Box::new(p) as _)),
+            ("gpu", gpu::GpuPdh::new().ok().map(|p| Box::new(p) as _)),
+        ];
+        for (name, p) in providers {
+            let Some(mut p) = p else {
+                println!("{name:<12} not started");
+                continue;
+            };
+            let (median, p90) = time_ms(|| {
+                out.clear();
+                let _ = p.sample(&ctx, &mut out);
+            });
+            println!("{name:<12} {median:>7.3} ms median, {p90:>7.3} ms p90 per sample");
+        }
+        if let Some(mut p) = process_gpu::ProcessGpu::new() {
+            let (median, p90) = time_ms(|| {
+                std::hint::black_box(p.sample());
+            });
+            println!("process_gpu  {median:>7.3} ms median, {p90:>7.3} ms p90 per sample");
+        }
+    }
+
     #[test]
     fn unset_slots_are_written_as_invalid_with_the_fallback() {
         let mut s = Slots::new(4);

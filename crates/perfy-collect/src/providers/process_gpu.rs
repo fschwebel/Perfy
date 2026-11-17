@@ -67,13 +67,13 @@ pub trait AdapterFilter {
 
 /// Aggregates one `GPU Engine` array per PID: per class, the busiest engine of the class over hardware
 /// adapters (physical adapter 0). Returns the map, the LUIDs not known to `filter`, and what was skipped.
-pub fn aggregate(items: &[pdh::Sample], filter: &dyn AdapterFilter) -> (ByPid, Vec<u64>, Skipped) {
+pub fn aggregate(items: &pdh::Samples, filter: &dyn AdapterFilter) -> (ByPid, Vec<u64>, Skipped) {
     let mut out: ByPid = HashMap::new();
     let mut unknown: Vec<u64> = Vec::new();
     let mut skipped = Skipped::default();
     for item in items {
         let parsed = (item.instance.len() <= MAX_ENGINE_NAME_BYTES)
-            .then(|| gpu::parse_engine_name(&item.instance))
+            .then(|| gpu::parse_engine_name(item.instance))
             .flatten();
         let Some(inst) = parsed else {
             skipped.names = skipped.names.saturating_add(1);
@@ -306,6 +306,10 @@ mod tests {
         }
     }
 
+    fn samples(items: &[pdh::Sample]) -> pdh::Samples {
+        items.iter().cloned().collect()
+    }
+
     fn item(pid: u32, luid: u32, eng: u32, engtype: &str, value: f64) -> pdh::Sample {
         pdh::Sample {
             instance: format!(
@@ -334,7 +338,7 @@ mod tests {
             item(100, DGPU, 9, "Video Codec 0", 7.0),
             item(100, DGPU, 2, "Copy", 90.0),
         ];
-        let (m, unknown, skipped) = aggregate(&items, &Fixed);
+        let (m, unknown, skipped) = aggregate(&samples(&items), &Fixed);
         assert_eq!(m.get(&100), Some(&use_(0.55, 0.10, 0.07)));
         assert!(unknown.is_empty());
         assert_eq!(skipped, Skipped::default());
@@ -347,7 +351,7 @@ mod tests {
             item(7, IGPU, 0, "3D", 20.0),
             item(7, VIRTUAL, 0, "3D", 30.0),
         ];
-        let (m, unknown, _) = aggregate(&items, &Fixed);
+        let (m, unknown, _) = aggregate(&samples(&items), &Fixed);
         assert_eq!(m.get(&7), Some(&use_(0.30, 0.0, 0.0)));
         assert!(
             unknown.is_empty(),
@@ -361,7 +365,7 @@ mod tests {
             item(7, 0x1234, 0, "3D", 80.0),
             item(8, 0x1234, 1, "3D", 80.0),
         ];
-        let (m, unknown, _) = aggregate(&items, &Fixed);
+        let (m, unknown, _) = aggregate(&samples(&items), &Fixed);
         assert!(m.is_empty());
         assert_eq!(unknown, [0x1234]);
     }
@@ -462,7 +466,7 @@ mod tests {
             item(9, NPU, 0, "Compute 0", 80.0),
             item(9, DGPU, 4, "Compute 0", 10.0),
         ];
-        let (m, unknown, _) = aggregate(&items, &adapters);
+        let (m, unknown, _) = aggregate(&samples(&items), &adapters);
         assert_eq!(m.get(&9), Some(&use_(0.0, 0.10, 0.0)));
         assert!(unknown.is_empty(), "{unknown:?}");
     }
@@ -477,7 +481,7 @@ mod tests {
             item(6, DGPU, 4, "Compute 0", f64::NAN),
             item(6, DGPU, 9, "Video Codec 0", -3.0),
         ];
-        let (m, _, _) = aggregate(&items, &Fixed);
+        let (m, _, _) = aggregate(&samples(&items), &Fixed);
         assert_eq!(m.get(&5), Some(&None), "instances without a valid value");
         assert_eq!(m.get(&6), Some(&use_(1.0, 0.0, 0.0)));
     }
@@ -501,7 +505,7 @@ mod tests {
             long,
             item(1, DGPU, 0, "3D", 50.0),
         ];
-        let (m, _, skipped) = aggregate(&items, &Fixed);
+        let (m, _, skipped) = aggregate(&samples(&items), &Fixed);
         assert_eq!(m.len(), 1);
         assert_eq!(skipped.names, 3);
     }
@@ -511,14 +515,14 @@ mod tests {
         let items: Vec<pdh::Sample> = (0..MAX_PROCESSES as u32 + 3)
             .map(|pid| item(pid, DGPU, 0, "3D", 1.0))
             .collect();
-        let (m, _, skipped) = aggregate(&items, &Fixed);
+        let (m, _, skipped) = aggregate(&samples(&items), &Fixed);
         assert_eq!(m.len(), MAX_PROCESSES);
         assert_eq!(skipped.processes, 3);
     }
 
     #[test]
     fn a_pid_without_instances_used_no_gpu() {
-        let (m, _, _) = aggregate(&[item(100, DGPU, 0, "3D", 40.0)], &Fixed);
+        let (m, _, _) = aggregate(&samples(&[item(100, DGPU, 0, "3D", 40.0)]), &Fixed);
         assert_eq!(of_pid(Some(&m), 100), use_(0.40, 0.0, 0.0));
         assert_eq!(of_pid(Some(&m), 200), use_(0.0, 0.0, 0.0));
         assert_eq!(of_pid(Some(&m), u64::MAX), use_(0.0, 0.0, 0.0));
@@ -601,7 +605,7 @@ mod tests {
                 value: g.unit_f64() * 210.0 - 10.0,
                 status: VALID,
             }];
-            let (m, _, s) = std::panic::catch_unwind(|| aggregate(&items, &Fixed))
+            let (m, _, s) = std::panic::catch_unwind(|| aggregate(&samples(&items), &Fixed))
                 .map_err(|_| format!("panicked on {:?}", items[0].instance))?;
             skipped += s.names;
             kept += u64::from(!m.is_empty());

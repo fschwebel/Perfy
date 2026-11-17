@@ -343,19 +343,19 @@ pub fn derive(raw: &Raw, primed: bool, rule: BusyRule) -> [Out; PER_DISK] {
 }
 
 /// Valid values per disk number of one counter array (BC-03: non-valid items are skipped).
-pub fn values_by_number(items: &[pdh::Sample]) -> HashMap<u32, f64> {
+pub fn values_by_number(items: &pdh::Samples) -> HashMap<u32, f64> {
     items
         .iter()
         .filter(|s| s.is_valid())
-        .filter_map(|s| Some((disk_number(&s.instance)?, s.value)))
+        .filter_map(|s| Some((disk_number(s.instance)?, s.value)))
         .collect()
 }
 
 /// Disk numbers present in an instance list, sorted and deduplicated.
-pub fn numbers(items: &[pdh::Sample]) -> Vec<u32> {
+pub fn numbers(items: &pdh::Samples) -> Vec<u32> {
     let mut n: Vec<u32> = items
         .iter()
-        .filter_map(|s| disk_number(&s.instance))
+        .filter_map(|s| disk_number(s.instance))
         .collect();
     n.sort_unstable();
     n.dedup();
@@ -391,6 +391,8 @@ pub struct DiskPdh {
     disks: Vec<Slot>,
     query: pdh::Query,
     counters: Vec<pdh::CounterId>,
+    /// One array per counter, kept so that a read allocates nothing per instance (P-F16).
+    arrays: Vec<pdh::Samples>,
     /// Instance numbers at the last mapping.
     numbers: Vec<u32>,
     primed: bool,
@@ -434,7 +436,11 @@ impl DiskPdh {
                 what: "no counter",
             })
         })?;
-        let numbers = numbers(&query.read_array(queue).map_err(pdh_error)?);
+        let mut first = pdh::Samples::new();
+        query
+            .read_array_into(queue, &mut first)
+            .map_err(pdh_error)?;
+        let numbers = numbers(&first);
         let disks: Vec<Slot> = identify_all(&numbers)
             .into_iter()
             .map(|(n, id)| Slot::new(n, id))
@@ -448,6 +454,7 @@ impl DiskPdh {
         Ok(DiskPdh {
             disks,
             query,
+            arrays: counters.iter().map(|_| pdh::Samples::new()).collect(),
             counters,
             numbers,
             primed: false,
@@ -513,23 +520,25 @@ impl Provider for DiskPdh {
         self.query
             .collect()
             .map_err(|e| ProviderError::Transient(format!("PDH PhysicalDisk collection: {e}")))?;
-        let arrays: Vec<Option<Vec<pdh::Sample>>> = self
+        let mut arrays = std::mem::take(&mut self.arrays);
+        let ok: Vec<bool> = self
             .counters
             .iter()
-            .map(|&c| self.query.read_array(c).ok())
+            .zip(arrays.iter_mut())
+            .map(|(&c, a)| self.query.read_array_into(c, a).is_ok())
             .collect();
-        let present = arrays
-            .get(QUEUE)
-            .and_then(Option::as_ref)
-            .map(|items| numbers(items));
+        let read = |i: usize| -> Option<&pdh::Samples> {
+            ok.get(i).copied().unwrap_or(false).then(|| arrays.get(i))?
+        };
+        let present = read(QUEUE).map(numbers);
         let rebuild = match present {
             Some(present) if present != self.numbers => self.remap(present),
             _ => None,
         };
-        let maps: Vec<HashMap<u32, f64>> = arrays
-            .iter()
-            .map(|a| a.as_deref().map(values_by_number).unwrap_or_default())
+        let maps: Vec<HashMap<u32, f64>> = (0..ok.len())
+            .map(|i| read(i).map(values_by_number).unwrap_or_default())
             .collect();
+        self.arrays = arrays;
         for (i, d) in self.disks.iter().enumerate() {
             let base = i.saturating_mul(PER_DISK);
             let derived = match d.number {
@@ -807,6 +816,7 @@ mod tests {
             item("1 D:", 7.0, pdh::PDH_CSTATUS_INVALID_DATA),
             item("_Total", 12.0, 0),
         ];
+        let items: pdh::Samples = items.into_iter().collect();
         let m = values_by_number(&items);
         assert_eq!(m.len(), 1);
         assert_eq!(m[&0], 5.0);

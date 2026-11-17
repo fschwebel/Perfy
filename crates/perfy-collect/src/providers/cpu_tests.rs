@@ -260,6 +260,7 @@ fn per_lp_keeps_valid_items_of_known_processors_only() {
         item("0,7", f64::NAN),
         item("0,6", 60.0),
     ];
+    let samples: pdh::Samples = samples.into_iter().collect();
     let v = per_lp(&InstanceMap::by_group(&l), 8, &samples);
     assert_eq!(
         v,
@@ -355,12 +356,12 @@ fn raw_readings_keep_valid_items_of_known_processors_only() {
     let v = raw_per_lp(
         &InstanceMap::by_group(&l),
         l.lps.len(),
-        &[
+        &pdh::RawSamples::from(vec![
             raw("0,0", 0),
             raw("0,1", pdh::PDH_CSTATUS_INVALID_DATA),
             raw("_Total", 0),
             raw("0,99", 0),
-        ],
+        ]),
     );
     assert_eq!(v[0], Some((7, 9)));
     assert_eq!(v[1], None);

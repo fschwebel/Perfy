@@ -643,10 +643,10 @@ impl InstanceMap {
 
 /// The values of one counter array per logical processor (layout order); `None` for an absent instance or an
 /// item whose status is not valid.
-pub(crate) fn per_lp(map: &InstanceMap, n: usize, samples: &[pdh::Sample]) -> Vec<Option<f64>> {
+pub(crate) fn per_lp(map: &InstanceMap, n: usize, samples: &pdh::Samples) -> Vec<Option<f64>> {
     let mut out = vec![None; n];
     for s in samples {
-        if let Some(slot) = map.position(&s.instance).and_then(|i| out.get_mut(i)) {
+        if let Some(slot) = map.position(s.instance).and_then(|i| out.get_mut(i)) {
             *slot = (s.is_valid() && s.value.is_finite()).then_some(s.value);
         }
     }
@@ -660,12 +660,12 @@ pub(crate) type RawTime = (i64, i64);
 pub(crate) fn raw_per_lp(
     map: &InstanceMap,
     n: usize,
-    samples: &[pdh::RawSample],
+    samples: &pdh::RawSamples,
 ) -> Vec<Option<RawTime>> {
     let mut out = vec![None; n];
     for s in samples {
-        if let Some(slot) = map.position(&s.instance).and_then(|i| out.get_mut(i)) {
-            *slot = s.is_valid().then_some((s.first, s.second));
+        if let Some(slot) = map.position(s.instance).and_then(|i| out.get_mut(i)) {
+            *slot = s.is_valid().then_some((s.value.first, s.value.second));
         }
     }
     out
@@ -1017,6 +1017,24 @@ pub struct CpuProvider {
     primed: bool,
     /// Raw `% Processor Time` of the previous collection, per logical processor.
     previous: Vec<Option<RawTime>>,
+    /// The arrays read each tick, kept so that a read allocates nothing per instance (P-F16).
+    raw: pdh::RawSamples,
+    items: pdh::Samples,
+}
+
+/// The values per logical processor of counter `id` (layout order), read into `items`; every value `None` when the
+/// counter is absent or its read fails.
+fn read_per_lp(
+    query: &pdh::Query,
+    id: Option<pdh::CounterId>,
+    items: &mut pdh::Samples,
+    map: &InstanceMap,
+    n: usize,
+) -> Vec<Option<f64>> {
+    match id.map(|id| query.read_array_into(id, items)) {
+        Some(Ok(())) => per_lp(map, n, items),
+        _ => vec![None; n],
+    }
 }
 
 impl CpuProvider {
@@ -1053,25 +1071,29 @@ impl CpuProvider {
             index,
             primed: false,
             previous,
+            raw: pdh::RawSamples::new(),
+            items: pdh::Samples::new(),
         };
         // PG-07: the scheme of the baseline's instance names; without them, at the first collection that has them.
-        if let Some(Ok(samples)) = p.counters.get(C_TIME).map(|c| p.query.read_raw_array(*c)) {
+        let mut samples = pdh::RawSamples::new();
+        let read = p
+            .counters
+            .get(C_TIME)
+            .map(|c| p.query.read_raw_array_into(*c, &mut samples));
+        if let Some(Ok(())) = read {
             p.choose_instances(&samples);
         }
         Ok(p)
     }
 
     /// Chooses the instance scheme from the names of a `% Processor Time` array, once.
-    fn choose_instances(&mut self, samples: &[pdh::RawSample]) {
+    fn choose_instances(&mut self, samples: &pdh::RawSamples) {
         if samples.is_empty() {
             return;
         }
         if let Some(t) = self.topology.take() {
-            self.instances = InstanceMap::choose(
-                samples.iter().map(|s| s.instance.as_str()),
-                &self.layout,
-                &t,
-            );
+            self.instances =
+                InstanceMap::choose(samples.iter().map(|s| s.instance), &self.layout, &t);
         }
     }
 }
@@ -1095,19 +1117,22 @@ impl Provider for CpuProvider {
             .map_err(|e| ProviderError::Transient(e.to_string()))?;
         let mut slots = Slots::new(self.series.len());
         let n = self.layout.lps.len();
+        let mut samples = std::mem::take(&mut self.raw);
         let raw = match self
             .counters
             .get(C_TIME)
-            .map(|c| self.query.read_raw_array(*c))
+            .map(|c| self.query.read_raw_array_into(*c, &mut samples))
         {
-            Some(Ok(samples)) => {
+            Some(Ok(())) => {
                 self.choose_instances(&samples);
                 raw_per_lp(&self.instances, n, &samples)
             }
             _ => vec![None; n],
         };
+        self.raw = samples;
         let previous = std::mem::replace(&mut self.previous, raw);
         if self.primed {
+            let items = &mut self.items;
             let read = |c: usize| -> Vec<Option<f64>> {
                 if c == C_TIME {
                     return previous
@@ -1116,27 +1141,16 @@ impl Provider for CpuProvider {
                         .map(|(&p, &q)| busy_percent(p, q))
                         .collect();
                 }
-                match self.counters.get(c).map(|id| self.query.read_array(*id)) {
-                    Some(Ok(samples)) => per_lp(&self.instances, n, &samples),
-                    _ => vec![None; n],
-                }
+                let id = self.counters.get(c).copied();
+                read_per_lp(&self.query, id, items, &self.instances, n)
             };
             let readings: [Vec<Option<f64>>; 7] = std::array::from_fn(read);
             derive(&self.layout, &self.index, &readings, &mut slots);
-            let read_limit = |c: Option<pdh::CounterId>| -> Vec<Option<f64>> {
-                match c.map(|id| self.query.read_array(id)) {
-                    Some(Ok(samples)) => per_lp(&self.instances, n, &samples),
-                    _ => vec![None; n],
-                }
-            };
             let [limit, flags] = self.limit_counters;
-            derive_limits(
-                &self.layout,
-                &self.index,
-                &read_limit(limit),
-                &read_limit(flags),
-                &mut slots,
-            );
+            let items = &mut self.items;
+            let limit = read_per_lp(&self.query, limit, items, &self.instances, n);
+            let flags = read_per_lp(&self.query, flags, items, &self.instances, n);
+            derive_limits(&self.layout, &self.index, &limit, &flags, &mut slots);
         } else {
             for s in self.index.pdh_series() {
                 slots.invalid(s, SampleFlags::RESET);

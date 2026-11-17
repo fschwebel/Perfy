@@ -53,7 +53,7 @@ pub const BUSY_WAIT: Duration = Duration::from_millis(50);
 pub const STUCK_READS: u32 = 3;
 
 /// The engine instances of one collection.
-pub type Engines = Arc<Vec<pdh::Sample>>;
+pub type Engines = Arc<pdh::Samples>;
 
 /// What a reader gets from [`EngineReader::read`].
 #[derive(Debug, Clone, PartialEq)]
@@ -74,19 +74,26 @@ pub trait EngineSource: Send {
     /// Collects the counter (`PdhCollectQueryData`).
     fn collect(&mut self) -> Result<(), perfy_win::Error>;
     /// The instances of the last collection.
-    fn read(&mut self) -> Result<Vec<pdh::Sample>, perfy_win::Error>;
+    fn read(&mut self) -> Result<pdh::Samples, perfy_win::Error>;
 }
 
 struct PdhEngines {
     query: pdh::Query,
     counter: pdh::CounterId,
+    /// Items and name bytes of the last read, the capacity of the next one (P-F16: two allocations per read
+    /// instead of one per instance).
+    sizes: (usize, usize),
 }
 
 impl PdhEngines {
     fn open() -> Result<PdhEngines, perfy_win::Error> {
         let mut query = pdh::Query::open_without_provider_dlls()?;
         let counter = query.add_english(ENGINE_PATH)?;
-        Ok(PdhEngines { query, counter })
+        Ok(PdhEngines {
+            query,
+            counter,
+            sizes: (0, 0),
+        })
     }
 }
 
@@ -95,8 +102,12 @@ impl EngineSource for PdhEngines {
         self.query.collect()
     }
 
-    fn read(&mut self) -> Result<Vec<pdh::Sample>, perfy_win::Error> {
-        self.query.read_array(self.counter)
+    fn read(&mut self) -> Result<pdh::Samples, perfy_win::Error> {
+        let (items, names) = self.sizes;
+        let mut out = pdh::Samples::with_capacity(items, names);
+        self.query.read_array_into(self.counter, &mut out)?;
+        self.sizes = out.sizes();
+        Ok(out)
     }
 }
 
@@ -401,16 +412,18 @@ mod tests {
             }
         }
 
-        fn read(&mut self) -> Result<Vec<pdh::Sample>, perfy_win::Error> {
+        fn read(&mut self) -> Result<pdh::Samples, perfy_win::Error> {
             if self.step() == Step::FailRead {
                 return Err(perfy_win::Error::Timeout { api: "read" });
             }
             // The number of the collection, so that a test tells collections apart.
-            Ok(vec![pdh::Sample {
-                instance: String::from("pid_1_luid_0x00000000_0x00000001_phys_0_eng_0_engtype_3D"),
-                value: self.collections.load(Ordering::SeqCst) as f64,
-                status: 0,
-            }])
+            let mut items = pdh::Samples::new();
+            items.push(
+                "pid_1_luid_0x00000000_0x00000001_phys_0_eng_0_engtype_3D",
+                self.collections.load(Ordering::SeqCst) as f64,
+                0,
+            );
+            Ok(items)
         }
     }
 
