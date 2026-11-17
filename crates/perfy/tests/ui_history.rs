@@ -237,6 +237,44 @@ fn the_picker_lists_the_vendor_series_by_section_with_their_units() {
     assert_eq!(gpu_vram, 1);
 }
 
+/// Item 300 (BC-286): the picker leaves out the board inputs that are not connected, the inputs without a name in the
+/// board's profile that read exactly 0 over the 15 minutes (temp4 and temp7 of the fixture's NCT6687D-R), as Now and
+/// Components leave them out; it keeps the connected inputs and a named header that reads 0 (a fan stopped), in both
+/// themes. Before, it listed temp4 to temp15 of an NCT6687D-R board, always 0.
+#[test]
+fn the_picker_leaves_out_the_unconnected_board_inputs_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(fixture_source(), look);
+        open(&mut h, "Measurements");
+        let boxes = |h: &egui_kittest::Harness<'static, perfy::ui::app::App>| -> Vec<String> {
+            h.query_all_by_role(egui::accesskit::Role::CheckBox)
+                .filter_map(|n| n.accesskit_node().label())
+                .collect()
+        };
+        search(&mut h, "board temperature");
+        let temperatures = boxes(&h);
+        assert!(
+            temperatures
+                .iter()
+                .any(|b| b == "Board temp0 (CPU): Temperature (°C)"),
+            "{temperatures:?}"
+        );
+        for input in ["temp4", "temp7"] {
+            assert!(
+                !temperatures.iter().any(|b| b.contains(input)),
+                "{input}: {temperatures:?}"
+            );
+        }
+        search(&mut h, "fan2");
+        let fans = boxes(&h);
+        assert!(
+            fans.iter()
+                .any(|b| b.starts_with("Board fan2 (SYS_FAN1): Speed")),
+            "{fans:?}"
+        );
+    }
+}
+
 /// UIR-31: the search matches words in any order in the series' names, units and sources: "gpu hot" finds the
 /// hotspot temperature and leaves out the CPU, in both themes.
 #[test]

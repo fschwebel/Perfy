@@ -777,7 +777,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   "Off", the effective power mode by Windows' name, "Battery saver" to "Mixed reality"; no Now card, LAP-D2) with a
   search field (words in any order in section, caption, unit, source and metric; a word also finds its synonyms
   as whole words, "processor" the CPU, "storage" the disks, 285), the series by
-  section and entity as check boxes named "<caption> (<unit>)" (a saturation score "(0 to 1)", D3), one row with
+  section and entity as check boxes named "<caption> (<unit>)" (a saturation score "(0 to 1)", D3; a board input
+  that is not connected, without a name in the board's profile and exactly 0 over the 15 minutes, is not listed,
+  as on Now and Components: item 300, BC-286, `ui_history`
+  `the_picker_leaves_out_the_unconnected_board_inputs_in_both_themes`), one row with
   "aggregate" and "all N" for a metric on
   4 or more logical processors or cores, series without data in the page range greyed (", no data in range", from
   one-column queries of 64 series each), a target ("New chart" or "Add to <title> (chart n)"; never the estimated

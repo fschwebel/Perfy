@@ -6,7 +6,8 @@
 //!   synonyms as whole words (285, [`SYNONYMS`]): "processor" finds the CPU's series, "storage" the drives'.
 //! - The series are listed by section (CPU, GPU, ...), then by entity, each with a check box named after the series
 //!   and its unit ("CPU package 0: PPT (W)"). A metric measured on many logical processors or cores is one row
-//!   ("Logical processors: Load") with "aggregate" (the package's series) and "all N".
+//!   ("Logical processors: Load") with "aggregate" (the package's series) and "all N". A board input that is not
+//!   connected is not listed (item 300, BC-286), as on Now and Components.
 //! - A series without data in the page range is greyed and its name ends with ", no data in range": when the
 //!   picker opens or the range changes, it queries every series over the range at one column, at most 64 per query.
 //! - "Add n series" adds the checked series, with their limits, to the target ("New chart" or an existing chart);
@@ -227,12 +228,14 @@ fn family_kind(info: &SeriesInfo) -> Option<&'static str> {
     }
 }
 
-/// The rows of one section matching `query`, grouped under their entity (or family) heading, in catalogue order.
+/// The rows of one section matching `query`, grouped under their entity (or family) heading, in catalogue order. A
+/// board input that is not connected (`Model::is_unconnected`: no name in the board's profile and exactly 0 over the 15
+/// minutes, temp4 to temp15 of an NCT6687D-R) is left out, as Now and Components leave it out (item 300, BC-286).
 fn rows<'a>(model: &'a Model, domain: Domain, query: &str) -> Vec<(String, Vec<Row<'a>>)> {
     let infos: Vec<&SeriesInfo> = model
         .series
         .values()
-        .filter(|s| s.domain == domain)
+        .filter(|s| s.domain == domain && !model.is_unconnected(s))
         .collect();
     // Families: one metric and source on at least FAMILY_MIN logical processors or cores.
     let mut families: BTreeMap<(&str, &str, &str), Vec<&SeriesInfo>> = BTreeMap::new();

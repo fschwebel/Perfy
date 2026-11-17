@@ -3305,13 +3305,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   reading in its hover text (`Model::is_empty_fan_header`). The UI fixture holds two such inputs and a stopped fan.
 - **Regression test**: `perfy` `ui_now` `unconnected_board_inputs_are_hidden_and_a_stopped_fan_is_shown`,
   `an_empty_fan_header_says_no_fan_is_detected`; `ui_components`
-  `unconnected_board_inputs_are_hidden_and_unnamed_ones_collapsed`.
+  `unconnected_board_inputs_are_hidden_and_unnamed_ones_collapsed`; `ui_history`
+  `the_picker_leaves_out_the_unconnected_board_inputs_in_both_themes`.
 - **Instances**:
   - BC-286 2026-10-06: Now's board card, temperatures and voltages (fixed, in `domain_rows_where`).
   - 2026-10-10 (LUI-22): the unconnected CPU_FAN1 header read "0 rpm" beside "Duty 100.0 %" (fixed: "no fan
     detected").
   - 2026-10-15 (LC-02): the Components page showed unconnected "Board temp4" to "temp15" and "vin13" (fixed:
     `components::shown` uses `Model::is_unconnected`; unnamed inputs collapsed).
+  - 2026-11-16 (item 300): the series picker of Measurements listed them (fixed: `picker::rows` uses
+    `Model::is_unconnected`; test `ui_history` `the_picker_leaves_out_the_unconnected_board_inputs_in_both_themes`).
+    Checked: Sensors & coverage lists the metrics of each source, not its readings; the default charts and the
+    views take named quantities.
 
 ### BC-287 A caveat that outlives the check it waits for
 
