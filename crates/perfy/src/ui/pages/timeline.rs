@@ -578,7 +578,7 @@ pub struct TimelineState {
     /// The score lanes of the range shown, with Details on (item 283).
     pub score_lanes: score_lanes::ScoreLanes,
     /// The devices of the latest inventory, which name the GPU and disk lanes (LUI-07).
-    pub devices: DeviceNames,
+    pub devices: std::sync::Arc<DeviceNames>,
 }
 
 impl TimelineState {
@@ -624,7 +624,7 @@ impl Default for TimelineState {
             explain: None,
             second: scores::SecondRecord::default(),
             score_lanes: score_lanes::ScoreLanes::default(),
-            devices: DeviceNames::default(),
+            devices: std::sync::Arc::default(),
         }
     }
 }
@@ -2494,8 +2494,7 @@ fn status(ui: &mut egui::Ui, text: &str) {
 }
 
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
-    app.timeline.devices =
-        DeviceNames::from_snapshot(app.model.inventory.as_ref().and_then(Option::as_ref));
+    app.timeline.devices = app.model.device_names();
     ui.heading("Bottlenecks");
     if app.take_page_refresh() {
         app.timeline.refresh();

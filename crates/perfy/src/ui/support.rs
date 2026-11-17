@@ -286,6 +286,20 @@ pub fn explains(row: &Row) -> bool {
         })
 }
 
+/// The network adapters (`net/{guid}`) of `model` with a current reading ([`Input::connected_nets`]): the one part
+/// of the assessment's input that follows the live data, so the model keeps an assessment while this set and its
+/// status, catalogue and inventory stay the same (`Model::support`).
+pub fn connected_nets(model: &crate::ui::model::Model) -> Option<BTreeSet<String>> {
+    model.latest_tick.map(|_| {
+        model
+            .series
+            .values()
+            .filter(|s| s.desc.key.entity.kind() == "net" && model.recently_valid(s.id))
+            .map(|s| s.desc.key.entity.as_str().to_owned())
+            .collect()
+    })
+}
+
 /// What the assessment reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Input {
@@ -336,14 +350,7 @@ impl Input {
                 .map(|i| (i.metric().to_owned(), i.desc.key.source.as_str().to_owned())),
             model.inventory.as_ref().and_then(Option::as_ref),
         );
-        input.connected_nets = model.latest_tick.map(|_| {
-            model
-                .series
-                .values()
-                .filter(|s| s.desc.key.entity.kind() == "net" && model.recently_valid(s.id))
-                .map(|s| s.desc.key.entity.as_str().to_owned())
-                .collect()
-        });
+        input.connected_nets = connected_nets(model);
         input
     }
 

@@ -1188,7 +1188,7 @@ fn cell<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) 
 }
 
 fn sources(ui: &mut egui::Ui, app: &mut App) {
-    let Some(status) = app.model.status.clone() else {
+    let Some(status) = (*app.model.status).clone() else {
         ui.label("Waiting for the service's status");
         return;
     };

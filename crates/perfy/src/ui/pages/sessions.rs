@@ -137,7 +137,7 @@ pub struct SessionsState {
     /// The episodes of the open session (a Timeline per minute over its span).
     pub detail: Option<(SessionKey, Result<TimelineReply, SourceError>)>,
     /// The devices of the latest inventory, which name the GPU and disk resources.
-    pub devices: DeviceNames,
+    pub devices: std::sync::Arc<DeviceNames>,
     /// The estimated energy of the open session (DEC-144): the request in flight, and the answer with its columns.
     energy_pending: Option<(u64, SessionKey, Grid)>,
     energy: Option<(SessionKey, Grid, EnergyAnswer)>,
@@ -164,7 +164,7 @@ impl Default for SessionsState {
             open: None,
             detail_pending: None,
             detail: None,
-            devices: DeviceNames::default(),
+            devices: std::sync::Arc::default(),
             energy_pending: None,
             energy: None,
             energy_floor: None,
@@ -797,8 +797,7 @@ fn range_row(ui: &mut egui::Ui, app: &mut App) {
 }
 
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
-    app.sessions.devices =
-        DeviceNames::from_snapshot(app.model.inventory.as_ref().and_then(Option::as_ref));
+    app.sessions.devices = app.model.device_names();
     ui.heading("Sessions & events");
     if app.take_page_refresh() {
         app.sessions.refresh();

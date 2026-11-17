@@ -50,6 +50,13 @@ Explain, Sessions & events, Now limiter line), M7b (Advice page, Compare statist
   that frame: a visible window draws one pass per second of data.
   The channel holds a bounded amount of live data (`session::MAX_QUEUED_SAMPLES`): beyond it the live frames and the
   5 s snapshots are dropped and the frames counted as "live frames dropped" (BC-2944).
+- Values kept between passes (P-F06, `ui::kept`): the CPU facts, the device names and the hardware-support
+  assessment are computed from the catalogue, the inventory and the status and asked many times per pass; the
+  model keeps them until one of those parts changes. Each part carries a revision that every mutable access renews
+  (`kept::Tracked`), and an answer of the 5 s refresh equal to the one before leaves it. The widths of the
+  live-value cells and the line height are kept until the font, the pixels per point or the number format change
+  (`widgets::live`). In debug builds, so in every test, a kept value is computed again at each use and compared:
+  a key that misses an input fails a test instead of showing the value of before (BC-2976).
 
 ### 1.1 Single instance (2026-10-09)
 

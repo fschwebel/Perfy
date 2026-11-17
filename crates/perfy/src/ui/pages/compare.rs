@@ -1176,9 +1176,7 @@ fn rows(app: &App, r: &CompareReply, comparable: bool) -> Vec<Row> {
     }
     // A device named from the inventory (LUI-07); a pair that rounds to 0.0 % on both sides is left out of the
     // shown text (LUI-30), its code stays in the hover text.
-    let devices = crate::ui::device_names::DeviceNames::from_snapshot(
-        app.model.inventory.as_ref().and_then(Option::as_ref),
-    );
+    let devices = app.model.device_names();
     let shown: Vec<&perfy_wire::advice::LimiterPair> = r
         .limiters
         .iter()

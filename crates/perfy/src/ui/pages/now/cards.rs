@@ -2212,9 +2212,7 @@ fn blocks<'a>(
     if domain == Domain::Disk {
         // LUI-51: the system drive first, then by drive letter (a stable sort: without the inventory's letters, the
         // card's order).
-        let devices = crate::ui::device_names::DeviceNames::from_snapshot(
-            model.inventory.as_ref().and_then(Option::as_ref),
-        );
+        let devices = model.device_names();
         out.sort_by_cached_key(|(_, series)| {
             devices.disk_rank(series.first().map_or("", |s| s.desc.key.entity.as_str()))
         });

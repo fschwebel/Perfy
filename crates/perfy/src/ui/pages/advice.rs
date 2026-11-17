@@ -25,7 +25,6 @@ pub mod groups;
 pub mod row;
 
 use crate::ui::app::App;
-use crate::ui::device_names::DeviceNames;
 use crate::ui::format::with_unit;
 use crate::ui::glossary;
 use crate::ui::pages::history::ViewChange;
@@ -1033,7 +1032,7 @@ fn lines(ui: &mut egui::Ui, list: &[Entry<'_>], part: &str, reveal: Option<&str>
 /// and shares that round to 0.0 % left out of the shown text (LUI-30).
 fn shares(app: &App, list: &[perfy_wire::advice::Share]) -> (String, String) {
     let p = &app.profile;
-    let devices = DeviceNames::from_snapshot(app.model.inventory.as_ref().and_then(Option::as_ref));
+    let devices = app.model.device_names();
     let mut shown = Vec::with_capacity(list.len());
     let mut codes = Vec::with_capacity(list.len());
     for s in list {

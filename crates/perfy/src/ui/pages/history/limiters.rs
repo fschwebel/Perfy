@@ -180,7 +180,7 @@ pub(super) fn show(ui: &mut eframe::egui::Ui, app: &mut App, range: Range) {
         });
     }
     // Item 296: one line, cut to the page's width (the whole text in its node and hover text), its notes on hover.
-    let devices = DeviceNames::from_snapshot(app.model.inventory.as_ref().and_then(Option::as_ref));
+    let devices = app.model.device_names();
     let (text, reply) = match &app.history.limiters.answer {
         None => (format!("{HEAD}: waiting for the service's answer"), None),
         Some((_, Err(e))) => (format!("{HEAD}: not available, {}", e.cause_text()), None),

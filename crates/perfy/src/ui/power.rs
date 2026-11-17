@@ -1092,7 +1092,7 @@ mod tests {
     /// A model whose inventory holds `items`.
     fn with_inventory(items: &[(&str, &str)]) -> Model {
         let mut m = Model::default();
-        m.inventory = Some(Some(perfy_wire::ui::InventorySnapshot {
+        *m.inventory = Some(Some(perfy_wire::ui::InventorySnapshot {
             taken_at: Timestamp::from_secs(0),
             items: items
                 .iter()

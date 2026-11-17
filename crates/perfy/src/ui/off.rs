@@ -296,7 +296,7 @@ pub fn dismiss_key(id: &str, reason: ReasonCode) -> String {
 /// The sources in the Off standing, each once with its merged status, in the order of the status; none before the
 /// first status.
 pub fn off_sources(model: &Model) -> Vec<(String, SourceStatus)> {
-    let Some(status) = &model.status else {
+    let Some(status) = &*model.status else {
         return Vec::new();
     };
     crate::ui::pages::sensors::merged_sources(&status.sources)

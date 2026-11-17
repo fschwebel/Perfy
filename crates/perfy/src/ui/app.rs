@@ -972,8 +972,7 @@ impl App {
     /// Partial. Components keeps showing the assessment.
     #[doc(hidden)]
     pub fn dismiss_support_for_screenshots(&mut self) {
-        let keys = crate::ui::support::assess(&crate::ui::support::Input::from_model(&self.model))
-            .limit_keys();
+        let keys = self.model.support().limit_keys();
         self.dismiss_support(keys);
     }
 

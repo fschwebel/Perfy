@@ -4,6 +4,7 @@
 //! against the wall clock (UIR-07): the shell sets the clock's reading with [`Model::set_now`] before each frame,
 //! and `age` and `current_label` take it as an argument. Ring statistics come from one function (`ring_stats`).
 
+use crate::ui::kept::{Kept, Tracked};
 use crate::ui::source::{Event, SourceError, TopProcesses};
 use perfy_analyze::label::{LabelReason, State};
 use perfy_analyze::score::ResourceKind;
@@ -660,19 +661,21 @@ pub struct Model {
     pub connection: Connection,
     /// Set while the service is busy (a request timed out); cleared when the connection is made again or lost.
     pub busy: Option<Busy>,
-    pub series: BTreeMap<SeriesId, SeriesInfo>,
-    pub live: BTreeMap<SeriesId, Live>,
+    /// The catalogue. Like the live rings, the status and the inventory, a part with a revision ([`Tracked`]): what
+    /// the model and the pages keep between passes is computed again when a revision changed (BC-2976).
+    pub series: Tracked<BTreeMap<SeriesId, SeriesInfo>>,
+    pub live: Tracked<BTreeMap<SeriesId, Live>>,
     pub latest_tick: Option<Timestamp>,
     /// The oldest tick received on this connection: the start of the replayed live ring, so the start of what the
     /// window knows (LD-02, LD-03).
     first_tick: Option<Timestamp>,
-    pub status: Option<StatusReply>,
+    pub status: Tracked<Option<StatusReply>>,
     pub diagnostics: Option<DiagnosticsReply>,
     /// The service's uptime and the collector's CPU time (µs) of the `Diagnostics` answer from which the collector's
     /// CPU share is measured: the first of the current stretch of awake time on this connection (LE-21).
     cpu_since: Option<(u64, u64)>,
     /// `None` until the first reply; `Some(None)` when the collector has no snapshot.
-    pub inventory: Option<Option<InventorySnapshot>>,
+    pub inventory: Tracked<Option<Option<InventorySnapshot>>>,
     pub processes: Option<Result<Option<TopProcesses>, SourceError>>,
     /// The last `Health` answer (UIR-34) and when it arrived on the UI clock; cleared by a new connection.
     pub health: Option<(
@@ -704,7 +707,24 @@ pub struct Model {
     off_seen: std::collections::BTreeSet<String>,
     /// The sources that came back from a safety stop, with when on the UI clock (DEC-166, `ui::off::back_text`).
     pub off_back: BTreeMap<String, Timestamp>,
+    /// What is computed from the catalogue and the inventory and asked several times per pass (P-F06), kept until
+    /// one of them changes.
+    kept: KeptFacts,
 }
+
+/// The values the model keeps between passes, each with the revisions of the parts it is computed from.
+#[derive(Debug, Clone, Default)]
+struct KeptFacts {
+    /// [`Model::cpu_facts`]: the catalogue and the inventory.
+    cpu_facts: Kept<(u64, u64), crate::ui::cpu_view::CpuFacts>,
+    /// [`Model::device_names`]: the inventory.
+    device_names: Kept<u64, std::sync::Arc<crate::ui::device_names::DeviceNames>>,
+    /// [`Model::support`]: the status, the catalogue, the inventory and the adapters connected now.
+    support: Kept<SupportKey, std::sync::Arc<crate::ui::support::Support>>,
+}
+
+/// The revisions of the status, the catalogue and the inventory, and the adapters connected now.
+type SupportKey = (u64, u64, u64, Option<std::collections::BTreeSet<String>>);
 
 /// How much higher another drive's mean active time (among SSDs its mean throughput, DEC-182) must be than the
 /// followed drive's before the Storage tile follows the other one (TILE-DRIVE): a chart that changed drive at every crossing of two means would change
@@ -724,14 +744,14 @@ impl Default for Model {
         Model {
             connection: Connection::Connecting,
             busy: None,
-            series: BTreeMap::new(),
-            live: BTreeMap::new(),
+            series: Tracked::default(),
+            live: Tracked::default(),
             latest_tick: None,
             first_tick: None,
-            status: None,
+            status: Tracked::default(),
             diagnostics: None,
             cpu_since: None,
-            inventory: None,
+            inventory: Tracked::default(),
             processes: None,
             health: None,
             advice_status: None,
@@ -746,6 +766,7 @@ impl Default for Model {
             followed_by_rate: false,
             off_seen: std::collections::BTreeSet::new(),
             off_back: BTreeMap::new(),
+            kept: KeptFacts::default(),
         }
     }
 }
@@ -866,14 +887,20 @@ impl Model {
             }
             Event::Status(s) => {
                 self.note_safety_stops(&s);
-                self.status = Some(s);
+                // An answer equal to the one before leaves the status and its revision (every refresh sends one).
+                if self.status.as_ref() != Some(&s) {
+                    *self.status = Some(s);
+                }
             }
             Event::Diagnostics(d) => {
                 self.cpu_since = self.next_cpu_since(&d);
                 self.diagnostics = Some(d);
             }
             Event::Inventory(i) => {
-                self.inventory = Some(i);
+                // The same snapshot again (every refresh sends it) leaves the inventory and its revision.
+                if self.inventory.as_ref() != Some(&i) {
+                    *self.inventory = Some(i);
+                }
                 self.name_devices();
                 self.mark_vcache();
                 // DEC-182: the drive classes decide how the Storage tile compares drives.
@@ -984,7 +1011,7 @@ impl Model {
                 );
             }
         }
-        self.series = infos.into_iter().map(|i| (i.id, i)).collect();
+        *self.series = infos.into_iter().map(|i| (i.id, i)).collect();
         self.name_devices();
         self.mark_vcache();
     }
@@ -995,8 +1022,27 @@ impl Model {
     fn mark_vcache(&mut self) {
         let vcache = self.vcache_ccd();
         let facts = self.cpu_facts();
-        for info in self.series.values_mut() {
-            if let Some(label) = cpu_group_label(info.desc.key.entity.as_str(), &facts, vcache) {
+        let changes = self
+            .series
+            .values()
+            .filter_map(|info| {
+                let label = cpu_group_label(info.desc.key.entity.as_str(), &facts, vcache)?;
+                (label != info.entity_label).then_some((info.id, label))
+            })
+            .collect();
+        self.relabel(changes);
+    }
+
+    /// Gives the series of `changes` their new entity label. Without a change the catalogue is not touched and
+    /// keeps its revision: the labels are computed again at every inventory, every 5 s, and are the same nearly
+    /// every time.
+    fn relabel(&mut self, changes: Vec<(SeriesId, String)>) {
+        if changes.is_empty() {
+            return;
+        }
+        let series = &mut *self.series;
+        for (id, label) in changes {
+            if let Some(info) = series.get_mut(&id) {
                 info.entity_label = label;
             }
         }
@@ -1018,6 +1064,15 @@ impl Model {
     /// entities (DEC-190: two processors are known without an inventory); without an inventory the labels read as
     /// those of a CPU with several CCDs.
     pub fn cpu_facts(&self) -> crate::ui::cpu_view::CpuFacts {
+        // P-F06: asked 13 times in a pass of Now; kept until the catalogue or the inventory changes.
+        self.kept
+            .cpu_facts
+            .get((self.series.revision(), self.inventory.revision()), || {
+                self.fresh_cpu_facts()
+            })
+    }
+
+    fn fresh_cpu_facts(&self) -> crate::ui::cpu_view::CpuFacts {
         use crate::ui::cpu_view::{CpuEntity, parse_entity};
         let snapshot = self.inventory.as_ref().and_then(Option::as_ref);
         let packages: std::collections::BTreeSet<u16> = self
@@ -1040,11 +1095,32 @@ impl Model {
         .with_packages(packages)
     }
 
-    /// The devices the inventory names (BC-375), for texts that name a device by its entity key.
-    pub fn device_names(&self) -> crate::ui::device_names::DeviceNames {
-        crate::ui::device_names::DeviceNames::from_snapshot(
-            self.inventory.as_ref().and_then(Option::as_ref),
-        )
+    /// The devices the inventory names (BC-375), for texts that name a device by its entity key. Kept until the
+    /// inventory changes (P-F06: built about ten times in a pass of Now).
+    pub fn device_names(&self) -> std::sync::Arc<crate::ui::device_names::DeviceNames> {
+        self.kept.device_names.get(self.inventory.revision(), || {
+            std::sync::Arc::new(crate::ui::device_names::DeviceNames::from_snapshot(
+                self.inventory.as_ref().and_then(Option::as_ref),
+            ))
+        })
+    }
+
+    /// How well Perfy supports each component of this PC (`support::assess` of [`support::Input::from_model`]), for
+    /// Now's line and the card of Sensors & coverage. Kept until the status, the catalogue, the inventory or the
+    /// set of connected adapters changes (P-F06: assessed at every pass of Now).
+    ///
+    /// [`support::Input::from_model`]: crate::ui::support::Input::from_model
+    pub fn support(&self) -> std::sync::Arc<crate::ui::support::Support> {
+        use crate::ui::support;
+        let key = (
+            self.status.revision(),
+            self.series.revision(),
+            self.inventory.revision(),
+            support::connected_nets(self),
+        );
+        self.kept.support.get(key, || {
+            std::sync::Arc::new(support::assess(&support::Input::from_model(self)))
+        })
     }
 
     /// Names the GPUs, drives and network adapters of the catalogue from the inventory (PA-03, LUI-07): "AMD
@@ -1058,9 +1134,7 @@ impl Model {
     /// and catalogue, so a label follows that state; a GPU or adapter without a name of its own has its catalogue
     /// label again.
     fn name_devices(&mut self) {
-        let devices = crate::ui::device_names::DeviceNames::from_snapshot(
-            self.inventory.as_ref().and_then(Option::as_ref),
-        );
+        let devices = self.device_names();
         if devices.is_empty() {
             return;
         }
@@ -1084,21 +1158,28 @@ impl Model {
                 names.insert(key.to_owned(), name);
             }
         }
-        for info in self.series.values_mut() {
-            let key = info.desc.key.entity.as_str();
-            match names.get(key) {
-                Some(name) if names.values().filter(|n| *n == name).count() == 1 => {
-                    info.entity_label = name.clone();
-                }
-                // N4-UI-03: also after an earlier snapshot named it ("(not present)" while nothing of it reported).
-                _ if key.starts_with("gpu/") => info.entity_label = entity_label(key, 0),
-                _ if key.starts_with("net/") => {
-                    let ordinal = nets.iter().position(|k| k == key).map_or(0, |p| p + 1);
-                    info.entity_label = entity_label(key, ordinal);
-                }
-                _ => {}
-            }
-        }
+        let changes = self
+            .series
+            .values()
+            .filter_map(|info| {
+                let key = info.desc.key.entity.as_str();
+                let label = match names.get(key) {
+                    Some(name) if names.values().filter(|n| *n == name).count() == 1 => {
+                        name.clone()
+                    }
+                    // N4-UI-03: also after an earlier snapshot named it ("(not present)" while nothing of it
+                    // reported).
+                    _ if key.starts_with("gpu/") => entity_label(key, 0),
+                    _ if key.starts_with("net/") => {
+                        let ordinal = nets.iter().position(|k| k == key).map_or(0, |p| p + 1);
+                        entity_label(key, ordinal)
+                    }
+                    _ => return None,
+                };
+                (label != info.entity_label).then_some((info.id, label))
+            })
+            .collect();
+        self.relabel(changes);
     }
 
     /// Whether the service collects none of the series of entity `key` now ([`Model::not_collected`] for each).
@@ -2673,5 +2754,166 @@ mod tests {
             }
             assert_eq!(m.followed_disk(), Some(expected), "{bravo:?}");
         }
+    }
+
+    /// An inventory of `items`.
+    fn inventory_of(items: &[(&str, &str)]) -> Event {
+        Event::Inventory(Some(perfy_wire::ui::InventorySnapshot {
+            taken_at: at(0),
+            items: items
+                .iter()
+                .map(|(k, v)| perfy_wire::ui::InventoryItem {
+                    key: perfy_wire::ui::InventoryKey::new(k).expect("key"),
+                    value: (*v).to_owned(),
+                })
+                .collect(),
+        }))
+    }
+
+    /// BC-2976: the CPU facts and the device names the model keeps (P-F06) are those of the inventory and the
+    /// catalogue as they are now, whether an event changed them or the fields were written directly.
+    #[test]
+    fn the_kept_cpu_facts_and_device_names_follow_the_inventory_and_the_catalogue() {
+        use crate::ui::cpu_view::Vendor;
+        let mut m = model_with(&[("cpu.busy", "cpu/pkg0", "pdh-cpu")], &[]);
+        assert_eq!(m.cpu_facts().vendor(), Vendor::Unknown);
+        assert!(m.device_names().is_empty());
+        m.apply(inventory_of(&[
+            ("cpu.vendor", "AuthenticAMD"),
+            ("gpu.0.device", "1002:7550"),
+            ("gpu.0.name", "AMD Radeon RX 9070"),
+        ]));
+        assert_eq!(m.cpu_facts().vendor(), Vendor::Amd);
+        assert!(!m.device_names().is_empty());
+        // Another inventory.
+        m.apply(inventory_of(&[("cpu.vendor", "GenuineIntel")]));
+        assert_eq!(m.cpu_facts().vendor(), Vendor::Intel);
+        assert!(m.device_names().is_empty());
+        // A field written directly, as some tests do.
+        *m.inventory = None;
+        assert_eq!(m.cpu_facts().vendor(), Vendor::Unknown);
+        // A second processor in the catalogue: the facts count its package.
+        let one = m.cpu_facts();
+        let two = model_with(
+            &[
+                ("cpu.busy", "cpu/pkg0", "pdh-cpu"),
+                ("cpu.busy", "cpu/pkg1", "pdh-cpu"),
+            ],
+            &[],
+        );
+        *m.series = (*two.series).clone();
+        assert_ne!(m.cpu_facts(), one, "the packages of the new catalogue");
+        assert_eq!(m.cpu_facts(), two.cpu_facts());
+    }
+
+    /// BC-2976: the kept assessment of the hardware support is the one of the model as it is now, after a change of
+    /// each of its inputs: the status, the inventory, the catalogue, and the adapters with a current reading.
+    #[test]
+    fn the_kept_support_assessment_follows_each_of_its_inputs() {
+        use crate::ui::support::{Input, assess, connected_nets};
+        let net = perfy_model::identity::EntityKey::net("00000000-0000-0000-0000-000000000001")
+            .expect("net");
+        let series = [
+            ("cpu.busy", "cpu/pkg0", "pdh-cpu"),
+            ("net.rx", net.as_str(), "iphlp"),
+        ];
+        let mut m = model_with(&series, &[]);
+        m.set_now(at(1000));
+        connect(&mut m);
+        let fresh = |m: &Model| assess(&Input::from_model(m));
+        assert_eq!(*m.support(), fresh(&m), "no status yet");
+        let status = |source: &str, status: perfy_model::status::SourceStatus| {
+            Event::Status(perfy_wire::ui::StatusReply {
+                state: perfy_wire::ui::ServiceState::Running,
+                config_error: false,
+                no_agent_in_session: false,
+                sources: vec![perfy_wire::ui::SourceEntry {
+                    source: perfy_model::identity::SourceName::new(source).expect("source"),
+                    status,
+                }],
+            })
+        };
+        let before = m.support();
+        m.apply(status("pdh-cpu", perfy_model::status::SourceStatus::Ok));
+        let with_status = m.support();
+        assert_eq!(*with_status, fresh(&m), "a status");
+        assert_ne!(*with_status, *before, "the status changes the assessment");
+        m.apply(inventory_of(&[("cpu.vendor", "AuthenticAMD")]));
+        assert_eq!(*m.support(), fresh(&m), "an inventory");
+        assert_ne!(
+            *m.support(),
+            *with_status,
+            "the inventory changes the assessment"
+        );
+        m.apply(status(
+            "pdh-cpu",
+            perfy_model::status::SourceStatus::Unavailable {
+                reason: perfy_model::status::ReasonCode::NotPresent,
+                detail: String::new(),
+            },
+        ));
+        assert_eq!(*m.support(), fresh(&m), "another status");
+        m.apply(inventory_of(&[("cpu.vendor", "GenuineIntel")]));
+        assert_eq!(*m.support(), fresh(&m), "another inventory");
+        // The adapter gets a reading, then none for a minute: the set of connected adapters changes twice.
+        assert_eq!(connected_nets(&m), None);
+        m.apply(frame_of(1000, &[2]));
+        assert_eq!(connected_nets(&m).map(|n| n.len()), Some(1));
+        assert_eq!(*m.support(), fresh(&m), "a connected adapter");
+        m.set_now(at(1060));
+        assert_eq!(connected_nets(&m).map(|n| n.len()), Some(0));
+        assert_eq!(*m.support(), fresh(&m), "no connected adapter");
+        // Another catalogue.
+        let other = model_with(&[("cpu.busy", "cpu/pkg0", "pdh-cpu")], &[]);
+        *m.series = (*other.series).clone();
+        assert_eq!(*m.support(), fresh(&m), "a catalogue");
+    }
+
+    /// The refresh sends the status and the inventory every 5 s: an answer equal to the one before leaves the parts
+    /// and their revisions, so that what is kept from them is not computed again (P-F06).
+    #[test]
+    fn an_equal_inventory_or_status_keeps_the_revisions() {
+        let gpu = perfy_model::identity::EntityKey::gpu(
+            r"PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_00\0",
+        )
+        .expect("gpu");
+        let mut m = model_with(&[("gpu.temp", gpu.as_str(), "adlx")], &[]);
+        let items = [
+            ("cpu.vendor", "AuthenticAMD"),
+            ("gpu.0.device", "1002:7550"),
+            ("gpu.0.name", "AMD Radeon RX 9070"),
+        ];
+        let status = || {
+            Event::Status(perfy_wire::ui::StatusReply {
+                state: perfy_wire::ui::ServiceState::Running,
+                config_error: false,
+                no_agent_in_session: false,
+                sources: Vec::new(),
+            })
+        };
+        m.apply(inventory_of(&items));
+        m.apply(status());
+        assert_eq!(m.series[&SeriesId(1)].entity_label, "AMD Radeon RX 9070");
+        let revisions = |m: &Model| {
+            (
+                m.series.revision(),
+                m.inventory.revision(),
+                m.status.revision(),
+            )
+        };
+        let before = revisions(&m);
+        m.apply(inventory_of(&items));
+        m.apply(status());
+        assert_eq!(revisions(&m), before, "the same answers again");
+        // A changed answer takes new revisions, and the labels follow.
+        m.apply(inventory_of(&[
+            ("gpu.0.device", "1002:7550"),
+            ("gpu.0.name", "AMD Radeon RX 9070 XT"),
+        ]));
+        let after = revisions(&m);
+        assert_ne!(after.0, before.0, "the catalogue's labels changed");
+        assert_ne!(after.1, before.1, "the inventory changed");
+        assert_eq!(after.2, before.2, "the status did not");
+        assert_eq!(m.series[&SeriesId(1)].entity_label, "AMD Radeon RX 9070 XT");
     }
 }

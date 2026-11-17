@@ -275,7 +275,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         }
         // The sentence itself is the Sources card's (`sensors::CONFIG_REJECTED`, LUI-48). The window's dropped live
         // frames are the Diagnostics card's, on the same page since DEC-212 (one statement per page).
-        let config = match &app.model.status {
+        let config = match &*app.model.status {
             Some(s) if s.config_error => "config.toml rejected (see Configuration below)",
             Some(_) => "Configuration Ok",
             None => "Configuration not known yet",

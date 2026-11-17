@@ -17,6 +17,7 @@ pub mod format;
 pub mod glossary;
 pub mod guard;
 pub mod icons;
+pub mod kept;
 pub mod kit;
 pub mod lanes;
 pub mod learn;

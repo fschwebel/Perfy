@@ -197,7 +197,7 @@ pub fn now_line(ui: &mut egui::Ui, app: &mut App) {
     if !app.model.is_connected() {
         return;
     }
-    let assessed = support::assess(&support::Input::from_model(&app.model));
+    let assessed = app.model.support();
     let Some(text) = assessed.notice() else {
         return;
     };

@@ -91,8 +91,97 @@ where
         .ceil()
 }
 
+/// The sizes of texts kept from one pass to the next in egui's memory (P-F06 of the 0.2.4 audit): a pass of Now
+/// asked the width of a live value 185 times and the height of a line 245 times, each a layout of several texts.
+#[derive(Clone, Default)]
+struct KeptSizes {
+    /// The pass in which `stamp` was last compared.
+    checked_in: u64,
+    /// What every size depends on beside its own key ([`sizes_stamp`]).
+    stamp: u64,
+    sizes: eframe::egui::IdMap<f32>,
+}
+
+/// What the size of any text depends on beside the text and its font: the pixels per point (the text size setting
+/// is a zoom, and a monitor of another scale changes them) and the fonts bound to each family (set once, when the
+/// window starts; in effect from the next pass).
+fn sizes_stamp(ctx: &eframe::egui::Context) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    ctx.pixels_per_point().to_bits().hash(&mut hasher);
+    ctx.fonts(|f| f.definitions().families.hash(&mut hasher));
+    hasher.finish()
+}
+
+/// The size kept for `key` in the body font of `ui`, else `measure()`, kept from then on. `key` names the texts
+/// measured; the font's size and family as `ui` resolves them are part of the key, and every kept size is dropped
+/// when [`sizes_stamp`] changes, compared once per pass. Debug builds measure again at each use and compare
+/// (BC-2976: a kept value shown after its input changed).
+fn kept_size(
+    ui: &Ui,
+    key: impl std::hash::Hash + std::fmt::Debug,
+    measure: impl FnOnce() -> f32,
+) -> f32 {
+    let ctx = ui.ctx();
+    let font = TextStyle::Body.resolve(ui.style());
+    let id = eframe::egui::Id::new(("perfy-kept-size", font.size.to_bits(), &font.family, key));
+    let store = eframe::egui::Id::new("perfy-kept-sizes");
+    let pass = ctx.cumulative_pass_nr();
+    // `Err`: the stamp was not compared in this pass yet.
+    let found = ctx.data_mut(|d| {
+        let kept = d.get_temp_mut_or_default::<KeptSizes>(store);
+        if kept.checked_in == pass {
+            Ok(kept.sizes.get(&id).copied())
+        } else {
+            Err(())
+        }
+    });
+    let found = match found {
+        Ok(found) => found,
+        Err(()) => {
+            let stamp = sizes_stamp(ctx);
+            ctx.data_mut(|d| {
+                let kept = d.get_temp_mut_or_default::<KeptSizes>(store);
+                if kept.stamp != stamp {
+                    kept.sizes.clear();
+                    kept.stamp = stamp;
+                }
+                kept.checked_in = pass;
+                kept.sizes.get(&id).copied()
+            })
+        }
+    };
+    if let Some(size) = found {
+        #[cfg(debug_assertions)]
+        {
+            let fresh = measure();
+            assert!(
+                fresh.to_bits() == size.to_bits(),
+                "BC-2976: a kept text size ({size}) differs from a fresh one ({fresh}), so its key misses an input"
+            );
+        }
+        return size;
+    }
+    let size = measure();
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<KeptSizes>(store)
+            .sizes
+            .insert(id, size);
+    });
+    size
+}
+
 /// The width of a live value of `unit` and `metric`: the widest of its ordinary texts (the words of a state series).
+/// Kept until the font, the pixels per point or the number format changes ([`kept_size`]).
 pub fn unit_width(ui: &Ui, profile: &FormatProfile, unit: Unit, metric: &str) -> f32 {
+    kept_size(
+        ui,
+        ("unit", unit, metric, &profile.decimal, &profile.group),
+        || measured_unit_width(ui, profile, unit, metric),
+    )
+}
+
+fn measured_unit_width(ui: &Ui, profile: &FormatProfile, unit: Unit, metric: &str) -> f32 {
     // A mask of reasons (NVML clock events) is sized by its single reasons; the combinations are cut.
     let codes: Vec<i32> = if metric == "gpu.clock.reasons" {
         vec![0, 1, 2, 4, 8, 0x10, 0x20, 0x40, 0x80, 0x100]
@@ -116,13 +205,16 @@ pub fn unit_width(ui: &Ui, profile: &FormatProfile, unit: Unit, metric: &str) ->
     )
 }
 
-/// The height of one line of body text, as a plain label takes it.
+/// The height of one line of body text, as a plain label takes it. Kept until the font or the pixels per point
+/// change ([`kept_size`]).
 fn line_height(ui: &Ui) -> f32 {
-    let font = TextStyle::Body.resolve(ui.style());
-    ui.painter()
-        .layout_no_wrap("0".to_owned(), font, ui.visuals().text_color())
-        .size()
-        .y
+    kept_size(ui, "line", || {
+        let font = TextStyle::Body.resolve(ui.style());
+        ui.painter()
+            .layout_no_wrap("0".to_owned(), font, ui.visuals().text_color())
+            .size()
+            .y
+    })
 }
 
 /// Draws what `add` adds in a cell of `width` points, aligned to the right edge. The cell takes `width` points and

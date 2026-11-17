@@ -223,7 +223,7 @@ pub fn reveal(
 /// component (DEC-166, DEC-212: Now's off notice): PawnIO opens Board sensors and every component whose rule asks it
 /// (the CPU and the memory where it reads them), the Ryzen Master SDK the CPU.
 pub fn reveal_source(ctx: &egui::Context, app: &mut App, id: &str) {
-    let assessed = support::assess(&support::Input::from_model(&app.model));
+    let assessed = app.model.support();
     let users: Vec<Component> = assessed
         .rows
         .iter()
@@ -387,7 +387,7 @@ fn list(
     scroll: Option<(Component, Part)>,
 ) -> (Vec<String>, reads::Asked) {
     let model = &app.model;
-    let assessed = support::assess(&support::Input::from_model(model));
+    let assessed = model.support();
     let groups = inventory_line(ui, model, &app.profile);
     if !model.is_connected() {
         ui.label(
@@ -400,7 +400,7 @@ fn list(
     // The rows drawn: a component with facts, values or a support state other than None. The battery is the
     // exception: without its facts (DEC-168: `battery.count` above 0) a battery Perfy could not check is no row,
     // since a desktop has none.
-    let devices = DeviceNames::from_snapshot(model.inventory.as_ref().and_then(Option::as_ref));
+    let devices = model.device_names();
     let mut drawn: Vec<Drawn<'_>> = Vec::new();
     for section in &SECTIONS {
         let facts: Vec<InventoryRow> = groups
@@ -519,7 +519,7 @@ fn inventory_line(
     model: &Model,
     profile: &FormatProfile,
 ) -> Vec<(&'static str, Vec<InventoryRow>)> {
-    match &model.inventory {
+    match &*model.inventory {
         None => {
             // LE-28: while not connected, the wording of every page.
             let text = if model.is_connected() {
