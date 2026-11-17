@@ -119,8 +119,10 @@ Rules for every Perfy pipe server:
    that end on it without waking up meanwhile: `Pipe::connect_until` (a client or the stop, no time-out) and
    `Pipe::read_until` (data, the time-out or the stop). An operation that completed wins over a stop raised at
    the same time. `Pipe::connect` with a stop closure, which looks every 50 ms, remains for callers without an
-   event; the accept loops of `perfy-ipc` and of the broker and the connection threads still use the polled
-   forms and are to move to these.
+   event. The accept thread of `perfy-ipc` waits with `connect_until` on its listener's stop event, raised by
+   `request_stop` and by the stop itself; a client that connects while the stop is raised is not handed to a
+   handler. The accept loop of the broker and the connection threads still use the polled forms and are to
+   move to these.
 
 ## 4. Pipe clients
 

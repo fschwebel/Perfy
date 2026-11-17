@@ -8,6 +8,8 @@
 //!   squatter holds the name or its instances: the server records the holder's PID and owner, stops
 //!   accepting, and [`Listener::fatal`] returns the message (the host exits; the SCM restarts a service).
 //! - Bounded connection count: a connection above `max_connections` is closed at once.
+//! - The accept thread waits for a client or the stop request ([`perfy_win::pipe::Pipe::connect_until`], item
+//!   255) and wakes up for nothing else.
 //! - Bounded stop: [`Listener::stop_within`] waits at most a given time for the connection threads; a thread
 //!   still writing to a peer that reads slowly is left to end on its own (BC-67), so a client cannot hold the
 //!   caller's stop path. Dropping a listener waits at most [`DROP_WAIT`].
@@ -16,7 +18,7 @@
 //!   answers (STRESS-Q and LOAD-TIMEOUT, BC-641). They wait on I/O most of the time.
 
 use crate::conn::FrameConn;
-use perfy_win::pipe::{Pipe, ServerOptions};
+use perfy_win::pipe::{Pipe, ServerOptions, StopEvent};
 use perfy_win::sddl::SecurityDescriptor;
 use perfy_wire::frame::MAX_REQUEST_PAYLOAD;
 use std::fmt;
@@ -152,6 +154,9 @@ pub type Handler = Arc<dyn Fn(Connection) + Send + Sync>;
 /// A running pipe server.
 pub struct Listener {
     stop: Arc<AtomicBool>,
+    /// Raised with `stop`: the accept thread waits on it beside the next client (item 255), where it looked at
+    /// `stop` every 50 ms.
+    stop_event: Arc<StopEvent>,
     accept: Option<JoinHandle<()>>,
     workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
     active: Arc<AtomicUsize>,
@@ -192,15 +197,26 @@ impl Listener {
             Err(e) => return Err(StartError::Os(e)),
         };
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_event = Arc::new(StopEvent::new().map_err(StartError::Os)?);
         let workers = Arc::new(Mutex::new(Vec::new()));
         let active = Arc::new(AtomicUsize::new(0));
         let fatal = Arc::new(Mutex::new(None));
         let accept = {
             let (stop, workers, active) =
                 (Arc::clone(&stop), Arc::clone(&workers), Arc::clone(&active));
+            let stop_event = Arc::clone(&stop_event);
             let name = config.name.clone();
             spawn_accept(&name, Arc::clone(&fatal), move || {
-                accept_loop(&config, sd, first, &handler, &stop, &workers, &active)
+                accept_loop(
+                    &config,
+                    sd,
+                    first,
+                    &handler,
+                    &stop,
+                    &stop_event,
+                    &workers,
+                    &active,
+                )
             })
             .map_err(|e| {
                 StartError::Os(perfy_win::Error::win32(
@@ -213,6 +229,7 @@ impl Listener {
         };
         Ok(Listener {
             stop,
+            stop_event,
             accept: Some(accept),
             workers,
             active,
@@ -238,7 +255,14 @@ impl Listener {
     /// Asks the accept and connection threads to end, without waiting: handlers see
     /// [`Connection::stopping`] from now on.
     pub fn request_stop(&self) {
+        self.raise_stop();
+    }
+
+    /// Sets the stop flag and raises the stop event; whether the event was raised (besides a client, it is the
+    /// only thing that wakes the accept thread).
+    fn raise_stop(&self) -> bool {
         self.stop.store(true, Ordering::SeqCst);
+        self.stop_event.set().is_ok()
     }
 
     /// Stops accepting, asks the connection threads to end, and waits at most `wait` for them. Returns the
@@ -249,10 +273,15 @@ impl Listener {
     }
 
     fn shutdown(&mut self, deadline: Option<Instant>) -> usize {
-        self.stop.store(true, Ordering::SeqCst);
+        let raised = self.raise_stop();
         if let Some(accept) = self.accept.take() {
-            // The accept loop polls the stop flag (perfy_win::pipe POLL), so this join is short.
-            let _ = accept.join();
+            // The accept thread waits on the stop event, so this join is short. An event that could not be
+            // raised (its handle is owned and live, so this is not expected) would leave the thread in its wait
+            // for a client: it is then not waited for, holds the listening instance only, and ends with the
+            // process.
+            if raised || accept.is_finished() {
+                let _ = accept.join();
+            }
         }
         let workers = std::mem::take(&mut *lock(&self.workers));
         if let Some(deadline) = deadline {
@@ -322,13 +351,16 @@ fn accept_loop(
     first: Pipe,
     handler: &Handler,
     stop: &Arc<AtomicBool>,
+    stop_event: &StopEvent,
     workers: &Mutex<Vec<JoinHandle<()>>>,
     active: &Arc<AtomicUsize>,
 ) -> Result<(), String> {
     let mut listening = first;
-    let should_stop = || stop.load(Ordering::Relaxed);
     loop {
-        match listening.connect(&should_stop) {
+        // Waits for a client or the stop request, and wakes up for nothing else (item 255).
+        match listening.connect_until(stop_event) {
+            // A client that connected while the stop was raised is not handed to a handler.
+            Ok(true) if stop.load(Ordering::SeqCst) => return Ok(()),
             Ok(true) => {}
             Ok(false) => return Ok(()),
             Err(e) if perfy_win::pipe::is_disconnect(&e) => {
@@ -411,6 +443,38 @@ mod tests {
         assert_eq!(
             c.read_frame(deadline).unwrap(),
             crate::conn::Incoming::Frame(b"ping".to_vec())
+        );
+    }
+
+    /// Item 255 (BC-2975): the accept thread waits for a client or the stop request and wakes up for nothing else,
+    /// where it looked at the stop flag every 50 ms. A stop ends it while no client ever connects, also when the
+    /// stop is requested before the thread reaches its wait, and a listener that served a client stops as well.
+    /// A lost stop would leave `stop` waiting for the accept thread for ever: each stop runs on a thread of its
+    /// own and must end within 20 s.
+    #[test]
+    fn os_a_stop_ends_an_accept_thread_that_waits_for_a_client() {
+        let stops_within = |listener: Listener, settle: Duration| {
+            std::thread::sleep(settle);
+            let (done, ended) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                listener.stop();
+                let _ = done.send(());
+            });
+            ended.recv_timeout(Duration::from_secs(20)).is_ok()
+        };
+        let waiting = Listener::start(config(&test_name()), echo()).unwrap();
+        let at_once = Listener::start(config(&test_name()), echo()).unwrap();
+        at_once.request_stop();
+        let name = test_name();
+        let served = Listener::start(config(&name), echo()).unwrap();
+        round_trip(&name);
+        assert_eq!(
+            (
+                stops_within(waiting, Duration::from_millis(200)),
+                stops_within(at_once, Duration::ZERO),
+                stops_within(served, Duration::from_millis(200)),
+            ),
+            (true, true, true)
         );
     }
 
@@ -547,6 +611,7 @@ mod tests {
         }
         let listener = Listener {
             stop: Arc::new(AtomicBool::new(false)),
+            stop_event: Arc::new(StopEvent::new().unwrap()),
             accept: Some(accept),
             workers: Arc::new(Mutex::new(Vec::new())),
             active: Arc::new(AtomicUsize::new(0)),
