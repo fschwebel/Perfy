@@ -8060,6 +8060,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `the_inputs_paragraph_says_whether_the_facts_were_read_again`.
 - **Instances**:
   - 2026-10-15: the LC-06 Advice refresh (N3L-F01).
+  - 2026-11-17 (item 265): the disk-health provider dropped the pending read of a disk that left the
+    enumeration, so each return of a hung disk started one more read thread; the read is kept (at most 64)
+    until its thread returns. Regression test: `perfy-collect`
+    `a_disk_that_leaves_and_comes_back_while_its_read_is_out_gets_no_second_read`.
 
 ### BC-2202 A partial reading written back on the stored snapshot it was read with
 
@@ -8381,6 +8385,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `advice_drive::tests::a_store_error_on_one_drive_leaves_the_other_drives_their_days`.
 - **Instances**:
   - 2026-10-16: D11's drive history (FILL-HARDEN I3).
+  - 2026-11-17 (item 264): a daily job or a compaction that failed returned its error without the corrupt
+    rows its steps had found, so they were not quarantined; `jobs::run_daily_into` fills the caller's
+    report. Regression test: `perfy-store`
+    `a_failed_daily_job_quarantines_the_corrupt_rows_its_steps_found`.
 
 ### BC-2507 A bounded read ranked by one sum of weights that serve different purposes
 
@@ -11931,9 +11939,115 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-15: the lanes and the supervisor of the sampling runtime (fixed, item 255).
   - 2026-11-15: the collector's host loop, the two waits of the relabel worker and the two of the broker client
     (fixed, item 255).
+  - 2026-11-17: the accept thread of `perfy-ipc` (fixed, item 255; test
+    `os_a_stop_ends_an_accept_thread_that_waits_for_a_client`).
   - open (item 255): the pipe polls of the collector's connection threads (50 ms) and of the broker client's
-    connected read (200 ms), which need a pipe read that also ends on a wake-up event; the accept loops of
-    `perfy-ipc` and `perfy-broker` (50 ms); the console host's stop flag (250 ms); the agent's sources and both
+    connected read (200 ms), which need a pipe read that also ends on a wake-up event; the accept loop of
+    `perfy-broker` (50 ms); the console host's stop flag (250 ms); the agent's sources and both
     agent processes (100 ms); the broker's helpers (100 ms).
   - left as they are, since they exist only while something runs: the 50 ms slices of a running Advice
     evaluation, `read_turns::take_relabel`, the 2 to 10 ms polls of the stop paths.
+
+### BC-2976 A kept value shown after its input changed
+
+- **Class**: a value computed once and kept between passes, requests or ticks is still shown after something it
+  was computed from changed, because the condition that drops it names fewer inputs than the computation reads.
+- **Seen in**: 2026-11-15, item 256 (the risk of keeping the window's facts between passes, P-F06); no shipped
+  instance.
+- **Search**: the values the window's model and widgets keep between passes (`ui::kept`): the CPU facts, the
+  device names, the hardware support assessment and two text sizes.
+- **Prevention**: a kept value has a key that names every input its computation reads; the inputs carry revisions
+  that change at every mutable access; debug builds compute a fresh value at each use and panic when it differs.
+- **Regression test**: `perfy` `ui::kept` tests (a key that misses an input is found by the first use), the model
+  tests of the kept facts, and every UI test in a debug build through the comparison.
+- **Instances**:
+  - 2026-11-17: none open.
+
+### BC-2977 A kept answer refused while the back-off of its refresh runs
+
+- **Class**: a reply that exists is withheld until it is refreshed, and the refresh is held back by a back-off
+  after failures, so the caller is refused for the length of the back-off.
+- **Seen in**: 2026-11-17, security review of item 254: after failed evaluations, an `Advice` request that followed
+  a pause was refused as "being prepared" until the retry, up to 60 minutes later.
+- **Search**: the other "being prepared" refusals of `perfy-collector` `ipc/advice_bg.rs` (a first request
+  without a result, an evaluation with a time that is queued or runs): none lasts for a back-off.
+- **Prevention**: a refusal that waits for a refresh checks that the refresh can start now; otherwise the kept
+  answer is given.
+- **Regression test**: `perfy-collector`
+  `ipc::advice_schedule::tests::a_request_during_a_back_off_after_a_pause_gets_the_kept_result`.
+- **Instances**:
+  - 2026-11-17: `Kept::request` (fixed).
+
+### BC-2978 A retry that waits until several independent back-off timers are idle at the same time
+
+- **Class**: a recovery step runs only when none of several items is inside its own back-off; items whose
+  back-offs started at different moments may never all be idle at once, so the step never runs.
+- **Seen in**: 2026-11-17, security review of item 261: `GpuTemperature::refresh` enumerated the adapters only
+  while no GPU settled; two GPUs whose reads failed one tick apart after a driver reset kept each other's stale
+  handle for good.
+- **Search**: the other users of the settle gate (`GpuPdh`, the process provider's adapter filter): they wait for
+  the global settle time only, which ends.
+- **Prevention**: the step waits for a shared timer that ends, or runs as soon as one item that needs it is
+  outside its own back-off.
+- **Regression test**: `perfy-collect` `gpus_whose_settle_times_are_offset_get_new_handles_and_are_read_again`,
+  `a_device_change_during_offset_settle_times_leaves_the_settling_gpu_unread`.
+- **Instances**:
+  - 2026-11-17: `GpuTemperature::refresh` (fixed).
+
+### BC-2979 A shared resource whose lock a call that can hang holds, with no way to replace it
+
+- **Class**: several components share one resource behind a lock, and a call into the OS or a driver that can hang
+  runs under that lock; after a hang the other components find the resource busy for good.
+- **Seen in**: 2026-11-17, security review of item 259: the shared `GPU Engine` PDH query (`EngineShare`).
+- **Search**: the other static locks of `perfy-collect`: they hold in-memory work only.
+- **Prevention**: a reader that sees the same call in progress for a bounded number of reads leaves the resource
+  to the hung thread and opens a new one, without blocking and without freeing what the hung call uses.
+- **Regression test**: `perfy-collect` `a_reader_leaves_a_share_whose_collection_hangs_and_reads_again`.
+- **Instances**:
+  - 2026-11-17: `EngineShare` (fixed).
+
+### BC-2980 A COMMIT whose failure is returned without a ROLLBACK
+
+- **Class**: a hand-written `COMMIT` fails and the error is returned while the connection stays inside the
+  transaction; every later `BEGIN` on that connection then fails.
+- **Seen in**: 2026-11-17, security review of item 264: the position commit and the batch commit of the blob
+  rewrite, both on the writer's connection.
+- **Search**: every statement `COMMIT` or `END` of `perfy-store`; `rusqlite::Transaction` uses roll back when
+  dropped.
+- **Prevention**: `db::commit_or_roll_back` for every hand-written commit; the writer rolls back a transaction
+  found open before its next `BEGIN` and counts it.
+- **Regression test**: `perfy-store` `a_failed_commit_leaves_the_transaction_open_in_sqlite`,
+  `a_rewrite_pass_whose_position_commit_fails_leaves_no_transaction_open`,
+  `a_rewrite_batch_whose_commit_fails_leaves_no_transaction_open`,
+  `a_transaction_left_open_is_rolled_back_before_the_next_commit`.
+- **Instances**:
+  - 2026-11-17: `migrate::save_position` and the batch of `rewrite_pass` (fixed); `migrate_schema` and
+    `db::create` use a connection closed on error and were changed for uniformity.
+
+### BC-2981 A loop that empties a queue before periodic work, which a fast producer never lets end
+
+- **Class**: a thread takes commands until its queue is empty and only then runs its periodic work; a producer at
+  least as fast as the thread keeps the queue non-empty, so the periodic work never runs.
+- **Seen in**: 2026-11-17, security review of item 260: the writer thread's drain before a timed maintenance pass
+  (seals, the daily job, retention).
+- **Search**: the drain loops of `perfy-agent`, `perfy-collector`, `perfy-broker` and the window's session thread:
+  bounded or fed at a low rate.
+- **Prevention**: a drain takes at most what was queued when it started (the queue's capacity where the channel
+  has no length).
+- **Regression test**: `perfy-store` `the_drain_before_a_timed_pass_is_bounded_by_the_queue_capacity`.
+- **Instances**:
+  - 2026-11-17: the writer thread (fixed).
+
+### BC-2982 Steps of one watched call with a time budget each, whose sum exceeds the watchdog's limit
+
+- **Class**: a call that a watchdog judges as hung after a limit runs several steps, each bounded by its own
+  budget; when several steps use their budget in the same call, the call exceeds the limit and is abandoned.
+- **Seen in**: 2026-11-17, security review of item 265: the disk-health reads (40 s) and the rebuild for a newly
+  found disk (40 s) in one `sample()`, against the slow lane's hang limit of 60 s.
+- **Search**: the providers of `perfy-collect` that wait with a deadline inside a lane call (disk health only).
+- **Prevention**: one budget starts at the top of the call and every step waits for at most what is left of it;
+  the budget is below the watchdog's limit with a margin for what is not timed.
+- **Regression test**: `perfy-collect` `the_reads_of_a_tick_and_the_rebuild_share_one_budget`.
+- **Instances**:
+  - 2026-11-17: `DiskHealth::sample` and `on_event` (fixed). Open: the enumeration and the seek-penalty query of
+    an arriving ATA disk are not timed.

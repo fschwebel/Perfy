@@ -7,8 +7,8 @@ each with a calculated gain; recommendations 1, 4, 7 and 8 account for about 17 
 confirmed as the one a user reported; section 5 ranks 14 candidate sources, four of them supported by measurements
 or records of this PC, and section 5.4 lists what to ask the reporter.
 
-Status: findings recorded; fixed since: P-F02 and S-F02, P-F05 in part, P-F11 (section 4.1). Decisions needed:
-section 7.
+Status: findings recorded; fixed since: P-F02 and S-F02, P-F05 in part, P-F11 (section 4.1), and the changes of items 254 to 265
+([fixes report](performance-stability-fixes-2026-11-17.md)). Decided: Q1, Q4, Q5 and Q6 (section 7); open: Q2 and Q3.
 
 As of: 2026-11-15 (measurements 2026-11-14 22:49 UTC to 2026-11-15 00:20 UTC on the development PC; code at
 604015bc; installed package 0.2.4).
@@ -545,6 +545,9 @@ Performance actions are the recommendations 1 to 25 of section 4. Stability acti
 | Q4 | Is "Hardware sensors" ticked by default when PawnIO or AMD's SDK is found? | A: unchecked by default, with a note on shared buses. B: as today | A |
 | Q5 | GPU sensor reads | A: pause when locked or display off, settle after a failure, slow sensors (temperature, power, fan) every 2 to 5 s. B: 1 Hz always, with the settle only | A |
 | Q6 | Disk health cadence | A: NVMe every 5 min, ATA only after I/O or hourly. B: as today (30 s and 10 min) | A |
+
+Decided 2026-11-15: Q1 option A (DEC-215); Q4 option B, Q5 option B and Q6 option B (DEC-216: no sensor is
+read less often, no healthy source is paused, the installer default stays). Q2 and Q3 are open.
 
 ## 8. Evidence appendix
 
