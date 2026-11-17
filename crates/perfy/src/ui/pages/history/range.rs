@@ -402,17 +402,20 @@ impl HistoryState {
         range
     }
 
-    /// The selected second, shared by Measurements and Bottlenecks (item 297): the latest second the cursor was on
-    /// (the pointer on a chart, or a second placed from Bottlenecks), which Measurements' readout names while the
-    /// page range holds it; the second Bottlenecks explains.
+    /// The selected second, shared by Measurements and Bottlenecks (item 297, SD6, SD10): the second last selected (a
+    /// click or a key on Bottlenecks' lanes, "What limited this?", "Show in Measurements"), which Bottlenecks explains.
+    /// The pointer on Measurements' charts does not change it (E2 of the item's review, BC-2969): before, it was the
+    /// latest second Measurements' cursor was on, so that a pointer passed over a chart changed the second Bottlenecks
+    /// explained when it was shown again, with an Explain request nobody asked for.
     pub(crate) fn selected_second(&self) -> Option<Timestamp> {
-        self.cursor_held
+        self.selected
     }
 
-    /// Selects `at` from Bottlenecks (a click on the lanes, a key, a link; item 297): Measurements places its cursor
-    /// there and holds it (N25, LD-11), also under a pointer at rest on a plot until the pointer moves, or a pointer
-    /// button is pressed, on a chart (SD10, BC-2968).
+    /// Selects `at` on both pages (a click or a key on Bottlenecks' lanes, a link; item 297): Measurements places its
+    /// cursor there and holds it (N25, LD-11), also under a pointer at rest on a plot until the pointer moves, or a
+    /// pointer button is pressed, on a chart (SD10, BC-2968).
     pub(crate) fn select_second(&mut self, at: Timestamp) {
+        self.selected = Some(at);
         self.cursor_x = Some(at);
         self.cursor_pinned = true;
         self.cursor_held = Some(at);
@@ -421,6 +424,7 @@ impl HistoryState {
 
     /// Drops the selected second on both pages ("Now", item 297; Bottlenecks' cursor went with "Now" before).
     fn clear_second(&mut self) {
+        self.selected = None;
         self.cursor_x = None;
         self.cursor_pinned = false;
         self.cursor_held = None;

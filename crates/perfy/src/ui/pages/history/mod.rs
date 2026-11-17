@@ -120,6 +120,11 @@ pub struct HistoryState {
     /// rests: a pointer left where a button of the other page was may stand on a plot. It goes once the pointer moves,
     /// or a pointer button is pressed, on a chart (BC-2968); a press elsewhere leaves it.
     cursor_placed: bool,
+    /// The selected second of both pages (item 297, SD6, SD10): set only by a selection (a click or a key on
+    /// Bottlenecks' lanes, "What limited this?", "Show in Measurements") and dropped by "Now"; Bottlenecks explains it
+    /// and Measurements' cursor is placed on it. The pointer on Measurements' charts moves the cursor and leaves it
+    /// (E2 of the item's review, BC-2969).
+    selected: Option<Timestamp>,
     /// Series hidden through the legend tables (UIR-14).
     hidden: BTreeSet<SeriesId>,
     /// The range, width and kind of the latest round of queries (one query per chart, UIR-04).
@@ -177,6 +182,7 @@ impl Default for HistoryState {
             cursor_pinned: false,
             cursor_held: None,
             cursor_placed: false,
+            selected: None,
             hidden: BTreeSet::new(),
             round: None,
             pending: BTreeMap::new(),
@@ -234,7 +240,7 @@ impl HistoryState {
         self.view
     }
 
-    /// Puts the cursor on the second `at` and holds it there, on the range the page shares with Bottlenecks: the link
+    /// Selects the second `at` and holds the cursor there, on the range the page shares with Bottlenecks: the link
     /// from Bottlenecks' Explain panel (N25, DEC-214 SD10). Before item 297, the link showed the 10 minutes around
     /// the second instead.
     pub fn show_second(&mut self, at: Timestamp) {

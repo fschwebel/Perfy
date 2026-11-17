@@ -2293,8 +2293,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     if updating && app.model.is_connected() {
         status(ui, "Updating");
     }
-    // Item 297: the second selected on either page is the one explained here, once the lanes hold it; compared with
-    // the second last asked, not with the answer's own, so that an answer naming another second asks nothing again.
+    // Item 297: the selected second of both pages (a selection, never the pointer on Measurements' charts, E2) is the
+    // one explained here, once the lanes hold it; compared with the second last asked, not with the answer's own, so
+    // that an answer naming another second asks nothing again.
     if app.model.is_connected()
         && let Some(at) = app.history.selected_second().map(whole_second)
         && reply.from <= at
@@ -2341,7 +2342,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
 fn lanes_part(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, size: StripSize) {
     let colours = Colours::of(ui);
     let p = app.profile.clone();
-    // Item 297: the second selected on either page, while the lanes hold it.
+    // Item 297: the selected second of both pages, while the lanes hold it.
     let selected = app
         .history
         .selected_second()

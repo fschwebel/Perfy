@@ -3295,6 +3295,43 @@ fn switching_pages_keeps_the_range_follow_live_and_the_second_in_both_themes() {
     }
 }
 
+/// E2 of the review of item 297 (BC-2969): the second selected on Bottlenecks stays selected and explained after the
+/// pointer has moved over a chart of Measurements, on a second the lanes hold: the pointer moves Measurements' cursor
+/// only, and no Explain is asked that nobody asked for, in both themes. Before, the shared second was Measurements'
+/// cursor, so that Bottlenecks explained the second last pointed at.
+#[test]
+fn pointing_at_a_chart_keeps_the_second_selected_on_bottlenecks_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, asked) = Labelled::new(recent());
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        let explains = || asked.lock().expect("lock").explains.clone();
+        let at = explains().last().copied().expect("a second");
+        let asked_before = explains().len();
+        open(&mut h, "Measurements");
+        measurements_answered(&mut h);
+        // About four minutes before the end of the 15 minutes: within the runs the lanes hold, a minute before the
+        // selected second.
+        let plot = history_plot_frames(&h)[0];
+        h.event(egui::Event::PointerMoved(egui::pos2(
+            plot.left() + plot.width() * 0.73,
+            plot.center().y,
+        )));
+        h.run_steps(3);
+        let pointed = value_of(&h, "Measurements cursor");
+        assert_ne!(pointed, format!("Cursor: {}", profile(look).time(at)));
+        open(&mut h, "Bottlenecks");
+        h.run_steps(2);
+        assert_eq!(
+            value_of(&h, "Explain heading"),
+            profile(look).time(at),
+            "{look:?}: the selected second, not {pointed}"
+        );
+        assert!(value_of(&h, "Bottlenecks lanes").starts_with(&profile(look).time(at)));
+        assert_eq!(explains().len(), asked_before, "{look:?}: no Explain asked");
+    }
+}
+
 /// SD9 (item 297): Measurements reaches a year ("All") while the service answers at most 31 days: on such a range
 /// Bottlenecks asks its last 31 days, per minute and within the service's limit, with a note, and the shared range
 /// stays as chosen, in both themes.

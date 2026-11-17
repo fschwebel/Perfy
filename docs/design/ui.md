@@ -457,9 +457,15 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   preset or a span), "Follow live", the ranges kept for "Back", the "Custom" fields and the selected second belong to
   both pages (`HistoryState`), so that switching pages keeps them, whichever page changed them; Bottlenecks draws the
   same range bar without "Whole history" (`history::shared_bar`). ui.toml's `[history] range` stays the stored
-  preset. The selected second is the cursor's second on Measurements (the latest the pointer was on, or one a link or
-  Bottlenecks placed) and the second Bottlenecks selects and explains; "Now" (End) drops it on both pages, as
-  Bottlenecks' "Now" did. Before, Bottlenecks kept its own range (presets of 15 min to 30 days, 1 h by default),
+  preset. The selected second (`HistoryState::selected_second`) is set only by a selection: a click or a key on
+  Bottlenecks' lanes, "What limited this?" on Measurements, "Show in Measurements" on Bottlenecks' Explain panel
+  (SD6, SD10). Bottlenecks selects and explains it, and Measurements places its cursor on it (held, see the cursor
+  readout below); the pointer on Measurements' charts moves the cursor only, and the second Bottlenecks explains
+  stays (E2 of the item's review, BC-2969: before, the selected second was the latest second of Measurements'
+  cursor, so that a pointer passed over a chart changed the second Bottlenecks explained once shown again, with an
+  Explain request nobody asked for). "Now" (End) drops it on both pages, as Bottlenecks' "Now" did. Test:
+  `ui_timeline` `pointing_at_a_chart_keeps_the_second_selected_on_bottlenecks_in_both_themes`. Before item 297,
+  Bottlenecks kept its own range (presets of 15 min to 30 days, 1 h by default),
   "Follow live", "Back" and selected second, and the links between the pages zoomed (E10 of the
   [2026-11-16 review note](review-notes/measurements-bottlenecks-options-2026-11-16.md)). A range that does not
   follow live data is one concrete range on both pages (E1 of the item's review, BC-2969, `HistoryState::fixed`): a
@@ -893,16 +899,18 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   31 days (`timeline::asked_part`) and says so under the range line, "Bottlenecks range note": "The range is longer
   than 31 days: Bottlenecks shows its last 31 days, the most the service answers."; the shared range is not changed.
   The note follows the range both pages show (§3.2), so that "All" stands for its year until Measurements has
-  narrowed it to where the data is. The runs come from the window's Timeline cache (§3.2): a key answered already, by this page or by
-  Measurements' limiter shares, is drawn without a request; the answer of another key stays drawn, "Updating", until
-  the new one arrives. A workload filter, shading by confidence and "Details" (DEC-131, TIMELINE-TOGGLES: a toggle button first in the Workload row, "Details: off" or "Details: on", a button with a toggled state for AccessKit, followed by a small gap; DETAILS-TOGGLE: on, it is drawn in the selection style (filled with the selection colour, as the selected range button is), off, as a framed button with the inactive fill, strong text in both, at least 4.5:1 on the fill in both themes (`details_look`; tests `timeline` `the_details_toggle_differs_on_and_off_and_keeps_its_contrast`, `ui_timeline` `the_details_toggle_is_filled_when_on_and_framed_when_off_in_both_themes`); "Shade by confidence" is the row's check box; both off by default, each kept in ui.toml `[timeline]` as `details = true` and `shade = true`, an absent key meaning off, so an older file opens with both off; details off, only the Workload, Limited by and Not recorded lanes; on, also the resource lanes, the score lanes (item 283), the tag lanes and Events); lanes for workload (neutral, the
+  narrowed it to where the data is. The runs come from the window's Timeline cache (§3.2): a key answered already,
+  by this page or by Measurements' limiter shares, is drawn without a request; the answer of another key stays drawn,
+  "Updating", until the new one arrives. A workload filter, shading by confidence and "Details" (DEC-131, TIMELINE-TOGGLES: a toggle button first in the Workload row, "Details: off" or "Details: on", a button with a toggled state for AccessKit, followed by a small gap; DETAILS-TOGGLE: on, it is drawn in the selection style (filled with the selection colour, as the selected range button is), off, as a framed button with the inactive fill, strong text in both, at least 4.5:1 on the fill in both themes (`details_look`; tests `timeline` `the_details_toggle_differs_on_and_off_and_keeps_its_contrast`, `ui_timeline` `the_details_toggle_is_filled_when_on_and_framed_when_off_in_both_themes`); "Shade by confidence" is the row's check box; both off by default, each kept in ui.toml `[timeline]` as `details = true` and `shade = true`, an absent key meaning off, so an older file opens with both off; details off, only the Workload, Limited by and Not recorded lanes; on, also the resource lanes, the score lanes (item 283), the tag lanes and Events); lanes for workload (neutral, the
   name in the bar), limiter (by resource family, see below), each resource with an ON second (the reply carries ON and dominant, not S̃: solid
   dominant, light on), one lane per tag named in words, events and unrecorded seconds, with a legend; a click or
   Enter explains one second (a worded summary, then the reply's text lines collapsed, in local time; one Explain
   in flight); Left and Right move by run, Shift by episode (the panel follows each step), End returns to now and
-  drops the selected second. The selected second is the shared one (item 297): a second selected on Measurements
-  (its cursor) is selected on the lanes and explained when Bottlenecks shows it and its lanes hold it, once per
-  second (compared with the second last asked, not with the answer's own). Over protocol 2 the page shows the "older service" sentence. Not yet: opening Compare
+  drops the selected second. The selected second is the shared one (item 297, §3.2): a second selected from
+  Measurements ("What limited this?") is selected on the lanes and explained when Bottlenecks shows it and its lanes
+  hold it, once per second (compared with the second last asked, not with the answer's own); the pointer on
+  Measurements' charts selects nothing (E2 of the item's review). Over protocol 2 the page shows the "older service"
+  sentence. Not yet: opening Compare
   from a segment (the per-resource S̃ bars are in the Explain panel, item 282).
 - Details on click (DEC-139, TL-NO-LISTS): the page has no Runs, Episodes or Sessions list under the lanes (the full
   lists are on Sessions & events). A click or Enter on the lanes, or a Left, Right or Shift step, explains the second

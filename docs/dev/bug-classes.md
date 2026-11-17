@@ -13036,7 +13036,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 
 - **Class**: two pages share a time context (a range relative to the clock such as "the last 7 days", a selected
   second) but each turns it into concrete values from its own transient state, such as the clock reading of its own
-  first query, so that the pages show different ranges or seconds for the same choice.
+  first query or where its pointer is, so that the pages show different ranges or seconds for the same choice, or
+  the pointer on one page replaces what was selected on the other.
 - **Seen in**: 2026-11-17, review of item 297 (E1, E5): Measurements ended a preset that does not follow live data
   at its first query (on the column grid of item 238) and Bottlenecks at its own first frame: "7 days" chosen on
   Measurements, with Bottlenecks opened an hour later, ended at 10:33:16 on one page and 11:27:22 on the other, so
@@ -13044,20 +13045,28 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   referred to a range Bottlenecks did not draw, and Bottlenecks' steps started from Measurements' query; turning
   "Follow live" off left each page its own end as well. The range shown (`current`) was read from the charts' query,
   which a further query of the same range (a fitting pass of "All", a change of the charts) marked as not sent, so
-  that the preset ending now stood for it until Measurements was drawn again (E5).
+  that the preset ending now stood for it until Measurements was drawn again (E5). The selected second was the latest
+  second of Measurements' cursor, which the pointer sets on every chart it passes over: back on Bottlenecks, the
+  second explained there was replaced by the one last pointed at, and an Explain was asked that nobody asked for
+  (E2).
 - **Search**: every value of `HistoryState` that Bottlenecks reads (`rg -n "app\.history\."
-  crates/perfy/src/ui/pages/timeline.rs crates/perfy/src/ui/pages/timeline`) and every clock reading that makes a
+  crates/perfy/src/ui/pages/timeline.rs crates/perfy/src/ui/pages/timeline`), every clock reading that makes a
   range of the shared one (`rg -n "range_end\(\)|now_utc\(\)" crates/perfy/src/ui/pages/history
-  crates/perfy/src/ui/pages/timeline.rs crates/perfy/src/ui/pages/timeline`): is the concrete value taken once and
-  read by both pages?
+  crates/perfy/src/ui/pages/timeline.rs crates/perfy/src/ui/pages/timeline`) and every value a hover sets
+  (`rg -n "hover_pos\(\)|hovered|\.hover\b" crates/perfy/src/ui/pages/history crates/perfy/src/ui/pages/timeline.rs`):
+  is the concrete value taken once, set only by a deliberate act, and read by both pages?
 - **Prevention**: a range that does not follow live data is taken once, by the first page that needs it after a
   change (`HistoryState::fixed`), kept (`range::Pinned`) and read by the charts' query (`query::round_at`), the
   Timeline range of both pages (`timeline_range`) and the range shown (`current`); the range "All" is narrowed to
   replaces it (`HistoryState::keep`); turning "Follow live" off stops the range at the clock for both pages. Only a
-  range that follows live data is taken by each page at its own cadence.
+  range that follows live data is taken by each page at its own cadence. The selected second is a value of its own
+  (`HistoryState::selected_second`), set by a selection only (`select_second`); Measurements' cursor, which the
+  pointer moves, stays Measurements' own.
 - **Regression test**: `perfy` `ui_timeline`
   `a_range_that_does_not_follow_ends_at_one_second_on_both_pages_in_both_themes` (failed before the fix:
   "2026-10-04 10:33:16" against "2026-10-04 11:27:22"),
+  `pointing_at_a_chart_keeps_the_second_selected_on_bottlenecks_in_both_themes` (failed before its fix: the Explain
+  panel named 10:23:20, the second pointed at, instead of the selected 10:24:22),
   `ui::pages::history::range::tests::a_range_that_does_not_follow_is_taken_once_for_both_pages`,
   `ui::pages::history::tests::a_query_of_the_same_range_keeps_the_range_shown` (failed: the year "All" first looks
   over instead of the range it was narrowed to).
@@ -13069,3 +13078,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     the charts' query (`round`); the score lanes ask the range of the Timeline answer; the overview of the whole
     history asks a range of its own; Sessions & events, Compare and Advice keep ranges that no other page shows, and
     Advice's "Show in Measurements" sets a span.
+  - 2026-11-17 (E2 of the review of item 297): fixed: the selected second that Bottlenecks explains and draws on its
+    lanes (`selected_second` returned Measurements' `cursor_held`). Checked, not affected: the other values a hover
+    sets are Measurements' own cursor and readout (`cursor_x`, `cursor_held`), the lanes' and the heat strip's hover
+    texts, the legend row's emphasis; the range, "Follow live", "Back" and the custom fields change by clicks and keys
+    only, and the overview's brush by a press and a drag.
