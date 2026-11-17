@@ -2,7 +2,7 @@
 //! checked against the direction's cap as soon as the prefix arrives, before the payload is received or
 //! allocated; reads and writes have deadlines.
 
-use perfy_win::pipe::{Pipe, ReadOutcome};
+use perfy_win::pipe::{Pipe, ReadOutcome, ReadWait, StopEvent, WakeEvent};
 use perfy_wire::codec::DecodeError;
 use perfy_wire::frame::{self, PREFIX_LEN};
 use std::time::{Duration, Instant};
@@ -16,6 +16,22 @@ pub enum Incoming {
     TimedOut,
     /// The other end closed the pipe.
     Closed,
+}
+
+/// What [`FrameConn::read_frame_or_wake`] gave. Bytes of a frame received in part are kept in every case but
+/// `Frame` and `Closed`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Awaited {
+    /// One complete payload (prefix removed).
+    Frame(Vec<u8>),
+    /// No complete frame before the deadline.
+    TimedOut,
+    /// The other end closed the pipe.
+    Closed,
+    /// The stop was raised.
+    Stopped,
+    /// The wake-up was raised.
+    Woken,
 }
 
 /// A failure of a framed connection.
@@ -101,6 +117,32 @@ impl FrameConn {
         }
     }
 
+    /// [`FrameConn::read_frame`] that also ends on `stop` and on `wake` (item 255): reads until one frame is
+    /// complete, the deadline passes (`None`: no deadline), the pipe closes, the stop is raised or the wake-up is
+    /// raised. A frame already complete in the buffer is returned without waiting; the bytes of a frame received in
+    /// part are kept for the next call whatever ended this one, and the pipe read left pending is continued by it
+    /// ([`Pipe::read_or_wake`]). Without `wake` it ends on the frame, the deadline, the close or the stop.
+    pub fn read_frame_or_wake(
+        &mut self,
+        deadline: Option<Instant>,
+        stop: &StopEvent,
+        wake: Option<&WakeEvent>,
+    ) -> Result<Awaited, ConnError> {
+        loop {
+            if let Some(payload) = self.take()? {
+                return Ok(Awaited::Frame(payload));
+            }
+            let timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            match self.pipe.read_or_wake(timeout, stop, wake)? {
+                ReadWait::Read(ReadOutcome::Data(d)) => self.buf.extend_from_slice(d),
+                ReadWait::Read(ReadOutcome::TimedOut) => return Ok(Awaited::TimedOut),
+                ReadWait::Read(ReadOutcome::Closed) => return Ok(Awaited::Closed),
+                ReadWait::Stopped => return Ok(Awaited::Stopped),
+                ReadWait::Woken => return Ok(Awaited::Woken),
+            }
+        }
+    }
+
     /// Writes one frame holding `payload` (cap `max_out`) within `timeout`.
     pub fn write_payload(
         &mut self,
@@ -120,5 +162,127 @@ impl FrameConn {
     /// Writes bytes as they are (tests use it for malformed and oversize frames).
     pub fn write_raw(&mut self, bytes: &[u8], timeout: Duration) -> Result<(), ConnError> {
         Ok(self.pipe.write_all(bytes, timeout)?)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use perfy_win::pipe::ServerOptions;
+    use perfy_win::sddl::SecurityDescriptor;
+    use perfy_wire::frame::MAX_REQUEST_PAYLOAD;
+
+    /// A bound far above what a loaded test machine needs; a wait only an event or data can end ends within it.
+    const SOON: Duration = Duration::from_secs(20);
+
+    /// A connected pair of framed connections: the server instance and the client.
+    fn pair() -> (FrameConn, FrameConn) {
+        let name = crate::name::test_name();
+        let me = perfy_win::token::process_user_sid().unwrap();
+        let mut sd =
+            SecurityDescriptor::from_sddl(&crate::sddl::console_host(&me).unwrap()).unwrap();
+        let options = ServerOptions {
+            first_instance: true,
+            max_instances: 2,
+            out_buffer: 4096,
+            in_buffer: 4096,
+        };
+        let mut server = Pipe::create_server(&name, Some(&mut sd), &options).unwrap();
+        let accepted = std::thread::spawn(move || {
+            assert!(server.connect(&|| false).unwrap());
+            server
+        });
+        let client = Pipe::open_client(&name, Duration::from_secs(5)).unwrap();
+        (
+            FrameConn::new(accepted.join().unwrap(), MAX_REQUEST_PAYLOAD),
+            FrameConn::new(client, MAX_REQUEST_PAYLOAD),
+        )
+    }
+
+    fn soon() -> Option<Instant> {
+        Some(Instant::now() + SOON)
+    }
+
+    fn after_ms(ms: u64) -> Option<Instant> {
+        Some(Instant::now() + Duration::from_millis(ms))
+    }
+
+    /// Item 255: a wake-up that ends the wait while a frame has arrived in part keeps its bytes; the rest completes
+    /// it, once.
+    #[test]
+    fn os_a_partly_read_frame_is_kept_across_a_wake_up() {
+        let (mut srv, mut client) = pair();
+        let (stop, wake) = (StopEvent::new().unwrap(), WakeEvent::new().unwrap());
+        let bytes = frame::frame(b"hello world", MAX_REQUEST_PAYLOAD).unwrap();
+        let (head, tail) = bytes.split_at(PREFIX_LEN + 2);
+        client.write_raw(head, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            srv.read_frame_or_wake(after_ms(50), &stop, Some(&wake))
+                .unwrap(),
+            Awaited::TimedOut
+        );
+        wake.wake().unwrap();
+        assert_eq!(
+            srv.read_frame_or_wake(None, &stop, Some(&wake)).unwrap(),
+            Awaited::Woken
+        );
+        client.write_raw(tail, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            srv.read_frame_or_wake(soon(), &stop, Some(&wake)).unwrap(),
+            Awaited::Frame(b"hello world".to_vec())
+        );
+        assert_eq!(
+            srv.read_frame_or_wake(after_ms(20), &stop, Some(&wake))
+                .unwrap(),
+            Awaited::TimedOut,
+            "nothing read twice"
+        );
+    }
+
+    /// Item 255: a frame that arrived wins over a wake-up raised with it; the wake-up ends the next wait, the stop
+    /// ends a wait without a deadline at once, and a closed pipe is reported.
+    #[test]
+    fn os_a_frame_wins_over_a_wake_up_and_the_stop_ends_a_wait_without_a_deadline() {
+        let (mut srv, mut client) = pair();
+        let (stop, wake) = (StopEvent::new().unwrap(), WakeEvent::new().unwrap());
+        client
+            .write_payload(b"req", MAX_REQUEST_PAYLOAD, Duration::from_secs(5))
+            .unwrap();
+        wake.wake().unwrap();
+        assert_eq!(
+            srv.read_frame_or_wake(soon(), &stop, Some(&wake)).unwrap(),
+            Awaited::Frame(b"req".to_vec())
+        );
+        assert_eq!(
+            srv.read_frame_or_wake(soon(), &stop, Some(&wake)).unwrap(),
+            Awaited::Woken
+        );
+        stop.set().unwrap();
+        assert_eq!(
+            srv.read_frame_or_wake(None, &stop, Some(&wake)).unwrap(),
+            Awaited::Stopped
+        );
+        drop(client);
+        assert_eq!(
+            srv.read_frame_or_wake(soon(), &StopEvent::new().unwrap(), None)
+                .unwrap(),
+            Awaited::Closed
+        );
+    }
+
+    /// An oversize prefix is refused as soon as it arrives, as by `read_frame`.
+    #[test]
+    fn os_an_oversize_prefix_is_refused_by_a_read_that_waits_for_a_wake_up() {
+        let (mut srv, mut client) = pair();
+        let (stop, wake) = (StopEvent::new().unwrap(), WakeEvent::new().unwrap());
+        let too_big = u32::try_from(MAX_REQUEST_PAYLOAD + 1)
+            .unwrap()
+            .to_le_bytes();
+        client.write_raw(&too_big, Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            srv.read_frame_or_wake(soon(), &stop, Some(&wake)),
+            Err(ConnError::BadPrefix(_))
+        ));
     }
 }

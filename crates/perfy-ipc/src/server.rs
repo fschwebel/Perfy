@@ -139,12 +139,20 @@ impl std::error::Error for StartError {}
 pub struct Connection {
     pub conn: FrameConn,
     stop: Arc<AtomicBool>,
+    stop_event: Arc<StopEvent>,
 }
 
 impl Connection {
-    /// True once the listener is stopping; handlers poll it and return.
+    /// True once the listener is stopping; handlers look at it before every wait and return.
     pub fn stopping(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    /// The listener's stop event, raised after the flag of [`Connection::stopping`] is set: a handler that waits for
+    /// a frame waits for it as well ([`FrameConn::read_frame_or_wake`], item 255), so the stop ends the wait at once.
+    /// A shared handle, so that the handler can wait on it while it reads through `conn`.
+    pub fn stop_event(&self) -> Arc<StopEvent> {
+        Arc::clone(&self.stop_event)
     }
 }
 
@@ -351,7 +359,7 @@ fn accept_loop(
     first: Pipe,
     handler: &Handler,
     stop: &Arc<AtomicBool>,
-    stop_event: &StopEvent,
+    stop_event: &Arc<StopEvent>,
     workers: &Mutex<Vec<JoinHandle<()>>>,
     active: &Arc<AtomicUsize>,
 ) -> Result<(), String> {
@@ -394,6 +402,7 @@ fn accept_loop(
         let connection = Connection {
             conn: FrameConn::new(connected, MAX_REQUEST_PAYLOAD),
             stop: Arc::clone(stop),
+            stop_event: Arc::clone(stop_event),
         };
         let handler = Arc::clone(handler);
         let spawned = std::thread::Builder::new()
@@ -476,6 +485,40 @@ mod tests {
             ),
             (true, true, true)
         );
+    }
+
+    /// Item 255: a connection thread that waits for a frame or a wake-up, without a deadline, ends at once when the
+    /// listener stops (its stop event); a wake-up raised meanwhile ends the wait as well.
+    #[test]
+    fn os_a_stop_ends_a_connection_that_waits_for_a_frame_or_a_wake_up() {
+        use crate::conn::Awaited;
+        use perfy_win::pipe::WakeEvent;
+        let name = test_name();
+        let wake = Arc::new(WakeEvent::new().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handler: Handler = {
+            let wake = Arc::clone(&wake);
+            Arc::new(move |mut c: Connection| {
+                let mut ends = Vec::new();
+                for _ in 0..2 {
+                    let end = c
+                        .conn
+                        .read_frame_or_wake(None, &c.stop_event(), Some(&wake));
+                    ends.push(end.ok());
+                }
+                let _ = tx.send(ends);
+            })
+        };
+        let listener = Listener::start(config(&name), handler).unwrap();
+        let _client = Pipe::open_client(&name, Duration::from_secs(5)).unwrap();
+        wake.wake().unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        listener.request_stop();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(20)).unwrap(),
+            [Some(Awaited::Woken), Some(Awaited::Stopped)]
+        );
+        listener.stop();
     }
 
     /// BC-67: a connection thread that does not return (here it ignores the stop flag for 5 s, as a session

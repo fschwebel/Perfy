@@ -125,7 +125,9 @@ Rules for every Perfy pipe server:
    after every wake-up and before every wait, so none is lost). Data wins over a stop and a wake-up raised at the
    same time, the stop over the wake-up, and what did not end a wait stays raised for the next one. A read that
    ended on a stop or a wake-up stays pending and is continued by the next call or cancelled when the pipe is
-   dropped. The accept thread of `perfy-ipc` waits with `connect_until` on its listener's stop event, raised by
+   dropped. `perfy_ipc::conn::FrameConn::read_frame_or_wake` does the same for frames and keeps the bytes of a
+   frame received in part, and every connection handed to a handler carries its listener's stop event
+   (`Connection::stop_event`, raised after the stop flag is set). The accept thread of `perfy-ipc` waits with `connect_until` on its listener's stop event, raised by
    `request_stop` and by the stop itself; a client that connects while the stop is raised is not handed to a
    handler. The accept loop of the broker and the connection threads still use the polled forms and are to
    move to these.
