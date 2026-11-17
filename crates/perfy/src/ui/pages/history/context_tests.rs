@@ -185,11 +185,11 @@ fn the_parts_not_shown_are_beyond_31_days_or_pending() {
     let day = 86_400i64;
     let range = (at(0), at(40 * day));
     let covered = (at(9 * day), at(40 * day - 30));
-    let u = Uncovered::of(range, covered, false);
+    let u = Uncovered::of(range, covered, covered, false);
     assert_eq!(u.beyond, Some((at(0).micros(), at(9 * day).micros())));
     assert_eq!(u.pending, [None, None]);
     assert_eq!(u.text_at(at(day).micros()), Some(BEYOND_TEXT));
-    let live = Uncovered::of(range, covered, true);
+    let live = Uncovered::of(range, covered, covered, true);
     assert_eq!(
         live.pending,
         [
@@ -199,7 +199,8 @@ fn the_parts_not_shown_are_beyond_31_days_or_pending() {
     );
     assert_eq!(live.text_at(at(40 * day - 10).micros()), Some(PENDING_TEXT));
     assert_eq!(live.text_at(at(20 * day).micros()), None);
-    let short = Uncovered::of((at(0), at(3_600)), (at(600), at(3_600)), true);
+    let short = (at(0), at(3_600));
+    let short = Uncovered::of(short, short, (at(600), at(3_600)), true);
     assert_eq!(short.beyond, None);
     assert_eq!(
         short.pending,
@@ -207,8 +208,23 @@ fn the_parts_not_shown_are_beyond_31_days_or_pending() {
     );
     for (a, b) in [(i64::MIN, i64::MAX), (i64::MAX, i64::MIN), (0, 0)] {
         let r = (Timestamp::from_micros(a), Timestamp::from_micros(b));
-        let _ = Uncovered::of(r, r, true);
+        let _ = Uncovered::of(r, r, r, true);
     }
+}
+
+/// BC-2925: past 31 days, a range whose end is not on a whole minute is asked to the next minute, and the service
+/// takes its 31 days back from there: the seconds between the last 31 days of the range and the start asked are
+/// hatched with the earlier part, not left as time without a run ("not recorded"). The answer covers the rest.
+#[test]
+fn the_part_before_the_start_asked_is_hatched() {
+    let day = 86_400i64;
+    let range = (at(0), at(40 * day + 25));
+    let asked = (at(9 * day + 60), at(40 * day + 60));
+    let u = Uncovered::of(range, asked, asked, false);
+    assert_eq!(u.beyond, Some((at(0).micros(), asked.0.micros())));
+    assert_eq!(u.text_at(at(9 * day + 40).micros()), Some(BEYOND_TEXT));
+    assert_eq!(u.pending, [None, None]);
+    assert_eq!(u.text_at(asked.0.micros()), None);
 }
 
 /// UIR-46: a click on a session zooms to it with a tenth of its length either side, not after the clock; a session of

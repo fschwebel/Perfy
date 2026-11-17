@@ -615,9 +615,10 @@ pub(super) fn header(
     action
 }
 
-/// The parts of the page range the lanes do not show from the answer covering `covered`: before the last 31 days of a
-/// longer range (hatched, SD9), and the rest of the range the answer does not cover while it is pending (following
-/// live data, or an answer for another range).
+/// The parts of the page range the lanes do not show from the answer covering `covered`, the range `asked` being the
+/// request's: before the last 31 days of a longer range, or before the start asked when the service's rounding to
+/// whole minutes put it later (hatched, SD9); and the rest of the range the answer does not cover while it is pending
+/// (following live data, or an answer for another range).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct Uncovered {
     beyond: Option<(i64, i64)>,
@@ -627,11 +628,12 @@ struct Uncovered {
 impl Uncovered {
     fn of(
         (from, to): (Timestamp, Timestamp),
+        asked: (Timestamp, Timestamp),
         covered: (Timestamp, Timestamp),
         pending: bool,
     ) -> Uncovered {
         let (from, to) = (from.micros(), to.micros());
-        let limit = to.saturating_sub(COVER_US);
+        let limit = to.saturating_sub(COVER_US).max(asked.0.micros());
         let beyond = (from < limit).then_some((from, limit));
         let start = from.max(limit);
         let (a, b) = (covered.0.micros(), covered.1.micros());
@@ -849,7 +851,12 @@ pub(super) fn body(ui: &mut egui::Ui, app: &mut App, collapsed: bool, page: &Pag
         widgets::named_value(ui, &node("cursor row"), &text, false);
         return out;
     }
-    let uncovered = Uncovered::of(page.range, covered, page.follow || page.asked != covered);
+    let uncovered = Uncovered::of(
+        page.range,
+        page.asked,
+        covered,
+        page.follow || page.asked != covered,
+    );
     let value = match page.cursor {
         Some(t) => second_text(reply, t, &p, &devices, stopped),
         None => "No cursor: point at the lanes or a chart".to_owned(),

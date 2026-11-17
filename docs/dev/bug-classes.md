@@ -10668,7 +10668,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     no hypervisor fact), so no virtual-machine sentence.
 - **Prevention**: a missing status entry goes through `source_names::unlisted` (agent source and no agent, broker
   source, else this service does not have it); a reason a source narrows goes through
-  `source_names::source_reason_sentence`.
+  `source_names::source_reason_sentence`; a request for the range shown covers it whole, in whole seconds, unless
+  the range follows live data, whose end not asked yet is drawn as pending (`HistoryState::timeline_range`,
+  `context::Uncovered::of`).
 - **Regression test**: `perfy` `ui_support::an_nvidia_gpu_without_an_agent_is_not_checked_and_says_why_in_both_themes`,
   `ui_support::without_the_hardware_broker_the_rows_say_it_is_not_installed_in_both_themes`,
   `ui_support::the_sources_table_says_that_frame_timing_is_not_installed_in_both_themes`,
@@ -10679,6 +10681,19 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-09: the Hardware support card, Now's absence lines and Frames tile, the Sources table, the agent
     refusal (fixed).
+  - 2026-11-17 (item 298, F4 of its review): on the track of item 298, Measurements' lanes item said "not recorded"
+    for seconds without a run that its request had not asked: its own request rounded the end of every range down
+    to 10 s or 1 min (`limiters::request_range`), so a selection or a session zoom ending at 13:41:07 was asked to
+    13:41:00; and past 31 days the seconds between the last 31 days of the range and the start the service answers
+    were neither hatched nor answered. Fixed: since its integration with item 297 the item asks the range both
+    pages share (`HistoryState::timeline_range`), whole and in whole seconds unless it follows live data, and the
+    part before the start asked is hatched (`context::Uncovered::of`). Searched: the other ranged requests of the
+    window that round their range (`rg -n "div_euclid" crates/perfy/src/ui/pages crates/perfy/src/ui/power.rs`):
+    the overview of Measurements (`navigator::on_grid`), the power estimate's grid and the episodes of Sessions
+    round outwards; not affected. Tests: `ui_history_lanes`
+    `a_range_that_does_not_follow_is_asked_to_its_end_in_both_themes` (with a feed that answers the range asked;
+    failed on the track: "10:25:44: not recorded"),
+    `history::context::tests::the_part_before_the_start_asked_is_hatched`.
 
 ### BC-2924 A state that can be judged only after a delay, shown as its opposite until then
 

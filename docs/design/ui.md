@@ -673,10 +673,16 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     strip keep their clicks. The hover text gives the run under the pointer field by field, or the time not
     recorded, and what a click does there.
   - Range (SD9): past 31 days the lanes cover the last 31 days of the range, the most the Timeline answers: the
-    earlier part is hatched, its hover text says why, and a note under the lanes reads "The lanes cover the last 31
-    days of the range, the most the service answers; the earlier part is hatched." (node "Measurements Bottlenecks
-    lanes: note"). While the page follows live data, or while the answer is for another range, the part of the range
-    it does not cover yet is drawn faint ("Waiting for the service's answer" on hover).
+    earlier part is hatched (up to the start the service answers, which its rounding to whole minutes can put a few
+    seconds later), its hover text says why, and a note under the lanes reads "The lanes cover the last 31 days of the
+    range, the most the service answers; the earlier part is hatched." (node "Measurements Bottlenecks lanes: note").
+    The request is for the range both pages share (item 297, `HistoryState::timeline_range` through
+    `timeline::runs_key`, the range asked given to the item as `context::PageView::asked`): a range that follows live
+    data is asked to the clock reading taken at the charts' live interval, so that it is not asked at every frame,
+    any other range whole, in whole seconds, so that every second of a selection or a session zoom is asked (BC-2925:
+    asked to a mark rounded down, the last seconds of a range ending at 13:41:07 would read "not recorded"). While
+    the page follows live data, or while the answer is for another range, the part of the range it does not cover
+    yet is drawn faint ("Waiting for the service's answer" on hover).
   - Faults: the item's body is drawn inside a fault boundary of its own (`App::draw_part`, `guard::Part::HistoryLanes`;
     faults kept by page and part, `guard::Boundary`, with the back-off of a page): a panic shows "Bottlenecks lanes
     could not be drawn. The charts keep working." with "Try again now" in its place (node "Part failure notice") and

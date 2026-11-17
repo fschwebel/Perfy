@@ -616,6 +616,107 @@ fn a_click_on_a_session_zooms_to_it_with_a_margin_in_both_themes() {
     }
 }
 
+/// A feed that answers each Timeline request as the service does, with the runs and sessions of `reply` inside the
+/// range asked and that range as the answer's; every other command goes to the fixture's source.
+struct AskedRangeFeed {
+    inner: InlineFeed<TraceSource>,
+    reply: TimelineReply,
+    answers: Vec<Event>,
+}
+
+impl Feed for AskedRangeFeed {
+    fn send(&mut self, command: Command) {
+        match command {
+            Command::Timeline { request, query } => {
+                let result = Ok(within(&self.reply, (query.from, query.to)));
+                self.answers.push(Event::Timeline { request, result });
+            }
+            other => self.inner.send(other),
+        }
+    }
+
+    fn poll(&mut self) -> Vec<Event> {
+        let mut events = self.inner.poll();
+        events.append(&mut self.answers);
+        events
+    }
+}
+
+/// The runs and sessions of `reply` inside `range`, cut to it, with `range` as the answer's range.
+fn within(reply: &TimelineReply, (from, to): (Timestamp, Timestamp)) -> TimelineReply {
+    let runs = reply
+        .runs
+        .iter()
+        .filter(|r| r.to > from && r.from < to)
+        .map(|r| {
+            let (a, b) = (r.from.max(from), r.to.min(to));
+            TimelineRun {
+                from: a,
+                to: b,
+                seconds: u32::try_from(b.micros_since(a) / 1_000_000).expect("in range"),
+                ..r.clone()
+            }
+        })
+        .collect();
+    let sessions = reply
+        .sessions
+        .iter()
+        .filter(|s| s.end > from && s.start < to)
+        .cloned()
+        .collect();
+    TimelineReply {
+        from,
+        to,
+        runs,
+        sessions,
+        ..reply.clone()
+    }
+}
+
+/// F4 of the review of item 298 (BC-2925): a range that does not follow live data is asked to its end. A session zoom
+/// ending 7 s after a 10-second mark gets the runs of its last seconds, which the lanes name; before, the request ended
+/// at the mark and the lanes said "not recorded" for seconds that were recorded. With a feed that answers the range
+/// asked, as the service does. In both themes.
+#[test]
+fn a_range_that_does_not_follow_is_asked_to_its_end_in_both_themes() {
+    use LabelState::Limited;
+    // A session of 100 s whose zoom (10 s either side) ends 7 s after a 10-second mark.
+    let late = 100 + (end_s() + 3).rem_euclid(10);
+    let early = late + 100;
+    let runs = reply_of(
+        vec![run(early + 60, 0, Limited, Some("MEM"), Some(COMPILING))],
+        vec![session(early, late, COMPILING)],
+    );
+    for look in [DARK, LIGHT] {
+        let feed = AskedRangeFeed {
+            inner: InlineFeed::new(fixture_source()),
+            reply: runs.clone(),
+            answers: Vec::new(),
+        };
+        let mut h = harness(app(Box::new(feed), look, None, None));
+        h.run();
+        open(&mut h, "Measurements");
+        tall(&mut h);
+        let range = show_custom(&mut h, 600);
+        tall(&mut h);
+        let on_session = point(&h, 0, at(late + 50), range);
+        click(&mut h, on_session);
+        let zoom = (at(early + 10), at(late - 10));
+        assert_eq!(h.state().history_span(), Some(zoom));
+        assert_eq!(zoom.1.micros().rem_euclid(10_000_000), 7_000_000);
+        h.run();
+        // A second 3 s before the end of the zoom.
+        let p = point(&h, 1, at(late - 7), zoom);
+        h.event(egui::Event::PointerMoved(p));
+        h.run_steps(2);
+        let value = h.get_by_label(LANES_NODE).value().unwrap_or_default();
+        assert!(
+            value.contains(&resource("MEM")) && !value.contains("not recorded"),
+            "{value}"
+        );
+    }
+}
+
 /// SD9: past 31 days the lanes cover the last 31 days of the range: the earlier part is hatched, says why on hover,
 /// and a note under the lanes says so. In both themes.
 #[test]
