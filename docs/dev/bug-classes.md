@@ -10498,7 +10498,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `a_resume_during_a_backoff_wait_makes_the_next_start_settle`,
   `a_run_that_ends_while_the_services_settle_makes_the_next_start_settle`,
   `a_backoff_wait_that_ends_a_heartbeat_late_makes_the_next_start_settle`,
-  `a_sleep_while_idle_makes_the_next_start_settle`.
+  `a_sleep_while_idle_makes_the_next_start_settle`,
+  `a_sleep_during_the_settle_phase_before_a_start_starts_it_again`,
+  `a_sleep_during_a_runs_settle_phase_starts_it_again`.
 - **Instances**:
   - 2026-11-05: `broker::effects::compare` (fixed, DEC-176). Earlier partial fixes: BC-2512, BC-2731.
   - 2026-11-17 (item 292 security review F1): the supervisor's start after a resume that no running helper took (a
@@ -10513,11 +10515,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     took its snapshot right before the spawn, and its side-effect check compared it with a snapshot taken while the
     devices re-enumerate. Fixed: a wait between runs that ends later than due by more than the heartbeat (`Instant`
     counts the sleep; `Run::woke`) makes the next start settle first (`idle_resumable`, `wait_for_listener`).
-    Searched: the supervisor's other waits. Residuals, not detected (TM-20): a sleep during the helper's `Init` (the
-    start window: its reference is from before the sleep, its `Resume` is dropped), and a sleep longer than the
-    settle cap during a settle phase (`settle_before_start`, a run's phase after a resume), which may end at the wake
-    with a reference taken then, before the `Resume` event restarts it. `hold_not_supported` waits for a `Resume`, and
-    a run's heartbeat deadline is item 292 security review F2's (BC-2680).
+    Searched: the supervisor's other waits. Residual, not detected (TM-20): a sleep during the helper's `Init` (the
+    start window: its reference is from before the sleep, its `Resume` is dropped). `hold_not_supported` waits for a
+    `Resume`, and a run's heartbeat deadline is item 292 security review F2's (BC-2680).
+  - 2026-11-17 (review SR-02-R1): a sleep longer than the settle cap (30 s) during a settle phase
+    (`settle_before_start`, a run's phase after a resume) ended the phase at the first snapshot after the wake, since
+    the cap is measured with `Instant`, which counts the sleep; that snapshot, taken while the devices re-enumerate,
+    became the reference of the start window, before the `Resume` event could start the phase again. Fixed: both
+    phases run on `Machine::now`, and a snapshot taken later than due by more than the heartbeat starts the phase
+    again (`Run::late`), as a `Resume` event does. Searched: the supervisor's other uses of `settle_cap` and
+    `settle_interval` (none outside the two phases).
 
 ### BC-2907 A diagnostic run in another configuration than the code it diagnoses
 

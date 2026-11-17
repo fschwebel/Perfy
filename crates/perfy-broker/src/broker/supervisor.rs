@@ -40,10 +40,10 @@
 //!    re-initialisation, about 2-3 s. A resume that no running helper takes (one during a backoff or a gate's
 //!    wait), and one whose settle phase the run did not finish, make the next start settle first (item 292 security
 //!    review F1), and so does a wait between runs that ends later than due by more than the heartbeat (a sleep of the
-//!    PC, which `Instant` counts), before the `Resume` event comes (integration follow-up review SR-02). Not detected
-//!    (residuals, BC-2906): a sleep during the helper's `Init`, whose `Resume` comes before the first `Running` and is
-//!    dropped, and a sleep longer than the settle cap during a settle phase, which may then end at the wake, before
-//!    the `Resume` event.
+//!    PC, which `Instant` counts), before the `Resume` event comes (integration follow-up review SR-02). A snapshot of
+//!    a settle phase taken later than due by more than the heartbeat (a sleep during the phase) starts the phase
+//!    again, as a `Resume` event does (review SR-02-R1). Not detected (residual, BC-2906): a sleep during the helper's
+//!    `Init`, whose `Resume` comes before the first `Running` and is dropped.
 //! 6. A helper that ended is restarted with exponential backoff ([`Timings::backoff`]); after
 //!    [`Timings::crash_loop_after`] failures in a row the status is `Unavailable{CrashLoop}` (still retried, every
 //!    [`Timings::crash_loop_retry`], #150; a system resume shortens that wait to [`Timings::backoff_max`]). A run
@@ -190,9 +190,9 @@ pub trait Machine: Send {
     fn source(&self) -> Source {
         Source::Rmsdk
     }
-    /// The clock of the supervisor's waits between runs (`Run::idle_resumable`, `Run::wait_for_listener`):
-    /// `Instant::now()`, which counts a sleep of the PC; tests move it forward to stand for one (integration follow-up
-    /// review SR-02).
+    /// The clock of the supervisor's waits between runs (`Run::idle_resumable`, `Run::wait_for_listener`) and of its
+    /// settle phases (`Run::settle_before_start`, a run's phase after a resume): `Instant::now()`, which counts a
+    /// sleep of the PC; tests move it forward to stand for one (integration follow-up review SR-02, review SR-02-R1).
     fn now(&self) -> Instant {
         Instant::now()
     }
@@ -932,9 +932,19 @@ impl Run {
     /// window before the first `Running`, would be dropped. Nothing holds the supervisor inside these waits, so such a
     /// late end is a sleep (or a thread kept off the processors as long, which costs a settle phase only).
     fn woke(&mut self, due: Instant, now: Instant, after: &'static str) {
-        if now.saturating_duration_since(due) > self.timings.heartbeat {
+        if self.late(due, now) {
             self.settle.get_or_insert(after);
         }
+    }
+
+    /// Whether a step due at `due` and taken at `now` (both on [`Machine::now`]) came later by more than the heartbeat:
+    /// it spanned a sleep of the PC, which `Instant` counts. In a settle phase such a snapshot starts the phase again,
+    /// as a `Resume` event does (review SR-02-R1, BC-2906): the phase's cap is measured with `Instant`, so the first
+    /// snapshot after a sleep longer than the cap ended the phase at once and kept the snapshot taken at the wake,
+    /// while devices re-enumerate, as the reference of the start window. A supervisor held that long in a run's phase
+    /// (an event-log write) restarts the phase too, which costs a longer settle phase only.
+    fn late(&self, due: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(due) > self.timings.heartbeat
     }
 
     /// RS-3: whether a subscriber was seen within [`Timings::idle_after`] (the hub looked at now).
@@ -1271,7 +1281,8 @@ impl Run {
     /// [`AFTER_IDLE_RESUME`]): at boot or after a wake devices still enumerate and drivers start, so the reference
     /// snapshot of the start window is taken under the resume rule ([`Settle`]). No helper runs meanwhile, so no
     /// sample exists; the status is `Starting`. A resume while settling starts the phase again (as in
-    /// [`Run::supervise`]). Returns the reference, or `None` on a stop.
+    /// [`Run::supervise`]), and so does a snapshot taken a heartbeat later than due ([`Self::late`]: a sleep of the PC
+    /// during the phase). Returns the reference, or `None` on a stop.
     fn settle_before_start(&mut self, after: &'static str) -> Option<Snapshot> {
         self.publish(
             State::Starting,
@@ -1279,35 +1290,40 @@ impl Run {
             0,
             &format!("waiting for the services to settle after {after}"),
         );
-        let mut started = Instant::now();
+        let started = self.machine.now();
         let mut settle = Settle::new(started, self.machine.snapshot());
         let mut next = started + self.timings.settle_interval;
         loop {
             match self
                 .events
-                .recv_timeout(next.saturating_duration_since(Instant::now()))
+                .recv_timeout(next.saturating_duration_since(self.machine.now()))
             {
                 Ok(Event::Control(Control::Stop)) | Err(RecvTimeoutError::Disconnected) => {
                     return None;
                 }
                 Ok(Event::Control(Control::Resume)) => {
-                    started = Instant::now();
-                    settle = Settle::new(started, self.machine.snapshot());
-                    next = started + self.timings.settle_interval;
+                    let now = self.machine.now();
+                    settle = Settle::new(now, self.machine.snapshot());
+                    next = now + self.timings.settle_interval;
                     continue;
                 }
                 // No helper of this process exists yet.
                 Ok(Event::Helper(..)) => continue,
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            let now = Instant::now();
+            let now = self.machine.now();
             if now < next {
+                continue;
+            }
+            if self.late(next, now) {
+                settle = Settle::new(now, self.machine.snapshot());
+                next = now + self.timings.settle_interval;
                 continue;
             }
             match settle.observe(now, self.machine.snapshot(), self.timings.settle_cap) {
                 SettleStep::Wait(s) => {
                     settle = s;
-                    next = Instant::now() + self.timings.settle_interval;
+                    next = self.machine.now() + self.timings.settle_interval;
                 }
                 SettleStep::Done(settled) => {
                     self.note(
@@ -1423,15 +1439,29 @@ impl Run {
             let event = if let Some(e) = overdue {
                 e
             } else {
+                // The settle phase runs on the machine's clock ([`Machine::now`]; `next` is on it too).
                 if let Some((settle, next)) = settling.take() {
-                    if now < next {
+                    let clock = self.machine.now();
+                    if clock < next {
                         *settling = Some((settle, next));
+                    } else if self.late(next, clock) {
+                        // Review SR-02-R1: a sleep of the PC during the phase starts it again.
+                        *settling = Some((
+                            Settle::new(clock, self.machine.snapshot()),
+                            clock + self.timings.settle_interval,
+                        ));
+                        continue;
                     } else {
-                        match settle.observe(now, self.machine.snapshot(), self.timings.settle_cap)
-                        {
+                        match settle.observe(
+                            clock,
+                            self.machine.snapshot(),
+                            self.timings.settle_cap,
+                        ) {
                             SettleStep::Wait(settle) => {
-                                *settling =
-                                    Some((settle, Instant::now() + self.timings.settle_interval));
+                                *settling = Some((
+                                    settle,
+                                    self.machine.now() + self.timings.settle_interval,
+                                ));
                             }
                             SettleStep::Done(settled) => {
                                 self.note(
@@ -1461,10 +1491,14 @@ impl Run {
                         continue;
                     }
                 }
-                let wake = settling
-                    .as_ref()
-                    .map_or(deadline, |(_, next)| (*next).min(deadline))
-                    .min(next_look);
+                let wake = match settling.as_ref() {
+                    Some((_, next)) => {
+                        let left = next.saturating_duration_since(self.machine.now());
+                        now.checked_add(left).unwrap_or(now).min(deadline)
+                    }
+                    None => deadline,
+                }
+                .min(next_look);
                 match self
                     .events
                     .recv_timeout(wake.saturating_duration_since(now))
@@ -1491,7 +1525,7 @@ impl Run {
                     }
                     // DEC-91: settle first (a resume while settling starts the phase again); the helper keeps
                     // running on its previous initialisation and its samples are not forwarded meanwhile.
-                    let now = Instant::now();
+                    let now = self.machine.now();
                     *settling = Some((
                         Settle::new(now, self.machine.snapshot()),
                         now + self.timings.settle_interval,

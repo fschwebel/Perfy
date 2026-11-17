@@ -40,10 +40,20 @@ struct Script {
     failing_writes: u32,
     /// The writes of the disabled state tried.
     writes: u32,
-    /// How far the clock of the waits between runs is ahead of `Instant` (a sleep of the PC, integration follow-up
-    /// review SR-02), and how often that clock was read.
+    /// How far the clock of the waits between runs and of the settle phases is ahead of `Instant` (a sleep of the PC,
+    /// integration follow-up review SR-02), and how often that clock was read.
     skew: Duration,
     clock_reads: u32,
+    /// A sleep of the PC still to come: at the read of that number (`clock_reads`), the clock moves forward by the
+    /// duration (review SR-02-R1: a sleep placed between two given reads, not at a moment of the test thread).
+    sleep_at: Option<(u32, Duration)>,
+}
+
+impl Script {
+    /// Puts a sleep of `by` at the `n`-th read of the clock from now.
+    fn sleep_at_read(&mut self, n: u32, by: Duration) {
+        self.sleep_at = Some((self.clock_reads + n, by));
+    }
 }
 
 #[derive(Clone, Default)]
@@ -113,6 +123,12 @@ impl Machine for Machined {
     fn now(&self) -> Instant {
         let mut s = self.shared.lock();
         s.clock_reads += 1;
+        if let Some((at, by)) = s.sleep_at
+            && s.clock_reads >= at
+        {
+            s.skew += by;
+            s.sleep_at = None;
+        }
         Instant::now() + s.skew
     }
 }
@@ -2615,13 +2631,11 @@ fn a_backoff_wait_that_ends_a_heartbeat_late_makes_the_next_start_settle() {
         crash_loop_after: 100,
         ..FAST
     };
-    let (s, hub) = start_with("crash", &machine, timings);
-    wait_for(&hub, "the first crash", |st| {
-        st.detail == "the helper exited with code 0x9"
-    });
-    // The backoff wait has read its clock for its deadline (no earlier part of the loop reads it): the PC sleeps.
-    wait_until("the backoff wait", || machine.lock().clock_reads > 0);
-    machine.lock().skew = Duration::from_secs(5);
+    let (s, hub) = start_with("crash-after:500", &machine, timings);
+    wait_for(&hub, "running", is(State::Running, None));
+    // A run reads the clock only while it settles: the backoff wait's first read is its deadline, and the PC sleeps
+    // before its second.
+    machine.lock().sleep_at_read(2, Duration::from_secs(5));
     let starts = wait_for_a_settle_after_a_resume(&machine);
     s.stop();
     assert_eq!(starts, 2, "the settle phase of the second start");
@@ -2635,15 +2649,14 @@ fn a_sleep_while_idle_makes_the_next_start_settle() {
     let machine = FakeMachine::default();
     let (s, hub) = start_with("ok", &machine, IDLE_FAST);
     wait_for(&hub, "idle", idle);
-    wait_until("the idle wait", || machine.lock().clock_reads > 0);
-    let reads = {
-        let mut m = machine.lock();
-        m.skew = Duration::from_secs(5);
-        m.clock_reads
-    };
+    // The idle wait reads the clock for its first look's due time, then at each look: the second read from now is
+    // a look, whose due time was read before the sleep.
+    machine.lock().sleep_at_read(2, Duration::from_secs(5));
+    wait_until("the sleep", || machine.lock().sleep_at.is_none());
+    let reads = machine.lock().clock_reads;
     // The first look after the sleep has been judged once the next one reads the clock.
-    wait_until("two looks after the sleep", || {
-        machine.lock().clock_reads >= reads + 2
+    wait_until("a look after the sleep", || {
+        machine.lock().clock_reads > reads
     });
     let (_, _rx) = hub.subscribe();
     wait_for(&hub, "running again", is(State::Running, None));
@@ -2657,6 +2670,79 @@ fn a_sleep_while_idle_makes_the_next_start_settle() {
         "{:?}",
         m.infos
     );
+}
+
+/// The settle line of `after` in the state events, once written (up to 30 s).
+fn settle_line(machine: &FakeMachine, after: &str) -> String {
+    let wanted = format!(" after {after} (");
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(line) = machine
+            .lock()
+            .infos
+            .iter()
+            .find(|l| l.starts_with("rmsdk: the services settled ") && l.contains(&wanted))
+        {
+            return line.clone();
+        }
+        assert!(
+            Instant::now() < end,
+            "no settle line after {after}: {:?}",
+            machine.lock().infos
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Review SR-02-R1 (BC-2906): a sleep of the PC longer than the settle cap during the settle phase before the broker's
+/// first start starts the phase again: the snapshot due before the sleep and taken after it, later than due by more
+/// than the heartbeat, is not compared. Here the clock moves 5 s forward (the cap is 2 s) before the phase's second
+/// snapshot. Before, that snapshot ended the phase at once, as capped, and became the reference of the start window
+/// while devices re-enumerate after the wake.
+#[test]
+fn a_sleep_during_the_settle_phase_before_a_start_starts_it_again() {
+    let machine = FakeMachine::default();
+    {
+        let mut m = machine.lock();
+        // The phase's first snapshot, then a driver that re-enumerates at the wake, then stable services.
+        m.snapshots = vec![Snapshot::empty(), with_driver("Waking")];
+        // The phase reads the clock for its start, then for the wait of its second snapshot.
+        m.sleep_at_read(2, Duration::from_secs(5));
+    }
+    let (s, hub) = start("ok", &machine);
+    let line = settle_line(&machine, "the broker started");
+    assert!(
+        line.contains(" snapshots; two consecutive snapshots were equal"),
+        "{line}"
+    );
+    // The reference is the settled state, so the start window finds no side effect.
+    wait_for(&hub, "running", is(State::Running, None));
+    s.stop();
+}
+
+/// Review SR-02-R1 (BC-2906): as above, for a run's settle phase after a resume: the clock moves 5 s forward between
+/// the phase's start and its second snapshot, and the phase starts again instead of ending capped with the snapshot
+/// taken at the wake as its reference.
+#[test]
+fn a_sleep_during_a_runs_settle_phase_starts_it_again() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start("ok", &machine);
+    wait_for(&hub, "running", is(State::Running, None));
+    {
+        let mut m = machine.lock();
+        m.snapshots = vec![Snapshot::empty(), with_driver("Waking")];
+        // A run reads the clock only while it settles: the first read from now starts the phase, the second is the
+        // look at its second snapshot.
+        m.sleep_at_read(2, Duration::from_secs(5));
+    }
+    s.resume();
+    let line = settle_line(&machine, "a resume");
+    s.stop();
+    assert!(
+        line.contains(" snapshots; two consecutive snapshots were equal"),
+        "{line}"
+    );
+    assert_eq!(machine.lock().preflights, 1, "no restart");
 }
 
 /// The supervisor of the fake helper in mode `refused-run:<code>` (its run's end at once, as the end of a run of 30
