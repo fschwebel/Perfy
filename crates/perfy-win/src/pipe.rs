@@ -15,7 +15,9 @@
 //! Every read and write has a timeout; an operation still pending when the handle is dropped is cancelled
 //! and waited for before its buffer and `OVERLAPPED` are freed. A thread that waits for a client or for data
 //! can wait for a stop request as well ([`StopEvent`], [`Pipe::connect_until`], [`Pipe::read_until`]): it then
-//! wakes up for the client, the data, the time-out or the stop, and not every 50 ms to look at a flag.
+//! wakes up for the client, the data, the time-out or the stop, and not every 50 ms to look at a flag. A thread
+//! that waits for a delay or for another process or thread to end waits for the stop as well ([`StopEvent::wait`],
+//! [`StopEvent::wait_for`]).
 
 #![deny(
     clippy::indexing_slicing,
@@ -34,7 +36,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_DATA,
     ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
-    GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_ABANDONED_0, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{SECURITY_ATTRIBUTES, TOKEN_QUERY};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -104,15 +107,65 @@ impl StopEvent {
         let r = unsafe { WaitForSingleObject(self.event.as_raw_handle(), 0) };
         r != WAIT_TIMEOUT
     }
+
+    /// Waits up to `timeout` for the stop: `Ok(true)` once it is raised (at once when it already was), `Ok(false)`
+    /// after the time-out (item 255: a thread that waits out a delay ends it on the stop instead of looking at a
+    /// flag every few milliseconds).
+    pub fn wait(&self, timeout: Duration) -> Result<bool> {
+        // SAFETY: the event handle is owned by `self` and live for the call.
+        let r = unsafe { WaitForSingleObject(self.event.as_raw_handle(), millis(timeout)) };
+        match r {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(Error::last("WaitForSingleObject")),
+        }
+    }
+
+    /// Waits until `object` is signalled (a process or a thread that ended) or the stop is raised, at most `timeout`
+    /// (`None`: without a time-out), instead of looking at both in turns (item 255). An object signalled when the
+    /// stop is raised as well gives [`Waited::Completed`].
+    pub fn wait_for(
+        &self,
+        object: BorrowedHandle<'_>,
+        timeout: Option<Duration>,
+    ) -> Result<Waited> {
+        wait_either(object, self, timeout)
+    }
+
+    /// The event handle, for a wait in another module of this crate (a window's message loop).
+    pub(crate) fn raw(&self) -> HANDLE {
+        self.event.as_raw_handle()
+    }
 }
 
-/// How a wait for an operation and a [`StopEvent`] ended.
+/// How a wait for an operation or an object and a [`StopEvent`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Waited {
-    /// The operation completed (also when the stop was raised at the same time).
+pub enum Waited {
+    /// The operation completed or the object was signalled (also when the stop was raised at the same time).
     Completed,
     Stopped,
     TimedOut,
+}
+
+/// Waits for `first` or `stop`, up to `timeout` (`None`: without a time-out); `first` wins when both are signalled.
+fn wait_either(
+    first: BorrowedHandle<'_>,
+    stop: &StopEvent,
+    timeout: Option<Duration>,
+) -> Result<Waited> {
+    let handles = [first.as_raw_handle(), stop.event.as_raw_handle()];
+    let ms = timeout.map_or(INFINITE, millis);
+    // SAFETY: `first` is borrowed and `stop` owns its event, so both handles stay live for the call; the array holds
+    // exactly the two handles passed as the count; the call waits for either (no wait-all) and changes no memory.
+    let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, ms) };
+    match r {
+        // A mutex its owner left without releasing it is signalled (and now owned): it counts as the first.
+        WAIT_OBJECT_0 | WAIT_ABANDONED_0 => Ok(Waited::Completed),
+        WAIT_TIMEOUT => Ok(Waited::TimedOut),
+        // WAIT_OBJECT_0 + 1: the second handle. Any other value is a failure.
+        r if r == WAIT_OBJECT_0.wrapping_add(1) => Ok(Waited::Stopped),
+        _ => Err(Error::last("WaitForMultipleObjects")),
+    }
 }
 
 /// Settings of a server instance.
@@ -226,18 +279,7 @@ impl Op {
     /// Waits for the event or for `stop`, up to `timeout` (`None`: without a time-out). A completed operation
     /// wins over a stop raised at the same time, so its result is never left unread.
     fn wait_or(&self, timeout: Option<Duration>, stop: &StopEvent) -> Result<Waited> {
-        let handles = [self.event.as_raw_handle(), stop.event.as_raw_handle()];
-        let ms = timeout.map_or(INFINITE, millis);
-        // SAFETY: both handles are live events owned by `self` and `stop`, which outlive the call; the array
-        // holds exactly the two handles passed as the count; the call waits for either (no wait-all).
-        let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, ms) };
-        match r {
-            WAIT_OBJECT_0 => Ok(Waited::Completed),
-            WAIT_TIMEOUT => Ok(Waited::TimedOut),
-            // WAIT_OBJECT_0 + 1: the second handle. Any other value is a failure.
-            r if r == WAIT_OBJECT_0.wrapping_add(1) => Ok(Waited::Stopped),
-            _ => Err(Error::last("WaitForMultipleObjects")),
-        }
+        wait_either(self.event.as_handle(), stop, timeout)
     }
 
     /// The result of the completed (or, with `block`, the pending) operation: bytes transferred or the
@@ -918,6 +960,64 @@ mod tests {
         stop.set().unwrap();
         assert!(stop.is_set());
         assert!(stop.is_set(), "reading it does not lower it");
+    }
+
+    /// Item 255: a delay ends on its time-out, or at once on a stop raised before or during it.
+    #[test]
+    fn os_a_delay_ends_on_its_time_out_or_on_the_stop() {
+        let stop = std::sync::Arc::new(StopEvent::new().unwrap());
+        assert_eq!(stop.wait(Duration::from_millis(20)), Ok(false));
+        let waiter = {
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || stop.wait(Duration::from_secs(3600)))
+        };
+        // Raised while the other thread waits (or before it starts to).
+        stop.set().unwrap();
+        assert_eq!(within(move || waiter.join().unwrap()), Some(Ok(true)));
+        assert_eq!(
+            within(move || stop.wait(Duration::from_secs(3600))),
+            Some(Ok(true)),
+            "raised before the wait"
+        );
+    }
+
+    /// Item 255: a wait for another thread ends when that thread ends, on the stop while it runs, and on the time-out;
+    /// a thread that already ended wins over a raised stop.
+    #[test]
+    fn os_a_wait_for_a_thread_ends_on_its_end_or_on_the_stop() {
+        use std::sync::Arc;
+        let stop = Arc::new(StopEvent::new().unwrap());
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let worker = Arc::new(std::thread::spawn(move || {
+            let _ = released.recv();
+        }));
+        assert_eq!(
+            stop.wait_for(worker.as_handle(), Some(Duration::from_millis(20))),
+            Ok(Waited::TimedOut)
+        );
+        let stopped = {
+            let (stop, worker) = (Arc::clone(&stop), Arc::clone(&worker));
+            std::thread::spawn(move || stop.wait_for(worker.as_handle(), None))
+        };
+        stop.set().unwrap();
+        assert_eq!(
+            within(move || stopped.join().unwrap()),
+            Some(Ok(Waited::Stopped)),
+            "the stop ends a wait without a time-out"
+        );
+        drop(release);
+        let ended = StopEvent::new().unwrap();
+        let worker_again = Arc::clone(&worker);
+        assert_eq!(
+            within(move || ended.wait_for(worker_again.as_handle(), None)),
+            Some(Ok(Waited::Completed)),
+            "the thread's end ends the wait"
+        );
+        assert_eq!(
+            stop.wait_for(worker.as_handle(), None),
+            Ok(Waited::Completed),
+            "an ended thread wins over a raised stop"
+        );
     }
 
     #[test]

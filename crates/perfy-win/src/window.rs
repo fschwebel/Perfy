@@ -7,7 +7,8 @@
 //!   blocks a logoff), `WM_ENDSESSION` with `wParam` TRUE and `WM_CLOSE` (Restart Manager, `taskkill` without
 //!   `/F`) reach the handler synchronously, inside the window procedure, because the process may be ended as soon
 //!   as `WM_ENDSESSION` returns. The window procedure runs the handler inside `catch_unwind`: a panic unwinding out
-//!   of an `extern "system"` function would abort the process.
+//!   of an `extern "system"` function would abort the process. [`SessionWindow::run_until`] waits for a message or
+//!   a [`StopEvent`] without a time-out; [`SessionWindow::run`] looks at a stop flag every 100 ms.
 //! - [`foreground_process_id`]: `GetForegroundWindow` and `GetWindowThreadProcessId` (no window title is read).
 //! - [`input_idle_ms`]: `GetLastInputInfo` against `GetTickCount` (both 32-bit millisecond counters).
 //! - [`send_to_process`]: test support that delivers the same messages to another process's window.
@@ -20,13 +21,15 @@
 
 use crate::bytes::wide_z;
 use crate::error::{Error, Result};
+use crate::pipe::StopEvent;
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WAIT_FAILED, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
+use windows_sys::Win32::System::Threading::INFINITE;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -170,7 +173,24 @@ impl SessionWindow {
 
     /// Pumps this thread's messages, giving each session event to `handler` (synchronously, inside the window
     /// procedure), until the window is destroyed (`WM_CLOSE`) or `stop` is set (then the window is destroyed).
+    /// The thread looks at `stop` every 100 ms; [`SessionWindow::run_until`] waits without a time-out.
     pub fn run(self, stop: &AtomicBool, handler: impl FnMut(SessionEvent) + 'static) {
+        self.pump(handler, &|| stop.load(Ordering::SeqCst), None);
+    }
+
+    /// [`SessionWindow::run`] until `stop` is raised: the thread waits for a message or the stop, without a
+    /// time-out (item 255: it no longer wakes every 100 ms to look at a flag). A stop raised before the call ends
+    /// it at once. Should the wait fail, the thread falls back to looking at the stop every 100 ms.
+    pub fn run_until(self, stop: &StopEvent, handler: impl FnMut(SessionEvent) + 'static) {
+        self.pump(handler, &|| stop.is_set(), Some(stop));
+    }
+
+    fn pump(
+        self,
+        handler: impl FnMut(SessionEvent) + 'static,
+        stopped: &dyn Fn() -> bool,
+        event: Option<&StopEvent>,
+    ) {
         HANDLER.with(|h| *h.borrow_mut() = Some(Box::new(handler)));
         let mut destroyed = false;
         'pump: loop {
@@ -193,11 +213,20 @@ impl SessionWindow {
                 // SAFETY: as above.
                 unsafe { DispatchMessageW(&msg) };
             }
-            if stop.load(Ordering::SeqCst) {
+            if stopped() {
                 break;
             }
-            // SAFETY: no handle array (count 0); waits for any input of this thread or the timeout.
-            unsafe { MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 100, QS_ALLINPUT) };
+            // The queue was just emptied: any message from now on is new input and ends the wait.
+            let waited = event.map(|stop| {
+                let handle = stop.raw();
+                // SAFETY: one live event handle, owned by `stop`, which outlives the call; waits for it or for any
+                // new input of this thread, without a time-out; no memory is written.
+                unsafe { MsgWaitForMultipleObjects(1, &handle, 0, INFINITE, QS_ALLINPUT) }
+            });
+            if waited.is_none_or(|r| r == WAIT_FAILED) {
+                // SAFETY: no handle array (count 0); waits for any input of this thread or the timeout.
+                unsafe { MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 100, QS_ALLINPUT) };
+            }
         }
         HANDLER.with(|h| *h.borrow_mut() = None);
         if destroyed {
@@ -788,6 +817,62 @@ mod tests {
             r"\Device\HarddiskVolume3\Users\x\perfy.exe"
         ));
         assert!(!same_image(r"\a\perfy.exe", r"\a\perfy.exe2"));
+    }
+
+    /// Item 255: a loop that waits without a time-out still delivers the session messages, and a stop raised from
+    /// another thread ends it.
+    #[test]
+    fn os_a_loop_that_waits_for_its_stop_event_reports_messages_and_ends_on_the_stop() {
+        let class = format!("perfy-test-window-until-{}", std::process::id());
+        let (tx, rx) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let stop = Arc::new(StopEvent::new().unwrap());
+        {
+            let (class, stop) = (class.clone(), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let window = SessionWindow::create(&class).unwrap();
+                window.run_until(&stop, move |e| tx.send(e).unwrap());
+                let _ = done_tx.send(());
+            });
+        }
+        let me = std::process::id();
+        let start = std::time::Instant::now();
+        while send_to_process(me, &class, SessionMessage::EndSession { close_app: false }).unwrap()
+            == 0
+        {
+            assert!(start.elapsed() < WINDOW_WAIT, "no window");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SessionEvent::Ending { close_app: false }
+        );
+        assert!(
+            done.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the loop waits while nothing is raised"
+        );
+        stop.set().unwrap();
+        assert_eq!(done.recv_timeout(WINDOW_WAIT), Ok(()), "the stop ends it");
+        assert_eq!(
+            send_to_process(me, &class, SessionMessage::Close).unwrap(),
+            0,
+            "the window is destroyed"
+        );
+    }
+
+    #[test]
+    fn os_a_stop_event_raised_before_the_loop_ends_it_at_once() {
+        let class = format!("perfy-test-window-raised-{}", std::process::id());
+        let stop = StopEvent::new().unwrap();
+        stop.set().unwrap();
+        let (done_tx, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            SessionWindow::create(&class)
+                .unwrap()
+                .run_until(&stop, |_| {});
+            let _ = done_tx.send(());
+        });
+        assert_eq!(done.recv_timeout(WINDOW_WAIT), Ok(()));
     }
 
     #[test]
