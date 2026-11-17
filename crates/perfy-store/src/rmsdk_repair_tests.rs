@@ -873,6 +873,57 @@ fn absurd_and_absent_values_are_judged_without_a_panic() {
     assert_eq!(done.unfilled + done.low_limit + done.high_limit, 0);
 }
 
+/// Item 301 review F6: the bytes a block takes count what its judgement holds (its ticks, its blobs, the values and
+/// flags of its series, one decoded chunk and the samples to flag), and the samples to flag take one bit each. A day
+/// block of 86 400 ticks and the ten series, every record refused: 8 bytes per sample to flag would be 6.9 MB.
+#[test]
+fn the_bytes_of_a_block_count_what_it_holds() {
+    let n = 86_400usize;
+    let zero = ChunkSample {
+        value: Some(0),
+        flags: SampleFlags::NONE,
+    };
+    let blob = encode_chunk(&vec![zero; n]).expect("encode");
+    let series: Vec<(SeriesId, Field, Resolution)> = GOOD
+        .iter()
+        .enumerate()
+        .map(|(i, (m, _))| {
+            let res = desc(m, EntityKey::cpu_package(0), SOURCE)
+                .expect("d")
+                .resolution;
+            (
+                SeriesId(100 + i as u32),
+                Field::from_metric(m).expect("field"),
+                res,
+            )
+        })
+        .collect();
+    let target = Target {
+        group: GROUP,
+        entity: "cpu/pkg0".to_owned(),
+        series,
+    };
+    let block = Block {
+        ticks: (0..n as i64).map(|k| ts(BASE + k * SECOND)).collect(),
+        blobs: vec![Some(blob.clone()); GOOD.len()],
+    };
+    let mut counts = Counts::default();
+    let (fix, bytes) = judge_block(&target, &block, ts(BASE + DAY), &mut counts).expect("judged");
+    assert_eq!(counts.refused(), n as u64, "every record refused");
+    assert_eq!(counts.samples, (n * GOOD.len()) as u64);
+    let bits = fix.bytes();
+    assert!(
+        bits <= GOOD.len() * (n.div_ceil(64) + 1) * 8,
+        "{bits} B to flag"
+    );
+    let held = n * size_of::<Timestamp>()
+        + GOOD.len() * blob.len()
+        + GOOD.len() * n * (size_of::<f64>() + size_of::<bool>())
+        + bits;
+    assert!(bytes as usize >= held, "{bytes} B counted, {held} B held");
+    assert!(bytes < 16 << 20, "{bytes} B");
+}
+
 /// SQLITE_FULL, as SQLite reports a full disk or database.
 fn full() -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), None)
@@ -1316,7 +1367,8 @@ fn slow_the_repair_of_30_days_of_raw_data() {
     assert_eq!(plan.refused(), 30_000 + 70 + 2 + 1_239 + 1);
     assert_eq!(done.samples, plan.samples);
     assert_eq!(done.days, 4);
-    // Ten series of 86 400 values and one flag each, one decoded chunk and the blobs: about 10 MB.
+    // Ten series of 86 400 values and one flag each, the ticks, one decoded chunk, the blobs and one bit per sample to
+    // flag: about 10.7 MB.
     assert!(peak_bytes < 16 << 20, "{peak_bytes} B");
     let tctl = rmsdk[0].1;
     for level in [Level::L1, Level::L2] {

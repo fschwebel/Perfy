@@ -48,9 +48,11 @@
 //!   deleted keep their rollups: the repair cannot tell their refused records any more.
 //! - **Version**: the done mark names `perfy_model::rmsdk::VERSION`; a later judgement that refuses more raises it,
 //!   and the repair runs again with its own cover.
-//! - **Bounds**: the memory of one block (the values of its target series as `f64` and one flag each, one decoded
-//!   chunk and the block's blobs: about 10 MB for a day block of 86 400 ticks and ten series), measured per pass
-//!   ([`Progress::Done`] `peak_bytes`).
+//! - **Bounds**: the memory of one block, counted per pass ([`Progress::Done`] `peak_bytes`): its ticks, its blobs,
+//!   the values of its target series as `f64` with one flag each, one decoded chunk and one bit per sample to flag
+//!   (about 10.7 MB for a day block of 86 400 ticks and ten series). The apply holds less: the columns are gone when
+//!   it decodes and encodes a chunk again. A block holds at most 2^20 ticks (`decode_ticks`, `decode_chunk`): about
+//!   0.13 GB plus its blobs.
 //!
 //! Decoding never panics: a row that does not decode skips its day (counted), as the daily job does.
 
@@ -602,8 +604,64 @@ fn read_block(
     Ok(Ok(Some(Block { ticks, blobs })))
 }
 
-/// The samples of a block to flag: per series of the target, the tick indexes.
-type Fix = Vec<Vec<usize>>;
+/// The samples of a block to flag: per series of the target, one bit per tick of the block (bit `i % 64` of word
+/// `i / 64`). One bit per sample keeps the plan of a day block of ten series at about 108 KB whatever it flags (a
+/// list of tick indexes took 8 bytes per sample to flag: 6.9 MB when every record of the block is refused).
+#[derive(Debug)]
+struct Fix {
+    bits: Vec<Vec<u64>>,
+}
+
+impl Fix {
+    /// Nothing to flag, for `series` series of `ticks` ticks.
+    fn new(series: usize, ticks: usize) -> Fix {
+        Fix {
+            bits: vec![vec![0; ticks.div_ceil(64)]; series],
+        }
+    }
+
+    /// Marks the sample of series `series` at tick `tick`.
+    fn set(&mut self, series: usize, tick: usize) {
+        if let Some(word) = self
+            .bits
+            .get_mut(series)
+            .and_then(|words| words.get_mut(tick / 64))
+        {
+            *word |= 1u64 << (tick % 64);
+        }
+    }
+
+    /// Whether series `series` has a sample to flag.
+    fn any(&self, series: usize) -> bool {
+        self.bits
+            .get(series)
+            .is_some_and(|words| words.iter().any(|w| *w != 0))
+    }
+
+    /// The ticks to flag of series `series`, in order.
+    fn ticks(&self, series: usize) -> impl Iterator<Item = usize> + '_ {
+        self.bits.get(series).into_iter().flat_map(|words| {
+            words.iter().enumerate().flat_map(|(w, word)| {
+                (0..64usize)
+                    .filter(move |b| word & (1u64 << b) != 0)
+                    .map(move |b| w.saturating_mul(64).saturating_add(b))
+            })
+        })
+    }
+
+    /// The series with a sample to flag.
+    fn series(&self) -> usize {
+        (0..self.bits.len()).filter(|s| self.any(*s)).count()
+    }
+
+    /// The bytes it holds.
+    fn bytes(&self) -> usize {
+        self.bits
+            .iter()
+            .map(|words| words.capacity().saturating_mul(size_of::<u64>()))
+            .sum()
+    }
+}
 
 /// Judges every record of a block before the cover (module documentation, Cover: the records at or after it are the
 /// broker's): counts what the judgement refuses and drops into `counts`, and returns the samples to flag and the
@@ -641,16 +699,7 @@ fn judge_block(
         };
         columns.push(column);
     }
-    let blob_bytes: usize = block.blobs.iter().flatten().map(Vec::len).sum();
-    let column_bytes = target
-        .series
-        .len()
-        .saturating_mul(n)
-        .saturating_mul(size_of::<f64>() + size_of::<bool>());
-    let bytes = column_bytes
-        .saturating_add(decoded_bytes)
-        .saturating_add(blob_bytes);
-    let mut fix: Fix = vec![Vec::new(); target.series.len()];
+    let mut fix = Fix::new(target.series.len(), n);
     let mut affected = false;
     // The ticks are in order: the records before the cover come first.
     for (i, tick) in block
@@ -683,13 +732,13 @@ fn judge_block(
         }
         counts.seen(*tick);
         affected = true;
-        for (((_, field, _), (values, flagged)), to_flag) in
-            target.series.iter().zip(&columns).zip(fix.iter_mut())
+        for (s, ((_, field, _), (values, flagged))) in
+            target.series.iter().zip(&columns).enumerate()
         {
             let has_value = values.get(i).is_some_and(|v| !v.is_nan());
             let already = flagged.get(i).copied().unwrap_or(true);
             if has_value && !already && flag_if(*field) {
-                to_flag.push(i);
+                fix.set(s, i);
                 counts.samples = counts.samples.saturating_add(1);
             }
         }
@@ -699,7 +748,22 @@ fn judge_block(
     }
     counts.chunks = counts
         .chunks
-        .saturating_add(u64::try_from(fix.iter().filter(|f| !f.is_empty()).count()).unwrap_or(0));
+        .saturating_add(u64::try_from(fix.series()).unwrap_or(0));
+    // Everything the judgement holds (review F6): the ticks, the blobs, the columns, one decoded chunk (while the
+    // columns are built) and the samples to flag. The apply holds less: the columns are gone when it decodes and
+    // encodes a chunk again.
+    let tick_bytes = n.saturating_mul(size_of::<Timestamp>());
+    let blob_bytes: usize = block.blobs.iter().flatten().map(Vec::len).sum();
+    let column_bytes = target
+        .series
+        .len()
+        .saturating_mul(n)
+        .saturating_mul(size_of::<f64>() + size_of::<bool>());
+    let bytes = tick_bytes
+        .saturating_add(blob_bytes)
+        .saturating_add(column_bytes)
+        .saturating_add(decoded_bytes)
+        .saturating_add(fix.bytes());
     Ok((fix, u64::try_from(bytes).unwrap_or(u64::MAX)))
 }
 
@@ -764,16 +828,16 @@ fn apply_day(
             Err(_) => return Ok((skip(Counts::default()), peak)),
         };
         peak = peak.max(bytes);
-        for (((series, _, _), blob), indexes) in target.series.iter().zip(&block.blobs).zip(&fix) {
-            let Some(blob) = blob.as_ref().filter(|_| !indexes.is_empty()) else {
+        for (s, ((series, _, _), blob)) in target.series.iter().zip(&block.blobs).enumerate() {
+            let Some(blob) = blob.as_ref().filter(|_| fix.any(s)) else {
                 continue;
             };
             let Ok(mut samples) = decode_chunk(blob) else {
                 return Ok((skip(Counts::default()), peak));
             };
-            for i in indexes {
-                if let Some(s) = samples.get_mut(*i) {
-                    s.flags = s.flags.with(SampleFlags::IMPLAUSIBLE);
+            for i in fix.ticks(s) {
+                if let Some(sample) = samples.get_mut(i) {
+                    sample.flags = sample.flags.with(SampleFlags::IMPLAUSIBLE);
                 }
             }
             // IMPLAUSIBLE samples stay in the blob but leave the count, minimum and maximum (R27-F03, as the seal).

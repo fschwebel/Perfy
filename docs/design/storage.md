@@ -611,11 +611,14 @@ Resolution = max(sensor LSB, analysis step):
     rollups of those days are kept 365 days and the hour rollups forever.
   - Version: `perfy_model::rmsdk::VERSION` names the judgement in the done mark; a later judgement that refuses more
     raises it, and the repair runs again with a cover of its own.
-  - Bounds: 200 ms per maintenance pass (`rmsdk_repair::BUDGET`) and at least one day; one block in memory at a time
-    (the values of its target series as `f64` with a flag each, one decoded chunk and the block's blobs). Measured
-    (`slow_the_repair_of_30_days_of_raw_data`, release build, beside other builds): 30 days of raw data at 1 Hz (day
-    blocks of 86 400 ticks; the ten series and the `pawnio` Tctl; rolled up) with 31 312 refused records on 4 days:
-    4 passes (3 for the dry run), the longest 250 ms, 770 ms in all, 9.9 MB for one block at most.
+  - Bounds: 200 ms per maintenance pass (`rmsdk_repair::BUDGET`) and at least one day; one block in memory at a time,
+    counted whole: its ticks, its blobs, the values of its target series as `f64` with a flag each, one decoded chunk
+    and one bit per sample to flag (a list of the samples to flag took 8 bytes each, 6.9 MB for a day block whose
+    every record is refused; item 301 review F6). Measured (`slow_the_repair_of_30_days_of_raw_data`, release build,
+    beside other builds): 30 days of raw data at 1 Hz (day blocks of 86 400 ticks; the ten series and the `pawnio`
+    Tctl; rolled up) with 31 312 refused records on 4 days: 4 passes (3 for the dry run), the longest 250 ms, 770 ms
+    in all; 10.7 MB for one block at most (10 726 006 B, debug build, 2026-11-17; 9.9 MB before the ticks and the
+    bits were counted). A block holds at most 2^20 ticks: about 0.13 GB plus its blobs.
   - Tested (`rmsdk_repair_tests.rs`): the dry run's counts against the judgement of the fixture's records, and that
     it writes nothing; the flags of the refused records and the dropped values, the values unchanged, every other
     series byte for byte; Tctl's rollup minimum (45 °C instead of 0) and the other series' rollups unchanged; the

@@ -2379,6 +2379,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - V5.6 2026-10-05: the daily process aggregates decoded a whole day of ticks.
   - V5.10-V5.12 2026-10-06: each store request rebuilt the open block; pipe requests now share one (`shared_open.rs`).
   - Open (overhead.md 4.7 P2): `aggregate_day` decodes one 4 h process block.
+  - 2026-11-17 (item 301 review F6): the Ryzen Master records' repair kept the samples to flag of a block as tick
+    indexes (8 bytes each, 6.9 MB for a day block whose every record is refused) and counted neither them nor the
+    block's ticks in its bound (fixed: one bit per sample, `rmsdk_repair::Fix`, and everything held counted; test
+    `rmsdk_repair::tests::the_bytes_of_a_block_count_what_it_holds`).
 
 ### BC-151 A long-lived vector that keeps the capacity of its peak
 
