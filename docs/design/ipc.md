@@ -699,7 +699,13 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   inventory list fewer, other or more (at most 16) displays and their connections, nothing else.
 - `Status` reports `NoAgentInSession` when the active console session has no agent connection.
 - Implemented (M4a.1, `agent_hub.rs`): a declared GPU is kept only if `gpu/<instance>` is one of the collector's own
-  D3DKMT hardware GPUs; sample QPC times never go back and are at most 1 s ahead of the collector's clock; a value
+  D3DKMT hardware GPUs. The declaration is judged against an enumeration through the settle gate of the
+  collector's D3DKMT calls ([sensors.md](sensors.md) §5.3), at most one a second for all agents (item 261,
+  BC-784): when none can be made or it fails, the GPUs of the last enumeration that succeeded are kept at once,
+  the other declared GPUs wait, neither kept nor counted, and the declaration is judged again at each later message
+  of that agent until an enumeration made since it came succeeds; only that judgement makes a GPU unknown (counted
+  in `unknown_gpus`). The connection is not ended for it, and the wire is unchanged (an agent declares at each
+  connection and when its GPU list or a limit changes, not again by itself). Sample QPC times never go back and are at most 1 s ahead of the collector's clock; a value
   of an undeclared or unsupported metric, of an unknown GPU or not finite is rejected and counted, and a finite
   value outside the metric's physical range is kept and stored flagged IMPLAUSIBLE by the assembler (DEC-125,
   IMPL-BOUNDARY collector side, 2026-10-12; cooler values alike); a (GPU, metric) pair twice in one message ends the connection; above 2 values per series and second the

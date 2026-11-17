@@ -70,8 +70,10 @@ struct Agent {
     identity: Identity,
     /// Each declared GPU in declaration order; `None` for a GPU the collector does not know.
     gpus: Vec<Option<KnownGpu>>,
-    /// Bumped at every `Gpus`.
+    /// Bumped at every `Gpus`, and when a pending declaration's judgement changes `gpus`.
     generation: u64,
+    /// The declaration waiting for its judgement, if any.
+    pending: Option<Pending>,
     gpu_status: Option<SourceStatus>,
     readings: HashMap<(EntityKey, AgentMetric), Reading>,
     /// Per series: the QPC time its current one-second window started and the values taken in it.
@@ -373,9 +375,9 @@ pub struct AgentHub {
     inner: Mutex<Inner>,
     facts_listener: Mutex<Option<FactsListener>>,
     console_session: Box<dyn Fn() -> Option<u32> + Send + Sync>,
-    known_gpus: Box<dyn Fn() -> Vec<EntityKey> + Send + Sync>,
-    /// The last D3DKMT enumeration and its QPC time ([`KNOWN_GPUS_MAX_AGE`]).
-    known_cache: Mutex<Option<(u64, Vec<EntityKey>)>>,
+    known_gpus: KnownGpus,
+    /// The last D3DKMT enumeration that succeeded and when one was asked for ([`KNOWN_GPUS_MAX_AGE`]).
+    known_cache: Mutex<KnownCache>,
     qpc: QpcClock,
     /// Recording is stopped from Settings (#88, DEC-184): agent connections are told `Shutdown{RecordingStopped}`
     /// ([`crate::ipc`]), so the agent exits and loads no vendor library.
@@ -388,6 +390,29 @@ pub struct AgentHub {
 /// How long a D3DKMT enumeration answers `Gpus` declarations (SG3A-F03): a declaration costs one enumeration per
 /// second at most, whatever the agent sends within its byte budget.
 pub const KNOWN_GPUS_MAX_AGE: Duration = Duration::from_secs(1);
+
+/// The hardware GPUs of one D3DKMT enumeration through the settle gate of the collector's D3DKMT calls (sensors.md
+/// §5.3, item 261): `None` when a settle time runs and nothing was called.
+pub type KnownGpus =
+    Box<dyn Fn() -> Option<Result<Vec<EntityKey>, perfy_win::Error>> + Send + Sync>;
+
+/// The known-GPU enumerations of the hub. A failed or postponed one is never kept (BC-784).
+#[derive(Debug, Default)]
+struct KnownCache {
+    /// The GPUs of the last enumeration that succeeded and its QPC time.
+    listed: Option<(u64, Vec<EntityKey>)>,
+    /// The QPC time of the last enumeration asked for (SG3A-F03: at most one per [`KNOWN_GPUS_MAX_AGE`]).
+    asked: Option<u64>,
+}
+
+/// A declaration not judged yet against an enumeration made for it (none succeeded since it came, BC-784): the
+/// GPUs of the last enumeration that succeeded are kept meanwhile, the others wait, uncounted, and it is judged at
+/// the agent's next message once an enumeration made at `since` or later succeeded.
+#[derive(Debug)]
+struct Pending {
+    decls: Vec<GpuDecl>,
+    since: u64,
+}
 
 struct Inner {
     next_id: AgentId,
@@ -427,15 +452,16 @@ pub const DEFAULT_CONFIGURE: Configure = Configure {
 
 impl AgentHub {
     /// The production hub: the active console session from `WTSGetActiveConsoleSessionId`, the known GPUs from
-    /// the collector's D3DKMT enumeration (`perfy_collect::providers::gpu::inventory`), QPC from the OS.
+    /// the collector's D3DKMT enumeration through the settle gate (`perfy_collect::providers::gpu::inventory_gated`),
+    /// QPC from the OS.
     pub fn new(configure: Configure) -> AgentHub {
         AgentHub::with(
             configure,
             Box::new(perfy_win::session::active_console_session),
             Box::new(|| {
-                perfy_collect::providers::gpu::inventory()
-                    .map(|inv| inv.gpus.into_iter().map(|g| g.entity).collect())
-                    .unwrap_or_default()
+                perfy_collect::providers::gpu::inventory_gated().map(|result| {
+                    result.map(|inv| inv.gpus.into_iter().map(|g| g.entity).collect())
+                })
             }),
             Box::new(|| {
                 (
@@ -450,7 +476,7 @@ impl AgentHub {
     pub fn with(
         configure: Configure,
         console_session: Box<dyn Fn() -> Option<u32> + Send + Sync>,
-        known_gpus: Box<dyn Fn() -> Vec<EntityKey> + Send + Sync>,
+        known_gpus: KnownGpus,
         qpc: QpcClock,
     ) -> AgentHub {
         AgentHub {
@@ -463,7 +489,7 @@ impl AgentHub {
             facts_listener: Mutex::new(None),
             console_session,
             known_gpus,
-            known_cache: Mutex::new(None),
+            known_cache: Mutex::new(KnownCache::default()),
             qpc,
             recording_stopped: std::sync::atomic::AtomicBool::new(false),
             wakers: crate::ipc::wakers::Wakers::default(),
@@ -510,6 +536,7 @@ impl AgentHub {
             identity,
             gpus: Vec::new(),
             generation: 0,
+            pending: None,
             gpu_status: None,
             readings: HashMap::new(),
             rate: HashMap::new(),
@@ -552,32 +579,48 @@ impl AgentHub {
         self.wakers.wake_all();
     }
 
-    /// The GPUs D3DKMT knows, enumerated at most once per [`KNOWN_GPUS_MAX_AGE`].
-    fn known_now(&self, now_qpc: u64, frequency: u64) -> Vec<EntityKey> {
+    /// The GPUs of the last D3DKMT enumeration that succeeded and its QPC time. An enumeration is asked for at most
+    /// once per [`KNOWN_GPUS_MAX_AGE`] (and only when the settle gate allows it); one that fails or is postponed
+    /// leaves the last list as it is (BC-784).
+    fn known_now(&self, now_qpc: u64, frequency: u64) -> Option<(u64, Vec<EntityKey>)> {
         let mut cache = self
             .known_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let max_age = KNOWN_GPUS_MAX_AGE.as_secs().saturating_mul(frequency);
-        match cache.as_ref() {
-            Some((at, gpus)) if now_qpc.saturating_sub(*at) < max_age => gpus.clone(),
-            _ => {
-                let gpus = (self.known_gpus)();
-                *cache = Some((now_qpc, gpus.clone()));
-                gpus
+        let due = cache
+            .asked
+            .is_none_or(|at| now_qpc.saturating_sub(at) >= max_age);
+        if due {
+            cache.asked = Some(now_qpc);
+            if let Some(Ok(gpus)) = (self.known_gpus)() {
+                cache.listed = Some((now_qpc, gpus));
             }
         }
+        cache.listed.clone()
+    }
+
+    /// Whether agent `id` has a declaration waiting for its judgement.
+    fn pending(&self, id: AgentId) -> bool {
+        lock(&self.inner)
+            .agents
+            .iter()
+            .any(|a| a.id == id && a.pending.is_some())
     }
 
     /// Applies one checked message of agent `id`. `Err` ends the connection (a protocol violation). Only a change
     /// of the console session agent's facts calls the facts listener (SG3A-F03: the facts of other sessions are
-    /// never merged into the inventory, so they must not trigger snapshots).
+    /// never merged into the inventory, so they must not trigger snapshots). A declaration waiting for its
+    /// judgement is judged first, when an enumeration made since it came succeeded.
     pub fn apply(&self, id: AgentId, message: AgentMessage) -> Result<(), String> {
         let (now_qpc, frequency) = (self.qpc)();
-        let known = match &message {
-            AgentMessage::Gpus(decls) if !decls.is_empty() => self.known_now(now_qpc, frequency),
-            _ => Vec::new(),
+        let declares = matches!(&message, AgentMessage::Gpus(decls) if !decls.is_empty());
+        let known = if declares || self.pending(id) {
+            self.known_now(now_qpc, frequency)
+        } else {
+            None
         };
+        let max_age = KNOWN_GPUS_MAX_AGE.as_secs().saturating_mul(frequency);
         let console = (self.console_session)();
         let changed = {
             let mut inner = lock(&self.inner);
@@ -586,7 +629,15 @@ impl AgentHub {
                 .iter_mut()
                 .find(|a| a.id == id)
                 .ok_or("the agent is not registered")?;
-            let changed = Self::apply_to(agent, message, now_qpc, frequency, &known)?;
+            let judge = Judge {
+                known: known.as_ref(),
+                now_qpc,
+                max_age,
+            };
+            if !matches!(message, AgentMessage::Gpus(_)) {
+                rejudge(agent, judge.known);
+            }
+            let changed = Self::apply_to(agent, message, now_qpc, frequency, &judge)?;
             changed && Some(agent.identity.session) == console
         };
         if changed
@@ -607,12 +658,12 @@ impl AgentHub {
         message: AgentMessage,
         now_qpc: u64,
         frequency: u64,
-        known: &[EntityKey],
+        judge: &Judge<'_>,
     ) -> Result<bool, String> {
         match message {
             AgentMessage::Hello { .. } => return Err("Hello came twice".to_owned()),
             AgentMessage::Heartbeat => {}
-            AgentMessage::Gpus(decls) => declare(agent, decls, known),
+            AgentMessage::Gpus(decls) => declare(agent, decls, judge),
             AgentMessage::Samples(samples) => {
                 let ahead = MAX_QPC_AHEAD.as_secs().saturating_mul(frequency);
                 samples_in(agent, samples, now_qpc.saturating_add(ahead), frequency)?;
@@ -792,26 +843,82 @@ pub fn interactive(age: Duration, idle_ms: u32) -> Option<bool> {
     Some(idle < INTERACTIVE_WITHIN)
 }
 
-fn declare(agent: &mut Agent, decls: Vec<GpuDecl>, known: &[EntityKey]) {
-    agent.gpus = decls
-        .into_iter()
+/// What a declaration is judged against: the last D3DKMT enumeration that succeeded and its QPC time, the QPC time
+/// of the message and [`KNOWN_GPUS_MAX_AGE`] in QPC ticks.
+struct Judge<'a> {
+    known: Option<&'a (u64, Vec<EntityKey>)>,
+    now_qpc: u64,
+    max_age: u64,
+}
+
+/// Each declared GPU in declaration order if `known` lists it, `None` otherwise.
+fn judged(decls: &[GpuDecl], known: &[EntityKey]) -> Vec<Option<KnownGpu>> {
+    decls
+        .iter()
         .map(|d| {
-            let entity = d.instance.entity().clone();
-            if known.contains(&entity) {
-                Some(KnownGpu {
-                    entity,
-                    supported: d.supported,
-                    unsupported: d.unsupported,
-                })
-            } else {
-                agent.counters.unknown_gpus = agent.counters.unknown_gpus.saturating_add(1);
-                None
-            }
+            let entity = d.instance.entity();
+            known.contains(entity).then(|| KnownGpu {
+                entity: entity.clone(),
+                supported: d.supported.clone(),
+                unsupported: d.unsupported.clone(),
+            })
         })
-        .collect();
+        .collect()
+}
+
+/// Ends the judgement of a declaration whose `gpus` were judged against an enumeration made for it: a GPU it does
+/// not list is unknown (SG3A, counted).
+fn conclude(agent: &mut Agent) {
+    let unknown = agent.gpus.iter().filter(|g| g.is_none()).count();
+    let unknown = u64::try_from(unknown).unwrap_or(u64::MAX);
+    agent.counters.unknown_gpus = agent.counters.unknown_gpus.saturating_add(unknown);
+    agent.pending = None;
+}
+
+/// A new declaration. Judged against an enumeration at most [`KNOWN_GPUS_MAX_AGE`] old, it is final; otherwise
+/// (none could be made now, BC-784) the GPUs of the last enumeration that succeeded are kept, and if some declared
+/// GPU is not among them the declaration waits for [`rejudge`], its other GPUs neither kept nor counted.
+fn declare(agent: &mut Agent, decls: Vec<GpuDecl>, judge: &Judge<'_>) {
+    let listed = judge.known.map_or(&[][..], |(_, gpus)| gpus.as_slice());
+    agent.gpus = judged(&decls, listed);
     agent.generation = agent.generation.wrapping_add(1);
     agent.readings.clear();
     agent.rate.clear();
+    let fresh = judge
+        .known
+        .is_some_and(|(at, _)| judge.now_qpc.saturating_sub(*at) < judge.max_age);
+    if fresh {
+        conclude(agent);
+    } else if agent.gpus.iter().any(Option::is_none) {
+        agent.pending = Some(Pending {
+            decls,
+            since: judge.now_qpc,
+        });
+    } else {
+        agent.pending = None;
+    }
+}
+
+/// Judges the waiting declaration of `agent` against `known` when that enumeration was made since the declaration
+/// came; its GPUs change (a new generation) only when the judgement differs from the provisional one.
+fn rejudge(agent: &mut Agent, known: Option<&(u64, Vec<EntityKey>)>) {
+    let Some(pending) = &agent.pending else {
+        return;
+    };
+    let Some((_, listed)) = known.filter(|(at, _)| *at >= pending.since) else {
+        return;
+    };
+    let gpus = judged(&pending.decls, listed);
+    if gpus != agent.gpus {
+        agent.gpus = gpus;
+        agent.generation = agent.generation.wrapping_add(1);
+        // The readings of a GPU the judgement no longer keeps go with it.
+        let kept = &agent.gpus;
+        agent
+            .readings
+            .retain(|(entity, _), _| kept.iter().flatten().any(|g| &g.entity == entity));
+    }
+    conclude(agent);
 }
 
 /// The cooler values of one message (untrusted, ipc.md §7.3): the read time must not go back or run ahead of the

@@ -550,9 +550,10 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   that lists no GPU included); until one does, it answers nothing and asks again at its next call. A read that
   fails, or a GPU the kept list does not have, opens the adapters again 30 s after the last enumeration, so a
   handle that predates a driver reset or a device change is replaced; the kept list stays meanwhile and when that
-  enumeration is not made or fails (BC-784). Not behind the gate yet *(open, `perfy-collector`)*: the known-GPU
-  enumeration of `agent_hub`, which should call `gpu::inventory_gated` and judge a declaration again when it gives
-  `None` or an error. The doctor command's one-off `adapter_rows` read stays outside the gate.
+  enumeration is not made or fails (BC-784). The known-GPU enumeration that judges an agent's GPU declaration
+  (`agent_hub`) goes through the gate as well; a declaration that no enumeration made for it could judge yet is
+  judged again at the agent's next message ([ipc.md](ipc.md) §7.3). The doctor command's one-off `adapter_rows`
+  read stays outside the gate.
 
 ### 5.4 ADLX (agent, M4a)
 

@@ -23,7 +23,7 @@ fn hub() -> Arc<AgentHub> {
     Arc::new(AgentHub::with(
         DEFAULT_CONFIGURE,
         Box::new(move || Some(mine)),
-        Box::new(Vec::<EntityKey>::new),
+        Box::new(|| Some(Ok(Vec::<EntityKey>::new()))),
         Box::new(|| {
             (
                 perfy_win::clock::qpc_now(),

@@ -22,7 +22,7 @@ fn fixture(console: Option<u32>) -> Fixture {
         hub: AgentHub::with(
             DEFAULT_CONFIGURE,
             Box::new(move || console),
-            Box::new(|| vec![EntityKey::gpu(KNOWN).unwrap()]),
+            Box::new(|| Some(Ok(vec![EntityKey::gpu(KNOWN).unwrap()]))),
             Box::new(move || (clock.load(Ordering::SeqCst), FREQ)),
         ),
         qpc,
@@ -513,7 +513,7 @@ fn gpu_declarations_enumerate_d3dkmt_at_most_once_a_second() {
             Box::new(|| Some(1)),
             Box::new(move || {
                 n.fetch_add(1, Ordering::SeqCst);
-                vec![EntityKey::gpu(KNOWN).unwrap()]
+                Some(Ok(vec![EntityKey::gpu(KNOWN).unwrap()]))
             }),
             Box::new(move || (clock.load(Ordering::SeqCst), FREQ)),
         )
@@ -778,5 +778,198 @@ fn the_agents_connected_displays_replace_every_known_monitor() {
             .merge(service(7), None)
             .get("display.count"),
         Some("2")
+    );
+}
+
+// --- declarations judged through the settle gate (item 261, BC-784) -------------------------------------------
+
+/// What one scripted D3DKMT enumeration answers through the settle gate.
+#[derive(Clone)]
+enum Listing {
+    /// A settle time runs: nothing was called.
+    Postponed,
+    Failed,
+    Listed(Vec<&'static str>),
+}
+
+/// A hub of console session 1 whose enumerations answer `listings` in order (failed once the script is over), its
+/// clock and the count of enumerations asked for.
+struct Scripted {
+    hub: AgentHub,
+    qpc: Arc<AtomicU64>,
+    asked: Arc<AtomicU64>,
+}
+
+fn scripted(listings: Vec<Listing>) -> Scripted {
+    let qpc = Arc::new(AtomicU64::new(1_000 * FREQ));
+    let asked = Arc::new(AtomicU64::new(0));
+    let script = std::sync::Mutex::new(std::collections::VecDeque::from(listings));
+    let (clock, n) = (Arc::clone(&qpc), Arc::clone(&asked));
+    let hub = AgentHub::with(
+        DEFAULT_CONFIGURE,
+        Box::new(|| Some(1)),
+        Box::new(move || {
+            n.fetch_add(1, Ordering::SeqCst);
+            match script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Listing::Failed)
+            {
+                Listing::Postponed => None,
+                Listing::Failed => Some(Err(perfy_win::Error::Timeout { api: "scripted" })),
+                Listing::Listed(gpus) => Some(Ok(gpus
+                    .into_iter()
+                    .map(|g| EntityKey::gpu(g).unwrap())
+                    .collect())),
+            }
+        }),
+        Box::new(move || (clock.load(Ordering::SeqCst), FREQ)),
+    );
+    Scripted { hub, qpc, asked }
+}
+
+impl Scripted {
+    /// Registers the agent of `session` and applies its declaration of `instances` (usage only).
+    fn declare(&self, session: u32, instances: &[&str]) -> AgentId {
+        let id = self.hub.register(identity(session)).unwrap();
+        self.redeclare(id, instances);
+        id
+    }
+
+    fn redeclare(&self, id: AgentId, instances: &[&str]) {
+        let decls = instances
+            .iter()
+            .map(|i| decl(i, vec![AgentMetric::Usage]))
+            .collect();
+        self.hub.apply(id, AgentMessage::Gpus(decls)).unwrap();
+    }
+
+    /// One second later, a message of agent `id` that is no declaration.
+    fn next_second(&self, id: AgentId) {
+        self.qpc.fetch_add(FREQ, Ordering::SeqCst);
+        self.hub.apply(id, AgentMessage::Heartbeat).unwrap();
+    }
+
+    /// The accepted GPUs of the console agent and its count of unknown GPUs.
+    fn accepted(&self, id: AgentId) -> (Vec<EntityKey>, u64) {
+        let gpus = self.hub.gpus().map(|(_, g)| g).unwrap_or_default();
+        (
+            gpus.into_iter().map(|g| g.entity).collect(),
+            self.hub.counters_of(id).unwrap().unknown_gpus,
+        )
+    }
+}
+
+/// The accepted GPUs and unknown count right after the declaration of the known GPU and one second later, after a
+/// first enumeration answered `first` and the next one listed the GPU.
+fn after_a_first_enumeration_that(first: Listing) -> [(Vec<EntityKey>, u64); 2] {
+    let s = scripted(vec![first, Listing::Listed(vec![KNOWN])]);
+    let id = s.declare(1, &[KNOWN]);
+    let before = s.accepted(id);
+    s.next_second(id);
+    [before, s.accepted(id)]
+}
+
+#[test]
+fn a_failed_enumeration_never_makes_a_declared_gpu_unknown_and_it_is_judged_again() {
+    assert_eq!(
+        after_a_first_enumeration_that(Listing::Failed),
+        [(Vec::new(), 0), (vec![known()], 0)]
+    );
+}
+
+#[test]
+fn a_postponed_enumeration_never_makes_a_declared_gpu_unknown_and_it_is_judged_again() {
+    assert_eq!(
+        after_a_first_enumeration_that(Listing::Postponed),
+        [(Vec::new(), 0), (vec![known()], 0)]
+    );
+}
+
+/// An enumeration that succeeds and lists no GPU judges: the declared GPU is unknown, counted once, and not asked
+/// about again.
+#[test]
+fn a_listing_without_a_gpu_makes_a_declared_gpu_unknown_for_good() {
+    let s = scripted(vec![
+        Listing::Listed(Vec::new()),
+        Listing::Listed(vec![KNOWN]),
+    ]);
+    let id = s.declare(1, &[KNOWN]);
+    for _ in 0..3 {
+        s.next_second(id);
+    }
+    assert_eq!(
+        (s.accepted(id), s.asked.load(Ordering::SeqCst)),
+        ((Vec::new(), 1), 1)
+    );
+}
+
+/// SG3A: a GPU D3DKMT does not list is refused and counted once an enumeration made for the declaration succeeds,
+/// never before.
+#[test]
+fn a_gpu_d3dkmt_does_not_list_stays_refused_and_is_counted_once_judged() {
+    let s = scripted(vec![Listing::Failed, Listing::Listed(vec![KNOWN])]);
+    let id = s.declare(1, &[OTHER, KNOWN]);
+    let before = s.accepted(id);
+    s.next_second(id);
+    s.next_second(id);
+    assert_eq!(
+        [before, s.accepted(id)],
+        [(Vec::new(), 0), (vec![known()], 1)]
+    );
+}
+
+/// While an enumeration cannot be had, the last one that succeeded answers: its GPUs are kept at once, the others
+/// wait without being counted and are judged at the next message once an enumeration succeeds.
+#[test]
+fn the_last_listing_answers_while_an_enumeration_fails() {
+    let s = scripted(vec![
+        Listing::Listed(vec![KNOWN]),
+        Listing::Failed,
+        Listing::Listed(vec![KNOWN, OTHER]),
+    ]);
+    let id = s.declare(1, &[KNOWN]);
+    s.qpc.fetch_add(2 * FREQ, Ordering::SeqCst);
+    s.redeclare(id, &[KNOWN, OTHER]);
+    let during = s.accepted(id);
+    s.next_second(id);
+    let other = EntityKey::gpu(OTHER).unwrap();
+    assert_eq!(
+        [during, s.accepted(id)],
+        [(vec![known()], 0), (vec![known(), other], 0)]
+    );
+}
+
+/// A declaration waiting for its judgement asks D3DKMT at most once a second, whatever the agent sends (SG3A-F03).
+#[test]
+fn a_waiting_declaration_asks_at_most_once_a_second() {
+    let s = scripted(vec![Listing::Failed, Listing::Failed, Listing::Failed]);
+    let id = s.declare(1, &[KNOWN]);
+    for _ in 0..50 {
+        s.hub.apply(id, AgentMessage::Heartbeat).unwrap();
+        s.hub.apply(id, samples(1_000 * FREQ, &[])).unwrap();
+    }
+    assert_eq!(s.asked.load(Ordering::SeqCst), 1);
+    s.next_second(id);
+    assert_eq!(s.asked.load(Ordering::SeqCst), 2);
+}
+
+/// The waiting declaration of one agent leaves its other messages and the other agents alone: its facts apply, and
+/// another agent's messages ask nothing of D3DKMT.
+#[test]
+fn a_waiting_declaration_leaves_the_other_messages_and_agents_alone() {
+    let s = scripted(vec![Listing::Failed, Listing::Listed(vec![KNOWN])]);
+    let id = s.declare(1, &[KNOWN]);
+    let other = s.hub.register(identity(2)).unwrap();
+    s.qpc.fetch_add(FREQ, Ordering::SeqCst);
+    s.hub.apply(other, AgentMessage::Heartbeat).unwrap();
+    s.hub
+        .apply(id, AgentMessage::GameMode(GameMode::On))
+        .unwrap();
+    let game_mode = s.hub.session_values().and_then(|v| v.game_mode);
+    assert_eq!(
+        (game_mode, s.accepted(id), s.asked.load(Ordering::SeqCst)),
+        (Some(GameMode::On), (vec![known()], 0), 2)
     );
 }

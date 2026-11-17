@@ -114,7 +114,7 @@ mod tests {
         Arc::new(AgentHub::with(
             DEFAULT_CONFIGURE,
             Box::new(|| Some(1)),
-            Box::new(Vec::new),
+            Box::new(|| Some(Ok(Vec::new()))),
             Box::new(move || (now_qpc, FREQ)),
         ))
     }

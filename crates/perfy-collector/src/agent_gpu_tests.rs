@@ -23,7 +23,7 @@ fn fixture() -> Fixture {
         hub: Arc::new(AgentHub::with(
             DEFAULT_CONFIGURE,
             Box::new(|| Some(1)),
-            Box::new(|| vec![EntityKey::gpu(KNOWN).unwrap()]),
+            Box::new(|| Some(Ok(vec![EntityKey::gpu(KNOWN).unwrap()]))),
             Box::new(move || (clock.load(Ordering::SeqCst), FREQ)),
         )),
         qpc,

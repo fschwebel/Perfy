@@ -91,7 +91,7 @@ mod tests {
         Arc::new(AgentHub::with(
             DEFAULT_CONFIGURE,
             Box::new(move || console),
-            Box::new(Vec::new),
+            Box::new(|| Some(Ok(Vec::new()))),
             Box::new(|| (1_000_000, 10_000_000)),
         ))
     }
