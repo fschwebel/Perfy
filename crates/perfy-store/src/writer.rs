@@ -300,6 +300,8 @@ pub struct Writer {
     sealed: u64,
     /// Stage rows committed since the writer was opened.
     stage_commits: u64,
+    /// Transactions found open on the connection before a stage or seal commit, and rolled back (BC-2980).
+    left_open: u64,
     /// The committed span of each series (`series.first_ts` and `last_ts`).
     spans: HashMap<SeriesId, SeriesSpan>,
     /// Process instances and images.
@@ -329,6 +331,7 @@ impl Writer {
             rewrite: None,
             sealed: 0,
             stage_commits: 0,
+            left_open: 0,
             spans: HashMap::new(),
             procs: ProcCatalogue::new(),
             proc_stats: ProcStats::default(),
@@ -639,6 +642,23 @@ impl Writer {
         self.stage_commits
     }
 
+    /// Transactions found open on the write connection before a stage or seal commit and rolled back, since the
+    /// writer was opened (BC-2980).
+    pub fn transactions_rolled_back(&self) -> u64 {
+        self.left_open
+    }
+
+    /// Called just before the IMMEDIATE transaction of a stage or seal commit is opened: a transaction that
+    /// something left open on the connection (a COMMIT that failed and was not rolled back, BC-2980) is rolled back
+    /// and counted; otherwise that BEGIN, and every later one, would fail until a restart. Nothing durable is lost:
+    /// what that transaction holds was never committed, and its caller saw the error.
+    fn roll_back_left_open(&mut self) {
+        if !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            self.left_open = self.left_open.saturating_add(1);
+        }
+    }
+
     /// Records a wall-clock step reported by the runtime (TIMECHANGE or the step detector): `delta_us`
     /// is the step, `at` the UTC time after it. Committed with the next stage row.
     pub fn time_step(&mut self, at: Timestamp, delta_us: i64) {
@@ -703,6 +723,7 @@ impl Writer {
                 .iter()
                 .map(|s| (s.id, column_span(&g.ticks, &s.samples)))
         }));
+        self.roll_back_left_open();
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         catalogue::extend_spans(&tx, &spans)?;
         let instances = self
@@ -865,6 +886,7 @@ impl Writer {
             })
             .map(|(id, _)| *id)
             .collect();
+        self.roll_back_left_open();
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         for b in &blocks {
             insert_block(&tx, b)?;

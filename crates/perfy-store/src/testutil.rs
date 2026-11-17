@@ -66,6 +66,32 @@ pub fn fixture(dir: &Path, policy: StagePolicy) -> (Writer, BTreeMap<GroupId, Ve
     (w, series)
 }
 
+/// Makes every COMMIT of a transaction that inserts into or updates one of `tables` on `conn` fail while the
+/// transaction stays open, as SQLite leaves it after a failed COMMIT: TEMP triggers (enabled on this connection
+/// only) add a row that breaks a deferred foreign key, which SQLite checks at COMMIT.
+pub fn fail_commits_writing(conn: &Connection, tables: &[&str]) {
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER,
+        true,
+    )
+    .expect("triggers on");
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS commit_parent (id INTEGER PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS commit_child (parent INTEGER \
+         REFERENCES commit_parent (id) DEFERRABLE INITIALLY DEFERRED);",
+    )
+    .expect("temp tables");
+    for table in tables {
+        for op in ["INSERT", "UPDATE"] {
+            conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER IF NOT EXISTS fail_{op}_{table} AFTER {op} ON main.{table} \
+                 BEGIN INSERT INTO commit_child (parent) VALUES (1); END;"
+            ))
+            .expect("temp trigger");
+        }
+    }
+}
+
 pub fn frame(
     group: GroupId,
     tick: i64,

@@ -475,7 +475,7 @@ fn save_position(conn: &Connection, cursor: Cursor) -> rusqlite::Result<()> {
         Ok(())
     })();
     match result {
-        Ok(()) => conn.execute_batch("COMMIT"),
+        Ok(()) => db::commit_or_roll_back(conn),
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK");
             Err(e)
@@ -530,7 +530,7 @@ pub fn migrate_schema(path: &Path) -> Result<Vec<&'static str>, MigrateError> {
             Ok(())
         })();
         match result {
-            Ok(()) => conn.execute_batch("COMMIT")?,
+            Ok(()) => db::commit_or_roll_back(&conn)?,
             Err(e) => {
                 let _ = conn.execute_batch("ROLLBACK");
                 return Err(e.into());
@@ -639,7 +639,7 @@ pub fn rewrite_pass(
         })();
         // A blob newer than this build, or an error: nothing of the batch is written.
         match walked {
-            Ok(()) if open => conn.execute_batch("COMMIT")?,
+            Ok(()) if open => db::commit_or_roll_back(conn)?,
             Ok(()) => {}
             Err(e) => {
                 if open {

@@ -473,15 +473,23 @@ fn create(conn: &Connection) -> Result<(), DbError> {
         Ok(())
     })();
     match result {
-        Ok(()) => {
-            conn.execute_batch("COMMIT")?;
-            Ok(())
-        }
+        Ok(()) => Ok(commit_or_roll_back(conn)?),
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK");
             Err(e)
         }
     }
+}
+
+/// Commits the transaction a caller opened by hand with `BEGIN`. When the COMMIT fails, the transaction is rolled
+/// back before the error is returned (BC-2980): SQLite leaves it open after a failed COMMIT (a busy snapshot, a
+/// deferred foreign key) and may or may not roll it back itself after SQLITE_FULL or an I/O error
+/// (`sqlite3_get_autocommit`), so without the ROLLBACK every later `BEGIN` on the connection would fail. The
+/// ROLLBACK's own error is ignored: it fails only when nothing is open any more.
+pub(crate) fn commit_or_roll_back(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("COMMIT").inspect_err(|_| {
+        let _ = conn.execute_batch("ROLLBACK");
+    })
 }
 
 /// The schema objects (type, name, SQL text) of a connection, sorted by name; SQLite's own objects and

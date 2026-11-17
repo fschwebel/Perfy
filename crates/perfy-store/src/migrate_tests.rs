@@ -645,6 +645,72 @@ fn a_maintenance_pass_rewrites_older_blobs() {
     );
 }
 
+/// The fact the commits of this crate rely on (bundled SQLite): a COMMIT that fails, here at a deferred foreign
+/// key, leaves the transaction open, and every later BEGIN on the connection fails until it is rolled back.
+#[test]
+fn a_failed_commit_leaves_the_transaction_open_in_sqlite() {
+    let dir = TestDir::new("commit-left-open");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    let conn = w.connection();
+    crate::testutil::fail_commits_writing(conn, &["job_state"]);
+    conn.execute_batch("BEGIN IMMEDIATE").expect("begin");
+    crate::jobs::set_mark(conn, "test/mark", Timestamp::from_micros(1)).expect("mark");
+    let commit = conn.execute_batch("COMMIT").is_err();
+    let nested = conn
+        .execute_batch("BEGIN IMMEDIATE")
+        .err()
+        .map(|e| e.to_string());
+    assert_eq!(
+        (commit, conn.is_autocommit(), nested.as_deref()),
+        (
+            true,
+            false,
+            Some("cannot start a transaction within a transaction")
+        )
+    );
+}
+
+/// BC-2980: a rewrite pass whose position COMMIT fails rolls its transaction back, so the writer's connection,
+/// which runs the pass, is not left inside it (every stage and seal commit would then fail until a restart).
+#[test]
+fn a_rewrite_pass_whose_position_commit_fails_leaves_no_transaction_open() {
+    let dir = TestDir::new("rewrite-position-commit");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    let conn = w.connection();
+    crate::testutil::fail_commits_writing(conn, &["job_state"]);
+    let mut cursor = Cursor::START;
+    let pass = rewrite_pass(conn, &mut cursor, Budget::UNLIMITED, &mut Report::default());
+    assert_eq!((pass.is_err(), conn.is_autocommit()), (true, true));
+}
+
+/// BC-2980: a rewrite batch whose COMMIT fails is rolled back: no transaction stays open and the rows keep their
+/// older blob.
+#[test]
+fn a_rewrite_batch_whose_commit_fails_leaves_no_transaction_open() {
+    let dir = TestDir::new("rewrite-batch-commit");
+    let path = store_with_older_blocks(&dir);
+    let conn = db::open(&path, Access::ReadWrite).expect("open");
+    crate::testutil::fail_commits_writing(&conn, &["proc_block"]);
+    let mut cursor = Cursor::START;
+    let pass = rewrite_pass(
+        &conn,
+        &mut cursor,
+        Budget::UNLIMITED,
+        &mut Report::default(),
+    );
+    let older: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM proc_block WHERE data = ?1",
+            [golden("proc-block-v1.hex")],
+            |r| r.get(0),
+        )
+        .expect("count");
+    assert_eq!(
+        (pass.is_err(), conn.is_autocommit(), older),
+        (true, true, 3)
+    );
+}
+
 /// Passes of one row until `n` blobs are rewritten; returns the passes' rewritten counts.
 fn rewrite_until(w: &mut crate::writer::Writer, n: u64) -> u64 {
     let budget = Budget {

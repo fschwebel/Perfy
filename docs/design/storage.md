@@ -329,6 +329,14 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   the end of an episode (with its dropped frames) in `last_error`, which the collector logs; a full disk keeps
   its own status field. Only an episode with SQLITE_FULL records an event. The daily job does not run while a
   seal fails (its days are not final).
+- A failed COMMIT never leaves a transaction open (BC-2980, 2026-11-17): SQLite keeps the transaction open after a
+  COMMIT that fails at a busy snapshot or a deferred foreign key (tested with the bundled SQLite), and may or may not
+  roll it back after SQLITE_FULL or an I/O error. Every COMMIT the crate issues by hand (`db::commit_or_roll_back`:
+  the blob rewrite's batches and saved position, the schema steps, the creation of a file) rolls back when it fails;
+  the `rusqlite::Transaction` commits roll back when the transaction is dropped. Before each stage and seal commit,
+  the writer rolls back a transaction still open on its connection and counts it
+  (`Writer::transactions_rolled_back`, reported in `last_error`); before, one left open made every later commit fail
+  ("cannot start a transaction within a transaction") until the service restarted.
 
 ## 7. Blob formats
 

@@ -122,6 +122,30 @@ fn a_failing_commit_is_retried_with_a_back_off_and_writing_resumes() {
     );
 }
 
+/// BC-2980: a transaction left open on the writer's connection (a COMMIT that failed and was not rolled back) is
+/// rolled back before the next stage commit, which succeeds, instead of failing every commit until a restart.
+#[test]
+fn a_transaction_left_open_is_rolled_back_before_the_next_commit() {
+    let dir = TestDir::new("fail-left-open");
+    let mut rng = Rng::new(23);
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    let series = series[&G1].clone();
+    let mut oracle = Oracle::default();
+    let mut clock = BASE + HOUR;
+    feed(&mut w, &mut rng, &mut oracle, &series, &mut clock, 3);
+    w.connection().execute_batch("BEGIN").expect("begin");
+    let staged = w.stage().map_err(|e| e.to_string());
+    assert_eq!(
+        (
+            staged,
+            w.commit_failure().is_none(),
+            w.transactions_rolled_back(),
+            stored(&w) == oracle.data
+        ),
+        (Ok(9), true, 1, true)
+    );
+}
+
 /// S-F06: a failure that persists for two hours, across a block boundary (the seal fails too), keeps the pending
 /// samples under their bound, drops and counts the frames beyond it, and makes about one attempt per minute;
 /// once the error ends every accepted frame is stored.

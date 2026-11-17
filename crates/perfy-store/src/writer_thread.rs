@@ -206,6 +206,8 @@ struct State {
     /// Stage commits seen, and the time the last new one was seen.
     stage_commits: u64,
     last_stage_commit: Option<Timestamp>,
+    /// Transactions left open and rolled back by the writer, as last seen (BC-2980).
+    left_open: u64,
     /// The episode of failing commits seen after the last command.
     failure: Option<CommitFailure>,
 }
@@ -219,6 +221,14 @@ impl State {
         if commits != self.stage_commits {
             self.stage_commits = commits;
             self.last_stage_commit = Some(self.clock.now_utc());
+        }
+        let left_open = self.writer.transactions_rolled_back();
+        if left_open != self.left_open {
+            self.left_open = left_open;
+            self.last_error = Some(format!(
+                "a transaction left open on the write connection was rolled back before a commit ({left_open} \
+                 since start)"
+            ));
         }
         let failure = self.writer.commit_failure();
         match (&self.failure, &failure) {
@@ -707,6 +717,7 @@ pub fn spawn(writer: Writer, config: ThreadConfig) -> std::io::Result<WriterHand
     let state = State {
         stage_commits: writer.stage_commits(),
         last_stage_commit: None,
+        left_open: writer.transactions_rolled_back(),
         failure: None,
         writer,
         clock: config.clock,
