@@ -26,7 +26,7 @@
 //!    record judgement that the store's repair applies too ([`judge`], `perfy_model::rmsdk::judge`, item 301): a
 //!    record with a limit below 1 beside readings is a failed read (#152); a record of zeros, or one with a limit
 //!    above its ceiling or a value outside its range, is skipped too, with a `Transient` status per record (item 292,
-//!    item 301; a run of them that lasts [`UNFILLED_LIMIT`] ends the helper, follow-up review L-3); the
+//!    item 301; a run of them that lasts [`UNFILLED_LIMIT`] of awake time ends the helper, follow-up review L-3); the
 //!    samples and statuses are the broker's heartbeat; audits the modules
 //!    every [`AUDIT_EVERY`] while it samples (SG3A-F06: the SDK can load modules after the audit of step 6), and a
 //!    foreign module ends the helper with the reason;
@@ -71,11 +71,18 @@ pub const COMMAND_POLL: Duration = Duration::from_millis(100);
 pub const MAX_READ_FAILURES: u32 = 5;
 /// The longest run of records the helper skips (item 292 follow-up review L-3): records of zeros, and records with a
 /// limit above its ceiling or a value outside its range (item 301), one run whatever their kinds, from the first
-/// record of the run to the current one, without a sample between them. Longer than the longest run seen, 1 239 s of
+/// record of the run to the current one, without a sample between them, in awake time: a step of the loop longer than
+/// [`STEP_MAX`] spans a sleep of the PC and does not count. Longer than the longest run seen, 1 239 s of
 /// records of zeros on 2026-11-10, which ended without a restart. At this bound the helper sends a status that says
 /// so ([`unfilled_end`], [`out_of_range_end`]) and ends with `FAILED`, and the supervisor's restart initialises the
 /// SDK again: a state that only a new `Init` clears, or one that lasts, costs at most one `Init` per bound (TM-57).
 pub const UNFILLED_LIMIT: Duration = Duration::from_secs(1800);
+/// The longest step of the sampling loop (from one look at the clock to the next) that counts toward a run of skipped
+/// records ([`UNFILLED_LIMIT`]). An awake step lasts at most a command poll or a read ([`LOCK_WAIT`] and the SDK call),
+/// and the broker ends a helper silent for its heartbeat (3 s); a longer step spans a sleep of the PC, which
+/// `Instant` counts (QPC; BC-2680, item 292 security review F1: a run in progress at a sleep would otherwise end the
+/// helper at the first record read after the wake, before the broker's resume and its settle phase).
+pub const STEP_MAX: Duration = Duration::from_secs(10);
 /// Module audit while sampling (SG3A-F06, threat model §9.4 step 7).
 pub const AUDIT_EVERY: Duration = Duration::from_secs(600);
 /// Longest wait for `Global\Access_PCI` before a sample is skipped (the PawnIO helper's wait).
@@ -313,8 +320,10 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
     // Item 292 (review L1) and item 301: when the current run of skipped records (records of zeros, records with a
     // value outside its range, one run whatever their kinds) began, at the first one skipped since the last sample or
     // initialisation (failed reads and samples skipped on a held PCI mutex do not end the run); bounded by
-    // UNFILLED_LIMIT (follow-up review L-3).
+    // UNFILLED_LIMIT (follow-up review L-3) in awake time: moved forward past each step that spans a sleep.
     let mut unfilled_since: Option<Instant> = None;
+    // The previous look at the clock (STEP_MAX).
+    let mut last_look = out.clock.now();
     loop {
         if let Some(bytes) = out.channel.poll()? {
             match Command::decode(&bytes) {
@@ -342,6 +351,16 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
             }
         }
         let now = out.clock.now();
+        // Item 292 security review F1 (BC-2680): a step longer than STEP_MAX spans a sleep of the PC, which `Instant`
+        // counts; the run of skipped records does not count it, so a run in progress at a sleep is not ended by the
+        // first record read after the wake.
+        let step = now.saturating_duration_since(last_look);
+        last_look = now;
+        if step > STEP_MAX
+            && let Some(since) = unfilled_since.as_mut()
+        {
+            *since = since.checked_add(step).map_or(now, |moved| moved.min(now));
+        }
         if now < next_read {
             out.clock.sleep((next_read - now).min(COMMAND_POLL));
             continue;
@@ -2247,6 +2266,85 @@ mod tests {
                 .iter()
                 .all(|(_, r)| !matches!(&r.body, Body::Status(s) if s.detail == unfilled_end())),
             "no end of a run"
+        );
+    }
+
+    /// A PCI mutex nobody else holds, whose use number `call` (from 1) takes `asleep` of virtual time: the PC slept
+    /// during that read.
+    struct SleepsAt<'a> {
+        clock: &'a FakeClock,
+        call: u32,
+        asleep: Duration,
+        calls: u32,
+    }
+
+    impl PciLock for SleepsAt<'_> {
+        fn with_pci<R>(&mut self, f: impl FnOnce() -> R) -> Result<R, String> {
+            self.calls += 1;
+            if self.calls == self.call {
+                self.clock.sleep(self.asleep);
+            }
+            Ok(f())
+        }
+    }
+
+    /// Item 292 security review F1 (BC-2680): a run of records of zeros counts awake time only. A sample at 0 s, then
+    /// `zeros` records of zeros, with a sleep of two hours during the read of the 999th one; returns the exit code and
+    /// the virtual time and detail of the last `Unavailable` status.
+    fn a_run_of_zeros_across_a_sleep(zeros: u32) -> (u8, Duration, String) {
+        let asleep = Duration::from_secs(2 * 3600);
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock)
+            .at(asleep.as_secs_f64() + f64::from(zeros) + 5.0, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        sdk.reads.push_back(Ok(a_sample()));
+        for _ in 0..zeros {
+            sdk.reads.push_back(Ok(a_record_of_zeros()));
+        }
+        let mut lock = SleepsAt {
+            clock: &clock,
+            call: 1000,
+            asleep,
+            calls: 0,
+        };
+        let code = run(&mut sdk, &mut channel, &clock, &mut lock);
+        assert_eq!(sdk.init_calls, 1, "one initialisation");
+        let (at, last) = channel
+            .sent
+            .iter()
+            .rev()
+            .find_map(|(at, r)| match &r.body {
+                Body::Status(s) if s.state == State::Unavailable => Some((*at, s.detail.clone())),
+                _ => None,
+            })
+            .unwrap();
+        (code, at, last)
+    }
+
+    /// Item 292 security review F1: a sleep inside a run of records of zeros does not count toward UNFILLED_LIMIT. With
+    /// a sleep of two hours inside it, a run whose awake time stays below the limit keeps the helper running until
+    /// the stop. Before the fix the first record of zeros read after the wake ended the helper with FAILED ("every
+    /// reading 0 for 1800 s"), before the broker's resume and its settle phase.
+    #[test]
+    fn a_sleep_inside_a_run_of_records_of_zeros_does_not_count_toward_its_bound() {
+        let (code, _, last) = a_run_of_zeros_across_a_sleep(1791);
+        assert_eq!(code, exit::OK, "{last}");
+        assert_eq!(last, UNFILLED, "the last status: a skipped record");
+    }
+
+    /// Item 292 security review F1: the awake time before a sleep still counts, so a run whose awake time reaches
+    /// UNFILLED_LIMIT across a sleep ends the helper, UNFILLED_LIMIT of awake time after its first record.
+    #[test]
+    fn the_awake_time_of_a_run_of_records_of_zeros_ends_it_across_a_sleep() {
+        let limit = u32::try_from(UNFILLED_LIMIT.as_secs()).unwrap();
+        let (code, at, last) = a_run_of_zeros_across_a_sleep(limit + 10);
+        assert_eq!(
+            (code, last.as_str()),
+            (exit::FAILED, unfilled_end().as_str())
+        );
+        assert_eq!(
+            at,
+            Duration::from_secs(1) + UNFILLED_LIMIT + Duration::from_secs(2 * 3600)
         );
     }
 

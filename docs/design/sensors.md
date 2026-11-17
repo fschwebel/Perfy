@@ -229,10 +229,11 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
     fills its record again on its own; one run lasted 1 239 s on 2026-11-10 and ended without a restart). So a false
     refusal on hardware nobody here owns costs readings, never a restart of the helper or an initialisation of the
     SDK (TM-57). A run of skipped records, whatever their kinds, that lasts 30 minutes (`UNFILLED_LIMIT`: its last
-    record read that long after its first, no sample between them) ends the helper after the status "every reading 0
-    for 1800 s" (its last record one of zeros) or "values out of range for 1800 s", and the supervisor's restart
-    initialises the SDK again, so a state that only a new `Init` clears, or one that lasts, costs at most one `Init`
-    per 30 minutes (follow-up review L-3).
+    record read that long after its first, no sample between them, in awake time: a step of the loop longer than
+    `STEP_MAX`, 10 s, spans a sleep of the PC and does not count, item 292 security review F1) ends the helper after the
+    status "every reading 0 for 1800 s" (its last record one of zeros) or "values out of range for 1800 s", and the
+    supervisor's restart initialises the SDK again, so a state that only a new `Init` clears, or one that lasts, costs
+    at most one `Init` per 30 minutes (follow-up review L-3).
 - Judgement of a record (item 301, DEC-217, `perfy_model::rmsdk::judge`, BC-2997). Rule (2026-11-16): a record that
   holds any physically impossible value is not readings and is refused whole, since one impossible value shows that
   the SDK did not fill the record. The exceptions are the values a record of readings drops: a reading or clock

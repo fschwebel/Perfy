@@ -8738,10 +8738,23 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `providers::self_cost::tests::a_sleep_with_a_resume_event_keeps_the_cpu_time_per_tick` and
   `a_sleep_without_a_resume_event_keeps_the_cpu_time_per_tick`,
   `frametiming::provider::tests::the_capture_cpu_is_right_after_a_sleep_with_or_without_a_resume_event`;
-  `perfy-collector` `relabel_worker::tests::a_step_that_spans_a_sleep_counts_at_most_the_step_bound`.
+  `perfy-collector` `relabel_worker::tests::a_step_that_spans_a_sleep_counts_at_most_the_step_bound`;
+  `perfy-broker` `rmsdk_helper::tests::a_sleep_inside_a_run_of_records_of_zeros_does_not_count_toward_its_bound` and
+  `the_awake_time_of_a_run_of_records_of_zeros_ends_it_across_a_sleep`.
 - **Instances**:
   - 2026-11-01: the self-cost and frame-capture TSC calibrations and the relabel pacer's step (LE-01); the health
     card's CPU share since the start (open, LE-21).
+  - 2026-11-17 (item 292 security review F1): the Ryzen Master helper's bound on a run of skipped records
+    (`rmsdk_helper::UNFILLED_LIMIT`, 30 minutes) was measured on `Instant` from the run's first record, so a run in
+    progress at a sleep ended the helper at the first record read after the wake, before the broker's resume and its
+    settle phase; the supervisor then restarted it without settling. Fixed: a step of the sampling loop longer than
+    `rmsdk_helper::STEP_MAX` (10 s) does not count. Searched (`get_or_insert`, `_since`, `elapsed()` and
+    `saturating_duration_since` in `perfy-broker` and `perfy-agent`): found, the supervisor's heartbeat deadline, which
+    takes a sleep for the helper's silence (item 292 security review F2); checked, not changed: the run length that
+    resets the supervisor's failure count (a run across a sleep counts as stable: a shorter backoff), the idle period (a
+    collector still attached is seen at the wake), the settle phase's cap (a resume starts it again), the per-second
+    paces of the PawnIO and Intel MSR helpers and the event budget, and the agent's call watchdog (`contain::hang`: a
+    call in progress at the sleep is reported `Hung` until it returns at the wake, and the source then connects again).
 
 ### BC-2681 State bound once at start to series that register later
 
@@ -12257,8 +12270,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: a result the vendor ends by itself is skipped with a status, as a sample on a held bus mutex is,
   and neither counts toward the limit nor resets it (`perfy_model::rmsdk::Refusal::Unfilled`, and since item 301 a
   record out of range, in the same run); only failed reads count.
-  The skip is bounded in time, beyond the longest run seen (`rmsdk_helper::UNFILLED_LIMIT`): at the bound the
-  helper ends with a status that says so, so that a state the vendor does not end by itself still gets a new
+  The skip is bounded in awake time (BC-2680), beyond the longest run seen (`rmsdk_helper::UNFILLED_LIMIT`): at the
+  bound the helper ends with a status that says so, so that a state the vendor does not end by itself still gets a new
   initialisation, at most one per bound.
 - **Regression test**: `perfy-broker`
   `broker::rmsdk_helper::tests::a_run_of_records_of_zeros_is_skipped_and_the_helper_keeps_running` (failed before
