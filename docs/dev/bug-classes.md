@@ -11882,6 +11882,28 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     attribution of the same high seconds). Not changed: the cause lines of X.memory and X.commit include an episode
     in which a stress tool ran, as episodes carry no stress-tool mark; the tool is then named in the cause.
 
+### BC-2957 Marks of one axis written with different numbers of decimals
+
+- **Class**: the marks of a value axis are written one by one, each with the decimals its own value needs (a whole
+  mark without any, the others with the unit's), so that one axis reads "1 / 0.50 / 0" or "70 °C / 72.5 °C / 75 °C":
+  the marks look of different precision, and a mark rounded to the unit's decimals can read like its neighbour.
+- **Numbering**: recorded as BC-2975 on item 291's track, the number that main gave meanwhile to "A thread that wakes
+  on a fixed time-out to read a flag or a state whose writer could wake it" (item 255, 5838f0f4); renumbered on the
+  track before its integration, to a number no branch had used; BC-2957 from its first commit on main, 7b96fbbf.
+- **Seen in**: 2026-11-16, review of item 291: the saturation score axis of Measurements read "1", "0.50" and "0".
+- **Search**: every formatter of axis marks (`rg -n "x_axis_formatter|y_axis_formatter|fn .*formatter|mark_text"
+  crates/perfy/src/ui`): does a mark's number of decimals come from the axis (its step), or from the mark's value?
+- **Prevention**: `axis::step_decimals`: the marks of an axis take the decimals of its step, the fewest (at most two)
+  that write the step, for the left axis, the right axis of a chart with two units and the page's time column, which
+  measures the same texts.
+- **Regression test**: `perfy` `axis::tests::the_marks_of_an_axis_share_the_decimals_of_its_step`;
+  `ui_history_views` `the_saturation_scores_read_from_0_to_1_without_a_percent_sign_in_both_themes` (the painted
+  marks of the score axis).
+- **Instances**:
+  - 2026-11-16 (item 291): the value axes of the Measurements charts (`axis::y_formatter`, `axis::right_formatter`;
+    fixed). Checked, not affected: the time axes of the charts and of Bottlenecks' lanes and the overview's labels
+    (times and dates, `axis::time_label`), the CPU heat strip (row names); Now's tile charts write no value marks.
+
 ### BC-2958 A lookup by time takes the latest match instead of the entity it is asked for
 
 - **Class**: a lookup of "the X at this second" over rows that can overlap (episodes are per resource, so the GPU's
@@ -12913,25 +12935,6 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     series' gap, a drawing rule, not a count. Not fixed here: the store names a series' gap after any event inside it
     (`perfy_store::event::gap_cause`), so a chart's line and shading, the cursor read-out and the estimated wall
     power's missing columns still name a hole of one series of 3 h around a sleep of 10 s a sleep of 3 h.
-
-### BC-2957 Marks of one axis written with different numbers of decimals
-
-- **Class**: the marks of a value axis are written one by one, each with the decimals its own value needs (a whole
-  mark without any, the others with the unit's), so that one axis reads "1 / 0.50 / 0" or "70 °C / 72.5 °C / 75 °C":
-  the marks look of different precision, and a mark rounded to the unit's decimals can read like its neighbour.
-- **Seen in**: 2026-11-16, review of item 291: the saturation score axis of Measurements read "1", "0.50" and "0".
-- **Search**: every formatter of axis marks (`rg -n "x_axis_formatter|y_axis_formatter|fn .*formatter|mark_text"
-  crates/perfy/src/ui`): does a mark's number of decimals come from the axis (its step), or from the mark's value?
-- **Prevention**: `axis::step_decimals`: the marks of an axis take the decimals of its step, the fewest (at most two)
-  that write the step, for the left axis, the right axis of a chart with two units and the page's time column, which
-  measures the same texts.
-- **Regression test**: `perfy` `axis::tests::the_marks_of_an_axis_share_the_decimals_of_its_step`;
-  `ui_history_views` `the_saturation_scores_read_from_0_to_1_without_a_percent_sign_in_both_themes` (the painted
-  marks of the score axis).
-- **Instances**:
-  - 2026-11-16 (item 291): the value axes of the Measurements charts (`axis::y_formatter`, `axis::right_formatter`;
-    fixed). Checked, not affected: the time axes of the charts and of Bottlenecks' lanes and the overview's labels
-    (times and dates, `axis::time_label`), the CPU heat strip (row names); Now's tile charts write no value marks.
 
 ### BC-2994 A separator of a wrapped row that wraps to the start of a row
 
