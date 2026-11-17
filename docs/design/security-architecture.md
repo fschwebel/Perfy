@@ -370,8 +370,13 @@ ends the phase without starting the helper. A resume while settling starts the p
 broker process, to its first helper start (after the gates passed, whether the broker started at boot or later).
 Restarts after a failure (a crash, a hang, a configuration retry, a cleared disabled state) keep the snapshot right
 before the spawn: the broker has then been up for at least the first settle phase, the start window stays the
-initialisation only, and a settle phase there would lengthen every restart without a device cause. The Ryzen Master
-series starts about one interval (1 s) later when nothing changes, up to 30 s later while drivers keep changing.
+initialisation only, and a settle phase there would lengthen every restart without a device cause. The exception is
+a start after a resume that no running helper took (one during a backoff or a gate's wait) or whose settle phase the
+run did not finish (the helper ended meanwhile): it settles first, worded "after a resume" (item 292 security review
+F1). The Ryzen Master series starts about one interval (1 s) later when nothing changes, up to 30 s later while
+drivers keep changing. A sleep of the PC is not silence: a step of the supervisor's loop longer than the heartbeat
+(a sleep, which `Instant` counts, or a supervisor held that long) moves the helper's deadline forward by that step,
+so the helper is not killed as `Hung` at the wake (item 292 security review F2).
 
 Idle without a collector (RS-3, DEC-185, `supervisor.rs` step 8): no vendor code runs while nobody reads its data.
 Each supervisor looks at the hub's subscribers every second (`Hub::audience`: the subscriptions held, and how many

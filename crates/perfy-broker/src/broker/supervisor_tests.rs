@@ -2340,6 +2340,128 @@ fn a_subscriber_arriving_while_the_helper_stops_starts_it_again() {
     assert!(m.events.is_empty() && m.store.0.is_none(), "{:?}", m.events);
 }
 
+/// Item 292 security review F2 (BC-2680): a sleep of the PC freezes the helper and the supervisor together, and at the
+/// wake the helper's heartbeat deadline lies in the past while its next record is still to come. Here the helper
+/// sends nothing for 2.8 s after a `Contended` status, while the supervisor is held 2.5 s (the fake machine's lock, at
+/// the state event of that status), past the 1.5 s heartbeat: the helper is not taken for hung and runs on without a
+/// restart. Before the fix the first look at the clock after the hold killed it as `Hung`, and it was started again.
+#[test]
+fn a_helper_silent_while_the_supervisor_was_held_past_the_heartbeat_is_not_hung() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start("pause-after-status:2800", &machine);
+    wait_for(&hub, "running", is(State::Running, None));
+    let (_, rx) = hub.subscribe();
+    let held = machine.lock();
+    let end = Instant::now() + Duration::from_secs(30);
+    let mut seen = Vec::new();
+    let next_status = |until: fn(&Status) -> bool, seen: &mut Vec<Status>| loop {
+        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(crate::broker::hub::Item::Status(Source::Rmsdk, st)) => {
+                let found = until(&st);
+                seen.push(st);
+                if found {
+                    return;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => panic!("{e:?}: {seen:?}"),
+        }
+    };
+    // The supervisor publishes the status, then waits for the lock to write its state event.
+    next_status(|st| st.reason == Some(ReasonCode::Contended), &mut seen);
+    std::thread::sleep(Duration::from_millis(2500));
+    drop(held);
+    // The helper's Running after its silence.
+    next_status(|st| st.state == State::Running, &mut seen);
+    s.stop();
+    assert!(
+        seen.iter().all(|st| st.reason != Some(ReasonCode::Hung)),
+        "{seen:?}"
+    );
+    assert_eq!(machine.lock().preflights, 1, "no restart: {seen:?}");
+}
+
+/// Whether the state events hold the end of the settle phase of a start after a resume.
+fn settled_after_a_resume(machine: &FakeMachine) -> bool {
+    machine
+        .lock()
+        .infos
+        .iter()
+        .any(|l| l.starts_with("rmsdk: the services settled ") && l.contains(" after a resume ("))
+}
+
+/// Waits up to 30 s for the end of a settle phase after a resume; returns the starts the supervisor had begun then.
+fn wait_for_a_settle_after_a_resume(machine: &FakeMachine) -> u32 {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let preflights = machine.lock().preflights;
+        if settled_after_a_resume(machine) {
+            return preflights;
+        }
+        assert!(
+            Instant::now() < end,
+            "no settle phase after the resume: {:?}",
+            machine.lock().infos
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Item 292 security review F1 (DEC-91, BC-2906): a resume during a backoff wait, when no helper runs to initialise
+/// the SDK again, makes the next start settle first. Before the fix the wait dropped the resume, and the next start
+/// took its snapshot right before the spawn, while devices may still re-enumerate after the wake.
+#[test]
+fn a_resume_during_a_backoff_wait_makes_the_next_start_settle() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        backoff_base: Duration::from_secs(2),
+        backoff_max: Duration::from_secs(2),
+        crash_loop_after: 100,
+        ..FAST
+    };
+    let (s, hub) = start_with("crash", &machine, timings);
+    wait_for(&hub, "the first crash", |st| {
+        st.detail == "the helper exited with code 0x9"
+    });
+    assert!(!settled_after_a_resume(&machine));
+    s.resume();
+    let starts = wait_for_a_settle_after_a_resume(&machine);
+    s.stop();
+    assert_eq!(starts, 2, "the settle phase of the second start");
+}
+
+/// Item 292 security review F1 (DEC-91, BC-2906): a run that ends while the services settle after a resume, before
+/// the helper was told to initialise the SDK again, leaves that resume to the next start, which settles first. Here
+/// the services keep changing, so the settle phase lasts until its cap (5 s), and the helper crashes 1.5 s after its
+/// `Running`. Before the fix the next start took its snapshot right before the spawn.
+#[test]
+fn a_run_that_ends_while_the_services_settle_makes_the_next_start_settle() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        settle_cap: Duration::from_secs(5),
+        crash_loop_after: 100,
+        ..FAST
+    };
+    let (s, hub) = start_with("crash-after:1500", &machine, timings);
+    wait_for(&hub, "running", is(State::Running, None));
+    machine.lock().snapshots = (0..400)
+        .map(|i| {
+            if i % 2 == 0 {
+                Snapshot::empty()
+            } else {
+                with_driver("Flapping")
+            }
+        })
+        .collect();
+    s.resume();
+    let starts = wait_for_a_settle_after_a_resume(&machine);
+    s.stop();
+    assert_eq!(
+        starts, 2,
+        "the settle phase of the second start, not the run's"
+    );
+}
+
 /// Sends a record of the fake helper.
 fn send(channel: &mut perfy_win::helper::ChildChannel, seq: &mut u64, body: Body) {
     let r = Record {
@@ -2559,6 +2681,69 @@ fn fake_helper() {
                 send(&mut channel, &mut seq, transient(detail));
             }
             std::process::exit(i32::from_ne_bytes(code.to_ne_bytes()));
+        }
+        other if other.starts_with("pause-after-status:") => {
+            // Item 292 security review F2: Running, samples every 50 ms for 1 s, a `Contended` status (a state event of
+            // the supervisor), then nothing for the given milliseconds (the helper slept), then Running and samples
+            // until stopped.
+            let pause: u64 = other
+                .trim_start_matches("pause-after-status:")
+                .parse()
+                .unwrap();
+            send(&mut channel, &mut seq, status(State::Starting, None));
+            send(&mut channel, &mut seq, status(State::Running, None));
+            let raw = [50.0; RmField::COUNT];
+            let mut command = [0u8; COMMAND_LEN];
+            let started = Instant::now();
+            let mut paused = false;
+            while Instant::now() < end {
+                if !matches!(
+                    channel.poll_command(&mut command).unwrap(),
+                    perfy_win::helper::Poll::Empty
+                ) {
+                    return;
+                }
+                if !paused && started.elapsed() >= Duration::from_secs(1) {
+                    paused = true;
+                    send(
+                        &mut channel,
+                        &mut seq,
+                        Body::Status(Status::new(
+                            State::Unavailable,
+                            Some(ReasonCode::Contended),
+                            0,
+                            "contended",
+                        )),
+                    );
+                    std::thread::sleep(Duration::from_millis(pause));
+                    send(&mut channel, &mut seq, status(State::Running, None));
+                }
+                send(
+                    &mut channel,
+                    &mut seq,
+                    Body::Sample(RmSample::from_raw(4, &raw)),
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            return;
+        }
+        other if other.starts_with("crash-after:") => {
+            // Item 292 security review F1: Running, samples every 50 ms for the given milliseconds, then an exit with a
+            // code that is not the helper's own (a crash).
+            let ms: u64 = other.trim_start_matches("crash-after:").parse().unwrap();
+            send(&mut channel, &mut seq, status(State::Starting, None));
+            send(&mut channel, &mut seq, status(State::Running, None));
+            let raw = [50.0; RmField::COUNT];
+            let crash_at = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < crash_at {
+                send(
+                    &mut channel,
+                    &mut seq,
+                    Body::Sample(RmSample::from_raw(4, &raw)),
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            std::process::exit(9);
         }
         "ok" | "resume-fail" => {
             send(&mut channel, &mut seq, status(State::Starting, None));

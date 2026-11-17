@@ -8740,7 +8740,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `frametiming::provider::tests::the_capture_cpu_is_right_after_a_sleep_with_or_without_a_resume_event`;
   `perfy-collector` `relabel_worker::tests::a_step_that_spans_a_sleep_counts_at_most_the_step_bound`;
   `perfy-broker` `rmsdk_helper::tests::a_sleep_inside_a_run_of_records_of_zeros_does_not_count_toward_its_bound` and
-  `the_awake_time_of_a_run_of_records_of_zeros_ends_it_across_a_sleep`.
+  `the_awake_time_of_a_run_of_records_of_zeros_ends_it_across_a_sleep`, `supervisor_tests`
+  `a_helper_silent_while_the_supervisor_was_held_past_the_heartbeat_is_not_hung`.
 - **Instances**:
   - 2026-11-01: the self-cost and frame-capture TSC calibrations and the relabel pacer's step (LE-01); the health
     card's CPU share since the start (open, LE-21).
@@ -8755,6 +8756,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     collector still attached is seen at the wake), the settle phase's cap (a resume starts it again), the per-second
     paces of the PawnIO and Intel MSR helpers and the event budget, and the agent's call watchdog (`contain::hang`: a
     call in progress at the sleep is reported `Hung` until it returns at the wake, and the source then connects again).
+  - 2026-11-17 (item 292 security review F2): the broker supervisor's heartbeat deadline (an `Instant`) lay in the
+    past at a wake after a sleep longer than the heartbeat, and the helper's first record after the wake came after
+    it, so the first look at the clock killed the helper as `Hung` and the restart initialised the SDK. Fixed: a step
+    of the supervisor's loop longer than the heartbeat (a sleep, or a supervisor held that long) moves the deadline
+    forward by the step. The PawnIO helper's supervision shares the loop.
 
 ### BC-2681 State bound once at start to series that register later
 
@@ -10295,9 +10301,17 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   services in its folders, and any kernel driver (the threat); record the rest by name (DEC-176).
 - **Regression test**: `broker::effects` tests `an_unrelated_win32_service_that_changes_its_start_type_is_foreign`,
   `a_moved_image_or_account_or_a_related_service_still_disables`,
-  `a_new_driver_disables_and_a_new_unrelated_win32_service_does_not`.
+  `a_new_driver_disables_and_a_new_unrelated_win32_service_does_not`; `supervisor_tests`
+  `a_resume_during_a_backoff_wait_makes_the_next_start_settle`,
+  `a_run_that_ends_while_the_services_settle_makes_the_next_start_settle`.
 - **Instances**:
   - 2026-11-05: `broker::effects::compare` (fixed, DEC-176). Earlier partial fixes: BC-2512, BC-2731.
+  - 2026-11-17 (item 292 security review F1): the supervisor's start after a resume that no running helper took (a
+    resume during a backoff or a gate's wait, which the wait dropped) or whose settle phase the run did not finish
+    (the helper ended meanwhile) took its snapshot right before the spawn, so its start window held the devices that
+    re-enumerate after the wake (DEC-91). Fixed: such a resume makes the next start settle first. Searched: every
+    wait of the supervisor that receives a `Resume` (`idle_resumable`, `wait_for_listener`, `settle_before_start`,
+    `supervise`); the others already settle again or start the phase again.
 
 ### BC-2907 A diagnostic run in another configuration than the code it diagnoses
 

@@ -27,14 +27,18 @@
 //! 4. Liveness: no record within [`Timings::init_timeout`] before `Running`, or within [`Timings::heartbeat`]
 //!    after it (the helper samples once per second), kills the helper. Silence is judged by when the record
 //!    reader read each record (N1r2b-L01): a record that arrived by the deadline while the supervisor was held
-//!    (a snapshot, an event-log write) is processed, not taken for a hang.
+//!    (a snapshot, an event-log write) is processed, not taken for a hang. A step of the loop longer than the
+//!    heartbeat (a sleep of the PC, which `Instant` counts, or a supervisor held that long) moves the deadline forward
+//!    by that step (item 292 security review F2).
 //! 5. After a system resume ([`Supervisor::resume`]) the services settle first (DEC-91, SG3B-F03): a snapshot
 //!    every [`Timings::settle_interval`] until two consecutive ones are equal under the side-effect rules, at most
 //!    [`Timings::settle_cap`]; the changes seen meanwhile (devices re-enumerating after the wake) are logged, not
 //!    side effects, and samples are not forwarded (they still take from the flood limit of step 7, N1r2b-I01). The
 //!    last snapshot is the reference; then the helper is told to
 //!    re-initialise and the comparison is repeated at its next `Running`. The data gap is the settle time plus the
-//!    re-initialisation, about 2-3 s.
+//!    re-initialisation, about 2-3 s. A resume that no running helper takes (one during a backoff or a gate's
+//!    wait), and one whose settle phase the run did not finish, make the next start settle first (item 292 security
+//!    review F1).
 //! 6. A helper that ended is restarted with exponential backoff ([`Timings::backoff`]); after
 //!    [`Timings::crash_loop_after`] failures in a row the status is `Unavailable{CrashLoop}` (still retried, every
 //!    [`Timings::crash_loop_retry`], #150; a system resume shortens that wait to [`Timings::backoff_max`]). A run
@@ -801,16 +805,18 @@ impl Run {
         }
     }
 
-    /// Waits `d` for a stop; other events are dropped (stale helper messages, a resume without a helper).
-    /// Returns `true` when a stop arrived.
-    fn idle(&self, d: Duration) -> bool {
+    /// Waits `d` for a stop; other events are dropped (stale helper messages). No helper runs meanwhile, so a resume
+    /// makes the next start settle first (DEC-91; item 292 security review F1: a resume during a backoff or a gate's
+    /// wait was dropped, and the next start initialised the SDK while devices re-enumerate). Returns `true` when a
+    /// stop arrived.
+    fn idle(&mut self, d: Duration) -> bool {
         self.idle_resumable(d, None)
     }
 
-    /// As [`Self::idle`]; with `after_resume`, a system resume shortens what is left of the wait to at most
+    /// As [`Self::idle`]; with `after_resume`, a system resume also shortens what is left of the wait to at most
     /// that (#150 review L1: a crash loop's 10-minute wait, so that a driver repaired by a restart or an update is
     /// tried again soon after the wake, not at once: the services settle first, BC-2906).
-    fn idle_resumable(&self, d: Duration, after_resume: Option<Duration>) -> bool {
+    fn idle_resumable(&mut self, d: Duration, after_resume: Option<Duration>) -> bool {
         let mut deadline = Instant::now() + d;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -820,6 +826,7 @@ impl Run {
             match self.events.recv_timeout(left) {
                 Ok(Event::Control(Control::Stop)) => return true,
                 Ok(Event::Control(Control::Resume)) => {
+                    self.settle.get_or_insert(AFTER_RESUME);
                     if let Some(shorter) = after_resume {
                         deadline = deadline.min(Instant::now() + shorter);
                     }
@@ -1159,14 +1166,35 @@ impl Run {
         }
     }
 
-    /// Reads the helper's records until the run ends. Takes `before` when a `Running` passed its side-effect
-    /// check; leaves it in place on every other exit, for [`Run::run_helper`] to compare.
+    /// Reads the helper's records until the run ends ([`Run::supervise_run`]). A run that ends while the services
+    /// settle after a resume, before the helper was told to initialise the SDK again, leaves that resume to the next
+    /// start, which settles first (DEC-91; item 292 security review F1: it took its snapshot right before the spawn
+    /// and initialised the SDK while devices re-enumerate).
     fn supervise(
         &mut self,
         child: &mut Child,
         before: &mut Option<Snapshot>,
         generation: u64,
         started: Instant,
+    ) -> Outcome {
+        let mut settling = None;
+        let outcome = self.supervise_run(child, before, generation, started, &mut settling);
+        if settling.is_some() {
+            self.settle.get_or_insert(AFTER_RESUME);
+        }
+        outcome
+    }
+
+    /// [`Run::supervise`] with `settling`, the settle phase after a resume and the time of its next snapshot, while
+    /// the `Resume` command waits for it. Takes `before` when a `Running` passed its side-effect check; leaves it in
+    /// place on every other exit, for [`Run::run_helper`] to compare.
+    fn supervise_run(
+        &mut self,
+        child: &mut Child,
+        before: &mut Option<Snapshot>,
+        generation: u64,
+        started: Instant,
+        settling: &mut Option<(Settle, Instant)>,
     ) -> Outcome {
         let failed = |detail: String, reason: Option<ReasonCode>| Outcome::Failed {
             reason,
@@ -1180,8 +1208,6 @@ impl Run {
         // before it saw the command are still valid).
         let mut verified = false;
         let mut resuming = false;
-        // After a resume, before the `Resume` command: the settle phase and the time of its next snapshot.
-        let mut settling: Option<(Settle, Instant)> = None;
         let mut running_since: Option<Instant> = None;
         let mut last: Option<(ReasonCode, String)> = None;
         let mut next_seq = 0u64;
@@ -1190,8 +1216,23 @@ impl Run {
         let mut statuses = StatusBucket::new(Instant::now());
         // RS-3: when the hub's subscribers are looked at next.
         let mut next_look = Instant::now();
+        // The previous look at the clock (item 292 security review F2).
+        let mut last_look = Instant::now();
         loop {
             let now = Instant::now();
+            // Item 292 security review F2 (BC-2680): the loop looks at the clock at least every
+            // `Timings::listener_check`, so a step longer than the heartbeat spans a sleep of the PC, which `Instant`
+            // counts and during which the helper could not send either, or a supervisor held that long (a snapshot,
+            // an event-log write). The deadline moves forward by the step, so that silence is judged on the time both
+            // were awake. Before, the first look after a wake found the deadline passed and killed the helper as
+            // `Hung`, and the restart initialised the SDK without settling.
+            let step = now.saturating_duration_since(last_look);
+            last_look = now;
+            if step > self.timings.heartbeat
+                && let Some(moved) = deadline.checked_add(step)
+            {
+                deadline = moved;
+            }
             if now >= next_look {
                 next_look = now + self.timings.listener_check;
                 if !self.wanted() {
@@ -1230,12 +1271,12 @@ impl Run {
             } else {
                 if let Some((settle, next)) = settling.take() {
                     if now < next {
-                        settling = Some((settle, next));
+                        *settling = Some((settle, next));
                     } else {
                         match settle.observe(now, self.machine.snapshot(), self.timings.settle_cap)
                         {
                             SettleStep::Wait(settle) => {
-                                settling =
+                                *settling =
                                     Some((settle, Instant::now() + self.timings.settle_interval));
                             }
                             SettleStep::Done(settled) => {
@@ -1297,7 +1338,7 @@ impl Run {
                     // DEC-91: settle first (a resume while settling starts the phase again); the helper keeps
                     // running on its previous initialisation and its samples are not forwarded meanwhile.
                     let now = Instant::now();
-                    settling = Some((
+                    *settling = Some((
                         Settle::new(now, self.machine.snapshot()),
                         now + self.timings.settle_interval,
                     ));
