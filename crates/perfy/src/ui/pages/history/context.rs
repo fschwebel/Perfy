@@ -93,7 +93,7 @@ pub fn share_node(name: &str) -> String {
 }
 
 /// The lanes built from one answer, and the share keys of its runs.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct Built {
     /// Workload, Limited by and Not recorded, touching segments of one fill and text merged.
     lanes: Vec<Lane>,
@@ -896,6 +896,9 @@ fn hover_text(
 
 /// The lanes of the answer `reply` built and kept by the page, built again only when the answer, the theme or the
 /// model's device names changed (BC-2976: the key names every input of the lanes).
+///
+/// The page keeps them itself, not in a `kept::Kept`, so debug builds check the key as `Kept::get` does: kept lanes
+/// are built again at each use and compared, and a key that misses an input of [`build`] fails at once.
 fn kept(app: &mut App, visuals: &egui::Visuals) -> Option<Arc<Built>> {
     let names = app.model.device_names_key();
     let h = &app.history;
@@ -904,6 +907,11 @@ fn kept(app: &mut App, visuals: &egui::Visuals) -> Option<Arc<Built>> {
     if let Some((k, built)) = &h.context.built
         && *k == key
     {
+        #[cfg(debug_assertions)]
+        assert!(
+            **built == build(reply, &app.model.device_names(), visuals),
+            "BC-2976: the kept lanes differ from fresh ones, so their key misses an input"
+        );
         return Some(Arc::clone(built));
     }
     let devices = app.model.device_names();

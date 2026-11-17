@@ -12755,6 +12755,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   tests of the kept facts, and every UI test in a debug build through the comparison.
 - **Instances**:
   - 2026-11-17: none open.
+  - 2026-11-17 (item 298): Measurements' lanes item keeps its lanes itself (`history::context::kept`, under a
+    fingerprint of the answer, the theme and `Model::device_names_key`), outside `ui::kept`, so the debug comparison
+    did not check its key. Its debug builds now build the lanes again at each use and panic when they differ
+    (`ui::pages::history::context::tests::kept_lanes_that_differ_from_fresh_ones_fail_in_a_debug_build`); the key
+    was complete, no shipped instance. Searched: the `Option<(key, value)>` fields of `crates/perfy/src/ui`: the
+    lanes' columns (`columns_kept`) are keyed by the lanes' identity and the column width, all that `in_columns`
+    reads; the other fields hold request ids.
 
 ### BC-2977 A kept answer refused while the back-off of its refresh runs
 

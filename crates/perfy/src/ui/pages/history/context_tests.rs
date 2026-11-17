@@ -683,3 +683,26 @@ fn the_lanes_are_built_once_per_answer() {
     assert_eq!(h.state().history.lanes_builds(), 1, "once per answer");
     assert!(Arc::ptr_eq(&before, &columns(&h).expect("drawn")), "kept");
 }
+
+/// Item 298 (BC-2976): in a debug build, kept lanes that differ from the lanes their key's inputs give, as after a
+/// key that misses an input, fail at their next use, as a `Kept` value does.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "BC-2976")]
+fn kept_lanes_that_differ_from_fresh_ones_fail_in_a_debug_build() {
+    use LabelState::{Limited, Unconstrained};
+    let mut h = page_with(reply_of(&[(10, Limited, Some("GPU"), Some(2))]));
+    let app = h.state_mut();
+    let v = visuals();
+    let key = {
+        let (_, reply) = app.history.timeline_runs().expect("an answer");
+        fingerprint(reply, v.dark_mode, app.model.device_names_key())
+    };
+    let stale = build(
+        &reply_of(&[(5, Unconstrained, None, None)]),
+        &Arc::default(),
+        &v,
+    );
+    app.history.context.built = Some((key, Arc::new(stale)));
+    let _ = kept(app, &v);
+}
