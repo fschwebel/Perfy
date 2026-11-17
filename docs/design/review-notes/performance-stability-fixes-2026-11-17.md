@@ -2,8 +2,9 @@
 
 What was changed after the [audit of 2026-11-15](performance-stability-audit-0.2.4-2026-11-15.md) (items 254 to
 265 of [PROGRESS.md](../../dev/PROGRESS.md)), what was measured, what a security review of the changes found, and
-what stays open. 50 commits between 2026-11-15 and 2026-11-17 in two series; 10 of them fix findings of
-the two security reviews. Sections 2 to 4 describe the first series (34 commits), section 7 the second.
+what stays open. 57 commits between 2026-11-15 and 2026-11-17 in three series; 13 of them fix findings of
+the three security reviews. Sections 2 to 4 describe the first series (34 commits), section 7 the second
+(16) and section 8 the third (7).
 
 Status: on main; `cargo xtask check --full` passes (6 458 tests). Not yet in a release package and not yet run as
 the installed service. Open parts: section 5.
@@ -113,9 +114,9 @@ rows, which holds while snapshots are never deleted; a retention of snapshots mu
 | 255 | Recommendation 6 (the broker's accept loop and its helpers); the console host's stop flag; the agent's cooler drain | The broker is privileged code and needs a staged run; the rest is small (section 7 did the connection threads and the agent) |
 | 256 | No pass while the window is fully covered; Now's tiles and the power estimate kept until the next data second | Needs a visibility probe; not started |
 | 257 | Super I/O reads (Q2) | Option A needs a staged hardware run; option B a decision |
-| 258 | Recommendations 13 and 14, the Catalog part of 16 | Not started |
-| 259 | The rest of 19 (kept PDH buffer, borrowed names); 20 (agent sources) | Not started |
-| 260 | Recommendations 22 (relabel decode), 23 (per-answer page caches, started and parked), 24 (thin LTO), 25 (the window's memory limit, Q3) | Not started; 24 and 25 are decisions |
+| 258 | Recommendations 13 and 14 | They change what each commit writes to the store: design first |
+| 259 | Recommendation 20 (agent sources) | Not started |
+| 260 | Recommendations 23 (per-answer page caches, started and parked), 24 (thin LTO), 25 (the window's memory limit, Q3) | Not started; 24 and 25 are decisions |
 | 261 | The agent's side (ADLX, ADL, NVML), vendor sessions at suspend, the crash budget of the agent worker | Not started (section 7 did the collector's remaining enumerations) |
 | 262 | Broker: board and chassis check, helpers at suspend, stop before kill, no restart loop | Privileged code: hardware-safety review and a staged run; the default stays (DEC-216) |
 | 263 | Display-off and standby hold | Needs a Modern Standby laptop |
@@ -159,8 +160,8 @@ in what a pipe client can cause; no change of the wire format, a DACL, logging, 
 | 10 | Low | The retry of that snapshot had no bound: a whole snapshot every 12 to 62 s while the GPU part could not be read | 5720eb12 |
 | 11 | Medium, found while integrating | The cross-check of the agent's GPU values ended an exclusion whenever its D3DKMT reference was missing, which since 1ae192bd includes every settle time (BC-2983) | 72f01142 |
 
-Not reviewed by the independent reviewer: 5720eb12, 1ae192bd, 91f821a1 and 72f01142, which came after its
-range. 91f821a1 and 72f01142 change two controls of the agent pipe (SG3A, SG3a-03): the declaration check
+Not reviewed by the second reviewer: 5720eb12, 1ae192bd, 91f821a1 and 72f01142, which came after its
+range; the third review (section 8) covered them. 91f821a1 and 72f01142 change two controls of the agent pipe (SG3A, SG3a-03): the declaration check
 accepts a GPU of the last successful enumeration while enumerations fail and never one that no enumeration listed;
 the cross-check keeps its verdict for 120 ticks without a reference. Both are to be confirmed at the next security
 gate before a release.
@@ -168,3 +169,34 @@ gate before a release.
 What a person using Perfy notices from the second series: nothing in normal use. After a display driver reset or a
 busy driver at logon, the GPU values from the agent and the GPU part of the inventory come back by themselves
 within 10 to 60 s, without false "GPU removed" markers.
+
+## 8. Third series, 2026-11-17
+
+7 commits: the last parts of recommendations 16, 19 and 22, and the fixes of a third security review.
+`cargo xtask check --full` passes on the series.
+
+| Item | Change | Commits | Measured |
+|---|---|---|---|
+| 259, rec. 19 | PDH array reads fill a buffer kept by the query (one PDH call per read; growth capped at 16 MiB) and an array with every instance name in one string; the fast lane's providers use them | f91e5769, bdfe21b6 | `GPU Engine` with 454 instances: 109 to 110 us per read against 298 to 304; the GPU provider 0.73 to 0.92 ms per sample against 1.27 to 1.32, the per-process GPU reads 0.73 to 0.83 against 0.91 to 1.11: about 0.3 to 0.5 ms/s (the audit estimated 0.3 to 0.6) |
+| 258, rec. 16 | The `Catalog` reply is kept while the writer's catalogue revision is unchanged | da941962 | 0.1 us for a kept reply against 1.17 ms per request (test profile, 300 series) |
+| 260, rec. 22 | A relabel plan decodes each input block once (32 MiB per plan) | 34e30199 | The reads of a compacted day at 200 series: 0.99 s against 10.8 s; of 4 h blocks 0.63 s against 1.54 s; the rewrite is identical |
+| 255 | Measurement of the second series' connection threads | | Console host with one subscribed client, both builds side by side over 303 s: the connection thread 0.054 ms/s against 0.221, 2.0 context switches a second against 16.0 (the audit calculated 0.20 to 0.03) |
+
+Third security review (one independent reviewer, read without building): the four commits of section 7 that the
+second review had not covered and the four commits above. No high or medium finding; no defect in the changed
+`unsafe` calls of `perfy-win` (`pdh.rs`), in the PDH parser on hostile buffers, in the kept Catalog reply or in
+the kept relabel blocks; an agent cannot influence the 120-tick hold of the cross-check nor cause more D3DKMT
+calls than the settle gate allows; no change of the wire format, a DACL, logging, dependencies or hardware access.
+
+| # | Severity | Finding | Fix |
+|---|---|---|---|
+| 12 | Low | A GPU accepted from an older enumeration while none could be made was final for the connection, also when the GPU was removed since (SG3A) | 8f89f222 |
+| 13 | Low | A panic inside the disk provider's sample left its arrays moved out: every disk series a source error until a restart | ec4cc3df |
+| 14 | Low | GPU facts kept during a failure were stored without any sign that they were stale when the failure lasted | 2006e4b0 |
+
+The three fixes were not reviewed again. State of the two controls of the agent pipe after them: the declaration
+check makes no acceptance final without an enumeration made for that declaration; while none can be made (a
+settle time of 10 to 60 s), a GPU of the last successful enumeration is accepted for now and withdrawn by the
+next one if it is gone, which the check before item 261 did not allow. The cross-check keeps an exclusion for 120
+ticks without a reference, where it ended at once before. Both are to be confirmed at the next security gate
+before a release, as section 7 says.

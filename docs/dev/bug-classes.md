@@ -5468,6 +5468,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `a_failed_first_enumeration_is_asked_again_and_then_gives_the_reference`,
     `a_failed_enumeration_never_makes_a_declared_gpu_unknown_and_it_is_judged_again`. Open candidate:
     `CoreEntities::of_this_machine` (`broker_client.rs`) after one failed CPU topology read.
+  - 2026-11-17 (item 261, security review): the same check made a GPU of an older listing final when no
+    enumeration could be made for the declaration; every such declaration now waits for the first
+    enumeration made since. The inventory's kept GPU facts carry a `gpu.error` item once a failure
+    outlasts its retries. Regression tests: `perfy-collector`
+    `a_gpu_accepted_from_an_older_listing_is_withdrawn_when_the_next_one_lacks_it`, `perfy-collect`
+    `a_gpu_failure_that_outlasts_the_retries_is_recorded_once_until_a_read`.
 
 ### BC-790 A per-caller limit kept in per-connection state, refilled by reconnecting
 
@@ -12083,3 +12089,23 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `ticks_without_a_reference_do_not_reset_the_disagreement_count`.
 - **Instances**:
   - 2026-11-17: `GpuProvider::judge` (fixed).
+
+### BC-2984 A field moved out for the length of a call that can panic, left empty when it does
+
+- **Class**: a method takes a field out of `self` (`std::mem::take`, `Option::take`) to work on it and puts it
+  back at its end; a panic in between is caught at the component's boundary, the object is kept and used again,
+  and the field stays empty for good.
+- **Seen in**: 2026-11-17, security review of item 259: the disk provider's kept PDH arrays (every disk series a
+  source error until a restart), and the candidates of the GPU temperature provider (the GPUs not yet described
+  dropped until the next device change).
+- **Search**: `mem::take`, `mem::replace` and `.take()` in `crates/perfy-collect/src`. Harmless: the CPU
+  provider's raw arrays (refilled by the next read), the spare and scratch buffers, the consumed queues.
+- **Prevention**: borrow the fields separately instead of moving one out; where a move is needed, make the empty
+  state valid and refilled by the next call.
+- **Regression test**: `perfy-collect` `os_a_sample_that_panics_leaves_the_next_one_reading_the_disks`,
+  `a_candidate_whose_read_panics_stays_a_candidate`.
+- **Instances**:
+  - 2026-11-17: `Disk::sample`, `GpuTemperature::try_candidates` (fixed).
+  - open: `DiskHealth::rebuild` takes its slots and its departed reads across the seek-penalty query of an
+    arriving ATA disk; after a panic there the count of reads still out is lost, so more than `MAX_OUTSTANDING`
+    read threads can exist.
