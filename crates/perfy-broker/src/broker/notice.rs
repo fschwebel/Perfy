@@ -11,7 +11,10 @@
 //! State events are limited to [`Budget::PER_HOUR`] per rolling hour, so a flapping helper cannot fill the
 //! log; the next event after a suppression says how many were left out. The flood errors of a helper run (its
 //! first dropped sample, a status flood) share that budget (N1r2b-L03): a helper can end a run that way about once a
-//! minute. Side-effect and persist errors are never budgeted.
+//! minute. The statuses a helper sends during a run take a second budget of the same size (item 292 follow-up review
+//! I-4): one that changes every second (records of zeros among readings, a contended bus) uses up only its own, and
+//! the supervisor's events (the evidence of a verified start, the end of each run with `CrashLoop` or `Hung`, the
+//! gates) keep theirs. Side-effect and persist errors are never budgeted.
 
 use perfy_win::eventlog::{EventSource, Kind};
 use std::sync::Arc;

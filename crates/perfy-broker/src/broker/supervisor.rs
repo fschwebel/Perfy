@@ -354,11 +354,16 @@ enum Outcome {
     },
 }
 
-/// When a status is written as a state event (SG3B-F05), always within the budget.
+/// When a status is written as a state event (SG3B-F05), always within a budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Note {
-    /// When its state or reason differs from the last state event's: the helper's statuses during a run (a count in
-    /// a `Contended` detail changes every second) and the gates.
+    /// A status the helper sent during a run: when its state or reason differs from the last state event's (a count
+    /// in a `Contended` detail changes every second), within the budget of the helper's statuses
+    /// (`Run::relay_budget`, item 292 follow-up review I-4: records of zeros among readings make it change every
+    /// second, which would use up the supervisor's budget in about 30 s).
+    Relay,
+    /// When its state or reason differs from the last state event's: the supervisor's own statuses (the gates, the
+    /// idle stop, a safety stop).
     Change,
     /// When its text differs from the last state event's: the end of a run, whose cause the helper's statuses before
     /// it do not give when only their detail differs (item 292 follow-up review L-1: a crash during a run of records
@@ -652,6 +657,7 @@ impl Supervisor {
                     noted: None,
                     noted_text: String::new(),
                     budget: Budget::new(),
+                    relay_budget: Budget::new(),
                     settle: Some(AFTER_BROKER_START),
                     listening: Listening::new(Instant::now(), hub_audience),
                 };
@@ -703,7 +709,12 @@ struct Run {
     noted: Option<(State, Option<ReasonCode>)>,
     /// The text of that event ([`Note::NewText`]).
     noted_text: String,
+    /// The budget of the supervisor's own events: the evidence of a verified start, the end of each run, the gates,
+    /// the flood errors.
     budget: Budget,
+    /// The budget of the helper's statuses during a run ([`Note::Relay`], item 292 follow-up review I-4), so that a
+    /// status that changes every second cannot use up the other.
+    relay_budget: Budget,
     /// The next helper start settles first, after what (DEC-103: no start was attempted by this process yet; RS-3:
     /// a resume while idle).
     settle: Option<&'static str>,
@@ -758,10 +769,15 @@ impl Run {
         }
     }
 
-    /// Writes a state event within the budget, when `rule` says so.
+    /// Publishes a status the helper sent during a run ([`Note::Relay`]).
+    fn relay(&mut self, state: State, reason: Option<ReasonCode>, code: u32, detail: &str) {
+        self.publish_as(state, reason, code, detail, Note::Relay);
+    }
+
+    /// Writes a state event within its budget, when `rule` says so.
     fn note(&mut self, state: State, reason: Option<ReasonCode>, rule: Note, text: &str) {
         let repeated = match rule {
-            Note::Change => self.noted == Some((state, reason)),
+            Note::Relay | Note::Change => self.noted == Some((state, reason)),
             Note::NewText => self.noted_text == text,
             Note::Always => false,
         };
@@ -770,7 +786,13 @@ impl Run {
         }
         self.noted = Some((state, reason));
         text.clone_into(&mut self.noted_text);
-        match self.budget.take(Instant::now()) {
+        let now = Instant::now();
+        let taken = if rule == Note::Relay {
+            self.relay_budget.take(now)
+        } else {
+            self.budget.take(now)
+        };
+        match taken {
             Some(0) => self.machine.info_event(text),
             Some(n) => self
                 .machine
@@ -1379,7 +1401,7 @@ impl Run {
                                 running_since.get_or_insert_with(Instant::now);
                                 last = None;
                                 deadline = Instant::now() + self.timings.heartbeat;
-                                self.publish(State::Running, None, 0, "");
+                                self.relay(State::Running, None, 0, "");
                             }
                             State::Starting if resuming => {
                                 resuming = false;
@@ -1406,7 +1428,7 @@ impl Run {
                                 if verified {
                                     deadline = Instant::now() + self.timings.heartbeat;
                                 }
-                                self.publish(State::Unavailable, Some(reason), s.code, &s.detail);
+                                self.relay(State::Unavailable, Some(reason), s.code, &s.detail);
                             }
                         },
                         Body::Sample(_) | Body::Board(_) if verified => {

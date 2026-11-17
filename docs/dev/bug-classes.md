@@ -5427,9 +5427,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   events after which the producer cannot trigger them again stay outside it. A status note that a component can
   toggle (absent and present in turn, a count in an Unavailable detail) takes the note interval, counts the changes
   it leaves out, and notes the status that holds once the interval has passed; only a provider leaving its group is
-  noted at once.
+  noted at once. Events a producer can repeat within a run (its status changes) take a budget apart from the
+  events the evidence reads (a verified start, the end of a run), so they cannot leave those out
+  (`Run::relay_budget`).
 - **Regression test**: `perfy-broker` `broker::supervisor::tests::sample_flood_events_are_limited_by_the_event_budget`,
-  `status_flood_events_are_limited_by_the_event_budget`; `perfy-collect` `assembler::tests`
+  `status_flood_events_are_limited_by_the_event_budget`,
+  `a_flapping_helper_status_leaves_the_supervisor_its_own_budget` (failed before the fix: 30 events, the evidence,
+  `CrashLoop` and `Hung` left out); `perfy-collect` `assembler::tests`
   `changes_to_and_from_unavailable_are_noted_at_most_once_a_minute` (179 notes in 3 minutes before the fix, 3
   after), `an_unavailable_detail_that_changes_at_every_report_is_noted_at_most_once_a_minute`,
   `the_status_that_holds_after_a_change_left_out_is_noted_once_the_minute_has_passed`,
@@ -5440,6 +5444,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     and every change of an Unavailable detail, at the report that made it: the Ryzen Master source absent and
     present in turn (a record of zeros skipped among readings) or contended (the broker's skipped count changes
     every second) wrote a line a second to the collector's log (fixed: `assembler::set_status`).
+  - 2026-11-16 (item 292 follow-up review I-4): the broker supervisor's state events, the converse case. The
+    helper's status changes and the supervisor's own events shared one budget of 30 an hour: a status that changes
+    every second (records of zeros among readings, Contended and Running in turn) used it up in about 30 s, and the
+    evidence of a verified start after a resume, a crash's end, `CrashLoop` and `Hung` were not written for the rest
+    of the hour. Fixed: the statuses the helper sends during a run take a budget of their own (`Run::relay`).
+    Searched: the other budgets (`rg -n "Budget::new|budget.take" crates`): `notice::Budget` is used by the
+    supervisor alone (the PawnIO helper's `Budget` limits hardware calls, the collector's `ipc::budget` requests);
+    the collector's notes are limited per provider (`assembler::set_status`).
 
 ### BC-783 A record discarded before it reaches the flood limit
 

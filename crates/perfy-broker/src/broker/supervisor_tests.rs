@@ -512,6 +512,7 @@ fn test_run(machine: &FakeMachine) -> Run {
         noted: None,
         noted_text: String::new(),
         budget: Budget::new(),
+        relay_budget: Budget::new(),
         settle: None,
         listening: Listening::new(Instant::now(), Audience::default()),
     }
@@ -584,6 +585,55 @@ fn status_flood_events_are_limited_by_the_event_budget() {
         run.status_flood();
     }
     assert_eq!(machine.lock().events.len() as u32, Budget::PER_HOUR);
+}
+
+/// Item 292 follow-up review I-4: the helper's status changes take a budget of their own. A status that changes every
+/// second (a record of zeros among readings) uses up its [`Budget::PER_HOUR`] events; the supervisor's own events
+/// after it (the evidence of a verified start, a crash loop, a hang) are still written. Before the fix the two shared
+/// one budget, and the alternation left those out for the rest of the hour.
+#[test]
+fn a_flapping_helper_status_leaves_the_supervisor_its_own_budget() {
+    let machine = FakeMachine::default();
+    let mut run = test_run(&machine);
+    for _ in 0..Budget::PER_HOUR {
+        run.relay(
+            State::Unavailable,
+            Some(ReasonCode::Transient),
+            0,
+            crate::broker::rmsdk_helper::UNFILLED,
+        );
+        run.relay(State::Running, None, 0, "");
+    }
+    let crash = "the helper exited with code 0xc0000005";
+    let hang = "the helper sent nothing in time (after Running) and was stopped";
+    let evidence = "rmsdk: Running after a passed side-effect check (fake)";
+    run.note(State::Running, None, Note::Always, evidence);
+    run.publish_as(
+        State::Unavailable,
+        Some(ReasonCode::CrashLoop),
+        5,
+        crash,
+        Note::NewText,
+    );
+    run.publish_as(
+        State::Unavailable,
+        Some(ReasonCode::Hung),
+        1,
+        hang,
+        Note::NewText,
+    );
+    let infos = machine.lock().infos.clone();
+    let budget = Budget::PER_HOUR as usize;
+    assert_eq!(infos.len(), budget + 3, "{infos:?}");
+    assert_eq!(
+        infos[budget..],
+        [
+            evidence.to_owned(),
+            format!("rmsdk: Unavailable (CrashLoop): {crash}"),
+            format!("rmsdk: Unavailable (Hung): {hang}"),
+        ],
+        "{infos:?}"
+    );
 }
 
 #[test]

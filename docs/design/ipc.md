@@ -786,7 +786,9 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   4 dropped) for as long as it runs without its run ending, each excess sample costing one decode and one bucket check
   (N1r3-I01); samples discarded while the services settle after a resume
   take from the bucket too (N1r2b-I01); both flood error events take from the 30-an-hour budget of
-  the state events (N1r2b-L03), and the supervisor reads its helper's records through a
+  the state events (N1r2b-L03), whose statuses of the helper during a run take a second budget of 30 an hour, so a
+  status that changes every second cannot leave out the evidence of a verified start, the end of a run, `CrashLoop`
+  or `Hung` (item 292 follow-up review I-4), and the supervisor reads its helper's records through a
   queue of 256 events, so a stalled supervisor blocks the helper's pipe instead of growing the broker. The record
   reader stamps each record's arrival, and the buckets and the 3 s heartbeat use that time (N1r2b-L01), so records
   that queued behind a stalled supervisor (a snapshot, an event-log write) are not taken for a flood or a hang. Console host (`perfy-broker --console --pipe
