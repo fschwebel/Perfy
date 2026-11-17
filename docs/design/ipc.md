@@ -708,7 +708,11 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   BC-784): when none can be made or it fails, the GPUs of the last enumeration that succeeded are kept for now,
   the other declared GPUs wait, neither kept nor counted, and the declaration is judged again at each later message
   of that agent until an enumeration made since it came succeeds; that judgement confirms or withdraws the GPUs
-  kept for now (a GPU of the older list may be gone) and alone makes a GPU unknown (counted in `unknown_gpus`). The connection is not ended for it, and the wire is unchanged (an agent declares at each
+  kept for now (a GPU of the older list may be gone) and alone makes a GPU unknown (counted in `unknown_gpus`).
+  The GPUs kept for now are kept for at most the longest settle time, 60 s (`agent_hub::PROVISIONAL_MAX`, DEC-241,
+  review R2 L2): a declaration still waiting after it has them withdrawn at the agent's next message (a new
+  generation, their readings dropped, their later values rejected), not counted, and keeps waiting for the first
+  enumeration made since it came, which accepts what it lists. The connection is not ended for it, and the wire is unchanged (an agent declares at each
   connection and when its GPU list or a limit changes, not again by itself). Sample QPC times never go back and are at most 1 s ahead of the collector's clock; a value
   of an undeclared or unsupported metric, of an unknown GPU or not finite is rejected and counted, and a finite
   value outside the metric's physical range is kept and stored flagged IMPLAUSIBLE by the assembler (DEC-125,

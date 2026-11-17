@@ -962,6 +962,149 @@ fn a_gpu_accepted_from_an_older_listing_is_withdrawn_when_the_next_one_lacks_it(
     );
 }
 
+/// Review R2 L3: values of a GPU accepted for now that the judgement of the same message withdraws are refused and
+/// counted, never stored.
+#[test]
+fn values_of_a_gpu_withdrawn_by_the_judgement_of_the_same_message_are_rejected() {
+    let s = scripted(vec![
+        Listing::Listed(vec![KNOWN]),
+        Listing::Failed,
+        Listing::Listed(Vec::new()),
+    ]);
+    let id = s.declare(1, &[KNOWN]);
+    s.qpc.fetch_add(2 * FREQ, Ordering::SeqCst);
+    s.redeclare(id, &[KNOWN]);
+    let now = s.qpc.fetch_add(FREQ, Ordering::SeqCst) + FREQ;
+    s.hub
+        .apply(id, samples(now, &[(0, AgentMetric::Usage, 0.5)]))
+        .unwrap();
+    assert_eq!(
+        (
+            s.hub.reading(&known(), AgentMetric::Usage),
+            s.hub.counters_of(id).unwrap().rejected,
+            s.accepted(id)
+        ),
+        (None, 1, (Vec::new(), 1))
+    );
+}
+
+/// Review R2 L3: a GPU accepted for now that the next listing confirms keeps its generation and its readings, and is
+/// not counted.
+#[test]
+fn a_gpu_accepted_for_now_and_confirmed_keeps_its_generation_and_readings() {
+    let s = scripted(vec![
+        Listing::Listed(vec![KNOWN]),
+        Listing::Failed,
+        Listing::Listed(vec![KNOWN]),
+    ]);
+    let id = s.declare(1, &[KNOWN]);
+    s.qpc.fetch_add(2 * FREQ, Ordering::SeqCst);
+    s.redeclare(id, &[KNOWN]);
+    let now = s.qpc.load(Ordering::SeqCst);
+    s.hub
+        .apply(id, samples(now, &[(0, AgentMetric::Usage, 0.5)]))
+        .unwrap();
+    let generation = s.hub.gpus().map(|(g, _)| g);
+    s.next_second(id);
+    assert_eq!(
+        (
+            s.hub.gpus().map(|(g, _)| g),
+            s.hub.reading(&known(), AgentMetric::Usage).map(|r| r.value),
+            s.accepted(id)
+        ),
+        (generation, Some(0.5), (vec![known()], 0))
+    );
+}
+
+// --- the acceptance for now lasts at most a settle time (review R2 L2, DEC-241) -----------------------------------
+
+/// [`PROVISIONAL_MAX`] in seconds of the scripted clock.
+fn bound_s() -> usize {
+    usize::try_from(PROVISIONAL_MAX.as_secs()).unwrap()
+}
+
+/// A hub whose first enumeration lists the known GPU, the next `failed` ones fail and the following ones answer
+/// `then` (failed once the script is over), and its agent of session 1 that declared the known GPU at the first one
+/// and again 2 s later, when the second one failed: the GPU is accepted for now from the first listing.
+fn accepted_for_now(failed: usize, then: Vec<Listing>) -> (Scripted, AgentId) {
+    let mut listings = vec![Listing::Listed(vec![KNOWN])];
+    listings.extend(std::iter::repeat_n(Listing::Failed, failed));
+    listings.extend(then);
+    let s = scripted(listings);
+    let id = s.declare(1, &[KNOWN]);
+    s.qpc.fetch_add(2 * FREQ, Ordering::SeqCst);
+    s.redeclare(id, &[KNOWN]);
+    (s, id)
+}
+
+/// While every enumeration fails, a GPU accepted for now from an older listing stays accepted until the longest
+/// settle time has passed, then is withdrawn without being counted (it stayed accepted for the whole connection).
+#[test]
+fn a_gpu_accepted_for_now_is_withdrawn_uncounted_after_the_longest_settle_time() {
+    let (s, id) = accepted_for_now(0, Vec::new());
+    for _ in 0..bound_s() {
+        s.next_second(id);
+    }
+    let at_the_bound = s.accepted(id);
+    s.next_second(id);
+    assert_eq!(
+        [at_the_bound, s.accepted(id)],
+        [(vec![known()], 0), (Vec::new(), 0)]
+    );
+}
+
+/// The withdrawal is a new generation, the GPU's readings go with it and its later values are refused and counted.
+#[test]
+fn a_withdrawn_gpu_accepted_for_now_loses_its_readings_and_values() {
+    let (s, id) = accepted_for_now(0, Vec::new());
+    let now = s.qpc.load(Ordering::SeqCst);
+    s.hub
+        .apply(id, samples(now, &[(0, AgentMetric::Usage, 0.5)]))
+        .unwrap();
+    let generation = s.hub.gpus().map(|(g, _)| g);
+    for _ in 0..=bound_s() {
+        s.next_second(id);
+    }
+    let now = s.qpc.load(Ordering::SeqCst);
+    s.hub
+        .apply(id, samples(now, &[(0, AgentMetric::Usage, 0.6)]))
+        .unwrap();
+    assert_eq!(
+        (
+            s.hub.gpus().map(|(g, _)| g) != generation,
+            s.hub.reading(&known(), AgentMetric::Usage),
+            s.hub.counters_of(id).unwrap().rejected
+        ),
+        (true, None, 1)
+    );
+}
+
+/// After the withdrawal the declaration keeps waiting: the first enumeration that succeeds and lists the GPU
+/// accepts it again, without counting anything.
+#[test]
+fn a_listing_after_the_withdrawal_that_has_the_gpu_accepts_it_again() {
+    let (s, id) = accepted_for_now(bound_s() + 2, vec![Listing::Listed(vec![KNOWN])]);
+    for _ in 0..=bound_s() {
+        s.next_second(id);
+    }
+    let withdrawn = s.accepted(id);
+    s.next_second(id);
+    assert_eq!(
+        [withdrawn, s.accepted(id)],
+        [(Vec::new(), 0), (vec![known()], 0)]
+    );
+}
+
+/// A listing after the withdrawal that lacks the GPU makes it unknown, counted once.
+#[test]
+fn a_listing_after_the_withdrawal_that_lacks_the_gpu_counts_it_once() {
+    let (s, id) = accepted_for_now(bound_s() + 2, vec![Listing::Listed(Vec::new())]);
+    for _ in 0..bound_s() + 4 {
+        s.next_second(id);
+    }
+    assert_eq!(s.accepted(id), (Vec::new(), 1));
+}
+
 /// A declaration waiting for its judgement asks D3DKMT at most once a second, whatever the agent sends (SG3A-F03).
 #[test]
 fn a_waiting_declaration_asks_at_most_once_a_second() {

@@ -391,6 +391,10 @@ pub struct AgentHub {
 /// second at most, whatever the agent sends within its byte budget.
 pub const KNOWN_GPUS_MAX_AGE: Duration = Duration::from_secs(1);
 
+/// The longest a waiting declaration's GPUs are accepted for now (DEC-241: at most a settle time; review R2 L2):
+/// the longest settle time of the D3DKMT calls, `perfy_collect::providers::gpu_settle::CAP` (60 s).
+pub const PROVISIONAL_MAX: Duration = perfy_collect::providers::gpu_settle::CAP;
+
 /// The hardware GPUs of one D3DKMT enumeration through the settle gate of the collector's D3DKMT calls (sensors.md
 /// §5.3, item 261): `None` when a settle time runs and nothing was called.
 pub type KnownGpus =
@@ -406,8 +410,9 @@ struct KnownCache {
 }
 
 /// A declaration not judged yet against an enumeration made for it (none succeeded since it came, BC-784): the
-/// GPUs of the last enumeration that succeeded are kept meanwhile, the others wait, uncounted, and it is judged at
-/// the agent's next message once an enumeration made at `since` or later succeeded.
+/// GPUs of the last enumeration that succeeded are kept meanwhile, for at most [`PROVISIONAL_MAX`]
+/// ([`withdraw_provisional`]), the others wait, uncounted, and it is judged at the agent's next message once an
+/// enumeration made at `since` or later succeeded.
 #[derive(Debug)]
 struct Pending {
     decls: Vec<GpuDecl>,
@@ -636,6 +641,7 @@ impl AgentHub {
             };
             if !matches!(message, AgentMessage::Gpus(_)) {
                 rejudge(agent, judge.known);
+                withdraw_provisional(agent, now_qpc, frequency);
             }
             let changed = Self::apply_to(agent, message, now_qpc, frequency, &judge)?;
             changed && Some(agent.identity.session) == console
@@ -876,7 +882,8 @@ fn conclude(agent: &mut Agent) {
 }
 
 /// A new declaration. Judged against an enumeration at most [`KNOWN_GPUS_MAX_AGE`] old, it is final; otherwise
-/// (none could be made now, BC-784) the GPUs of the last enumeration that succeeded are kept for now, the other
+/// (none could be made now, BC-784) the GPUs of the last enumeration that succeeded are kept for now (at most
+/// [`PROVISIONAL_MAX`]), the other
 /// declared GPUs neither kept nor counted, and the whole declaration waits for [`rejudge`]: a GPU of that older
 /// list may be gone since, so its acceptance is confirmed or withdrawn by the first enumeration made after the
 /// declaration came, never final without one.
@@ -919,6 +926,25 @@ fn rejudge(agent: &mut Agent, known: Option<&(u64, Vec<EntityKey>)>) {
             .retain(|(entity, _), _| kept.iter().flatten().any(|g| &g.entity == entity));
     }
     conclude(agent);
+}
+
+/// Withdraws the GPUs a waiting declaration of `agent` accepted for now once it waited longer than
+/// [`PROVISIONAL_MAX`] at `now_qpc` (DEC-241, review R2 L2): while every enumeration fails, a listing that may be
+/// hours old would otherwise keep them accepted for the whole connection. The agent's GPU list keeps its positions
+/// but holds none of them (a new generation; their readings go, as in [`rejudge`]); nothing is counted, since only a
+/// judgement against an enumeration makes a GPU unknown, and the declaration keeps waiting: the first enumeration
+/// made since it came judges it and accepts what it lists.
+fn withdraw_provisional(agent: &mut Agent, now_qpc: u64, frequency: u64) {
+    let Some(pending) = &agent.pending else {
+        return;
+    };
+    let bound = PROVISIONAL_MAX.as_secs().saturating_mul(frequency);
+    if now_qpc.saturating_sub(pending.since) <= bound || agent.gpus.iter().all(Option::is_none) {
+        return;
+    }
+    agent.gpus.iter_mut().for_each(|gpu| *gpu = None);
+    agent.generation = agent.generation.wrapping_add(1);
+    agent.readings.clear();
 }
 
 /// The cooler values of one message (untrusted, ipc.md §7.3): the read time must not go back or run ahead of the

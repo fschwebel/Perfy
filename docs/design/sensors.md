@@ -666,7 +666,8 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   D3DKMT reference, real adapters of this PC; they are capped at 8 (`agent_gpu::MAX_COMPARED`, the declaration
   limit of the wire), the undeclared GPU closest to the end of its hold going first. The known-GPU enumeration that judges an agent's GPU declaration
   (`agent_hub`) goes through the gate as well; a declaration that no enumeration made for it could judge yet is
-  judged again at the agent's next message ([ipc.md](ipc.md) §7.3). The doctor command's one-off `adapter_rows`
+  judged again at the agent's next message, and the GPUs it accepted for now from an older listing are withdrawn
+  after 60 s, the longest settle time ([ipc.md](ipc.md) §7.3). The doctor command's one-off `adapter_rows`
   read stays outside the gate.
 
 ### 5.4 ADLX (agent, M4a)
