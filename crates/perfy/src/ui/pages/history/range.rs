@@ -443,6 +443,16 @@ impl HistoryState {
         self.cursor_held = Some(at);
     }
 
+    /// Holds `at` for Measurements' readout only, from a click on a part of the lanes item it does not show, hatched
+    /// or pending, which Bottlenecks' lanes do not hold either (item 298, SD9): "What limited this?" opens Bottlenecks
+    /// on it where it can (disabled before the last 31 days of the range), and the second selected on both pages
+    /// stays (INT-5 of the review of the integration of items 297 to 302, BC-2969: selected there, it was neither
+    /// explained nor marked by Bottlenecks, which explained the old click, unasked, once a range change brought the
+    /// second into its answer).
+    pub(super) fn hold_second(&mut self, at: Timestamp) {
+        self.cursor_held = Some(at);
+    }
+
     /// Drops the selected second on both pages ("Now", item 297; Bottlenecks' cursor went with "Now" before).
     fn clear_second(&mut self) {
         self.selected = None;

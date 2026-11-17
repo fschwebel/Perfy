@@ -19,7 +19,8 @@
 //! - Pointer (SD6): hovering a lane moves the page's one cursor, drawn through the lanes and every chart, through the
 //!   page's rule (`history::Pointer`): while a cursor placed from Bottlenecks holds, a pointer at rest on the lanes is
 //!   no hover and gets no tooltip (SD10, BC-2968); a click on a lane selects its second on both pages (item 297): held
-//!   for "What limited this?" and explained by Bottlenecks; a click on a workload session zooms to the session with a
+//!   for "What limited this?" and explained by Bottlenecks; in a hatched or pending part, which Bottlenecks' lanes do
+//!   not hold, the readout holds it only (BC-2969); a click on a workload session zooms to the session with a
 //!   margin of 10 % either side (UIR-46); the charts and the heat strip keep their clicks.
 //! - Range (SD9): past 31 days the lanes cover the last 31 days (the service's limit) and the earlier part is hatched,
 //!   with a note, while the shared range is clipped so; any other part of the range the answer does not cover of the
@@ -611,11 +612,35 @@ pub(super) struct PageView {
 pub(super) struct Output {
     /// The time under the pointer on a lane: the page's cursor (SD6).
     pub hover: Option<Timestamp>,
-    /// A second a click selects on both pages (SD6, item 297): held for "What limited this?" and explained by
-    /// Bottlenecks (`HistoryState::select_clicked_second`).
-    pub hold: Option<Timestamp>,
+    /// A second a click, Enter or Space holds (SD6).
+    pub hold: Option<Hold>,
     /// A zoom to a session (UIR-46).
     pub view: Option<ViewChange>,
+}
+
+/// A second a click, Enter or Space on the lanes holds (SD6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hold {
+    /// A second the lanes show: selected on both pages (item 297), held for "What limited this?" and explained by
+    /// Bottlenecks (`HistoryState::select_clicked_second`).
+    Select(Timestamp),
+    /// A second of a part the lanes do not show, hatched or pending, which Bottlenecks' lanes do not hold either: held
+    /// for Measurements' readout only (`HistoryState::hold_second`), so that the second selected on both pages stays
+    /// (BC-2969: selected, it was neither explained nor marked by Bottlenecks, which kept the Explain before and
+    /// explained the old click, unasked, once a range change brought the second into its answer).
+    Readout(Timestamp),
+}
+
+impl Hold {
+    /// The hold of the second holding `t`, a part the lanes show or not by `uncovered`.
+    fn at(t: i64, uncovered: &Uncovered) -> Hold {
+        let second = second_of(t);
+        if uncovered.hides(t) {
+            Hold::Readout(second)
+        } else {
+            Hold::Select(second)
+        }
+    }
 }
 
 /// Gives a widget the accessible name `name` instead of its visible text.
@@ -987,11 +1012,11 @@ pub(super) fn body(ui: &mut egui::Ui, app: &mut App, collapsed: bool, page: &Pag
                 .and_then(|s| session_zoom(s, page.now));
             match zoom {
                 Some((from, to)) => out.view = Some(ViewChange::Select { from, to }),
-                None => out.hold = Some(second_of(t)),
+                None => out.hold = Some(Hold::at(t, &uncovered)),
             }
         } else if drawn.response.clicked() {
             // Enter or Space on the focused lanes, or an AccessKit click: hold the cursor's second.
-            out.hold = page.cursor.map(|t| second_of(t.micros()));
+            out.hold = page.cursor.map(|t| Hold::at(t.micros(), &uncovered));
         }
     };
     if wide {

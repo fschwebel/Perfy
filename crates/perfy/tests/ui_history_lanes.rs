@@ -17,7 +17,8 @@ use perfy::ui::app::{App, Page};
 use perfy::ui::guard::{PART_NOTICE, Part};
 use perfy::ui::pages::history::{
     LANE_NAMES, LANES_BEYOND_NOTE, LANES_BEYOND_TEXT, LANES_NODE, LANES_NOT_ASKED_TEXT,
-    LANES_PENDING_TEXT, LANES_PICKER_NAME, NO_CURSOR, lanes_node, lanes_share_node, session_zoom,
+    LANES_PENDING_TEXT, LANES_PICKER_NAME, NO_CURSOR, WHAT_LIMITED, lanes_node, lanes_share_node,
+    session_zoom,
 };
 use perfy::ui::prefs::PrefsStore;
 use perfy::ui::source::session::{Feed, InlineFeed};
@@ -702,11 +703,25 @@ fn a_click_on_a_session_zooms_to_it_with_a_margin_in_both_themes() {
 }
 
 /// A feed that answers each Timeline request as the service does, with the runs and sessions of `reply` inside the
-/// range asked and that range as the answer's; every other command goes to the fixture's source.
+/// range asked and that range as the answer's, and counts the Explain requests; every other command goes to the
+/// fixture's source.
 struct AskedRangeFeed {
     inner: InlineFeed<TraceSource>,
     reply: TimelineReply,
     answers: Vec<Event>,
+    explains: Arc<AtomicUsize>,
+}
+
+impl AskedRangeFeed {
+    /// The feed over the fixture's source and `reply`.
+    fn new(reply: TimelineReply) -> AskedRangeFeed {
+        AskedRangeFeed {
+            inner: InlineFeed::new(fixture_source()),
+            reply,
+            answers: Vec::new(),
+            explains: Arc::default(),
+        }
+    }
 }
 
 impl Feed for AskedRangeFeed {
@@ -716,7 +731,12 @@ impl Feed for AskedRangeFeed {
                 let result = Ok(within(&self.reply, (query.from, query.to)));
                 self.answers.push(Event::Timeline { request, result });
             }
-            other => self.inner.send(other),
+            other => {
+                if matches!(other, Command::Explain { .. }) {
+                    self.explains.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.send(other);
+            }
         }
     }
 
@@ -777,11 +797,7 @@ fn a_range_that_does_not_follow_is_asked_to_its_end_in_both_themes() {
             vec![session(early, late, COMPILING)],
         );
         for look in [DARK, LIGHT] {
-            let feed = AskedRangeFeed {
-                inner: InlineFeed::new(fixture_source()),
-                reply: runs.clone(),
-                answers: Vec::new(),
-            };
+            let feed = AskedRangeFeed::new(runs.clone());
             let mut h = harness(app(Box::new(feed), look, None, None));
             h.run();
             open(&mut h, "Measurements");
@@ -848,6 +864,52 @@ fn past_31_days_the_earlier_part_is_hatched_with_a_note_in_both_themes() {
                 .is_some(),
             "the hover text of the hatched part"
         );
+    }
+}
+
+/// INT-5 of the review of the integration of items 297 to 302 (BC-2969): on a range of 40 days, a click on the hatched
+/// part, which Bottlenecks' lanes do not hold, holds its second for the readout only ("What limited this?" stays
+/// disabled there) and selects nothing: once "Earlier" brings that second within the last 31 days, Bottlenecks still
+/// shows the second selected before, and sends no Explain. Before, the click selected it on both pages, and Bottlenecks
+/// explained it once its answer held it. With a feed that answers the range asked. In both themes.
+#[test]
+fn a_click_on_the_hatched_part_selects_nothing_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let feed = AskedRangeFeed::new(reply());
+        let explains = Arc::clone(&feed.explains);
+        let mut h = harness(app(Box::new(feed), look, None, None));
+        h.run();
+        open(&mut h, "Measurements");
+        tall(&mut h);
+        let range = show_custom(&mut h, 40 * 86_400);
+        tall(&mut h);
+        // A second of the last 31 days, selected on both pages and explained by Bottlenecks.
+        let shown = point(&h, 1, at(10 * 86_400), range);
+        click(&mut h, shown);
+        open(&mut h, "Bottlenecks");
+        h.run();
+        let heading = value_of(&h, "Explain heading");
+        let sent = explains.load(Ordering::SeqCst);
+        assert_eq!(sent, 1, "the second selected is explained");
+        open(&mut h, "Measurements");
+        tall(&mut h);
+        // A second of the hatched part: the readout holds it, and "What limited this?" stays disabled.
+        let hatched = point(&h, 1, at(35 * 86_400), range);
+        let held = second_of(time_at(&h, hatched, range));
+        click(&mut h, hatched);
+        pointer_away(&mut h);
+        assert_eq!(
+            value_of(&h, "Measurements cursor"),
+            format!("Cursor: {}", profile(look).date_time(held))
+        );
+        assert!(h.get_by_label(WHAT_LIMITED).accesskit_node().is_disabled());
+        // The range 20 days earlier: the second clicked is within its last 31 days.
+        h.get_by_label("Earlier").click();
+        h.run();
+        open(&mut h, "Bottlenecks");
+        h.run();
+        assert_eq!(value_of(&h, "Explain heading"), heading);
+        assert_eq!(explains.load(Ordering::SeqCst), sent, "no Explain sent");
     }
 }
 

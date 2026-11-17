@@ -12426,7 +12426,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   replaces it (`HistoryState::keep`); turning "Follow live" off stops the range at the clock for both pages. Only a
   range that follows live data is taken by each page at its own cadence. The selected second is a value of its own
   (`HistoryState::selected_second`), set by a selection only (`select_second`; a click on Measurements' lanes item,
-  `select_clicked_second`); Measurements' cursor, which the pointer moves, stays Measurements' own.
+  `select_clicked_second`, on a second the lanes show, which Bottlenecks' lanes hold too; elsewhere the readout only
+  holds it, `hold_second`); Measurements' cursor, which the pointer moves, stays Measurements' own.
 - **Regression test**: `perfy` `ui_timeline`
   `a_range_that_does_not_follow_ends_at_one_second_on_both_pages_in_both_themes` (failed before the fix:
   "2026-10-04 10:33:16" against "2026-10-04 11:27:22"),
@@ -12456,6 +12457,17 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     both pages (`HistoryState::select_clicked_second`, which does not place the cursor: the pointer is on the
     lanes). Checked, not affected: the lanes' hover (Measurements' own cursor) and their click on a workload
     session (a zoom of the shared range).
+  - 2026-11-17 (INT-5 of the review of the integration of items 297 to 302): that click selected its second on both
+    pages anywhere on the plot, also in the hatched part before the last 31 days of a longer range and in a pending
+    part, which Bottlenecks' lanes do not hold: Bottlenecks neither explained nor marked it, kept the Explain before,
+    and explained the old click, unasked, once a range change brought the second into its answer. Fixed: a click,
+    Enter or Space selects only a second the lanes show (`context::Hold::Select`); elsewhere the readout holds it
+    only (`context::Hold::Readout`, `HistoryState::hold_second`). Searched every selection of the shared second
+    (`rg -n "select_second\(|select_clicked_second\(|show_second\(|open_second\(" crates/perfy/src/ui`):
+    Bottlenecks' own lanes and Explain panel select a second its answer holds, and "What limited this?" explains its
+    second at once (`timeline::open_second`); not affected. Test: `ui_history_lanes`
+    `a_click_on_the_hatched_part_selects_nothing_in_both_themes` (failed before the fix: the Explain heading named
+    the hatched second once "Earlier" brought it into Bottlenecks' answer).
 
 ### BC-2970 A part's fault boundary that the page's fault checks do not read
 
