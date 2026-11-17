@@ -2300,8 +2300,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `rollup_columns_carry_the_bucket_mean_as_first_and_last`, `ui::fixture::tests::the_frame_rate_is_never_negative`,
   `ui::fixture::tests::the_running_overlay_starts_with_the_game_loaded`; kittest `ui_shell`
   `the_gallery_inventory_uses_the_collectors_keys`; the gallery example's
-  `the_live_hour_holds_the_running_games_frame_rate_from_its_first_second` and
-  `the_week_has_a_frame_rate_only_during_its_evening_games`.
+  `the_live_hour_holds_the_running_games_frame_rate_from_its_first_second`,
+  `the_week_has_a_frame_rate_only_during_its_evening_games`,
+  `the_empty_bottom_is_cropped_above_the_side_panels_bottom_border` and `dithered_empty_rows_are_cropped`.
 - **Instances**:
   - UIR-20 2026-10-06: `TraceSource` tier, gallery BIOS version and gallery frame rate (fixed).
   - M5.102 2026-10-06: `after_load(60.0).jitter(0.2)` in `crates/perfy/src/ui/fixture.rs` clamped to 0-1 000 fps.
@@ -2315,6 +2316,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - UIR-36 2026-10-06: the gallery inventory used keys the collector never writes (fixed: `perfy_collect::inventory`
     keys). Open: `pages/sensors.rs` still labels `cpu.N.{cores,threads}`, `memory.N.capacity`, `gpu.N.driver`
     and `os.*`, which no producer writes.
+  - 2026-11-17 (item 136): the README images' crop (`crop_empty_bottom`) took the bottom row as the empty page, as
+    its synthetic test image drew it, while the window draws the side panel's bottom border on that row (columns 1
+    to 193 at 1280 x 800) and egui dithers the light theme's empty rows by one level, so no README image has been
+    cropped since the Slate look (the committed images of 2026-11-05 on keep the window's height): Advice's image
+    held 1 300 rows for 626 of content, Measurements' 800 for 594 (fixed: the empty page is the row above the edge,
+    within one level; cropped, they hold 642 and 610 rows). Checked: the gallery's end of scrolling compares two
+    whole images of the same page, which the dithering leaves equal; xtask's PNG reader decodes the icon rasters,
+    which no window draws.
 
 ### BC-140 Deduplication of an unsorted sequence
 

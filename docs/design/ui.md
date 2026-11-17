@@ -2192,9 +2192,11 @@ repeated local hour visible.
 3. For each README page (Now, Advice, Measurements on its memory view over 1 h, Bottlenecks, Compare, Know your PC,
    Settings; the scenes listed in `README_SCENES`, #205), in one theme (dark by default), the example sends `ViewportCommand::Screenshot`, receives the
    image in the screenshot event, drops the empty rows under the content (it keeps 16 px under the last row that
-   differs from the bottom row, `crop_empty_bottom`) and writes a PNG with the `image` crate already in the UI
-   tree, to `docs/screenshots/<page>-<theme>.png`. GitHub scales README images down to its text column, so
-   the 1280-pixel width keeps the text larger there than a wider window would.
+   differs from the empty page, `crop_empty_bottom`: the row above the bottom edge, since the window draws the side
+   panel's bottom border on the edge, a row within egui's dithering of one level being empty too; BC-139) and
+   writes a PNG with the `image` crate already in the UI tree, to `docs/screenshots/<page>-<theme>.png`. GitHub
+   scales README images down to its text column, so the 1280-pixel width keeps the text larger there than a wider
+   window would.
 4. eframe's `__screenshot` feature is never enabled (it writes files driven by the `EFRAME_SCREENSHOT_TO` environment
    variable). A scene's clicks and hovers are pointer events injected at the positions AccessKit queries find on an
    egui_kittest twin of the same size and scale, which draws the app over the whole window as eframe does

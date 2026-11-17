@@ -132,18 +132,32 @@ fn readme_size_of(page: &str, size_i: usize) -> bool {
 /// Space kept under the last drawn row of a cropped README image, in pixels.
 const README_MARGIN_PX: usize = 16;
 
-/// `image` without its empty bottom: the rows under the last row that differs from the bottom row are dropped,
-/// except [`README_MARGIN_PX`] of them. When the content ends above the bottom edge, the bottom row is the empty
-/// page (side panel, its separator, page background); a page whose content reaches the bottom edge keeps its
-/// height.
+/// The largest difference, per colour channel, between two pixels of the empty page: egui dithers what it paints,
+/// and the light theme's empty rows differ from each other by one level here and there.
+const README_DITHER: u8 = 1;
+
+/// `image` without its empty bottom: the rows under the last row that differs from the empty page are dropped,
+/// except [`README_MARGIN_PX`] of them. The empty page is the row above the bottom edge (side panel, its separator,
+/// page background), not the edge itself, where the window draws the side panel's bottom border; a row that differs
+/// from it by the dithering only ([`README_DITHER`]) is empty too. A page whose content reaches the bottom edge keeps
+/// its height.
 fn crop_empty_bottom(image: &egui::ColorImage) -> egui::ColorImage {
     let [w, h] = image.size;
-    if w == 0 || h == 0 || image.pixels.len() != w * h {
+    if w == 0 || h < 2 || image.pixels.len() != w * h {
         return image.clone();
     }
     let row = |y: usize| &image.pixels[y * w..(y + 1) * w];
-    let bottom = row(h - 1);
-    let last = (0..h).rev().find(|&y| row(y) != bottom).unwrap_or(0);
+    let empty = row(h - 2);
+    let near = |a: &egui::Color32, b: &egui::Color32| {
+        a.to_array()
+            .iter()
+            .zip(b.to_array())
+            .all(|(x, y)| x.abs_diff(y) <= README_DITHER)
+    };
+    let last = (0..h - 1)
+        .rev()
+        .find(|&y| !row(y).iter().zip(empty).all(|(a, b)| near(a, b)))
+        .unwrap_or(0);
     let keep = (last + 1 + README_MARGIN_PX).min(h);
     image.region_by_pixels([0, 0], [w, keep])
 }
@@ -2500,6 +2514,28 @@ mod tests {
         let image = page(10);
         let cropped = crop_empty_bottom(&image);
         assert_eq!(cropped.pixels[..], image.pixels[..cropped.pixels.len()]);
+    }
+
+    /// The window draws the side panel's bottom border on the bottom edge (columns 1 to 193 of the README images at
+    /// 1280 x 800, in both themes): the empty page above it is cropped all the same.
+    #[test]
+    fn the_empty_bottom_is_cropped_above_the_side_panels_bottom_border() {
+        let mut image = page(10);
+        let border = egui::Color32::from_gray(90);
+        for x in 0..2 {
+            image.pixels[39 * 4 + x] = border;
+        }
+        assert_eq!(crop_empty_bottom(&image).size, [4, 10 + README_MARGIN_PX]);
+    }
+
+    /// egui dithers what it paints: the light theme's empty rows differ from each other by one level here and there.
+    #[test]
+    fn dithered_empty_rows_are_cropped() {
+        let mut image = page(10);
+        for y in (10..40).step_by(3) {
+            image.pixels[y * 4] = egui::Color32::from_gray(28);
+        }
+        assert_eq!(crop_empty_bottom(&image).size, [4, 10 + README_MARGIN_PX]);
     }
 
     #[test]
