@@ -431,6 +431,24 @@ impl Source for SessionSource {
     fn connected(&mut self) {
         *self = SessionSource::with(self.parts);
     }
+
+    /// The first due time of its parts (item 255): one that was never read is due now. The game list is read again
+    /// at a foreground check (every second), so it adds no time of its own.
+    fn next_due(&self, now: Instant) -> Option<Instant> {
+        let p = self.parts;
+        [
+            (p.idle, self.idle),
+            (p.foreground, self.foreground),
+            (p.game, self.game),
+            (p.bitlocker, self.bitlocker),
+            (p.wsl, self.wsl),
+            (p.displays, self.displays),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, every)| every.next.unwrap_or(now))
+        .min()
+    }
 }
 
 #[cfg(test)]
@@ -655,6 +673,40 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn os_each_part_is_due_at_its_own_period_and_an_early_poll_reads_nothing() {
+        let t = Instant::now();
+        for (parts, period) in [
+            (Parts::SESSION, IDLE_EVERY),
+            (Parts::BITLOCKER, BITLOCKER_EVERY),
+            (Parts::WSL, WSL_EVERY),
+            (Parts::DISPLAYS, DISPLAYS_EVERY),
+        ] {
+            let mut s = SessionSource::with(parts);
+            assert_eq!(s.next_due(t), Some(t), "never read: due now");
+            let mut out = Vec::new();
+            s.poll(t, &mut out);
+            assert_eq!(s.next_due(t), Some(t + period), "{parts:?}");
+            // A wake-up before the due time (spurious, or the clock read again) reads and sends nothing.
+            out.clear();
+            s.poll(t + period / 2, &mut out);
+            assert_eq!(
+                (out, s.next_due(t + period / 2)),
+                (Vec::new(), Some(t + period)),
+                "{parts:?}"
+            );
+        }
+        let none = SessionSource::with(Parts {
+            idle: false,
+            foreground: false,
+            game: false,
+            bitlocker: false,
+            wsl: false,
+            displays: false,
+        });
+        assert_eq!(none.next_due(t), None, "no part: nothing is ever due");
     }
 
     #[test]

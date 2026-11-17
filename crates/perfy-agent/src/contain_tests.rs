@@ -195,6 +195,7 @@ fn bare_thread() -> SourceThread {
         build_at: None,
         failure: None,
         leaks: 0,
+        due: None,
     }
 }
 
@@ -456,6 +457,261 @@ fn a_source_that_cannot_be_built_is_left_out_and_the_others_keep_reporting() {
         (flag.load(Ordering::SeqCst), none, idle_count(&counted) >= 3),
         (true, Vec::new(), true)
     );
+}
+
+/// What a [`Periodic`] source saw: every poll (each one a wake-up of its thread), the reads (the polls at or
+/// after the due time) and whether it was dropped.
+#[derive(Default)]
+struct Polls {
+    calls: u32,
+    reads: Vec<Instant>,
+    dropped: bool,
+}
+
+/// A source due every `period` after its last read; `Configure::gpu_interval_ms` changes the period, counted from
+/// the last read.
+struct Periodic {
+    period: Duration,
+    next: Option<Instant>,
+    polls: Arc<Mutex<Polls>>,
+}
+
+impl Periodic {
+    fn spec(period: Duration, polls: &Arc<Mutex<Polls>>) -> Spec {
+        let polls = Arc::clone(polls);
+        Spec {
+            name: "periodic",
+            make: Box::new(move || {
+                Ok(Box::new(Periodic {
+                    period,
+                    next: None,
+                    polls: Arc::clone(&polls),
+                }) as Box<dyn Source>)
+            }),
+            status: None,
+        }
+    }
+}
+
+impl Source for Periodic {
+    fn poll(&mut self, now: Instant, out: &mut Vec<AgentMessage>) {
+        let mut polls = self.polls.lock().unwrap_or_else(PoisonError::into_inner);
+        polls.calls += 1;
+        if self.next.is_none_or(|n| now >= n) {
+            polls.reads.push(now);
+            self.next = now.checked_add(self.period);
+            out.push(AgentMessage::InputIdle {
+                idle_ms: u32::try_from(polls.reads.len()).unwrap_or(u32::MAX),
+            });
+        }
+    }
+    fn configure(&mut self, settings: &Configure) {
+        self.period = Duration::from_millis(u64::from(settings.gpu_interval_ms));
+        let last = self
+            .polls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reads
+            .last()
+            .copied();
+        if let Some(last) = last {
+            self.next = last.checked_add(self.period);
+        }
+    }
+    fn next_due(&self, now: Instant) -> Option<Instant> {
+        Some(self.next.unwrap_or(now))
+    }
+}
+
+impl Drop for Periodic {
+    fn drop(&mut self) {
+        self.polls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dropped = true;
+    }
+}
+
+/// Waits until `done` holds for what `polls` saw; panics after [`WAIT`].
+fn until_polls(polls: &Arc<Mutex<Polls>>, done: impl Fn(&Polls) -> bool) {
+    let end = Instant::now() + WAIT;
+    while !done(&polls.lock().unwrap_or_else(PoisonError::into_inner)) {
+        assert!(Instant::now() < end, "condition not met within {WAIT:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Item 255 (BC-2975): a source due every 300 ms is polled at its due times only: one wake-up per read, none
+/// early, instead of a wake-up every 100 ms.
+#[test]
+fn a_source_sleeps_until_its_due_time() {
+    let log = logger();
+    let polls = Arc::new(Mutex::new(Polls::default()));
+    let period = Duration::from_millis(300);
+    let window = Duration::from_millis(1500);
+    let runner = Runner::start(Periodic::spec(period, &polls), &log).expect("periodic");
+    runner.connected(1);
+    until_polls(&polls, |p| !p.reads.is_empty());
+    std::thread::sleep(window);
+    drop(runner);
+    let polls = polls.lock().unwrap_or_else(PoisonError::into_inner);
+    let gaps: Vec<Duration> = polls
+        .reads
+        .windows(2)
+        .map(|w| w[1].saturating_duration_since(w[0]))
+        .collect();
+    println!(
+        "a source due every {period:?}: {} wake-ups and {} reads in about {window:?} (a 100 ms poll: {})",
+        polls.calls,
+        polls.reads.len(),
+        window.as_millis() / POLL.as_millis()
+    );
+    assert!(
+        polls.calls == u32::try_from(polls.reads.len()).unwrap_or(0)
+            && polls.reads.len() >= 2
+            && polls.calls <= 7
+            && gaps.iter().all(|g| *g >= period),
+        "wake-ups {}, reads {}, gaps {gaps:?}",
+        polls.calls,
+        polls.reads.len()
+    );
+}
+
+/// Item 255: the end of the connection thread (the runner dropped) ends a source thread that sleeps until a due
+/// time an hour away at once, not at that time.
+#[test]
+fn a_stop_wakes_a_waiting_source_at_once() {
+    let log = logger();
+    let polls = Arc::new(Mutex::new(Polls::default()));
+    let runner =
+        Runner::start(Periodic::spec(Duration::from_secs(3600), &polls), &log).expect("periodic");
+    runner.connected(1);
+    until_polls(&polls, |p| !p.reads.is_empty());
+    let asked = Instant::now();
+    drop(runner);
+    until_polls(&polls, |p| p.dropped);
+    println!("stopped after {:?}", asked.elapsed());
+}
+
+/// Item 255: a stop that comes before the thread waits is not lost: a thread whose runner is dropped before it
+/// waits ends (its source specification is released), and so does one whose channel is closed before its wait.
+#[test]
+fn a_stop_before_the_wait_is_not_lost() {
+    let log = logger();
+    let token = Arc::new(());
+    let held = Arc::clone(&token);
+    let runner = Runner::start(
+        Spec {
+            name: "early",
+            make: Box::new(move || {
+                let _ = &held;
+                Ok(Box::new(Counter(0)) as Box<dyn Source>)
+            }),
+            status: None,
+        },
+        &log,
+    )
+    .expect("early");
+    drop(runner);
+    let end = Instant::now() + WAIT;
+    while Arc::strong_count(&token) > 1 {
+        assert!(Instant::now() < end, "the thread did not end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (tx, rx) = mpsc::channel();
+    drop(tx);
+    let (done_tx, done) = mpsc::channel();
+    std::thread::spawn(move || {
+        let polls = Arc::new(Mutex::new(Polls::default()));
+        let mut thread = bare_thread();
+        thread.source = Some(Box::new(Periodic {
+            period: Duration::from_secs(3600),
+            next: Instant::now().checked_add(Duration::from_secs(3600)),
+            polls,
+        }));
+        thread.generation = Some(1);
+        thread.due = Instant::now().checked_add(Duration::from_secs(3600));
+        thread.run(&rx);
+        let _ = done_tx.send(());
+    });
+    assert_eq!(
+        done.recv_timeout(WAIT),
+        Ok(()),
+        "a closed channel ends the wait"
+    );
+}
+
+/// Item 255: a wake-up before the due time (spurious, or the clock read again after MAX_WAIT) polls nothing and
+/// keeps the due time; at the due time the source is read.
+#[test]
+fn a_wake_up_before_the_due_time_changes_nothing() {
+    let (tx, rx) = mpsc::channel();
+    let polls = Arc::new(Mutex::new(Polls::default()));
+    let mut thread = bare_thread();
+    thread.out = tx;
+    thread.source = Some(Box::new(Periodic {
+        period: Duration::from_secs(3600),
+        next: None,
+        polls: Arc::clone(&polls),
+    }));
+    thread.generation = Some(1);
+    let t = Instant::now();
+    assert!(thread.turn(true, t), "a command polls at once");
+    let due = thread.due;
+    assert!(thread.turn(false, t + MAX_WAIT));
+    let early = (
+        polls.lock().unwrap_or_else(PoisonError::into_inner).calls,
+        thread.due,
+        rx.try_iter().count(),
+    );
+    assert!(thread.turn(false, t + Duration::from_secs(3600)));
+    let read = polls
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .reads
+        .len();
+    assert_eq!(
+        (early, read),
+        ((1, due, 1), 2),
+        "one poll for the command, none for the early wake-up, one read at the due time"
+    );
+}
+
+/// Item 255: a source that says it is due at once again is not polled in a loop: its next timed poll is POLL
+/// later, as before item 255.
+#[test]
+fn a_source_due_at_once_again_waits_the_shortest_period() {
+    /// A source that is always due (a garbage due time).
+    struct AlwaysDue;
+    impl Source for AlwaysDue {
+        fn poll(&mut self, _now: Instant, _out: &mut Vec<AgentMessage>) {}
+        fn next_due(&self, now: Instant) -> Option<Instant> {
+            now.checked_sub(Duration::from_secs(1))
+        }
+    }
+    let mut thread = bare_thread();
+    thread.source = Some(Box::new(AlwaysDue));
+    thread.generation = Some(1);
+    let t = Instant::now();
+    assert!(thread.turn(true, t));
+    assert_eq!(thread.due, Some(t + POLL));
+}
+
+/// Item 255: a changed interval takes effect at once: the settings wake a source that sleeps until a due time an
+/// hour away, and it is read at the new period from then on.
+#[test]
+fn a_changed_interval_takes_effect_without_waiting_for_the_old_one() {
+    let log = logger();
+    let polls = Arc::new(Mutex::new(Polls::default()));
+    let runner =
+        Runner::start(Periodic::spec(Duration::from_secs(3600), &polls), &log).expect("periodic");
+    runner.connected(1);
+    until_polls(&polls, |p| p.reads.len() == 1);
+    runner.configure(&Configure {
+        gpu: true,
+        gpu_interval_ms: 200,
+    });
+    until_polls(&polls, |p| p.reads.len() >= 3);
 }
 
 /// A panic of the connection thread ends the worker with a failure, which the supervisor restarts.

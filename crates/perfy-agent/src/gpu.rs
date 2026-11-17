@@ -658,6 +658,18 @@ impl Source for GpuSource {
         self.enabled = settings.gpu;
         self.interval = Duration::from_millis(u64::from(settings.gpu_interval_ms));
     }
+
+    /// Item 255: disabled, nothing until the settings change; closed, the next open; open, the next read or module
+    /// audit (the limits are re-read with a read). A resume is handled at the next poll, before any read.
+    fn next_due(&self, _now: Instant) -> Option<Instant> {
+        if !self.enabled {
+            None
+        } else if self.open.is_none() {
+            Some(self.next_open)
+        } else {
+            Some(self.next_read.min(self.next_audit))
+        }
+    }
 }
 
 #[cfg(test)]

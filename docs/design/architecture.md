@@ -575,6 +575,13 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   `Local\<pipe name>`, reader check by the pipe owner). Logs: standard error, and for the installed agent
   `%LOCALAPPDATA%\Perfy\logs\perfy-agent-*.log` and `perfy-agent-worker-*.log`, attached only once the start check
   passed: a refused start (exit 3) writes to standard error only and creates or touches no file (R9-F01, BC-191).
+- Waits of the agent (item 255, P-F03, BC-2975): each source thread sleeps until its source's next due time
+  (`Source::next_due`: input idle and the foreground every second, Game Mode 30 s, the displays 15 s, BitLocker and
+  `.wslconfig` 10 min, the GPU at its read interval and module audit, the cooler every 100 ms while its interface is
+  open and at its next open otherwise), never sooner than 100 ms after its last poll and never longer than 5 s (the
+  clock is read again: a relative wait does not count the time the PC slept); a connection, the settings and the
+  stop wake it at once. The periods and what each source reads are unchanged (DEC-216); before, every source thread
+  woke every 100 ms.
 - One-shot commands, outside supervision (no start check, no pipe, no log file): `--probe-nvml <new file>`, the
   read-only NVML report ([sensors.md](sensors.md) §5.7), and `--preflight <new file>` (item 166,
   `crates/perfy-agent/src/preflight.rs`), run from the extracted package before installing. The preflight changes

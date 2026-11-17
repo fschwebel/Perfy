@@ -5,7 +5,8 @@
 //! 0x75 0x02), so the agent only reads: the interface is opened with read access only
 //! (`perfy_win::hid::HidDevice::open`), nothing is ever written to the cooler, and no setting changes. Each poll
 //! drains the reports the HID driver buffered (without waiting), decodes them with
-//! `perfy_model::board::kraken::status` (one layout for every listed model), and once a second sends the latest
+//! `perfy_model::board::kraken::status` (one layout for every listed model; the source is due every 100 ms while
+//! the interface is open, and at its next open otherwise, item 255), and once a second sends the latest
 //! decoded values, with the QPC time of the read. The other listed models send their report in answer to a
 //! request, according to the sources, and Perfy sends none *(unverified)*.
 //!
@@ -24,6 +25,10 @@ use std::time::{Duration, Instant};
 
 /// How often the latest values are sent.
 pub const SEND_EVERY: Duration = Duration::from_secs(1);
+/// How often an open interface's buffer is drained (the agent's polling period before item 255, kept): each value's
+/// QPC time stays within this of the report's arrival. Recommendation 20 of the 0.2.4 audit (P-F17, a read kept
+/// pending) would replace this drain.
+pub const DRAIN_EVERY: Duration = Duration::from_millis(100);
 /// Values older than this are not sent.
 pub const MAX_AGE: Duration = Duration::from_secs(3);
 /// Without a status report for this long, the interface is closed and opened again.
@@ -255,6 +260,17 @@ impl Source for CoolerSource {
     fn connected(&mut self) {
         self.sent_status = None;
         self.next_send = None;
+    }
+
+    /// Item 255: with the interface open, the buffer is drained every [`DRAIN_EVERY`]; without it, the next open
+    /// (`None` there: at once). Nothing is sent without an open interface: its state goes out at the poll that
+    /// changes it.
+    fn next_due(&self, now: Instant) -> Option<Instant> {
+        if self.device.is_some() {
+            now.checked_add(DRAIN_EVERY)
+        } else {
+            Some(self.next_open.unwrap_or(now))
+        }
     }
 }
 
@@ -620,6 +636,28 @@ mod tests {
                 assert!(!code.contains(forbidden), "{name} contains {forbidden}");
             }
         }
+    }
+
+    /// Item 255: without a cooler the source is due at its next open (1 s, then doubling: 2 s), with an open
+    /// interface every 100 ms (the drain); a poll before the next open opens nothing.
+    #[test]
+    fn the_source_is_due_at_its_next_open_or_its_next_drain() {
+        let t = Instant::now();
+        let (mut absent, _, opens) = source(false);
+        assert_eq!(absent.next_due(t), Some(t), "never opened: due now");
+        let mut out = Vec::new();
+        absent.poll(t, &mut out);
+        assert_eq!(absent.next_due(t), Some(t + BACKOFF_FIRST));
+        absent.poll(t + BACKOFF_FIRST / 2, &mut out);
+        assert_eq!(*opens.borrow(), 1, "an early poll opens nothing");
+        absent.poll(t + BACKOFF_FIRST, &mut out);
+        assert_eq!(
+            (*opens.borrow(), absent.next_due(t + BACKOFF_FIRST)),
+            (2, Some(t + BACKOFF_FIRST * 3))
+        );
+        let (mut present, _, _) = source(true);
+        present.poll(t, &mut out);
+        assert_eq!(present.next_due(t), Some(t + DRAIN_EVERY));
     }
 
     /// M9.9 live, as the user: the real source opens the listed Kraken of the PC the hardware tier runs on and

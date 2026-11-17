@@ -426,6 +426,19 @@ impl Source for NvidiaSource {
         self.enabled = settings.gpu;
         self.interval = Duration::from_millis(u64::from(settings.gpu_interval_ms));
     }
+
+    /// Item 255: disabled, nothing until the settings change; closed, the next open or the next check of a blocking
+    /// module; open, the next read or module audit (PCIe throughput is read with a read). A resume is handled at the
+    /// next poll, before any read.
+    fn next_due(&self, _now: Instant) -> Option<Instant> {
+        if !self.enabled {
+            None
+        } else if self.open.is_none() {
+            Some(self.next_open)
+        } else {
+            Some(self.next_read.min(self.next_audit))
+        }
+    }
 }
 
 impl Drop for NvidiaSource {
@@ -721,6 +734,41 @@ mod tests {
             ),
             "NVML was opened again (no library in this folder): {:?}",
             source.status
+        );
+    }
+
+    /// Item 255: a disabled source is due at no time (the settings wake it); an enabled one without NVML at its
+    /// next open, and a poll before it tries nothing.
+    #[test]
+    fn the_source_is_due_at_its_next_open_and_never_while_disabled() {
+        let mut source = NvidiaSource::new(
+            Options {
+                system32: r"C:\perfy-no-such-folder".to_owned(),
+                program_files: None,
+                install_dir: String::new(),
+            },
+            Arc::new(AtomicBool::new(false)),
+            crate::logging::logger(None),
+        );
+        let t = Instant::now();
+        let mut out = Vec::new();
+        source.poll(t, &mut out);
+        assert_eq!(source.next_due(t), None, "disabled");
+        source.configure(&Configure {
+            gpu: true,
+            gpu_interval_ms: 1000,
+        });
+        let enabled = source.next_due(t).unwrap();
+        assert!(enabled <= Instant::now(), "enabled: due at once");
+        source.poll(t, &mut out);
+        assert_eq!(source.next_due(t), Some(t + RETRY_REFUSED), "not present");
+        let status = source.status.clone();
+        out.clear();
+        source.poll(t + RETRY_REFUSED / 2, &mut out);
+        assert_eq!(
+            (out, &source.status, source.next_due(t)),
+            (Vec::new(), &status, Some(t + RETRY_REFUSED)),
+            "an early poll tries nothing"
         );
     }
 

@@ -85,6 +85,12 @@ pub trait Source {
     fn connected(&mut self) {}
     /// The collector's settings.
     fn configure(&mut self, _settings: &Configure) {}
+    /// When the source next has something to do, after a call at `now` (item 255): its runner sleeps until then, or
+    /// until a command (a connection, the settings) or its stop wakes it ([`crate::contain`]). `None`: nothing until
+    /// a command. The default keeps a source that does not say so polled every [`crate::contain::POLL`].
+    fn next_due(&self, now: Instant) -> Option<Instant> {
+        now.checked_add(crate::contain::POLL)
+    }
 }
 
 /// The agent's sources; each is built on its own thread.

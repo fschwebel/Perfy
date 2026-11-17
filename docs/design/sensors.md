@@ -1265,8 +1265,9 @@ reported, "after" the same register image decoded by the corrected table (golden
   report ID 0x75 first and 0x02 second (not the 0x75 0x01 answer of the status request); the offsets above decode
   it to 38.2-38.6 °C coolant, pump 1530-1560 rpm at 35 %, fan 671 rpm at 35 %. The placement A holds (no driver,
   the user's session).
-- Implemented (M9.9): the agent's cooler source reads those reports passively and writes nothing to the cooler;
-  once a second it sends `Cooler{qpc, values}` (agent protocol 2) and its state as `CoolerStatus`; the collector's
+- Implemented (M9.9): the agent's cooler source reads those reports passively and writes nothing to the cooler
+  (it drains the buffered reports every 100 ms while the interface is open; without a cooler it wakes only to open
+  again, 1 s doubling to 60 s, item 255); once a second it sends `Cooler{qpc, values}` (agent protocol 2) and its state as `CoolerStatus`; the collector's
   `kraken` provider writes `cooler.temp.coolant`, `cooler.pump.speed`, `cooler.pump.duty`, `cooler.fan.speed` and
   `cooler.fan.duty` on `chip/kraken`.
 - A speed of 0xFFFF and a duty of 0xFF decode as absent (the all-ones "no reading" of a header without a fan,

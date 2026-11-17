@@ -236,6 +236,14 @@ impl Source for GpuSources {
             v.source.configure(settings);
         }
     }
+
+    /// Item 255: the first due time of the vendor sources; `None` when none has anything due before a command.
+    fn next_due(&self, now: Instant) -> Option<Instant> {
+        self.vendors
+            .iter()
+            .filter_map(|v| v.source.next_due(now))
+            .min()
+    }
 }
 
 #[cfg(test)]

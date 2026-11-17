@@ -3,8 +3,15 @@
 //! connection to the collector working.
 //!
 //! - A [`Runner`] builds its source on its thread ([`Spec::make`]; a vendor session never changes threads), polls
-//!   it every [`POLL`] while the agent is connected, and hands the messages to the connection thread tagged with
-//!   the connection's generation (messages produced for an earlier connection are dropped).
+//!   it while the agent is connected, and hands the messages to the connection thread tagged with the connection's
+//!   generation (messages produced for an earlier connection are dropped).
+//! - Item 255 (P-F03, BC-2975): between polls the thread sleeps until the source's next due time
+//!   ([`Source::next_due`]), never sooner than [`POLL`] after the last poll and never longer than [`MAX_WAIT`]
+//!   (the clock is read again: a relative wait does not count the time the PC slept), or until a command wakes it:
+//!   a connection, its end, the settings (a changed interval takes effect at once), or the end of the connection
+//!   thread, which drops the runner and so its channel (the stop; a stop before the wait is seen by it). A source
+//!   is polled after each command, at its due time and after it is built; a wake-up before the due time polls
+//!   nothing. The source decides what it reads at each poll, as before.
 //! - Every call into the source runs inside `catch_unwind`. A panic drops the source, reports it through
 //!   [`Spec::status`] (`Unavailable{Panicked}`), and builds it again after a backoff of 1 s doubling to 60 s,
 //!   then replays the last `Configure` and `connected()`; after [`MAX_RESTARTS`] restarts without a quiet
@@ -34,8 +41,12 @@ use std::time::{Duration, Instant};
 
 use crate::link::Source;
 
-/// How often a connected source is polled.
+/// The shortest time between two timed polls of a source (the polling period before item 255), and the period of a
+/// source that does not say when it is due ([`Source::next_due`]).
 pub const POLL: Duration = Duration::from_millis(100);
+/// The longest sleep of a source thread before it reads the clock again (as the collector's lanes, item 255): a
+/// relative wait does not count the time the PC slept, so a source due after a resume is polled within this.
+pub const MAX_WAIT: Duration = Duration::from_secs(5);
 /// The first and the longest wait before a source that panicked is built again.
 pub const BACKOFF_FIRST: Duration = Duration::from_secs(1);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
@@ -123,6 +134,7 @@ impl Runner {
                         build_at: Some(Instant::now()),
                         failure: None,
                         leaks: 0,
+                        due: None,
                     };
                     thread.run(&command_rx);
                 })?;
@@ -236,35 +248,73 @@ struct SourceThread {
     failure: Option<SourceStatus>,
     /// Drops after a panic that panicked too, leaking what the `drop` body had not released (T5-F04).
     leaks: u32,
+    /// When the running source is next polled without a command ([`Source::next_due`], at least [`POLL`] after the
+    /// last poll); `None`: not until a command.
+    due: Option<Instant>,
 }
 
 impl SourceThread {
     fn run(&mut self, commands: &Receiver<Command>) {
         loop {
-            match commands.recv_timeout(POLL) {
+            let now = Instant::now();
+            let received = match self.wake_at() {
+                Some(at) => commands.recv_timeout(at.saturating_duration_since(now).min(MAX_WAIT)),
+                None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            let commanded = match received {
                 Ok(command) => {
                     self.command(command);
                     // Everything queued before the next poll.
                     while let Ok(command) = commands.try_recv() {
                         self.command(command);
                     }
+                    true
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                // The connection thread has ended.
+                Err(RecvTimeoutError::Timeout) => false,
+                // The connection thread has ended (the runner was dropped): the stop.
                 Err(RecvTimeoutError::Disconnected) => return,
-            }
-            let now = Instant::now();
-            if self.source.is_none() && self.build_at.is_some_and(|at| now >= at) {
-                self.build();
-            }
-            if let Some(generation) = self.generation {
-                let mut batch = Vec::new();
-                self.call("poll", |s| s.poll(now, &mut batch));
-                if !batch.is_empty() && self.out.send((generation, batch)).is_err() {
-                    return;
-                }
+            };
+            if !self.turn(commanded, Instant::now()) {
+                return;
             }
         }
+    }
+
+    /// When the thread must wake without a command: the rebuild of a source that is down, or the due time
+    /// of a running, connected one; `None`: only a command (or the stop) wakes it.
+    fn wake_at(&self) -> Option<Instant> {
+        let build = self.build_at.filter(|_| self.source.is_none());
+        let poll = self
+            .due
+            .filter(|_| self.source.is_some() && self.generation.is_some());
+        build.into_iter().chain(poll).min()
+    }
+
+    /// One wake-up at `now`: builds the source when its time came, then polls it while connected, after a command
+    /// (`commanded`), a build or at its due time. A wake-up before the due time (spurious, or the clock read again
+    /// after [`MAX_WAIT`]) polls nothing. Returns false when the connection thread is gone.
+    fn turn(&mut self, commanded: bool, now: Instant) -> bool {
+        let mut built = false;
+        if self.source.is_none() && self.build_at.is_some_and(|at| now >= at) {
+            self.build();
+            built = self.source.is_some();
+        }
+        let due = self.due.is_none_or(|at| now >= at);
+        let Some(generation) = self.generation else {
+            return true;
+        };
+        if !(commanded || built || due) {
+            return true;
+        }
+        let mut batch = Vec::new();
+        let mut next = None;
+        self.call("poll", |s| {
+            s.poll(now, &mut batch);
+            next = s.next_due(now);
+        });
+        // Never sooner than POLL after this poll: a source that says "now" again is not polled in a loop.
+        self.due = next.map(|at| at.max(now.checked_add(POLL).unwrap_or(now)));
+        batch.is_empty() || self.out.send((generation, batch)).is_ok()
     }
 
     fn command(&mut self, command: Command) {
