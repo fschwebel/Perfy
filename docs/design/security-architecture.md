@@ -277,12 +277,15 @@ Runtime order:
    skipped: no sample, an `Unavailable{Transient}` status per record that names its kind ("every reading 0", or the
    field and its value), and neither a failed read nor one that ends a run of them, so the helper keeps its
    initialisation while the SDK fills its record again (item 292, review L1: a run lasted 1 239 s on 2026-11-10;
-   TM-57), and a false refusal on other hardware costs readings, never a restart; for at most 30 minutes of awake time
-   in a row (a sleep of the PC does not count), whatever the kinds of the run's records: a run that lasts that long ends
-   the helper with the status "every reading 0 for 1800 s" or "values out of range for 1800 s", and the restart
-   initialises the SDK again (follow-up review L-3); in any other record a reading or clock setting of exactly 0 is
-   dropped (item 292); 5 failed reads in a row end the helper, and the supervisor's restarts (backoff, then `CrashLoop`)
-   each initialise the SDK again; results go to the broker as fixed-layout records. Exception for
+   TM-57), for at most 30 minutes of awake time in a row (a sleep of the PC does not count), whatever the kinds of the
+   run's records: a run that lasts that long ends the helper with the status "every reading 0 for 1800 s" or "values out
+   of range for 1800 s", and the restart initialises the SDK again (follow-up review L-3), so a false refusal on other
+   hardware costs readings and one restart and `Init` per 30 minutes while it lasts (integration security review L1);
+   two runs in a row that end on records refused for the same field hold the source `Unavailable{NotSupported}` with the
+   field and its value, and no helper starts until a resume or the next broker start (integration security review M1);
+   in any other record a reading or clock setting of exactly 0 is dropped (item 292); 5 failed reads in a row end the
+   helper, and the supervisor's restarts (backoff, then `CrashLoop`) each initialise the SDK again; results go to the
+   broker as fixed-layout records. Exception for
    the staged probe only (#148): `rm_probe` also calls the CPU device's read-only identity getters (`GetCoreCount`,
    `GetFamily`, `GetModel`, `GetStepping`) once and reads `GetCPUParameters` with the shim's diagnostics; a source
    scan keeps the broker from calling either export (`rmsdk::tests`), and the release builds compile the shim only

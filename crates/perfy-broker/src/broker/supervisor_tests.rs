@@ -515,6 +515,7 @@ fn test_run(machine: &FakeMachine) -> Run {
         relay_budget: Budget::new(),
         settle: None,
         listening: Listening::new(Instant::now(), Audience::default()),
+        refused: None,
     }
 }
 
@@ -2462,6 +2463,131 @@ fn a_run_that_ends_while_the_services_settle_makes_the_next_start_settle() {
     );
 }
 
+/// The supervisor of the fake helper in mode `refused-run:<code>` (its run's end at once, as the end of a run of 30
+/// minutes: `stable_run` 0).
+fn start_refused_runs(code: u32, machine: &FakeMachine) -> (Supervisor, Arc<Hub>) {
+    let timings = Timings {
+        stable_run: Duration::ZERO,
+        ..FAST
+    };
+    start_with(&format!("refused-run:{code}"), machine, timings)
+}
+
+/// The detail of the refused record the fake helper sends before the end of its run of records out of range.
+const REFUSED_SOC: &str = "GetCPUParameters: not readings (SoC voltage 0.4 V)";
+
+/// Integration security review M1 (AGENTS.md section 15): two runs in a row that end on records refused for the same
+/// field (the SoC voltage, code 11), each after its own start, hold the source `Unavailable{NotSupported}` with the
+/// refused record's detail: no third start until a resume, whose start settles first and, ending on the same field,
+/// holds the source again. Before the fix each end was a `Transient` failure restarted 1 s later, and the SDK was
+/// initialised again every 30 minutes for as long as the broker ran.
+#[test]
+fn two_runs_that_end_on_the_same_refused_field_hold_the_source_not_supported() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start_refused_runs(11, &machine);
+    let st = wait_for(
+        &hub,
+        "not supported",
+        is(State::Unavailable, Some(ReasonCode::NotSupported)),
+    );
+    assert_eq!(st.detail, REFUSED_SOC);
+    std::thread::sleep(FAST.backoff_max * 5);
+    assert_eq!(
+        machine.lock().preflights,
+        2,
+        "no start after the second end"
+    );
+    assert!(!settled_after_a_resume(&machine));
+    s.resume();
+    // The start after the resume settles first, then its run ends on the same field: held again.
+    assert_eq!(wait_for_a_settle_after_a_resume(&machine), 3);
+    let st = wait_for(
+        &hub,
+        "not supported again",
+        is(State::Unavailable, Some(ReasonCode::NotSupported)),
+    );
+    assert_eq!(st.detail, REFUSED_SOC);
+    std::thread::sleep(FAST.backoff_max * 5);
+    s.stop();
+    assert_eq!(machine.lock().preflights, 3, "one start after the resume");
+    let held = format!("rmsdk: Unavailable (NotSupported): {REFUSED_SOC}");
+    let infos = machine.lock().infos.clone();
+    assert_eq!(infos.iter().filter(|t| **t == held).count(), 2, "{infos:?}");
+}
+
+/// Integration security review M1: runs that end on records of zeros (code 0, "every reading 0 for 1800 s") are
+/// restarted as before, since a new `Init` may clear that state (item 292 follow-up review L-3): no hold.
+#[test]
+fn runs_that_end_on_records_of_zeros_are_restarted() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start_refused_runs(0, &machine);
+    let end = Instant::now() + Duration::from_secs(30);
+    while machine.lock().preflights < 4 {
+        assert!(Instant::now() < end, "{:?}", hub.current(Source::Rmsdk));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    s.stop();
+    let infos = machine.lock().infos.clone();
+    assert!(
+        infos.iter().all(|t| !t.contains("(NotSupported)")),
+        "{infos:?}"
+    );
+}
+
+/// Integration security review M1: only the helper's own end of a run of records out of range, with a field's code,
+/// is a refused end; its detail is the refused record's (the status before the end), and two such ends in a row hold
+/// the source only on the same field.
+#[test]
+fn a_refused_end_is_the_end_of_a_run_out_of_range_with_a_fields_code() {
+    let end = crate::broker::rmsdk_helper::out_of_range_end();
+    let last = (ReasonCode::Transient, end.clone());
+    assert_eq!(
+        refused_end(Some(&last), 11, Some(REFUSED_SOC)),
+        Some(Refused {
+            code: 11,
+            detail: REFUSED_SOC.to_owned()
+        })
+    );
+    assert_eq!(
+        refused_end(Some(&last), 11, Some("GetCPUParameters: Sdk(-1)")),
+        Some(Refused {
+            code: 11,
+            detail: end.clone()
+        }),
+        "not a refusal before the end: the end's detail"
+    );
+    let unfilled = (
+        ReasonCode::Transient,
+        crate::broker::rmsdk_helper::unfilled_end(),
+    );
+    for (last, code) in [
+        (Some(&unfilled), 0),
+        (Some(&last), 0),
+        (Some(&last), 17),
+        (None, 11),
+    ] {
+        assert_eq!(
+            refused_end(last, code, Some(REFUSED_SOC)),
+            None,
+            "{last:?} {code}"
+        );
+    }
+    let not_supported = (ReasonCode::NotSupported, end);
+    assert_eq!(refused_end(Some(&not_supported), 11, None), None);
+    let soc = Refused {
+        code: 11,
+        detail: REFUSED_SOC.to_owned(),
+    };
+    let ppt_limit = Refused {
+        code: 3,
+        detail: "GetCPUParameters: not readings (PPT limit 2.0e4 W too high)".to_owned(),
+    };
+    assert!(refused_again(Some(&soc), Some(&soc.clone())));
+    assert!(!refused_again(Some(&soc), Some(&ppt_limit)));
+    assert!(!refused_again(None, Some(&soc)));
+    assert!(!refused_again(Some(&soc), None));
+}
+
 /// Sends a record of the fake helper.
 fn send(channel: &mut perfy_win::helper::ChildChannel, seq: &mut u64, body: Body) {
     let r = Record {
@@ -2726,6 +2852,38 @@ fn fake_helper() {
                 std::thread::sleep(Duration::from_millis(50));
             }
             return;
+        }
+        other if other.starts_with("refused-run:") => {
+            // Integration security review M1: Running, the status of a skipped record, then the end of a run of skipped
+            // records with the given code and the helper's own exit FAILED: code 0, a run of records of zeros ("every
+            // reading 0 for 1800 s"); any other code, a run of records out of range that ended on that field.
+            let code: u32 = other.trim_start_matches("refused-run:").parse().unwrap();
+            send(&mut channel, &mut seq, status(State::Starting, None));
+            send(&mut channel, &mut seq, status(State::Running, None));
+            let (record, end) = if code == 0 {
+                (
+                    crate::broker::rmsdk_helper::UNFILLED.to_owned(),
+                    crate::broker::rmsdk_helper::unfilled_end(),
+                )
+            } else {
+                (
+                    REFUSED_SOC.to_owned(),
+                    crate::broker::rmsdk_helper::out_of_range_end(),
+                )
+            };
+            for (code, detail) in [(0, record), (code, end)] {
+                send(
+                    &mut channel,
+                    &mut seq,
+                    Body::Status(Status::new(
+                        State::Unavailable,
+                        Some(ReasonCode::Transient),
+                        code,
+                        &detail,
+                    )),
+                );
+            }
+            std::process::exit(i32::from(crate::broker::rmsdk_helper::exit::FAILED));
         }
         other if other.starts_with("crash-after:") => {
             // Item 292 security review F1: Running, samples every 50 ms for the given milliseconds, then an exit with a

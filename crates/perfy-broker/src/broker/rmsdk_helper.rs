@@ -389,11 +389,14 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
                 // and neither a failed read nor a read that ends a run of them. The SDK fills its record again on
                 // its own (runs of up to 21 minutes, 2026-11-08 to 2026-11-10); ending the helper would run the
                 // SDK's `Init` again, outside the PCI mutex (TM-57), at every restart. Item 301: so is a record with
-                // a limit above its ceiling or a value outside its range, so that a false refusal on hardware nobody
-                // here owns costs readings, never a restart or an `Init`. One status per skipped record, naming its
+                // a limit above its ceiling or a value outside its range. One status per skipped record, naming its
                 // kind and at most one a second (the reads' period), keeps the broker's heartbeat. Follow-up review
                 // L-3: a run of skipped records, whatever their kinds, that lasts UNFILLED_LIMIT ends the helper, so
-                // that the supervisor's restart initialises the SDK again.
+                // that the supervisor's restart initialises the SDK again: a false refusal on hardware nobody here
+                // owns costs readings and, while it lasts, one restart and `Init` per UNFILLED_LIMIT, until two runs
+                // in a row end on records refused for the same field, which the supervisor then holds
+                // `NotSupported` (integration security review M1 and L1). The record that ends the run is reported
+                // as every skipped record is, then the end, whose code names that record's field (`refusal_code`).
                 Err(refusal) => {
                     let since = *unfilled_since.get_or_insert(now);
                     if now.saturating_duration_since(since) >= UNFILLED_LIMIT {
@@ -401,7 +404,18 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
                             Refusal::Unfilled => unfilled_end(),
                             _ => out_of_range_end(),
                         };
-                        out.status(State::Unavailable, Some(ReasonCode::Transient), 0, &end)?;
+                        out.status(
+                            State::Unavailable,
+                            Some(ReasonCode::Transient),
+                            0,
+                            &refusal_detail(&refusal),
+                        )?;
+                        out.status(
+                            State::Unavailable,
+                            Some(ReasonCode::Transient),
+                            refusal_code(&refusal),
+                            &end,
+                        )?;
                         return Ok(exit::FAILED);
                     }
                     out.status(
@@ -505,6 +519,23 @@ pub fn unfilled_end() -> String {
 /// out of range for 1800 s)".
 pub fn out_of_range_end() -> String {
     format!("{OUT_OF_RANGE} for {} s)", UNFILLED_LIMIT.as_secs())
+}
+
+/// The code of the status that ends a run of skipped records ([`unfilled_end`], [`out_of_range_end`]): for a record
+/// refused for a field (a limit above its ceiling, a value outside its range), 1 plus the field's position in the
+/// record, so that the supervisor tells two runs that ended on the same field (integration security review M1); 0 for
+/// a record of zeros.
+pub fn refusal_code(refusal: &Refusal) -> u32 {
+    refusal
+        .field()
+        .and_then(|field| u32::try_from(field.index()).ok())
+        .map_or(0, |at| at.saturating_add(1))
+}
+
+/// The field that the code of a run's end names ([`refusal_code`]); `None` for 0 and for a code no field has.
+pub fn refused_field(code: u32) -> Option<rmsdk::Field> {
+    let at = usize::try_from(code.checked_sub(1)?).ok()?;
+    rmsdk::FIELDS.get(at).copied()
 }
 
 /// The status detail of a refused record: [`CALL`] and the refusal's detail (`not readings (...)`, at most
@@ -2438,10 +2469,11 @@ mod tests {
 
     /// Item 301: a run of records with a limit above its ceiling or a value outside its range, longer than
     /// MAX_READ_FAILURES, is skipped record by record as a run of records of zeros is (review L1): no sample, no failed
-    /// read and no restart, so a false refusal on hardware nobody here owns costs readings, never another `Init` of the
-    /// SDK (TM-57); each record's status names its value, and the first record with readings after the run follows
-    /// Running. A limit below 1 beside readings stays a failed read (#152). Before the integration with the record
-    /// judgement, the helper sent such records as samples (a high limit dropped, the rest kept).
+    /// read and no restart before UNFILLED_LIMIT, so a false refusal on hardware nobody here owns costs readings and at
+    /// most one `Init` of the SDK per UNFILLED_LIMIT (TM-57; integration security review L1); each record's status
+    /// names its value, and the first record with readings after the run follows Running. A limit below 1 beside
+    /// readings stays a failed read (#152). Before the integration with the record judgement, the helper sent such
+    /// records as samples (a high limit dropped, the rest kept).
     #[test]
     fn a_run_of_records_out_of_range_is_skipped_and_the_helper_keeps_running() {
         let records = 4 * MAX_READ_FAILURES;
@@ -2530,6 +2562,59 @@ mod tests {
                 (State::Unavailable, Some(ReasonCode::Transient), expected)
             );
         }
+    }
+
+    /// Integration security review M1: a run of records refused for one field ends with that record's status (the
+    /// field and its value) and then the end of the run, whose code names the field, so that the supervisor tells two
+    /// runs that ended on the same field; a run of records of zeros ends with code 0. Every field's code names it.
+    #[test]
+    fn the_end_of_a_run_names_the_field_of_its_last_record_by_its_code() {
+        let limit = u32::try_from(UNFILLED_LIMIT.as_secs()).unwrap();
+        let soc = record_of(&[(RmField::Temperature, 47.875), (RmField::SocVoltage, 2.34)]);
+        for (record, detail, code, end) in [
+            (
+                soc,
+                "GetCPUParameters: not readings (SoC voltage 2.3 V)",
+                11,
+                out_of_range_end(),
+            ),
+            (a_record_of_zeros(), UNFILLED, 0, unfilled_end()),
+        ] {
+            let clock = FakeClock::new();
+            let mut channel = FakeChannel::new(&clock).at(f64::from(limit) + 10.0, Command::Stop);
+            let mut sdk = FakeSdk::default();
+            sdk.reads.push_back(Ok(a_sample()));
+            for _ in 0..=limit {
+                sdk.reads.push_back(Ok(record.clone()));
+            }
+            assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::FAILED);
+            let statuses: Vec<(u32, String)> = channel
+                .sent
+                .iter()
+                .filter_map(|(_, r)| match &r.body {
+                    Body::Status(s) => Some((s.code, s.detail.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                statuses[statuses.len() - 2..],
+                [(0, detail.to_owned()), (code, end.clone())],
+                "{end}"
+            );
+        }
+        assert_eq!(refused_field(11), Some(rmsdk::Field::SocVoltage));
+        for field in rmsdk::FIELDS {
+            for refusal in [
+                Refusal::OutOfRange(field, 1.0e9),
+                Refusal::HighLimit(field, 1.0e9),
+            ] {
+                assert_eq!(refused_field(refusal_code(&refusal)), Some(field));
+            }
+        }
+        assert_eq!(refusal_code(&Refusal::Unfilled), 0);
+        assert_eq!(refused_field(0), None);
+        assert_eq!(refused_field(17), None);
+        assert_eq!(refused_field(u32::MAX), None);
     }
 
     #[test]

@@ -48,6 +48,10 @@
 //!    ([`ends_itself`], item 292 review L2): any other exit code is a crash reported with that code, whatever status
 //!    came before, and with the configuration reason it followed, if any, as is a helper silent past its deadline
 //!    ([`unexplained_detail`], follow-up review I-1).
+//!    A run that ends on records refused for the same field as the run before it (the rmsdk helper's end of a run
+//!    of records out of range, item 301) holds the source `Unavailable{NotSupported}` with the refused record's
+//!    detail, the field and its value: no helper starts until a system resume (the start then settles first) or the
+//!    next broker start (integration security review M1, AGENTS.md section 15; [`Run::hold_not_supported`]).
 //!    The end of a run is a state event when its text differs from the last state event ([`Note`]):
 //!    the helper's statuses are written only when their state or reason changes, so a crash after its own
 //!    `Unavailable{Transient}` statuses would otherwise leave no event (item 292 follow-up review L-1).
@@ -341,6 +345,45 @@ impl Event {
     }
 }
 
+/// The end of a run on records refused for a field (integration security review M1): the field's code
+/// ([`super::rmsdk_helper::refusal_code`]) and the detail of the record that ended the run (the field and its value).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Refused {
+    code: u32,
+    detail: String,
+}
+
+/// The refused field that ended a run, from the helper's last status before its own exit, `last`, with its `code`,
+/// and the status before it, `before`: an end of a run of records refused for a value outside its range or a limit
+/// above its ceiling ([`super::rmsdk_helper::out_of_range_end`]) whose code names a field
+/// ([`super::rmsdk_helper::refused_field`]); the detail is that of the record that ended the run when `before` is a
+/// refusal's ([`super::rmsdk_helper::NOT_READINGS`]), else the end's. `None` for any other end, a run of records of
+/// zeros among them: a state that a new `Init` may clear (item 292 follow-up review L-3).
+fn refused_end(
+    last: Option<&(ReasonCode, String)>,
+    code: u32,
+    before: Option<&str>,
+) -> Option<Refused> {
+    let (reason, detail) = last?;
+    if *reason != ReasonCode::Transient || *detail != super::rmsdk_helper::out_of_range_end() {
+        return None;
+    }
+    super::rmsdk_helper::refused_field(code)?;
+    let detail = before
+        .filter(|d| d.starts_with(super::rmsdk_helper::NOT_READINGS))
+        .unwrap_or(detail);
+    Some(Refused {
+        code,
+        detail: detail.to_owned(),
+    })
+}
+
+/// Whether the run that ended `now` ended on records refused for the same field as the run before it, `previous`
+/// (integration security review M1): two runs in a row, each after its own `Init`.
+fn refused_again(previous: Option<&Refused>, now: Option<&Refused>) -> bool {
+    matches!((previous, now), (Some(p), Some(n)) if p.code == n.code)
+}
+
 /// How one helper run ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Outcome {
@@ -355,6 +398,9 @@ enum Outcome {
         /// Killed, crashed or misbehaved (as opposed to an orderly exit after an explained failure).
         crash: bool,
         ran_for: Duration,
+        /// The helper's own end of a run of records refused for a field ([`refused_end`], integration security
+        /// review M1).
+        refused: Option<Refused>,
     },
 }
 
@@ -664,6 +710,7 @@ impl Supervisor {
                     relay_budget: Budget::new(),
                     settle: Some(AFTER_BROKER_START),
                     listening: Listening::new(Instant::now(), hub_audience),
+                    refused: None,
                 };
                 run.main(with_feature);
             })
@@ -724,6 +771,9 @@ struct Run {
     settle: Option<&'static str>,
     /// RS-3: the subscribers seen.
     listening: Listening,
+    /// The end of the last run when it was on records refused for a field (integration security review M1): a second
+    /// such end in a row on the same field holds the source `NotSupported` ([`Run::hold_not_supported`]).
+    refused: Option<Refused>,
 }
 
 /// A running helper: the job (dropping it kills the helper), the process and the command pipe.
@@ -952,7 +1002,33 @@ impl Run {
                 // The gates again, then the start.
                 continue;
             }
-            let (wait, status) = match self.run_helper(&dir) {
+            let outcome = self.run_helper(&dir);
+            // Integration security review M1 (AGENTS.md section 15): a run that ended on records refused for the same
+            // field as the run before it, each after its own `Init`, shows hardware this build's judgement does not
+            // take, not a state a new `Init` clears: the source holds `NotSupported` instead of a restart and an
+            // `Init` every `UNFILLED_LIMIT` for as long as the broker runs.
+            let refused = match &outcome {
+                Outcome::Failed {
+                    refused,
+                    crash: false,
+                    ..
+                } => refused.clone(),
+                _ => None,
+            };
+            let again = refused_again(self.refused.as_ref(), refused.as_ref());
+            self.refused = refused;
+            if again {
+                let detail = self
+                    .refused
+                    .as_ref()
+                    .map(|r| r.detail.clone())
+                    .unwrap_or_default();
+                if self.hold_not_supported(&detail) {
+                    return;
+                }
+                continue;
+            }
+            let (wait, status) = match outcome {
                 Outcome::Stopped => return,
                 Outcome::Disabled => continue,
                 // Straight to the wait: the gates are checked when a subscriber comes.
@@ -1017,6 +1093,30 @@ impl Run {
         }
     }
 
+    /// Integration security review M1 (AGENTS.md section 15): two runs in a row ended on records refused for the same
+    /// field. The source is `Unavailable{NotSupported}` with the detail of the record that ended the last run (the
+    /// field and its value), and no helper starts until a system resume (the start then settles first, DEC-91; a run
+    /// that ends on the same field again holds the source again) or the next broker start. Returns `true` on a stop.
+    fn hold_not_supported(&mut self, detail: &str) -> bool {
+        self.publish(
+            State::Unavailable,
+            Some(ReasonCode::NotSupported),
+            0,
+            detail,
+        );
+        loop {
+            match self.events.recv() {
+                Ok(Event::Control(Control::Stop)) | Err(_) => return true,
+                Ok(Event::Control(Control::Resume)) => {
+                    self.settle.get_or_insert(AFTER_RESUME);
+                    return false;
+                }
+                // A stale helper's message: no helper runs.
+                Ok(Event::Helper(..)) => {}
+            }
+        }
+    }
+
     /// Starts the record reader of the helper of `generation`; an error when its thread could not be created.
     fn read_records(&self, mut reader: RecordReader, generation: u64) -> std::io::Result<()> {
         let tx = self.sender.clone();
@@ -1072,6 +1172,7 @@ impl Run {
                     detail: format!("the helper did not start: {e}"),
                     crash: true,
                     ran_for: started.elapsed(),
+                    refused: None,
                 };
             }
         };
@@ -1093,6 +1194,7 @@ impl Run {
                 detail: format!("the helper's record reader did not start: {e}"),
                 crash: true,
                 ran_for: started.elapsed(),
+                refused: None,
             },
         };
         // The helper is dead before the after snapshot: no vendor code runs past the comparison.
@@ -1201,6 +1303,7 @@ impl Run {
             detail,
             crash: true,
             ran_for: started.elapsed(),
+            refused: None,
         };
         let mut deadline = Instant::now() + self.timings.init_timeout;
         // `verified`: Running was reported and the side-effect check passed (samples are published).
@@ -1210,6 +1313,9 @@ impl Run {
         let mut resuming = false;
         let mut running_since: Option<Instant> = None;
         let mut last: Option<(ReasonCode, String)> = None;
+        // Integration security review M1: the code of the last status, and the detail of the status before it.
+        let mut last_code = 0u32;
+        let mut before_last: Option<String> = None;
         let mut next_seq = 0u64;
         let mut bucket = SampleBucket::new(Instant::now());
         let mut drops = DropAllowance::new(Instant::now());
@@ -1366,6 +1472,11 @@ impl Run {
                     // own; any other code is a crash with that code, so that a configuration reason reported before a
                     // crash neither resets the failure count nor hides the code. The crash's detail keeps that
                     // reason (follow-up review I-1).
+                    let refused = if ends_itself(code) {
+                        refused_end(last.as_ref(), last_code, before_last.as_deref())
+                    } else {
+                        None
+                    };
                     let (crash, (reason, detail)) = match last {
                         Some(status) if ends_itself(code) => (false, status),
                         last => (
@@ -1384,6 +1495,7 @@ impl Run {
                         detail,
                         crash,
                         ran_for: ran_for(),
+                        refused,
                     };
                 }
                 Event::Helper(_, at, Msg::Record(record)) => {
@@ -1441,6 +1553,7 @@ impl Run {
                                 verified = true;
                                 running_since.get_or_insert_with(Instant::now);
                                 last = None;
+                                before_last = None;
                                 deadline = Instant::now() + self.timings.heartbeat;
                                 self.relay(State::Running, None, 0, "");
                             }
@@ -1465,7 +1578,9 @@ impl Run {
                             }
                             State::Unavailable | State::Disabled => {
                                 let reason = s.reason.unwrap_or(ReasonCode::Transient);
-                                last = Some((reason, s.detail.clone()));
+                                before_last =
+                                    last.replace((reason, s.detail.clone())).map(|(_, d)| d);
+                                last_code = s.code;
                                 if verified {
                                     deadline = Instant::now() + self.timings.heartbeat;
                                 }

@@ -10369,7 +10369,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   beside readings that are not 0 (a Tctl of 0.000 °C needs sub-zero cooling). Judge a value from both sides: a
   limit above a ceiling no setting reaches (ten times the highest setting found, since "unlimited" settings read
   high) and a reading outside its physical range refuse the record whole (item 301, BC-2997), skipped as a record of
-  zeros is, so a false refusal costs readings and never a restart of the vendor code. When the judges lead to
+  zeros is, so a false refusal costs readings and, while it lasts, one restart of the vendor code per bound of the
+  skip (BC-2995), and a refusal that two restarts in a row meet holds the source not supported. When the judges lead to
   different treatments (a record skipped, a failed read that restarts the vendor code), the one that names the
   state comes first: a record whose every reading is 0 is unfilled whatever its limits, so the same unfilled state
   never gets two treatments. One judgement serves the reader and the store's repair (`perfy_model::rmsdk::judge`).
@@ -12320,6 +12321,21 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     1800 s"; failed reads and samples skipped on a held PCI mutex do not end the run. Searched: the other skips of
     the helpers (a sample on a held PCI or SMBus mutex, the contended PawnIO cycles): each ends when the other tool
     releases the bus, and a hold the helper cannot end is the other tool's, shown as `Contended`.
+  - 2026-11-17 (item 301, integration security review M1): the converse once more. Records refused for a value out
+    of range joined the same run, so a refusal that lasts (a CPU whose normal value leaves a range of the judgement)
+    ended the helper every 30 minutes and its restart initialised the SDK again, 48 times a day for as long as the
+    broker ran, each start a side-effect window, while texts stated that a false refusal never restarts the helper
+    (review L1). Fixed: the end of such a run names the field of its last record by its status code
+    (`rmsdk_helper::refusal_code`), and two runs in a row that end on the same field hold the source
+    `Unavailable{NotSupported}` with that record's field and value until a resume or the next broker start
+    (`supervisor::Run::hold_not_supported`); a field the collector does not store no longer refuses (BC-1054). Runs
+    that end on records of zeros are restarted as before, a state a new `Init` may clear. Searched: the other bounded
+    skips and give-up counters of the helpers (this class's search): the PawnIO helper's failed cycles detect the
+    chips again in the same process, the Intel MSR reads wait longer and longer; neither restarts vendor code. Tests:
+    `supervisor_tests` `two_runs_that_end_on_the_same_refused_field_hold_the_source_not_supported`,
+    `runs_that_end_on_records_of_zeros_are_restarted`,
+    `a_refused_end_is_the_end_of_a_run_out_of_range_with_a_fields_code`; `rmsdk_helper`
+    `the_end_of_a_run_names_the_field_of_its_last_record_by_its_code`.
 
 ### BC-2996 A child's end explained by a report it sent before the end
 

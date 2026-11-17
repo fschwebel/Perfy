@@ -226,14 +226,19 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
     reading 0", or the field with its value and unit, `EDC limit 9.8e8 A too high`, `SoC voltage 2.3 V`), and neither
     a failed read nor one that ends a run of failed reads; the next record with readings follows `Running` (review
     L1: counted, every 5 records of zeros ended the helper and each restart initialised the SDK again, while the SDK
-    fills its record again on its own; one run lasted 1 239 s on 2026-11-10 and ended without a restart). So a false
-    refusal on hardware nobody here owns costs readings, never a restart of the helper or an initialisation of the
-    SDK (TM-57). A run of skipped records, whatever their kinds, that lasts 30 minutes (`UNFILLED_LIMIT`: its last
-    record read that long after its first, no sample between them, in awake time: a step of the loop longer than
-    `STEP_MAX`, 10 s, spans a sleep of the PC and does not count, item 292 security review F1) ends the helper after the
-    status "every reading 0 for 1800 s" (its last record one of zeros) or "values out of range for 1800 s", and the
-    supervisor's restart initialises the SDK again, so a state that only a new `Init` clears, or one that lasts, costs
-    at most one `Init` per 30 minutes (follow-up review L-3).
+    fills its record again on its own; one run lasted 1 239 s on 2026-11-10 and ended without a restart). A run of
+    skipped records, whatever their kinds, that lasts 30 minutes (`UNFILLED_LIMIT`: its last record read that long after
+    its first, no sample between them, in awake time: a step of the loop longer than `STEP_MAX`, 10 s, spans a sleep of
+    the PC and does not count, item 292 security review F1) ends the helper after the status "every reading 0 for
+    1800 s" (its last record one of zeros) or "values out of range for 1800 s", and the supervisor's restart initialises
+    the SDK again, so a state that only a new `Init` clears, or one that lasts, costs at most one `Init` per 30 minutes
+    (follow-up review L-3). So a false refusal on hardware nobody here owns costs readings and, while it lasts, one
+    restart and `Init` per 30 minutes (TM-57; integration security review L1), until two runs in a row end on records
+    refused for the same field (the code of the run's end status names the field of its last record,
+    `rmsdk_helper::refusal_code`): the supervisor then holds the source `Unavailable{NotSupported}` with that record's
+    detail, the field and its value, and starts no helper until a system resume (whose start settles first) or the next
+    broker start (integration security review M1, AGENTS.md section 15). Runs that end on records of zeros are restarted
+    as before.
 - Judgement of a record (item 301, DEC-217, `perfy_model::rmsdk::judge`, BC-2997). Rule (2026-11-16): a record that
   holds any physically impossible value is not readings and is refused whole, since one impossible value shows that
   the SDK did not fill the record. The exceptions are the values a record of readings drops: a reading or clock

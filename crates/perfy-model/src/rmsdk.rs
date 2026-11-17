@@ -32,7 +32,9 @@
 //! (every value 0 beside a PPT limit of 0.2 W) among them, so that every record of zeros is skipped alike (item 292
 //! follow-up review I-2); a record with readings and a PPT limit of 0.2 W is [`Refusal::LowLimit`], a failed read
 //! (#152); the helper skips the records refused for a high limit or a value out of range as records of zeros, so a
-//! false refusal costs readings, never a restart of the helper (TM-57).
+//! false refusal costs readings and, while it lasts, one restart of the helper and `Init` of the SDK per 30 minutes
+//! (`UNFILLED_LIMIT`), until two runs in a row end on the same field and the broker holds the source `NotSupported`
+//! (TM-57; integration security review M1 and L1).
 
 #![deny(
     clippy::indexing_slicing,
