@@ -23,8 +23,9 @@
     clippy::unwrap_used
 )]
 
-use crate::bytes::{AlignedBuf, f64_at, i64_at, ptr_to_offset, u32_at, u64_at, utf16z_at, wide_z};
+use crate::bytes::{AlignedBuf, f64_at, i64_at, ptr_to_offset, u32_at, u64_at, wide_z};
 use crate::error::{Error, Result};
+use std::cell::RefCell;
 use std::mem::offset_of;
 use windows_sys::Win32::System::Performance::{
     PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
@@ -94,58 +95,331 @@ impl RawSample {
     }
 }
 
-/// The instance name at name pointer `ptr` of an array buffer whose first byte is at address `base`.
-fn name_at(b: &[u8], base: usize, ptr: u64) -> Option<String> {
-    if ptr == 0 {
-        return Some(String::new());
-    }
-    let off = ptr_to_offset(ptr, base, b.len(), 2)?;
-    utf16z_at(b, off, MAX_NAME_UNITS)
+/// The two raw values of one instance of a raw counter array (see [`RawSample`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawValue {
+    pub first: i64,
+    pub second: i64,
 }
 
-/// Parses `count` items of a `PdhGetRawCounterArrayW` buffer whose first byte is at address `base`. Name
-/// pointers must point inside the buffer.
-pub fn parse_raw_items(b: &[u8], base: usize, count: usize) -> Result<Vec<RawSample>> {
-    const BAD: Error = Error::Malformed {
-        api: "PdhGetRawCounterArrayW",
-        what: "item out of bounds",
-    };
-    let mut out = Vec::with_capacity(count.min(b.len() / RAW_ITEM_SIZE));
-    for i in 0..count {
-        let at = i.checked_mul(RAW_ITEM_SIZE).ok_or(BAD)?;
-        let field = |off: usize| at.checked_add(off).ok_or(BAD);
-        let name_ptr = u64_at(b, at).ok_or(BAD)?;
-        out.push(RawSample {
-            status: u32_at(b, field(RAW_STATUS_AT)?).ok_or(BAD)?,
-            first: i64_at(b, field(RAW_FIRST_AT)?).ok_or(BAD)?,
-            second: i64_at(b, field(RAW_SECOND_AT)?).ok_or(BAD)?,
-            instance: name_at(b, base, name_ptr).ok_or(BAD)?,
-        });
-    }
-    Ok(out)
+/// The items of one counter array, with every instance name in one string: a read into a kept `Array`
+/// allocates nothing once its capacity has grown to the array's size (P-F16). [`Samples`] holds formatted
+/// values, [`RawSamples`] raw ones.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Array<V> {
+    names: String,
+    items: Vec<Entry<V>>,
 }
 
-/// Parses `count` items of a `PdhGetFormattedCounterArrayW` buffer whose first byte is at address
-/// `base`. Name pointers must point inside the buffer.
-pub fn parse_items(b: &[u8], base: usize, count: usize) -> Result<Vec<Sample>> {
-    const BAD: Error = Error::Malformed {
-        api: "PdhGetFormattedCounterArrayW",
-        what: "item out of bounds",
-    };
-    let mut out = Vec::with_capacity(count.min(b.len() / ITEM_SIZE));
-    for i in 0..count {
-        let at = i.checked_mul(ITEM_SIZE).ok_or(BAD)?;
-        let name_ptr = u64_at(b, at).ok_or(BAD)?;
-        let status = u32_at(b, at.checked_add(8).ok_or(BAD)?).ok_or(BAD)?;
-        let value = f64_at(b, at.checked_add(16).ok_or(BAD)?).ok_or(BAD)?;
-        let instance = name_at(b, base, name_ptr).ok_or(BAD)?;
-        out.push(Sample {
-            instance,
+/// One item of an [`Array`]: its name is `names[start..end]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Entry<V> {
+    start: usize,
+    end: usize,
+    value: V,
+    status: u32,
+}
+
+/// The formatted values of one counter array (`PdhGetFormattedCounterArrayW`).
+pub type Samples = Array<f64>;
+/// The raw values of one counter array (`PdhGetRawCounterArrayW`).
+pub type RawSamples = Array<RawValue>;
+
+/// One item of an [`Array`], borrowed from it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Item<'a, V> {
+    /// Instance name (empty for counters without instances).
+    pub instance: &'a str,
+    pub value: V,
+    /// `CStatus` of this item.
+    pub status: u32,
+}
+
+impl<V> Item<'_, V> {
+    pub fn is_valid(&self) -> bool {
+        self.status == PDH_CSTATUS_VALID_DATA || self.status == PDH_CSTATUS_NEW_DATA
+    }
+}
+
+impl<V: Copy> Default for Array<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V: Copy> Array<V> {
+    pub const fn new() -> Self {
+        Self {
+            names: String::new(),
+            items: Vec::new(),
+        }
+    }
+
+    /// An empty array with room for `items` items and `name_bytes` bytes of names.
+    pub fn with_capacity(items: usize, name_bytes: usize) -> Self {
+        Self {
+            names: String::with_capacity(name_bytes),
+            items: Vec::with_capacity(items),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Number of items and bytes of names (for [`Array::with_capacity`]).
+    pub fn sizes(&self) -> (usize, usize) {
+        (self.items.len(), self.names.len())
+    }
+
+    /// Removes every item and keeps the capacity.
+    pub fn clear(&mut self) {
+        self.names.clear();
+        self.items.clear();
+    }
+
+    /// Appends one item.
+    pub fn push(&mut self, instance: &str, value: V, status: u32) {
+        let start = self.names.len();
+        self.names.push_str(instance);
+        self.push_entry(start, value, status);
+    }
+
+    fn push_entry(&mut self, start: usize, value: V, status: u32) {
+        let end = self.names.len();
+        self.items.push(Entry {
+            start,
+            end,
             value,
             status,
         });
     }
-    Ok(out)
+
+    fn item(&self, e: &Entry<V>) -> Item<'_, V> {
+        Item {
+            instance: self.names.get(e.start..e.end).unwrap_or_default(),
+            value: e.value,
+            status: e.status,
+        }
+    }
+
+    pub fn get(&self, i: usize) -> Option<Item<'_, V>> {
+        self.items.get(i).map(|e| self.item(e))
+    }
+
+    pub fn first(&self) -> Option<Item<'_, V>> {
+        self.get(0)
+    }
+
+    pub fn iter(&self) -> Iter<'_, V> {
+        Iter {
+            array: self,
+            entries: self.items.iter(),
+        }
+    }
+}
+
+/// Iterator over the items of an [`Array`].
+#[derive(Clone, Debug)]
+pub struct Iter<'a, V> {
+    array: &'a Array<V>,
+    entries: std::slice::Iter<'a, Entry<V>>,
+}
+
+impl<'a, V: Copy> Iterator for Iter<'a, V> {
+    type Item = Item<'a, V>;
+
+    fn next(&mut self) -> Option<Item<'a, V>> {
+        self.entries.next().map(|e| self.array.item(e))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.entries.size_hint()
+    }
+}
+
+impl<V: Copy> ExactSizeIterator for Iter<'_, V> {}
+
+impl<'a, V: Copy> IntoIterator for &'a Array<V> {
+    type Item = Item<'a, V>;
+    type IntoIter = Iter<'a, V>;
+
+    fn into_iter(self) -> Iter<'a, V> {
+        self.iter()
+    }
+}
+
+impl Samples {
+    /// The items as owned [`Sample`]s (one string per instance).
+    pub fn to_vec(&self) -> Vec<Sample> {
+        self.iter()
+            .map(|i| Sample {
+                instance: i.instance.to_owned(),
+                value: i.value,
+                status: i.status,
+            })
+            .collect()
+    }
+}
+
+impl FromIterator<Sample> for Samples {
+    fn from_iter<T: IntoIterator<Item = Sample>>(iter: T) -> Self {
+        let mut a = Self::new();
+        for s in iter {
+            a.push(&s.instance, s.value, s.status);
+        }
+        a
+    }
+}
+
+impl From<Vec<Sample>> for Samples {
+    fn from(v: Vec<Sample>) -> Self {
+        v.into_iter().collect()
+    }
+}
+
+impl RawSamples {
+    /// The items as owned [`RawSample`]s (one string per instance).
+    pub fn to_vec(&self) -> Vec<RawSample> {
+        self.iter()
+            .map(|i| RawSample {
+                instance: i.instance.to_owned(),
+                first: i.value.first,
+                second: i.value.second,
+                status: i.status,
+            })
+            .collect()
+    }
+}
+
+impl FromIterator<RawSample> for RawSamples {
+    fn from_iter<T: IntoIterator<Item = RawSample>>(iter: T) -> Self {
+        let mut a = Self::new();
+        for s in iter {
+            let value = RawValue {
+                first: s.first,
+                second: s.second,
+            };
+            a.push(&s.instance, value, s.status);
+        }
+        a
+    }
+}
+
+impl From<Vec<RawSample>> for RawSamples {
+    fn from(v: Vec<RawSample>) -> Self {
+        v.into_iter().collect()
+    }
+}
+
+/// The UTF-16LE code units (as byte pairs, unaligned) of the instance name at name pointer `ptr` of an
+/// array buffer whose first byte is at address `base`: at most [`MAX_NAME_UNITS`], up to the first NUL or
+/// the end of the buffer. `None` when the pointer is not inside the buffer; empty for a null pointer.
+fn name_units(b: &[u8], base: usize, ptr: u64) -> Option<&[[u8; 2]]> {
+    if ptr == 0 {
+        return Some(&[]);
+    }
+    let off = ptr_to_offset(ptr, base, b.len(), 2)?;
+    let units = b.get(off..)?.as_chunks::<2>().0;
+    let units = units
+        .get(..units.len().min(MAX_NAME_UNITS))
+        .unwrap_or(units);
+    let end = units
+        .iter()
+        .position(|u| *u == [0, 0])
+        .unwrap_or(units.len());
+    units.get(..end)
+}
+
+/// Parses `count` items of `item_size` bytes from an array buffer whose first byte is at address `base` into
+/// `out` (cleared first), with `read(item)` giving an item's status and value. Every item must lie inside `b`
+/// and every name pointer must point inside it; names are decoded as `String::from_utf16_lossy` does
+/// (unpaired surrogates become U+FFFD). On error `out` is left empty: a read gives every item or none.
+fn parse_into<V: Copy>(
+    b: &[u8],
+    base: usize,
+    count: usize,
+    item_size: usize,
+    api: &'static str,
+    read: impl Fn(&[u8]) -> Option<(u32, V)>,
+    out: &mut Array<V>,
+) -> Result<()> {
+    out.clear();
+    let parsed = parse_items_into(b, base, count, item_size, read, out);
+    if parsed.is_none() {
+        out.clear();
+        return Err(Error::Malformed {
+            api,
+            what: "item out of bounds",
+        });
+    }
+    Ok(())
+}
+
+fn parse_items_into<V: Copy>(
+    b: &[u8],
+    base: usize,
+    count: usize,
+    item_size: usize,
+    read: impl Fn(&[u8]) -> Option<(u32, V)>,
+    out: &mut Array<V>,
+) -> Option<()> {
+    let table = b.get(..count.checked_mul(item_size)?)?;
+    // Names of a genuine array lie inside the buffer, apart from each other: their UTF-8 form takes at most
+    // 1.5 bytes per buffer byte. Overlapping names of a hostile buffer stop here instead of growing `out`.
+    let max_name_bytes = b.len().saturating_mul(2);
+    out.items.reserve(count);
+    for item in table.chunks_exact(item_size) {
+        let name = name_units(b, base, u64_at(item, 0)?)?;
+        let (status, value) = read(item)?;
+        let start = out.names.len();
+        let units = name.iter().map(|u| u16::from_le_bytes(*u));
+        out.names
+            .extend(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+        if out.names.len() > max_name_bytes {
+            return None;
+        }
+        out.push_entry(start, value, status);
+    }
+    Some(())
+}
+
+/// Parses `count` items of a `PdhGetFormattedCounterArrayW` buffer whose first byte is at address `base`
+/// into `out` (see [`parse_into`]).
+pub fn parse_formatted(b: &[u8], base: usize, count: usize, out: &mut Samples) -> Result<()> {
+    parse_into(
+        b,
+        base,
+        count,
+        ITEM_SIZE,
+        "PdhGetFormattedCounterArrayW",
+        |item| Some((u32_at(item, 8)?, f64_at(item, 16)?)),
+        out,
+    )
+}
+
+/// Parses `count` items of a `PdhGetRawCounterArrayW` buffer whose first byte is at address `base` into
+/// `out` (see [`parse_into`]).
+pub fn parse_raw(b: &[u8], base: usize, count: usize, out: &mut RawSamples) -> Result<()> {
+    parse_into(
+        b,
+        base,
+        count,
+        RAW_ITEM_SIZE,
+        "PdhGetRawCounterArrayW",
+        |item| {
+            let value = RawValue {
+                first: i64_at(item, RAW_FIRST_AT)?,
+                second: i64_at(item, RAW_SECOND_AT)?,
+            };
+            Some((u32_at(item, RAW_STATUS_AT)?, value))
+        },
+        out,
+    )
 }
 
 /// The v2 countersets that a [`Query::open_without_provider_dlls`] query accepts: registered under
@@ -198,6 +472,8 @@ pub struct Query {
     counters: Vec<PDH_HCOUNTER>,
     /// Only [`PROVIDER_FREE_OBJECTS`] are accepted.
     provider_free: bool,
+    /// The array buffer kept across reads of every counter of this query (see [`fetch_into`]).
+    scratch: RefCell<AlignedBuf>,
 }
 
 impl Query {
@@ -225,6 +501,7 @@ impl Query {
             handle,
             counters: Vec::new(),
             provider_free,
+            scratch: RefCell::new(AlignedBuf::zeroed(0)),
         })
     }
 
@@ -269,74 +546,119 @@ impl Query {
             })
     }
 
-    /// Every instance of `counter` from the last collection, as doubles without the 100 % cap.
+    /// Every instance of `counter` from the last collection, as doubles without the 100 % cap, one string per
+    /// instance. A reader called every tick uses [`Query::read_array_into`] instead.
     pub fn read_array(&self, counter: CounterId) -> Result<Vec<Sample>> {
-        const API: &str = "PdhGetFormattedCounterArrayW";
-        let handle = self.handle(counter, API)?;
-        let format = PDH_FMT_DOUBLE | PDH_FMT_NOCAP100;
-        let fetched = fetch_array(API, |size, count, buf| {
-            // SAFETY: `size` and `count` are valid out pointers; `buf` is null with a zero size (size query)
-            // or writable for `*size` bytes, 8-byte aligned (as the item structure needs) and alive for the
-            // call (guaranteed by `fetch_array`).
-            unsafe { PdhGetFormattedCounterArrayW(handle, format, size, count, buf.cast()) }
-        })?;
-        match fetched {
-            Some((buf, count)) => parse_items(buf.bytes(), buf.base(), count),
-            None => Ok(Vec::new()),
-        }
+        let mut out = Samples::new();
+        self.read_array_into(counter, &mut out)?;
+        Ok(out.to_vec())
     }
 
-    /// Every instance of `counter` from the last collection, as raw values (status, first and second value).
-    pub fn read_raw_array(&self, counter: CounterId) -> Result<Vec<RawSample>> {
-        const API: &str = "PdhGetRawCounterArrayW";
+    /// Every instance of `counter` from the last collection, as doubles without the 100 % cap, into `out`
+    /// (cleared first; left empty on error). One PDH call when the query's kept buffer is large enough; no
+    /// allocation when `out` is too.
+    pub fn read_array_into(&self, counter: CounterId, out: &mut Samples) -> Result<()> {
+        const API: &str = "PdhGetFormattedCounterArrayW";
+        out.clear();
         let handle = self.handle(counter, API)?;
-        let fetched = fetch_array(API, |size, count, buf| {
-            // SAFETY: as in `read_array`: valid out pointers, and a null buffer with a zero size or an 8-byte
-            // aligned buffer writable for `*size` bytes that outlives the call.
-            unsafe { PdhGetRawCounterArrayW(handle, size, count, buf.cast()) }
+        let format = PDH_FMT_DOUBLE | PDH_FMT_NOCAP100;
+        let mut buf = self.scratch(API)?;
+        let count = fetch_into(API, &mut buf, |size, count, ptr| {
+            // SAFETY: `size` and `count` are valid out pointers; `ptr` is null with `*size == 0` (size query)
+            // or points to the kept buffer, writable for `*size` bytes (its capacity), 8-byte aligned (as the
+            // item structure needs) and borrowed mutably for the whole call (guaranteed by `fetch_into`).
+            unsafe { PdhGetFormattedCounterArrayW(handle, format, size, count, ptr.cast()) }
         })?;
-        match fetched {
-            Some((buf, count)) => parse_raw_items(buf.bytes(), buf.base(), count),
-            None => Ok(Vec::new()),
-        }
+        parse_formatted(buf.bytes(), buf.base(), count, out)
+    }
+
+    /// Every instance of `counter` from the last collection, as raw values (status, first and second value),
+    /// one string per instance. A reader called every tick uses [`Query::read_raw_array_into`] instead.
+    pub fn read_raw_array(&self, counter: CounterId) -> Result<Vec<RawSample>> {
+        let mut out = RawSamples::new();
+        self.read_raw_array_into(counter, &mut out)?;
+        Ok(out.to_vec())
+    }
+
+    /// Every instance of `counter` from the last collection, as raw values, into `out` (as
+    /// [`Query::read_array_into`]).
+    pub fn read_raw_array_into(&self, counter: CounterId, out: &mut RawSamples) -> Result<()> {
+        const API: &str = "PdhGetRawCounterArrayW";
+        out.clear();
+        let handle = self.handle(counter, API)?;
+        let mut buf = self.scratch(API)?;
+        let count = fetch_into(API, &mut buf, |size, count, ptr| {
+            // SAFETY: as in `read_array_into`: valid out pointers, and a null pointer with a zero size or the
+            // kept 8-byte aligned buffer, writable for `*size` bytes and borrowed mutably for the call.
+            unsafe { PdhGetRawCounterArrayW(handle, size, count, ptr.cast()) }
+        })?;
+        parse_raw(buf.bytes(), buf.base(), count, out)
+    }
+
+    /// The kept array buffer. A `Query` is `!Sync` and no read calls another, so it is never borrowed twice;
+    /// an error, not a panic, if it were.
+    fn scratch(&self, api: &'static str) -> Result<std::cell::RefMut<'_, AlignedBuf>> {
+        self.scratch.try_borrow_mut().map_err(|_| Error::Malformed {
+            api,
+            what: "the array buffer is in use",
+        })
     }
 }
 
-/// Runs the two-call PDH array protocol: `call(size, count, buffer)` first with a null buffer and a zero
-/// size to learn the size, then with an 8-byte aligned buffer of that size (bounded by [`MAX_ARRAY_BYTES`],
-/// at most three attempts while the size grows). `None` when there are no items.
-fn fetch_array(
+/// Smallest buffer allocated when PDH asks for more without a usable size.
+const MIN_ARRAY_BYTES: usize = 4 << 10;
+
+/// Runs the PDH array protocol on a kept buffer: `call(size, count, ptr)` with the buffer's capacity (a null
+/// pointer and a zero size while it has none). On `PDH_MORE_DATA` the buffer is replaced by one of the size
+/// PDH reports plus an eighth (instances come and go), or twice the capacity when the report is not larger,
+/// and the call is made again: at most four calls. A reported size above [`MAX_ARRAY_BYTES`] is an error
+/// before anything is allocated. The buffer is zeroed only when it is allocated, never shrinks, and keeps
+/// what earlier reads wrote past the current one (initialised bytes; the parser reads only inside the length
+/// PDH reports). Returns the item count, 0 when there are no items; the buffer's length is the number of
+/// bytes PDH reports written (clamped to the capacity), 0 on error.
+fn fetch_into(
     api: &'static str,
+    buf: &mut AlignedBuf,
     mut call: impl FnMut(&mut u32, &mut u32, *mut u8) -> u32,
-) -> Result<Option<(AlignedBuf, usize)>> {
-    let mut size = 0u32;
-    let mut count = 0u32;
-    let first = call(&mut size, &mut count, std::ptr::null_mut());
-    if first != PDH_MORE_DATA {
-        if first == 0 {
-            return Ok(None);
+) -> Result<usize> {
+    buf.set_len(0);
+    for _ in 0..4 {
+        let capacity = buf.capacity_u32();
+        let mut size = capacity;
+        let mut count = 0u32;
+        let ptr = if capacity == 0 {
+            std::ptr::null_mut()
+        } else {
+            buf.as_mut_ptr().cast()
+        };
+        let status = call(&mut size, &mut count, ptr);
+        if status == 0 {
+            if capacity == 0 {
+                return Ok(0);
+            }
+            buf.set_len(size as usize);
+            return Ok(count as usize);
         }
-        return Err(Error::pdh(api, first));
-    }
-    for _ in 0..3 {
-        if size as usize > MAX_ARRAY_BYTES {
-            return Err(Error::TooLarge {
-                api,
-                needed: size as usize,
-            });
-        }
-        let mut buf = AlignedBuf::zeroed(size as usize);
-        let mut cap = buf.capacity_u32();
-        let status = call(&mut cap, &mut count, buf.as_mut_ptr().cast());
-        if status == PDH_MORE_DATA {
-            size = cap.max(size.saturating_mul(2));
-            continue;
-        }
-        if status != 0 {
+        if status != PDH_MORE_DATA {
             return Err(Error::pdh(api, status));
         }
-        buf.set_len(buf.capacity());
-        return Ok(Some((buf, count as usize)));
+        let reported = size as usize;
+        if reported > MAX_ARRAY_BYTES {
+            return Err(Error::TooLarge {
+                api,
+                needed: reported,
+            });
+        }
+        let next = if reported > buf.capacity() {
+            reported.saturating_add(reported / 8)
+        } else {
+            buf.capacity().saturating_mul(2)
+        }
+        .clamp(MIN_ARRAY_BYTES, MAX_ARRAY_BYTES);
+        if next <= buf.capacity() {
+            return Err(Error::TooLarge { api, needed: next });
+        }
+        *buf = AlignedBuf::zeroed(next);
     }
     Err(Error::Malformed {
         api,
@@ -365,7 +687,79 @@ unsafe impl Send for Query {}
 )]
 mod tests {
     use super::*;
+    use crate::bytes::utf16z_at;
     use perfy_testkit::prop::check;
+
+    fn fmt_vec(b: &[u8], base: usize, count: usize) -> Result<Vec<Sample>> {
+        let mut out = Samples::new();
+        parse_formatted(b, base, count, &mut out)?;
+        Ok(out.to_vec())
+    }
+
+    fn raw_vec(b: &[u8], base: usize, count: usize) -> Result<Vec<RawSample>> {
+        let mut out = RawSamples::new();
+        parse_raw(b, base, count, &mut out)?;
+        Ok(out.to_vec())
+    }
+
+    /// The parser before P-F16 (one string per instance, `utf16z_at`), the reference for the one above.
+    fn legacy_items(b: &[u8], base: usize, count: usize) -> Option<Vec<Sample>> {
+        (0..count)
+            .map(|i| {
+                let at = i.checked_mul(ITEM_SIZE)?;
+                let ptr = u64_at(b, at)?;
+                let status = u32_at(b, at.checked_add(8)?)?;
+                let value = f64_at(b, at.checked_add(16)?)?;
+                let instance = if ptr == 0 {
+                    String::new()
+                } else {
+                    utf16z_at(b, ptr_to_offset(ptr, base, b.len(), 2)?, MAX_NAME_UNITS)?
+                };
+                Some(Sample {
+                    instance,
+                    value,
+                    status,
+                })
+            })
+            .collect()
+    }
+
+    /// The read before P-F16: a size query, a zeroed buffer of that size, the read, and [`legacy_items`] on
+    /// the whole buffer.
+    fn legacy_read(q: &Query, c: CounterId) -> Option<Vec<Sample>> {
+        let handle = q.counters[c.0];
+        let format = PDH_FMT_DOUBLE | PDH_FMT_NOCAP100;
+        let (mut size, mut count) = (0u32, 0u32);
+        // SAFETY: valid out pointers and a null buffer with a zero size (size query).
+        let first = unsafe {
+            PdhGetFormattedCounterArrayW(
+                handle,
+                format,
+                &mut size,
+                &mut count,
+                std::ptr::null_mut(),
+            )
+        };
+        if first == 0 {
+            return Some(Vec::new());
+        }
+        assert_eq!(first, PDH_MORE_DATA);
+        let mut buf = AlignedBuf::zeroed(size as usize);
+        let mut cap = buf.capacity_u32();
+        // SAFETY: valid out pointers; the buffer is writable for `cap` bytes, 8-byte aligned and outlives the call.
+        let status = unsafe {
+            PdhGetFormattedCounterArrayW(
+                handle,
+                format,
+                &mut cap,
+                &mut count,
+                buf.as_mut_ptr().cast(),
+            )
+        };
+        assert_eq!(status, 0);
+        buf.set_len(buf.capacity());
+        legacy_items(buf.bytes(), buf.base(), count as usize)
+    }
 
     fn items(entries: &[(&str, u32, f64)], base: usize) -> Vec<u8> {
         let names_at = entries.len() * ITEM_SIZE;
@@ -420,7 +814,7 @@ mod tests {
             ],
             base,
         );
-        let s = parse_raw_items(&b, base, 2).unwrap();
+        let s = raw_vec(&b, base, 2).unwrap();
         assert_eq!(
             s[0],
             RawSample {
@@ -431,12 +825,9 @@ mod tests {
             }
         );
         assert!(!s[1].is_valid());
+        assert!(raw_vec(&b, base, 3).is_err(), "count beyond the buffer");
         assert!(
-            parse_raw_items(&b, base, 3).is_err(),
-            "count beyond the buffer"
-        );
-        assert!(
-            parse_raw_items(&b, base + 0x1000, 1).is_err(),
+            raw_vec(&b, base + 0x1000, 1).is_err(),
             "name outside the buffer"
         );
     }
@@ -447,7 +838,7 @@ mod tests {
             let n = rng.below(400) as usize;
             let b = rng.bytes(n);
             let count = rng.below(12) as usize;
-            let _ = parse_raw_items(&b, 0x1_0000, count);
+            let _ = raw_vec(&b, 0x1_0000, count);
             Ok(())
         });
     }
@@ -489,7 +880,7 @@ mod tests {
             ],
             base,
         );
-        let s = parse_items(&b, base, 3).unwrap();
+        let s = fmt_vec(&b, base, 3).unwrap();
         assert_eq!(s[0].instance, "0,0");
         assert_eq!(s[0].value, 12.5);
         assert!(!s[1].is_valid());
@@ -500,9 +891,9 @@ mod tests {
     #[test]
     fn a_count_beyond_the_buffer_is_rejected() {
         let b = items(&[("a", 0, 1.0)], 0x100);
-        assert!(parse_items(&b, 0x100, 2).is_err());
+        assert!(fmt_vec(&b, 0x100, 2).is_err());
         assert!(
-            parse_items(&b, 0x9999, 1).is_err(),
+            fmt_vec(&b, 0x9999, 1).is_err(),
             "name pointer outside the buffer"
         );
     }
@@ -512,7 +903,7 @@ mod tests {
         check("pdh-items-arbitrary", 3000, |rng, _| {
             let n = rng.below(512) as usize;
             let b = rng.bytes(n);
-            let _ = parse_items(&b, 0x1000, rng.below(40) as usize);
+            let _ = fmt_vec(&b, 0x1000, rng.below(40) as usize);
             Ok(())
         });
     }
@@ -523,9 +914,254 @@ mod tests {
             let mut b = items(&[("0,1", 0, 3.0), ("x", 0, 4.0)], 0x1000);
             let at = rng.below(b.len() as u64) as usize;
             b[at] = rng.below(256) as u8;
-            let _ = parse_items(&b, 0x1000, 2);
+            let _ = fmt_vec(&b, 0x1000, 2);
             Ok(())
         });
+    }
+
+    fn wide(s: &str) -> Vec<u8> {
+        s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    /// Item 259 (P-F16): malformed buffers give an error and an empty array, never a panic or a partial read;
+    /// odd names decode as before.
+    #[test]
+    fn malformed_buffers_give_an_error_and_an_empty_array() {
+        let base = 0x4000;
+        let good = items(&[("a", 0, 1.0), ("bc", 0, 2.0)], base);
+        let mut name_outside = good.clone();
+        name_outside[ITEM_SIZE..ITEM_SIZE + 8].copy_from_slice(&(base as u64 + 4096).to_le_bytes());
+        let mut name_below = good.clone();
+        name_below[..8].copy_from_slice(&(base as u64 - 2).to_le_bytes());
+        let mut name_on_last_byte = good.clone();
+        let last = (base + good.len() - 1) as u64;
+        name_on_last_byte[..8].copy_from_slice(&last.to_le_bytes());
+        let cases: [(&str, &[u8], usize); 7] = [
+            ("truncated item table", &good[..ITEM_SIZE + 10], 2),
+            ("count beyond the buffer", &good, 3),
+            ("count overflowing the table size", &good, usize::MAX),
+            ("name pointer after the buffer", &name_outside, 2),
+            ("name pointer before the buffer", &name_below, 2),
+            ("name pointer on the last byte", &name_on_last_byte, 2),
+            ("empty buffer with items", &[], 1),
+        ];
+        let mut out: Samples = vec![Sample {
+            instance: "stale".into(),
+            value: 9.0,
+            status: 0,
+        }]
+        .into();
+        for (what, b, count) in cases {
+            assert!(parse_formatted(b, base, count, &mut out).is_err(), "{what}");
+            assert!(out.is_empty(), "{what}: a failed read leaves no item");
+            assert!(
+                legacy_items(b, base, count).is_none(),
+                "{what}: failed before too"
+            );
+        }
+        parse_formatted(&good, base, 2, &mut out).unwrap();
+        assert_eq!(out.to_vec(), legacy_items(&good, base, 2).unwrap());
+        parse_formatted(&[], base, 0, &mut out).unwrap();
+        assert!(out.is_empty(), "no item");
+    }
+
+    #[test]
+    fn unterminated_invalid_and_long_names_decode_as_before() {
+        let base = 0x8000;
+        let mut b = items(&[("x", 0, 1.0), ("y", 0, 2.0), ("z", 0, 3.0)], base);
+        let names_at = b.len();
+        // Item 0: a lone surrogate between two letters; item 1: a name longer than MAX_NAME_UNITS; item 2: a name
+        // without a terminator, up to the end of the buffer (one odd byte after it).
+        let mut lone = wide("a");
+        lone.extend(0xD800u16.to_le_bytes());
+        lone.extend(wide("b\0"));
+        let long_at = names_at + lone.len();
+        let long = wide(&"L".repeat(MAX_NAME_UNITS + 10));
+        let open_at = long_at + long.len();
+        for (i, at) in [names_at, long_at, open_at].into_iter().enumerate() {
+            b[i * ITEM_SIZE..i * ITEM_SIZE + 8]
+                .copy_from_slice(&((base + at) as u64).to_le_bytes());
+        }
+        b.extend(lone);
+        b.extend(long);
+        b.extend(wide("open"));
+        b.push(0x41);
+        let s = fmt_vec(&b, base, 3).unwrap();
+        assert_eq!(s, legacy_items(&b, base, 3).unwrap());
+        assert_eq!(s[0].instance, "a\u{FFFD}b");
+        assert_eq!(s[1].instance.len(), MAX_NAME_UNITS);
+        assert_eq!(s[2].instance, "open");
+    }
+
+    /// Names that overlap (every item pointing at the same long name) stop at twice the buffer's size instead of
+    /// growing the array without bound.
+    #[test]
+    fn overlapping_names_are_bounded() {
+        let base = 0x1000;
+        let n = 600;
+        let table = n * ITEM_SIZE;
+        let mut b = vec![0u8; table];
+        for i in 0..n {
+            b[i * ITEM_SIZE..i * ITEM_SIZE + 8]
+                .copy_from_slice(&((base + table) as u64).to_le_bytes());
+        }
+        b.extend(wide(&"\u{20AC}".repeat(MAX_NAME_UNITS)));
+        let mut out = Samples::new();
+        assert!(parse_formatted(&b, base, n, &mut out).is_err());
+        assert!(out.is_empty());
+        assert!(
+            parse_formatted(&b, base, 10, &mut out).is_ok(),
+            "a few shared names are accepted"
+        );
+    }
+
+    /// The parser gives what the parser before P-F16 gave on arbitrary and on mutated buffers, except the bound
+    /// on overlapping names.
+    #[test]
+    fn parser_matches_the_one_before_on_arbitrary_buffers() {
+        let base = 0x2000;
+        check("pdh-items-legacy", 5_000, |rng, _| {
+            let mut b = if rng.below(2) == 0 {
+                items(&[("0,1", 0, 3.0), ("", 1, 4.0), ("GPU#1", 2, 5.0)], base)
+            } else {
+                let n = rng.below(512) as usize;
+                rng.bytes(n)
+            };
+            for _ in 0..rng.below(4) {
+                if !b.is_empty() {
+                    let at = rng.below(b.len() as u64) as usize;
+                    b[at] = rng.below(256) as u8;
+                }
+            }
+            let count = rng.below(6) as usize;
+            let bits = |v: Vec<Sample>| -> Vec<(String, u64, u32)> {
+                v.into_iter()
+                    .map(|s| (s.instance, s.value.to_bits(), s.status))
+                    .collect()
+            };
+            let new = fmt_vec(&b, base, count).ok().map(bits);
+            let old = legacy_items(&b, base, count).map(bits);
+            match (&new, &old) {
+                (None, Some(o)) => {
+                    let bytes: usize = o.iter().map(|s| s.0.len()).sum();
+                    if bytes <= 2 * b.len() {
+                        return Err(format!("rejected a buffer the old parser read: {o:?}"));
+                    }
+                }
+                _ if new != old => return Err(format!("{new:?} != {old:?}")),
+                _ => {}
+            }
+            Ok(())
+        });
+    }
+
+    /// The fetch protocol on scripted PDH answers: (status, reported size) per call.
+    fn fetch(script: &[(u32, u32)], buf: &mut AlignedBuf) -> (Result<usize>, Vec<u32>) {
+        let mut calls = Vec::new();
+        let mut answers = script.iter();
+        let r = fetch_into("test", buf, |size, count, ptr| {
+            calls.push(*size);
+            assert_eq!(
+                ptr.is_null(),
+                *size == 0,
+                "a null pointer exactly with a zero size"
+            );
+            let &(status, reported) = answers.next().expect("more calls than scripted");
+            *size = reported;
+            *count = 1;
+            status
+        });
+        (r, calls)
+    }
+
+    #[test]
+    fn a_kept_buffer_large_enough_takes_one_call() {
+        let mut buf = AlignedBuf::zeroed(4096);
+        let (r, calls) = fetch(&[(0, 100)], &mut buf);
+        assert_eq!(r.unwrap(), 1);
+        assert_eq!(calls, [4096]);
+        assert_eq!(buf.bytes().len(), 100, "the length PDH reports written");
+    }
+
+    #[test]
+    fn a_kept_buffer_too_small_grows_and_keeps_its_size() {
+        let mut buf = AlignedBuf::zeroed(0);
+        let (r, calls) = fetch(&[(PDH_MORE_DATA, 8000), (0, 8000)], &mut buf);
+        assert_eq!(r.unwrap(), 1);
+        assert_eq!(calls, [0, 9000]);
+        assert_eq!(buf.capacity(), 9000);
+        let (_, calls) = fetch(&[(PDH_MORE_DATA, 9100), (0, 9100)], &mut buf);
+        assert_eq!(
+            calls,
+            [9000, 10_240],
+            "grows by the reported size and an eighth"
+        );
+        let (_, calls) = fetch(&[(PDH_MORE_DATA, 50), (0, 50)], &mut buf);
+        assert_eq!(
+            calls,
+            [10_240, 20_480],
+            "doubles when the report is not larger"
+        );
+        let (_, calls) = fetch(&[(0, 50)], &mut buf);
+        assert_eq!(calls, [20_480], "never shrinks");
+    }
+
+    #[test]
+    fn an_absurd_size_is_an_error_before_any_allocation() {
+        for reported in [MAX_ARRAY_BYTES as u32 + 1, u32::MAX] {
+            let mut buf = AlignedBuf::zeroed(64);
+            let (r, calls) = fetch(&[(PDH_MORE_DATA, reported)], &mut buf);
+            assert!(matches!(r, Err(Error::TooLarge { .. })), "{r:?}");
+            assert_eq!((calls.len(), buf.capacity()), (1, 64));
+        }
+        let mut buf = AlignedBuf::zeroed(MAX_ARRAY_BYTES);
+        let (r, _) = fetch(&[(PDH_MORE_DATA, 10)], &mut buf);
+        assert!(
+            matches!(r, Err(Error::TooLarge { .. })),
+            "no room left to double"
+        );
+    }
+
+    #[test]
+    fn errors_and_endless_growth_end_the_read() {
+        let mut buf = AlignedBuf::zeroed(64);
+        let (r, calls) = fetch(&[(PDH_CSTATUS_INVALID_DATA, 0)], &mut buf);
+        assert_eq!(r.unwrap_err().class(), "pdh");
+        assert_eq!((calls.len(), buf.bytes().len()), (1, 0));
+        let script = [(PDH_MORE_DATA, 0); 4];
+        let (r, calls) = fetch(&script, &mut buf);
+        assert!(matches!(r, Err(Error::Malformed { .. })), "{r:?}");
+        assert_eq!(calls.len(), 4);
+        let (r, _) = fetch(&[(0, 0)], &mut AlignedBuf::zeroed(0));
+        assert_eq!(r.unwrap(), 0, "no item without a buffer");
+    }
+
+    #[test]
+    fn arrays_convert_to_and_from_owned_samples() {
+        let owned = vec![
+            Sample {
+                instance: "pid_4_luid_0x1".into(),
+                value: 2.5,
+                status: 0,
+            },
+            Sample {
+                instance: String::new(),
+                value: -1.0,
+                status: PDH_CSTATUS_INVALID_DATA,
+            },
+        ];
+        let a = Samples::from(owned.clone());
+        assert_eq!(a.to_vec(), owned);
+        assert_eq!((a.len(), a.sizes()), (2, (2, 14)));
+        assert!(a.first().unwrap().is_valid() && !a.get(1).unwrap().is_valid());
+        assert_eq!(a.iter().len(), 2);
+        let raw = vec![RawSample {
+            instance: "0,0".into(),
+            first: 7,
+            second: 9,
+            status: 0,
+        }];
+        assert_eq!(RawSamples::from(raw.clone()).to_vec(), raw);
     }
 
     #[test]
@@ -621,6 +1257,11 @@ mod tests {
         let s = q.read_array(c).unwrap();
         assert_eq!(s.len(), 1);
         assert!(s[0].is_valid() && s[0].value > 0.0);
+        let mut kept = Samples::new();
+        q.read_array_into(c, &mut kept).unwrap();
+        let item = kept.first().unwrap();
+        assert_eq!((kept.len(), item.instance), (1, ""));
+        assert!(item.is_valid() && item.value > 0.0);
     }
 
     #[test]
@@ -639,6 +1280,120 @@ mod tests {
                 .filter(|x| x.is_valid())
                 .all(|x| (0.0..=100.5).contains(&x.value))
         );
+    }
+
+    /// Median and 90th percentile of `reps` timings of `f`, in microseconds.
+    fn time_us(reps: usize, mut f: impl FnMut()) -> (f64, f64) {
+        let mut t: Vec<f64> = (0..reps)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                f();
+                start.elapsed().as_secs_f64() * 1e6
+            })
+            .collect();
+        t.sort_by(f64::total_cmp);
+        (t[reps / 2], t[reps * 9 / 10])
+    }
+
+    /// Item 259 (P-F16): the cost of one array read before (size query, zeroed buffer, one string per instance)
+    /// and with the kept buffer and array, on the wildcard counters the fast lane reads. Prints medians and 90th
+    /// percentiles; slow tier. Run with `--cargo-profile release`.
+    #[test]
+    fn slow_bench_array_reads() {
+        for path in [
+            "\\GPU Engine(*)\\Utilization Percentage",
+            "\\GPU Process Memory(*)\\Local Usage",
+            "\\Processor Information(*)\\% Processor Time",
+        ] {
+            let mut q = Query::open().unwrap();
+            let c = q.add_english(path).unwrap();
+            q.collect().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            q.collect().unwrap();
+            let mut kept = Samples::new();
+            q.read_array_into(c, &mut kept).unwrap();
+            let n = kept.len();
+            let (before, before90) = time_us(400, || {
+                std::hint::black_box(legacy_read(&q, c).unwrap());
+            });
+            let (owned, owned90) = time_us(400, || {
+                std::hint::black_box(q.read_array(c).unwrap());
+            });
+            let (into, into90) = time_us(400, || {
+                q.read_array_into(c, &mut kept).unwrap();
+                std::hint::black_box(&kept);
+            });
+            println!(
+                "{path}: {n} instances; median (p90) in us: before {before:.1} ({before90:.1}), \
+                 owned {owned:.1} ({owned90:.1}), kept {into:.1} ({into90:.1})"
+            );
+        }
+    }
+
+    fn bits(v: Vec<Sample>) -> Vec<(String, u64, u32)> {
+        v.into_iter()
+            .map(|s| (s.instance, s.value.to_bits(), s.status))
+            .collect()
+    }
+
+    /// Item 259 (P-F16): within one collection, a read into the kept buffer gives the instances, values and
+    /// statuses of the read before (size query and a fresh buffer), from a buffer without capacity, from one
+    /// too small (which grows) and from one large enough; raw reads as well.
+    #[test]
+    fn os_kept_buffer_reads_match_the_read_before() {
+        let mut q = Query::open().unwrap();
+        let ids: Vec<CounterId> = [
+            "\\Processor Information(*)\\% Processor Time",
+            "\\GPU Engine(*)\\Utilization Percentage",
+            "\\Memory\\Available Bytes",
+        ]
+        .iter()
+        .filter_map(|p| q.add_english(p).ok())
+        .collect();
+        assert!(ids.len() >= 2);
+        q.collect().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        q.collect().unwrap();
+        let mut out = Samples::with_capacity(4, 16);
+        let mut raw = RawSamples::new();
+        for &c in &ids {
+            let before = bits(legacy_read(&q, c).unwrap());
+            assert!(!before.is_empty());
+            for start in [0, 64, 1 << 20] {
+                *q.scratch.borrow_mut() = AlignedBuf::zeroed(start);
+                q.read_array_into(c, &mut out).unwrap();
+                assert_eq!(bits(out.to_vec()), before, "from a buffer of {start} bytes");
+                let capacity = q.scratch.borrow().capacity();
+                assert!(
+                    capacity >= start.max(ITEM_SIZE * before.len()),
+                    "{capacity}"
+                );
+            }
+            assert_eq!(bits(q.read_array(c).unwrap()), before);
+            *q.scratch.borrow_mut() = AlignedBuf::zeroed(0);
+            let fresh = q.read_raw_array(c).unwrap();
+            q.read_raw_array_into(c, &mut raw).unwrap();
+            assert_eq!(raw.to_vec(), fresh);
+        }
+    }
+
+    /// The first read of a rate counter fails as before, and leaves no item.
+    #[test]
+    fn os_a_rate_counter_after_one_collection_is_an_error_and_no_item() {
+        let mut q = Query::open().unwrap();
+        let c = q
+            .add_english("\\Processor Information(*)\\% Processor Time")
+            .unwrap();
+        q.collect().unwrap();
+        let mut out: Samples = vec![Sample {
+            instance: "stale".into(),
+            value: 1.0,
+            status: 0,
+        }]
+        .into();
+        assert!(q.read_array_into(c, &mut out).is_err());
+        assert!(out.is_empty());
+        assert!(q.read_array(c).is_err());
     }
 
     #[test]
