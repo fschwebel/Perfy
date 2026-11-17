@@ -508,8 +508,12 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   enumeration that fails starts the settle time of every D3DKMT call of the providers (`Gate::global`): no
   further GPU is read in that tick, and none until it is over. A temperature read that fails quickly starts the
   settle time of that GPU only, so a GPU whose reads keep failing does not lower the rate of another one whose
-  driver answers. The series not read are source errors. An enumeration that is due waits until no settle time
-  runs: the one after a failed read (at most every 30 ticks, as before) is made first then, before the reads; a
+  driver answers. The series not read are source errors. An enumeration that is due waits until the gate's
+  settle time is over and, in the temperature provider, until no GPU settles or one whose last read failed (or
+  that the last enumeration did not list) is out of its own settle time; it does not wait for every GPU's settle
+  time to be over at once, which two GPUs failing one tick apart could make wait for good (BC-2978). A GPU still
+  settling is not read by that enumeration: it keeps its new handle and is read once its own settle time is over.
+  The one after a failed read (at most every 30 ticks, as before) is made first then, before the reads; a
   device change that came meanwhile is taken then by the temperature provider, the PDH provider (§5.2) and the
   process provider's adapter filter (§4.2), each described again before its next tick when its set changed. An
   enumeration that was not made, or failed, teaches nothing: an unknown LUID stays unknown and a device change

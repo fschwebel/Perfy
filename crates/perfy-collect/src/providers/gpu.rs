@@ -1245,6 +1245,8 @@ struct TempSlot {
     adapter: Option<usize>,
     /// The settle time of this GPU's reads after one failed ([`super::gpu_settle`]).
     settle: Settle,
+    /// Its last read failed: its handle may predate a driver reset.
+    failed: bool,
 }
 
 impl TempSlot {
@@ -1253,7 +1255,13 @@ impl TempSlot {
             entity,
             adapter: Some(adapter),
             settle: Settle::default(),
+            failed: false,
         }
+    }
+
+    /// Its handle is to be taken again: its last read failed, or it was not in the last enumeration.
+    fn needs_handle(&self) -> bool {
+        self.failed || self.adapter.is_none()
     }
 }
 
@@ -1277,8 +1285,9 @@ enum Stale {
 /// failed, no D3DKMT call is made until the gate's settle time is over; after a read that failed, that GPU is not
 /// read until its own settle time is over, and the other GPUs are read as before. The series not read are source
 /// errors; the enumeration that was due, after the failed read or for a device change that came meanwhile, is
-/// made first when no settle time runs, before the reads. A read that succeeded within its limit changes
-/// nothing: the period stays 1 s.
+/// made first, before the reads, once the gate's settle time is over and no GPU settles or one that needs a new
+/// handle is out of its own ([`GpuTemperature::refresh`]). A read that succeeded within its limit changes nothing:
+/// the period stays 1 s.
 pub struct GpuTemperature {
     gpus: Vec<TempSlot>,
     since_inventory: u32,
@@ -1330,11 +1339,17 @@ impl GpuTemperature {
         })
     }
 
-    /// Enumerates the adapters again when that is due ([`Stale`]) and no settle time runs, neither the gate's
-    /// nor one of a described GPU: the described GPUs then have the handles of the driver that is up now, and
-    /// after a device change the set of GPUs whose driver answers is taken again. Returns that set when it
-    /// differs from the described one. An enumeration that cannot be made, or fails, stays due; so does a device
-    /// change whose GPUs could not all be asked (a slow call started the gate's settle time).
+    /// Enumerates the adapters again when that is due ([`Stale`]), the gate's settle time is over, and either no
+    /// described GPU settles or one whose handle is to be taken again ([`TempSlot::needs_handle`]) is out of its
+    /// settle time: the described GPUs then have the handles of the driver that is up now, and after a device
+    /// change the set of GPUs whose driver answers is taken again. Returns that set when it differs from the
+    /// described one. An enumeration that cannot be made, or fails, stays due; so does a device change whose GPUs
+    /// could not all be asked (a slow call started the gate's settle time).
+    ///
+    /// Waiting for every GPU's settle time to be over at once could wait for good: two GPUs whose reads fail with
+    /// stale handles one tick apart settle in turn, each failing again when its settle time ends, since the
+    /// enumeration that would renew the handles waits for the other (BC-2978). A GPU still settling is not read
+    /// by this enumeration; it takes the new handle and is read once its own settle time is over.
     fn refresh(&mut self) -> Option<Vec<TempSlot>> {
         let retake = match self.stale {
             Stale::No => return None,
@@ -1343,7 +1358,10 @@ impl GpuTemperature {
             Stale::Set => true,
         };
         let now = Instant::now();
-        if self.gpus.iter().any(|g| g.settle.settling(now)) {
+        let settling = |g: &TempSlot| g.settle.settling(now);
+        if self.gpus.iter().any(settling)
+            && !self.gpus.iter().any(|g| g.needs_handle() && !settling(g))
+        {
             return None;
         }
         let (gate, source) = (self.gate, &mut self.source);
@@ -1359,6 +1377,15 @@ impl GpuTemperature {
         // GPUs whose driver answers the performance-data query; one that fails is left out (as at the start).
         let mut answering = Vec::new();
         for (i, entity) in entities.into_iter().enumerate() {
+            // A described GPU that still settles stays described with its new handle, without a read.
+            if let Some(held) = self.gpus.iter().find(|g| g.entity == entity && settling(g)) {
+                answering.push(TempSlot {
+                    settle: held.settle.clone(),
+                    failed: held.failed,
+                    ..TempSlot::new(entity, i)
+                });
+                continue;
+            }
             match gate.call_timed(SLOW_READ, || source.read(i)) {
                 Some(Ok(_)) => {
                     // A GPU described already keeps its settle state (its back-off).
@@ -1437,6 +1464,7 @@ impl Provider for GpuTemperature {
             match reading {
                 Some(Ok(deci)) => {
                     g.settle.observe(Instant::now(), true);
+                    g.failed = false;
                     match temperature_celsius(deci) {
                         Ok(c) => out.put(i, c),
                         Err(flags) => out.invalid(i, flags),
@@ -1445,6 +1473,7 @@ impl Provider for GpuTemperature {
                 Some(Err(_)) => {
                     // This GPU's reads stop for its settle time; the other GPUs are read.
                     g.settle.observe(Instant::now(), false);
+                    g.failed = true;
                     self.stale = self.stale.max(Stale::Handles);
                     out.invalid(i, SampleFlags::SOURCE_ERROR);
                 }

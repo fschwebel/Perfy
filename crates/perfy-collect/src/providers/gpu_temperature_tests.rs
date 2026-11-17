@@ -26,6 +26,8 @@ struct Script {
     fail_enumerate: bool,
     /// The GPUs, by position in `gpus`, whose read fails.
     fail_read: Vec<usize>,
+    /// The GPUs whose handle a driver reset made stale: their reads fail until the next enumeration.
+    stale: Vec<usize>,
     /// How long each read takes.
     slow_read: Option<Duration>,
     /// The temperature every read returns, in tenths of a degree Celsius.
@@ -49,6 +51,7 @@ impl TempSource for Scripted {
         if s.fail_enumerate {
             return Err(FAILED);
         }
+        s.stale.clear();
         Ok(s.gpus
             .iter()
             .map(|id| EntityKey::gpu(id).unwrap())
@@ -59,7 +62,7 @@ impl TempSource for Scripted {
         let (slow, result) = {
             let mut s = self.0.lock().unwrap();
             s.reads += 1;
-            let result = if s.fail_read.contains(&index) {
+            let result = if s.fail_read.contains(&index) || s.stale.contains(&index) {
                 Err(FAILED)
             } else {
                 Ok(s.deci)
@@ -237,6 +240,69 @@ fn the_adapters_are_enumerated_again_after_the_settle_time_of_a_failed_read() {
     after_the_settle_time(&mut p);
     assert_eq!(tick(&mut p), [VALUE]);
     assert_eq!(calls(&script).1, 1, "once, before the read");
+}
+
+/// A driver reset makes the handles of both GPUs stale; the dGPU's read fails one tick before the iGPU's, so
+/// their settle times end one tick apart. Ends the settle time of GPU `first` and the tick after it of the
+/// other, `rounds` times in turn as their ends would come, and returns the entries of each such tick.
+fn offset_settle_times(
+    p: &mut GpuTemperature,
+    script: &Mutex<Script>,
+    rounds: usize,
+) -> Vec<Vec<(Option<f64>, SampleFlags)>> {
+    script.lock().unwrap().stale = vec![0];
+    assert_eq!(tick(p), [ERROR, VALUE]);
+    script.lock().unwrap().stale = vec![0, 1];
+    assert_eq!(tick(p), [ERROR, ERROR], "the dGPU settles, the iGPU fails");
+    (0..rounds)
+        .map(|round| {
+            p.gpus[round % 2].settle.end();
+            tick(p)
+        })
+        .collect()
+}
+
+/// BC-2978: the enumeration that renews stale handles does not wait for every GPU's settle time to be over at
+/// once. Without that, two GPUs whose reads fail one tick apart settle in turn for good: each fails again with
+/// its stale handle when its settle time ends, while the other still settles.
+#[test]
+fn gpus_whose_settle_times_are_offset_get_new_handles_and_are_read_again() {
+    let (mut p, script) = provider(&[DGPU, IGPU]);
+    for _ in 0..REINVENTORY_TICKS {
+        tick(&mut p);
+    }
+    let seen = offset_settle_times(&mut p, &script, 6);
+    assert_eq!(
+        seen[0],
+        [VALUE, ERROR],
+        "enumerated when the dGPU's settle time ended; the iGPU, still settling, is not read"
+    );
+    assert!(
+        seen[1..].iter().all(|t| *t == [VALUE, VALUE]),
+        "both read from the next tick on: {seen:?}"
+    );
+    assert_eq!(calls(&script).1, 1, "one enumeration");
+}
+
+/// BC-2978, device change: it is taken when the first GPU with a stale handle is out of its settle time; a GPU
+/// that still settles stays described, with its new handle, and is not read by it.
+#[test]
+fn a_device_change_during_offset_settle_times_leaves_the_settling_gpu_unread() {
+    let (mut p, script) = provider(&[DGPU, IGPU]);
+    let _ = offset_settle_times(&mut p, &script, 0);
+    p.on_event(&RuntimeEvent::DeviceChange);
+    assert_eq!(calls(&script).1, 0, "both settle: not at the event");
+    let before = calls(&script).0;
+    p.gpus[0].settle.end();
+    assert_eq!(tick(&mut p), [VALUE, ERROR]);
+    assert_eq!(
+        calls(&script),
+        (before + 2, 1),
+        "the dGPU read by the enumeration and by the tick, the iGPU not at all"
+    );
+    assert_eq!(p.describe().len(), 2, "the iGPU stays described");
+    p.gpus[1].settle.end();
+    assert_eq!(tick(&mut p), [VALUE, VALUE]);
 }
 
 #[test]
