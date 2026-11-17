@@ -11,6 +11,7 @@
 //! place of the eframe window, a hidden stand-in window of class `<id>` that runs until `WM_CLOSE`; it prints
 //! [`STAND_IN_READY`] once the window exists.
 
+use perfy_win::pipe::StopEvent;
 use perfy_win::session::SingleInstance;
 use perfy_win::window::{Activation, PeerWindow, SessionWindow};
 use std::io::Write;
@@ -165,12 +166,17 @@ pub fn activated_message(pid: u32, activation: Activation) -> String {
 }
 
 /// The test seam's stand-in for the eframe window: a hidden window of class `class` that runs until `WM_CLOSE`.
+/// Item 255 (BC-2975): it waits for a message without a time-out, on a stop event that nothing raises (it woke every
+/// 100 ms to look at a flag that nothing set); should the event not be created, it falls back to that loop.
 pub fn run_stand_in(class: &str) -> Result<(), String> {
     let window = SessionWindow::create(class).map_err(|e| e.to_string())?;
     let mut out = std::io::stdout();
     let _ = writeln!(out, "{STAND_IN_READY}");
     let _ = out.flush();
-    window.run(&AtomicBool::new(false), |_| {});
+    match StopEvent::new() {
+        Ok(never) => window.run_until(&never, |_| {}),
+        Err(_) => window.run(&AtomicBool::new(false), |_| {}),
+    }
     Ok(())
 }
 
