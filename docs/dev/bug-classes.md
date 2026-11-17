@@ -13137,3 +13137,30 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-16 (item 298): fixed before the boundary was committed: `ui_faults` (both checks), `ui_power` (hostile
     series) and `ui_recording` (the banner on every page) read `faults_on`. Checked, not affected: the checks of
     Learn, Settings and Components (`ui_learn`, `ui_recording`, `ui_support`), pages without a part boundary.
+
+### BC-2971 A one-time migration applied by one page while the save writes the migrated form
+
+- **Class**: a stored setting written by an earlier version is to be migrated once, but the step that applies the
+  migration runs only while one page is drawn, and the save writes the new form (or drops the old marker) whether or
+  not the step ran: a session that never shows that page stores the content unmigrated under the new form, and the
+  migration never comes.
+- **Seen in**: 2026-11-17, review of item 298 (F2): `App::restore_history_charts` set the lanes item's offer
+  (`HistoryState::offer_lanes`), only `history::show` settled it, and `App::save_view` wrote `layout = 2` whenever
+  named charts existed: a window that started on Now and closed without showing Measurements stored the former
+  Overview with `layout = 2` and without the lanes item, which then never came, and the untouched list read "Custom
+  charts".
+- **Search**: the one-time migrations of `ui.toml`
+  (`rg -n "offer_lanes|sections\.remove|layout|LAYOUT_" crates/perfy/src/ui`): for each, where the step that applies
+  it runs (a page's `show`, or `App::poll` for every page), and whether the save writes the new form, or removes the
+  old marker, before that step ran.
+- **Prevention**: a one-time migration is settled in `App::poll`, whatever the page shown
+  (`HistoryState::settle_stored`), and the save keeps the earlier form while it waits
+  (`HistoryState::lanes_offer_pending`).
+- **Regression test**: `ui_history_lanes`
+  `a_former_overview_gets_the_lanes_in_a_session_that_stays_on_now_in_both_themes` (failed: the session on Now saved
+  `layout = 2` without the lanes item), `a_stored_former_overview_gets_the_lanes_once_in_both_themes` (a list saved
+  while the offer waits keeps its earlier form; failed: written with `layout = 2`).
+- **Instances**:
+  - 2026-11-17 (item 298, F2 of its review): the lanes item's offer (fixed). Checked, not affected: the power chart
+    that an open `[sections] history_power` becomes (`power::settle`, applied by Measurements only, but the section
+    stays stored until the step that adds the chart removes it).

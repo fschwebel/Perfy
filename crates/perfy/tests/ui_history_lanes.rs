@@ -833,14 +833,27 @@ fn stored(path: &std::path::Path) -> String {
     std::fs::read_to_string(path).expect("preferences written")
 }
 
-/// A harness on the fixture and [`reply`] with its preferences at `path`, on Measurements.
-fn stored_page(path: &std::path::Path, look: Look) -> Harness<'static, App> {
+/// A harness on the fixture and [`reply`] with its preferences at `path`, on the page they name.
+fn stored_window(path: &std::path::Path, look: Look) -> Harness<'static, App> {
     let feed = Box::new(InlineFeed::new(fixture_source().with_timeline(reply())));
     let mut h = harness(app(feed, look, Some(PrefsStore::at(path)), None));
     h.run();
+    h
+}
+
+/// A harness on the fixture and [`reply`] with its preferences at `path`, on Measurements.
+fn stored_page(path: &std::path::Path, look: Look) -> Harness<'static, App> {
+    let mut h = stored_window(path, look);
     open(&mut h, "Measurements");
     tall(&mut h);
     h
+}
+
+/// Rewrites the preferences file at `path` as a version before the lanes item wrote it: without the `layout` key.
+fn as_earlier(path: &std::path::Path) {
+    let former = stored(path).replace("layout = 2\n", "");
+    assert!(!former.contains("layout"), "{former}");
+    std::fs::write(path, &former).expect("an earlier file");
 }
 
 /// Item 298: the lanes item is stored with the charts in its place, as one reserved key, with the form of the list
@@ -893,9 +906,7 @@ fn a_stored_former_overview_gets_the_lanes_once_in_both_themes() {
         h.get_by_label("Remove lanes").click();
         h.run();
         h.state_mut().save_view();
-        let former = stored(&path).replace("layout = 2\n", "");
-        assert!(!former.contains("layout"), "{former}");
-        std::fs::write(&path, &former).expect("an earlier file");
+        as_earlier(&path);
         let mut h = stored_page(&path, look);
         assert!(
             h.query_by_label(LANES_NODE).is_some(),
@@ -914,10 +925,50 @@ fn a_stored_former_overview_gets_the_lanes_once_in_both_themes() {
         h.get_by_label("Remove chart 1").click();
         h.run();
         h.state_mut().save_view();
-        let other = stored(&path).replace("layout = 2\n", "");
-        std::fs::write(&path, &other).expect("an earlier file");
-        let h = stored_page(&path, look);
+        as_earlier(&path);
+        let mut h = stored_page(&path, look);
         assert!(h.query_by_label(LANES_NODE).is_none(), "another list stays");
+        // BC-2971: saved while the offer waits for the model to judge the list (the clock of these harnesses stands
+        // still in the first seconds of the connection), the list keeps its earlier form, so that the offer is made
+        // again; written as the new form, it would never be offered again.
+        h.state_mut().save_view();
+        let text = stored(&path);
+        assert!(!text.contains("layout"), "{text}");
+    }
+}
+
+/// Item 298's migration, BC-2971: a former Overview stored without the `layout` key gets the lanes item in a session
+/// that never shows Measurements, so the next session opens Measurements on the lanes at the top of the Overview.
+/// Before, only Measurements settled the offer: a session on Now saved the list with `layout = 2` and without the
+/// item, which then never came, and the untouched Overview read "Custom charts". In both themes.
+#[test]
+fn a_former_overview_gets_the_lanes_in_a_session_that_stays_on_now_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let dir = TempDir::new("history-lanes-now");
+        let path = dir.0.join("Perfy").join("ui.toml");
+        // The former Overview as an earlier version stored it, the window closed on Now.
+        let mut h = stored_page(&path, look);
+        h.get_by_label("Remove lanes").click();
+        h.run();
+        h.state_mut().page = Page::Now;
+        h.run();
+        h.state_mut().save_view();
+        as_earlier(&path);
+        // A session on Now only.
+        let mut h = stored_window(&path, look);
+        assert_eq!(h.state().page, Page::Now);
+        h.state_mut().save_view();
+        let text = stored(&path);
+        assert!(
+            text.contains("layout = 2\n")
+                && text.contains("chart_0 = [\"timeline.lanes window timeline\"]\n"),
+            "{text}"
+        );
+        // The next session opens Measurements.
+        let h = stored_page(&path, look);
+        assert!(h.query_by_label(LANES_NODE).is_some(), "the lanes item");
+        assert!(plot(&h).bottom() < history_plot_frames(&h)[0].top());
+        assert!(!has_value(&h, "Measurements view"), "the Overview");
     }
 }
 

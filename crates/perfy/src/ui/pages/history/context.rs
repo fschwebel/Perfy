@@ -130,10 +130,17 @@ impl HistoryState {
         self.context.offered = true;
     }
 
+    /// Whether the offer of [`HistoryState::offer_lanes`] still waits to be settled: the list is then saved in its
+    /// earlier form, without `layout` (BC-2971), so that the next session makes the offer again.
+    pub(crate) fn lanes_offer_pending(&self) -> bool {
+        self.context.offered
+    }
+
     /// Item 298: applies the offer of [`HistoryState::offer_lanes`] once: a list equal to the former Overview of
     /// `model` gets the lanes item at its top. While the list differs, the offer waits until `model` can tell the
     /// series the service no longer collects (`judged`, LE-11: the Overview leaves them out), then lapses; any other
-    /// list stays as it is.
+    /// list stays as it is. `App::poll` settles it at every pass, whatever the page shown (BC-2971: settled only by
+    /// Measurements, the offer was lost in a session that never showed it).
     pub(super) fn settle_lanes(&mut self, model: &Model, judged: bool) {
         if !self.context.offered || model.series.is_empty() {
             return;

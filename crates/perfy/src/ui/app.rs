@@ -819,6 +819,8 @@ impl App {
         self.settle_agent_start();
         self.autostart_agent();
         self.restore_history_charts();
+        // Item 298 (BC-2971): the lanes item offered to a list stored before it is settled whatever the page shown.
+        self.history.settle_stored(&self.model);
         self.ask_settings();
     }
 
@@ -899,7 +901,7 @@ impl App {
     /// (UIR-37), the estimated wall power chart and the lanes item in their places (DEC-214, item 298). Charts whose
     /// series are all gone are dropped; if none is left, or none was stored, the defaults apply (BC-325). A list
     /// stored before the lanes item (no `layout` key) gets it once at its top if it is the former Overview
-    /// (`HistoryState::offer_lanes`).
+    /// (`HistoryState::offer_lanes`, settled by [`App::poll`] whatever the page shown).
     fn restore_history_charts(&mut self) {
         if self.charts_known || self.model.series.is_empty() {
             return;
@@ -1100,7 +1102,8 @@ impl App {
         // is empty or was replaced since), keep what was stored; no chart at all is stored as "the defaults"
         // (BC-325). The estimated wall power chart and the lanes item are stored in their places as their reserved keys
         // (DEC-214, item 298), with the form of the list (`prefs::LAYOUT_LANES`); a page of them only is stored as it
-        // is.
+        // is. A list stored before the lanes item keeps its earlier form while the item's one-time offer waits to be
+        // settled (BC-2971: the window closed before the model could judge the list), so that it is offered again.
         if self.charts_known {
             use crate::ui::prefs::SeriesRef;
             let charts: Vec<Vec<SeriesRef>> = self
@@ -1138,7 +1141,9 @@ impl App {
                 self.view.history.charts = None;
             } else if named || reserved_only {
                 self.view.history.charts = Some(charts);
-                self.view.history.layout = Some(crate::ui::prefs::LAYOUT_LANES);
+                if !self.history.lanes_offer_pending() {
+                    self.view.history.layout = Some(crate::ui::prefs::LAYOUT_LANES);
+                }
             }
         }
         // The place of the window as it was last seen un-maximized, with the maximized flag (WINDOW-PLACE).

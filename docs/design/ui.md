@@ -636,8 +636,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     window timeline" (`prefs::SeriesRef::context_lanes`), which no series has, so an earlier version drops it without
     a note. The list is written with `layout = 2` (`prefs::LAYOUT_LANES`); a list stored without it (by an earlier
     version) that equals that version's Overview, the Overview without the lanes item, gets the item once at its top
-    (`HistoryState::offer_lanes`, compared once `Model::not_collected` can judge, LE-11); any other list stays as it
-    is, and so does a list from which the item was removed.
+    (`HistoryState::offer_lanes`, settled at every pass of `App::poll` whatever the page shown, compared once
+    `Model::not_collected` can judge, LE-11); while the offer waits, the list is saved without `layout`, so that the
+    next session offers the item again (BC-2971); any other list stays as it is, and so does a list from which the
+    item was removed.
   - Data: the Timeline runs of the page range (per second up to 6 h, per minute beyond, at most 31 days), asked
     while the page has the item, whatever the view, and read through one accessor, `HistoryState::timeline_runs`
     (the range the answer covers and the answer). The lanes are built once per answer, theme and inventory and kept

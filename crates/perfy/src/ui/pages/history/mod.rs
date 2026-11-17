@@ -342,6 +342,13 @@ impl HistoryState {
         self.chosen_view = None;
         self.view_checked = None;
     }
+
+    /// Settles the one-time offer of the lanes item to a chart list stored before it (item 298,
+    /// [`HistoryState::offer_lanes`]) against the catalogue of `model`. `App::poll` calls it at every pass, whatever
+    /// the page shown (BC-2971).
+    pub(crate) fn settle_stored(&mut self, model: &Model) {
+        self.settle_lanes(model, judged(model));
+    }
 }
 
 /// Whether `Model::not_collected` can tell a series the service no longer collects: connected, past the first seconds
@@ -353,7 +360,6 @@ fn judged(model: &Model) -> bool {
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     app.history.set_defaults(&app.model);
     app.history.settle_defaults(&app.model);
-    app.history.settle_lanes(&app.model, judged(&app.model));
     power::settle(app);
     ui.heading("Measurements");
     // Without a chart the range has nothing to act on (LUI-15): the bar is shown disabled, with the reason.
