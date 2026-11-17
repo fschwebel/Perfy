@@ -709,10 +709,14 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   the other declared GPUs wait, neither kept nor counted, and the declaration is judged again at each later message
   of that agent until an enumeration made since it came succeeds; that judgement confirms or withdraws the GPUs
   kept for now (a GPU of the older list may be gone) and alone makes a GPU unknown (counted in `unknown_gpus`).
-  The GPUs kept for now are kept for at most the longest settle time, 60 s (`agent_hub::PROVISIONAL_MAX`, DEC-241,
-  review R2 L2): a declaration still waiting after it has them withdrawn at the agent's next message (a new
-  generation, their readings dropped, their later values rejected), not counted, and keeps waiting for the first
-  enumeration made since it came, which accepts what it lists. The connection is not ended for it, and the wire is unchanged (an agent declares at each
+  GPUs are kept for now only within the hub's window (DEC-241, review R2 L2 and R2-b findings 1 and 3): 64 s
+  (`agent_hub::PROVISIONAL_MAX`: the longest settle time, the time of the failing call and the hub's next attempt)
+  from the first enumeration that failed or was postponed since the last one that succeeded. The window is the
+  hub's, for every agent and declaration: neither a new declaration nor a new connection restarts it, and only an
+  enumeration that succeeds ends the episode (a later failure opens a new window). After it, a declaration that
+  cannot be judged keeps nothing for now, and a declaration still waiting has the GPUs it kept withdrawn at the
+  agent's next message (a new generation, their readings dropped, their later values rejected), not counted; it
+  keeps waiting for the first enumeration made since it came, which accepts what it lists. The connection is not ended for it, and the wire is unchanged (an agent declares at each
   connection and when its GPU list or a limit changes, not again by itself). Sample QPC times never go back and are at most 1 s ahead of the collector's clock; a value
   of an undeclared or unsupported metric, of an unknown GPU or not finite is rejected and counted, and a finite
   value outside the metric's physical range is kept and stored flagged IMPLAUSIBLE by the assembler (DEC-125,

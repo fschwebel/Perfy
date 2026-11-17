@@ -668,8 +668,10 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   before excluded ones, undeclared GPUs before declared ones within each group, the one closest to the end of its
   hold first, so an agent cannot evict an exclusion by declaring other GPUs. The known-GPU enumeration that judges an agent's GPU declaration
   (`agent_hub`) goes through the gate as well; a declaration that no enumeration made for it could judge yet is
-  judged again at the agent's next message, and the GPUs it accepted for now from an older listing are withdrawn
-  after 60 s, the longest settle time ([ipc.md](ipc.md) §7.3). The doctor command's one-off `adapter_rows`
+  judged again at the agent's next message. GPUs of an older listing are accepted for now only within 64 s of the
+  first failed or postponed enumeration since the last one that succeeded (the longest settle time, the time of
+  the failing call and the hub's next attempt), a window of the hub that no declaration or connection restarts;
+  after it they are withdrawn ([ipc.md](ipc.md) §7.3). The doctor command's one-off `adapter_rows`
   read stays outside the gate.
 
 ### 5.4 ADLX (agent, M4a)

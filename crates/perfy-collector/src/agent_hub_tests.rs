@@ -1079,6 +1079,119 @@ fn a_withdrawn_gpu_accepted_for_now_loses_its_readings_and_values() {
     );
 }
 
+/// Review R2-b finding 3: the bound covers the longest settle time, the failing call and the hub's next attempt. A
+/// GPU accepted for now stays accepted, in one generation, while the gate stays closed after a failure (each
+/// enumeration postponed) until the first enumeration after the longest settle time confirms it; it was withdrawn
+/// one second before that enumeration and accepted again by it.
+#[test]
+fn a_gpu_accepted_for_now_stays_until_the_gate_opens_after_the_longest_settle_time() {
+    use perfy_collect::providers::gpu_settle::{CAP, SLOW_INVENTORY};
+    let closed = usize::try_from(CAP.as_secs() + SLOW_INVENTORY.as_secs()).unwrap();
+    let mut then = vec![Listing::Postponed; closed];
+    then.push(Listing::Listed(vec![KNOWN]));
+    let (s, id) = accepted_for_now(1, then);
+    let mut seen = Vec::new();
+    for _ in 0..=closed {
+        s.next_second(id);
+        seen.push((s.hub.gpus().map(|(g, _)| g), s.accepted(id)));
+    }
+    seen.dedup();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+}
+
+// --- the window of the acceptance for now is the hub's (review R2-b finding 1) ------------------------------------
+
+/// Declaring again does not restart the window: an agent that declares the GPU every 59 s, with values in between,
+/// has it accepted for now only during the first window after the enumerations started failing.
+#[test]
+fn declaring_again_does_not_restart_the_acceptance_for_now() {
+    let (s, id) = accepted_for_now(0, Vec::new());
+    let mut accepted_at = Vec::new();
+    for second in 1..=300_u64 {
+        let now = s.qpc.fetch_add(FREQ, Ordering::SeqCst) + FREQ;
+        if second % 59 == 0 {
+            s.redeclare(id, &[KNOWN]);
+        } else {
+            s.hub
+                .apply(id, samples(now, &[(0, AgentMetric::Usage, 0.5)]))
+                .unwrap();
+        }
+        if !s.accepted(id).0.is_empty() {
+            accepted_at.push(second);
+        }
+    }
+    let bound = u64::try_from(bound_s()).unwrap();
+    assert_eq!(accepted_at, (1..=bound).collect::<Vec<_>>());
+}
+
+/// A connection made after the window accepts nothing for now: its declaration waits for an enumeration.
+#[test]
+fn a_reconnection_after_the_window_accepts_nothing_for_now() {
+    let (s, id) = accepted_for_now(0, Vec::new());
+    let bound = u64::try_from(bound_s()).unwrap();
+    s.qpc.fetch_add((bound + 1) * FREQ, Ordering::SeqCst);
+    s.hub.unregister(id);
+    let again = s.declare(1, &[KNOWN]);
+    assert_eq!(s.accepted(again), (Vec::new(), 0));
+}
+
+/// An enumeration that succeeds ends the failing episode, and a later failure starts a new window.
+#[test]
+fn a_successful_enumeration_ends_the_window_and_a_later_failure_starts_a_new_one() {
+    let (s, id) = accepted_for_now(2, vec![Listing::Listed(vec![KNOWN])]);
+    let bound = u64::try_from(bound_s()).unwrap();
+    s.qpc.fetch_add(bound * FREQ, Ordering::SeqCst);
+    s.next_second(id);
+    let withdrawn = s.accepted(id);
+    s.next_second(id);
+    let listed = s.accepted(id);
+    s.qpc.fetch_add(2 * FREQ, Ordering::SeqCst);
+    s.redeclare(id, &[KNOWN]);
+    let failing_again = s.accepted(id);
+    for _ in 0..bound {
+        s.next_second(id);
+    }
+    let at_the_bound = s.accepted(id);
+    s.next_second(id);
+    assert_eq!(
+        [
+            withdrawn,
+            listed,
+            failing_again,
+            at_the_bound,
+            s.accepted(id)
+        ],
+        [
+            (Vec::new(), 0),
+            (vec![known()], 0),
+            (vec![known()], 0),
+            (vec![known()], 0),
+            (Vec::new(), 0)
+        ]
+    );
+}
+
+/// The window is the hub's: a failure met by one agent's declaration bounds the acceptance for now of another
+/// agent's later declaration.
+#[test]
+fn two_agents_share_the_window_of_the_acceptance_for_now() {
+    let s = scripted(vec![Listing::Listed(vec![KNOWN])]);
+    let console = s.hub.register(identity(1)).unwrap();
+    let other = s.declare(2, &[KNOWN]);
+    s.qpc.fetch_add(2 * FREQ, Ordering::SeqCst);
+    s.redeclare(other, &[KNOWN]);
+    s.qpc.fetch_add(30 * FREQ, Ordering::SeqCst);
+    s.redeclare(console, &[KNOWN]);
+    let within = s.accepted(console);
+    let bound = u64::try_from(bound_s()).unwrap();
+    s.qpc.fetch_add((bound - 30) * FREQ, Ordering::SeqCst);
+    s.next_second(console);
+    assert_eq!(
+        [within, s.accepted(console)],
+        [(vec![known()], 0), (Vec::new(), 0)]
+    );
+}
+
 /// After the withdrawal the declaration keeps waiting: the first enumeration that succeeds and lists the GPU
 /// accepts it again, without counting anything.
 #[test]
