@@ -544,10 +544,15 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   (`GPU_RETRY_WINDOW`); then the GPU part is left to the next scheduled or triggered snapshot. A retry takes the
   whole snapshot: the collector injects the snapshot function behind its recording switch (#88), so a retry of
   the GPU part alone needs a reader injected by `perfy-collector` *(open)*. An enumeration that succeeds is
-  stored as it is: a GPU removed or added is a change. Not behind the gate yet *(open, `perfy-collector`)*: the per-GPU query for the agent's facts
-  (`agent_gpu::d3dkmt_reference`, `agent_hub`), which should call `gpu::inventory_gated` and ask again later when
-  it gives `None` or an error; `d3dkmt_reference` also keeps an empty adapter list for good after a failed first
-  enumeration (BC-784). The doctor command's one-off `adapter_rows` read stays outside the gate.
+  stored as it is: a GPU removed or added is a change. The D3DKMT reference of the agent's GPU cross-check
+  (`agent_gpu::d3dkmt_reference`, §5.4)
+  enumerates and reads through the gate too: its adapter list is kept only from an enumeration that succeeded (one
+  that lists no GPU included); until one does, it answers nothing and asks again at its next call. A read that
+  fails, or a GPU the kept list does not have, opens the adapters again 30 s after the last enumeration, so a
+  handle that predates a driver reset or a device change is replaced; the kept list stays meanwhile and when that
+  enumeration is not made or fails (BC-784). Not behind the gate yet *(open, `perfy-collector`)*: the known-GPU
+  enumeration of `agent_hub`, which should call `gpu::inventory_gated` and judge a declaration again when it gives
+  `None` or an error. The doctor command's one-off `adapter_rows` read stays outside the gate.
 
 ### 5.4 ADLX (agent, M4a)
 

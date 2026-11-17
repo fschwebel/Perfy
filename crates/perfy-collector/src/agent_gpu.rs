@@ -25,6 +25,7 @@
 
 use crate::agent_hub::AgentHub;
 use perfy_collect::provider::{Cadence, FrameWriter, Provider, ProviderError, TickCtx};
+use perfy_collect::providers::gpu_settle::{Gate, SLOW_READ};
 use perfy_model::frame::SampleFlags;
 use perfy_model::identity::{EntityKey, SeriesDesc};
 use perfy_model::status::{ReasonCode, SourceStatus};
@@ -32,7 +33,7 @@ use perfy_model::time::{QpcInstant, qpc_micros_between};
 use perfy_wire::agent::AgentMetric;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The source name of the ADLX series.
 pub const SOURCE: &str = "adlx";
@@ -48,28 +49,108 @@ pub const DISAGREE_TICKS: u32 = 10;
 /// The reference temperature of a GPU (D3DKMT), if it has one now.
 pub type Reference = Box<dyn FnMut(&EntityKey) -> Option<f64> + Send>;
 
-/// The D3DKMT reference: `ADAPTERPERFDATA` temperature of the hardware GPUs, adapters opened once.
-pub fn d3dkmt_reference() -> Reference {
-    let mut adapters: Option<Vec<(EntityKey, perfy_win::d3dkmt::Adapter)>> = None;
-    Box::new(move |entity| {
-        let list = adapters.get_or_insert_with(|| {
-            perfy_collect::providers::gpu::inventory()
-                .map(|inv| {
-                    inv.gpus
-                        .into_iter()
-                        .map(|g| (g.entity, g.adapter))
-                        .collect()
-                })
-                .unwrap_or_default()
-        });
-        let (_, adapter) = list.iter().find(|(e, _)| e == entity)?;
-        let perf = adapter.perf_data(0).ok()?;
+/// How long after the last enumeration a read that failed, or a GPU the kept list does not have, opens the adapters
+/// again (a handle may predate a driver reset or a device change; as the temperature provider, at most every 30 s).
+pub const REOPEN_AFTER: Duration = Duration::from_secs(30);
+
+/// The answer of a D3DKMT call through the settle gate: `None` when a settle time runs and nothing was called.
+type Gated<T> = Option<Result<T, perfy_win::Error>>;
+
+/// The D3DKMT calls of the reference, each through the settle gate of the collector's D3DKMT calls (sensors.md
+/// §5.3, item 261): `None` when a settle time runs and nothing was called.
+trait ReferenceSource: Send {
+    type Adapter: Send;
+    /// The hardware GPUs and their adapters.
+    fn enumerate(&mut self) -> Gated<Vec<(EntityKey, Self::Adapter)>>;
+    /// The `ADAPTERPERFDATA` temperature of `adapter`, in tenths of a degree Celsius.
+    fn read(&mut self, adapter: &Self::Adapter) -> Gated<u32>;
+}
+
+/// The collector's D3DKMT calls behind [`Gate::global`].
+struct D3dkmt;
+
+impl ReferenceSource for D3dkmt {
+    type Adapter = perfy_win::d3dkmt::Adapter;
+
+    fn enumerate(&mut self) -> Gated<Vec<(EntityKey, Self::Adapter)>> {
+        perfy_collect::providers::gpu::inventory_gated().map(|result| {
+            result.map(|inv| {
+                inv.gpus
+                    .into_iter()
+                    .map(|g| (g.entity, g.adapter))
+                    .collect()
+            })
+        })
+    }
+
+    fn read(&mut self, adapter: &Self::Adapter) -> Gated<u32> {
+        Gate::global().call_timed(SLOW_READ, || {
+            adapter.perf_data(0).map(|p| p.temperature_deci_c)
+        })
+    }
+}
+
+/// The adapters of the reference. The list is kept only from an enumeration that succeeded (BC-784): until one
+/// does, the reference answers nothing and asks again at its next call (the gate paces the calls). A read that
+/// fails or a GPU the list does not have opens the adapters again, [`REOPEN_AFTER`] after the last enumeration;
+/// the kept list stays meanwhile and when that enumeration is not made or fails.
+struct Adapters<S: ReferenceSource> {
+    source: S,
+    list: Option<Vec<(EntityKey, S::Adapter)>>,
+    /// When the last enumeration was asked for.
+    asked: Option<Instant>,
+    /// A read failed, or a GPU was not in the list, since the list was taken.
+    reopen: bool,
+}
+
+impl<S: ReferenceSource> Adapters<S> {
+    fn new(source: S) -> Adapters<S> {
+        Adapters {
+            source,
+            list: None,
+            asked: None,
+            reopen: false,
+        }
+    }
+
+    /// The D3DKMT temperature of `entity` at `now`, in °C, if it has a plausible one.
+    fn temperature(&mut self, entity: &EntityKey, now: Instant) -> Option<f64> {
+        let due = self.list.is_none()
+            || (self.reopen
+                && self
+                    .asked
+                    .is_none_or(|at| now.saturating_duration_since(at) >= REOPEN_AFTER));
+        if due {
+            self.asked = Some(now);
+            if let Some(Ok(list)) = self.source.enumerate() {
+                self.list = Some(list);
+                self.reopen = false;
+            }
+        }
+        let list = self.list.as_ref()?;
+        let Some((_, adapter)) = list.iter().find(|(e, _)| e == entity) else {
+            self.reopen = true;
+            return None;
+        };
+        let deci = match self.source.read(adapter)? {
+            Ok(deci) => deci,
+            Err(_) => {
+                self.reopen = true;
+                return None;
+            }
+        };
         // An implausible reference (DEC-125) is no reference: it cannot judge the agent's values.
         let range = perfy_model::metrics::plausible_range("gpu.temp");
-        perfy_collect::providers::gpu::temperature_celsius(perf.temperature_deci_c)
+        perfy_collect::providers::gpu::temperature_celsius(deci)
             .ok()
             .filter(|c| range.is_none_or(|r| r.contains(*c)))
-    })
+    }
+}
+
+/// The D3DKMT reference: `ADAPTERPERFDATA` temperature of the hardware GPUs, every call through the settle gate.
+pub fn d3dkmt_reference() -> Reference {
+    let mut adapters = Adapters::new(D3dkmt);
+    Box::new(move |entity| adapters.temperature(entity, Instant::now()))
 }
 
 /// The `adlx` provider, the `adl` provider for the ADL PMLog metric (memory activity, M4a.7) and the `nvml`

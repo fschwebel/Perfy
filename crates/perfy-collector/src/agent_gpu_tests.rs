@@ -530,3 +530,191 @@ fn the_nvml_series_follow_the_judge_with_the_nvml_temperature() {
         "disagrees for 10 s"
     );
 }
+
+// --- the D3DKMT reference (item 261, BC-784) ------------------------------------------------------------------
+
+const OTHER: &str = r"PCI\VEN_10DE&DEV_2684\4&3&0&0";
+
+/// What one scripted D3DKMT call answers through the settle gate.
+#[derive(Clone)]
+enum Answer<T> {
+    /// A settle time runs: nothing was called.
+    Postponed,
+    Failed,
+    Ok(T),
+}
+
+impl<T> Answer<T> {
+    fn gated(self) -> Gated<T> {
+        match self {
+            Answer::Postponed => None,
+            Answer::Failed => Some(Err(perfy_win::Error::Timeout { api: "scripted" })),
+            Answer::Ok(t) => Some(Ok(t)),
+        }
+    }
+}
+
+/// A scripted D3DKMT: the answers of the enumerations in order (failed once the script is over), and the answer of
+/// a read per adapter.
+struct Scripted {
+    enumerations: std::collections::VecDeque<Answer<Vec<(EntityKey, u8)>>>,
+    reads: HashMap<u8, Answer<u32>>,
+    /// The enumerations asked for.
+    asked: u32,
+}
+
+impl ReferenceSource for Scripted {
+    type Adapter = u8;
+
+    fn enumerate(&mut self) -> Gated<Vec<(EntityKey, u8)>> {
+        self.asked += 1;
+        self.enumerations
+            .pop_front()
+            .unwrap_or(Answer::Failed)
+            .gated()
+    }
+
+    fn read(&mut self, adapter: &u8) -> Gated<u32> {
+        self.reads
+            .get(adapter)
+            .cloned()
+            .unwrap_or(Answer::Failed)
+            .gated()
+    }
+}
+
+fn adapters(
+    enumerations: Vec<Answer<Vec<(EntityKey, u8)>>>,
+    reads: &[(u8, Answer<u32>)],
+) -> Adapters<Scripted> {
+    Adapters::new(Scripted {
+        enumerations: enumerations.into(),
+        reads: reads.iter().cloned().collect(),
+        asked: 0,
+    })
+}
+
+fn gpu(instance: &str) -> EntityKey {
+    EntityKey::gpu(instance).unwrap()
+}
+
+fn at(start: Instant, secs: u64) -> Instant {
+    start + Duration::from_secs(secs)
+}
+
+/// The reference's answers at 0, 1 and 2 s and the enumerations asked for, after a first enumeration answered
+/// `first` and the next one listed the GPU.
+fn after_a_first_enumeration_that(first: Answer<Vec<(EntityKey, u8)>>) -> (Vec<Option<f64>>, u32) {
+    let mut a = adapters(
+        vec![first, Answer::Ok(vec![(gpu(KNOWN), 1)])],
+        &[(1, Answer::Ok(450))],
+    );
+    let start = Instant::now();
+    let answers = (0..3)
+        .map(|s| a.temperature(&gpu(KNOWN), at(start, s)))
+        .collect();
+    (answers, a.source.asked)
+}
+
+#[test]
+fn a_failed_first_enumeration_is_asked_again_and_then_gives_the_reference() {
+    assert_eq!(
+        after_a_first_enumeration_that(Answer::Failed),
+        (vec![None, Some(45.0), Some(45.0)], 2)
+    );
+}
+
+#[test]
+fn a_postponed_first_enumeration_is_asked_again_and_then_gives_the_reference() {
+    assert_eq!(
+        after_a_first_enumeration_that(Answer::Postponed),
+        (vec![None, Some(45.0), Some(45.0)], 2)
+    );
+}
+
+/// A successful enumeration that lists no GPU is a list: kept, not asked again at each call; a GPU it does not have
+/// opens the adapters again after [`REOPEN_AFTER`] (a device change).
+#[test]
+fn an_enumeration_without_a_gpu_is_kept_until_the_reopen_time() {
+    let mut a = adapters(
+        vec![Answer::Ok(Vec::new()), Answer::Ok(vec![(gpu(KNOWN), 1)])],
+        &[(1, Answer::Ok(450))],
+    );
+    let start = Instant::now();
+    for s in 0..30 {
+        assert_eq!(a.temperature(&gpu(KNOWN), at(start, s)), None, "{s} s");
+    }
+    assert_eq!(a.source.asked, 1, "kept for 30 s");
+    assert_eq!(a.temperature(&gpu(KNOWN), at(start, 30)), Some(45.0));
+}
+
+/// A handle that fails (it predates a driver reset) is replaced by the enumeration 30 s later; the other GPU keeps
+/// its reference meanwhile.
+#[test]
+fn a_failed_read_reopens_the_adapters_after_30_s_and_the_other_gpu_keeps_its_reference() {
+    let mut a = adapters(
+        vec![
+            Answer::Ok(vec![(gpu(KNOWN), 1), (gpu(OTHER), 2)]),
+            Answer::Ok(vec![(gpu(KNOWN), 3), (gpu(OTHER), 4)]),
+        ],
+        &[
+            (1, Answer::Failed),
+            (2, Answer::Ok(500)),
+            (3, Answer::Ok(450)),
+            (4, Answer::Ok(510)),
+        ],
+    );
+    let start = Instant::now();
+    for s in 0..30 {
+        assert_eq!(a.temperature(&gpu(KNOWN), at(start, s)), None, "{s} s");
+        assert_eq!(
+            a.temperature(&gpu(OTHER), at(start, s)),
+            Some(50.0),
+            "{s} s"
+        );
+    }
+    assert_eq!(a.source.asked, 1, "at most one enumeration per 30 s");
+    assert_eq!(a.temperature(&gpu(KNOWN), at(start, 30)), Some(45.0));
+    assert_eq!(a.temperature(&gpu(OTHER), at(start, 30)), Some(51.0));
+}
+
+/// A reopen that fails keeps the list it had and is asked again 30 s later.
+#[test]
+fn a_failed_reopen_keeps_the_list_and_is_asked_again_30_s_later() {
+    let mut a = adapters(
+        vec![
+            Answer::Ok(vec![(gpu(KNOWN), 1), (gpu(OTHER), 2)]),
+            Answer::Failed,
+            Answer::Ok(vec![(gpu(KNOWN), 3), (gpu(OTHER), 2)]),
+        ],
+        &[
+            (1, Answer::Failed),
+            (2, Answer::Ok(500)),
+            (3, Answer::Ok(450)),
+        ],
+    );
+    let start = Instant::now();
+    assert_eq!(a.temperature(&gpu(KNOWN), start), None);
+    assert_eq!(a.temperature(&gpu(KNOWN), at(start, 30)), None);
+    assert_eq!(
+        a.temperature(&gpu(OTHER), at(start, 31)),
+        Some(50.0),
+        "list kept"
+    );
+    assert_eq!(a.temperature(&gpu(KNOWN), at(start, 59)), None);
+    assert_eq!(a.source.asked, 2);
+    assert_eq!(a.temperature(&gpu(KNOWN), at(start, 60)), Some(45.0));
+}
+
+/// A read the gate postpones answers nothing and is no reason to open the adapters again.
+#[test]
+fn a_postponed_read_answers_nothing_and_reopens_nothing() {
+    let mut a = adapters(
+        vec![Answer::Ok(vec![(gpu(KNOWN), 1)])],
+        &[(1, Answer::Postponed)],
+    );
+    let start = Instant::now();
+    assert_eq!(a.temperature(&gpu(KNOWN), start), None);
+    assert_eq!(a.temperature(&gpu(KNOWN), at(start, 60)), None);
+    assert_eq!(a.source.asked, 1);
+}
