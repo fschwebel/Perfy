@@ -645,10 +645,12 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     `context::PageView::asked`), and read through two accessors, `HistoryState::timeline_runs` (the range the answer
     covers and the answer) and `HistoryState::timeline_error`. The lanes are built once per answer, theme and
     inventory and kept (the answer is fingerprinted at each frame, not cloned); a run's segment keeps its whole point
-    columns, and a column where shorter runs meet takes the fill that covers most of it, or none when the time without
-    a run covers more, so a lane draws at most one rectangle per point (`context::by_column`: columns from the epoch,
-    kept while the answer and the column width stay; 4 096 runs of 5 s at 6 h were 4 096 rectangles per lane, each
-    widened to a point, 2.8 ms of a 7-ms frame). Without an answer the item's place reads "Loading", "Waiting for the
+    columns, and a column where shorter runs meet takes a gap of the Not recorded lane or a limited run of the Limited
+    by lane that touches it (as Bottlenecks draws every run at least a point wide, a short sleep gap or limited burst
+    stays visible; BC-175), else the fill that covers most of it, or none when the time without a run covers more, so
+    a lane draws at most one rectangle per point (`context::by_column`: columns from the epoch, kept while the answer
+    and the column width stay; 4 096 runs of 5 s at 6 h were 4 096 rectangles per lane, each widened to a point, 2.8
+    ms of a 7-ms frame). Without an answer the item's place reads "Loading", "Waiting for the
     Perfy service" or "Not available: <cause>" (node "Measurements Bottlenecks lanes: state").
   - Time column (SD7): the lanes' plot starts and ends where every chart's plot does (`TimeColumn::plot_x`), and the
     lane names stand whole in the left gutter (below). The plot is one node, "Measurements Bottlenecks lanes", valued

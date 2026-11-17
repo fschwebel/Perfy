@@ -306,38 +306,109 @@ fn spans(segments: &[lanes::Segment]) -> Vec<(i64, i64, u8)> {
 }
 
 /// Item 298: a segment keeps the whole columns it covers; a column where segments or a segment and the time without
-/// one meet takes the fill that covers most of it, or none when the time without a segment covers more; touching
-/// columns of one fill are one segment. Columns of 100 µs from the epoch.
+/// one meet takes the fill that covers most of it, or none when the time without a segment covers more; a segment of
+/// rank 1 takes any column it touches, the one covering most of it among those of rank 1; touching columns of one fill
+/// are one segment. Columns of 100 µs from the epoch.
 #[test]
 fn a_lane_draws_one_fill_per_column() {
     // Whole columns stay as they are.
-    assert_eq!(spans(&by_column(&[seg(200, 500, 1)], 100)), [(200, 500, 1)]);
-    // An edge inside a column: the fill covers half of column 1 (it takes it) and a fifth of column 5 (left empty).
-    assert_eq!(spans(&by_column(&[seg(150, 520, 1)], 100)), [(100, 500, 1)]);
-    // Two fills in column 0: the one covering most of it; a fill over a tenth of column 1: none.
     assert_eq!(
-        spans(&by_column(
-            &[seg(0, 30, 1), seg(30, 90, 2), seg(100, 110, 3)],
-            100
-        )),
-        [(0, 100, 2)]
+        spans(&by_column(&[seg(200, 500, 1)], &[], 100)),
+        [(200, 500, 1)]
     );
+    // An edge inside a column: the fill covers half of column 1 (it takes it) and a fifth of column 5 (left empty).
+    assert_eq!(
+        spans(&by_column(&[seg(150, 520, 1)], &[], 100)),
+        [(100, 500, 1)]
+    );
+    // Two fills in column 0: the one covering most of it; a fill over a tenth of column 1: none.
+    let three = [seg(0, 30, 1), seg(30, 90, 2), seg(100, 110, 3)];
+    assert_eq!(spans(&by_column(&three, &[], 100)), [(0, 100, 2)]);
+    // Of rank 1, the shorter fill of column 0 and the tenth of column 1 take their columns.
+    assert_eq!(
+        spans(&by_column(&three, &[1, 0, 1], 100)),
+        [(0, 100, 1), (100, 200, 3)]
+    );
+    // Two fills of rank 1 in a column: the one covering most of it.
+    assert_eq!(spans(&by_column(&three, &[1, 1, 0], 100)), [(0, 100, 2)]);
     // Before the epoch too: column -1 is [-100, 0).
-    assert_eq!(spans(&by_column(&[seg(-90, -10, 4)], 100)), [(-100, 0, 4)]);
-    // Thousands of short runs of alternating fills: at most one segment per column (20 480 µs in 1 366 columns).
+    assert_eq!(
+        spans(&by_column(&[seg(-90, -10, 4)], &[], 100)),
+        [(-100, 0, 4)]
+    );
+    // Thousands of short runs of alternating fills: at most one segment per column (20 480 µs in 1 366 columns),
+    // whatever their ranks.
     let many: Vec<lanes::Segment> = (0..4_096)
         .map(|i| seg(i * 5, i * 5 + 5, (i % 3) as u8))
         .collect();
-    let shown = by_column(&many, 15);
-    assert!(!shown.is_empty() && shown.len() <= 1_366, "{}", shown.len());
+    let ranks: Vec<u8> = (0..4_096).map(|i| u8::from(i % 7 == 0)).collect();
+    for ranks in [&[][..], &ranks[..]] {
+        let shown = by_column(&many, ranks, 15);
+        assert!(!shown.is_empty() && shown.len() <= 1_366, "{}", shown.len());
+    }
     // A column of no width is one µs wide: every segment as it is.
-    assert_eq!(by_column(&many, 0).len(), many.len());
-    assert!(by_column(&[], 100).is_empty());
+    assert_eq!(by_column(&many, &[], 0).len(), many.len());
+    assert!(by_column(&[], &[], 100).is_empty());
 }
 
-/// Item 298, AGENTS.md section 15: whatever the segments (out of order, overlapping, empty, at the limits of time)
-/// and the width, the columns never panic; from ordered segments without overlap they are ordered, without overlap,
-/// at most one per column.
+/// F7 of the review of item 298 (BC-175): a column takes a gap of the Not recorded lane, or a limited run of the
+/// Limited by lane, that touches it, before a fill that covers more of it or the time without a run: a one-second GPU
+/// limit among idle seconds and a 2-s gap stay visible in columns of 100 s, as Bottlenecks draws every run at least a
+/// point wide. A column of idle and not limited seconds still takes the fill that covers most of it.
+#[test]
+fn a_short_limited_run_or_gap_keeps_its_column() {
+    use LabelState::{Idle, Limited, Unconstrained};
+    let run = |from: i64, to: i64, state: LabelState, limiter: Option<&str>| TimelineRun {
+        from: at(from),
+        to: at(to),
+        seconds: u32::try_from(to - from).expect("in order"),
+        state,
+        limiter: limiter.map(|l| Name::cut(l).expect("a name")),
+        also_on: Vec::new(),
+        workload: None,
+        confidence: Some(0.8),
+        reason: None,
+        tags: Vec::new(),
+    };
+    // Columns of 100 s from the epoch: at(0) starts one. Column 0: 99 s idle and 1 s limited by the GPU; column 2: 98
+    // s idle around a gap of 2 s; column 3: 60 s not limited and 40 s idle.
+    let reply = TimelineReply {
+        runs: vec![
+            run(0, 99, Idle, None),
+            run(99, 100, Limited, Some("GPU")),
+            run(100, 250, Idle, None),
+            run(252, 300, Idle, None),
+            run(300, 360, Unconstrained, None),
+            run(360, 400, Idle, None),
+        ],
+        ..reply_of(&[(400, Idle, None, None)])
+    };
+    let v = visuals();
+    let built = build(&reply, &DeviceNames::default(), &v);
+    let lanes = in_columns(&built.lanes, &built.ranks, 100_000_000);
+    let fill_over = |lane: usize, (a, b): (i64, i64)| {
+        lanes[lane]
+            .segments
+            .iter()
+            .find(|s| s.from <= at(a).micros() && s.to >= at(b).micros())
+            .map(|s| s.fill)
+    };
+    let gpu = Fill::Solid(crate::ui::palette::Family::Gpu.colour(false, v.dark_mode));
+    assert_eq!(fill_over(1, (0, 100)), Some(gpu), "{:?}", lanes[1].segments);
+    let gap = fill_over(2, (200, 300));
+    assert!(gap.is_some(), "{:?}", lanes[2].segments);
+    assert_eq!(
+        fill_over(1, (300, 400)),
+        Some(timeline::limiter_fill(State::Unconstrained, None, &v))
+    );
+    for lane in &lanes {
+        assert!(lane.segments.len() <= 4, "{:?}", lane.segments);
+    }
+}
+
+/// Item 298, AGENTS.md section 15: whatever the segments (out of order, overlapping, empty, at the limits of time),
+/// their ranks (missing or not) and the width, the columns never panic; from ordered segments without overlap they
+/// are ordered, without overlap, at most one per column.
 #[test]
 fn the_columns_of_a_lane_are_ordered_and_bounded() {
     perfy_testkit::check("lanes-columns", 2_000, |rng, _| {
@@ -345,14 +416,17 @@ fn the_columns_of_a_lane_are_ordered_and_bounded() {
         let mut at = rng.range_i64(-1_000_000, 1_000_000);
         let first = at.div_euclid(width);
         let mut segments = Vec::new();
+        let mut ranks = Vec::new();
         for _ in 0..rng.below(300) {
             at += rng.range_i64(0, 50_000);
             let len = rng.range_i64(1, 80_000);
             segments.push(seg(at, at + len, rng.below(4) as u8));
+            ranks.push(u8::from(rng.chance(0.3)));
             at += len;
         }
+        ranks.truncate(rng.below(ranks.len() as u64 + 1) as usize);
         let columns = at.div_euclid(width) - first + 1;
-        let shown = by_column(&segments, width);
+        let shown = by_column(&segments, &ranks, width);
         if shown.len() as i64 > columns {
             return Err(format!("{} segments for {columns} columns", shown.len()));
         }
@@ -373,7 +447,9 @@ fn the_columns_of_a_lane_are_ordered_and_bounded() {
         seg(i64::MIN, i64::MAX, 5),
     ];
     for width in [i64::MIN, -1, 0, 1, 2, 1_300, i64::MAX] {
-        let _ = by_column(&odd, width);
+        for ranks in [&[][..], &[1, 0, 1, 1, 0, 1, 1][..]] {
+            let _ = by_column(&odd, ranks, width);
+        }
     }
 }
 

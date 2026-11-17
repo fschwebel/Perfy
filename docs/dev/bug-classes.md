@@ -2673,7 +2673,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   answer or with one shape per cell is derived once per answer (request id) and borrowed.
 - **Prevention**: per-answer caches in egui's memory keyed by the answer's request id (`HistoryData::request`):
   `cpu::Derived` and `chart::kept_lines`; lines drawn with `PlotPoints::Borrowed`; dense cell grids drawn as a
-  texture (`heat_strip::HistoryImage`), not a mesh.
+  texture (`heat_strip::HistoryImage`), not a mesh. A summary drawn per column to bound the shapes keeps visible
+  what a reader looks for in it: the lanes item's columns give a gap or a limited run that touches a column before
+  a longer plain fill (`context::by_column` ranks, item 298).
 - **Regression test**: `perfy` unit tests `the_derived_values_are_kept_until_a_new_answer` (default tier) and
   `slow_the_cpu_chart_of_36_series_and_2048_columns_fits_the_frame_budget` (`slow` tier).
 - **Instances**:
@@ -2708,6 +2710,17 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `ui::pages::history::context::tests::the_lanes_are_built_once_per_answer`, `a_lane_draws_one_fill_per_column`,
     `the_columns_of_a_lane_are_ordered_and_bounded`. Checked: Bottlenecks draws the runs of its answer with the same
     widget and clones its answer at every frame (`timeline.rs`, the review note's residual risks); left to item 297.
+  - Item 298 2026-11-17 (F7 of its review), a consequence of the fix above: a column took the fill covering most of
+    it, so a limited run or a gap shorter than half a column disappeared (about 5 s at 6 h on a 2 000-point plot,
+    150 s at 7 days), which Bottlenecks shows at least a point wide: for the same shared range the two pages showed
+    different lanes. Fixed: a gap of the Not recorded lane and a limited run of the Limited by lane take any column
+    they touch, before idle, not limited and capped runs and the time without a run (`context::Built::ranks`), at the
+    same drawing cost (one rectangle per column at most). Searched: the other summaries drawn per column, the CPU
+    heat strip (`heat_strip::HistoryImage`: the column maximum of raw samples, the bucket mean of a rollup tier,
+    which is the tier's own resolution) and the overview's bars (the column maximum, item 295), keep the peak a
+    reader looks for; not affected. Unit test
+    `ui::pages::history::context::tests::a_short_limited_run_or_gap_keeps_its_column` (failed: column 0 drawn Idle,
+    the GPU second hidden).
 
 ### BC-176 Empty label node exposed to AccessKit
 

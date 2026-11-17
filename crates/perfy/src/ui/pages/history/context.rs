@@ -89,6 +89,9 @@ pub fn share_node(name: &str) -> String {
 struct Built {
     /// Workload, Limited by and Not recorded, touching segments of one fill and text merged.
     lanes: Vec<Lane>,
+    /// The rank of each segment of `lanes` in a point column ([`by_column`]): 1 for a gap of the Not recorded lane
+    /// and a limited run of the Limited by lane, which a column shows whenever they touch it; 0 for the others.
+    ranks: Vec<Vec<u8>>,
     /// The share of each run of the answer, in its order: an index into `keys`; `None` for an idle run.
     run_keys: Vec<Option<usize>>,
     /// The shares: their name (a limiter by its resource, a state by its words) and the fill of their swatch.
@@ -226,6 +229,21 @@ fn build(reply: &TimelineReply, devices: &Arc<DeviceNames>, visuals: &egui::Visu
     for lane in &mut lanes {
         merge_touching(&mut lane.segments);
     }
+    // A run of the Limited by lane that is neither idle, not limited nor capped is limited.
+    let plain: Vec<Fill> = [State::Idle, State::Unconstrained, State::Capped]
+        .into_iter()
+        .map(|s| timeline::limiter_fill(s, None, visuals))
+        .collect();
+    let ranks = lanes
+        .iter()
+        .map(|lane| {
+            let notable = |s: &lanes::Segment| match lane.name.as_str() {
+                name if name == NAMES[1] => !plain.contains(&s.fill),
+                name => name == NAMES[2],
+            };
+            lane.segments.iter().map(|s| u8::from(notable(s))).collect()
+        })
+        .collect();
     let mut keys: Vec<(String, Fill)> = Vec::new();
     let mut run_keys = Vec::with_capacity(reply.runs.len());
     for r in &reply.runs {
@@ -250,6 +268,7 @@ fn build(reply: &TimelineReply, devices: &Arc<DeviceNames>, visuals: &egui::Visu
     }
     Built {
         lanes,
+        ranks,
         run_keys,
         keys,
         idle: timeline::limiter_fill(State::Idle, None, visuals),
@@ -275,6 +294,8 @@ fn merge_touching(segments: &mut Vec<lanes::Segment>) {
 struct Columns<'a> {
     /// The lane's segments.
     segments: &'a [lanes::Segment],
+    /// The rank of each segment (0 when missing): a segment of a higher rank takes any column it touches.
+    ranks: &'a [u8],
     /// The width of a column, µs.
     width: i64,
     /// The column being filled, and the time of it each fill and text covers (by the index of a segment that has
@@ -299,8 +320,13 @@ impl Columns<'_> {
             .is_some_and(|(x, y)| x.fill == y.fill && x.text == y.text)
     }
 
-    /// Ends the open column: it takes the fill that covers most of it, or none when the time without a segment covers
-    /// more.
+    /// The rank of segment `i`.
+    fn rank(&self, i: usize) -> u8 {
+        self.ranks.get(i).copied().unwrap_or(0)
+    }
+
+    /// Ends the open column: it takes the fill of the highest rank that touches it, the one covering most of it
+    /// among those of that rank; of rank 0, none when the time without a segment covers more.
     fn close(&mut self) {
         let Some(c) = self.open.take() else {
             return;
@@ -311,14 +337,14 @@ impl Columns<'_> {
             .iter()
             .fold(0i64, |sum, p| sum.saturating_add(p.1));
         let empty = end.saturating_sub(start).saturating_sub(covered);
-        let most = self
+        let best = self
             .parts
             .iter()
             .fold(None, |best: Option<(usize, i64)>, p| match best {
-                Some(b) if b.1 >= p.1 => Some(b),
+                Some(b) if (self.rank(b.0), b.1) >= (self.rank(p.0), p.1) => Some(b),
                 _ => Some(*p),
             });
-        if let Some((i, _)) = most.filter(|m| m.1 >= empty) {
+        if let Some((i, _)) = best.filter(|b| self.rank(b.0) > 0 || b.1 >= empty) {
             self.spans.push((start, end, i));
         }
         self.parts.clear();
@@ -339,17 +365,19 @@ impl Columns<'_> {
     }
 }
 
-/// `segments` (in time order, without overlap) as drawn in columns `width` µs wide from the Unix epoch (item 298),
-/// one per point of the plot: a segment keeps the whole columns it covers; a column where shorter segments, or a
-/// segment and the time without one, meet takes the fill that covers most of it, or none when the time without a
-/// segment covers more; touching segments of one fill and text are then one, which clones its text. So a lane draws
-/// at most one rectangle per point. Before, 4 096 runs of 5 s over 6 h were 4 096 rectangles per lane, each widened
-/// to a point, drawn and tessellated at every frame: 2.8 ms of a 7-ms frame in a release build. The columns stand on
-/// the epoch, not on the page range, so that a range following the clock keeps them ([`LanesView`]). Never panics,
-/// whatever the times.
-fn by_column(segments: &[lanes::Segment], width: i64) -> Vec<lanes::Segment> {
+/// `segments` (in time order, without overlap) of the ranks `ranks` as drawn in columns `width` µs wide from the Unix
+/// epoch (item 298), one per point of the plot: a segment keeps the whole columns it covers; a column where shorter
+/// segments, or a segment and the time without one, meet takes a segment of rank 1 that touches it (a gap of the Not
+/// recorded lane, a limited run of the Limited by lane: as Bottlenecks draws every run at least a point wide, a short
+/// one stays visible), else the fill that covers most of it, or none when the time without a segment covers more;
+/// touching segments of one fill and text are then one, which clones its text. So a lane draws at most one rectangle
+/// per point. Before, 4 096 runs of 5 s over 6 h were 4 096 rectangles per lane, each widened to a point, drawn and
+/// tessellated at every frame: 2.8 ms of a 7-ms frame in a release build. The columns stand on the epoch, not on the
+/// page range, so that a range following the clock keeps them ([`LanesView`]). Never panics, whatever the times.
+fn by_column(segments: &[lanes::Segment], ranks: &[u8], width: i64) -> Vec<lanes::Segment> {
     let mut c = Columns {
         segments,
+        ranks,
         width: width.max(1),
         open: None,
         parts: Vec::new(),
@@ -399,14 +427,20 @@ fn by_column(segments: &[lanes::Segment], width: i64) -> Vec<lanes::Segment> {
     out
 }
 
-/// `lanes` as drawn in columns `width` µs wide ([`by_column`]).
-fn in_columns(lanes: &[Lane], width: i64) -> Vec<Lane> {
+/// `lanes` of the segment ranks `ranks` (one list per lane, [`Built::ranks`]) as drawn in columns `width` µs wide
+/// ([`by_column`]).
+fn in_columns(lanes: &[Lane], ranks: &[Vec<u8>], width: i64) -> Vec<Lane> {
     lanes
         .iter()
-        .map(|l| Lane {
+        .enumerate()
+        .map(|(i, l)| Lane {
             name: l.name.clone(),
             hover: l.hover.clone(),
-            segments: by_column(&l.segments, width),
+            segments: by_column(
+                &l.segments,
+                ranks.get(i).map_or(&[][..], Vec::as_slice),
+                width,
+            ),
             outlines: l.outlines.clone(),
             marks: l.marks.clone(),
         })
@@ -434,7 +468,7 @@ fn columns_kept(app: &mut App, built: &Arc<Built>, width: i64) -> Arc<Vec<Lane>>
     {
         return Arc::clone(lanes);
     }
-    let lanes = Arc::new(in_columns(&built.lanes, width));
+    let lanes = Arc::new(in_columns(&built.lanes, &built.ranks, width));
     view.drawn = Some((Arc::clone(built), width, Arc::clone(&lanes)));
     lanes
 }
