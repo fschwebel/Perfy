@@ -2400,6 +2400,77 @@ fn a_helper_silent_while_the_supervisor_was_held_past_the_heartbeat_is_not_hung(
     assert_eq!(machine.lock().preflights, 1, "no restart: {seen:?}");
 }
 
+/// Integration follow-up review SR-03 (BC-2680): with the production timings (a look a second, a 3 s heartbeat) the
+/// deadline moves by a step's excess over a normal one, from a step of twice the look interval on: a freeze of 2.6 s,
+/// under the heartbeat, moves it by 1.6 s (before, only a step longer than the heartbeat moved it); a step of up to 2 s
+/// moves nothing; a sleep of 10 s moves it by 9 s.
+#[test]
+fn the_deadline_moves_by_the_excess_of_a_long_step() {
+    let normal = Timings::PRODUCTION.listener_check;
+    let ms = Duration::from_millis;
+    let d = Instant::now();
+    assert_eq!(after_step(d, ms(900), normal), d);
+    assert_eq!(after_step(d, ms(2000), normal), d);
+    assert_eq!(after_step(d, ms(2600), normal), d + ms(1600));
+    assert_eq!(after_step(d, ms(10_000), normal), d + ms(9000));
+}
+
+/// Integration follow-up review SR-03 (BC-2680): a freeze shorter than the heartbeat that begins after the helper's
+/// last record can still leave its deadline in the past at the thaw. Here, with a 3 s heartbeat, the helper sends
+/// nothing for 4 s after a `Contended` status; 0.8 s into that silence the supervisor is held 2.5 s (the fake machine's
+/// lock, at the first snapshot of a resume's settle phase), past the deadline but less than the heartbeat. The step
+/// moves the deadline by its excess over a normal one: the helper is not taken for hung, and it re-initialises after the
+/// resume without a restart. Before, only a step longer than the heartbeat moved the deadline: `Hung`, then a restart.
+#[test]
+fn a_hold_under_the_heartbeat_past_the_helpers_deadline_is_not_hung() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        heartbeat: Duration::from_secs(3),
+        ..FAST
+    };
+    let (s, hub) = start_with("pause-after-status:4000", &machine, timings);
+    wait_for(&hub, "running", is(State::Running, None));
+    let (_, rx) = hub.subscribe();
+    let end = Instant::now() + Duration::from_secs(30);
+    let mut seen = Vec::new();
+    let next_status = |until: fn(&Status) -> bool, seen: &mut Vec<Status>| loop {
+        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(crate::broker::hub::Item::Status(Source::Rmsdk, st)) => {
+                let found = until(&st);
+                seen.push(st);
+                if found {
+                    return;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => panic!("{e:?}: {seen:?}"),
+        }
+    };
+    next_status(|st| st.reason == Some(ReasonCode::Contended), &mut seen);
+    std::thread::sleep(Duration::from_millis(800));
+    let held = machine.lock();
+    // The supervisor takes the resume and waits for the lock to take the first snapshot of its settle phase.
+    s.resume();
+    std::thread::sleep(Duration::from_millis(2500));
+    drop(held);
+    // The Running of the re-initialisation, or the end of the run as hung.
+    next_status(
+        |st| st.state == State::Running || st.reason == Some(ReasonCode::Hung),
+        &mut seen,
+    );
+    s.stop();
+    assert!(
+        seen.iter().all(|st| st.reason != Some(ReasonCode::Hung)),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|st| st.detail == "re-initialising after a resume"),
+        "{seen:?}"
+    );
+    assert_eq!(machine.lock().preflights, 1, "no restart: {seen:?}");
+}
+
 /// Whether the state events hold the end of the settle phase of a start after a resume.
 fn settled_after_a_resume(machine: &FakeMachine) -> bool {
     machine
@@ -2887,7 +2958,7 @@ fn fake_helper() {
         other if other.starts_with("pause-after-status:") => {
             // Item 292 security review F2: Running, samples every 50 ms for 1 s, a `Contended` status (a state event of
             // the supervisor), then nothing for the given milliseconds (the helper slept), then Running and samples
-            // until stopped.
+            // until stopped; a `Resume` is answered with Starting and Running (integration follow-up review SR-03).
             let pause: u64 = other
                 .trim_start_matches("pause-after-status:")
                 .parse()
@@ -2899,11 +2970,16 @@ fn fake_helper() {
             let started = Instant::now();
             let mut paused = false;
             while Instant::now() < end {
-                if !matches!(
-                    channel.poll_command(&mut command).unwrap(),
-                    perfy_win::helper::Poll::Empty
-                ) {
-                    return;
+                match channel.poll_command(&mut command).unwrap() {
+                    perfy_win::helper::Poll::Command => match Command::decode(&command).unwrap() {
+                        Command::Stop => return,
+                        Command::Resume => {
+                            send(&mut channel, &mut seq, status(State::Starting, None));
+                            send(&mut channel, &mut seq, status(State::Running, None));
+                        }
+                    },
+                    perfy_win::helper::Poll::Closed => return,
+                    perfy_win::helper::Poll::Empty => {}
                 }
                 if !paused && started.elapsed() >= Duration::from_secs(1) {
                     paused = true;

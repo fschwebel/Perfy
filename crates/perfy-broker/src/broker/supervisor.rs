@@ -27,9 +27,10 @@
 //! 4. Liveness: no record within [`Timings::init_timeout`] before `Running`, or within [`Timings::heartbeat`]
 //!    after it (the helper samples once per second), kills the helper. Silence is judged by when the record
 //!    reader read each record (N1r2b-L01): a record that arrived by the deadline while the supervisor was held
-//!    (a snapshot, an event-log write) is processed, not taken for a hang. A step of the loop longer than the
-//!    heartbeat (a sleep of the PC, which `Instant` counts, or a supervisor held that long) moves the deadline forward
-//!    by that step (item 292 security review F2).
+//!    (a snapshot, an event-log write) is processed, not taken for a hang. A step of the loop longer than twice
+//!    [`Timings::listener_check`] (a sleep of the PC, which `Instant` counts, or a supervisor held that long) moves the
+//!    deadline forward by its excess over a normal step ([`after_step`]; item 292 security review F2, integration
+//!    follow-up review SR-03).
 //! 5. After a system resume ([`Supervisor::resume`]) the services settle first (DEC-91, SG3B-F03): a snapshot
 //!    every [`Timings::settle_interval`] until two consecutive ones are equal under the side-effect rules, at most
 //!    [`Timings::settle_cap`]; the changes seen meanwhile (devices re-enumerating after the wake) are logged, not
@@ -627,6 +628,23 @@ fn unexplained_detail(last: Option<ReasonCode>, how: Unexplained) -> String {
             format!("the helper sent nothing in time ({phase} Running) and was stopped")
         }
     }
+}
+
+/// The helper's deadline after a step of `step` between two looks of a run's loop at the clock (item 292 security
+/// review F2, integration follow-up review SR-03). The loop looks at least every `normal` ([`Timings::listener_check`]),
+/// so a step longer than twice that spans a sleep of the PC, which `Instant` counts and during which the helper could
+/// not send either, or a supervisor held that long (a snapshot, an event-log write). The deadline moves by the step's
+/// excess over a normal one: at most the time frozen or held, so that silence is judged on the time both were awake.
+/// Before SR-03 it moved only after a step longer than the heartbeat (3 s), by the whole step: a freeze of 2 to 3 s
+/// that began up to a second after the helper's last record left the deadline in the past at the thaw, and the first
+/// look killed the helper as `Hung`.
+fn after_step(deadline: Instant, step: Duration, normal: Duration) -> Instant {
+    if step <= normal.saturating_mul(2) {
+        return deadline;
+    }
+    step.checked_sub(normal)
+        .and_then(|excess| deadline.checked_add(excess))
+        .unwrap_or(deadline)
 }
 
 /// Configuration reasons: retried after [`Timings::config_retry`], not counted as crashes.
@@ -1361,19 +1379,13 @@ impl Run {
         let mut last_look = Instant::now();
         loop {
             let now = Instant::now();
-            // Item 292 security review F2 (BC-2680): the loop looks at the clock at least every
-            // `Timings::listener_check`, so a step longer than the heartbeat spans a sleep of the PC, which `Instant`
-            // counts and during which the helper could not send either, or a supervisor held that long (a snapshot,
-            // an event-log write). The deadline moves forward by the step, so that silence is judged on the time both
-            // were awake. Before, the first look after a wake found the deadline passed and killed the helper as
-            // `Hung`, and the restart initialised the SDK without settling.
+            // Item 292 security review F2 (BC-2680): a long step between two looks at the clock spans a sleep of the
+            // PC, or a supervisor held that long, and moves the deadline ([`after_step`]). Before, the first look
+            // after a wake found the deadline passed and killed the helper as `Hung`, and the restart initialised the
+            // SDK without settling.
             let step = now.saturating_duration_since(last_look);
             last_look = now;
-            if step > self.timings.heartbeat
-                && let Some(moved) = deadline.checked_add(step)
-            {
-                deadline = moved;
-            }
+            deadline = after_step(deadline, step, self.timings.listener_check);
             if now >= next_look {
                 next_look = now + self.timings.listener_check;
                 if !self.wanted() {

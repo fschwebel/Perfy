@@ -381,9 +381,11 @@ PC, which `Instant` counts), whose `Resume` event may come only after it (integr
 detected: a sleep during the helper's `Init`, whose `Resume` comes before the first `Running` and is dropped, and a
 sleep longer than the settle cap during a settle phase, which may then end at the wake (residuals, TM-20). The Ryzen
 Master series starts about one interval (1 s) later when nothing changes, up to 30 s later while drivers keep
-changing. A sleep of the PC is not silence: a step of the supervisor's loop longer than the heartbeat
-(a sleep, which `Instant` counts, or a supervisor held that long) moves the helper's deadline forward by that step,
-so the helper is not killed as `Hung` at the wake (item 292 security review F2).
+changing. A sleep of the PC is not silence: a step of the supervisor's loop longer than twice its look interval (1 s;
+a sleep, which `Instant` counts, or a supervisor held that long) moves the helper's deadline forward by the step's
+excess over a normal one, at most the time frozen or held, so the helper is not killed as `Hung` at the wake (item 292
+security review F2; integration follow-up review SR-03: only a step longer than the 3 s heartbeat moved it before, and
+a freeze of 2 to 3 s that began up to a second after the helper's last record still ended as `Hung`).
 
 Idle without a collector (RS-3, DEC-185, `supervisor.rs` step 8): no vendor code runs while nobody reads its data.
 Each supervisor looks at the hub's subscribers every second (`Hub::audience`: the subscriptions held, and how many
