@@ -12338,25 +12338,34 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `ChartView::held`): until the pointer moves, or a pointer button is pressed, on a chart, the charts, the CPU
   chart's heat strip and per-core charts and the power chart take no hover from it and draw the placed cursor,
   without a crosshair, hover label or tooltip under the pointer; a press elsewhere leaves it placed. Every item of the
-  page reports the time under the pointer through one gate (`history::Pointer::hover`), which takes none while the
-  placed cursor holds, so that an item added to the page later cannot set the cursor from its own hover.
+  page reports the time under the pointer through one gate (`history::Pointer::hover`, for the lanes item
+  `Pointer::lanes`), which takes none while the placed cursor holds, so that an item added to the page later cannot
+  set the cursor from its own hover; the lanes item also takes `held` (`context::PageView::held`: no hover text) and
+  a move or press on it ends the placed cursor, as on a chart.
 - **Regression test**: `perfy` `ui_timeline`
   `a_placed_cursor_holds_until_the_pointer_moves_or_presses_on_a_chart_in_both_themes` (failed before the fix: the
   readout named the second under the resting pointer, four and a half minutes from the placed one),
   `a_placed_second_outside_the_range_holds_under_a_resting_pointer_in_both_themes` (failed before its fix: "Cursor:
-  10:12:26" instead of "Cursor: point at a chart").
+  10:12:26" instead of "Cursor: point at a chart"),
+  `a_placed_cursor_holds_under_a_pointer_resting_on_any_chart_in_both_themes` (a rest on the lanes item too: before
+  the lanes went through the gate, "Cursor: 10:19:53" instead of the placed 10:24:22; without `held`, their hover
+  text shown), `a_pointer_moved_on_the_lanes_ends_a_placed_cursor_in_both_themes` (without the end of the placed
+  cursor, back to the placed second at rest); `history::tests`
+  `no_item_moves_a_placed_cursor_under_a_resting_pointer`.
 - **Instances**:
   - 2026-11-16 (item 297): fixed: Measurements' cursor after "Show in Measurements" or a second selected on
     Bottlenecks.
   - 2026-11-17 (E1 of the review of item 297): fixed: the hold required a drawn cursor, so that it ended at the
     second frame when the range did not hold the placed second (the shared range moved after it was explained),
     and the resting pointer's second replaced it (`placed` now follows `cursor_placed` alone).
-  - 2026-11-17 (E3 of the review of item 297): open until the join of item 298: its context lanes (not on this
-    branch) set the page's cursor from their own hover, which a pointer resting on the lanes after "Show in
-    Measurements" would turn into the cursor of every chart. The hold is now the page's rule (`history::Pointer`,
-    test `ui_timeline` `a_placed_cursor_holds_under_a_pointer_resting_on_any_chart_in_both_themes`, every plot of the
-    page; `history::tests::no_item_moves_a_placed_cursor_under_a_resting_pointer`); the lanes item reports its hover
-    through it and takes the hold as the charts do when it joins.
+  - 2026-11-17 (E3 of the review of item 297): the lanes item of item 298 set the page's cursor from its own hover,
+    which a pointer resting on the lanes after "Show in Measurements" turned into the cursor of every chart. The
+    hold is the page's rule (`history::Pointer`, test `ui_timeline`
+    `a_placed_cursor_holds_under_a_pointer_resting_on_any_chart_in_both_themes`, every plot of the page;
+    `history::tests::no_item_moves_a_placed_cursor_under_a_resting_pointer`). Fixed at the join of items 297 and
+    298: the lanes report their hover through `Pointer::lanes`, which takes none while the placed cursor holds and
+    keeps item 298's rule (the cursor moves, the readout's held second does not); they show no hover text then
+    (`context::PageView::held`), and a move or press on them ends the placed cursor.
 
 ### BC-2969 A time context shared by two pages, held by each as its own transient state
 

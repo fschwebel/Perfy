@@ -480,6 +480,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                         range: (from, to),
                         asked,
                         cursor: pointer.cursor,
+                        held: pointer.placed,
                         column,
                         follow: app.history.follow,
                         now,
@@ -714,9 +715,13 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             // second while the line went and "At cursor" read "-". A placed cursor goes once the pointer, moved or
             // pressed, is on a chart (SD10).
             // Item 298 (SD6): the pointer on the lanes moves the cursor, which every chart draws, without changing the
-            // held second; a click on a lane holds its second.
+            // held second; a click on a lane holds its second. A placed cursor goes once the pointer, moved or pressed,
+            // is on the lanes too.
             if pointer.hovered {
                 app.history.cursor_held = pointer.cursor;
+                app.history.cursor_placed = false;
+            }
+            if pointer.on_lanes {
                 app.history.cursor_placed = false;
             }
             if hold.is_some() {
@@ -761,11 +766,12 @@ fn chart_width(available: f32) -> f32 {
 }
 
 /// The page's cursor while the items of the page are drawn (UIR-14, LD-11, SD10): the cursor the items draw and the
-/// legend tables read, and whether a cursor placed from Bottlenecks holds. Every chart that reports the time under the
-/// pointer gives it to [`Pointer::hover`], which takes none while the placed cursor holds (BC-2968), so that the rule
-/// is the page's, not each item's (E3 of the review of item 297). The charts still draw no crosshair, hover label or
-/// tooltip while it holds (`ChartView::held`, `power::PageView::held`). The lanes item (item 298, SD6) gives its hover
-/// to [`Pointer::lanes`]: the cursor moves with it on every chart, but the second the readout holds does not.
+/// legend tables read, and whether a cursor placed from Bottlenecks holds. Every item that reports the time under the
+/// pointer gives it to the page, which takes none while the placed cursor holds (BC-2968), so that the rule is the
+/// page's, not each item's (E3 of the review of item 297): a chart to [`Pointer::hover`], the lanes item of item 298 to
+/// [`Pointer::lanes`], whose hover moves the cursor on every chart but not the second the readout holds (SD6). The
+/// items still draw no crosshair, hover label or tooltip while it holds (`ChartView::held`, `power::PageView::held`,
+/// `context::PageView::held`).
 #[derive(Debug, Clone, Copy)]
 struct Pointer {
     /// The time under the pointer on an item, else the page's cursor (`HistoryState::cursor_x`).
@@ -799,9 +805,10 @@ impl Pointer {
     }
 
     /// Takes `hover`, the time the lanes item reports under the pointer (item 298, SD6), as the cursor every chart
-    /// draws, without making it the second the readout holds.
+    /// draws, without making it the second the readout holds; none while a placed cursor holds (BC-2968: before, a
+    /// pointer resting on the lanes after "Show in Measurements" moved the placed cursor).
     fn lanes(&mut self, hover: Option<Timestamp>) {
-        if let Some(t) = hover {
+        if let Some(t) = hover.filter(|_| !self.placed) {
             self.cursor = Some(t);
             self.on_lanes = true;
         }
@@ -1088,6 +1095,17 @@ mod tests {
         let mut plain = Pointer::start(&HistoryState::default(), false);
         plain.hover(Some(t(20)));
         assert_eq!((plain.cursor, plain.hovered), (Some(t(20)), true));
+        // The lanes item of item 298 goes through the same rule: no hover of it at rest under a placed cursor; moved,
+        // its hover is the cursor, not a chart's (the readout's held second stays, SD6).
+        let mut lanes = Pointer::start(&h, false);
+        lanes.lanes(Some(t(50)));
+        assert_eq!((lanes.cursor, lanes.on_lanes), (Some(t(10)), false));
+        let mut lanes = Pointer::start(&h, true);
+        lanes.lanes(Some(t(50)));
+        assert_eq!(
+            (lanes.cursor, lanes.on_lanes, lanes.hovered),
+            (Some(t(50)), true, false)
+        );
     }
 
     /// The first `n` series of the app's catalogue.

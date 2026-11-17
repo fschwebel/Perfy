@@ -16,9 +16,11 @@
 //! - Colours (SD8): the Limited by lane keeps the resource families' hues (DEC-130); its legend lists the limiter
 //!   shares over the range shown, every share or the largest ones and "Other", in whole percentages that add up to
 //!   100 % (BC-135); the workloads are named in the Workload lane's runs. The charts keep their positional colours.
-//! - Pointer (SD6): hovering a lane moves the page's one cursor, drawn through the lanes and every chart; a click on a
-//!   lane holds its second for "What limited this?"; a click on a workload session zooms to the session with a margin
-//!   of 10 % either side (UIR-46); the charts and the heat strip keep their clicks.
+//! - Pointer (SD6): hovering a lane moves the page's one cursor, drawn through the lanes and every chart, through the
+//!   page's rule (`history::Pointer`): while a cursor placed from Bottlenecks holds, a pointer at rest on the lanes is
+//!   no hover and gets no tooltip (SD10, BC-2968); a click on a lane holds its second for "What limited this?"; a click
+//!   on a workload session zooms to the session with a margin of 10 % either side (UIR-46); the charts and the heat
+//!   strip keep their clicks.
 //! - Range (SD9): past 31 days the lanes cover the last 31 days (the service's limit) and the earlier part is hatched,
 //!   with a note; while following live data, the end not yet answered is drawn as pending.
 //! - Faults: the body is drawn inside a fault boundary of its own (`App::draw_part`, `guard::Part::HistoryLanes`): a
@@ -588,6 +590,9 @@ pub(super) struct PageView {
     /// the part of `range` it does not cover is drawn as pending (SD9).
     pub asked: (Timestamp, Timestamp),
     pub cursor: Option<Timestamp>,
+    /// Whether `cursor` was placed from Bottlenecks and holds while the pointer rests (SD10, BC-2968): the pointer on
+    /// the lanes is no hover and gets no tooltip, as on the charts (`ChartView::held`).
+    pub held: bool,
     pub column: TimeColumn,
     pub follow: bool,
     pub now: Timestamp,
@@ -917,7 +922,8 @@ pub(super) fn body(ui: &mut egui::Ui, app: &mut App, collapsed: bool, page: &Pag
             &uncovered,
             built.lanes.len(),
         );
-        if let Some((lane, t)) = drawn.hovered {
+        // A pointer at rest under a placed cursor is no pointer (SD10, BC-2968).
+        if let Some((lane, t)) = drawn.hovered.filter(|_| !page.held) {
             out.hover = Some(Timestamp::from_micros(t));
             let text = hover_text(
                 reply,

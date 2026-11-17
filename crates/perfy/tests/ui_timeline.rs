@@ -3231,7 +3231,9 @@ fn a_placed_cursor_holds_until_the_pointer_moves_or_presses_on_a_chart_in_both_t
 
 /// SD10, BC-2968 (E3 of the review of item 297): after "Show in Measurements", a pointer resting on any plot of the
 /// page, not only the first, leaves the cursor placed on the second: every item reports the pointer through one rule
-/// of the page (`history::Pointer`), in both themes, the window tall enough for every chart to be in view.
+/// of the page (`history::Pointer`), in both themes, the window tall enough for every chart to be in view. The lanes
+/// item of item 298, first in the Overview, is one of the rests: its hover moved the cursor under a resting pointer
+/// before it went through that rule.
 #[test]
 fn a_placed_cursor_holds_under_a_pointer_resting_on_any_chart_in_both_themes() {
     for look in [DARK, LIGHT] {
@@ -3240,8 +3242,16 @@ fn a_placed_cursor_holds_under_a_pointer_resting_on_any_chart_in_both_themes() {
         tall(&mut h);
         open(&mut h, "Measurements");
         measurements_answered(&mut h);
-        let rests: Vec<egui::Pos2> = history_plot_frames(&h).iter().map(|f| f.center()).collect();
+        let mut rests: Vec<egui::Pos2> =
+            history_plot_frames(&h).iter().map(|f| f.center()).collect();
         assert!(rests.len() >= 3, "{} plots", rests.len());
+        // The middle of the lanes item's Limited by lane.
+        let lanes = h.get_by_label(perfy::ui::pages::history::LANES_NODE).rect();
+        let on_lanes = egui::pos2(
+            lanes.center().x,
+            lanes.top() + perfy::ui::lanes::AXIS + perfy::ui::lanes::ROW * 1.5,
+        );
+        rests.push(on_lanes);
         open(&mut h, "Bottlenecks");
         for rest in rests {
             click_lanes(&mut h);
@@ -3262,8 +3272,63 @@ fn a_placed_cursor_holds_under_a_pointer_resting_on_any_chart_in_both_themes() {
                 format!("Cursor: {}", profile(look).time(at)),
                 "{look:?}: the pointer rests at {rest:?}"
             );
+            if rest == on_lanes {
+                // No hover text of the lanes under the resting pointer either, as on a chart.
+                h.run_steps(60);
+                assert!(
+                    h.query_all_by_label_contains("Click to hold this second")
+                        .next()
+                        .is_none(),
+                    "{look:?}: no hover text on the lanes"
+                );
+            }
             open(&mut h, "Bottlenecks");
         }
+    }
+}
+
+/// SD10, BC-2968 (items 297 and 298): a pointer that moves on the lanes item ends a cursor placed from Bottlenecks, as
+/// on a chart: the cursor follows the pointer there and stays with it once it rests, in both themes. Without the end
+/// of the placed cursor, the next frame at rest took the placed second again, so that the cursor went back and forth
+/// between the pointer and that second.
+#[test]
+fn a_pointer_moved_on_the_lanes_ends_a_placed_cursor_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, asked) = Labelled::new(recent());
+        let mut h = source_harness(source, look);
+        tall(&mut h);
+        open(&mut h, "Measurements");
+        measurements_answered(&mut h);
+        let lanes = h.get_by_label(perfy::ui::pages::history::LANES_NODE).rect();
+        // A tenth of the way along the lanes item's Limited by lane.
+        let on_lanes = egui::pos2(
+            lanes.left() + lanes.width() * 0.1,
+            lanes.top() + perfy::ui::lanes::AXIS + perfy::ui::lanes::ROW * 1.5,
+        );
+        open(&mut h, "Bottlenecks");
+        click_lanes(&mut h);
+        let at = asked
+            .lock()
+            .expect("lock")
+            .explains
+            .last()
+            .copied()
+            .expect("a second");
+        h.get_by_label(perfy::ui::pages::timeline::SHOW_IN_MEASUREMENTS)
+            .click_accesskit();
+        h.run_steps(4);
+        let placed = format!("Cursor: {}", profile(look).time(at));
+        assert_eq!(value_of(&h, "Measurements cursor"), placed, "{look:?}");
+        h.event(egui::Event::PointerMoved(on_lanes));
+        h.run_steps(2);
+        let pointed = value_of(&h, "Measurements cursor");
+        assert_ne!(pointed, placed, "{look:?}: the cursor follows the pointer");
+        h.run_steps(4);
+        assert_eq!(
+            value_of(&h, "Measurements cursor"),
+            pointed,
+            "{look:?}: and stays with it at rest"
+        );
     }
 }
 

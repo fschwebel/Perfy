@@ -676,7 +676,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     in the Workload lane zooms the page to the session with a tenth of its length either side, not after the clock
     (`context::session_zoom`); Enter or Space on the focused lanes holds the cursor's second. The charts and the heat
     strip keep their clicks. The hover text gives the run under the pointer field by field, or the time not
-    recorded, and what a click does there.
+    recorded, and what a click does there. The lanes' hover goes through the page's one rule (`history::Pointer`,
+    `Pointer::lanes`): while a cursor placed from Bottlenecks holds, a pointer at rest on the lanes moves nothing and
+    gets no hover text, and a move or a press on them ends the placed cursor, as on a chart (SD10, BC-2968; see the
+    cursor readout).
   - Range (SD9): past 31 days the lanes cover the last 31 days of the range, the most the Timeline answers: the
     earlier part is hatched (up to the start the service answers, which its rounding to whole minutes can put a few
     seconds later), its hover text says why, and a note under the lanes reads "The lanes cover the last 31 days of the
@@ -848,19 +851,21 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   on Bottlenecks' Explain panel calls `HistoryState::show_second`, which keeps the shared range (before item 297, it
   selected the 10 minutes around the second), puts the cursor on the second, draws its line on every chart and fills
   the legend tables' "At cursor" column. A cursor placed so (the link, or a second selected on Bottlenecks) holds
-  until the pointer moves, or a pointer button is pressed, on a chart (SD10, BC-2968, `HistoryState::cursor_placed`,
-  `ChartView::held`): a pointer at rest on a plot, where the button of the other page was, is no cursor; the plots,
-  the CPU chart's heat strip and per-core charts draw the placed cursor and no crosshair, hover label or tooltip under
-  it. A press off the charts (the status line, a legend row, a header button) leaves it placed. The rule is the
-  page's (E3 of the item's review, `history::Pointer`): every item that reports the time under the pointer (a chart,
-  the power chart, any item added to the chart list later, such as the context lanes of item 298) reports it
-  through one gate, which takes none while the placed cursor holds; an item that set the cursor from its own hover
-  would replace the placed cursor under a resting pointer. Before, the plot under a pointer at rest replaced the
-  placed cursor at once. It holds also when the range does not hold the second (the shared range moved after the
-  second was explained): no cursor is drawn and the readout asks to point at a chart; before, the hold ended as soon
-  as the placed cursor was not drawn (E1 of the item's review). Tests: `ui_timeline`
+  until the pointer moves, or a pointer button is pressed, on a chart or on the lanes item (SD10, BC-2968,
+  `HistoryState::cursor_placed`, `ChartView::held`, `context::PageView::held`): a pointer at rest on a plot or on the
+  lanes, where the button of the other page was, is no cursor; the plots, the CPU chart's heat strip and per-core
+  charts and the lanes draw the placed cursor and no crosshair, hover label or tooltip under it. A press off the
+  charts and the lanes (the status line, a legend row, a header button) leaves it placed. The rule is the page's (E3
+  of the item's review, `history::Pointer`): every item that reports the time under the pointer (a chart, the power
+  chart, the lanes item of item 298, any item added to the chart list later) reports it through one gate, which
+  takes none while the placed cursor holds; an item that set the cursor from its own hover would replace the placed
+  cursor under a resting pointer, as the lanes item did before it went through the gate. Before, the plot under a
+  pointer at rest replaced the placed cursor at once. It holds also when the range does not hold the second (the
+  shared range moved after the second was explained): no cursor is drawn and the readout asks to point at a chart;
+  before, the hold ended as soon as the placed cursor was not drawn (E1 of the item's review). Tests: `ui_timeline`
   `a_placed_cursor_holds_until_the_pointer_moves_or_presses_on_a_chart_in_both_themes`,
-  `a_placed_cursor_holds_under_a_pointer_resting_on_any_chart_in_both_themes`,
+  `a_placed_cursor_holds_under_a_pointer_resting_on_any_chart_in_both_themes` (a rest on every plot and on the
+  lanes, whose hover text is not shown), `a_pointer_moved_on_the_lanes_ends_a_placed_cursor_in_both_themes`,
   `a_placed_second_outside_the_range_holds_under_a_resting_pointer_in_both_themes`; `history::tests`
   `no_item_moves_a_placed_cursor_under_a_resting_pointer`. When the pointer leaves the
   charts, the cursor stays on the second the readout names (LD-11:
