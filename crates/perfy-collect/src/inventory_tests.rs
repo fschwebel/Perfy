@@ -1946,6 +1946,111 @@ fn the_retries_stop_after_the_bound_and_the_hourly_period_resumes() {
     );
 }
 
+/// The changes of the `gpu` family from each sunk snapshot to the next, as `key: old -> new` (what the store
+/// would record as change events; the other facts change at every simulated snapshot).
+fn gpu_changes(run: &GpuRun) -> Vec<Vec<String>> {
+    run.sunk
+        .windows(2)
+        .map(|pair| {
+            inventory::diff(&pair[0].1, &pair[1].1)
+                .into_iter()
+                .filter(|c| inventory::in_any_family(&c.key, &GPU_FAMILY))
+                .map(|c| format!("{}: {:?} -> {:?}", c.key, c.old, c.new))
+                .collect()
+        })
+        .collect()
+}
+
+/// BC-784 (the review of 5720eb12): a failed enumeration that the next retry recovers from adds no item; the
+/// snapshot between carries the GPU facts read last and nothing else changes in the `gpu` family.
+#[test]
+fn a_short_gpu_failure_records_no_item() {
+    let run = simulate_gpu_part(GpuScript {
+        settles: Vec::new(),
+        reads: vec![Some(1), None, Some(1)],
+        triggers: vec![Duration::from_secs(100)],
+        end: Duration::from_secs(1_000),
+    });
+    assert_eq!(
+        (sunk_summary(&run), gpu_changes(&run)),
+        (
+            vec![
+                gpus("1", "1", 0),
+                gpus("1", "2", 102_000),
+                gpus("1", "3", 112_050)
+            ],
+            vec![Vec::<String>::new(); 2]
+        )
+    );
+}
+
+/// BC-784 (the review of 5720eb12): an enumeration that keeps failing after a good start is recorded. Once the
+/// retries of an episode end without a read, the snapshots keep the GPU facts and carry `gpu.error` with the time
+/// of the last read, the same text in every snapshot (one change when it appears, none after, a later episode
+/// included); the first enumeration that succeeds removes it and stores its own change (a second GPU).
+#[test]
+fn a_gpu_failure_that_outlasts_the_retries_is_recorded_once_until_a_read() {
+    let s = Duration::from_secs;
+    let mut reads = vec![Some(1)];
+    reads.extend([None; 8]);
+    reads.push(Some(2));
+    let run = simulate_gpu_part(GpuScript {
+        settles: Vec::new(),
+        reads,
+        triggers: Vec::new(),
+        end: s(11_000),
+    });
+    let stale = format!(
+        "{GPU_STALE} 1970-01-01T00:01:40.000Z: {}; the GPU facts are those of that read",
+        perfy_win::Error::Timeout { api: "test" }
+    );
+    let with = |build: &str, at: u128| {
+        (
+            at,
+            Some("1".to_owned()),
+            Some(stale.clone()),
+            Some(build.to_owned()),
+            true,
+        )
+    };
+    let added = vec![format!("gpu.error: None -> Some({stale:?})")];
+    let none = Vec::<String>::new();
+    let changes = gpu_changes(&run);
+    assert_eq!(
+        (sunk_summary(&run), &changes[..8]),
+        (
+            vec![
+                gpus("1", "1", 0),
+                gpus("1", "2", 3_600_000),
+                gpus("1", "3", 3_610_050),
+                gpus("1", "4", 3_620_100),
+                with("5", 3_630_150),
+                with("6", 7_230_150),
+                with("7", 7_240_200),
+                with("8", 7_250_250),
+                with("9", 7_260_300),
+                gpus("2", "10", 10_860_300),
+            ],
+            &[
+                none.clone(),
+                none.clone(),
+                none.clone(),
+                added,
+                none.clone(),
+                none.clone(),
+                none.clone(),
+                none
+            ][..]
+        )
+    );
+    let last = &changes[8];
+    assert!(
+        last.contains(&format!("gpu.error: Some({stale:?}) -> None"))
+            && last.contains(&"gpu.count: Some(\"1\") -> Some(\"2\")".to_owned()),
+        "{last:?}"
+    );
+}
+
 /// Item 261: an enumeration that succeeds with one GPU fewer is stored as a change, at once or after a settle
 /// time.
 #[test]

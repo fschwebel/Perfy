@@ -559,7 +559,13 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   the end of the settle time (before the temperature provider's next read, which on a GPU whose read is slow every
   time starts the next one); a retry that finds a settle time running waits for its end again. Bound (BC-91): 3
   retries (`GPU_RETRIES`, about 70 s at the gate's back-off) within 5 minutes of the first snapshot not read
-  (`GPU_RETRY_WINDOW`); then the GPU part is left to the next scheduled or triggered snapshot. A retry takes the
+  (`GPU_RETRY_WINDOW`); then the GPU part is left to the next scheduled or triggered snapshot. From the end of an
+  episode whose retries did not read the GPU part, the snapshots that carry the kept facts also carry `gpu.error`
+  = "not read since <UTC time of the last read>: <error of the last failed enumeration, or that the D3DKMT calls
+  kept settling>; the GPU facts are those of that read" (`GPU_STALE`), the same text in every snapshot, so a driver
+  whose enumeration keeps failing is recorded as one `gpu.error` change event; the first snapshot that reads the
+  GPU part drops it (one more event, beside the GPU facts that changed). A failure that a retry recovers from
+  records nothing. A retry takes the
   whole snapshot: the collector injects the snapshot function behind its recording switch (#88), so a retry of
   the GPU part alone needs a reader injected by `perfy-collector` *(open)*. An enumeration that succeeds is
   stored as it is: a GPU removed or added is a change. The D3DKMT reference of the agent's GPU cross-check
@@ -1366,7 +1372,8 @@ reported, "after" the same register image decoded by the corrected table (golden
   change or hourly snapshot. The thread sends each snapshot to the writer, which stores it only when its facts changed,
   with one `InventoryChange` event per key ([storage.md](storage.md) §4). Every source is read without a privilege;
   a failing source gives a `<prefix>.error` item, except the GPU part during a settle time of the D3DKMT calls,
-  which keeps the GPU facts read last (§5.3). Keys:
+  which keeps the GPU facts read last, with `gpu.error` "not read since ..." once its bounded retries have ended
+  without a read (§5.3). Keys:
   - `display.count`, `display.<i>.{connection,monitor,edid,name,mode,refresh_rates,vertical_range,vrr}`: the
     displays connected now when the signed-in user's agent reports them (item 223, ipc.md §7.2: active display
     paths, primary first, virtual monitors left out; `connection` is `built-in`, `HDMI`, `DisplayPort`, `DVI`,

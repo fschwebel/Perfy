@@ -406,6 +406,17 @@ pub fn gpu_facts(facts: &mut Facts, gpus: &[GpuRead]) {
 /// (`GpuKeep`).
 pub const GPU_NOT_READ: &str = "not read yet: the D3DKMT calls settle after a slow or failed call";
 
+/// The start of `gpu.error` in the snapshots that carry the GPU part read last once the retries of an episode
+/// ([`GPU_RETRIES`], [`GPU_RETRY_WINDOW`]) have ended without reading it (`GpuKeep`): followed by the time of that
+/// read (UTC), why the part was not read since (the error of the last failed enumeration, or [`GPU_SETTLING`]),
+/// and [`GPU_KEPT`]. Removed by the first snapshot that reads the GPU part.
+pub const GPU_STALE: &str = "not read since";
+/// The reason in a [`GPU_STALE`] text when no enumeration failed with an error (the settle times kept it from
+/// being made).
+const GPU_SETTLING: &str = "the D3DKMT calls kept settling after a slow or failed call";
+/// The end of a [`GPU_STALE`] text.
+const GPU_KEPT: &str = "the GPU facts are those of that read";
+
 /// The key family of the GPU part (`gpu.count`, `gpu.error`, `gpu.N.*`).
 const GPU_FAMILY: [&str; 1] = ["gpu"];
 
@@ -1518,18 +1529,48 @@ struct Episode {
 ///   `gpu.error`, as a failed enumeration was before the settle gate. A stop drops it: the store keeps the
 ///   inventory it holds, and the next start reads the facts again.
 /// - The snapshot is taken again at the end of the settle time, a bounded number of times ([`Episode`]).
+/// - Once an episode has ended without the GPU part read, the snapshots that carry the kept facts also carry
+///   `gpu.error` starting with [`GPU_STALE`] (the time of the last read, and why the part was not read since),
+///   until a snapshot reads the GPU part: an enumeration that keeps failing (a broken driver) is recorded, once,
+///   with a text that stays the same from one snapshot to the next.
 /// - A snapshot whose enumeration succeeded is sunk as it is: a GPU removed or added is a change.
 #[derive(Debug, Default)]
 struct GpuKeep {
-    /// The `gpu` facts of the last snapshot whose GPU part was read.
-    last: Option<Vec<Item>>,
+    /// The `gpu` facts of the last snapshot whose GPU part was read, and when it was taken.
+    last: Option<(Timestamp, Vec<Item>)>,
     /// The snapshot held back.
     held: Option<Snapshot>,
     /// The episode in progress.
     episode: Option<Episode>,
+    /// Why the GPU part of the episode in progress was not read: the error of its last failed enumeration.
+    reason: Option<String>,
+    /// The `gpu.error` item carried with the kept facts since an episode ended without the GPU part read.
+    stale: Option<Item>,
 }
 
 impl GpuKeep {
+    /// The episode in progress ends without the GPU part read: from now on the kept facts carry `gpu.error`
+    /// ([`GPU_STALE`]), unless they already do. Its text holds no value that changes from one snapshot to the
+    /// next (the time of the last read, and the reason of the first episode that ended), so the store records it
+    /// once.
+    fn end_episode(&mut self) {
+        self.episode = None;
+        if self.stale.is_some() {
+            return;
+        }
+        let Some((at, _)) = &self.last else {
+            return;
+        };
+        let at = perfy_model::log::utc_millis(*at);
+        let reason = self.reason.as_deref().unwrap_or(GPU_SETTLING);
+        self.stale = Item::new(
+            "gpu.error",
+            &format!("{GPU_STALE} {at}: {reason}; {GPU_KEPT}"),
+        )
+        .or_else(|_| Item::new("gpu.error", &format!("{GPU_STALE} {at}; {GPU_KEPT}")))
+        .ok();
+    }
+
     /// A retry of the episode is taken (counted before the snapshot, so one that panics counts too).
     fn retried(&mut self) {
         if let Some(episode) = &mut self.episode {
@@ -1547,11 +1588,20 @@ impl GpuKeep {
                     .filter(|i| inventory::in_any_family(&i.key, &GPU_FAMILY))
                     .cloned()
                     .collect();
-                self.last = Some(part);
+                self.last = Some((snapshot.taken_at, part));
             }
             self.held = None;
             self.episode = None;
+            self.reason = None;
+            self.stale = None;
             return Some(snapshot);
+        }
+        if let Some(detail) = snapshot
+            .get("gpu.error")
+            .and_then(|e| e.strip_prefix(GPU_NOT_READ))
+            .and_then(|e| e.strip_prefix(": "))
+        {
+            self.reason = Some(detail.to_owned());
         }
         self.episode.get_or_insert(Episode {
             since: now,
@@ -1559,12 +1609,13 @@ impl GpuKeep {
         });
         let bound = self.retry_at(now, None).is_none();
         if bound {
-            self.episode = None;
+            self.end_episode();
         }
         match &self.last {
-            Some(part) => {
+            Some((_, part)) => {
                 self.held = None;
-                Some(snapshot.with_families_replaced(&GPU_FAMILY, part, snapshot.taken_at))
+                let fresh: Vec<Item> = part.iter().chain(&self.stale).cloned().collect();
+                Some(snapshot.with_families_replaced(&GPU_FAMILY, &fresh, snapshot.taken_at))
             }
             None if bound => {
                 self.held = None;
@@ -1605,7 +1656,9 @@ impl GpuKeep {
         if at.is_some() {
             return (at, None);
         }
-        self.episode = None;
+        if self.episode.is_some() {
+            self.end_episode();
+        }
         (None, self.held.take())
     }
 }
