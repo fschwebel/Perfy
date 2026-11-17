@@ -97,6 +97,8 @@ try {
     Assert-Refused 'List' { Add-PerfyLateMarkedHelperProblem -Result ([ordered]@{ steps = (New-Object System.Collections.ArrayList) }) -BrokerId 0 -List { param($Id) $null = $Id; @() } }
     Assert-Refused 'ReadHold' { Invoke-PerfyPawnioReenableStep -Result ([ordered]@{ steps = @() }) -ReadHold { @() } -WhatIf }
     Assert-Refused 'PollMilliseconds' { Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -PollMilliseconds 10 }
+    Assert-Refused 'ConfirmMilliseconds' { Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -ConfirmMilliseconds 10 }
+    Assert-Refused 'ConfirmMilliseconds' { Wait-PerfyHelperEvidence -Source rmsdk -Since ([DateTime]::Now) -TimeoutSeconds 0 -ConfirmMilliseconds 10 }
     Assert-Refused 'List' { Invoke-PerfyHelperMitigationCheck -Result $result -BrokerId 0 -List { param($Id) $null = $Id; @() } }
     Assert-Refused 'Mitigation' { Invoke-PerfyHelperMitigationCheck -Result $result -BrokerId 0 -Mitigation { param($Id) $null = $Id; @{} } }
     Assert-Refused 'PollMilliseconds' { Invoke-PerfyHelperMitigationCheck -Result $result -BrokerId 0 -PollMilliseconds 10 }

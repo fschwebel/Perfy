@@ -131,11 +131,12 @@ Invoke-PerfyPawnioReenableStep -Result $result `
     -WaitEvidence { param($since) $null = $since; [pscustomobject]@{ events = @(); pawnio = (Get-RunningEvidence); waitedSeconds = 0 } } `
     -ReadDriver { [ordered]@{ exists = $true; state = 'Running'; startMode = 'Manual' } } -ReadHold { @($rmsdkHold, $recorded, $unwritten) }.GetNewClosure()
 Assert-That ((Get-StepList $result) -ceq 'settings-before:True,pawnio-reenable:True,pawnio-helper-running:True,settings-after:True') ('a recorded PawnIO stop and an rmsdk hold do not stop the re-enable: ' + (Get-StepList $result))
-# Wait-PerfyPawnioEvidence through its Read seam: empty, then the verified start; and a timeout.
+# Wait-PerfyPawnioEvidence through its Read seam: empty, then the verified start; and a timeout (-ConfirmMilliseconds
+# 0: the confirmation of a Running state, integration follow-up review SR-01, is tested in RmsdkReenable.Tests.ps1).
 $polls = [System.Collections.Queue]::new()
 $polls.Enqueue(@()); $polls.Enqueue(@([ordered]@{ id = 1; level = 'Information'; timeUtc = '2026-10-17T00:00:00Z'; text = 'pawnio: Running after a passed side-effect check (modules=24; privileges=SeChangeNotifyPrivilege)' }))
-$wait = Wait-PerfyPawnioEvidence -Since ([DateTime]::UtcNow) -TimeoutSeconds 5 -PollMilliseconds 1 -Read { param($since) $null = $since; $polls.Dequeue() }.GetNewClosure()
-Assert-That ($wait.pawnio.running -and ($polls.Count -eq 0)) 'the wait ends on the verified start'
+$wait = Wait-PerfyPawnioEvidence -Since ([DateTime]::UtcNow) -TimeoutSeconds 5 -PollMilliseconds 1 -ConfirmMilliseconds 0 -Read { param($since) $null = $since; $polls.Dequeue() }.GetNewClosure()
+Assert-That ($wait.pawnio.running -and [bool]$wait.confirmed -and ($polls.Count -eq 0)) 'the wait ends on the verified start'
 $wait = Wait-PerfyPawnioEvidence -Since ([DateTime]::UtcNow) -TimeoutSeconds 0 -PollMilliseconds 1 -Read { param($since) $null = $since; @() }
 Assert-That (-not $wait.pawnio.running) 'a timeout returns the evidence so far'
 

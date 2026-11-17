@@ -5902,18 +5902,21 @@ function Get-PerfyReadingsProof {
     <#
     .SYNOPSIS
     Integration security review I5: whether a helper's readings are proven by its broker events
-    (Get-PerfyRmsdkEvidence): a verified start and a newest state that is a Running one. A step that records a newest
-    state of records the rmsdk helper skips (Test-PerfyEvidenceUnfilled) or of a read failure outside the installation
-    (Test-PerfyEvidenceOutside) passes with a note, so its result also carries {proven, newestState}, which the reader
-    of the result JSON checks: proven false with the newest state says that the step proved no reading. Pure.
+    (Get-PerfyRmsdkEvidence): a verified start and a newest state that is a Running one, confirmed by the wait that
+    read them (-Confirmed: the newest state was a Running one at every poll for two read periods, Wait-PerfyBrokerEvidence
+    and Wait-PerfyHelperEvidence; integration follow-up review SR-01: the rmsdk helper reports Running before its first
+    read, so the poll that first sees it proves no reading). A step that records a newest state of records the rmsdk
+    helper skips (Test-PerfyEvidenceUnfilled) or of a read failure outside the installation (Test-PerfyEvidenceOutside)
+    passes with a note, so its result also carries {proven, newestState}, which the reader of the result JSON checks:
+    proven false with the newest state says that the step proved no reading. Pure.
     #>
     [CmdletBinding()]
     [OutputType([System.Collections.Specialized.OrderedDictionary])]
-    param([AllowNull()][System.Collections.IDictionary]$Evidence)
+    param([AllowNull()][System.Collections.IDictionary]$Evidence, [switch]$Confirmed)
     if ($null -eq $Evidence) { return [ordered]@{ proven = $false; newestState = '' } }
     $source = if ($Evidence.Contains('source')) { [string]$Evidence.source } else { 'rmsdk' }
     $state = [string]$Evidence.state
-    $proven = [bool]$Evidence.running -and $state.StartsWith($source + ': Running', [System.StringComparison]::Ordinal)
+    $proven = [bool]$Confirmed -and [bool]$Evidence.running -and $state.StartsWith($source + ': Running', [System.StringComparison]::Ordinal)
     return [ordered]@{ proven = $proven; newestState = $state }
 }
 
@@ -5937,14 +5940,19 @@ function Wait-PerfyBrokerEvidence {
     .SYNOPSIS
     Waits up to -TimeoutSeconds for the broker events of a verified rmsdk helper start and an admitted collector
     (Get-PerfyRmsdkEvidence), and with -Pawnio for the verified PawnIO helper start too (SG5-F11), polling the
-    Application log; returns {events, evidence, pawnio, waitedSeconds, contendedSeen, zerosSeen} (pawnio $null
-    without -Pawnio; contendedSeen the sources whose newest state was Unavailable (Contended) at some poll;
+    Application log; returns {events, evidence, pawnio, waitedSeconds, contendedSeen, zerosSeen, confirmed} (pawnio
+    $null without -Pawnio; contendedSeen the sources whose newest state was Unavailable (Contended) at some poll;
     zerosSeen whether the newest rmsdk state was one of skipped records at some poll). BC-350: while the newest
     state of a source is Unavailable (Contended) (transient, DEC-118), or the newest rmsdk state is one of skipped
     records (records of zeros or with a value outside its range, Test-PerfyEvidenceUnfilled, item 292 follow-up
     review L-2, item 301), the wait goes on for at most
     -ContendedSeconds more (5) from the first such poll, ends as soon as a newer Running state is the newest, and
-    leaves a persisting state to Get-PerfyHelperRunningProblem and Get-PerfyHelperRunningDetail.
+    leaves a persisting state to Get-PerfyHelperRunningProblem and Get-PerfyHelperRunningDetail. Integration follow-up
+    review SR-01: the rmsdk helper reports Running right after its Init and audit, before its first read, so a newest
+    rmsdk state that is a Running one ends the wait only once it was the newest at every poll for -ConfirmMilliseconds
+    (2000: two read periods of the helper, whose MIN_PERIOD is 1 s); the wait polls again then, past its timeout too,
+    and confirmed says whether it was (Get-PerfyReadingsProof -Confirmed). A record refused meanwhile is the newest
+    state at that poll.
     #>
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -5954,15 +5962,18 @@ function Wait-PerfyBrokerEvidence {
         [switch]$Pawnio,
         [ValidateRange(0, 5)][int]$ContendedSeconds = 5,
         [scriptblock]$Read,
-        [ValidateRange(1, 1000)][int]$PollMilliseconds = 1000
+        [ValidateRange(1, 1000)][int]$PollMilliseconds = 1000,
+        [ValidateRange(0, 10000)][int]$ConfirmMilliseconds = 2000
     )
     # BC-171: test seams only.
-    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Read', 'PollMilliseconds', 'ContendedSeconds'
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Read', 'PollMilliseconds', 'ContendedSeconds', 'ConfirmMilliseconds'
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $pawnioEvidence = $null
     $contendedSince = $null
     $seen = New-Object System.Collections.ArrayList
     $zerosSeen = $false
+    $runningSince = $null
+    $confirmed = $false
     do {
         $events = @(if ($null -ne $Read) { & $Read $Since } else { Get-PerfyBrokerEvent -Since $Since })
         $evidence = Get-PerfyRmsdkEvidence -Events $events
@@ -5975,14 +5986,22 @@ function Wait-PerfyBrokerEvidence {
         if ($zeros) { $zerosSeen = $true }
         $contended = $rmsdkContended -or $pawnioContended -or $zeros
         if ($contended -and ($null -eq $contendedSince)) { $contendedSince = $sw.Elapsed.TotalSeconds }
-        if ((-not $contended) -and $evidence.running -and $evidence.admitted -and ((-not $Pawnio) -or $pawnioEvidence.running)) { break }
-        if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+        # Integration follow-up review SR-01: a newest Running state counts once it lasted -ConfirmMilliseconds.
+        $running = [bool]$evidence.running -and ([string]$evidence.state).StartsWith('rmsdk: Running', [System.StringComparison]::Ordinal)
+        if (-not $running) { $runningSince = $null }
+        elseif ($null -eq $runningSince) { $runningSince = $sw.Elapsed.TotalMilliseconds }
+        $confirmed = $running -and (($sw.Elapsed.TotalMilliseconds - $runningSince) -ge $ConfirmMilliseconds)
+        $stop = (-not $contended) -and $evidence.running -and $evidence.admitted -and ((-not $Pawnio) -or $pawnioEvidence.running)
+        if ($stop -and ($confirmed -or -not $running)) { break }
+        $confirming = $stop -and $running
+        if ((-not $confirming) -and ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds)) {
             if ((-not $contended) -or ($sw.Elapsed.TotalSeconds -ge ($contendedSince + $ContendedSeconds))) { break }
         }
         # DEC-121: one Application-log read takes about 0.2 s, so a 1 s poll ends the wait within 1 s of the events.
-        Start-Sleep -Milliseconds $PollMilliseconds
+        $pause = if ($confirming) { [Math]::Max(1, [int][Math]::Ceiling($runningSince + $ConfirmMilliseconds - $sw.Elapsed.TotalMilliseconds)) } else { $PollMilliseconds }
+        Start-Sleep -Milliseconds $pause
     } while ($true)
-    return [pscustomobject]@{ events = $events; evidence = $evidence; pawnio = $pawnioEvidence; waitedSeconds = [int]$sw.Elapsed.TotalSeconds; contendedSeen = [string[]]@($seen); zerosSeen = $zerosSeen }
+    return [pscustomobject]@{ events = $events; evidence = $evidence; pawnio = $pawnioEvidence; waitedSeconds = [int]$sw.Elapsed.TotalSeconds; contendedSeen = [string[]]@($seen); zerosSeen = $zerosSeen; confirmed = $confirmed }
 }
 
 function Get-PerfyHelperDisabledState {
@@ -6222,10 +6241,13 @@ function Wait-PerfyHelperEvidence {
     .SYNOPSIS
     Waits up to -TimeoutSeconds for the broker events of a verified helper start of -Source (Get-PerfyRmsdkEvidence:
     running, and the newest state of that source still a Running one), polling the Application log since -Since;
-    returns {events, <source>, waitedSeconds}. A transient Contended state (BC-350), or records the rmsdk helper skips
-    (Test-PerfyEvidenceUnfilled), are waited through like any other not-yet-Running state; the final
+    returns {events, <source>, waitedSeconds, confirmed}. A transient Contended state (BC-350), or records the rmsdk
+    helper skips (Test-PerfyEvidenceUnfilled), are waited through like any other not-yet-Running state; the final
     judgement is Get-PerfyHelperRunningProblem's, and Get-PerfyHelperRunningDetail's note says what a persisting one
-    proves.
+    proves. Integration follow-up review SR-01: a newest Running state ends the wait only once it was the newest at
+    every poll for -ConfirmMilliseconds (2000: two read periods of the rmsdk helper, which reports Running before its
+    first read; the PawnIO helper reports it after its first detection cycle, so there the confirmation only takes
+    two seconds), past the timeout too; confirmed says whether it was (Get-PerfyReadingsProof -Confirmed).
     #>
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -6234,30 +6256,39 @@ function Wait-PerfyHelperEvidence {
         [Parameter(Mandatory)][datetime]$Since,
         [ValidateRange(0, 300)][int]$TimeoutSeconds = 120,
         [scriptblock]$Read,
-        [ValidateRange(1, 1000)][int]$PollMilliseconds = 1000
+        [ValidateRange(1, 1000)][int]$PollMilliseconds = 1000,
+        [ValidateRange(0, 10000)][int]$ConfirmMilliseconds = 2000
     )
     # BC-171: test seams only.
-    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Read', 'PollMilliseconds'
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Read', 'PollMilliseconds', 'ConfirmMilliseconds'
     # Review L2: ValidateSet ignores case, the comparisons downstream do not.
     $Source = $Source.ToLowerInvariant()
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $runningSince = $null
+    $confirmed = $false
     do {
         $events = @(if ($null -ne $Read) { & $Read $Since } else { Get-PerfyBrokerEvent -Since $Since })
         $evidence = Get-PerfyRmsdkEvidence -Events $events -Source $Source
-        if ($evidence.running -and ([string]$evidence.state).StartsWith($Source + ': Running', [System.StringComparison]::Ordinal)) { break }
-        if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) { break }
-        Start-Sleep -Milliseconds $PollMilliseconds
+        $running = [bool]$evidence.running -and ([string]$evidence.state).StartsWith($Source + ': Running', [System.StringComparison]::Ordinal)
+        if (-not $running) { $runningSince = $null }
+        elseif ($null -eq $runningSince) { $runningSince = $sw.Elapsed.TotalMilliseconds }
+        $confirmed = $running -and (($sw.Elapsed.TotalMilliseconds - $runningSince) -ge $ConfirmMilliseconds)
+        if ($confirmed) { break }
+        if ((-not $running) -and ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds)) { break }
+        $pause = if ($running) { [Math]::Max(1, [int][Math]::Ceiling($runningSince + $ConfirmMilliseconds - $sw.Elapsed.TotalMilliseconds)) } else { $PollMilliseconds }
+        Start-Sleep -Milliseconds $pause
     } while ($true)
     $out = [ordered]@{ events = $events }
     $out[$Source] = $evidence
     $out.waitedSeconds = [int]$sw.Elapsed.TotalSeconds
+    $out.confirmed = $confirmed
     return [pscustomobject]$out
 }
 
 function Wait-PerfyPawnioEvidence {
     <#
     .SYNOPSIS
-    Wait-PerfyHelperEvidence -Source pawnio: {events, pawnio, waitedSeconds}.
+    Wait-PerfyHelperEvidence -Source pawnio: {events, pawnio, waitedSeconds, confirmed}.
     #>
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -6265,7 +6296,8 @@ function Wait-PerfyPawnioEvidence {
         [Parameter(Mandatory)][datetime]$Since,
         [ValidateRange(0, 300)][int]$TimeoutSeconds = 120,
         [scriptblock]$Read,
-        [ValidateRange(1, 1000)][int]$PollMilliseconds = 1000
+        [ValidateRange(1, 1000)][int]$PollMilliseconds = 1000,
+        [ValidateRange(0, 10000)][int]$ConfirmMilliseconds = 2000
     )
     return Wait-PerfyHelperEvidence -Source pawnio @PSBoundParameters
 }
@@ -6362,8 +6394,10 @@ function Invoke-PerfyHelperReenableStep {
     elseif (-not [bool]$evidence.running) { 'not proven: the ' + [string]$t.driver + ' driver is ' + $(if ([bool]$driver.exists) { [string]$driver.state } else { 'not installed' }) + ', so the broker starts no helper' }
     else { Get-PerfyHelperRunningDetail -Evidence $evidence }
     Add-PerfyStep -Result $Result -Name $t.running -Ok ($problems.Count -eq 0) -Detail $runningDetail
-    # Integration security review I5: whether a reading is proven, and the newest state when it is not.
-    $Result.readings = Get-PerfyReadingsProof -Evidence $evidence
+    # Integration security review I5: whether a reading is proven, and the newest state when it is not; a Running state
+    # proves one only as confirmed by the wait (integration follow-up review SR-01; a wait without the field, none).
+    $confirmed = ($null -ne $wait.PSObject.Properties['confirmed']) -and [bool]$wait.confirmed
+    $Result.readings = Get-PerfyReadingsProof -Evidence $evidence -Confirmed:$confirmed
     $after = & $ReadState
     $Result.after = $after
     $afterOk = [bool]$after.keyExists -and (-not [bool]$after.disabledPresent) -and ([string]$after[$t.dirKey] -ceq [string]$t.dir)
@@ -7574,8 +7608,9 @@ function Invoke-PerfyMsiUpgradeStep {
         Add-PerfyStep -Result $Result -Name 'helper-running' -Ok ($helper.Count -eq 0) -Detail $helperDetail
     }
     # Integration security review I5: a recorded state of skipped records passes the step; this field says whether a
-    # reading is proven, and the newest state when it is not.
-    $Result.rmsdkReadings = Get-PerfyReadingsProof -Evidence $waited.evidence
+    # reading is proven (a Running state confirmed by the wait, integration follow-up review SR-01), and the newest state
+    # when it is not.
+    $Result.rmsdkReadings = Get-PerfyReadingsProof -Evidence $waited.evidence -Confirmed:([bool]$waited.confirmed)
     if ($WithPawnio) {
         # SG5-F11: the upgrade that turns PawnIO on proves that its helper runs, unless PawnioDisabled held it off
         # before and after the upgrade (UPGRADE-PRIOR-OFF: recorded; pawnio-reenable then proves the start).

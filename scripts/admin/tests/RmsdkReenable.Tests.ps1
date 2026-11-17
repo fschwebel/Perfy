@@ -46,11 +46,13 @@ $result = Initialize-PerfyResult -Name 'rmsdk-reenable'
 Invoke-PerfyRmsdkReenableStep -Result $result `
     -ReadState { $reads.Dequeue() }.GetNewClosure() `
     -ClearMark { $null = $calls.Add('clear'); $true }.GetNewClosure() `
-    -WaitEvidence { param($since) $null = $since; $null = $calls.Add('wait'); [pscustomobject]@{ events = @(); rmsdk = (Get-RunningEvidence); waitedSeconds = 3 } }.GetNewClosure() `
+    -WaitEvidence { param($since) $null = $since; $null = $calls.Add('wait'); [pscustomobject]@{ events = @(); rmsdk = (Get-RunningEvidence); waitedSeconds = 3; confirmed = $true } }.GetNewClosure() `
     -ReadDriver { [ordered]@{ exists = $true; state = 'Running'; startMode = 'Auto' } } -ReadHold { @() }
 Assert-That ((Get-StepList $result) -ceq 'settings-before:True,rmsdk-reenable:True,rmsdk-helper-running:True,settings-after:True') ('the re-enable steps pass in order: ' + (Get-StepList $result))
 Assert-That (($calls -join ',') -ceq 'clear,wait') ('the value is cleared once, then waited for: ' + ($calls -join ','))
 Assert-That ([bool]$result.before.disabledPresent -and (-not [bool]$result.after.disabledPresent) -and ([int]$result.evidence.waitedSeconds -eq 3)) 'before, after and the wait are recorded'
+# Integration follow-up review SR-01: the Running state the wait confirmed proves the readings.
+Assert-That ([bool]$result.readings.proven) ('a confirmed Running state proves the readings: ' + ($result.readings | ConvertTo-Json -Compress))
 
 # Nothing to clear: no delete, the running helper is still proven.
 $reads = [System.Collections.Queue]::new()
@@ -64,6 +66,8 @@ Invoke-PerfyRmsdkReenableStep -Result $result `
     -ReadDriver { [ordered]@{ exists = $true; state = 'Running'; startMode = 'Auto' } } -ReadHold { @() }
 Assert-That ((Get-StepList $result) -ceq 'settings-before:True,rmsdk-reenable:True,rmsdk-helper-running:True,settings-after:True') ('an absent mark is an ok re-enable step: ' + (Get-StepList $result))
 Assert-That ($calls.Count -eq 0) 'nothing is deleted when the mark is absent'
+# Integration follow-up review SR-01: a wait that does not say it confirmed the Running state proves no reading.
+Assert-That (-not [bool]$result.readings.proven) ('an unconfirmed Running state proves no reading: ' + ($result.readings | ConvertTo-Json -Compress))
 
 # A RmsdkDir that is not the pinned folder ends the step before any delete.
 $calls = New-Object System.Collections.ArrayList
@@ -150,10 +154,11 @@ Invoke-PerfyRmsdkReenableStep -Result $result `
 $running = @($result.steps | Where-Object { $_.name -ceq 'rmsdk-helper-running' })[0]
 Assert-That ([string]$running.detail).StartsWith('not proven: the AMDRyzenMasterDriverV32 driver is Stopped', [System.StringComparison]::Ordinal) ('a stopped driver is named: ' + [string]$running.detail)
 
-# Wait-PerfyHelperEvidence -Source rmsdk through its Read seam: empty, then the verified start; and a timeout.
+# Wait-PerfyHelperEvidence -Source rmsdk through its Read seam: empty, then the verified start; and a timeout
+# (-ConfirmMilliseconds 0: the confirmation has its own tests below).
 $polls = [System.Collections.Queue]::new()
 $polls.Enqueue(@()); $polls.Enqueue(@([ordered]@{ id = 1; level = 'Information'; timeUtc = '2026-11-05T20:00:00Z'; text = 'rmsdk: Running after a passed side-effect check (modules=31; privileges=SeChangeNotifyPrivilege)' }))
-$wait = Wait-PerfyHelperEvidence -Source rmsdk -Since ([DateTime]::UtcNow) -TimeoutSeconds 5 -PollMilliseconds 1 -Read { param($since) $null = $since; $polls.Dequeue() }.GetNewClosure()
+$wait = Wait-PerfyHelperEvidence -Source rmsdk -Since ([DateTime]::UtcNow) -TimeoutSeconds 5 -PollMilliseconds 1 -ConfirmMilliseconds 0 -Read { param($since) $null = $since; $polls.Dequeue() }.GetNewClosure()
 Assert-That ($wait.rmsdk.running -and ($polls.Count -eq 0)) 'the wait ends on the verified start'
 $wait = Wait-PerfyHelperEvidence -Source rmsdk -Since ([DateTime]::UtcNow) -TimeoutSeconds 0 -PollMilliseconds 1 -Read { param($since) $null = $since; @() }
 Assert-That (-not $wait.rmsdk.running) 'a timeout returns the evidence so far'
@@ -161,6 +166,18 @@ Assert-That (-not $wait.rmsdk.running) 'a timeout returns the evidence so far'
 $other = @([ordered]@{ id = 1; level = 'Information'; timeUtc = '2026-11-05T20:00:00Z'; text = 'pawnio: Running after a passed side-effect check (modules=24; privileges=SeChangeNotifyPrivilege)' })
 $wait = Wait-PerfyHelperEvidence -Source rmsdk -Since ([DateTime]::UtcNow) -TimeoutSeconds 0 -PollMilliseconds 1 -Read { param($since) $null = $since; $other }.GetNewClosure()
 Assert-That (-not $wait.rmsdk.running) 'another source''s start does not count'
+# Integration follow-up review SR-01: the rmsdk helper reports Running before its first read, so a newest Running state
+# ends the wait once it lasted two read periods (here 0.3 s): a verified start whose first record is refused 0.1 s
+# after the poll that saw it is not confirmed and proves no reading; a start that stays Running is confirmed. Before,
+# the wait ended at the first poll.
+$start = [ordered]@{ id = 1; level = 'Information'; timeUtc = '2026-11-05T20:00:00Z'; text = 'rmsdk: Running after a passed side-effect check (modules=31; privileges=SeChangeNotifyPrivilege)' }
+$refusal = [ordered]@{ id = 1; level = 'Information'; timeUtc = '2026-11-05T20:00:01Z'; text = 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (SoC voltage 0.4 V)' }
+$script:firstRead = $null
+$wait = Wait-PerfyHelperEvidence -Source rmsdk -Since ([DateTime]::UtcNow) -TimeoutSeconds 0 -PollMilliseconds 20 -ConfirmMilliseconds 300 -Read { param($since) $null = $since; if ($null -eq $script:firstRead) { $script:firstRead = [System.Diagnostics.Stopwatch]::StartNew() }; if ($script:firstRead.ElapsedMilliseconds -ge 100) { @($refusal, $start) } else { @($start) } }
+$proof = Get-PerfyReadingsProof -Evidence $wait.rmsdk -Confirmed:([bool]$wait.confirmed)
+Assert-That ((-not [bool]$wait.confirmed) -and (-not [bool]$proof.proven) -and ([string]$proof.newestState -ceq [string]$refusal.text)) ('a start refused 0.1 s later is not confirmed: ' + ($proof | ConvertTo-Json -Compress))
+$wait = Wait-PerfyHelperEvidence -Source rmsdk -Since ([DateTime]::UtcNow) -TimeoutSeconds 0 -PollMilliseconds 20 -ConfirmMilliseconds 300 -Read { param($since) $null = $since; @($start) }
+Assert-That ([bool]$wait.confirmed -and [bool](Get-PerfyReadingsProof -Evidence $wait.rmsdk -Confirmed:([bool]$wait.confirmed)).proven) 'a start that stays Running is confirmed and proves its readings'
 
 if ($failures.Count -gt 0) {
     foreach ($f in $failures) { Write-Output ('FAILED: ' + $f) }

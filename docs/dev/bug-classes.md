@@ -11074,6 +11074,19 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `Get-PerfyReadingsProof` ({proven, newestState}: `rmsdkReadings` in the upgrade step, `readings` in the helper
     re-enable step), so that its reader checks one field. Searched: the callers of `Get-PerfyHelperRunningDetail`
     (those two steps).
+  - 2026-11-17 (item 301, integration follow-up review SR-01): that field could say proven for a helper whose every
+    record is refused. The rmsdk helper reports Running right after its `Init` and audit, before its first read, and
+    `Wait-PerfyBrokerEvidence` and `Wait-PerfyHelperEvidence` ended at the first poll whose newest state was that
+    Running, which could come before the state event of the first refused record. Fixed: a newest Running state
+    ends either wait only once it was the newest at every poll for two read periods (`-ConfirmMilliseconds`, 2 s;
+    the wait polls again then), the waits return `confirmed`, and `Get-PerfyReadingsProof -Confirmed` proves a reading
+    only from a confirmed Running state. Searched: the other readers of a Running state as proof in the staged steps:
+    `Get-PerfyHelperRunningProblem` judges the start (a verified start and the newest state), not a reading, and the
+    PawnIO batch's `Get-PerfyPawnioRunningProblem` judges every state of a whole console run (and the PawnIO helper
+    reports Running after its first detection cycle). Test:
+    `MsiUpgrade.Tests.ps1` (a verified start refused 0.1 s later proves no reading; a start that stays Running is
+    confirmed 2 s later), `RmsdkReenable.Tests.ps1` (the same through `Wait-PerfyHelperEvidence`, and the step's
+    `readings` from a confirmed and an unconfirmed wait), in Windows PowerShell 5.1 and PowerShell 7.
 
 ### BC-2910 A test that takes an asynchronous end for done
 

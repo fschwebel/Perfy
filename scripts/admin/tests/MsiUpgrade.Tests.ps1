@@ -733,8 +733,10 @@ try {
     $cBack = & $ev 1 'rmsdk: Running'
     $cDriverOn = [ordered]@{ exists = $true; state = 'Running' }
     $script:cPolls = 0
+    # -ConfirmMilliseconds 0 here and in the polls counted below: these test the bound of a transient state; the
+    # confirmation of a Running state has its own tests (integration follow-up review SR-01).
     $recoverRead = { param($Since) $null = $Since; $script:cPolls++; if ($script:cPolls -lt 4) { @($cContended, $cAdmitted, $cRunning) } else { @($cBack, $cContended, $cAdmitted, $cRunning) } }
-    $w = Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -Read $recoverRead -PollMilliseconds 20 -ContendedSeconds 3
+    $w = Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -Read $recoverRead -PollMilliseconds 20 -ContendedSeconds 3 -ConfirmMilliseconds 0
     Assert-That (($script:cPolls -eq 4) -and (@(Get-PerfyHelperRunningProblem -Evidence $w.evidence -Driver $cDriverOn).Count -eq 0) -and (@($w.contendedSeen) -contains 'rmsdk')) ('Contended then Running within the bound passes: polls ' + $script:cPolls + ', ' + (@(Get-PerfyHelperRunningProblem -Evidence $w.evidence -Driver $cDriverOn) -join '; '))
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $w = Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -Read { param($Since) $null = $Since; @($cContended, $cAdmitted, $cRunning) } -PollMilliseconds 50 -ContendedSeconds 1
@@ -749,13 +751,13 @@ try {
     # after them passes, and records of zeros that persist are recorded with the note that no reading is proven.
     $cZeros = & $ev 1 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (every reading 0)'
     $script:cPolls = 0
-    $w = Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -PollMilliseconds 20 -ContendedSeconds 3 -Read { param($Since) $null = $Since; $script:cPolls++; if ($script:cPolls -lt 4) { @($cZeros, $cAdmitted, $cRunning) } else { @($cBack, $cZeros, $cAdmitted, $cRunning) } }
+    $w = Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -PollMilliseconds 20 -ContendedSeconds 3 -ConfirmMilliseconds 0 -Read { param($Since) $null = $Since; $script:cPolls++; if ($script:cPolls -lt 4) { @($cZeros, $cAdmitted, $cRunning) } else { @($cBack, $cZeros, $cAdmitted, $cRunning) } }
     Assert-That (($script:cPolls -eq 4) -and [bool]$w.zerosSeen -and (@(Get-PerfyHelperRunningProblem -Evidence $w.evidence -Driver $cDriverOn).Count -eq 0) -and -not (Test-PerfyEvidenceUnfilled -Evidence $w.evidence)) ('records of zeros then Running within the bound pass: polls ' + $script:cPolls)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $w = Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -Read { param($Since) $null = $Since; @($cZeros, $cAdmitted, $cRunning) } -PollMilliseconds 50 -ContendedSeconds 1
     $found = (Get-PerfyHelperRunningProblem -Evidence $w.evidence -Driver $cDriverOn) -join '; '
     Assert-That (($found -eq '') -and ($sw.Elapsed.TotalSeconds -ge 1) -and ($sw.Elapsed.TotalSeconds -lt 10) -and [bool]$w.zerosSeen -and (Get-PerfyHelperRunningDetail -Evidence $w.evidence).Contains('no reading is proven')) ('records of zeros that persist are waited for, then recorded: ' + $found + ' ' + $sw.Elapsed.TotalSeconds)
-    $w = Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -Read { param($Since) $null = $Since; @($cAdmitted, $cRunning) } -PollMilliseconds 50 -ContendedSeconds 1
+    $w = Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -Read { param($Since) $null = $Since; @($cAdmitted, $cRunning) } -PollMilliseconds 50 -ContendedSeconds 1 -ConfirmMilliseconds 0
     Assert-That (-not [bool]$w.zerosSeen) 'no records of zeros, none seen'
     # HELPER-OUTSIDE (BC-2911): after a verified start, a read refused while another program holds the SDK
     # (the 0.1.878 upgrade, AMD Software running) is recorded with a note; a crash loop, a hang, a panic or a
@@ -788,15 +790,33 @@ try {
     Assert-That (-not (Test-PerfyEvidenceUnfilled -Evidence $pZeros)) 'records of zeros are the rmsdk helper''s state only'
     Assert-That (-not (Get-PerfyHelperRunningDetail -Evidence (Get-PerfyRmsdkEvidence -Events @($cAdmitted, $cRunning))).Contains('recorded')) 'a running helper has no note'
     # Integration security review I5: the result says whether a reading is proven, and the newest state when it is not:
-    # a recorded state of skipped records, or of a read failure outside the installation, passes the step.
-    $proof = Get-PerfyReadingsProof -Evidence (Get-PerfyRmsdkEvidence -Events @($cAdmitted, $cRunning))
-    Assert-That ([bool]$proof.proven -and ([string]$proof.newestState).StartsWith('rmsdk: Running', [System.StringComparison]::Ordinal)) 'a running helper proves its readings'
+    # a recorded state of skipped records, or of a read failure outside the installation, passes the step. A Running
+    # state proves readings only as confirmed by the wait (integration follow-up review SR-01).
+    $proof = Get-PerfyReadingsProof -Evidence (Get-PerfyRmsdkEvidence -Events @($cAdmitted, $cRunning)) -Confirmed
+    Assert-That ([bool]$proof.proven -and ([string]$proof.newestState).StartsWith('rmsdk: Running', [System.StringComparison]::Ordinal)) 'a running helper, confirmed, proves its readings'
+    Assert-That (-not [bool](Get-PerfyReadingsProof -Evidence (Get-PerfyRmsdkEvidence -Events @($cAdmitted, $cRunning))).proven) 'a Running state not confirmed proves no reading'
     foreach ($recorded in @('rmsdk: Unavailable (Transient): GetCPUParameters: not readings (SoC voltage 2.3 V)', 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (every reading 0 for 1800 s)', 'rmsdk: Unavailable (Transient): GetCPUParameters: Sdk(-1)')) {
-        $proof = Get-PerfyReadingsProof -Evidence (Get-PerfyRmsdkEvidence -Events @((& $ev 1 $recorded), $cAdmitted, $cRunning))
+        $proof = Get-PerfyReadingsProof -Evidence (Get-PerfyRmsdkEvidence -Events @((& $ev 1 $recorded), $cAdmitted, $cRunning)) -Confirmed
         Assert-That ((-not [bool]$proof.proven) -and ([string]$proof.newestState -ceq $recorded)) ('a recorded state proves no reading: ' + $recorded)
     }
-    Assert-That (-not [bool](Get-PerfyReadingsProof -Evidence (Get-PerfyRmsdkEvidence -Events @($cAdmitted))).proven) 'no verified start proves no reading'
-    Assert-That (-not [bool](Get-PerfyReadingsProof -Evidence $null).proven) 'no evidence proves no reading'
+    Assert-That (-not [bool](Get-PerfyReadingsProof -Evidence (Get-PerfyRmsdkEvidence -Events @($cAdmitted)) -Confirmed).proven) 'no verified start proves no reading'
+    Assert-That (-not [bool](Get-PerfyReadingsProof -Evidence $null -Confirmed).proven) 'no evidence proves no reading'
+    # Integration follow-up review SR-01: the rmsdk helper reports Running before its first read, so the wait takes a
+    # newest Running state only once it lasted two read periods. A verified start whose first record is refused 0.1 s
+    # after the poll that saw it proves no reading: the confirming poll (here 0.3 s later) sees the refusal, the wait
+    # for skipped records runs out, and the proof is false. Before, the wait ended at the first poll and the result said
+    # proven. A start that stays Running is confirmed at the next poll, by default 2 s after the first.
+    $refusedLater = & $ev 1 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (SoC voltage 0.4 V)'
+    $script:firstRead = $null
+    $lateRefusal = { param($Since) $null = $Since; if ($null -eq $script:firstRead) { $script:firstRead = [System.Diagnostics.Stopwatch]::StartNew() }; if ($script:firstRead.ElapsedMilliseconds -ge 100) { @($refusedLater, $cAdmitted, $cRunning) } else { @($cAdmitted, $cRunning) } }
+    $w = Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -Read $lateRefusal -PollMilliseconds 20 -ContendedSeconds 1 -ConfirmMilliseconds 300
+    $proof = Get-PerfyReadingsProof -Evidence $w.evidence -Confirmed:([bool]$w.confirmed)
+    Assert-That ((-not [bool]$w.confirmed) -and (-not [bool]$proof.proven) -and ([string]$proof.newestState -ceq [string]$refusedLater.text)) ('a verified start refused 0.1 s later proves no reading: ' + ($proof | ConvertTo-Json -Compress))
+    $script:cPolls = 0
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $w = Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -Read { param($Since) $null = $Since; $script:cPolls++; @($cAdmitted, $cRunning) } -PollMilliseconds 20
+    $proof = Get-PerfyReadingsProof -Evidence $w.evidence -Confirmed:([bool]$w.confirmed)
+    Assert-That ([bool]$proof.proven -and ($script:cPolls -eq 2) -and ($sw.Elapsed.TotalSeconds -ge 2) -and ($sw.Elapsed.TotalSeconds -lt 10)) ('a start that stays Running is confirmed two read periods later: polls ' + $script:cPolls + ', ' + $sw.Elapsed.TotalSeconds + ' s')
     $sdkStatus = Get-PerfyRmsdkEvidence -Events @((& $ev 1 'rmsdk: Unavailable (Transient): GetCPUParameters: Sdk(-1)'), $cAdmitted, $cRunning)
     Assert-That (@(Get-PerfyHelperRunningProblem -Evidence $sdkStatus -Driver $cDriverOn).Count -eq 0) 'an SDK error status after a verified start is recorded'
     foreach ($bad in @('CrashLoop): x', 'Hung): x', 'Panicked): x', 'DriverNotRunning): x', 'Transient): GetCPUParameters: Seh(3221225477)', 'Transient): the helper exited with code 0xc0000005', 'Transient): record 7 out of sequence')) {
@@ -812,7 +832,7 @@ try {
     $pRunning = & $ev 1 'pawnio: Running after a passed side-effect check (modules=24; privileges=SeChangeNotifyPrivilege)'
     $pBack = & $ev 1 'pawnio: Running'
     $script:cPolls = 0
-    $w = Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -Pawnio -PollMilliseconds 20 -ContendedSeconds 3 -Read { param($Since) $null = $Since; $script:cPolls++; if ($script:cPolls -lt 3) { @($pContended, $pRunning, $cAdmitted, $cRunning) } else { @($pBack, $pContended, $pRunning, $cAdmitted, $cRunning) } }
+    $w = Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -Pawnio -PollMilliseconds 20 -ContendedSeconds 3 -ConfirmMilliseconds 0 -Read { param($Since) $null = $Since; $script:cPolls++; if ($script:cPolls -lt 3) { @($pContended, $pRunning, $cAdmitted, $cRunning) } else { @($pBack, $pContended, $pRunning, $cAdmitted, $cRunning) } }
     Assert-That (($script:cPolls -eq 3) -and (@(Get-PerfyHelperRunningProblem -Evidence $w.pawnio -Driver $cDriverOn).Count -eq 0) -and (@($w.contendedSeen) -contains 'pawnio')) 'a contended pawnio state followed by Running passes'
 
     # --- DEC-121: the collector's start record replaces the fixed 20 s settle of the upgrade --------------------------------
