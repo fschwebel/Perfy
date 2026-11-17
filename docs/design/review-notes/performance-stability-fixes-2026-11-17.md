@@ -182,6 +182,13 @@ within 10 to 60 s, without false "GPU removed" markers.
 | 260, rec. 22 | A relabel plan decodes each input block once (32 MiB per plan) | 34e30199 | The reads of a compacted day at 200 series: 0.99 s against 10.8 s; of 4 h blocks 0.63 s against 1.54 s; the rewrite is identical |
 | 255 | Measurement of the second series' connection threads | | Console host with one subscribed client, both builds side by side over 303 s: the connection thread 0.054 ms/s against 0.221, 2.0 context switches a second against 16.0 (the audit calculated 0.20 to 0.03) |
 
+The whole batch, measured as in section 3 (console host without a client, the build before the batch, 046dd4d9,
+and the build of the third series side by side over 302 s, other builds running): the process 10.10 ms/s against
+13.03 (-22 %); the fast lane 8.46 against 9.22; the assembler 0.35 against 1.14; the six slow lanes 0.12 against
+0.93; the EMI lane 0.33 against 0.46; main 0.33 against 0.55; the relabel worker and the accept thread below 0.002
+against 0.25. The process provider's snapshot stays the largest cost. Not measured: the installed service with the
+window, the agent and the broker, and the Advice evaluations, which no longer run without a client.
+
 Third security review (one independent reviewer, read without building): the four commits of section 7 that the
 second review had not covered and the four commits above. No high or medium finding; no defect in the changed
 `unsafe` calls of `perfy-win` (`pdh.rs`), in the PDH parser on hostile buffers, in the kept Catalog reply or in
