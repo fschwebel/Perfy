@@ -1,12 +1,13 @@
 //! The stop request of an agent process (item 255, P-F03, BC-2975): a flag for the loops that look at it between
-//! steps, and a [`StopEvent`] that ends the waits at once (the session window's message loop, a delay), so that no
-//! thread wakes every 50 to 100 ms to look at the flag.
+//! steps, and a [`StopEvent`] that ends the waits at once (the session window's message loop, a delay, the wait for
+//! the worker's exit), so that no thread wakes every 50 to 100 ms to look at the flag.
 //!
 //! [`Stop::request`] sets the flag before it raises the event, so a thread that the event wakes sees the flag, and a
 //! request made before a thread starts to wait ends that wait at once (the event stays raised). Should a wait on the
 //! event fail, the thread falls back to looking at the flag every [`FALLBACK`].
 
 use perfy_win::pipe::StopEvent;
+use std::os::windows::io::BorrowedHandle;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -61,11 +62,23 @@ impl Stop {
             }
         }
     }
+
+    /// Waits until `object` is signalled (the worker process ended) or the stop is requested. A failed wait waits
+    /// [`FALLBACK`] instead, so that the caller, which looks at both again, polls as before item 255.
+    pub fn wait_for(&self, object: BorrowedHandle<'_>) {
+        if self.is_set() {
+            return;
+        }
+        if self.event.wait_for(object, None).is_err() {
+            std::thread::sleep(FALLBACK);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::io::AsHandle;
     use std::sync::Arc;
     use std::sync::mpsc;
 
@@ -88,5 +101,37 @@ mod tests {
         let before = Instant::now();
         assert!(stop.sleep(Duration::from_secs(3600)), "the stop before it");
         assert!(before.elapsed() < SOON);
+    }
+
+    /// Item 255: the supervisor's wait for its worker, here on a real thread handle: it lasts while the thread
+    /// runs, ends on the stop, and ends on the thread's end.
+    #[test]
+    fn a_wait_for_a_thread_ends_on_its_end_or_on_the_stop() {
+        let (release, released) = mpsc::channel::<()>();
+        let worker = Arc::new(std::thread::spawn(move || {
+            let _ = released.recv();
+        }));
+        let stop = Arc::new(Stop::new().unwrap());
+        let (tx, rx) = mpsc::channel();
+        {
+            let (stop, worker) = (Arc::clone(&stop), Arc::clone(&worker));
+            std::thread::spawn(move || {
+                stop.wait_for(worker.as_handle());
+                let _ = tx.send(());
+            });
+        }
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "it waits while the thread runs"
+        );
+        stop.request();
+        assert_eq!(rx.recv_timeout(SOON), Ok(()), "the stop ends it");
+        drop(release);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            Stop::new().unwrap().wait_for(worker.as_handle());
+            let _ = tx.send(());
+        });
+        assert_eq!(rx.recv_timeout(SOON), Ok(()), "the thread's end ends it");
     }
 }

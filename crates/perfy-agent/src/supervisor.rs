@@ -20,6 +20,9 @@
 //!   anything else (a crash, a kill) restarts it after 1 s, doubling to 60 s, back to 1 s after a run of 60 s.
 //! - The supervisor's own window gets the end of the session and close requests: it stops restarting, asks the
 //!   worker to close (`WM_CLOSE` to its window), waits up to [`CLOSE_WAIT`] and then ends it.
+//! - Item 255 (P-F03, BC-2975): the supervision thread waits for the worker's process handle or the stop event,
+//!   a restart delay ends on the stop, and the window waits for a message or the stop without a time-out
+//!   ([`Stop`]); none of them wakes on a timer any more.
 //! - After an MSI upgrade or repair (SG3A-F07, SG3a decision D2, BC-185): Restart Manager closes the supervisor and
 //!   the worker (exit 0). The supervisor registers itself (`RegisterApplicationRestart`, after an update only:
 //!   never after a crash, a hang or a reboot) so that Restart Manager starts it again at the end of the upgrade with
@@ -30,11 +33,13 @@
 
 use crate::args::{self, Target};
 use crate::exit;
+use crate::stop::Stop;
 use perfy_model::log::Logger;
 use perfy_win::session::SingleInstance;
 use perfy_win::window::{SessionMessage, SessionWindow, send_to_process};
+use std::os::windows::io::AsHandle;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -149,10 +154,10 @@ fn close(child: &mut Child, log: &Logger) {
     let _ = child.wait();
 }
 
-fn supervise(target: &Target, stop: &AtomicBool, log: &Logger) -> u8 {
+fn supervise(target: &Target, stop: &Stop, log: &Logger) -> u8 {
     let mut backoff: Option<Duration> = None;
     loop {
-        if stop.load(Ordering::SeqCst) {
+        if stop.is_set() {
             return exit::OK;
         }
         let started = Instant::now();
@@ -165,13 +170,14 @@ fn supervise(target: &Target, stop: &AtomicBool, log: &Logger) -> u8 {
         };
         log.info("supervisor", &format!("worker started: PID {}", child.id()));
         let code = loop {
-            if stop.load(Ordering::SeqCst) {
+            if stop.is_set() {
                 close(&mut child, log);
                 return exit::OK;
             }
             match child.try_wait() {
                 Ok(Some(status)) => break status.code(),
-                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                // Item 255: until the worker ends or the stop is requested (it looked every 100 ms).
+                Ok(None) => stop.wait_for(child.as_handle()),
                 Err(e) => {
                     log.error("supervisor", &format!("the worker cannot be watched: {e}"));
                     let _ = child.kill();
@@ -196,12 +202,8 @@ fn supervise(target: &Target, stop: &AtomicBool, log: &Logger) -> u8 {
                         wait.as_secs()
                     ),
                 );
-                let end = Instant::now() + wait;
-                while Instant::now() < end {
-                    if stop.load(Ordering::SeqCst) {
-                        return exit::OK;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
+                if stop.sleep(wait) {
+                    return exit::OK;
                 }
             }
         }
@@ -340,7 +342,16 @@ pub fn run(target: &Target, replace: bool, log: &Arc<Logger>) -> u8 {
     {
         log.warn("supervisor", &format!("no restart after an update: {e}"));
     }
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = match Stop::new() {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            log.error(
+                "supervisor",
+                &format!("the stop event cannot be created: {e}"),
+            );
+            return exit::FAILED;
+        }
+    };
     let result = Arc::new(AtomicU8::new(exit::OK));
     let thread: Arc<Mutex<Option<JoinHandle<()>>>> = {
         let (target, stop, result, tlog) = (
@@ -353,7 +364,7 @@ pub fn run(target: &Target, replace: bool, log: &Arc<Logger>) -> u8 {
             .name("perfy-agent-supervisor".to_owned())
             .spawn(move || {
                 result.store(supervise(&target, &stop, &tlog), Ordering::SeqCst);
-                stop.store(true, Ordering::SeqCst);
+                stop.request();
             });
         match spawned {
             Ok(h) => Arc::new(Mutex::new(Some(h))),
@@ -370,7 +381,7 @@ pub fn run(target: &Target, replace: bool, log: &Arc<Logger>) -> u8 {
                 return;
             }
             log.info("supervisor", &format!("{event:?}: stopping"));
-            stop.store(true, Ordering::SeqCst);
+            stop.request();
             // The worker gets the same session messages; wait until it closed (or was ended).
             let end = Instant::now() + CLOSE_WAIT + Duration::from_secs(1);
             while thread
@@ -384,8 +395,8 @@ pub fn run(target: &Target, replace: bool, log: &Arc<Logger>) -> u8 {
             }
         }
     };
-    window.run(&stop, handler);
-    stop.store(true, Ordering::SeqCst);
+    window.run_until(stop.event(), handler);
+    stop.request();
     if let Some(h) = thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
         let _ = h.join();
     }

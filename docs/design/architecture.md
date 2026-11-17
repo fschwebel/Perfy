@@ -584,7 +584,9 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   woke every 100 ms. The worker's window waits for a message or the stop event without a time-out (it woke every
   100 ms), and the connection thread waits between connection attempts on the stop event (it looked every 50 ms).
   The connected session still reads the pipe with a 100 ms deadline: the sources hand their messages over through
-  channels, which cannot end a pipe read.
+  channels, which cannot end a pipe read. The supervisor waits for its worker's process handle or the stop event
+  (it looked every 100 ms), a restart delay ends on the stop event (it looked every 50 ms), and its window waits
+  as the worker's does.
 - One-shot commands, outside supervision (no start check, no pipe, no log file): `--probe-nvml <new file>`, the
   read-only NVML report ([sensors.md](sensors.md) §5.7), and `--preflight <new file>` (item 166,
   `crates/perfy-agent/src/preflight.rs`), run from the extracted package before installing. The preflight changes
