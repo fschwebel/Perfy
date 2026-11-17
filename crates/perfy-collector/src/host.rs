@@ -1610,6 +1610,10 @@ fn log_repair(progress: &perfy_store::rmsdk_repair::Progress, log: &Logger) {
                 ("latest", format::utc(*latest)),
             ],
         ),
+        Progress::ClockBehind { latest } => (
+            "rmsdk repair: the writer's clock is behind the stored records; nothing is judged until it passes them",
+            vec![("latest", format::utc(*latest))],
+        ),
         Progress::Waiting { cover } => (
             "rmsdk repair: waiting until the records stored before the cover are sealed",
             vec![("cover", format::utc(*cover))],
@@ -1654,7 +1658,10 @@ fn log_repair(progress: &perfy_store::rmsdk_repair::Progress, log: &Logger) {
     };
     let level = if matches!(
         progress,
-        Progress::Failed { .. } | Progress::Held { .. } | Progress::Capped { .. }
+        Progress::Failed { .. }
+            | Progress::Held { .. }
+            | Progress::Capped { .. }
+            | Progress::ClockBehind { .. }
     ) {
         Level::Warn
     } else {
@@ -2842,6 +2849,8 @@ pub(crate) mod tests {
                 cover,
                 latest: Timestamp::from_secs(1_820_000_000),
             },
+            // Integration security review I2: a clock behind the stored records, at Warn with the latest stored tick.
+            Progress::ClockBehind { latest: cover },
         ] {
             st.repair = Some(progress);
             watch.check(&st, &log);
@@ -2856,7 +2865,7 @@ pub(crate) mod tests {
                     .unwrap_or_default()
             })
             .collect();
-        assert_eq!(lines.len(), 6, "{lines:#?}");
+        assert_eq!(lines.len(), 7, "{lines:#?}");
         assert!(
             lines[0].starts_with("INFO  store: rmsdk repair: waiting")
                 && lines[0].ends_with("cover=2026-11-06T21:20:00Z"),
@@ -2898,6 +2907,13 @@ pub(crate) mod tests {
                 && lines[5].contains("cover=2026-11-06T21:20:00Z latest=2027-09-03T"),
             "{}",
             lines[5]
+        );
+        assert!(
+            lines[6].starts_with(
+                "WARN  store: rmsdk repair: the writer's clock is behind the stored records"
+            ) && lines[6].ends_with("latest=2026-11-06T21:20:00Z"),
+            "{}",
+            lines[6]
         );
     }
 

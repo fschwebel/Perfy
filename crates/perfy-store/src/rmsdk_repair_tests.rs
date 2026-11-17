@@ -1018,12 +1018,13 @@ fn a_missing_cover_judges_nothing() {
 /// Item 301 review I5: the cover is at most the writer's clock plus 1 µs. A stored `last_ts` after the clock (a
 /// damaged or future one, or a clock set back) set the cover after it, which would cover the broker's records to come
 /// or keep the repair waiting for the seal of ticks that never come; the first pass now caps it, says so
-/// (`Progress::Capped`, logged at Warn) and keeps the capped cover, and the repair goes on from there.
+/// (`Progress::Capped`, logged at Warn) and keeps the capped cover, and the repair goes on from there. The clock lies
+/// after every stored tick, so only the `last_ts` is after it (a clock behind stored records keeps no cover:
+/// `a_clock_behind_the_stored_records_keeps_no_cover_until_it_passes_them`).
 #[test]
 fn the_cover_is_capped_at_the_writers_clock() {
     let dir = TestDir::new("rmsdk-repair-capped");
     let mut store = store_in(dir.path());
-    seal_day_1(&mut store);
     let future = ts(BASE + 300 * DAY);
     store
         .w
@@ -1033,7 +1034,7 @@ fn the_cover_is_capped_at_the_writers_clock() {
             (future.micros(), i64::from(store.rmsdk[0].1.0)),
         )
         .expect("future last_ts");
-    // After day 1's records, before the open block of day 2 (which waits for its seal).
+    // After day 1's records, the last of them in the open block.
     let clock = ts(BASE + DAY + 22 * HOUR);
     let cover = ts(clock.micros() + 1);
     store.w.continue_repair(clock, Duration::MAX).expect("pass");
@@ -1048,7 +1049,9 @@ fn the_cover_is_capped_at_the_writers_clock() {
         jobs::mark(store.w.connection(), &key("cover")).expect("mark"),
         Some(cover)
     );
-    // The records before the capped cover are judged as with the uncapped one: none lies between them.
+    // The new build's first frame seals day 1; the records before the capped cover are judged as with the uncapped
+    // one: none lies between them.
+    seal_day_1(&mut store);
     let seen = passes(&mut store.w, 8);
     let Some(Progress::Done {
         cover: Some(done_cover),
@@ -1059,6 +1062,48 @@ fn the_cover_is_capped_at_the_writers_clock() {
         panic!("{seen:?}");
     };
     assert_eq!(*done_cover, cover);
+    assert_eq!(done.refused(), 66 + 6 + 1 + 1);
+}
+
+/// Integration security review I2 (BC-124): a first pass whose clock is behind the stored records (the service started
+/// before the clock was set, or with a dead RTC battery) judges nothing, keeps no cover and says so
+/// (`Progress::ClockBehind`, logged at Warn), pass after pass; once the clock lies after them, the next pass covers
+/// them as at a start, and the repair flags what it would have flagged then. Before, the cover was capped at that clock
+/// and kept, the dry run found no block before it, and the done mark ended this version's repair for good.
+#[test]
+fn a_clock_behind_the_stored_records_keeps_no_cover_until_it_passes_them() {
+    let dir = TestDir::new("rmsdk-repair-clock-behind");
+    let mut store = store_in(dir.path());
+    let before = (chunks(&store.w), rollups(&store.w));
+    let behind = ts(BASE - DAY);
+    for _ in 0..2 {
+        store
+            .w
+            .continue_repair(behind, Duration::MAX)
+            .expect("pass");
+        assert_eq!(
+            store.w.repair_progress(),
+            Some(Progress::ClockBehind {
+                latest: ts(COVER - 1)
+            })
+        );
+    }
+    let conn = store.w.connection();
+    assert_eq!(jobs::mark(conn, &key("cover")).expect("mark"), None);
+    assert!(pending(conn).expect("pending"), "no done mark");
+    assert_eq!((chunks(&store.w), rollups(&store.w)), before);
+    // The clock is set: the first pass after it sets the cover after the stored records and waits for their seal.
+    start(&mut store);
+    let seen = passes(&mut store.w, 8);
+    let Some(Progress::Done {
+        cover: Some(cover),
+        done,
+        ..
+    }) = seen.last()
+    else {
+        panic!("{seen:?}");
+    };
+    assert_eq!(*cover, ts(COVER));
     assert_eq!(done.refused(), 66 + 6 + 1 + 1);
 }
 

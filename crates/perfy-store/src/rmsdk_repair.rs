@@ -26,9 +26,10 @@
 //!   the tick after the latest tick of the target groups committed or in the open block at the first maintenance
 //!   pass that reaches the repair, at most the writer's clock plus 1 µs ([`Progress::Capped`], review I5: a stored
 //!   tick after the clock would cover the broker's records to come), kept in `job_state` (`<done key>/cover`) so
-//!   that a restart keeps it; a stage that judges records without a cover judges nothing and fails
-//!   ([`RepairError::NoCover`], review I4). That pass
-//!   is normally the one at start, before the writer takes any frame; a later one when that pass ran the daily job
+//!   that a restart keeps it; a clock behind records actually stored (a block after it) keeps no cover and judges
+//!   nothing until a pass whose clock lies after them ([`Progress::ClockBehind`], integration security review I2); a
+//!   stage that judges records without a cover judges nothing and fails ([`RepairError::NoCover`], review I4). That
+//!   pass is normally the one at start, before the writer takes any frame; a later one when that pass ran the daily job
 //!   or the rewrite of older blobs (the repair takes a pass of its own, BC-2990), failed, or met failing commits (the
 //!   repair waits while they fail), and its cover then also covers the frames taken meanwhile. Only the records before
 //!   the cover are judged: a block that holds ticks on both sides of it (the 4 h block of the upgrade, or the day block
@@ -295,6 +296,13 @@ pub enum Progress {
     /// `latest`, lies after it (a damaged or future `series.last_ts`, or a clock set back), and a cover after the clock
     /// would also cover the broker's records to come. The repair goes on at the next pass.
     Capped { cover: Timestamp, latest: Timestamp },
+    /// The writer's clock lies before records stored (integration security review I2: the service started before the
+    /// clock was set, a dead RTC battery, or a clock set back past them): a block of the target groups, sealed or
+    /// open, holds ticks after it; `latest` is the latest stored tick. Nothing is judged and no cover is kept: each
+    /// pass looks again, and the first one whose clock lies after them sets the cover as at a start. A cover capped at
+    /// that clock would have covered none of the stored records, and the done mark would have ended this version's
+    /// repair for good.
+    ClockBehind { latest: Timestamp },
     /// Waiting until every tick of the target groups before the cover is sealed.
     Waiting { cover: Timestamp },
     /// The dry run is done: what the repair will change, from the next maintenance pass.
@@ -423,6 +431,16 @@ impl Repair {
                                 // broker's records to come.
                                 let ceiling =
                                     Timestamp::from_micros(now.micros().saturating_add(1));
+                                // Integration security review I2: a clock behind records actually stored (a block
+                                // after it, not a damaged `last_ts` alone) keeps no cover; the stage stays here and
+                                // the next pass looks again.
+                                if after > ceiling
+                                    && (open.is_some_and(|last| last > now)
+                                        || stored_after(conn, &self.targets, now)?)
+                                {
+                                    self.progress = Some(Progress::ClockBehind { latest });
+                                    return Ok(());
+                                }
                                 let cover = after.min(ceiling);
                                 jobs::set_mark(conn, &key("cover"), cover)?;
                                 if after > ceiling {
@@ -571,6 +589,25 @@ fn latest_stored(conn: &Connection) -> Result<Option<Timestamp>, RepairError> {
         latest = latest.max(e.last_ts);
     }
     Ok(latest)
+}
+
+/// Whether a sealed block of the target groups starts after `now` (integration security review I2).
+fn stored_after(
+    conn: &Connection,
+    targets: &[Target],
+    now: Timestamp,
+) -> Result<bool, RepairError> {
+    let mut st = conn.prepare(
+        "SELECT EXISTS(SELECT 1 FROM raw_ticks WHERE sample_group = ?1 AND block_start > ?2)",
+    )?;
+    for t in targets {
+        if st.query_row((i64::from(t.group.0), now.micros()), |r| {
+            r.get::<_, bool>(0)
+        })? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Writes the done mark with the counts of what was changed, in one transaction.

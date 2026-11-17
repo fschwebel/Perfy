@@ -586,7 +586,9 @@ Resolution = max(sensor LSB, analysis step):
     maintenance pass that reaches the repair, the tick after the latest tick of the target groups committed or in
     the open block, at most the writer's clock plus 1 µs (a stored tick after the clock, from a damaged or future
     `series.last_ts` or a clock set back, would cover the broker's records to come: the cap is logged at Warn,
-    review I5), kept in `job_state` (`repair/rmsdk/v3/cover`, the version of the judgement in the key) so that a
+    review I5; a clock behind records actually stored, a sealed or open block after it, keeps no cover and judges
+    nothing until a pass whose clock lies after them, logged at Warn, integration security review I2), kept in
+    `job_state` (`repair/rmsdk/v3/cover`, the version of the judgement in the key) so that a
     restart keeps it. A stage that judges records without a cover judges nothing and stops the repair until the
     next start (review I4). That pass is normally the one at start, before the writer takes any frame; a later one when
     that pass ran the daily job or the rewrite of older blobs, failed, or met failing commits (Bounds below), and its

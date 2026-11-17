@@ -1967,6 +1967,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     repair waiting for the seal of ticks that never come. Fixed: the cover is at most the writer's clock plus 1 µs,
     and the cap is logged at Warn (`Progress::Capped`). Test: `perfy-store`
     `rmsdk_repair::tests::the_cover_is_capped_at_the_writers_clock`.
+  - 2026-11-17 (item 301, integration security review I2): the converse, a local clock behind the stored data (the
+    service started before the clock was set, a dead RTC battery): the cover capped at that clock was kept, the dry
+    run found no block before it, and the done mark ended the repair of that version for good. Fixed: when a block
+    of the target groups, sealed or open, holds ticks after the clock, no cover is kept and nothing is judged
+    (`Progress::ClockBehind`, Warn); each pass looks again. The cap of a damaged `last_ts` alone (no block after the
+    clock) is kept as before. Searched: the other marks of `perfy-store` (`rg -n "set_mark\("`): the daily job's,
+    the compaction's and the vacuum's hold the day of their last run (a clock behind runs them again sooner), the
+    rollups' and retention's follow the stored days (a clock behind deletes less), and none ends a job for good. Test:
+    `rmsdk_repair::tests::a_clock_behind_the_stored_records_keeps_no_cover_until_it_passes_them`; `perfy-collector`
+    `host::tests::the_rmsdk_repair_is_logged_once_per_state`.
 
 ### BC-125 Fatal call error swallowed by a skip-on-error branch
 
