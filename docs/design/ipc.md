@@ -716,7 +716,12 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   enumeration that succeeds ends the episode (a later failure opens a new window). After it, a declaration that
   cannot be judged keeps nothing for now, and a declaration still waiting has the GPUs it kept withdrawn at the
   agent's next message (a new generation, their readings dropped, their later values rejected), not counted; it
-  keeps waiting for the first enumeration made since it came, which accepts what it lists. The connection is not ended for it, and the wire is unchanged (an agent declares at each
+  keeps waiting for the first enumeration made since it came, which accepts what it lists. Known gap, kept on
+  purpose (the check fails closed): the hub asks for an enumeration only for a declaration, so an episode whose
+  agent left while its declaration waited is ended by no one; when an agent declares again later and its first
+  enumeration is postponed or fails, nothing is kept for now, and its GPU values are missing until an enumeration
+  succeeds (at most a settle time). Starting a new window after a silence would let an agent that stays silent
+  for 64 s have a removed GPU accepted for the next 64 s, again and again. The connection is not ended for it, and the wire is unchanged (an agent declares at each
   connection and when its GPU list or a limit changes, not again by itself). Sample QPC times never go back and are at most 1 s ahead of the collector's clock; a value
   of an undeclared or unsupported metric, of an unknown GPU or not finite is rejected and counted, and a finite
   value outside the metric's physical range is kept and stored flagged IMPLAUSIBLE by the assembler (DEC-125,

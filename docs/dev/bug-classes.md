@@ -5709,6 +5709,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     outlasts its retries. Regression tests: `perfy-collector`
     `a_gpu_accepted_from_an_older_listing_is_withdrawn_when_the_next_one_lacks_it`, `perfy-collect`
     `a_gpu_failure_that_outlasts_the_retries_is_recorded_once_until_a_read`.
+  - 2026-11-18 (R2 security review, L2): `agent_hub`'s acceptance for now of GPUs from an older listing had no end
+    while enumerations kept failing; it now ends 64 s after the first failed or postponed enumeration, hub-wide (fixed).
+    Regression tests: `declaring_again_does_not_restart_the_acceptance_for_now`,
+    `a_gpu_accepted_for_now_is_withdrawn_uncounted_after_the_longest_settle_time`.
 
 ### BC-790 A per-caller limit kept in per-connection state, refilled by reconnecting
 
@@ -12905,6 +12909,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `ticks_without_a_reference_do_not_reset_the_disagreement_count`.
 - **Instances**:
   - 2026-11-17: `GpuProvider::judge` (fixed).
+  - 2026-11-18 (R2 security review, L1): `GpuProvider::hold_undeclared`, the `retain` on the declared GPUs, dropped
+    the state of a GPU the agent stopped declaring, so declaring it again skipped the hold (fixed). Regression tests:
+    `an_excluded_gpu_dropped_and_declared_again_stays_excluded_while_its_reference_cannot_be_read`,
+    `the_cross_check_keeps_an_excluded_state_over_the_cap`.
 
 ### BC-2984 A field moved out for the length of a call that can panic, left empty when it does
 
