@@ -384,7 +384,7 @@ fn a_short_limited_run_or_gap_keeps_its_column() {
         ..reply_of(&[(400, Idle, None, None)])
     };
     let v = visuals();
-    let built = build(&reply, &DeviceNames::default(), &v);
+    let built = build(&reply, &Arc::default(), &v);
     let lanes = in_columns(&built.lanes, &built.ranks, 100_000_000);
     let fill_over = |lane: usize, (a, b): (i64, i64)| {
         lanes[lane]

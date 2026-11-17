@@ -1885,6 +1885,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     the batch's gate (DEC-191) and did not build until the next commit, which takes the model's kept device names.
     Searched: the replay's other clean picks; every gate of the replay before this one built the workspace with
     clippy `--all-targets` and met no other break.
+  - 2026-11-17 (same replay): 151bc4c4, the clean pick of the lanes' point-column commit (item 298), called
+    `context::build` with a `DeviceNames` value in its new test, where the replay's 35cc423b takes the model's `Arc`;
+    the lib tests of perfy did not build until the next commit. The earlier search covered only the clean picks made
+    before 35cc423b. Searched: the clean picks after it (61c55a6b to b1b13008); `cargo clippy --workspace
+    --all-targets` met no other break.
 
 ### BC-120 Hardware left selected on an error path
 
