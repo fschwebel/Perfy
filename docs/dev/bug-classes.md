@@ -1704,6 +1704,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     (`session::PERMANENT_RETRY`) or on "Reconnect now".
   - N3F-F02 2026-11-01: the PawnIO helper's IntelMSR lane retried a failing MSR every 60 s all session;
     `intel_msr::hold_back` doubles from 60 s to 1 h (62 reads in the first hour before, 8 after).
+  - 2026-11-17 (item 264): the store's writer retried a failed seal or stage commit from the block's last
+    tick, so once frames were dropped every frame was a new attempt, also on a full disk (6 955 attempts in
+    two hours of a lasting error); an error other than disk full is now retried after 5 s doubling to 60 s
+    (`COMMIT_RETRY_MAX_US`), disk full every stage interval (at most 260 attempts in the same two hours).
+    Regression tests: `perfy-store` `writer_fail_tests`. Open: a failed daily job is retried every 60 s.
 
 ### BC-96 Staleness check over files the artefact is not built from
 
@@ -5019,6 +5024,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `writer::full_tests::a_pending_vacuum_waits_while_the_disk_is_full`.
 - **Instances**:
   - 2026-10-12: T4-F04, T4-F05 (fixed).
+  - 2026-11-17 (item 264): a failed step of the daily job (rollup, compaction, relabel) ended the job
+    before retention, so old data stayed while that step kept failing; every step now runs, the first
+    error is returned and the `daily` mark stays unset; L1 retention stops before the day the rollup
+    works on. Regression tests: the `perfy-store` job tests of a failed compaction and a failed rollup.
 
 ### BC-701 A resumable batch walk that stops for good at one bad row
 
@@ -5442,6 +5451,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `a_listing_after_the_first_load_never_becomes_the_base`.
 - **Instances**:
   - 2026-10-13: N1r2b-I03, the NVML attribution base (fixed).
+  - 2026-11-16 (item 261): the process provider's adapter filter put every unknown LUID on its ignore
+    list for good after a D3DKMT enumeration that failed; it learns only from an enumeration that
+    succeeded. The PDH GPU provider dropped a device change whose enumeration failed and retries it now.
+    Regression test: `perfy-collect` `an_unknown_luid_is_not_ignored_after_an_enumeration_that_failed`.
 
 ### BC-790 A per-caller limit kept in per-connection state, refilled by reconnecting
 
