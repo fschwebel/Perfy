@@ -39,8 +39,9 @@ use crate::ui::cpu_view::{CpuFacts, GroupKind};
 use crate::ui::device_names::DeviceNames;
 use crate::ui::format::{FormatProfile, with_unit};
 use crate::ui::glossary;
+use crate::ui::kept::{Kept, Tracked};
 use crate::ui::lanes::{self, Fill, Lane, Mark, Segment};
-use crate::ui::model::Connection;
+use crate::ui::model::{Connection, SeriesInfo};
 use crate::ui::pages::advice;
 use crate::ui::pages::history;
 use crate::ui::palette;
@@ -49,6 +50,7 @@ use crate::ui::widgets;
 use crate::ui::widgets::range_bar::Step;
 use eframe::egui::{self, Color32, RichText};
 use perfy_analyze::label::{LabelReason, State};
+use perfy_model::identity::SeriesId;
 use perfy_model::retention::Choice;
 use perfy_model::sanitize;
 use perfy_model::time::Timestamp;
@@ -57,6 +59,8 @@ use perfy_wire::settings::SettingsReply;
 use perfy_wire::timeline::{
     EpisodeLine, ExplainReply, LabelState, SessionLine, TimelinePer, TimelineReply, TimelineRun,
 };
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub mod cache;
 pub mod score_lanes;
@@ -531,8 +535,14 @@ pub struct TimelineState {
     pub strip: Option<StripSize>,
     /// The key of the answer shown (`data`): the page's key once answered; a former key while the new one loads.
     shown: Option<cache::Key>,
-    /// The answer shown, read from the window's Timeline cache.
-    pub data: Option<cache::Answer>,
+    /// The answer shown, read from the window's Timeline cache, shared with it (`Arc`); its revision changes when
+    /// another answer is read, and what the page builds from it is kept until then ([`TimelineState::built`]).
+    pub data: Tracked<Option<cache::Answer>>,
+    /// The cache's revision of the answer in `data` ([`cache::TimelineCache::revised`]): it is read again only when
+    /// the cache holds another.
+    read: Option<u64>,
+    /// What a pass draws from the answer, kept under its [`BuiltKey`] (P-F21 of the 0.2.4 audit).
+    built: Kept<BuiltKey, Arc<Built>>,
     /// The second last explained (asked, or found past the raw retention), whatever its answer: the selected second
     /// of the shared time context is explained when it is another (item 297).
     explained: Option<Timestamp>,
@@ -1580,6 +1590,7 @@ fn next_start(starts: &[Timestamp], cursor: Option<Timestamp>, forward: bool) ->
 /// The colours of the lanes in the current theme (LUI-31): the workloads take the hues of
 /// [`palette::workload`]; the limiter lane is neutral, so that no hue means a workload in one lane and a resource
 /// in the next (the resource is named in the segment and has its own lane).
+#[derive(Debug, Clone, PartialEq)]
 struct Colours {
     dark: bool,
     /// A limited second (the limiter lane).
@@ -2279,8 +2290,12 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             ask_explain(app, at);
         }
     }
-    if let Some(answer) = app.timelines.answer(&key) {
-        app.timeline.data = Some(answer.clone());
+    if let Some((revision, answer)) = app.timelines.revised(&key) {
+        // P-F21: read again only when the cache holds another answer, so that what is built from it is kept.
+        if app.timeline.read != Some(revision) {
+            *app.timeline.data = Some(answer.clone());
+            app.timeline.read = Some(revision);
+        }
         app.timeline.shown = Some(key);
     }
     // The answer of another key stays drawn until this one's arrives; so does a stale one asked again ("Refresh").
@@ -2305,7 +2320,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             widgets::named_value(ui, "Bottlenecks note", &note, false);
         }
     }
-    let reply = match app.timeline.data.clone() {
+    // The answer is shared with the cache (`Arc`), not copied.
+    let reply = match (*app.timeline.data).clone() {
         None if app.model.is_connected() => {
             status(ui, "Loading the bottlenecks from the service");
             return;
@@ -2351,13 +2367,14 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     }
     ui.add_space(4.0);
     let wide = ui.available_width() >= SIDE_BY_SIDE_MIN;
+    let mut built = None;
     if wide {
         ui.horizontal_top(|ui| {
             let left = ui.available_width() - EXPLAIN_WIDTH - ui.spacing().item_spacing.x;
             let lanes = ui
                 .vertical(|ui| {
                     ui.set_width(left);
-                    lanes_part(ui, app, &reply, size);
+                    built = lanes_part(ui, app, &reply, size);
                 })
                 .response
                 .rect
@@ -2368,46 +2385,70 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             });
         });
     } else {
-        lanes_part(ui, app, &reply, size);
+        built = lanes_part(ui, app, &reply, size);
         explain_panel(ui, app, &reply, None);
     }
     ui.add_space(8.0);
-    events_part(ui, app, &reply);
+    events_part(ui, app, &reply, built.as_ref().map(|b| &b.events));
 }
 
-/// The lanes in strips of `size`, their keyboard and pointer handling, and the visible period's line.
-fn lanes_part(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, size: StripSize) {
-    let colours = Colours::of(ui);
-    let p = app.profile.clone();
-    // Item 297: the selected second of both pages, while the lanes hold it.
-    let selected = app
-        .history
-        .selected_second()
-        .map(whole_second)
-        .filter(|t| reply.from <= *t && *t < reply.to);
+/// What a pass draws from the answer beside the answer itself: every input of [`build`] (BC-2976).
+#[derive(Debug, Clone, PartialEq)]
+struct BuiltKey {
+    /// The revision of the answer shown ([`TimelineState::data`]).
+    answer: u64,
+    /// The revision of the score lanes' columns ([`score_lanes::ScoreLanes::data`]), drawn with "Details" on.
+    scores: u64,
+    /// `Model::device_names_key`: the inventory, which names the GPUs, drives and adapters of the lanes, the rows and
+    /// the score lanes, and the catalogue, which numbers the adapters and gives the score lanes their series.
+    model: (u64, u64),
+    details: bool,
+    shade: bool,
+    size: StripSize,
+    /// The number format of the texts, and the time zone of the strips' bins and of the events' times.
+    profile: FormatProfile,
+    /// The theme's colours.
+    colours: Colours,
+}
+
+/// What a pass draws from the answer, built once per [`BuiltKey`] (P-F21 of the 0.2.4 audit): each pass went
+/// through the runs once per lane, once for the strips and once more for the visible period, up to 4 096 runs.
+#[derive(Debug, Clone, PartialEq)]
+struct Built {
+    /// The bins of the strip size (none below 5 min).
+    strips: Vec<Strip>,
+    /// The lanes, the score lanes among them with "Details" on.
+    lanes: Vec<Lane>,
+    /// The score lanes and their places among the lanes, for the hover text.
+    scored: Vec<(usize, score_lanes::ScoreLane)>,
+    period: PeriodBlock,
+    /// The workloads of the legend's first row ([`workloads_shown`]).
+    workloads: Vec<u8>,
+    events: EventTexts,
+}
+
+/// Builds what a pass draws from `reply` with the page's options in `state`, the catalogue `series` (the score
+/// lanes' series), the profile `p`, the colours `c` and the strip size `size`.
+fn build(
+    reply: &TimelineReply,
+    state: &TimelineState,
+    series: &BTreeMap<SeriesId, SeriesInfo>,
+    (p, c, size): (&FormatProfile, &Colours, StripSize),
+) -> Built {
     let strips = if size.seconds() >= 300 {
         strips(reply, size.seconds(), &p.zone)
     } else {
         Vec::new()
     };
-    let mut lanes = build_lanes(reply, &app.timeline, &colours, &strips);
-    // Item 283: with Details on, the score lanes after the resource lanes (before the tags, the events and the
-    // last lane), at one column per point of the plot.
-    let scored: Vec<(usize, score_lanes::ScoreLane)> = if app.timeline.details {
-        let width = ui.available_width() * (1.0 - lanes::LABEL_SHARE);
-        let seconds = reply.to.micros_since(reply.from) / SECOND_US;
-        let key = score_lanes::Key {
-            from: reply.from,
-            to: reply.to,
-            px: score_lanes::columns_for(seconds, reply.per, width),
-        };
-        score_lanes::ask(app, key);
-        let made = app
-            .timeline
+    let mut lanes = build_lanes(reply, state, c, &strips);
+    // Item 283: with Details on, the score lanes after the resource lanes (before the tags, the events and the last
+    // lane).
+    let scored: Vec<(usize, score_lanes::ScoreLane)> = if state.details {
+        let made = state
             .score_lanes
             .data
             .as_ref()
-            .map(|d| score_lanes::lanes(d, &app.model.series, &app.timeline.devices, colours.dark))
+            .map(|d| score_lanes::lanes(d, series, &state.devices, c.dark))
             .unwrap_or_default();
         let at = lanes.len().saturating_sub(2 + tag_codes(reply).len());
         made.into_iter()
@@ -2420,6 +2461,67 @@ fn lanes_part(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, size: Str
     } else {
         Vec::new()
     };
+    Built {
+        period: period_block(reply, p, &state.devices),
+        workloads: workloads_shown(reply),
+        events: event_texts(reply, p),
+        strips,
+        lanes,
+        scored,
+    }
+}
+
+/// What the page builds from its answer, kept: built again only when an input of its [`BuiltKey`] changed; `None`
+/// without an answer.
+fn kept_build(app: &App, c: &Colours, size: StripSize) -> Option<Arc<Built>> {
+    let Some(Ok(reply)) = &*app.timeline.data else {
+        return None;
+    };
+    let t = &app.timeline;
+    let key = BuiltKey {
+        answer: t.data.revision(),
+        scores: t.score_lanes.data.revision(),
+        model: app.model.device_names_key(),
+        details: t.details,
+        shade: t.shade,
+        size,
+        profile: app.profile.clone(),
+        colours: c.clone(),
+    };
+    Some(t.built.get(key, || {
+        Arc::new(build(reply, t, &app.model.series, (&app.profile, c, size)))
+    }))
+}
+
+/// The lanes in strips of `size`, their keyboard and pointer handling, and the visible period's line; returns what
+/// the page built from its answer (the events' texts are drawn later).
+fn lanes_part(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    reply: &TimelineReply,
+    size: StripSize,
+) -> Option<Arc<Built>> {
+    let colours = Colours::of(ui);
+    let p = app.profile.clone();
+    // Item 297: the selected second of both pages, while the lanes hold it.
+    let selected = app
+        .history
+        .selected_second()
+        .map(whole_second)
+        .filter(|t| reply.from <= *t && *t < reply.to);
+    // Item 283: with Details on, the score lanes are asked at one column per point of the plot.
+    if app.timeline.details {
+        let width = ui.available_width() * (1.0 - lanes::LABEL_SHARE);
+        let seconds = reply.to.micros_since(reply.from) / SECOND_US;
+        let key = score_lanes::Key {
+            from: reply.from,
+            to: reply.to,
+            px: score_lanes::columns_for(seconds, reply.per, width),
+        };
+        score_lanes::ask(app, key);
+    }
+    let built = kept_build(app, &colours, size)?;
+    let (strips, lanes, scored) = (&built.strips, &built.lanes, &built.scored);
     if app.timeline.details
         && let Some(e) = &app.timeline.score_lanes.error
     {
@@ -2443,10 +2545,10 @@ fn lanes_part(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, size: Str
     };
     let stopped = app.model.recording_stopped();
     let value = cursor_text(reply, selected, &p, &app.timeline.devices, stopped);
-    let out = lanes::show(ui, "Bottlenecks lanes", &value, &lanes, &view);
+    let out = lanes::show(ui, "Bottlenecks lanes", &value, lanes, &view);
     if let Some(t) = out.clicked_at {
         // A bin of any lane selects its first second.
-        let at = strip_at(&strips, t).map_or(t, |s| s.from.micros());
+        let at = strip_at(strips, t).map_or(t, |s| s.from.micros());
         explain(app, Timestamp::from_micros(at));
     } else if out.response.clicked() {
         // Enter or Space on the focused lanes, or an AccessKit click: explain the cursor's second.
@@ -2489,19 +2591,20 @@ fn lanes_part(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, size: Str
     if let Some(at) = out.hovered
         && let Some(text) = hover_text(
             reply,
-            &lanes,
-            &strips,
+            lanes,
+            strips,
             at,
             &p,
-            (&app.timeline.devices, stopped, &scored),
+            (&app.timeline.devices, stopped, scored),
         )
     {
         out.response.on_hover_text_at_pointer(text);
     }
-    legend(ui, reply, &colours, !scored.is_empty());
+    legend(ui, reply, &colours, (&built.workloads, !scored.is_empty()));
     ui.add_space(4.0);
     widgets::named_value(ui, "Bottlenecks cursor", &value, false);
-    period_widget(ui, &period_block(reply, &p, &app.timeline.devices));
+    period_widget(ui, &built.period);
+    Some(built)
 }
 
 /// The workload codes of a reply's runs, in the order of the workload filter, then any other code.
@@ -2555,11 +2658,17 @@ fn legend_entry(ui: &mut egui::Ui, fill: Fill, name: &str, colour: &str) {
 
 /// The legend under the lanes: the resource families of the Limited by and resource lanes (DEC-130), the neutral
 /// fills of the states, and the roles of the resource lanes.
-fn legend(ui: &mut egui::Ui, reply: &TimelineReply, c: &Colours, scores: bool) {
+/// `workloads` are those of the reply ([`workloads_shown`]); `scores`: whether score lanes are drawn.
+fn legend(
+    ui: &mut egui::Ui,
+    reply: &TimelineReply,
+    c: &Colours,
+    (workloads, scores): (&[u8], bool),
+) {
     // LC-17: the Workload lane's colours, for the workloads of the visible range, and its empty seconds.
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Workload:").weak());
-        for code in workloads_shown(reply) {
+        for &code in workloads {
             legend_entry(
                 ui,
                 Fill::Solid(c.workload(code)),
@@ -3308,56 +3417,79 @@ fn trace_fold(
 
 /// The events of the range, and a note for what the reply left out. DEC-139: the runs, episodes and sessions are
 /// not listed here; a click on the lanes explains them in the Explain panel, and Sessions & events lists them.
-fn events_part(ui: &mut egui::Ui, app: &App, reply: &TimelineReply) {
-    let p = &app.profile;
+/// The texts of the events of an answer: the fold's title (none without an event or a count left out), its lines, the
+/// minor ones apart, and the count the service's cap left out.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct EventTexts {
+    title: Option<String>,
+    main: Vec<String>,
+    minor: Vec<String>,
+    left_out: Option<String>,
+}
+
+fn event_texts(reply: &TimelineReply, p: &FormatProfile) -> EventTexts {
     let dated = dated(p, reply.from, reply.to);
     // H3-07 (BC-1055): the number of events the service's cap left out, so that the count is not read as a total.
     let left_out = glossary::events_left_out(reply.notes.iter().map(|n| n.0.as_str()));
     let rows = crate::ui::pages::sessions::event_rows(reply.events.iter());
-    if !rows.is_empty() || left_out > 0 {
-        let title = if left_out > 0 {
-            format!(
-                "Events ({} listed, {} more not listed)",
-                rows.len(),
-                p.number(left_out as f64, 0)
-            )
-        } else {
-            format!("Events ({})", rows.len())
-        };
-        egui::CollapsingHeader::new(title)
+    if rows.is_empty() && left_out == 0 {
+        return EventTexts::default();
+    }
+    let title = if left_out > 0 {
+        format!(
+            "Events ({} listed, {} more not listed)",
+            rows.len(),
+            p.number(left_out as f64, 0)
+        )
+    } else {
+        format!("Events ({})", rows.len())
+    };
+    let line = |r: &&glossary::EventRow| {
+        format!(
+            "{}  {}: {}",
+            // The date only when the range covers more than one day (LUI-58).
+            when(p, r.at, dated),
+            glossary::event_kind(r.kind),
+            r.text
+        )
+    };
+    // LE-20 (U24 a, U34 A): the changes of one second grouped per device, newest first; H2-15: the minor changes are
+    // folded after the others.
+    let (main, minor): (Vec<&glossary::EventRow>, Vec<&glossary::EventRow>) =
+        rows.iter().partition(|r| !r.is_minor());
+    EventTexts {
+        title: Some(title),
+        main: main.iter().map(line).collect(),
+        minor: minor.iter().map(line).collect(),
+        left_out: glossary::events_left_out_text(p, left_out),
+    }
+}
+
+fn events_part(ui: &mut egui::Ui, app: &App, reply: &TimelineReply, events: Option<&EventTexts>) {
+    let fresh;
+    let events = match events {
+        Some(events) => events,
+        None => {
+            fresh = event_texts(reply, &app.profile);
+            &fresh
+        }
+    };
+    if let Some(title) = &events.title {
+        egui::CollapsingHeader::new(title.as_str())
             .id_salt("timeline-events")
             .default_open(true)
             .show(ui, |ui| {
-                let line = |r: &glossary::EventRow| {
-                    format!(
-                        "{}  {}: {}",
-                        // The date only when the range covers more than one day (LUI-58).
-                        when(p, r.at, dated),
-                        glossary::event_kind(r.kind),
-                        r.text
-                    )
-                };
-                // LE-20 (U24 a, U34 A): the changes of one second grouped per device, newest first; H2-15: the
-                // minor changes are folded after the others.
-                let (main, minor): (Vec<&glossary::EventRow>, Vec<&glossary::EventRow>) =
-                    rows.iter().partition(|r| !r.is_minor());
-                for (i, e) in main.iter().enumerate() {
-                    widgets::named_value(
-                        ui,
-                        &format!("Bottlenecks event {}", i + 1),
-                        &line(e),
-                        false,
-                    );
+                for (i, line) in events.main.iter().enumerate() {
+                    widgets::named_value(ui, &format!("Bottlenecks event {}", i + 1), line, false);
                 }
-                let minor: Vec<String> = minor.iter().map(|e| line(e)).collect();
                 widgets::minor_changes(
                     ui,
                     "timeline-minor-events",
                     "Bottlenecks minor event",
-                    &minor,
+                    &events.minor,
                 );
-                if let Some(text) = glossary::events_left_out_text(p, left_out) {
-                    widgets::named_value(ui, "Bottlenecks events left out", &text, false);
+                if let Some(text) = &events.left_out {
+                    widgets::named_value(ui, "Bottlenecks events left out", text, false);
                 }
             });
     }
@@ -4566,3 +4698,6 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+mod built_tests;

@@ -102,6 +102,17 @@ impl<K: Clone, V: Clone> Clone for Kept<K, V> {
     }
 }
 
+#[cfg(test)]
+impl<K, V: Clone> Kept<K, V> {
+    /// The value kept now, whatever its key; `None` before the first [`Kept::get`].
+    pub fn kept(&self) -> Option<V> {
+        self.slot
+            .try_borrow()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|(_, v)| v.clone()))
+    }
+}
+
 impl<K: PartialEq, V: Clone + PartialEq> Kept<K, V> {
     /// The value for `key`: the kept one while the key is the one it was computed for, else `make()`, which is
     /// kept from then on. `key` must name every input `make` reads (BC-2976). `make` runs while nothing is

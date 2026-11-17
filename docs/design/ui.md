@@ -55,7 +55,15 @@ Explain, Sessions & events, Now limiter line), M7b (Advice page, Compare statist
   model keeps them until one of those parts changes. Each part carries a revision that every mutable access renews
   (`kept::Tracked`), and an answer of the 5 s refresh equal to the one before leaves it. The widths of the
   live-value cells and the line height are kept until the font, the pixels per point or the number format change
-  (`widgets::live`). In debug builds, so in every test, a kept value is computed again at each use and compared:
+  (`widgets::live`). Bottlenecks keeps what it builds from the answer it shows (P-F21, `timeline::Built`: the
+  strips, the lanes with the score lanes, the visible period, the legend's workloads and the events' texts) under
+  the revision of that answer in the Timeline cache (`TimelineCache::revised`, a new one at each answer taken), the
+  revision of the score lanes' columns, `Model::device_names_key` (inventory and catalogue), "Details", "Shade by
+  confidence", the strip size, the number format with the time zone, and the theme's colours; the answer itself is
+  shared with the cache (`Arc`), not copied. Over an answer of 4 096 runs a pass takes 2.4 ms instead of 4.4 ms
+  (Details on: 4.0 instead of 6.6 ms; 5 min strips: 2.2 instead of 5.2 ms; release build, `ui_pass_cost`
+  `slow_bench_pass_cost_bottlenecks_4096_runs`); the rest is drawing the lanes' shapes. Tests:
+  `timeline::built_tests`, `timeline::cache::tests::each_answer_taken_has_a_revision_of_its_own`. In debug builds, so in every test, a kept value is computed again at each use and compared:
   a key that misses an input fails a test instead of showing the value of before (BC-2976).
 
 ### 1.1 Single instance (2026-10-09)

@@ -16,6 +16,7 @@ use super::scores;
 use crate::ui::app::App;
 use crate::ui::device_names::DeviceNames;
 use crate::ui::format::FormatProfile;
+use crate::ui::kept::Tracked;
 use crate::ui::lanes::{Fill, Lane, Segment};
 use crate::ui::model::SeriesInfo;
 use crate::ui::source::{Command, SourceError};
@@ -49,7 +50,9 @@ struct Asked {
 #[derive(Debug, Clone, Default)]
 pub struct ScoreLanes {
     asked: Option<Asked>,
-    pub data: Option<(Key, Columns)>,
+    /// The last complete answer, with a revision that each change renews: the page keeps the lanes it builds from
+    /// it until then (P-F21).
+    pub data: Tracked<Option<(Key, Columns)>>,
     pub error: Option<SourceError>,
     /// The key refused last, until an answer (BC-91).
     refused: Option<Refused>,
@@ -135,7 +138,7 @@ impl ScoreLanes {
         {
             self.error = None;
             self.refused = None;
-            self.data = Some((done.key, done.parts));
+            *self.data = Some((done.key, done.parts));
         }
         true
     }
@@ -202,6 +205,31 @@ pub struct ScoreLane {
     pub name: String,
     key: Key,
     columns: Vec<Column>,
+}
+
+/// Equal when everything is, a column's values compared by their bits: a column may hold a NaN from the pipe, and a
+/// lane kept by the page must equal itself (`kept::Kept`).
+impl PartialEq for ScoreLane {
+    fn eq(&self, other: &ScoreLane) -> bool {
+        let bits = |c: &Column| {
+            (
+                c.index,
+                c.first.to_bits(),
+                c.min.to_bits(),
+                c.max.to_bits(),
+                c.last.to_bits(),
+            )
+        };
+        self.lane == other.lane
+            && self.name == other.name
+            && self.key == other.key
+            && self.columns.len() == other.columns.len()
+            && self
+                .columns
+                .iter()
+                .zip(&other.columns)
+                .all(|(a, b)| bits(a) == bits(b))
+    }
 }
 
 impl ScoreLane {

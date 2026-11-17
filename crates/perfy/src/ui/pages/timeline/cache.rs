@@ -14,8 +14,11 @@
 //! - At most [`MAX_ENTRIES`] keys are kept; the least recently asked one without a request in flight leaves first.
 //!
 //! The replies are shared (`Arc`), so that a page keeps the one it shows without copying its runs at every frame.
+//! Each answer taken has a revision of its own ([`TimelineCache::revised`]): Bottlenecks keeps what it builds from
+//! the answer it shows under that revision (P-F21 of the 0.2.4 audit).
 
 use crate::ui::app::App;
+use crate::ui::kept::Tracked;
 use crate::ui::source::{Command, SourceError};
 use perfy_model::time::Timestamp;
 use perfy_wire::timeline::{TimelinePer, TimelineReply, TimelineRequest};
@@ -60,8 +63,8 @@ struct Entry {
     key: Key,
     /// The request in flight, if any.
     request: Option<u64>,
-    /// The latest answer.
-    answer: Option<Answer>,
+    /// The latest answer, with a revision that each answer taken renews ([`TimelineCache::revised`]).
+    answer: Tracked<Option<Answer>>,
     /// "Refresh" was asked since the answer: it is asked again.
     stale: bool,
     /// The connection (`Model::connected_at`) the answer came over, or the request was sent on.
@@ -91,6 +94,17 @@ impl TimelineCache {
     /// The latest answer of `key`, if any (possibly stale while it is asked again).
     pub fn answer(&self, key: &Key) -> Option<&Answer> {
         self.entry(key).and_then(|e| e.answer.as_ref())
+    }
+
+    /// The latest answer of `key` as [`TimelineCache::answer`] gives it, with its revision: another one at each answer
+    /// taken, of this key or of any other, so that a page keeps what it builds from an answer under its revision
+    /// (P-F21, BC-2976).
+    pub fn revised(&self, key: &Key) -> Option<(u64, &Answer)> {
+        let entry = self.entry(key)?;
+        entry
+            .answer
+            .as_ref()
+            .map(|answer| (entry.answer.revision(), answer))
     }
 
     /// Whether a request of `key` is in flight.
@@ -124,7 +138,7 @@ impl TimelineCache {
             return false;
         };
         entry.request = None;
-        entry.answer = Some(result.map(Arc::new));
+        *entry.answer = Some(result.map(Arc::new));
         entry.stale = false;
         entry.connection = connection;
         true
@@ -184,7 +198,7 @@ impl TimelineCache {
         self.entries.push(Entry {
             key,
             request: Some(request),
-            answer: None,
+            answer: Tracked::default(),
             stale: false,
             connection,
             used: self.clock,
@@ -329,6 +343,34 @@ mod tests {
         // A request sent before a reconnection is answered over the new connection: it is current.
         c.accept(5, Ok(reply(0)), second);
         assert!(ask_all(&mut c, &[key(0)], second, 6).is_empty());
+    }
+
+    /// P-F21 (BC-2976): each answer taken has a revision of its own, of the same key or of another, also an answer
+    /// equal to the one before; reading, asking again and an answer of another key leave it.
+    #[test]
+    fn each_answer_taken_has_a_revision_of_its_own() {
+        let mut c = TimelineCache::default();
+        let on = Some(t(-5));
+        let revision = |c: &TimelineCache, k: Key| c.revised(&k).map(|(r, _)| r);
+        assert_eq!(revision(&c, key(0)), None);
+        ask_all(&mut c, &[key(0), key(10)], on, 1);
+        assert_eq!(revision(&c, key(0)), None, "asked, not answered");
+        c.accept(1, Ok(reply(0)), on);
+        let first = revision(&c, key(0)).expect("answered");
+        assert!(matches!(c.revised(&key(0)), Some((_, Ok(_)))));
+        assert_eq!(revision(&c, key(0)), Some(first), "a read leaves it");
+        c.accept(2, Ok(reply(10)), on);
+        assert_eq!(revision(&c, key(0)), Some(first), "another key's answer");
+        assert_ne!(revision(&c, key(10)), Some(first), "another key");
+        c.refresh();
+        ask_all(&mut c, &[key(0)], on, 3);
+        assert_eq!(revision(&c, key(0)), Some(first), "kept while asked again");
+        c.accept(3, Ok(reply(0)), on);
+        assert_ne!(
+            revision(&c, key(0)),
+            Some(first),
+            "an equal answer taken again"
+        );
     }
 
     /// At most `MAX_ENTRIES` keys: the least recently asked one without a request in flight leaves first.
