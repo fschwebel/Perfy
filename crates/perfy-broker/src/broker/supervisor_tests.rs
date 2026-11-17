@@ -52,6 +52,9 @@ struct Script {
     /// A sleep of the PC during a snapshot: during that snapshot (`snapshots_taken`), the clock moves forward by the
     /// duration (review SR-R2-02).
     snapshot_sleep: Option<(u32, Duration)>,
+    /// A supervisor held during a snapshot: that snapshot (`snapshots_taken`) returns after the duration of real time,
+    /// without the script's lock (review SR-R2-03).
+    snapshot_hold: Option<(u32, Duration)>,
 }
 
 impl Script {
@@ -63,6 +66,11 @@ impl Script {
     /// Puts a sleep of `by` during the `n`-th snapshot from now.
     fn sleep_during_snapshot(&mut self, n: u32, by: Duration) {
         self.snapshot_sleep = Some((self.snapshots_taken + n, by));
+    }
+
+    /// Holds the supervisor for `d` of real time in the `n`-th snapshot from now.
+    fn hold_during_snapshot(&mut self, n: u32, d: Duration) {
+        self.snapshot_hold = Some((self.snapshots_taken + n, d));
     }
 }
 
@@ -113,21 +121,33 @@ impl Machine for Machined {
         s.preflight.clone().unwrap_or(Ok(()))
     }
     fn snapshot(&mut self) -> Snapshot {
-        let mut s = self.shared.lock();
-        s.snapshots_taken += 1;
-        let slow = s.slow_snapshots;
-        s.skew += slow;
-        if let Some((at, by)) = s.snapshot_sleep
-            && s.snapshots_taken >= at
-        {
-            s.skew += by;
-            s.snapshot_sleep = None;
-        }
-        if s.snapshots.is_empty() {
-            Snapshot::empty()
-        } else {
-            s.snapshots.remove(0)
-        }
+        let (snapshot, hold) = {
+            let mut s = self.shared.lock();
+            s.snapshots_taken += 1;
+            let slow = s.slow_snapshots;
+            s.skew += slow;
+            if let Some((at, by)) = s.snapshot_sleep
+                && s.snapshots_taken >= at
+            {
+                s.skew += by;
+                s.snapshot_sleep = None;
+            }
+            let hold = match s.snapshot_hold {
+                Some((at, d)) if s.snapshots_taken >= at => {
+                    s.snapshot_hold = None;
+                    d
+                }
+                _ => Duration::ZERO,
+            };
+            let snapshot = if s.snapshots.is_empty() {
+                Snapshot::empty()
+            } else {
+                s.snapshots.remove(0)
+            };
+            (snapshot, hold)
+        };
+        std::thread::sleep(hold);
+        snapshot
     }
     fn store(&mut self) -> &mut dyn DisabledStore {
         &mut self.store
@@ -2552,6 +2572,81 @@ fn a_hold_under_the_heartbeat_past_the_helpers_deadline_is_not_hung() {
         "{seen:?}"
     );
     assert_eq!(machine.lock().preflights, 1, "no restart: {seen:?}");
+}
+
+/// The time from the first status on `rx` that satisfies `from` to the status that ends the run as `Hung` (up to
+/// 30 s), and the statuses seen.
+fn silence_until_hung(
+    rx: &std::sync::mpsc::Receiver<crate::broker::hub::Item>,
+    from: fn(&Status) -> bool,
+) -> (Duration, Vec<Status>) {
+    let end = Instant::now() + Duration::from_secs(30);
+    let mut since = None;
+    let mut seen = Vec::new();
+    loop {
+        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(crate::broker::hub::Item::Status(Source::Rmsdk, st)) => {
+                let at = Instant::now();
+                if from(&st) {
+                    since.get_or_insert(at);
+                }
+                let hung = st.reason == Some(ReasonCode::Hung);
+                seen.push(st);
+                if hung {
+                    let since = since.unwrap_or_else(|| panic!("hung first: {seen:?}"));
+                    return (at.saturating_duration_since(since), seen);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => panic!("{e:?}: {seen:?}"),
+        }
+    }
+}
+
+/// Review SR-R2-03 (BC-2680): a deadline armed after work that held the supervisor is not moved by that work again.
+/// Here the side-effect comparison at the helper's `Running` takes 4 s (the third snapshot; two settle the first
+/// start), and the helper then sends nothing: it is judged hung one heartbeat (1.5 s) after its `Running` was
+/// published. Before, the next step counted the 4 s of the comparison again and moved the deadline by them: the helper
+/// was judged hung about 5.5 s after its `Running`.
+#[test]
+fn a_hold_before_the_heartbeat_deadline_is_armed_does_not_move_it() {
+    let machine = FakeMachine::default();
+    machine
+        .lock()
+        .hold_during_snapshot(3, Duration::from_secs(4));
+    let (s, hub) = start("silent-after-running", &machine);
+    let (_, rx) = hub.subscribe();
+    let (silent, seen) = silence_until_hung(&rx, |st| st.state == State::Running);
+    s.stop();
+    // One heartbeat, with a margin of 2 s on each side of it.
+    assert!(silent < Duration::from_millis(3500), "{silent:?}: {seen:?}");
+}
+
+/// Review SR-R2-03 (BC-2680): as above, for the deadline armed when a run's settle phase ends and the helper is told
+/// to re-initialise. Here the phase's second snapshot takes 4 s, and the helper, which answers no command, sends
+/// nothing after the `Resume`: it is judged hung one initialisation limit (2 s) after the re-initialisation was
+/// published. Before, the 4 s of the snapshot moved that deadline too: hung about 6 s after it.
+#[test]
+fn a_hold_before_the_deadline_of_a_resume_is_armed_does_not_move_it() {
+    let machine = FakeMachine::default();
+    // The heartbeat is long enough that the helper's silence after its Running ends nothing before the resume.
+    let timings = Timings {
+        init_timeout: Duration::from_secs(2),
+        heartbeat: Duration::from_secs(60),
+        ..FAST
+    };
+    let (s, hub) = start_with("silent-after-running", &machine, timings);
+    wait_for(&hub, "running", is(State::Running, None));
+    let (_, rx) = hub.subscribe();
+    machine
+        .lock()
+        .hold_during_snapshot(2, Duration::from_secs(4));
+    s.resume();
+    let (silent, seen) =
+        silence_until_hung(&rx, |st| st.detail == "re-initialising after a resume");
+    s.stop();
+    // One initialisation limit, with a margin of 2 s on each side of it.
+    assert!(silent < Duration::from_millis(4000), "{silent:?}: {seen:?}");
 }
 
 /// Whether the state events hold the end of the settle phase of a start after a resume.

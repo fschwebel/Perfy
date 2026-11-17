@@ -396,7 +396,10 @@ step, so the helper keeps at least its 3 s heartbeat of awake time after the wak
 (item 292 security review F2; integration follow-up review SR-03: only a step longer than the heartbeat moved it
 before, and a freeze of 2 to 3 s that began up to a second after the helper's last record still ended as `Hung`;
 review SR-03-R1: moving it by the step's excess over a normal one left 2 s after a freeze that began just after a
-record). A supervisor held, not frozen, gives the helper up to one look interval more before a hang is judged.
+record). A supervisor held, not frozen, gives the helper up to one look interval more before a hang is judged. A
+deadline armed after work that can hold the supervisor (the side-effect comparison at `Running`, the end of a settle
+phase) counts the next step from where it was armed, so that work is not added to the deadline a second time (review
+SR-R2-03).
 
 Idle without a collector (RS-3, DEC-185, `supervisor.rs` step 8): no vendor code runs while nobody reads its data.
 Each supervisor looks at the hub's subscribers every second (`Hub::audience`: the subscriptions held, and how many

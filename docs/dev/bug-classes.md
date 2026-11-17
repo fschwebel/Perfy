@@ -8929,8 +8929,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `the_awake_time_of_a_run_of_records_of_zeros_ends_it_across_a_sleep`, `supervisor_tests`
   `a_helper_silent_while_the_supervisor_was_held_past_the_heartbeat_is_not_hung`,
   `a_hold_under_the_heartbeat_past_the_helpers_deadline_is_not_hung`,
-  `a_first_record_two_and_a_half_seconds_after_a_long_freeze_is_not_hung` and
-  `the_deadline_moves_by_the_whole_of_a_long_step`.
+  `a_first_record_two_and_a_half_seconds_after_a_long_freeze_is_not_hung`,
+  `the_deadline_moves_by_the_whole_of_a_long_step`,
+  `a_hold_before_the_heartbeat_deadline_is_armed_does_not_move_it` and
+  `a_hold_before_the_deadline_of_a_resume_is_armed_does_not_move_it`.
 - **Instances**:
   - 2026-11-01: the self-cost and frame-capture TSC calibrations and the relabel pacer's step (LE-01); the health
     card's CPU share since the start (open, LE-21).
@@ -8961,6 +8963,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     gives up to one look interval more). Searched: the other thresholds on a step across a sleep: the rmsdk helper's `STEP_MAX` (10 s)
     leaves at most 10 s of a freeze in its 30-minute bound on a run of skipped records, not changed; the waits between
     runs and the settle phases end on their own deadlines (BC-2906).
+  - 2026-11-17 (review SR-R2-03): a deadline re-armed after work that can hold the supervisor in the same step (the
+    side-effect comparison at `Running`, the end of a run's settle phase and its `Resume` command) had that work
+    counted again: the next step, measured from the look before the work, moved the fresh deadline by it once it
+    exceeded twice the look interval, so the helper had its heartbeat (or init timeout) plus that work of silence
+    before a hang was judged. Fixed: those two re-arms also set the step's reference (`last_look`). Searched: the
+    run loop's other re-arms (a `Running` while resuming or settling, a status or a sample after `Running`) come
+    right after the record's receive, with nothing that holds before them in the step; the rmsdk helper's
+    `unfilled_since`, set after a read, can be moved by one step that holds that read, at most to the present, which
+    lengthens its 30-minute bound only.
 
 ### BC-2681 State bound once at start to series that register later
 

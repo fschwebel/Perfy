@@ -658,7 +658,10 @@ fn unexplained_detail(last: Option<ReasonCode>, how: Unexplained) -> String {
 /// not send either, or a supervisor held that long (a snapshot, an event-log write). The deadline moves by the whole
 /// step, so that the helper keeps at least its heartbeat of awake time after the thaw. The step also holds the awake
 /// part of the wait before the freeze (up to one look interval), so a supervisor held, not frozen, gives the helper up
-/// to one look interval more before a hang is judged. Before SR-03 it moved only after a step longer than the
+/// to one look interval more before a hang is judged. A deadline armed after work that can hold the supervisor (the
+/// comparison at `Running`, the end of a settle phase) starts the next step where it was armed, so that work is not
+/// added to it again (review SR-R2-03: the helper had its heartbeat plus that work of silence before a hang was judged).
+/// Before SR-03 it moved only after a step longer than the
 /// heartbeat (3 s): a freeze of 2 to 3 s that began up to a second after the helper's last record left the deadline in
 /// the past at the thaw, and the first look killed the helper as `Hung`. Moving it by the step's excess over a normal
 /// one (SR-03) left the helper 2 s, not 3 s, of awake time after a freeze that began just after its last record (review
@@ -1526,7 +1529,11 @@ impl Run {
                                         None,
                                     );
                                 }
-                                deadline = Instant::now() + self.timings.init_timeout;
+                                // Review SR-R2-03: the next step counts from here, so the snapshot and the event
+                                // writes before this deadline are not added to it again ([`after_step`]).
+                                let armed = Instant::now();
+                                last_look = armed;
+                                deadline = armed + self.timings.init_timeout;
                             }
                         }
                         continue;
@@ -1673,7 +1680,11 @@ impl Run {
                                 running_since.get_or_insert_with(Instant::now);
                                 last = None;
                                 before_last = None;
-                                deadline = Instant::now() + self.timings.heartbeat;
+                                // Review SR-R2-03: the next step counts from here, so the comparison and its event
+                                // before this deadline are not added to it again ([`after_step`]).
+                                let armed = Instant::now();
+                                last_look = armed;
+                                deadline = armed + self.timings.heartbeat;
                                 self.relay(State::Running, None, 0, "");
                             }
                             State::Starting if resuming => {
