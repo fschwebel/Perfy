@@ -1047,13 +1047,14 @@ impl Writer {
                 })
                 .map_err(|e| WriterError::Procs(ProcBlockError::Decode(e)))?;
         }
-        let report =
-            jobs::run_daily_keeping(&self.conn, now, policy, &keep, self.disk_full().is_some())
-                .map_err(WriterError::Job)?;
+        let result =
+            jobs::run_daily_keeping(&self.conn, now, policy, &keep, self.disk_full().is_some());
+        // Retention may have deleted instances, also in a run that failed at another step (retention runs
+        // after a failed step, S-F06): look the committed ones up again from now on.
+        self.procs.forget_committed();
+        let report = result.map_err(WriterError::Job)?;
         self.vacuum_pending = report.vacuum_pending;
         self.quarantine(&report.corrupt)?;
-        // Retention may have deleted instances: look the committed ones up again from now on.
-        self.procs.forget_committed();
         Ok(report)
     }
 

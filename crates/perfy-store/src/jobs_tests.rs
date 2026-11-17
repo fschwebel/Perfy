@@ -895,3 +895,138 @@ fn a_deadline_stops_a_call_only_after_one_unit_of_work() {
     far.worked();
     assert!(!far.stop());
 }
+
+/// S-F06 of the 0.2.4 audit (BC-700): a step of the daily job that fails does not hold the steps after it.
+/// Compaction fails at the second chunk read of a group-day (the test seam of CR-R5-F03; an interrupt before the
+/// first read is dropped by SQLite, no statement running yet); the process aggregates, the label
+/// rollups and retention still run, the job returns the error and is not marked done, and the next run completes
+/// it to what one run without the failure leaves.
+#[test]
+fn retention_runs_when_an_earlier_step_fails_and_the_next_run_completes_the_job() {
+    let now = BASE + 5 * DAY + 5 * MINUTE;
+    let policy = JobPolicy {
+        raw_days: Some(2),
+        l1_days: Some(3),
+        history_days: Some(4),
+        ..crash_policy()
+    };
+    let template = TestDir::new("jobs-step-fails-template");
+    sealed_fixture(template.path(), 5);
+    let reference = TestDir::new("jobs-step-fails-reference");
+    copy_db(template.path(), reference.path());
+    let expected = {
+        let conn = open(&reference.join("perfy.db"), Access::ReadWrite).expect("open");
+        let report = run_daily(&conn, ts(now), &policy).expect("run");
+        assert!(
+            report.raw_days_deleted > 0 && report.compact.group_days > 0,
+            "{report:?}"
+        );
+        dump(&conn)
+    };
+    let dir = TestDir::new("jobs-step-fails");
+    copy_db(template.path(), dir.path());
+    let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+    crate::compact::INTERRUPT_CHUNK_READ.with(|c| c.set(Some(1)));
+    let failed = run_daily(&conn, ts(now), &policy);
+    crate::compact::INTERRUPT_CHUNK_READ.with(|c| c.set(None));
+    assert!(
+        matches!(&failed, Err(JobError::Sqlite(rusqlite::Error::SqliteFailure(e, _))) if e.code == rusqlite::ErrorCode::OperationInterrupted),
+        "{failed:?}"
+    );
+    assert_eq!(
+        mark(&conn, DAILY_KEY).expect("mark"),
+        None,
+        "the job is not done"
+    );
+    let count = |sql: &str| -> i64 {
+        conn.query_row(sql, [BASE + 3 * DAY], |r| r.get(0))
+            .expect("count")
+    };
+    assert_eq!(
+        count("SELECT count(*) FROM raw_ticks WHERE block_start < ?1"),
+        0,
+        "raw retention ran"
+    );
+    assert!(
+        mark(&conn, crate::proc_jobs::PROC_DAY_KEY)
+            .expect("mark")
+            .is_some_and(|m| m.micros() >= BASE + 5 * DAY),
+        "the process aggregates ran"
+    );
+    let report = run_daily(&conn, ts(now), &policy).expect("second run");
+    assert!(report.compact.group_days > 0, "{report:?}");
+    assert_eq!(dump(&conn), expected);
+}
+
+/// S-F06 (BC-700): retention that runs after a failed step deletes nothing that step still needs. The rollups
+/// stop in the middle of a day (a budget of zero), then fail (an interrupted job scope ends their reads): the raw
+/// days from the rollup mark on stay, and so do the L1 rollups of the day in progress, which a later rollup of
+/// its other series would otherwise follow with rows that retention has passed for good. The next run completes
+/// the job to what runs without the failure leave.
+#[test]
+fn retention_after_a_failed_rollup_keeps_what_the_rollup_still_needs() {
+    let first = BASE + 3 * DAY + 5 * MINUTE;
+    let now = BASE + 6 * DAY + 5 * MINUTE;
+    let policy = JobPolicy {
+        raw_days: Some(1),
+        l1_days: Some(1),
+        history_days: Some(2),
+        ..crash_policy()
+    };
+    let template = TestDir::new("jobs-rollup-fails-template");
+    sealed_fixture(template.path(), 6);
+    {
+        let conn = open(&template.join("perfy.db"), Access::ReadWrite).expect("open");
+        run_daily(&conn, ts(first), &policy).expect("first run");
+    }
+    let reference = TestDir::new("jobs-rollup-fails-reference");
+    copy_db(template.path(), reference.path());
+    let expected = {
+        let conn = open(&reference.join("perfy.db"), Access::ReadWrite).expect("open");
+        run_daily(&conn, ts(now), &policy).expect("run");
+        dump(&conn)
+    };
+    let dir = TestDir::new("jobs-rollup-fails");
+    copy_db(template.path(), dir.path());
+    let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+    let budgeted = JobPolicy {
+        pass_budget: Some(std::time::Duration::ZERO),
+        ..policy
+    };
+    let started = run_daily(&conn, ts(now), &budgeted).expect("one batch");
+    assert!(started.pending && started.series_days > 0, "{started:?}");
+    let rolled = mark(&conn, ROLLUP_KEY).expect("mark");
+    assert_eq!(rolled, Some(ts(BASE + 3 * DAY)), "in the middle of the day");
+    let count = |sql: &str| -> i64 {
+        conn.query_row(sql, [BASE + 3 * DAY], |r| r.get(0))
+            .expect("count")
+    };
+    // Days with raw ticks (compaction may merge a day's blocks meanwhile), and L1 rows, from the mark on.
+    let raw_days = format!(
+        "SELECT count(DISTINCT (block_start - ?1) / {DAY}) FROM raw_ticks WHERE block_start >= ?1"
+    );
+    let l1 = format!(
+        "SELECT count(*) FROM rollup WHERE level = {} AND day >= ?1",
+        Level::L1.seconds()
+    );
+    let (days_before, l1_before) = (count(&raw_days), count(&l1));
+    assert_eq!(days_before, 3);
+    assert!(l1_before > 0);
+    let interrupt = crate::interrupt::Interrupt::new();
+    interrupt.interrupt();
+    let failed = crate::interrupt::scope(&interrupt, || run_daily(&conn, ts(now), &policy));
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(mark(&conn, ROLLUP_KEY).expect("mark"), rolled);
+    assert_eq!(
+        (count(&raw_days), count(&l1)),
+        (days_before, l1_before),
+        "nothing from the rollup mark on is deleted"
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM raw_ticks WHERE block_start < ?1"),
+        0,
+        "the raw day before the mark is deleted"
+    );
+    run_daily(&conn, ts(now), &policy).expect("next run");
+    assert_eq!(dump(&conn), expected);
+}

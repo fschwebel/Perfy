@@ -625,8 +625,14 @@ Resolution = max(sensor LSB, analysis step):
   `rollup/next_series`; a finished day moves the mark `rollup` to the next day with raw data. Day compaction
   follows (§6 step 4). Retention then deletes
   raw ticks and chunks of days before both the 30-day cutoff and the `rollup` mark, one day per transaction (mark
-  `retention/raw`), and L1 rollups older than 365 days, one day per transaction (mark `retention/l1`), then, with a
-  bounded history tier, the history passes above. Corrupt
+  `retention/raw`), and L1 rollups older than 365 days and before the day the rollup works on, one day per
+  transaction (mark `retention/l1`), then, with a bounded history tier, the history passes above. A step that fails
+  does not hold the steps after it (S-F06 of the 0.2.4 audit, 2026-11-15): the job goes on with the next step and
+  returns the first error once every step ran, without setting the `daily` mark, so the next pass retries the
+  failed step. This is safe because every step reads only committed rows and retention deletes only what the
+  steps are done with: raw days before the `rollup`, `proc_day` and `label_rollup` marks, L1 rows before the
+  rollup's day (that day may be half rolled up; its later series would write L1 rows behind `retention/l1`), and
+  the history tier before all three marks. Corrupt
   sealed rows met by the rollups and compaction are reported and moved to quarantine. The incremental vacuum runs
   last. Failpoints: `rollup.after_batch`,
   `retention.before_commit`. Tested: rollups equal the rollups of an oracle of accepted frames; a second run changes

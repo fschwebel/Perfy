@@ -304,6 +304,12 @@ pub fn run_daily_keeping(
 
 /// The steps of the daily job before the vacuum, each from its own mark, until `deadline`: false when it passed
 /// before they were done.
+///
+/// A step that fails does not hold the steps after it (S-F06 of the 0.2.4 audit, BC-700): each step reads only
+/// what is committed, and retention deletes only what every step is done with (the rollup, process and label
+/// marks bound its cutoffs), so the job goes on with the next step, and the first error is returned once every
+/// step ran (the `daily` mark stays unset, so the next pass retries the failed step). A step that stops at the
+/// deadline stops the call.
 fn steps(
     conn: &Connection,
     now: Timestamp,
@@ -312,30 +318,61 @@ fn steps(
     report: &mut JobReport,
     deadline: &Deadline,
 ) -> Result<bool, JobError> {
-    if !roll_up(conn, now, policy, report, deadline)? {
-        return Ok(false);
-    }
     let today = day_start(now);
     let oldest = Timestamp::from_micros(cutoff(today.micros(), policy.raw_days));
-    let (compacted, done) = compact::compact_days_within(conn, today, oldest, deadline)?;
-    report.compact = compacted;
-    report.corrupt.append(&mut report.compact.corrupt);
-    Ok(done
-        && proc_jobs::aggregate_days_within(
-            conn,
-            today,
-            &mut report.procs,
-            &mut report.corrupt,
-            deadline,
-        )?
-        && crate::label_rollup::roll_up_days_within(
-            conn,
-            today,
-            &mut report.labels,
-            &mut report.corrupt,
-            deadline,
-        )?
-        && retain(conn, now, policy, keep, report, deadline)?)
+    let mut failed = None;
+    let done = settle(roll_up(conn, now, policy, report, deadline), &mut failed)
+        && settle(
+            compact::compact_days_within(conn, today, oldest, deadline)
+                .map(|(mut compacted, done)| {
+                    report.corrupt.append(&mut compacted.corrupt);
+                    report.compact = compacted;
+                    done
+                })
+                .map_err(JobError::from),
+            &mut failed,
+        )
+        && settle(
+            proc_jobs::aggregate_days_within(
+                conn,
+                today,
+                &mut report.procs,
+                &mut report.corrupt,
+                deadline,
+            )
+            .map_err(JobError::from),
+            &mut failed,
+        )
+        && settle(
+            crate::label_rollup::roll_up_days_within(
+                conn,
+                today,
+                &mut report.labels,
+                &mut report.corrupt,
+                deadline,
+            ),
+            &mut failed,
+        )
+        && settle(
+            retain(conn, now, policy, keep, report, deadline),
+            &mut failed,
+        );
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(done),
+    }
+}
+
+/// The outcome of one step for [`steps`]: true when the job goes on with the next step (the step is done, or
+/// it failed and its error is kept in `failed` unless an earlier one is), false when it stopped at the deadline.
+fn settle(outcome: Result<bool, JobError>, failed: &mut Option<JobError>) -> bool {
+    match outcome {
+        Ok(done) => done,
+        Err(e) => {
+            failed.get_or_insert(e);
+            true
+        }
+    }
 }
 
 /// One best-effort pass of the incremental vacuum (T4-F04, T4-F05): its pages, or its error, go to
@@ -544,8 +581,14 @@ fn retain(
         report.raw_rows_deleted += (chunks + ticks) as u64;
         deadline.worked();
     }
-    // L1 rollups: one transaction per day.
-    let l1_cutoff = cutoff(today, policy.l1_days);
+    // L1 rollups: one transaction per day, only before the day the rollup works on (its mark, or the first raw
+    // day before it has one): that day may be half rolled up (a failed or stopped run), and its later series
+    // would write L1 rows behind the retention mark, kept for good.
+    let rolling = match mark(conn, ROLLUP_KEY)? {
+        Some(m) => m.micros(),
+        None => next_raw_day(conn, None)?.map_or(i64::MAX, Timestamp::micros),
+    };
+    let l1_cutoff = cutoff(today, policy.l1_days).min(rolling);
     loop {
         let from = mark(conn, RETENTION_L1_KEY)?.map_or(i64::MIN, Timestamp::micros);
         let first: Option<i64> = conn.query_row(
