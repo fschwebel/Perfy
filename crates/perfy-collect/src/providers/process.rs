@@ -17,6 +17,8 @@
 //!
 //! Frame target (SG4-F02): while a frame capture runs, the snapshot's view of its target PID is recorded for the
 //! capture's check ([`crate::frametiming::check::record`]), so that the check needs no second snapshot per tick.
+//! Likewise the thread count of the collector's own row is noted for the self-cost provider of the same tick
+//! ([`super::self_cost::note_own_threads`], item 259).
 //!
 //! `perfy run` trees (DEC-99 item 4): each tick the provider reads the open run roots ([`crate::runs`]), marks
 //! the kept rows whose process is in a run's tree over the whole snapshot (`ProcessRow::in_run`), and closes the
@@ -214,6 +216,9 @@ pub struct TickValues {
     pub saturated_threads: Option<u32>,
     /// Working set of `Memory Compression`; 0 when the process does not exist (compression off).
     pub compressed_bytes: u64,
+    /// The thread count of this process's own row (`None`: not in the snapshot), for the self-cost provider
+    /// (item 259, P-F16: it then takes no thread snapshot of its own).
+    pub own_threads: Option<u32>,
 }
 
 /// The delta of a cumulative counter, or `None` when it went backwards (reset; BC-05).
@@ -291,11 +296,16 @@ pub struct Tracker {
     /// The open `perfy run` roots for the next update, and those of them found alive by the last one.
     runs: Vec<runs::Root>,
     live_runs: Vec<runs::Instance>,
+    /// The PID whose row gives [`TickValues::own_threads`]: this process (0, never matched, by default).
+    own_pid: u64,
 }
 
 impl Tracker {
     pub fn new() -> Tracker {
-        Tracker::default()
+        Tracker {
+            own_pid: u64::from(std::process::id()),
+            ..Tracker::default()
+        }
     }
 
     /// Forgets every baseline (resume): the next tick has counts but no deltas.
@@ -360,6 +370,9 @@ impl Tracker {
             v.processes = v.processes.saturating_add(1);
             v.threads = v.threads.saturating_add(u64::from(i.thread_count));
             v.handles = v.handles.saturating_add(u64::from(i.handle_count));
+            if i.pid == self.own_pid {
+                v.own_threads = Some(i.thread_count);
+            }
             if v.compressed_bytes == 0 && p.image_name_is(COMPRESSION_IMAGE) {
                 v.compressed_bytes = i.working_set;
             }
@@ -597,7 +610,7 @@ impl Provider for ProcessProvider {
         Cadence::FAST_1S
     }
 
-    fn sample(&mut self, _ctx: &TickCtx, out: &mut FrameWriter) -> Result<(), ProviderError> {
+    fn sample(&mut self, ctx: &TickCtx, out: &mut FrameWriter) -> Result<(), ProviderError> {
         let gpu = self.gpu.as_mut().and_then(ProcessGpu::sample);
         let perf = nt::system_performance().ok();
         let watched = frame_check::watched();
@@ -621,6 +634,10 @@ impl Provider for ProcessProvider {
             .update(&snap, perf, gpu.as_ref(), dt)
             .map_err(|e| ProviderError::Transient(e.to_string()))?;
         self.last_at = Some(now);
+        if let Some(threads) = values.own_threads {
+            // The self-cost provider's thread count for this tick (item 259, P-F16).
+            super::self_cost::note_own_threads(ctx, threads);
+        }
         if !open.is_empty() {
             // Close the roots that were open for this snapshot and whose process has exited.
             let live = self.tracker.live_runs();

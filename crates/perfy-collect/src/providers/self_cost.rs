@@ -10,6 +10,12 @@
 //! interval spans a sleep without a Resume event is invalid with RESET and starts the calibration again (QPC
 //! counts the sleep, the TSC does not: LE-01, BC-2680).
 //!
+//! The thread count comes from the collector's own row of the process provider's snapshot of the same tick
+//! ([`note_own_threads`], item 259, P-F16), so that the one system-wide snapshot per second serves both; without a
+//! row noted for this tick (no process provider, a failed snapshot, another lane, a process provider that runs
+//! after this one) a thread-list snapshot of this process is taken as before. The other values come from
+//! per-process calls that cost a few microseconds each.
+//!
 //! `self.relabel.busy` (N3R-F09): the busy time of the background relabel after a classifier upgrade, part of the
 //! CPU time, so that the own-cost card and doctor can say what raised it. The relabel adds the wall time of each of
 //! its steps to [`note_relabel_busy`] (a process-wide counter, as the process's own cycle counter is); 0 when it
@@ -241,7 +247,27 @@ pub fn derive(now: &Reading, prev: Option<&Reading>, hz: Option<f64>) -> [Out; 6
     ]
 }
 
-fn read() -> Reading {
+/// The thread count of the collector's own row in the process provider's snapshot, with the tick it was taken
+/// at (item 259, P-F16).
+static OWN_THREADS: Mutex<Option<(TickCtx, u32)>> = Mutex::new(None);
+
+/// Notes the thread count of this process's row in the process provider's snapshot of tick `ctx`.
+pub(crate) fn note_own_threads(ctx: &TickCtx, threads: u32) {
+    if let Ok(mut n) = OWN_THREADS.lock() {
+        *n = Some((*ctx, threads));
+    }
+}
+
+/// The thread count noted for this very tick (same grid time and same lane start), `None` otherwise: no process
+/// provider, a failed or malformed snapshot, another lane, or a process provider that runs after this one.
+fn own_threads(ctx: &TickCtx) -> Option<u32> {
+    let noted = *OWN_THREADS.lock().ok()?;
+    noted.filter(|(at, _)| at == ctx).map(|(_, n)| n)
+}
+
+/// One reading; `threads`: the thread count of the process snapshot of this tick, else a thread-list snapshot of
+/// this process is taken (the same count: the threads of the process at the tick).
+fn read(threads: Option<u32>) -> Reading {
     let p = selfproc::current();
     // QPC and the TSC next to each other (the calibration pair), then the cycle counter.
     let stamp = Stamp::now();
@@ -254,7 +280,7 @@ fn read() -> Reading {
         working_set: memory.map(|m| m.working_set),
         private_bytes: memory.map(|m| m.private_bytes),
         handles: selfproc::handle_count(p).ok(),
-        threads: selfproc::thread_count().ok(),
+        threads: threads.or_else(|| selfproc::thread_count().ok()),
         relabel_us: RELABEL_BUSY_US.load(Ordering::Relaxed),
     }
 }
@@ -327,7 +353,8 @@ impl Provider for SelfCost {
     }
 
     fn sample(&mut self, ctx: &TickCtx, out: &mut FrameWriter) -> Result<(), ProviderError> {
-        for (i, o) in self.step(read(), ctx.qpc_frequency).into_iter().enumerate() {
+        let now = read(own_threads(ctx));
+        for (i, o) in self.step(now, ctx.qpc_frequency).into_iter().enumerate() {
             match o {
                 Out::Value(v, f) => out.put_flagged(i, v, f),
                 Out::Invalid(f) => out.invalid(i, f),
@@ -754,6 +781,98 @@ mod tests {
         assert!(v(1) > 1e6 && v(2) > 1e6);
         assert!(v(3) > 0.0 && v(4) >= 1.0);
         assert!(v(5) >= 0.030, "{}", v(5));
+    }
+
+    fn ctx_at(qpc: u64) -> TickCtx {
+        TickCtx {
+            tick: Timestamp::from_secs(1),
+            qpc: QpcInstant(qpc),
+            qpc_frequency: perfy_win::clock::qpc_frequency(),
+        }
+    }
+
+    /// The `self.threads` value a sample with `ctx` writes.
+    fn threads_written(p: &mut dyn Provider, ctx: &TickCtx) -> Option<f64> {
+        let mut out = FrameWriter::new();
+        p.sample(ctx, &mut out).unwrap();
+        out.entries()
+            .iter()
+            .find(|(i, _, _)| *i == 4)
+            .and_then(|(_, v, _)| *v)
+    }
+
+    /// Item 259 (P-F16): the thread count of this process's row in the system-wide snapshot is the count its own
+    /// thread-list snapshot gives (read before and after it; retried while a thread starts or ends in between).
+    #[test]
+    fn os_the_snapshot_row_gives_the_thread_count_of_the_own_snapshot() {
+        let mut reader = perfy_win::nt::ProcessReader::new().unwrap();
+        let mut agreed = None;
+        for _ in 0..20 {
+            let before = selfproc::thread_count().unwrap();
+            let snap = reader.snapshot().unwrap();
+            let row = super::super::process::Tracker::new()
+                .update(&snap, None, None, None)
+                .unwrap()
+                .own_threads;
+            let after = selfproc::thread_count().unwrap();
+            if before == after {
+                agreed = Some((row, before));
+                break;
+            }
+        }
+        let (row, own) = agreed.expect("a stable thread count in 20 tries");
+        assert_eq!(row, Some(own));
+    }
+
+    /// Item 259: the self-cost takes the thread count noted by the process provider for the same tick, and its
+    /// own thread snapshot for any other tick (no process provider, another lane, a provider that runs after it).
+    #[test]
+    fn os_the_thread_count_noted_for_the_same_tick_is_used_and_no_other() {
+        let mut p = factory().unwrap();
+        let mut processes = super::super::process::factory().unwrap();
+        let shared = ctx_at(1_000);
+        let mut w = FrameWriter::new();
+        processes.sample(&shared, &mut w).unwrap();
+        let noted = own_threads(&shared);
+        let same_tick = threads_written(p.as_mut(), &shared);
+        note_own_threads(&ctx_at(2_000), 9_999);
+        let noted_fake = threads_written(p.as_mut(), &ctx_at(2_000));
+        let other_tick = threads_written(p.as_mut(), &ctx_at(3_000));
+        assert_eq!(
+            (
+                same_tick,
+                noted_fake,
+                other_tick.is_some_and(|n| (1.0..9_999.0).contains(&n))
+            ),
+            (noted.map(f64::from), Some(9_999.0), true),
+            "{noted:?} {other_tick:?}"
+        );
+    }
+
+    /// Item 259 (P-F16): the cost of one reading with the thread count taken from the process snapshot's row (this
+    /// build) against the thread-list snapshot of its own (before it), 400 readings each, interleaved; prints the
+    /// medians. Slow tier; run with `--cargo-profile release`.
+    #[test]
+    fn slow_bench_self_cost_reading() {
+        let ctx = ctx_at(4_000);
+        let threads = selfproc::thread_count().unwrap();
+        let (mut own, mut row) = (Vec::new(), Vec::new());
+        for _ in 0..400 {
+            let t = std::time::Instant::now();
+            std::hint::black_box(read(None));
+            own.push(t.elapsed().as_secs_f64() * 1e3);
+            let t = std::time::Instant::now();
+            note_own_threads(&ctx, threads);
+            std::hint::black_box(read(own_threads(&ctx)));
+            row.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        own.sort_by(f64::total_cmp);
+        row.sort_by(f64::total_cmp);
+        eprintln!(
+            "self-cost reading: own thread snapshot median {:.4} ms (p90 {:.4}), snapshot row median {:.4} ms \
+             (p90 {:.4})",
+            own[200], own[360], row[200], row[360]
+        );
     }
 
     /// This machine: one sample (five queries, the thread snapshot included) costs well under 1 ms; prints

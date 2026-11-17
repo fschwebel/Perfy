@@ -204,6 +204,23 @@ fn the_first_tick_has_counts_and_reset_rates() {
     }
 }
 
+/// Item 259 (P-F16): the thread count of the collector's own row is given for the self-cost provider; a snapshot
+/// without that row gives none.
+#[test]
+fn the_own_row_gives_its_thread_count() {
+    let mut own = proc("perfy-collector.exe", 40);
+    own.threads = (0..3)
+        .map(|k| thread(400 + k, 0, THREAD_STATE_WAITING))
+        .collect();
+    let procs = [proc("a.exe", 8), own];
+    let mut tr = Tracker::new();
+    tr.own_pid = 40;
+    let found = tick(&mut tr, &procs, None, None).own_threads;
+    tr.own_pid = 12;
+    let absent = tick(&mut tr, &procs, None, None).own_threads;
+    assert_eq!((found, absent), (Some(3), None));
+}
+
 #[test]
 fn the_idle_process_is_left_out_of_counts_and_threads() {
     let mut tr = Tracker::new();

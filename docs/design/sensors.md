@@ -1752,7 +1752,11 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
     started or last resumed, `perfy_collect::tsc`; RESET on the first tick, after resume, and at a tick whose
     interval spans a sleep without a Resume event, which also starts the calibration again: QPC counts a sleep, the
     TSC does not, LE-01), `self.mem.working_set` and `self.mem.private` (1 MiB), `self.handles`,
-    `self.threads` (`PssCaptureSnapshot` with `PSS_CAPTURE_THREADS`, this process only), and `self.relabel.busy`
+    `self.threads` (the thread count of the collector's own row in the process provider's class-5 snapshot of the
+    same tick, §4.2, which runs before it on the fast lane; without that row for this tick, for example when the
+    process provider is absent or its snapshot failed, `PssCaptureSnapshot` with `PSS_CAPTURE_THREADS`, this process
+    only; item 259, P-F16: a reading costs a median 0.011 to 0.012 ms instead of 0.075 to 0.084 ms, three release
+    runs of `slow_bench_self_cost_reading` on the development PC), and `self.relabel.busy`
     (delta, s, 1 µs: the busy time of the background relabel after a classifier upgrade, analytics.md §11.3, part of
     the CPU time; the wall time of its steps, an upper bound of its CPU time, at most 10 s per step so that a step
     that spans a sleep does not count the sleep; 0 when it does not run; N3R-F09), with the relabel's progress
