@@ -18,17 +18,25 @@
 //! 6. Stop (BC-67): the session checks the server's stop flag before every write; once it is set, a write
 //!    waits at most [`super::STOP_WRITE`]. One round of pushes sends at most [`ROUND`] ring batches per
 //!    subscription, so requests and the stop flag are checked between rounds.
+//! 7. Waits (item 255, BC-2975): between two turns the thread waits for a request frame, the stop event or its
+//!    wake-up event, and for nothing else: the live ring raises the wake-up after each frame it takes in while
+//!    the connection has a subscription ([`super::ring::LiveRing::watch`]), and the thread reads the ring after
+//!    every wake-up and before every wait. Its only deadlines are the idle time-out while it has no subscription,
+//!    and [`POLL`] between two rounds while the ring holds more than one round for a subscription (the pace of
+//!    the catch-up after a `Subscribe`, as before). Without a wake-up event (its creation failed) the thread
+//!    reads with the [`POLL`] deadline as before item 255.
 
 use super::budget::Priority;
 use super::handlers::{self, Refusal};
 use super::pool::PoolError;
 use super::{Context, PipeRole};
-use perfy_ipc::conn::{ConnError, Incoming};
+use perfy_ipc::conn::{Awaited, ConnError, Incoming};
 use perfy_ipc::server::Connection;
 use perfy_model::frame::GroupFrame;
 use perfy_model::identity::SeriesId;
 use perfy_model::log::{Level, Logger};
 use perfy_model::sanitize::{self, Redaction};
+use perfy_win::pipe::WakeEvent;
 use perfy_wire::codec::DecodeError;
 use perfy_wire::frame::MAX_RESPONSE_PAYLOAD;
 use perfy_wire::model::{MAX_DETAIL, MAX_FRAME_SAMPLES};
@@ -41,7 +49,8 @@ use std::time::{Duration, Instant};
 
 /// Client kinds allowed on the UI pipe.
 const ALLOWED: [ClientKind; 2] = [ClientKind::Ui, ClientKind::Cli];
-/// How long one read waits before the session checks its subscriptions, the idle time and a stop request.
+/// The pause between two rounds of pushes while a subscription has more than one round to catch up, and the
+/// longest wait of a session without a wake-up event.
 const POLL: Duration = Duration::from_millis(50);
 /// Ring frames read per batch.
 const BATCH: usize = 64;
@@ -269,18 +278,41 @@ fn run(
     // The listener raised this thread above normal; requests beyond the caller's budget run at normal (T3-F02;
     // the budget is the caller SID's, shared by its connections and kept across reconnects, R2-F01).
     let mut level = Priority::AboveNormal;
+    // Item 255: raised by the ring while this connection has a subscription; `None` (creation failed): the
+    // waits keep the POLL deadline of before.
+    let wake = WakeEvent::new().ok().map(Arc::new);
+    let stop = out.c.stop_event();
+    let mut watch = None;
+    // A subscription has more than one round to catch up.
+    let mut behind = false;
     loop {
+        ctx.session_turns
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if out.c.stopping() {
             return Ok(());
         }
-        match out.c.conn.read_frame(Instant::now() + POLL) {
-            Ok(Incoming::Frame(payload)) => {
+        let now = Instant::now();
+        let deadline = if subs.is_empty() {
+            last_request.checked_add(limits.idle_timeout)
+        } else if behind || wake.is_none() {
+            now.checked_add(POLL)
+        } else {
+            None
+        };
+        match out
+            .c
+            .conn
+            .read_frame_or_wake(deadline, &stop, wake.as_deref())
+        {
+            Ok(Awaited::Frame(payload)) => {
                 last_request = Instant::now();
                 serve_at(slot.take(last_request), &mut level, &ctx.log);
                 handle(out, ctx, sid, &payload, &mut subs, &mut next_sub)?;
             }
-            Ok(Incoming::TimedOut) => {}
-            Ok(Incoming::Closed) | Err(ConnError::Os(_) | ConnError::WriteTimeout) => return Ok(()),
+            Ok(Awaited::TimedOut | Awaited::Woken) => {}
+            // The flag is set before the event: the next turn ends the session.
+            Ok(Awaited::Stopped) => continue,
+            Ok(Awaited::Closed) | Err(ConnError::Os(_) | ConnError::WriteTimeout) => return Ok(()),
             Err(ConnError::BadPrefix(e)) => {
                 let (code, detail) = prefix_error(&e);
                 let _ = out.error(None, code, &detail);
@@ -291,8 +323,17 @@ fn run(
             let _ = out.error(None, ErrorCode::Timeout, "idle for too long");
             return Ok(());
         }
+        // Registered before the ring is read below, so a frame taken in after that read wakes the next wait.
+        if subs.is_empty() {
+            watch = None;
+        } else if watch.is_none()
+            && let Some(wake) = &wake
+        {
+            watch = Some(ctx.ring.watch(Arc::clone(wake)));
+        }
+        behind = false;
         for sub in &mut subs {
-            push(out, ctx, sub)?;
+            behind |= push(out, ctx, sub)?;
         }
     }
 }
@@ -599,8 +640,9 @@ fn select(frame: &GroupFrame, ids: Option<&[SeriesId]>) -> Vec<GroupFrame> {
 }
 
 /// Sends what the ring holds beyond the subscription's cursor, at most [`ROUND`] batches; stops early once the
-/// server is stopping (an `Err` then ends the session).
-fn push(out: &mut Out<'_>, ctx: &Context, sub: &mut Subscription) -> Result<(), ()> {
+/// server is stopping (an `Err` then ends the session). `Ok(true)`: the round ended with full batches, so the ring
+/// may hold more for this subscription.
+fn push(out: &mut Out<'_>, ctx: &Context, sub: &mut Subscription) -> Result<bool, ()> {
     for _ in 0..ROUND {
         if out.c.stopping() {
             return Err(());
@@ -628,10 +670,10 @@ fn push(out: &mut Out<'_>, ctx: &Context, sub: &mut Subscription) -> Result<(), 
         }
         sub.cursor = read.next;
         if done {
-            return Ok(());
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]

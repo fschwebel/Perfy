@@ -127,10 +127,17 @@ Rules for every Perfy pipe server:
    ended on a stop or a wake-up stays pending and is continued by the next call or cancelled when the pipe is
    dropped. `perfy_ipc::conn::FrameConn::read_frame_or_wake` does the same for frames and keeps the bytes of a
    frame received in part, and every connection handed to a handler carries its listener's stop event
-   (`Connection::stop_event`, raised after the stop flag is set). The accept thread of `perfy-ipc` waits with `connect_until` on its listener's stop event, raised by
-   `request_stop` and by the stop itself; a client that connects while the stop is raised is not handed to a
-   handler. The accept loop of the broker and the connection threads still use the polled forms and are to
-   move to these.
+   (`Connection::stop_event`, raised after the stop flag is set). The accept thread of `perfy-ipc` waits with
+   `connect_until` on its listener's stop event, raised by `request_stop` and by the stop itself; a client that
+   connects while the stop is raised is not handed to a handler. The collector's connection threads (UI and agent)
+   wait with `read_frame_or_wake` for a request frame, the stop or their wake-up and for nothing else: the live
+   ring raises the wake-up of each connection that has a subscription after every frame it takes in, and the
+   agent hub that of each agent session after a change of the settings or of the recording switch
+   (`ipc::wakers`); each thread reads the ring, the settings and the switch after every wake-up and before every
+   wait. Their deadlines are the idle time-out of a UI connection without a subscription, the silence time-out of
+   an agent, and 50 ms between two rounds of pushes while a subscription catches up with the ring (the pace of
+   before). A thread whose wake-up event could not be created reads with the 50 ms deadline of before. The accept
+   loop of the broker still uses the polled form.
 
 ## 4. Pipe clients
 
@@ -659,7 +666,7 @@ reload that changes it), and the data loop: a byte budget of 64 KiB/s with a one
 undecodable message (`Malformed`) or one the hub refuses (`BadRequest`) closes the connection, and so does 15 s
 without a message (three heartbeats). The stop sends `Shutdown{Stop}`. While recording is stopped from Settings
 (#88, `AgentHub::recording_stopped`), a `Hello` is answered with `Shutdown{RecordingStopped}` before the agent is
-registered, and a connected agent is sent it within the session's next 50 ms poll. `Status.no_agent_in_session` is
+registered, and a connected agent is sent it at once (the hub wakes the session, item 255). `Status.no_agent_in_session` is
 true while the active console session (`WTSGetActiveConsoleSessionId`) has no registered agent.
 
 ### 7.3 Agent data is untrusted input

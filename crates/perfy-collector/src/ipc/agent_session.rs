@@ -14,12 +14,18 @@
 //! 5. Stop: the session sends `Shutdown{Stop}` (the agent reconnects later) within [`super::STOP_WRITE`] and ends.
 //! 6. Recording stopped from Settings (#88, DEC-184, [`AgentHub::recording_stopped`]): a `Hello` is answered with
 //!    `Shutdown{RecordingStopped}` in place of the `HelloAck` (before the agent is registered), and a connected
-//!    agent is sent `Shutdown{RecordingStopped}` within its next poll; the agent then exits.
+//!    agent is sent `Shutdown{RecordingStopped}` at once; the agent then exits.
+//! 7. Waits (item 255, BC-2975): between two turns the thread waits for a frame of the agent, the stop event or its
+//!    wake-up event, which the hub raises after a change of the settings or of the recording switch
+//!    ([`AgentHub::watch`]); the thread reads both after every wake-up and before every wait. Its only deadline is
+//!    the silence time-out. Without a wake-up event (its creation failed) it reads with the [`POLL`] deadline as
+//!    before item 255.
 
 use super::session::Out;
 use super::{Context, STOP_WRITE};
 use crate::agent_hub::{AgentHub, Identity, Refused};
-use perfy_ipc::conn::{ConnError, Incoming};
+use perfy_ipc::conn::{Awaited, ConnError};
+use perfy_win::pipe::WakeEvent;
 use perfy_wire::agent::{
     AgentMessage, CollectorMessage, Configure, MAX_COLLECTOR_PAYLOAD, PROTO_VERSION, ShutdownReason,
 };
@@ -28,7 +34,7 @@ use perfy_wire::ui::{ClientKind, ErrorCode, Hello, HelloAck};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How long one read waits before the session checks the settings, the silence and a stop request.
+/// The longest wait of a session without a wake-up event.
 const POLL: Duration = Duration::from_millis(50);
 
 /// A byte budget refilled at a fixed rate up to one second's worth.
@@ -193,7 +199,14 @@ fn run(
     let limits = ctx.agent_limits;
     let mut budget = Budget::new(limits.bytes_per_s);
     let mut last_message = Instant::now();
+    // Item 255: raised by the hub after a change of the settings or the recording switch, registered before the loop
+    // reads them; `None` (creation failed): the waits keep the POLL deadline of before.
+    let wake = WakeEvent::new().ok().map(Arc::new);
+    let _watch = wake.as_ref().map(|w| hub.watch(Arc::clone(w)));
+    let stop = out.c.stop_event();
     loop {
+        ctx.session_turns
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if out.c.stopping() {
             let _ = send(out, &CollectorMessage::Shutdown(ShutdownReason::Stop));
             return "the collector stops".to_owned();
@@ -212,8 +225,20 @@ fn run(
             }
             *sent = current;
         }
-        match out.c.conn.read_frame(Instant::now() + POLL) {
-            Ok(Incoming::Frame(payload)) => {
+        let silence = last_message.checked_add(limits.silence_timeout);
+        let deadline = match (&wake, silence) {
+            (Some(_), silence) => silence,
+            (None, silence) => {
+                let poll = Instant::now().checked_add(POLL);
+                silence.into_iter().chain(poll).min()
+            }
+        };
+        match out
+            .c
+            .conn
+            .read_frame_or_wake(deadline, &stop, wake.as_deref())
+        {
+            Ok(Awaited::Frame(payload)) => {
                 let now = Instant::now();
                 last_message = now;
                 if !budget.take(payload.len().saturating_add(PREFIX_LEN), now) {
@@ -234,13 +259,15 @@ fn run(
                     return why;
                 }
             }
-            Ok(Incoming::TimedOut) => {
+            Ok(Awaited::TimedOut) => {
                 if last_message.elapsed() >= limits.silence_timeout {
                     let _ = out.error(None, ErrorCode::Timeout, "no message for too long");
                     return "silent for too long".to_owned();
                 }
             }
-            Ok(Incoming::Closed) => return "closed by the agent".to_owned(),
+            // The next turn reads the stop flag, the switch and the settings.
+            Ok(Awaited::Woken | Awaited::Stopped) => {}
+            Ok(Awaited::Closed) => return "closed by the agent".to_owned(),
             Err(ConnError::BadPrefix(e)) => {
                 let detail = format!("bad frame: {e}");
                 let _ = out.error(None, ErrorCode::Malformed, &detail);

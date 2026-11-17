@@ -380,6 +380,9 @@ pub struct AgentHub {
     /// Recording is stopped from Settings (#88, DEC-184): agent connections are told `Shutdown{RecordingStopped}`
     /// ([`crate::ipc`]), so the agent exits and loads no vendor library.
     recording_stopped: std::sync::atomic::AtomicBool,
+    /// The wake-up events of the agent sessions, raised after a change of the settings or of the recording switch
+    /// (item 255).
+    wakers: crate::ipc::wakers::Wakers,
 }
 
 /// How long a D3DKMT enumeration answers `Gpus` declarations (SG3A-F03): a declaration costs one enumeration per
@@ -463,7 +466,17 @@ impl AgentHub {
             known_cache: Mutex::new(None),
             qpc,
             recording_stopped: std::sync::atomic::AtomicBool::new(false),
+            wakers: crate::ipc::wakers::Wakers::default(),
         }
+    }
+
+    /// Registers the wake-up event of an agent session until the returned watch is dropped: raised after each change
+    /// of the settings ([`AgentHub::set_configure`]) or of the recording switch (item 255).
+    pub fn watch(
+        &self,
+        wake: std::sync::Arc<perfy_win::pipe::WakeEvent>,
+    ) -> crate::ipc::wakers::Watch<'_> {
+        self.wakers.watch(wake)
     }
 
     /// Whether recording is stopped from Settings (#88): agents are sent away with `Shutdown{RecordingStopped}`.
@@ -473,10 +486,11 @@ impl AgentHub {
     }
 
     /// Sets whether recording is stopped ([`AgentHub::recording_stopped`]); a connected agent's session sends it
-    /// away within its next poll (50 ms).
+    /// away at once (its wake-up, item 255).
     pub fn set_recording_stopped(&self, stopped: bool) {
         self.recording_stopped
             .store(stopped, std::sync::atomic::Ordering::Release);
+        self.wakers.wake_all();
     }
 
     /// Registers a connected agent; refused while another agent of its session is registered.
@@ -532,9 +546,10 @@ impl AgentHub {
         lock(&self.inner).configure
     }
 
-    /// Changes the settings (configuration reload); sessions send them at their next check.
+    /// Changes the settings (configuration reload); the sessions are woken and send them (item 255).
     pub fn set_configure(&self, configure: Configure) {
         lock(&self.inner).configure = configure;
+        self.wakers.wake_all();
     }
 
     /// The GPUs D3DKMT knows, enumerated at most once per [`KNOWN_GPUS_MAX_AGE`].

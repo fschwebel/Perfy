@@ -2210,3 +2210,127 @@ fn a_render_start_mark_opens_a_render_root_of_the_caller_only() {
     drop(c);
     server.stop();
 }
+
+/// The connection threads' loop turns so far (item 255).
+fn session_turns(server: &IpcServer) -> u64 {
+    server
+        .ctx
+        .session_turns
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The turn count once it no longer changes over 300 ms (the threads reached their waits); a thread that turns on a
+/// timer never settles, and the test fails after 20 s.
+pub(super) fn settled(turns: impl Fn() -> u64) -> u64 {
+    let start = Instant::now();
+    let mut last = turns();
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let now = turns();
+        if now == last {
+            return now;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the turns never settle"
+        );
+        last = now;
+    }
+}
+
+/// Item 255 (BC-2975): idle connection threads, one subscribed to an empty ring and one without a subscription,
+/// make no loop turn over 1.5 s (before: about 30 each, a read with a 50 ms deadline); frames pushed into the ring
+/// reach the subscriber in order without a poll period, a few turns for three frames; the subscription's wake-up is
+/// registered with the ring while it exists.
+#[test]
+fn os_idle_connection_threads_do_not_wake_and_a_push_wakes_the_subscriber() {
+    let ring = LiveRing::default();
+    let (server, name) = start(Limits::default(), ring.clone(), PathBuf::from("absent.db"));
+    let mut subscriber = client(&name);
+    let sub = subscribe(&mut subscriber, SeriesSelection::All);
+    let mut idle = client(&name);
+    assert!(matches!(
+        idle.request(Request::Status, WAIT),
+        Ok(Reply::Status(_))
+    ));
+    let before = settled(|| session_turns(&server));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(session_turns(&server), before, "no turn while idle");
+    assert_eq!(ring.wakers_registered(), 1, "the subscriber only");
+    for s in 1..=3 {
+        ring.push(frame(s, 5));
+    }
+    let mut got = Vec::new();
+    while got.len() < 3 {
+        match subscriber
+            .next_push(WAIT)
+            .expect("push")
+            .expect("a push in time")
+        {
+            (id, Push::Frame(f)) => {
+                assert_eq!(id, sub);
+                got.push(secs(&f));
+            }
+            (_, other) => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(got, [1, 2, 3]);
+    let after = settled(|| session_turns(&server));
+    assert!(
+        (1..=4).contains(&(after - before)),
+        "{} turns for three frames",
+        after - before
+    );
+    assert_eq!(
+        subscriber
+            .request(Request::Unsubscribe { sub_id: sub }, WAIT)
+            .expect("ack"),
+        Reply::Ack
+    );
+    let start = Instant::now();
+    while ring.wakers_registered() != 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "still registered"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    server.stop();
+}
+
+/// Item 255: a request that arrives while a push is pending is answered and the push is sent.
+#[test]
+fn os_a_request_while_a_push_is_pending_is_answered_and_the_push_sent() {
+    let ring = LiveRing::default();
+    let (server, name) = start(Limits::default(), ring.clone(), PathBuf::from("absent.db"));
+    let mut c = client(&name);
+    let sub = subscribe(&mut c, SeriesSelection::All);
+    for round in 0..20 {
+        ring.push(frame(100 + round, 5));
+        assert!(matches!(
+            c.request(Request::Status, WAIT),
+            Ok(Reply::Status(_))
+        ));
+        match c.next_push(WAIT).expect("push").expect("a push in time") {
+            (id, Push::Frame(f)) => assert_eq!((id, secs(&f)), (sub, 100 + round)),
+            (_, other) => panic!("{other:?}"),
+        }
+    }
+    server.stop();
+}
+
+/// Item 255: the stop ends connection threads that wait without a deadline (a subscriber) or with the idle deadline
+/// only, at once and not at a time-out of their own: the bounded stop finds none still running.
+#[test]
+fn os_the_stop_ends_idle_connection_threads() {
+    let (server, name) = start(
+        Limits::default(),
+        LiveRing::default(),
+        PathBuf::from("absent.db"),
+    );
+    let mut subscriber = client(&name);
+    subscribe(&mut subscriber, SeriesSelection::All);
+    let _idle = client(&name);
+    settled(|| session_turns(&server));
+    assert_eq!(server.stop_within(Duration::from_secs(20)), 0);
+}

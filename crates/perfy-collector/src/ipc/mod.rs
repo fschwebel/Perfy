@@ -48,6 +48,7 @@ mod session;
 pub mod sessions_wire;
 pub mod settings_wire;
 pub mod timeline_wire;
+pub mod wakers;
 
 use crate::agent_hub::AgentHub;
 use perfy_collect::assembler::ProviderStatus;
@@ -312,6 +313,9 @@ pub struct Context {
     pub refresh: std::sync::OnceLock<Arc<dyn crate::advice_cmd::Refresh>>,
     /// The read turns the Advice worker's evaluations share with the relabel (RELABEL, `crate::read_turns`).
     pub turns: Arc<crate::read_turns::ReadTurns>,
+    /// Loop turns of the connection threads after their `Hello` (item 255, a test seam): a turn is a request, a
+    /// wake-up, the stop or a deadline, never a timer.
+    pub session_turns: std::sync::atomic::AtomicU64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -699,6 +703,7 @@ impl IpcServer {
             worker: std::sync::OnceLock::new(),
             refresh: std::sync::OnceLock::new(),
             turns: Arc::default(),
+            session_turns: std::sync::atomic::AtomicU64::new(0),
         });
         // ADVICE-BG: the worker holds the context weakly, so dropping the server ends it.
         let weak = Arc::downgrade(&ctx);

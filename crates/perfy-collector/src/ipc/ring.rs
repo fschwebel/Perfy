@@ -4,7 +4,9 @@
 //! The runtime's sink appends every frame it handed to the writer thread ([`LiveRing::push`]: a short lock,
 //! never a wait on a subscriber), and the analytics thread each label frame it handed to it (BC-310). Subscribers keep their own cursor (a sequence number) and read from it, so
 //! the ring is their bounded queue: a subscriber that falls behind the oldest frame kept is told how many
-//! frames it lost (`Lagged`) and continues at the oldest one; it never slows the runtime.
+//! frames it lost (`Lagged`) and continues at the oldest one; it never slows the runtime. A subscriber's connection
+//! thread registers its wake-up event ([`LiveRing::watch`], item 255): every push raises the registered events after
+//! the frame is in the ring, so the thread wakes for a frame and not on a timer.
 //!
 //! Seam with the store: a subscription starts at the oldest frame of the ring, and every frame older than
 //! that was handed to the writer before it (frames enter the ring after the writer's queue, in the same
@@ -147,7 +149,11 @@ struct State {
 
 /// A shared handle to the ring.
 #[derive(Debug, Clone)]
-pub struct LiveRing(Arc<Mutex<State>>);
+pub struct LiveRing {
+    state: Arc<Mutex<State>>,
+    /// The wake-up events of the subscribers' connection threads (item 255).
+    wakers: Arc<super::wakers::Wakers>,
+}
 
 impl Default for LiveRing {
     fn default() -> Self {
@@ -157,25 +163,39 @@ impl Default for LiveRing {
 
 impl LiveRing {
     pub fn new(window_us: i64, max_frames: usize, max_samples: usize) -> LiveRing {
-        LiveRing(Arc::new(Mutex::new(State {
-            frames: VecDeque::new(),
-            next_seq: 0,
-            samples: 0,
-            newest_tick_us: None,
-            window_us,
-            max_frames: max_frames.max(1),
-            max_samples,
-            processes: None,
-            process_ticks: BTreeMap::new(),
-        })))
+        LiveRing {
+            state: Arc::new(Mutex::new(State {
+                frames: VecDeque::new(),
+                next_seq: 0,
+                samples: 0,
+                newest_tick_us: None,
+                window_us,
+                max_frames: max_frames.max(1),
+                max_samples,
+                processes: None,
+                process_ticks: BTreeMap::new(),
+            })),
+            wakers: Arc::default(),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Appends a frame and drops the oldest frames beyond the window or the caps.
+    /// Registers the wake-up event of a subscriber's connection thread until the returned watch is dropped: each
+    /// [`LiveRing::push`] raises it once the frame is in the ring (item 255).
+    pub fn watch(&self, wake: Arc<perfy_win::pipe::WakeEvent>) -> super::wakers::Watch<'_> {
+        self.wakers.watch(wake)
+    }
+
+    /// Appends a frame and drops the oldest frames beyond the window or the caps, then wakes the subscribers.
     pub fn push(&self, frame: GroupFrame) {
+        self.append(frame);
+        self.wakers.wake_all();
+    }
+
+    fn append(&self, frame: GroupFrame) {
         let mut s = self.lock();
         let tick = frame.tick.micros();
         s.newest_tick_us = Some(s.newest_tick_us.map_or(tick, |t| t.max(tick)));
@@ -247,6 +267,12 @@ impl LiveRing {
             frames,
             next,
         }
+    }
+
+    /// The wake-up events registered (tests).
+    #[cfg(test)]
+    pub fn wakers_registered(&self) -> usize {
+        self.wakers.count()
     }
 
     /// Frames kept.

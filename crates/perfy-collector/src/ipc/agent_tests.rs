@@ -405,3 +405,29 @@ fn the_service_agent_pipe_has_the_ui_pipe_descriptor() {
         None
     );
 }
+
+/// Item 255 (BC-2975): a connected agent's session makes no loop turn while nothing happens (before: about 30 over
+/// 1.5 s, a read with a 50 ms deadline), and a settings change wakes it at once.
+#[test]
+fn os_an_idle_agent_session_does_not_wake_and_a_settings_change_wakes_it() {
+    let s = start(AgentLimits::default());
+    let mut conn = agent(&s.name);
+    wait_for("registered", || s.hub.connected() == 1);
+    let turns = || {
+        s.server
+            .ctx
+            .session_turns
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let before = super::tests::settled(turns);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(turns(), before, "no turn while idle");
+    let off = perfy_wire::agent::Configure {
+        gpu: false,
+        ..DEFAULT_CONFIGURE
+    };
+    s.hub.set_configure(off);
+    assert_eq!(receive(&mut conn), Some(CollectorMessage::Configure(off)));
+    assert!(turns() > before);
+    s.server.stop();
+}
