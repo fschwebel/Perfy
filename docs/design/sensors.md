@@ -221,7 +221,11 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   of the record kept (item 292 review L3: the SDK failure of item 292 stored a TDC limit of 3 910.9 A, an EDC limit of
   9.8e8 A and a PPT limit of 7.8e8 W). A high limit never refuses the record: a limit set to "unlimited" reads high
   too (users report PBO limits set to "Motherboard" reading 1 000 W *(unverified here)*), and the same setting
-  raises several limits together. The shim
+  raises several limits together. A value as far above any setting as 9.8e8 A marks a record the SDK filled
+  wrongly; such values were seen only beside readings of 0, which are skipped (below). Beside readings that are not
+  0 the readings are kept, and the collector flags those out of their ranges (DEC-125); the dropped limit reads as
+  absent, as a limit the CPU does not report (follow-up review I-3: no second bound skips such a record, none having
+  been seen). The shim
   zeroes `CPUParameters` before each call, so a field the SDK does not fill reads
   exactly 0, and no reading or clock setting of a running CPU is exactly 0 (a Tctl of 0.000 °C needs sub-zero
   cooling). A record whose every reading present is 0 is not readings ("every reading 0"), whatever its limits,

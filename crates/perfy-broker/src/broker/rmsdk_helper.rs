@@ -528,7 +528,11 @@ impl Refusal {
 /// PPT limit of 7.8e8 W). A high limit is never a reason to refuse the record, as a low one is: a limit set to
 /// "unlimited" reads high too (users report PBO limits set to "Motherboard" reading 1 000 W), and the same setting
 /// raises the PPT, TDC and EDC limits together, so neither a high PPT limit nor several high limits mark a record
-/// that is not readings, and refusing would turn such a setting into failed reads and helper restarts.
+/// that is not readings, and refusing would turn such a setting into failed reads and helper restarts. Values as far
+/// above any setting as 9.8e8 A mark a record the SDK filled wrongly; they were seen only beside readings of 0, which
+/// are skipped below. Beside readings that are not 0, those readings are kept, and the collector flags the ones out
+/// of their ranges (DEC-125); the dropped limit reads as absent, as a limit the CPU does not report (item 292
+/// follow-up review I-3: a second bound that would skip such a record was not added, since none was seen).
 ///
 /// Then its zeros (item 292, D4, BC-08): the shim zeroes the SDK's `CPUParameters` before each call, so a field the
 /// SDK did not fill reads exactly 0, and no reading or clock setting of a running CPU is exactly 0 (a Tctl of
