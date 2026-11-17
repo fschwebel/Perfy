@@ -8921,8 +8921,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `perfy-broker` `rmsdk_helper::tests::a_sleep_inside_a_run_of_records_of_zeros_does_not_count_toward_its_bound` and
   `the_awake_time_of_a_run_of_records_of_zeros_ends_it_across_a_sleep`, `supervisor_tests`
   `a_helper_silent_while_the_supervisor_was_held_past_the_heartbeat_is_not_hung`,
-  `a_hold_under_the_heartbeat_past_the_helpers_deadline_is_not_hung` and
-  `the_deadline_moves_by_the_excess_of_a_long_step`.
+  `a_hold_under_the_heartbeat_past_the_helpers_deadline_is_not_hung`,
+  `a_first_record_two_and_a_half_seconds_after_a_long_freeze_is_not_hung` and
+  `the_deadline_moves_by_the_whole_of_a_long_step`.
 - **Instances**:
   - 2026-11-01: the self-cost and frame-capture TSC calibrations and the relabel pacer's step (LE-01); the health
     card's CPU share since the start (open, LE-21).
@@ -8946,9 +8947,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     looks at least every second and the helper sends about once a second, so a freeze shorter than the 3 s heartbeat
     that began after the supervisor's last look, but up to a second after the helper's last record, still left the
     deadline in the past at the thaw, with a step under the heartbeat, and the first look killed the helper as `Hung`.
-    Fixed: a step longer than twice the look interval moves the deadline by its excess over a normal step
-    (`supervisor::after_step`), at most the time frozen or held; the deadline before `Running` (the init timeout)
-    moves the same way. Searched: the other thresholds on a step across a sleep: the rmsdk helper's `STEP_MAX` (10 s)
+    Fixed: a step longer than twice the look interval moves the deadline by the whole step
+    (`supervisor::after_step`); the deadline before `Running` (the init timeout) moves the same way. The first version
+    of this fix moved it by the step's excess over a normal step, which left the helper 2 s of awake time after a
+    freeze that began just after its last record, under the 3 s heartbeat (review SR-03-R1; a held supervisor now
+    gives up to one look interval more). Searched: the other thresholds on a step across a sleep: the rmsdk helper's `STEP_MAX` (10 s)
     leaves at most 10 s of a freeze in its 30-minute bound on a run of skipped records, not changed; the waits between
     runs and the settle phases end on their own deadlines (BC-2906).
 

@@ -29,8 +29,8 @@
 //!    reader read each record (N1r2b-L01): a record that arrived by the deadline while the supervisor was held
 //!    (a snapshot, an event-log write) is processed, not taken for a hang. A step of the loop longer than twice
 //!    [`Timings::listener_check`] (a sleep of the PC, which `Instant` counts, or a supervisor held that long) moves the
-//!    deadline forward by its excess over a normal step ([`after_step`]; item 292 security review F2, integration
-//!    follow-up review SR-03).
+//!    deadline forward by the whole step ([`after_step`]; item 292 security review F2, integration follow-up review
+//!    SR-03 and its review SR-03-R1).
 //! 5. After a system resume ([`Supervisor::resume`]) the services settle first (DEC-91, SG3B-F03): a snapshot
 //!    every [`Timings::settle_interval`] until two consecutive ones are equal under the side-effect rules, at most
 //!    [`Timings::settle_cap`]; the changes seen meanwhile (devices re-enumerating after the wake) are logged, not
@@ -633,18 +633,19 @@ fn unexplained_detail(last: Option<ReasonCode>, how: Unexplained) -> String {
 /// The helper's deadline after a step of `step` between two looks of a run's loop at the clock (item 292 security
 /// review F2, integration follow-up review SR-03). The loop looks at least every `normal` ([`Timings::listener_check`]),
 /// so a step longer than twice that spans a sleep of the PC, which `Instant` counts and during which the helper could
-/// not send either, or a supervisor held that long (a snapshot, an event-log write). The deadline moves by the step's
-/// excess over a normal one: at most the time frozen or held, so that silence is judged on the time both were awake.
-/// Before SR-03 it moved only after a step longer than the heartbeat (3 s), by the whole step: a freeze of 2 to 3 s
-/// that began up to a second after the helper's last record left the deadline in the past at the thaw, and the first
-/// look killed the helper as `Hung`.
+/// not send either, or a supervisor held that long (a snapshot, an event-log write). The deadline moves by the whole
+/// step, so that the helper keeps at least its heartbeat of awake time after the thaw. The step also holds the awake
+/// part of the wait before the freeze (up to one look interval), so a supervisor held, not frozen, gives the helper up
+/// to one look interval more before a hang is judged. Before SR-03 it moved only after a step longer than the
+/// heartbeat (3 s): a freeze of 2 to 3 s that began up to a second after the helper's last record left the deadline in
+/// the past at the thaw, and the first look killed the helper as `Hung`. Moving it by the step's excess over a normal
+/// one (SR-03) left the helper 2 s, not 3 s, of awake time after a freeze that began just after its last record (review
+/// SR-03-R1): a first read after a wake slower than that, while a driver re-initialises, ended the run as `Hung`.
 fn after_step(deadline: Instant, step: Duration, normal: Duration) -> Instant {
     if step <= normal.saturating_mul(2) {
         return deadline;
     }
-    step.checked_sub(normal)
-        .and_then(|excess| deadline.checked_add(excess))
-        .unwrap_or(deadline)
+    deadline.checked_add(step).unwrap_or(deadline)
 }
 
 /// Configuration reasons: retried after [`Timings::config_retry`], not counted as crashes.

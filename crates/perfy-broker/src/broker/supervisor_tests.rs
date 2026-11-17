@@ -2400,27 +2400,76 @@ fn a_helper_silent_while_the_supervisor_was_held_past_the_heartbeat_is_not_hung(
     assert_eq!(machine.lock().preflights, 1, "no restart: {seen:?}");
 }
 
-/// Integration follow-up review SR-03 (BC-2680): with the production timings (a look a second, a 3 s heartbeat) the
-/// deadline moves by a step's excess over a normal one, from a step of twice the look interval on: a freeze of 2.6 s,
-/// under the heartbeat, moves it by 1.6 s (before, only a step longer than the heartbeat moved it); a step of up to 2 s
-/// moves nothing; a sleep of 10 s moves it by 9 s.
+/// Integration follow-up review SR-03 and its review SR-03-R1 (BC-2680): with the production timings (a look a second,
+/// a 3 s heartbeat) the deadline moves by the whole step, from a step of twice the look interval on: a freeze of 2.6 s,
+/// under the heartbeat, moves it by 2.6 s (before SR-03, only a step longer than the heartbeat moved it); a step of up
+/// to 2 s moves nothing; a sleep of 10 s moves it by 10 s (by 9 s under SR-03's first rule).
 #[test]
-fn the_deadline_moves_by_the_excess_of_a_long_step() {
+fn the_deadline_moves_by_the_whole_of_a_long_step() {
     let normal = Timings::PRODUCTION.listener_check;
     let ms = Duration::from_millis;
     let d = Instant::now();
     assert_eq!(after_step(d, ms(900), normal), d);
     assert_eq!(after_step(d, ms(2000), normal), d);
-    assert_eq!(after_step(d, ms(2600), normal), d + ms(1600));
-    assert_eq!(after_step(d, ms(10_000), normal), d + ms(9000));
+    assert_eq!(after_step(d, ms(2600), normal), d + ms(2600));
+    assert_eq!(after_step(d, ms(10_000), normal), d + ms(10_000));
+}
+
+/// Review SR-03-R1 (BC-2680): with the production heartbeat (3 s) and look interval (1 s), a freeze longer than the
+/// heartbeat that begins just after the helper's last record leaves the helper its whole heartbeat of awake time after
+/// the thaw. Here the supervisor is held 4 s (the fake machine's lock, at the state event of a `Contended` status)
+/// and the helper's next record comes about 2.5 s after the release. Under SR-03's first rule (the deadline moved by
+/// the step's excess over a normal one) the deadline fell about 2 s after the release and the helper was killed as
+/// `Hung`, then started again.
+#[test]
+fn a_first_record_two_and_a_half_seconds_after_a_long_freeze_is_not_hung() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        heartbeat: Timings::PRODUCTION.heartbeat,
+        listener_check: Timings::PRODUCTION.listener_check,
+        ..FAST
+    };
+    let (s, hub) = start_with("pause-after-status:6500", &machine, timings);
+    wait_for(&hub, "running", is(State::Running, None));
+    let (_, rx) = hub.subscribe();
+    let held = machine.lock();
+    let end = Instant::now() + Duration::from_secs(30);
+    let mut seen = Vec::new();
+    let next_status = |until: fn(&Status) -> bool, seen: &mut Vec<Status>| loop {
+        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(crate::broker::hub::Item::Status(Source::Rmsdk, st)) => {
+                let found = until(&st);
+                seen.push(st);
+                if found {
+                    return;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => panic!("{e:?}: {seen:?}"),
+        }
+    };
+    next_status(|st| st.reason == Some(ReasonCode::Contended), &mut seen);
+    std::thread::sleep(Duration::from_millis(4000));
+    drop(held);
+    // The helper's Running after its silence, or the end of the run as hung.
+    next_status(
+        |st| st.state == State::Running || st.reason == Some(ReasonCode::Hung),
+        &mut seen,
+    );
+    s.stop();
+    assert!(
+        seen.iter().all(|st| st.reason != Some(ReasonCode::Hung)),
+        "{seen:?}"
+    );
+    assert_eq!(machine.lock().preflights, 1, "no restart: {seen:?}");
 }
 
 /// Integration follow-up review SR-03 (BC-2680): a freeze shorter than the heartbeat that begins after the helper's
 /// last record can still leave its deadline in the past at the thaw. Here, with a 3 s heartbeat, the helper sends
 /// nothing for 4 s after a `Contended` status; 0.8 s into that silence the supervisor is held 2.5 s (the fake machine's
 /// lock, at the first snapshot of a resume's settle phase), past the deadline but less than the heartbeat. The step
-/// moves the deadline by its excess over a normal one: the helper is not taken for hung, and it re-initialises after the
-/// resume without a restart. Before, only a step longer than the heartbeat moved the deadline: `Hung`, then a restart.
+/// moves the deadline (by the whole step since review SR-03-R1): the helper is not taken for hung, and it re-initialises
+/// after the resume without a restart. Before, only a step longer than the heartbeat moved the deadline: `Hung`, then a restart.
 #[test]
 fn a_hold_under_the_heartbeat_past_the_helpers_deadline_is_not_hung() {
     let machine = FakeMachine::default();
