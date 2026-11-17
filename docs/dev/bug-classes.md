@@ -12720,7 +12720,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   keeps `model::entity_label` (a drive's model, "Network adapter N", a GPU's name or PCI ids). A code's identifier
   goes to the hover text only (`glossary::share_name_with`: a GPU's PCI ids, an adapter's GUID digits, recognised by
   the one shape the collector writes, `device_names::net_code_digits`; any other instance is a word and stays), and
-  an inventory identifier (`glossary::id_change`) is no value of a change row.
+  an inventory identifier (`glossary::id_change`) is no value of a change row, which still says that it changed.
 - **Regression test**: `ui_timeline` `explain_names_drives_by_their_device_and_leaves_out_unplugged_ones_in_both_themes`
   (AccessKit, both themes; failed with the earlier naming: "Disk CBM%20Flash%20Disk/S3R1AL-T35T-0002" in the list
   of the resources left out), `score_lanes_name_drives_by_their_device_and_leave_out_unplugged_ones_in_both_themes`
@@ -12762,3 +12762,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `perfy_collector::workload_cmd::Names::resource`), read "Network" on Compare, Advice and in `perfy report`
     instead of "Network Wi-Fi" and "Network wired". Only the collector's GUID-digit instance (`{`, 8 hex digits,
     `...}`; `device_names::net_code_digits`, the shape `DeviceNames::of_share` reads) now reads "Network".
+  - 2026-11-17 (item 302): fixed: the first fix also left an identifier's change out of a change row with another
+    change, so an adapter whose alias and GUID changed at one index read "Network adapter 3: alias Wi-Fi -> Wi-Fi 4",
+    as a rename, where another interface sat at that index (`glossary::change_row`: "identifier changed" after the
+    other changes now). Checked, not affected: `glossary::event_text` (one key, the identifier alone reads
+    "identifier changed"); Compare's anchors, which keep the row's text and leave the identifier's facts out (LC-05).

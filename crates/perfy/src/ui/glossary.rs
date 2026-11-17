@@ -626,13 +626,14 @@ fn identity_rows(
     (consumed, rows)
 }
 
-/// The words of a change row whose fields are identifiers only (an adapter's interface GUID, `net.N.entity`): their
+/// The words a change row gives the change of an identifier (an adapter's interface GUID, `net.N.entity`), whose
 /// values are no names and are not shown (item 302, BC-2999).
 pub const ID_CHANGED: &str = "identifier changed";
 
 /// The text, the summary and the facts of a change row. The values of an identifier ([`id_change`]) are left out of
-/// the text: another field names the device, and a row of identifiers only reads [`ID_CHANGED`] (BC-2999); the facts
-/// keep them for Compare, which leaves them out too (LC-05).
+/// the text, which says [`ID_CHANGED`] after the other fields' changes (BC-2999): adapters stay per index, so an
+/// alias and a GUID changed together are another interface at that index, not a renamed one. The facts keep the
+/// values for Compare, which leaves them out too (LC-05).
 fn change_row(subject: &str, instance: bool, parts: &[Part]) -> (String, String, Vec<Fact>) {
     const NOT: &str = "not recorded";
     let shown: Vec<&Part> = parts.iter().filter(|p| !id_change(&p.key)).collect();
@@ -679,7 +680,7 @@ fn change_row(subject: &str, instance: bool, parts: &[Part]) -> (String, String,
             )
         })
         .collect();
-    if changes.is_empty() {
+    if parts.iter().any(|p| id_change(&p.key)) {
         changes.push(ID_CHANGED.to_owned());
     }
     let summary = if instance {
@@ -1616,8 +1617,11 @@ mod tests {
     }
 
     /// BC-2999 (item 302): the change rows of a network adapter leave the values of its identifier out, its alias
-    /// naming it, and a row of the identifier alone says that it changed; they read "Network adapter 3: alias Wi-Fi ->
-    /// Wi-Fi 4; entity net/{90d4b67a…} -> net/{6ac814cb…}". The row keeps the key, which Compare leaves out (LC-05).
+    /// naming it, and say that the identifier changed, alone or after the other changes: an alias and a GUID changed
+    /// at one index are another interface there, which a rename alone is not. They read "Network adapter 3: alias
+    /// Wi-Fi -> Wi-Fi 4; entity net/{90d4b67a…} -> net/{6ac814cb…}", and the first fix left the identifier's change
+    /// out of a row with another change ("Network adapter 3: alias Wi-Fi -> Wi-Fi 4", as a rename). The row keeps the
+    /// key, which Compare leaves out (LC-05).
     #[test]
     fn adapter_rows_never_show_an_interface_guid() {
         let c = EventKind::Change;
@@ -1645,15 +1649,17 @@ mod tests {
                 c,
                 "net.6.entity: net/{00000000-0000-0000-0000-000000000007} -> (absent)",
             ),
+            (t, c, "net.7.alias: Ethernet -> Ethernet 2"),
         ]);
         let texts: Vec<&str> = list.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(
             texts,
             [
-                "Network adapter 3: alias Wi-Fi -> Wi-Fi 4",
+                "Network adapter 3: alias Wi-Fi -> Wi-Fi 4; identifier changed",
                 "Network adapter 5 added: Ethernet",
                 "Network adapter 6: identifier changed",
-                "Network adapter 7 removed"
+                "Network adapter 7 removed",
+                "Network adapter 8: alias Ethernet -> Ethernet 2"
             ]
         );
         assert!(list[0].keys.iter().any(|k| k == "net.2.entity"));

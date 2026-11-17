@@ -1200,9 +1200,10 @@ over per-section summary cards.
   AMD Radeon RX 9070; kind integrated -> discrete; ..."). Indexes whose identity has no event keep their rows by
   index, memory slots are positional, and network adapters stay per index (their identity is an interface GUID). The
   Sessions and Timeline lists keep one line per key (H6). An adapter's identifier (`net.N.entity`, its interface
-  GUID) is no name: a row leaves its values out, the alias naming the adapter ("Network adapter 3: alias Wi-Fi ->
-  Wi-Fi 4", "Network adapter 5 added: Ethernet"), and a row of the identifier alone reads "Network adapter 6:
-  identifier changed" (item 302, BC-2999; the row keeps the key, which Compare leaves out, LC-05).
+  GUID) is no name: a row leaves its values out, the alias naming the adapter ("Network adapter 5 added: Ethernet"),
+  and says "identifier changed" after the other changes, since a GUID changed at an index is another interface
+  there, not a renamed one ("Network adapter 3: alias Wi-Fi -> Wi-Fi 4; identifier changed"; alone, "Network
+  adapter 6: identifier changed"; item 302, BC-2999; the row keeps the key, which Compare leaves out, LC-05).
 - Telemetry items: "Show in Measurements" opens Measurements on the reply's telemetry window (30 days; the exact range
   of one item is not on the wire). The trend of an item's share and the peak VRAM (by game for GAME, by AI
   process for AI) are notes and evidence lines of the item ([advisor.md](advisor.md) 12.2a).
