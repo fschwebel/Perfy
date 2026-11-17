@@ -453,8 +453,8 @@ Agent stub and autostart:
   `WM_QUERYENDSESSION` / `WM_ENDSESSION` (`ENDSESSION_CLOSEAPP`) and on the collector's maintenance-stop notice.
   *Verify:* agent tests (non-reader session, elevated start, kill test). *Source:* MSI research, LP-5 (adapted).
   M4a status (code done, M4a.1): reader and elevation checks (`checks` unit tests;
-  `hw_the_installed_settings_accept_this_user_as_a_reader` against the installed key), pipe access denied = exit 3
-  without restart
+  `hw_the_installed_settings_accept_this_user_as_a_reader` against the installed key), pipe access denied = exit
+  `REFUSED` (3 until item 292 follow-up review I-8, now 5) without restart
   (`os_a_non_reader_exits_without_restart`), restart of a killed worker (`os_the_supervisor_restarts_a_killed_worker`,
   under 5 s), end of session, `CLOSEAPP` and `WM_CLOSE` (`perfy-agent` `tests/agent.rs`), `Shutdown{Maintenance}`
   ends the worker (`os_a_maintenance_notice_ends_the_worker`). Not done: the collector never sends `Maintenance` (it

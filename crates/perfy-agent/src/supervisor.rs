@@ -17,7 +17,8 @@
 //! - The worker is this executable with `--worker` (full path from the running image, no shell, the same token:
 //!   no new privilege). Its exit code decides: [`exit::OK`] (end of session, close request, the collector's
 //!   maintenance notice) ends the supervisor; [`exit::REFUSED`] (elevated, not a reader) ends it without restart;
-//!   anything else (a crash, a kill) restarts it after 1 s, doubling to 60 s, back to 1 s after a run of 60 s.
+//!   anything else (a crash, a kill, the C runtime's `abort` with code 3 in a vendor library) restarts it after
+//!   1 s, doubling to 60 s, back to 1 s after a run of 60 s.
 //! - The supervisor's own window gets the end of the session and close requests: it stops restarting, asks the
 //!   worker to close (`WM_CLOSE` to its window), waits up to [`CLOSE_WAIT`] and then ends it.
 //! - Item 255 (P-F03, BC-2975): the supervision thread waits for the worker's process handle or the stop event,
@@ -28,8 +29,8 @@
 //!   never after a crash, a hang or a reboot) so that Restart Manager starts it again at the end of the upgrade with
 //!   its own arguments; it then starts the worker. Without it (0.1.123 and earlier) nothing started the agent
 //!   until the next sign-in. Restart Manager restarts only an application that ran as the signed-in user and not
-//!   elevated; a start as another account or elevated still exits 3 at the start check (`main`), before the
-//!   per-user log files are opened (BC-191).
+//!   elevated; a start as another account or elevated still exits with [`exit::REFUSED`] at the start check
+//!   (`main`), before the per-user log files are opened (BC-191).
 
 use crate::args::{self, Target};
 use crate::exit;
@@ -45,7 +46,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// SG3a decision D2: register the supervisor for a restart by Restart Manager after an update (BC-185: off until
-/// 0.1.123, so an MSI upgrade left no agent running). An elevated start or one as another account exits 3 anyway.
+/// 0.1.123, so an MSI upgrade left no agent running). An elevated start or one as another account exits with
+/// [`exit::REFUSED`] anyway.
 pub const REGISTER_RESTART: bool = true;
 
 /// The arguments Restart Manager passes to the restarted supervisor (its image is this executable).
@@ -414,10 +416,27 @@ mod tests {
     #[test]
     fn exit_codes_end_or_restart() {
         assert_eq!(after(Some(0)), After::End(exit::OK));
-        assert_eq!(after(Some(3)), After::End(exit::REFUSED));
+        assert_eq!(
+            after(Some(i32::from(exit::REFUSED))),
+            After::End(exit::REFUSED)
+        );
         assert_eq!(after(Some(1)), After::Restart);
         assert_eq!(after(Some(-1073741819)), After::Restart, "access violation");
         assert_eq!(after(None), After::Restart);
+    }
+
+    /// Item 292 follow-up review I-8: a worker that ends with 3, the code of the C runtime's `abort` without fault
+    /// reporting (`_exit(3)`) in a vendor library (ADLX, NVML), is restarted like any other crash, and so are the
+    /// fail-fast code and a Rust panic's. Before the fix `REFUSED` was 3, and such an abort ended the supervisor.
+    #[test]
+    fn a_runtime_abort_code_restarts_the_worker() {
+        for code in [3, 101, -1073740791] {
+            assert_eq!(after(Some(code)), After::Restart, "{code:#x}");
+        }
+        assert!(
+            ![3, 101].contains(&exit::REFUSED),
+            "REFUSED is no runtime's code"
+        );
     }
 
     #[test]

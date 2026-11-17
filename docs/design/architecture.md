@@ -553,18 +553,20 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   same user, non-elevated). Until 0.1.123 it was off and the staged upgrade 0.1.113 to 0.1.123 left no agent running
   until the next sign-in. Restart Manager restarts only applications that ran as the signed-in user and not
   elevated; whether it restarts the agent when the installer runs as the Administrator-protection account is for the
-  staged upgrade to show (MSI-T14). A start as another account or elevated exits 3 at the start check, before any
-  file is written (BC-191); the UI's start-agent offer stays the user's fallback.
+  staged upgrade to show (MSI-T14). A start as another account or elevated exits 5 (`REFUSED`) at the start check,
+  before any file is written (BC-191); the UI's start-agent offer stays the user's fallback.
 - Implemented (M4a.1, `crates/perfy-agent`): `main` restricts the DLL search, applies
   `perfy_win::process::AGENT_MITIGATIONS` and reads each back (failure: exit 1), then refuses an elevated token or
   an account that `HKLM\SOFTWARE\Perfy` `ReaderSid` does not list (the key read through one handle whose owner is
-  SYSTEM or Administrators and that no other trustee may write): exit 3, never restarted. `--supervise` takes the
+  SYSTEM or Administrators and that no other trustee may write): exit 5 (`REFUSED`; 3 until item 292 follow-up review
+  I-8, the code of the C runtime's `abort` without fault reporting), never restarted. `--supervise` takes the
   mutex (another supervisor: exit 4), creates a hidden top-level window (`Perfy.Agent.Supervisor`) and starts
-  `perfy-agent.exe --worker` from its own image path; worker exit 0 ends the supervisor, 3 ends it without restart,
-  anything else (crash, kill) restarts the worker after 1 s doubling to 60 s (reset after a run of 60 s). The worker
+  `perfy-agent.exe --worker` from its own image path; worker exit 0 ends the supervisor, 5 ends it without restart,
+  anything else (crash, kill, an `abort` with code 3 in a vendor library) restarts the worker after 1 s doubling to
+  60 s (reset after a run of 60 s). The worker
   has its own window (`Perfy.Agent`) and connects to `Perfy.Agent.v1` after authenticating the server (owner
   `NT SERVICE\Perfy`, PID of the running service `Perfy`), retrying after 1 s doubling to 30 s; after an
-  access-denied open it runs the start check again: exit 3 if it fails, else a retry after 60 s doubling to 10 min
+  access-denied open it runs the start check again: exit 5 if it fails, else a retry after 60 s doubling to 10 min
   (a console-host target: 1 s doubling to 30 s). `WM_QUERYENDSESSION` is answered TRUE; `WM_ENDSESSION`,
   `ENDSESSION_CLOSEAPP` and `WM_CLOSE` stop both (the supervisor also closes its worker: `WM_CLOSE`, then a kill
   after 3 s), exit 0. The collector's `Shutdown{Stop}` makes the worker reconnect; `Maintenance`, `Duplicate` and
@@ -574,7 +576,7 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   command) leaves it to the next sign-in. `--pipe <console pipe>` targets a console host (mutex
   `Local\<pipe name>`, reader check by the pipe owner). Logs: standard error, and for the installed agent
   `%LOCALAPPDATA%\Perfy\logs\perfy-agent-*.log` and `perfy-agent-worker-*.log`, attached only once the start check
-  passed: a refused start (exit 3) writes to standard error only and creates or touches no file (R9-F01, BC-191).
+  passed: a refused start (exit 5) writes to standard error only and creates or touches no file (R9-F01, BC-191).
 - Waits of the agent (item 255, P-F03, BC-2975): each source thread sleeps until its source's next due time
   (`Source::next_due`: input idle and the foreground every second, Game Mode 30 s, the displays 15 s, BitLocker and
   `.wslconfig` 10 min, the GPU at its read interval and module audit, the cooler every 100 ms while its interface is

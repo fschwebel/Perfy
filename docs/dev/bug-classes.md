@@ -12251,13 +12251,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   crates/perfy-collect/src crates/perfy/src`). Checked: the broker supervisor serves both helpers (fixed once); the
   agent supervisor decides by the worker's exit code alone (`supervisor::after`), and the window's agent start and
   the staged probes only report a code. Exit codes a crash can also give: 3 is the code of the CRT's `_exit(3)`
-  after an `abort` without fault reporting; the broker no longer reads it as the helper's own, while the agent's
-  `REFUSED` is 3 (an open point of the agent: a vendor library's such `abort` in the worker would end the agent
-  supervisor instead of restarting the worker).
+  after an `abort` without fault reporting; the broker no longer reads it as the helper's own, and the agent's
+  `REFUSED` was 3 too (fixed with follow-up review I-8, below).
 - **Prevention**: a status explains an end only with an exit code the child gives itself after that status
   (`supervisor::ends_itself`: `OK`, `FAILED`); any other code is a crash reported with that code. The log of the
   end is judged by the end's own text, not deduplicated against the child's statuses by their state and reason
-  (`supervisor::Note::NewText`).
+  (`supervisor::Note::NewText`). A code that stops a supervisor's restarts is one no runtime gives (not 3, the CRT's
+  `abort`; not 101, a Rust panic; not an NTSTATUS).
 - **Regression test**: `perfy-broker` `broker::supervisor::tests::a_crash_after_a_status_is_a_crash_with_its_exit_code`
   (failed before the fix: the status stayed "NotSupported: fake" for 30 s, no restart),
   `the_helpers_own_exit_after_a_status_keeps_that_status`,
@@ -12286,3 +12286,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     characters); still counted as a crash or a hang. Tests: `a_crash_after_a_status_is_a_crash_with_its_exit_code`
     and `a_helper_silent_after_a_configuration_reason_is_hung_with_that_reason` (each failed before the fix: the end
     alone), `an_unexplained_end_keeps_the_configuration_reason_before_it`.
+  - 2026-11-16 (item 292 follow-up review I-8): the agent supervisor ended, without restarting it, a worker that
+    exited with `REFUSED`, which was 3, also the code of the CRT's `abort` without fault reporting: such an abort in
+    a vendor library of the worker (ADLX, ADL, NVML) ended the agent's restarts until the next sign-in. Fixed:
+    `REFUSED` is 5, and the window's `AGENT_EXIT_REFUSED` follows it. Tests: `perfy-agent`
+    `supervisor::tests::a_runtime_abort_code_restarts_the_worker` (failed with 3: the supervisor ended), `perfy`
+    `ui_shell` `an_agent_that_ends_at_start_says_why` (3 is reported as a code). Searched: the codes the supervisors
+    read as the child's own: the broker supervisor's `OK` 0 and `FAILED` 6; the agent supervisor's `OK` 0 and
+    `REFUSED`; the window's codes only choose its note.

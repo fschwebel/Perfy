@@ -639,9 +639,9 @@ foreach ($variant in @(@($upgradeCase, $true), @($upgradeOtherCase, $false))) {
             }
             $entry.agentsBefore = $before
             if ($sameAccount) {
-                # The task's last result: 267009 (0x41301) while the agent runs; 3 when the agent refused the token
-                # (exit::REFUSED, an elevated token: User Account Control off makes every token of an administrator
-                # elevated).
+                # The task's last result: 267009 (0x41301) while the agent runs; 5 when the agent refused the token
+                # (exit::REFUSED, 3 in packages before item 292 follow-up review I-8; an elevated token: User Account
+                # Control off makes every token of an administrator elevated).
                 $entry.agentTaskResult = @($agentTasks | ForEach-Object { [string](Get-ScheduledTaskInfo -TaskName $_).LastTaskResult })
                 $lua = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name 'EnableLUA' -ErrorAction SilentlyContinue
                 $entry.userAccountControlOn = ($null -ne $lua) -and ([int]$lua.EnableLUA -ne 0)

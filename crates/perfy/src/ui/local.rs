@@ -24,8 +24,9 @@ pub const AGENT_ARGS: [&str; 1] = ["--supervise"];
 /// agent that runs then is not working (one an MSI upgrade left running, R13-F01): the new supervisor asks it to
 /// close and takes its place.
 pub const AGENT_START_ARGS: [&str; 2] = ["--supervise", "--replace"];
-/// The agent's exit codes the window explains (`perfy-agent` `main.rs`, module `exit`).
-pub const AGENT_EXIT_REFUSED: u32 = 3;
+/// The agent's exit codes the window explains (`perfy-agent` `main.rs`, module `exit`; `REFUSED` was 3 until item
+/// 292 follow-up review I-8, the code of the C runtime's `abort`, which the window now reports as a code).
+pub const AGENT_EXIT_REFUSED: u32 = 5;
 pub const AGENT_EXIT_ALREADY_RUNNING: u32 = 4;
 /// The key of the installer's Run value, under `HKEY_LOCAL_MACHINE`.
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";

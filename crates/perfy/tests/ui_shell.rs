@@ -1785,14 +1785,19 @@ fn an_agent_left_starting_is_waited_for() {
 
 /// AGENT-UPGRADE (item 207, R13-F01): a started agent that ends before the service lists it frees the button at
 /// once, and the note says how it ended instead of "not listed" after 30 s: a refusal, or the code (a Windows
-/// status in hexadecimal). ALREADY_RUNNING: `an_agent_left_starting_is_waited_for`.
+/// status in hexadecimal). ALREADY_RUNNING: `an_agent_left_starting_is_waited_for`. Item 292 follow-up review I-8:
+/// the refusal is the agent's `REFUSED` (5), and 3, the C runtime's `abort`, is a code like any other.
 #[test]
 fn an_agent_that_ends_at_start_says_why() {
     for (code, says) in [
         (
-            3,
+            perfy::ui::local::AGENT_EXIT_REFUSED,
             "The agent started as process 4321 refused to run as this account (elevated, or not Perfy's reader \
              account); see About",
+        ),
+        (
+            3,
+            "The agent started as process 4321 ended with code 3 before the service listed it; see About",
         ),
         (
             1,

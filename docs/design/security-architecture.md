@@ -1323,7 +1323,8 @@ M3b with DD3. This document resolves or records:
    elevated applications or applications of another account. Both require a clean exit on `WM_QUERYENDSESSION`; MSI-T14
    decides how the agent comes back. SG3a decision D2: the supervisor's registration is behind
    `supervisor::REGISTER_RESTART`, on since BC-185 (an upgrade left no agent running); a restart as another account
-   or elevated exits 3 at the start check, before its log files are opened (BC-191), and the staged upgrade records
+   or elevated exits 5 (`REFUSED`, 3 until item 292 follow-up review I-8) at the start check, before its log files
+   are opened (BC-191), and the staged upgrade records
    who Restart Manager restarted (MSI-T14, architecture.md §6).
 8. Broker packaging: the plan keeps one MSI with Core, FrameTiming and Broker features; the MSI security research
    recommends a separate `perfy-broker.msi`. MSI-T9 must pass, otherwise the broker moves to its own package.

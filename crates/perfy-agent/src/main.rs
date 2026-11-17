@@ -48,8 +48,10 @@ pub mod exit {
     /// A usage error.
     pub const USAGE: u8 = 2;
     /// The agent must not run here: elevated token, not a reader (also when a denied pipe open makes the worker
-    /// run the start check again and it fails). Never restarted.
-    pub const REFUSED: u8 = 3;
+    /// run the start check again and it fails). Never restarted. Not 3, the code of the C runtime's `abort`
+    /// without fault reporting (`_exit(3)`), which a vendor library of the worker can give: the supervisor
+    /// restarts a worker that ends with 3 (item 292 follow-up review I-8; it was 3 until then).
+    pub const REFUSED: u8 = 5;
     /// Another supervisor holds the session's mutex.
     pub const ALREADY_RUNNING: u8 = 4;
 }

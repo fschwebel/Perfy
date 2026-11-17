@@ -7,9 +7,9 @@
 //! - Opening denied (`ERROR_ACCESS_DENIED`) is not taken as proof that this account is not a reader (SG3A-F01):
 //!   the pipe namespace is global, so while the collector is down another account can create the name with a
 //!   DACL that leaves the reader out. The start check runs again ([`run`]'s `recheck`, which re-reads
-//!   `ReaderSid`): if it now fails, the agent ends ([`Ending::Denied`], exit 3, not restarted); if it passes, the
-//!   denial is a squatter or a configuration being changed, and the agent retries after [`DENIED`] (60 s doubling
-//!   to 10 min; a console-host target uses [`RETRY`]).
+//!   `ReaderSid`): if it now fails, the agent ends ([`Ending::Denied`], `exit::REFUSED`, not restarted); if it
+//!   passes, the denial is a squatter or a configuration being changed, and the agent retries after [`DENIED`] (60 s
+//!   doubling to 10 min; a console-host target uses [`RETRY`]).
 //! - Handshake: the UI `Hello` layout with the agent kind and agent protocol 1, answered by `HelloAck` (then
 //!   `Configure`) or `Error` (retried later: a version mismatch is a partial installation, a refusal a duplicate).
 //!   A `Shutdown` in place of the `HelloAck` is obeyed as in a session: `Stop` is retried, any other reason ends
@@ -853,7 +853,7 @@ mod tests {
         );
     }
 
-    /// A denied open after which the start check fails ends the agent (exit 3, never restarted).
+    /// A denied open after which the start check fails ends the agent (`exit::REFUSED`, never restarted).
     #[test]
     fn os_a_denied_open_ends_the_agent_when_the_start_check_fails_again() {
         let name = perfy_ipc::name::test_name();
