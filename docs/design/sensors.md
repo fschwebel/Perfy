@@ -532,9 +532,19 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   after its own settle time; a GPU not described yet whose read fails (at the start, or new at a device change: a
   driver not up yet) is read again under its own settle time and described once it answers, or left out after 5
   failed reads, about two minutes (`Absent`, `NotSupported` when no GPU is left). The inventory snapshot's GPU
-  part (§12) is read through the gate as well: not read, `gpu.error` starts with "not read yet: the D3DKMT calls
-  settle after a slow or failed call" and the inventory thread takes the snapshot again when the settle time is
-  over, plus 2 s. Not behind the gate yet *(open, `perfy-collector`)*: the per-GPU query for the agent's facts
+  part (§12) is read through the gate as well, first in the snapshot: not read (a settle time, or an enumeration
+  that fails or is slow), `gpu.error` starts with "not read yet: the D3DKMT calls settle after a slow or failed
+  call", and the inventory thread (`inventory::GpuKeep`, BC-784) puts the GPU part it read last in its place, so
+  the store records no removal of the GPU facts; the other facts are stored at once. With no GPU part read yet
+  since the start, the snapshot is held back until one is read, and sunk with `gpu.error` at the bound below, as a
+  failed enumeration was before the gate; a stop meanwhile sinks nothing. The snapshot is taken again 50 ms after
+  the end of the settle time (before the temperature provider's next read, which on a GPU whose read is slow every
+  time starts the next one); a retry that finds a settle time running waits for its end again. Bound (BC-91): 3
+  retries (`GPU_RETRIES`, about 70 s at the gate's back-off) within 5 minutes of the first snapshot not read
+  (`GPU_RETRY_WINDOW`); then the GPU part is left to the next scheduled or triggered snapshot. A retry takes the
+  whole snapshot: the collector injects the snapshot function behind its recording switch (#88), so a retry of
+  the GPU part alone needs a reader injected by `perfy-collector` *(open)*. An enumeration that succeeds is
+  stored as it is: a GPU removed or added is a change. Not behind the gate yet *(open, `perfy-collector`)*: the per-GPU query for the agent's facts
   (`agent_gpu::d3dkmt_reference`, `agent_hub`), which should call `gpu::inventory_gated` and ask again later when
   it gives `None` or an error; `d3dkmt_reference` also keeps an empty adapter list for good after a failed first
   enumeration (BC-784). The doctor command's one-off `adapter_rows` read stays outside the gate.
@@ -1327,7 +1337,8 @@ reported, "after" the same register image decoded by the corrected table (golden
   within the 10 minutes are taken by the next snapshot, at the end of the interval or earlier at a resume, device
   change or hourly snapshot. The thread sends each snapshot to the writer, which stores it only when its facts changed,
   with one `InventoryChange` event per key ([storage.md](storage.md) §4). Every source is read without a privilege;
-  a failing source gives a `<prefix>.error` item. Keys:
+  a failing source gives a `<prefix>.error` item, except the GPU part during a settle time of the D3DKMT calls,
+  which keeps the GPU facts read last (§5.3). Keys:
   - `display.count`, `display.<i>.{connection,monitor,edid,name,mode,refresh_rates,vertical_range,vrr}`: the
     displays connected now when the signed-in user's agent reports them (item 223, ipc.md §7.2: active display
     paths, primary first, virtual monitors left out; `connection` is `built-in`, `HDMI`, `DisplayPort`, `DVI`,

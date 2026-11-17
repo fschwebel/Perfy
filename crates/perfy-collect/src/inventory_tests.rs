@@ -848,7 +848,7 @@ fn simulate(end: Duration, triggers: Vec<(Duration, Cause)>) -> Vec<(Duration, u
             record.lock().unwrap().push(*facts.lock().unwrap());
             Snapshot::new(t, Vec::new()).unwrap()
         },
-        || Duration::from_secs(12),
+        || None,
         |_| {},
     );
     taken.lock().unwrap().clone()
@@ -1506,6 +1506,9 @@ fn os_a_refresh_replaces_the_volatile_families_and_keeps_every_other_fact() {
 /// 12 s after each.
 fn simulate_gpu_not_read(end: Duration, not_read: usize) -> Vec<Duration> {
     let facts = Arc::new(Mutex::new((Duration::ZERO, 0)));
+    let now = Arc::clone(&facts);
+    let settle_end = Arc::new(Mutex::new(Duration::ZERO));
+    let settle_start = Arc::clone(&settle_end);
     let mut waiter = Simulated {
         now: Duration::ZERO,
         end,
@@ -1526,19 +1529,25 @@ fn simulate_gpu_not_read(end: Duration, not_read: usize) -> Vec<Duration> {
             items.put("os.build", "26100");
             if times.len() <= not_read {
                 items.put("gpu.error", GPU_NOT_READ);
+                *settle_start.lock().unwrap() = facts.lock().unwrap().0 + Duration::from_secs(12);
             } else {
                 items.put("gpu.count", "1");
             }
             items.into_snapshot(t)
         },
-        || Duration::from_secs(12),
+        || {
+            let at = now.lock().unwrap().0;
+            let end = *settle_end.lock().unwrap();
+            (at < end).then(|| end - at)
+        },
         |_| {},
     );
     times.lock().unwrap().clone()
 }
 
 /// Item 261: a snapshot taken during a settle time of the D3DKMT calls is followed by another once it is over
-/// (not an hour later), and again while the GPU part is not read; once it is read, the pacing is as before.
+/// (just after its end, not an hour later), and again while the GPU part is not read; once it is read, the pacing
+/// is as before.
 #[test]
 fn a_snapshot_whose_gpu_part_was_not_read_is_taken_again_after_the_settle_time() {
     let s = Duration::from_secs;
@@ -1549,8 +1558,12 @@ fn a_snapshot_whose_gpu_part_was_not_read_is_taken_again_after_the_settle_time()
             simulate_gpu_not_read(s(3_000), 2),
             simulate_gpu_not_read(hour + s(100), 2).last().copied()
         ),
-        (vec![s(0)], vec![s(0), s(12), s(24)], Some(hour + s(24))),
-        "one snapshot without it; at 0, 12 and 24 s with it, then hourly"
+        (
+            vec![s(0)],
+            vec![s(0), ms(12_050), ms(24_100)],
+            Some(hour + ms(24_100))
+        ),
+        "one snapshot without it; at 0 s and just after each settle time with it, then hourly"
     );
 }
 
@@ -1603,4 +1616,399 @@ fn the_gpu_part_waits_for_the_settle_time_and_the_other_facts_are_read() {
             read
         )
     );
+}
+
+/// Item 261: a GPU part scripted on the simulated time line of [`Simulated`].
+struct GpuScript {
+    /// The settle times of the D3DKMT calls, `[start, end)`; an enumeration that fails adds one of [`BASE`] from
+    /// its time (the gate's doubling is left out).
+    settles: Vec<(Duration, Duration)>,
+    /// The number of GPUs each enumeration lists, in order, the last one repeated; `None`: it fails.
+    reads: Vec<Option<usize>>,
+    /// Device-change triggers.
+    triggers: Vec<Duration>,
+    end: Duration,
+}
+
+/// What a [`GpuScript`] gave.
+#[derive(Debug, Default)]
+struct GpuRun {
+    /// The times of the snapshots taken.
+    taken: Vec<Duration>,
+    /// The snapshots the sink received, with the time.
+    sunk: Vec<(Duration, Snapshot)>,
+    /// Enumerations made during a settle time (none is allowed).
+    calls_while_settling: usize,
+}
+
+const BASE: Duration = crate::providers::gpu_settle::BASE;
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+fn scripted_left(settles: &[(Duration, Duration)], at: Duration) -> Option<Duration> {
+    settles
+        .iter()
+        .find(|(start, end)| *start <= at && at < *end)
+        .map(|(_, end)| *end - at)
+}
+
+fn scripted_gpu(i: usize) -> GpuRead {
+    GpuRead {
+        entity: perfy_model::identity::EntityKey::gpu(&format!(r"PCI\VEN_1002&DEV_744C\{i}"))
+            .unwrap(),
+        ven_dev: Some((0x1002, 0x744C)),
+        vram: Some(16 * GIB),
+        largest_bar: Some(16 * GIB),
+        kind: Some("discrete"),
+        hags: Some(true),
+        name: Some("GPU".to_owned()),
+    }
+}
+
+/// Runs the inventory loop over `script` with the scripted enumeration, through this test's own gate, which settles
+/// whenever the script says so.
+fn simulate_gpu_part(script: GpuScript) -> GpuRun {
+    simulate_gpu_part_panicking(script, usize::MAX)
+}
+
+/// [`simulate_gpu_part`] where every snapshot after the first `fine` ones panics (fault battery, "panic").
+fn simulate_gpu_part_panicking(script: GpuScript, fine: usize) -> GpuRun {
+    use crate::providers::gpu_settle::{CAP, QUIET};
+    let facts = Arc::new(Mutex::new((Duration::ZERO, 0)));
+    let mut waiter = Simulated {
+        now: Duration::ZERO,
+        end: script.end,
+        triggers: script.triggers.iter().map(|t| (*t, Cause::Event)).collect(),
+        facts: Arc::clone(&facts),
+    };
+    let now = || facts.lock().unwrap().0;
+    let settles = Mutex::new(script.settles);
+    let reads = Mutex::new((script.reads, 0usize));
+    let gate = Gate::new(BASE, CAP, QUIET);
+    let out = Mutex::new(GpuRun::default());
+    let clock = ManualClock::new(Timestamp::from_secs(100));
+    run(
+        &mut waiter,
+        PACING,
+        &clock,
+        |t| {
+            let at = now();
+            let mut out = out.lock().unwrap();
+            out.taken.push(at);
+            if out.taken.len() > fine {
+                drop(out);
+                #[allow(clippy::panic)]
+                {
+                    panic!("injected fault");
+                }
+            }
+            let settling = scripted_left(&settles.lock().unwrap(), at).is_some();
+            if settling {
+                gate.start();
+            } else {
+                gate.end();
+            }
+            let mut items = Facts::default();
+            items.put("os.build", &out.taken.len().to_string());
+            let mut failed = false;
+            gpu_part(&mut items, &gate, || {
+                out.calls_while_settling += usize::from(settling);
+                let mut reads = reads.lock().unwrap();
+                let (list, next) = &mut *reads;
+                let read = list[(*next).min(list.len() - 1)];
+                *next += 1;
+                read.map(|n| (0..n).map(scripted_gpu).collect())
+                    .ok_or_else(|| {
+                        failed = true;
+                        perfy_win::Error::Timeout { api: "test" }
+                    })
+            });
+            if failed {
+                settles.lock().unwrap().push((at, at + BASE));
+            }
+            items.put("disk.count", "1");
+            items.into_snapshot(t)
+        },
+        || scripted_left(&settles.lock().unwrap(), now()),
+        |snapshot| out.lock().unwrap().sunk.push((now(), snapshot)),
+    );
+    out.into_inner().unwrap()
+}
+
+/// One snapshot the sink received ([`sunk_summary`]).
+type Sunk = (u128, Option<String>, Option<String>, Option<String>, bool);
+
+/// Per snapshot the sink received: its time in ms, `gpu.count`, `gpu.error` and `os.build` (the number of the
+/// snapshot taken: the other facts are fresh), and whether `disk.count` is there.
+fn sunk_summary(run: &GpuRun) -> Vec<Sunk> {
+    let get = |s: &Snapshot, k: &str| s.get(k).map(str::to_owned);
+    run.sunk
+        .iter()
+        .map(|(at, s)| {
+            (
+                at.as_millis(),
+                get(s, "gpu.count"),
+                get(s, "gpu.error"),
+                get(s, "os.build"),
+                s.get("disk.count").is_some(),
+            )
+        })
+        .collect()
+}
+
+fn gpus(n: &str, build: &str, at: u128) -> Sunk {
+    (at, Some(n.to_owned()), None, Some(build.to_owned()), true)
+}
+
+/// Item 261, BC-784: a snapshot taken during a settle time carries the GPU facts read last, so the store sees no
+/// removal of them; its other facts are the ones just read; the GPU part is read again just after the settle
+/// time, with no enumeration during it.
+#[test]
+fn a_snapshot_during_a_settle_time_carries_the_last_gpu_facts() {
+    let run = simulate_gpu_part(GpuScript {
+        settles: vec![(Duration::from_secs(100), Duration::from_secs(130))],
+        reads: vec![Some(2)],
+        triggers: vec![Duration::from_secs(100)],
+        end: Duration::from_secs(1_000),
+    });
+    let first = run.sunk[0]
+        .1
+        .items()
+        .iter()
+        .filter(|i| i.key.starts_with("gpu."));
+    let first: Vec<&Item> = first.collect();
+    let same_gpu_facts = run.sunk.iter().all(|(_, s)| {
+        s.items()
+            .iter()
+            .filter(|i| i.key.starts_with("gpu."))
+            .collect::<Vec<_>>()
+            == first
+    });
+    assert_eq!(
+        (sunk_summary(&run), same_gpu_facts, run.calls_while_settling),
+        (
+            vec![
+                gpus("2", "1", 0),
+                gpus("2", "2", 102_000),
+                gpus("2", "3", 130_050)
+            ],
+            true,
+            0
+        )
+    );
+}
+
+/// Item 261: the first snapshot after the start, taken during a settle time with no GPU part read before, is held
+/// back and the snapshot that reads the GPU part just after the settle time is sunk instead.
+#[test]
+fn the_first_snapshot_during_a_settle_time_is_held_back_until_the_gpu_part_is_read() {
+    let run = simulate_gpu_part(GpuScript {
+        settles: vec![(Duration::ZERO, Duration::from_secs(10))],
+        reads: vec![Some(1)],
+        triggers: Vec::new(),
+        end: Duration::from_secs(1_000),
+    });
+    assert_eq!(
+        (sunk_summary(&run), run.taken, run.calls_while_settling),
+        (vec![gpus("1", "2", 10_050)], vec![ms(0), ms(10_050)], 0)
+    );
+}
+
+/// Item 261: a first snapshot whose GPU part cannot be read within the bound is sunk with the error at the bound,
+/// as a failed enumeration was before the settle gate; the hourly snapshot then reads it.
+#[test]
+fn a_first_snapshot_whose_gpu_part_stays_unread_is_sunk_with_the_error_after_the_bound() {
+    let hour = Duration::from_secs(3_600);
+    let run = simulate_gpu_part(GpuScript {
+        settles: vec![(Duration::ZERO, hour)],
+        reads: vec![Some(1)],
+        triggers: Vec::new(),
+        end: hour + Duration::from_secs(100),
+    });
+    assert_eq!(
+        (sunk_summary(&run), run.taken),
+        (
+            vec![
+                (
+                    300_000,
+                    None,
+                    Some(GPU_NOT_READ.to_owned()),
+                    Some("1".to_owned()),
+                    true
+                ),
+                gpus("1", "2", 3_600_000)
+            ],
+            vec![ms(0), hour]
+        )
+    );
+}
+
+/// The settle times of a gate that a GPU whose temperature read is slow (150 ms) every time keeps in a cycle: the
+/// temperature provider reads at each whole second plus 850 ms, and its first read after a settle time starts the
+/// next one (10, 20, 40 s, then 60 s each); the first runs from 0.
+fn settle_cycle(end: Duration) -> Vec<(Duration, Duration)> {
+    use crate::providers::gpu_settle::CAP;
+    let mut settles = Vec::new();
+    let mut start = Duration::ZERO;
+    let mut wait = BASE;
+    while start < end {
+        let over = start + wait;
+        settles.push((start, over));
+        let tick = (over.as_millis() as u64)
+            .saturating_sub(850)
+            .div_ceil(1_000)
+            * 1_000
+            + 850;
+        start = ms(tick + 150);
+        wait = (wait * 2).min(CAP);
+    }
+    settles
+}
+
+/// Item 261: with the gate settling in a cycle, the GPU part is read in the gap after a settle time (the retry
+/// waits for its end, not for its end plus 2 s), no snapshot without the GPU facts reaches the sink, and the
+/// retries stay few.
+#[test]
+fn a_gpu_whose_read_is_slow_every_time_still_gets_its_gpu_part_read() {
+    let end = Duration::from_secs(9_000);
+    let run = simulate_gpu_part(GpuScript {
+        settles: settle_cycle(end),
+        reads: vec![Some(1)],
+        triggers: Vec::new(),
+        end,
+    });
+    let without_gpus = run
+        .sunk
+        .iter()
+        .filter(|(_, s)| s.get("gpu.count") != Some("1"))
+        .count();
+    assert_eq!(
+        (
+            without_gpus,
+            run.sunk.first().map(|(at, _)| *at),
+            run.taken.len(),
+            run.calls_while_settling
+        ),
+        (0, Some(ms(10_050)), 5, 0),
+        "{:?}",
+        run.taken
+    );
+}
+
+/// Item 261, BC-91: the retries after a snapshot whose GPU part was not read are bounded: three failed
+/// enumerations, or the bound of the waits for a settle time that does not end; the hourly period resumes after,
+/// and an hourly snapshot that fails again has its own three retries.
+#[test]
+fn the_retries_stop_after_the_bound_and_the_hourly_period_resumes() {
+    let s = Duration::from_secs;
+    let failing = simulate_gpu_part(GpuScript {
+        settles: Vec::new(),
+        reads: vec![Some(1), None],
+        triggers: Vec::new(),
+        end: s(7_300),
+    });
+    let settling = simulate_gpu_part(GpuScript {
+        settles: vec![(s(3_000), s(4_600))],
+        reads: vec![Some(1)],
+        triggers: Vec::new(),
+        end: s(7_300),
+    });
+    let all_with_gpus = |run: &GpuRun| {
+        run.sunk
+            .iter()
+            .all(|(_, s)| s.get("gpu.count") == Some("1"))
+    };
+    assert_eq!(
+        (
+            all_with_gpus(&failing),
+            failing.taken,
+            all_with_gpus(&settling),
+            settling.taken
+        ),
+        (
+            true,
+            vec![
+                ms(0),
+                s(3_600),
+                ms(3_610_050),
+                ms(3_620_100),
+                ms(3_630_150),
+                ms(7_230_150),
+                ms(7_240_200),
+                ms(7_250_250),
+                ms(7_260_300)
+            ],
+            true,
+            vec![ms(0), s(3_600), s(7_200)]
+        )
+    );
+}
+
+/// Item 261: an enumeration that succeeds with one GPU fewer is stored as a change, at once or after a settle
+/// time.
+#[test]
+fn an_enumeration_with_one_gpu_fewer_is_stored_as_a_change() {
+    let counts = |settles: Vec<(Duration, Duration)>| {
+        let run = simulate_gpu_part(GpuScript {
+            settles,
+            reads: vec![Some(2), Some(1)],
+            triggers: vec![Duration::from_secs(100)],
+            end: Duration::from_secs(1_000),
+        });
+        run.sunk
+            .iter()
+            .map(|(_, s)| s.get("gpu.count").map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let n = |v: &str| Some(v.to_owned());
+    assert_eq!(
+        (
+            counts(Vec::new()),
+            counts(vec![(Duration::from_secs(100), Duration::from_secs(130))])
+        ),
+        (vec![n("2"), n("1")], vec![n("2"), n("2"), n("1")])
+    );
+}
+
+/// Item 261, AGENTS.md §15: retries that panic count as retries, so they stop at the bound, and the snapshot held
+/// back is then sunk with the error.
+#[test]
+fn retries_that_panic_stop_at_the_bound_and_the_held_snapshot_is_sunk() {
+    let run = simulate_gpu_part_panicking(
+        GpuScript {
+            settles: vec![(Duration::ZERO, ms(1))],
+            reads: vec![Some(1)],
+            triggers: Vec::new(),
+            end: Duration::from_secs(1_000),
+        },
+        1,
+    );
+    assert_eq!(
+        (sunk_summary(&run), run.taken),
+        (
+            vec![(
+                151,
+                None,
+                Some(GPU_NOT_READ.to_owned()),
+                Some("1".to_owned()),
+                true
+            )],
+            vec![ms(0), ms(51), ms(101), ms(151)]
+        )
+    );
+}
+
+/// Item 261: a stop while the first snapshot is held back sinks nothing: the store keeps the inventory it holds
+/// rather than one without the GPU facts.
+#[test]
+fn a_stop_while_the_first_snapshot_is_held_back_sinks_nothing() {
+    let run = simulate_gpu_part(GpuScript {
+        settles: vec![(Duration::ZERO, Duration::from_secs(60))],
+        reads: vec![Some(1)],
+        triggers: Vec::new(),
+        end: Duration::from_secs(30),
+    });
+    assert_eq!((run.sunk.len(), run.taken), (0, vec![ms(0)]));
 }
