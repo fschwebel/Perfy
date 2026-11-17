@@ -1598,6 +1598,8 @@ fn log_repair(progress: &perfy_store::rmsdk_repair::Progress, log: &Logger) {
             ("corrupt_days", c.corrupt_days.to_string()),
             ("first", time(c.first)),
             ("last", time(c.last)),
+            ("judged", c.judged.to_string()),
+            ("days_over_half", c.days_over_half.to_string()),
         ]
     };
     let (message, fields): (&str, Vec<(&str, String)>) = match progress {
@@ -1610,6 +1612,15 @@ fn log_repair(progress: &perfy_store::rmsdk_repair::Progress, log: &Logger) {
             fields.push(("cover", format::utc(*cover)));
             (
                 "rmsdk repair, dry run: stored records to refuse and samples to flag IMPLAUSIBLE",
+                fields,
+            )
+        }
+        Progress::Held { cover, plan } => {
+            let mut fields = counts(plan);
+            fields.push(("cover", format::utc(*cover)));
+            (
+                "rmsdk repair held: the dry run refuses more of the stored records than its guard allows (a quarter \
+                 of those judged, or half of them on more than three days); nothing was changed",
                 fields,
             )
         }
@@ -1634,7 +1645,7 @@ fn log_repair(progress: &perfy_store::rmsdk_repair::Progress, log: &Logger) {
             vec![("error", error.clone())],
         ),
     };
-    let level = if matches!(progress, Progress::Failed { .. }) {
+    let level = if matches!(progress, Progress::Failed { .. } | Progress::Held { .. }) {
         Level::Warn
     } else {
         Level::Info
@@ -2807,6 +2818,15 @@ pub(crate) mod tests {
             Progress::Failed {
                 error: "SQLite: disk I/O error".to_owned(),
             },
+            // Review L1: a plan the guard holds is logged at Warn with its counts.
+            Progress::Held {
+                cover,
+                plan: Counts {
+                    judged: 2_000,
+                    days_over_half: 1,
+                    ..plan
+                },
+            },
         ] {
             st.repair = Some(progress);
             watch.check(&st, &log);
@@ -2821,7 +2841,7 @@ pub(crate) mod tests {
                     .unwrap_or_default()
             })
             .collect();
-        assert_eq!(lines.len(), 4, "{lines:#?}");
+        assert_eq!(lines.len(), 5, "{lines:#?}");
         assert!(
             lines[0].starts_with("INFO  store: rmsdk repair: waiting")
                 && lines[0].ends_with("cover=2026-11-06T21:20:00Z"),
@@ -2850,6 +2870,13 @@ pub(crate) mod tests {
                 && lines[3].contains("error=\"SQLite: disk I/O error\""),
             "{}",
             lines[3]
+        );
+        assert!(
+            lines[4].starts_with("WARN  store: rmsdk repair held")
+                && lines[4].contains(" refused=1240 ")
+                && lines[4].contains(" judged=2000 days_over_half=1 "),
+            "{}",
+            lines[4]
         );
     }
 

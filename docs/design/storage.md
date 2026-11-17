@@ -593,7 +593,12 @@ Resolution = max(sensor LSB, analysis step):
     records and pins the version). Only sealed chunks are rewritten,
     so the repair waits until every tick of the target groups before the cover is sealed (at most one 4 h block).
   - Steps: the dry run counts the records the judgement refuses (by reason), the values it drops, the samples to
-    flag, the chunks, the days, the first and the last refused record; the host logs it (`WriterStatus::repair`), and
+    flag, the chunks, the days, the first and the last refused record, the records judged and the group-days with more
+    than half of their records refused; the host logs it (`WriterStatus::repair`). A guard (review L1,
+    `rmsdk_repair::held`) holds a plan that refuses more than a quarter of the judged records, or more than half of them
+    on more than three group-days: nothing changes, a held mark (`repair/rmsdk/v2/held`, its cover, with the plan's
+    counts under `.../held/`) replaces the done mark, so the repair of this version does not run again, and the host
+    logs the plan at Warn; a later build, or a decision, acts on it. Otherwise
     the apply starts at the next maintenance pass (60 s later): one transaction per group and UTC day with something
     to flag (its chunks and the rollups of its changed series; failpoint `repair.before_commit`), then one
     transaction with the done mark `repair/rmsdk/v2` (its cover) and the counts (`.../refused`, `.../flagged`,

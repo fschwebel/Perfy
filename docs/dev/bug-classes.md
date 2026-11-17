@@ -12542,3 +12542,29 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-17 (item 301 integration): the repair (fixed). Checked, not affected: the vacuum's continuation runs only
     in a pass without the daily job (`maintain_at`), and its pages are bounded per pass (`vacuum_budget_pages`);
     the relabel commits from its own command, not in a pass.
+
+### BC-2991 An automatic rewrite of stored data applied however much of the store it changes
+
+- **Class**: a one-time task rewrites stored data by a rule (flags, deletes or recomputes samples) and applies its
+  plan whatever share of the store the plan changes; a rule that is wrong for one machine (a bound below one of its
+  settings or readings) then changes all of its data at once, and the change cannot be undone once retention
+  deletes what it kept.
+- **Seen in**: item 301 security review L1 (2026-11-17): the repair of the stored Ryzen Master records applied its
+  dry run at the next maintenance pass whatever it refused; one reading outside its range refuses its whole record,
+  and the SoC voltage's floor of 0.5 V rests on one desktop (DEC-181), so a machine whose SoC runs at 0.45 V would
+  have had every record of its raw tier flagged, and its rollups written again without them.
+- **Search**: the tasks that rewrite stored rows without a user's command:
+  `rg -n "UPDATE raw_chunk|DELETE FROM raw_|roll_up_series_again|fn apply" crates/perfy-store/src`; for each, what
+  bounds the share of the store its rule may change?
+- **Prevention**: a guard on the plan before the apply: `rmsdk_repair::held` holds a plan that refuses more than a
+  quarter of the judged records, or more than half of them on more than three group-days; a held mark with the
+  plan's counts replaces the done mark, nothing changes, and the plan is logged at Warn for a later build or a
+  decision.
+- **Regression test**: `perfy-store` `rmsdk_repair::tests::a_store_whose_every_record_holds_a_soc_voltage_of_0_45_v_is_held`
+  (applied before the guard), `a_store_shaped_like_the_development_pcs_is_applied`,
+  `the_guard_holds_past_a_quarter_of_the_records_or_past_half_on_more_than_three_days`; `perfy-collector`
+  `host::tests::the_rmsdk_repair_is_logged_once_per_state` (the held plan at Warn).
+- **Instances**:
+  - 2026-11-17 (item 301 integration): the repair's apply (fixed). Checked, not affected: the relabel (one block at a
+    time, from the classifier's own versioned output, kept blocks recorded), the blob rewrite (values unchanged),
+    retention and compaction (bounded by the user's policy and the marks, not by a judgement of the values).

@@ -223,7 +223,7 @@ fn passes(w: &mut Writer, max: usize) -> Vec<Progress> {
         seen.extend(w.repair_progress());
         if matches!(
             seen.last(),
-            Some(Progress::Done { .. } | Progress::Failed { .. })
+            Some(Progress::Done { .. } | Progress::Failed { .. } | Progress::Held { .. })
         ) {
             break;
         }
@@ -832,6 +832,135 @@ fn a_day_compacted_before_the_repair_is_judged_up_to_the_cover() {
     unflagged(&w, &rmsdk, cover, BASE + DAY);
 }
 
+/// Item 301 review L1: the guard holds a plan whose refused records are more than a quarter of the judged ones, or
+/// more than half of them on more than three group-days; a quarter, and three such days, are applied.
+#[test]
+fn the_guard_holds_past_a_quarter_of_the_records_or_past_half_on_more_than_three_days() {
+    let plan = |judged: u64, refused: u64, days_over_half: u64| Counts {
+        judged,
+        out_of_range: refused,
+        days_over_half,
+        ..Counts::default()
+    };
+    assert!(
+        !held(&plan(400, 100, HELD_DAYS)),
+        "a quarter, three days over half"
+    );
+    assert!(held(&plan(400, 101, 0)), "past a quarter");
+    assert!(held(&plan(1_000_000, 10, HELD_DAYS + 1)), "four days");
+    assert!(!held(&plan(0, 0, 0)), "nothing judged");
+    assert!(held(&plan(0, 1, 0)), "refused records and none judged");
+}
+
+/// A store of one UTC day per item of `days`, the first two hours of each day (720 records, one every [`STEP`]): the
+/// first `days[d]` records of day `d` from `refused`, the others readings; every block sealed, the days rolled up.
+fn shaped(dir: &Path, days: &[i64], refused: fn(i64) -> Rec) -> Store {
+    let policy = StagePolicy {
+        interval_us: HOUR,
+        ..StagePolicy::default()
+    };
+    let (mut w, series) = fixture(dir, policy);
+    let (rmsdk, pawnio) = register(&mut w);
+    let others = series.get(&GROUP).cloned().unwrap_or_default();
+    let mut store = Store {
+        w,
+        rmsdk,
+        pawnio,
+        others,
+    };
+    for (d, count) in days.iter().enumerate() {
+        let start = BASE + d as i64 * DAY;
+        let count = *count;
+        write(&mut store, start, start + 2 * HOUR, |t| {
+            if (t - start) / STEP < count {
+                refused(t)
+            } else {
+                good(t)
+            }
+        });
+    }
+    let end = BASE + days.len() as i64 * DAY;
+    store.w.seal_due(ts(end)).expect("seal");
+    store
+        .w
+        .run_daily(ts(end + HOUR), &JobPolicy::default())
+        .expect("daily");
+    store
+}
+
+/// A record of readings with a SoC voltage of 0.45 V, under the store's floor of 0.5 V (DEC-181): a machine whose SoC
+/// runs that low would have every record refused.
+fn soc_045(t: i64) -> Rec {
+    with(good(t), &[(9, Some(0.45))])
+}
+
+/// Item 301 review L1: a store whose every record holds a SoC voltage of 0.45 V is held, not applied: the dry run
+/// refuses every record, so the repair writes the held mark with its counts and no done mark, changes no chunk and no
+/// rollup, says so in its progress (logged at Warn), and does not run again at the next start.
+#[test]
+fn a_store_whose_every_record_holds_a_soc_voltage_of_0_45_v_is_held() {
+    let dir = TestDir::new("rmsdk-repair-held");
+    let mut store = shaped(dir.path(), &[720, 720], soc_045);
+    let before = (chunks(&store.w), rollups(&store.w));
+    let seen = passes(&mut store.w, 8);
+    let Some(Progress::Held { plan, .. }) = seen.last() else {
+        panic!("held: {seen:?}");
+    };
+    assert_eq!(
+        (plan.judged, plan.out_of_range, plan.days_over_half),
+        (1_440, 1_440, 2)
+    );
+    assert_eq!((chunks(&store.w), rollups(&store.w)), before);
+    let conn = store.w.connection();
+    assert!(jobs::mark(conn, &done_key()).expect("mark").is_none());
+    assert!(jobs::mark(conn, &key("held")).expect("mark").is_some());
+    assert_eq!(
+        jobs::mark(conn, &key("held/refused")).expect("mark"),
+        Some(Timestamp::from_micros(1_440))
+    );
+    assert!(!pending(conn).expect("pending"), "held: not again");
+    drop(store);
+    let mut again = Writer::resume(
+        db::open(&dir.join("perfy.db"), Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("resume");
+    again.continue_repair(Duration::MAX).expect("pass");
+    assert_eq!(again.repair_progress(), None, "no repair at the next start");
+}
+
+/// Item 301 review L1: a store shaped like the development PC's is applied. Its stored records of 2026-10-17 to
+/// 2026-11-16 (item 301's dry run on their exports): 19 days with data, 15 of them without a refused record; one day
+/// with nearly all its records refused (#152), two with somewhat less than half, one with about a fifth; in all a few
+/// percent. Here: 19 days of 720 records, the same shares on the same kinds of days.
+#[test]
+fn a_store_shaped_like_the_development_pcs_is_applied() {
+    let dir = TestDir::new("rmsdk-repair-applied");
+    let days = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 681, 0, 295, 321, 158, 0, 0, 0, 0,
+    ];
+    let mut store = shaped(dir.path(), &days, zeros);
+    let seen = passes(&mut store.w, 16);
+    let Some(Progress::Done { plan, done, .. }) = seen.last() else {
+        panic!("applied: {seen:?}");
+    };
+    assert_eq!(
+        (plan.judged, plan.refused(), plan.days_over_half),
+        (19 * 720, 681 + 295 + 321 + 158, 1)
+    );
+    assert!(!held(plan));
+    assert_eq!(
+        done.refused(),
+        plan.refused(),
+        "every refused record flagged"
+    );
+    assert!(
+        jobs::mark(store.w.connection(), &done_key())
+            .expect("mark")
+            .is_some()
+    );
+}
+
 #[test]
 fn a_store_without_rmsdk_samples_is_done_at_the_first_pass() {
     let dir = TestDir::new("rmsdk-repair-empty");
@@ -941,7 +1070,8 @@ fn absurd_and_absent_values_are_judged_without_a_panic() {
         pawnio,
         others: Vec::new(),
     };
-    let absurd = |t: i64| match (t - BASE) / STEP % 5 {
+    // One record in ten of each kind, so that the refused ones stay under the guard's quarter (review L1).
+    let absurd = |t: i64| match (t - BASE) / STEP % 10 {
         0 => with(good(t), &[(0, Some(1e300))]),
         1 => with(good(t), &[(1, Some(-5.0))]),
         2 => [
@@ -967,9 +1097,9 @@ fn absurd_and_absent_values_are_judged_without_a_panic() {
     let Some(Progress::Done { done, .. }) = seen.last() else {
         panic!("{seen:?}");
     };
-    // Every fifth record clamped (Tctl beyond the quantum range, flagged CLAMPED and IMPLAUSIBLE when stored) and
-    // every fifth with a negative PPT: refused out of range.
-    assert_eq!(done.out_of_range, 2 * 1440 / 5);
+    // Every tenth record clamped (Tctl beyond the quantum range, flagged CLAMPED and IMPLAUSIBLE when stored) and
+    // every tenth with a negative PPT: refused out of range.
+    assert_eq!(done.out_of_range, 2 * 1440 / 10);
     assert_eq!(done.unfilled + done.low_limit + done.high_limit, 0);
 }
 

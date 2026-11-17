@@ -40,7 +40,10 @@
 //!   will change ([`Progress::Planned`], logged by the host from the writer's status); the next pass starts the
 //!   apply, one transaction per target and UTC day the dry run found something to flag in (the day's chunks and the
 //!   rollups of its changed series); then one transaction writes the done mark ([`done_key`]) with the counts. Each
-//!   pass stops after [`BUDGET`] (and at least one day).
+//!   pass stops after [`BUDGET`] (and at least one day). The guard ([`held`], review L1) holds a plan that refuses
+//!   more than a quarter of the judged records, or more than half of them on more than three group-days: nothing is
+//!   changed, a held mark with the plan's counts replaces the done mark, and the host logs the plan at Warn
+//!   ([`Progress::Held`]); a later build, or a decision, acts on it.
 //! - **Idempotent and crash-safe**: a sample already flagged is not counted or written again, so a repair run twice
 //!   changes nothing the second time; a kill leaves every day either repaired with its rollups or as it was, and,
 //!   the done mark being absent, the next start repairs again what is left.
@@ -177,9 +180,24 @@ pub fn targets(conn: &Connection) -> Result<Vec<Target>, RepairError> {
     Ok(out)
 }
 
-/// Whether the repair of this judgement's version is still to do (no done mark).
+/// Whether the repair of this judgement's version is still to do: neither its done mark nor its held mark (the guard
+/// kept its dry run from being applied, [`held`]).
 pub fn pending(conn: &Connection) -> rusqlite::Result<bool> {
-    Ok(jobs::mark(conn, &done_key())?.is_none())
+    Ok(jobs::mark(conn, &done_key())?.is_none() && jobs::mark(conn, &key("held"))?.is_none())
+}
+
+/// More group-days than this whose refused records are more than half of their judged records hold the plan
+/// ([`held`]).
+pub const HELD_DAYS: u64 = 3;
+
+/// The guard of the apply (item 301 review L1): the dry run's plan is held, not applied, when the records it refuses
+/// are more than a quarter of the records judged, or more than half of the records judged on more than [`HELD_DAYS`]
+/// group-days. A judgement that refuses that much of a store is more likely wrong for its machine (a bound below one
+/// of its settings or readings, which would refuse every record of it) than the SDK failing that often, and the apply
+/// cannot be undone once raw retention deletes the flagged samples; the development PC's stored records lie within
+/// both bounds (item 301's dry run on its exports).
+pub fn held(plan: &Counts) -> bool {
+    plan.refused().saturating_mul(4) > plan.judged || plan.days_over_half > HELD_DAYS
 }
 
 /// What the repair found (the dry run) or changed.
@@ -191,8 +209,13 @@ pub struct Counts {
     pub low_limit: u64,
     pub high_limit: u64,
     pub out_of_range: u64,
-    /// Values the records it keeps drop: a reading or clock setting of exactly 0, a single limit of 0.
+    /// Values the records it keeps drop: a reading or clock setting of exactly 0, a single limit below 1 other than
+    /// the PPT limit.
     pub dropped: u64,
+    /// Records judged: the ticks before the cover that hold a sample of a target series.
+    pub judged: u64,
+    /// Group-days whose refused records are more than half of their judged records (the dry run, [`held`]).
+    pub days_over_half: u64,
     /// Samples of those records and values not flagged IMPLAUSIBLE yet: to flag (dry run) or flagged.
     pub samples: u64,
     /// Chunks holding such samples.
@@ -240,6 +263,8 @@ impl Counts {
         self.high_limit = self.high_limit.saturating_add(other.high_limit);
         self.out_of_range = self.out_of_range.saturating_add(other.out_of_range);
         self.dropped = self.dropped.saturating_add(other.dropped);
+        self.judged = self.judged.saturating_add(other.judged);
+        self.days_over_half = self.days_over_half.saturating_add(other.days_over_half);
         self.samples = self.samples.saturating_add(other.samples);
         self.chunks = self.chunks.saturating_add(other.chunks);
         self.days = self.days.saturating_add(other.days);
@@ -262,6 +287,9 @@ pub enum Progress {
     Waiting { cover: Timestamp },
     /// The dry run is done: what the repair will change, from the next maintenance pass.
     Planned { cover: Timestamp, plan: Counts },
+    /// The dry run is done and the guard holds it ([`held`]): nothing changed, and the held mark with its counts
+    /// (`<done key>/held`) keeps this version's repair from running again; a later build or a decision acts on it.
+    Held { cover: Timestamp, plan: Counts },
     /// Done, the done mark committed (`cover` `None`: the store held no `rmsdk` sample); `peak_bytes`: the most
     /// memory one block took.
     Done {
@@ -442,6 +470,11 @@ impl Repair {
                             done: Counts::default(),
                             peak_bytes: self.peak_bytes,
                         });
+                    } else if held(&plan) {
+                        // Review L1: too much of the store refused; the host logs the plan at Warn.
+                        hold(conn, cover, &plan)?;
+                        self.stage = Stage::Finished;
+                        self.progress = Some(Progress::Held { cover, plan });
                     } else {
                         self.stage = Stage::Planned { plan };
                         self.progress = Some(Progress::Planned { cover, plan });
@@ -513,6 +546,24 @@ fn finish(conn: &Connection, cover: Option<Timestamp>, done: &Counts) -> Result<
         }
     }
     jobs::set_mark(&tx, &done_key(), cover.unwrap_or(Timestamp::from_micros(0)))?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Writes the held mark (`<done key>/held`, its cover) with the counts of the plan the guard held (`.../held/judged`,
+/// `.../held/refused`, `.../held/days_over_half`, `.../held/samples`), in one transaction, instead of the done mark.
+fn hold(conn: &Connection, cover: Timestamp, plan: &Counts) -> Result<(), RepairError> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let count = |n: u64| Timestamp::from_micros(i64::try_from(n).unwrap_or(i64::MAX));
+    for (part, n) in [
+        ("held/judged", plan.judged),
+        ("held/refused", plan.refused()),
+        ("held/days_over_half", plan.days_over_half),
+        ("held/samples", plan.samples),
+    ] {
+        jobs::set_mark(&tx, &key(part), count(n))?;
+    }
+    jobs::set_mark(&tx, &key("held"), cover)?;
     tx.commit()?;
     Ok(())
 }
@@ -718,6 +769,11 @@ fn judge_block(
                 *slot = Some(*v);
             }
         }
+        if record.iter().all(Option::is_none) {
+            // No sample of a target series at this tick: no record.
+            continue;
+        }
+        counts.judged = counts.judged.saturating_add(1);
         let verdict = rmsdk::judge(&record);
         let flag_if = |field: Field| match &verdict {
             Verdict::Refuse(_) => true,
@@ -798,6 +854,9 @@ fn scan_day(
     }
     // A day counts once, however many blocks hold it.
     day_counts.days = day_counts.days.min(1);
+    // Review L1: the share of the day's judged records that the judgement refuses, for the guard ([`held`]).
+    day_counts.days_over_half =
+        u64::from(day_counts.refused().saturating_mul(2) > day_counts.judged);
     counts.add(&day_counts);
     Ok((counts, peak))
 }
