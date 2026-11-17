@@ -828,6 +828,32 @@ fn the_lanes_are_added_from_the_picker_in_both_themes() {
     }
 }
 
+/// Item 298: the lanes item gets its runs in any view, not only on the Overview and "What limited my machine?" (the
+/// item's request is made while the page has it, `limiters::request`, and its answer read through the page's
+/// accessors): added to "Is it running hot?", it draws its lanes and its legend. In both themes.
+#[test]
+fn the_lanes_get_their_runs_in_any_view_in_both_themes() {
+    use egui::accesskit::Role;
+    for look in [DARK, LIGHT] {
+        let mut h = page(reply(), look);
+        h.get_by_role_and_label(Role::RadioButton, "Is it running hot?")
+            .click();
+        h.run();
+        tall(&mut h);
+        assert!(h.query_by_label("Remove lanes").is_none(), "no lanes item");
+        h.get_by_label("Add series").click();
+        h.run();
+        h.get_by_role_and_label(Role::CheckBox, LANES_PICKER_NAME)
+            .click();
+        h.run();
+        h.get_by_label("Add 1 series").click();
+        h.run();
+        h.run();
+        assert!(h.query_by_label(LANES_NODE).is_some(), "the lanes drawn");
+        assert_eq!(shares(&h).len(), 6, "{:?}", shares(&h));
+    }
+}
+
 /// The text of the preferences file at `path`.
 fn stored(path: &std::path::Path) -> String {
     std::fs::read_to_string(path).expect("preferences written")

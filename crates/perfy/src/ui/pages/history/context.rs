@@ -3,11 +3,12 @@
 //! list ([`compose::ChartKind::Lanes`](super::ChartKind)), first in the Overview, added from the series picker, moved,
 //! collapsed and removed as the charts are, stored with them, one per page and no chart number.
 //!
-//! - Data: the Timeline runs of the page range, only through [`HistoryState::timeline_runs`] (the request is sent while
-//!   the page has the item, `limiters::request`). The lanes are built once per answer, theme and device names (the
-//!   model's, `Model::device_names`), and kept ([`LanesView`]): the answer is fingerprinted at each frame, never
-//!   cloned. They are drawn in columns of one point,
-//!   at most one rectangle per column and lane ([`by_column`]), worked out once per answer and column width.
+//! - Data: the Timeline runs of the page range, only through [`HistoryState::timeline_runs`] and
+//!   [`HistoryState::timeline_error`], with the range asked for the page range ([`PageView::asked`]; the request is
+//!   sent while the page has the item, `limiters::request`). The lanes are built once per answer, theme and device
+//!   names (the model's, `Model::device_names`), and kept ([`LanesView`]): the answer is fingerprinted at each frame,
+//!   never cloned. They are drawn in columns of one point, at most one rectangle per column and lane ([`by_column`]),
+//!   worked out once per answer and column width.
 //! - Layout: the names stand in the left gutter of the page's time column and the plot over the charts' time axis
 //!   (`TimeColumn::plot_x`, SD7: the gutter is the widest of the value marks, the lane names and the heat strip's row
 //!   labels, at most 200 points; a longer name is elided, whole on hover). The legend stands beside the lanes in the
@@ -545,10 +546,13 @@ fn shares(
     (rows, total)
 }
 
-/// What the page gives the item: the range it shows, its cursor, its time column, whether it follows live data, and
-/// the clock.
+/// What the page gives the item: the range it shows, the range of the runs asked for it, its cursor, its time column,
+/// whether it follows live data, and the clock.
 pub(super) struct PageView {
     pub range: (Timestamp, Timestamp),
+    /// The range of the Timeline request for `range` (`limiters::request`): while the answer covers another range,
+    /// the part of `range` it does not cover is drawn as pending (SD9).
+    pub asked: (Timestamp, Timestamp),
     pub cursor: Option<Timestamp>,
     pub column: TimeColumn,
     pub follow: bool,
@@ -845,9 +849,7 @@ pub(super) fn body(ui: &mut egui::Ui, app: &mut App, collapsed: bool, page: &Pag
         widgets::named_value(ui, &node("cursor row"), &text, false);
         return out;
     }
-    // The range the window's Timeline cache asks for the range shown (item 297, `timeline::runs_key`).
-    let asked = timeline::runs_key(page.range, None, None).range();
-    let uncovered = Uncovered::of(page.range, covered, page.follow || asked != covered);
+    let uncovered = Uncovered::of(page.range, covered, page.follow || page.asked != covered);
     let value = match page.cursor {
         Some(t) => second_text(reply, t, &p, &devices, stopped),
         None => "No cursor: point at the lanes or a chart".to_owned(),

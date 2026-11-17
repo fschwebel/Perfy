@@ -641,14 +641,15 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     next session offers the item again (BC-2971); any other list stays as it is, and so does a list from which the
     item was removed.
   - Data: the Timeline runs of the page range (per second up to 6 h, per minute beyond, at most 31 days), asked
-    while the page has the item, whatever the view, and read through one accessor, `HistoryState::timeline_runs`
-    (the range the answer covers and the answer). The lanes are built once per answer, theme and inventory and kept
-    (the answer is fingerprinted at each frame, not cloned); a run's segment keeps its whole point columns, and a
-    column where shorter runs meet takes the fill that covers most of it, or none when the time without a run covers
-    more, so a lane draws at most one rectangle per point (`context::by_column`: columns from the epoch, kept while the
-    answer and the column width stay; 4 096 runs of 5 s at 6 h were 4 096 rectangles per lane, each widened to a
-    point, 2.8 ms of a 7-ms frame). Without an answer the item's place reads "Loading", "Waiting for the Perfy
-    service" or "Not available: <cause>" (node "Measurements Bottlenecks lanes: state").
+    while the page has the item, whatever the view (`limiters::request`, which gives the item the range asked,
+    `context::PageView::asked`), and read through two accessors, `HistoryState::timeline_runs` (the range the answer
+    covers and the answer) and `HistoryState::timeline_error`. The lanes are built once per answer, theme and
+    inventory and kept (the answer is fingerprinted at each frame, not cloned); a run's segment keeps its whole point
+    columns, and a column where shorter runs meet takes the fill that covers most of it, or none when the time without
+    a run covers more, so a lane draws at most one rectangle per point (`context::by_column`: columns from the epoch,
+    kept while the answer and the column width stay; 4 096 runs of 5 s at 6 h were 4 096 rectangles per lane, each
+    widened to a point, 2.8 ms of a 7-ms frame). Without an answer the item's place reads "Loading", "Waiting for the
+    Perfy service" or "Not available: <cause>" (node "Measurements Bottlenecks lanes: state").
   - Time column (SD7): the lanes' plot starts and ends where every chart's plot does (`TimeColumn::plot_x`), and the
     lane names stand whole in the left gutter (below). The plot is one node, "Measurements Bottlenecks lanes", valued
     by the second under the cursor ("13:41:07: Gaming · Limited by: CPU (all cores), high confidence (80 %)").
@@ -692,9 +693,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     QuerySeries per chart of series (7 on the fixture's Overview), one QuerySeriesMeans for the page's gaps and one
     Timeline: 9 requests.
   Tests: `ui_history_lanes` (both themes; 640, 1 280 and 2 400 points; the legend's shape as its shares change,
-  BC-600; the faults, hostile answers, storage and migration, the picker, the query count), `history::context::tests`,
-  `history::column::tests`
-  `the_names_widen_the_gutter_within_its_bound`, `guard::tests::a_part_of_a_page_fails_alone`.
+  BC-600; the faults, hostile answers, storage and migration, the picker, the runs in any view, the query count),
+  `history::context::tests`, `history::column::tests` `the_names_widen_the_gutter_within_its_bound`,
+  `guard::tests::a_part_of_a_page_fails_alone`.
 - Estimated wall power (whole PC) (DEC-144, DEC-214 SD2, `pages/history/power.rs`, [sensors.md](sensors.md) §17): a
   chart kind of the chart list (`compose::ChartKind::Power`), not a catalogue series. It is added from the series
   picker's "Power and battery" section, whose first entry it is ("Estimated wall power (W)" under "Whole PC", node

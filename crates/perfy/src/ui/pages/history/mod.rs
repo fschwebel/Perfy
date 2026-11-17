@@ -451,7 +451,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 .flat_map(|c| c.series.iter().copied())
                 .collect();
             crate::ui::off::history_lines(ui, &app.model, &charted);
-            limiters::request(app);
+            // Item 298: the runs of the lanes item, and the range asked for them.
+            let asked = limiters::request(app);
             ui.add_space(4.0);
             // Item 293: one time column for every chart, from the value marks of all of them, in view or not; the charts'
             // CPU charts are built once for the column and the charts.
@@ -477,6 +478,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                     }
                     let page = context::PageView {
                         range: (from, to),
+                        asked,
                         cursor: pointer.cursor,
                         column,
                         follow: app.history.follow,
