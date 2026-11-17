@@ -27,15 +27,16 @@ use crate::args::Target;
 use crate::contain::{HANG_LIMIT, Runner, Spec};
 use crate::stop::Stop;
 use perfy_ipc::client::{ServerCheck, authenticate};
-use perfy_ipc::conn::{FrameConn, Incoming};
+use perfy_ipc::conn::{Awaited, FrameConn, Incoming};
 use perfy_model::log::Logger;
-use perfy_win::pipe::Pipe;
+use perfy_win::pipe::{Pipe, StopEvent, WakeEvent};
 use perfy_wire::agent::{
     AgentMessage, CollectorMessage, Configure, HEARTBEAT_INTERVAL_S, MAX_AGENT_PAYLOAD,
     MAX_COLLECTOR_PAYLOAD, PROTO_VERSION, ShutdownReason,
 };
 use perfy_wire::ui::{ClientKind, Hello};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 /// Waits between connection attempts: `first`, doubling to `max`.
@@ -73,9 +74,8 @@ pub fn denied_backoff(target: &Target) -> Backoff {
 }
 /// How long a write may take before the connection is given up.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long one read waits before the sources' messages are drained again. The read stays bounded (item 255): the
-/// sources hand their messages over through channels, which cannot end a pipe read; that needs a framed read that
-/// also ends on a wake-up event (`perfy_ipc::conn::FrameConn` has none yet).
+/// The longest wait of a connected session without a wake-up event (its creation failed): the polled read of before
+/// item 255.
 const POLL: Duration = Duration::from_millis(100);
 
 /// Something the agent reports (foreground app, input idle, GPU values, ...). Each source is built and used on a
@@ -133,6 +133,9 @@ pub fn check_for(target: &Target) -> ServerCheck {
 pub struct Link {
     conn: FrameConn,
     last_sent: Instant,
+    /// Turns of the connected session's loop so far (item 255, a test seam): a collector message, a source's
+    /// messages, the stop, the heartbeat or a look for a hung source, never a timer.
+    turns: Arc<AtomicU64>,
 }
 
 /// Why a message was not sent.
@@ -168,6 +171,7 @@ pub fn connect(target: &Target, check: &ServerCheck) -> Result<Link, ConnectErro
     let mut link = Link {
         conn: FrameConn::new(pipe, MAX_COLLECTOR_PAYLOAD),
         last_sent: Instant::now(),
+        turns: Arc::default(),
     };
     link.send(&hello())
         .map_err(|e| ConnectError::Retry(format!("the Hello was not sent: {e:?}")))?;
@@ -209,6 +213,38 @@ impl Link {
             Incoming::Closed => Err("the collector closed the connection".to_owned()),
         }
     }
+
+    /// The next collector message before `deadline` (`None`: no deadline), unless the stop or `wake` ends the wait
+    /// first (item 255); `Ok(None)` when no message arrived. A message received in part is kept for the next call.
+    fn receive_or_wake(
+        &mut self,
+        deadline: Option<Instant>,
+        stop: &StopEvent,
+        wake: Option<&WakeEvent>,
+    ) -> Result<Option<CollectorMessage>, String> {
+        match self
+            .conn
+            .read_frame_or_wake(deadline, stop, wake)
+            .map_err(|e| e.to_string())?
+        {
+            Awaited::Frame(p) => CollectorMessage::from_payload(&p)
+                .map(Some)
+                .map_err(|e| format!("malformed collector message: {e}")),
+            Awaited::TimedOut | Awaited::Stopped | Awaited::Woken => Ok(None),
+            Awaited::Closed => Err("the collector closed the connection".to_owned()),
+        }
+    }
+}
+
+/// When the connected session must turn if nothing wakes it before (item 255): the heartbeat, the next look for a hung
+/// source, and without a wake-up event [`POLL`] from `now`.
+fn next_turn(now: Instant, last_sent: Instant, sources: &[Runner], woken: bool) -> Option<Instant> {
+    let heartbeat = last_sent.checked_add(Duration::from_secs(HEARTBEAT_INTERVAL_S));
+    let hangs = sources
+        .iter()
+        .filter_map(|s| s.hang_check_at(now, HANG_LIMIT));
+    let poll = (!woken).then(|| now.checked_add(POLL)).flatten();
+    heartbeat.into_iter().chain(hangs).chain(poll).min()
 }
 
 /// Sends `m`; a message that cannot be encoded is logged (once per text) and dropped.
@@ -233,12 +269,18 @@ fn send_or_drop(
 
 /// Serves one connection (`generation`) until it ends: `Ok(ending)` ends the agent, `Err(why)` asks for a
 /// reconnection.
+///
+/// Item 255 (BC-2975): between two turns the thread waits for a collector message, the stop or `wake`, which the
+/// source runners raise after they hand over messages ([`start_sources`]); it drains the runners after every
+/// wake-up and before every wait. Its deadlines are the heartbeat and the next look for a hung source
+/// ([`Runner::hang_check_at`]). Without `wake` it reads with the [`POLL`] deadline of before.
 fn session(
     link: &mut Link,
     stop: &Stop,
     sources: &mut [Runner],
     generation: u64,
     log: &Logger,
+    wake: Option<&WakeEvent>,
 ) -> Result<Ending, String> {
     for s in sources.iter() {
         s.connected(generation);
@@ -246,10 +288,13 @@ fn session(
     let mut pending = Vec::new();
     let mut last_dropped = String::new();
     loop {
+        link.turns
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if stop.is_set() {
             return Ok(Ending::Stopped);
         }
-        match link.receive(Instant::now() + POLL)? {
+        let deadline = next_turn(Instant::now(), link.last_sent, sources, wake.is_some());
+        match link.receive_or_wake(deadline, stop.event(), wake)? {
             None => {}
             Some(CollectorMessage::Configure(c)) => {
                 for s in sources.iter() {
@@ -288,13 +333,18 @@ fn session(
     }
 }
 
-/// Starts a thread for each source; a source whose thread cannot start is logged and left out.
-pub fn start_sources(specs: Sources, log: &Arc<Logger>) -> Vec<Runner> {
+/// Starts a thread for each source; a source whose thread cannot start is logged and left out. Each raises `wake`
+/// after it hands over messages (item 255).
+pub fn start_sources(
+    specs: Sources,
+    log: &Arc<Logger>,
+    wake: Option<&Arc<WakeEvent>>,
+) -> Vec<Runner> {
     specs
         .into_iter()
         .filter_map(|spec| {
             let name = spec.name;
-            Runner::start(spec, log)
+            Runner::start_waking(spec, log, wake.cloned())
                 .map_err(|e| log.error("link", &format!("source {name}: no thread: {e}")))
                 .ok()
         })
@@ -320,6 +370,9 @@ pub fn run(
     let mut retry_wait: Option<Duration> = None;
     let mut denied_wait: Option<Duration> = None;
     let mut last_problem = String::new();
+    // Item 255: raised by the source runners after they hand over messages; `None` (creation failed): the session
+    // reads with the POLL deadline of before.
+    let wake = WakeEvent::new().ok().map(Arc::new);
     loop {
         if stop.is_set() {
             return Ending::Stopped;
@@ -331,9 +384,10 @@ pub fn run(
                 denied_wait = None;
                 retry_wait = None;
                 generation = generation.wrapping_add(1);
-                let sources = started
-                    .get_or_insert_with(|| start_sources(specs.take().unwrap_or_default(), log));
-                let ended = session(&mut link, stop, sources, generation, log);
+                let sources = started.get_or_insert_with(|| {
+                    start_sources(specs.take().unwrap_or_default(), log, wake.as_ref())
+                });
+                let ended = session(&mut link, stop, sources, generation, log, wake.as_deref());
                 for s in sources.iter() {
                     s.disconnected();
                 }
@@ -467,14 +521,23 @@ mod tests {
                 first
             })
         };
-        let started = Instant::now();
+        // The heartbeat is due 5 s after the last message sent, the Hello: a time taken after it would be later
+        // (item 255: the session now wakes at that deadline, not at the next 100 ms read).
+        let hello_sent = link.last_sent;
         let log = crate::logging::logger(None);
         assert_eq!(
-            session(&mut link, &stop, &mut [], 1, &log),
+            session(
+                &mut link,
+                &stop,
+                &mut [],
+                1,
+                &log,
+                Some(&WakeEvent::new().unwrap())
+            ),
             Ok(Ending::Stopped)
         );
         assert_eq!(stopper.join().unwrap(), AgentMessage::Heartbeat);
-        assert!(started.elapsed() >= Duration::from_secs(HEARTBEAT_INTERVAL_S));
+        assert!(hello_sent.elapsed() >= Duration::from_secs(HEARTBEAT_INTERVAL_S));
     }
 
     /// The production check refuses a pipe that the current user owns (a squatter's), before any byte.
@@ -519,9 +582,17 @@ mod tests {
         }
     }
 
-    /// The runner of a source built by `make`.
-    fn runner(name: &'static str, make: fn() -> Box<dyn Source>) -> Vec<Runner> {
-        start_sources(vec![spec(name, make)], &crate::logging::logger(None))
+    /// The runner of a source built by `make`, raising `wake` after it hands over messages.
+    fn runner(
+        name: &'static str,
+        make: fn() -> Box<dyn Source>,
+        wake: &Arc<WakeEvent>,
+    ) -> Vec<Runner> {
+        start_sources(
+            vec![spec(name, make)],
+            &crate::logging::logger(None),
+            Some(wake),
+        )
     }
 
     /// Sends a message that cannot be encoded (volumes out of drive-letter order), then an input idle time,
@@ -554,7 +625,8 @@ mod tests {
         let target = Target::Console(name);
         let mut link = connect(&target, &check_for(&target)).unwrap();
         let stop = Arc::new(Stop::new().unwrap());
-        let mut sources = runner("invalid", || Box::new(Invalid(false)));
+        let wake = Arc::new(WakeEvent::new().unwrap());
+        let mut sources = runner("invalid", || Box::new(Invalid(false)), &wake);
         let stopper = {
             let stop = Arc::clone(&stop);
             std::thread::spawn(move || {
@@ -565,12 +637,101 @@ mod tests {
         };
         let log = crate::logging::logger(None);
         assert_eq!(
-            session(&mut link, &stop, &mut sources, 1, &log),
+            session(&mut link, &stop, &mut sources, 1, &log, Some(&wake)),
             Ok(Ending::Stopped)
         );
         assert_eq!(
             stopper.join().unwrap(),
             AgentMessage::InputIdle { idle_ms: 7 }
+        );
+    }
+
+    /// Sends an input idle time 300 ms and 600 ms after each connection (1, then 2), then nothing.
+    struct Later {
+        since: Option<Instant>,
+        sent: u32,
+    }
+
+    impl Later {
+        fn due(&self) -> Option<Instant> {
+            let since = self.since?;
+            (self.sent < 2).then(|| since + Duration::from_millis(300 * u64::from(self.sent + 1)))
+        }
+    }
+
+    impl Source for Later {
+        fn poll(&mut self, now: Instant, out: &mut Vec<AgentMessage>) {
+            if self.due().is_some_and(|at| now >= at) {
+                self.sent += 1;
+                out.push(AgentMessage::InputIdle { idle_ms: self.sent });
+            }
+        }
+        fn connected(&mut self) {
+            self.since = Some(Instant::now());
+            self.sent = 0;
+        }
+        fn next_due(&self, _now: Instant) -> Option<Instant> {
+            self.due()
+        }
+    }
+
+    /// Item 255 (BC-2975): a connected session waits for a collector message, a source's messages (the runner wakes
+    /// it) or the stop. The messages a source hands over reach the collector in order; afterwards the session makes
+    /// no turn over 1.5 s but its heartbeat's (before: a read with a 100 ms deadline, about 15 turns), and the stop
+    /// ends it at once (its wait has no other deadline than the heartbeat).
+    #[test]
+    fn os_a_connected_session_wakes_for_a_source_message_and_not_on_a_timer() {
+        let name = perfy_ipc::name::test_name();
+        let (_server, rx) = fake(&name);
+        let target = Target::Console(name);
+        let link = connect(&target, &check_for(&target)).unwrap();
+        let turns = Arc::clone(&link.turns);
+        let stop = Arc::new(Stop::new().unwrap());
+        let wake = Arc::new(WakeEvent::new().unwrap());
+        let session_thread = {
+            let (stop, wake) = (Arc::clone(&stop), Arc::clone(&wake));
+            std::thread::spawn(move || {
+                let mut link = link;
+                let make = || -> Box<dyn Source> {
+                    Box::new(Later {
+                        since: None,
+                        sent: 0,
+                    })
+                };
+                let mut sources = runner("later", make, &wake);
+                let log = crate::logging::logger(None);
+                session(&mut link, &stop, &mut sources, 1, &log, Some(&wake))
+            })
+        };
+        for idle_ms in 1..=2 {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(20)).unwrap(),
+                AgentMessage::InputIdle { idle_ms }
+            );
+        }
+        let start = Instant::now();
+        let mut settled = turns.load(Ordering::SeqCst);
+        loop {
+            std::thread::sleep(Duration::from_millis(300));
+            let now = turns.load(Ordering::SeqCst);
+            if now == settled {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "never settles");
+            settled = now;
+        }
+        assert!(settled <= 8, "{settled} turns for two messages");
+        std::thread::sleep(Duration::from_millis(1500));
+        let idle = turns.load(Ordering::SeqCst) - settled;
+        assert!(idle <= 1, "{idle} turns while idle");
+        stop.request();
+        let (done_tx, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(session_thread.join().unwrap());
+        });
+        assert_eq!(
+            done.recv_timeout(Duration::from_secs(20)).unwrap(),
+            Ok(Ending::Stopped)
         );
     }
 

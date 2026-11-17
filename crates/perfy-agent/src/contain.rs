@@ -25,7 +25,9 @@
 //!   threat-model.md; `perfy-agent --supervise` restarts the worker).
 //! - The connection thread asks each runner for a hang ([`Runner::hang`]): a call longer than the limit is
 //!   logged and reported as `Unavailable{Hung}` once; the thread is left in its call, and when the call returns,
-//!   the source is connected again (everything is sent again).
+//!   the source is connected again (everything is sent again). Item 255: the runner's thread raises the
+//!   connection thread's wake-up event after each batch it hands over ([`Runner::start_waking`]), and the
+//!   connection thread's next look for a hang is a deadline of its wait ([`Runner::hang_check_at`]).
 //! - A new connection learns the state of a source that is down (R28b-F02): a source waiting for its rebuild
 //!   after a panic sends its last `Unavailable{Panicked}` status again, and a source still in a hung call is
 //!   reported `Unavailable{Hung}` again, so the collector never shows such a source as merely silent.
@@ -40,6 +42,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::link::Source;
+use perfy_win::pipe::WakeEvent;
 
 /// The shortest time between two timed polls of a source (the polling period before item 255), and the period of a
 /// source that does not say when it is due ([`Source::next_due`]).
@@ -109,8 +112,19 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 }
 
 impl Runner {
-    /// Starts the thread of `spec`.
+    /// Starts the thread of `spec` without a wake-up (tests).
+    #[cfg(test)]
     pub fn start(spec: Spec, log: &Arc<Logger>) -> std::io::Result<Runner> {
+        Runner::start_waking(spec, log, None)
+    }
+
+    /// [`Runner::start`] whose thread raises `wake` after each batch of messages it hands over (item 255): the
+    /// connection thread waits for it beside the pipe, where it looked at the channel every 100 ms.
+    pub fn start_waking(
+        spec: Spec,
+        log: &Arc<Logger>,
+        wake: Option<Arc<WakeEvent>>,
+    ) -> std::io::Result<Runner> {
         let (commands, command_rx) = mpsc::channel();
         let (message_tx, messages) = mpsc::channel();
         let beat: Beat = Arc::default();
@@ -127,6 +141,7 @@ impl Runner {
                         log,
                         beat,
                         out: message_tx,
+                        wake,
                         generation: None,
                         configure: None,
                         panics: 0,
@@ -171,6 +186,21 @@ impl Runner {
             if g == generation {
                 out.extend(batch);
             }
+        }
+    }
+
+    /// When the connection thread must next call [`Runner::hang`] if nothing wakes it before (item 255): just after
+    /// the call in progress passes `limit`, or [`POLL`] after `now` while a call reported hung has not returned (its
+    /// return wakes nothing), as often as before item 255. `None`: no call in progress. A call that starts after this
+    /// look is seen at the connection thread's next turn, its heartbeat at the latest.
+    pub fn hang_check_at(&self, now: Instant, limit: Duration) -> Option<Instant> {
+        let calling = *self.beat.lock().unwrap_or_else(PoisonError::into_inner);
+        match (calling, self.hung) {
+            (_, Some(_)) => now.checked_add(POLL),
+            (Some((_, since)), None) => since
+                .checked_add(limit)
+                .and_then(|at| at.checked_add(Duration::from_millis(1))),
+            (None, None) => None,
         }
     }
 
@@ -236,6 +266,8 @@ struct SourceThread {
     log: Arc<Logger>,
     beat: Beat,
     out: Sender<(u64, Vec<AgentMessage>)>,
+    /// Raised after each batch handed over through `out` (item 255).
+    wake: Option<Arc<WakeEvent>>,
     /// The current connection, while connected.
     generation: Option<u64>,
     configure: Option<Configure>,
@@ -314,7 +346,20 @@ impl SourceThread {
         });
         // Never sooner than POLL after this poll: a source that says "now" again is not polled in a loop.
         self.due = next.map(|at| at.max(now.checked_add(POLL).unwrap_or(now)));
-        batch.is_empty() || self.out.send((generation, batch)).is_ok()
+        batch.is_empty() || self.hand_over(generation, batch)
+    }
+
+    /// Hands a batch to the connection thread, then wakes it (item 255: the batch is in the channel before the
+    /// wake-up, and the connection thread drains the channel after every wake-up). False when that thread is gone.
+    fn hand_over(&self, generation: u64, batch: Vec<AgentMessage>) -> bool {
+        if self.out.send((generation, batch)).is_err() {
+            return false;
+        }
+        if let Some(wake) = &self.wake {
+            // A failed raise leaves the batch to the connection thread's next turn (its heartbeat at the latest).
+            let _ = wake.wake();
+        }
+        true
     }
 
     fn command(&mut self, command: Command) {
@@ -325,7 +370,7 @@ impl SourceThread {
                     // R28b-F02: a source down after a panic tells the new connection so.
                     if let (Some(status), Some(failure)) = (self.spec.status, self.failure.clone())
                     {
-                        let _ = self.out.send((g, vec![status(failure)]));
+                        let _ = self.hand_over(g, vec![status(failure)]);
                     }
                 }
                 self.call("connected", |s| s.connected());

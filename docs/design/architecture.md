@@ -583,8 +583,12 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   stop wake it at once. The periods and what each source reads are unchanged (DEC-216); before, every source thread
   woke every 100 ms. The worker's window waits for a message or the stop event without a time-out (it woke every
   100 ms), and the connection thread waits between connection attempts on the stop event (it looked every 50 ms).
-  The connected session still reads the pipe with a 100 ms deadline: the sources hand their messages over through
-  channels, which cannot end a pipe read. The supervisor waits for its worker's process handle or the stop event
+  The connected session waits for a collector message, the stop event or a wake-up event that each source thread
+  raises after it hands its messages over through its channel (it read the pipe with a 100 ms deadline); its
+  deadlines are the heartbeat and, while a source is in a call, the moment that call would count as hung (every
+  100 ms while a call reported hung has not returned, as before; a call that starts after a wait began is seen at
+  the next turn, the heartbeat at the latest, so a hang is reported 30 to 35 s after it began). Without its
+  wake-up event the session reads with the 100 ms deadline of before. The supervisor waits for its worker's process handle or the stop event
   (it looked every 100 ms), a restart delay ends on the stop event (it looked every 50 ms), and its window waits
   as the worker's does.
 - One-shot commands, outside supervision (no start check, no pipe, no log file): `--probe-nvml <new file>`, the

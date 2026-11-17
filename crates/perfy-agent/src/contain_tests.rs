@@ -188,6 +188,7 @@ fn bare_thread() -> SourceThread {
         log: logger(),
         beat: Arc::default(),
         out: mpsc::channel().0,
+        wake: None,
         generation: None,
         configure: None,
         panics: 0,
