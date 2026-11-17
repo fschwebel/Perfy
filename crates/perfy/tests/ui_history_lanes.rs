@@ -1415,16 +1415,16 @@ fn six_hours(
     h
 }
 
-/// DEC-214 step 10, the lanes' frame budget: the Overview at 6 h with the lanes item and the default charts over 1 s
-/// data (the fixture stretched to 6 h 10 min, 4 096 runs of 5 s in the lanes), drawn and tessellated per frame. In
+/// DEC-214 step 10, what the lanes cost per frame: the Overview at 6 h with the lanes item and the default charts over
+/// 1 s data (the fixture stretched to 6 h 10 min, 4 096 runs of 5 s in the lanes), drawn and tessellated per frame. In
 /// the window of the review's captures (3 840 x 2 054 pixels at 150 %): with the pointer away, with it on the lanes
 /// (the cursor on every chart, the hover text) and without the lanes item; in a window tall enough for the whole page,
-/// with and without the lanes item, for what the lanes add. The harnesses are stepped in turn, and each gives its
-/// shortest and median frame time; the budget is 4 ms per frame in a release build (measured in the commit of item
-/// 298 and in ui.md §3.2). Fails only above 1 s (a hang), so that a loaded machine does not fail it, as the CPU
-/// chart's budget test does (`history::cpu`).
+/// with and without the lanes item, for what the lanes add. The harnesses are stepped in turn, and each prints its
+/// shortest and median frame time. These are no acceptance of step 10's budget (4 ms per frame proposed), which is
+/// measured on the live window on an idle PC (ui.md §3.2, "Frame time"). Fails only above 1 s (a hang), so that a
+/// loaded machine does not fail it, as the CPU chart's budget test does (`history::cpu`).
 #[test]
-fn slow_the_overview_at_6_h_with_the_lanes_fits_the_frame_budget() {
+fn slow_the_overview_at_6_h_reports_its_frame_times_with_and_without_the_lanes() {
     let trace = stretched(6 * 3_600 + 600);
     let runs = six_hours_of_runs();
     let window = egui::vec2(2560.0, 1369.0);

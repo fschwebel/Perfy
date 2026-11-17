@@ -2703,10 +2703,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - Item 298 2026-11-16: Measurements' lanes item drew each run of its Timeline answer as a rectangle widened to a
     point: 4 096 runs of 5 s at 6 h were 4 096 rectangles per lane, drawn and tessellated at every frame, 2.8 ms of
     a 7.0-ms frame and 45 000 vertices in a release build (`ui_history_lanes`
-    `slow_the_overview_at_6_h_with_the_lanes_fits_the_frame_budget`). Fixed: one rectangle per point column at most,
-    the fill covering most of the column (`context::by_column`, columns from the epoch so that a range following the
-    clock keeps them), worked out once per answer and column width (`context::columns_kept`), the lanes built once
-    per answer (`context::kept`): 18 000 vertices, 0.5 to 0.6 ms per frame on the whole page. Unit tests
+    `slow_the_overview_at_6_h_reports_its_frame_times_with_and_without_the_lanes`). Fixed: one rectangle per point
+    column at most, the fill covering most of the column (`context::by_column`, columns from the epoch so that a range
+    following the clock keeps them), worked out once per answer and column width (`context::columns_kept`), the lanes
+    built once per answer (`context::kept`): 18 000 vertices, 0.5 to 0.6 ms per frame on the whole page. Unit tests
     `ui::pages::history::context::tests::the_lanes_are_built_once_per_answer`, `a_lane_draws_one_fill_per_column`,
     `the_columns_of_a_lane_are_ordered_and_bounded`. Checked: Bottlenecks draws the runs of its answer with the same
     widget and clones its answer at every frame (`timeline.rs`, the review note's residual risks); left to item 297.

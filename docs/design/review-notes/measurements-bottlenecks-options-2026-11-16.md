@@ -132,8 +132,10 @@ placement chosen from captures at 1 090, 1 350 and 1 990 pt; a page name with a 
 
 - Frame time with lanes and charts on one page is not measured; Bottlenecks clones its reply and rebuilds its lanes
   every frame (`timeline.rs:2402`), and the CPU chart needed caching to meet a 4 ms budget (`cpu.rs:482-484`).
-  Measured for item 298 (ui.md §3.2, "Bottlenecks lanes"): at 6 h with 4 096 runs, the lanes item adds 0.5 to 0.6
-  ms per frame once drawn in point columns (2.8 ms before); the default charts alone are at the 4 ms budget.
+  Measured for item 298 in a kittest harness on a PC running other builds (ui.md §3.2, "Bottlenecks lanes", "Frame
+  time"): at 6 h with 4 096 runs, the lanes item adds 0.4 to 0.6 ms per frame once drawn in point columns (2.8 ms
+  before); the median frame of the default charts alone is 5.25 to 5.70 ms, over the 4 ms budget. Step 10's
+  measurement of the live window on an idle PC is not made yet.
 - The collector's cost of a 31-day per-minute Timeline request at each range change of Measurements is not measured.
 - Measuring every chart's axis labels, in view or not, adds text layout each frame (step 5); not measured.
 - An opt-in power chart is less visible than today's closed section header.

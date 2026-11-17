@@ -695,14 +695,18 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     tests read `App::faults_on`, a page's own fault and those of its parts (BC-2970).
   - Charts are named by their number among the charts, not by their place in the list: their plots, kept lines and
     legend tables keep their state when the lanes item is added, moved or removed.
-  - Frame time (DEC-214 step 10, `ui_history_lanes` `slow_the_overview_at_6_h_with_the_lanes_fits_the_frame_budget`,
-    release build): the Overview at 6 h over 1 s data with 4 096 runs of 5 s in the lanes, in the window of the
-    review's captures (3 840 x 2 054 pixels at 150 %), the harnesses stepped in turn on a PC running three other
-    builds: 3.96 to 4.46 ms per frame at least and 5.68 to 6.06 ms median with the lanes (4.25 to 4.61 and 5.96 to
-    6.32 ms with the pointer on them), 3.59 to 4.15 and 5.25 to 5.70 ms without them; on the whole page, the lanes add
-    0.5 to 0.6 ms (shortest frames). The default charts alone are at the 4 ms budget. A range change sends one
-    QuerySeries per chart of series (7 on the fixture's Overview), one QuerySeriesMeans for the page's gaps and one
-    Timeline: 9 requests.
+  - Frame time (DEC-214 step 10): not accepted yet. Step 10 measures the live window in a release build with item
+    256's method, on an idle PC, against the proposed budget of 4 ms per frame on the Overview at 6 h; that
+    measurement has not been made. What is measured is a kittest harness (`ui_history_lanes`
+    `slow_the_overview_at_6_h_reports_its_frame_times_with_and_without_the_lanes`, release build, draw and
+    tessellation): the Overview at 6 h over 1 s data with 4 096 runs of 5 s in the lanes, in the window of the review's
+    captures (3 840 x 2 054 pixels at 150 %), the harnesses stepped in turn on a PC running three other builds: 3.96
+    to 4.46 ms per frame at least and 5.68 to 6.06 ms median with the lanes (4.25 to 4.61 and 5.96 to 6.32 ms with
+    the pointer on them), 3.59 to 4.15 and 5.25 to 5.70 ms without them. The lanes add 0.4 to 0.6 ms (2.8 ms when
+    drawn run by run); the median frame of the default charts alone is over 4 ms, so the page does not meet the
+    budget whatever the lanes cost. The test reports these times and fails only on a hang (a frame over 1 s). A range
+    change sends one QuerySeries per chart of series (7 on the fixture's Overview), one QuerySeriesMeans for the
+    page's gaps and one Timeline: 9 requests.
   Tests: `ui_history_lanes` (both themes; 640, 1 280 and 2 400 points; the legend's shape as its shares change,
   BC-600; the faults, hostile answers, storage and migration, the picker, the runs in any view, the query count),
   `history::context::tests`, `history::column::tests` `the_names_widen_the_gutter_within_its_bound`,
