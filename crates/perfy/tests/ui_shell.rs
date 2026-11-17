@@ -1863,6 +1863,50 @@ fn bug_class_ids_are_unique() {
     assert_eq!(duplicate_bug_class_ids(&text), Vec::<String>::new());
 }
 
+/// Item 292 security review F4: an edit of one class deleted the heading of the next one, BC-2912, so its body read
+/// as part of BC-2909 and three references named a heading that no longer existed. Every ID the catalogue names has
+/// its `### BC-nn` heading.
+#[test]
+fn every_bug_class_named_has_its_heading() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/dev/bug-classes.md");
+    let text = std::fs::read_to_string(path).expect("docs/dev/bug-classes.md");
+    assert_eq!(
+        bug_class_ids_without_heading("### BC-7 A class\n\nAs BC-7 and BC-70 (BC-8); ABC-9.\n"),
+        ["BC-70", "BC-8"],
+        "the check itself"
+    );
+    assert_eq!(bug_class_ids_without_heading(&text), Vec::<String>::new());
+}
+
+/// The `BC-nn` IDs that `text` names without a `### BC-nn` heading, in the order of their first mention (an ID inside
+/// a longer word, as `ABC-9`, is not one).
+fn bug_class_ids_without_heading(text: &str) -> Vec<String> {
+    let id = |rest: &str| -> String { rest.chars().take_while(char::is_ascii_digit).collect() };
+    let headings: std::collections::BTreeSet<String> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("### BC-"))
+        .map(id)
+        .filter(|digits| !digits.is_empty())
+        .collect();
+    let mut missing: Vec<String> = Vec::new();
+    for (at, _) in text.match_indices("BC-") {
+        let inside_a_word = text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+        let digits = id(&text[at + 3..]);
+        let named = format!("BC-{digits}");
+        if !inside_a_word
+            && !digits.is_empty()
+            && !headings.contains(&digits)
+            && !missing.contains(&named)
+        {
+            missing.push(named);
+        }
+    }
+    missing
+}
+
 /// The gallery's synthetic machine, for the inventory check below.
 #[allow(dead_code)]
 #[path = "../examples/gallery/machine.rs"]

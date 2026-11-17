@@ -13,7 +13,7 @@ Status: v1, condensed 2026-11-07: one line per instance; the earlier narratives 
    reused or renumbered; the one exception is an ID taken twice by parallel tracks, where the later class gets a new
    number with a "Numbering" line, as BC-155 and BC-156). A class recorded twice keeps both IDs: the later one
    becomes a one-line pointer (BC-138, BC-141, BC-142). `ui_shell` `bug_class_ids_are_unique` fails on an ID
-   heading used twice.
+   heading used twice, and `every_bug_class_named_has_its_heading` on an ID named without its heading (BC-2989).
 2. Search the whole repository for the same mistake: Rust code, PowerShell scripts, `xtask`, fixtures, installer
    sources and documentation examples. Use the "Search" line of the class and extend it if it missed the bug.
 3. Fix every instance found, or record why an instance is not a bug.
@@ -10347,6 +10347,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     meet: a held bus mutex reads nothing, and a busy controller is one whose page register does not read 0xFF
     (`PAGE_FREE`), which a floating range does.
 
+### BC-2912 A layout whose shape depends on what an earlier pass measured
+
 - **Class**: the number of columns (or another shape) follows what a part measured in an earlier pass (a card wider
   than its column), and that record depends on what was drawn before (forms inside adapting parts, values, widths the
   window passed through), so one window width gives different layouts depending on the way to it, and the layout
@@ -12451,3 +12453,21 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-17 (item 301): the repair (fixed). Left as they are: the blob rewrite and the vacuum, best effort with
     no other report (R2-F02, T4-F04); the relabel's refusals, which the relabel worker reports too, but three of
     which record a block as kept for good, and whose only report in the window is the Health line.
+
+### BC-2989 An edit of one catalogue entry that removes the heading of the next
+
+- **Class**: an edit at the end of one entry of a document catalogue (the bug classes, the decision log) removes the
+  heading line of the entry after it, so that entry's body reads as part of the one before, and the references to it
+  name a heading that no longer exists. The check of duplicate IDs does not see a heading that is missing.
+- **Seen in**: item 292 security review F4 (2026-11-16): c74e5fa4, which added an instance to BC-2909, deleted the
+  line `### BC-2912 A layout whose shape depends on what an earlier pass measured`; BC-2912's body read as part of
+  BC-2909, and its three references named nothing.
+- **Search**: every `BC-nn` that bug-classes.md names against its `### BC-nn` headings (the test below), and every
+  `DEC-nn` that decisions.md names against the IDs of its rows (`rg -o "DEC-[0-9]+" docs/decisions.md` against
+  `rg -o "^\| DEC-[0-9]+" docs/decisions.md`).
+- **Prevention**: `ui_shell` `every_bug_class_named_has_its_heading` fails on an ID that the catalogue names without
+  its heading.
+- **Regression test**: `perfy` `ui_shell` `every_bug_class_named_has_its_heading` (failed before the fix: BC-2912).
+- **Instances**:
+  - 2026-11-17 (item 292 integration): BC-2912's heading (restored). Checked, not affected: every other ID that
+    bug-classes.md names has its heading, and every DEC-nn that decisions.md names has its row.
