@@ -576,14 +576,15 @@ pub fn rewrite_pass(
         }
         let (table, column) = blob.column();
         let limit = BATCH.min(budget.rows.saturating_sub(scanned)).max(1);
-        let batch: Vec<(i64, Vec<u8>)> = {
+        // The ids of the batch first, then one row at a time: its blob is read, written again and dropped before
+        // the next one is read (P-F19 of the 0.2.4 audit: a batch of 256 process blocks held every blob and its
+        // new encoding at once, 250 to 370 MB).
+        let batch: Vec<i64> = {
             let mut st = conn.prepare(&format!(
-                "SELECT id, {column} FROM {table} WHERE id > ?1 ORDER BY id LIMIT ?2"
+                "SELECT id FROM {table} WHERE id > ?1 ORDER BY id LIMIT ?2"
             ))?;
-            st.query_map((cursor.last_id, limit as i64), |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?
-            .collect::<Result<_, _>>()?
+            st.query_map((cursor.last_id, limit as i64), |r| r.get(0))?
+                .collect::<Result<_, _>>()?
         };
         if batch.is_empty() {
             *cursor = Cursor {
@@ -593,29 +594,62 @@ pub fn rewrite_pass(
             save_position(conn, *cursor)?;
             continue;
         }
-        let mut changes = Vec::new();
         let mut corrupt = Vec::new();
         let mut last = cursor.last_id;
-        for (id, bytes) in &batch {
-            if let Some(version) = blob.version_of(bytes).filter(|v| *v > blob.newest()) {
-                return Err(MigrateError::NewerBlob {
-                    blob,
-                    row: *id,
-                    version,
-                });
+        let mut rewritten = 0u64;
+        // The batch's transaction, opened by its first change (a batch of current blobs writes nothing).
+        let mut open = false;
+        let walked = (|| -> Result<(), MigrateError> {
+            let mut read = conn.prepare(&format!("SELECT {column} FROM {table} WHERE id = ?1"))?;
+            let mut write =
+                conn.prepare(&format!("UPDATE {table} SET {column} = ?1 WHERE id = ?2"))?;
+            for id in &batch {
+                let bytes: Vec<u8> = read.query_row([id], |r| r.get(0))?;
+                if let Some(version) = blob.version_of(&bytes).filter(|v| *v > blob.newest()) {
+                    return Err(MigrateError::NewerBlob {
+                        blob,
+                        row: *id,
+                        version,
+                    });
+                }
+                match reencode(blob, &bytes) {
+                    Ok(Some(new)) => {
+                        if !open {
+                            conn.execute_batch("BEGIN IMMEDIATE")?;
+                            open = true;
+                        }
+                        write.execute((new, id))?;
+                        rewritten = rewritten.saturating_add(1);
+                    }
+                    Ok(None) => {}
+                    // T4-F02: one undecodable row must not stop the rewrite of every later row for good.
+                    Err(why) => corrupt.push((*id, why)),
+                }
+                last = *id;
+                scanned = scanned.saturating_add(1);
+                // One decode can take a tenth of a second (a 4 h process block): the time is checked per row.
+                if started.elapsed() >= budget.time {
+                    break;
+                }
             }
-            match reencode(blob, bytes) {
-                Ok(Some(new)) => changes.push((*id, new)),
-                Ok(None) => {}
-                // T4-F02: one undecodable row must not stop the rewrite of every later row for good.
-                Err(why) => corrupt.push((*id, why)),
+            if open {
+                failpoint::hit(FAILPOINT);
             }
-            last = *id;
-            scanned = scanned.saturating_add(1);
-            // One decode can take a tenth of a second (a 4 h process block): the time is checked per row.
-            if started.elapsed() >= budget.time {
-                break;
+            Ok(())
+        })();
+        // A blob newer than this build, or an error: nothing of the batch is written.
+        match walked {
+            Ok(()) if open => conn.execute_batch("COMMIT")?,
+            Ok(()) => {}
+            Err(e) => {
+                if open {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                return Err(e);
             }
+        }
+        if rewritten > 0 {
+            *report.rewritten.entry(blob).or_default() += rewritten;
         }
         for (id, why) in corrupt {
             match blob.origin() {
@@ -637,26 +671,6 @@ pub fn rewrite_pass(
                 }
                 None => report.skipped.entry(blob).or_default().push(id),
             }
-        }
-        if !changes.is_empty() {
-            conn.execute_batch("BEGIN IMMEDIATE")?;
-            let result = (|| -> rusqlite::Result<()> {
-                let mut up =
-                    conn.prepare(&format!("UPDATE {table} SET {column} = ?1 WHERE id = ?2"))?;
-                for (id, new) in &changes {
-                    up.execute((new, id))?;
-                }
-                failpoint::hit(FAILPOINT);
-                Ok(())
-            })();
-            match result {
-                Ok(()) => conn.execute_batch("COMMIT")?,
-                Err(e) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    return Err(e.into());
-                }
-            }
-            *report.rewritten.entry(blob).or_default() += changes.len() as u64;
         }
         cursor.last_id = last;
         save_position(conn, *cursor)?;

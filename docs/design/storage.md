@@ -847,7 +847,10 @@ Resolution = max(sensor LSB, analysis step):
   if a step fails; any other state is left to `db::open`. The blob rewrite does not hold the start: every build
   decodes every older blob version, so the writer rewrites the older blobs later, in its maintenance passes
   (`Writer::continue_rewrite`, every 60 s), at most `JobPolicy::rewrite_budget` per pass (4 096 rows or 200 ms,
-  plus the decode of one row), and not while the disk is full; a STOP is read between passes. When a pass reaches
+  plus the decode of one row), and not while the disk is full; a STOP is read between passes. A pass reads the
+  ids of a batch and then one row at a time: its blob is read, written again and dropped before the next row is
+  read, inside the batch's transaction, which the first change opens (P-F19 of the 0.2.4 audit, 2026-11-15: a
+  batch of 256 process blocks held every blob and its new encoding at once, 250 to 370 MB). When a pass reaches
   the end of every table it sets the `job_state` mark `migrate/blob_versions` to this build's blob versions, so
   later starts do not scan again; until then each committed batch saves its position (`migrate/rewrite_target`
   and `migrate/rewrite_at/<table>.<column>`, removed at the end), so a restart goes on from there instead of the
