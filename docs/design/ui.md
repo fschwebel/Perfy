@@ -693,15 +693,20 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     earlier part is hatched (up to the start the service answers, which its rounding to whole minutes can put a few
     seconds later), its hover text says why, and a note under the lanes reads "The lanes cover the last 31 days of the
     range, the most the service answers; the earlier part is hatched." (node "Measurements Bottlenecks lanes: note").
-    The request is for the range both pages share (item 297, `HistoryState::timeline_range` through
-    `timeline::runs_key`, the range asked given to the item as `context::PageView::asked`): a range that follows live
-    data is asked to the clock reading taken at the charts' live interval, so that it is not asked at every frame,
-    any other range whole, its start rounded down and its end rounded up to whole seconds, so that every second of a
-    selection or a session zoom is asked (BC-2925: asked to a mark rounded down, the last seconds of a range ending
-    at 13:41:07 would read "not recorded", and asked to the second rounded down, so would the last half second of a
-    session zoom ending at 13:41:07.5). While
-    the page follows live data, or while the answer is for another range, the part of the range it does not cover
-    yet is drawn faint ("Waiting for the service's answer" on hover).
+    A part is hatched only while the shared range is clipped so (`limiters::Asked::clipped`: longer than 31 days, or
+    its start moved later by the service's rounding), never because the range the charts show, which changes when
+    they answer, starts before the start already asked (BC-2993: "15 min" chosen at 1 h hatched three quarters of
+    the plot as before the last 31 days, with the note moving every chart down by one line, until the charts
+    answered). The request is for the range both pages share (item 297, `HistoryState::timeline_range` through
+    `timeline::runs_key`, given to the item as `context::PageView::asked`, `limiters::Asked`): a range that follows
+    live data is asked to the clock reading taken at the charts' live interval, so that it is not asked at every
+    frame, any other range whole, its start rounded down and its end rounded up to whole seconds, so that every
+    second of a selection or a session zoom is asked (BC-2925: asked to a mark rounded down, the last seconds of a
+    range ending at 13:41:07 would read "not recorded", and asked to the second rounded down, so would the last half
+    second of a session zoom ending at 13:41:07.5). Any other part of the range shown that the answer does not cover
+    of the range asked is drawn faint ("Waiting for the service's answer" on hover): the end of a range that follows
+    live data after the latest answer, the parts of an answer for another range, and, until the charts answer a new
+    range, the part of the range they still show that the new request does not ask.
   - Faults: the item's body is drawn inside a fault boundary of its own (`App::draw_part`, `guard::Part::HistoryLanes`;
     faults kept by page and part, `guard::Boundary`, with the back-off of a page): a panic shows "Bottlenecks lanes
     could not be drawn. The charts keep working." with "Try again now" in its place (node "Part failure notice") and
@@ -722,9 +727,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     change sends one QuerySeries per chart of series (7 on the fixture's Overview), one QuerySeriesMeans for the
     page's gaps and one Timeline: 9 requests.
   Tests: `ui_history_lanes` (both themes; 640, 1 280 and 2 400 points; the legend's shape as its shares change,
-  BC-600; the faults, hostile answers, storage and migration, the picker, the runs in any view, the query count),
-  `history::context::tests`, `history::column::tests` `the_names_widen_the_gutter_within_its_bound`,
-  `guard::tests::a_part_of_a_page_fails_alone`.
+  BC-600; the faults, hostile answers, storage and migration, the picker, the runs in any view, the query count, a
+  range change while the charts' answers are held), `history::context::tests`, `history::limiters::tests`,
+  `history::column::tests` `the_names_widen_the_gutter_within_its_bound`, `guard::tests::a_part_of_a_page_fails_alone`.
 - Estimated wall power (whole PC) (DEC-144, DEC-214 SD2, `pages/history/power.rs`, [sensors.md](sensors.md) §17): a
   chart kind of the chart list (`compose::ChartKind::Power`), not a catalogue series. It is added from the series
   picker's "Power and battery" section, whose first entry it is ("Estimated wall power (W)" under "Whole PC", node

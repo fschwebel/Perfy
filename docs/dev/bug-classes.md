@@ -13267,3 +13267,35 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     on one page. All take the catalogue's order now (`Model::adapter_order`, given to the lists by
     `DeviceNames::with_adapters`; a lane's code is mapped to its adapter by the 8 hex digits,
     `DeviceNames::adapter_number_by_code`); the places in the list stay without a catalogue.
+
+### BC-2993 A range taken at once compared with a range shown that changes only when an answer arrives
+
+- **Class**: a part of a page compares two ranges of one choice that change at different moments, one taken as soon
+  as the choice changes (a request of the shared range) and one that changes only when an answer arrives (the range
+  the charts show, from their latest answer), and reads the difference between them as a fact about the data (a
+  limit of the service, a gap), so that every change of the choice shows that fact until the answer arrives.
+- **Seen in**: 2026-11-17, review of the integration of items 297 to 302 (INT-2): Measurements' lanes item hatched
+  every part of the page range before the start asked, which item 297 takes in the very frame the range changes
+  (`HistoryState::timeline_range`), while the page range is the charts' previous answer until the first chart
+  answers the new round (`HistoryState::shown`). A shorter preset (1 h to 15 min, 7 days to 24 h), "Refresh" or
+  "Follow live" off on a preset, or "Back" to a shorter preset hatched the difference as "Before the last 31 days of
+  the range" (2 700 s of a 3 600-s plot for 1 h to 15 min), the legend counted "the last 31 days of the range" and
+  the 31-day note appeared under the lanes, moving every chart below by one line, until the charts answered.
+- **Search**: every comparison of the shared range or its request with the range shown
+  (`rg -n "timeline_range|asked_part|runs_key|PageView" crates/perfy/src/ui/pages/history
+  crates/perfy/src/ui/pages/timeline.rs`): are both ranges taken at the same moment, and is a difference between
+  them read only as waiting for an answer?
+- **Prevention**: a fact about a range is decided from that range: the lanes hatch only while the shared range is
+  clipped (`limiters::Asked::clipped`, from `timeline::asked_part` and the key's start), and any other part of the
+  range shown that the answer does not cover of the range asked is drawn as pending (`context::Uncovered::of`).
+- **Regression test**: `perfy` `ui_history_lanes`
+  `a_shorter_range_hatches_nothing_while_the_charts_answer_in_both_themes` (failed before the fix: the 31-day note
+  under the lanes once "15 min" was chosen at 1 h with the charts' answers held),
+  `ui::pages::history::context::tests::a_part_the_request_does_not_ask_is_pending_unless_the_range_is_clipped`,
+  `ui::pages::history::limiters::tests::the_range_is_clipped_past_31_days_or_when_the_service_moves_its_start`.
+- **Instances**:
+  - 2026-11-17 (INT-2 of the review of the integration of items 297 to 302): the lanes item's hatch, the head of its
+    legend and its note (fixed). Checked, not affected: "What limited this?" compares the readout's second with the
+    range shown on both sides (`readout::show`); Bottlenecks draws the answer of its key over the key's range
+    (`timeline::show`); the overview of the whole history draws the shared range alone (`navigator`); the charts,
+    the power chart and the page's gaps read the charts' round.

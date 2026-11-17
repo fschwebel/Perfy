@@ -22,12 +22,15 @@
 //!   for "What limited this?" and explained by Bottlenecks; a click on a workload session zooms to the session with a
 //!   margin of 10 % either side (UIR-46); the charts and the heat strip keep their clicks.
 //! - Range (SD9): past 31 days the lanes cover the last 31 days (the service's limit) and the earlier part is hatched,
-//!   with a note; while following live data, the end not yet answered is drawn as pending.
+//!   with a note, while the shared range is clipped so; any other part of the range the answer does not cover of the
+//!   range asked is drawn as pending: the end not answered yet while following live data, and, until the charts
+//!   answer a new range, the part of the range they still show that the new request does not ask (BC-2993).
 //! - Faults: the body is drawn inside a fault boundary of its own (`App::draw_part`, `guard::Part::HistoryLanes`): a
 //!   panic shows a notice in its place and every chart keeps drawing; an error answer is a line in its place.
 
 use super::column::TimeColumn;
 use super::compose::HeaderAction;
+use super::limiters::Asked;
 use super::range::ViewChange;
 use super::{Chart, HistoryState, MAX_CHARTS, views};
 use crate::ui::app::App;
@@ -582,19 +585,20 @@ fn shares(
     (rows, total)
 }
 
-/// What the page gives the item: the range it shows, the range of the runs asked for it, its cursor, its time column,
-/// whether it follows live data, and the clock.
+/// What the page gives the item: the range it shows, the request of the runs of the shared range, its cursor, its time
+/// column and the clock.
 pub(super) struct PageView {
+    /// The range the charts show: the shared range once they answered it (a preset as answered, `HistoryState::shown`).
     pub range: (Timestamp, Timestamp),
-    /// The range of the Timeline request for `range` (`limiters::request`): while the answer covers another range,
-    /// the part of `range` it does not cover is drawn as pending (SD9).
-    pub asked: (Timestamp, Timestamp),
+    /// The Timeline request of the shared range (`limiters::request`), taken as soon as the range changes: the part of
+    /// `range` before its start is hatched while the shared range is clipped, and any other part of `range` the answer
+    /// does not cover of it is drawn as pending (SD9).
+    pub asked: Asked,
     pub cursor: Option<Timestamp>,
     /// Whether `cursor` was placed from Bottlenecks and holds while the pointer rests (SD10, BC-2968): the pointer on
     /// the lanes is no hover and gets no tooltip, as on the charts (`ChartView::held`).
     pub held: bool,
     pub column: TimeColumn,
-    pub follow: bool,
     pub now: Timestamp,
 }
 
@@ -655,10 +659,9 @@ pub(super) fn header(
     action
 }
 
-/// The parts of the page range the lanes do not show from the answer covering `covered`, the range `asked` being the
-/// request's: before the last 31 days of a longer range, or before the start asked when the service's rounding to
-/// whole minutes put it later (hatched, SD9); and the rest of the range the answer does not cover while it is pending
-/// (following live data, or an answer for another range).
+/// The parts of the page range the lanes do not show from the answer held: hatched, before the last 31 days of a
+/// longer range, or before the start asked when the service's rounding to whole minutes put it later (SD9); pending,
+/// the rest of the range outside what the answer covers of the range asked.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct Uncovered {
     beyond: Option<(i64, i64)>,
@@ -666,22 +669,36 @@ struct Uncovered {
 }
 
 impl Uncovered {
+    /// The parts of the page range `(from, to)` the lanes do not show from the answer covering `covered`, for the
+    /// request `asked`. Hatched only while the shared range is clipped ([`Asked::clipped`]); pending, any other part of
+    /// the range outside what the answer covers of the range asked: the end of a range that follows live data after
+    /// the latest answer, the parts of an answer for another range, and, until the charts answer a new range, the
+    /// part of the range they still show that the new request does not ask. BC-2993: every part before the start
+    /// asked was hatched, so that a shorter preset chosen at 1 h hatched three quarters of the plot as before the last
+    /// 31 days, with the note, until the charts answered. Never panics, whatever the ranges.
     fn of(
         (from, to): (Timestamp, Timestamp),
-        asked: (Timestamp, Timestamp),
+        asked: &Asked,
         covered: (Timestamp, Timestamp),
-        pending: bool,
     ) -> Uncovered {
         let (from, to) = (from.micros(), to.micros());
-        let limit = to.saturating_sub(COVER_US).max(asked.0.micros());
+        let (a0, a1) = (asked.range.0.micros(), asked.range.1.micros());
+        let limit = if asked.clipped {
+            to.saturating_sub(COVER_US).max(a0)
+        } else {
+            from
+        };
         let beyond = (from < limit).then_some((from, limit));
         let start = from.max(limit);
-        let (a, b) = (covered.0.micros(), covered.1.micros());
-        let span = |x: i64, y: i64| (pending && x < y).then_some((x, y));
-        Uncovered {
-            beyond,
-            pending: [span(start, a.min(to)), span(b.max(start), to)],
-        }
+        // What the answer shows: the part of the range asked it covers.
+        let (s0, s1) = (a0.max(covered.0.micros()), a1.min(covered.1.micros()));
+        let span = |x: i64, y: i64| (x < y).then_some((x, y));
+        let pending = if s0 < s1 {
+            [span(start, s0.min(to)), span(s1.max(start), to)]
+        } else {
+            [span(start, to), None]
+        };
+        Uncovered { beyond, pending }
     }
 
     /// The text of the part holding `t`, if any.
@@ -891,12 +908,7 @@ pub(super) fn body(ui: &mut egui::Ui, app: &mut App, collapsed: bool, page: &Pag
         widgets::named_value(ui, &node("cursor row"), &text, false);
         return out;
     }
-    let uncovered = Uncovered::of(
-        page.range,
-        page.asked,
-        covered,
-        page.follow || page.asked != covered,
-    );
+    let uncovered = Uncovered::of(page.range, &page.asked, covered);
     let value = match page.cursor {
         Some(t) => second_text(reply, t, &p, &devices, stopped),
         None => "No cursor: point at the lanes or a chart".to_owned(),

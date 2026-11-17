@@ -451,7 +451,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 .flat_map(|c| c.series.iter().copied())
                 .collect();
             crate::ui::off::history_lines(ui, &app.model, &charted);
-            // Item 298: the runs of the lanes item, and the range asked for them.
+            // Item 298: the runs of the lanes item, and their request (the range asked, and whether the shared range is
+            // clipped to it).
             let asked = limiters::request(app);
             ui.add_space(4.0);
             // Item 293: one time column for every chart, from the value marks of all of them, in view or not; the charts'
@@ -482,7 +483,6 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                         cursor: pointer.cursor,
                         held: pointer.placed,
                         column,
-                        follow: app.history.follow,
                         now,
                     };
                     let part = (

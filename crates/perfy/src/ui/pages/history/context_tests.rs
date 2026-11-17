@@ -178,18 +178,26 @@ fn the_lanes_are_workload_limited_by_and_not_recorded() {
     assert_eq!(built.lanes[0].segments.len(), 1, "one workload");
 }
 
-/// SD9: past 31 days the part before the last 31 days is hatched; while pending, the rest of the range the answer
-/// does not cover; nothing else; absurd ranges never panic.
+/// The request of `range`, clipped or not.
+fn asked(range: (Timestamp, Timestamp), clipped: bool) -> Asked {
+    Asked { range, clipped }
+}
+
+/// SD9: past 31 days the part before the last 31 days is hatched; the end of a range that follows live data after the
+/// latest answer is pending, and so is the rest of the range an answer for another range does not cover; nothing
+/// else; absurd ranges never panic.
 #[test]
 fn the_parts_not_shown_are_beyond_31_days_or_pending() {
     let day = 86_400i64;
     let range = (at(0), at(40 * day));
-    let covered = (at(9 * day), at(40 * day - 30));
-    let u = Uncovered::of(range, covered, covered, false);
+    let covered = (at(9 * day), at(40 * day));
+    let u = Uncovered::of(range, &asked(covered, true), covered);
     assert_eq!(u.beyond, Some((at(0).micros(), at(9 * day).micros())));
     assert_eq!(u.pending, [None, None]);
     assert_eq!(u.text_at(at(day).micros()), Some(BEYOND_TEXT));
-    let live = Uncovered::of(range, covered, covered, true);
+    // Following live data: asked and answered 30 s before the end of the range shown.
+    let live = (at(9 * day - 30), at(40 * day - 30));
+    let live = Uncovered::of(range, &asked(live, true), live);
     assert_eq!(
         live.pending,
         [
@@ -199,8 +207,9 @@ fn the_parts_not_shown_are_beyond_31_days_or_pending() {
     );
     assert_eq!(live.text_at(at(40 * day - 10).micros()), Some(PENDING_TEXT));
     assert_eq!(live.text_at(at(20 * day).micros()), None);
+    // An answer for another range: its part of the range asked is shown.
     let short = (at(0), at(3_600));
-    let short = Uncovered::of(short, short, (at(600), at(3_600)), true);
+    let short = Uncovered::of(short, &asked(short, false), (at(600), at(4_200)));
     assert_eq!(short.beyond, None);
     assert_eq!(
         short.pending,
@@ -208,7 +217,10 @@ fn the_parts_not_shown_are_beyond_31_days_or_pending() {
     );
     for (a, b) in [(i64::MIN, i64::MAX), (i64::MAX, i64::MIN), (0, 0)] {
         let r = (Timestamp::from_micros(a), Timestamp::from_micros(b));
-        let _ = Uncovered::of(r, r, r, true);
+        for clipped in [true, false] {
+            let _ = Uncovered::of(r, &asked(r, clipped), r);
+            let _ = Uncovered::of(r, &asked((r.1, r.0), clipped), (r.1, r.0));
+        }
     }
 }
 
@@ -219,12 +231,52 @@ fn the_parts_not_shown_are_beyond_31_days_or_pending() {
 fn the_part_before_the_start_asked_is_hatched() {
     let day = 86_400i64;
     let range = (at(0), at(40 * day + 25));
-    let asked = (at(9 * day + 60), at(40 * day + 60));
-    let u = Uncovered::of(range, asked, asked, false);
-    assert_eq!(u.beyond, Some((at(0).micros(), asked.0.micros())));
+    let request = asked((at(9 * day + 60), at(40 * day + 60)), true);
+    let u = Uncovered::of(range, &request, request.range);
+    assert_eq!(u.beyond, Some((at(0).micros(), request.range.0.micros())));
     assert_eq!(u.text_at(at(9 * day + 40).micros()), Some(BEYOND_TEXT));
     assert_eq!(u.pending, [None, None]);
-    assert_eq!(u.text_at(asked.0.micros()), None);
+    assert_eq!(u.text_at(request.range.0.micros()), None);
+}
+
+/// INT-2 of the review of the integration of items 297 to 302 (BC-2993): the range the charts show starts before the
+/// start asked for a few frames after a change that moves the shared start later (an hour shown, 15 minutes asked):
+/// that part is pending, not hatched, unless the shared range is clipped; with the answer of the new request too.
+#[test]
+fn a_part_the_request_does_not_ask_is_pending_unless_the_range_is_clipped() {
+    let hour = (at(0), at(3_600));
+    let quarter = (at(2_700), at(3_600));
+    let u = Uncovered::of(hour, &asked(quarter, false), hour);
+    assert_eq!(u.beyond, None);
+    assert_eq!(
+        u.pending,
+        [Some((at(0).micros(), at(2_700).micros())), None]
+    );
+    assert_eq!(u.text_at(at(1_800).micros()), Some(PENDING_TEXT));
+    assert_eq!(u.text_at(at(3_000).micros()), None);
+    let answered = Uncovered::of(hour, &asked(quarter, false), quarter);
+    assert_eq!(answered, u);
+    // Clipped: the part before the start asked is hatched, whatever the range shown.
+    let clipped = Uncovered::of(hour, &asked(quarter, true), quarter);
+    assert_eq!(clipped.beyond, Some((at(0).micros(), at(2_700).micros())));
+    assert_eq!(clipped.pending, [None, None]);
+    assert_eq!(clipped.text_at(at(1_800).micros()), Some(BEYOND_TEXT));
+    // The charts still show an hour that ends after the 15 minutes asked: the end is pending too.
+    let later = (at(600), at(4_200));
+    let u = Uncovered::of(later, &asked(quarter, false), quarter);
+    assert_eq!(
+        u.pending,
+        [
+            Some((at(600).micros(), at(2_700).micros())),
+            Some((at(3_600).micros(), at(4_200).micros()))
+        ]
+    );
+    // An answer that does not meet the range asked shows nothing of it.
+    let apart = Uncovered::of(hour, &asked(quarter, false), (at(-900), at(0)));
+    assert_eq!(
+        apart.pending,
+        [Some((at(0).micros(), at(3_600).micros())), None]
+    );
 }
 
 /// UIR-46: a click on a session zooms to it with a tenth of its length either side, not after the clock; a session of

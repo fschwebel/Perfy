@@ -47,21 +47,87 @@ impl HistoryState {
     }
 }
 
+/// The Timeline request of the shared range, as the lanes item draws it (SD9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Asked {
+    /// The range asked, the key's: the shared range's last 31 days at most, as the service accepts it.
+    pub range: Range,
+    /// Whether the shared range is clipped: longer than the service answers (`timeline::asked_part`), or its start
+    /// moved later by the service's rounding to whole minutes (`timeline::service_range`). Only then does the lanes
+    /// item hatch the part of the page range before the start asked (BC-2993): the range the charts show starts
+    /// before the start asked for a few frames after any change that moves the shared start later, until the charts
+    /// answer.
+    pub clipped: bool,
+}
+
+impl Asked {
+    /// The request of the shared range `range` ([`HistoryState::timeline_range`]) by its key `key`.
+    fn of(range: Range, key: &cache::Key) -> Asked {
+        Asked {
+            range: key.range(),
+            clipped: timeline::asked_part(range).1 || key.from > range.0,
+        }
+    }
+}
+
 /// Asks the runs of the page range of the window's Timeline cache, unless it holds them or a request of them is in
 /// flight, while the page has the lanes item (item 298, whatever the view: "What limited my machine?" holds it too,
 /// item 299), and keeps the latest answer for the page ([`HistoryState::timeline_runs`]); not during a burst of wheel
-/// steps, whose range is asked once it settles. Returns the range asked for the page range (the key's), from which
-/// the lanes item tells the part of the range not answered yet (SD9).
-pub(super) fn request(app: &mut App) -> Range {
+/// steps, whose range is asked once it settles. Returns the request ([`Asked`]), from which the lanes item tells the
+/// parts of the range it does not show (SD9).
+pub(super) fn request(app: &mut App) -> Asked {
     let range = app.history.timeline_range(app.range_end());
     let key = timeline::runs_key(range, None, None);
+    let asked = Asked::of(range, &key);
     let lanes = app.history.charts.iter().any(super::Chart::is_lanes);
     if !lanes || app.history.wheel_until.is_some() {
-        return key.range();
+        return asked;
     }
     cache::ask(app, key);
     if let Some(answer) = app.timelines.answer(&key) {
         app.history.limiters.answer = Some((key.range(), answer.clone()));
     }
-    key.range()
+    asked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use perfy_wire::timeline::TimelinePer;
+
+    /// SD9, BC-2993: the shared range is clipped past 31 days, or when the service's rounding to whole minutes moves
+    /// the start of a range of 31 days later; a shorter range is not, whatever its length up to 31 days.
+    #[test]
+    fn the_range_is_clipped_past_31_days_or_when_the_service_moves_its_start() {
+        // 1 790 000 000 s is 20 s after a whole minute.
+        let t = |s: i64| Timestamp::from_secs(1_790_000_000 + s);
+        let day = 86_400;
+        let of = |range: Range| Asked::of(range, &timeline::runs_key(range, None, None));
+        let hour = of((t(0), t(3_600)));
+        assert_eq!(
+            hour,
+            Asked {
+                range: (t(0), t(3_600)),
+                clipped: false
+            }
+        );
+        let month = of((t(0), t(30 * day)));
+        assert!(
+            !month.clipped && month.range == (t(0), t(30 * day)),
+            "{month:?}"
+        );
+        let long = of((t(0), t(40 * day)));
+        assert!(long.clipped, "{long:?}");
+        assert_eq!(long.range.1, t(40 * day));
+        // 31 days whose ends are not on whole minutes: the service would see 31 days and a minute.
+        let rounded = of((t(0), t(31 * day)));
+        assert!(rounded.clipped && rounded.range.0 > t(0), "{rounded:?}");
+        assert_eq!(
+            timeline::runs_key((t(0), t(31 * day)), None, None).per,
+            TimelinePer::Minute
+        );
+        for (a, b) in [(i64::MIN, i64::MAX), (i64::MAX, i64::MIN), (0, 0)] {
+            let _ = of((Timestamp::from_micros(a), Timestamp::from_micros(b)));
+        }
+    }
 }

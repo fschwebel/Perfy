@@ -16,17 +16,18 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use perfy::ui::app::{App, Page};
 use perfy::ui::guard::{PART_NOTICE, Part};
 use perfy::ui::pages::history::{
-    LANE_NAMES, LANES_BEYOND_NOTE, LANES_BEYOND_TEXT, LANES_NODE, LANES_PICKER_NAME, NO_CURSOR,
-    lanes_node, lanes_share_node, session_zoom,
+    LANE_NAMES, LANES_BEYOND_NOTE, LANES_BEYOND_TEXT, LANES_NODE, LANES_PENDING_TEXT,
+    LANES_PICKER_NAME, NO_CURSOR, lanes_node, lanes_share_node, session_zoom,
 };
 use perfy::ui::prefs::PrefsStore;
 use perfy::ui::source::session::{Feed, InlineFeed};
 use perfy::ui::source::trace::TraceSource;
 use perfy::ui::source::{Command, Event};
-use perfy_model::time::Timestamp;
+use perfy_model::time::{ManualClock, Timestamp};
 use perfy_wire::timeline::{
     LabelState, Name, SessionLine, TimelinePer, TimelineReply, TimelineRun,
 };
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The workload codes of the fixture (analytics.md section 4).
@@ -847,6 +848,142 @@ fn past_31_days_the_earlier_part_is_hatched_with_a_note_in_both_themes() {
                 .is_some(),
             "the hover text of the hatched part"
         );
+    }
+}
+
+/// A feed over the fixture's source and [`reply`] whose answers wait while its gate is closed (the commands wait in
+/// the session's queue, as they do while the service serves a long request), and which counts the Timeline requests
+/// it is sent.
+struct GatedFeed {
+    inner: InlineFeed<TraceSource>,
+    open: Arc<AtomicBool>,
+    timelines: Arc<AtomicUsize>,
+}
+
+impl Feed for GatedFeed {
+    fn send(&mut self, command: Command) {
+        if matches!(command, Command::Timeline { .. }) {
+            self.timelines.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.send(command);
+    }
+
+    fn poll(&mut self) -> Vec<Event> {
+        if self.open.load(Ordering::SeqCst) {
+            self.inner.poll()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// The gate of a [`GatedFeed`] and the count of the Timeline requests it was sent.
+struct Gate {
+    open: Arc<AtomicBool>,
+    timelines: Arc<AtomicUsize>,
+}
+
+impl Gate {
+    /// Holds the answers until [`Gate::release`].
+    fn hold(&self) {
+        self.open.store(false, Ordering::SeqCst);
+    }
+
+    fn release(&self) {
+        self.open.store(true, Ordering::SeqCst);
+    }
+
+    /// The Timeline requests sent so far.
+    fn timelines(&self) -> usize {
+        self.timelines.load(Ordering::SeqCst)
+    }
+}
+
+/// Measurements over a [`GatedFeed`] with the clock `clock`, in a tall window, and its gate.
+fn gated_page(look: Look, clock: Arc<ManualClock>) -> (Harness<'static, App>, Gate) {
+    let gate = Gate {
+        open: Arc::new(AtomicBool::new(true)),
+        timelines: Arc::default(),
+    };
+    let feed = GatedFeed {
+        inner: InlineFeed::new(fixture_source().with_timeline(reply())),
+        open: Arc::clone(&gate.open),
+        timelines: Arc::clone(&gate.timelines),
+    };
+    let app = App::new(perfy::ui::app::AppConfig {
+        feed: Box::new(feed),
+        clock: clock as Arc<dyn perfy_model::time::Clock>,
+        zone: zone(),
+        prefs_store: None,
+        prefs: perfy::ui::prefs::Prefs {
+            theme: look.theme,
+            number_style: look.numbers,
+        },
+        local: Box::new(perfy::ui::local::FixedLocal::default()),
+        endpoint: None,
+        reconnector: None,
+    });
+    let mut h = harness(app);
+    h.run();
+    open(&mut h, "Measurements");
+    tall(&mut h);
+    (h, gate)
+}
+
+/// The point of the Limited by lane at `x`.
+fn on_limited_by(h: &Harness<'static, App>, x: f32) -> egui::Pos2 {
+    let r = plot(h);
+    egui::pos2(
+        x,
+        r.top() + perfy::ui::lanes::AXIS + perfy::ui::lanes::ROW * 1.5,
+    )
+}
+
+/// Whether a node's label (a tooltip's text) contains `text`.
+fn shows(h: &Harness<'static, App>, text: &str) -> bool {
+    h.query_all_by_label_contains(text).next().is_some()
+}
+
+/// INT-2 of the review of the integration of items 297 to 302 (BC-2993): "15 min" chosen while the charts still show
+/// the hour they answered (the answers held) hatches no part of the lanes: no 31-day note, the legend counts "the
+/// range shown", the first chart keeps its place, and the part of the hour before the 15 minutes asked waits for the
+/// service's answer. Before, every part before the new range's start was hatched as before the last 31 days of the
+/// range, with the note moving every chart down by one line, until the charts answered. In both themes.
+#[test]
+fn a_shorter_range_hatches_nothing_while_the_charts_answer_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let clock = Arc::new(ManualClock::new(last_tick(&trace())));
+        let (mut h, gate) = gated_page(look, Arc::clone(&clock));
+        h.get_by_label("1 h").click();
+        h.run();
+        h.run();
+        assert!(h.state().history_answered(), "answered at 1 h");
+        let top = history_plot_frames(&h)[0].top();
+        // 20 s later (the hour is asked again only after a minute), so that the 15 minutes are not those the page
+        // opened on, which the window's Timeline cache holds.
+        clock.advance_micros(20_000_000);
+        h.run();
+        let sent = gate.timelines();
+        gate.hold();
+        h.get_by_label("15 min").click();
+        h.run_steps(5);
+        assert!(!h.state().history_answered(), "the charts' answers wait");
+        assert_eq!(gate.timelines(), sent + 1, "the 15 minutes are asked");
+        assert!(!has_value(&h, &lanes_node("note")));
+        let head = value_of(&h, &lanes_node("shares"));
+        assert!(head.contains(" in the range shown"), "{head}");
+        assert_eq!(history_plot_frames(&h)[0].top(), top);
+        // Half an hour before the end of the hour shown, before the 15 minutes asked.
+        let middle = on_limited_by(&h, plot(&h).center().x);
+        h.event(egui::Event::PointerMoved(middle));
+        h.run_steps(60);
+        assert!(
+            shows(&h, LANES_PENDING_TEXT) && !shows(&h, LANES_BEYOND_TEXT),
+            "the hover text of the part not asked"
+        );
+        gate.release();
+        h.run();
+        assert!(h.state().history_answered());
     }
 }
 
