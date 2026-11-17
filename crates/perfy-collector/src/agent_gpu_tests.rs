@@ -277,6 +277,81 @@ fn a_gpu_that_disagrees_with_d3dkmt_is_excluded_until_it_agrees() {
     assert_eq!(out.entries()[0], (0, Some(0.5), SampleFlags::NONE));
 }
 
+/// Ticks of the fixture's agent with the edge temperature `edge` while the reference is `reference`; the flags of
+/// the usage value at each tick.
+fn flags_over(
+    f: &Fixture,
+    p: &mut GpuProvider,
+    id: u64,
+    reference: Option<f64>,
+    edge: f64,
+    ticks: u32,
+) -> Vec<SampleFlags> {
+    *f.reference.lock().unwrap() = reference;
+    let mut out = FrameWriter::new();
+    (0..ticks)
+        .map(|_| {
+            f.read(id, 0.5, edge);
+            out.clear();
+            p.sample(&f.ctx(), &mut out).unwrap();
+            f.advance(1);
+            out.entries()[0].2
+        })
+        .collect()
+}
+
+/// SG3a-03 with the settle gate (item 261): the reference is not read during a settle time of the D3DKMT calls.
+/// An excluded GPU stays excluded while its reference cannot be read (it became "not excluded" at the first tick
+/// without one), for `HOLD_TICKS` ticks; after them it counts as a GPU without a D3DKMT temperature.
+#[test]
+fn an_excluded_gpu_stays_excluded_while_its_reference_cannot_be_read() {
+    let f = fixture();
+    let mut p = f.provider();
+    let id = f.agent();
+    p.description_changed();
+    let _ = flags_over(&f, &mut p, id, Some(30.0), 60.0, DISAGREE_TICKS);
+    let without = flags_over(&f, &mut p, id, None, 60.0, HOLD_TICKS + 1);
+    let held = without
+        .iter()
+        .take_while(|flags| **flags == SampleFlags::SOURCE_ERROR)
+        .count();
+    assert_eq!(
+        (held, without.last().copied()),
+        (HOLD_TICKS as usize, Some(SampleFlags::NONE))
+    );
+}
+
+/// The count of disagreeing ticks is kept across ticks without a reference: nine disagreeing ticks, a settle time,
+/// and one more disagreeing tick exclude the GPU (the count started again at zero after every tick without one).
+#[test]
+fn ticks_without_a_reference_do_not_reset_the_disagreement_count() {
+    let f = fixture();
+    let mut p = f.provider();
+    let id = f.agent();
+    p.description_changed();
+    let _ = flags_over(&f, &mut p, id, Some(30.0), 60.0, DISAGREE_TICKS - 1);
+    let during = flags_over(&f, &mut p, id, None, 60.0, 20);
+    let after = flags_over(&f, &mut p, id, Some(30.0), 60.0, 1);
+    assert_eq!(
+        (
+            during.iter().all(|flags| *flags == SampleFlags::NONE),
+            after
+        ),
+        (true, vec![SampleFlags::SOURCE_ERROR])
+    );
+}
+
+/// A GPU that was never compared (D3DKMT has no temperature for it) is not excluded, as before.
+#[test]
+fn a_gpu_without_any_reference_is_not_excluded() {
+    let f = fixture();
+    let mut p = f.provider();
+    let id = f.agent();
+    p.description_changed();
+    let flags = flags_over(&f, &mut p, id, None, 60.0, HOLD_TICKS + 5);
+    assert!(flags.iter().all(|flags| *flags == SampleFlags::NONE));
+}
+
 /// One provider per source: the `adl` provider describes only the ADL metric of the declaration.
 #[test]
 fn each_provider_describes_the_metrics_of_its_source() {
@@ -338,12 +413,8 @@ fn a_gpu_without_an_edge_temperature_is_excluded_when_d3dkmt_has_one() {
         assert_eq!(out.entries()[0], expected, "second {second}");
         f.advance(1);
     }
-    // Without a D3DKMT temperature there is nothing to compare: the values are used.
-    *f.reference.lock().unwrap() = None;
-    f.read_values(id, &[(AgentMetric::Usage, 0.5)]);
-    out.clear();
-    p.sample(&f.ctx(), &mut out).unwrap();
-    assert_eq!(out.entries()[0], (0, Some(0.5), SampleFlags::NONE));
+    // Once the reference is gone the exclusion lasts for HOLD_TICKS ticks, then the values are used again:
+    // `an_excluded_gpu_stays_excluded_while_its_reference_cannot_be_read`.
 }
 
 /// SG3A-F02: the `adl` provider has no reference of its own; it follows the `adlx` provider's verdict, so the

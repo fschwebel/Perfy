@@ -20,7 +20,9 @@
 //!   judged too), and keeps the verdicts in the hub ([`AgentHub::set_gpu_verdicts`]). A provider without a
 //!   reference of its own (`adl`) follows them (from the previous tick when it samples first), and every provider
 //!   writes the values of a GPU without a recent verdict invalid with SOURCE_ERROR, so no value is used unjudged.
-//!   A GPU without a D3DKMT temperature has nothing to compare: its verdict is "not excluded". The PDH
+//!   A GPU without a D3DKMT temperature has nothing to compare: its verdict is "not excluded". A GPU that was
+//!   compared keeps its verdict for [`HOLD_TICKS`] ticks while its reference cannot be read (a settle time of the
+//!   D3DKMT calls, adapters that wait to be opened again), so an exclusion does not end with the reference. The PDH
 //!   engine-utilisation cross-check of SG3a-03 is deferred (DEC-100 item 6).
 
 use crate::agent_hub::AgentHub;
@@ -45,6 +47,9 @@ pub const SOURCE_NVML: &str = "nvml";
 pub const DISAGREE_C: f64 = 10.0;
 /// Consecutive disagreeing seconds after which a GPU's values are not used.
 pub const DISAGREE_TICKS: u32 = 10;
+/// Ticks without a reference for which a compared GPU keeps its verdict: longer than the longest settle time of
+/// the D3DKMT calls (60 s) plus the wait before stale adapters are opened again (30 s).
+pub const HOLD_TICKS: u32 = 120;
 
 /// The reference temperature of a GPU (D3DKMT), if it has one now.
 pub type Reference = Box<dyn FnMut(&EntityKey) -> Option<f64> + Send>;
@@ -166,7 +171,16 @@ pub struct GpuProvider {
     /// The D3DKMT reference of the judge (`adlx`); `None` for a provider that follows the hub's verdicts (`adl`,
     /// `nvml`).
     reference: Option<Reference>,
-    disagree: HashMap<EntityKey, u32>,
+    disagree: HashMap<EntityKey, Compared>,
+}
+
+/// The cross-check state of a GPU that was compared with its reference.
+#[derive(Debug, Default, Clone, Copy)]
+struct Compared {
+    /// Consecutive ticks that disagreed.
+    count: u32,
+    /// Consecutive ticks without a reference since the last comparison.
+    without: u32,
 }
 
 impl GpuProvider {
@@ -219,19 +233,30 @@ impl GpuProvider {
     }
 
     /// Whether the GPU `entity` disagrees with `reference` (its D3DKMT temperature, if it has one now) for long
-    /// enough to be excluded. Without a reference there is nothing to compare; with one, a missing or stale edge
-    /// temperature (`edge` `None`) disagrees.
+    /// enough to be excluded. With a reference, a missing or stale edge temperature (`edge` `None`) disagrees.
+    /// Without one there is nothing to compare: a GPU that was never compared is not excluded, and a GPU that was
+    /// keeps its count and its verdict for [`HOLD_TICKS`] ticks (the reference is not read during a settle time of
+    /// the D3DKMT calls or before stale adapters are opened again, and an exclusion must not end for that), then
+    /// counts as a GPU without a D3DKMT temperature.
     fn judge(&mut self, entity: &EntityKey, reference: Option<f64>, edge: Option<f64>) -> bool {
         let Some(reference) = reference else {
-            self.disagree.remove(entity);
-            return false;
+            let Some(compared) = self.disagree.get_mut(entity) else {
+                return false;
+            };
+            compared.without = compared.without.saturating_add(1);
+            if compared.without > HOLD_TICKS {
+                self.disagree.remove(entity);
+                return false;
+            }
+            return compared.count >= DISAGREE_TICKS;
         };
-        let count = self.disagree.entry(entity.clone()).or_insert(0);
+        let compared = self.disagree.entry(entity.clone()).or_default();
+        compared.without = 0;
         match edge {
-            Some(a) if (a - reference).abs() <= DISAGREE_C => *count = 0,
-            _ => *count = count.saturating_add(1),
+            Some(a) if (a - reference).abs() <= DISAGREE_C => compared.count = 0,
+            _ => compared.count = compared.count.saturating_add(1),
         }
-        *count >= DISAGREE_TICKS
+        compared.count >= DISAGREE_TICKS
     }
 }
 

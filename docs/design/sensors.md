@@ -550,7 +550,11 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   that lists no GPU included); until one does, it answers nothing and asks again at its next call. A read that
   fails, or a GPU the kept list does not have, opens the adapters again 30 s after the last enumeration, so a
   handle that predates a driver reset or a device change is replaced; the kept list stays meanwhile and when that
-  enumeration is not made or fails (BC-784). The known-GPU enumeration that judges an agent's GPU declaration
+  enumeration is not made or fails (BC-784). While the reference of a GPU that was compared cannot be read (a
+  settle time, adapters that wait to be opened again), the cross-check keeps that GPU's count of disagreeing ticks
+  and its verdict for 120 ticks (`agent_gpu::HOLD_TICKS`: the longest settle time plus the 30 s), so an excluded
+  GPU stays excluded; after them it counts as a GPU without a D3DKMT temperature, which has nothing to compare
+  and is not excluded. The known-GPU enumeration that judges an agent's GPU declaration
   (`agent_hub`) goes through the gate as well; a declaration that no enumeration made for it could judge yet is
   judged again at the agent's next message ([ipc.md](ipc.md) §7.3). The doctor command's one-off `adapter_rows`
   read stays outside the gate.
