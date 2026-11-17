@@ -352,11 +352,11 @@ impl State {
                 self.last_error = Some(format!("maintenance: {e}"));
                 crate::migrate::Report::default()
             });
-        // Item 301: the one-time repair of the stored Ryzen Master records, best effort as the rewrite; its
-        // progress reaches the host through the status.
-        if let Err(e) = self.writer.continue_repair(crate::rmsdk_repair::BUDGET) {
-            self.last_error = Some(format!("maintenance: {e}"));
-        }
+        // Item 301: the one-time repair of the stored Ryzen Master records, best effort as the rewrite. A pass that
+        // fails stops the repair until the next start and reaches the host through the status
+        // (`WriterStatus::repair`, `Progress::Failed`), which logs it once at Warn. It is not a failed write, so it
+        // stays out of `last_error`, which the Health page reads as "Writes failed" until the next start (BC-2988).
+        let _ = self.writer.continue_repair(crate::rmsdk_repair::BUDGET);
         Ok(Maintenance {
             blocks_sealed: self.writer.sealed_blocks() - before,
             daily,

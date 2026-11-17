@@ -344,6 +344,33 @@ fn maintenance_on_request_reports_what_it_did() {
     handle.shutdown().expect("shutdown");
 }
 
+/// Item 301 review F5: a failed pass of the Ryzen Master records' repair stops the repair until the next start and
+/// shows in the status's repair progress, which the host logs once at Warn; it is not a failed write, so the writer's
+/// last error, which the Health page reads as "Writes failed" until the next start, stays clear.
+#[test]
+fn a_failed_repair_shows_in_its_progress_and_not_as_a_failed_write() {
+    let dir = TestDir::new("thread-repair-failed");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    // The repair's marks cannot be written: a temporary trigger of the writer's connection.
+    w.connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_repair_marks BEFORE INSERT ON main.job_state \
+             WHEN NEW.name LIKE 'repair/%' BEGIN SELECT RAISE(ABORT, 'no repair mark'); END;",
+        )
+        .expect("trigger");
+    let handle = spawn(w, config(&clock_at(BASE), Some(Duration::from_secs(3600)))).expect("spawn");
+    let status = handle.status(STATUS_WAIT).expect("status");
+    assert!(
+        matches!(
+            &status.repair,
+            Some(crate::rmsdk_repair::Progress::Failed { error }) if error.contains("no repair mark")
+        ),
+        "{status:?}"
+    );
+    assert_eq!(status.last_error, None);
+    handle.shutdown().expect("shutdown");
+}
+
 /// While the disk is full, the status says so and a flush is an error (nothing unwritten is acknowledged).
 #[test]
 fn a_full_disk_shows_in_the_status_and_fails_flushes() {

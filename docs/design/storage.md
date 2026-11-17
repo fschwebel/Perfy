@@ -594,7 +594,10 @@ Resolution = max(sensor LSB, analysis step):
     to flag (its chunks and the rollups of its changed series; failpoint `repair.before_commit`), then one
     transaction with the done mark `repair/rmsdk/v1` (its cover) and the counts (`.../refused`, `.../flagged`,
     `.../first`, `.../last`); the host logs what changed. No event kind of §4 fits a repair of stored data (they
-    record the machine, the collector's gaps and the readers' marks), so the log and these rows record it.
+    record the machine, the collector's gaps and the readers' marks), so the log and these rows record it. A pass
+    that fails (other than on a full disk, which leaves the repair for a later pass) stops the repair until the next
+    start; the host logs it once at Warn from the status, and it is not a failed write: the writer's last error, which
+    the Health page shows as "Writes failed", stays clear (BC-2988).
   - Crash safety and idempotence: a kill leaves each day either repaired whole, its chunks with its rollups, or as it
     was, and no done mark; the next start repairs what is left. A sample flagged already is neither counted nor
     written again, so a run after a complete one changes nothing. A day with a row that does not decode is skipped

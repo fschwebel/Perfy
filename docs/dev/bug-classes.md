@@ -12429,3 +12429,21 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     of a pause until space returns. Checked, not affected: `WriterError::classify` (its stage, seal and inventory
     paths return `rusqlite::Error` only, as `DbError::Sqlite`); `interrupt::is_interrupt` (called on the
     `rusqlite::Error` itself).
+
+### BC-2988 A failure with a report of its own shown as a failed write
+
+- **Class**: a best-effort task of the writer thread that reports its state on its own (a progress in the status, a
+  log line) also sets the thread's `last_error`, which the host logs as an Error and the Health page shows as
+  "Writes failed" until the next start, while samples are still written; the same failure is logged twice.
+- **Seen in**: item 301 review F5 (2026-11-17): a failed pass of the Ryzen Master records' repair set `last_error`
+  although `WriterStatus::repair` (`Progress::Failed`) carried it, logged once at Warn.
+- **Search**: `rg -n "last_error = Some" crates/perfy-store/src/writer_thread.rs`; for each, is it a failure of the
+  writes of samples (frames, flush, seals, daily job, inventory), or of a task that reports it elsewhere?
+- **Prevention**: a task with a report of its own keeps its failures there; `last_error` holds the failures of the
+  writes.
+- **Regression test**: `perfy-store`
+  `writer_thread::tests::a_failed_repair_shows_in_its_progress_and_not_as_a_failed_write` (default tier).
+- **Instances**:
+  - 2026-11-17 (item 301): the repair (fixed). Left as they are: the blob rewrite and the vacuum, best effort with
+    no other report (R2-F02, T4-F04); the relabel's refusals, which the relabel worker reports too, but three of
+    which record a block as kept for good, and whose only report in the window is the Health line.
