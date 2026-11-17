@@ -19,10 +19,13 @@
 //!   are device commands, which would bring a spun-down hard disk or an NVMe drive in a low-power device state
 //!   back up); its series are invalid without a flag for that tick, and its counters of the read before stay.
 //! - Deadline (S-F08 of the audit of 2026-11-15): each health read runs on a thread of its own and is waited
-//!   for until a deadline (NVMe 5 s, ATA 20 s; 40 s for all reads of one tick). A read still out then is asked
+//!   for until a deadline (NVMe 5 s, ATA 20 s; 40 s for all reads of one `sample()` or `on_event()` call, the
+//!   reads of disks that arrive in it and the grace after a cancel included). A read still out then is asked
 //!   to be given up (`CancelSynchronousIo`) and, when it does not return, left to its thread: the disk's series
 //!   are source errors, the other disks are read, and no other read of that disk is started until it returns,
-//!   so a drive that does not answer holds one thread and never the lane. The periods are unchanged.
+//!   also when the disk leaves the enumeration and comes back meanwhile (its slot is kept aside with the read
+//!   until it returns), so a drive that does not answer holds one thread and never the lane. At most
+//!   [`MAX_OUTSTANDING`] reads are out at once. The periods are unchanged.
 
 #![deny(
     clippy::indexing_slicing,
@@ -51,6 +54,16 @@ pub const ATA_SOURCE: &str = "ata";
 /// Disk numbers probed: the PDH disk provider's and the inventory's bound (`\\.\PhysicalDrive0` to `63`, PG-03),
 /// so that every disk the inventory lists can have its health series.
 const MAX_DISKS: u32 = super::disk::MAX_DISK_NUMBER;
+
+/// Reads of one provider that may be out at once, each a thread blocked in the storage stack: one per disk number
+/// probed. One read per disk at most is out (also for a disk that left the enumeration), so this is reached only
+/// by that many distinct disks that stopped answering; no read is started then until one returns.
+const MAX_OUTSTANDING: usize = MAX_DISKS as usize;
+
+/// The error of a disk whose read did not end in time or was not started.
+const LATE: perfy_win::Error = perfy_win::Error::Timeout {
+    api: "disk health query",
+};
 
 /// `STORAGE_BUS_TYPE` values (winioctl.h).
 const BUS_ATA: u32 = 3;
@@ -399,8 +412,12 @@ impl Access {
     /// - NVMe: a health log read takes 0.3 to 0.7 ms; 5 s is far above any healthy read.
     /// - ATA: the two reads take about 120 ms on a spinning disk and several seconds on one that its own timer
     ///   spun down (it spins up for them); 20 s covers a spin-up.
-    /// - Per tick: 40 s, below the 60 s after which the runtime judges a slow lane's call as hung, so that a
-    ///   second and a third disk that do not answer are not waited for in the same tick.
+    /// - Per call (`sample()`, `on_event()` or the construction): 40 s for all its reads, the reads of disks that
+    ///   arrive in it and each [`CANCEL_GRACE`] included, so that a second and a third disk that do not answer
+    ///   are not waited for in the same call. The runtime judges a call of these providers as hung after 60 s
+    ///   (`RuntimeConfig::hard_limit_us`: `slow_hard_limit_us`, 60 s, is below twice the 30 s and 10 min periods;
+    ///   `on_event()` gets the larger of it and the 10 s event limit); the 20 s left cover the enumeration
+    ///   and the seek-penalty query of an arriving ATA disk, which are not timed.
     fn os(protocol: Protocol) -> Access {
         Access {
             enumerate: Arc::new(enumerate),
@@ -414,19 +431,19 @@ impl Access {
         }
     }
 
-    /// One read of disk `number` within what is left of the budget of a tick whose reads began at `started`: the
-    /// reading, or a time-out error with the query that is still out, if one is. Nothing is started once the
-    /// budget is used up.
+    /// One read of disk `number` within what is left of the budget of a call that began at `started`: the
+    /// reading, or a time-out error with the query that is still out, if one is. The wait leaves room for the
+    /// grace after a cancel, so the call's reads end within the budget; nothing is started once it is used up.
     fn read_within(
         &self,
         protocol: Protocol,
         number: u32,
         started: Instant,
     ) -> (Result<Reading, perfy_win::Error>, Option<Pending>) {
-        const LATE: perfy_win::Error = perfy_win::Error::Timeout {
-            api: "disk health query",
-        };
-        let left = self.budget.saturating_sub(started.elapsed());
+        let left = self
+            .budget
+            .saturating_sub(started.elapsed())
+            .saturating_sub(CANCEL_GRACE);
         if left.is_zero() {
             return (Err(LATE), None);
         }
@@ -485,6 +502,9 @@ enum Timed {
 pub struct DiskHealth {
     protocol: Protocol,
     disks: Vec<Slot>,
+    /// Disks that left the enumeration while a read of them was out (BC-2201): kept until that read returns, so
+    /// that a disk that comes back meanwhile gets no second read beside it. One entry per disk.
+    departed: Vec<Slot>,
     /// The set was rebuilt after a tick found a disk not described (BC-460).
     changed: bool,
     access: Access,
@@ -618,40 +638,56 @@ impl DiskHealth {
         Ok(DiskHealth {
             protocol,
             disks,
+            departed: Vec::new(),
             changed: false,
             access,
         })
     }
 
     /// Replaces the described disks with `found` (of this protocol, non-empty), keeping the previous read, the
-    /// offered series and a query still out of those that stay; a disk that arrives is read once to learn what
-    /// it offers.
-    fn rebuild(&mut self, found: Vec<Found>) {
+    /// offered series and a query still out of those that stay. A disk that comes back while a read of it is
+    /// still out takes its slot back, without a read; a disk that arrives is read once, within what is left of
+    /// the budget of the call that began at `started`, to learn what it offers. A disk that leaves with a read
+    /// out is kept aside until that read returns.
+    fn rebuild(&mut self, found: Vec<Found>, started: Instant) {
         let mut disks: Vec<Slot> = Vec::with_capacity(found.len());
         let mut old = std::mem::take(&mut self.disks);
-        let started = Instant::now();
+        let mut departed = std::mem::take(&mut self.departed);
+        let mut outstanding = old
+            .iter()
+            .chain(&departed)
+            .filter(|d| d.pending.is_some())
+            .count();
         for f in found {
-            let kept = old
-                .iter()
-                .position(|d| d.entity == f.entity)
-                .map(|i| old.swap_remove(i));
-            let (prev, offered, pending) = match kept {
-                Some(d) => (d.prev, d.offered, d.pending),
-                None => {
-                    let (reading, pending) =
-                        self.access.read_within(self.protocol, f.number, started);
-                    let offered = offered_by(&f, reading.as_ref().ok(), &*self.access.solid_state);
-                    (None, offered, pending)
+            if let Some(i) = old.iter().position(|d| d.entity == f.entity) {
+                disks.push(old.swap_remove(i));
+                continue;
+            }
+            if let Some(i) = departed.iter().position(|d| d.entity == f.entity) {
+                let back = departed.swap_remove(i);
+                if back.pending.as_ref().is_some_and(|p| !p.returned()) {
+                    // The counters of before it left are not continued (as for a disk that arrives).
+                    disks.push(Slot { prev: None, ..back });
+                    continue;
                 }
+            }
+            let (reading, pending) = if outstanding < MAX_OUTSTANDING {
+                self.access.read_within(self.protocol, f.number, started)
+            } else {
+                (Err(LATE), None)
             };
+            outstanding = outstanding.saturating_add(usize::from(pending.is_some()));
+            let offered = offered_by(&f, reading.as_ref().ok(), &*self.access.solid_state);
             disks.push(Slot {
                 entity: f.entity,
-                prev,
+                prev: None,
                 offered,
                 pending,
             });
         }
+        departed.extend(old.into_iter().filter(|d| d.pending.is_some()));
         self.disks = disks;
+        self.departed = departed;
     }
 
     /// Writes the values of one disk (one per entry of the protocol's list) for the series it offers, from the
@@ -708,31 +744,42 @@ impl Provider for DiskHealth {
     }
 
     fn sample(&mut self, _ctx: &TickCtx, out: &mut FrameWriter) -> Result<(), ProviderError> {
+        // One budget for the whole call, the rebuild included.
+        let started = Instant::now();
         let access = self.access.clone();
         let found = (access.enumerate)();
         let n = self.protocol.metrics().len();
         let mut base = 0;
-        let started = Instant::now();
+        // Queries of an earlier tick that have returned are forgotten (their data is old).
+        for slot in &mut self.disks {
+            if slot.pending.as_ref().is_some_and(Pending::returned) {
+                slot.pending = None;
+            }
+        }
+        self.departed
+            .retain(|d| d.pending.as_ref().is_some_and(|p| !p.returned()));
+        let mut outstanding = self
+            .disks
+            .iter()
+            .chain(&self.departed)
+            .filter(|d| d.pending.is_some())
+            .count();
         for i in 0..self.disks.len() {
             let Some(slot) = self.disks.get_mut(i) else {
                 continue;
             };
             // A query of an earlier tick that is still out: no other is started for this disk, so a drive that
             // does not answer holds one thread, never one more per tick.
-            let still_out = slot.pending.as_ref().is_some_and(|p| !p.returned());
-            if !still_out {
-                slot.pending = None;
-            }
+            let still_out = slot.pending.is_some();
             let number = found
                 .iter()
                 .find(|f| f.entity == slot.entity && f.protocol == self.protocol)
                 .map(|f| f.number);
             let reading = match number {
-                Some(_) if still_out => Some(Err(perfy_win::Error::Timeout {
-                    api: "disk health query",
-                })),
+                Some(_) if still_out || outstanding >= MAX_OUTSTANDING => Some(Err(LATE)),
                 Some(number) => {
                     let (reading, pending) = access.read_within(self.protocol, number, started);
+                    outstanding = outstanding.saturating_add(usize::from(pending.is_some()));
                     slot.pending = pending;
                     Some(reading)
                 }
@@ -770,7 +817,7 @@ impl Provider for DiskHealth {
         let mine_entities: Vec<EntityKey> = mine.iter().map(|f| f.entity.clone()).collect();
         let described: Vec<EntityKey> = self.disks.iter().map(|d| d.entity.clone()).collect();
         if super::adds_entity(&described, &mine_entities) {
-            self.rebuild(mine);
+            self.rebuild(mine, started);
             self.changed = true;
         }
         Ok(())
@@ -784,6 +831,7 @@ impl Provider for DiskHealth {
                 }
             }
             RuntimeEvent::DeviceChange => {
+                let started = Instant::now();
                 let found: Vec<Found> = (self.access.enumerate)()
                     .into_iter()
                     .filter(|f| f.protocol == self.protocol)
@@ -791,7 +839,7 @@ impl Provider for DiskHealth {
                 if found.is_empty() {
                     return;
                 }
-                self.rebuild(found);
+                self.rebuild(found, started);
                 self.changed = false;
             }
             _ => {}

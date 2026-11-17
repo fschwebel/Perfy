@@ -782,12 +782,18 @@ definition; a threshold needs load measurements)*.
     between. A power state that cannot be read does not stop the query. The periods are unchanged;
   - deadline (item 265, S-F08): each health read runs on a thread of its own (`perfy-disk-query`) and is waited
     for until a deadline: NVMe 5 s (a read takes 0.3 to 0.7 ms), ATA 20 s (about 120 ms on a spinning disk,
-    several seconds on one that its own timer spun down), and 40 s for all the reads of one tick, below the 60 s
-    after which the runtime judges a slow lane's call as hung. A read still out at its deadline is asked to be
+    several seconds on one that its own timer spun down), and 40 s for all the reads of one call (`sample()`,
+    `on_event()`), the read of a disk that arrives in it and the 250 ms grace after each cancel included, below
+    the 60 s after which the runtime judges such a call as hung (`slow_hard_limit_us`; the 20 s left cover the
+    enumeration and the seek-penalty query of an arriving ATA disk); before, the rebuild for an arriving disk
+    had a budget of its own and a call could reach 80 s. A read still out at its deadline is asked to be
     given up (`perfy_win::device::cancel_synchronous_io`, `CancelSynchronousIo`) and, when it has not returned
     250 ms later, left to its thread: the disk's series are source errors, the other disks are read, and no other
-    read of that disk is started until the one that is out returns (it is asked again to give up at each tick), so
-    a drive that does not answer holds one thread and never the lane. A read that panics is an error of its disk.
+    read of that disk is started until the one that is out returns (it is asked again to give up at each tick),
+    also when the disk leaves the enumeration and comes back meanwhile: its slot is kept aside with the read until
+    that returns (BC-2201; before, each removal and return of a hung disk left one more blocked thread). At most 64
+    reads (one per disk number probed) are out at once per provider. So a drive that does not answer holds one
+    thread and never the lane. A read that panics is an error of its disk.
     The enumeration of the disks (an open and a descriptor query per disk number) has no deadline *(open)*;
   - a series is described per drive, from what one read of the drive offered when it was found (BC-2870): an ATA
     drive whose SMART data lacks an attribute, or that gives no temperature in statistics page 5 or SMART 194, and an

@@ -245,6 +245,7 @@ fn ata_wear_is_described_only_for_drives_that_offer_it() {
             slot("Example SSD", ssd),
             slot("Example Odd", unknown_class_with_page_7),
         ],
+        departed: Vec::new(),
         changed: false,
         access: Access::os(Protocol::Ata),
     };
@@ -319,6 +320,7 @@ fn local_indexes_follow_each_drives_own_series() {
             // taken by position in the protocol's list, not by their order in the offered list (LV1-SR-02).
             slot("Example Gaps", vec![1, 3, 5]),
         ],
+        departed: Vec::new(),
         changed: false,
         access: Access::os(Protocol::Ata),
     };
@@ -439,6 +441,8 @@ struct Script {
     access: Access,
     started: Arc<Vec<std::sync::atomic::AtomicUsize>>,
     release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    /// The disks the enumeration lists (all at first).
+    present: Arc<std::sync::Mutex<Vec<bool>>>,
 }
 
 impl Script {
@@ -479,9 +483,18 @@ impl Script {
                 Disk::PoweredDownOnce => answer(),
             }
         };
+        let present = Arc::new(std::sync::Mutex::new(vec![true; found.len()]));
+        let listed = Arc::clone(&present);
         Script {
             access: Access {
-                enumerate: Arc::new(move || found.clone()),
+                enumerate: Arc::new(move || {
+                    let listed = listed.lock().unwrap();
+                    found
+                        .iter()
+                        .filter(|f| listed[f.number as usize])
+                        .cloned()
+                        .collect()
+                }),
                 read: Arc::new(read),
                 solid_state: Arc::new(|_| Some(true)),
                 deadline,
@@ -489,6 +502,15 @@ impl Script {
             },
             started,
             release,
+            present,
+        }
+    }
+
+    /// Lists only the disks `shown` from now on (a removal, or a return).
+    fn show(&self, shown: &[usize]) {
+        let mut present = self.present.lock().unwrap();
+        for (i, p) in present.iter_mut().enumerate() {
+            *p = shown.contains(&i);
         }
     }
 
@@ -620,17 +642,83 @@ fn a_read_that_panics_is_a_source_error_of_its_disk_only() {
 
 #[test]
 fn nothing_is_started_once_the_budget_of_a_tick_is_used_up() {
-    // Three drives that do not answer and a budget that the first one uses up.
+    // Three drives that do not answer and a budget that the first one uses up (its deadline and the grace).
     let script = Script::new(
         &[Disk::Answers, Disk::Hangs, Disk::Hangs, Disk::Hangs],
         SHORT,
-        SHORT,
+        SHORT + CANCEL_GRACE,
     );
     let _provider = script.provider();
     assert_eq!(
         (script.started(1), script.started(2), script.started(3)),
         (1, 0, 0)
     );
+}
+
+/// A provider that describes disks 0 to `n - 1` of `script`, without a read out.
+fn described(script: &Script, n: usize) -> DiskHealth {
+    DiskHealth {
+        protocol: Protocol::Nvme,
+        disks: (0..n)
+            .map(|i| {
+                slot(
+                    &format!("Example NVMe {i}"),
+                    (0..NVME_METRICS.len()).collect(),
+                )
+            })
+            .collect(),
+        departed: Vec::new(),
+        changed: false,
+        access: script.access.clone(),
+    }
+}
+
+/// BC-2979: the reads of a tick and the read of a disk that arrives in it share one budget, so that the call
+/// stays below the lane's hang limit. Two described disks that do not answer use it up (each read waits for
+/// its deadline or what is left of the budget, and the grace that follows counts in it); the third disk, silent
+/// too and found in the same tick, is described without a read.
+#[test]
+fn the_reads_of_a_tick_and_the_rebuild_share_one_budget() {
+    let deadline = Duration::from_millis(100);
+    // The first read takes the deadline and the grace (350 ms); the second what is left: the budget is used up.
+    let budget = deadline + CANCEL_GRACE + deadline + CANCEL_GRACE;
+    let script = Script::new(&[Disk::Hangs, Disk::Hangs, Disk::Hangs], deadline, budget);
+    let mut provider = described(&script, 2);
+    // Not `tick`: the set is rebuilt after the tick is written.
+    provider.sample(&ctx(), &mut FrameWriter::new()).unwrap();
+    assert_eq!(script.started(2), 0, "no read once the budget is used up");
+    assert_eq!(provider.disks.len(), 3, "the arriving disk is described");
+    assert!(provider.description_changed());
+}
+
+/// BC-2201: a disk that leaves the enumeration and comes back while its read is still out gets no second read
+/// beside it; once that read returns, the disk is read again.
+#[test]
+fn a_disk_that_leaves_and_comes_back_while_its_read_is_out_gets_no_second_read() {
+    let script = Script::new(&[Disk::Answers, Disk::Hangs], SHORT, LONG);
+    let mut provider = script.provider();
+    assert_eq!(script.started(1), 1, "out since the start");
+    for _ in 0..3 {
+        script.show(&[0]);
+        provider.on_event(&RuntimeEvent::DeviceChange);
+        script.show(&[0, 1]);
+        provider.on_event(&RuntimeEvent::DeviceChange);
+    }
+    assert!(all_source_errors(&tick(&mut provider)[1]));
+    assert_eq!(script.started(1), 1, "no read beside the one that is out");
+    script.release();
+    let start = Instant::now();
+    loop {
+        if !all_source_errors(&tick(&mut provider)[1]) {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the query never returned"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(script.started(1), 2, "the read that was out, then one new");
 }
 
 #[test]
@@ -648,6 +736,7 @@ fn a_powered_down_tick_keeps_the_counters_of_the_read_before_it() {
             offered: (0..NVME_METRICS.len()).collect(),
             pending: None,
         }],
+        departed: Vec::new(),
         changed: false,
         access: script.access.clone(),
     };
