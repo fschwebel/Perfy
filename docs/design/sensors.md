@@ -663,8 +663,10 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   and is not excluded. A compared GPU the agent drops from its declaration keeps its state the same way: each
   tick it is not judged counts as a tick without its reference, so dropping it and declaring it again neither
   ends an exclusion nor starts its count again (review R2 L1, BC-2983). States exist only for GPUs compared with a
-  D3DKMT reference, real adapters of this PC; they are capped at 8 (`agent_gpu::MAX_COMPARED`, the declaration
-  limit of the wire), the undeclared GPU closest to the end of its hold going first. The known-GPU enumeration that judges an agent's GPU declaration
+  D3DKMT reference, real adapters of this PC with a D3DKMT temperature; they are capped at 64
+  (`agent_gpu::MAX_COMPARED`, a number of such adapters no PC has). Past the cap, states that are not excluded go
+  before excluded ones, undeclared GPUs before declared ones within each group, the one closest to the end of its
+  hold first, so an agent cannot evict an exclusion by declaring other GPUs. The known-GPU enumeration that judges an agent's GPU declaration
   (`agent_hub`) goes through the gate as well; a declaration that no enumeration made for it could judge yet is
   judged again at the agent's next message, and the GPUs it accepted for now from an older listing are withdrawn
   after 60 s, the longest settle time ([ipc.md](ipc.md) §7.3). The doctor command's one-off `adapter_rows`

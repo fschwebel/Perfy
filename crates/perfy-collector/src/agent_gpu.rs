@@ -53,10 +53,10 @@ pub const DISAGREE_TICKS: u32 = 10;
 /// the D3DKMT calls (60 s) plus the wait before stale adapters are opened again (30 s).
 pub const HOLD_TICKS: u32 = 120;
 /// Most GPUs the cross-check keeps a state for. A state exists only for a GPU that was compared with its D3DKMT
-/// reference, so for a hardware GPU of this PC, whatever the agent declares; the cap bounds the map all the same
-/// (AGENTS.md section 15). A declaration lists at most [`perfy_wire::agent::MAX_GPUS`] GPUs, so a PC whose GPUs
-/// one declaration can hold never reaches it.
-pub const MAX_COMPARED: usize = perfy_wire::agent::MAX_GPUS;
+/// reference, so for a hardware adapter of this PC with a D3DKMT temperature, whatever the agent declares; no PC
+/// has 64 of them, so the cap is never reached in practice and only bounds the map (AGENTS.md section 15). Past it,
+/// states that are not excluded go first, so an excluded state goes only when more than 64 GPUs are excluded.
+pub const MAX_COMPARED: usize = 64;
 
 /// The reference temperature of a GPU (D3DKMT), if it has one now.
 pub type Reference = Box<dyn FnMut(&EntityKey) -> Option<f64> + Send>;
@@ -269,8 +269,10 @@ impl GpuProvider {
     /// After the verdicts of a tick: the state of a compared GPU the declaration no longer lists is kept as for a
     /// declared GPU without a reference (review R2 L1, BC-2983). Each tick it is not judged counts as one without a
     /// comparison, and the state goes after [`HOLD_TICKS`] such ticks, so an agent that drops a GPU and declares it
-    /// again meets its count and its verdict instead of a GPU never compared. Past [`MAX_COMPARED`] states, those
-    /// closest to the end of their hold go first, undeclared GPUs before declared ones.
+    /// again meets its count and its verdict instead of a GPU never compared. Past [`MAX_COMPARED`] states, the
+    /// states that are not excluded go before the excluded ones (an agent must not evict an exclusion by declaring
+    /// other GPUs, review R2-b finding 2), undeclared GPUs before declared ones within each group, and those closest
+    /// to the end of their hold first.
     fn hold_undeclared(&mut self) {
         let declared = &self.declared;
         self.disagree.retain(|entity, compared| {
@@ -284,7 +286,13 @@ impl GpuProvider {
             let last = self
                 .disagree
                 .iter()
-                .max_by_key(|(entity, compared)| (!declared.contains(entity), compared.without))
+                .max_by_key(|(entity, compared)| {
+                    (
+                        compared.count < DISAGREE_TICKS,
+                        !declared.contains(entity),
+                        compared.without,
+                    )
+                })
                 .map(|(entity, _)| entity.clone());
             let Some(last) = last else {
                 break;

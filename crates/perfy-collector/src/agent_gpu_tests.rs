@@ -442,11 +442,14 @@ fn a_gpu_dropped_for_longer_than_the_hold_starts_fresh() {
     );
 }
 
-/// The cross-check keeps a state for at most `MAX_COMPARED` GPUs: past it, the entry of an undeclared GPU closest to
-/// the end of its hold goes (here the first GPU dropped), so no sequence of declarations grows the map.
+/// The cross-check keeps a state for at most `MAX_COMPARED` GPUs, and past it the states that are not excluded go
+/// first (review R2-b finding 2): an agent that drops an excluded GPU and declares more other GPUs with a reference
+/// than the cap, a declaration at a time, neither evicts its state (it was "never compared" when declared again)
+/// nor grows the map beyond the cap.
 #[test]
-fn the_cross_check_keeps_at_most_max_compared_gpus() {
-    let instances: Vec<String> = (0..=MAX_COMPARED)
+fn the_cross_check_keeps_an_excluded_state_over_the_cap() {
+    let per_declaration = perfy_wire::agent::MAX_GPUS;
+    let instances: Vec<String> = (0..=MAX_COMPARED + per_declaration)
         .map(|i| format!(r"PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_C0\4&1&0&{i}"))
         .collect();
     let all: Vec<&str> = instances.iter().map(String::as_str).collect();
@@ -454,23 +457,25 @@ fn the_cross_check_keeps_at_most_max_compared_gpus() {
     let mut p = f.provider();
     let id = f.agent();
     *f.reference.lock().unwrap() = Some(30.0);
-    // Without readings, every GPU with a reference disagrees: all excluded.
-    redeclare(&f, &mut p, id, &all[..MAX_COMPARED]);
+    // Without readings, a GPU with a reference disagrees: the first GPU is excluded after DISAGREE_TICKS ticks.
+    redeclare(&f, &mut p, id, &all[..1]);
     idle_ticks(&f, &mut p, DISAGREE_TICKS);
-    redeclare(&f, &mut p, id, &all[1..MAX_COMPARED]);
-    idle_ticks(&f, &mut p, 1);
-    redeclare(&f, &mut p, id, &all[MAX_COMPARED..]);
-    idle_ticks(&f, &mut p, 1);
+    // The others, one tick each (one disagreeing tick: not excluded), more than the cap in all.
+    for others in all[1..].chunks(per_declaration) {
+        redeclare(&f, &mut p, id, others);
+        idle_ticks(&f, &mut p, 1);
+    }
+    let kept = p.disagree.len();
     *f.reference.lock().unwrap() = None;
-    redeclare(&f, &mut p, id, &all[..MAX_COMPARED]);
+    redeclare(&f, &mut p, id, &all[..1]);
     idle_ticks(&f, &mut p, 1);
-    let excluded: Vec<bool> = all[..MAX_COMPARED]
-        .iter()
-        .map(|i| f.hub.gpu_verdict(&gpu(i)).map(|(_, e)| e).unwrap())
-        .collect();
-    let mut expected = vec![true; MAX_COMPARED];
-    expected[0] = false;
-    assert_eq!(excluded, expected);
+    assert_eq!(
+        (
+            f.hub.gpu_verdict(&gpu(all[0])).map(|(_, e)| e),
+            kept <= MAX_COMPARED
+        ),
+        (Some(true), true)
+    );
 }
 
 /// One provider per source: the `adl` provider describes only the ADL metric of the declaration.
