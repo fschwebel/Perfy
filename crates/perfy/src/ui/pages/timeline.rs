@@ -1946,14 +1946,15 @@ pub(crate) fn limiter_fill(state: State, limiter: Option<&str>, visuals: &egui::
 
 /// The Workload, Limited by and Not recorded lanes of `reply` for Measurements' lanes item (item 298, UIR-46): as this
 /// page draws them with Details off and without shading by confidence, from the runs as they are (no strip bins),
-/// without the AI phase lane; `devices` name the GPUs and drives, `visuals` give the theme's colours.
+/// without the AI phase lane; `devices` name the GPUs, drives and adapters (the model's, `Model::device_names`, as this
+/// page's), `visuals` give the theme's colours.
 pub(crate) fn context_lanes(
     reply: &TimelineReply,
-    devices: &DeviceNames,
+    devices: &std::sync::Arc<DeviceNames>,
     visuals: &egui::Visuals,
 ) -> Vec<Lane> {
     let state = TimelineState {
-        devices: devices.clone(),
+        devices: std::sync::Arc::clone(devices),
         ..TimelineState::default()
     };
     let lanes = build_lanes(reply, &state, &Colours::from_visuals(visuals), &[]);

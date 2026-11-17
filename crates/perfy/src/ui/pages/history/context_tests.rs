@@ -102,7 +102,7 @@ fn the_legend_lists_every_share_or_an_other_share() {
         (30, Limited, Some("CPU_1T"), Some(2)),
         (10, Unconstrained, None, Some(2)),
     ]);
-    let devices = DeviceNames::default();
+    let devices = Arc::new(DeviceNames::default());
     let built = build(&few, &devices, &visuals());
     let (rows, total) = shares(&few, &built, (at(0), at(700)), grey());
     let names: Vec<(&str, u32)> = rows.iter().map(|r| (r.name.as_str(), r.percent)).collect();
@@ -144,7 +144,7 @@ fn the_shares_count_the_range_shown() {
         (100, Limited, Some("CPU_ALL"), None),
         (100, Limited, Some("GPU"), None),
     ]);
-    let built = build(&reply, &DeviceNames::default(), &visuals());
+    let built = build(&reply, &Arc::default(), &visuals());
     let (rows, total) = shares(&reply, &built, (at(50), at(200)), grey());
     assert_eq!(total, 150.0);
     let names: Vec<(&str, u32)> = rows.iter().map(|r| (r.name.as_str(), r.percent)).collect();
@@ -164,7 +164,7 @@ fn the_lanes_are_workload_limited_by_and_not_recorded() {
         (10, Unconstrained, None, Some(2)),
     ]);
     let v = visuals();
-    let built = build(&reply, &DeviceNames::default(), &v);
+    let built = build(&reply, &Arc::default(), &v);
     let names: Vec<&str> = built.lanes.iter().map(|l| l.name.as_str()).collect();
     assert_eq!(names, NAMES);
     let limiter = &built.lanes[1];
@@ -246,8 +246,9 @@ fn a_session_zooms_with_a_ten_percent_margin() {
     let _ = session_zoom(&odd, Timestamp::from_micros(i64::MAX));
 }
 
-/// The fingerprint changes with what the lanes are built from (a run's state, the theme, the inventory) and stays
-/// while it does not (a run's confidence is not drawn without shading).
+/// The fingerprint changes with what the lanes are built from (a run's state, the theme, the model's device names:
+/// the inventory, and the catalogue that numbers the adapters) and stays while it does not (a run's confidence is
+/// not drawn without shading).
 #[test]
 fn the_fingerprint_follows_what_the_lanes_are_built_from() {
     use LabelState::{Limited, Unconstrained};
@@ -255,16 +256,17 @@ fn the_fingerprint_follows_what_the_lanes_are_built_from() {
         (10, Limited, Some("GPU"), Some(2)),
         (5, Unconstrained, None, None),
     ]);
-    let base = fingerprint(&reply, true, None);
-    assert_eq!(base, fingerprint(&reply.clone(), true, None));
+    let base = fingerprint(&reply, true, (1, 1));
+    assert_eq!(base, fingerprint(&reply.clone(), true, (1, 1)));
     let mut other = reply.clone();
     other.runs[1].state = LabelState::Capped;
-    assert_ne!(base, fingerprint(&other, true, None));
-    assert_ne!(base, fingerprint(&reply, false, None));
-    assert_ne!(base, fingerprint(&reply, true, Some((at(0), 3))));
+    assert_ne!(base, fingerprint(&other, true, (1, 1)));
+    assert_ne!(base, fingerprint(&reply, false, (1, 1)));
+    assert_ne!(base, fingerprint(&reply, true, (2, 1)), "another inventory");
+    assert_ne!(base, fingerprint(&reply, true, (1, 2)), "another catalogue");
     let mut confidence = reply.clone();
     confidence.runs[0].confidence = Some(0.1);
-    assert_eq!(base, fingerprint(&confidence, true, None));
+    assert_eq!(base, fingerprint(&confidence, true, (1, 1)));
 }
 
 /// A segment `[from, to)` of fill `n` (a grey of that level) without text.

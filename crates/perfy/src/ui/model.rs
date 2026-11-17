@@ -1113,8 +1113,7 @@ impl Model {
     /// (`DeviceNames::adapter_number`, item 302). Kept until the inventory or the catalogue changes (P-F06: built about
     /// ten times in a pass of Now).
     pub fn device_names(&self) -> std::sync::Arc<crate::ui::device_names::DeviceNames> {
-        let key = (self.inventory.revision(), self.series.revision());
-        self.kept.device_names.get(key, || {
+        self.kept.device_names.get(self.device_names_key(), || {
             std::sync::Arc::new(
                 crate::ui::device_names::DeviceNames::from_snapshot(
                     self.inventory.as_ref().and_then(Option::as_ref),
@@ -1122,6 +1121,12 @@ impl Model {
                 .with_adapters(self.adapters.clone()),
             )
         })
+    }
+
+    /// The key [`Model::device_names`] are kept under, the revisions of the inventory and of the catalogue: a page
+    /// that keeps what it built from the device names keys it on this too (item 298, Measurements' lanes item).
+    pub fn device_names_key(&self) -> (u64, u64) {
+        (self.inventory.revision(), self.series.revision())
     }
 
     /// How well Perfy supports each component of this PC (`support::assess` of [`support::Input::from_model`]), for

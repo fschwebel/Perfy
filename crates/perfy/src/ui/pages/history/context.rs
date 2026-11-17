@@ -4,8 +4,9 @@
 //! collapsed and removed as the charts are, stored with them, one per page and no chart number.
 //!
 //! - Data: the Timeline runs of the page range, only through [`HistoryState::timeline_runs`] (the request is sent while
-//!   the page has the item, `limiters::request`). The lanes are built once per answer, theme and inventory, and kept
-//!   ([`LanesView`]): the answer is fingerprinted at each frame, never cloned. They are drawn in columns of one point,
+//!   the page has the item, `limiters::request`). The lanes are built once per answer, theme and device names (the
+//!   model's, `Model::device_names`), and kept ([`LanesView`]): the answer is fingerprinted at each frame, never
+//!   cloned. They are drawn in columns of one point,
 //!   at most one rectangle per column and lane ([`by_column`]), worked out once per answer and column width.
 //! - Layout: the names stand in the left gutter of the page's time column and the plot over the charts' time axis
 //!   (`TimeColumn::plot_x`, SD7: the gutter is the widest of the value marks, the lane names and the heat strip's row
@@ -188,20 +189,16 @@ impl Fnv {
 }
 
 /// The fingerprint of what the lanes and the share keys are built from: the answer's range and runs (their span,
-/// labelled seconds, state, limiter, workload and reason), the theme and the inventory that names the devices.
-fn fingerprint(reply: &TimelineReply, dark: bool, inventory: Option<(Timestamp, usize)>) -> u64 {
+/// labelled seconds, state, limiter, workload and reason), the theme and the key of the model's device names
+/// (`Model::device_names_key`: the inventory, and the catalogue that numbers the adapters, item 302).
+fn fingerprint(reply: &TimelineReply, dark: bool, devices: (u64, u64)) -> u64 {
     let mut f = Fnv::new();
     f.signed(reply.from.micros());
     f.signed(reply.to.micros());
     f.word(u64::from(reply.workload.map_or(0, |w| u16::from(w) + 1)));
     f.word(u64::from(dark));
-    match inventory {
-        Some((at, n)) => {
-            f.signed(at.micros());
-            f.word(n as u64);
-        }
-        None => f.word(u64::MAX),
-    }
+    f.word(devices.0);
+    f.word(devices.1);
     f.word(reply.runs.len() as u64);
     for r in &reply.runs {
         f.signed(r.from.micros());
@@ -216,7 +213,7 @@ fn fingerprint(reply: &TimelineReply, dark: bool, inventory: Option<(Timestamp, 
 }
 
 /// The lanes and share keys of `reply` (`devices` name the GPUs and drives, `visuals` give the theme's colours).
-fn build(reply: &TimelineReply, devices: &DeviceNames, visuals: &egui::Visuals) -> Built {
+fn build(reply: &TimelineReply, devices: &Arc<DeviceNames>, visuals: &egui::Visuals) -> Built {
     let mut lanes = timeline::context_lanes(reply, devices, visuals);
     for lane in &mut lanes {
         merge_touching(&mut lane.segments);
@@ -771,23 +768,18 @@ fn hover_text(
 }
 
 /// The lanes of the answer `reply` built and kept by the page, built again only when the answer, the theme or the
-/// inventory changed.
+/// model's device names changed (BC-2976: the key names every input of the lanes).
 fn kept(app: &mut App, visuals: &egui::Visuals) -> Option<Arc<Built>> {
-    let inventory = app
-        .model
-        .inventory
-        .as_ref()
-        .and_then(Option::as_ref)
-        .map(|s| (s.taken_at, s.items.len()));
+    let names = app.model.device_names_key();
     let h = &app.history;
     let (_, reply) = h.timeline_runs()?;
-    let key = fingerprint(reply, visuals.dark_mode, inventory);
+    let key = fingerprint(reply, visuals.dark_mode, names);
     if let Some((k, built)) = &h.context.built
         && *k == key
     {
         return Some(Arc::clone(built));
     }
-    let devices = DeviceNames::from_snapshot(app.model.inventory.as_ref().and_then(Option::as_ref));
+    let devices = app.model.device_names();
     let built = Arc::new(build(reply, &devices, visuals));
     let view = &mut app.history.context;
     view.built = Some((key, Arc::clone(&built)));
@@ -818,7 +810,7 @@ pub(super) fn body(ui: &mut egui::Ui, app: &mut App, collapsed: bool, page: &Pag
         .filter(|_| !collapsed)
         .map(|b| columns_kept(app, b, column_width(page.range, points)));
     let p = app.profile.clone();
-    let devices = DeviceNames::from_snapshot(app.model.inventory.as_ref().and_then(Option::as_ref));
+    let devices = app.model.device_names();
     let stopped = app.model.recording_stopped();
     let h = &app.history;
     let (Some(built), Some((covered, reply))) = (built, h.timeline_runs()) else {

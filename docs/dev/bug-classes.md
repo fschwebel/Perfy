@@ -1880,6 +1880,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   prevention is the integration rule in conventions.md.
 - **Instances**:
   - BC-100 2026-10-06: M5.15 gallery example (fixed by adding `in_run: false`).
+  - 2026-11-17 (items 297 to 302 replayed onto main): 3e2bdad0, the clean pick of the lanes item's first commit
+    (item 298), built a `TimelineState` with a `DeviceNames` value where main's item 256 holds an `Arc`; it shared
+    the batch's gate (DEC-191) and did not build until the next commit, which takes the model's kept device names.
+    Searched: the replay's other clean picks; every gate of the replay before this one built the workspace with
+    clippy `--all-targets` and met no other break.
 
 ### BC-120 Hardware left selected on an error path
 
