@@ -756,12 +756,18 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   until the pointer moves, or a pointer button is pressed, on a chart (SD10, BC-2968, `HistoryState::cursor_placed`,
   `ChartView::held`): a pointer at rest on a plot, where the button of the other page was, is no cursor; the plots,
   the CPU chart's heat strip and per-core charts draw the placed cursor and no crosshair, hover label or tooltip under
-  it. A press off the charts (the status line, a legend row, a header button) leaves it placed. Before, the plot
-  under a pointer at rest replaced the placed cursor at once. It holds also when the range does not hold the second
-  (the shared range moved after the second was explained): no cursor is drawn and the readout asks to point at a
-  chart; before, the hold ended as soon as the placed cursor was not drawn (E1 of the item's review). Tests:
-  `ui_timeline` `a_placed_cursor_holds_until_the_pointer_moves_or_presses_on_a_chart_in_both_themes`,
-  `a_placed_second_outside_the_range_holds_under_a_resting_pointer_in_both_themes`. When the pointer leaves the
+  it. A press off the charts (the status line, a legend row, a header button) leaves it placed. The rule is the
+  page's (E3 of the item's review, `history::Pointer`): every item that reports the time under the pointer (a chart,
+  the power chart, any item added to the chart list later, such as the context lanes of item 298) reports it
+  through one gate, which takes none while the placed cursor holds; an item that set the cursor from its own hover
+  would replace the placed cursor under a resting pointer. Before, the plot under a pointer at rest replaced the
+  placed cursor at once. It holds also when the range does not hold the second (the shared range moved after the
+  second was explained): no cursor is drawn and the readout asks to point at a chart; before, the hold ended as soon
+  as the placed cursor was not drawn (E1 of the item's review). Tests: `ui_timeline`
+  `a_placed_cursor_holds_until_the_pointer_moves_or_presses_on_a_chart_in_both_themes`,
+  `a_placed_cursor_holds_under_a_pointer_resting_on_any_chart_in_both_themes`,
+  `a_placed_second_outside_the_range_holds_under_a_resting_pointer_in_both_themes`; `history::tests`
+  `no_item_moves_a_placed_cursor_under_a_resting_pointer`. When the pointer leaves the
   charts, the cursor stays on the second the readout names (LD-11:
   the latest the pointer was on, set by a click or by pointing, or the one a link placed): its line on every chart,
   the chart's node value "cursor 14:03:22" and the "At cursor" values, while the page range holds it; before, the

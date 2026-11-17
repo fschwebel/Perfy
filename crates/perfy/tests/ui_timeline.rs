@@ -3227,6 +3227,44 @@ fn a_placed_cursor_holds_until_the_pointer_moves_or_presses_on_a_chart_in_both_t
     }
 }
 
+/// SD10, BC-2968 (E3 of the review of item 297): after "Show in Measurements", a pointer resting on any plot of the
+/// page, not only the first, leaves the cursor placed on the second: every item reports the pointer through one rule
+/// of the page (`history::Pointer`), in both themes, the window tall enough for every chart to be in view.
+#[test]
+fn a_placed_cursor_holds_under_a_pointer_resting_on_any_chart_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, asked) = Labelled::new(recent());
+        let mut h = source_harness(source, look);
+        tall(&mut h);
+        open(&mut h, "Measurements");
+        measurements_answered(&mut h);
+        let rests: Vec<egui::Pos2> = history_plot_frames(&h).iter().map(|f| f.center()).collect();
+        assert!(rests.len() >= 3, "{} plots", rests.len());
+        open(&mut h, "Bottlenecks");
+        for rest in rests {
+            click_lanes(&mut h);
+            let at = asked
+                .lock()
+                .expect("lock")
+                .explains
+                .last()
+                .copied()
+                .expect("a second");
+            h.event(egui::Event::PointerMoved(rest));
+            h.run();
+            h.get_by_label(perfy::ui::pages::timeline::SHOW_IN_MEASUREMENTS)
+                .click_accesskit();
+            h.run_steps(4);
+            assert_eq!(
+                value_of(&h, "Measurements cursor"),
+                format!("Cursor: {}", profile(look).time(at)),
+                "{look:?}: the pointer rests at {rest:?}"
+            );
+            open(&mut h, "Bottlenecks");
+        }
+    }
+}
+
 /// Item 297 (DEC-214): Measurements and Bottlenecks share one range, "Follow live", "Back" and selected second:
 /// switching pages keeps them, whichever page changed them, in both themes.
 #[test]

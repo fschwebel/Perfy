@@ -448,24 +448,21 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             let mut action = None;
             let mut change = None;
             let mut show = None;
-            // The cursor of the chart under the pointer, shown by every legend table from that chart on (UIR-14).
-            let mut cursor = app.history.cursor_x;
-            let mut hovered = false;
-            // SD10 (BC-2968): a cursor placed from Bottlenecks holds while the pointer rests, the charts ignoring it,
-            // also when the range does not hold it (none is drawn then).
-            let placed = app.history.cursor_placed
-                && !ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_pressed());
+            // The page's cursor while the items are drawn: the time under the pointer on an item, shown by every legend
+            // table from that item on (UIR-14); every item's hover goes through it (SD10, BC-2968).
+            let moved =
+                ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_pressed());
+            let mut pointer = Pointer::start(&app.history, moved);
             let count = app.history.charts.len();
             for (i, spec) in app.history.charts.clone().iter().enumerate() {
                 ui.add_space(6.0);
                 // DEC-214: the estimated wall power chart on the page's time axis, with its own legend and notes.
                 if spec.is_power() {
-                    let pinned = app.history.cursor_pinned && !hovered;
                     let page = power::PageView {
                         range: (from, to),
-                        cursor,
-                        pinned,
-                        held: placed,
+                        cursor: pointer.cursor,
+                        pinned: pointer.pinned(&app.history),
+                        held: pointer.placed,
                         gaps: &page_gaps,
                         column,
                     };
@@ -473,10 +470,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                     if let Some(a) = out.header {
                         header = Some((i, a));
                     }
-                    if let Some(t) = out.chart.hover {
-                        cursor = Some(t);
-                        hovered = true;
-                    }
+                    pointer.hover(out.chart.hover);
                     change = change.or(out.chart.view);
                     continue;
                 }
@@ -509,7 +503,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                             &title,
                             &rows,
                             data,
-                            cursor,
+                            pointer.cursor,
                             &app.history.hidden,
                             &profile,
                         );
@@ -561,9 +555,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                             hidden: &app.history.hidden,
                             range: app.history.shown(now, (data.from, data.to)),
                             profile: &profile,
-                            cursor,
-                            pinned: app.history.cursor_pinned && !hovered,
-                            held: placed,
+                            cursor: pointer.cursor,
+                            pinned: pointer.pinned(&app.history),
+                            held: pointer.placed,
                             live: app.history.follow.then_some(&app.model.live),
                             column,
                         };
@@ -602,7 +596,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                                             i,
                                             &rows,
                                             data,
-                                            out.hover.or(cursor),
+                                            out.hover.or(pointer.cursor),
                                             &app.history.hidden,
                                             &profile,
                                             (legend::BESIDE_BASIS, false),
@@ -629,7 +623,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                                         i,
                                         &rows,
                                         data,
-                                        out.hover.or(cursor),
+                                        out.hover.or(pointer.cursor),
                                         &app.history.hidden,
                                         &profile,
                                         (basis, compact),
@@ -644,10 +638,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                             }
                             band_row(ui);
                         }
-                        if let Some(t) = out.hover {
-                            cursor = Some(t);
-                            hovered = true;
-                        }
+                        pointer.hover(out.hover);
                         legend::gap_line(
                             ui,
                             &title,
@@ -673,13 +664,17 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             // its values in the legend tables, as long as the page range holds it. Before, the readout kept the
             // second while the line went and "At cursor" read "-". A placed cursor goes once the pointer, moved or
             // pressed, is on a chart (SD10).
-            if hovered {
-                app.history.cursor_held = cursor;
+            if pointer.hovered {
+                app.history.cursor_held = pointer.cursor;
                 app.history.cursor_placed = false;
             }
             let held = app.history.cursor_held.filter(|t| *t >= from && *t <= to);
-            app.history.cursor_pinned = !hovered && held.is_some();
-            app.history.cursor_x = if hovered { cursor } else { held };
+            app.history.cursor_pinned = !pointer.hovered && held.is_some();
+            app.history.cursor_x = if pointer.hovered {
+                pointer.cursor
+            } else {
+                held
+            };
             if let Some((i, a)) = header {
                 app.history.apply_header(i, a, &app.model);
             }
@@ -708,6 +703,48 @@ fn chart_width(available: f32) -> f32 {
         available - TABLE_WIDTH
     } else {
         available
+    }
+}
+
+/// The page's cursor while the items of the page are drawn (UIR-14, LD-11, SD10): the cursor the items draw and the
+/// legend tables read, and whether a cursor placed from Bottlenecks holds. Every item that reports the time under the
+/// pointer gives it to [`Pointer::hover`], which takes none while the placed cursor holds (BC-2968), so that the rule
+/// is the page's, not each item's (E3 of the review of item 297: an item that set the cursor from its own hover, as
+/// the context lanes of item 298 did, replaced a placed cursor under a resting pointer). The items still draw no
+/// crosshair, hover label or tooltip while it holds (`ChartView::held`, `power::PageView::held`).
+#[derive(Debug, Clone, Copy)]
+struct Pointer {
+    /// The time under the pointer on an item, else the page's cursor (`HistoryState::cursor_x`).
+    cursor: Option<Timestamp>,
+    /// An item took the time under the pointer in this frame.
+    hovered: bool,
+    /// A cursor placed from Bottlenecks holds: the pointer has neither moved nor pressed in this frame.
+    placed: bool,
+}
+
+impl Pointer {
+    /// The page's cursor at the start of a frame of `h`; `moved` when the pointer moved, or a pointer button was
+    /// pressed, in the frame.
+    fn start(h: &HistoryState, moved: bool) -> Pointer {
+        Pointer {
+            cursor: h.cursor_x,
+            hovered: false,
+            placed: h.cursor_placed && !moved,
+        }
+    }
+
+    /// Takes `hover`, the time an item reports under the pointer, as the cursor, unless a placed cursor holds.
+    fn hover(&mut self, hover: Option<Timestamp>) {
+        if let Some(t) = hover.filter(|_| !self.placed) {
+            self.cursor = Some(t);
+            self.hovered = true;
+        }
+    }
+
+    /// Whether the items draw the cursor of `h` where the pointer is not (LD-11): it stays while no item has the
+    /// pointer.
+    fn pinned(&self, h: &HistoryState) -> bool {
+        h.cursor_pinned && !self.hovered
     }
 }
 
@@ -944,6 +981,29 @@ mod tests {
                 to: Timestamp::from_micros(round.to.micros() - half)
             }
         );
+    }
+
+    /// SD10, BC-2968 (E3 of the review of item 297): the page's cursor takes the time any item reports under the
+    /// pointer, except while a cursor placed from Bottlenecks holds (the pointer has neither moved nor pressed in the
+    /// frame); a frame that reports no time leaves the placed cursor.
+    #[test]
+    fn no_item_moves_a_placed_cursor_under_a_resting_pointer() {
+        let t = |s: i64| Timestamp::from_secs(1_790_000_000 + s);
+        let mut h = HistoryState::default();
+        h.select_second(t(10));
+        let mut resting = Pointer::start(&h, false);
+        assert!(resting.placed);
+        resting.hover(Some(t(50)));
+        assert_eq!((resting.cursor, resting.hovered), (Some(t(10)), false));
+        let mut moved = Pointer::start(&h, true);
+        moved.hover(None);
+        assert_eq!((moved.cursor, moved.hovered), (Some(t(10)), false));
+        moved.hover(Some(t(50)));
+        assert_eq!((moved.cursor, moved.hovered), (Some(t(50)), true));
+        // Without a placed cursor, a resting pointer is the cursor (UIR-14).
+        let mut plain = Pointer::start(&HistoryState::default(), false);
+        plain.hover(Some(t(20)));
+        assert_eq!((plain.cursor, plain.hovered), (Some(t(20)), true));
     }
 
     /// The first `n` series of the app's catalogue.
