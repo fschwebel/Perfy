@@ -391,7 +391,13 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   it sees after a resume. Failure isolation: a failed collection gives the readers of that tick no engine data
   and the next is tried normally; a reader that finds the share held by another thread waits at most 50 ms, then
   goes on without engine data for the tick and does not wait again while it stays held, so a call that hangs in
-  PDH hangs one provider; a panic inside a collection leaves the share usable. The GPU provider's memory
+  PDH hangs one provider; a panic inside a collection leaves the share usable. A collection that hangs holds
+  the share for as long as it hangs, and the runtime keeps its provider objects, so the other reader would get
+  no engine data until the service restarts (BC-2979): a reader that finds one and the same collection in
+  progress at 3 of its reads in a row (at least 2 s, the fast lane's hang limit, against 0.5 to 0.8 ms for a
+  normal collection) leaves that share to the hung thread and opens a new query, which the other readers join,
+  the hung one too once its call returns; nothing waits on the old share or frees what it uses. The GPU
+  provider's memory
   counters stay in its own query and are written also when the engine data is missing. Measured (release, the
   development PC under other load, `slow_one_engine_collection_per_tick_cpu`, median of 40 ticks, both readers):
   1.07 and 1.23 ms of CPU per tick with the shared collection against 1.25 and 1.56 ms with a collection each

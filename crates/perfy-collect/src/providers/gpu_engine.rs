@@ -17,6 +17,11 @@
 //!   locked waits at most [`BUSY_WAIT`], then goes on without engine data for this tick ([`Read::Busy`]) and does
 //!   not wait again while the lock stays held, so a call that hangs in PDH hangs one provider, not both. A panic
 //!   inside a collection leaves the share usable (the lock's poison is cleared).
+//! - A collection that hangs holds the share for as long as it hangs, and the runtime does not rebuild a provider
+//!   (BC-2979): a reader that finds the same collection in progress at [`STUCK_READS`] of its reads in a row
+//!   leaves that share to the thread that hangs in it (nothing waits on it or frees what it uses) and takes the
+//!   pool's next share, a new query that the other readers of the pool join; the reader that hung joins it too
+//!   once its call returns.
 //! - The query accepts provider-free objects only (`GPU Engine` loads no Perflib provider DLL).
 
 #![deny(
@@ -26,7 +31,8 @@
 )]
 
 use perfy_win::pdh;
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 /// The counter read per engine instance.
@@ -38,6 +44,13 @@ pub const REUSE: Duration = Duration::from_millis(500);
 
 /// The longest wait for a share that another thread holds (a collection takes about 1 ms).
 pub const BUSY_WAIT: Duration = Duration::from_millis(50);
+
+/// Reads in a row that find one and the same collection in progress, after which a reader leaves the share. The
+/// readers read once per second, so the collection has then run for at least 2 s and [`BUSY_WAIT`]: about 2 500
+/// times a normal collection (0.5 to 0.8 ms), and the hang limit of the fast lane (2 s), so its thread has been
+/// judged hung by then. Short collections that happen to be in progress at a read are different collections and
+/// do not count; one or two reads would leave on a single collection slowed by a loaded PC.
+pub const STUCK_READS: u32 = 3;
 
 /// The engine instances of one collection.
 pub type Engines = Arc<Vec<pdh::Sample>>;
@@ -95,6 +108,8 @@ struct State {
     last: Option<(Instant, Read)>,
     /// A collection succeeded before: the next one has a rate.
     collected: bool,
+    /// Collections started so far (also those that panicked); never 0 once one started.
+    started: u64,
 }
 
 impl State {
@@ -115,10 +130,71 @@ impl State {
 /// The collections of one `GPU Engine` query, shared by its readers.
 pub struct EngineShare {
     state: Mutex<State>,
+    /// The number of the collection in progress (never 0), or 0: read without the lock by a reader that finds
+    /// the share held, to tell a collection that hangs from several short ones.
+    collecting: AtomicU64,
 }
 
-/// The share of the readers made by [`EngineReader::shared`]; dropped with the last of them.
-static SHARED: Mutex<Weak<EngineShare>> = Mutex::new(Weak::new());
+/// Opens the source of a new share.
+type Open = dyn Fn() -> Result<Box<dyn EngineSource>, perfy_win::Error> + Sync;
+
+/// Where the readers of one process find their share, and how a new one is opened.
+struct Pool {
+    /// The pool's share; dropped with the last of its readers.
+    current: Mutex<Weak<EngineShare>>,
+    open: &'static Open,
+}
+
+fn open_pdh() -> Result<Box<dyn EngineSource>, perfy_win::Error> {
+    Ok(Box::new(PdhEngines::open()?))
+}
+
+/// The pool of the readers made by [`EngineReader::shared`].
+static SHARED: Pool = Pool {
+    current: Mutex::new(Weak::new()),
+    open: &open_pdh,
+};
+
+impl Pool {
+    /// The pool's slot; without `wait`, `None` while another thread holds it (it opens a query, which may hang).
+    fn slot(&self, wait: bool) -> Option<MutexGuard<'_, Weak<EngineShare>>> {
+        if wait {
+            return Some(self.current.lock().unwrap_or_else(PoisonError::into_inner));
+        }
+        match self.current.try_lock() {
+            Ok(slot) => Some(slot),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// The pool's share; a new one when none is live or when the live one is `stuck`. Another reader that left
+    /// the same stuck share before finds the new one here, so the readers stay on one share. Without `wait`, an
+    /// error at once while another thread opens a share.
+    fn share(
+        &self,
+        stuck: Option<&Arc<EngineShare>>,
+        wait: bool,
+    ) -> Result<Arc<EngineShare>, perfy_win::Error> {
+        const HELD: perfy_win::Error = perfy_win::Error::Timeout {
+            api: "GPU Engine share",
+        };
+        let mut current = self.slot(wait).ok_or(HELD)?;
+        if let Some(share) = current.upgrade()
+            && !stuck.is_some_and(|s| Arc::ptr_eq(s, &share))
+        {
+            return Ok(share);
+        }
+        let share = EngineShare::new((self.open)()?);
+        *current = Arc::downgrade(&share);
+        Ok(share)
+    }
+
+    /// The pool's share, if one is live and no other thread holds the slot (a read never waits for it).
+    fn live(&self) -> Option<Arc<EngineShare>> {
+        self.slot(false)?.upgrade()
+    }
+}
 
 impl EngineShare {
     fn new(source: Box<dyn EngineSource>) -> Arc<EngineShare> {
@@ -128,7 +204,9 @@ impl EngineShare {
                 seq: 0,
                 last: None,
                 collected: false,
+                started: 0,
             }),
+            collecting: AtomicU64::new(0),
         })
     }
 
@@ -157,26 +235,28 @@ impl EngineShare {
 /// One reader of an [`EngineShare`]: a provider holds one.
 pub struct EngineReader {
     share: Arc<EngineShare>,
+    /// The pool the share comes from; `None`: a share of its own, never left.
+    pool: Option<&'static Pool>,
     /// The number of the last collection this reader took.
     seen: u64,
     /// The last read found the share held by another thread: the next one does not wait for it.
     was_busy: bool,
+    /// The collection in progress at this reader's last reads that found the share held, and how many in a row.
+    stuck: (u64, u32),
 }
 
 impl EngineReader {
     /// A reader of the process's share, which is opened when no reader holds it yet. An error when PDH does not
     /// accept the counter.
     pub fn shared() -> Result<EngineReader, perfy_win::Error> {
-        let mut shared = SHARED.lock().unwrap_or_else(|p| p.into_inner());
-        let share = match shared.upgrade() {
-            Some(share) => share,
-            None => {
-                let share = EngineShare::new(Box::new(PdhEngines::open()?));
-                *shared = Arc::downgrade(&share);
-                share
-            }
-        };
-        Ok(EngineReader::of(share))
+        EngineReader::of_pool(&SHARED)
+    }
+
+    fn of_pool(pool: &'static Pool) -> Result<EngineReader, perfy_win::Error> {
+        Ok(EngineReader {
+            pool: Some(pool),
+            ..EngineReader::of(pool.share(None, true)?)
+        })
     }
 
     /// A reader with a share of its own: it always collects (measurements that compare readers, and tests).
@@ -189,9 +269,30 @@ impl EngineReader {
     fn of(share: Arc<EngineShare>) -> EngineReader {
         EngineReader {
             share,
+            pool: None,
             seen: 0,
             was_busy: false,
+            stuck: (0, 0),
         }
+    }
+
+    /// Takes `share` in place of the one read so far.
+    fn take(&mut self, share: Arc<EngineShare>) {
+        self.share = share;
+        self.seen = 0;
+        self.was_busy = false;
+        self.stuck = (0, 0);
+    }
+
+    /// After a read that found the share held: whether the same collection has been in progress at
+    /// [`STUCK_READS`] reads in a row.
+    fn held_by_a_hang(&mut self) -> bool {
+        let collecting = self.share.collecting.load(Ordering::Acquire);
+        self.stuck = match self.stuck {
+            (seen, n) if collecting != 0 && seen == collecting => (seen, n.saturating_add(1)),
+            _ => (collecting, u32::from(collecting != 0)),
+        };
+        self.stuck.1 >= STUCK_READS
     }
 
     /// The engine instances for this reader's tick: another reader's collection of the same tick, or a new one.
@@ -200,11 +301,28 @@ impl EngineReader {
     }
 
     fn read_at(&mut self, now: Instant) -> Read {
+        // A reader that left a stuck share, or that hung in it itself, joins the share the pool holds now.
+        if let Some(live) = self.pool.and_then(Pool::live)
+            && !Arc::ptr_eq(&live, &self.share)
+        {
+            self.take(live);
+        }
         let Some(mut state) = self.share.lock(!self.was_busy) else {
             self.was_busy = true;
+            // The share stays with the thread that hangs in it; the next read is made on the pool's next share.
+            // When it cannot be opened, the reader stays and tries again at its next read.
+            if self.held_by_a_hang()
+                && let Some(pool) = self.pool
+                && let Ok(next) = pool.share(Some(&self.share), false)
+            {
+                self.take(next);
+            }
             return Read::Busy;
         };
         self.was_busy = false;
+        self.stuck = (0, 0);
+        // Not in progress (a collection that panicked left its number).
+        self.share.collecting.store(0, Ordering::Release);
         if state.seq != self.seen
             && let Some((at, read)) = &state.last
             && now.saturating_duration_since(*at) <= REUSE
@@ -212,7 +330,13 @@ impl EngineReader {
             self.seen = state.seq;
             return read.clone();
         }
+        // Counted apart from `seq`, which a collection that panics leaves as it was.
+        state.started = state.started.wrapping_add(1).max(1);
+        self.share
+            .collecting
+            .store(state.started, Ordering::Release);
         let read = state.collect();
+        self.share.collecting.store(0, Ordering::Release);
         state.seq = state.seq.wrapping_add(1);
         state.last = Some((now, read.clone()));
         self.seen = state.seq;
@@ -469,6 +593,109 @@ mod tests {
         // The share is free again: the other reader takes the collection just made.
         assert_eq!(other.read(), Read::Baseline);
         assert_eq!(collections.load(Ordering::SeqCst), 1);
+    }
+
+    /// A pool whose first share collects from `first` and every later one from a plain scripted source counting
+    /// into `collections`, and the count of the shares it opened.
+    fn pool(first: Scripted, collections: Arc<AtomicUsize>) -> (&'static Pool, Arc<AtomicUsize>) {
+        let opened = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&opened);
+        let first = Mutex::new(Some(first));
+        let open: &'static Open = Box::leak(Box::new(
+            move || -> Result<Box<dyn EngineSource>, perfy_win::Error> {
+                count.fetch_add(1, Ordering::SeqCst);
+                let next = first.lock().unwrap().take().unwrap_or_else(|| Scripted {
+                    collections: Arc::clone(&collections),
+                    steps: vec![Step::Ok],
+                    entered: None,
+                    gate: None,
+                });
+                Ok(Box::new(next))
+            },
+        ));
+        let pool = Box::leak(Box::new(Pool {
+            current: Mutex::new(Weak::new()),
+            open,
+        }));
+        (pool, opened)
+    }
+
+    /// Fault battery, "hang" (BC-2979): a collection that hangs on another thread holds its share for good; the
+    /// other reader leaves it after [`STUCK_READS`] reads, gets engine data again from a new query of the pool,
+    /// which a reader made later joins, and the reader that hung joins it once its call returns.
+    #[test]
+    fn a_reader_leaves_a_share_whose_collection_hangs_and_reads_again() {
+        let collections = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let hanging = Scripted {
+            collections: Arc::clone(&collections),
+            steps: vec![Step::Ok],
+            entered: Some(entered_tx),
+            gate: Some(gate),
+        };
+        let (pool, opened) = pool(hanging, Arc::clone(&collections));
+        let mut hung = EngineReader::of_pool(pool).unwrap();
+        let mut other = EngineReader::of_pool(pool).unwrap();
+        let stuck = Arc::clone(&hung.share);
+        let thread = std::thread::spawn(move || {
+            let read = hung.read();
+            (read, hung)
+        });
+        entered
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the collection started");
+        let busy: Vec<Read> = (0..STUCK_READS).map(|_| other.read()).collect();
+        assert!(busy.iter().all(|r| *r == Read::Busy), "{busy:?}");
+        assert_eq!(other.read(), Read::Baseline, "a new query");
+        assert!(
+            matches!(other.read(), Read::Engines(_)),
+            "engine data again"
+        );
+        assert!(!Arc::ptr_eq(&other.share, &stuck));
+        assert_eq!(opened.load(Ordering::SeqCst), 2, "one new share");
+        let late = EngineReader::of_pool(pool).unwrap();
+        assert!(
+            Arc::ptr_eq(&late.share, &other.share),
+            "a later reader joins the new share"
+        );
+        release.send(()).expect("release");
+        let (first, mut hung) = thread.join().expect("join");
+        assert_eq!(
+            first,
+            Read::Baseline,
+            "the hung call returns its collection"
+        );
+        hung.read();
+        assert!(
+            Arc::ptr_eq(&hung.share, &other.share),
+            "the reader that hung joins the new share"
+        );
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+    }
+
+    /// Short collections that are in progress at a reader's reads in a row are different collections: the reader
+    /// stays on the share.
+    #[test]
+    fn different_collections_in_progress_at_reads_in_a_row_keep_the_reader_on_its_share() {
+        let collections = Arc::new(AtomicUsize::new(0));
+        let plain = Scripted {
+            collections: Arc::clone(&collections),
+            steps: vec![Step::Ok],
+            entered: None,
+            gate: None,
+        };
+        let (pool, opened) = pool(plain, collections);
+        let mut reader = EngineReader::of_pool(pool).unwrap();
+        let share = Arc::clone(&reader.share);
+        for k in 1..=u64::from(2 * STUCK_READS) {
+            // The test holds the share as another reader's collection number k would.
+            let _held = share.state.lock().unwrap();
+            share.collecting.store(k, Ordering::SeqCst);
+            assert_eq!(reader.read(), Read::Busy);
+        }
+        assert!(Arc::ptr_eq(&reader.share, &share));
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
     }
 
     #[test]
