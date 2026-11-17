@@ -378,9 +378,17 @@ a start after a resume that no running helper took (one during a backoff or a ga
 run did not finish (the helper ended meanwhile): it settles first, worded "after a resume" (item 292 security review
 F1). So does a start after a wait between runs that ended later than due by more than the heartbeat (a sleep of the
 PC, which `Instant` counts), whose `Resume` event may come only after it (integration follow-up review SR-02). A
-snapshot of a settle phase taken later than due by more than the heartbeat (a sleep during the phase) starts the phase
-again, as a `Resume` event does (review SR-02-R1). Not detected: a sleep during the helper's `Init`, whose `Resume`
-comes before the first `Running` and is dropped (residual, TM-20). The Ryzen
+snapshot of a settle phase completed later than due by more than the heartbeat (a sleep before or during it, review
+SR-02-R1 and its review SR-R2-02) starts the phase again, as a `Resume` event does; the next snapshot is due one
+interval after the previous one completed, so a slow snapshot alone does not make the next one late. The phase starts
+again at most 3 times between two `Resume` events (`SETTLE_RESTARTS`, review SR-R2-01: snapshots all slower than the
+heartbeat restarted it for ever, the source stayed `Starting` and a run's phase took no event, its stop included);
+the third restart writes one Information event, later late snapshots are compared as any other, and the settle event
+gives the number of restarts. This bound is the safe end for the side-effect check: the reference is still the last
+snapshot before the SDK initialises, so a change the SDK makes stays outside it, and a reference taken while devices
+still change can cost a false stop, never a missed side effect. Not detected: a sleep during the helper's `Init`, whose
+`Resume` comes before the first `Running` and is dropped, and a sleep longer than the cap in a phase whose restarts
+were used up without a `Resume` event (residuals, TM-20). The Ryzen
 Master series starts about one interval (1 s) later when nothing changes, up to 30 s later while drivers keep
 changing. A sleep of the PC is not silence: a step of the supervisor's loop longer than twice its look interval (1 s;
 a sleep, which `Instant` counts, or a supervisor held that long) moves the helper's deadline forward by the whole

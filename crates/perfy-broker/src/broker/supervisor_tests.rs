@@ -47,12 +47,22 @@ struct Script {
     /// A sleep of the PC still to come: at the read of that number (`clock_reads`), the clock moves forward by the
     /// duration (review SR-02-R1: a sleep placed between two given reads, not at a moment of the test thread).
     sleep_at: Option<(u32, Duration)>,
+    /// How far each snapshot moves that clock forward: a snapshot that slow (review SR-R2-01).
+    slow_snapshots: Duration,
+    /// A sleep of the PC during a snapshot: during that snapshot (`snapshots_taken`), the clock moves forward by the
+    /// duration (review SR-R2-02).
+    snapshot_sleep: Option<(u32, Duration)>,
 }
 
 impl Script {
     /// Puts a sleep of `by` at the `n`-th read of the clock from now.
     fn sleep_at_read(&mut self, n: u32, by: Duration) {
         self.sleep_at = Some((self.clock_reads + n, by));
+    }
+
+    /// Puts a sleep of `by` during the `n`-th snapshot from now.
+    fn sleep_during_snapshot(&mut self, n: u32, by: Duration) {
+        self.snapshot_sleep = Some((self.snapshots_taken + n, by));
     }
 }
 
@@ -105,6 +115,14 @@ impl Machine for Machined {
     fn snapshot(&mut self) -> Snapshot {
         let mut s = self.shared.lock();
         s.snapshots_taken += 1;
+        let slow = s.slow_snapshots;
+        s.skew += slow;
+        if let Some((at, by)) = s.snapshot_sleep
+            && s.snapshots_taken >= at
+        {
+            s.skew += by;
+            s.snapshot_sleep = None;
+        }
         if s.snapshots.is_empty() {
             Snapshot::empty()
         } else {
@@ -2674,8 +2692,14 @@ fn a_sleep_while_idle_makes_the_next_start_settle() {
 
 /// The settle line of `after` in the state events, once written (up to 30 s).
 fn settle_line(machine: &FakeMachine, after: &str) -> String {
+    settle_line_within(machine, after, Duration::from_secs(30))
+        .unwrap_or_else(|| panic!("no settle line after {after}: {:?}", machine.lock().infos))
+}
+
+/// The settle line of `after` in the state events, once written within `bound`.
+fn settle_line_within(machine: &FakeMachine, after: &str, bound: Duration) -> Option<String> {
     let wanted = format!(" after {after} (");
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + bound;
     loop {
         if let Some(line) = machine
             .lock()
@@ -2683,15 +2707,36 @@ fn settle_line(machine: &FakeMachine, after: &str) -> String {
             .iter()
             .find(|l| l.starts_with("rmsdk: the services settled ") && l.contains(&wanted))
         {
-            return line.clone();
+            return Some(line.clone());
         }
-        assert!(
-            Instant::now() < end,
-            "no settle line after {after}: {:?}",
-            machine.lock().infos
-        );
+        if Instant::now() >= end {
+            return None;
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Whether [`Supervisor::stop`] returned within `bound`; it runs on a thread of its own, left behind when it does not
+/// return (a supervisor that takes no event, review SR-R2-01), so the test fails instead of waiting for ever.
+fn stops_within(s: Supervisor, bound: Duration) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        s.stop();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(bound).is_ok()
+}
+
+/// The state events that say a settle phase used up its restarts (review SR-R2-01).
+fn restarts_used_up(machine: &FakeMachine) -> usize {
+    machine
+        .lock()
+        .infos
+        .iter()
+        .filter(|l| {
+            l.starts_with("rmsdk: the settle phase started again 3 times after late snapshots; ")
+        })
+        .count()
 }
 
 /// Review SR-02-R1 (BC-2906): a sleep of the PC longer than the settle cap during the settle phase before the broker's
@@ -2743,6 +2788,103 @@ fn a_sleep_during_a_runs_settle_phase_starts_it_again() {
         "{line}"
     );
     assert_eq!(machine.lock().preflights, 1, "no restart");
+}
+
+/// Review SR-R2-01 (BC-2906): when every snapshot completes later than due by more than the heartbeat (here each one
+/// moves the clock 5 s forward; the heartbeat is 1.5 s), a settle phase starts again [`SETTLE_RESTARTS`] times, says
+/// so once, then ends on two equal snapshots: the phase before the first start and a run's phase after a resume both
+/// end, and the stop is taken. Before, each such snapshot started the phase again for ever: the source stayed
+/// `Starting`, and a run's phase never took its events, so the stop did not return.
+#[test]
+fn settle_phases_whose_snapshots_all_complete_late_end_after_their_restarts() {
+    let machine = FakeMachine::default();
+    machine.lock().slow_snapshots = Duration::from_secs(5);
+    let (s, hub) = start("ok", &machine);
+    let first = settle_line(&machine, "the broker started");
+    wait_for(&hub, "running", is(State::Running, None));
+    s.resume();
+    let resumed = settle_line_within(&machine, "a resume", Duration::from_secs(10));
+    let stopped = stops_within(s, Duration::from_secs(10));
+    let restarted = "(2 snapshots; two consecutive snapshots were equal; started again 3 times after late snapshots)";
+    // Each phase ended after its restarts, and each said once that it used them up.
+    assert_eq!(
+        (
+            first.contains(restarted),
+            resumed.as_deref().is_some_and(|l| l.contains(restarted)),
+            stopped,
+            restarts_used_up(&machine)
+        ),
+        (true, true, true, 2),
+        "{first}; {resumed:?}; {:?}",
+        machine.lock().infos
+    );
+}
+
+/// Review SR-R2-01 (BC-2906): a snapshot slower than the settle interval but not than the heartbeat (here 1 s on the
+/// machine's clock; the interval is 50 ms, the heartbeat 1.5 s) does not start the phase again: the next snapshot is
+/// due an interval after it completed. Due an interval after it began, as the phase's first snapshot was before, the
+/// next step would begin almost a second late and, with its own second, complete later than due by more than the
+/// heartbeat, which starts the phase again (review SR-R2-02's rule).
+#[test]
+fn a_snapshot_slower_than_the_settle_interval_does_not_start_the_phase_again() {
+    let machine = FakeMachine::default();
+    machine.lock().slow_snapshots = Duration::from_secs(1);
+    let (s, hub) = start("ok", &machine);
+    let line = settle_line(&machine, "the broker started");
+    wait_for(&hub, "running", is(State::Running, None));
+    s.stop();
+    assert!(
+        line.contains("(2 snapshots; two consecutive snapshots were equal)"),
+        "{line}"
+    );
+}
+
+/// Review SR-R2-02 (BC-2906): a sleep of the PC that begins during a snapshot of the settle phase before a start
+/// starts the phase again. Here the clock moves 5 s forward during the second snapshot, equal to the first, and a
+/// driver re-enumerates at the wake. Before, only a step that began late was seen: that snapshot ended the phase as
+/// stable and became the reference, and the start's comparison then found the driver of the wake (a false stop).
+#[test]
+fn a_sleep_during_a_snapshot_of_the_settle_phase_before_a_start_starts_it_again() {
+    let machine = FakeMachine::default();
+    {
+        let mut m = machine.lock();
+        m.snapshots = vec![Snapshot::empty(), Snapshot::empty(), with_driver("Waking")];
+        m.sleep_during_snapshot(2, Duration::from_secs(5));
+    }
+    let (s, hub) = start("ok", &machine);
+    let line = settle_line(&machine, "the broker started");
+    assert!(
+        line.contains(
+            "(4 snapshots; two consecutive snapshots were equal; started again once after a late snapshot)"
+        ),
+        "{line}"
+    );
+    // The reference is the settled state, so the start window finds no side effect.
+    wait_for(&hub, "running", is(State::Running, None));
+    s.stop();
+}
+
+/// Review SR-R2-02 (BC-2906): as above, for a run's settle phase after a resume: the clock moves 5 s forward during
+/// the phase's second snapshot, and the phase starts again instead of ending on it.
+#[test]
+fn a_sleep_during_a_snapshot_of_a_runs_settle_phase_starts_it_again() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start("ok", &machine);
+    wait_for(&hub, "running", is(State::Running, None));
+    {
+        let mut m = machine.lock();
+        m.snapshots = vec![Snapshot::empty(), Snapshot::empty(), with_driver("Waking")];
+        m.sleep_during_snapshot(2, Duration::from_secs(5));
+    }
+    s.resume();
+    let line = settle_line(&machine, "a resume");
+    s.stop();
+    assert!(
+        line.contains(
+            "(4 snapshots; two consecutive snapshots were equal; started again once after a late snapshot)"
+        ),
+        "{line}"
+    );
 }
 
 /// The supervisor of the fake helper in mode `refused-run:<code>` (its run's end at once, as the end of a run of 30

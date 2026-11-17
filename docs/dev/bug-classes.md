@@ -10507,7 +10507,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `a_backoff_wait_that_ends_a_heartbeat_late_makes_the_next_start_settle`,
   `a_sleep_while_idle_makes_the_next_start_settle`,
   `a_sleep_during_the_settle_phase_before_a_start_starts_it_again`,
-  `a_sleep_during_a_runs_settle_phase_starts_it_again`.
+  `a_sleep_during_a_runs_settle_phase_starts_it_again`,
+  `settle_phases_whose_snapshots_all_complete_late_end_after_their_restarts`,
+  `a_snapshot_slower_than_the_settle_interval_does_not_start_the_phase_again`,
+  `a_sleep_during_a_snapshot_of_the_settle_phase_before_a_start_starts_it_again`,
+  `a_sleep_during_a_snapshot_of_a_runs_settle_phase_starts_it_again`.
 - **Instances**:
   - 2026-11-05: `broker::effects::compare` (fixed, DEC-176). Earlier partial fixes: BC-2512, BC-2731.
   - 2026-11-17 (item 292 security review F1): the supervisor's start after a resume that no running helper took (a
@@ -10532,6 +10536,19 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     phases run on `Machine::now`, and a snapshot taken later than due by more than the heartbeat starts the phase
     again (`Run::late`), as a `Resume` event does. Searched: the supervisor's other uses of `settle_cap` and
     `settle_interval` (none outside the two phases).
+  - 2026-11-17 (review SR-R2-01, SR-R2-02): that restart had no bound, and the phase's start, a `Resume` and a
+    restart read the clock before their snapshot to set the next one's due time, so a snapshot slower than the
+    interval and the heartbeat together (4 s in production) made the next one late on its own: with every snapshot
+    that slow the phase started again for ever, without a log line; the source stayed `Starting`, and a run's phase
+    skipped its event receive at every step, so its `Stop` was never taken and `Supervisor::shutdown` blocked. A
+    sleep that began during a snapshot was not seen at all. Fixed (`Run::settle_begin`, `Run::settle_step`): the next
+    snapshot is due one interval after the previous one completed; a snapshot completed later than due by more than
+    the heartbeat (a sleep before or during it, or a snapshot that slow) starts the phase again at most
+    `SETTLE_RESTARTS` (3) times between two `Resume` events; the third writes one state event, later late snapshots
+    are compared as any other, and the settle event gives the restarts. Searched: the supervisor's other rules that
+    start a phase or a wait again (`Run::woke` and the `Resume` handlers set a flag or start the phase once per
+    event) and its other due times (`idle_resumable`, `wait_for_listener`, `next_look`; the rmsdk helper's
+    `next_read` and `next_audit`): each is read after the work it follows, or with no slow call before the wait.
 
 ### BC-2907 A diagnostic run in another configuration than the code it diagnoses
 
