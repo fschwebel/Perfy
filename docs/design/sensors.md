@@ -245,11 +245,11 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   from 2026-11-08 to 2026-11-10, in runs of up to 21 minutes, records with Tctl 0 °C, PPT 0 W, TDC and EDC 0 A and
   core voltage 0 V, some beside a TDC limit of 3 910.9 A or an EDC limit of 9.8e8 A, were stored, and the 7-day CPU
   temperature chart of Measurements fell to 0 °C).
-- Judgement of a record (item 301, `perfy_model::rmsdk::judge`, BC-2997). Rule (2026-11-16): a record that holds any
-  physically impossible value is not readings and is refused whole, since one impossible value shows that the SDK
-  did not fill the record. A value of exactly 0 is the one exception: a reading or clock setting of 0 is a field the
-  SDK did not fill and is dropped, as is a single limit of 0 other than the PPT limit (a limit the CPU does not
-  have). The checks, in this order (the order only decides which reason a refused record gives):
+- Judgement of a record (item 301, DEC-217, `perfy_model::rmsdk::judge`, BC-2997). Rule (2026-11-16): a record that
+  holds any physically impossible value is not readings and is refused whole, since one impossible value shows that
+  the SDK did not fill the record. A value of exactly 0 is the one exception: a reading or clock setting of 0 is a
+  field the SDK did not fill and is dropped, as is a single limit of 0 other than the PPT limit (a limit the CPU does
+  not have). The checks, in this order (the order only decides which reason a refused record gives):
   1. the limits below 1 (W, A, °C; #152): a PPT limit below 1, two or more limits below 1, or a single other limit
      below 1 that is not 0 refuse the record;
   2. a record whose every reading present is 0 is refused ("every reading 0", item 292);

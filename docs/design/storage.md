@@ -557,13 +557,13 @@ Resolution = max(sensor LSB, analysis step):
   decodes (otherwise the stored rollups stay). No schema change: the pending blocks are those whose
   `label.version` chunk has a minimum below the version; `job_state` rows `relabel/kept/<block start µs>/<tick
   count>` record blocks that keep older seconds because their inputs are gone.
-- Repair of the stored Ryzen Master records (item 301, `rmsdk_repair.rs`, BC-2998): records that the judgement of
-  [sensors.md](sensors.md) §3.4 refuses (`perfy_model::rmsdk::judge`) were stored as readings before it existed (on
-  the development PC, 2026-11-06 to 2026-11-10: the records of #152 and the records of zeros of item 292, which kept
-  the Tctl minimum of Measurements at 0 °C over 7 and 30 days). A one-time repair, run by the writer's maintenance
-  passes from the first start of a build that has it, flags IMPLAUSIBLE (DEC-125) the samples of each stored record
-  the judgement refuses and each value it drops, then writes the minute and hour rollups of the series-days it
-  changed again from the usable values.
+- Repair of the stored Ryzen Master records (item 301, DEC-217, `rmsdk_repair.rs`, BC-2998): records that the
+  judgement of [sensors.md](sensors.md) §3.4 refuses (`perfy_model::rmsdk::judge`) were stored as readings before it
+  existed (on the development PC, 2026-11-06 to 2026-11-10: the records of #152 and the records of zeros of item 292,
+  which kept the Tctl minimum of Measurements at 0 °C over 7 and 30 days). A one-time repair, run by the writer's
+  maintenance passes from the first start of a build that has it, flags IMPLAUSIBLE (DEC-125) the samples of each
+  stored record the judgement refuses and each value it drops, then writes the minute and hour rollups of the
+  series-days it changed again from the usable values.
   - Scope: the series of source `rmsdk` whose metric is a stored field of the record, per sample group and entity; a
     record is their samples at one tick. Only sealed raw chunks are read, and only those holding a sample to flag are
     written, with their row's count, minimum and maximum (which leave IMPLAUSIBLE samples out, as the seal does); of
