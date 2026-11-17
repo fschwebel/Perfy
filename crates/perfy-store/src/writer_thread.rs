@@ -23,7 +23,7 @@ use crate::event::Event;
 use crate::jobs::{self, DAILY_KEY, JobPolicy, JobReport};
 use crate::labels::{EpisodeRow, SessionRow};
 use crate::retention::{self, Grace};
-use crate::writer::{ProcStats, Writer, WriterError};
+use crate::writer::{CommitFailure, ProcStats, Writer, WriterError};
 use perfy_model::frame::{GroupFrame, GroupId};
 use perfy_model::identity::{SeriesDesc, SeriesId};
 use perfy_model::inventory::Snapshot;
@@ -206,16 +206,45 @@ struct State {
     /// Stage commits seen, and the time the last new one was seen.
     stage_commits: u64,
     last_stage_commit: Option<Timestamp>,
+    /// The episode of failing commits seen after the last command.
+    failure: Option<CommitFailure>,
 }
 
 impl State {
-    /// Records the time of a stage commit made by the command just handled.
+    /// Records the time of a stage commit made by the command just handled, and reports the start, a change of
+    /// reason and the end of an episode of failing commits in `last_error` (S-F06 of the 0.2.4 audit). A full
+    /// disk has its own field ([`WriterStatus::disk_full_since`]); its end is not repeated here.
     fn note_commits(&mut self) {
         let commits = self.writer.stage_commits();
         if commits != self.stage_commits {
             self.stage_commits = commits;
             self.last_stage_commit = Some(self.clock.now_utc());
         }
+        let failure = self.writer.commit_failure();
+        match (&self.failure, &failure) {
+            (was, Some(now))
+                if !now.disk_full
+                    && was
+                        .as_ref()
+                        .is_none_or(|w| w.since != now.since || w.reason != now.reason) =>
+            {
+                self.last_error = Some(format!(
+                    "commits are failing since {}: {}; the samples are kept in memory (frames past their bound \
+                     are dropped and counted) and the commits are retried with a back-off",
+                    perfy_model::log::utc_millis(now.since),
+                    now.reason
+                ));
+            }
+            (Some(was), None) if !was.disk_full => {
+                self.last_error = Some(format!(
+                    "commits succeed again after failing since {}; {} frame(s) dropped",
+                    perfy_model::log::utc_millis(was.since),
+                    was.dropped_frames
+                ));
+            }
+            _ => {}
+        }
+        self.failure = failure;
     }
 
     fn processes(&mut self, section: ProcessSection) {
@@ -382,7 +411,9 @@ impl State {
             }
             Command::Maintain(answer) => {
                 // On request: the whole daily job, so that the answer says what the pass did.
-                let _ = answer.send(self.maintain(None));
+                let pass = self.maintain(None);
+                self.note_commits();
+                let _ = answer.send(pass);
             }
             Command::Shutdown(answer) => {
                 let _ = answer.send(self.flush());
@@ -419,6 +450,8 @@ impl State {
         let unfinished = self
             .maintain(self.daily_pass_budget)
             .is_ok_and(|pass| pass.daily.is_some_and(|daily| daily.pending));
+        // The pass stages and seals: an episode of failing commits may start or end in it.
+        self.note_commits();
         if unfinished {
             Instant::now()
         } else {
@@ -674,6 +707,7 @@ pub fn spawn(writer: Writer, config: ThreadConfig) -> std::io::Result<WriterHand
     let state = State {
         stage_commits: writer.stage_commits(),
         last_stage_commit: None,
+        failure: None,
         writer,
         clock: config.clock,
         jobs: config.jobs,

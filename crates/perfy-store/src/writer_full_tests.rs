@@ -168,8 +168,11 @@ fn past_the_memory_bound_frames_are_dropped_and_counted() {
     let dropped = w.disk_full().expect("full").dropped_frames;
     assert_eq!(dropped, 200 - accepted as u64);
     set_max_pages(&w, 1 << 30);
-    feed(&mut w, &mut rng, &mut oracle, &series, &mut clock, 6);
+    // The retry waits one stage interval from the latest frame, also from a dropped one (BC-91: it was retried
+    // at every frame once the bound was reached); the frames before it are still dropped.
+    let resumed = feed(&mut w, &mut rng, &mut oracle, &series, &mut clock, 6);
     assert!(w.disk_full().is_none());
+    let dropped = dropped + (6 - resumed) as u64;
     assert!(events(&w).iter().any(
         |e| matches!(e, Event::DiskFull { dropped_frames, .. } if *dropped_frames == dropped)
     ));

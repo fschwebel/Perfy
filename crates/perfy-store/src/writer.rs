@@ -16,11 +16,14 @@
 //! sealed-until mark) is dropped until UTC passes it again, and one `TimeStep` event is written per group
 //! and step. A forward step leaves a gap. Events are committed with the next stage row.
 //!
-//! Disk full (storage.md §6): when a commit fails with SQLITE_FULL, nothing is lost: the samples stay in the
-//! open block (pending), sampling continues in memory, and commits are retried once per stage interval of
-//! tick time. While the disk is full, frames beyond a memory bound are dropped (a gap). The first commit
-//! that succeeds records a `DiskFull` event (from, until, dropped frames). A flush answers with an error
-//! while the disk is full, so nothing unwritten is acknowledged.
+//! Failing commits (storage.md §6): when a commit fails, nothing is lost: the samples stay in the open block
+//! (pending), sampling continues in memory, and the commits (completed seals, then the stage row) are retried
+//! later in tick time: once per stage interval while the disk is full (SQLITE_FULL), and after any other error
+//! with a back-off that doubles from one stage interval to [`COMMIT_RETRY_MAX_US`] (S-F06 of the 0.2.4 audit:
+//! such an error was retried at every frame, with no bound on the pending samples). While commits fail, frames
+//! beyond a memory bound are dropped (a gap) and counted ([`Writer::commit_failure`]). The first stage commit
+//! that succeeds ends the episode; an episode with a full disk records a `DiskFull` event (from, until, dropped
+//! frames). A flush answers with an error while commits fail, so nothing unwritten is acknowledged.
 //!
 //! Quarantine: at startup, a stage row that fails to decode or contradicts the catalogue is moved to the
 //! `quarantine` table with a `Quarantine` event, and replay continues with the other rows.
@@ -75,9 +78,14 @@ pub struct StagePolicy {
     pub interval_us: i64,
     /// Commit once this many samples are pending (about 64 KiB of stage blob at worst).
     pub max_pending_samples: usize,
-    /// While the disk is full, frames are dropped once this many samples are pending (memory bound).
+    /// While commits fail (a full disk or any other error), frames are dropped once this many samples are
+    /// pending (memory bound).
     pub max_pending_while_full: usize,
 }
+
+/// The longest wait, in tick time, between two attempts of commits that fail with another error than
+/// SQLITE_FULL: the wait starts at the stage interval and doubles at each failure in a row up to this (BC-91).
+pub const COMMIT_RETRY_MAX_US: i64 = 60_000_000;
 
 impl Default for StagePolicy {
     fn default() -> Self {
@@ -201,7 +209,7 @@ impl WriterError {
     }
 }
 
-/// A disk-full episode.
+/// A disk-full episode: an episode of failing commits whose last failure was SQLITE_FULL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskFullState {
     /// The latest tick when the first commit failed.
@@ -210,6 +218,46 @@ pub struct DiskFullState {
     pub dropped_frames: u64,
     /// The next commit attempt waits for a tick at or after this.
     retry_at: Timestamp,
+}
+
+/// An episode of failing commits, as [`Writer::commit_failure`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitFailure {
+    /// The latest tick when the first commit of the episode failed.
+    pub since: Timestamp,
+    /// Frames dropped because the memory bound was reached.
+    pub dropped_frames: u64,
+    /// The last failure was SQLITE_FULL.
+    pub disk_full: bool,
+    /// Failures in a row of commits that failed with another error than SQLITE_FULL (they set the back-off).
+    pub failures: u32,
+    /// The last failure.
+    pub reason: String,
+}
+
+/// An episode of failing commits: from the first commit that failed to the first stage commit that succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Failing {
+    since: Timestamp,
+    dropped_frames: u64,
+    /// The next commit attempt waits for a tick at or after this.
+    retry_at: Timestamp,
+    /// The last failure was SQLITE_FULL.
+    full: bool,
+    /// A failure of the episode was SQLITE_FULL: its end records a `DiskFull` event.
+    was_full: bool,
+    reason: String,
+}
+
+/// The wait before the next attempt after `failures` failures in a row (at least 1) with another error than
+/// SQLITE_FULL: one stage interval, doubled at each failure, at most [`COMMIT_RETRY_MAX_US`] (or the interval
+/// when it is longer).
+fn retry_wait(interval_us: i64, failures: u32) -> i64 {
+    let interval = interval_us.max(1);
+    let doublings = failures.saturating_sub(1).min(32);
+    interval
+        .saturating_mul(1i64 << doublings)
+        .min(COMMIT_RETRY_MAX_US.max(interval))
 }
 
 /// What the writer knows about a sample group.
@@ -235,7 +283,13 @@ pub struct Writer {
     pending_events: Vec<Event>,
     /// Episodes and sessions of the online classifier, committed with the next stage row.
     pending_labels: Vec<LabelRow>,
-    disk_full: Option<DiskFullState>,
+    /// The episode of failing commits, if commits are failing.
+    failing: Option<Failing>,
+    /// Commits failed in a row with another error than SQLITE_FULL (the back-off); reset by a stage commit that
+    /// succeeds while no seal is owed.
+    failures: u32,
+    /// The latest tick of a frame that was not refused (the retry waits count from it).
+    latest_tick: Option<Timestamp>,
     /// The last daily job's vacuum stopped at its page budget or was skipped on a full disk: maintenance
     /// passes continue it ([`Writer::continue_vacuum`]).
     vacuum_pending: bool,
@@ -268,7 +322,9 @@ impl Writer {
             stepping: BTreeSet::new(),
             pending_events: Vec::new(),
             pending_labels: Vec::new(),
-            disk_full: None,
+            failing: None,
+            failures: 0,
+            latest_tick: None,
             vacuum_pending: false,
             rewrite: None,
             sealed: 0,
@@ -410,17 +466,26 @@ impl Writer {
             return Ok(false);
         }
         self.stepping.remove(&frame.group);
-        if self.disk_full.is_some_and(|f| frame.tick >= f.retry_at) {
-            // Retry the commits once per stage interval: seal what is complete, then stage.
-            self.tolerate_full(Writer::seal_completed)?;
-            self.tolerate_full(Writer::stage)?;
+        // The wait of a failed commit counts from the latest frame, also one that the memory bound dropped.
+        self.latest_tick = Some(self.latest_tick.map_or(frame.tick, |t| t.max(frame.tick)));
+        if self
+            .failing
+            .as_ref()
+            .is_some_and(|f| frame.tick >= f.retry_at)
+        {
+            // Retry the commits once the wait is over: seal what is complete, then stage.
+            self.tolerate_failure(Writer::seal_completed)?;
+            self.tolerate_failure(Writer::stage)?;
         }
-        if let Some(full) = &mut self.disk_full {
-            let samples = self.block.pending_samples() + frame.samples.len().max(1);
+        if let Some(failing) = &mut self.failing {
+            let samples = self
+                .block
+                .pending_samples()
+                .saturating_add(frame.samples.len().max(1));
             if samples > self.policy.max_pending_while_full
                 || self.block.pending_ticks(frame.group) >= stage::MAX_TICKS
             {
-                full.dropped_frames += 1;
+                failing.dropped_frames = failing.dropped_frames.saturating_add(1);
                 return Ok(false);
             }
             if section.is_some() && self.block.pending_proc_rows() >= stage::MAX_PROC_ROWS / 2 {
@@ -437,7 +502,7 @@ impl Writer {
             self.proc_stats.sections += 1;
             self.block.attach_procs(frame.group, p)?;
         }
-        if self.disk_full.is_some() {
+        if self.failing.is_some() {
             return Ok(true);
         }
         let current = block_start(frame.tick, meta.span_us);
@@ -446,58 +511,109 @@ impl Writer {
             .tick_range(frame.group)
             .is_some_and(|(first, _)| first < current)
         {
-            self.tolerate_full(|w| w.seal_group(frame.group, current))?;
+            self.tolerate_failure(|w| w.seal_group(frame.group, current))?;
         }
         let due = self.block.pending_span().is_some_and(|(first, last)| {
             last.micros().saturating_sub(first.micros()) >= self.policy.interval_us
         }) || self.block.pending_samples() >= self.policy.max_pending_samples;
         if due {
-            self.tolerate_full(Writer::stage)?;
+            self.tolerate_failure(Writer::stage)?;
         }
         Ok(true)
     }
 
-    /// Runs a commit; SQLITE_FULL is not an error here (the samples stay in memory).
-    fn tolerate_full<T>(
+    /// Runs a commit; a commit that failed is not an error here: [`Writer::note_failure`] started or continued
+    /// the episode, and the samples stay in memory.
+    fn tolerate_failure<T>(
         &mut self,
         commit: impl FnOnce(&mut Writer) -> Result<T, WriterError>,
     ) -> Result<(), WriterError> {
         match commit(self) {
-            Ok(_) | Err(WriterError::DiskFull) => Ok(()),
-            Err(e) => Err(e),
+            Ok(_) => Ok(()),
+            Err(e) if self.failing.is_none() => Err(e),
+            Err(_) => Ok(()),
         }
     }
 
-    /// Notes a commit that failed with SQLITE_FULL.
-    fn note_disk_full(&mut self) {
-        let latest = self
+    /// Notes a commit (a seal or a stage row) that failed with `error`: the episode starts or goes on, and the
+    /// next attempt waits one stage interval of tick time on a full disk, or the back-off of the failures in a
+    /// row ([`retry_wait`]) after any other error.
+    fn note_failure(&mut self, error: &WriterError) {
+        let in_block = self
             .block
             .group_ids()
             .into_iter()
             .filter_map(|g| self.block.tick_range(g).map(|(_, last)| last))
-            .max()
+            .max();
+        // Ticks dropped at the memory bound are not in the block: the wait counts from the latest frame seen
+        // (BC-91: counted from the block's last tick, every frame after the bound was a new attempt).
+        let latest = in_block
+            .max(self.latest_tick)
             .unwrap_or(Timestamp::from_micros(0));
-        let retry_at =
-            Timestamp::from_micros(latest.micros().saturating_add(self.policy.interval_us));
-        match &mut self.disk_full {
-            Some(full) => full.retry_at = retry_at,
+        let full = matches!(error, WriterError::DiskFull);
+        let wait = if full {
+            self.policy.interval_us
+        } else {
+            self.failures = self.failures.saturating_add(1);
+            retry_wait(self.policy.interval_us, self.failures)
+        };
+        let retry_at = Timestamp::from_micros(latest.micros().saturating_add(wait));
+        let reason = error.to_string();
+        match &mut self.failing {
+            Some(f) => {
+                f.retry_at = retry_at;
+                f.full = full;
+                f.was_full |= full;
+                f.reason = reason;
+            }
             None => {
-                self.disk_full = Some(DiskFullState {
+                self.failing = Some(Failing {
                     since: latest,
                     dropped_frames: 0,
                     retry_at,
+                    full,
+                    was_full: full,
+                    reason,
                 })
             }
         }
     }
 
-    /// The current disk-full episode, if commits are failing with SQLITE_FULL.
+    /// True when a group's open block holds ticks of a block that ended before its last tick (a seal is owed).
+    fn seal_owed(&self) -> bool {
+        self.block.group_ids().into_iter().any(|g| {
+            match (self.block.tick_range(g), self.groups.get(&g)) {
+                (Some((first, last)), Some(meta)) => first < block_start(last, meta.span_us),
+                _ => false,
+            }
+        })
+    }
+
+    /// The current disk-full episode: commits are failing, the last one with SQLITE_FULL.
     pub fn disk_full(&self) -> Option<DiskFullState> {
-        self.disk_full
+        self.failing
+            .as_ref()
+            .filter(|f| f.full)
+            .map(|f| DiskFullState {
+                since: f.since,
+                dropped_frames: f.dropped_frames,
+                retry_at: f.retry_at,
+            })
+    }
+
+    /// The current episode of failing commits, whatever their error (S-F06 of the 0.2.4 audit).
+    pub fn commit_failure(&self) -> Option<CommitFailure> {
+        self.failing.as_ref().map(|f| CommitFailure {
+            since: f.since,
+            dropped_frames: f.dropped_frames,
+            disk_full: f.full,
+            failures: self.failures,
+            reason: f.reason.clone(),
+        })
     }
 
     /// Frames dropped since the writer started: ticks not after the group's last tick, or in a sealed
-    /// block. Frames dropped while the disk is full are counted in [`Writer::disk_full`].
+    /// block. Frames dropped while commits fail are counted in [`Writer::commit_failure`].
     pub fn dropped_frames(&self) -> u64 {
         self.block.dropped() + self.refused
     }
@@ -560,21 +676,23 @@ impl Writer {
 
     /// Commits everything pending (samples as one stage row, and the pending events) in one transaction;
     /// returns the number of samples written (0: no samples were pending, no row). Fails with
-    /// [`WriterError::DiskFull`] while the database is full; the samples then stay pending.
+    /// [`WriterError::DiskFull`] while the database is full, or with the error of the commit; the samples then
+    /// stay pending and the episode of failing commits starts or goes on ([`Writer::commit_failure`]).
     pub fn stage(&mut self) -> Result<usize, WriterError> {
         let result = self.stage_inner().map_err(WriterError::classify);
-        if matches!(result, Err(WriterError::DiskFull)) {
-            self.note_disk_full();
+        if let Err(e) = &result {
+            self.note_failure(e);
         }
         result
     }
 
     fn stage_inner(&mut self) -> Result<usize, WriterError> {
         let span = self.block.pending_span();
+        // While commits fail, a commit is made even with nothing pending: it ends the episode.
         if span.is_none()
             && self.pending_events.is_empty()
             && self.pending_labels.is_empty()
-            && self.disk_full.is_none()
+            && self.failing.is_none()
         {
             return Ok(0);
         }
@@ -608,14 +726,14 @@ impl Writer {
                 LabelRow::Session(s) => labels::insert_session(&tx, s)?,
             }
         }
-        if let Some(full) = self.disk_full {
-            let until = span.map_or(full.since, |(_, t1)| t1);
+        if let Some(failing) = self.failing.as_ref().filter(|f| f.was_full) {
+            let until = span.map_or(failing.since, |(_, t1)| t1);
             event::insert(
                 &tx,
                 &Event::DiskFull {
-                    ts: full.since,
+                    ts: failing.since,
                     until,
-                    dropped_frames: full.dropped_frames,
+                    dropped_frames: failing.dropped_frames,
                 },
             )?;
         }
@@ -626,7 +744,11 @@ impl Writer {
         self.spans.extend(spans);
         self.pending_events.clear();
         self.pending_labels.clear();
-        self.disk_full = None;
+        self.failing = None;
+        // A seal still owed may be what fails: the back-off goes on until it succeeds as well.
+        if !self.seal_owed() {
+            self.failures = 0;
+        }
         if let Some(id) = row {
             self.stage_rows.insert(id, last_ticks(&groups));
             self.block.mark_staged();
@@ -653,8 +775,8 @@ impl Writer {
             self.stage()?;
         }
         let result = self.seal_inner(group, limit).map_err(WriterError::classify);
-        if matches!(result, Err(WriterError::DiskFull)) {
-            self.note_disk_full();
+        if let Err(e) = &result {
+            self.note_failure(e);
         }
         result
     }
@@ -910,8 +1032,9 @@ impl Writer {
         policy: &JobPolicy,
     ) -> Result<JobReport, WriterError> {
         // Commit the pending rows first (their instances get their latest `last_ts`); retention keeps the
-        // instances the open block still names in any case (a commit that failed on a full disk).
-        self.tolerate_full(Writer::stage)?;
+        // instances the open block still names in any case (a commit that failed). A seal that fails stops the
+        // job: its days are not final.
+        self.tolerate_failure(Writer::stage)?;
         self.seal_due(now)?;
         let mut keep = jobs::Keep {
             images: self.procs.pending_images(),
@@ -925,7 +1048,7 @@ impl Writer {
                 .map_err(|e| WriterError::Procs(ProcBlockError::Decode(e)))?;
         }
         let report =
-            jobs::run_daily_keeping(&self.conn, now, policy, &keep, self.disk_full.is_some())
+            jobs::run_daily_keeping(&self.conn, now, policy, &keep, self.disk_full().is_some())
                 .map_err(WriterError::Job)?;
         self.vacuum_pending = report.vacuum_pending;
         self.quarantine(&report.corrupt)?;
@@ -942,7 +1065,7 @@ impl Writer {
         now: Timestamp,
         policy: &JobPolicy,
     ) -> Result<u64, WriterError> {
-        if !self.vacuum_pending || self.disk_full.is_some() {
+        if !self.vacuum_pending || self.disk_full().is_some() {
             return Ok(0);
         }
         let mut report = JobReport::default();
@@ -965,7 +1088,7 @@ impl Writer {
         let Some(mut cursor) = self.rewrite else {
             return Ok(report);
         };
-        if self.disk_full.is_some() {
+        if self.disk_full().is_some() {
             return Ok(report);
         }
         match crate::migrate::rewrite_pass(&self.conn, &mut cursor, budget, &mut report) {
@@ -987,7 +1110,7 @@ impl Writer {
         &mut self,
         rewrite: &crate::relabel::Rewrite,
     ) -> Result<crate::relabel::Applied, WriterError> {
-        if self.disk_full.is_some() {
+        if self.disk_full().is_some() {
             return Err(WriterError::DiskFull);
         }
         let spans = self.grown_spans(rewrite.chunks.iter().map(|(id, _, span)| (*id, *span)));
@@ -1320,6 +1443,10 @@ mod time_tests;
 #[cfg(test)]
 #[path = "writer_full_tests.rs"]
 mod full_tests;
+
+#[cfg(test)]
+#[path = "writer_fail_tests.rs"]
+mod fail_tests;
 
 #[cfg(test)]
 #[path = "writer_proc_tests.rs"]

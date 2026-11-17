@@ -383,6 +383,39 @@ fn a_full_disk_shows_in_the_status_and_fails_flushes() {
     assert!(handle.shutdown().is_err());
 }
 
+/// S-F06 of the 0.2.4 audit: a commit that fails with another error than SQLITE_FULL (here SQLITE_READONLY,
+/// from `query_only`) is reported in the status with its reason; the frames are kept in memory, not rejected,
+/// and the status does not report a full disk.
+#[test]
+fn a_failing_commit_shows_its_reason_in_the_status() {
+    let dir = TestDir::new("thread-commit-fails");
+    let (w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&G1][0];
+    w.connection()
+        .pragma_update(None, "query_only", true)
+        .expect("query_only");
+    let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
+    for i in 1..=20 {
+        handle.send(one(s, BASE + i * SECOND)).expect("send");
+    }
+    let status = handle.status(STATUS_WAIT).expect("status");
+    assert_eq!(
+        (
+            status.frames_accepted,
+            status.frames_rejected,
+            status.pending_samples,
+            status.disk_full_since
+        ),
+        (20, 0, 20, None)
+    );
+    let error = status.last_error.unwrap_or_default();
+    assert!(
+        error.starts_with("commits are failing since ") && error.contains("readonly"),
+        "{error}"
+    );
+    assert!(handle.flush().is_err(), "nothing unwritten is acknowledged");
+}
+
 /// A sampler sends inventory snapshots through its sender: the writer stores a changed one with its change
 /// event and skips an unchanged one (M2b.10).
 #[test]

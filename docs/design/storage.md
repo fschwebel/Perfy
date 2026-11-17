@@ -316,6 +316,19 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   are the gap. The first successful commit records one `DiskFull` event (kind 2; `ts` = latest tick at the first
   failure, data = end tick and dropped-frame count). A flush answers with an error while the disk is full, so an
   acknowledgement always means committed.
+- Other commit failures (S-F06 of the 0.2.4 audit, 2026-11-15; before, only SQLITE_FULL was tolerated: any other
+  error, such as an I/O error, a damaged page or a file made read-only, was retried at every frame with no bound on
+  the pending samples): every failed seal or stage commit starts or continues the same episode as a full disk
+  (`Writer::commit_failure`: since, dropped frames, reason, failures in a row). The samples stay pending under the
+  same memory bound, and frames past it are dropped and counted (the writer thread counts them as rejected
+  frames). After an error other than SQLITE_FULL, the next attempt waits a back-off in tick time that doubles from
+  one stage interval up to `COMMIT_RETRY_MAX_US` (60 s; BC-91); SQLITE_FULL keeps its retry once per stage
+  interval. Each wait counts from the latest frame, also one dropped at the bound (before, a full disk at its
+  bound retried at every frame). The first stage commit that succeeds ends the episode; the back-off restarts
+  from one interval once no seal is owed any more. The writer thread reports the start, a change of reason and
+  the end of an episode (with its dropped frames) in `last_error`, which the collector logs; a full disk keeps
+  its own status field. Only an episode with SQLITE_FULL records an event. The daily job does not run while a
+  seal fails (its days are not final).
 
 ## 7. Blob formats
 

@@ -224,7 +224,15 @@ fn a_packed_segment_that_does_not_decode_fails_the_seal_and_keeps_the_stage_rows
         w.block_mut().corrupt_packed_procs(G1),
         "a segment is packed"
     );
-    let sealed = accept(&mut w, boundary);
+    // S-F06: the frame that starts the next block is kept in memory, and the failed seal starts an episode of
+    // failing commits, retried with a back-off; a seal asked directly reports the decode error.
+    assert!(accept(&mut w, boundary).expect("accept"));
+    assert!(
+        w.commit_failure().is_some_and(|f| !f.disk_full),
+        "{:?}",
+        w.commit_failure()
+    );
+    let sealed = w.seal_due(ts(boundary + SECOND));
     assert!(
         matches!(
             sealed,
