@@ -5798,6 +5798,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-10-13: track S follow-up 6, `vacuum_pending` (fixed on `wt/n1-f3`: set at resume from the marks).
   - 2026-10-13: freeze review I2, N2 track SVC: the blob rewrite's cursor restarted at the first row (fixed:
     saved in `job_state`, `migrate::saved_cursor`).
+  - 2026-11-17 (item 301, integration security review I3): the decision of the repair's guard to apply a dry run was
+    kept only in memory; a kill during the apply made the next start run the dry run again, whose refused share can
+    rise once raw retention removed older, clean days, so it could hold a partly repaired store under a held mark
+    that says nothing changed. Fixed: the decision is kept in `job_state` (`<done key>/planned`) before the apply
+    starts. Test: `rmsdk_repair::tests::a_dry_run_again_after_a_kill_during_the_apply_keeps_the_decision_to_apply`.
+    Searched: the repair's other stages (the cover, the done and held marks are durable; the dry run's counts are
+    recomputed from the store).
 
 ### BC-820 A capped list that drops entries by age instead of by importance
 

@@ -47,7 +47,9 @@
 //!   pass stops after [`BUDGET`] (and at least one day). The guard ([`held`], review L1) holds a plan that refuses
 //!   more than a quarter of the judged records, or more than half of them on more than three group-days: nothing is
 //!   changed, a held mark with the plan's counts replaces the done mark, and the host logs the plan at Warn
-//!   ([`Progress::Held`]); a later build, or a decision, acts on it.
+//!   ([`Progress::Held`]); a later build, or a decision, acts on it. A plan the guard lets through is marked
+//!   (`<done key>/planned`) before the apply starts, and a dry run again after a kill keeps that decision
+//!   (integration security review I3).
 //! - **Idempotent and crash-safe**: a sample already flagged is not counted or written again, so a repair run twice
 //!   changes nothing the second time; a kill leaves every day either repaired with its rollups or as it was, and,
 //!   the done mark being absent, the next start repairs again what is left.
@@ -523,12 +525,17 @@ impl Repair {
                             done: Counts::default(),
                             peak_bytes: self.peak_bytes,
                         });
-                    } else if held(&plan) {
+                    } else if held(&plan) && jobs::mark(conn, &key("planned"))?.is_none() {
                         // Review L1: too much of the store refused; the host logs the plan at Warn.
                         hold(conn, cover, &plan)?;
                         self.stage = Stage::Finished;
                         self.progress = Some(Progress::Held { cover, plan });
                     } else {
+                        // Integration security review I3: the guard's decision to apply is kept before the apply
+                        // starts, so that a dry run again after a kill during the apply applies too. Its refused
+                        // share can rise meanwhile (raw retention removes older days, refused or not), and holding
+                        // then would leave the store partly repaired under a held mark that says nothing changed.
+                        jobs::set_mark(conn, &key("planned"), cover)?;
                         self.stage = Stage::Planned { plan };
                         self.progress = Some(Progress::Planned { cover, plan });
                     }

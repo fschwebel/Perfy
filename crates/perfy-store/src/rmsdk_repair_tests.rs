@@ -934,6 +934,54 @@ fn a_store_whose_every_record_holds_a_soc_voltage_of_0_45_v_is_held() {
     assert_eq!(again.repair_progress(), None, "no repair at the next start");
 }
 
+/// Integration security review I3 (BC-803): a kill during the apply, then raw retention of the older, clean days,
+/// raises the refused share of the next start's dry run past the guard's quarter (1 360 of 5 760 records, 24 %, then of
+/// 2 880, 47 %). The guard's decision to apply is kept from the first dry run: the next start applies what is left and
+/// writes the done mark. Before, it held the partly repaired store under a held mark that says nothing was changed.
+#[test]
+fn a_dry_run_again_after_a_kill_during_the_apply_keeps_the_decision_to_apply() {
+    let dir = TestDir::new("rmsdk-repair-planned");
+    let mut store = shaped(dir.path(), &[0, 0, 0, 0, 0, 0, 680, 680], zeros);
+    store
+        .w
+        .continue_repair(now(), Duration::MAX)
+        .expect("dry run");
+    let Some(Progress::Planned { plan, .. }) = store.w.repair_progress() else {
+        panic!("{:?}", store.w.repair_progress());
+    };
+    assert_eq!((plan.judged, plan.refused()), (5_760, 1_360));
+    assert!(!held(&plan));
+    // One day applied (a pass of no budget applies one), then a kill.
+    store
+        .w
+        .continue_repair(now(), Duration::ZERO)
+        .expect("apply");
+    drop(store);
+    let conn = db::open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+    assert!(
+        jobs::mark(&conn, &done_key()).expect("mark").is_none(),
+        "killed"
+    );
+    for table in ["raw_chunk", "raw_ticks"] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE block_start < ?1"),
+            [BASE + 4 * DAY],
+        )
+        .expect("retention");
+    }
+    let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    let seen = passes(&mut w, 8);
+    let Some(Progress::Done { plan, done, .. }) = seen.last() else {
+        panic!("{seen:?}");
+    };
+    assert_eq!((plan.judged, plan.refused()), (2_880, 1_360));
+    assert!(held(plan), "past the guard on its own");
+    assert_eq!(done.refused(), 680, "the day the kill left");
+    let conn = w.connection();
+    assert!(jobs::mark(conn, &done_key()).expect("mark").is_some());
+    assert!(jobs::mark(conn, &key("held")).expect("mark").is_none());
+}
+
 /// Item 301 review L1: a store shaped like the development PC's is applied. Its stored records of 2026-10-17 to
 /// 2026-11-16 (item 301's dry run on their exports): 19 days with data, 15 of them without a refused record; one day
 /// with nearly all its records refused (#152), two with somewhat less than half, one with about a fifth; in all a few

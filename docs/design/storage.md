@@ -606,7 +606,9 @@ Resolution = max(sensor LSB, analysis step):
     `rmsdk_repair::held`) holds a plan that refuses more than a quarter of the judged records, or more than half of them
     on more than three group-days: nothing changes, a held mark (`repair/rmsdk/v3/held`, its cover, with the plan's
     counts under `.../held/`) replaces the done mark, so the repair of this version does not run again, and the host
-    logs the plan at Warn; a later build, or a decision, acts on it. Otherwise
+    logs the plan at Warn; a later build, or a decision, acts on it. Otherwise the decision is kept
+    (`repair/rmsdk/v3/planned`, its cover), so that a dry run again after a kill during the apply applies too, even
+    once raw retention has removed older days and raised the refused share (integration security review I3), and
     the apply starts at the next maintenance pass (60 s later): one transaction per group and UTC day with something
     to flag (its chunks and the rollups of its changed series; failpoint `repair.before_commit`), then one
     transaction with the done mark `repair/rmsdk/v3` (its cover) and the counts (`.../refused`, `.../flagged`,
