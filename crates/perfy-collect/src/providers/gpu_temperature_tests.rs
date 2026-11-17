@@ -538,6 +538,27 @@ fn a_new_gpu_whose_read_fails_at_a_device_change_joins_once_it_answers() {
     assert_eq!(tick(&mut p), [VALUE, VALUE]);
 }
 
+/// Fault battery, "panic" (BC-2984): a read of a GPU not described yet that panics leaves it a candidate (the
+/// runtime keeps the provider and calls it again); it is read again and joins once it answers.
+#[test]
+fn a_candidate_whose_read_panics_stays_a_candidate() {
+    let (mut p, script) = built(&[IGPU], |_, s| s.fail_read = vec![0]);
+    assert_eq!(p.candidates.len(), 1);
+    p.candidates[0].settle.end();
+    script.lock().unwrap().panic_read = true;
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sample(&mut p)));
+    assert!(caught.is_err());
+    {
+        let mut s = script.lock().unwrap();
+        s.panic_read = false;
+        s.fail_read.clear();
+    }
+    assert_eq!(p.candidates.len(), 1, "still a candidate after the panic");
+    sample(&mut p);
+    assert!(p.description_changed(), "the GPU answered");
+    assert_eq!(sample(&mut p), (None, vec![VALUE]));
+}
+
 /// A GPU whose reads never answer is asked [`CANDIDATE_TRIES`] times, each after its own settle time, then left
 /// out: no further call. Alone, the provider then says that no adapter answers.
 #[test]

@@ -391,13 +391,16 @@ pub struct DiskPdh {
     disks: Vec<Slot>,
     query: pdh::Query,
     counters: Vec<pdh::CounterId>,
-    /// One array per counter, kept so that a read allocates nothing per instance (P-F16).
+    /// One array per counter, kept so that a read allocates nothing per instance (P-F16). Borrowed by
+    /// `sample()`, never moved out of the provider: a panic in the call leaves them in place (BC-2984).
     arrays: Vec<pdh::Samples>,
     /// Instance numbers at the last mapping.
     numbers: Vec<u32>,
     primed: bool,
     /// The set was rebuilt after a remap found a disk not described (BC-460).
     changed: bool,
+    /// Resolves disk numbers to entities: [`identify_all`] (device queries); a test puts a fault in its place.
+    identify: fn(&[u32]) -> Vec<(u32, Identity)>,
 }
 
 /// Identifies every number; the first disk of each entity wins (keys must be unique; only disks without serial
@@ -459,6 +462,7 @@ impl DiskPdh {
             numbers,
             primed: false,
             changed: false,
+            identify: identify_all,
         })
     }
 
@@ -466,7 +470,7 @@ impl DiskPdh {
     /// is not described (a disk that arrived after the last device change was handled, BC-460): the caller
     /// rebuilds the set from them once the tick is written.
     fn remap(&mut self, numbers: Vec<u32>) -> Option<Vec<(u32, Identity)>> {
-        let found = identify_all(&numbers);
+        let found = (self.identify)(&numbers);
         let keys: Vec<(u32, EntityKey)> = found
             .iter()
             .map(|(n, id)| (*n, id.entity.clone()))
@@ -520,25 +524,28 @@ impl Provider for DiskPdh {
         self.query
             .collect()
             .map_err(|e| ProviderError::Transient(format!("PDH PhysicalDisk collection: {e}")))?;
-        let mut arrays = std::mem::take(&mut self.arrays);
+        // The kept arrays are borrowed, not moved out: a panic below (the device queries of a remap) leaves them
+        // in the provider, which the runtime keeps and calls again (BC-2984).
+        let (query, arrays) = (&self.query, &mut self.arrays);
         let ok: Vec<bool> = self
             .counters
             .iter()
             .zip(arrays.iter_mut())
-            .map(|(&c, a)| self.query.read_array_into(c, a).is_ok())
+            .map(|(&c, a)| query.read_array_into(c, a).is_ok())
             .collect();
+        let arrays = &self.arrays;
         let read = |i: usize| -> Option<&pdh::Samples> {
             ok.get(i).copied().unwrap_or(false).then(|| arrays.get(i))?
         };
         let present = read(QUEUE).map(numbers);
+        let maps: Vec<HashMap<u32, f64>> = (0..ok.len())
+            .map(|i| read(i).map(values_by_number).unwrap_or_default())
+            .collect();
+        // The values are keyed by disk number; the remap only moves the described disks to their new numbers.
         let rebuild = match present {
             Some(present) if present != self.numbers => self.remap(present),
             _ => None,
         };
-        let maps: Vec<HashMap<u32, f64>> = (0..ok.len())
-            .map(|i| read(i).map(values_by_number).unwrap_or_default())
-            .collect();
-        self.arrays = arrays;
         for (i, d) in self.disks.iter().enumerate() {
             let base = i.saturating_mul(PER_DISK);
             let derived = match d.number {
@@ -573,7 +580,7 @@ impl Provider for DiskPdh {
         match event {
             RuntimeEvent::Resume => self.primed = false,
             RuntimeEvent::DeviceChange => {
-                let found = identify_all(&self.numbers);
+                let found = (self.identify)(&self.numbers);
                 if !found.is_empty() {
                     self.disks = found.into_iter().map(|(n, id)| Slot::new(n, id)).collect();
                 }
@@ -899,6 +906,45 @@ mod tests {
                 .iter()
                 .any(|&(i, v, _)| i % PER_DISK == 0 && v.is_some()),
             "busy is valid on the second sample"
+        );
+    }
+
+    #[allow(clippy::panic)]
+    fn identify_panics(_: &[u32]) -> Vec<(u32, Identity)> {
+        panic!("injected fault in the device queries")
+    }
+
+    /// Fault battery, "panic" (BC-2984): a `sample()` that panics in the device queries of a remap leaves the
+    /// kept arrays in the provider; the runtime keeps the provider and calls it again (Resume, then a tick),
+    /// and that tick reads every disk's queue length.
+    #[test]
+    fn os_a_sample_that_panics_leaves_the_next_one_reading_the_disks() {
+        let mut p = DiskPdh::new().unwrap();
+        let n = p.describe().len();
+        let start = Instant::now();
+        let mut out = FrameWriter::new();
+        p.sample(&ctx(start), &mut out).unwrap();
+        // The next tick sees a changed instance list and maps it again, through the fault.
+        p.numbers.clear();
+        p.identify = identify_panics;
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            p.sample(&ctx(start), &mut FrameWriter::new())
+        }));
+        assert!(caught.is_err());
+        p.identify = identify_all;
+        p.on_event(&RuntimeEvent::Resume);
+        out.clear();
+        p.sample(&ctx(start), &mut out).unwrap();
+        check_entries(n, &out);
+        let queues: Vec<Option<f64>> = out
+            .entries()
+            .iter()
+            .filter(|&&(i, _, _)| i % PER_DISK == QUEUE)
+            .map(|&(_, v, _)| v)
+            .collect();
+        assert!(
+            !queues.is_empty() && queues.iter().all(Option::is_some),
+            "every disk's queue length is read: {queues:?}"
         );
     }
 

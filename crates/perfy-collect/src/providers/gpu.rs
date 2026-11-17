@@ -1425,11 +1425,12 @@ impl GpuTemperature {
     /// Reads the candidates out of their settle time (none once `held`: a slow call started the gate's), and
     /// returns those that answered, to be described. One that fails [`CANDIDATE_TRIES`] times in a row is left
     /// out.
+    ///
+    /// The candidates are read in place and sorted out after the reads: a read that panics leaves every
+    /// candidate in the provider, which the runtime keeps and calls again (BC-2984).
     fn try_candidates(&mut self, held: &mut bool) -> Vec<TempSlot> {
         let (gate, source) = (self.gate, &mut self.source);
-        let mut joined = Vec::new();
-        let mut kept = Vec::new();
-        for mut c in std::mem::take(&mut self.candidates) {
+        for c in &mut self.candidates {
             let reading = match c.adapter {
                 Some(adapter) if !*held && !c.settle.settling(Instant::now()) => {
                     gate.call_timed(SLOW_READ, || source.read(adapter))
@@ -1438,23 +1439,21 @@ impl GpuTemperature {
             };
             match reading {
                 Some(Ok(_)) => {
+                    // A candidate is `failed` until it answers ([`GpuTemperature::refresh`]).
                     c.settle.observe(Instant::now(), true);
                     c.failed = false;
                     c.tries = 0;
-                    joined.push(c);
                 }
                 Some(Err(_)) => {
                     c.settle.observe(Instant::now(), false);
                     c.tries = c.tries.saturating_add(1);
-                    if c.tries < CANDIDATE_TRIES {
-                        kept.push(c);
-                    }
                 }
-                None => kept.push(c),
+                None => {}
             }
             *held = *held || gate.settling();
         }
-        self.candidates = kept;
+        let joined = self.candidates.extract_if(.., |c| !c.failed).collect();
+        self.candidates.retain(|c| c.tries < CANDIDATE_TRIES);
         joined
     }
 

@@ -37,7 +37,11 @@ Values measured on this machine during planning are marked "measured"; anything 
   release, development PC, 2026-11-17), median per read before and after: `GPU Engine` (454 instances) 0.30 and
   0.11 ms, `GPU Process Memory` (41) 16.5 and 4.1 µs, `Processor Information` (34) 5.0 and 1.4 µs. The CPU, disk
   and GPU providers and the shared `GPU Engine` collection (`gpu_engine::Engines` is an `Arc<pdh::Samples>`) read
-  into kept arrays; the memory and thermal-zone providers (one to three instances) keep the owned read. Per
+  into kept arrays; the memory and thermal-zone providers (one to three instances) keep the owned read. A
+  provider borrows its kept arrays and its other state for the length of `sample()`, never moves them out across
+  a call that can panic: the runtime keeps a provider that panicked and calls it again, so state left moved out
+  would stay empty until the service restarts (BC-2984; the CPU provider's raw array may be left empty, which its
+  next read refills). Per
   `sample()` (`slow_bench_pdh_providers_per_sample`, release, medians of three runs before and after): GPU 1.27-1.32
   and 0.73-0.92 ms, `process_gpu` 0.91-1.11 and 0.73-0.83 ms; the CPU provider's saving (about 0.04 ms by the
   read figures) is inside its run-to-run spread (0.4 to 2.2 ms on a loaded PC).
