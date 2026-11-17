@@ -43,6 +43,15 @@ fn whole(t: Timestamp) -> Timestamp {
     Timestamp::from_micros(t.micros().div_euclid(SECOND_US).saturating_mul(SECOND_US))
 }
 
+/// `t` rounded up to a whole second: `t` itself on a whole second, else the start of the next one. Never panics.
+fn whole_up(t: Timestamp) -> Timestamp {
+    let us = t.micros();
+    let up = us
+        .div_euclid(SECOND_US)
+        .saturating_add(i64::from(us.rem_euclid(SECOND_US) != 0));
+    Timestamp::from_micros(up.saturating_mul(SECOND_US))
+}
+
 /// The range `len` µs long that ends at `now` floored to its second.
 fn ending(now: Timestamp, len: i64) -> (Timestamp, Timestamp) {
     let to = whole(now);
@@ -379,16 +388,18 @@ impl HistoryState {
     /// not follow live data is the one both pages show: a span as it is, a preset as taken for both pages
     /// ([`HistoryState::fixed`]: by the charts' query, or here, whichever comes first after the change, "Refresh"
     /// included; "All" then as narrowed), so that Measurements' charts and lanes item and Bottlenecks show and
-    /// ask one range. While following live data, the range's length ending at the clock, taken
-    /// when first asked for and again once [`live_interval_us`] has passed (as the charts are queried again). Never
-    /// panics, whatever the clock or the range.
+    /// ask one range; it is asked whole, its start rounded down and its end rounded up to whole seconds (BC-2925:
+    /// with its end rounded down, the last part of a span ending inside a second, such as a session zoom with a margin
+    /// of 10.5 s, was never asked, and the lanes item said "not recorded" there). While following live data, the
+    /// range's length ending at the clock, taken when first asked for and again once [`live_interval_us`] has passed
+    /// (as the charts are queried again). Never panics, whatever the clock or the range.
     pub(crate) fn timeline_range(&mut self, now: Timestamp) -> (Timestamp, Timestamp) {
         if !self.follow {
             let (from, to) = match self.view {
                 Some(span) => span,
                 None => self.fixed(now),
             };
-            return (whole(from), whole(to));
+            return (whole(from), whole_up(to));
         }
         let len = self.length_us().max(SECOND_US);
         if let Some(p) = self.pinned
@@ -838,8 +849,9 @@ mod tests {
     }
 
     /// Item 297: the range both pages ask the Timeline for is taken once after a change of the range and kept: a span
-    /// as it is (in whole seconds), a preset that does not follow at the end it was given; while following, it is
-    /// taken again at the clock once the live interval (a sixtieth of the range) has passed; "Refresh" takes it again.
+    /// as it is (its ends rounded out to whole seconds), a preset that does not follow at the end it was given; while
+    /// following, it is taken again at the clock once the live interval (a sixtieth of the range) has passed;
+    /// "Refresh" takes it again.
     #[test]
     fn the_timeline_range_is_kept_until_the_range_changes_or_the_live_interval_passes() {
         let mut s = HistoryState::default();
@@ -916,7 +928,8 @@ mod tests {
         );
         s.keep(data, t(20_000));
         assert_eq!(s.current(t(30_000)), data);
-        assert_eq!(s.timeline_range(t(30_000)), (t(15_000), t(19_000)));
+        // Asked to the end of its last second (BC-2925).
+        assert_eq!(s.timeline_range(t(30_000)), (t(15_000), t(19_001)));
         // Turned on, "All" follows the length it was narrowed to, whatever round the charts last sent.
         s.round = Some(super::super::query::Round {
             from: t(0),
@@ -941,6 +954,59 @@ mod tests {
         assert_eq!(s.timeline_range(t(50_000)), (t(50_000 - 3600), t(50_000)));
         assert_eq!(s.current(t(60_000)), (t(50_000 - 3600), t(50_000)));
         assert_eq!(s.fixed(t(60_000)), (t(50_000 - 3600), t(50_000)));
+    }
+
+    /// INT-3 of the review of the integration of items 297 to 302 (BC-2925): a range that does not follow live data is
+    /// asked whole, its start rounded down and its end rounded up to whole seconds: a span ending at .7 s is asked to
+    /// the next second, one ending on a whole second to that second, and absurd times never panic. Before, its end
+    /// was rounded down, so that its last part was never asked.
+    #[test]
+    fn a_range_that_does_not_follow_is_asked_to_the_end_of_its_last_second() {
+        let us = |s: i64, frac: i64| Timestamp::from_micros(t(s).micros() + frac);
+        let mut s = HistoryState::default();
+        s.apply_view(
+            ViewChange::Select {
+                from: us(100, 300_000),
+                to: us(700, 700_000),
+            },
+            0.0,
+        );
+        assert!(!s.follows());
+        assert_eq!(s.timeline_range(t(90_000)), (t(100), t(701)));
+        s.apply_view(
+            ViewChange::Select {
+                from: t(100),
+                to: t(700),
+            },
+            0.0,
+        );
+        assert_eq!(s.timeline_range(t(90_000)), (t(100), t(700)));
+        // Before 1970 the second below and the second above still hold the span.
+        s.apply_view(
+            ViewChange::Select {
+                from: Timestamp::from_micros(-2_500_000),
+                to: Timestamp::from_micros(-1_200_000),
+            },
+            0.0,
+        );
+        assert_eq!(
+            s.timeline_range(t(90_000)),
+            (
+                Timestamp::from_micros(-3_000_000),
+                Timestamp::from_micros(-1_000_000)
+            )
+        );
+        for (a, b) in [(i64::MIN, i64::MAX), (i64::MAX - 1, i64::MAX), (-1, 1)] {
+            s.apply_view(
+                ViewChange::Select {
+                    from: Timestamp::from_micros(a),
+                    to: Timestamp::from_micros(b),
+                },
+                0.0,
+            );
+            let (from, to) = s.timeline_range(t(90_000));
+            assert!(from <= Timestamp::from_micros(a) && from <= to, "{a} {b}");
+        }
     }
 
     /// Item 297: Bottlenecks steps the shared range before Measurements has queried it; a round sent for an earlier

@@ -10697,9 +10697,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     no hypervisor fact), so no virtual-machine sentence.
 - **Prevention**: a missing status entry goes through `source_names::unlisted` (agent source and no agent, broker
   source, else this service does not have it); a reason a source narrows goes through
-  `source_names::source_reason_sentence`; a request for the range shown covers it whole, in whole seconds, unless
-  the range follows live data, whose end not asked yet is drawn as pending (`HistoryState::timeline_range`,
-  `context::Uncovered::of`).
+  `source_names::source_reason_sentence`; a request for the range shown covers it whole, its start rounded down and
+  its end rounded up to whole seconds, unless the range follows live data, whose end not asked yet is drawn as
+  pending (`HistoryState::timeline_range`, `context::Uncovered::of`).
 - **Regression test**: `perfy` `ui_support::an_nvidia_gpu_without_an_agent_is_not_checked_and_says_why_in_both_themes`,
   `ui_support::without_the_hardware_broker_the_rows_say_it_is_not_installed_in_both_themes`,
   `ui_support::the_sources_table_says_that_frame_timing_is_not_installed_in_both_themes`,
@@ -10723,6 +10723,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `a_range_that_does_not_follow_is_asked_to_its_end_in_both_themes` (with a feed that answers the range asked;
     failed on the track: "10:25:44: not recorded"),
     `history::context::tests::the_part_before_the_start_asked_is_hatched`.
+  - 2026-11-17 (INT-3 of the review of the integration of items 297 to 302): the integration asked a range that
+    does not follow live data from and to whole seconds, its end rounded down (`HistoryState::timeline_range`), so
+    a span ending inside a second (a drag selection, a wheel step, the overview's brush, a session zoom with a margin
+    of 10.5 s) was asked up to its last whole second, and the lanes item said "not recorded" for the rest. Fixed:
+    the end is rounded up (`range::whole_up`). Searched the other ranges the window asks rounded to whole units: the
+    charts' rounds ask the span itself (`query::round_at`); the overview of the whole history and the power
+    estimate round outwards; not affected. Tests: `ui_history_lanes`
+    `a_range_that_does_not_follow_is_asked_to_its_end_in_both_themes` (its zoom ending half a second after a whole
+    second; failed before the fix: "not recorded"),
+    `history::range::tests::a_range_that_does_not_follow_is_asked_to_the_end_of_its_last_second`.
 
 ### BC-2924 A state that can be judged only after a delay, shown as its opposite until then
 

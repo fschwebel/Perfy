@@ -757,47 +757,69 @@ fn within(reply: &TimelineReply, (from, to): (Timestamp, Timestamp)) -> Timeline
     }
 }
 
-/// F4 of the review of item 298 (BC-2925): a range that does not follow live data is asked to its end. A session zoom
-/// ending 7 s after a 10-second mark gets the runs of its last seconds, which the lanes name; before, the request ended
-/// at the mark and the lanes said "not recorded" for seconds that were recorded. With a feed that answers the range
-/// asked, as the service does. In both themes.
+/// F4 of the review of item 298 and INT-3 of the review of its integration (BC-2925): a range that does not follow live
+/// data is asked to its end. A session zoom ending 7 s after a 10-second mark, and one ending half a second after a
+/// whole second (a session of 105 s, a margin of 10.5 s either side), get the runs of their last seconds, which the
+/// lanes name; before, the request ended at the mark (on the track of item 298), then at the whole second before the
+/// end (after the integration), and the lanes said "not recorded" for time that was recorded. With a feed that answers
+/// the range asked, as the service does. In both themes.
 #[test]
 fn a_range_that_does_not_follow_is_asked_to_its_end_in_both_themes() {
     use LabelState::Limited;
-    // A session of 100 s whose zoom (10 s either side) ends 7 s after a 10-second mark.
+    // Sessions of 100 s and 105 s whose zooms (a tenth of their length either side) end 7 s after a 10-second mark
+    // and half a second after a whole second; the time pointed at, before the end of the zoom.
     let late = 100 + (end_s() + 3).rem_euclid(10);
-    let early = late + 100;
-    let runs = reply_of(
-        vec![run(early + 60, 0, Limited, Some("MEM"), Some(COMPILING))],
-        vec![session(early, late, COMPILING)],
-    );
-    for look in [DARK, LIGHT] {
-        let feed = AskedRangeFeed {
-            inner: InlineFeed::new(fixture_source()),
-            reply: runs.clone(),
-            answers: Vec::new(),
-        };
-        let mut h = harness(app(Box::new(feed), look, None, None));
-        h.run();
-        open(&mut h, "Measurements");
-        tall(&mut h);
-        let range = show_custom(&mut h, 600);
-        tall(&mut h);
-        let on_session = point(&h, 0, at(late + 50), range);
-        click(&mut h, on_session);
-        let zoom = (at(early + 10), at(late - 10));
-        assert_eq!(h.state().history_span(), Some(zoom));
-        assert_eq!(zoom.1.micros().rem_euclid(10_000_000), 7_000_000);
-        h.run();
-        // A second 3 s before the end of the zoom.
-        let p = point(&h, 1, at(late - 7), zoom);
-        h.event(egui::Event::PointerMoved(p));
-        h.run_steps(2);
-        let value = h.get_by_label(LANES_NODE).value().unwrap_or_default();
-        assert!(
-            value.contains(&resource("MEM")) && !value.contains("not recorded"),
-            "{value}"
+    for (length, before_end) in [(100, 3_000_000), (105, 250_000)] {
+        let early = late + length;
+        let runs = reply_of(
+            vec![run(early + 60, 0, Limited, Some("MEM"), Some(COMPILING))],
+            vec![session(early, late, COMPILING)],
         );
+        for look in [DARK, LIGHT] {
+            let feed = AskedRangeFeed {
+                inner: InlineFeed::new(fixture_source()),
+                reply: runs.clone(),
+                answers: Vec::new(),
+            };
+            let mut h = harness(app(Box::new(feed), look, None, None));
+            h.run();
+            open(&mut h, "Measurements");
+            tall(&mut h);
+            let range = show_custom(&mut h, 600);
+            tall(&mut h);
+            let on_session = point(&h, 0, at(late + 50), range);
+            click(&mut h, on_session);
+            let zoom = session_zoom(&session(early, late, COMPILING), at(0)).expect("a zoom");
+            assert_eq!(h.state().history_span(), Some(zoom));
+            let (mark, inside) = if length == 100 {
+                (10_000_000, 7_000_000)
+            } else {
+                (1_000_000, 500_000)
+            };
+            assert_eq!(zoom.1.micros().rem_euclid(mark), inside);
+            h.run();
+            let p = point(
+                &h,
+                1,
+                zoom.1.checked_add_micros(-before_end).expect("in range"),
+                zoom,
+            );
+            if length == 105 {
+                // The pointer is on the half second after the zoom's last whole second.
+                let pointed = time_at(&h, p, zoom);
+                assert!(
+                    pointed < zoom.1 && second_of(pointed) == second_of(zoom.1),
+                    "{pointed:?} is not in the zoom's last half second"
+                );
+            }
+            h.event(egui::Event::PointerMoved(p));
+            h.run_steps(2);
+            let value = h.get_by_label(LANES_NODE).value().unwrap_or_default();
+            assert!(
+                value.contains(&resource("MEM")) && !value.contains("not recorded"),
+                "{length} s: {value}"
+            );
+        }
     }
 }
 

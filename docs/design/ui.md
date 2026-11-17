@@ -696,8 +696,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     The request is for the range both pages share (item 297, `HistoryState::timeline_range` through
     `timeline::runs_key`, the range asked given to the item as `context::PageView::asked`): a range that follows live
     data is asked to the clock reading taken at the charts' live interval, so that it is not asked at every frame,
-    any other range whole, in whole seconds, so that every second of a selection or a session zoom is asked (BC-2925:
-    asked to a mark rounded down, the last seconds of a range ending at 13:41:07 would read "not recorded"). While
+    any other range whole, its start rounded down and its end rounded up to whole seconds, so that every second of a
+    selection or a session zoom is asked (BC-2925: asked to a mark rounded down, the last seconds of a range ending
+    at 13:41:07 would read "not recorded", and asked to the second rounded down, so would the last half second of a
+    session zoom ending at 13:41:07.5). While
     the page follows live data, or while the answer is for another range, the part of the range it does not cover
     yet is drawn faint ("Waiting for the service's answer" on hover).
   - Faults: the item's body is drawn inside a fault boundary of its own (`App::draw_part`, `guard::Part::HistoryLanes`;
