@@ -941,6 +941,27 @@ fn the_last_listing_answers_while_an_enumeration_fails() {
     );
 }
 
+/// SG3A: a GPU accepted from an older listing while no enumeration could be made is accepted for now only. When
+/// the first enumeration made since no longer lists it (it was removed meanwhile), it is withdrawn and counted; it
+/// stayed accepted for the whole connection when every declared GPU was on the older listing.
+#[test]
+fn a_gpu_accepted_from_an_older_listing_is_withdrawn_when_the_next_one_lacks_it() {
+    let s = scripted(vec![
+        Listing::Listed(vec![KNOWN]),
+        Listing::Failed,
+        Listing::Listed(Vec::new()),
+    ]);
+    let id = s.declare(1, &[KNOWN]);
+    s.qpc.fetch_add(2 * FREQ, Ordering::SeqCst);
+    s.redeclare(id, &[KNOWN]);
+    let during = s.accepted(id);
+    s.next_second(id);
+    assert_eq!(
+        [during, s.accepted(id)],
+        [(vec![known()], 0), (Vec::new(), 1)]
+    );
+}
+
 /// A declaration waiting for its judgement asks D3DKMT at most once a second, whatever the agent sends (SG3A-F03).
 #[test]
 fn a_waiting_declaration_asks_at_most_once_a_second() {

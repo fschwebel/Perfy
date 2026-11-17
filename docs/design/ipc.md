@@ -705,10 +705,10 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
 - Implemented (M4a.1, `agent_hub.rs`): a declared GPU is kept only if `gpu/<instance>` is one of the collector's own
   D3DKMT hardware GPUs. The declaration is judged against an enumeration through the settle gate of the
   collector's D3DKMT calls ([sensors.md](sensors.md) §5.3), at most one a second for all agents (item 261,
-  BC-784): when none can be made or it fails, the GPUs of the last enumeration that succeeded are kept at once,
+  BC-784): when none can be made or it fails, the GPUs of the last enumeration that succeeded are kept for now,
   the other declared GPUs wait, neither kept nor counted, and the declaration is judged again at each later message
-  of that agent until an enumeration made since it came succeeds; only that judgement makes a GPU unknown (counted
-  in `unknown_gpus`). The connection is not ended for it, and the wire is unchanged (an agent declares at each
+  of that agent until an enumeration made since it came succeeds; that judgement confirms or withdraws the GPUs
+  kept for now (a GPU of the older list may be gone) and alone makes a GPU unknown (counted in `unknown_gpus`). The connection is not ended for it, and the wire is unchanged (an agent declares at each
   connection and when its GPU list or a limit changes, not again by itself). Sample QPC times never go back and are at most 1 s ahead of the collector's clock; a value
   of an undeclared or unsupported metric, of an unknown GPU or not finite is rejected and counted, and a finite
   value outside the metric's physical range is kept and stored flagged IMPLAUSIBLE by the assembler (DEC-125,

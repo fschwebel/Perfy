@@ -876,8 +876,10 @@ fn conclude(agent: &mut Agent) {
 }
 
 /// A new declaration. Judged against an enumeration at most [`KNOWN_GPUS_MAX_AGE`] old, it is final; otherwise
-/// (none could be made now, BC-784) the GPUs of the last enumeration that succeeded are kept, and if some declared
-/// GPU is not among them the declaration waits for [`rejudge`], its other GPUs neither kept nor counted.
+/// (none could be made now, BC-784) the GPUs of the last enumeration that succeeded are kept for now, the other
+/// declared GPUs neither kept nor counted, and the whole declaration waits for [`rejudge`]: a GPU of that older
+/// list may be gone since, so its acceptance is confirmed or withdrawn by the first enumeration made after the
+/// declaration came, never final without one.
 fn declare(agent: &mut Agent, decls: Vec<GpuDecl>, judge: &Judge<'_>) {
     let listed = judge.known.map_or(&[][..], |(_, gpus)| gpus.as_slice());
     agent.gpus = judged(&decls, listed);
@@ -889,13 +891,11 @@ fn declare(agent: &mut Agent, decls: Vec<GpuDecl>, judge: &Judge<'_>) {
         .is_some_and(|(at, _)| judge.now_qpc.saturating_sub(*at) < judge.max_age);
     if fresh {
         conclude(agent);
-    } else if agent.gpus.iter().any(Option::is_none) {
+    } else {
         agent.pending = Some(Pending {
             decls,
             since: judge.now_qpc,
         });
-    } else {
-        agent.pending = None;
     }
 }
 
