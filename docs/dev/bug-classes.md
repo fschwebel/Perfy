@@ -1728,6 +1728,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-17 (item 261): the inventory thread took a whole snapshot again after every settle time while
     its GPU part could not be read; 3 retries within 5 minutes, then the next scheduled snapshot.
     Regression test: `perfy-collect` `the_retries_stop_after_the_bound_and_the_hourly_period_resumes`.
+  - 2026-11-17 (items 264 and 301, integration): the repair of the stored Ryzen Master records was held back on a
+    full disk only, so during an episode of other failing commits it opened its own write transaction at the next
+    pass, met the same error and stopped until the next start; it now waits while any commit fails
+    (`Writer::continue_repair`). Test: `perfy-store` `rmsdk_repair::tests::the_repair_waits_while_commits_fail`.
 
 ### BC-96 Staleness check over files the artefact is not built from
 
@@ -12471,3 +12475,25 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-17 (item 292 integration): BC-2912's heading (restored). Checked, not affected: every other ID that
     bug-classes.md names has its heading, and every DEC-nn that decisions.md names has its row.
+
+### BC-2990 A step added to a periodic pass with a time budget of its own
+
+- **Class**: a pass that bounds its time (the writer's maintenance pass, whose daily job and blob rewrite each stop
+  at a budget so that the frames do not wait behind it) gets one more step with its own budget, so the pass's
+  longest time grows by that budget, and grows again with each step added after it.
+- **Seen in**: 2026-11-17, integration of item 301 with item 260: the repair of the stored Ryzen Master records ran
+  in every maintenance pass after the daily job (200 ms and one unit) and the blob rewrite (200 ms and one row),
+  with 200 ms and one group-day of its own: a pass could spend three budgets of 200 ms and their units, where item
+  260 had bounded it to the daily job's and the rewrite's.
+- **Search**: every step of `writer_thread::State::maintain` and `maintain_at` (`seal_due`, `run_daily`,
+  `continue_vacuum`, `continue_rewrite`, `continue_repair`) and its budget; every other periodic loop that runs
+  several bounded steps per turn (`rg -n "budget|Budget|Deadline" crates/perfy-store/src crates/perfy-collector/src`).
+- **Prevention**: a step that can wait takes a pass of its own: `continue_repair` runs only in a pass that ran
+  neither the daily job nor the rewrite, so a pass spends at most the daily job's budget and the rewrite's.
+- **Regression test**: `perfy-store` `writer_thread::tests::the_repair_takes_a_pass_without_the_daily_job`,
+  `migrate::tests::the_repair_waits_until_the_blob_rewrite_is_done` (both failed before the fix: the repair ran in
+  the pass of the daily job, and in the passes of the rewrite).
+- **Instances**:
+  - 2026-11-17 (item 301 integration): the repair (fixed). Checked, not affected: the vacuum's continuation runs only
+    in a pass without the daily job (`maintain_at`), and its pages are bounded per pass (`vacuum_budget_pages`);
+    the relabel commits from its own command, not in a pass.

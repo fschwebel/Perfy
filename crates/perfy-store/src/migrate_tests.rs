@@ -711,6 +711,52 @@ fn a_rewrite_batch_whose_commit_fails_leaves_no_transaction_open() {
     );
 }
 
+/// Item 301 integration (BC-2990): the repair of the stored Ryzen Master records takes a maintenance pass of its own,
+/// after the rewrite of older blobs: no pass that rewrites blobs (one row per pass here) runs the repair, and the pass
+/// after the rewrite's end runs it (here it ends at once: the store holds no `rmsdk` sample). Before, the repair
+/// spent its own budget in the passes of the rewrite.
+#[test]
+fn the_repair_waits_until_the_blob_rewrite_is_done() {
+    use crate::writer::Writer;
+    use crate::writer_thread::{ThreadConfig, spawn};
+    let dir = TestDir::new("migrate-repair-after-rewrite");
+    let path = store_with_older_blocks(&dir);
+    let w = Writer::resume(
+        db::open(&path, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("resume");
+    let clock = std::sync::Arc::new(perfy_model::time::ManualClock::new(Timestamp::from_micros(
+        BASE,
+    )));
+    let mut config = ThreadConfig::new(clock);
+    config.maintenance_every = None;
+    config.jobs.rewrite_budget = Budget {
+        rows: 1,
+        time: Duration::MAX,
+    };
+    let handle = spawn(w, config).expect("spawn");
+    let mut rewritten = 0;
+    let mut repaired_after = None;
+    for pass in 1..=100 {
+        let report = handle.maintain().expect("maintain");
+        let blobs: u64 = report.rewrite.rewritten.values().sum();
+        rewritten += blobs;
+        let status = handle.status(Duration::from_secs(10)).expect("status");
+        if status.repair.is_some() {
+            assert_eq!(blobs, 0, "pass {pass} rewrote a blob and ran the repair");
+            repaired_after = Some(rewritten);
+            break;
+        }
+    }
+    handle.shutdown().expect("shutdown");
+    assert_eq!(
+        repaired_after,
+        Some(3),
+        "the repair runs once the three older blobs are rewritten"
+    );
+}
+
 /// Passes of one row until `n` blobs are rewritten; returns the passes' rewritten counts.
 fn rewrite_until(w: &mut crate::writer::Writer, n: u64) -> u64 {
     let budget = Budget {

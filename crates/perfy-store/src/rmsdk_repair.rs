@@ -24,8 +24,9 @@
 //! - **Cover**: the repair covers the records stored before the first start of a build that has it: the cover is
 //!   the tick after the latest tick of the target groups committed or in the open block at the first maintenance
 //!   pass that reaches the repair, kept in `job_state` (`<done key>/cover`) so that a restart keeps it. That pass
-//!   is normally the one at start, before the writer takes any frame; after a pass that failed or while the disk is
-//!   full, a later one, whose cover then also covers the frames taken meanwhile. Only the records before the cover
+//!   is normally the one at start, before the writer takes any frame; a later one when that pass ran the daily job
+//!   or the rewrite of older blobs (the repair takes a pass of its own, BC-2990), failed, or met failing commits (the
+//!   repair waits while they fail), and its cover then also covers the frames taken meanwhile. Only the records before the cover
 //!   are judged: a block that holds ticks on both sides of it (the 4 h block of the upgrade, or the day block of
 //!   that day once the daily job compacted it) is judged up to it. The records after it are the broker's: this
 //!   build's broker applies checks 1 and 2 of the judgement and drops the readings of 0 (sensors.md §3.4), so the

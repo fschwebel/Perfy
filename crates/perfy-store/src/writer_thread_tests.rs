@@ -359,6 +359,9 @@ fn a_failed_repair_shows_in_its_progress_and_not_as_a_failed_write() {
         )
         .expect("trigger");
     let handle = spawn(w, config(&clock_at(BASE), Some(Duration::from_secs(3600)))).expect("spawn");
+    // The pass at start scans for older blobs (a new store has no rewrite mark), and the repair takes a pass of its
+    // own (BC-2990): the next one.
+    handle.maintain().expect("maintain");
     let status = handle.status(STATUS_WAIT).expect("status");
     assert!(
         matches!(
@@ -368,6 +371,35 @@ fn a_failed_repair_shows_in_its_progress_and_not_as_a_failed_write() {
         "{status:?}"
     );
     assert_eq!(status.last_error, None);
+    handle.shutdown().expect("shutdown");
+}
+
+/// Item 301 integration (BC-2990): the repair of the stored Ryzen Master records takes a maintenance pass of its own,
+/// never one that ran the daily job, so that a pass still spends one budget besides its seals. After 00:05 UTC the
+/// first pass runs the daily job and leaves the repair; the next pass, the job done for the day, runs it (here it
+/// ends at once: the store holds no `rmsdk` sample).
+#[test]
+fn the_repair_takes_a_pass_without_the_daily_job() {
+    let dir = TestDir::new("thread-repair-after-daily");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    let handle = spawn(w, config(&clock_at(BASE + DAY + HOUR), None)).expect("spawn");
+    let first = handle.maintain().expect("maintain");
+    assert!(first.daily.is_some(), "the daily job is due");
+    let status = handle.status(STATUS_WAIT).expect("status");
+    assert_eq!(
+        status.repair, None,
+        "the pass of the daily job leaves the repair"
+    );
+    let second = handle.maintain().expect("maintain");
+    assert!(second.daily.is_none(), "the job is done for the day");
+    let status = handle.status(STATUS_WAIT).expect("status");
+    assert!(
+        matches!(
+            &status.repair,
+            Some(crate::rmsdk_repair::Progress::Done { cover: None, .. })
+        ),
+        "{status:?}"
+    );
     handle.shutdown().expect("shutdown");
 }
 

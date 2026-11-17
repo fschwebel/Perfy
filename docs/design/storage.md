@@ -313,7 +313,10 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   the next pass follows at once, after the commands that wait in the queue. Before a timed pass the thread handles
   at most the queue's capacity of waiting commands (1024 by default; BC-2981, 2026-11-17: draining until the queue
   was empty never ended while frames arrived at least as fast as the writer handled them, and no pass ran, so idle
-  groups were not sealed and the daily job and retention never ran). A pass on request runs the whole job. Before, the job held
+  groups were not sealed and the daily job and retention never ran). A pass on request runs the whole job. A pass
+  then continues the rewrite of older blobs (§13, `JobPolicy::rewrite_budget`), or, in a pass that ran neither the
+  daily job nor the rewrite, the one-time repair of the Ryzen Master records (§10, 200 ms), so that a pass spends at
+  most the daily job's budget and the rewrite's. Before, the job held
   the queue for its whole run (322 ms for 50 series, about 2.6 s at 400; frames waited, up to the queue
   capacity, then the senders blocked).
 - Loss bound: ≤ 5 s on a process crash (tested). On a BSOD or power loss, the loss is bounded by the last fsynced stage
@@ -579,8 +582,9 @@ Resolution = max(sensor LSB, analysis step):
   - Cover: the repair covers what was stored before the first start of a build that has it: at the first
     maintenance pass that reaches the repair, the tick after the latest tick of the target groups committed or in
     the open block, kept in `job_state` (`repair/rmsdk/v1/cover`) so that a restart keeps it. That pass is normally
-    the one at start, before the writer takes any frame; after a pass that failed or while the disk is full, a later
-    one, whose cover then also covers the frames taken meanwhile. Only the records before the cover are judged: a
+    the one at start, before the writer takes any frame; a later one when that pass ran the daily job or the rewrite
+    of older blobs, failed, or met failing commits (Bounds below), and its cover then also covers the frames taken
+    meanwhile. Only the records before the cover are judged: a
     block that holds ticks on both sides of it (the 4 h block of the upgrade, or the day block of that day once the
     daily job compacted it) is judged up to it. The records after it are the broker's: this build's broker applies
     checks 1 and 2 of the judgement and drops the readings of 0 ([sensors.md](sensors.md) §3.4), so the change that
@@ -611,7 +615,14 @@ Resolution = max(sensor LSB, analysis step):
     rollups of those days are kept 365 days and the hour rollups forever.
   - Version: `perfy_model::rmsdk::VERSION` names the judgement in the done mark; a later judgement that refuses more
     raises it, and the repair runs again with a cover of its own.
-  - Bounds: 200 ms per maintenance pass (`rmsdk_repair::BUDGET`) and at least one day; one block in memory at a time,
+  - Bounds: 200 ms per maintenance pass (`rmsdk_repair::BUDGET`) and at least one day, in a pass of its own: not one
+    that ran the daily job (whose budget the pass spent, and which runs again at once when it stopped at it) nor one
+    that rewrote older blobs, so a pass still spends at most one such budget besides its seals and a vacuum's
+    continuation, and the longest pass stays the daily job's (200 ms and one unit) followed by the blob rewrite's
+    (200 ms and one row); a pass of the repair takes 200 ms and one group-day (250 ms measured below) besides the
+    seals and a vacuum's continuation (`writer_thread::State::maintain`, BC-2990). Not while commits fail (§6: a
+    full disk or another error, whose commits the writer retries with a back-off; the repair's transactions would
+    meet the same error). One block in memory at a time,
     counted whole: its ticks, its blobs, the values of its target series as `f64` with a flag each, one decoded chunk
     and one bit per sample to flag (a list of the samples to flag took 8 bytes each, 6.9 MB for a day block whose
     every record is refused; item 301 review F6). Measured (`slow_the_repair_of_30_days_of_raw_data`, release build,

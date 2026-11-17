@@ -343,6 +343,8 @@ impl State {
             self.last_error = Some(e.clone());
             e
         })?;
+        // The rewrite of older blobs as it stood at the start of the pass (its last rows may end it in this pass).
+        let rewriting = self.writer.rewrite_pending();
         // R2-F02: best effort, after the seals and the daily job; an error ends the rewrite for this run and
         // is reported, the rest of the pass stands.
         let rewrite = self
@@ -352,11 +354,18 @@ impl State {
                 self.last_error = Some(format!("maintenance: {e}"));
                 crate::migrate::Report::default()
             });
-        // Item 301: the one-time repair of the stored Ryzen Master records, best effort as the rewrite. A pass that
-        // fails stops the repair until the next start and reaches the host through the status
-        // (`WriterStatus::repair`, `Progress::Failed`), which logs it once at Warn. It is not a failed write, so it
-        // stays out of `last_error`, which the Health page reads as "Writes failed" until the next start (BC-2988).
-        let _ = self.writer.continue_repair(crate::rmsdk_repair::BUDGET);
+        // Item 301: the one-time repair of the stored Ryzen Master records, best effort as the rewrite, in a pass of
+        // its own: not one that ran the daily job (the job spent the pass's budget, and one stopped at it runs again
+        // at once) nor one that rewrote older blobs (BC-2990). So a pass spends at most one budget of 200 ms besides
+        // its seals and a vacuum's continuation, as before the repair: the longest pass is still the daily job's
+        // (200 ms and one unit) followed by the rewrite's (200 ms and one row). The writer leaves it alone while
+        // commits fail (`Writer::continue_repair`). A pass that fails stops the repair until the next start and
+        // reaches the host through the status (`WriterStatus::repair`, `Progress::Failed`), which logs it once at
+        // Warn. It is not a failed write, so it stays out of `last_error`, which the Health page reads as "Writes
+        // failed" until the next start (BC-2988).
+        if daily.is_none() && !rewriting {
+            let _ = self.writer.continue_repair(crate::rmsdk_repair::BUDGET);
+        }
         Ok(Maintenance {
             blocks_sealed: self.writer.sealed_blocks() - before,
             daily,

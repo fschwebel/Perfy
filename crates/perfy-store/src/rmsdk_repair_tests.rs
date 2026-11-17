@@ -606,6 +606,41 @@ fn the_repair_waits_until_the_ticks_before_its_cover_are_sealed() {
     assert_eq!(done.unfilled, 60 + 6);
 }
 
+/// Item 301 integration (BC-91): while the writer's commits fail (here SQLITE_READONLY, as `writer_fail_tests`
+/// simulates an I/O error), the repair does nothing: its own transactions would meet the same error, and the writer
+/// retries its commits with a back-off. Once a commit succeeds again, the next pass carries the repair on. Before,
+/// only a full disk held it back: the first pass met the error and stopped the repair until the next start.
+#[test]
+fn the_repair_waits_while_commits_fail() {
+    let dir = TestDir::new("rmsdk-repair-failing");
+    let mut store = store_in(dir.path());
+    let read_only = |w: &Writer, on: bool| {
+        w.connection()
+            .pragma_update(None, "query_only", on)
+            .expect("query_only");
+    };
+    read_only(&store.w, true);
+    assert!(
+        store.w.stage().is_err(),
+        "the pending samples are not committed"
+    );
+    assert!(store.w.commit_failure().is_some(), "commits are failing");
+    store.w.continue_repair(Duration::MAX).expect("pass");
+    assert_eq!(
+        store.w.repair_progress(),
+        None,
+        "no pass while commits fail"
+    );
+    read_only(&store.w, false);
+    store.w.stage().expect("stage");
+    assert!(store.w.commit_failure().is_none(), "the episode is over");
+    store.w.continue_repair(Duration::MAX).expect("pass");
+    assert_eq!(
+        store.w.repair_progress(),
+        Some(Progress::Waiting { cover: ts(COVER) })
+    );
+}
+
 /// A record of readings with an EDC limit above its ceiling: the judgement refuses it, and this build's broker,
 /// which applies checks 1 and 2 only, stores it.
 fn high_limit(t: i64) -> Rec {
