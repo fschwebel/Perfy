@@ -660,7 +660,11 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   settle time, adapters that wait to be opened again), the cross-check keeps that GPU's count of disagreeing ticks
   and its verdict for 120 ticks (`agent_gpu::HOLD_TICKS`: the longest settle time plus the 30 s), so an excluded
   GPU stays excluded; after them it counts as a GPU without a D3DKMT temperature, which has nothing to compare
-  and is not excluded. The known-GPU enumeration that judges an agent's GPU declaration
+  and is not excluded. A compared GPU the agent drops from its declaration keeps its state the same way: each
+  tick it is not judged counts as a tick without its reference, so dropping it and declaring it again neither
+  ends an exclusion nor starts its count again (review R2 L1, BC-2983). States exist only for GPUs compared with a
+  D3DKMT reference, real adapters of this PC; they are capped at 8 (`agent_gpu::MAX_COMPARED`, the declaration
+  limit of the wire), the undeclared GPU closest to the end of its hold going first. The known-GPU enumeration that judges an agent's GPU declaration
   (`agent_hub`) goes through the gate as well; a declaration that no enumeration made for it could judge yet is
   judged again at the agent's next message ([ipc.md](ipc.md) §7.3). The doctor command's one-off `adapter_rows`
   read stays outside the gate.

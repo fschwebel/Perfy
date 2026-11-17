@@ -17,13 +17,23 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_knowing(vec![KNOWN.to_owned()])
+}
+
+/// The fixture with a D3DKMT that lists the GPUs `instances`.
+fn fixture_knowing(instances: Vec<String>) -> Fixture {
     let qpc = Arc::new(AtomicU64::new(100 * FREQ));
     let clock = Arc::clone(&qpc);
     Fixture {
         hub: Arc::new(AgentHub::with(
             DEFAULT_CONFIGURE,
             Box::new(|| Some(1)),
-            Box::new(|| Some(Ok(vec![EntityKey::gpu(KNOWN).unwrap()]))),
+            Box::new(move || {
+                Some(Ok(instances
+                    .iter()
+                    .map(|i| EntityKey::gpu(i).unwrap())
+                    .collect()))
+            }),
             Box::new(move || (clock.load(Ordering::SeqCst), FREQ)),
         )),
         qpc,
@@ -350,6 +360,117 @@ fn a_gpu_without_any_reference_is_not_excluded() {
     p.description_changed();
     let flags = flags_over(&f, &mut p, id, None, 60.0, HOLD_TICKS + 5);
     assert!(flags.iter().all(|flags| *flags == SampleFlags::NONE));
+}
+
+// --- a GPU dropped from the declaration and declared again (review R2 L1, BC-2983) ------------------------------
+
+/// The agent `id` declares `instances` with usage and temperature, and the provider takes the declaration.
+fn redeclare(f: &Fixture, p: &mut GpuProvider, id: u64, instances: &[&str]) {
+    let decls = instances
+        .iter()
+        .map(|i| GpuDecl {
+            instance: GpuInstance::new(i).unwrap(),
+            supported: vec![AgentMetric::Usage, AgentMetric::Temperature],
+            unsupported: Vec::new(),
+        })
+        .collect();
+    f.hub.apply(id, AgentMessage::Gpus(decls)).unwrap();
+    p.description_changed();
+}
+
+/// `ticks` ticks of the provider without readings of the agent.
+fn idle_ticks(f: &Fixture, p: &mut GpuProvider, ticks: u32) {
+    for _ in 0..ticks {
+        p.sample(&f.ctx(), &mut FrameWriter::new()).unwrap();
+        f.advance(1);
+    }
+}
+
+/// An excluded GPU that the agent drops from its declaration for `dropped` ticks and declares again; the flags of
+/// its first tick after that, with the reference `after`.
+fn after_dropping_for(dropped: u32, after: Option<f64>) -> SampleFlags {
+    let f = fixture();
+    let mut p = f.provider();
+    let id = f.agent();
+    p.description_changed();
+    let _ = flags_over(&f, &mut p, id, Some(30.0), 60.0, DISAGREE_TICKS);
+    redeclare(&f, &mut p, id, &[]);
+    idle_ticks(&f, &mut p, dropped);
+    redeclare(&f, &mut p, id, &[KNOWN]);
+    flags_over(&f, &mut p, id, after, 60.0, 1)[0]
+}
+
+/// The GPU's state was dropped with the declaration: declared again during a settle time it was "never compared",
+/// so not excluded at once (the hold of DEC-240 bypassed).
+#[test]
+fn an_excluded_gpu_dropped_and_declared_again_stays_excluded_while_its_reference_cannot_be_read() {
+    let f = fixture();
+    let mut p = f.provider();
+    let id = f.agent();
+    p.description_changed();
+    let _ = flags_over(&f, &mut p, id, Some(30.0), 60.0, DISAGREE_TICKS);
+    *f.reference.lock().unwrap() = None;
+    redeclare(&f, &mut p, id, &[]);
+    idle_ticks(&f, &mut p, 1);
+    redeclare(&f, &mut p, id, &[KNOWN]);
+    let flags = flags_over(&f, &mut p, id, None, 60.0, 20);
+    assert!(
+        flags
+            .iter()
+            .all(|flags| *flags == SampleFlags::SOURCE_ERROR),
+        "{flags:?}"
+    );
+}
+
+/// With the reference present, the GPU declared again meets its kept count: excluded at its first tick, not after
+/// ten (dropping and declaring it again gave the agent 9 of every 11 ticks).
+#[test]
+fn an_excluded_gpu_dropped_and_declared_again_is_excluded_at_its_first_tick() {
+    assert_eq!(after_dropping_for(1, Some(30.0)), SampleFlags::SOURCE_ERROR);
+}
+
+/// The ticks a GPU is not declared count as ticks without a reference: the hold ends after `HOLD_TICKS` such ticks
+/// in all, as for a declared GPU, and a GPU dropped for longer starts fresh.
+#[test]
+fn a_gpu_dropped_for_longer_than_the_hold_starts_fresh() {
+    assert_eq!(
+        [
+            after_dropping_for(HOLD_TICKS - 1, None),
+            after_dropping_for(HOLD_TICKS, None)
+        ],
+        [SampleFlags::SOURCE_ERROR, SampleFlags::NONE]
+    );
+}
+
+/// The cross-check keeps a state for at most `MAX_COMPARED` GPUs: past it, the entry of an undeclared GPU closest to
+/// the end of its hold goes (here the first GPU dropped), so no sequence of declarations grows the map.
+#[test]
+fn the_cross_check_keeps_at_most_max_compared_gpus() {
+    let instances: Vec<String> = (0..=MAX_COMPARED)
+        .map(|i| format!(r"PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_C0\4&1&0&{i}"))
+        .collect();
+    let all: Vec<&str> = instances.iter().map(String::as_str).collect();
+    let f = fixture_knowing(instances.clone());
+    let mut p = f.provider();
+    let id = f.agent();
+    *f.reference.lock().unwrap() = Some(30.0);
+    // Without readings, every GPU with a reference disagrees: all excluded.
+    redeclare(&f, &mut p, id, &all[..MAX_COMPARED]);
+    idle_ticks(&f, &mut p, DISAGREE_TICKS);
+    redeclare(&f, &mut p, id, &all[1..MAX_COMPARED]);
+    idle_ticks(&f, &mut p, 1);
+    redeclare(&f, &mut p, id, &all[MAX_COMPARED..]);
+    idle_ticks(&f, &mut p, 1);
+    *f.reference.lock().unwrap() = None;
+    redeclare(&f, &mut p, id, &all[..MAX_COMPARED]);
+    idle_ticks(&f, &mut p, 1);
+    let excluded: Vec<bool> = all[..MAX_COMPARED]
+        .iter()
+        .map(|i| f.hub.gpu_verdict(&gpu(i)).map(|(_, e)| e).unwrap())
+        .collect();
+    let mut expected = vec![true; MAX_COMPARED];
+    expected[0] = false;
+    assert_eq!(excluded, expected);
 }
 
 /// One provider per source: the `adl` provider describes only the ADL metric of the declaration.

@@ -22,7 +22,9 @@
 //!   writes the values of a GPU without a recent verdict invalid with SOURCE_ERROR, so no value is used unjudged.
 //!   A GPU without a D3DKMT temperature has nothing to compare: its verdict is "not excluded". A GPU that was
 //!   compared keeps its verdict for [`HOLD_TICKS`] ticks while its reference cannot be read (a settle time of the
-//!   D3DKMT calls, adapters that wait to be opened again), so an exclusion does not end with the reference. The PDH
+//!   D3DKMT calls, adapters that wait to be opened again), so an exclusion does not end with the reference; a GPU
+//!   the declaration drops keeps its state the same way (ticks it is not judged count as ticks without a
+//!   reference), so dropping and declaring it again does not end it either (review R2 L1). The PDH
 //!   engine-utilisation cross-check of SG3a-03 is deferred (DEC-100 item 6).
 
 use crate::agent_hub::AgentHub;
@@ -50,6 +52,11 @@ pub const DISAGREE_TICKS: u32 = 10;
 /// Ticks without a reference for which a compared GPU keeps its verdict: longer than the longest settle time of
 /// the D3DKMT calls (60 s) plus the wait before stale adapters are opened again (30 s).
 pub const HOLD_TICKS: u32 = 120;
+/// Most GPUs the cross-check keeps a state for. A state exists only for a GPU that was compared with its D3DKMT
+/// reference, so for a hardware GPU of this PC, whatever the agent declares; the cap bounds the map all the same
+/// (AGENTS.md section 15). A declaration lists at most [`perfy_wire::agent::MAX_GPUS`] GPUs, so a PC whose GPUs
+/// one declaration can hold never reaches it.
+pub const MAX_COMPARED: usize = perfy_wire::agent::MAX_GPUS;
 
 /// The reference temperature of a GPU (D3DKMT), if it has one now.
 pub type Reference = Box<dyn FnMut(&EntityKey) -> Option<f64> + Send>;
@@ -258,6 +265,33 @@ impl GpuProvider {
         }
         compared.count >= DISAGREE_TICKS
     }
+
+    /// After the verdicts of a tick: the state of a compared GPU the declaration no longer lists is kept as for a
+    /// declared GPU without a reference (review R2 L1, BC-2983). Each tick it is not judged counts as one without a
+    /// comparison, and the state goes after [`HOLD_TICKS`] such ticks, so an agent that drops a GPU and declares it
+    /// again meets its count and its verdict instead of a GPU never compared. Past [`MAX_COMPARED`] states, those
+    /// closest to the end of their hold go first, undeclared GPUs before declared ones.
+    fn hold_undeclared(&mut self) {
+        let declared = &self.declared;
+        self.disagree.retain(|entity, compared| {
+            if declared.contains(entity) {
+                return true;
+            }
+            compared.without = compared.without.saturating_add(1);
+            compared.without <= HOLD_TICKS
+        });
+        while self.disagree.len() > MAX_COMPARED {
+            let last = self
+                .disagree
+                .iter()
+                .max_by_key(|(entity, compared)| (!declared.contains(entity), compared.without))
+                .map(|(entity, _)| entity.clone());
+            let Some(last) = last else {
+                break;
+            };
+            self.disagree.remove(&last);
+        }
+    }
 }
 
 impl Provider for GpuProvider {
@@ -323,8 +357,7 @@ impl Provider for GpuProvider {
                 let excluded = self.judge(&entity, reference, edge);
                 verdicts.push((entity, excluded));
             }
-            self.disagree
-                .retain(|e, _| verdicts.iter().any(|(v, _)| v == e));
+            self.hold_undeclared();
             self.hub.set_gpu_verdicts(ctx.qpc.0, verdicts);
         }
         // A GPU's values are used only with a recent "not excluded" verdict: without one (no judge, or a judge that
