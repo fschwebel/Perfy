@@ -1603,6 +1603,13 @@ fn log_repair(progress: &perfy_store::rmsdk_repair::Progress, log: &Logger) {
         ]
     };
     let (message, fields): (&str, Vec<(&str, String)>) = match progress {
+        Progress::Capped { cover, latest } => (
+            "rmsdk repair: the cover is capped at the writer's clock, since a stored tick lies after it",
+            vec![
+                ("cover", format::utc(*cover)),
+                ("latest", format::utc(*latest)),
+            ],
+        ),
         Progress::Waiting { cover } => (
             "rmsdk repair: waiting until the records stored before the cover are sealed",
             vec![("cover", format::utc(*cover))],
@@ -1645,7 +1652,10 @@ fn log_repair(progress: &perfy_store::rmsdk_repair::Progress, log: &Logger) {
             vec![("error", error.clone())],
         ),
     };
-    let level = if matches!(progress, Progress::Failed { .. } | Progress::Held { .. }) {
+    let level = if matches!(
+        progress,
+        Progress::Failed { .. } | Progress::Held { .. } | Progress::Capped { .. }
+    ) {
         Level::Warn
     } else {
         Level::Info
@@ -2827,6 +2837,11 @@ pub(crate) mod tests {
                     ..plan
                 },
             },
+            // Review I5: a cover capped at the writer's clock is logged at Warn with the stored tick after it.
+            Progress::Capped {
+                cover,
+                latest: Timestamp::from_secs(1_820_000_000),
+            },
         ] {
             st.repair = Some(progress);
             watch.check(&st, &log);
@@ -2841,7 +2856,7 @@ pub(crate) mod tests {
                     .unwrap_or_default()
             })
             .collect();
-        assert_eq!(lines.len(), 5, "{lines:#?}");
+        assert_eq!(lines.len(), 6, "{lines:#?}");
         assert!(
             lines[0].starts_with("INFO  store: rmsdk repair: waiting")
                 && lines[0].ends_with("cover=2026-11-06T21:20:00Z"),
@@ -2877,6 +2892,12 @@ pub(crate) mod tests {
                 && lines[4].contains(" judged=2000 days_over_half=1 "),
             "{}",
             lines[4]
+        );
+        assert!(
+            lines[5].starts_with("WARN  store: rmsdk repair: the cover is capped")
+                && lines[5].contains("cover=2026-11-06T21:20:00Z latest=2027-09-03T"),
+            "{}",
+            lines[5]
         );
     }
 

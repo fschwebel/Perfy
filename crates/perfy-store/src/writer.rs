@@ -1186,9 +1186,14 @@ impl Writer {
     /// Continues the one-time repair of the stored Ryzen Master records (item 301, [`crate::rmsdk_repair`]): one pass
     /// within `budget` (and at least one day), not while commits fail ([`Writer::commit_failure`]: a full disk or any
     /// other error), so that the repair adds no write to an episode whose commits the writer retries with a back-off
-    /// (its own transactions would meet the same error). A pass that meets a full disk leaves the repair where it was,
-    /// for a later pass; any other error stops it until the next start.
-    pub fn continue_repair(&mut self, budget: std::time::Duration) -> Result<(), WriterError> {
+    /// (its own transactions would meet the same error). `now` is the writer thread's clock (UTC), which bounds the
+    /// repair's cover. A pass that meets a full disk leaves the repair where it was, for a later pass; any other error
+    /// stops it until the next start.
+    pub fn continue_repair(
+        &mut self,
+        now: Timestamp,
+        budget: std::time::Duration,
+    ) -> Result<(), WriterError> {
         if self.failing.is_some() {
             return Ok(());
         }
@@ -1199,7 +1204,7 @@ impl Writer {
             return Ok(());
         }
         let block = &self.block;
-        match repair.pass(&self.conn, budget, |group| block.tick_range(group)) {
+        match repair.pass(&self.conn, now, budget, |group| block.tick_range(group)) {
             Ok(()) => Ok(()),
             Err(e) if e.is_disk_full() => Ok(()),
             Err(e) => {

@@ -24,7 +24,10 @@
 //!   and newest id, sees the rewrite (its count does not change).
 //! - **Cover**: the repair covers the records stored before the first start of a build that has it: the cover is
 //!   the tick after the latest tick of the target groups committed or in the open block at the first maintenance
-//!   pass that reaches the repair, kept in `job_state` (`<done key>/cover`) so that a restart keeps it. That pass
+//!   pass that reaches the repair, at most the writer's clock plus 1 µs ([`Progress::Capped`], review I5: a stored
+//!   tick after the clock would cover the broker's records to come), kept in `job_state` (`<done key>/cover`) so
+//!   that a restart keeps it; a stage that judges records without a cover judges nothing and fails
+//!   ([`RepairError::NoCover`], review I4). That pass
 //!   is normally the one at start, before the writer takes any frame; a later one when that pass ran the daily job
 //!   or the rewrite of older blobs (the repair takes a pass of its own, BC-2990), failed, or met failing commits (the
 //!   repair waits while they fail), and its cover then also covers the frames taken meanwhile. Only the records before
@@ -99,6 +102,9 @@ pub enum RepairError {
     Sqlite(rusqlite::Error),
     Catalogue(catalogue::CatalogueError),
     Job(JobError),
+    /// A stage that judges records found no cover (review I4: the first stage sets it, so this is a fault of the
+    /// repair; without a cover it would judge the broker's records too, so it judges nothing).
+    NoCover,
 }
 
 impl fmt::Display for RepairError {
@@ -107,6 +113,7 @@ impl fmt::Display for RepairError {
             RepairError::Sqlite(e) => write!(f, "SQLite: {e}"),
             RepairError::Catalogue(e) => write!(f, "{e}"),
             RepairError::Job(e) => write!(f, "{e}"),
+            RepairError::NoCover => f.write_str("the repair has no cover"),
         }
     }
 }
@@ -139,6 +146,7 @@ impl RepairError {
             RepairError::Sqlite(e) => Some(e),
             RepairError::Catalogue(e) => e.sqlite(),
             RepairError::Job(e) => e.sqlite(),
+            RepairError::NoCover => None,
         };
         sqlite.is_some_and(crate::db::is_full)
     }
@@ -283,6 +291,10 @@ impl Counts {
 /// Where the repair stands, as the writer's status shows it; the host logs each new state once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
+    /// The cover was capped at the writer's clock plus 1 µs (review I5): the latest stored tick of the target groups,
+    /// `latest`, lies after it (a damaged or future `series.last_ts`, or a clock set back), and a cover after the clock
+    /// would also cover the broker's records to come. The repair goes on at the next pass.
+    Capped { cover: Timestamp, latest: Timestamp },
     /// Waiting until every tick of the target groups before the cover is sealed.
     Waiting { cover: Timestamp },
     /// The dry run is done: what the repair will change, from the next maintenance pass.
@@ -377,12 +389,14 @@ impl Repair {
         self.progress = Some(Progress::Failed { error });
     }
 
-    /// One maintenance pass of at most `budget` (and at least one day): `unsealed` gives the first and the last tick
-    /// of a group that are not sealed yet (the writer's open block). On an error the repair stays where it was; the
-    /// caller decides whether it tries again ([`RepairError::is_disk_full`]) or stops ([`Repair::fail`]).
+    /// One maintenance pass of at most `budget` (and at least one day) at the writer's clock `now`: `unsealed` gives
+    /// the first and the last tick of a group that are not sealed yet (the writer's open block). On an error the
+    /// repair stays where it was; the caller decides whether it tries again ([`RepairError::is_disk_full`]) or stops
+    /// ([`Repair::fail`]).
     pub fn pass(
         &mut self,
         conn: &Connection,
+        now: Timestamp,
         budget: Duration,
         unsealed: impl Fn(GroupId) -> Option<(Timestamp, Timestamp)>,
     ) -> Result<(), RepairError> {
@@ -402,9 +416,22 @@ impl Repair {
                         Some(cover) => cover,
                         None => match latest_stored(conn)?.max(open) {
                             Some(latest) => {
-                                let cover =
+                                let after =
                                     Timestamp::from_micros(latest.micros().saturating_add(1));
+                                // Review I5: at most the writer's clock plus 1 µs, so that a stored tick after the
+                                // clock (a damaged or future `last_ts`, a clock set back) does not cover the
+                                // broker's records to come.
+                                let ceiling =
+                                    Timestamp::from_micros(now.micros().saturating_add(1));
+                                let cover = after.min(ceiling);
                                 jobs::set_mark(conn, &key("cover"), cover)?;
+                                if after > ceiling {
+                                    // The host logs the cap (at Warn) before the next pass goes on.
+                                    self.cover = Some(cover);
+                                    self.stage = Stage::Wait;
+                                    self.progress = Some(Progress::Capped { cover, latest });
+                                    return Ok(());
+                                }
                                 cover
                             }
                             None => {
@@ -425,7 +452,11 @@ impl Repair {
                     self.stage = Stage::Wait;
                 }
                 Stage::Wait => {
-                    let cover = self.cover.unwrap_or(Timestamp::from_micros(i64::MAX));
+                    let Some(cover) = self.cover else {
+                        // Review I4: without a cover the stage would judge the broker's records too: nothing is
+                        // judged, and the error stops the repair until the next start.
+                        return Err(RepairError::NoCover);
+                    };
                     if self
                         .targets
                         .iter()
@@ -441,7 +472,11 @@ impl Repair {
                     };
                 }
                 Stage::Plan { at, plan } => {
-                    let cover = self.cover.unwrap_or(Timestamp::from_micros(i64::MAX));
+                    let Some(cover) = self.cover else {
+                        // Review I4: without a cover the stage would judge the broker's records too: nothing is
+                        // judged, and the error stops the repair until the next start.
+                        return Err(RepairError::NoCover);
+                    };
                     let mut steps = 0u32;
                     while let Some(unit) = self.units.get(*at) {
                         if steps > 0 && started.elapsed() >= budget {
@@ -490,7 +525,11 @@ impl Repair {
                     };
                 }
                 Stage::Apply { at, plan, done } => {
-                    let cover = self.cover.unwrap_or(Timestamp::from_micros(i64::MAX));
+                    let Some(cover) = self.cover else {
+                        // Review I4: without a cover the stage would judge the broker's records too: nothing is
+                        // judged, and the error stops the repair until the next start.
+                        return Err(RepairError::NoCover);
+                    };
                     let mut steps = 0u32;
                     while let Some(unit) = self.affected.get(*at) {
                         if steps > 0 && started.elapsed() >= budget {
@@ -712,7 +751,7 @@ impl Fix {
         self.bits
             .iter()
             .map(|words| words.capacity().saturating_mul(size_of::<u64>()))
-            .sum()
+            .fold(0usize, usize::saturating_add)
     }
 }
 
@@ -738,7 +777,8 @@ fn judge_block(
                 if samples.len() != n {
                     return Err(format!("{} samples for {n} ticks", samples.len()));
                 }
-                decoded_bytes = decoded_bytes.max(samples.capacity() * size_of::<ChunkSample>());
+                decoded_bytes =
+                    decoded_bytes.max(samples.capacity().saturating_mul(size_of::<ChunkSample>()));
                 samples
                     .iter()
                     .map(|s| {
@@ -811,7 +851,11 @@ fn judge_block(
     // columns are built) and the samples to flag. The apply holds less: the columns are gone when it decodes and
     // encodes a chunk again.
     let tick_bytes = n.saturating_mul(size_of::<Timestamp>());
-    let blob_bytes: usize = block.blobs.iter().flatten().map(Vec::len).sum();
+    let blob_bytes = block
+        .blobs
+        .iter()
+        .flatten()
+        .fold(0usize, |n, blob| n.saturating_add(blob.len()));
     let column_bytes = target
         .series
         .len()

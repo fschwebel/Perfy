@@ -364,7 +364,9 @@ impl State {
         // Warn. It is not a failed write, so it stays out of `last_error`, which the Health page reads as "Writes
         // failed" until the next start (BC-2988).
         if daily.is_none() && !rewriting {
-            let _ = self.writer.continue_repair(crate::rmsdk_repair::BUDGET);
+            let _ = self
+                .writer
+                .continue_repair(now, crate::rmsdk_repair::BUDGET);
         }
         Ok(Maintenance {
             blocks_sealed: self.writer.sealed_blocks() - before,

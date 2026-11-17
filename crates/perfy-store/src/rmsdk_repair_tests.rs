@@ -21,6 +21,11 @@ use std::path::Path;
 const GROUP: GroupId = GroupId(1);
 /// Seconds between two stored records (keeps the fixture small: 8 640 records a day).
 const STEP: i64 = 10 * SECOND;
+
+/// The writer's clock in these tests: after every record they store, so that it never caps a cover (review I5).
+fn now() -> Timestamp {
+    ts(BASE + 400 * DAY)
+}
 /// The stored fields in the collector's order, with the value of a record of readings.
 const GOOD: [(&str, f64); 10] = [
     ("cpu.tctl", 47.875),
@@ -219,7 +224,7 @@ fn rollups(w: &Writer) -> BTreeMap<(i64, i64, i64), Vec<u8>> {
 fn passes(w: &mut Writer, max: usize) -> Vec<Progress> {
     let mut seen = Vec::new();
     for _ in 0..max {
-        w.continue_repair(Duration::MAX).expect("pass");
+        w.continue_repair(now(), Duration::MAX).expect("pass");
         seen.extend(w.repair_progress());
         if matches!(
             seen.last(),
@@ -243,7 +248,7 @@ const COVER: i64 = BASE + DAY + 21 * HOUR - STEP + 1;
 /// What a start of the service does: the first maintenance pass sets the cover and waits (day 1's 20:00 to 21:00 is
 /// in the open block), then the new build's first frame of day 2 seals day 1.
 fn start(store: &mut Store) {
-    store.w.continue_repair(Duration::MAX).expect("pass");
+    store.w.continue_repair(now(), Duration::MAX).expect("pass");
     assert_eq!(
         store.w.repair_progress(),
         Some(Progress::Waiting { cover: ts(COVER) })
@@ -299,7 +304,7 @@ fn the_dry_run_counts_what_the_repair_changes_and_writes_nothing() {
     let mut store = store_in(dir.path());
     start(&mut store);
     let before = (chunks(&store.w), rollups(&store.w));
-    store.w.continue_repair(Duration::MAX).expect("pass");
+    store.w.continue_repair(now(), Duration::MAX).expect("pass");
     let Some(Progress::Planned { cover, plan }) = store.w.repair_progress() else {
         panic!("planned: {:?}", store.w.repair_progress());
     };
@@ -496,7 +501,7 @@ fn the_done_mark_records_the_counts_and_stops_the_repair() {
     let conn = db::open(&path, Access::ReadWrite).expect("open");
     let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
     assert!(!pending(w.connection()).expect("pending"));
-    w.continue_repair(Duration::MAX).expect("pass");
+    w.continue_repair(now(), Duration::MAX).expect("pass");
     assert_eq!(w.repair_progress(), None);
 }
 
@@ -646,10 +651,10 @@ fn the_repair_waits_until_the_ticks_before_its_cover_are_sealed() {
     let dir = TestDir::new("rmsdk-repair-wait");
     let mut store = store_in(dir.path());
     let before = chunks(&store.w);
-    store.w.continue_repair(Duration::MAX).expect("pass");
+    store.w.continue_repair(now(), Duration::MAX).expect("pass");
     let cover = ts(COVER);
     assert_eq!(store.w.repair_progress(), Some(Progress::Waiting { cover }));
-    store.w.continue_repair(Duration::MAX).expect("pass");
+    store.w.continue_repair(now(), Duration::MAX).expect("pass");
     assert_eq!(store.w.repair_progress(), Some(Progress::Waiting { cover }));
     assert_eq!(chunks(&store.w), before);
     seal_day_1(&mut store);
@@ -685,7 +690,7 @@ fn the_repair_waits_while_commits_fail() {
         "the pending samples are not committed"
     );
     assert!(store.w.commit_failure().is_some(), "commits are failing");
-    store.w.continue_repair(Duration::MAX).expect("pass");
+    store.w.continue_repair(now(), Duration::MAX).expect("pass");
     assert_eq!(
         store.w.repair_progress(),
         None,
@@ -694,7 +699,7 @@ fn the_repair_waits_while_commits_fail() {
     read_only(&store.w, false);
     store.w.stage().expect("stage");
     assert!(store.w.commit_failure().is_none(), "the episode is over");
-    store.w.continue_repair(Duration::MAX).expect("pass");
+    store.w.continue_repair(now(), Duration::MAX).expect("pass");
     assert_eq!(
         store.w.repair_progress(),
         Some(Progress::Waiting { cover: ts(COVER) })
@@ -729,7 +734,7 @@ fn unflagged(w: &Writer, rmsdk: &[(String, SeriesId)], from: i64, to: i64) {
 fn the_records_after_the_cover_in_its_block_are_not_judged() {
     let dir = TestDir::new("rmsdk-repair-cover-block");
     let mut store = store_in(dir.path());
-    store.w.continue_repair(Duration::MAX).expect("pass");
+    store.w.continue_repair(now(), Duration::MAX).expect("pass");
     write(
         &mut store,
         BASE + DAY + 21 * HOUR,
@@ -925,7 +930,7 @@ fn a_store_whose_every_record_holds_a_soc_voltage_of_0_45_v_is_held() {
         StagePolicy::default(),
     )
     .expect("resume");
-    again.continue_repair(Duration::MAX).expect("pass");
+    again.continue_repair(now(), Duration::MAX).expect("pass");
     assert_eq!(again.repair_progress(), None, "no repair at the next start");
 }
 
@@ -966,7 +971,7 @@ fn a_store_without_rmsdk_samples_is_done_at_the_first_pass() {
     let dir = TestDir::new("rmsdk-repair-empty");
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
     register(&mut w);
-    w.continue_repair(Duration::MAX).expect("pass");
+    w.continue_repair(now(), Duration::MAX).expect("pass");
     assert_eq!(
         w.repair_progress(),
         Some(Progress::Done {
@@ -977,6 +982,164 @@ fn a_store_without_rmsdk_samples_is_done_at_the_first_pass() {
         })
     );
     assert!(!pending(w.connection()).expect("pending"));
+}
+
+/// Item 301 review I4: a stage that judges records without a cover judges nothing (it would judge the broker's
+/// records too): the pass fails with `NoCover`, so the writer stops the repair until the next start, and no chunk,
+/// rollup or mark changes. The first stage always sets the cover, so the repair here is put in that state. Before,
+/// the stage fell back to a cover after every record and judged them all.
+#[test]
+fn a_missing_cover_judges_nothing() {
+    let dir = TestDir::new("rmsdk-repair-no-cover");
+    let mut store = store_in(dir.path());
+    seal_day_1(&mut store);
+    let before = (chunks(&store.w), rollups(&store.w));
+    let conn = store.w.connection();
+    for stage in [
+        Stage::Wait,
+        Stage::Plan {
+            at: 0,
+            plan: Counts::default(),
+        },
+    ] {
+        let mut repair = Repair {
+            stage,
+            targets: targets(conn).expect("targets"),
+            ..Repair::new()
+        };
+        let pass = repair.pass(conn, now(), Duration::MAX, |_| None);
+        assert!(matches!(pass, Err(RepairError::NoCover)), "{pass:?}");
+        assert_eq!(repair.progress(), None);
+    }
+    assert_eq!((chunks(&store.w), rollups(&store.w)), before);
+    assert!(pending(store.w.connection()).expect("pending"), "no mark");
+}
+
+/// Item 301 review I5: the cover is at most the writer's clock plus 1 µs. A stored `last_ts` after the clock (a
+/// damaged or future one, or a clock set back) set the cover after it, which would cover the broker's records to come
+/// or keep the repair waiting for the seal of ticks that never come; the first pass now caps it, says so
+/// (`Progress::Capped`, logged at Warn) and keeps the capped cover, and the repair goes on from there.
+#[test]
+fn the_cover_is_capped_at_the_writers_clock() {
+    let dir = TestDir::new("rmsdk-repair-capped");
+    let mut store = store_in(dir.path());
+    seal_day_1(&mut store);
+    let future = ts(BASE + 300 * DAY);
+    store
+        .w
+        .connection()
+        .execute(
+            "UPDATE series SET last_ts = ?1 WHERE id = ?2",
+            (future.micros(), i64::from(store.rmsdk[0].1.0)),
+        )
+        .expect("future last_ts");
+    // After day 1's records, before the open block of day 2 (which waits for its seal).
+    let clock = ts(BASE + DAY + 22 * HOUR);
+    let cover = ts(clock.micros() + 1);
+    store.w.continue_repair(clock, Duration::MAX).expect("pass");
+    assert_eq!(
+        store.w.repair_progress(),
+        Some(Progress::Capped {
+            cover,
+            latest: future
+        })
+    );
+    assert_eq!(
+        jobs::mark(store.w.connection(), &key("cover")).expect("mark"),
+        Some(cover)
+    );
+    // The records before the capped cover are judged as with the uncapped one: none lies between them.
+    let seen = passes(&mut store.w, 8);
+    let Some(Progress::Done {
+        cover: Some(done_cover),
+        done,
+        ..
+    }) = seen.last()
+    else {
+        panic!("{seen:?}");
+    };
+    assert_eq!(*done_cover, cover);
+    assert_eq!(done.refused(), 66 + 6 + 1 + 1);
+}
+
+/// Item 301 review I6: a real SQLITE_FULL inside a day's apply (`PRAGMA max_page_count` at the database's size, the
+/// free pages released first) rolls the day back: no chunk or rollup changes, no done mark, and the repair stays at
+/// the same day for the next pass instead of stopping (the writer itself is not failing: its commits still fit). Once
+/// the limit is raised, the repair ends and flags what the dry run planned. Before, only synthetic errors tested the
+/// classification.
+#[test]
+fn a_full_disk_during_a_days_apply_leaves_the_day_for_a_later_pass() {
+    let dir = TestDir::new("rmsdk-repair-full");
+    let policy = StagePolicy {
+        interval_us: HOUR,
+        ..StagePolicy::default()
+    };
+    let (mut w, series) = fixture(dir.path(), policy);
+    let (rmsdk, pawnio) = register(&mut w);
+    let others = series.get(&GROUP).cloned().unwrap_or_default();
+    let mut store = Store {
+        w,
+        rmsdk,
+        pawnio,
+        others,
+    };
+    // One record in five refused, spread over the day (a fifth, under the guard's quarter): the flags of every chunk
+    // break into short runs, so the rewritten blobs need more pages than the day's own.
+    write(&mut store, BASE, BASE + DAY, |t| {
+        if (t - BASE) / STEP % 5 == 0 {
+            zeros(t)
+        } else {
+            good(t)
+        }
+    });
+    store
+        .w
+        .run_daily(ts(BASE + DAY + HOUR), &JobPolicy::default())
+        .expect("daily");
+    store.w.continue_repair(now(), Duration::MAX).expect("pass");
+    let Some(Progress::Planned { cover, plan }) = store.w.repair_progress() else {
+        panic!("planned: {:?}", store.w.repair_progress());
+    };
+    let before = (chunks(&store.w), rollups(&store.w));
+    let conn = store.w.connection();
+    conn.execute_batch("PRAGMA incremental_vacuum;")
+        .expect("free pages released");
+    let pages: i64 = conn
+        .pragma_query_value(None, "page_count", |r| r.get(0))
+        .expect("page_count");
+    conn.pragma_update(None, "max_page_count", pages)
+        .expect("max_page_count");
+    for _ in 0..2 {
+        store
+            .w
+            .continue_repair(now(), Duration::MAX)
+            .expect("a full disk is no failure");
+        assert_eq!(
+            store.w.repair_progress(),
+            Some(Progress::Planned { cover, plan }),
+            "the same day waits"
+        );
+        assert_eq!((chunks(&store.w), rollups(&store.w)), before, "rolled back");
+        assert!(pending(store.w.connection()).expect("pending"));
+        assert!(
+            store.w.commit_failure().is_none(),
+            "the writer is not failing"
+        );
+    }
+    store
+        .w
+        .connection()
+        .pragma_update(None, "max_page_count", 1_073_741_823_i64)
+        .expect("max_page_count");
+    let seen = passes(&mut store.w, 8);
+    let Some(Progress::Done { done, .. }) = seen.last() else {
+        panic!("{seen:?}");
+    };
+    assert_eq!(
+        done.samples, plan.samples,
+        "every planned sample flagged once"
+    );
+    assert!(!pending(store.w.connection()).expect("pending"));
 }
 
 /// Only sealed chunks of the source `rmsdk` with a stored field are targets: another source's Tctl, an unknown
@@ -1091,7 +1254,7 @@ fn absurd_and_absent_values_are_judged_without_a_panic() {
     };
     write(&mut store, BASE, BASE + 4 * HOUR, absurd);
     // The first pass sets the cover after 03:59:50; the frame at 04:00 seals the block before it.
-    store.w.continue_repair(Duration::MAX).expect("pass");
+    store.w.continue_repair(now(), Duration::MAX).expect("pass");
     write(&mut store, BASE + 4 * HOUR, BASE + 4 * HOUR + STEP, good);
     let seen = passes(&mut store.w, 8);
     let Some(Progress::Done { done, .. }) = seen.last() else {
@@ -1347,7 +1510,7 @@ fn repair_step_child() {
     let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
     let mut out = std::io::stdout();
     for _ in 0..64 {
-        w.continue_repair(Duration::ZERO).expect("pass");
+        w.continue_repair(now(), Duration::ZERO).expect("pass");
         let _ = writeln!(out, "PASS");
         let _ = out.flush();
         if matches!(w.repair_progress(), Some(Progress::Done { .. })) {
@@ -1564,7 +1727,7 @@ fn slow_the_repair_of_30_days_of_raw_data() {
     let all = Instant::now();
     while times.len() < 1_000 {
         let pass = Instant::now();
-        w.continue_repair(BUDGET).expect("pass");
+        w.continue_repair(now(), BUDGET).expect("pass");
         times.push(pass.elapsed());
         match w.repair_progress() {
             Some(Progress::Planned { .. }) if planned.is_none() => planned = Some(times.len()),

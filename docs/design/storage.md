@@ -578,11 +578,17 @@ Resolution = max(sensor LSB, analysis step):
     value inside its metric's range was flagged by the repair (the provider and the writer flag only values outside
     it). A rewritten chunk takes a new row id, one above the largest of `raw_chunk`, so that a reader that keeps
     what it computed from the sealed rows of a day, and checks those rows by their count and newest id, sees the
-    rewrite (the count does not change); nothing refers to a chunk's id.
+    rewrite (the count does not change). No row refers to a chunk's id; two readers name one, and neither loses a
+    moved row: the blob rewrite's saved position (`WHERE id > ?`, §13) scans a row moved above it again and skips
+    none, and a report of a corrupt row names the row's id at the time of its read (the daily job quarantines the
+    rows it reports in the same pass; the pipe's readers only count them).
   - Cover: the repair covers what was stored before the first start of a build that has it: at the first
     maintenance pass that reaches the repair, the tick after the latest tick of the target groups committed or in
-    the open block, kept in `job_state` (`repair/rmsdk/v2/cover`, the version of the judgement in the key) so that a
-    restart keeps it. That pass is normally the one at start, before the writer takes any frame; a later one when
+    the open block, at most the writer's clock plus 1 µs (a stored tick after the clock, from a damaged or future
+    `series.last_ts` or a clock set back, would cover the broker's records to come: the cap is logged at Warn,
+    review I5), kept in `job_state` (`repair/rmsdk/v2/cover`, the version of the judgement in the key) so that a
+    restart keeps it. A stage that judges records without a cover judges nothing and stops the repair until the
+    next start (review I4). That pass is normally the one at start, before the writer takes any frame; a later one when
     that pass ran the daily job or the rewrite of older blobs, failed, or met failing commits (Bounds below), and its
     cover then also covers the frames taken meanwhile. Only the records before the cover are judged: a block that
     holds ticks on both sides of it (the 4 h block of the upgrade, or the day block of that day once the daily job
@@ -647,8 +653,12 @@ Resolution = max(sensor LSB, analysis step):
     a kill inside each day's transaction (failpoint) and at seeded random points (6 in the default tier; 60 in
     `slow_kill_harness_of_the_repair_60_iterations`, 50 of which left some days repaired and others not), each day
     repaired whole or as it was, no done mark before the last day, and the end state an uninterrupted repair's; the
-    host's log of each state (`host::tests::the_rmsdk_repair_is_logged_once_per_state`); the version raised by a
-    broker that refuses more (`perfy-broker` `rmsdk_version_tests`).
+    host's log of each state (`host::tests::the_rmsdk_repair_is_logged_once_per_state`); the broker's verdicts equal
+    to the judgement's and the version pinned (`perfy-broker` `rmsdk_version_tests`); a day cached by the readers
+    before a pass, read again after it; the guard (a store whose every SoC voltage is 0.45 V held, one shaped like the
+    development PC's applied); a missing cover that judges nothing; a cover capped at the writer's clock; a real
+    SQLITE_FULL (`PRAGMA max_page_count`) during a day's apply, the day rolled back and the same day applied once the
+    limit is raised.
 - Daily process aggregates (`proc_day`). Implementation (M1b.21, `proc_jobs.rs`, part of the daily job after day
   compaction): per completed UTC day and image name, the instances seen, the stored rows, the CPU time (sum and
   largest row, 100 ns), the largest private bytes and working set and the I/O bytes read and written (bytes), from

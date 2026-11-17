@@ -1217,6 +1217,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `i128::from(...index)`): `query::narrow_to_data` and the navigator's `paint_bars` compute in `i128`, the means
     query split in `source/mod.rs` subtracts under its loop bound, `source::trace` takes widths it checked first,
     the other hits are tests; not affected.
+  - 2026-11-17 (item 301 security review I3): the repair of the stored Ryzen Master records multiplied a decoded
+    chunk's capacity by its element size and summed the block's blob lengths and its bit words with plain arithmetic
+    (`rmsdk_repair::judge_block`, `Fix::bytes`). None can overflow (a capacity times its size is at most `isize::MAX`,
+    a target has at most ten series, SQLite caps a blob), but the letter of AGENTS.md section 15 asks for checked
+    arithmetic on stored data: they saturate now. Searched: the other sums and products of `rmsdk_repair.rs`, all
+    saturating already. No test can reach an overflow.
 
 ### BC-67 Shutdown path waiting on peer-paced work
 
@@ -1955,6 +1961,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   and the agent hub's tests of `MAX_QPC_AHEAD` (default tier).
 - **Instances**:
   - SG5-F09 2026-10-05: `broker_client::Stream::accept` (rmsdk samples and PawnIO board samples).
+  - 2026-11-17 (item 301 security review I5): the repair of the stored Ryzen Master records took its cover from the
+    stored `series.last_ts` and the open block without a bound from the writer's clock, so a damaged or future
+    `last_ts` (or a clock set back) set a cover that would also cover the broker's records to come, or kept the
+    repair waiting for the seal of ticks that never come. Fixed: the cover is at most the writer's clock plus 1 µs,
+    and the cap is logged at Warn (`Progress::Capped`). Test: `perfy-store`
+    `rmsdk_repair::tests::the_cover_is_capped_at_the_writers_clock`.
 
 ### BC-125 Fatal call error swallowed by a skip-on-error branch
 
@@ -12568,3 +12580,23 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-17 (item 301 integration): the repair's apply (fixed). Checked, not affected: the relabel (one block at a
     time, from the classifier's own versioned output, kept blocks recorded), the blob rewrite (values unchanged),
     retention and compaction (bounded by the user's policy and the marks, not by a judgement of the values).
+
+### BC-2992 A missing bound replaced by one that widens what a task changes
+
+- **Class**: a task that must act only within a bound (a cover, a cut-off, a range) falls back, when the bound is
+  missing, to a value that includes everything (`unwrap_or(MAX)`), so the state that should never happen makes it
+  act on data outside its scope, instead of on none.
+- **Seen in**: item 301 security review I4 (2026-11-17): the repair's stages that judge records fell back to a
+  cover after every tick (`self.cover.unwrap_or(i64::MAX)`) when the cover was missing; unreachable through `pass`
+  (its first stage sets the cover), it would have judged and flagged the broker's records too.
+- **Search**: `rg -n "unwrap_or\((Timestamp::from_micros\()?i64::MAX|unwrap_or\(u64::MAX|unwrap_or\(usize::MAX"
+  crates/perfy-store/src crates/perfy-collector/src`; for each, is the value a bound of what the code changes or
+  deletes, and does the fallback widen it?
+- **Prevention**: a missing bound makes the task act on nothing: `rmsdk_repair` returns `RepairError::NoCover`,
+  which stops the repair until the next start without judging a record.
+- **Regression test**: `perfy-store` `rmsdk_repair::tests::a_missing_cover_judges_nothing` (fails with the earlier
+  fallback: the pass planned the whole store).
+- **Instances**:
+  - 2026-11-17 (item 301 integration): the repair's cover (fixed). Checked, not affected: the other conversions to
+    the maximum in `perfy-store` and `perfy-collector` are counts, ages, durations and limits of reads, not
+    bounds of what a task changes; retention's cut-off for data kept forever is `i64::MIN`, which deletes nothing.
