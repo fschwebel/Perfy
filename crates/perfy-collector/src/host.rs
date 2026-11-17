@@ -952,11 +952,13 @@ pub fn run_with(
         }
         if now >= next_store_check {
             if let Ok(st) = store.status(STATUS_TIMEOUT) {
-                // Item 254: the daily job compacts and deletes what the Advice reads.
-                if store_watch.check(&st, log)
-                    && let Some(t) = &advice_trigger
-                {
-                    t.telemetry("daily job");
+                // Item 254: the daily job compacts and deletes what the Advice reads; item 301: the repair of the
+                // stored Ryzen Master records flags samples it reads (the SoC voltage, Tctl).
+                let changes = store_watch.check(&st, log);
+                if let Some(t) = &advice_trigger {
+                    for reason in changes.reasons() {
+                        t.telemetry(reason);
+                    }
                 }
             }
             next_store_check = now + STORE_CHECK_EVERY;
@@ -1507,14 +1509,41 @@ struct StoreWatch {
     repair: Option<perfy_store::rmsdk_repair::Progress>,
 }
 
+/// What a writer status says changed in the stored telemetry the Advice reads, since the previous status (item 254:
+/// the Advice worker is told).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TelemetryChanges {
+    /// A daily job ended: it compacts and deletes what the Advice reads.
+    daily: bool,
+    /// The repair of the stored Ryzen Master records ended with samples flagged (item 301): the Advice reads the SoC
+    /// voltage and Tctl it flagged.
+    repaired: bool,
+}
+
+impl TelemetryChanges {
+    /// The reasons to give the Advice worker's trigger, one per change.
+    fn reasons(self) -> impl Iterator<Item = &'static str> {
+        [(self.daily, "daily job"), (self.repaired, "rmsdk repair")]
+            .into_iter()
+            .filter_map(|(changed, reason)| changed.then_some(reason))
+    }
+}
+
 impl StoreWatch {
-    /// Logs what changed in the writer's status; returns whether a daily job ended since the previous status
-    /// (item 254: the Advice worker is told).
-    fn check(&mut self, st: &perfy_store::writer_thread::WriterStatus, log: &Logger) -> bool {
-        let daily = self
-            .daily_done
-            .replace(st.daily_done)
-            .is_some_and(|before| before != st.daily_done && st.daily_done.is_some());
+    /// Logs what changed in the writer's status; returns the changes of the stored telemetry since the previous
+    /// status (item 254: the Advice worker is told).
+    fn check(
+        &mut self,
+        st: &perfy_store::writer_thread::WriterStatus,
+        log: &Logger,
+    ) -> TelemetryChanges {
+        let mut changes = TelemetryChanges {
+            daily: self
+                .daily_done
+                .replace(st.daily_done)
+                .is_some_and(|before| before != st.daily_done && st.daily_done.is_some()),
+            repaired: false,
+        };
         if let Some(e) = &st.last_error
             && st.last_error != self.last_error
         {
@@ -1538,9 +1567,13 @@ impl StoreWatch {
             if let Some(progress) = &st.repair {
                 log_repair(progress, log);
             }
+            changes.repaired = matches!(
+                &st.repair,
+                Some(perfy_store::rmsdk_repair::Progress::Done { done, .. }) if done.samples > 0
+            );
             self.repair.clone_from(&st.repair);
         }
-        daily
+        changes
     }
 }
 
@@ -1749,15 +1782,77 @@ mod store_watch_tests {
             ..WriterStatus::default()
         };
         let mut watch = StoreWatch::default();
-        assert!(!watch.check(&WriterStatus::default(), &log), "no job yet");
-        assert!(watch.check(&done(0), &log), "the first job");
-        assert!(!watch.check(&done(0), &log), "the same job");
-        assert!(watch.check(&done(1), &log), "the next day's job");
+        assert!(
+            !watch.check(&WriterStatus::default(), &log).daily,
+            "no job yet"
+        );
+        assert!(watch.check(&done(0), &log).daily, "the first job");
+        assert!(!watch.check(&done(0), &log).daily, "the same job");
+        assert!(watch.check(&done(1), &log).daily, "the next day's job");
         let mut restarted = StoreWatch::default();
         assert!(
-            !restarted.check(&done(1), &log),
+            !restarted.check(&done(1), &log).daily,
             "a job done before the first status is no change"
         );
+        assert_eq!(
+            watch.check(&done(2), &log).reasons().collect::<Vec<_>>(),
+            ["daily job"]
+        );
+    }
+
+    /// Item 301 (with item 254): when the repair of the stored Ryzen Master records reaches its end with samples
+    /// flagged, the store watch reports a change of the stored telemetry once, so that the Advice worker evaluates
+    /// again from the flagged SoC voltages and Tctl; its other states, an end that flagged nothing and the same end
+    /// seen again report none. Before, a kept Advice result went on from the refused values until its next trigger.
+    #[test]
+    fn the_store_watch_reports_the_end_of_a_repair_that_flagged_samples_once() {
+        use perfy_store::rmsdk_repair::{Counts, Progress};
+        let log = crate::logging::null();
+        let cover = Timestamp::from_secs(1_794_000_000);
+        let plan = Counts {
+            unfilled: 1_239,
+            samples: 11_152,
+            ..Counts::default()
+        };
+        let status = |repair: Progress| WriterStatus {
+            repair: Some(repair),
+            ..WriterStatus::default()
+        };
+        let done = |samples: u64| Progress::Done {
+            cover: Some(cover),
+            plan,
+            done: Counts { samples, ..plan },
+            peak_bytes: 1,
+        };
+        let mut watch = StoreWatch::default();
+        let mut reports = Vec::new();
+        for st in [
+            status(Progress::Waiting { cover }),
+            status(Progress::Planned { cover, plan }),
+            status(done(11_152)),
+            status(done(11_152)),
+        ] {
+            reports.push(watch.check(&st, &log).repaired);
+        }
+        assert_eq!(reports, [false, false, true, false]);
+        assert_eq!(
+            StoreWatch::default()
+                .check(&status(done(11_152)), &log)
+                .reasons()
+                .collect::<Vec<_>>(),
+            ["rmsdk repair"]
+        );
+        for nothing in [
+            done(0),
+            Progress::Failed {
+                error: "SQLite: disk I/O error".to_owned(),
+            },
+        ] {
+            assert!(
+                !StoreWatch::default().check(&status(nothing), &log).repaired,
+                "nothing flagged"
+            );
+        }
     }
 }
 

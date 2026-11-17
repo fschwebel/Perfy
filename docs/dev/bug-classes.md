@@ -12449,6 +12449,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     migration (rewrites in place, the decoded values unchanged), the relabel (the label group is left out of the
     cache), the day compaction and the retention (other counts and ids), the rollups written again (the cache holds
     days without stored rollups).
+  - 2026-11-17 (items 254 and 301, integration): the kept Advice result (item 254), which is evaluated again on a
+    change of the stored telemetry it reads (a daily job, an ended session or episode), was not told of the repair,
+    which flags the SoC voltages and Tctl it reads: it went on from the refused values until its next trigger, up
+    to an hour. Fixed: the host's `StoreWatch` reports the repair's end with flagged samples once
+    (`TelemetryChanges::repaired`) and the host gives it to the Advice worker's trigger (`telemetry("rmsdk repair")`).
+    Test: `perfy-collector` `host::store_watch_tests::the_store_watch_reports_the_end_of_a_repair_that_flagged_samples_once`.
+    Checked, not affected: the totals of Diagnostics and Settings (item 258), read again every 10 minutes; the kept
+    Inventory reply, which follows the inventory snapshots the repair does not touch.
 
 ### BC-2987 An error classification that matches only some wrappings of an error
 

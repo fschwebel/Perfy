@@ -597,7 +597,9 @@ Resolution = max(sensor LSB, analysis step):
     the apply starts at the next maintenance pass (60 s later): one transaction per group and UTC day with something
     to flag (its chunks and the rollups of its changed series; failpoint `repair.before_commit`), then one
     transaction with the done mark `repair/rmsdk/v2` (its cover) and the counts (`.../refused`, `.../flagged`,
-    `.../first`, `.../last`); the host logs what changed. No event kind of §4 fits a repair of stored data (they
+    `.../first`, `.../last`); the host logs what changed and, when samples were flagged, tells the Advice worker that
+    the stored telemetry changed (item 254's trigger: a kept Advice result is evaluated again from the flagged
+    samples). No event kind of §4 fits a repair of stored data (they
     record the machine, the collector's gaps and the readers' marks), so the log and these rows record it. A pass
     that fails (other than on a full disk, which leaves the repair for a later pass) stops the repair until the next
     start; the host logs it once at Warn from the status, and it is not a failed write: the writer's last error, which

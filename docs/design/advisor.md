@@ -1741,7 +1741,8 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   - While a client is present: a change of the configuration (an inventory snapshot with other facts, a changed
     `config.toml`, the end of a relabel pass, a reading of the facts a user fixes that differs) is evaluated 5 s
     after it, at most one such evaluation per minute; a change of the stored telemetry (a session or an episode
-    the classifier handed to the store, a daily job that ended) at the earliest 10 minutes after the previous
+    the classifier handed to the store, a daily job that ended, the end of the one-time repair of the stored Ryzen
+    Master records with samples flagged, item 301) at the earliest 10 minutes after the previous
     evaluation, so a machine whose episodes end every minute is evaluated as often as before and never more;
     without a change, the result is evaluated again 60 minutes after it was computed.
   - A failed evaluation keeps the result and is tried again 1 minute later, doubled at each further failure, at
