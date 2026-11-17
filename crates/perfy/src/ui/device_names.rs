@@ -120,6 +120,15 @@ pub fn gpu_pci_id(entity: &str) -> Option<String> {
     Some(format!("{}:{}", field("VEN_")?, field("DEV_")?))
 }
 
+/// The first 8 hex digits of an interface GUID, in lower case, when a network code's instance is the collector's
+/// identifier-free label of an adapter (`{90d4b67a...}`, `perfy_collector::timeline::entity_label`: the Timeline's
+/// and Sessions' codes); `None` for any other instance, such as the adapter's kind that Compare and Advice send
+/// (`Wi-Fi`, `wired`; item 302).
+pub fn net_code_digits(rest: &str) -> Option<String> {
+    let hex = rest.trim().strip_prefix('{')?.strip_suffix("...}")?;
+    (hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_ascii_lowercase())
+}
+
 /// The model of a disk entity key (`disk/<model>/<serial>`).
 fn disk_model_of(entity: &str) -> Option<String> {
     let mut parts = entity.strip_prefix("disk/")?.split('/');
@@ -440,15 +449,11 @@ impl DeviceNames {
     }
 
     /// The alias of the adapter a network code names by the first 8 hex digits of its interface GUID, the collector's
-    /// identifier-free label (`NET {90d4b67a...}`, `perfy_collector::timeline::entity_label`): the adapter of the
-    /// snapshot with those digits, else one it no longer lists (LE-11), when a single adapter has them (BC-2999: the
-    /// digits are no name). `None` otherwise.
+    /// identifier-free label (`NET {90d4b67a...}`, [`net_code_digits`]): the adapter of the snapshot with those
+    /// digits, else one it no longer lists (LE-11), when a single adapter has them (BC-2999: the digits are no name).
+    /// `None` otherwise.
     fn net_by_code(&self, rest: &str) -> Option<String> {
-        let hex = rest.trim().strip_prefix('{')?.strip_suffix("...}")?;
-        if hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let prefix = format!("net/{{{}", hex.to_ascii_lowercase());
+        let prefix = format!("net/{{{}", net_code_digits(rest)?);
         let alias = |list: &[Net]| {
             let mut found = list.iter().filter(|n| {
                 n.entity

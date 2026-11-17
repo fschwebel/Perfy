@@ -168,9 +168,10 @@ fn the_report_names_states_devices_and_sources_as_the_window_does() {
     assert_eq!(text.matches("  - pdh: ok").count(), 1, "{text}");
 }
 
-/// Item 302 (BC-2999, CR-R10-F01): the window names a network limiter by its adapter's alias; the report, redacted or
-/// not, names it by its resource only, "Network": never by the alias, the user's free text, nor by the GUID digits
-/// of its code (`NET {65616a6e...}`).
+/// Item 302 (BC-2999, CR-R10-F01): Advice names a network limiter by its adapter's kind (`NET Wi-Fi`, `NET wired`),
+/// which the report, redacted or not, keeps ("Network Wi-Fi"; the first fix of BC-2999 read "Network"); a code with the GUID
+/// digits of the Timeline's codes (`NET {65616a6e...}`) reads "Network". Never the alias, the user's free text, nor
+/// the digits.
 #[test]
 fn a_network_limiter_is_named_without_its_alias_in_the_report() {
     use perfy_wire::ui::{InventoryItem, InventoryKey, InventorySnapshot};
@@ -185,24 +186,30 @@ fn a_network_limiter_is_named_without_its_alias_in_the_report() {
             item("net.0.alias", "Marie Curie VPN"),
         ],
     };
-    let mut a = docs::advice();
-    a.workloads[0].limiters[0].name = Line("NET {65616a6e...}".to_owned());
     let r = fake_redactor();
-    for redactor in [Some(&r), None] {
-        let text = render(&ReportInput {
-            advice: &a,
-            status: None,
-            inventory: Some(&inventory),
-            generated: Timestamp::from_secs(docs::AT + 60),
-            version: "0.1.0-test",
-            redactor,
-            declines: &Declines::new(),
-        });
-        assert!(text.contains("dominant): Network 30.0 %"), "{text}");
-        assert!(
-            !text.contains("Marie Curie") && !text.contains("65616a6e"),
-            "{text}"
-        );
+    for (code, shown) in [
+        ("NET Wi-Fi", "dominant): Network Wi-Fi 30.0 %"),
+        ("NET wired", "dominant): Network wired 30.0 %"),
+        ("NET {65616a6e...}", "dominant): Network 30.0 %"),
+    ] {
+        let mut a = docs::advice();
+        a.workloads[0].limiters[0].name = Line(code.to_owned());
+        for redactor in [Some(&r), None] {
+            let text = render(&ReportInput {
+                advice: &a,
+                status: None,
+                inventory: Some(&inventory),
+                generated: Timestamp::from_secs(docs::AT + 60),
+                version: "0.1.0-test",
+                redactor,
+                declines: &Declines::new(),
+            });
+            assert!(text.contains(shown), "{code}: {text}");
+            assert!(
+                !text.contains("Marie Curie") && !text.contains("65616a6e"),
+                "{text}"
+            );
+        }
     }
 }
 

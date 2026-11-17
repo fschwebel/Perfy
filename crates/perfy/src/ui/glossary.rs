@@ -836,16 +836,19 @@ fn is_pci_id(text: &str) -> bool {
 
 /// A share or limiter name written by the collector, as the window shows it, and the code behind it for the hover
 /// text: a state code (`LIMITED` → "Limited"), a resource code with its instance (`CPU_ALL` → "CPU (all cores)",
-/// `DISK nvme0` → "Disk nvme0"; a GPU's PCI id and an adapter's GUID digits go to the hover text only, `GPU
-/// 1002:7550` → "GPU", `NET {90d4b67a...}` → "Network", BC-2999). Any other text is returned as it is, with no hover
-/// text. The caller escapes the text first. [`share_name_with`] names the device from the inventory.
+/// `DISK nvme0` → "Disk nvme0", `NET Wi-Fi` → "Network Wi-Fi"; a GPU's PCI id and the GUID digits of an adapter go to
+/// the hover text only, `GPU 1002:7550` → "GPU", `NET {90d4b67a...}` → "Network", BC-2999). Any other text is
+/// returned as it is, with no hover text. The caller escapes the text first. [`share_name_with`] names the device
+/// from the inventory.
 pub fn share_name(code: &str) -> (String, Option<String>) {
     share_name_with(code, &DeviceNames::default())
 }
 
 /// [`share_name`] with the device named from the inventory (LUI-07, LUI-30): `GPU 1002:7550` → "GPU AMD Radeon RX
 /// 9070", `DISK WDC WD80EAZZ-00BKLB0` → "Disk WDC WD80EAZZ-00BKLB0 (HDD)", `NET {65616a6e...}` → "Network Wi-Fi"
-/// (item 302); a device the inventory does not name keeps [`share_name`]'s text.
+/// (item 302); a device the inventory does not name keeps [`share_name`]'s text. Only the collector's GUID-digit
+/// instance of a network code reads "Network" ([`crate::ui::device_names::net_code_digits`]): the adapter's kind that
+/// Compare and Advice send stays ("NET wired" → "Network wired"; item 302).
 pub fn share_name_with(code: &str, devices: &DeviceNames) -> (String, Option<String>) {
     if let Some(s) = state_by_name(code) {
         return (state(s).to_owned(), Some(code.to_owned()));
@@ -854,11 +857,11 @@ pub fn share_name_with(code: &str, devices: &DeviceNames) -> (String, Option<Str
     let Some(kind) = resource_by_name(head) else {
         return (code.to_owned(), None);
     };
+    let guid_digits =
+        || kind == ResourceKind::Net && crate::ui::device_names::net_code_digits(rest).is_some();
     let name = match devices.of_share(kind, rest) {
         Some(device) => format!("{} {device}", resource(kind)),
-        None if rest.is_empty() || is_pci_id(rest) || kind == ResourceKind::Net => {
-            resource(kind).to_owned()
-        }
+        None if rest.is_empty() || is_pci_id(rest) || guid_digits() => resource(kind).to_owned(),
         None => format!("{} {rest}", resource(kind)),
     };
     (name, Some(code.to_owned()))
@@ -1343,8 +1346,9 @@ mod tests {
 
     /// BC-2999 (item 302): a network code names its adapter by its alias, found by the first 8 hex digits of its
     /// interface GUID that the collector writes (`NET {65616a6e...}`), an adapter the snapshot no longer lists by its
-    /// last-known alias; an adapter the inventory does not name, digits two adapters share and a malformed code read
-    /// "Network". The digits stay in the hover text's code only; they read "Network {65616a6e...}".
+    /// last-known alias; an adapter the inventory does not name and digits two adapters share read "Network". The
+    /// digits stay in the hover text's code only; they read "Network {65616a6e...}". An instance of another shape is
+    /// shown as it is, as any resource's ("NET {6561...}" reads "Network {6561...}"; the collector writes none).
     #[test]
     fn network_codes_name_the_adapter_never_its_guid() {
         let devices = DeviceNames::from_items([
@@ -1375,16 +1379,37 @@ mod tests {
             share_name_with("NET {0000000a...}", &devices).0,
             "Network USB Ethernet"
         );
-        for code in [
-            "NET {12345678...}",
-            "NET {ffffffff...}",
-            "NET {6561...}",
-            "NET {65616a6e}",
-            "NET",
-        ] {
+        for code in ["NET {12345678...}", "NET {ffffffff...}", "NET"] {
             assert_eq!(share_name_with(code, &devices).0, "Network", "{code}");
         }
         assert_eq!(share_name("NET {65616a6e...}").0, "Network");
+        assert_eq!(
+            share_name_with("NET {6561...}", &devices).0,
+            "Network {6561...}"
+        );
+        assert_eq!(
+            share_name_with("NET {65616a6e}", &devices).0,
+            "Network {65616a6e}"
+        );
+    }
+
+    /// Item 302: Compare and Advice name a network limiter by its adapter's kind, `NET Wi-Fi` or `NET
+    /// wired` (`perfy_collector::workload_cmd::Names::resource`), with no GUID digits; the code keeps its words
+    /// whatever the inventory names, as before item 302. The first fix of BC-2999 read them "Network", which lost
+    /// the kind on Compare, Advice and in `perfy report`.
+    #[test]
+    fn network_kind_codes_keep_their_words() {
+        let named = DeviceNames::from_items([
+            ("net.0.entity", "net/{65616a6e-0000-0000-0000-000000000000}"),
+            ("net.0.alias", "Ethernet 2"),
+        ]);
+        for devices in [DeviceNames::default(), named] {
+            assert_eq!(
+                share_name_with("NET Wi-Fi", &devices),
+                ("Network Wi-Fi".to_owned(), Some("NET Wi-Fi".to_owned()))
+            );
+            assert_eq!(share_name_with("NET wired", &devices).0, "Network wired");
+        }
     }
 
     /// BC-2999 (item 302): the live limiter line's hover text names the limiting resource by its code and its device,

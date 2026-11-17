@@ -12718,8 +12718,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   ST8000DM004-2CX188 (HDD)"; a drive the inventory does not list by the model its key holds), and a device known by
   identifiers only by its PCI ids or its place among those of its kind ("Network adapter 2"). A catalogue entity
   keeps `model::entity_label` (a drive's model, "Network adapter N", a GPU's name or PCI ids). A code's identifier
-  goes to the hover text only (`glossary::share_name_with`: a GPU's PCI ids, an adapter's GUID digits), and an
-  inventory identifier (`glossary::id_change`) is no value of a change row.
+  goes to the hover text only (`glossary::share_name_with`: a GPU's PCI ids, an adapter's GUID digits, recognised by
+  the one shape the collector writes, `device_names::net_code_digits`; any other instance is a word and stays), and
+  an inventory identifier (`glossary::id_change`) is no value of a change row.
 - **Regression test**: `ui_timeline` `explain_names_drives_by_their_device_and_leaves_out_unplugged_ones_in_both_themes`
   (AccessKit, both themes; failed with the earlier naming: "Disk CBM%20Flash%20Disk/S3R1AL-T35T-0002" in the list
   of the resources left out), `score_lanes_name_drives_by_their_device_and_leave_out_unplugged_ones_in_both_themes`
@@ -12728,18 +12729,20 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `devices_without_a_name_are_numbered`, `ui::device_names::tests::a_resources_device_is_named_without_its_key`,
   `ui::pages::timeline::score_lanes::tests::lanes_name_drives_by_their_device_and_skip_drives_no_longer_connected`,
   `ui::glossary::tests::the_limiter_hover_never_shows_an_entity_key`, `network_codes_name_the_adapter_never_its_guid`,
-  `adapter_rows_never_show_an_interface_guid`, `ui::pages::timeline::tests::network_lanes_read_the_alias_or_a_number`;
-  `report` `a_network_limiter_is_named_without_its_alias_in_the_report`.
+  `network_kind_codes_keep_their_words`, `adapter_rows_never_show_an_interface_guid`,
+  `ui::pages::timeline::tests::network_lanes_read_the_alias_or_a_number`; `report`
+  `a_network_limiter_is_named_without_its_alias_in_the_report`.
 - **Instances**:
   - 2026-11-16 (item 302): fixed: the Saturation rows and their list of the resources left out
     (`scores::saturation`: the tail of the key of a drive the inventory does not name); the score lanes' names and
     hover texts (`score_lanes::lanes`: every drive the inventory does not name read "Disk score", now named as its
     row); the hover text of the live limiter line, on the top bar and Now ("Dominant resource: Disk (DISK,
-    disk/<model>/<serial>)", `glossary::label_hover_with`); a network limiter or share code, which the collector
-    writes with the first 8 hex digits of the adapter's GUID (`NET {90d4b67a...}`), read "Network {90d4b67a...}" in
-    the Limited by and resource lanes, the verdicts, Sessions & events, Compare, Advice and Measurements' limiter
-    shares (`glossary::share_name_with`, `DeviceNames::of_share`: now the adapter's alias, else "Network"; the report
-    keeps "Network", an alias being the user's free text, CR-R10-F01), and two such lanes were told apart by those
+    disk/<model>/<serial>)", `glossary::label_hover_with`); a network limiter or share code of the Timeline and
+    Sessions, which the collector writes with the first 8 hex digits of the adapter's GUID (`NET {90d4b67a...}`), read
+    "Network {90d4b67a...}" in the Limited by and resource lanes, the verdicts, Sessions & events and Measurements'
+    limiter shares (`glossary::share_name_with`, `DeviceNames::of_share`: now the adapter's alias, else "Network";
+    the report never uses an alias, the user's free text, CR-R10-F01; the codes of Compare and Advice carry the
+    adapter's kind, `NET Wi-Fi` or `NET wired`, never GUID digits), and two such lanes were told apart by those
     digits (`timeline::lane_names_with`: now "Network adapter 1", "Network adapter 2"); the change rows of an adapter
     showed its identifier ("Network adapter 3: ...; entity net/{90d4b67a…} -> net/{6ac814cb…}" in Sessions & events,
     the Events lane and Compare's list; `glossary::change_row`, `event_text`: its values left out, "identifier
@@ -12754,3 +12757,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     (keys compared or stored, never shown). Left as designed: the raw `key = value` lines of an inventory row,
     shown in its hover text and accessible description on Components (`sensors::inventory_rows`, UIR-41), hold
     `net.N.entity`; the hover text of a lane or a share keeps the collector's code ("NET {90d4b67a...}").
+  - 2026-11-17 (item 302): fixed: the first fix read every network code whose instance names no adapter
+    "Network", so the codes of Compare and Advice, which carry the adapter's kind (`NET Wi-Fi`, `NET wired`,
+    `perfy_collector::workload_cmd::Names::resource`), read "Network" on Compare, Advice and in `perfy report`
+    instead of "Network Wi-Fi" and "Network wired". Only the collector's GUID-digit instance (`{`, 8 hex digits,
+    `...}`; `device_names::net_code_digits`, the shape `DeviceNames::of_share` reads) now reads "Network".
