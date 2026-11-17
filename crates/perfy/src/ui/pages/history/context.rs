@@ -24,7 +24,9 @@
 //! - Range (SD9): past 31 days the lanes cover the last 31 days (the service's limit) and the earlier part is hatched,
 //!   with a note, while the shared range is clipped so; any other part of the range the answer does not cover of the
 //!   range asked is drawn as pending: the end not answered yet while following live data, and, until the charts
-//!   answer a new range, the part of the range they still show that the new request does not ask (BC-2993).
+//!   answer a new range, the part of the range they still show that the new request does not ask (BC-2993). Its hover
+//!   text says that the service's answer is awaited, except for the end after the range asked while following live
+//!   data with no request in flight: not asked yet, and how often the lanes are updated (BC-2925).
 //! - Faults: the body is drawn inside a fault boundary of its own (`App::draw_part`, `guard::Part::HistoryLanes`): a
 //!   panic shows a notice in its place and every chart keeps drawing; an error answer is a line in its place.
 
@@ -586,7 +588,7 @@ fn shares(
 }
 
 /// What the page gives the item: the range it shows, the request of the runs of the shared range, its cursor, its time
-/// column and the clock.
+/// column, whether it follows live data, and the clock.
 pub(super) struct PageView {
     /// The range the charts show: the shared range once they answered it (a preset as answered, `HistoryState::shown`).
     pub range: (Timestamp, Timestamp),
@@ -599,6 +601,8 @@ pub(super) struct PageView {
     /// the lanes is no hover and gets no tooltip, as on the charts (`ChartView::held`).
     pub held: bool,
     pub column: TimeColumn,
+    /// Whether the range follows live data: the end after the latest answer is asked again every [`Asked::every`].
+    pub follow: bool,
     pub now: Timestamp,
 }
 
@@ -666,20 +670,25 @@ pub(super) fn header(
 struct Uncovered {
     beyond: Option<(i64, i64)>,
     pending: [Option<(i64, i64)>; 2],
+    /// While the range follows live data and no request is in flight: the end of the range asked and how often the
+    /// range is asked again, µs. The pending part after that end is not asked yet, not waiting for an answer.
+    again: Option<(i64, i64)>,
 }
 
 impl Uncovered {
     /// The parts of the page range `(from, to)` the lanes do not show from the answer covering `covered`, for the
-    /// request `asked`. Hatched only while the shared range is clipped ([`Asked::clipped`]); pending, any other part of
-    /// the range outside what the answer covers of the range asked: the end of a range that follows live data after
-    /// the latest answer, the parts of an answer for another range, and, until the charts answer a new range, the
-    /// part of the range they still show that the new request does not ask. BC-2993: every part before the start
-    /// asked was hatched, so that a shorter preset chosen at 1 h hatched three quarters of the plot as before the last
-    /// 31 days, with the note, until the charts answered. Never panics, whatever the ranges.
+    /// request `asked`, the range following live data or not (`follow`). Hatched only while the shared range is
+    /// clipped ([`Asked::clipped`]); pending, any other part of the range outside what the answer covers of the range
+    /// asked: the end of a range that follows live data after the latest answer, the parts of an answer for another
+    /// range, and, until the charts answer a new range, the part of the range they still show that the new request
+    /// does not ask. BC-2993: every part before the start asked was hatched, so that a shorter preset chosen at 1 h
+    /// hatched three quarters of the plot as before the last 31 days, with the note, until the charts answered. Never
+    /// panics, whatever the ranges.
     fn of(
         (from, to): (Timestamp, Timestamp),
         asked: &Asked,
         covered: (Timestamp, Timestamp),
+        follow: bool,
     ) -> Uncovered {
         let (from, to) = (from.micros(), to.micros());
         let (a0, a1) = (asked.range.0.micros(), asked.range.1.micros());
@@ -698,19 +707,36 @@ impl Uncovered {
         } else {
             [span(start, to), None]
         };
-        Uncovered { beyond, pending }
+        Uncovered {
+            beyond,
+            pending,
+            again: (follow && !asked.in_flight).then_some((a1, asked.every)),
+        }
     }
 
-    /// The text of the part holding `t`, if any.
-    fn text_at(&self, t: i64) -> Option<&'static str> {
+    /// Whether `t` stands in a part the lanes do not show (hatched or pending).
+    fn hides(&self, t: i64) -> bool {
         let within = |s: &Option<(i64, i64)>| s.is_some_and(|(a, b)| a <= t && t < b);
-        if within(&self.beyond) {
-            Some(BEYOND_TEXT)
-        } else if self.pending.iter().any(within) {
-            Some(PENDING_TEXT)
-        } else {
-            None
+        within(&self.beyond) || self.pending.iter().any(within)
+    }
+
+    /// The hover text of the part holding `t`, if any: why it is hatched; for the end of a range that follows live
+    /// data after the range asked while no request is in flight, that it is not asked yet and how often the lanes are
+    /// updated (BC-2925: it said "Waiting for the service's answer" for up to the live interval, 6 min at 6 h and 10
+    /// min at 24 h, with nothing asked); else that the service's answer is awaited.
+    fn text_at(&self, t: i64, p: &FormatProfile) -> Option<String> {
+        if !self.hides(t) {
+            return None;
         }
+        if self.beyond.is_some_and(|(a, b)| a <= t && t < b) {
+            return Some(BEYOND_TEXT.to_owned());
+        }
+        Some(match self.again {
+            Some((end, every)) if t >= end => {
+                format!("{NOT_ASKED_TEXT} {}", p.duration(every as f64 / 1e6))
+            }
+            _ => PENDING_TEXT.to_owned(),
+        })
     }
 }
 
@@ -718,8 +744,14 @@ impl Uncovered {
 pub const BEYOND_TEXT: &str =
     "Before the last 31 days of the range: the Bottlenecks lanes cover at most 31 days";
 
-/// The hover text of the part not answered yet.
+/// The hover text of a part not answered yet while a request of it is in flight, or until the charts answer a new
+/// range.
 pub const PENDING_TEXT: &str = "Waiting for the service's answer";
+
+/// The hover text of the end of a range that follows live data after the range asked, while no request is in flight,
+/// before the interval at which the lanes are asked again ("6 min 00 s").
+pub const NOT_ASKED_TEXT: &str =
+    "Not asked yet: while the range follows live data, the lanes are updated every";
 
 /// The note under the lanes of a range longer than 31 days.
 pub const BEYOND_NOTE: &str = "The lanes cover the last 31 days of the range, the most the service answers; the \
@@ -812,8 +844,8 @@ fn hover_text(
     (p, devices, stopped): (&FormatProfile, &DeviceNames, Option<Timestamp>),
     range: (Timestamp, Timestamp),
 ) -> String {
-    if let Some(text) = uncovered.text_at(t) {
-        return text.to_owned();
+    if let Some(text) = uncovered.text_at(t, p) {
+        return text;
     }
     let at = Timestamp::from_micros(t);
     let dated = dated(p, range);
@@ -908,7 +940,7 @@ pub(super) fn body(ui: &mut egui::Ui, app: &mut App, collapsed: bool, page: &Pag
         widgets::named_value(ui, &node("cursor row"), &text, false);
         return out;
     }
-    let uncovered = Uncovered::of(page.range, &page.asked, covered);
+    let uncovered = Uncovered::of(page.range, &page.asked, covered, page.follow);
     let value = match page.cursor {
         Some(t) => second_text(reply, t, &p, &devices, stopped),
         None => "No cursor: point at the lanes or a chart".to_owned(),
@@ -951,7 +983,7 @@ pub(super) fn body(ui: &mut egui::Ui, app: &mut App, collapsed: bool, page: &Pag
             let at = Timestamp::from_micros(t);
             let lane = drawn.hovered.map(|(lane, _)| lane);
             let zoom = session_at(reply, at)
-                .filter(|_| lane == Some(0) && uncovered.text_at(t).is_none())
+                .filter(|_| lane == Some(0) && !uncovered.hides(t))
                 .and_then(|s| session_zoom(s, page.now));
             match zoom {
                 Some((from, to)) => out.view = Some(ViewChange::Select { from, to }),

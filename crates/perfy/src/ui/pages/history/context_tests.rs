@@ -178,9 +178,19 @@ fn the_lanes_are_workload_limited_by_and_not_recorded() {
     assert_eq!(built.lanes[0].segments.len(), 1, "one workload");
 }
 
-/// The request of `range`, clipped or not.
+/// The request of `range`, clipped or not, not in flight, asked again every minute while following live data.
 fn asked(range: (Timestamp, Timestamp), clipped: bool) -> Asked {
-    Asked { range, clipped }
+    Asked {
+        range,
+        clipped,
+        in_flight: false,
+        every: 60_000_000,
+    }
+}
+
+/// The hover text of `u` at `t`.
+fn text(u: &Uncovered, t: Timestamp) -> Option<String> {
+    u.text_at(t.micros(), &FormatProfile::day_first())
 }
 
 /// SD9: past 31 days the part before the last 31 days is hatched; the end of a range that follows live data after the
@@ -191,37 +201,89 @@ fn the_parts_not_shown_are_beyond_31_days_or_pending() {
     let day = 86_400i64;
     let range = (at(0), at(40 * day));
     let covered = (at(9 * day), at(40 * day));
-    let u = Uncovered::of(range, &asked(covered, true), covered);
+    let u = Uncovered::of(range, &asked(covered, true), covered, false);
     assert_eq!(u.beyond, Some((at(0).micros(), at(9 * day).micros())));
     assert_eq!(u.pending, [None, None]);
-    assert_eq!(u.text_at(at(day).micros()), Some(BEYOND_TEXT));
-    // Following live data: asked and answered 30 s before the end of the range shown.
-    let live = (at(9 * day - 30), at(40 * day - 30));
-    let live = Uncovered::of(range, &asked(live, true), live);
+    assert_eq!(text(&u, at(day)).as_deref(), Some(BEYOND_TEXT));
+    // Following live data: the range asked again 30 s before the end of the range shown, in flight.
+    let old = (at(9 * day - 60), at(40 * day - 60));
+    let new = Asked {
+        in_flight: true,
+        ..asked((at(9 * day - 30), at(40 * day - 30)), true)
+    };
+    let live = Uncovered::of(range, &new, old, true);
     assert_eq!(
         live.pending,
         [
             None,
-            Some((at(40 * day - 30).micros(), at(40 * day).micros()))
+            Some((at(40 * day - 60).micros(), at(40 * day).micros()))
         ]
     );
-    assert_eq!(live.text_at(at(40 * day - 10).micros()), Some(PENDING_TEXT));
-    assert_eq!(live.text_at(at(20 * day).micros()), None);
+    assert_eq!(
+        text(&live, at(40 * day - 10)).as_deref(),
+        Some(PENDING_TEXT)
+    );
+    assert_eq!(text(&live, at(20 * day)), None);
     // An answer for another range: its part of the range asked is shown.
     let short = (at(0), at(3_600));
-    let short = Uncovered::of(short, &asked(short, false), (at(600), at(4_200)));
+    let short = Uncovered::of(short, &asked(short, false), (at(600), at(4_200)), false);
     assert_eq!(short.beyond, None);
     assert_eq!(
         short.pending,
         [Some((at(0).micros(), at(600).micros())), None]
     );
+    assert_eq!(text(&short, at(300)).as_deref(), Some(PENDING_TEXT));
     for (a, b) in [(i64::MIN, i64::MAX), (i64::MAX, i64::MIN), (0, 0)] {
         let r = (Timestamp::from_micros(a), Timestamp::from_micros(b));
-        for clipped in [true, false] {
-            let _ = Uncovered::of(r, &asked(r, clipped), r);
-            let _ = Uncovered::of(r, &asked((r.1, r.0), clipped), (r.1, r.0));
+        for (clipped, follow) in [(true, true), (false, false)] {
+            let u = Uncovered::of(r, &asked(r, clipped), r, follow);
+            let _ = text(&u, r.0);
+            let u = Uncovered::of(r, &asked((r.1, r.0), clipped), (r.1, r.0), follow);
+            let _ = text(&u, r.1);
         }
     }
+}
+
+/// INT-4 of the review of the integration of items 297 to 302 (BC-2925): while the range follows live data, the end
+/// after the range asked waits for no answer between two requests: it says that it is not asked yet and how often the
+/// lanes are updated; while a request is in flight, and for any part before the range asked (until the charts answer a
+/// new range), that the service's answer is awaited; a range that does not follow says that too. Before, every
+/// pending part said "Waiting for the service's answer".
+#[test]
+fn the_end_not_asked_yet_says_how_often_the_lanes_are_updated() {
+    let hour = (at(0), at(3_600));
+    // Asked and answered 5 minutes ago.
+    let request = asked((at(-300), at(3_300)), false);
+    let u = Uncovered::of(hour, &request, request.range, true);
+    assert_eq!(
+        u.pending,
+        [None, Some((at(3_300).micros(), at(3_600).micros()))]
+    );
+    let not_asked = format!("{NOT_ASKED_TEXT} 1\u{a0}min\u{a0}00\u{a0}s");
+    assert_eq!(text(&u, at(3_500)), Some(not_asked));
+    assert_eq!(text(&u, at(3_000)), None);
+    let in_flight = Asked {
+        in_flight: true,
+        ..request
+    };
+    let waiting = Uncovered::of(hour, &in_flight, request.range, true);
+    assert_eq!(text(&waiting, at(3_500)).as_deref(), Some(PENDING_TEXT));
+    let fixed = Uncovered::of(hour, &request, request.range, false);
+    assert_eq!(text(&fixed, at(3_500)).as_deref(), Some(PENDING_TEXT));
+    // The hour the charts still show before the 15 minutes asked: waiting for the charts' answer.
+    let quarter = asked((at(2_700), at(3_600)), false);
+    let shorter = Uncovered::of(hour, &quarter, quarter.range, true);
+    assert_eq!(text(&shorter, at(1_800)).as_deref(), Some(PENDING_TEXT));
+    // An interval of 6 min at 6 h, of 10 min at 24 h, as the duration writes them.
+    let six = Asked {
+        every: 360_000_000,
+        ..request
+    };
+    let u = Uncovered::of(hour, &six, request.range, true);
+    assert_eq!(
+        text(&u, at(3_500)),
+        Some(format!("{NOT_ASKED_TEXT} 6\u{a0}min\u{a0}00\u{a0}s"))
+    );
 }
 
 /// BC-2925: past 31 days, a range whose end is not on a whole minute is asked to the next minute, and the service
@@ -232,11 +294,11 @@ fn the_part_before_the_start_asked_is_hatched() {
     let day = 86_400i64;
     let range = (at(0), at(40 * day + 25));
     let request = asked((at(9 * day + 60), at(40 * day + 60)), true);
-    let u = Uncovered::of(range, &request, request.range);
+    let u = Uncovered::of(range, &request, request.range, false);
     assert_eq!(u.beyond, Some((at(0).micros(), request.range.0.micros())));
-    assert_eq!(u.text_at(at(9 * day + 40).micros()), Some(BEYOND_TEXT));
+    assert_eq!(text(&u, at(9 * day + 40)).as_deref(), Some(BEYOND_TEXT));
     assert_eq!(u.pending, [None, None]);
-    assert_eq!(u.text_at(request.range.0.micros()), None);
+    assert_eq!(text(&u, request.range.0), None);
 }
 
 /// INT-2 of the review of the integration of items 297 to 302 (BC-2993): the range the charts show starts before the
@@ -246,24 +308,24 @@ fn the_part_before_the_start_asked_is_hatched() {
 fn a_part_the_request_does_not_ask_is_pending_unless_the_range_is_clipped() {
     let hour = (at(0), at(3_600));
     let quarter = (at(2_700), at(3_600));
-    let u = Uncovered::of(hour, &asked(quarter, false), hour);
+    let u = Uncovered::of(hour, &asked(quarter, false), hour, false);
     assert_eq!(u.beyond, None);
     assert_eq!(
         u.pending,
         [Some((at(0).micros(), at(2_700).micros())), None]
     );
-    assert_eq!(u.text_at(at(1_800).micros()), Some(PENDING_TEXT));
-    assert_eq!(u.text_at(at(3_000).micros()), None);
-    let answered = Uncovered::of(hour, &asked(quarter, false), quarter);
+    assert_eq!(text(&u, at(1_800)).as_deref(), Some(PENDING_TEXT));
+    assert_eq!(text(&u, at(3_000)), None);
+    let answered = Uncovered::of(hour, &asked(quarter, false), quarter, false);
     assert_eq!(answered, u);
     // Clipped: the part before the start asked is hatched, whatever the range shown.
-    let clipped = Uncovered::of(hour, &asked(quarter, true), quarter);
+    let clipped = Uncovered::of(hour, &asked(quarter, true), quarter, false);
     assert_eq!(clipped.beyond, Some((at(0).micros(), at(2_700).micros())));
     assert_eq!(clipped.pending, [None, None]);
-    assert_eq!(clipped.text_at(at(1_800).micros()), Some(BEYOND_TEXT));
+    assert_eq!(text(&clipped, at(1_800)).as_deref(), Some(BEYOND_TEXT));
     // The charts still show an hour that ends after the 15 minutes asked: the end is pending too.
     let later = (at(600), at(4_200));
-    let u = Uncovered::of(later, &asked(quarter, false), quarter);
+    let u = Uncovered::of(later, &asked(quarter, false), quarter, false);
     assert_eq!(
         u.pending,
         [
@@ -272,7 +334,7 @@ fn a_part_the_request_does_not_ask_is_pending_unless_the_range_is_clipped() {
         ]
     );
     // An answer that does not meet the range asked shows nothing of it.
-    let apart = Uncovered::of(hour, &asked(quarter, false), (at(-900), at(0)));
+    let apart = Uncovered::of(hour, &asked(quarter, false), (at(-900), at(0)), false);
     assert_eq!(
         apart.pending,
         [Some((at(0).micros(), at(3_600).micros())), None]

@@ -10699,7 +10699,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   source, else this service does not have it); a reason a source narrows goes through
   `source_names::source_reason_sentence`; a request for the range shown covers it whole, its start rounded down and
   its end rounded up to whole seconds, unless the range follows live data, whose end not asked yet is drawn as
-  pending (`HistoryState::timeline_range`, `context::Uncovered::of`).
+  pending (`HistoryState::timeline_range`, `context::Uncovered::of`); a part without an answer says that an answer
+  is awaited only while a request of it is in flight (`limiters::Asked::in_flight`), and otherwise when it is asked.
 - **Regression test**: `perfy` `ui_support::an_nvidia_gpu_without_an_agent_is_not_checked_and_says_why_in_both_themes`,
   `ui_support::without_the_hardware_broker_the_rows_say_it_is_not_installed_in_both_themes`,
   `ui_support::the_sources_table_says_that_frame_timing_is_not_installed_in_both_themes`,
@@ -10733,6 +10734,20 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `a_range_that_does_not_follow_is_asked_to_its_end_in_both_themes` (its zoom ending half a second after a whole
     second; failed before the fix: "not recorded"),
     `history::range::tests::a_range_that_does_not_follow_is_asked_to_the_end_of_its_last_second`.
+  - 2026-11-17 (INT-4 of the review of the integration of items 297 to 302): since the integration, the runs of a
+    range that follows live data are asked again at the charts' live interval (a sixtieth of the range, 6 min at 6
+    h, 10 min at 24 h), and the lanes item drew the end after the latest answer faint with "Waiting for the
+    service's answer" although no request was in flight. Fixed: that text only while a request of the key is in
+    flight (`TimelineCache::is_pending`); otherwise the end says that it is not asked yet and how often the lanes are
+    updated. Searched the other texts that say an answer is awaited (`rg -n '"Waiting for|"Loading|"Updating|,
+    updating"' crates/perfy/src/ui`): each stands before a page's first answer, which the page asks at once, or
+    while its request is in flight (Bottlenecks' "Updating", `TimelineCache::is_pending`; the status line's ",
+    updating", `HistoryState::is_updating`; Sessions & events' "Updating" and Compare's "Waiting for the service",
+    their pending requests); not affected. Tests: `ui_history_lanes`
+    `the_end_of_a_followed_range_says_when_the_lanes_are_asked_again_in_both_themes` (a manual clock moved 15 min in
+    30-s steps at 6 h: two requests, the end not asked yet between them; failed before the fix: "Waiting for the
+    service's answer" 6 min after the first request),
+    `history::context::tests::the_end_not_asked_yet_says_how_often_the_lanes_are_updated`.
 
 ### BC-2924 A state that can be judged only after a delay, shown as its opposite until then
 

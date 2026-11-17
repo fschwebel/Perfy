@@ -58,14 +58,22 @@ pub(super) struct Asked {
     /// before the start asked for a few frames after any change that moves the shared start later, until the charts
     /// answer.
     pub clipped: bool,
+    /// Whether a request of the key is in flight (`TimelineCache::is_pending`): only then does the lanes item say
+    /// that it waits for the service's answer (BC-2925).
+    pub in_flight: bool,
+    /// While the shared range follows live data, how often it is asked again, µs: the charts' live interval, a
+    /// sixtieth of its length from 10 s to 10 min ([`super::live_interval_us`], `HistoryState::timeline_range`).
+    pub every: i64,
 }
 
 impl Asked {
-    /// The request of the shared range `range` ([`HistoryState::timeline_range`]) by its key `key`.
+    /// The request of the shared range `range` ([`HistoryState::timeline_range`]) by its key `key`, not in flight.
     fn of(range: Range, key: &cache::Key) -> Asked {
         Asked {
             range: key.range(),
             clipped: timeline::asked_part(range).1 || key.from > range.0,
+            in_flight: false,
+            every: super::live_interval_us(range.1.micros_since(range.0)),
         }
     }
 }
@@ -87,7 +95,10 @@ pub(super) fn request(app: &mut App) -> Asked {
     if let Some(answer) = app.timelines.answer(&key) {
         app.history.limiters.answer = Some((key.range(), answer.clone()));
     }
-    asked
+    Asked {
+        in_flight: app.timelines.is_pending(&key),
+        ..asked
+    }
 }
 
 #[cfg(test)]
@@ -108,7 +119,9 @@ mod tests {
             hour,
             Asked {
                 range: (t(0), t(3_600)),
-                clipped: false
+                clipped: false,
+                in_flight: false,
+                every: 60_000_000
             }
         );
         let month = of((t(0), t(30 * day)));

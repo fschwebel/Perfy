@@ -37,9 +37,9 @@ pub use chart::plot_id;
 pub use compose::{Chart, ChartKind, ChartSize};
 pub use context::{
     BEYOND_NOTE as LANES_BEYOND_NOTE, BEYOND_TEXT as LANES_BEYOND_TEXT, MAX_SHARES as LANES_SHARES,
-    NAMES as LANE_NAMES, NODE as LANES_NODE, PENDING_TEXT as LANES_PENDING_TEXT,
-    PICKER_NAME as LANES_PICKER_NAME, TITLE as LANES_TITLE, node as lanes_node, percents,
-    session_zoom, share_node as lanes_share_node,
+    NAMES as LANE_NAMES, NODE as LANES_NODE, NOT_ASKED_TEXT as LANES_NOT_ASKED_TEXT,
+    PENDING_TEXT as LANES_PENDING_TEXT, PICKER_NAME as LANES_PICKER_NAME, TITLE as LANES_TITLE,
+    node as lanes_node, percents, session_zoom, share_node as lanes_share_node,
 };
 pub use defaults::DEFAULT_CHARTS;
 pub use legend::{
@@ -483,6 +483,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                         cursor: pointer.cursor,
                         held: pointer.placed,
                         column,
+                        follow: app.history.follow,
                         now,
                     };
                     let part = (

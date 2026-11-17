@@ -704,9 +704,13 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     second of a selection or a session zoom is asked (BC-2925: asked to a mark rounded down, the last seconds of a
     range ending at 13:41:07 would read "not recorded", and asked to the second rounded down, so would the last half
     second of a session zoom ending at 13:41:07.5). Any other part of the range shown that the answer does not cover
-    of the range asked is drawn faint ("Waiting for the service's answer" on hover): the end of a range that follows
-    live data after the latest answer, the parts of an answer for another range, and, until the charts answer a new
-    range, the part of the range they still show that the new request does not ask.
+    of the range asked is drawn faint: the end of a range that follows live data after the latest answer, the parts
+    of an answer for another range, and, until the charts answer a new range, the part of the range they still show
+    that the new request does not ask. Its hover text is "Waiting for the service's answer", except for the end
+    after the range asked while the range follows live data and no request is in flight (`limiters::Asked::in_flight`,
+    `TimelineCache::is_pending`): "Not asked yet: while the range follows live data, the lanes are updated every 6
+    min 00 s", the charts' live interval, a sixtieth of the range from 10 s to 10 min (BC-2925: it said "Waiting for
+    the service's answer" for up to 6 min at 6 h and 10 min at 24 h, with nothing asked).
   - Faults: the item's body is drawn inside a fault boundary of its own (`App::draw_part`, `guard::Part::HistoryLanes`;
     faults kept by page and part, `guard::Boundary`, with the back-off of a page): a panic shows "Bottlenecks lanes
     could not be drawn. The charts keep working." with "Try again now" in its place (node "Part failure notice") and

@@ -16,8 +16,8 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use perfy::ui::app::{App, Page};
 use perfy::ui::guard::{PART_NOTICE, Part};
 use perfy::ui::pages::history::{
-    LANE_NAMES, LANES_BEYOND_NOTE, LANES_BEYOND_TEXT, LANES_NODE, LANES_PENDING_TEXT,
-    LANES_PICKER_NAME, NO_CURSOR, lanes_node, lanes_share_node, session_zoom,
+    LANE_NAMES, LANES_BEYOND_NOTE, LANES_BEYOND_TEXT, LANES_NODE, LANES_NOT_ASKED_TEXT,
+    LANES_PENDING_TEXT, LANES_PICKER_NAME, NO_CURSOR, lanes_node, lanes_share_node, session_zoom,
 };
 use perfy::ui::prefs::PrefsStore;
 use perfy::ui::source::session::{Feed, InlineFeed};
@@ -984,6 +984,60 @@ fn a_shorter_range_hatches_nothing_while_the_charts_answer_in_both_themes() {
         gate.release();
         h.run();
         assert!(h.state().history_answered());
+    }
+}
+
+/// INT-4 of the review of the integration of items 297 to 302 (BC-2925): on the Overview at 6 h, which follows live
+/// data, the lanes' runs are asked again at the charts' live interval, 6 min: twice in 15 minutes of the clock moved
+/// in 30-s steps. Between two requests, the end after the latest answer says that it is not asked yet and how often
+/// the lanes are updated; while a request is in flight, that the service's answer is awaited. Before, the end said
+/// "Waiting for the service's answer" for up to 6 min with nothing asked. In both themes.
+#[test]
+fn the_end_of_a_followed_range_says_when_the_lanes_are_asked_again_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let clock = Arc::new(ManualClock::new(last_tick(&trace())));
+        let (mut h, gate) = gated_page(look, Arc::clone(&clock));
+        h.get_by_label("6 h").click();
+        h.run();
+        h.run();
+        assert!(h.query_by_label(LANES_NODE).is_some(), "the lanes drawn");
+        let before = gate.timelines();
+        let not_asked = format!("{LANES_NOT_ASKED_TEXT} {}", profile(look).duration(360.0));
+        // The time 2 points before the right end of the plot, on the Limited by lane.
+        let hover_end = |h: &mut Harness<'static, App>| {
+            let p = on_limited_by(h, plot(h).right() - 2.0);
+            h.event(egui::Event::PointerMoved(p));
+            h.run_steps(60);
+        };
+        for step in 1..=30 {
+            if step == 13 {
+                // 6 min 30 s after the first request, the next is due: its answer waits.
+                gate.hold();
+            }
+            clock.advance_micros(30_000_000);
+            h.run_steps(4);
+            if step == 12 {
+                hover_end(&mut h);
+                assert!(
+                    shows(&h, &not_asked) && !shows(&h, LANES_PENDING_TEXT),
+                    "6 min after the first request: not asked yet"
+                );
+            }
+            if step == 13 {
+                hover_end(&mut h);
+                assert!(
+                    shows(&h, LANES_PENDING_TEXT) && !shows(&h, LANES_NOT_ASKED_TEXT),
+                    "a request in flight"
+                );
+                gate.release();
+                h.run_steps(4);
+            }
+        }
+        assert_eq!(
+            gate.timelines() - before,
+            2,
+            "asked again 6 min 30 s and 12 min 30 s after the first request"
+        );
     }
 }
 
