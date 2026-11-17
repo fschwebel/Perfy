@@ -13193,6 +13193,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-16 (item 298): fixed before the boundary was committed: `ui_faults` (both checks), `ui_power` (hostile
     series) and `ui_recording` (the banner on every page) read `faults_on`. Checked, not affected: the checks of
     Learn, Settings and Components (`ui_learn`, `ui_recording`, `ui_support`), pages without a part boundary.
+  - 2026-11-17 (F8 of the review of item 298): fixed: the fault battery's text (testing.md section 18.1) told the
+    window's fault tests to read `App::page_fault` and did not name the lanes item's boundary, so that a test
+    written from it would miss a part's fault; it names `App::faults_on` and the boundary with its tests.
 
 ### BC-2971 A one-time migration applied by one page while the save writes the migrated form
 
