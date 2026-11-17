@@ -7924,11 +7924,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `perfy-analyze`
   `an_inferred_limit_without_a_temperature_says_power_or_temperature_at_low_confidence` (`tests/workload_advice.rs`),
   `perfy-collector` `an_inferred_limit_without_a_temperature_reading_names_power_or_temperature`
-  (`workload_cmd_tests.rs`), `a_temperature_without_its_limit_names_power_or_temperature`.
+  (`workload_cmd_tests.rs`), `a_temperature_without_its_limit_names_power_or_temperature`; `perfy` (item 302)
+  `ui_timeline` `past_the_raw_retention_the_rows_are_the_minutes_means`.
 - **Instances**:
   - 2026-10-15: X.power's inferred summary and ceiling (N3A-F03).
   - 2026-10-16: the scan's `probable_temp` counted a temperature without a limit (N3V-F05).
   - 2026-10-16: X.power said "its temperature was not read" also without the scan's rows (N3V-F06).
+  - 2026-11-17 (item 302): fixed: the hover text of the Explain panel's "Not saturated" fold said "The resources
+    scored this second that are off and below 0.4" also past the raw retention, where the block shows the minute's
+    means and no role is read (`scores::show`); it now says "The resources whose minute mean is below 0.4" there
+    (`NOT_SATURATED_MINUTE_HOVER`). Checked, not affected: the other texts of the block past the raw retention (the
+    heading, "Saturation (minute means)"; its hover text, the scale and the thresholds; the row values, "0.42, minute
+    mean"; no role word, no why line; the verdict stays the run's).
 
 ### BC-1650 A ceiling that names a gain beyond the bound the advice itself states
 

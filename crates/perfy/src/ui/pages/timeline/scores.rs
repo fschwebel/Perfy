@@ -49,6 +49,9 @@ pub const HEADING_HOVER: &str = "Score from 0 to 1, not a utilisation. A resourc
 pub const NOT_SATURATED: &str = "Not saturated";
 pub const NOT_SATURATED_HOVER: &str =
     "The resources scored this second that are off and below 0.4: they have no row.";
+/// The fold's hover text past the raw retention, where the rows are the minute's means and no role is known.
+pub const NOT_SATURATED_MINUTE_HOVER: &str =
+    "The resources whose minute mean is below 0.4: they have no row.";
 
 /// Whether the window asks `metric` for the record of a second.
 fn wanted(metric: &str) -> bool {
@@ -699,7 +702,11 @@ pub fn show(
             .is_some_and(|s| s.is_open());
         ui.ctx()
             .accesskit_node_builder(id, |node| node.set_expanded(open));
-        fold.header_response.on_hover_text(NOT_SATURATED_HOVER);
+        fold.header_response.on_hover_text(if minute {
+            NOT_SATURATED_MINUTE_HOVER
+        } else {
+            NOT_SATURATED_HOVER
+        });
     }
 }
 

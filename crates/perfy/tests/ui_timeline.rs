@@ -3650,9 +3650,11 @@ fn a_capped_second_gives_its_headroom_and_an_idle_one_no_rows_in_both_themes() {
 }
 
 /// Item 282: a second whose raw data is gone is shown with its minute's means, without role words; the verdict
-/// stays the run's (a mean of a code is not a code).
+/// stays the run's (a mean of a code is not a code). Item 302: the "Not saturated" fold says on hover that it holds
+/// the minute means below 0.4; it said "scored this second that are off", which a minute's means do not tell.
 #[test]
 fn past_the_raw_retention_the_rows_are_the_minutes_means() {
+    use perfy::ui::pages::timeline::scores::{NOT_SATURATED_HOVER, NOT_SATURATED_MINUTE_HOVER};
     let (mut source, asked) = Labelled::new(seconds());
     source.minutes.insert(t(60).micros(), gpu_second());
     let mut h = timeline_harness(source, DARK);
@@ -3672,6 +3674,11 @@ fn past_the_raw_retention_the_rows_are_the_minutes_means() {
     let queries = asked.lock().expect("lock").label_queries.clone();
     assert_eq!(queries.len(), 2, "the second, then its minute");
     assert_eq!(queries[1].from, t(60));
+    h.get_by_label(&not_saturated(4)).hover();
+    h.run_steps(60);
+    let shown = |text: &str| h.query_all_by_label_contains(text).next().is_some();
+    assert!(shown(NOT_SATURATED_MINUTE_HOVER), "the minute's hover text");
+    assert!(!shown(NOT_SATURATED_HOVER));
 }
 
 /// Item 282: a record of more than 64 series is asked in parts of at most 64 (the wire's limit) and read whole.

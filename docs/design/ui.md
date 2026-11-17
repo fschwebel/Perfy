@@ -834,7 +834,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     fold "Not saturated (4)" (item 302, EXPLAIN-FOOTER; it was a line "Off: ..."), collapsed by default, with the
     resources that have a score and no row (off and below 0.4) inside, one node "Explain not saturated" valued
     "Commit charge, Memory bandwidth, Disk, Network"; its header is the AccessKit button "Not saturated (4)" with its
-    expanded state, its hover text "The resources scored this second that are off and below 0.4: they have no row.",
+    expanded state, its hover text "The resources scored this second that are off and below 0.4: they have no row."
+    (past the raw retention "The resources whose minute mean is below 0.4: they have no row.", no role being read),
     and it keeps its own id, so that it stays open or closed from one second to the next whatever its count. A
     resource without a score this second (a drive not connected now, a source not read) is not listed: the line "No
     data: ..." that listed them is gone. An idle or unlabelled second stores no score
