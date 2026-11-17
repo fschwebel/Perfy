@@ -212,7 +212,15 @@ pub fn hatch(painter: &egui::Painter, rect: Rect, colour: Color32) {
     }
 }
 
-/// `text` cut to fit `width` points in `font`, ending with "…" when cut; whole when it fits.
+/// How much wider than its room a text may be and still be kept whole, in points (BC-2972): a room worked out from
+/// screen positions (the left gutter of Measurements' time column, the room left of the heat strip's cells) or from a
+/// width plus a gap less that gap comes out a hair short of the width it was measured from in f32, at some positions
+/// of a page and display scales (a name was cut at 74 of the 2 500 pixels of a 2 000-point page at 125 %). Half a
+/// point runs into the gap after the text, never into the plot.
+const ELIDE_SLACK: f32 = 0.5;
+
+/// `text` cut to fit `width` points in `font`, ending with "…" when cut; whole when it fits, within
+/// [`ELIDE_SLACK`].
 pub fn elide(
     fonts: &mut egui::epaint::FontsView<'_>,
     text: &str,
@@ -224,7 +232,7 @@ pub fn elide(
             .layout_no_wrap(t.to_owned(), font.clone(), Color32::WHITE)
             .size()
             .x
-            <= width
+            <= width + ELIDE_SLACK
     };
     if fits(text) {
         return text.to_owned();
@@ -726,11 +734,56 @@ mod tests {
                     .layout_no_wrap(cut.clone(), font.clone(), Color32::WHITE)
                     .size()
                     .x;
-                assert!(width <= whole / 2.0, "{cut}: {width}");
+                assert!(width <= whole / 2.0 + ELIDE_SLACK, "{cut}: {width}");
                 assert_eq!(elide(f, name, 0.0, &font), "\u{2026}");
             })
         });
         out.textures_delta.clear();
+    }
+
+    /// BC-2972 (F5 of the review of item 298): a name keeps its whole text in the room measured for it, however that
+    /// room is worked out. Measurements' left gutter is the widest name and the gap after it (`names_width`); the
+    /// lanes (`show_at`) and the heat strip give each name the room between the left of the page and the plot, less
+    /// the gap, from screen positions, which f32 can leave a hair short of the width it was measured from: the name
+    /// was cut ("Not record…") at about a sixth of the positions at 100 % and a third at 150 %. Every name the gutter
+    /// is measured from, at 100, 125 and 150 % and at every pixel of a 2 000-point page.
+    #[test]
+    fn a_name_keeps_its_measured_room_wherever_the_page_stands() {
+        let font = egui::FontId::proportional(12.0);
+        let names = [
+            "Workload",
+            "Limited by",
+            "Not recorded",
+            "CCD 0 (V-Cache)",
+            "cores 0\u{2013}15",
+            "E-cores 2",
+        ];
+        for ppp in [1.0f32, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for name in names {
+                    let gutter = names_width(ui, &[name]);
+                    let cut: Vec<f32> = ui.ctx().fonts_mut(|f| {
+                        (0..(2_000.0 * ppp) as u32)
+                            .map(|px| px as f32 / ppp)
+                            .filter(|left| {
+                                // The plot's left edge as `TimeColumn::plot_x` gives it, and the room left of it.
+                                let plot = left + gutter;
+                                elide(f, name, plot - left - NAME_GAP, &font) != name
+                            })
+                            .collect()
+                    });
+                    assert!(
+                        cut.is_empty(),
+                        "{name} at {ppp}: cut at {} positions, the first at {:?}",
+                        cut.len(),
+                        cut.first()
+                    );
+                }
+            });
+            out.textures_delta.clear();
+        }
     }
 
     /// Bug class BC-230: a segment shaded by its confidence is translucent; its text colour was chosen from the

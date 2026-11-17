@@ -371,16 +371,43 @@ fn vcache_source(reply: TimelineReply) -> TraceSource {
         .with_timeline(reply)
 }
 
+/// A harness over `source` at `ppp` pixels per point, in a window `width` points wide, on Measurements.
+fn scaled(source: TraceSource, look: Look, ppp: f32, width: f32) -> Harness<'static, App> {
+    let app = app(Box::new(InlineFeed::new(source)), look, None, None);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(width, 8000.0))
+        .with_pixels_per_point(ppp)
+        .with_os(egui::os::OperatingSystem::Windows)
+        .with_step_dt(1.0 / 60.0)
+        .with_max_steps(16)
+        .build_ui_state(|ui, app: &mut App| app.ui(ui), app);
+    h.run();
+    open(&mut h, "Measurements");
+    h.run();
+    h
+}
+
 /// SD7: one gutter for the page, the widest of the value marks, the lane names and the heat strip's row labels: the
-/// strip's "CCD 0 (V-Cache)" is drawn whole left of the CPU chart's plot, as the lane names are left of the lanes'.
-/// Before, the gutter was the value marks' 64 points and the label was cut under the plot ("CCD 0 (V-C"). In both
-/// themes.
+/// strip's "CCD 0 (V-Cache)", which sets the gutter here, is drawn whole left of the CPU chart's plot, and the lane
+/// names whole left of the lanes'. Before, the gutter was the value marks' 64 points and the label was cut under the
+/// plot ("CCD 0 (V-C"). At 100, 125 and 150 % (BC-2972: the room recomputed from screen positions could come out a
+/// hair short of the measured gutter at 125 and 150 %), on two page widths, in both themes.
 #[test]
 fn the_gutter_holds_the_lane_names_and_the_strip_labels_whole_in_both_themes() {
-    for look in [DARK, LIGHT] {
-        let mut h = source_harness(vcache_source(reply()), look);
-        open(&mut h, "Measurements");
-        tall(&mut h);
+    for (look, ppp, width) in [DARK, LIGHT].into_iter().flat_map(|look| {
+        [1.0, 1.25, 1.5]
+            .into_iter()
+            .flat_map(move |ppp| [(look, ppp, 1280.0), (look, ppp, 1913.0)])
+    }) {
+        let h = scaled(vcache_source(reply()), look, ppp, width);
+        let lanes = plot(&h);
+        for name in LANE_NAMES {
+            assert!(
+                h.query_all_by_label(name)
+                    .any(|n| n.rect().right() <= lanes.left() + 0.5),
+                "{name} at {ppp}, {width}: not whole"
+            );
+        }
         let cpu = history_plot_frames(&h)[0];
         // The strip's row labels: the texts beside its rows (the legend table under it names the CCDs too).
         let strip = h.get_by_label("Measurements CPU load: heat strip").rect();
@@ -400,8 +427,9 @@ fn the_gutter_holds_the_lane_names_and_the_strip_labels_whole_in_both_themes() {
             })
             .unzip();
         assert!(
-            texts.iter().any(|t| t.starts_with("CCD 0 (V-Cache)")),
-            "{texts:?}"
+            texts.iter().any(|t| t.starts_with("CCD 0 (V-Cache)"))
+                && !texts.iter().any(|t| t.contains('\u{2026}')),
+            "at {ppp}, {width}: {texts:?}"
         );
         assert!(!labels.is_empty());
         for r in labels {
@@ -410,7 +438,6 @@ fn the_gutter_holds_the_lane_names_and_the_strip_labels_whole_in_both_themes() {
                 "{r:?} reaches under the plot {cpu:?}"
             );
         }
-        let lanes = plot(&h);
         assert!((lanes.left() - cpu.left()).abs() < 0.5);
         assert!(cpu.left() - h.get_by_label("Remove chart 1").rect().left() <= 200.0 + 8.0);
     }

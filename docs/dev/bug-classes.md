@@ -13179,3 +13179,32 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-17 (item 298, F2 of its review): the lanes item's offer (fixed). Checked, not affected: the power chart
     that an open `[sections] history_power` becomes (`power::settle`, applied by Measurements only, but the section
     stays stored until the step that adds the chart removes it).
+
+### BC-2972 A room worked out from positions compared exactly with the width it was measured from
+
+- **Class**: a column is sized from a measured text width (the widest name plus a gap), and the room each text gets
+  is worked out again by arithmetic on screen positions or on that width (`(left + gutter) - left - gap`); in f32 the
+  result can be a hair under the measured width at some positions and display scales, and an exact `<=` then cuts a
+  text that fits, with an ellipsis.
+- **Seen in**: 2026-11-17, review of item 298 (F5): the lane names of Measurements' lanes item (`lanes::show_at`) and
+  the heat strip's row labels (`heat_strip::history`), which set the page's left gutter (`lanes::names_width`), were
+  given the room left of the plot from screen positions; at 125 %, "Workload" alone in its gutter was cut at 74 of
+  the 2 500 pixels of a 2 000-point page, and the lane's hover then gave its description, not the name.
+- **Search**: `rg -n "elide\(" crates/perfy/src` and every comparison of a measured text width with a room
+  (`rg -n "size\(\)\.x\s*(<=|<|>|>=)|<= room|fits\(" crates/perfy/src/ui`): is the room worked out from the width
+  it is compared with? Searched 2026-11-17: `lanes::lane_name` (through `show`: the name column is the widest name
+  plus the gap, less the gap; through `show_at`: positions) and `heat_strip::history` (positions) are instances;
+  `widgets::header_text` (the room is the width available, not derived from the text), `widgets::WideForm` (0.5
+  point of tolerance), `widgets::live::cell` (a bleed), the limiter fields of `widgets` and the columns of
+  Components (the width available) are not.
+- **Prevention**: `lanes::elide` keeps a text whole within `ELIDE_SLACK` (half a point) of its room, which runs into
+  the gap after it; a new comparison of a measured width with a room derived from it takes the same tolerance.
+- **Regression test**: `perfy` `ui::lanes::tests::a_name_keeps_its_measured_room_wherever_the_page_stands` (every
+  name the gutter is measured from, at 100, 125 and 150 % and every pixel of a 2 000-point page; failed: "Workload at
+  1.25: cut at 74 positions"); `ui_history_lanes`
+  `the_gutter_holds_the_lane_names_and_the_strip_labels_whole_in_both_themes` (the layout at 100, 125 and 150 %).
+- **Instances**:
+  - 2026-11-17 (item 298, F5 of its review): Measurements' lane names and heat strip labels; the lane names of
+    Bottlenecks (`lanes::show`: a widest name of 122.4 or 126.4 points at 125 %, or 122.7, 124.7 or 126.7 at 150 %,
+    loses a hair through the gap added and taken off, computed in f32 over the widths a pixel-aligned layout gives)
+    (fixed by the tolerance in `lanes::elide`).

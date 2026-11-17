@@ -938,10 +938,13 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   (`power::plot_view`); other time elements of the page take the same column (`TimeColumn::plot_x`). SD7 (item 298):
   the left gutter also holds the names of the lanes item's lanes and the heat strip's row labels ("CCD 0 (V-Cache)",
   "cores 0–7"), in their 12-point font with a 6-point gap, so that it is the widest of the value marks, the lane
-  names and the row labels, at most 200 points; a longer name or label is elided with "…" and whole on hover.
-  Before, the strip's labels were painted past a gutter of the value marks' width and cut under the plot ("CCD 0
-  (V-C" in 64 points). Tests: `ui_history_lanes`
-  `the_gutter_holds_the_lane_names_and_the_strip_labels_whole_in_both_themes`,
+  names and the row labels, at most 200 points; a longer name or label is elided with "…" and whole on hover. A name
+  within half a point of its room is kept whole (`lanes::elide`, BC-2972): the room each name gets is worked out
+  from screen positions, which f32 can leave a hair short of the gutter measured from it, and the widest name was cut
+  at some positions of the page at 125 and 150 %. Before, the strip's labels were painted past a gutter of the value
+  marks' width and cut under the plot ("CCD 0 (V-C" in 64 points). Tests: `ui_history_lanes`
+  `the_gutter_holds_the_lane_names_and_the_strip_labels_whole_in_both_themes` (100, 125 and 150 %),
+  `lanes::tests::a_name_keeps_its_measured_room_wherever_the_page_stands`,
   `ui_history_column` `the_time_column_stays_when_the_page_scrolls_in_both_themes` (640, 1 090 and 2 213 points),
   `the_power_chart_stands_in_the_time_column_in_both_themes`,
   `absurd_values_keep_a_finite_bounded_column_in_both_themes`,
