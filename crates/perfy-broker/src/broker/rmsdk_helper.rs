@@ -23,7 +23,8 @@
 //!    sample and retries after [`CONTENDED_RETRY`]; while samples are skipped the helper sends an `Unavailable`
 //!    status with reason `Contended` and the skipped count at the first skip and then once per [`MIN_PERIOD`],
 //!    and `Running` at the next sample, CR-R11-F01/F02), and sends each sample as a fixed-layout record (a record
-//!    of zeros is skipped too, with a `Transient` status per record, item 292: [`judge`]); the
+//!    of zeros is skipped too, with a `Transient` status per record, item 292: [`judge`]; a run of them that lasts
+//!    [`UNFILLED_LIMIT`] ends the helper, follow-up review L-3); the
 //!    samples and statuses are the broker's heartbeat; audits the modules
 //!    every [`AUDIT_EVERY`] while it samples (SG3A-F06: the SDK can load modules after the audit of step 6), and a
 //!    foreign module ends the helper with the reason;
@@ -63,6 +64,12 @@ pub const MIN_PERIOD: Duration = Duration::from_secs(1);
 pub const COMMAND_POLL: Duration = Duration::from_millis(100);
 /// Consecutive failed reads after which the helper gives up (the broker restarts it with backoff).
 pub const MAX_READ_FAILURES: u32 = 5;
+/// The longest run of records of zeros the helper skips (item 292 follow-up review L-3): from the first record of the
+/// run to the current one, without a sample between them. Longer than the longest run seen, 1 239 s on 2026-11-10,
+/// which ended without a restart. At this bound the helper sends a status that says so ([`unfilled_end`]) and ends
+/// with `FAILED`, and the supervisor's restart initialises the SDK again: a state that only a new `Init` clears, or
+/// one that lasts, costs at most one `Init` per bound (TM-57).
+pub const UNFILLED_LIMIT: Duration = Duration::from_secs(1800);
 /// Module audit while sampling (SG3A-F06, threat model §9.4 step 7).
 pub const AUDIT_EVERY: Duration = Duration::from_secs(600);
 /// Longest wait for `Global\Access_PCI` before a sample is skipped (the PawnIO helper's wait).
@@ -297,8 +304,10 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
     let mut skipped = 0u64;
     let mut contended = false;
     let mut next_contended_status = out.clock.now();
-    // Item 292 (review L1): the last record read was one of zeros, skipped.
-    let mut unfilled = false;
+    // Item 292 (review L1): when the current run of records of zeros began, at the first one skipped since the last
+    // sample or initialisation (failed reads and samples skipped on a held PCI mutex do not end the run); bounded by
+    // UNFILLED_LIMIT (follow-up review L-3).
+    let mut unfilled_since: Option<Instant> = None;
     loop {
         if let Some(bytes) = out.channel.poll()? {
             match Command::decode(&bytes) {
@@ -309,7 +318,7 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
                         return Ok(exit::FAILED);
                     }
                     failures = 0;
-                    unfilled = false;
+                    unfilled_since = None;
                     // The SDK was just initialised: the next read waits a full period.
                     next_read = out.clock.now() + MIN_PERIOD;
                     next_audit = out.clock.now() + AUDIT_EVERY;
@@ -353,9 +362,20 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
                 // and neither a failed read nor a read that ends a run of them. The SDK fills its record again on
                 // its own (runs of up to 21 minutes, 2026-11-08 to 2026-11-10); ending the helper would run the
                 // SDK's `Init` again, outside the PCI mutex (TM-57), at every restart. One status per skipped
-                // record, at most one a second (the reads' period), keeps the broker's heartbeat.
+                // record, at most one a second (the reads' period), keeps the broker's heartbeat. Follow-up review
+                // L-3: a run that lasts UNFILLED_LIMIT ends the helper, so that the supervisor's restart initialises
+                // the SDK again.
                 Err(refusal @ Refusal::Unfilled) => {
-                    unfilled = true;
+                    let since = *unfilled_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) >= UNFILLED_LIMIT {
+                        out.status(
+                            State::Unavailable,
+                            Some(ReasonCode::Transient),
+                            0,
+                            &unfilled_end(),
+                        )?;
+                        return Ok(exit::FAILED);
+                    }
                     out.status(
                         State::Unavailable,
                         Some(ReasonCode::Transient),
@@ -387,12 +407,12 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
         };
         match read {
             Ok(sample) => {
-                if failures > 0 || contended || unfilled {
+                if failures > 0 || contended || unfilled_since.is_some() {
                     out.status(State::Running, None, 0, "")?;
                 }
                 failures = 0;
                 contended = false;
-                unfilled = false;
+                unfilled_since = None;
                 out.record(Body::Sample(sample))?;
             }
             Err(e) if e.fatal => {
@@ -469,6 +489,15 @@ pub const NOT_READINGS: &str = "GetCPUParameters: not readings (";
 
 /// The status detail of a skipped record of zeros ([`Refusal::Unfilled`]).
 pub const UNFILLED: &str = "GetCPUParameters: not readings (every reading 0)";
+
+/// The start of the details of the records of zeros: [`UNFILLED`] and [`unfilled_end`].
+pub const ZEROS: &str = "GetCPUParameters: not readings (every reading 0";
+
+/// The status detail of a run of records of zeros that reached [`UNFILLED_LIMIT`], before the helper ends (item 292
+/// follow-up review L-3): "GetCPUParameters: not readings (every reading 0 for 1800 s)".
+pub fn unfilled_end() -> String {
+    format!("{ZEROS} for {} s)", UNFILLED_LIMIT.as_secs())
+}
 
 /// Why [`judge`] refused a record. Each detail starts with [`NOT_READINGS`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2002,6 +2031,88 @@ mod tests {
         assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::FAILED);
         assert_eq!(sdk.read_calls, MAX_READ_FAILURES + 3);
         assert!(channel.sample_times().is_empty());
+    }
+
+    /// Item 292 follow-up review L-3: a run of records of zeros that lasts UNFILLED_LIMIT (its last record read that
+    /// long after its first, no sample between them) ends the helper with FAILED after a status that says so, so that
+    /// the supervisor's restart initialises the SDK again; a failed read among them neither ends the run nor reaches
+    /// MAX_READ_FAILURES. Before the fix such a run was skipped without a bound: the helper sampled on until the stop.
+    #[test]
+    fn a_run_of_records_of_zeros_ends_the_helper_at_its_limit() {
+        let limit = u32::try_from(UNFILLED_LIMIT.as_secs()).unwrap();
+        for failed_at in [None, Some(limit / 2)] {
+            let clock = FakeClock::new();
+            let mut channel = FakeChannel::new(&clock).at(f64::from(limit) + 10.0, Command::Stop);
+            let mut sdk = FakeSdk::default();
+            // A sample at 0 s, then records of zeros from 1 s to 1 s + UNFILLED_LIMIT.
+            sdk.reads.push_back(Ok(a_sample()));
+            for i in 0..=limit {
+                sdk.reads.push_back(if Some(i) == failed_at {
+                    Err(transient(false))
+                } else {
+                    Ok(a_record_of_zeros())
+                });
+            }
+            assert_eq!(
+                run(&mut sdk, &mut channel, &clock, &mut Free),
+                exit::FAILED,
+                "{failed_at:?}"
+            );
+            assert_eq!(
+                (sdk.init_calls, sdk.read_calls),
+                (1, limit + 2),
+                "{failed_at:?}"
+            );
+            let (at, last) = channel.sent.last().unwrap();
+            assert_eq!(
+                *at,
+                UNFILLED_LIMIT + Duration::from_secs(1),
+                "{failed_at:?}"
+            );
+            let Body::Status(end) = &last.body else {
+                panic!("{last:?}")
+            };
+            assert_eq!(
+                (end.state, end.reason, end.detail.as_str()),
+                (
+                    State::Unavailable,
+                    Some(ReasonCode::Transient),
+                    "GetCPUParameters: not readings (every reading 0 for 1800 s)"
+                ),
+                "{failed_at:?}"
+            );
+        }
+    }
+
+    /// Item 292 follow-up review L-3: a run of records of zeros one second short of UNFILLED_LIMIT keeps the helper
+    /// running on its one initialisation, and a sample starts the count again: two such runs with a sample between
+    /// them, then readings until the stop.
+    #[test]
+    fn runs_of_records_of_zeros_below_the_limit_keep_the_helper_running() {
+        let records = u32::try_from(UNFILLED_LIMIT.as_secs()).unwrap();
+        let clock = FakeClock::new();
+        let mut channel =
+            FakeChannel::new(&clock).at(2.0 * f64::from(records) + 4.5, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        // A sample at 0 s; records of zeros from 1 s to UNFILLED_LIMIT (the last one second short of the limit after the
+        // first); a sample; the same run again; a sample, then the FakeSdk's samples.
+        sdk.reads.push_back(Ok(a_sample()));
+        for _ in 0..2 {
+            for _ in 0..records {
+                sdk.reads.push_back(Ok(a_record_of_zeros()));
+            }
+            sdk.reads.push_back(Ok(a_sample()));
+        }
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::OK);
+        assert_eq!(sdk.init_calls, 1);
+        assert_eq!(channel.sample_times().len(), 5, "1 + 1 + 1 + 2 samples");
+        assert!(
+            channel
+                .sent
+                .iter()
+                .all(|(_, r)| !matches!(&r.body, Body::Status(s) if s.detail == unfilled_end())),
+            "no end of a run"
+        );
     }
 
     #[test]

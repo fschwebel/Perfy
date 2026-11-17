@@ -274,7 +274,9 @@ Runtime order:
    fields that are neither limits nor the two clock settings) is 0 is skipped: no sample, an `Unavailable{Transient}`
    status per record ("every reading 0"), and neither a failed read nor one that ends a run of them, so the helper
    keeps its initialisation while the SDK fills its record again (item 292, review L1: a run lasted 1 239 s on
-   2026-11-10; TM-57); in any other record a reading or clock setting of exactly 0 is dropped (item 292); 5 failed
+   2026-11-10; TM-57), for at most 30 minutes in a row: a run that lasts that long ends the helper with the status
+   "every reading 0 for 1800 s", and the restart initialises the SDK again (follow-up review L-3); in any other
+   record a reading or clock setting of exactly 0 is dropped (item 292); 5 failed
    reads in a row end the helper, and the supervisor's restarts (backoff, then `CrashLoop`) each initialise the SDK
    again; results go to the broker as fixed-layout records. Exception for
    the staged probe only (#148): `rm_probe` also calls the CPU device's read-only identity getters (`GetCoreCount`,

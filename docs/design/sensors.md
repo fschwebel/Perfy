@@ -228,7 +228,11 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   mutex: no sample, an `Unavailable{Transient}` status per record, and neither a failed read nor one that ends a run
   of failed reads; the next record with readings follows `Running` (review L1: counted, every 5 such records ended the
   helper and each restart initialised the SDK again, while the SDK fills its record again on its own; one run lasted
-  1 239 s on 2026-11-10). In any other record, each reading and clock setting of
+  1 239 s on 2026-11-10 and ended without a restart). A run that lasts 30 minutes (`UNFILLED_LIMIT`: its last record
+  read that long after its first, no sample between them) ends the helper after the status "every reading 0 for
+  1800 s", and the supervisor's restart initialises the SDK again, so a state that only a new `Init` clears, or one
+  that lasts, costs at most one `Init` per 30 minutes (follow-up review L-3). In any other record, each reading and
+  clock setting of
   exactly 0 is dropped and the rest kept; any other value, a sub-zero Tctl included, is kept as read (item 292, D4:
   from 2026-11-08 to 2026-11-10, in runs of up to 21 minutes, records with Tctl 0 °C, PPT 0 W, TDC and EDC 0 A and
   core voltage 0 V, some beside a TDC limit of 3 910.9 A or an EDC limit of 9.8e8 A, were stored, and the 7-day CPU

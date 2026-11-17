@@ -12181,12 +12181,25 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   the agent reopens the GPU libraries on a GPU-list mismatch on purpose (SG3AR-F03).
 - **Prevention**: a result the vendor ends by itself is skipped with a status, as a sample on a held bus mutex is,
   and neither counts toward the limit nor resets it (`rmsdk_helper::Refusal::Unfilled`); only failed reads count.
+  The skip is bounded in time, beyond the longest run seen (`rmsdk_helper::UNFILLED_LIMIT`): at the bound the
+  helper ends with a status that says so, so that a state the vendor does not end by itself still gets a new
+  initialisation, at most one per bound.
 - **Regression test**: `perfy-broker`
   `broker::rmsdk_helper::tests::a_run_of_records_of_zeros_is_skipped_and_the_helper_keeps_running` (failed before
   the fix: the helper exited after the fifth record of zeros),
-  `records_of_zeros_between_failed_reads_neither_count_nor_reset_them` (failed: 5 reads instead of 8).
+  `records_of_zeros_between_failed_reads_neither_count_nor_reset_them` (failed: 5 reads instead of 8);
+  `a_run_of_records_of_zeros_ends_the_helper_at_its_limit` (follow-up review L-3, failed before the fix: the helper
+  sampled on until the stop) and `runs_of_records_of_zeros_below_the_limit_keep_the_helper_running`.
 - **Instances**:
   - 2026-11-16 (item 292, review L1): the Ryzen Master helper's records of zeros (fixed).
+  - 2026-11-16 (item 292 follow-up review L-3): the converse, the same skip without a bound. A run of records of
+    zeros was skipped for as long as it lasted, and the SDK was initialised again only when something else ended
+    the helper (a resume, a broker restart, an idle stop, five failed reads); a state that only a new `Init` clears
+    would have left the CPU series without readings indefinitely. Fixed: a run that lasts 30 minutes, its last
+    record read that long after its first without a sample between them, ends the helper with "every reading 0 for
+    1800 s"; failed reads and samples skipped on a held PCI mutex do not end the run. Searched: the other skips of
+    the helpers (a sample on a held PCI or SMBus mutex, the contended PawnIO cycles): each ends when the other tool
+    releases the bus, and a hold the helper cannot end is the other tool's, shown as `Contended`.
 
 ### BC-2996 A child's end explained by a report it sent before the end
 
