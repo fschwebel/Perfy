@@ -981,7 +981,8 @@ pub(super) fn body(ui: &mut egui::Ui, app: &mut App, collapsed: bool, page: &Pag
             from: from.micros(),
             to: to.micros().max(from.micros().saturating_add(1)),
             cursor: page.cursor.map(Timestamp::micros),
-            ticks: timeline::ticks(&p, (from, to), plot_x.span()),
+            // Item 298: the charts' marks and labels, which `show_at` centres as egui_plot centres the charts'.
+            ticks: super::axis::chart_ticks(&p, (from, to), plot_x.span()),
         };
         let drawn = lanes::show_at(ui, (NODE, &value), &shown, &view, plot_x);
         let rect = drawn.response.rect;

@@ -2,7 +2,8 @@
 //! range, each a list of filled segments (solid or hatched, with an optional text), episode outlines and point marks,
 //! under a time axis, with a cursor line. The Timeline page draws its workload, limiter, resource, tag, event and gap
 //! lanes with it; Measurements draws its lanes item with it (UIR-46, item 298, [`show_at`]): the names in the left
-//! gutter of the page's time column and the plot over the charts' time axis.
+//! gutter of the page's time column and the plot over the charts' time axis, its time labels centred on their marks as
+//! the charts' are.
 //!
 //! The lane names stand in a column of their own, each a label node, elided with "…" when longer than the column
 //! (at most [`LABEL_MAX`] points or [`LABEL_SHARE`] of the width) and whole on hover (LUI-30). The plot is one
@@ -152,6 +153,20 @@ pub fn x_of(t: i64, (from, to): (i64, i64), x: Rangef) -> f32 {
 /// its mark, over the label before it when the labels were wider than half their spacing.
 fn label_lefts(marks: &[(f32, f32)], x: Rangef) -> Vec<Option<f32>> {
     let wanted: Vec<(f32, f32)> = marks.iter().map(|&(at, width)| (at + 2.0, width)).collect();
+    crate::ui::widgets::spaced_labels(&wanted, (x.min, x.max), crate::ui::widgets::LABEL_SPACE)
+}
+
+/// The left edge of each label of the time axis in a time column ([`show_at`], Measurements' lanes item, item 298):
+/// centred on its mark, as egui_plot centres the labels of the charts in the same column, so that one time stands at
+/// one x on the lanes and on the charts; kept within the plot (the caller labels no mark near an end, as the charts
+/// do, BC-260), or `None` where it would come within `widgets::LABEL_SPACE` points of the label before it (BC-2967).
+/// Before, these labels started 2 points after their marks, as on Bottlenecks ([`label_lefts`]), about half a label
+/// from the charts'.
+fn centred_lefts(marks: &[(f32, f32)], x: Rangef) -> Vec<Option<f32>> {
+    let wanted: Vec<(f32, f32)> = marks
+        .iter()
+        .map(|&(at, width)| (at - width / 2.0, width))
+        .collect();
     crate::ui::widgets::spaced_labels(&wanted, (x.min, x.max), crate::ui::widgets::LABEL_SPACE)
 }
 
@@ -307,7 +322,7 @@ pub fn show(ui: &mut Ui, name: &str, value: &str, lanes: &[Lane], view: &View) -
             }
         });
         let width = ui.available_width();
-        plot(ui, (name, value), lanes, view, &font, width)
+        plot(ui, (name, value), lanes, view, &font, (width, false))
     })
     .inner
 }
@@ -315,7 +330,8 @@ pub fn show(ui: &mut Ui, name: &str, value: &str, lanes: &[Lane], view: &View) -
 /// [`show`] in a time column (Measurements, item 298): the plot over the screen x range `plot_x`, which starts at or
 /// after the left edge of the available room, and the names in the room left of it (elided to it, whole on hover);
 /// the room right of the plot stays empty. A range that is not finite, or that starts before the room, puts the plot
-/// at the room's left edge.
+/// at the room's left edge. The time labels are centred on their marks, as the charts' ([`centred_lefts`]); a mark
+/// whose text is empty keeps its line only.
 pub fn show_at(
     ui: &mut Ui,
     (name, value): (&str, &str),
@@ -344,7 +360,7 @@ pub fn show_at(
                 lane_name(ui, lane, names, &font);
             }
         });
-        plot(ui, (name, value), lanes, view, &font, width)
+        plot(ui, (name, value), lanes, view, &font, (width, true))
     })
     .inner
 }
@@ -374,14 +390,15 @@ fn lane_name(ui: &mut Ui, lane: &Lane, width: f32, font: &egui::FontId) {
     }
 }
 
-/// The plot of the lanes, `width` points wide: the axis, the segments, outlines and marks, and the cursor.
+/// The plot of the lanes, `width` points wide: the axis (its labels centred on their marks when `centred`, after them
+/// otherwise), the segments, outlines and marks, and the cursor.
 fn plot(
     ui: &mut Ui,
     (name, value): (&str, &str),
     lanes: &[Lane],
     view: &View,
     font: &egui::FontId,
-    width: f32,
+    (width, centred): (f32, bool),
 ) -> Output {
     let height = AXIS + ROW * lanes.len() as f32;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
@@ -432,7 +449,8 @@ fn plot(
     let visuals = ui.visuals();
     let text_colour = visuals.text_color();
     let weak = visuals.weak_text_color();
-    // The axis: a label after each mark, left out where it would touch the label before it (BC-2967).
+    // The axis: a label after each mark, or centred on it in a time column (item 298), left out where it would touch
+    // the label before it (BC-2967); a mark whose text is empty keeps its line only.
     let mut labels = Vec::new();
     for (t, label) in &view.ticks {
         let x = x_of(*t, range, xr);
@@ -446,13 +464,21 @@ fn plot(
             ],
             Stroke::new(1.0, visuals.faint_bg_color),
         );
+        if label.is_empty() {
+            continue;
+        }
         labels.push((
             x,
             painter.layout_no_wrap(label.clone(), font.clone(), text_colour),
         ));
     }
     let marks: Vec<(f32, f32)> = labels.iter().map(|(x, g)| (*x, g.size().x)).collect();
-    for ((_, galley), left) in labels.into_iter().zip(label_lefts(&marks, xr)) {
+    let lefts = if centred {
+        centred_lefts(&marks, xr)
+    } else {
+        label_lefts(&marks, xr)
+    };
+    for ((_, galley), left) in labels.into_iter().zip(lefts) {
         if let Some(left) = left {
             painter.galley(Pos2::new(left, rect.top()), galley, text_colour);
         }
@@ -863,5 +889,17 @@ mod tests {
             label_lefts(&[(10.0, 40.0), (280.0, 40.0)], x),
             [Some(12.0), Some(260.0)]
         );
+    }
+
+    /// Item 298: in a time column each label is centred on its mark, as the charts' labels are; one that would touch
+    /// the label before it is left out (BC-2967), and none crosses an end of the plot.
+    #[test]
+    fn labels_in_a_time_column_are_centred_on_their_marks() {
+        let x = Rangef::new(0.0, 300.0);
+        assert_eq!(
+            centred_lefts(&[(60.0, 40.0), (150.0, 52.0), (180.0, 40.0)], x),
+            [Some(40.0), Some(124.0), None]
+        );
+        assert_eq!(centred_lefts(&[(290.0, 40.0)], x), [Some(260.0)]);
     }
 }

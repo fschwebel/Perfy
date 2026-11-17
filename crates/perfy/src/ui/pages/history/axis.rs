@@ -365,6 +365,37 @@ pub fn time_ticks(
         .collect()
 }
 
+/// The time marks of a plot `width` points wide over `[from, to)` as a chart labels them: those of [`time_ticks`], a mark
+/// closer than [`EDGE_LABEL_ROOM`] to either end of the plot without a label (an empty text, its line kept), the rule
+/// of [`time_grid`] (BC-260). Measurements' lanes item draws them centred on their marks, as egui_plot draws the charts'
+/// labels, so that one time stands at one x on the lanes and on the charts of the page's time column (item 298).
+pub(super) fn chart_ticks(
+    profile: &FormatProfile,
+    (from, to): (Timestamp, Timestamp),
+    width: f32,
+) -> Vec<(i64, String)> {
+    let (a, b) = (x_of(from), x_of(to));
+    if b <= a || width.is_nan() || width <= 0.0 {
+        return Vec::new();
+    }
+    let points_per_second = f64::from(width) / (b - a);
+    time_ticks(profile, (from, to), width)
+        .into_iter()
+        .map(|(t, label)| {
+            let s = t as f64 / 1e6;
+            let room = (s - a).min(b - s) * points_per_second;
+            (
+                t,
+                if room < EDGE_LABEL_ROOM {
+                    String::new()
+                } else {
+                    label
+                },
+            )
+        })
+        .collect()
+}
+
 /// The time marks' formatter (UIR-16): see [`time_label`]; `long` is a range of more than a day.
 pub(super) fn x_formatter(
     profile: FormatProfile,
@@ -771,6 +802,43 @@ mod tests {
         assert!(at(to).step_size * pps < 60.0, "{:?}", at(to));
         // 11:58, 2 minutes in: labelled.
         assert_eq!(at(to - 120.0).step_size as i64, time_step(pps));
+    }
+
+    /// Item 298: Measurements' lanes item labels the marks a chart of the same width labels, and those alone: a mark
+    /// near an end (BC-260: 12:00 at the right edge of 11:45 to 12:00 in 1340 points) keeps its line without text.
+    #[test]
+    fn the_lanes_item_labels_the_marks_a_chart_labels() {
+        let from = utc(2026, 10, 4, 9, 45);
+        let at = |s: f64| Timestamp::from_micros((s * 1e6) as i64);
+        for (span, width) in [
+            (900.0, 1340.0),
+            (3_600.0, 900.0),
+            (86_400.0, 1_200.0),
+            (7.0 * 86_400.0, 1_000.0),
+        ] {
+            let to = from + span;
+            let ticks = chart_ticks(&profile(), (at(from), at(to)), width as f32);
+            let labelled: Vec<String> = ticks
+                .iter()
+                .map(|(_, l)| l.clone())
+                .filter(|l| !l.is_empty())
+                .collect();
+            assert_eq!(
+                labelled,
+                labels(from, to, width).1,
+                "{span} s in {width} points"
+            );
+            assert_eq!(
+                ticks.len(),
+                time_ticks(&profile(), (at(from), at(to)), width as f32).len(),
+                "every mark kept"
+            );
+        }
+        let edge = chart_ticks(&profile(), (at(from), at(from + 900.0)), 1340.0);
+        assert_eq!(
+            edge.last().map(|(t, l)| (*t, l.as_str())),
+            Some((at(from + 900.0).micros(), ""))
+        );
     }
 
     #[test]

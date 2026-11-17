@@ -4952,6 +4952,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-16 (item 293, E2 of the Measurements review): the shared width came from the axes egui_plot had measured,
     and it measures an axis only in the visible area: the column moved when the page was scrolled (287.5 pt at the
     top, 310.7 pt further down at 7 days; fixed: the time column).
+  - 2026-11-17 (item 298): in the same time column, the lanes item's time labels started 2 points after their marks
+    (Bottlenecks' rule) while the charts centre theirs, so one time stood about half a label apart (19 points for
+    "10:14" in the test). Fixed: the lanes item takes the charts' labelled marks (`axis::chart_ticks`, BC-260's edge
+    rule) and centres each label on its mark (`lanes::show_at`); Bottlenecks keeps its rule. Searched: the other time
+    labels of the page's column: the charts and the power chart (egui_plot), the heat strip (no time labels); the
+    overview is a track of its own. Test: `ui_history_lanes`
+    `a_time_stands_at_one_x_on_the_lanes_and_the_charts_in_both_themes`.
 
 ### BC-602 A request is checked against a limit before the service rounds it, and the service checks it after
 

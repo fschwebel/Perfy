@@ -320,6 +320,62 @@ fn the_lanes_stand_in_the_time_column_in_both_themes() {
     }
 }
 
+/// The texts painted with their box's centre in the rows `band` and the columns `xs`: each text and the x of its
+/// box's centre.
+fn texts_in(h: &Harness<'static, App>, band: egui::Rangef, xs: egui::Rangef) -> Vec<(String, f32)> {
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) if !t.galley.text().is_empty() => {
+                let r = t.galley.rect.translate(t.pos.to_vec2());
+                (band.contains(r.center().y) && xs.contains(r.center().x))
+                    .then(|| (t.galley.text().to_owned(), r.center().x))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Item 298 (SD7): the lanes item labels its times as the charts do, each label centred on its mark and none near an
+/// end of the plot, so one time stands at one x on the lanes and on the first chart: the centres of each time label
+/// the two have in common lie within half a point. Before, the lanes' labels started 2 points after their marks, as on
+/// Bottlenecks, about half a label from the charts'. In both themes.
+#[test]
+fn a_time_stands_at_one_x_on_the_lanes_and_the_charts_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let h = page(reply(), look);
+        let lanes = plot(&h);
+        let chart = history_plot_frames(&h)[0];
+        let on_lanes = texts_in(
+            &h,
+            egui::Rangef::new(lanes.top(), lanes.top() + perfy::ui::lanes::AXIS),
+            lanes.x_range(),
+        );
+        let on_chart = texts_in(
+            &h,
+            egui::Rangef::new(chart.bottom(), chart.bottom() + 24.0),
+            chart.x_range(),
+        );
+        let common: Vec<(&str, f32, f32)> = on_lanes
+            .iter()
+            .filter_map(|(text, a)| {
+                on_chart
+                    .iter()
+                    .find(|(u, _)| u == text)
+                    .map(|(_, b)| (text.as_str(), *a, *b))
+            })
+            .collect();
+        assert!(
+            !common.is_empty(),
+            "no time labelled on both: lanes {on_lanes:?}, chart {on_chart:?}"
+        );
+        for (text, a, b) in common {
+            assert!((a - b).abs() < 0.5, "{text}: lanes at {a}, chart at {b}");
+        }
+    }
+}
+
 /// The CPU of the V-Cache tests: 2 CCDs of 8 cores of 2 threads each, constant over the last 100 s of the trace, CCD
 /// 0 with the larger L3 ("CCD 0 (V-Cache)").
 fn vcache_source(reply: TimelineReply) -> TraceSource {

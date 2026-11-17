@@ -983,7 +983,12 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   within half a point of its room is kept whole (`lanes::elide`, BC-2972): the room each name gets is worked out
   from screen positions, which f32 can leave a hair short of the gutter measured from it, and the widest name was cut
   at some positions of the page at 125 and 150 %. Before, the strip's labels were painted past a gutter of the value
-  marks' width and cut under the plot ("CCD 0 (V-C" in 64 points). Tests: `ui_history_lanes`
+  marks' width and cut under the plot ("CCD 0 (V-C" in 64 points). The lanes item labels its times as the charts do
+  (item 298): the charts' labelled marks (`axis::chart_ticks`: none closer than 32 points to an end of the plot,
+  BC-260), each label centred on its mark (`lanes::show_at`), so one time stands at one x on the lanes and on the
+  charts; Bottlenecks keeps its labels 2 points after their marks (§3.3). Before, the lanes item's labels started
+  after their marks too, about half a label from the charts'. Tests: `ui_history_lanes`
+  `a_time_stands_at_one_x_on_the_lanes_and_the_charts_in_both_themes`,
   `the_gutter_holds_the_lane_names_and_the_strip_labels_whole_in_both_themes` (100, 125 and 150 %),
   `lanes::tests::a_name_keeps_its_measured_room_wherever_the_page_stands`,
   `ui_history_column` `the_time_column_stays_when_the_page_scrolls_in_both_themes` (640, 1 090 and 2 213 points),
