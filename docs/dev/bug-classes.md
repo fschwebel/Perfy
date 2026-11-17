@@ -10288,14 +10288,19 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   reason; a fact one CPU might lack (one other limit at 0) drops that value only, as does a reading of exactly 0
   beside readings that are not 0 (a Tctl of 0.000 °C needs sub-zero cooling). Judge a value from both sides: a
   limit above any CPU's (the store's bound for its unit) drops that value only, since a setting can raise a limit
-  that high too.
+  that high too. When the judges lead to different treatments (a record skipped, a failed read that restarts the
+  vendor code), the one that names the state comes first: a record whose every reading is 0 is unfilled whatever
+  its limits, so the same unfilled state never gets two treatments.
 - **Regression test**: `rmsdk_helper` tests `a_record_with_impossible_limits_is_a_failed_read_not_a_sample`,
   `a_record_is_refused_on_a_low_ppt_limit_or_two_low_limits`, `a_record_whose_every_reading_is_0_is_refused`,
   `each_reading_of_exactly_0_is_dropped_and_any_other_kept`, `the_helper_sends_no_reading_of_0` (item 292; the
   three fail on the judge before the fix, and on one that drops only a Tctl of 0 and counts the clock settings as
   readings); `a_limit_above_the_ceiling_of_its_unit_is_dropped_and_the_readings_kept` (item 292 review L3, fails
   before the fix), `limits_up_to_the_ceiling_of_their_unit_are_kept`,
-  `the_ceiling_of_each_limit_is_the_stores_bound_for_its_reading`.
+  `the_ceiling_of_each_limit_is_the_stores_bound_for_its_reading`;
+  `a_run_of_the_records_of_2026_11_06_is_skipped_and_the_helper_keeps_running` (follow-up review I-2, fails on the
+  previous order with `a_record_whose_every_reading_is_0_is_refused` and
+  `every_refusal_detail_starts_with_the_prefix_the_staged_steps_allow`).
 - **Instances**:
   - 2026-11-06: the Ryzen Master SDK record (`rmsdk_helper::judge`, fixed).
   - 2026-11-16 (item 292, D4): records stored 2026-11-08 to 2026-11-10 in runs of up to 21 minutes: Tctl 0 °C,
@@ -10321,8 +10326,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     PPT limit of 7.8e8 W. Fixed in `rmsdk_helper::judge`: a limit above the store's bound for its unit (3 000 W,
     3 000 A, 200 °C) is dropped. Checked, not instances: the Intel PL1 and PL2 limits and the PL1 time window are
     decoded from fields of fixed width (`board::msr::pkg_power_limit`), which `P_LIMIT` covers.
-
-### BC-2912 A layout whose shape depends on what an earlier pass measured
+  - 2026-11-16 (item 292 follow-up review I-2): the low-limit judge ran before the zero judge, so a record of zeros
+    with a PPT limit below 1 W or two low limits (the #152 record of 2026-11-06 itself: every value 0, TDC and cHTC
+    limits 0, a PPT limit of 0.2 W) was a failed read, five of which restarted the helper and initialised the SDK
+    again, while the same record with plausible or high limits was skipped (item 292 review L1). The reason for the
+    difference was never established. Fixed: the zero judge runs first (`rmsdk_helper::judge`); the low-limit
+    judge keeps the records with a reading that is not 0, or none present. Searched: the PawnIO helper's two
+    treatments of a Super I/O cycle, a failed cycle for an all-0xFF image (SG5-F05) and a contended one, cannot
+    meet: a held bus mutex reads nothing, and a busy controller is one whose page register does not read 0xFF
+    (`PAGE_FREE`), which a floating range does.
 
 - **Class**: the number of columns (or another shape) follows what a part measured in an earlier pass (a card wider
   than its column), and that record depends on what was drawn before (forms inside adapting parts, values, widths the

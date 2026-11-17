@@ -208,11 +208,13 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   available: `eMode`; per-core effective frequencies (`stFreqData`, `EffectiveFreqData`); `dPeakCoreVoltage(_1)`,
   `dSocVoltage`, `dAvgCoreVoltage(_1)` (V); `dTemperature` (Tctl, °C); `dPeakSpeed` (MHz); `fPPTLimit`, `fPPTValue`,
   `fVDDCR_VDD_Power`, `fVDDCR_SOC_Power` (W); TDC and EDC limits and values for VDD (and `_1`), SOC and CCD (A);
-  `fcHTCLimit` (°C); `fFCLKP0Freq`, `fCCLK_Fmax` (MHz). A record whose PPT limit, or two or more of its PPT,
+  `fcHTCLimit` (°C); `fFCLKP0Freq`, `fCCLK_Fmax` (MHz). A record with a reading that is not 0, or with none
+  present, whose PPT limit, or two or more of its PPT,
   TDC, EDC and cHTC limits, are present and below 1 (W, A, °C) is a failed read, never a sample; a single other
   limit below 1 is dropped and the rest of the record kept (a CPU may report a limit it does not have as 0) (#152, BC-2909: on 2026-11-06, after AMD Software's own SDK
   client had run, `GetCPUParameters` returned success with a PPT limit of 0.2 W and every value 0; DEC-125's
-  per-value ranges hold 0, so those values were stored as readings). It counts as one of the helper's failed reads
+  per-value ranges hold 0, so those values were stored as readings; that record, its every reading 0, is a record of
+  zeros, skipped as below, follow-up review I-2). It counts as one of the helper's failed reads
   (`MAX_READ_FAILURES`, then the supervisor's restarts and `CrashLoop`), its detail naming the limit
   (`rmsdk_helper::judge`). A limit above the ceiling of its unit, 3 000 W, 3 000 A or 200 °C (the bounds of the
   store's ranges for power, current and temperature readings, DEC-125), is dropped before that judgement and the rest
@@ -222,8 +224,10 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   raises several limits together. The shim
   zeroes `CPUParameters` before each call, so a field the SDK does not fill reads
   exactly 0, and no reading or clock setting of a running CPU is exactly 0 (a Tctl of 0.000 °C needs sub-zero
-  cooling). A record whose every reading present is 0 is not readings ("every reading 0"), whatever its limits
-  and its clock settings: the readings are the fields that are neither limits nor the clock settings `fFCLKP0Freq`
+  cooling). A record whose every reading present is 0 is not readings ("every reading 0"), whatever its limits,
+  low ones included (judged before them, so that every record of zeros is skipped alike: follow-up review I-2; whether
+  the #152 state needs a new `Init` was never established, and the bound below gives one), and whatever its clock
+  settings: the readings are the fields that are neither limits nor the clock settings `fFCLKP0Freq`
   and `fCCLK_Fmax`, which the collector does not store. The helper skips it, as it skips a sample on a held PCI
   mutex: no sample, an `Unavailable{Transient}` status per record, and neither a failed read nor one that ends a run
   of failed reads; the next record with readings follows `Running` (review L1: counted, every 5 such records ended the

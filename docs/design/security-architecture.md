@@ -267,11 +267,13 @@ Runtime order:
    `RegSetValueExW`; a SYSTEM process can register and start a driver through the SCM without SeLoadDriverPrivilege,
    and job objects do not contain SCM side effects.
 9. **Sampling**: `GetCPUParameters` only, at most once per second (the SMU is shared with board vendor utilities, AMD
-   Software and HWiNFO); fields that return -1 are unavailable; a record whose PPT limit, or two of its limits, are below 1
-   W, A or °C is a failed read, a single other such limit is dropped (#152); a limit above 3 000 W, 3 000 A or 200 °C
+   Software and HWiNFO); fields that return -1 are unavailable; a record with a reading that is not 0 whose PPT limit,
+   or two of its limits, are below 1 W, A or °C is a failed read, a single other such limit is dropped (#152); a limit
+   above 3 000 W, 3 000 A or 200 °C
    (the store's bounds for those units) is dropped, never a reason to refuse the record, since a limit set to
    "unlimited" reads high too (item 292 review L3); a record whose every reading present (the
-   fields that are neither limits nor the two clock settings) is 0 is skipped: no sample, an `Unavailable{Transient}`
+   fields that are neither limits nor the two clock settings) is 0, whatever its limits (the #152 record of 2026-11-06
+   included, follow-up review I-2), is skipped: no sample, an `Unavailable{Transient}`
    status per record ("every reading 0"), and neither a failed read nor one that ends a run of them, so the helper
    keeps its initialisation while the SDK fills its record again (item 292, review L1: a run lasted 1 239 s on
    2026-11-10; TM-57), for at most 30 minutes in a row: a run that lasts that long ends the helper with the status
