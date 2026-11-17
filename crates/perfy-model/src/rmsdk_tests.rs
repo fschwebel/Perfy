@@ -117,12 +117,18 @@ fn a_record_whose_every_reading_is_0_is_refused_whatever_its_limits_and_settings
 }
 
 /// #152: beside a reading that is not 0, or with no reading present, a PPT limit below 1 W or two limits below 1
-/// refuse the record; the first such limit is named. Below 1 as stored: 0.94 W is stored as 0.9 W, while from 0.95 W on
-/// a limit is stored as 1.0 W (the 0.1 resolution of the limits, integration security review I1).
+/// refuse the record; the first such limit is named. Below 1 as stored: 0.94 W and 0.95 W are stored as 0.9 W (0.95 /
+/// 0.1 is 9.4999... in binary floating point), while a limit above 0.95 W is stored as 1.0 W (the 0.1 resolution of the
+/// limits, integration security review I1).
 #[test]
 fn a_low_ppt_limit_or_two_low_limits_refuse_the_record() {
     for (changes, named) in [
         (vec![(Field::PptLimit, 0.94)], (Field::PptLimit, 0.94)),
+        (vec![(Field::PptLimit, 0.95)], (Field::PptLimit, 0.95)),
+        (
+            vec![(Field::PptLimit, f64::from(0.95_f32))],
+            (Field::PptLimit, f64::from(0.95_f32)),
+        ),
         (vec![(Field::PptLimit, 0.0)], (Field::PptLimit, 0.0)),
         (vec![(Field::PptLimit, -3.0e38)], (Field::PptLimit, -3.0e38)),
         (
@@ -138,6 +144,14 @@ fn a_low_ppt_limit_or_two_low_limits_refuse_the_record() {
             judge(&desktop_with(&changes)),
             Verdict::Refuse(Refusal::LowLimit(named.0, named.1)),
             "{changes:?}"
+        );
+    }
+    // Above 0.95 W, the next f64 and the SDK's next f32 (0.95000005 W): stored as 1.0 W, kept.
+    for above in [0.95_f64.next_up(), f64::from(0.95_f32.next_up())] {
+        assert_eq!(
+            judge(&desktop_with(&[(Field::PptLimit, above)])),
+            Verdict::Keep(Dropped::NONE),
+            "{above}"
         );
     }
     // The limits of the record of #152 beside a reading that is not 0, and without any reading.

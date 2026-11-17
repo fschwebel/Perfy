@@ -1578,8 +1578,15 @@ mod tests {
         };
         for (pairs, refused) in [
             (vec![(RmField::PptLimit, 9.0)], false),
-            // 0.94 W is stored as 0.9 W; from 0.95 W on, as 1.0 W (integration security review I1).
+            // 0.94 W is stored as 0.9 W, and so is 0.95 W (0.95 / 0.1 is 9.4999... in binary floating point, and the
+            // SDK's f32 0.95 is 0.94999999); a limit above 0.95 W, from the next f32 (0.95000005 W) on, is stored as
+            // 1.0 W (integration security review I1).
             (vec![(RmField::PptLimit, 0.94)], true),
+            (vec![(RmField::PptLimit, 0.95)], true),
+            (
+                vec![(RmField::PptLimit, f64::from(0.95_f32.next_up()))],
+                false,
+            ),
             (vec![(RmField::PptLimit, -3.0e38)], true),
             (
                 vec![(RmField::TdcLimit, 0.0), (RmField::HtcLimit, 0.0)],
