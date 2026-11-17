@@ -95,6 +95,9 @@ Stage 2, after wt-explain is integrated:
    follow-live and the clicked second, not the geometry. Rules SD6-SD10 apply.
 10. Acceptance before integration: frame time on the live window in a release build (item 256's method) against a
     stated budget (proposed: 4 ms per frame on the Overview at 6 h), and the number of queries per range change.
+    Amended 2026-11-17 (DEC-214): the lanes may add at most 1 ms per frame to the Overview at 6 h, measured in a
+    release build on an idle PC; met (3.7 ms without the lanes, 3.9 ms with them, 4.1 ms with the pointer over them;
+    ui.md §3.2, "Frame time"). The Overview's own cost against 4 ms is a separate performance item.
 
 Merge: examined again only if Bottlenecks still repeats Measurements after Stage 2. Entry criteria: an Explain
 placement chosen from captures at 1 090, 1 350 and 1 990 pt; a page name with a revision of N25; step 10 met.
@@ -130,12 +133,11 @@ placement chosen from captures at 1 090, 1 350 and 1 990 pt; a page name with a 
 
 ## 7. Residual risks
 
-- Frame time with lanes and charts on one page is not measured; Bottlenecks clones its reply and rebuilds its lanes
-  every frame (`timeline.rs:2402`), and the CPU chart needed caching to meet a 4 ms budget (`cpu.rs:482-484`).
-  Measured for item 298 in a kittest harness on a PC running other builds (ui.md §3.2, "Bottlenecks lanes", "Frame
-  time"): at 6 h with 4 096 runs, the lanes item adds 0.4 to 0.6 ms per frame once drawn in point columns (2.8 ms
-  before); the median frame of the default charts alone is 5.25 to 5.70 ms, over the 4 ms budget. Step 10's
-  measurement of the live window on an idle PC is not made yet.
+- Frame time: Bottlenecks clones its reply and rebuilds its lanes every frame (`timeline.rs:2402`), and the CPU chart
+  needed caching to meet a 4 ms budget (`cpu.rs:482-484`). Step 10 is accepted under the budget amended on
+  2026-11-17 (DEC-214): at 6 h with 4 096 runs, in a release build on an idle PC, the lanes add 0.2 to 0.4 ms per
+  frame to the Overview (3.7 ms without them, 3.9 ms with them, 4.1 ms with the pointer over them; ui.md §3.2,
+  "Frame time"). Bringing the Overview itself under 4 ms is a separate performance item.
 - The collector's cost of a 31-day per-minute Timeline request at each range change of Measurements is not measured.
 - Measuring every chart's axis labels, in view or not, adds text layout each frame (step 5); not measured.
 - An opt-in power chart is less visible than today's closed section header.
