@@ -12406,3 +12406,26 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     migration (rewrites in place, the decoded values unchanged), the relabel (the label group is left out of the
     cache), the day compaction and the retention (other counts and ids), the rollups written again (the cache holds
     days without stored rollups).
+
+### BC-2987 An error classification that matches only some wrappings of an error
+
+- **Class**: a function tells one kind of failure (SQLITE_FULL: wait and try again) by matching some of the types
+  that wrap a SQLite error, so the same failure through another wrapping (a rollup's write, a read, the catalogue)
+  is taken for another failure.
+- **Seen in**: item 301 review F4 (2026-11-17): `RepairError::is_disk_full` matched `RepairError::Sqlite` and
+  `JobError::Sqlite` only; SQLITE_FULL at the INSERT of the rollups written again (`rollup::store`, as
+  `JobError::Rollup(StoreError::Sqlite)`) stopped the repair until the next start and set the writer's last error.
+- **Search**: `rg -n "fn is_disk_full|ErrorCode::DiskFull|fn classify|fn is_interrupt" crates`; for each, list
+  every variant of the error, at any depth, that holds a `rusqlite::Error`.
+- **Prevention**: each error type of `perfy-store` that wraps a SQLite error gives it through `sqlite()`, an
+  exhaustive match without a wildcard (`DbError`, `CatalogueError`, `ReadError`, `rollup::StoreError`,
+  `JobError`), so a new wrapping variant must be classified; `db::is_full` tells SQLITE_FULL.
+- **Regression test**: `perfy-store` `rmsdk_repair::tests::a_full_disk_is_told_through_every_wrapping`,
+  `relabel::tests::a_full_disk_is_told_through_every_wrapping` (default tier).
+- **Instances**:
+  - 2026-11-17 (item 301): `RepairError::is_disk_full` (fixed).
+  - 2026-11-17: `RelabelError::is_disk_full` (fixed): the same two wrappings only; SQLITE_FULL at the relabel's
+    label or numeric rollups was a refusal, three of which record the block as kept with its older labels, instead
+    of a pause until space returns. Checked, not affected: `WriterError::classify` (its stage, seal and inventory
+    paths return `rusqlite::Error` only, as `DbError::Sqlite`); `interrupt::is_interrupt` (called on the
+    `rusqlite::Error` itself).

@@ -240,6 +240,25 @@ impl fmt::Display for DbError {
     }
 }
 
+impl DbError {
+    /// The SQLite error it wraps (`None`: another error). Every variant is named, so that a new one that wraps a
+    /// SQLite error is classified too (BC-2987).
+    pub fn sqlite(&self) -> Option<&rusqlite::Error> {
+        match self {
+            DbError::Sqlite(e) => Some(e),
+            DbError::ForeignDatabase(_)
+            | DbError::UnsupportedVersion(_)
+            | DbError::SchemaMismatch(_)
+            | DbError::SettingNotApplied(_) => None,
+        }
+    }
+}
+
+/// Whether `e` is SQLITE_FULL: the disk or the database is full.
+pub fn is_full(e: &rusqlite::Error) -> bool {
+    e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)
+}
+
 impl std::error::Error for DbError {}
 
 impl From<rusqlite::Error> for DbError {

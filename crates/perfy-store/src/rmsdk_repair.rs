@@ -125,16 +125,15 @@ impl From<JobError> for RepairError {
 }
 
 impl RepairError {
-    /// Whether the error is SQLITE_FULL: the repair stays where it is and tries again at a later pass.
+    /// Whether the error is SQLITE_FULL, however it is wrapped (the rollups written again fail as
+    /// `JobError::Rollup`; BC-2987): the repair stays where it is and tries again at a later pass.
     pub fn is_disk_full(&self) -> bool {
         let sqlite = match self {
             RepairError::Sqlite(e) => Some(e),
-            RepairError::Job(JobError::Sqlite(e)) => Some(e),
-            _ => None,
+            RepairError::Catalogue(e) => e.sqlite(),
+            RepairError::Job(e) => e.sqlite(),
         };
-        sqlite.is_some_and(|e| {
-            matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DiskFull)
-        })
+        sqlite.is_some_and(crate::db::is_full)
     }
 }
 

@@ -635,6 +635,16 @@ impl fmt::Display for StoreError {
     }
 }
 
+impl StoreError {
+    /// The SQLite error it wraps (`None`: another error; BC-2987).
+    pub fn sqlite(&self) -> Option<&rusqlite::Error> {
+        match self {
+            StoreError::Sqlite(e) => Some(e),
+            StoreError::Rollup(_) => None,
+        }
+    }
+}
+
 impl std::error::Error for StoreError {}
 
 impl From<rusqlite::Error> for StoreError {

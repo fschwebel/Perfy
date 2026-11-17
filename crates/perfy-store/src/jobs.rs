@@ -160,6 +160,19 @@ impl fmt::Display for JobError {
     }
 }
 
+impl JobError {
+    /// The SQLite error it wraps, at any depth: a job's own statements, its reads, the rollups it stores, the
+    /// catalogue (`None`: another error; BC-2987).
+    pub fn sqlite(&self) -> Option<&rusqlite::Error> {
+        match self {
+            JobError::Sqlite(e) => Some(e),
+            JobError::Read(e) => e.sqlite(),
+            JobError::Rollup(e) => e.sqlite(),
+            JobError::Catalogue(e) => e.sqlite(),
+        }
+    }
+}
+
 impl std::error::Error for JobError {}
 
 impl From<rusqlite::Error> for JobError {

@@ -1051,3 +1051,46 @@ fn a_day_with_a_quarantined_row_keeps_its_rollups() {
     );
     assert_eq!(blobs(&w), before, "the stored label rollups kept");
 }
+
+/// A SQLite failure of `code`.
+fn sqlite(code: std::ffi::c_int) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None)
+}
+
+/// Every way the relabel's errors wrap a SQLite error of `code`.
+fn wrappings(code: std::ffi::c_int) -> Vec<RelabelError> {
+    use crate::db::DbError;
+    vec![
+        RelabelError::Sqlite(sqlite(code)),
+        RelabelError::Catalogue(CatalogueError::Db(DbError::Sqlite(sqlite(code)))),
+        RelabelError::Read(ReadError::Sqlite(sqlite(code))),
+        RelabelError::Job(JobError::Sqlite(sqlite(code))),
+        RelabelError::Job(JobError::Read(ReadError::Sqlite(sqlite(code)))),
+        RelabelError::Job(JobError::Rollup(crate::rollup::StoreError::Sqlite(sqlite(
+            code,
+        )))),
+        RelabelError::Job(JobError::Catalogue(CatalogueError::Db(DbError::Sqlite(
+            sqlite(code),
+        )))),
+    ]
+}
+
+/// BC-2987 (item 301 review F4): SQLITE_FULL is a full disk however the relabel's error wraps it, the INSERT of the
+/// day's rollups written again (`JobError::Rollup`) included, so the block waits for space instead of counting a
+/// refusal (three of which keep its older labels); another error is not.
+#[test]
+fn a_full_disk_is_told_through_every_wrapping() {
+    for e in wrappings(rusqlite::ffi::SQLITE_FULL) {
+        assert!(e.is_disk_full(), "{e:?}");
+    }
+    for e in wrappings(rusqlite::ffi::SQLITE_IOERR) {
+        assert!(!e.is_disk_full(), "{e:?}");
+    }
+    for e in [
+        RelabelError::Corrupt("ticks".to_owned()),
+        RelabelError::Invalid("a chunk of another length"),
+        RelabelError::Read(ReadError::UnknownSeries(SeriesId(7))),
+    ] {
+        assert!(!e.is_disk_full(), "{e:?}");
+    }
+}

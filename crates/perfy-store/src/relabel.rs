@@ -103,16 +103,17 @@ impl From<JobError> for RelabelError {
 }
 
 impl RelabelError {
-    /// Whether the error is SQLITE_FULL (the writer keeps the block pending and reports a full disk).
+    /// Whether the error is SQLITE_FULL, however it is wrapped (the rollups written again fail as `JobError`;
+    /// BC-2987): the writer keeps the block pending and reports a full disk.
     pub fn is_disk_full(&self) -> bool {
         let sqlite = match self {
             RelabelError::Sqlite(e) => Some(e),
-            RelabelError::Job(JobError::Sqlite(e)) => Some(e),
-            _ => None,
+            RelabelError::Catalogue(e) => e.sqlite(),
+            RelabelError::Read(e) => e.sqlite(),
+            RelabelError::Job(e) => e.sqlite(),
+            RelabelError::Corrupt(_) | RelabelError::Invalid(_) => None,
         };
-        sqlite.is_some_and(|e| {
-            matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DiskFull)
-        })
+        sqlite.is_some_and(crate::db::is_full)
     }
 }
 

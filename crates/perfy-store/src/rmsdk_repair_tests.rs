@@ -873,6 +873,59 @@ fn absurd_and_absent_values_are_judged_without_a_panic() {
     assert_eq!(done.unfilled + done.low_limit + done.high_limit, 0);
 }
 
+/// SQLITE_FULL, as SQLite reports a full disk or database.
+fn full() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), None)
+}
+
+/// Another SQLite failure (SQLITE_IOERR).
+fn io_error() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR), None)
+}
+
+/// Every way the repair's errors wrap a SQLite error.
+fn wrappings(e: fn() -> rusqlite::Error) -> Vec<RepairError> {
+    use crate::catalogue::CatalogueError;
+    use crate::db::DbError;
+    vec![
+        RepairError::Sqlite(e()),
+        RepairError::Catalogue(CatalogueError::Db(DbError::Sqlite(e()))),
+        RepairError::Job(JobError::Sqlite(e())),
+        RepairError::Job(JobError::Read(crate::reader::ReadError::Sqlite(e()))),
+        RepairError::Job(JobError::Rollup(crate::rollup::StoreError::Sqlite(e()))),
+        RepairError::Job(JobError::Catalogue(CatalogueError::Db(
+            DbError::Sqlite(e()),
+        ))),
+    ]
+}
+
+/// Item 301 review F4 (BC-2987): SQLITE_FULL is a full disk however the repair's error wraps it, the INSERT of the
+/// rollups written again (`JobError::Rollup`) included, so the repair waits for a later pass instead of stopping;
+/// another error, of SQLite or not, stops it.
+#[test]
+fn a_full_disk_is_told_through_every_wrapping() {
+    for e in wrappings(full) {
+        assert!(e.is_disk_full(), "{e:?}");
+    }
+    for e in wrappings(io_error) {
+        assert!(!e.is_disk_full(), "{e:?}");
+    }
+    for e in [
+        RepairError::Job(JobError::Rollup(crate::rollup::StoreError::Rollup(
+            crate::rollup::RollupError::UnknownCodec(9),
+        ))),
+        RepairError::Job(JobError::Read(crate::reader::ReadError::BadScale(
+            SeriesId(3),
+        ))),
+        RepairError::Catalogue(catalogue::CatalogueError::Conflict {
+            what: "unit",
+            key: "cpu.tctl".to_owned(),
+        }),
+    ] {
+        assert!(!e.is_disk_full(), "{e:?}");
+    }
+}
+
 const CHILD_DB: &str = "PERFY_STORE_REPAIR_DB";
 const CHILD_TEST: &str = "rmsdk_repair::tests::repair_child";
 

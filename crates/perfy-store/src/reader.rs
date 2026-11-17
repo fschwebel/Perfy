@@ -69,6 +69,16 @@ impl fmt::Display for ReadError {
     }
 }
 
+impl ReadError {
+    /// The SQLite error it wraps (`None`: another error; BC-2987).
+    pub fn sqlite(&self) -> Option<&rusqlite::Error> {
+        match self {
+            ReadError::Sqlite(e) => Some(e),
+            ReadError::UnknownSeries(_) | ReadError::BadScale(_) => None,
+        }
+    }
+}
+
 impl std::error::Error for ReadError {}
 
 impl From<rusqlite::Error> for ReadError {

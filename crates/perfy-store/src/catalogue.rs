@@ -36,6 +36,16 @@ impl fmt::Display for CatalogueError {
     }
 }
 
+impl CatalogueError {
+    /// The SQLite error it wraps, at any depth (`None`: another error; BC-2987).
+    pub fn sqlite(&self) -> Option<&rusqlite::Error> {
+        match self {
+            CatalogueError::Db(e) => e.sqlite(),
+            CatalogueError::Conflict { .. } => None,
+        }
+    }
+}
+
 impl std::error::Error for CatalogueError {}
 
 impl From<rusqlite::Error> for CatalogueError {
