@@ -38,6 +38,7 @@ pub use defaults::DEFAULT_CHARTS;
 pub use legend::{
     LegendAction, LegendRow, RowValues, at_cursor, gap_label, in_sentence, row_values, summary,
 };
+pub use limiters::HEAD_LAST as SHARES_HEAD_LAST;
 pub use navigator::{
     HEIGHT as OVERVIEW_HEIGHT, INSET as OVERVIEW_INSET, NAME as OVERVIEW_NAME, NAV_PX,
 };
@@ -52,7 +53,7 @@ pub use range::{
     BACK_DEPTH, CUSTOM_HINT, CUSTOM_PATTERN, PageRange, RangePreset, ViewChange, WHEEL_SETTLE,
     custom_range, custom_text, live_interval_us, parse_custom,
 };
-pub use readout::{NO_CURSOR, NO_GAPS, WHAT_LIMITED};
+pub use readout::{NO_CURSOR, NO_GAPS, OUTSIDE_BOTTLENECKS, WHAT_LIMITED};
 pub use views::{VIEWS, names as view_names};
 
 use crate::ui::app::App;

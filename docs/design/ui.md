@@ -615,7 +615,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   the runs the service left out of its answer) and what the scores of the view's chart are. Tests:
   `ui_history_views` `the_first_view_states_the_limiter_shares_in_one_line`,
   `the_limiter_shares_say_when_they_are_not_available`; `ui_history_chart`
-  `add_series_ends_the_view_row_in_both_themes`; `limiters::tests`.
+  `add_series_ends_the_view_row_in_both_themes`; `ui_timeline`
+  `what_limited_this_and_the_shares_keep_to_the_last_31_days_of_a_longer_range_in_both_themes` (a custom range of 40
+  days); `limiters::tests`.
 - Estimated wall power (whole PC) (DEC-144, DEC-214 SD2, `pages/history/power.rs`, [sensors.md](sensors.md) §17): a
   chart kind of the chart list (`compose::ChartKind::Power`), not a catalogue series. It is added from the series
   picker's "Power and battery" section, whose first entry it is ("Estimated wall power (W)" under "Whole PC", node
@@ -781,8 +783,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `ui_timeline`
   `show_in_measurements_keeps_the_shared_range_with_the_cursor_on_the_second_in_both_themes`,
   `what_limited_this_keeps_the_shared_range_with_explain_open_in_both_themes`,
-  `the_readout_keeps_the_second_the_pointer_left_and_its_button_opens_bottlenecks`, `ui_history_chart`
-  `a_cursor_set_on_a_chart_stays_drawn_and_filled_when_the_pointer_leaves_in_both_themes`.
+  `the_readout_keeps_the_second_the_pointer_left_and_its_button_opens_bottlenecks`,
+  `what_limited_this_and_the_shares_keep_to_the_last_31_days_of_a_longer_range_in_both_themes` (SD9: the button
+  disabled with its reason before the last 31 days of a 40-day range, opening Bottlenecks within them),
+  `ui_history_chart` `a_cursor_set_on_a_chart_stays_drawn_and_filled_when_the_pointer_leaves_in_both_themes`.
 - Chart header (UIR-30, `pages/history/compose.rs`): the title ("CPU load", "CPU temperatures", "GPU temperatures",
   "Frame rate", "Memory", "Disk throughput", "Network"; a user chart takes its first quantity's name), the size S, M
   or L (120, 170 or 260 points), "Remove chart n", and a menu with rename, duplicate, show all sources (or one per

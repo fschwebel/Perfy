@@ -1492,20 +1492,22 @@ fn within_31_days((from, to): (Timestamp, Timestamp)) -> bool {
     rounded <= 31 * 86_400 * 1_000_000
 }
 
+/// Replaces the text of the field `name` with `text`, as a user does: a click, Ctrl+A and the text typed.
+fn retype(h: &mut Harness<'static, App>, name: &str, text: &str) {
+    let role = egui::accesskit::Role::TextInput;
+    h.get_by_role_and_label(role, name).click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.get_by_role_and_label(role, name).type_text(text);
+    h.run();
+}
+
 /// LUI-40, SD9 (item 297): "Custom" opens the fields of Measurements; a range is asked as typed, and one longer than
 /// the 31 days the service answers becomes the shared range, of which Bottlenecks asks and shows the last 31 days
 /// with a note (before, Bottlenecks refused it), in both themes.
 #[test]
 fn a_custom_range_is_asked_whole_or_as_its_last_31_days_in_both_themes() {
-    let retype = |h: &mut Harness<'static, App>, name: &str, text: &str| {
-        let role = egui::accesskit::Role::TextInput;
-        h.get_by_role_and_label(role, name).click();
-        h.run();
-        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
-        h.run();
-        h.get_by_role_and_label(role, name).type_text(text);
-        h.run();
-    };
     for look in [DARK, LIGHT] {
         let (source, asked) = Labelled::new(seconds());
         let mut h = timeline_harness(source, look);
@@ -3673,6 +3675,95 @@ fn the_readout_keeps_the_second_the_pointer_left_and_its_button_opens_bottleneck
         value_of(&h, "Explain heading"),
         profile(DARK).time(asked_at)
     );
+}
+
+/// SD9 (item 297, E4 of its review): on a range longer than the 31 days Bottlenecks shows (a custom range of 40 days),
+/// "What limited this?" is disabled for a second before its last 31 days and says why on hover, and opens Bottlenecks
+/// with a second within them explained; the limiter shares of "What limited my machine?" say that they count the last
+/// 31 days, in both themes.
+#[test]
+fn what_limited_this_and_the_shares_keep_to_the_last_31_days_of_a_longer_range_in_both_themes() {
+    use egui::accesskit::Role;
+    use perfy::ui::pages::history::{OUTSIDE_BOTTLENECKS, SHARES_HEAD_LAST, WHAT_LIMITED};
+    const DAY_US: i64 = 86_400_000_000;
+    for look in [DARK, LIGHT] {
+        let (mut source, asked) = Labelled::new(seconds());
+        // A stored record puts the label series in the catalogue: the view of the shares has its charts.
+        source.records.insert(t(100).micros(), cpu_second());
+        let mut h = source_harness(source, look);
+        open(&mut h, "Measurements");
+        measurements_answered(&mut h);
+        h.get_by_label("Custom").click();
+        h.run();
+        let end = last_tick(&trace());
+        let text = |t: Timestamp| perfy::ui::pages::history::custom_text(&zone(), t);
+        retype(
+            &mut h,
+            "From",
+            &text(Timestamp::from_micros(end.micros() - 40 * DAY_US)),
+        );
+        retype(&mut h, "To", &text(end));
+        h.get_by_label("Show").click();
+        h.run();
+        measurements_answered(&mut h);
+        let range = value_of(&h, "Measurements range");
+        assert!(range.contains("(40\u{a0}d\u{a0}00\u{a0}h)"), "{range}");
+        // The pointer on the first plot at `share` of its width, then away from the charts: the readout keeps the
+        // second (LD-11).
+        let plot = history_plot_frames(&h)[0];
+        let point = |h: &mut Harness<'static, App>, share: f32| {
+            h.event(egui::Event::PointerMoved(egui::pos2(
+                plot.left() + plot.width() * share,
+                plot.center().y,
+            )));
+            h.run_steps(3);
+            let named = value_of(h, "Measurements cursor");
+            h.event(egui::Event::PointerMoved(egui::pos2(2.0, 2.0)));
+            h.run_steps(3);
+            assert_eq!(value_of(h, "Measurements cursor"), named, "kept");
+            named
+        };
+        let disabled = |h: &Harness<'static, App>| {
+            h.get_by_role_and_label(Role::Button, WHAT_LIMITED)
+                .accesskit_node()
+                .is_disabled()
+        };
+        // Two days into the 40: before the last 31 days, which Bottlenecks shows.
+        point(&mut h, 0.05);
+        assert!(disabled(&h), "{look:?}");
+        h.get_by_role_and_label(Role::Button, WHAT_LIMITED).hover();
+        h.run_steps(60);
+        assert!(
+            h.query_all_by_label_contains(OUTSIDE_BOTTLENECKS)
+                .next()
+                .is_some(),
+            "{look:?}: the reason on hover"
+        );
+        // Two days before the end: within them.
+        let named = point(&mut h, 0.95);
+        assert!(!disabled(&h), "{look:?}");
+        h.get_by_role_and_label(Role::Button, WHAT_LIMITED).click();
+        h.run();
+        assert_eq!(h.state().page, perfy::ui::app::Page::Timeline);
+        let at = asked
+            .lock()
+            .expect("lock")
+            .explains
+            .last()
+            .copied()
+            .expect("an Explain request");
+        assert_eq!(named, format!("Cursor: {}", profile(look).date_time(at)));
+        assert!(end.micros_since(at) < 31 * DAY_US, "{at:?}");
+        assert_eq!(value_of(&h, "Explain heading"), profile(look).time(at));
+        // The limiter shares count the last 31 days of the range shown.
+        open(&mut h, "Measurements");
+        h.get_by_role_and_label(Role::RadioButton, "What limited my machine?")
+            .click();
+        h.run();
+        h.run();
+        let shares = value_of(&h, "Measurements limiter shares");
+        assert!(shares.starts_with(SHARES_HEAD_LAST), "{look:?}: {shares}");
+    }
 }
 
 /// A Bottlenecks harness over the `seconds` reply whose preferences are stored at `path`.
