@@ -50,9 +50,71 @@ where
     }
 }
 
+/// The values a judgement of values by their ranges meets at its edges or never expects: 0 and -0, a NaN, the
+/// infinities, the largest and the smallest finite numbers, the smallest positive one, and -1 (a vendor's "not
+/// available").
+const ABSURD: [f64; 9] = [
+    0.0,
+    -0.0,
+    f64::NAN,
+    f64::INFINITY,
+    f64::NEG_INFINITY,
+    f64::MAX,
+    f64::MIN,
+    f64::MIN_POSITIVE,
+    -1.0,
+];
+
+/// A record of `N` optional values for a property test of a judgement of records by the ranges of their values
+/// (`ranges`, one per value, inclusive): `perfy-model` `rmsdk::tests` and `perfy-broker` `broker::rmsdk_version_tests`
+/// judge the same records. Each value is drawn alone: absent (one chance in four), 0 (one in four, so that records
+/// whose values are all 0 or absent come up), an absurd value (one in eight), an edge of its range (one in eight: a
+/// bound, or a step of 1 %, at least 0.001, beyond one), or a value inside its range, kept within -1e4 and 1e4 (one
+/// in four).
+pub fn values_in_ranges<const N: usize>(
+    rng: &mut Rng,
+    ranges: &[(f64, f64); N],
+) -> [Option<f64>; N] {
+    ranges.map(|(min, max)| match rng.below(8) {
+        0 | 1 => None,
+        2 | 3 => Some(0.0),
+        4 => Some(ABSURD[rng.below(ABSURD.len() as u64) as usize]),
+        5 => {
+            let step = |bound: f64| (bound.abs() * 0.01).max(0.001);
+            let edges = [min, max, min - step(min), max + step(max)];
+            Some(edges[rng.below(edges.len() as u64) as usize])
+        }
+        _ => {
+            let (lo, hi) = (min.max(-1e4), max.min(1e4));
+            Some(lo + rng.unit_f64() * (hi - lo))
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every kind of value comes up, and a value drawn inside its range stays in it.
+    #[test]
+    fn values_in_ranges_draw_every_kind_of_value() {
+        let ranges = [(1.0, 10_000.0), (-40.0, 200.0), (0.5, 2.0)];
+        let mut seen = [false; 5];
+        check("values-in-ranges", 2_000, |rng, _| {
+            for (value, (min, max)) in values_in_ranges(rng, &ranges).iter().zip(ranges) {
+                let kind = match value {
+                    None => 0,
+                    Some(v) if *v == 0.0 && v.is_sign_positive() => 1,
+                    Some(v) if v.is_nan() || ABSURD.contains(v) => 2,
+                    Some(v) if *v < min || *v > max || *v == min || *v == max => 3,
+                    Some(_) => 4,
+                };
+                seen[kind] = true;
+            }
+            Ok(())
+        });
+        assert_eq!(seen, [true; 5]);
+    }
 
     #[test]
     fn runs_every_case_with_independent_seeds() {

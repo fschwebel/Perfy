@@ -22,9 +22,11 @@
 //!    SDK's SMN accesses with the PawnIO helper's and other tools'; a wait longer than [`LOCK_WAIT`] skips the
 //!    sample and retries after [`CONTENDED_RETRY`]; while samples are skipped the helper sends an `Unavailable`
 //!    status with reason `Contended` and the skipped count at the first skip and then once per [`MIN_PERIOD`],
-//!    and `Running` at the next sample, CR-R11-F01/F02), and sends each sample as a fixed-layout record (a record
-//!    of zeros is skipped too, with a `Transient` status per record, item 292: [`judge`]; a run of them that lasts
-//!    [`UNFILLED_LIMIT`] ends the helper, follow-up review L-3); the
+//!    and `Running` at the next sample, CR-R11-F01/F02), and sends each sample as a fixed-layout record, judged by the
+//!    record judgement that the store's repair applies too ([`judge`], `perfy_model::rmsdk::judge`, item 301): a
+//!    record with a limit below 1 beside readings is a failed read (#152); a record of zeros, or one with a limit
+//!    above its ceiling or a value outside its range, is skipped too, with a `Transient` status per record (item 292,
+//!    item 301; a run of them that lasts [`UNFILLED_LIMIT`] ends the helper, follow-up review L-3); the
 //!    samples and statuses are the broker's heartbeat; audits the modules
 //!    every [`AUDIT_EVERY`] while it samples (SG3A-F06: the SDK can load modules after the audit of step 6), and a
 //!    foreign module ends the helper with the reason;
@@ -40,6 +42,7 @@
 //! traits, so that the default test tier drives it with Rust doubles and the `rmsdk` tests drive it with the
 //! real shim on the first-party fake SDK (`shim/rm_fake.cpp`); no test loads an AMD file.
 
+use perfy_model::rmsdk::{self, Refusal, Verdict};
 use perfy_model::status::ReasonCode;
 use perfy_wire::broker::{
     Body, COMMAND_LEN, Command, Record, RmField, RmSample, Source, State, Status,
@@ -66,11 +69,12 @@ pub const MIN_PERIOD: Duration = Duration::from_secs(1);
 pub const COMMAND_POLL: Duration = Duration::from_millis(100);
 /// Consecutive failed reads after which the helper gives up (the broker restarts it with backoff).
 pub const MAX_READ_FAILURES: u32 = 5;
-/// The longest run of records of zeros the helper skips (item 292 follow-up review L-3): from the first record of the
-/// run to the current one, without a sample between them. Longer than the longest run seen, 1 239 s on 2026-11-10,
-/// which ended without a restart. At this bound the helper sends a status that says so ([`unfilled_end`]) and ends
-/// with `FAILED`, and the supervisor's restart initialises the SDK again: a state that only a new `Init` clears, or
-/// one that lasts, costs at most one `Init` per bound (TM-57).
+/// The longest run of records the helper skips (item 292 follow-up review L-3): records of zeros, and records with a
+/// limit above its ceiling or a value outside its range (item 301), one run whatever their kinds, from the first
+/// record of the run to the current one, without a sample between them. Longer than the longest run seen, 1 239 s of
+/// records of zeros on 2026-11-10, which ended without a restart. At this bound the helper sends a status that says
+/// so ([`unfilled_end`], [`out_of_range_end`]) and ends with `FAILED`, and the supervisor's restart initialises the
+/// SDK again: a state that only a new `Init` clears, or one that lasts, costs at most one `Init` per bound (TM-57).
 pub const UNFILLED_LIMIT: Duration = Duration::from_secs(1800);
 /// Module audit while sampling (SG3A-F06, threat model §9.4 step 7).
 pub const AUDIT_EVERY: Duration = Duration::from_secs(600);
@@ -306,8 +310,9 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
     let mut skipped = 0u64;
     let mut contended = false;
     let mut next_contended_status = out.clock.now();
-    // Item 292 (review L1): when the current run of records of zeros began, at the first one skipped since the last
-    // sample or initialisation (failed reads and samples skipped on a held PCI mutex do not end the run); bounded by
+    // Item 292 (review L1) and item 301: when the current run of skipped records (records of zeros, records with a
+    // value outside its range, one run whatever their kinds) began, at the first one skipped since the last sample or
+    // initialisation (failed reads and samples skipped on a held PCI mutex do not end the run); bounded by
     // UNFILLED_LIMIT (follow-up review L-3).
     let mut unfilled_since: Option<Instant> = None;
     loop {
@@ -353,36 +358,38 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
         let read = match lock.with_pci(|| sdk.read()) {
             Ok(Ok(record)) => match judge(record) {
                 Ok(sample) => Ok(sample),
-                // #152 (BC-2909): a record the SDK returns as a success with limits no CPU has beside readings is a
-                // failed read, never a sample (beside readings of 0 it is skipped below, follow-up review I-2).
-                Err(Refusal::Implausible(detail)) => Err(ReadError {
+                // #152 (BC-2909): a record the SDK returns as a success with limits no CPU has beside readings, or
+                // with no reading present, is a failed read, never a sample (beside readings of 0 it is skipped
+                // below, follow-up review I-2).
+                Err(refusal @ Refusal::LowLimit(..)) => Err(ReadError {
                     fatal: false,
                     code: 0,
-                    detail,
+                    detail: refusal_detail(&refusal),
                 }),
                 // Item 292 (review L1): a record of zeros is skipped as a sample on a held PCI mutex is: no sample,
                 // and neither a failed read nor a read that ends a run of them. The SDK fills its record again on
                 // its own (runs of up to 21 minutes, 2026-11-08 to 2026-11-10); ending the helper would run the
-                // SDK's `Init` again, outside the PCI mutex (TM-57), at every restart. One status per skipped
-                // record, at most one a second (the reads' period), keeps the broker's heartbeat. Follow-up review
-                // L-3: a run that lasts UNFILLED_LIMIT ends the helper, so that the supervisor's restart initialises
-                // the SDK again.
-                Err(refusal @ Refusal::Unfilled) => {
+                // SDK's `Init` again, outside the PCI mutex (TM-57), at every restart. Item 301: so is a record with
+                // a limit above its ceiling or a value outside its range, so that a false refusal on hardware nobody
+                // here owns costs readings, never a restart or an `Init`. One status per skipped record, naming its
+                // kind and at most one a second (the reads' period), keeps the broker's heartbeat. Follow-up review
+                // L-3: a run of skipped records, whatever their kinds, that lasts UNFILLED_LIMIT ends the helper, so
+                // that the supervisor's restart initialises the SDK again.
+                Err(refusal) => {
                     let since = *unfilled_since.get_or_insert(now);
                     if now.saturating_duration_since(since) >= UNFILLED_LIMIT {
-                        out.status(
-                            State::Unavailable,
-                            Some(ReasonCode::Transient),
-                            0,
-                            &unfilled_end(),
-                        )?;
+                        let end = match refusal {
+                            Refusal::Unfilled => unfilled_end(),
+                            _ => out_of_range_end(),
+                        };
+                        out.status(State::Unavailable, Some(ReasonCode::Transient), 0, &end)?;
                         return Ok(exit::FAILED);
                     }
                     out.status(
                         State::Unavailable,
                         Some(ReasonCode::Transient),
                         0,
-                        refusal.detail(),
+                        &refusal_detail(&refusal),
                     )?;
                     continue;
                 }
@@ -442,54 +449,18 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
     }
 }
 
-/// The least value of a limit the SDK reports (W, A, °C): no CPU has a PPT, TDC, EDC or HTC limit below it (a
-/// handheld's PPT limit is several watts).
-pub const MIN_LIMIT: f32 = 1.0;
+/// What a status detail of a judged record puts before the refusal's detail: the SDK call that returned the record.
+pub const CALL: &str = "GetCPUParameters: ";
 
-/// The highest power limit a record keeps, W (item 292 review L3): no desktop or laptop CPU package draws 3 000 W,
-/// more than a desktop power supply delivers. The bound of the store's power range (`P_POWER`, DEC-125).
-pub const MAX_LIMIT_W: f32 = 3_000.0;
-/// The highest current limit a record keeps, A: 3 000 A is 3 000 W at a core voltage of 1 V. The bound of the
-/// store's current range (`P_CURRENT`).
-pub const MAX_LIMIT_A: f32 = 3_000.0;
-/// The highest temperature limit a record keeps, °C: silicon shuts down far below 200 °C (a CPU throttles at its
-/// highest junction temperature, about 100 °C). The bound of the store's temperature range (`P_TEMP`).
-pub const MAX_LIMIT_C: f32 = 200.0;
-
-/// The limits judged, with their names and units (ASCII: the wire's status detail is printable ASCII) and the
-/// highest value a record keeps.
-const LIMITS: [(RmField, &str, &str, f32); 4] = [
-    (RmField::PptLimit, "PPT limit", "W", MAX_LIMIT_W),
-    (RmField::TdcLimit, "TDC limit", "A", MAX_LIMIT_A),
-    (RmField::EdcLimit, "EDC limit", "A", MAX_LIMIT_A),
-    (RmField::HtcLimit, "HTC limit", "C", MAX_LIMIT_C),
-];
-
-/// The readings of a record: what the SDK measures, neither a limit nor a clock setting.
-const READINGS: [RmField; 10] = [
-    RmField::Temperature,
-    RmField::PptValue,
-    RmField::TdcValue,
-    RmField::EdcValue,
-    RmField::PeakCoreVoltage,
-    RmField::AvgCoreVoltage,
-    RmField::SocVoltage,
-    RmField::PeakSpeed,
-    RmField::VddPower,
-    RmField::SocPower,
-];
-
-/// The clock settings of a record: the fabric clock at P0 and the highest core clock. They are not readings, so a
-/// record of zeros with them filled is still not readings.
-const CLOCK_SETTINGS: [RmField; 2] = [RmField::FclkFreq, RmField::CclkFmax];
-
-/// The start of the detail of every [`Refusal`]. After a verified start, the staged install and re-enable steps
-/// record instead of failing a newest state event that starts with "rmsdk: Unavailable (Transient): " and this
-/// prefix: a read failure caused outside the installation (`Test-PerfyEvidenceOutside` in
-/// `scripts/admin/PerfyAdmin.psm1`, HELPER-OUTSIDE, BC-2911; item 292 review I1), or records of zeros ([`ZEROS`]).
+/// The start of the status detail of every refusal ([`CALL`] and `perfy_model::rmsdk::NOT_READINGS`). After a verified
+/// start, the staged install and re-enable steps record instead of failing a newest state event that starts with
+/// "rmsdk: Unavailable (Transient): " and this prefix: a read failure caused outside the installation, a limit below 1
+/// beside readings (`Test-PerfyEvidenceOutside` in `scripts/admin/PerfyAdmin.psm1`, HELPER-OUTSIDE, BC-2911; item 292
+/// review I1), or a record the helper skips, which proves no reading ([`ZEROS`], [`OUT_OF_RANGE`];
+/// `Test-PerfyEvidenceUnfilled`).
 pub const NOT_READINGS: &str = "GetCPUParameters: not readings (";
 
-/// The status detail of a skipped record of zeros ([`Refusal::Unfilled`]).
+/// The status detail of a skipped record of zeros (`Refusal::Unfilled`).
 pub const UNFILLED: &str = "GetCPUParameters: not readings (every reading 0)";
 
 /// The start of the details of the records of zeros: [`UNFILLED`] and [`unfilled_end`]. After a verified start, the
@@ -498,115 +469,71 @@ pub const UNFILLED: &str = "GetCPUParameters: not readings (every reading 0)";
 /// records of zeros is not established (`Test-PerfyEvidenceUnfilled`, item 292 follow-up review L-2).
 pub const ZEROS: &str = "GetCPUParameters: not readings (every reading 0";
 
-/// The status detail of a run of records of zeros that reached [`UNFILLED_LIMIT`], before the helper ends (item 292
-/// follow-up review L-3): "GetCPUParameters: not readings (every reading 0 for 1800 s)".
+/// The start of the status detail of the end of a run of skipped records whose last one held a limit above its ceiling
+/// or a value outside its range ([`out_of_range_end`], item 301). The staged steps treat it, and the status of each
+/// such record (the field, its value and its unit, `...(SoC voltage 2.3 V)`, and `too high` after a limit above its
+/// ceiling), as the records of zeros (`Test-PerfyEvidenceUnfilled`).
+pub const OUT_OF_RANGE: &str = "GetCPUParameters: not readings (values out of range";
+
+/// The status detail of a run of skipped records that reached [`UNFILLED_LIMIT`] on a record of zeros, before the
+/// helper ends (item 292 follow-up review L-3): "GetCPUParameters: not readings (every reading 0 for 1800 s)".
 pub fn unfilled_end() -> String {
     format!("{ZEROS} for {} s)", UNFILLED_LIMIT.as_secs())
 }
 
-/// Why [`judge`] refused a record. Each detail starts with [`NOT_READINGS`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Refusal {
-    /// Values no CPU has (#152): a failed read; the detail names the first one.
-    Implausible(String),
-    /// Every reading present is 0 (item 292): the SDK did not fill its record. Skipped, not a failed read (review
-    /// L1).
-    Unfilled,
+/// The status detail of a run of skipped records that reached [`UNFILLED_LIMIT`] on a record with a limit above its
+/// ceiling or a value outside its range, before the helper ends (item 301): "GetCPUParameters: not readings (values
+/// out of range for 1800 s)".
+pub fn out_of_range_end() -> String {
+    format!("{OUT_OF_RANGE} for {} s)", UNFILLED_LIMIT.as_secs())
 }
 
-impl Refusal {
-    /// The status detail.
-    pub fn detail(&self) -> &str {
-        match self {
-            Refusal::Implausible(detail) => detail,
-            Refusal::Unfilled => UNFILLED,
-        }
+/// The status detail of a refused record: [`CALL`] and the refusal's detail (`not readings (...)`, at most
+/// `perfy_model::rmsdk::MAX_DETAIL` printable ASCII characters, so that the whole holds in the wire's 64): [`UNFILLED`]
+/// for a record of zeros, and [`NOT_READINGS`] followed by the field, its value and its unit for the others.
+pub fn refusal_detail(refusal: &Refusal) -> String {
+    if *refusal == Refusal::Unfilled {
+        return UNFILLED.to_owned();
+    }
+    let detail = refusal.detail();
+    match detail.strip_prefix(rmsdk::NOT_READINGS) {
+        Some(rest) => format!("{NOT_READINGS}{rest}"),
+        None => format!("{CALL}{detail}"),
     }
 }
 
-/// Judges a record (#152, BC-2909). First the limits it reports (absent ones are not judged) above the ceiling of
-/// their unit ([`MAX_LIMIT_W`], [`MAX_LIMIT_A`], [`MAX_LIMIT_C`]): each is dropped, and the record judged without it
-/// (item 292 review L3: the SDK failure of item 292 stored a TDC limit of 3 910.9 A, an EDC limit of 9.8e8 A and a
-/// PPT limit of 7.8e8 W). A high limit is never a reason to refuse the record, as a low one is: a limit set to
-/// "unlimited" reads high too (PBO limits set to "Motherboard" are reported to read 1 000 W, *unverified here*,
-/// sensors.md §3.4), and the same setting
-/// raises the PPT, TDC and EDC limits together, so neither a high PPT limit nor several high limits mark a record
-/// that is not readings, and refusing would turn such a setting into failed reads and helper restarts. Values as far
-/// above any setting as 9.8e8 A mark a record the SDK filled wrongly; they were seen only beside readings of 0, which
-/// are skipped below. Beside readings that are not 0, those readings are kept, and the collector flags the ones out
-/// of their ranges (DEC-125); the dropped limit reads as absent, as a limit the CPU does not report (item 292
-/// follow-up review I-3: a second bound that would skip such a record was not added, since none was seen).
+/// Judges a record with the judgement that the store's one-time repair applies to the stored records
+/// (`perfy_model::rmsdk::judge`, sensors.md §3.4, DEC-217; one rule for both, so they agree on every record, and
+/// `rmsdk::VERSION` names it): `Ok` with the record of readings, the fields the judgement drops left out, or the
+/// refusal. In short (the judgement's documentation has the reasons):
 ///
-/// Then its zeros (item 292, D4, BC-08): the shim zeroes the SDK's `CPUParameters` before each call, so a field the
-/// SDK did not fill reads exactly 0, and no reading or clock setting of a running CPU is exactly 0 (a Tctl of
-/// 0.000 °C needs sub-zero cooling). A record whose every reading present ([`READINGS`]) is 0 is not readings,
-/// whatever its limits, low ones included, and clock settings: [`Refusal::Unfilled`], which the helper skips (stored
-/// 2026-11-08 to 2026-11-10 in runs of up to 21 minutes: Tctl 0 °C, PPT 0 W, TDC and EDC 0 A and core voltage 0 V,
-/// some beside a TDC limit of 3 910.9 A or an EDC limit of 9.8e8 A; the CPU temperature chart fell to 0 °C). The
-/// record of #152 is one (2026-11-06, after AMD Software's own SDK client had run: success with a PPT limit of
-/// 0.2 W, an EDC limit of 193.3 A, TDC and HTC limits of 0 and every value 0): it is judged by its zeros before its
-/// low limits, so that every record of zeros is skipped alike and none restarts the helper (item 292 follow-up
-/// review I-2; it was a failed read, and five in a row initialised the SDK again outside the PCI mutex, TM-57,
-/// although whether that state needs a new `Init` was never established, and the bound of a run of zeros,
-/// [`UNFILLED_LIMIT`], gives one).
+/// 1. a record whose every reading present is 0, at least one present, is not readings, whatever its limits, low or
+///    high, and its clock settings (item 292, D4, BC-08: the shim zeroes the SDK's `CPUParameters` before each call,
+///    so a field the SDK did not fill reads exactly 0, and no reading of a running CPU is exactly 0): judged first, so
+///    that every record of zeros is skipped alike, the record of #152 among them (item 292 follow-up review I-2);
+/// 2. a PPT limit below 1 W, or two or more limits below 1 (W, A, °C), refuse the record (#152, a failed read); a
+///    single other limit below 1 is dropped (review M1: a CPU may report a limit it does not have as 0 rather than
+///    -1);
+/// 3. a limit above the ceiling of its unit (10 000 W, 10 000 A, 200 °C: ten times the highest setting found, since
+///    a limit is a setting and "unlimited" reads high; DEC-217), or a reading or clock setting outside the store's
+///    range of its quantity (DEC-125, DEC-181), refuses the record, since one impossible value shows that the SDK did
+///    not fill it (item 301; item 292 review L3 dropped such a limit and kept the rest); a reading or clock setting
+///    of exactly 0 is dropped.
 ///
-/// Then the limits below [`MIN_LIMIT`]. A PPT limit below it, or two or more such limits, beside a reading that is
-/// not 0 (or no reading at all), make the record values that are not readings: [`Refusal::Implausible`] with the
-/// first one named, a failed read. A single other limit below it is dropped and the record kept (review M1: a CPU
-/// might report a limit it does not have as 0 rather than -1, and must keep its other readings). In any other
-/// record, each reading and clock setting of exactly 0 is dropped and the rest kept; any other value, a sub-zero
-/// Tctl included, is kept as read (DEC-125).
+/// The shim's record holds no value that is not finite, and no -1 (`RmSample::from_raw`).
 pub fn judge(mut sample: RmSample) -> Result<RmSample, Refusal> {
-    for (field, _, _, max) in LIMITS {
-        if let Some(slot) = RmField::ALL
-            .iter()
-            .position(|f| *f == field)
-            .and_then(|at| sample.values.get_mut(at))
-            && slot.is_some_and(|v| v > max)
-        {
-            *slot = None;
-        }
-    }
-    let mut readings = READINGS.iter().filter_map(|f| sample.get(*f)).peekable();
-    if readings.peek().is_some() && readings.all(|v| v == 0.0) {
-        return Err(Refusal::Unfilled);
-    }
-    let bad: Vec<(usize, &str, &str, f32)> = LIMITS
-        .iter()
-        .filter_map(|(field, name, unit, _)| {
-            let at = RmField::ALL.iter().position(|f| f == field)?;
-            sample
-                .get(*field)
-                .filter(|v| *v < MIN_LIMIT)
-                .map(|v| (at, *name, *unit, v))
-        })
-        .collect();
-    let ppt = bad.iter().any(|(_, name, _, _)| *name == "PPT limit");
-    match bad.first() {
-        None => {}
-        Some((_, name, unit, v)) if ppt || bad.len() > 1 => {
-            // Scientific notation for a huge value, so that the detail keeps within the wire's 64 characters.
-            let shown = if v.abs() < 1.0e4 {
-                format!("{v:.1}")
-            } else {
-                format!("{v:.1e}")
-            };
-            return Err(Refusal::Implausible(format!(
-                "{NOT_READINGS}{name} {shown} {unit})"
-            )));
-        }
-        Some((at, _, _, _)) => {
-            if let Some(slot) = sample.values.get_mut(*at) {
-                *slot = None;
+    let values: rmsdk::Values = sample.values.map(|v| v.map(f64::from));
+    match rmsdk::judge(&values) {
+        Verdict::Keep(dropped) => {
+            for field in dropped.fields() {
+                if let Some(slot) = sample.values.get_mut(field.index()) {
+                    *slot = None;
+                }
             }
+            Ok(sample)
         }
+        Verdict::Refuse(refusal) => Err(refusal),
     }
-    for (slot, field) in sample.values.iter_mut().zip(RmField::ALL) {
-        if *slot == Some(0.0) && (READINGS.contains(&field) || CLOCK_SETTINGS.contains(&field)) {
-            *slot = None;
-        }
-    }
-    Ok(sample)
 }
 
 /// The raw SDK values of a shim record, in [`RmField::ALL`] order.
@@ -1609,21 +1536,26 @@ mod tests {
             let judged = judge(with(&pairs));
             assert_eq!(judged.is_err(), refused, "{pairs:?}: {judged:?}");
             if let Err(refusal) = judged {
-                assert!(matches!(refusal, Refusal::Implausible(_)), "{refusal:?}");
-                let detail = refusal.detail();
-                assert!(detail.len() <= 64 && detail.is_ascii(), "{detail}");
+                assert!(matches!(refusal, Refusal::LowLimit(..)), "{refusal:?}");
+                let detail = refusal_detail(&refusal);
+                assert!(
+                    detail.len() <= perfy_wire::broker::DETAIL_LEN && detail.is_ascii(),
+                    "{detail}"
+                );
                 assert!(detail.ends_with(')'), "{detail}");
             }
         }
-        // One other limit below 1: dropped, the rest kept.
-        let kept = judge(with(&[
-            (RmField::HtcLimit, 0.0),
-            (RmField::PptLimit, 200.0),
-        ]))
-        .expect("kept");
-        assert_eq!(kept.get(RmField::HtcLimit), None);
-        assert_eq!(kept.get(RmField::PptLimit), Some(200.0));
-        assert_eq!(kept.get(RmField::Temperature), Some(60.0));
+        // One other limit below 1, whatever its value: dropped, the rest kept.
+        for low in [0.0, 0.5, -5.0] {
+            let kept = judge(with(&[
+                (RmField::HtcLimit, low),
+                (RmField::PptLimit, 200.0),
+            ]))
+            .expect("kept");
+            assert_eq!(kept.get(RmField::HtcLimit), None, "{low}");
+            assert_eq!(kept.get(RmField::PptLimit), Some(200.0));
+            assert_eq!(kept.get(RmField::Temperature), Some(60.0));
+        }
     }
 
     /// A record of the given fields, the others absent (-1).
@@ -1635,51 +1567,59 @@ mod tests {
         RmSample::from_raw(16, &raw)
     }
 
-    /// Item 292 review L3: a limit above the ceiling of its unit is no limit of a desktop or laptop CPU: it is
-    /// dropped and the readings beside it are kept. The limits the SDK failure of item 292 stored (a TDC limit of
-    /// 3 910.9 A, an EDC limit of 9.8e8 A, a PPT limit of 7.8e8 W), and an HTC limit of 250 °C, each beside readings
-    /// that are not 0, alone and all together. Before the fix the judge kept each of them.
+    /// Item 301 (DEC-217): a limit above the ceiling of its unit refuses the record whose other values are readings, as
+    /// the store's repair refuses it: the limits the SDK failure of item 292 stored (an EDC limit of 9.8e8 A, a PPT
+    /// limit of 7.8e8 W) and those stored beside other values on 2026-11-06 (a TDC limit of 5.0e4 A, an EDC limit of
+    /// 1.8e6 A), and a cHTC limit of 250 °C, each beside readings that are not 0, alone and all together. Item 292
+    /// review L3 dropped them and kept the readings; a TDC limit of 3 910.9 A, which its ceiling of 3 000 A dropped,
+    /// is a limit of the record now (the ceilings are ten times the highest setting found).
     #[test]
-    fn a_limit_above_the_ceiling_of_its_unit_is_dropped_and_the_readings_kept() {
+    fn a_limit_above_the_ceiling_of_its_unit_refuses_the_record() {
         let observed = [
-            (RmField::TdcLimit, 3_910.9),
             (RmField::EdcLimit, 983_112_450.0),
             (RmField::PptLimit, 7.8e8),
+            (RmField::TdcLimit, 5.0e4),
+            (RmField::EdcLimit, 1.8e6),
             (RmField::HtcLimit, 250.0),
         ];
         let readings = [(RmField::Temperature, 47.875), (RmField::PptValue, 45.5)];
         let records = observed
             .iter()
             .map(|limit| vec![*limit])
-            .chain([observed.to_vec()]);
+            .chain([observed[..2].to_vec(), observed[2..].to_vec()]);
         for limits in records {
             let judged = judge(record_of(
                 &[readings.as_slice(), limits.as_slice()].concat(),
-            ))
-            .expect("kept");
-            for (field, _) in &limits {
-                assert_eq!(judged.get(*field), None, "{field:?} in {limits:?}");
-            }
-            for (field, value) in readings {
-                assert_eq!(
-                    judged.get(field).map(f64::from),
-                    Some(value),
-                    "{field:?} beside {limits:?}"
-                );
-            }
+            ));
+            let Err(refusal) = judged else {
+                panic!("{limits:?}: {judged:?}");
+            };
+            assert!(matches!(refusal, Refusal::HighLimit(..)), "{refusal:?}");
+            assert!(
+                refusal_detail(&refusal).ends_with(" too high)"),
+                "{refusal:?}"
+            );
         }
+        let kept = judge(record_of(
+            &[readings.as_slice(), &[(RmField::TdcLimit, 3_910.9)]].concat(),
+        ))
+        .expect("kept");
+        assert_eq!(
+            kept.get(RmField::TdcLimit).map(f64::from),
+            Some(f64::from(3_910.9_f32))
+        );
     }
 
-    /// Item 292 review L3: every limit up to the ceiling of its unit is kept: a limit at its ceiling, the values
+    /// Item 301 review F1: every limit up to the ceiling of its unit is kept: a limit at its ceiling, the values
     /// reported for PBO limits set to "Motherboard" (PPT 1 000 W, TDC and EDC 540 A; unverified here), and a desktop
     /// CPU's own limits.
     #[test]
     fn limits_up_to_the_ceiling_of_their_unit_are_kept() {
         for (field, value) in [
-            (RmField::PptLimit, f64::from(MAX_LIMIT_W)),
-            (RmField::TdcLimit, f64::from(MAX_LIMIT_A)),
-            (RmField::EdcLimit, f64::from(MAX_LIMIT_A)),
-            (RmField::HtcLimit, f64::from(MAX_LIMIT_C)),
+            (RmField::PptLimit, rmsdk::MAX_LIMIT_W),
+            (RmField::TdcLimit, rmsdk::MAX_LIMIT_A),
+            (RmField::EdcLimit, rmsdk::MAX_LIMIT_A),
+            (RmField::HtcLimit, rmsdk::MAX_LIMIT_C),
             (RmField::PptLimit, 1_000.0),
             (RmField::TdcLimit, 540.0),
             (RmField::EdcLimit, 540.0),
@@ -1694,54 +1634,36 @@ mod tests {
         }
     }
 
-    /// Item 292 review L3: the ceiling of each limit is the bound the store applies to the readings of its unit
-    /// (DEC-125): the PPT limit's is that of the PPT, the TDC and EDC limits' that of their currents, the HTC
-    /// limit's that of Tctl.
-    #[test]
-    fn the_ceiling_of_each_limit_is_the_stores_bound_for_its_reading() {
-        for (limit, reading) in [
-            (RmField::PptLimit, "cpu.ppt"),
-            (RmField::TdcLimit, "cpu.tdc"),
-            (RmField::EdcLimit, "cpu.edc"),
-            (RmField::HtcLimit, "cpu.tctl"),
-        ] {
-            let ceiling = LIMITS
-                .iter()
-                .find(|(field, ..)| *field == limit)
-                .map(|(.., max)| f64::from(*max));
-            let bound = perfy_model::metrics::plausible_range(reading).map(|range| range.max);
-            assert!(ceiling.is_some(), "{limit:?} is judged");
-            assert_eq!(ceiling, bound, "{limit:?} against {reading}");
-        }
+    /// The fields of `kind` in the record's order, as the broker names them.
+    fn fields_of(kind: rmsdk::Kind) -> Vec<RmField> {
+        RmField::ALL
+            .into_iter()
+            .zip(rmsdk::FIELDS)
+            .filter(|(_, f)| f.kind() == kind)
+            .map(|(field, _)| field)
+            .collect()
     }
 
-    /// Item 292 review I2: every field of a record is exactly one of a limit ([`LIMITS`]), a reading ([`READINGS`])
-    /// and a clock setting ([`CLOCK_SETTINGS`]), so the judge sees every field, under one rule. The tests of the
-    /// judge use these lists.
+    /// Item 292 review I2 and follow-up review I-5, on the judgement's own classes (item 301): the limits are the PPT,
+    /// TDC, EDC and cHTC limits, the clock settings the fabric clock and the highest core clock, as sensors.md §3.4
+    /// documents (`fFCLKP0Freq`, `fCCLK_Fmax`), and the readings every other field. Fixed here, not taken from the
+    /// judgement, since moving a reading into the clock settings would change which records are skipped.
     #[test]
-    fn every_field_is_one_of_a_limit_a_reading_and_a_clock_setting() {
-        for field in RmField::ALL {
-            let classes = [
-                LIMITS.iter().filter(|(f, ..)| *f == field).count(),
-                READINGS.iter().filter(|f| **f == field).count(),
-                CLOCK_SETTINGS.iter().filter(|f| **f == field).count(),
-            ];
-            assert_eq!(classes.iter().sum::<usize>(), 1, "{field:?}: {classes:?}");
-        }
-    }
-
-    /// Item 292 follow-up review I-5: which fields are clock settings is fixed here, as sensors.md §3.4 documents
-    /// (`fFCLKP0Freq`, `fCCLK_Fmax`), and not taken from the production list: the tests of the judge take their
-    /// expectations from [`READINGS`] and [`CLOCK_SETTINGS`], so moving a reading into the clock settings would change
-    /// which records are skipped without failing them. The four limits are fixed by
-    /// `the_ceiling_of_each_limit_is_the_stores_bound_for_its_reading`, so with
-    /// `every_field_is_one_of_a_limit_a_reading_and_a_clock_setting` the readings are every other field.
-    #[test]
-    fn the_clock_settings_are_the_fabric_clock_and_the_highest_core_clock() {
+    fn the_judgement_classes_each_field_of_the_record() {
         assert_eq!(
-            CLOCK_SETTINGS.as_slice(),
-            [RmField::FclkFreq, RmField::CclkFmax].as_slice()
+            fields_of(rmsdk::Kind::Limit),
+            [
+                RmField::PptLimit,
+                RmField::TdcLimit,
+                RmField::EdcLimit,
+                RmField::HtcLimit
+            ]
         );
+        assert_eq!(
+            fields_of(rmsdk::Kind::Setting),
+            [RmField::FclkFreq, RmField::CclkFmax]
+        );
+        assert_eq!(fields_of(rmsdk::Kind::Reading).len(), RmField::COUNT - 6);
     }
 
     /// Item 292 (D4): the five kinds of record stored from 2026-11-08 to 2026-11-10 (`perfy export` of the CPU
@@ -1814,8 +1736,13 @@ mod tests {
     /// A record with every reading and clock setting 0 but `field`, which reads `value`, and a PPT limit of 200 W.
     fn zeros_but(field: RmField, value: f64) -> RmSample {
         let mut raw = [-1.0; RmField::COUNT];
-        for f in READINGS.iter().chain(&CLOCK_SETTINGS) {
-            raw[at(*f)] = 0.0;
+        for f in [
+            fields_of(rmsdk::Kind::Reading),
+            fields_of(rmsdk::Kind::Setting),
+        ]
+        .concat()
+        {
+            raw[at(f)] = 0.0;
         }
         raw[at(RmField::PptLimit)] = 200.0;
         raw[at(field)] = value;
@@ -1830,7 +1757,11 @@ mod tests {
     #[test]
     fn a_record_whose_every_reading_is_0_is_refused() {
         let mut records = every_record_of_2026_11_08_to_10();
-        records.extend(CLOCK_SETTINGS.map(|f| zeros_but(f, 2_000.0)));
+        records.extend(
+            fields_of(rmsdk::Kind::Setting)
+                .into_iter()
+                .map(|f| zeros_but(f, 2_000.0)),
+        );
         records.push(the_record_of_2026_11_06());
         // Every reading and clock setting 0, a PPT limit of 0.2 W.
         records.push(zeros_but(RmField::PptLimit, 0.2));
@@ -1842,17 +1773,21 @@ mod tests {
         for record in records {
             assert_eq!(judge(record.clone()), Err(Refusal::Unfilled), "{record:?}");
         }
-        let detail = Refusal::Unfilled.detail();
+        let detail = refusal_detail(&Refusal::Unfilled);
         assert!(detail.contains("not readings"), "{detail}");
-        assert!(detail.len() <= 64 && detail.is_ascii(), "{detail}");
+        assert!(
+            detail.len() <= perfy_wire::broker::DETAIL_LEN && detail.is_ascii(),
+            "{detail}"
+        );
         // A record without any reading present (every field -1) is not judged by its readings (#152).
         let none = RmSample::from_raw(4, &[-1.0; RmField::COUNT]);
         assert_eq!(judge(none.clone()), Ok(none));
     }
 
     /// Item 292 review I1: the detail of every refusal starts with [`NOT_READINGS`]: limits no CPU has (#152: a low
-    /// PPT limit, a huge negative one, two low limits, the limits of the record of 2026-11-06 beside a reading) and
-    /// every record of zeros (the record of 2026-11-06 itself and those of 2026-11-08 to 2026-11-10).
+    /// PPT limit, a huge negative one, two low limits, the limits of the record of 2026-11-06 beside a reading), every
+    /// record of zeros (the record of 2026-11-06 itself and those of 2026-11-08 to 2026-11-10), and (item 301) a limit
+    /// above its ceiling and a reading outside its range.
     #[test]
     fn every_refusal_detail_starts_with_the_prefix_the_staged_steps_allow() {
         let refused = [
@@ -1861,32 +1796,38 @@ mod tests {
             record_of(&[(RmField::TdcLimit, 0.0), (RmField::HtcLimit, 0.0)]),
             a_record_with_limits_no_cpu_has(),
             the_record_of_2026_11_06(),
+            record_of(&[(RmField::Temperature, 47.875), (RmField::EdcLimit, 1.8e6)]),
+            record_of(&[(RmField::Temperature, 47.875), (RmField::SocVoltage, 2.34)]),
         ]
         .into_iter()
         .chain(every_record_of_2026_11_08_to_10());
-        let mut kinds = (0, 0);
+        let mut kinds = [0; 4];
         for record in refused {
             let refusal = judge(record.clone()).expect_err("refused");
-            match refusal {
-                Refusal::Implausible(_) => kinds.0 += 1,
-                Refusal::Unfilled => kinds.1 += 1,
-            }
+            kinds[match refusal {
+                Refusal::LowLimit(..) => 0,
+                Refusal::Unfilled => 1,
+                Refusal::HighLimit(..) => 2,
+                Refusal::OutOfRange(..) => 3,
+            }] += 1;
             assert!(
-                refusal.detail().starts_with(NOT_READINGS),
+                refusal_detail(&refusal).starts_with(NOT_READINGS),
                 "{record:?}: {refusal:?}"
             );
         }
-        assert_eq!(kinds, (4, 21), "both kinds of refusal");
+        assert_eq!(kinds, [4, 21, 1, 1], "every kind of refusal");
     }
 
     /// Item 292 review I1: the staged steps allow a refusal after a verified start by the state event the broker
     /// writes for it, "rmsdk: Unavailable (Transient): " and the detail: the module lists that start with
-    /// [`NOT_READINGS`], so a change of the prefix here that the module misses fails here.
+    /// [`NOT_READINGS`], so a change of the prefix here that the module misses fails here. The prefix is [`CALL`] and
+    /// the judgement's own.
     #[test]
     fn the_staged_steps_allow_the_refusals_by_their_prefix() {
         let module = include_str!("../../../../scripts/admin/PerfyAdmin.psm1");
         let allowed = format!("'rmsdk: Unavailable (Transient): {NOT_READINGS}'");
         assert!(module.contains(&allowed), "{allowed}");
+        assert_eq!(NOT_READINGS, format!("{CALL}{}", rmsdk::NOT_READINGS));
     }
 
     /// Item 292 review I1, the other prefix of the same list: the staged steps allow an SDK status after a verified
@@ -1916,6 +1857,7 @@ mod tests {
         let state = format!("'rmsdk: Unavailable (Transient): {ZEROS}'");
         assert!(module.contains(&state), "{state}");
         assert_eq!(UNFILLED, format!("{ZEROS})"));
+        assert_eq!(UNFILLED, format!("{CALL}{}", Refusal::Unfilled.detail()));
         assert_eq!(
             unfilled_end(),
             format!("{ZEROS} for {} s)", UNFILLED_LIMIT.as_secs())
@@ -1929,14 +1871,105 @@ mod tests {
         }
     }
 
-    /// Item 292 (D4, BC-08): beside a reading that is not 0, each reading and clock setting of exactly 0 (or -0) is a
-    /// field the SDK did not fill: dropped, the rest kept; any other value, a sub-zero Tctl and a value out of every
-    /// range included, is kept as read (DEC-125).
+    /// Item 301: the staged steps treat the records skipped for a value outside its range as the records of zeros
+    /// (`Test-PerfyEvidenceUnfilled`): the module holds the start of the end of a run of them, [`OUT_OF_RANGE`], and
+    /// the pattern of a record's state, the field, its value and one of the judgement's units, `too high` after a
+    /// limit above its ceiling (`$script:PerfyOutOfRangeRecord`). Every status the helper can send for such a record,
+    /// for every field and absurd values, fits the wire, starts with [`NOT_READINGS`], and has that form; a limit
+    /// below 1 beside readings (#152, a failed read) has the form of a limit without `too high`.
     #[test]
-    fn each_reading_of_exactly_0_is_dropped_and_any_other_kept() {
-        for kept in READINGS {
+    fn the_staged_steps_know_the_states_of_the_records_out_of_range() {
+        let module = include_str!("../../../../scripts/admin/PerfyAdmin.psm1");
+        let state = format!("'rmsdk: Unavailable (Transient): {OUT_OF_RANGE}'");
+        assert!(module.contains(&state), "{state}");
+        let pattern = module
+            .lines()
+            .find_map(|line| line.strip_prefix("$script:PerfyOutOfRangeRecord = '"))
+            .expect("the pattern of a record out of range");
+        let units = "(?:C|W|A|V|MHz)";
+        assert!(
+            pattern.contains(" limit ")
+                && pattern.contains(rmsdk::TOO_HIGH)
+                && pattern.contains(units),
+            "{pattern}"
+        );
+        assert_eq!(
+            out_of_range_end(),
+            format!("{OUT_OF_RANGE} for {} s)", UNFILLED_LIMIT.as_secs())
+        );
+        let values = [
+            0.5,
+            -40.125,
+            2.34,
+            3_000.1,
+            9_999.9,
+            1.0e4,
+            -3.4e38,
+            3.4e38,
+            f64::MAX,
+            f64::MIN,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let mut details = vec![out_of_range_end()];
+        for field in rmsdk::FIELDS {
+            assert!(
+                units
+                    .trim_start_matches("(?:")
+                    .trim_end_matches(')')
+                    .split('|')
+                    .any(|u| u == field.unit()),
+                "{field:?}: unit {}",
+                field.unit()
+            );
+            for value in values {
+                let refusals = if field.kind() == rmsdk::Kind::Limit {
+                    vec![
+                        Refusal::HighLimit(field, value),
+                        Refusal::LowLimit(field, value),
+                    ]
+                } else {
+                    vec![Refusal::OutOfRange(field, value)]
+                };
+                for refusal in refusals {
+                    let detail = refusal_detail(&refusal);
+                    let rest = detail.strip_prefix(NOT_READINGS).unwrap_or_default();
+                    let (named, marked) = match refusal {
+                        Refusal::HighLimit(..) => (true, true),
+                        Refusal::LowLimit(..) => (true, false),
+                        _ => (false, false),
+                    };
+                    assert_eq!(rest.contains(" limit "), named, "{detail}");
+                    assert_eq!(rest.ends_with(" too high)"), marked, "{detail}");
+                    assert!(
+                        rest.ends_with(&format!(" {})", field.unit())) || marked,
+                        "{detail}"
+                    );
+                    details.push(detail);
+                }
+            }
+        }
+        for detail in details {
+            assert!(detail.starts_with(NOT_READINGS), "{detail}");
+            assert!(
+                detail.len() <= perfy_wire::broker::DETAIL_LEN
+                    && detail.bytes().all(|b| (b' '..=b'~').contains(&b)),
+                "{detail}"
+            );
+        }
+    }
+
+    /// Item 292 (D4, BC-08): beside a reading that is not 0, each reading and clock setting of exactly 0 (or -0) is a
+    /// field the SDK did not fill: dropped, the rest kept; a sub-zero Tctl is kept as read (DEC-125). Item 301: a
+    /// value outside its range beside the 0 refuses the record, where item 292 kept it for the collector to flag.
+    #[test]
+    fn each_reading_of_exactly_0_is_dropped_and_the_rest_kept() {
+        let readings = fields_of(rmsdk::Kind::Reading);
+        let both = [readings.clone(), fields_of(rmsdk::Kind::Setting)].concat();
+        for kept in readings {
             let judged = judge(zeros_but(kept, 1.25)).expect("kept");
-            for field in READINGS.iter().chain(&CLOCK_SETTINGS) {
+            for field in &both {
                 let expected = (*field == kept).then_some(1.25);
                 assert_eq!(judged.get(*field), expected, "{kept:?}: {field:?}");
             }
@@ -1962,15 +1995,16 @@ mod tests {
             let expected = t as f32;
             assert_eq!(judged.get(RmField::Temperature), Some(expected), "{t}");
         }
-        // Beside a value out of every range (kept, flagged by the collector), the 0 °C goes.
+        // A value out of every range beside the 0 °C: the record is refused.
         let garbage = judge(record_of(&[
             (RmField::Temperature, 0.0),
             (RmField::PptValue, 3.0e38),
             (RmField::TdcLimit, 3_910.9),
-        ]))
-        .expect("kept");
-        assert_eq!(garbage.get(RmField::Temperature), None);
-        assert_eq!(garbage.get(RmField::PptValue), Some(3.0e38));
+        ]));
+        assert!(
+            matches!(garbage, Err(Refusal::OutOfRange(rmsdk::Field::PptValue, _))),
+            "{garbage:?}"
+        );
     }
 
     /// Item 292 (D4): no value of 0 reaches a sample. The records of 2026-11-08 to 2026-11-10 are skipped, each
@@ -2214,6 +2248,127 @@ mod tests {
                 .all(|(_, r)| !matches!(&r.body, Body::Status(s) if s.detail == unfilled_end())),
             "no end of a run"
         );
+    }
+
+    /// Records with a value outside its range, as the store held them on 2026-11-06 and 2026-11-10 (item 301): an
+    /// EDC limit of 1.8e6 A and a PPT limit of 7.8e8 W beside readings, a SoC voltage of 2.34 V, a Tctl of 250 °C.
+    fn records_out_of_range() -> [RmSample; 4] {
+        let readings = [(RmField::Temperature, 47.875), (RmField::PptValue, 45.5)];
+        [
+            (RmField::EdcLimit, 1.8e6),
+            (RmField::PptLimit, 7.8e8),
+            (RmField::SocVoltage, 2.34),
+            (RmField::Temperature, 250.0),
+        ]
+        .map(|change| record_of(&[readings.as_slice(), &[change]].concat()))
+    }
+
+    /// The details of the `Unavailable` statuses the helper sent, in order.
+    fn unavailable_details(channel: &FakeChannel<'_>) -> Vec<String> {
+        channel
+            .sent
+            .iter()
+            .filter_map(|(_, r)| match &r.body {
+                Body::Status(s) if s.state == State::Unavailable => Some(s.detail.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Item 301: a run of records with a limit above its ceiling or a value outside its range, longer than
+    /// MAX_READ_FAILURES, is skipped record by record as a run of records of zeros is (review L1): no sample, no failed
+    /// read and no restart, so a false refusal on hardware nobody here owns costs readings, never another `Init` of the
+    /// SDK (TM-57); each record's status names its value, and the first record with readings after the run follows
+    /// Running. A limit below 1 beside readings stays a failed read (#152). Before the integration with the record
+    /// judgement, the helper sent such records as samples (a high limit dropped, the rest kept).
+    #[test]
+    fn a_run_of_records_out_of_range_is_skipped_and_the_helper_keeps_running() {
+        let records = 4 * MAX_READ_FAILURES;
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock).at(f64::from(records) + 3.5, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        sdk.reads.push_back(Ok(a_sample()));
+        let kinds = records_out_of_range();
+        for i in 0..records as usize {
+            sdk.reads.push_back(Ok(kinds[i % kinds.len()].clone()));
+        }
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::OK);
+        assert_eq!(
+            (sdk.init_calls, sdk.shutdowns, sdk.read_calls),
+            (1, 1, records + 4),
+            "one initialisation for every read"
+        );
+        let skipped = (State::Unavailable, Some(ReasonCode::Transient));
+        let mut expected = vec![(State::Starting, None), (State::Running, None)];
+        expected.extend(std::iter::repeat_n(skipped, records as usize));
+        expected.push((State::Running, None));
+        assert_eq!(channel.states(), expected);
+        let details = unavailable_details(&channel);
+        assert_eq!(
+            details[..4],
+            [
+                "GetCPUParameters: not readings (EDC limit 1.8e6 A too high)",
+                "GetCPUParameters: not readings (PPT limit 7.8e8 W too high)",
+                "GetCPUParameters: not readings (SoC voltage 2.3 V)",
+                "GetCPUParameters: not readings (Tctl 250.0 C)",
+            ]
+        );
+        assert_eq!(channel.sample_times().len(), 4, "the readings only");
+    }
+
+    /// Item 301: one run counter for every record that is not readings. A run that mixes records of zeros and records
+    /// out of range ends the helper with FAILED when it lasts UNFILLED_LIMIT, measured from its first record whatever
+    /// its kind, after a status that names the kind of its last record ("every reading 0 for 1800 s" or "values out
+    /// of range for 1800 s"); a limit below 1 beside readings in the run is a failed read, which neither ends the run
+    /// nor reaches MAX_READ_FAILURES.
+    #[test]
+    fn a_run_of_records_of_every_kind_ends_the_helper_at_its_limit() {
+        let limit = u32::try_from(UNFILLED_LIMIT.as_secs()).unwrap();
+        for last_out_of_range in [true, false] {
+            let clock = FakeClock::new();
+            let mut channel = FakeChannel::new(&clock).at(f64::from(limit) + 10.0, Command::Stop);
+            let mut sdk = FakeSdk::default();
+            // A sample at 0 s, then records not readings from 1 s to 1 s + UNFILLED_LIMIT: zeros and records out of
+            // range in turn, one record with a limit below 1 among them, the last of the chosen kind.
+            sdk.reads.push_back(Ok(a_sample()));
+            let out_of_range = records_out_of_range();
+            for i in 0..=limit {
+                let record = if i == limit {
+                    if last_out_of_range {
+                        out_of_range[0].clone()
+                    } else {
+                        a_record_of_zeros()
+                    }
+                } else if i == limit / 2 {
+                    a_record_with_limits_no_cpu_has()
+                } else if i % 2 == 0 {
+                    a_record_of_zeros()
+                } else {
+                    out_of_range[i as usize % out_of_range.len()].clone()
+                };
+                sdk.reads.push_back(Ok(record));
+            }
+            assert_eq!(
+                run(&mut sdk, &mut channel, &clock, &mut Free),
+                exit::FAILED,
+                "{last_out_of_range}"
+            );
+            assert_eq!((sdk.init_calls, sdk.read_calls), (1, limit + 2));
+            let (at, last) = channel.sent.last().unwrap();
+            assert_eq!(*at, UNFILLED_LIMIT + Duration::from_secs(1));
+            let Body::Status(end) = &last.body else {
+                panic!("{last:?}")
+            };
+            let expected = if last_out_of_range {
+                "GetCPUParameters: not readings (values out of range for 1800 s)"
+            } else {
+                "GetCPUParameters: not readings (every reading 0 for 1800 s)"
+            };
+            assert_eq!(
+                (end.state, end.reason, end.detail.as_str()),
+                (State::Unavailable, Some(ReasonCode::Transient), expected)
+            );
+        }
     }
 
     #[test]

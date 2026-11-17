@@ -664,6 +664,11 @@ try {
     $transientPrefix = 'rmsdk: Unavailable (Transient): '
     $zerosState = & (Get-Module PerfyAdmin) { $script:PerfyZerosState }
     Assert-That ($zerosState.StartsWith($transientPrefix, [System.StringComparison]::Ordinal) -and $helper.Contains('pub const ZEROS: &str = "' + $zerosState.Substring($transientPrefix.Length) + '";')) ('the state of the records of zeros is the helper''s ZEROS: ' + $zerosState)
+    # Item 301: so are the end of a run of records out of range (OUT_OF_RANGE) and the start of every refusal (NOT_READINGS).
+    foreach ($tie in @(@('PerfyOutOfRangeState', 'OUT_OF_RANGE'), @('PerfyNotReadingsState', 'NOT_READINGS'))) {
+        $text = & (Get-Module PerfyAdmin) ([scriptblock]::Create('$script:' + $tie[0]))
+        Assert-That ($text.StartsWith($transientPrefix, [System.StringComparison]::Ordinal) -and $helper.Contains('pub const ' + $tie[1] + ': &str = "' + $text.Substring($transientPrefix.Length) + '";')) ('the state ' + $tie[0] + ' is the helper''s ' + $tie[1] + ': ' + $text)
+    }
     $ev = { param($i, $t) [ordered]@{ id = $i; level = 'Information'; timeUtc = '2026-10-04T12:00:00Z'; text = $t } }
     $running = & $ev 1 'rmsdk: Running after a passed side-effect check (modules=87; privileges=SeChangeNotifyPrivilege)'
     $admitted = & $ev 2 'broker: client admitted (protocol 1, build 0.1.0)'
@@ -767,8 +772,17 @@ try {
         Assert-That ((@(Get-PerfyHelperRunningProblem -Evidence $ue -Driver $cDriverOn).Count -eq 0) -and $ud.Contains('recorded, not failed') -and $ud.Contains('no reading is proven') -and -not $ud.Contains('outside the installation')) ('records of zeros after a verified start are recorded as no reading proven: ' + $ud)
         Assert-That ((Test-PerfyEvidenceUnfilled -Evidence $ue) -and -not (Test-PerfyEvidenceOutside -Evidence $ue)) ('records of zeros are not an outside failure: ' + $unfilled)
     }
-    foreach ($other in @('rmsdk: Unavailable (Transient): GetCPUParameters: not readings (every reading 01)', 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (every reading 0 for x s)', 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (PPT limit 0.0 W)', 'rmsdk: Unavailable (Contended): GetCPUParameters: not readings (every reading 0)')) {
-        Assert-That (-not (Test-PerfyEvidenceUnfilled -Evidence (Get-PerfyRmsdkEvidence -Events @((& $ev 1 $other), $cAdmitted, $cRunning)))) ('not records of zeros: ' + $other)
+    # Item 301: the records the helper skips for a value outside its range (a reading or clock setting out of its range,
+    # a limit above its ceiling, alone and with the event budget's count, and the end of a run at its bound) are
+    # recorded with the same note; a limit below 1 beside readings (#152) stays a failed read outside the installation.
+    foreach ($skipped in @('rmsdk: Unavailable (Transient): GetCPUParameters: not readings (SoC voltage 2.3 V)', 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (Tctl -40.1 C)', 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (peak core voltage -3.4e38 V)', 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (peak core clock 1.5e4 MHz) (3 earlier state events left out)', 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (EDC limit 9.8e8 A too high)', 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (values out of range for 1800 s)')) {
+        $se = Get-PerfyRmsdkEvidence -Events @((& $ev 1 $skipped), $cAdmitted, $cRunning)
+        $sd = Get-PerfyHelperRunningDetail -Evidence $se
+        Assert-That ((@(Get-PerfyHelperRunningProblem -Evidence $se -Driver $cDriverOn).Count -eq 0) -and $sd.Contains('no reading is proven') -and -not $sd.Contains('outside the installation')) ('a record out of range after a verified start is recorded as no reading proven: ' + $sd)
+        Assert-That ((Test-PerfyEvidenceUnfilled -Evidence $se) -and -not (Test-PerfyEvidenceOutside -Evidence $se)) ('a record out of range is not an outside failure: ' + $skipped)
+    }
+    foreach ($other in @('rmsdk: Unavailable (Transient): GetCPUParameters: not readings (every reading 01)', 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (every reading 0 for x s)', 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (PPT limit 0.0 W)', 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (TDC limit 0.5 A)', 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (EDC limit 1.8e6 A)', 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (values out of range)', 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (SoC voltage 2.3 Ohm)', 'rmsdk: Unavailable (Contended): GetCPUParameters: not readings (every reading 0)', 'rmsdk: Unavailable (Contended): GetCPUParameters: not readings (SoC voltage 2.3 V)')) {
+        Assert-That (-not (Test-PerfyEvidenceUnfilled -Evidence (Get-PerfyRmsdkEvidence -Events @((& $ev 1 $other), $cAdmitted, $cRunning)))) ('not a skipped record: ' + $other)
     }
     $pZeros = Get-PerfyRmsdkEvidence -Events @((& $ev 1 'pawnio: Unavailable (Transient): GetCPUParameters: not readings (every reading 0)'), (& $ev 1 'pawnio: Running after a passed side-effect check (modules=24; privileges=SeChangeNotifyPrivilege)')) -Source pawnio
     Assert-That (-not (Test-PerfyEvidenceUnfilled -Evidence $pZeros)) 'records of zeros are the rmsdk helper''s state only'

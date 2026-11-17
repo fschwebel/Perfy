@@ -208,85 +208,86 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   available: `eMode`; per-core effective frequencies (`stFreqData`, `EffectiveFreqData`); `dPeakCoreVoltage(_1)`,
   `dSocVoltage`, `dAvgCoreVoltage(_1)` (V); `dTemperature` (Tctl, °C); `dPeakSpeed` (MHz); `fPPTLimit`, `fPPTValue`,
   `fVDDCR_VDD_Power`, `fVDDCR_SOC_Power` (W); TDC and EDC limits and values for VDD (and `_1`), SOC and CCD (A);
-  `fcHTCLimit` (°C); `fFCLKP0Freq`, `fCCLK_Fmax` (MHz). A record with a reading that is not 0, or with none
-  present, whose PPT limit, or two or more of its PPT,
-  TDC, EDC and cHTC limits, are present and below 1 (W, A, °C) is a failed read, never a sample; a single other
-  limit below 1 is dropped and the rest of the record kept (a CPU may report a limit it does not have as 0) (#152, BC-2909: on 2026-11-06, after AMD Software's own SDK
-  client had run, `GetCPUParameters` returned success with a PPT limit of 0.2 W and every value 0; DEC-125's
-  per-value ranges hold 0, so those values were stored as readings; that record, its every reading 0, is a record of
-  zeros, skipped as below, follow-up review I-2). It counts as one of the helper's failed reads
-  (`MAX_READ_FAILURES`, then the supervisor's restarts and `CrashLoop`), its detail naming the limit
-  (`rmsdk_helper::judge`). A limit above the ceiling of its unit, 3 000 W, 3 000 A or 200 °C (the bounds of the
-  store's ranges for power, current and temperature readings, DEC-125), is dropped before that judgement and the rest
-  of the record kept (item 292 review L3: the SDK failure of item 292 stored a TDC limit of 3 910.9 A, an EDC limit of
-  9.8e8 A and a PPT limit of 7.8e8 W). A high limit never refuses the record: a limit set to "unlimited" reads high
-  too (users report PBO limits set to "Motherboard" reading 1 000 W *(unverified here)*), and the same setting
-  raises several limits together. A value as far above any setting as 9.8e8 A marks a record the SDK filled
-  wrongly; such values were seen only beside readings of 0, which are skipped (below). Beside readings that are not
-  0 the readings are kept, and the collector flags those out of their ranges (DEC-125); the dropped limit reads as
-  absent, as a limit the CPU does not report (follow-up review I-3: no second bound skips such a record, none having
-  been seen). The shim
-  zeroes `CPUParameters` before each call, so a field the SDK does not fill reads
-  exactly 0, and no reading or clock setting of a running CPU is exactly 0 (a Tctl of 0.000 °C needs sub-zero
-  cooling). A record whose every reading present is 0 is not readings ("every reading 0"), whatever its limits,
-  low ones included (judged before them, so that every record of zeros is skipped alike: follow-up review I-2; whether
-  the #152 state needs a new `Init` was never established, and the bound below gives one), and whatever its clock
-  settings: the readings are the fields that are neither limits nor the clock settings `fFCLKP0Freq`
-  and `fCCLK_Fmax`, which the collector does not store. The helper skips it, as it skips a sample on a held PCI
-  mutex: no sample, an `Unavailable{Transient}` status per record, and neither a failed read nor one that ends a run
-  of failed reads; the next record with readings follows `Running` (review L1: counted, every 5 such records ended the
-  helper and each restart initialised the SDK again, while the SDK fills its record again on its own; one run lasted
-  1 239 s on 2026-11-10 and ended without a restart). A run that lasts 30 minutes (`UNFILLED_LIMIT`: its last record
-  read that long after its first, no sample between them) ends the helper after the status "every reading 0 for
-  1800 s", and the supervisor's restart initialises the SDK again, so a state that only a new `Init` clears, or one
-  that lasts, costs at most one `Init` per 30 minutes (follow-up review L-3). In any other record, each reading and
-  clock setting of
-  exactly 0 is dropped and the rest kept; any other value, a sub-zero Tctl included, is kept as read (item 292, D4:
-  from 2026-11-08 to 2026-11-10, in runs of up to 21 minutes, records with Tctl 0 °C, PPT 0 W, TDC and EDC 0 A and
-  core voltage 0 V, some beside a TDC limit of 3 910.9 A or an EDC limit of 9.8e8 A, were stored, and the 7-day CPU
-  temperature chart of Measurements fell to 0 °C).
+  `fcHTCLimit` (°C); `fFCLKP0Freq`, `fCCLK_Fmax` (MHz). The helper judges each record with the judgement of a whole
+  record below, the one the store's repair applies (`rmsdk_helper::judge` calls `perfy_model::rmsdk::judge`; item
+  301), and sends a record of readings as a sample without the fields it drops. A refused record never reaches a
+  sample:
+  - a record whose PPT limit, or two or more of its PPT, TDC, EDC and cHTC limits, are present and below 1 (W, A,
+    °C), beside a reading that is not 0 or with no reading present, is a failed read (#152, BC-2909: on 2026-11-06,
+    after AMD Software's own SDK client had run, `GetCPUParameters` returned success with a PPT limit of 0.2 W and
+    every value 0; DEC-125's per-value ranges hold 0, so those values were stored as readings; that record, its every
+    reading 0, is a record of zeros, skipped as below, follow-up review I-2). It counts as one of the helper's failed
+    reads (`MAX_READ_FAILURES`, then the supervisor's restarts and `CrashLoop`), its detail naming the limit;
+  - every other refused record is skipped, as a sample on a held PCI mutex is: a record of zeros (item 292, D4: from
+    2026-11-08 to 2026-11-10, in runs of up to 21 minutes, records with Tctl 0 °C, PPT 0 W, TDC and EDC 0 A and core
+    voltage 0 V, some beside a TDC limit of 3 910.9 A or an EDC limit of 9.8e8 A, were stored, and the 7-day CPU
+    temperature chart of Measurements fell to 0 °C), and a record with a limit above its ceiling or a value outside
+    its range (item 301). No sample, an `Unavailable{Transient}` status per record that names its kind ("every
+    reading 0", or the field with its value and unit, `EDC limit 9.8e8 A too high`, `SoC voltage 2.3 V`), and neither
+    a failed read nor one that ends a run of failed reads; the next record with readings follows `Running` (review
+    L1: counted, every 5 records of zeros ended the helper and each restart initialised the SDK again, while the SDK
+    fills its record again on its own; one run lasted 1 239 s on 2026-11-10 and ended without a restart). So a false
+    refusal on hardware nobody here owns costs readings, never a restart of the helper or an initialisation of the
+    SDK (TM-57). A run of skipped records, whatever their kinds, that lasts 30 minutes (`UNFILLED_LIMIT`: its last
+    record read that long after its first, no sample between them) ends the helper after the status "every reading 0
+    for 1800 s" (its last record one of zeros) or "values out of range for 1800 s", and the supervisor's restart
+    initialises the SDK again, so a state that only a new `Init` clears, or one that lasts, costs at most one `Init`
+    per 30 minutes (follow-up review L-3).
 - Judgement of a record (item 301, DEC-217, `perfy_model::rmsdk::judge`, BC-2997). Rule (2026-11-16): a record that
   holds any physically impossible value is not readings and is refused whole, since one impossible value shows that
-  the SDK did not fill the record. A value of exactly 0 is the one exception: a reading or clock setting of 0 is a
-  field the SDK did not fill and is dropped, as is a single limit of 0 other than the PPT limit (a limit the CPU does
-  not have). The checks, in this order (the order only decides which reason a refused record gives):
-  1. the limits below 1 (W, A, °C; #152): a PPT limit below 1, two or more limits below 1, or a single other limit
-     below 1 that is not 0 refuse the record;
-  2. a record whose every reading present is 0 is refused ("every reading 0", item 292);
+  the SDK did not fill the record. The exceptions are the values a record of readings drops: a reading or clock
+  setting of exactly 0 is a field the SDK did not fill (the shim zeroes `CPUParameters` before each call, and no
+  reading or clock setting of a running CPU is exactly 0: a Tctl of 0.000 °C needs sub-zero cooling), and a single
+  limit below 1 other than the PPT limit is a limit the CPU may not have (a CPU may report one as 0 rather than -1;
+  #152 review M1, as the broker's helper has dropped it since #152). The readings are the fields that are neither
+  limits (PPT, TDC, EDC, cHTC) nor the clock settings `fFCLKP0Freq` and `fCCLK_Fmax`, which the collector does not
+  store. The checks, in this order (the order decides which reason a refused record gives, and with it whether the
+  helper skips it or counts a failed read):
+  1. a record whose every reading present is 0, at least one present, is refused ("every reading 0", item 292),
+     whatever its limits, low or high, and its clock settings: judged first, so that every record of zeros is skipped
+     alike, the record of #152 among them (item 292 follow-up review I-2);
+  2. the limits below 1 (W, A, °C; #152): a PPT limit below 1, or two or more limits below 1, refuse the record; a
+     single other limit below 1 is dropped;
   3. a limit above the ceiling of its unit refuses the record: 10 000 W for the PPT limit, 10 000 A for the TDC and
      EDC limits, 200 °C for the cHTC limit. A limit is a setting, and "unlimited" settings read high (the store's
      limit range goes to 1e9, DEC-125), so the PPT ceiling is ten times the highest setting found, the PPT limit of
      1 000 W that boards set for PBO limits "Motherboard" *(forum reports)*, and the TDC and EDC ceiling is the same
      number in amperes (10 000 W at 1 V; no TDC or EDC setting of PBO "Motherboard", nor the range a BIOS accepts
      for manual limits, is documented). Limits rarely change, so a ceiling below a real setting would refuse every
-     record of that machine; silicon shuts down far below 200 °C. A reading or clock setting outside its physical
-     range refuses the record too: the store's range of its quantity (Tctl -40 to 200 °C; the PPT, VDD and SoC
-     powers 0 to 3 000 W; TDC and EDC 0 to 3 000 A; the core voltages 0 to 3 V; the SoC voltage 0.5 to 2 V,
-     DEC-181; the clocks 0 to 15 000 MHz), as does a value that is not finite.
+     record of that machine; silicon shuts down far below 200 °C. Item 292 review L3 had dropped a limit above a
+     ceiling of 3 000 W, 3 000 A or 200 °C and kept the rest of the record; one impossible value now refuses it whole.
+     A reading or clock setting outside its physical range refuses the record too: the store's range of its quantity
+     (Tctl -40 to 200 °C; the PPT, VDD and SoC powers 0 to 3 000 W; TDC and EDC 0 to 3 000 A; the core voltages 0
+     to 3 V; the SoC voltage 0.5 to 2 V, DEC-181; the clocks 0 to 15 000 MHz), as does a value that is not finite.
 
-  A refusal's detail names the field and its value in at most 46 printable ASCII characters (`not readings (EDC
-  limit 9.8e8 A)`), which the broker's status detail holds after `GetCPUParameters: `. `rmsdk::VERSION` (1) is
-  raised when the judgement refuses or drops more, so that the store's one-time repair of the records stored before
-  runs again ([storage.md](storage.md) §10). The broker's `rmsdk_helper::judge` applies checks 1 and 2 and drops
-  the readings of 0 until it calls this judgement; the change that makes it refuse more raises `rmsdk::VERSION` too,
-  since the repair judges only the records stored before the first start of its build (`perfy-broker` test
-  `the_repair_version_is_raised_when_the_broker_refuses_more`). Checked on the development PC's stored records of
-  2026-10-17 to 2026-11-16 (`perfy export` of the ten series, the `perfy-model` example `rmsdk_judge`; 1 073 065
-  records): 31 469 refused, on 2026-11-06 (30 027: 28 723 low limits during #152, 1 296 records of zeros, 3 limits
-  above their ceiling, 5 SoC voltages below 0.5 V), 2026-11-08 (82 records of zeros), 2026-11-09 (120 records of
-  zeros) and 2026-11-10 (1 239 records of zeros and the record holding only a PPT limit of 7.8e8 W); none of the
-  1 035 217 records of the 15 other days with data, each of which holds the ten fields (the export leaves out
-  flagged samples, so none of those was flagged). Checked again with the ceilings at 10 000 W and A (a new export
-  of the four days, 2026-11-17): the same 31 469 refusals; the 4 limits above their ceiling are 5.0e4 A (twice),
-  1.8e6 A and 7.8e8 W. The 6 379 records of those four days that the judgement keeps hold fewer than the ten
-  fields, and the export cannot tell a field the SDK left out (-1) from a sample the writer flagged: the repair also
-  refuses those whose missing value was flagged and is not 0 (a SoC voltage of 0 V, flagged since DEC-181, is
-  dropped). Their count needs a read of the store, which the data folder's DACL gives to the service and
-  administrators only; the repair's dry run logs it at the first start of the build ([storage.md](storage.md) §10).
-  Kept although they are not readings, open: records of a few fields with values inside their ranges, on
-  2026-11-06 1 680 records of a PPT of 4.4 W beside a Tctl and core and SoC voltages of 0 (dropped), on 2026-11-08
-  116 records of PPT 141 W above a PPT limit of 116.5 W and TDC 458 A above a TDC limit of 386 A, on 2026-11-09 91
-  records of a PPT of 2 979.6 W and 58 of a Tctl alone, on 2026-11-10 4 413 records of a PPT of 8 W alone.
+  A refusal's detail names the field and its value in at most 46 printable ASCII characters (`not readings (PPT
+  limit 0.2 W)`; a limit above its ceiling adds `too high`: `not readings (EDC limit 9.8e8 A too high)`), which the
+  broker's status detail holds after `GetCPUParameters: `. The helper and the store's one-time repair apply this one
+  judgement, so they agree on every record. `rmsdk::VERSION` (2 since the helper applies it) is raised when the
+  judgement or the broker's verdicts refuse or drop more, so that the repair runs again over the records stored
+  before ([storage.md](storage.md) §10; `perfy-broker` `broker::rmsdk_version_tests` compares the broker's verdicts
+  with the judgement's over 20 000 seeded records and pins the version). Checked on the development PC's stored
+  records of 2026-10-17 to 2026-11-16 (`perfy export` of the ten series, the `perfy-model` example `rmsdk_judge`;
+  1 073 065 records): 31 469 refused, on 2026-11-06 (30 027: 28 723 low limits during #152, 1 296 records of zeros, 3
+  limits above their ceiling, 5 SoC voltages below 0.5 V), 2026-11-08 (82 records of zeros), 2026-11-09 (120 records
+  of zeros) and 2026-11-10 (1 239 records of zeros and the record holding only a PPT limit of 7.8e8 W); none of the
+  1 035 217 records of the 15 other days with data, each of which holds the ten fields (the export leaves out flagged
+  samples, so none of those was flagged). Checked again with the ceilings at 10 000 W and A (a new export of the four
+  days, 2026-11-17): the same 31 469 refusals; the 4 limits above their ceiling are 5.0e4 A (twice), 1.8e6 A and
+  7.8e8 W. These counts were taken with the judgement as item 301's track first wrote it (the low limits before the
+  records of zeros, and a single limit below 1 other than the PPT limit refused unless it was 0): the judgement now
+  gives the records of zeros with low limits as "every reading 0" and keeps a record whose single limit below 1 is
+  not the PPT limit, so its counts by reason, and its total by a few records at most, differ; the repair's dry run
+  logs them at the first start of the build. The 6 379 records of those four days that the judgement keeps hold
+  fewer than the ten fields, and the export cannot tell a field the SDK left out (-1) from a sample the writer
+  flagged: the repair also refuses those whose missing value was flagged and is not 0 (a SoC voltage of 0 V, flagged
+  since DEC-181, is dropped). Their count needs a read of the store, which the data folder's DACL gives to the
+  service and administrators only; the repair's dry run logs it at the first start of the build
+  ([storage.md](storage.md) §10). Kept although they are not readings, open: records of a few fields with values
+  inside their ranges, on 2026-11-06 1 680 records of a PPT of 4.4 W beside a Tctl and core and SoC voltages of 0
+  (dropped), on 2026-11-08 116 records of PPT 141 W above a PPT limit of 116.5 W and TDC 458 A above a TDC limit of
+  386 A, on 2026-11-09 91 records of a PPT of 2 979.6 W and 58 of a Tctl alone, on 2026-11-10 4 413 records of a PPT
+  of 8 W alone.
 - Shim (feature `rmsdk`, `perfy-broker`): `build.rs` reads `PERFY_RMSDK_DIR` (a development build input, never read at
   runtime); a missing folder or header with the feature on is a build error. `rm_shim.cpp` defines `RMRONLYSDK` before
   the SDK headers and asserts the layout of the public SDK 3.1.1.5478 headers, read at M0b.3:

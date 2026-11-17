@@ -3,25 +3,29 @@
 //! one-time repair (`perfy-store` `rmsdk_repair`) judges the records stored before that judgement existed, with the
 //! same function.
 //!
-//! Rule (2026-11-16, item 301): a record that holds any physically impossible value is not readings and is refused
-//! whole, since one impossible value shows that the SDK did not fill the record. A value of exactly 0 is the one
-//! exception: the shim zeroes `CPUParameters` before each call, so a field the SDK did not fill reads 0, which the
-//! record then drops (item 292); and a CPU may report a limit it does not have as 0 (#152), which drops that limit.
+//! Rule (2026-11-16, item 301, DEC-217): a record that holds any physically impossible value is not readings and is
+//! refused whole, since one impossible value shows that the SDK did not fill the record. The exceptions are the values
+//! a record of readings drops: a reading or clock setting of exactly 0 (the shim zeroes `CPUParameters` before each
+//! call, so a field the SDK did not fill reads 0; item 292), and a single limit below [`MIN_LIMIT`] other than the PPT
+//! limit (a CPU may report a limit it does not have as 0 rather than -1; #152 review M1, as the broker's helper has
+//! dropped it since).
 //!
 //! [`judge`] applies, in this order:
-//! 1. The limits below [`MIN_LIMIT`] (#152): a PPT limit below it, two or more limits below it, or a single other
-//!    limit below it that is not 0 refuse the record ([`Refusal::LowLimit`], the first one named); a single limit
-//!    of 0 other than the PPT limit is dropped.
-//! 2. The readings (item 292): a record whose every reading present is 0 is refused ([`Refusal::Unfilled`]),
-//!    whatever its limits and clock settings.
+//! 1. The readings (item 292): a record with a reading present, every one of them 0, is refused
+//!    ([`Refusal::Unfilled`]), whatever its limits, low or high, and its clock settings.
+//! 2. The limits below [`MIN_LIMIT`] (#152): a PPT limit below it, or two or more limits below it, refuse the record
+//!    ([`Refusal::LowLimit`], the first one named); a single other limit below it is dropped.
 //! 3. Every other value (item 301): a limit above the ceiling of its unit ([`MAX_LIMIT_W`], [`MAX_LIMIT_A`],
 //!    [`MAX_LIMIT_C`]) refuses the record ([`Refusal::HighLimit`]); a reading or clock setting of exactly 0 is
 //!    dropped; any other reading or clock setting outside its physical range ([`Field::range`]), or a value that is
 //!    not finite, refuses the record ([`Refusal::OutOfRange`]).
 //!
-//! The order decides only which reason a refused record gives: a record of zeros beside an impossible limit is
-//! [`Refusal::Unfilled`] (the helper skips it, item 292 review L1), a record with a PPT limit of 0.2 W is
-//! [`Refusal::LowLimit`] (a failed read, #152).
+//! The order decides which reason a refused record gives, and with it what the broker's helper does with it
+//! (`perfy-broker` `rmsdk_helper`): a record of zeros is [`Refusal::Unfilled`] whatever its limits, the record of #152
+//! (every value 0 beside a PPT limit of 0.2 W) among them, so that every record of zeros is skipped alike (item 292
+//! follow-up review I-2); a record with readings and a PPT limit of 0.2 W is [`Refusal::LowLimit`], a failed read
+//! (#152); the helper skips the records refused for a high limit or a value out of range as records of zeros, so a
+//! false refusal costs readings, never a restart of the helper (TM-57).
 
 #![deny(
     clippy::indexing_slicing,
@@ -32,12 +36,14 @@
 /// Fields per record.
 pub const COUNT: usize = 16;
 
-/// The version of the judgement. Raised when it refuses or drops more, so that the store's one-time repair of the
-/// records stored before (`perfy-store` `rmsdk_repair`) runs again with the new judgement. Raised as well by the
-/// change that makes the broker refuse more (its helper applies checks 1 and 2 today): the repair judges only the
-/// records stored before the first start of its build, and the broker stored the later ones (`perfy-broker` test
-/// `the_repair_version_is_raised_when_the_broker_refuses_more`).
-pub const VERSION: u32 = 1;
+/// The version of the judgement, which the store's one-time repair of the stored records names in its marks
+/// (`perfy-store` `rmsdk_repair`). Raised when the judgement refuses or drops more, or when the broker's verdicts
+/// change: the repair judges only the records stored before the first start of its build, and the broker judged the
+/// later ones, so a new version runs the repair again, with a cover of its own, over the records stored before it
+/// (`perfy-broker` `broker::rmsdk_version_tests` compares the broker's verdicts with this judgement's and pins the
+/// version). 2: the broker's helper applies this judgement (item 301 integration); 1 was the repair's alone, beside a
+/// helper that applied only the checks of #152 and item 292.
+pub const VERSION: u32 = 2;
 
 /// The fields of a record, in the order of the shim's record of `GetCPUParameters` (the broker's
 /// `perfy_wire::broker::RmField::ALL`, whose variants carry the same names).
@@ -244,12 +250,13 @@ pub type Values = [Option<f64>; COUNT];
 /// Why a record is not readings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Refusal {
-    /// A limit below [`MIN_LIMIT`] that the record cannot drop: the PPT limit, the first of two or more such limits, or
-    /// a single other one that is not 0 (#152).
+    /// A limit below [`MIN_LIMIT`] that the record cannot drop: the PPT limit, or the first of two or more such limits
+    /// (#152).
     LowLimit(Field, f64),
-    /// Every reading present is 0: the SDK did not fill the record (item 292).
+    /// Every reading present is 0, at least one present: the SDK did not fill the record (item 292).
     Unfilled,
-    /// A limit above the ceiling of its unit (item 301).
+    /// A limit above the ceiling of its unit (item 301). Its detail ends with `too high`, so that a reader of the
+    /// broker's state events tells it from a [`Refusal::LowLimit`] (`scripts/admin/PerfyAdmin.psm1`).
     HighLimit(Field, f64),
     /// A reading or a clock setting outside its physical range, or a value that is not finite (item 301).
     OutOfRange(Field, f64),
@@ -273,26 +280,38 @@ impl Refusal {
         }
     }
 
-    /// The detail: printable ASCII, at most [`MAX_DETAIL`] bytes, starting with [`NOT_READINGS`]: `not readings
-    /// (every reading 0)` or the field with its value, `not readings (PPT limit 0.2 W)`, in scientific notation
-    /// from 10^4 on (`not readings (EDC limit 9.8e8 A)`).
+    /// The detail: printable ASCII, at most [`MAX_DETAIL`] bytes for the refusals [`judge`] gives, starting with
+    /// [`NOT_READINGS`]: `not readings (every reading 0)` or the field with its value and unit, `not readings (PPT
+    /// limit 0.2 W)`, `not readings (SoC voltage 2.3 V)`, in scientific notation from 10^4 on, and a limit above its
+    /// ceiling with [`TOO_HIGH`]: `not readings (EDC limit 9.8e8 A too high)`.
     pub fn detail(&self) -> String {
+        let shown = |v: f64| {
+            if v.abs() < 1.0e4 {
+                format!("{v:.1}")
+            } else {
+                format!("{v:.1e}")
+            }
+        };
         match self {
             Refusal::Unfilled => format!("{NOT_READINGS}every reading 0)"),
-            Refusal::LowLimit(f, v) | Refusal::HighLimit(f, v) | Refusal::OutOfRange(f, v) => {
-                let shown = if v.abs() < 1.0e4 {
-                    format!("{v:.1}")
-                } else {
-                    format!("{v:.1e}")
-                };
-                format!("{NOT_READINGS}{} {shown} {})", f.name(), f.unit())
+            Refusal::LowLimit(f, v) | Refusal::OutOfRange(f, v) => {
+                format!("{NOT_READINGS}{} {} {})", f.name(), shown(*v), f.unit())
             }
+            Refusal::HighLimit(f, v) => format!(
+                "{NOT_READINGS}{} {} {}{TOO_HIGH})",
+                f.name(),
+                shown(*v),
+                f.unit()
+            ),
         }
     }
 }
 
-/// The fields a record of readings drops: a reading or clock setting of exactly 0 (not filled), a single limit of 0
-/// other than the PPT limit (a limit the CPU does not have).
+/// What the detail of a [`Refusal::HighLimit`] puts after the value and its unit.
+pub const TOO_HIGH: &str = " too high";
+
+/// The fields a record of readings drops: a reading or clock setting of exactly 0 (not filled), a single limit below
+/// [`MIN_LIMIT`] other than the PPT limit (a limit the CPU does not have, #152 review M1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Dropped(u16);
 
@@ -348,21 +367,8 @@ impl Verdict {
 /// Judges a record (module documentation: the rule and the order of the checks).
 pub fn judge(values: &Values) -> Verdict {
     let present = |field: Field| values.get(field.index()).copied().flatten();
-    let mut dropped = Dropped::NONE;
-    // 1. Limits below MIN_LIMIT (#152). `<` is false for NaN, which step 3 refuses.
-    let mut low = FIELDS
-        .into_iter()
-        .filter(|f| f.kind() == Kind::Limit)
-        .filter_map(|f| present(f).filter(|v| *v < MIN_LIMIT).map(|v| (f, v)));
-    if let Some((field, value)) = low.next() {
-        let only = low.next().is_none();
-        if only && field != Field::PptLimit && value == 0.0 {
-            dropped = dropped.with(field);
-        } else {
-            return Verdict::Refuse(Refusal::LowLimit(field, value));
-        }
-    }
-    // 2. A record of zeros (item 292).
+    // 1. A record of zeros (item 292), whatever its limits: judged first, so that every record of zeros is skipped
+    // alike (item 292 follow-up review I-2).
     let mut readings = FIELDS
         .into_iter()
         .filter(|f| f.kind() == Kind::Reading)
@@ -370,6 +376,23 @@ pub fn judge(values: &Values) -> Verdict {
         .peekable();
     if readings.peek().is_some() && readings.all(|v| v == 0.0) {
         return Verdict::Refuse(Refusal::Unfilled);
+    }
+    // 2. Limits below MIN_LIMIT (#152). A value that is not finite is left to step 3, which refuses it.
+    let mut dropped = Dropped::NONE;
+    let mut low = FIELDS
+        .into_iter()
+        .filter(|f| f.kind() == Kind::Limit)
+        .filter_map(|f| {
+            present(f)
+                .filter(|v| v.is_finite() && *v < MIN_LIMIT)
+                .map(|v| (f, v))
+        });
+    if let Some((field, value)) = low.next() {
+        if low.next().is_none() && field != Field::PptLimit {
+            dropped = dropped.with(field);
+        } else {
+            return Verdict::Refuse(Refusal::LowLimit(field, value));
+        }
     }
     // 3. Every other value (item 301).
     for field in FIELDS {
@@ -384,7 +407,7 @@ pub fn judge(values: &Values) -> Verdict {
             return Verdict::Refuse(Refusal::OutOfRange(field, value));
         }
         match field.kind() {
-            // Step 1 dealt with the limits below MIN_LIMIT.
+            // Step 2 dealt with the limits below MIN_LIMIT.
             Kind::Limit => {
                 if value > max {
                     return Verdict::Refuse(Refusal::HighLimit(field, value));

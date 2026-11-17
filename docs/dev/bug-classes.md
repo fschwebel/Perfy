@@ -242,7 +242,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     0 is its "not filled"; Tctl 0 °C, PPT 0 W, TDC and EDC 0 A and core voltage 0 V were stored as readings.
     `rmsdk_helper::judge` drops each reading and clock setting of exactly 0 and refuses a record whose readings are
     all 0 (`rmsdk_helper` tests `a_record_whose_every_reading_is_0_is_refused`,
-    `each_reading_of_exactly_0_is_dropped_and_any_other_kept`, `the_helper_sends_no_reading_of_0`).
+    `each_reading_of_exactly_0_is_dropped_and_the_rest_kept`, `the_helper_sends_no_reading_of_0`).
 
 ### BC-09 Blocking calls on the 1 Hz path
 
@@ -1479,6 +1479,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     move above, it alone fails). A test that takes its expectations from the code under test needs one independent
     expectation per list; the limits have theirs in
     `the_ceiling_of_each_limit_is_the_stores_bound_for_its_reading`.
+  - 2026-11-17 (items 292 and 301, integration): the judgement of a Ryzen Master record written twice, in the
+    broker's helper (its limits, ceilings and lists of readings and clock settings) and in `perfy_model::rmsdk` (the
+    store's repair), with different ceilings (3 000 W and A against 10 000) and different verdicts, so the repair would
+    have refused records the broker kept. Fixed: one definition, `perfy_model::rmsdk::judge`, which
+    `rmsdk_helper::judge` calls (the classes of the fields are `Field::kind`, pinned from the broker by
+    `the_judgement_classes_each_field_of_the_record`, which replaces the three tests above), and the tripwire
+    `broker::rmsdk_version_tests::the_broker_gives_the_judgements_verdict_on_any_record` compares the two over
+    20 000 seeded records; `PerfyAdmin.psm1`'s texts of the records out of range are compared with the helper's
+    (`the_staged_steps_know_the_states_of_the_records_out_of_range`, and the upgrade behaviour test).
 
 ### BC-73 Audit evidence not bound to the artefact that is used
 
@@ -10300,22 +10309,24 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (`rg -n "temperature|deci|kelvin" crates/perfy-collect/src/providers crates/perfy-model/src/board.rs`).
 - **Prevention**: judge the record where it is read, on facts no hardware breaks (a PPT limit of at least 1 W; no
   reading or clock setting of a running CPU is exactly 0), and turn a failed record into a failed read with its
-  reason; a fact one CPU might lack (one other limit at 0) drops that value only, as does a reading of exactly 0
+  reason; a fact one CPU might lack (one other limit below 1) drops that value only, as does a reading of exactly 0
   beside readings that are not 0 (a Tctl of 0.000 °C needs sub-zero cooling). Judge a value from both sides: a
-  limit above any CPU's (the store's bound for its unit) drops that value only, since a setting can raise a limit
-  that high too. When the judges lead to different treatments (a record skipped, a failed read that restarts the
-  vendor code), the one that names the state comes first: a record whose every reading is 0 is unfilled whatever
-  its limits, so the same unfilled state never gets two treatments.
+  limit above a ceiling no setting reaches (ten times the highest setting found, since "unlimited" settings read
+  high) and a reading outside its physical range refuse the record whole (item 301, BC-2997), skipped as a record of
+  zeros is, so a false refusal costs readings and never a restart of the vendor code. When the judges lead to
+  different treatments (a record skipped, a failed read that restarts the vendor code), the one that names the
+  state comes first: a record whose every reading is 0 is unfilled whatever its limits, so the same unfilled state
+  never gets two treatments. One judgement serves the reader and the store's repair (`perfy_model::rmsdk::judge`).
 - **Regression test**: `rmsdk_helper` tests `a_record_with_impossible_limits_is_a_failed_read_not_a_sample`,
   `a_record_is_refused_on_a_low_ppt_limit_or_two_low_limits`, `a_record_whose_every_reading_is_0_is_refused`,
-  `each_reading_of_exactly_0_is_dropped_and_any_other_kept`, `the_helper_sends_no_reading_of_0` (item 292; the
+  `each_reading_of_exactly_0_is_dropped_and_the_rest_kept`, `the_helper_sends_no_reading_of_0` (item 292; the
   three fail on the judge before the fix, and on one that drops only a Tctl of 0 and counts the clock settings as
-  readings); `a_limit_above_the_ceiling_of_its_unit_is_dropped_and_the_readings_kept` (item 292 review L3, fails
-  before the fix), `limits_up_to_the_ceiling_of_their_unit_are_kept`,
-  `the_ceiling_of_each_limit_is_the_stores_bound_for_its_reading`;
+  readings); `a_limit_above_the_ceiling_of_its_unit_refuses_the_record` (item 301, which replaced item 292 review
+  L3's test of a dropped high limit), `limits_up_to_the_ceiling_of_their_unit_are_kept`,
+  `a_run_of_records_out_of_range_is_skipped_and_the_helper_keeps_running`;
   `a_run_of_the_records_of_2026_11_06_is_skipped_and_the_helper_keeps_running` (follow-up review I-2, fails on the
   previous order with `a_record_whose_every_reading_is_0_is_refused` and
-  `every_refusal_detail_starts_with_the_prefix_the_staged_steps_allow`).
+  `every_refusal_detail_starts_with_the_prefix_the_staged_steps_allow`); `perfy-model` `rmsdk::tests`.
 - **Instances**:
   - 2026-11-06: the Ryzen Master SDK record (`rmsdk_helper::judge`, fixed).
   - 2026-11-16 (item 292, D4): records stored 2026-11-08 to 2026-11-10 in runs of up to 21 minutes: Tctl 0 °C,
@@ -10340,7 +10351,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `P_LIMIT` reaches 1e9), so the same SDK failure stored a TDC limit of 3 910.9 A, an EDC limit of 9.8e8 A and a
     PPT limit of 7.8e8 W. Fixed in `rmsdk_helper::judge`: a limit above the store's bound for its unit (3 000 W,
     3 000 A, 200 °C) is dropped. Checked, not instances: the Intel PL1 and PL2 limits and the PL1 time window are
-    decoded from fields of fixed width (`board::msr::pkg_power_limit`), which `P_LIMIT` covers.
+    decoded from fields of fixed width (`board::msr::pkg_power_limit`), which `P_LIMIT` covers. Since the
+    integration of items 292 and 301 (2026-11-17), the helper applies the record judgement: a limit above
+    10 000 W, 10 000 A or 200 °C refuses the record, which the helper skips (BC-2997, DEC-217).
   - 2026-11-16 (item 292 follow-up review I-2): the low-limit judge ran before the zero judge, so a record of zeros
     with a PPT limit below 1 W or two low limits (the #152 record of 2026-11-06 itself: every value 0, TDC and cHTC
     limits 0, a PPT limit of 0.2 W) was a failed read, five of which restarted the helper and initialised the SDK
@@ -10772,6 +10785,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     cause is not established. Searched: the other notes of the staged steps on broker states (the Contended note of
     `Invoke-PerfyMsiUpgradeStep`, the "not proven" note of a stopped driver in `Invoke-PerfyHelperReenableStep`):
     each says what its state proves.
+  - 2026-11-17 (items 292 and 301, integration): the helper now skips the records refused for a limit above its
+    ceiling or a value outside its range, with their own status texts (`...(EDC limit 9.8e8 A too high)`,
+    `...(SoC voltage 2.3 V)`, `...(values out of range for 1800 s)`), which the outside allow-list's prefix would have
+    passed as a failure outside the installation. Fixed: `Test-PerfyEvidenceUnfilled` knows them
+    (`$script:PerfyOutOfRangeState`, `$script:PerfyOutOfRangeRecord`), a high limit's text ends with `too high` so
+    that it reads apart from a low limit's (#152), and both sides are tied by tests
+    (`the_staged_steps_know_the_states_of_the_records_out_of_range`, `MsiUpgrade.Tests.ps1`).
 
 ### BC-2910 A test that takes an asynchronous end for done
 
@@ -12223,7 +12243,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   it detects the chips again; the Intel MSR reads are held back with a growing wait (`FAIL_LIMIT`), not restarted;
   the agent reopens the GPU libraries on a GPU-list mismatch on purpose (SG3AR-F03).
 - **Prevention**: a result the vendor ends by itself is skipped with a status, as a sample on a held bus mutex is,
-  and neither counts toward the limit nor resets it (`rmsdk_helper::Refusal::Unfilled`); only failed reads count.
+  and neither counts toward the limit nor resets it (`perfy_model::rmsdk::Refusal::Unfilled`, and since item 301 a
+  record out of range, in the same run); only failed reads count.
   The skip is bounded in time, beyond the longest run seen (`rmsdk_helper::UNFILLED_LIMIT`): at the bound the
   helper ends with a status that says so, so that a state the vendor does not end by itself still gets a new
   initialisation, at most one per bound.
@@ -12324,23 +12345,27 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   each, does an impossible value drop or flag that value only, while the others are stored?
 - **Prevention**: judge such a record as a whole, with one function the reader and the store share
   (`perfy_model::rmsdk::judge`): any physically impossible value refuses the record, and the exceptions are named
-  (a value of 0 that the caller's zeroing left, a single limit of 0); records stored under an older judgement are
+  (a value of 0 that the caller's zeroing left, a single limit below 1 other than the PPT limit); records stored
+  under an older judgement are
   repaired (BC-2998). A bound on a setting (a limit) lies far above every setting found, ten times the highest: a
   setting rarely changes, so a bound that refused a real one would refuse every record of that machine (item 301
   review F1).
 - **Regression test**: `perfy-model` `rmsdk::tests` (`a_reading_or_setting_outside_its_range_refuses_the_record`,
   `a_limit_above_the_ceiling_of_its_unit_refuses_the_record`, `limits_up_to_ten_times_the_highest_setting_found_are_kept`,
-  `a_single_limit_of_0_is_dropped_and_any_other_value_below_1_refuses`, `the_verdict_follows_the_rule_on_any_record`,
+  `a_single_limit_below_1_other_than_the_ppt_limit_is_dropped`, `the_verdict_follows_the_rule_on_any_record`,
   20 000 seeded records with absurd values); `perfy-collector`
   `broker_client::tests::the_series_are_the_stored_fields_of_the_record_judgement` (the wire's fields and the stored
   series map to the judgement's fields).
 - **Instances**:
-  - 2026-11-16 (item 301): the Ryzen Master record. Fixed in `perfy_model::rmsdk::judge`; the broker's
-    `rmsdk_helper::judge` applies its #152 and item 292 checks until it calls it (integration with the follow-up of
-    item 292), and the stored records are repaired (BC-2998). Checked, not affected: the Kraken status report (each
-    field from its own sensor, a missing one as 0xFF, `board::kraken::status`), the PawnIO board samples (one
-    register read per value), NVML (one call and one result per value), ADLX `GetCurrentGPUMetrics` (a support flag
-    and a result per metric; no false success seen).
+  - 2026-11-16 (item 301): the Ryzen Master record. Fixed in `perfy_model::rmsdk::judge`, which the broker's
+    `rmsdk_helper::judge` calls since the integration with the follow-up of item 292 (2026-11-17, `rmsdk::VERSION`
+    2: the helper skips the records refused for a high limit or a value out of range as it skips the records of
+    zeros, `perfy-broker` `broker::rmsdk_version_tests`), and the stored records are repaired (BC-2998). At the
+    integration the judgement took the helper's order and exception: the records of zeros are judged before the
+    limits, and a single limit below 1 other than the PPT limit is dropped whatever its value. Checked, not affected:
+    the Kraken status report (each field from its own sensor, a missing one as 0xFF, `board::kraken::status`), the
+    PawnIO board samples (one register read per value), NVML (one call and one result per value), ADLX
+    `GetCurrentGPUMetrics` (a support flag and a result per metric; no false success seen).
 
 ### BC-2998 Stored data kept as an older rule stored it
 

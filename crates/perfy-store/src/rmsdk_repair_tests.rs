@@ -315,7 +315,13 @@ fn the_dry_run_counts_what_the_repair_changes_and_writes_nothing() {
         ],
         refused
     );
-    assert_eq!(refused, [60 + 6, 6, 1, 1], "the fixture's refused records");
+    // The 6 records of #152 (every value 0) are records of zeros: judged by their zeros first (item 292 follow-up
+    // review I-2).
+    assert_eq!(
+        refused,
+        [60 + 6 + 6, 0, 1, 1],
+        "the fixture's refused records"
+    );
     assert_eq!((plan.dropped, plan.samples), (dropped, samples));
     assert_eq!(plan.days, 2);
     // Nine series hold a sample to flag in the 00:00 block of day 0 and in the 12:00 and 20:00 blocks of day 1: the
@@ -603,7 +609,7 @@ fn the_repair_waits_until_the_ticks_before_its_cover_are_sealed() {
         panic!("{seen:?}");
     };
     assert_eq!(*c, cover, "the cover set at the first pass is kept");
-    assert_eq!(done.unfilled, 60 + 6);
+    assert_eq!(done.unfilled, 60 + 6 + 6, "with the 6 records of #152");
 }
 
 /// Item 301 integration (BC-91): while the writer's commits fail (here SQLITE_READONLY, as `writer_fail_tests`
@@ -641,8 +647,9 @@ fn the_repair_waits_while_commits_fail() {
     );
 }
 
-/// A record of readings with an EDC limit above its ceiling: the judgement refuses it, and this build's broker,
-/// which applies checks 1 and 2 only, stores it.
+/// A record of readings with an EDC limit above its ceiling: the judgement refuses it. After the cover it stands for a
+/// record the repair leaves to the broker (the broker of this build refuses it as it reads it; one of a later
+/// judgement may store what this one refuses), so the repair must leave it as it is.
 fn high_limit(t: i64) -> Rec {
     with(good(t), &[(6, Some(1.8e6))])
 }
@@ -842,7 +849,11 @@ fn a_day_with_a_row_that_does_not_decode_is_skipped_and_the_others_repaired() {
     };
     assert_eq!((plan.corrupt_days, plan.days), (1, 1));
     assert_eq!(done.days, 1);
-    assert_eq!(done.low_limit, 6, "day 1 repaired");
+    assert_eq!(
+        done.unfilled,
+        6 + 6,
+        "day 1 repaired: the records of #152 and of zeros"
+    );
     let conn = store.w.connection();
     let tctl = read_series(
         conn,

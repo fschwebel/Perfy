@@ -2603,7 +2603,20 @@ fn fake_helper() {
                     Ok(())
                 }
                 fn read(&mut self) -> Result<RmSample, crate::broker::rmsdk_helper::ReadError> {
-                    Ok(RmSample::from_raw(4, &[50.0; RmField::COUNT]))
+                    // A record of readings: 50 in every field, the voltages at 1.2 V (50 V lies outside their range,
+                    // which the record judgement refuses, item 301).
+                    let mut raw = [50.0; RmField::COUNT];
+                    for (slot, field) in raw.iter_mut().zip(RmField::ALL) {
+                        if matches!(
+                            field,
+                            RmField::PeakCoreVoltage
+                                | RmField::AvgCoreVoltage
+                                | RmField::SocVoltage
+                        ) {
+                            *slot = 1.2;
+                        }
+                    }
+                    Ok(RmSample::from_raw(4, &raw))
                 }
                 fn shutdown(&mut self) {}
                 fn audit(&mut self) -> Result<(), crate::broker::rmsdk_helper::Failure> {

@@ -1,14 +1,20 @@
-//! Item 301 review F3: the store's one-time repair of the Ryzen Master records (`perfy-store` `rmsdk_repair`)
-//! judges only the records stored before the first start of a build that has it (its cover). The later records are
-//! this broker's, judged by [`judge`], which applies checks 1 and 2 of `perfy_model::rmsdk::judge` and drops the
-//! readings of 0 (sensors.md §3.4). A change that makes the broker refuse what only the whole judgement refuses
-//! leaves the records the broker stored before it as they are, unless the same change raises
-//! `perfy_model::rmsdk::VERSION`, which runs the repair again with a cover of its own (storage.md §10). Raising it is
-//! right as well when both ship in one release: the repair then runs once, under the new version.
+//! Item 301 (review F3, follow-up review I1): the broker's helper and the store's one-time repair judge the Ryzen
+//! Master records with one function, `perfy_model::rmsdk::judge`: the helper through [`judge`], the repair in
+//! `perfy-store` `rmsdk_repair`. So they agree on every record. The repair judges the records stored before the first
+//! start of a build that has it (its cover) and the broker the later ones, so a change of what the broker refuses or
+//! drops raises `perfy_model::rmsdk::VERSION`: the repair then runs again, with a cover of its own, over the records
+//! the broker stored before the change (storage.md §10). The version is pinned here to the one at which the broker's
+//! verdicts last changed, so that such a change cannot pass without its review.
 
 use super::rmsdk_helper::judge;
-use perfy_model::rmsdk::{self, FIELDS, Values};
+use perfy_model::rmsdk::{self, FIELDS, Field, Values, Verdict};
+use perfy_testkit::check;
+use perfy_testkit::prop::values_in_ranges;
 use perfy_wire::broker::{RmField, RmSample};
+
+/// The version of the judgement at which the broker's verdicts last changed: 2, when its helper started to apply the
+/// whole judgement (a limit above its ceiling or a value outside its range refuses the record, item 301).
+const BROKER_VERDICTS: u32 = 2;
 
 /// A record of a desktop CPU at work with `changes` applied, as the shim gives it (-1: absent).
 fn record(changes: &[(RmField, f64)]) -> RmSample {
@@ -39,7 +45,7 @@ fn record(changes: &[(RmField, f64)]) -> RmSample {
 
 /// The record as `perfy_model::rmsdk::judge` takes it: the judgement's fields are in the shim's record order.
 fn values(sample: &RmSample) -> Values {
-    std::array::from_fn(|i| sample.values.get(i).copied().flatten().map(f64::from))
+    sample.values.map(|v| v.map(f64::from))
 }
 
 #[test]
@@ -49,11 +55,59 @@ fn the_judgement_takes_the_fields_in_the_broker_record_order() {
     assert_eq!(broker, model);
 }
 
-/// Records that only check 3 of the judgement refuses (a limit above its ceiling, a reading outside its range), as
-/// the store held them on 2026-11-06 and 2026-11-10: while the broker keeps them, the repair's version may stay; once
-/// it refuses one, the version must have been raised.
+/// The version is the one at which the broker's verdicts last changed. A change that makes the broker refuse or drop
+/// something else raises `perfy_model::rmsdk::VERSION` and [`BROKER_VERDICTS`] together.
 #[test]
-fn the_repair_version_is_raised_when_the_broker_refuses_more() {
+fn the_version_is_the_one_of_the_brokers_verdicts() {
+    assert_eq!(
+        rmsdk::VERSION,
+        BROKER_VERDICTS,
+        "the broker's verdicts changed with the judgement: raise BROKER_VERDICTS with perfy_model::rmsdk::VERSION, \
+         so that the store's repair judges the records the broker stored before the change"
+    );
+}
+
+/// Over records drawn as the judgement's own property test draws them (absent fields, absurd values, the edges of each
+/// field's range and values inside it), sent through the shim's record (-1 and values that are not finite are
+/// absent, the rest an `f32`): the broker refuses a record exactly when the judgement does, for the same reason, and
+/// keeps every other one with the judgement's dropped fields left out.
+#[test]
+fn the_broker_gives_the_judgements_verdict_on_any_record() {
+    let ranges = FIELDS.map(Field::range);
+    check("rmsdk-broker-verdict", 20_000, |rng, _| {
+        let drawn = values_in_ranges(rng, &ranges);
+        let sample = RmSample::from_raw(16, &drawn.map(|v| v.unwrap_or(-1.0)));
+        match (judge(sample.clone()), rmsdk::judge(&values(&sample))) {
+            (Ok(kept), Verdict::Keep(dropped)) => {
+                for field in FIELDS {
+                    let read = sample.values.get(field.index()).copied().flatten();
+                    let expected = if dropped.contains(field) { None } else { read };
+                    let sent = kept.values.get(field.index()).copied().flatten();
+                    if sent != expected {
+                        return Err(format!(
+                            "{field:?}: the broker sent {sent:?}, the judgement keeps {expected:?}: {sample:?}"
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            // Compared as text: a refusal of a NaN holds a NaN, which equals nothing (none reaches a sample).
+            (Err(got), Verdict::Refuse(expected))
+                if format!("{got:?}") == format!("{expected:?}") =>
+            {
+                Ok(())
+            }
+            (got, expected) => Err(format!(
+                "the broker's {got:?}, the judgement's {expected:?}: {sample:?}"
+            )),
+        }
+    });
+}
+
+/// The records the store held on 2026-11-06 and 2026-11-10 that only check 3 of the judgement refuses (a limit above
+/// its ceiling, a reading outside its range): the broker refuses them, as the repair does.
+#[test]
+fn the_broker_refuses_what_only_the_whole_judgement_refuses() {
     for changes in [
         [(RmField::EdcLimit, 1.8e6)],
         [(RmField::TdcLimit, 5.0e4)],
@@ -66,12 +120,6 @@ fn the_repair_version_is_raised_when_the_broker_refuses_more() {
             rmsdk::judge(&values(&sample)).is_refused(),
             "{changes:?}: the whole judgement refuses it"
         );
-        let refused = judge(sample).is_err();
-        assert!(
-            !refused || rmsdk::VERSION >= 2,
-            "{changes:?}: the broker now refuses what only the whole judgement refuses: raise \
-             perfy_model::rmsdk::VERSION in the same change, so that the store's repair judges the records the \
-             broker stored before it"
-        );
+        assert!(judge(sample).is_err(), "{changes:?}: the broker refuses it");
     }
 }

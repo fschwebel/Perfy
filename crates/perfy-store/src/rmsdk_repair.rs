@@ -5,8 +5,9 @@
 //! impossible limits (an EDC limit of 9.8e8 A), and the records of #152 (a PPT limit of 0 or 0.2 W). Their zeros
 //! reach the minute and hour rollups, so Measurements showed a Tctl minimum of 0 °C over 7 and 30 days. The repair
 //! judges every stored record of the `rmsdk` source with the same function and flags IMPLAUSIBLE (DEC-125) the samples
-//! of each record it refuses, and each value it drops (a reading or clock setting of exactly 0, a single limit of
-//! 0); then it writes the minute and hour rollups of the series-days it changed again, from the usable values.
+//! of each record it refuses, and each value it drops (a reading or clock setting of exactly 0, a single limit below
+//! 1 other than the PPT limit); then it writes the minute and hour rollups of the series-days it changed again, from
+//! the usable values.
 //!
 //! - **Scope**: the series of source [`SOURCE`] whose metric is a stored field of the record
 //!   (`Field::from_metric`), per sample group and entity ([`Target`]); a record is their samples at one tick of the
@@ -26,13 +27,13 @@
 //!   pass that reaches the repair, kept in `job_state` (`<done key>/cover`) so that a restart keeps it. That pass
 //!   is normally the one at start, before the writer takes any frame; a later one when that pass ran the daily job
 //!   or the rewrite of older blobs (the repair takes a pass of its own, BC-2990), failed, or met failing commits (the
-//!   repair waits while they fail), and its cover then also covers the frames taken meanwhile. Only the records before the cover
-//!   are judged: a block that holds ticks on both sides of it (the 4 h block of the upgrade, or the day block of
-//!   that day once the daily job compacted it) is judged up to it. The records after it are the broker's: this
-//!   build's broker applies checks 1 and 2 of the judgement and drops the readings of 0 (sensors.md §3.4), so the
-//!   change that makes it refuse more raises `perfy_model::rmsdk::VERSION`, and the repair runs again, with a cover
-//!   of its own, over the records stored until then (`perfy-broker` test
-//!   `the_repair_version_is_raised_when_the_broker_refuses_more`). The repair waits until every tick of the target
+//!   repair waits while they fail), and its cover then also covers the frames taken meanwhile. Only the records before
+//!   the cover are judged: a block that holds ticks on both sides of it (the 4 h block of the upgrade, or the day block
+//!   of that day once the daily job compacted it) is judged up to it. The records after it are the broker's, whose
+//!   helper judges each record with the same function (sensors.md §3.4), so a change of what the broker refuses or
+//!   drops raises `perfy_model::rmsdk::VERSION`, and the repair runs again, with a cover of its own, over the records
+//!   stored until then (`perfy-broker` `broker::rmsdk_version_tests` compares the broker's verdicts with the
+//!   judgement's and pins the version). The repair waits until every tick of the target
 //!   groups before the cover is sealed (at most one block, 4 h for the 1 s group), since only sealed chunks are
 //!   rewritten.
 //! - **Steps**, one per maintenance pass at least (`Writer::continue_repair`): the dry run counts what the repair

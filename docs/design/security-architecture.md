@@ -267,18 +267,20 @@ Runtime order:
    `RegSetValueExW`; a SYSTEM process can register and start a driver through the SCM without SeLoadDriverPrivilege,
    and job objects do not contain SCM side effects.
 9. **Sampling**: `GetCPUParameters` only, at most once per second (the SMU is shared with board vendor utilities, AMD
-   Software and HWiNFO); fields that return -1 are unavailable; a record with a reading that is not 0 whose PPT limit,
-   or two of its limits, are below 1 W, A or °C is a failed read, a single other such limit is dropped (#152); a limit
-   above 3 000 W, 3 000 A or 200 °C
-   (the store's bounds for those units) is dropped, never a reason to refuse the record, since a limit set to
-   "unlimited" reads high too (item 292 review L3); a record whose every reading present (the
-   fields that are neither limits nor the two clock settings) is 0, whatever its limits (the #152 record of 2026-11-06
-   included, follow-up review I-2), is skipped: no sample, an `Unavailable{Transient}`
-   status per record ("every reading 0"), and neither a failed read nor one that ends a run of them, so the helper
-   keeps its initialisation while the SDK fills its record again (item 292, review L1: a run lasted 1 239 s on
-   2026-11-10; TM-57), for at most 30 minutes in a row: a run that lasts that long ends the helper with the status
-   "every reading 0 for 1800 s", and the restart initialises the SDK again (follow-up review L-3); in any other
-   record a reading or clock setting of exactly 0 is dropped (item 292); 5 failed
+   Software and HWiNFO); fields that return -1 are unavailable; each record is judged by the record judgement the
+   store's repair applies too (`perfy_model::rmsdk::judge`, sensors.md §3.4, DEC-217): a record with a reading that is
+   not 0, or with none present, whose PPT limit, or two of its limits, are below 1 W, A or °C is a failed read, a
+   single other such limit is dropped (#152); a record whose every reading present (the fields that are neither
+   limits nor the two clock settings) is 0, whatever its limits (the #152 record of 2026-11-06 included, follow-up
+   review I-2), and a record with a limit above 10 000 W, 10 000 A or 200 °C or a reading or clock setting outside the
+   store's range of its quantity (item 301; item 292 review L3 dropped such a limit and kept the record), are
+   skipped: no sample, an `Unavailable{Transient}` status per record that names its kind ("every reading 0", or the
+   field and its value), and neither a failed read nor one that ends a run of them, so the helper keeps its
+   initialisation while the SDK fills its record again (item 292, review L1: a run lasted 1 239 s on 2026-11-10;
+   TM-57), and a false refusal on other hardware costs readings, never a restart; for at most 30 minutes in a row,
+   whatever the kinds of the run's records: a run that lasts that long ends the helper with the status "every reading
+   0 for 1800 s" or "values out of range for 1800 s", and the restart initialises the SDK again (follow-up review
+   L-3); in any other record a reading or clock setting of exactly 0 is dropped (item 292); 5 failed
    reads in a row end the helper, and the supervisor's restarts (backoff, then `CrashLoop`) each initialise the SDK
    again; results go to the broker as fixed-layout records. Exception for
    the staged probe only (#148): `rm_probe` also calls the CPU device's read-only identity getters (`GetCoreCount`,

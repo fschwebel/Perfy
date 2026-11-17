@@ -1325,7 +1325,8 @@ event 3 an error). Step `helper-running` fails when the pinned driver runs and n
 60 s, when the helper holds any privilege but SeChangeNotifyPrivilege (SG3b-03), or when the newest rmsdk state after
 the verified start is not Running (SG5-F10; each source's evidence reads only its own `<source>: ` events, which
 interleave, SG5-F11), except two states recorded with a note: a read failure caused outside the installation
-(HELPER-OUTSIDE, BC-2911), and records of zeros of the Ryzen Master SDK, which the step waits for at most 5 s more,
+(HELPER-OUTSIDE, BC-2911), and the records the Ryzen Master helper skips (records of zeros, item 292; values outside
+their range, item 301), which the step waits for at most 5 s more,
 as for a contended bus, and records as no reading proven, their cause not established (item 292 follow-up review
 L-2); step `collector-admitted` fails
 without event 2; the newest state and the helper's privileges are recorded. Then the data tree, the installed state with `RmsdkDir` and the broker event

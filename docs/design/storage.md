@@ -581,22 +581,22 @@ Resolution = max(sensor LSB, analysis step):
     rewrite (the count does not change); nothing refers to a chunk's id.
   - Cover: the repair covers what was stored before the first start of a build that has it: at the first
     maintenance pass that reaches the repair, the tick after the latest tick of the target groups committed or in
-    the open block, kept in `job_state` (`repair/rmsdk/v1/cover`) so that a restart keeps it. That pass is normally
-    the one at start, before the writer takes any frame; a later one when that pass ran the daily job or the rewrite
-    of older blobs, failed, or met failing commits (Bounds below), and its cover then also covers the frames taken
-    meanwhile. Only the records before the cover are judged: a
-    block that holds ticks on both sides of it (the 4 h block of the upgrade, or the day block of that day once the
-    daily job compacted it) is judged up to it. The records after it are the broker's: this build's broker applies
-    checks 1 and 2 of the judgement and drops the readings of 0 ([sensors.md](sensors.md) §3.4), so the change that
-    makes it refuse more raises `perfy_model::rmsdk::VERSION`, and the repair runs again, with a cover of its own,
-    over the records stored until then (the `perfy-broker` test
-    `the_repair_version_is_raised_when_the_broker_refuses_more` fails otherwise). Only sealed chunks are rewritten,
+    the open block, kept in `job_state` (`repair/rmsdk/v2/cover`, the version of the judgement in the key) so that a
+    restart keeps it. That pass is normally the one at start, before the writer takes any frame; a later one when
+    that pass ran the daily job or the rewrite of older blobs, failed, or met failing commits (Bounds below), and its
+    cover then also covers the frames taken meanwhile. Only the records before the cover are judged: a block that
+    holds ticks on both sides of it (the 4 h block of the upgrade, or the day block of that day once the daily job
+    compacted it) is judged up to it. The records after it are the broker's, whose helper judges each record with the
+    same function ([sensors.md](sensors.md) §3.4), so a change of what the broker refuses or drops raises
+    `perfy_model::rmsdk::VERSION`, and the repair runs again, with a cover of its own, over the records stored until
+    then (`perfy-broker` `broker::rmsdk_version_tests` compares the broker's verdicts with the judgement's over seeded
+    records and pins the version). Only sealed chunks are rewritten,
     so the repair waits until every tick of the target groups before the cover is sealed (at most one 4 h block).
   - Steps: the dry run counts the records the judgement refuses (by reason), the values it drops, the samples to
     flag, the chunks, the days, the first and the last refused record; the host logs it (`WriterStatus::repair`), and
     the apply starts at the next maintenance pass (60 s later): one transaction per group and UTC day with something
     to flag (its chunks and the rollups of its changed series; failpoint `repair.before_commit`), then one
-    transaction with the done mark `repair/rmsdk/v1` (its cover) and the counts (`.../refused`, `.../flagged`,
+    transaction with the done mark `repair/rmsdk/v2` (its cover) and the counts (`.../refused`, `.../flagged`,
     `.../first`, `.../last`); the host logs what changed. No event kind of §4 fits a repair of stored data (they
     record the machine, the collector's gaps and the readers' marks), so the log and these rows record it. A pass
     that fails (other than on a full disk, which leaves the repair for a later pass) stops the repair until the next
@@ -613,8 +613,9 @@ Resolution = max(sensor LSB, analysis step):
     repair cannot tell those records any more. With the default 30 raw days, the raw data of 2026-11-06 to
     2026-11-10 leaves the raw tier from 2026-12-06 to 2026-12-10, so the build must ship before then; the minute
     rollups of those days are kept 365 days and the hour rollups forever.
-  - Version: `perfy_model::rmsdk::VERSION` names the judgement in the done mark; a later judgement that refuses more
-    raises it, and the repair runs again with a cover of its own.
+  - Version: `perfy_model::rmsdk::VERSION` names the judgement in the done mark; a later judgement that refuses more,
+    or a change of the broker's verdicts, raises it, and the repair runs again with a cover of its own. It is 2 since
+    the broker's helper applies the judgement (the integration of items 292 and 301; 1 never shipped).
   - Bounds: 200 ms per maintenance pass (`rmsdk_repair::BUDGET`) and at least one day, in a pass of its own: not one
     that ran the daily job (whose budget the pass spent, and which runs again at once when it stopped at it) nor one
     that rewrote older blobs, so a pass still spends at most one such budget besides its seals and a vacuum's

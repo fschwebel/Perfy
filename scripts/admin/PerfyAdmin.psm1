@@ -5800,11 +5800,12 @@ function Test-PerfyEvidenceOutside {
     is also the broker's reason for a helper that crashed or broke the protocol (review M1 of #154): only
     "<source>: Unavailable (Contended)" (another tool holds the bus, DEC-118) and the two non-fatal read failures of
     the rmsdk helper, "rmsdk: Unavailable (Transient): GetCPUParameters: Sdk(" (the SDK returned an error status) and
-    "...: GetCPUParameters: not readings (" (a record refused, #152), both seen while AMD Software's
-    CPUMetricsServer.exe holds the SDK. That prefix starts every refusal of the helper's judge
+    "...: GetCPUParameters: not readings (" (a record with limits no CPU has beside readings, #152), both seen while
+    AMD Software's CPUMetricsServer.exe holds the SDK. That prefix starts every refusal of the helper's judge
     (rmsdk_helper::NOT_READINGS; a test of that module checks this list for it). It also starts the statuses of the
-    records of zeros (item 292), whose cause is not established: those are Test-PerfyEvidenceUnfilled's, not outside
-    failures (item 292 follow-up review L-2). The helper is alive and retries, so an install or re-enable step
+    records the helper skips, whose cause is not established: the records of zeros (item 292; the #152 record itself,
+    its every value 0, is one) and the records with a value outside its range (item 301). Those are
+    Test-PerfyEvidenceUnfilled's, not outside failures (item 292 follow-up review L-2). The helper is alive and retries, so an install or re-enable step
     records the state instead of failing. A structured exception (Seh), an exit, a protocol breach, every other
     Transient detail, Disabled, CrashLoop, Hung and Panicked still fail (SG5-F10). Pure.
     #>
@@ -5831,17 +5832,30 @@ function Test-PerfyEvidenceOutside {
 # "rmsdk: Unavailable (Transient): " and the helper's rmsdk_helper::ZEROS, which a test of that module and the
 # upgrade behaviour test compare with this text.
 $script:PerfyZerosState = 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (every reading 0'
+# Item 301: the start of the state event of the end of a run of skipped records whose last one held a value outside its
+# range ("...(values out of range for 1800 s)"), "rmsdk: Unavailable (Transient): " and the helper's
+# rmsdk_helper::OUT_OF_RANGE; and the start of every refusal's state event, rmsdk_helper::NOT_READINGS. The same
+# tests compare these texts.
+$script:PerfyOutOfRangeState = 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (values out of range'
+$script:PerfyNotReadingsState = 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings ('
+# Item 301: what follows PerfyNotReadingsState in the state event of a record the helper skips for a value outside its
+# range: a reading or clock setting (a name without " limit ", its value, one of the judgement's units), or a limit
+# above its ceiling (its name, value and unit, then "too high"). A limit below 1 beside readings (#152), a name with
+# " limit " and no "too high", is a failed read (Test-PerfyEvidenceOutside). A test of the rmsdk helper checks the
+# helper's texts against this form.
+$script:PerfyOutOfRangeRecord = '(?:(?![A-Za-z ]* limit )[A-Za-z][A-Za-z ]* [^ ()]+ (?:C|W|A|V|MHz)|[A-Za-z]+ limit [^ ()]+ [A-Za-z]+ too high)\)'
 
 function Test-PerfyEvidenceUnfilled {
     <#
     .SYNOPSIS
-    Item 292 (follow-up review L-2): whether the newest state event of the rmsdk source (Get-PerfyRmsdkEvidence)
-    says that the helper's newest records were records of zeros, which it skips: the SDK returned success without
-    filling its record ("rmsdk: Unavailable (Transient): GetCPUParameters: not readings (every reading 0)"), or a
-    run of them reached its bound and the helper ends to initialise the SDK again ("...(every reading 0 for 1800
-    s)"); either may carry the event budget's count. Runs of them ended on their own after up to 21 minutes, and
-    their cause is not established, so the state proves no reading and says nothing about the installation.
-    Another source, or any other text, is not. Pure.
+    Item 292 (follow-up review L-2) and item 301: whether the newest state event of the rmsdk source
+    (Get-PerfyRmsdkEvidence) says that the helper's newest records were records it skips, which are not readings: the
+    SDK returned success without filling its record ("rmsdk: Unavailable (Transient): GetCPUParameters: not readings
+    (every reading 0)"), or with a value outside its range ("...(SoC voltage 2.3 V)", "...(EDC limit 1.8e6 A too
+    high)"), or a run of them reached its bound and the helper ends to initialise the SDK again ("...(every reading 0
+    for 1800 s)", "...(values out of range for 1800 s)"); each may carry the event budget's count. Runs of records of
+    zeros ended on their own after up to 21 minutes, and the cause of such records is not established, so the state
+    proves no reading and says nothing about the installation. Another source, or any other text, is not. Pure.
     #>
     [CmdletBinding()]
     [OutputType([bool])]
@@ -5849,8 +5863,17 @@ function Test-PerfyEvidenceUnfilled {
     if ($null -eq $Evidence) { return $false }
     $source = if ($Evidence.Contains('source')) { [string]$Evidence.source } else { 'rmsdk' }
     if ($source -cne 'rmsdk') { return $false }
-    $pattern = '\A' + [regex]::Escape($script:PerfyZerosState) + '(\)| for [0-9]{1,6} s\))( \([0-9]{1,6} earlier state events left out\))?\z'
-    return [regex]::IsMatch([string]$Evidence.state, $pattern)
+    $budget = '( \([0-9]{1,6} earlier state events left out\))?\z'
+    $patterns = @(
+        ('\A' + [regex]::Escape($script:PerfyZerosState) + '(\)| for [0-9]{1,6} s\))' + $budget),
+        ('\A' + [regex]::Escape($script:PerfyOutOfRangeState) + ' for [0-9]{1,6} s\)' + $budget),
+        ('\A' + [regex]::Escape($script:PerfyNotReadingsState) + $script:PerfyOutOfRangeRecord + $budget)
+    )
+    $state = [string]$Evidence.state
+    foreach ($pattern in $patterns) {
+        if ([regex]::IsMatch($state, $pattern)) { return $true }
+    }
+    return $false
 }
 
 function Get-PerfyHelperRunningDetail {
@@ -5858,16 +5881,16 @@ function Get-PerfyHelperRunningDetail {
     .SYNOPSIS
     The detail of a passed helper-running step: "last state: <state>", and the note that the state is recorded, not
     failed, so the result still says that the readings are missing: for an outside read failure
-    (Test-PerfyEvidenceOutside) that its cause is outside the installation, for records of zeros after a verified
-    start (Test-PerfyEvidenceUnfilled, item 292 follow-up review L-2) that no reading is proven and the cause is not
-    established. Pure.
+    (Test-PerfyEvidenceOutside) that its cause is outside the installation, for skipped records after a verified
+    start (records of zeros or with a value outside its range, Test-PerfyEvidenceUnfilled, item 292 follow-up review
+    L-2, item 301) that no reading is proven and the cause is not established. Pure.
     #>
     [CmdletBinding()]
     [OutputType([string])]
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Evidence)
     $detail = 'last state: ' + [string]$Evidence.state
     if ([bool]$Evidence.running -and (Test-PerfyEvidenceUnfilled -Evidence $Evidence)) {
-        $detail += '; recorded, not failed: the helper started and passed its check, but its newest records are records of zeros, which it skips (item 292), so no reading is proven; their cause is not established'
+        $detail += '; recorded, not failed: the helper started and passed its check, but its newest records are not readings (records of zeros, or a value outside its range), which it skips (items 292 and 301), so no reading is proven; their cause is not established'
     }
     elseif (Test-PerfyEvidenceOutside -Evidence $Evidence) {
         $detail += '; recorded, not failed: the helper started and passed its check, and its reads fail for a reason outside the installation (HELPER-OUTSIDE)'
@@ -5897,9 +5920,10 @@ function Wait-PerfyBrokerEvidence {
     (Get-PerfyRmsdkEvidence), and with -Pawnio for the verified PawnIO helper start too (SG5-F11), polling the
     Application log; returns {events, evidence, pawnio, waitedSeconds, contendedSeen, zerosSeen} (pawnio $null
     without -Pawnio; contendedSeen the sources whose newest state was Unavailable (Contended) at some poll;
-    zerosSeen whether the newest rmsdk state was one of records of zeros at some poll). BC-350: while the newest
-    state of a source is Unavailable (Contended) (transient, DEC-118), or the newest rmsdk state is one of records
-    of zeros (Test-PerfyEvidenceUnfilled, item 292 follow-up review L-2), the wait goes on for at most
+    zerosSeen whether the newest rmsdk state was one of skipped records at some poll). BC-350: while the newest
+    state of a source is Unavailable (Contended) (transient, DEC-118), or the newest rmsdk state is one of skipped
+    records (records of zeros or with a value outside its range, Test-PerfyEvidenceUnfilled, item 292 follow-up
+    review L-2, item 301), the wait goes on for at most
     -ContendedSeconds more (5) from the first such poll, ends as soon as a newer Running state is the newest, and
     leaves a persisting state to Get-PerfyHelperRunningProblem and Get-PerfyHelperRunningDetail.
     #>
@@ -6179,8 +6203,8 @@ function Wait-PerfyHelperEvidence {
     .SYNOPSIS
     Waits up to -TimeoutSeconds for the broker events of a verified helper start of -Source (Get-PerfyRmsdkEvidence:
     running, and the newest state of that source still a Running one), polling the Application log since -Since;
-    returns {events, <source>, waitedSeconds}. A transient Contended state (BC-350), or records of zeros of the rmsdk
-    helper (Test-PerfyEvidenceUnfilled), are waited through like any other not-yet-Running state; the final
+    returns {events, <source>, waitedSeconds}. A transient Contended state (BC-350), or records the rmsdk helper skips
+    (Test-PerfyEvidenceUnfilled), are waited through like any other not-yet-Running state; the final
     judgement is Get-PerfyHelperRunningProblem's, and Get-PerfyHelperRunningDetail's note says what a persisting one
     proves.
     #>
@@ -7524,8 +7548,8 @@ function Invoke-PerfyMsiUpgradeStep {
         $helper = @(Get-PerfyHelperRunningProblem -Evidence $waited.evidence -Driver $Result.driver)
         $helperDetail = if ($helper.Count -gt 0) { $helper -join '; ' } else { Get-PerfyHelperRunningDetail -Evidence $waited.evidence }
         if (($helper.Count -eq 0) -and (@($waited.contendedSeen) -contains 'rmsdk')) { $helperDetail += '; a contended state was seen and recovered (BC-350)' }
-        # Item 292 (follow-up review L-2): records of zeros during the wait, then a reading.
-        if (($helper.Count -eq 0) -and [bool]$waited.zerosSeen -and -not (Test-PerfyEvidenceUnfilled -Evidence $waited.evidence)) { $helperDetail += '; records of zeros were seen, then a reading (item 292)' }
+        # Item 292 (follow-up review L-2) and item 301: skipped records during the wait, then a reading.
+        if (($helper.Count -eq 0) -and [bool]$waited.zerosSeen -and -not (Test-PerfyEvidenceUnfilled -Evidence $waited.evidence)) { $helperDetail += '; records that are not readings were seen, then a reading (items 292 and 301)' }
         Add-PerfyStep -Result $Result -Name 'helper-running' -Ok ($helper.Count -eq 0) -Detail $helperDetail
     }
     if ($WithPawnio) {

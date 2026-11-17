@@ -81,7 +81,9 @@ fn a_record_of_readings_is_kept_whole() {
 }
 
 /// Item 292: the stored records of 2026-11-08 to 2026-11-10 (every stored reading 0), alone, beside the impossible
-/// limits some of them held and beside filled clock settings, and the record of #152 without its low limits.
+/// limits some of them held and beside filled clock settings; and, judged by their zeros before their limits (item 292
+/// follow-up review I-2), the record of #152 (2026-11-06: a PPT limit of 0.2 W, TDC and cHTC limits of 0 and every
+/// value 0) and records of zeros with a PPT limit or two limits below 1.
 #[test]
 fn a_record_whose_every_reading_is_0_is_refused_whatever_its_limits_and_settings() {
     let cases = [
@@ -92,6 +94,18 @@ fn a_record_whose_every_reading_is_0_is_refused_whatever_its_limits_and_settings
         zeros_beside(&[(Field::FclkFreq, 2_100.0), (Field::CclkFmax, 5_750.0)]),
         zeros_beside(&[(Field::PptLimit, 200.0), (Field::HtcLimit, 0.0)]),
         record(&[(Field::Temperature, -0.0), (Field::VddPower, 0.0)]),
+        zeros_beside(&[
+            (Field::PptLimit, 0.2),
+            (Field::TdcLimit, 0.0),
+            (Field::HtcLimit, 0.0),
+            (Field::EdcLimit, 193.3),
+        ]),
+        zeros_beside(&[(Field::PptLimit, 0.2)]),
+        record(&[
+            (Field::Temperature, 0.0),
+            (Field::TdcLimit, 0.0),
+            (Field::HtcLimit, 0.0),
+        ]),
     ];
     for values in cases {
         assert_eq!(
@@ -102,8 +116,8 @@ fn a_record_whose_every_reading_is_0_is_refused_whatever_its_limits_and_settings
     }
 }
 
-/// #152: a PPT limit below 1 W, or two limits below 1, refuse the record (2026-11-06: a PPT limit of 0.2 W, TDC and
-/// cHTC limits of 0 and every value 0); the first such limit is named.
+/// #152: beside a reading that is not 0, or with no reading present, a PPT limit below 1 W or two limits below 1
+/// refuse the record; the first such limit is named.
 #[test]
 fn a_low_ppt_limit_or_two_low_limits_refuse_the_record() {
     for (changes, named) in [
@@ -125,35 +139,35 @@ fn a_low_ppt_limit_or_two_low_limits_refuse_the_record() {
             "{changes:?}"
         );
     }
-    // The record of #152: its low limits name it before its zeros.
-    let first = zeros_beside(&[
+    // The limits of the record of #152 beside a reading that is not 0, and without any reading.
+    let limits = [
         (Field::PptLimit, 0.2),
         (Field::TdcLimit, 0.0),
         (Field::HtcLimit, 0.0),
         (Field::EdcLimit, 193.3),
-    ]);
-    assert_eq!(
-        judge(&first),
-        Verdict::Refuse(Refusal::LowLimit(Field::PptLimit, 0.2))
-    );
+    ];
+    for values in [
+        record(&[limits.as_slice(), &[(Field::Temperature, 47.875)]].concat()),
+        record(&limits),
+    ] {
+        assert_eq!(
+            judge(&values),
+            Verdict::Refuse(Refusal::LowLimit(Field::PptLimit, 0.2)),
+            "{values:?}"
+        );
+    }
 }
 
-/// #152 review M1: a CPU may report a limit it does not have as 0, so a single limit of 0 other than the PPT limit is
-/// dropped and the rest kept; any other single limit below 1 is impossible and refuses the record (item 301).
+/// #152 review M1: a CPU may report a limit it does not have as 0 rather than -1, so a single limit below 1 other than
+/// the PPT limit is dropped and the rest kept, as the broker's helper has dropped it since #152 (item 301
+/// integration: one rule for the helper and the repair).
 #[test]
-fn a_single_limit_of_0_is_dropped_and_any_other_value_below_1_refuses() {
+fn a_single_limit_below_1_other_than_the_ppt_limit_is_dropped() {
     for field in [Field::TdcLimit, Field::EdcLimit, Field::HtcLimit] {
-        for zero in [0.0, -0.0] {
-            assert_eq!(
-                judge(&desktop_with(&[(field, zero)])),
-                Verdict::Keep(Dropped::NONE.with(field)),
-                "{field:?} {zero}"
-            );
-        }
-        for low in [0.5, 0.999, -1.0e-3, -5.0, -3.0e38] {
+        for low in [0.0, -0.0, 0.5, 0.999, -1.0e-3, -5.0, -3.0e38] {
             assert_eq!(
                 judge(&desktop_with(&[(field, low)])),
-                Verdict::Refuse(Refusal::LowLimit(field, low)),
+                Verdict::Keep(Dropped::NONE.with(field)),
                 "{field:?} {low}"
             );
         }
@@ -363,7 +377,9 @@ fn a_value_that_is_not_finite_refuses_the_record() {
     }
 }
 
-/// The details fit the broker's status detail after `GetCPUParameters: ` and name the field and its value.
+/// The details fit the broker's status detail after `GetCPUParameters: ` and name the field and its value; a limit
+/// above its ceiling says so (`too high`), so that it reads apart from a limit below 1 (#152). [`judge`] names a limit
+/// in a low or high limit refusal only.
 #[test]
 fn the_details_are_short_printable_ascii_and_name_the_value() {
     assert_eq!(Refusal::Unfilled.detail(), "not readings (every reading 0)");
@@ -373,7 +389,7 @@ fn the_details_are_short_printable_ascii_and_name_the_value() {
     );
     assert_eq!(
         Refusal::HighLimit(Field::EdcLimit, 983_112_450.0).detail(),
-        "not readings (EDC limit 9.8e8 A)"
+        "not readings (EDC limit 9.8e8 A too high)"
     );
     assert_eq!(
         Refusal::OutOfRange(Field::SocVoltage, 2.34).detail(),
@@ -395,11 +411,14 @@ fn the_details_are_short_printable_ascii_and_name_the_value() {
     ];
     for field in FIELDS {
         for value in values {
-            for refusal in [
-                Refusal::LowLimit(field, value),
-                Refusal::HighLimit(field, value),
-                Refusal::OutOfRange(field, value),
-            ] {
+            let mut refusals = vec![Refusal::OutOfRange(field, value)];
+            if field.kind() == Kind::Limit {
+                refusals.extend([
+                    Refusal::LowLimit(field, value),
+                    Refusal::HighLimit(field, value),
+                ]);
+            }
+            for refusal in refusals {
                 let detail = refusal.detail();
                 assert!(
                     detail.len() <= MAX_DETAIL,
@@ -477,42 +496,16 @@ fn the_stored_fields_are_the_catalogues_rmsdk_metrics() {
     assert_eq!(Field::from_metric("cpu.temp.ccd"), None);
 }
 
-/// Over random records, with absurd values among them: a kept record keeps only values of their ranges (or a dropped
-/// 0), a refused record holds a value the rule refuses, and judging again gives the same verdict.
+/// Over random records, with absurd values among them and the edges of each field's range (the records the broker's
+/// tripwire `perfy-broker` `broker::rmsdk_version_tests` draws too, `perfy_testkit::prop::values_in_ranges`): a kept
+/// record keeps only values of their ranges (or a dropped 0, or a single dropped limit below 1 other than the PPT
+/// limit), a refused record holds a value the rule refuses (a low or high limit refusal names a limit), and judging
+/// again gives the same verdict.
 #[test]
 fn the_verdict_follows_the_rule_on_any_record() {
-    let absurd = [
-        0.0,
-        -0.0,
-        f64::NAN,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::MAX,
-        f64::MIN,
-        f64::MIN_POSITIVE,
-        -1.0,
-        0.999,
-        1.0,
-        3_000.0,
-        3_000.1,
-        10_000.0,
-        10_000.1,
-        7.8e8,
-    ];
+    let ranges = FIELDS.map(Field::range);
     check("rmsdk-verdict", 20_000, |rng, _| {
-        let mut values = [None; COUNT];
-        for (slot, field) in values.iter_mut().zip(FIELDS) {
-            *slot = match rng.below(4) {
-                0 => None,
-                1 => Some(absurd[rng.below(absurd.len() as u64) as usize]),
-                2 => Some(0.0),
-                _ => {
-                    let (min, max) = field.range();
-                    let (lo, hi) = (min.max(-1e4), max.min(1e4));
-                    Some(lo + rng.unit_f64() * (hi - lo))
-                }
-            };
-        }
+        let values = perfy_testkit::prop::values_in_ranges(rng, &ranges);
         let verdict = judge(&values);
         // Compared as text: a refusal of a NaN holds a NaN, which equals nothing.
         if format!("{:?}", judge(&values)) != format!("{verdict:?}") {
@@ -533,7 +526,10 @@ fn the_verdict_follows_the_rule_on_any_record() {
                         continue;
                     };
                     let kept_ok = if dropped.contains(field) {
-                        v == 0.0
+                        match field.kind() {
+                            Kind::Limit => v.is_finite() && v < MIN_LIMIT,
+                            Kind::Reading | Kind::Setting => v == 0.0,
+                        }
                     } else {
                         ok(field, v) && (field.kind() == Kind::Limit || v != 0.0)
                     };
@@ -563,6 +559,11 @@ fn the_verdict_follows_the_rule_on_any_record() {
                 let Some(v) = present(field) else {
                     return Err(format!("{refusal:?} names an absent field"));
                 };
+                if matches!(refusal, Refusal::LowLimit(..) | Refusal::HighLimit(..))
+                    && field.kind() != Kind::Limit
+                {
+                    return Err(format!("{refusal:?} names a field that is not a limit"));
+                }
                 let low_limit = field.kind() == Kind::Limit && v < MIN_LIMIT;
                 if ok(field, v) && !low_limit {
                     return Err(format!("{refusal:?} names a value of its range"));

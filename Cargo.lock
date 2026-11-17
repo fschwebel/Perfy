@@ -1994,6 +1994,7 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "perfy-model",
+ "perfy-testkit",
  "perfy-win",
  "perfy-wire",
 ]
