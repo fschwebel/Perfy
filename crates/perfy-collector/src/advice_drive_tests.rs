@@ -201,6 +201,28 @@ fn a_full_drive_without_a_drop_is_ok() {
     assert!(item.summary.contains("85 % full"), "{}", item.summary);
 }
 
+/// BC-2952 (item 302): a hard disk whose inventory model keeps a double space of its ids is known as one by the model
+/// its entity key holds, the run collapsed; compared whole, its write data was read.
+#[test]
+fn a_hard_disk_is_known_whatever_the_whitespace_runs_of_its_model() {
+    let items: Vec<InvItem> = [
+        ("disk.count", "2"),
+        ("disk.0.model", "Fixture  Archive HDD"),
+        ("disk.0.class", "hdd"),
+        ("disk.1.model", MODEL),
+        ("disk.1.class", "nvme"),
+    ]
+    .iter()
+    .map(|(k, v)| InvItem::new(k, v).expect("item"))
+    .collect();
+    let s = Snapshot::new(Timestamp::from_secs(DAY0), items).expect("snapshot");
+    let key = EntityKey::disk("Fixture  Archive HDD", "SN-PLACEHOLDER").expect("key");
+    let model = disk_model(key.as_str()).expect("a model");
+    assert_eq!(model, "Fixture Archive HDD");
+    assert!(hard_disk(Some(&s), &model));
+    assert!(!hard_disk(Some(&s), MODEL));
+}
+
 #[test]
 fn a_hard_disk_is_not_applicable() {
     let dir = TestDir::new("advice-drive-hdd");

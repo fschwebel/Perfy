@@ -807,6 +807,15 @@ pub fn disk_model(entity: &EntityKey) -> Option<String> {
     perfy_model::identity::unescape_part(parts.next()?)
 }
 
+/// Whether the inventory's model of a disk (`disk.N.model`, `listed`) is `model`, the model of an entity key
+/// ([`disk_model`]) or of a code built from one. The key collapses each run of whitespace to one space and trims
+/// (`perfy_model::identity::escape_part`), the inventory keeps the runs (the descriptor's vendor and product ids,
+/// trimmed at their ends only), so the two are compared word by word: compared whole, a drive whose ids hold a
+/// double space was taken as absent from the inventory (BC-2952).
+pub fn same_disk_model(listed: &str, model: &str) -> bool {
+    listed.split_whitespace().eq(model.split_whitespace())
+}
+
 impl MachineFacts {
     /// Reads the facts from snapshot items: `gpu.N.device` (`VVVV:DDDD`), `gpu.N.kind` (`discrete`,
     /// `integrated`), `gpu.N.dedicated_bytes` (decimal), `gpu.N.hags` (`on`, `off`), `disk.N.model`,

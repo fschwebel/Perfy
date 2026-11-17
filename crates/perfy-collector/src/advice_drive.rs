@@ -104,7 +104,9 @@ pub fn long_write_rates(columns: &[Column], per_minute: u64) -> Vec<f64> {
     out
 }
 
-/// Whether the inventory names every disk of `model` a hard disk (its write data is then not read).
+/// Whether the inventory names every disk of `model` a hard disk (its write data is then not read). `model` comes from
+/// the drive's entity key, compared word by word with `disk.N.model` (`perfy_analyze::mapper::same_disk_model`,
+/// BC-2952).
 fn hard_disk(inventory: Option<&Snapshot>, model: &str) -> bool {
     let Some(s) = inventory else {
         return false;
@@ -115,7 +117,10 @@ fn hard_disk(inventory: Option<&Snapshot>, model: &str) -> bool {
         .unwrap_or(0)
         .min(64);
     let classes: Vec<&str> = (0..count)
-        .filter(|i| s.get(&format!("disk.{i}.model")) == Some(model))
+        .filter(|i| {
+            s.get(&format!("disk.{i}.model"))
+                .is_some_and(|m| perfy_analyze::mapper::same_disk_model(m, model))
+        })
         .filter_map(|i| s.get(&format!("disk.{i}.class")))
         .collect();
     !classes.is_empty() && classes.iter().all(|c| *c == "hdd")

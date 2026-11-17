@@ -2968,3 +2968,25 @@ fn the_gpu_power_limit_is_read_only_with_a_sample_in_the_window() {
         from
     ));
 }
+
+/// BC-2952 (item 302): a limiter disk takes its medium from the inventory class of its model, which `disk.N.model`
+/// writes with the double space of the drive's ids that its entity key collapses; compared whole, the hard disk had
+/// no medium.
+#[test]
+fn a_limiter_disk_takes_its_medium_whatever_the_whitespace_runs_of_its_model() {
+    let names = Names {
+        disks: MachineFacts {
+            disks: vec![perfy_analyze::mapper::DiskFact {
+                model: "Fixture  Archive HDD".to_owned(),
+                class: DiskClass::Hdd,
+            }],
+            ..MachineFacts::default()
+        },
+        nvme_entities: BTreeSet::new(),
+        wifi_entities: BTreeSet::new(),
+    };
+    let key = EntityKey::disk("Fixture  Archive HDD", "SN-PLACEHOLDER").expect("key");
+    let r = names.resource(ResourceKind::Disk, key.as_str());
+    assert_eq!(r.name, "Fixture Archive HDD");
+    assert_eq!(r.media, Some(Media::Hdd));
+}

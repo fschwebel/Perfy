@@ -90,6 +90,22 @@ fn the_pause_follows_games_vr_and_the_resources_the_relabel_competes_for() {
     );
 }
 
+/// BC-2952 (item 302): the store's disk is known by its inventory model (`disk.N.model`), which keeps the double space
+/// of the drive's ids that its entity key collapses: a second limited by that disk still pauses the relabel, another
+/// disk's does not. Compared whole, the store's disk was taken as another.
+#[test]
+fn the_stores_disk_is_known_whatever_the_whitespace_runs_of_its_model() {
+    let store = EntityKey::disk("Model  A", "S1").expect("disk");
+    let other = EntityKey::disk("Model B", "S2").expect("disk");
+    let bound = [(ResourceId::disk(0), store), (ResourceId::disk(1), other)];
+    let live = LiveLoad::new(Some("Model  A".to_owned()));
+    assert_eq!(
+        live.load(&limited_by(ResourceId::disk(0)), &bound),
+        Some(RelabelPause::Limited)
+    );
+    assert_eq!(live.load(&limited_by(ResourceId::disk(1)), &bound), None);
+}
+
 /// RELABEL-PROGRESS (DEC-170): the pause names the kind of the loaded seconds of the last [`LOAD_WINDOW`], a game
 /// before a VR app before a LIMITED second, and each kind ends on its own.
 #[test]

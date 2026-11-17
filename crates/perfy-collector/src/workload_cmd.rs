@@ -31,7 +31,7 @@ use perfy_analyze::advice::workload_rules::{
 };
 use perfy_analyze::inventory::DiskClass;
 use perfy_analyze::label::{State, Tag, Tags};
-use perfy_analyze::mapper::{MachineFacts, disk_model, gpu_device};
+use perfy_analyze::mapper::{MachineFacts, disk_model, gpu_device, same_disk_model};
 use perfy_analyze::record;
 use perfy_analyze::score::ResourceKind;
 use perfy_analyze::signals::{clock_mhz, temperature_limit_c};
@@ -102,11 +102,12 @@ impl Names {
             }
             ResourceKind::Disk => {
                 let model = disk_model(&key).unwrap_or_default();
+                // BC-2952: the key's model has the whitespace runs of the inventory's collapsed.
                 let class = self
                     .disks
                     .disks
                     .iter()
-                    .find(|d| d.model == model)
+                    .find(|d| same_disk_model(&d.model, &model))
                     .map(|d| d.class);
                 let media = match class {
                     Some(DiskClass::Hdd) => Some(Media::Hdd),

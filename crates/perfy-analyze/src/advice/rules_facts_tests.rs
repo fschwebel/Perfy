@@ -461,6 +461,37 @@ fn d11_leaves_out_a_drive_no_longer_connected() {
     assert!(text.contains("Internal Drive"), "{text}");
 }
 
+/// BC-2952 (item 302): a connected drive whose inventory model holds a whitespace run (`disk.0.model` keeps the
+/// descriptor's double space, its entity key collapses it) is judged with its class; it was left out as no longer
+/// connected, its model compared whole.
+#[test]
+fn d11_finds_a_drive_whose_inventory_model_holds_a_double_space() {
+    let s = snap(&[
+        ("disk.0.model", "Internal  Drive"),
+        ("disk.0.bus", "nvme"),
+        ("disk.0.class", "nvme"),
+        ("disk.1.model", "Other Drive"),
+    ]);
+    let t = Telemetry {
+        drive_writes: vec![DriveWrites {
+            model: "Internal Drive".to_owned(),
+            days: vec![DriveDay {
+                day: Timestamp::from_secs(NOW - DAY),
+                fill: Some(0.5),
+                long_write_rates: Vec::new(),
+            }],
+        }],
+        ..Telemetry::default()
+    };
+    let item = super::super::ssd::d11(Inv(Some(&s)), &t);
+    let text = format!("{} {:?} {:?}", item.summary, item.notes, item.evidence);
+    assert!(text.contains("Internal Drive"), "{text}");
+    assert!(
+        text.contains("disk.0.class"),
+        "judged with its class: {text}"
+    );
+}
+
 /// 273: without disks in the inventory (an inventory not read yet), no drive is left out for its absence.
 #[test]
 fn d11_without_inventory_disks_judges_every_drive() {

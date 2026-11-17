@@ -824,9 +824,11 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     holds ("Disk CBM Flash Disk"), a device known by identifiers only by its PCI ids ("GPU 1002:7550") or its place
     among those of its kind ("Network adapter 2"); never by the entity key, which holds a drive's escaped model and
     serial number (the list read "Disk CBM%20Flash%20Disk/<serial>"). A device the inventory no longer lists (a USB
-    drive unplugged since; BC-2952, decided before any of its facts is read; an inventory without devices of the
-    kind leaves them all in) has no row and is not in the fold below, unless it is the second's limiter, which the
-    verdict names; such a GPU is not taken as discrete. CPU (all cores), CPU (single thread), memory and each
+    drive unplugged since; BC-2952, decided before any of its facts is read, a drive by the model its key holds,
+    compared word by word with `disk.N.model`, which keeps the whitespace runs the key collapses; an inventory
+    without devices of the kind leaves them all in) has no row and is not in the fold below, unless it is the
+    second's limiter, which the verdict names; such a GPU is not taken as discrete. CPU (all cores), CPU (single
+    thread), memory and each
     discrete GPU and its VRAM always have a row; memory bandwidth only while on; any other resource (commit, disks,
     adapters, an integrated GPU) while on or at 0.4 and above. Rows are sorted by score, highest first; equal scores
     (at the stored 0.001) keep the catalogue order (CPU (all cores), CPU (single thread), memory, each GPU and its

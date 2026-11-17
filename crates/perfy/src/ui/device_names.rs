@@ -21,6 +21,7 @@
 //! other values.
 
 use crate::ui::cpu_view::CpuFacts;
+use perfy_analyze::mapper::same_disk_model;
 use perfy_model::identity::unescape_part;
 use perfy_model::sanitize;
 use perfy_wire::ui::InventorySnapshot;
@@ -256,14 +257,22 @@ impl DeviceNames {
         })
     }
 
+    /// The first disk the inventory lists with the model `model`, the model of an entity key or of a code, compared
+    /// word by word (`perfy_analyze::mapper::same_disk_model`): the key collapses the whitespace runs that
+    /// `disk.N.model` keeps, so a connected drive with a double space in its ids was taken as absent (BC-2952).
+    fn disk_of_model(&self, model: &str) -> Option<&Disk> {
+        self.disks.iter().find(|d| {
+            d.model
+                .as_deref()
+                .is_some_and(|listed| same_disk_model(listed, model))
+        })
+    }
+
     /// The name of a disk by its model: "C: D: <model> (NVMe)" with the drive letters when the inventory lists
     /// them, else "<model> (HDD)"; the model alone for an unknown medium. `None` when no disk has this model.
     pub fn disk_by_model(&self, model: &str) -> Option<String> {
         let model = model.trim();
-        let d = self
-            .disks
-            .iter()
-            .find(|d| d.model.as_deref() == Some(model))?;
+        let d = self.disk_of_model(model)?;
         let mut name = String::new();
         if let Some(v) = &d.volumes {
             name.push_str(v);
@@ -286,22 +295,14 @@ impl DeviceNames {
     /// The inventory class (`disk.N.class`) of the disk `entity` (`disk/<model>/<serial>`, joined on its model);
     /// `None` for a disk the inventory does not list or lists without a class, and for an entity that is not a disk.
     pub fn disk_class_of(&self, entity: &str) -> Option<&str> {
-        let model = disk_model_of(entity)?;
-        let model = model.trim();
-        self.disks
-            .iter()
-            .find(|d| d.model.as_deref() == Some(model))
+        self.disk_of_model(&disk_model_of(entity)?)
             .and_then(|d| d.class.as_deref())
     }
 
     /// The short name of a disk by its model for the limiter line (DEC-128): "Disk D: (HDD)", the letters and the
     /// medium without the model; `None` when no disk has this model.
     pub fn disk_short(&self, model: &str) -> Option<String> {
-        let model = model.trim();
-        let d = self
-            .disks
-            .iter()
-            .find(|d| d.model.as_deref() == Some(model))?;
+        let d = self.disk_of_model(model)?;
         let mut name = "Disk".to_owned();
         if let Some(v) = &d.volumes {
             name.push(' ');
@@ -332,10 +333,7 @@ impl DeviceNames {
             }
             Some("disk") => {
                 !self.disks.iter().any(|d| d.model.is_some())
-                    || disk_model_of(key).is_some_and(|model| {
-                        let model = model.trim();
-                        self.disks.iter().any(|d| d.model.as_deref() == Some(model))
-                    })
+                    || disk_model_of(key).is_some_and(|model| self.disk_of_model(&model).is_some())
             }
             Some("net") => !self.nets.iter().any(|n| n.entity.is_some()) || self.lists_net(key),
             _ => true,
@@ -394,11 +392,7 @@ impl DeviceNames {
     /// drive first, then by its first drive letter; drives without letters, and disks the inventory does not list,
     /// after them (the caller keeps their order).
     pub fn disk_rank(&self, entity: &str) -> (bool, String) {
-        let model = disk_model_of(entity);
-        let d = self
-            .disks
-            .iter()
-            .find(|d| d.model.is_some() && d.model == model);
+        let d = disk_model_of(entity).and_then(|model| self.disk_of_model(&model));
         let letter = d
             .and_then(|d| d.volumes.as_deref())
             .and_then(|v| v.split_whitespace().next())
@@ -912,6 +906,37 @@ mod tests {
         assert!(gpus_only.lists_device(drive("CBM Flash Disk").as_str()));
         assert!(gpus_only.lists_device("net/{0000000a-0000-0000-0000-000000000000}"));
         assert!(!gpus_only.lists_device(gpu("10DE&DEV_2684").as_str()));
+    }
+
+    /// BC-2952 (item 302): a drive whose ids hold a double space is found by its model, which its entity key holds
+    /// with the run collapsed (`escape_part`) while `disk.N.model` keeps it: it is listed, named, classed and ranked.
+    /// It was taken as absent, so it had no row, no place in the fold and no score lane.
+    #[test]
+    fn a_drive_is_found_whatever_the_whitespace_runs_of_its_model() {
+        let n = DeviceNames::from_items([
+            ("disk.0.model", "Generic  Flash Disk"),
+            ("disk.0.class", "ssd"),
+            ("disk.0.volumes", "F:"),
+            ("disk.0.system", "yes"),
+            ("disk.1.model", "Other Disk"),
+        ]);
+        let key = drive("Generic  Flash Disk");
+        assert!(key.as_str().contains("Generic%20Flash%20Disk/"), "{key:?}");
+        assert!(n.lists_device(key.as_str()));
+        assert_eq!(
+            n.entity(key.as_str()).as_deref(),
+            Some("F: Generic Flash Disk (SSD)")
+        );
+        assert_eq!(n.disk_class_of(key.as_str()), Some("ssd"));
+        assert!(n.is_solid_state_disk(key.as_str()));
+        assert_eq!(n.disk_label(key.as_str()).as_deref(), Some("Disk F: (SSD)"));
+        assert_eq!(n.disk_rank(key.as_str()), (false, "F:".to_owned()));
+        // A code of the collector carries the model as its key does.
+        assert_eq!(
+            n.disk_by_model("Generic Flash Disk").as_deref(),
+            Some("F: Generic Flash Disk (SSD)")
+        );
+        assert!(!n.lists_device(drive("Generic Flash").as_str()));
     }
 
     /// BC-2999 (item 302): a resource's device as the Limited-by lane names it; a drive the inventory does not list

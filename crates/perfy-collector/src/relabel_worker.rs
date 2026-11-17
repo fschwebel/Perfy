@@ -134,7 +134,8 @@ impl LiveLoad {
                         .iter()
                         .find(|(id, _)| *id == r)
                         .and_then(|(_, e)| perfy_analyze::mapper::disk_model(e))
-                        .is_none_or(|model| model == store)
+                        // BC-2952: the inventory's model keeps the whitespace runs the key collapses.
+                        .is_none_or(|model| perfy_analyze::mapper::same_disk_model(store, &model))
                 })
             }
             _ => false,

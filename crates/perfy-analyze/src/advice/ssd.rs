@@ -85,7 +85,10 @@ fn drive_info(inv: Inv<'_>, telemetry: &Telemetry, model: &str) -> DriveInfo {
     let matching: Vec<String> = inv
         .indices("disk")
         .into_iter()
-        .filter(|i| inv.get(&format!("disk.{i}.model")) == Some(model))
+        .filter(|i| {
+            inv.get(&format!("disk.{i}.model"))
+                .is_some_and(|m| crate::mapper::same_disk_model(m, model))
+        })
         .collect();
     // Two disks of one model have one medium: the class of the first tells it.
     if let Some(first) = matching.first() {
@@ -132,12 +135,16 @@ fn drive_info(inv: Inv<'_>, telemetry: &Telemetry, model: &str) -> DriveInfo {
 /// removable or virtual bus (`disk.<i>.bus`), or the inventory lists disks but none of `model`. The second case is a
 /// drive that wrote during the window and is not connected now, such as a USB stick plugged in last week: its bus is
 /// no longer in the inventory, so the bus test alone kept it (BC-2952). An inventory without disks leaves every drive
-/// in.
+/// in. The models are compared word by word ([`crate::mapper::same_disk_model`]): `model` comes from the drive's
+/// entity key, which collapses the whitespace runs the inventory keeps.
 fn removable_or_virtual(inv: Inv<'_>, model: &str) -> bool {
     let disks = inv.indices("disk");
     let of_model: Vec<_> = disks
         .iter()
-        .filter(|i| inv.get(&format!("disk.{i}.model")) == Some(model))
+        .filter(|i| {
+            inv.get(&format!("disk.{i}.model"))
+                .is_some_and(|m| crate::mapper::same_disk_model(m, model))
+        })
         .collect();
     if of_model.is_empty() {
         return !disks.is_empty();

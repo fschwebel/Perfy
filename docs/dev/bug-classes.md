@@ -11683,14 +11683,20 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: the telemetry-to-inventory lookups by model or entity (`rg -n "format!\(\"disk.\{i\}" crates/perfy-analyze/src
   crates/perfy-collector/src`) and every filter that keeps a device when its fact is missing.
 - **Prevention**: a device absent from the current inventory is "not connected now", decided before any fact-keyed
-  filter; an inventory without devices leaves every device in.
+  filter; an inventory without devices leaves every device in. A drive's model read from its entity key and the
+  inventory's `disk.N.model` are compared word by word (`perfy_analyze::mapper::same_disk_model`): the key collapses
+  the whitespace runs that the inventory keeps.
 - **Regression test**: `perfy-analyze` `advice::rules::facts_tests::d11_leaves_out_a_drive_no_longer_connected`,
-  `d11_without_inventory_disks_judges_every_drive`; `perfy` (item 302)
-  `ui::pages::timeline::scores::tests::devices_no_longer_connected_are_not_listed`,
+  `d11_without_inventory_disks_judges_every_drive`, `d11_finds_a_drive_whose_inventory_model_holds_a_double_space`;
+  `perfy` (item 302) `ui::pages::timeline::scores::tests::devices_no_longer_connected_are_not_listed`,
   `ui::device_names::tests::a_device_is_listed_by_the_inventory_or_left_in_without_one`,
+  `a_drive_is_found_whatever_the_whitespace_runs_of_its_model`,
   `ui::pages::timeline::score_lanes::tests::lanes_name_drives_by_their_device_and_skip_drives_no_longer_connected`;
   `ui_timeline` `explain_names_drives_by_their_device_and_leaves_out_unplugged_ones_in_both_themes`,
-  `score_lanes_name_drives_by_their_device_and_leave_out_unplugged_ones_in_both_themes`.
+  `score_lanes_name_drives_by_their_device_and_leave_out_unplugged_ones_in_both_themes`; `perfy-collector`
+  `advice_drive::tests::a_hard_disk_is_known_whatever_the_whitespace_runs_of_its_model`,
+  `workload_cmd::tests::a_limiter_disk_takes_its_medium_whatever_the_whitespace_runs_of_its_model`,
+  `relabel_worker::tests::the_stores_disk_is_known_whatever_the_whitespace_runs_of_its_model`.
 - **Instances**:
   - 2026-11-15: D11's removable and virtual disk filter (fixed, item 273). Checked, not affected: the collector's
     `advice_drive::hard_disk` (it only decides whether a drive's writes are read; D11 then leaves the drive out),
@@ -11701,6 +11707,20 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     inventory's `gpu.N.kind`); the score lanes drew a lane for a drive unplugged since (`score_lanes::lanes`).
     `DeviceNames::lists_device` now decides first: such a device has no row, no place in the "Not saturated" fold
     and no lane, except the row of the second's limiter, which the verdict names.
+  - 2026-11-17 (item 302): fixed: a connected drive whose vendor or product id holds a double space was judged as
+    not connected, its model compared whole: its entity key collapses each whitespace run
+    (`perfy_model::identity::escape_part`) while `disk.N.model` keeps them (`providers::disk::model_name` trims the
+    ends only). The window gave it no row, no place in the "Not saturated" fold and no score lane, and lost its
+    name, class and rank (`DeviceNames::lists_device`, `disk_by_model`, `disk_short`, `disk_class_of`,
+    `disk_rank`); D11 left it out as no longer connected (`ssd::removable_or_virtual`) and did not read its class
+    (`drive_info`); the collector read a hard disk's write data (`advice_drive::hard_disk`), gave a limiting disk no
+    medium (`workload_cmd::Names::resource`) and did not pause the relabel for a second limited by the store's own
+    disk (`relabel_worker::LiveLoad::load`). All compare word by word now (`mapper::same_disk_model`). Open: the
+    classifier's disk facts (`mapper::Layout::inventory`) still compare whole, so such a drive has no class there and
+    is scored with the hard-disk formula unless it has NVMe health series; changing it changes labels, which takes
+    a `CLASSIFIER_VERSION` raise and a relabel (analytics.md 11.3). Checked, not affected: comparisons of two
+    models both read from keys (D11's NVMe health series, `workload_cmd::nvme_temp_peaks`), GAME.disk's NVMe test
+    (classes only).
 
 ### BC-2953 A test's lower time bound started after the instant the product counts from
 
