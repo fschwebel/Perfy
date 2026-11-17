@@ -22,6 +22,7 @@ pub mod format_stats;
 pub mod interrupt;
 pub mod inventory;
 pub mod jobs;
+pub mod kept_blocks;
 pub mod label_rollup;
 pub mod labels;
 pub mod last_names;

@@ -261,6 +261,26 @@ impl StoreView {
         )?)
     }
 
+    /// [`StoreView::read_series`], keeping the decoded sealed blocks in `kept` for the next reads, also those of
+    /// other views (item 260, [`crate::kept_blocks::DecodedBlocks`]; the relabel's slices): the same result.
+    pub fn read_series_kept(
+        &self,
+        series: SeriesId,
+        from: Timestamp,
+        to: Timestamp,
+        kept: &mut crate::kept_blocks::DecodedBlocks,
+    ) -> Result<RawRead, ViewError> {
+        let block = self.block()?;
+        Ok(reader::read_series_kept(
+            &self.conn,
+            Some(block),
+            series,
+            from,
+            to,
+            kept,
+        )?)
+    }
+
     /// The images with the most CPU time, private bytes or I/O over `[from, to)`, at most `limit`
     /// ([`proc_query::top`]).
     pub fn top_processes(

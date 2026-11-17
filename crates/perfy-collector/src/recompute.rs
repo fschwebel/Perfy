@@ -28,6 +28,8 @@ use perfy_model::frame::GroupId;
 use perfy_model::identity::{EntityKey, MetricName, SeriesId, SeriesKey, SourceName};
 use perfy_model::time::Timestamp;
 use perfy_store::catalogue::SeriesEntry;
+use perfy_store::kept_blocks::DecodedBlocks;
+use perfy_store::reader::RawRead;
 use perfy_store::view::StoreView;
 use std::collections::{BTreeMap, HashMap};
 
@@ -172,6 +174,9 @@ pub struct InputStream {
     /// The stored `label.state` and `label.confidence` series of the system (RND-SR-01): a second without stored
     /// process rows whose stored label is IDLE with a confidence above 0 was thinned by the store's IDLE grid.
     idle_labels: (Option<SeriesId>, Option<SeriesId>),
+    /// The decoded sealed blocks kept from one slice to the next ([`InputStream::keep_blocks`], item 260); `None`:
+    /// each read decodes its blocks.
+    kept: Option<DecodedBlocks>,
 }
 
 impl InputStream {
@@ -276,9 +281,31 @@ impl InputStream {
                 first: true,
                 references,
                 idle_labels,
+                kept: None,
             },
             facts,
         ))
+    }
+
+    /// Keeps the decoded sealed blocks of the stream's reads from one slice to the next, at most `budget` bytes
+    /// (item 260, P-F20 of the 0.2.4 audit; [`DecodedBlocks`]): a block that several slices read is decoded once
+    /// while its rows do not change. The inputs are the same.
+    pub fn keep_blocks(&mut self, budget: usize) {
+        self.kept = Some(DecodedBlocks::new(budget));
+    }
+
+    /// The samples of `id` over `[from, to)` in `view`, through the kept blocks when the stream keeps them.
+    pub fn read_series(
+        &mut self,
+        view: &StoreView,
+        id: SeriesId,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<RawRead, perfy_store::view::ViewError> {
+        match &mut self.kept {
+            Some(kept) => view.read_series_kept(id, from, to, kept),
+            None => view.read_series(id, from, to),
+        }
     }
 
     pub fn layout(&self) -> &Layout {
@@ -293,24 +320,29 @@ impl InputStream {
         }
         // Values by tick of the analysed group.
         let mut fast: BTreeMap<i64, Values> = BTreeMap::new();
-        for (id, group, period) in &self.reads {
+        for k in 0..self.reads.len() {
+            let Some(&(id, group, period)) = self.reads.get(k) else {
+                break;
+            };
             // Slow samples are used up to three periods after their tick.
-            let start = if *group == ANALYSED_GROUP || !self.first {
+            let start = if group == ANALYSED_GROUP || !self.first {
                 from
             } else {
                 Timestamp::from_micros(from.micros().saturating_sub(period.saturating_mul(3)))
             };
-            let read = view.read_series(*id, start, to).map_err(ctx("series"))?;
+            let read = self
+                .read_series(view, id, start, to)
+                .map_err(ctx("series"))?;
             for p in read.points {
-                if *group == ANALYSED_GROUP {
+                if group == ANALYSED_GROUP {
                     fast.entry(p.ts.micros())
                         .or_default()
-                        .push((*id, p.usable()));
-                } else if *period > 1_000_000 {
+                        .push((id, p.usable()));
+                } else if period > 1_000_000 {
                     self.slow
                         .entry((p.ts.micros(), group.0))
                         .or_default()
-                        .push((*id, p.usable()));
+                        .push((id, p.usable()));
                 }
             }
         }
@@ -350,7 +382,7 @@ impl InputStream {
     /// RND-SR-01). A stall second has no stored label, and one an older build stored as IDLE at confidence 0 (before
     /// LV-03) is no such second.
     fn thinned_seconds(
-        &self,
+        &mut self,
         view: &StoreView,
         from: Timestamp,
         to: Timestamp,
@@ -360,8 +392,8 @@ impl InputStream {
         };
         let idle = f64::from(perfy_analyze::label::State::Idle.code());
         let off_grid = |t: i64| t.rem_euclid(perfy_analyze::pipeline::PROCESS_IDLE_GRID_US) != 0;
-        let idle_ticks: std::collections::HashSet<i64> = view
-            .read_series(state, from, to)
+        let idle_ticks: std::collections::HashSet<i64> = self
+            .read_series(view, state, from, to)
             .map_err(ctx("stored label states"))?
             .points
             .into_iter()
@@ -371,8 +403,8 @@ impl InputStream {
         if idle_ticks.is_empty() {
             return Ok(idle_ticks);
         }
-        Ok(view
-            .read_series(confidence, from, to)
+        Ok(self
+            .read_series(view, confidence, from, to)
             .map_err(ctx("stored label confidences"))?
             .points
             .into_iter()

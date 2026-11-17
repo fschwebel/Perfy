@@ -13,6 +13,7 @@
 
 use crate::catalogue;
 use crate::chunk::{ChunkError, ChunkSample, decode_chunk};
+use crate::kept_blocks::{DecodedBlocks, KeptColumn, KeptTicks};
 use crate::open_block::{OpenBlock, SeriesInfo};
 use crate::quarantine::{CorruptRow, Origin};
 use crate::seal::{self, BLOCK_DAY_US, block_start};
@@ -23,6 +24,7 @@ use perfy_model::time::Timestamp;
 use perfy_model::units::Resolution;
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
+use std::sync::Arc;
 
 /// One sample of a series.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,54 +90,123 @@ fn point(ts: Timestamp, sample: ChunkSample, resolution: Resolution) -> RawPoint
     }
 }
 
-/// One sealed block of a series as stored.
+/// The ticks of one fetched block: the row's bytes, or the kept ticks when the row holds their bytes.
+enum TicksRow {
+    Bytes(Vec<u8>),
+    Kept(Arc<KeptTicks>),
+}
+
+/// The chunk of one fetched block: none (every sample is invalid), the row's id and bytes, or the kept column
+/// when the row holds its bytes.
+enum ChunkRow {
+    Missing,
+    Bytes(i64, Vec<u8>),
+    Kept(KeptColumn),
+}
+
+/// One sealed block of a series as fetched.
 struct BlockRows {
     start: i64,
     ticks_id: i64,
     /// The row's `tick_count`, checked against the decoded ticks (T4-F06).
     tick_count: i64,
-    ticks_blob: Vec<u8>,
-    chunk: Option<(i64, Vec<u8>)>,
+    ticks: TicksRow,
+    chunk: ChunkRow,
 }
 
-/// Decodes one sealed block of a series (a missing chunk means every sample is invalid); a row that fails
-/// to decode is returned as corrupt.
-fn decode_block(block: &BlockRows) -> Result<(Vec<Timestamp>, Vec<ChunkSample>), CorruptRow> {
+/// A blob column of a fetched row (`None` for NULL).
+fn blob<'a>(r: &'a rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<&'a [u8]>> {
+    r.get_ref(i)?.as_blob_or_null().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(i, rusqlite::types::Type::Blob, Box::new(e))
+    })
+}
+
+/// Decodes one sealed block of a series, or takes it from the kept blocks, and appends its samples of
+/// `[from, to)` to `points`; with `kept`, a block decoded here is kept in `columns` when it fits. A missing chunk
+/// means every sample is invalid; a row that fails to decode is returned as corrupt and nothing of it is kept.
+fn decode_block(
+    block: BlockRows,
+    group: GroupId,
+    (from, to): (Timestamp, Timestamp),
+    mut kept: Option<&mut DecodedBlocks>,
+    columns: &mut Vec<KeptColumn>,
+    points: &mut Vec<(Timestamp, ChunkSample)>,
+) -> Result<(), CorruptRow> {
     let corrupt = |origin, id, reason: String| CorruptRow {
         origin,
         id,
         ts: Timestamp::from_micros(block.start),
         reason,
     };
-    let ticks = decode_ticks(&block.ticks_blob)
-        .map_err(|e: TicksError| corrupt(Origin::RawTicks, block.ticks_id, e.to_string()))?;
-    if i64::try_from(ticks.len()).ok() != Some(block.tick_count) {
-        return Err(corrupt(
-            Origin::RawTicks,
-            block.ticks_id,
-            format!(
-                "{} ticks for a row of {} ticks",
-                ticks.len(),
-                block.tick_count
-            ),
-        ));
-    }
-    let samples = match &block.chunk {
-        Some((id, blob)) => {
-            let samples = decode_chunk(blob)
-                .map_err(|e: ChunkError| corrupt(Origin::RawChunk, *id, e.to_string()))?;
-            if samples.len() != ticks.len() {
+    let ticks: Arc<KeptTicks> = match block.ticks {
+        TicksRow::Kept(t) => t,
+        TicksRow::Bytes(blob) => {
+            if let Some(k) = kept.as_deref_mut() {
+                k.count_decode();
+            }
+            let decoded = decode_ticks(&blob).map_err(|e: TicksError| {
+                corrupt(Origin::RawTicks, block.ticks_id, e.to_string())
+            })?;
+            if i64::try_from(decoded.len()).ok() != Some(block.tick_count) {
                 return Err(corrupt(
-                    Origin::RawChunk,
-                    *id,
-                    format!("{} samples for {} ticks", samples.len(), ticks.len()),
+                    Origin::RawTicks,
+                    block.ticks_id,
+                    format!(
+                        "{} ticks for a row of {} ticks",
+                        decoded.len(),
+                        block.tick_count
+                    ),
                 ));
             }
-            samples
+            let t = KeptTicks {
+                blob,
+                tick_count: block.tick_count,
+                ticks: decoded,
+            };
+            match kept.as_deref_mut() {
+                Some(k) => k.keep_ticks(group, block.start, t),
+                None => Arc::new(t),
+            }
         }
-        None => vec![INVALID; ticks.len()],
     };
-    Ok((ticks, samples))
+    // The decoded ticks are strictly increasing, so the range's ticks are one run of them.
+    let first = ticks.ticks.partition_point(|t| *t < from);
+    let end = ticks.ticks.partition_point(|t| *t < to).max(first);
+    let range = ticks.ticks.get(first..end).unwrap_or_default();
+    match block.chunk {
+        ChunkRow::Missing => points.extend(range.iter().map(|t| (*t, INVALID))),
+        ChunkRow::Kept(column) => {
+            points.extend(range.iter().copied().zip(column.samples.iter_from(first)));
+            columns.push(column);
+        }
+        ChunkRow::Bytes(id, blob) => {
+            if let Some(k) = kept.as_deref_mut() {
+                k.count_decode();
+            }
+            let samples = decode_chunk(&blob)
+                .map_err(|e: ChunkError| corrupt(Origin::RawChunk, id, e.to_string()))?;
+            if samples.len() != ticks.ticks.len() {
+                return Err(corrupt(
+                    Origin::RawChunk,
+                    id,
+                    format!("{} samples for {} ticks", samples.len(), ticks.ticks.len()),
+                ));
+            }
+            points.extend(
+                range
+                    .iter()
+                    .copied()
+                    .zip(samples.get(first..end).unwrap_or_default().iter().copied()),
+            );
+            if let Some(k) = kept
+                && k.holds_ticks(group, block.start, &ticks)
+                && let Some(column) = k.column(block.start, Arc::clone(&ticks), blob, &samples)
+            {
+                columns.push(column);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What the reader needs to know about a series.
@@ -198,6 +269,21 @@ pub(crate) fn read_samples_of(
     from: Timestamp,
     to: Timestamp,
 ) -> Result<SampleRead, ReadError> {
+    read_samples_with(conn, open, series, meta, from, to, None)
+}
+
+/// [`read_samples_of`], with the decoded sealed blocks kept in `kept` between reads (item 260,
+/// [`DecodedBlocks`]): a block whose rows hold the bytes of a kept block is not decoded again, and the result is
+/// the same.
+pub(crate) fn read_samples_with(
+    conn: &Connection,
+    open: Option<&OpenBlock>,
+    series: SeriesId,
+    meta: &SeriesMeta,
+    from: Timestamp,
+    to: Timestamp,
+    mut kept: Option<&mut DecodedBlocks>,
+) -> Result<SampleRead, ReadError> {
     crate::interrupt::check()?;
     let group = meta.group;
     let mut read = SampleRead::default();
@@ -210,14 +296,52 @@ pub(crate) fn read_samples_of(
     // that follows the last minutes read and dropped one 4 h block per series and request).
     let in_open_block =
         open_group.is_some_and(|(ticks, _)| ticks.first().is_some_and(|t| *t <= from));
+    if !in_open_block {
+        // Item 260: the series' columns of its last read are taken while this read runs, and the read always
+        // ends with `put_columns`, also when it fails.
+        let mut taken = kept
+            .as_deref_mut()
+            .map(|k| k.take_columns(series))
+            .unwrap_or_default();
+        let mut columns: Vec<KeptColumn> = Vec::new();
+        let mut touched: Vec<(GroupId, i64)> = Vec::new();
+        let sealed = read_sealed(
+            conn,
+            (series, group),
+            (from, to),
+            kept.as_deref_mut(),
+            &mut taken,
+            (&mut columns, &mut touched),
+            &mut read,
+        );
+        if let Some(k) = kept {
+            k.put_columns(series, columns, &touched);
+        }
+        sealed?;
+    }
+    push_open_samples(&mut read.points, open, series, group, from, to);
+    Ok(read)
+}
+
+/// The sealed blocks of `series` (of `group`) that can overlap `[from, to)`, appended to `read`; with `kept`, a
+/// block whose rows hold the bytes of a kept one (its ticks, or the column in `taken`) is not copied out of the
+/// row and not decoded, and the blocks this read keeps are added to `columns` (`touched`: the blocks fetched).
+fn read_sealed(
+    conn: &Connection,
+    (series, group): (SeriesId, GroupId),
+    (from, to): (Timestamp, Timestamp),
+    mut kept: Option<&mut DecodedBlocks>,
+    taken: &mut Vec<KeptColumn>,
+    (columns, touched): (&mut Vec<KeptColumn>, &mut Vec<(GroupId, i64)>),
+    read: &mut SampleRead,
+) -> Result<(), ReadError> {
     // Every block (4 h, daily, or a day compacted into one block) starts at or after the UTC day of
     // the first tick it holds. BOUND (BC-975): the blocks of a group do not overlap, so a block followed by
     // another one starting at or before `from` ends before the range and is not decoded (a one-hour read of a
     // 1 Hz series decoded up to six 4 h blocks); this holds for 4 h and compacted day blocks alike.
     let lowest = block_start(from, BLOCK_DAY_US);
-    let blocks: Vec<BlockRows> = if in_open_block {
-        Vec::new()
-    } else {
+    let blocks: Vec<BlockRows> = {
+        let known = kept.as_deref();
         let mut st = conn.prepare(
             "SELECT t.block_start, t.id, t.data, c.id, c.data, t.tick_count FROM raw_ticks t \
              LEFT JOIN raw_chunk c ON c.series = ?1 AND c.block_start = t.block_start \
@@ -235,37 +359,57 @@ pub(crate) fn read_samples_of(
                 from.micros(),
             ),
             |r| {
+                let start: i64 = r.get(0)?;
+                let tick_count: i64 = r.get(5)?;
+                let ticks_blob = blob(r, 2)?.unwrap_or_default();
+                let same_ticks = known
+                    .and_then(|k| k.same_ticks(group, start, ticks_blob, tick_count))
+                    .map(Arc::clone);
                 let chunk_id: Option<i64> = r.get(3)?;
-                let chunk_blob: Option<Vec<u8>> = r.get(4)?;
+                let chunk = match (chunk_id, blob(r, 4)?) {
+                    (Some(id), Some(bytes)) => {
+                        // The kept column is used only with the kept ticks it was checked against.
+                        let same = same_ticks.as_ref().and_then(|t| {
+                            taken.iter().position(|c| {
+                                c.start == start && Arc::ptr_eq(&c.ticks, t) && c.chunk == bytes
+                            })
+                        });
+                        match same {
+                            Some(i) => ChunkRow::Kept(taken.swap_remove(i)),
+                            None => ChunkRow::Bytes(id, bytes.to_vec()),
+                        }
+                    }
+                    _ => ChunkRow::Missing,
+                };
                 Ok(BlockRows {
-                    start: r.get(0)?,
+                    start,
                     ticks_id: r.get(1)?,
-                    tick_count: r.get(5)?,
-                    ticks_blob: r.get(2)?,
-                    chunk: chunk_id.zip(chunk_blob),
+                    tick_count,
+                    ticks: match same_ticks {
+                        Some(t) => TicksRow::Kept(t),
+                        None => TicksRow::Bytes(ticks_blob.to_vec()),
+                    },
+                    chunk,
                 })
             },
         )?
         .collect::<Result<_, _>>()?
     };
-    for block in &blocks {
+    for block in blocks {
         crate::interrupt::check()?;
-        let (ticks, samples) = match decode_block(block) {
-            Ok(decoded) => decoded,
-            Err(row) => {
-                read.corrupt.push(row);
-                continue;
-            }
-        };
-        read.points.extend(
-            ticks
-                .into_iter()
-                .zip(samples)
-                .filter(|(t, _)| *t >= from && *t < to),
-        );
+        touched.push((group, block.start));
+        if let Err(row) = decode_block(
+            block,
+            group,
+            (from, to),
+            kept.as_deref_mut(),
+            columns,
+            &mut read.points,
+        ) {
+            read.corrupt.push(row);
+        }
     }
-    push_open_samples(&mut read.points, open, series, group, from, to);
-    Ok(read)
+    Ok(())
 }
 
 /// Appends the open block's samples of `series` over `[from, to)`: one per tick of its group there.
@@ -424,9 +568,33 @@ pub fn read_series(
     })
 }
 
+/// [`read_series`], keeping the decoded sealed blocks in `kept` for the next reads (item 260, [`DecodedBlocks`]):
+/// the same result, without decoding again a block whose rows did not change.
+pub fn read_series_kept(
+    conn: &Connection,
+    open: Option<&OpenBlock>,
+    series: SeriesId,
+    from: Timestamp,
+    to: Timestamp,
+    kept: &mut DecodedBlocks,
+) -> Result<RawRead, ReadError> {
+    crate::interrupt::check()?;
+    let meta = series_meta(conn, series)?;
+    let read = read_samples_with(conn, open, series, &meta, from, to, Some(kept))?;
+    Ok(RawRead {
+        points: read
+            .points
+            .into_iter()
+            .map(|(t, s)| point(t, s, meta.resolution))
+            .collect(),
+        corrupt: read.corrupt,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kept_blocks::DecodedBlocks;
     use crate::testutil::{
         BASE, DAY, HOUR, Oracle, SECOND, desc, fixture, frame, random_frame, ts,
     };
@@ -818,6 +986,148 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    /// Item 260 (P-F20): reads that keep their decoded blocks give what reads that decode give: random stores
+    /// over three groups, reads that move forward in slices and jump at random, with a small or a large budget;
+    /// between reads the stored rows change (a chunk spoiled or deleted, a ticks row spoiled, the day compacted),
+    /// and every result (points and corrupt rows) equals a read without kept blocks. The bytes kept never pass the
+    /// budget.
+    #[test]
+    fn kept_reads_equal_reads_as_the_rows_change() {
+        check("reader-kept", 24, |rng, case| {
+            let dir = TestDir::new("reader-kept");
+            let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+            let start = BASE;
+            let mut clock: BTreeMap<GroupId, i64> = BTreeMap::new();
+            for _ in 0..600 {
+                let (g, period) = crate::testutil::GROUPS[rng.below(3) as usize];
+                let group = GroupId(g);
+                let last = clock.entry(group).or_insert(start);
+                *last += if rng.chance(0.01) {
+                    rng.range_i64(1, 6) * HOUR
+                } else {
+                    period * rng.range_i64(1, 120)
+                };
+                let f = random_frame(rng, group, *last, &series[&group]);
+                w.accept(&f).map_err(|e| e.to_string())?;
+            }
+            let end = clock.values().copied().max().unwrap_or(start) + HOUR;
+            w.seal_due(ts(end + 2 * DAY)).map_err(|e| e.to_string())?;
+            let budget = if rng.chance(0.5) {
+                1 << 30
+            } else {
+                rng.range_i64(0, 4000) as usize
+            };
+            let mut kept = DecodedBlocks::new(budget);
+            let all: Vec<SeriesId> = series.values().flatten().copied().collect();
+            let mut from = start - HOUR;
+            for step in 0..120 {
+                if rng.chance(0.05) {
+                    let conn = w.connection();
+                    let (table, sql) = [
+                        (
+                            "raw_chunk",
+                            "UPDATE raw_chunk SET data = CAST(substr(data, 1, length(data) - 1) || x'00' AS BLOB) \
+                             WHERE id = ?1",
+                        ),
+                        ("raw_chunk", "DELETE FROM raw_chunk WHERE id = ?1"),
+                        (
+                            "raw_ticks",
+                            "UPDATE raw_ticks SET data = CAST(substr(data, 1, length(data) - 1) || x'00' AS BLOB) \
+                             WHERE id = ?1",
+                        ),
+                    ][rng.below(3) as usize];
+                    if rng.chance(0.3) {
+                        // A compaction that meets a spoiled row may refuse the day: the rows stay as they are.
+                        let _ =
+                            crate::compact::compact_days(conn, ts(end + 2 * DAY), ts(BASE - DAY));
+                    } else {
+                        let ids: Vec<i64> = conn
+                            .prepare(&format!("SELECT id FROM {table} ORDER BY id"))
+                            .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect())
+                            .map_err(|e| e.to_string())?;
+                        if !ids.is_empty() {
+                            let id = ids[rng.below(ids.len() as u64) as usize];
+                            conn.execute(sql, [id]).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                let s = all[rng.below(all.len() as u64) as usize];
+                let (a, b) = if rng.chance(0.1) {
+                    let a = rng.range_i64(start - HOUR, end);
+                    (a, a + rng.range_i64(0, 6 * HOUR))
+                } else {
+                    if s == all[0] || rng.chance(0.2) {
+                        from += 30 * 60 * SECOND;
+                    }
+                    (from, from + 30 * 60 * SECOND)
+                };
+                let expected = read_series(w.connection(), None, s, ts(a), ts(b))
+                    .map_err(|e| e.to_string())?;
+                let actual = read_series_kept(w.connection(), None, s, ts(a), ts(b), &mut kept)
+                    .map_err(|e| e.to_string())?;
+                if actual != expected {
+                    return Err(format!(
+                        "case {case}, step {step}: series {} over [{a}, {b}): {} points and {} corrupt, \
+                         expected {} and {}",
+                        s.0,
+                        actual.points.len(),
+                        actual.corrupt.len(),
+                        expected.points.len(),
+                        expected.corrupt.len()
+                    ));
+                }
+                if kept.bytes() > budget || kept.peak_bytes() > budget {
+                    return Err(format!(
+                        "case {case}: {} bytes kept for a budget of {budget}",
+                        kept.peak_bytes()
+                    ));
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// Item 260: a 4 h block read in eight 30-minute slices is decoded once (its ticks and its chunk), not eight
+    /// times; with a budget of 0 nothing is kept and each slice decodes it.
+    #[test]
+    fn a_block_read_in_slices_is_decoded_once() {
+        let dir = TestDir::new("reader-kept-once");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let s = series[&G1][0];
+        for i in 0..(4 * 3600 + 1) {
+            w.accept(&frame(
+                G1,
+                BASE + i * SECOND,
+                &[(s, Some((i % 7) as f64), SampleFlags::NONE)],
+            ))
+            .expect("accept");
+        }
+        w.seal_due(ts(BASE + DAY)).expect("seal");
+        let decodes = |budget: usize| {
+            let mut kept = DecodedBlocks::new(budget);
+            let mut points = 0;
+            for k in 0..8 {
+                let a = BASE + k * 30 * 60 * SECOND;
+                points += read_series_kept(
+                    w.connection(),
+                    None,
+                    s,
+                    ts(a),
+                    ts(a + 30 * 60 * SECOND),
+                    &mut kept,
+                )
+                .expect("read")
+                .points
+                .len();
+            }
+            (points, kept.decodes(), kept.bytes() > 0)
+        };
+        assert_eq!(
+            (decodes(1 << 30), decodes(0)),
+            ((14_400, 2, true), (14_400, 16, false))
+        );
     }
 }
 

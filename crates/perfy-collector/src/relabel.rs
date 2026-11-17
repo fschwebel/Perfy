@@ -35,6 +35,11 @@ pub const WARM_UP: i64 = 3600 * SECOND_US;
 pub const MAX_TAIL: i64 = 24 * 3600 * SECOND_US;
 /// Inputs are read in slices of this length, one read view each.
 pub const SLICE: i64 = 1800 * SECOND_US;
+/// The bytes of decoded blocks a plan keeps from one slice to the next (item 260, P-F20 of the 0.2.4 audit;
+/// `perfy_store::kept_blocks`): the blocks of every series' last read. Measured for 200 series of a 1 Hz group
+/// (`slow_bench_relabel_reads_of_a_day`): 4.5 MiB over 4 h blocks, 25.3 MiB over a compacted day. A block past the
+/// budget is decoded at each read, as before, so the budget bounds the memory and not the result.
+pub const KEPT_BLOCKS: usize = 32 << 20;
 /// Seconds stepped between two pacing checks.
 const STEPS_PER_CHECK: usize = 64;
 /// The period of the label group: a run of relabelled seconds ends where the next stored label comes later
@@ -320,6 +325,19 @@ pub fn plan_block(
     cfg: &ClassifierConfig,
     host: &mut dyn Host,
 ) -> Result<Planned, PlanError> {
+    plan_block_with(db, start, version, cfg, host, Some(KEPT_BLOCKS))
+}
+
+/// [`plan_block`], keeping at most `kept` bytes of decoded blocks from one slice to the next (`None`: each read
+/// decodes its blocks; the plan is the same).
+pub(crate) fn plan_block_with(
+    db: &Path,
+    start: Timestamp,
+    version: u32,
+    cfg: &ClassifierConfig,
+    host: &mut dyn Host,
+    kept: Option<usize>,
+) -> Result<Planned, PlanError> {
     let view = sealed(db)?;
     let Some(labels) = view.label_series().map_err(ctx("label series"))? else {
         return Ok(Planned::Nothing);
@@ -345,6 +363,9 @@ pub fn plan_block(
     let limit = sealed_end(&view, &labels)?.map_or(b, |s| s.max(b)).min(cap);
     let w = Timestamp::from_micros(a.micros().saturating_sub(WARM_UP));
     let (mut stream, facts) = InputStream::open(&view, w, b, limit, References::Ignore)?;
+    if let Some(budget) = kept {
+        stream.keep_blocks(budget);
+    }
     let catalogue = label_catalogue(&view, &labels)?;
     drop(view);
 
@@ -383,8 +404,8 @@ pub fn plan_block(
         let to = Timestamp::from_micros(from.micros().saturating_add(SLICE)).min(limit);
         let view = sealed(db)?;
         let inputs = stream.next(&view, to)?;
-        let versions: HashMap<i64, Option<u32>> = view
-            .read_series(labels.version, from, to)
+        let versions: HashMap<i64, Option<u32>> = stream
+            .read_series(&view, labels.version, from, to)
             .map_err(ctx("label versions"))?
             .points
             .iter()

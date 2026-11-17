@@ -746,7 +746,14 @@ Resolution = max(sensor LSB, analysis step):
   the group reads no sealed block (the open block holds only ticks after every sealed one), so a chart that
   follows the last minutes fetches and decodes no 4 h block: 0.03 ms per series against 0.27 ms
   (`slow_bench_query_inside_the_open_block`, release build, 2026-11-15). Tested against a naive oracle across
-  seals and restarts.
+  seals and restarts. A scan that reads one range in slices (the relabel, [analytics.md](analytics.md) §11.3)
+  passes a `kept_blocks::DecodedBlocks` (`reader::read_series_kept`, item 260): the decoded ticks of each group's
+  blocks and the decoded samples of each series' last read, packed as in the open block, with the bytes they came
+  from. A later read fetches the rows as before and uses a kept block only when the rows hold the same bytes (the
+  ticks blob and its tick count, the chunk blob), so the result equals a read that decodes (property test
+  `kept_reads_equal_reads_as_the_rows_change`, with rows spoiled, deleted and compacted between reads); a block
+  that fails to decode is not kept. BOUND: the bytes kept never exceed the budget the caller gives; a block past it
+  is decoded for its read only.
   A reader on another connection rebuilds the writer's open block from the committed stage rows with
   `reader::open_block_from_stage` (M1b.11; the replay code of `Writer::resume`, `OpenBlock::replay_stage_row`,
   without writing; rows that cannot be replayed are counted, and the writer quarantines them at its next start),

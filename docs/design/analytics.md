@@ -687,7 +687,15 @@ before it runs as a service (AGENTS.md §6).
 - **Replay.** The label engine of the offline recompute (§12, `recompute.rs`) over the stored inputs, streamed in
   slices of 30 min with one short read view per slice (an open read transaction would keep the WAL from being
   checkpointed); no view is open while the relabel paces or pauses: the block's old chunks are read at once and the
-  view is dropped before they are patched (N3R-F02). It starts at a warm-up W = block start − 1 h (or the first
+  view is dropped before they are patched (N3R-F02). The plan keeps the decoded sealed blocks of each series' last
+  read from one slice to the next (item 260, P-F20; `perfy_store::kept_blocks`, at most `relabel::KEPT_BLOCKS`,
+  32 MiB, dropped with the plan): a slice whose rows hold the same bytes as a kept block uses it instead of decoding
+  the 4 h block or the day chunk again, so a block is decoded once per plan, not once per slice. The rows are still
+  fetched in each slice's own view, and decoding is a function of their bytes, so the plan is the same (test
+  `a_plan_with_kept_blocks_equals_a_plan_that_decodes_each_read`); the marks and the transaction of the rewrite do
+  not change. Measured on the reads alone (`slow_bench_relabel_reads_of_a_day`, release, 200 series of a 1 Hz
+  group, 30 min slices): 4 h blocks 1.54 s before, 0.63 s kept (peak 4.5 MiB); a compacted day 10.8 s before,
+  0.99 s kept (peak 25.3 MiB). Process blocks are still decoded per slice. It starts at a warm-up W = block start − 1 h (or the first
   stored second), labels the block, then continues on sealed data (the tail, at most 24 h) until every episode run
   and workload session that began at a relabelled second of the block has ended (one that began at a second of the
   current version is not the block's and is not waited for, N3R-F10), or no second came for longer than the two

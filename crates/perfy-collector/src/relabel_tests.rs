@@ -741,6 +741,48 @@ fn slow_relabel_measure_store() {
     );
 }
 
+/// Item 260 (P-F20): a plan whose reads keep their decoded blocks from one slice to the next is the plan whose reads
+/// decode them each time: the same rewrite (every label chunk written, the episodes, the sessions, the marks) and
+/// the same counts, with the plan's budget and with a budget too small for a block of every series. Over 4 h blocks
+/// and over a day compacted into one block.
+#[test]
+fn a_plan_with_kept_blocks_equals_a_plan_that_decodes_each_read() {
+    for daily in [false, true] {
+        let inputs = f10d(4 * 3600 - 1500);
+        let h = live("relabel-kept-live", &inputs, daily);
+        let dir = TestDir::new("relabel-kept");
+        let db = copy(&h.dir.join("perfy.db"), &dir);
+        age(&db);
+        let mut w = writer(&db);
+        let starts = pending_starts(&db);
+        assert_eq!(starts.len(), if daily { 1 } else { 2 }, "{starts:?}");
+        for start in starts {
+            let plans: Vec<String> = [None, Some(KEPT_BLOCKS), Some(64 * 1024)]
+                .into_iter()
+                .map(|kept| {
+                    let mut host = TestHost::new(&mut w);
+                    let planned = plan_block_with(
+                        &db,
+                        start,
+                        NOW,
+                        &ClassifierConfig::default(),
+                        &mut host,
+                        kept,
+                    )
+                    .expect("plan");
+                    format!("{planned:?}")
+                })
+                .collect();
+            assert!(plans[0].starts_with("Rewrite"), "{}", plans[0]);
+            assert_eq!(
+                (&plans[1], &plans[2]),
+                (&plans[0], &plans[0]),
+                "daily {daily}, block {start:?}"
+            );
+        }
+    }
+}
+
 /// N3R-F01 (the reviewer's probe): the daily job of the next day compacts the day while the 00:00 block is planned.
 /// The plan says the block changed, never that its rows are corrupt; the day block stays pending, and its plan
 /// relabels it to the live labels.

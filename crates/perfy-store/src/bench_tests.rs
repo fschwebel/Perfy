@@ -695,3 +695,68 @@ fn slow_bench_read_only_open() {
         timed(|| drop(crate::db::open(&path, crate::db::Access::ReadOnly).expect("open")))
     });
 }
+
+/// Item 260 (P-F20): the reads of one stored day as the relabel makes them: 200 series of a 1 Hz group (±3 LSB
+/// walks, 1 % invalid) read in 30-minute slices, each slice from a view of its own, with the decoded blocks kept
+/// between the slices (budget 64 MiB) against decoded at each read; over 4 h blocks, then over the day compacted
+/// into one block. Prints the time of the day's reads, the decodes and the peak of the bytes kept; the reads
+/// give the same points either way.
+#[test]
+fn slow_bench_relabel_reads_of_a_day() {
+    use crate::kept_blocks::DecodedBlocks;
+    use crate::view::StoreView;
+    let dir = TestDir::new("bench-relabel-reads");
+    let (w, ids) = wide_writer(&dir, 200, StagePolicy::default());
+    let mut rng = Rng::new(7);
+    sealed_days(&w, &ids, BASE, 1, &mut rng);
+    let db = dir.join("perfy.db");
+    let slice = 30 * 60 * SECOND;
+    // One pass over the day: the time, a digest of every point, the decodes and the peak kept.
+    let pass = |budget: Option<usize>| {
+        let mut kept = budget.map(DecodedBlocks::new);
+        let mut digest = 0u64;
+        let started = Instant::now();
+        let mut from = BASE;
+        while from < BASE + DAY {
+            let view = StoreView::open_sealed(&db).expect("view");
+            for id in &ids {
+                let read = match kept.as_mut() {
+                    Some(k) => view.read_series_kept(*id, ts(from), ts(from + slice), k),
+                    None => view.read_series(*id, ts(from), ts(from + slice)),
+                }
+                .expect("read");
+                for p in read.points {
+                    let v = p.value.map_or(u64::MAX, f64::to_bits);
+                    digest = digest
+                        .rotate_left(5)
+                        .wrapping_add(v ^ (p.ts.micros() as u64))
+                        .wrapping_mul(0x100_0000_01b3);
+                }
+            }
+            from += slice;
+        }
+        let elapsed = started.elapsed();
+        let (decodes, peak) = kept.map_or((0, 0), |k| (k.decodes(), k.peak_bytes()));
+        (elapsed, digest, decodes, peak)
+    };
+    for label in ["4 h blocks", "compacted day"] {
+        if label == "compacted day" {
+            compact_days(w.connection(), ts(BASE + 2 * DAY), ts(BASE)).expect("compact");
+        }
+        let (decoded, digest, _, _) = pass(None);
+        let (kept, kept_digest, decodes, peak) = pass(Some(64 << 20));
+        assert_eq!(kept_digest, digest, "{label}: the same points");
+        println!(
+            "BENCH relabel reads of a day, 200 series, 30 min slices, {label}: decoded at each read {:.0} ms, \
+             kept {:.0} ms ({decodes} decodes, peak kept {:.1} MiB, {} build)",
+            decoded.as_secs_f64() * 1e3,
+            kept.as_secs_f64() * 1e3,
+            peak as f64 / f64::from(1 << 20),
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            }
+        );
+    }
+}
