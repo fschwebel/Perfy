@@ -3126,18 +3126,23 @@ fn chart_cursors(h: &Harness<'static, App>) -> Vec<String> {
 
 /// SD10 (item 297): after "Show in Measurements", a pointer at rest on a plot of Measurements (where the button of
 /// Bottlenecks was) neither moves the cursor placed on the second nor draws one of its own: every chart names the
-/// placed second; the cursor goes to the pointer once it moves on a chart, or after a press of its button, in both
-/// themes. Before, the plot under the resting pointer replaced the placed cursor at once.
+/// placed second; the cursor goes to the pointer once the pointer moves, or its button is pressed, on a chart, and
+/// stays placed after a press elsewhere (on the status line), in both themes. Before, the plot under the resting
+/// pointer replaced the placed cursor at once.
 #[test]
-fn a_placed_cursor_holds_until_the_pointer_moves_on_a_chart_or_clicks_in_both_themes() {
+fn a_placed_cursor_holds_until_the_pointer_moves_or_presses_on_a_chart_in_both_themes() {
     for look in [DARK, LIGHT] {
         let (source, asked) = Labelled::new(recent());
         let mut h = source_harness(source, look);
         open(&mut h, "Measurements");
         measurements_answered(&mut h);
         let rest = history_plot_frames(&h)[0].center();
+        let elsewhere = h
+            .get_by_role_and_label(egui::accesskit::Role::Unknown, "Measurements range")
+            .rect()
+            .center();
         open(&mut h, "Bottlenecks");
-        for press in [false, true] {
+        for case in ["move", "press", "press elsewhere"] {
             click_lanes(&mut h);
             let at = asked
                 .lock()
@@ -3167,24 +3172,56 @@ fn a_placed_cursor_holds_until_the_pointer_moves_on_a_chart_or_clicks_in_both_th
                         .all(|c| *c == format!("cursor {}", profile(look).time(at))),
                 "{drawn:?}"
             );
-            if press {
+            let press = |h: &mut Harness<'static, App>, pos: egui::Pos2| {
                 for pressed in [true, false] {
                     h.event(egui::Event::PointerButton {
-                        pos: rest,
+                        pos,
                         button: egui::PointerButton::Primary,
                         pressed,
                         modifiers: egui::Modifiers::default(),
                     });
                 }
-            } else {
-                h.event(egui::Event::PointerMoved(rest + egui::vec2(6.0, 0.0)));
+            };
+            match case {
+                "move" => h.event(egui::Event::PointerMoved(rest + egui::vec2(6.0, 0.0))),
+                "press" => press(&mut h, rest),
+                _ => {
+                    // A press on the status line, then the wheel scrolls the page until the plot stands under the
+                    // pointer, which never moved over it.
+                    h.event(egui::Event::PointerMoved(elsewhere));
+                    h.run();
+                    press(&mut h, elsewhere);
+                    h.run();
+                    h.event(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, elsewhere.y - rest.y),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                    h.run_steps(60);
+                    let plot = history_plot_frames(&h)[0];
+                    assert!(plot.contains(elsewhere), "{plot:?} under {elsewhere:?}");
+                }
             }
             h.run_steps(4);
             let pointed = value_of(&h, "Measurements cursor");
-            assert!(
-                pointed.starts_with("Cursor: ") && pointed != placed,
-                "{press}: the pointer's second, {pointed}"
-            );
+            if case == "press elsewhere" {
+                assert_eq!(
+                    pointed, placed,
+                    "{look:?}: held after a press off the charts"
+                );
+                assert!(
+                    chart_cursors(&h)
+                        .iter()
+                        .all(|c| *c == format!("cursor {}", profile(look).time(at))),
+                    "{look:?}"
+                );
+            } else {
+                assert!(
+                    pointed.starts_with("Cursor: ") && pointed != placed,
+                    "{case}: the pointer's second, {pointed}"
+                );
+            }
             open(&mut h, "Bottlenecks");
         }
     }

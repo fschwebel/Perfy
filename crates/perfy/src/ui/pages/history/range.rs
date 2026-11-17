@@ -410,8 +410,8 @@ impl HistoryState {
     }
 
     /// Selects `at` from Bottlenecks (a click on the lanes, a key, a link; item 297): Measurements places its cursor
-    /// there and holds it (N25, LD-11), also under a pointer at rest on a plot until it moves on a chart or a button
-    /// is pressed (SD10, BC-2968).
+    /// there and holds it (N25, LD-11), also under a pointer at rest on a plot until the pointer moves, or a pointer
+    /// button is pressed, on a chart (SD10, BC-2968).
     pub(crate) fn select_second(&mut self, at: Timestamp) {
         self.cursor_x = Some(at);
         self.cursor_pinned = true;

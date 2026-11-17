@@ -747,14 +747,14 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   on Bottlenecks' Explain panel calls `HistoryState::show_second`, which keeps the shared range (before item 297, it
   selected the 10 minutes around the second), puts the cursor on the second, draws its line on every chart and fills
   the legend tables' "At cursor" column. A cursor placed so (the link, or a second selected on Bottlenecks) holds
-  until the pointer moves on a chart or a pointer button is pressed (SD10, BC-2968, `HistoryState::cursor_placed`,
+  until the pointer moves, or a pointer button is pressed, on a chart (SD10, BC-2968, `HistoryState::cursor_placed`,
   `ChartView::held`): a pointer at rest on a plot, where the button of the other page was, is no cursor; the plots,
   the CPU chart's heat strip and per-core charts draw the placed cursor and no crosshair, hover label or tooltip under
-  it. Before, the plot under a pointer at rest replaced the placed cursor at once. It holds also when the range does
-  not hold the second (the shared range moved after the second was explained): no cursor is drawn and the readout
-  asks to point at a chart; before, the hold ended as soon as the placed cursor was not drawn (E1 of the item's
-  review). Tests: `ui_timeline`
-  `a_placed_cursor_holds_until_the_pointer_moves_on_a_chart_or_clicks_in_both_themes`,
+  it. A press off the charts (the status line, a legend row, a header button) leaves it placed. Before, the plot
+  under a pointer at rest replaced the placed cursor at once. It holds also when the range does not hold the second
+  (the shared range moved after the second was explained): no cursor is drawn and the readout asks to point at a
+  chart; before, the hold ended as soon as the placed cursor was not drawn (E1 of the item's review). Tests:
+  `ui_timeline` `a_placed_cursor_holds_until_the_pointer_moves_or_presses_on_a_chart_in_both_themes`,
   `a_placed_second_outside_the_range_holds_under_a_resting_pointer_in_both_themes`. When the pointer leaves the
   charts, the cursor stays on the second the readout names (LD-11:
   the latest the pointer was on, set by a click or by pointing, or the one a link placed): its line on every chart,

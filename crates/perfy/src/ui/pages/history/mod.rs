@@ -117,8 +117,8 @@ pub struct HistoryState {
     /// reached (`readout`).
     cursor_held: Option<Timestamp>,
     /// The cursor was placed from Bottlenecks (a link, a second selected there; SD10) and holds while the pointer
-    /// rests: a pointer left where a button of the other page was may stand on a plot. It goes once the pointer moves
-    /// on a chart or a button is pressed (BC-2968).
+    /// rests: a pointer left where a button of the other page was may stand on a plot. It goes once the pointer moves,
+    /// or a pointer button is pressed, on a chart (BC-2968); a press elsewhere leaves it.
     cursor_placed: bool,
     /// Series hidden through the legend tables (UIR-14).
     hidden: BTreeSet<SeriesId>,

@@ -13017,11 +13017,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   whether what it sets outlasts the frame. Not instances: hover looks (`kit` cards, Advice and Components rows, the
   legend row's emphasis), the lanes' hover texts (`lanes.rs`), the overview's brush (set by a press and a drag only).
 - **Prevention**: a point placed by a link holds while the pointer rests (`HistoryState::cursor_placed`,
-  `ChartView::held`): until the pointer moves on a chart or a pointer button is pressed, the charts, the CPU chart's
-  heat strip and per-core charts and the power chart take no hover from it and draw the placed cursor, without a
-  crosshair, hover label or tooltip under the pointer.
+  `ChartView::held`): until the pointer moves, or a pointer button is pressed, on a chart, the charts, the CPU
+  chart's heat strip and per-core charts and the power chart take no hover from it and draw the placed cursor,
+  without a crosshair, hover label or tooltip under the pointer; a press elsewhere leaves it placed.
 - **Regression test**: `perfy` `ui_timeline`
-  `a_placed_cursor_holds_until_the_pointer_moves_on_a_chart_or_clicks_in_both_themes` (failed before the fix: the
+  `a_placed_cursor_holds_until_the_pointer_moves_or_presses_on_a_chart_in_both_themes` (failed before the fix: the
   readout named the second under the resting pointer, four and a half minutes from the placed one),
   `a_placed_second_outside_the_range_holds_under_a_resting_pointer_in_both_themes` (failed before its fix: "Cursor:
   10:12:26" instead of "Cursor: point at a chart").
