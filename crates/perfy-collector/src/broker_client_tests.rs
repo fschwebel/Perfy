@@ -300,6 +300,63 @@ fn the_provider_writes_values_then_follows_statuses_and_the_link() {
     });
 }
 
+/// Integration follow-up review SR-05 (DEC-217, DEC-125): the provider writes each value as the store keeps it, so the
+/// assembler's flag (`metrics::plausibility` on what the provider writes) is the flag of the stored value. A SoC voltage
+/// read at 0.4996 V, within half a step (0.5 mV) below its range of 0.5 to 2 V, is written as 0.500 V and not flagged
+/// IMPLAUSIBLE; a Tctl read at -40.1 °C is written as -40.125 °C (a step of 0.125 °C), outside its range, and flagged.
+/// Before, the value as read was written, and the SoC voltage was flagged although stored inside its range: a flag the
+/// repair's rule takes for its own.
+#[test]
+fn the_provider_writes_each_value_as_the_store_keeps_it() {
+    let at = |field: RmField| {
+        RmField::ALL
+            .iter()
+            .position(|f| *f == field)
+            .expect("a field")
+    };
+    let mut raw = [-1.0; RmField::COUNT];
+    raw[at(RmField::SocVoltage)] = 0.4996;
+    raw[at(RmField::Temperature)] = -40.1;
+    let body = Body::Sample(RmSample::from_raw(16, &raw));
+    let (name, broker) = fake_broker(move |p| {
+        write(p, &ack(0));
+        write(p, &running(1));
+        write(p, &rec(2, Source::Rmsdk, perfy_win::clock::qpc_now(), body));
+        std::thread::sleep(Duration::from_millis(1500));
+    });
+    let mut p = BrokerClient::start(Target::Console(name), spawn_thread).unwrap();
+    let out = until(&mut p, "values", |r, o| {
+        r.is_ok() && !o.entries().is_empty()
+    });
+    let written = |metric: &str| {
+        let index = SERIES
+            .iter()
+            .position(|(m, _)| *m == metric)
+            .expect("a series");
+        let (_, value, _) = out
+            .entries()
+            .iter()
+            .find(|(i, _, _)| *i == index)
+            .copied()
+            .unwrap_or_else(|| panic!("{metric} not written: {:?}", out.entries()));
+        let value = value.expect("a value");
+        let range = perfy_model::metrics::plausible_range(metric);
+        (value, perfy_model::metrics::plausibility(range, value).1)
+    };
+    assert_eq!(
+        written("cpu.voltage.soc"),
+        (0.5, SampleFlags::NONE),
+        "on the range's edge as stored"
+    );
+    assert_eq!(
+        written("cpu.tctl"),
+        (-40.125, SampleFlags::IMPLAUSIBLE),
+        "outside the range as stored"
+    );
+    drop(p);
+    broker.join().unwrap();
+}
+
 /// A sample older than MAX_AGE gives STALE samples, not values.
 #[test]
 fn an_old_sample_is_stale() {

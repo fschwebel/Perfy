@@ -333,8 +333,11 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   and pipe (ipc.md §8-§9), and the collector's broker client (`perfy-collector/src/broker_client.rs`): source
   `rmsdk` on `cpu/pkg0`, series `cpu.tctl`, `cpu.ppt`, `cpu.ppt.limit`, `cpu.tdc`, `cpu.tdc.limit`, `cpu.edc`,
   `cpu.edc.limit` (VDD), `cpu.htc.limit`, `cpu.voltage.core` (peak), `cpu.voltage.soc`; a field the SDK reports as -1
-  or as a non-finite value is not written, any other value is passed as read (one outside the metric's plausible
-  range is flagged IMPLAUSIBLE, DEC-125); a sample older than 2.5 s is STALE; while the broker is absent the
+  or as a non-finite value is not written, any other value is passed as the store keeps it, rounded to the resolution
+  of its series as the record judgement takes it (one outside the metric's plausible range is flagged IMPLAUSIBLE,
+  DEC-125, so the flag is that of the stored value: a value read within half a step outside its range is stored on
+  the range's edge unflagged, which keeps the repair of DEC-217 reversible, integration follow-up review SR-05); a
+  sample older than 2.5 s is STALE; while the broker is absent the
   source is `Unavailable{BrokerNotRunning}` and while the helper is not running it carries the broker's reason. A
   `Contended` status (a sample skipped on a held `Global\Access_PCI`, retried 250 ms later) carries the latest
   sample, flagged ESTIMATED, while it is within 2.5 s (BC-351). The

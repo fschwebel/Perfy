@@ -576,7 +576,10 @@ Resolution = max(sensor LSB, analysis step):
     cost as well. Flags are reversible and auditable: a flagged sample keeps its value (the raw reader returns it
     with its flag; queries, exports and analyses leave it out, §11), and an `rmsdk` sample flagged IMPLAUSIBLE with a
     value inside its metric's range was flagged by the repair (the provider and the writer flag only values outside
-    it). A rewritten chunk takes a new row id, one above the largest of `raw_chunk`, so that a reader that keeps
+    it; the provider writes each value as the store keeps it, rounded to the resolution of its series, so the flag
+    is that of the stored value, integration follow-up review SR-05). Samples stored by a collector before that
+    change may carry its flag on a bound of their range (a value read within half a step outside it, stored on the
+    bound). A rewritten chunk takes a new row id, one above the largest of `raw_chunk`, so that a reader that keeps
     what it computed from the sealed rows of a day, and checks those rows by their count and newest id, sees the
     rewrite (the count does not change). No row refers to a chunk's id; two readers name one, and neither loses a
     moved row: the blob rewrite's saved position (`WHERE id > ?`, §13) scans a row moved above it again and skips

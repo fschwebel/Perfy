@@ -4979,7 +4979,17 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `a_tctl_the_store_keeps_as_0_is_dropped`). Checked, not changed: the collector's DEC-125 flag
     (`perfy_collect::assembler`, `metrics::plausibility`) is taken on the value as read, so a value within half a step
     outside its range is flagged although the store keeps it on the range's edge (the range bounds are multiples of
-    the steps); it errs toward the flag.
+    the steps); it errs toward the flag (for the `rmsdk` series, changed by the next instance).
+  - 2026-11-17 (item 301, integration follow-up review SR-05): since I1 the broker keeps a Ryzen Master value read
+    within half a step outside its range (the store keeps it on the edge), and the collector's DEC-125 flag, taken on
+    the value as read, flagged it: a sample stored inside its range with IMPLAUSIBLE set, which DEC-217's rule for
+    undoing the repair takes for one the repair flagged. Fixed: the `rmsdk` provider writes each value as the store
+    keeps it (`broker_client::rmsdk_stored`, `Field::as_stored`), so the assembler's flag is the stored value's. Searched:
+    the readers that take the flag and the stored value together: the repair's rule (DEC-217), fixed here for the
+    samples stored from this build on (earlier ones may carry the flag on a bound, stated in DEC-217); the Advice SoC
+    fold (DEC-181, `SocFold`) reads both on the stored side. The other sources keep the flag of the value as read: no
+    rule reads it against the stored value. Test: `perfy-collector`
+    `broker_client::tests::the_provider_writes_each_value_as_the_store_keeps_it`.
 
 ### BC-603 A slow answer is treated as a lost connection
 

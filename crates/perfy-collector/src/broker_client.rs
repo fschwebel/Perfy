@@ -29,7 +29,9 @@
 //! called); while the broker reports the helper not running it reports `Absent` with the broker's reason
 //! (`DriverNotRunning`, `UnexpectedSideEffect`, `CrashLoop`, ...; [`absent_reason`]: a safety stop whose mark
 //! the broker could not write is `StopNotRecorded`, DEC-173); while it runs it writes the latest sample's
-//! values, or STALE when the latest sample is older than [`MAX_AGE`]. A `Contended` status (the helper skipped a
+//! values as the store keeps them (`rmsdk_stored`: the assembler then takes the DEC-125 flag on the stored value, which
+//! the repair of the stored records relies on, DEC-217), or STALE when the latest sample is older than [`MAX_AGE`].
+//! A `Contended` status (the helper skipped a
 //! sample on a held PCI mutex and retries 250 ms later) carries the latest sample, flagged ESTIMATED, while it is
 //! within [`MAX_AGE`]; then the source is `Absent{Contended}` (BC-351).
 
@@ -656,11 +658,11 @@ impl Provider for BrokerClient {
                 });
             }
         };
-        for (i, (_, field)) in SERIES.iter().enumerate() {
+        for (i, (metric, field)) in SERIES.iter().enumerate() {
             match fresh {
-                Some((_, sample)) => match sample.get(*field) {
-                    Some(v) if carried => out.put_flagged(i, f64::from(v), SampleFlags::ESTIMATED),
-                    Some(v) => out.put(i, f64::from(v)),
+                Some((_, sample)) => match sample.get(*field).map(|v| rmsdk_stored(metric, v)) {
+                    Some(v) if carried => out.put_flagged(i, v, SampleFlags::ESTIMATED),
+                    Some(v) => out.put(i, v),
                     None => {}
                 },
                 None => out.invalid(i, SampleFlags::STALE),
@@ -668,6 +670,18 @@ impl Provider for BrokerClient {
         }
         Ok(())
     }
+}
+
+/// The value the store keeps of `value`, read for `metric` (integration follow-up review SR-05): rounded to the
+/// resolution of its series as the store's writer rounds it, which is how the broker's record judgement takes it
+/// (`perfy_model::rmsdk::Field::as_stored`, integration security review I1). The assembler takes the DEC-125 flag on
+/// what the provider writes, so a value read within half a step outside its range, which the store keeps on the range's
+/// edge, is not flagged: an `rmsdk` sample flagged IMPLAUSIBLE with a value inside its range is then one the store's
+/// repair flagged, the rule that makes the repair reversible from the data (DEC-217). Before, the value as read was
+/// written, and such a value was stored inside its range with the collector's flag.
+fn rmsdk_stored(metric: &str, value: f32) -> f64 {
+    let value = f64::from(value);
+    perfy_model::rmsdk::Field::from_metric(metric).map_or(value, |field| field.as_stored(value))
 }
 
 /// Whether the rmsdk helper reports a sample skipped because another tool held `Global\Access_PCI` for the
