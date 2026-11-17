@@ -1015,7 +1015,8 @@ impl Model {
                 );
             }
         }
-        // The adapters first: the catalogue's new revision, which keys what is kept from them, comes after.
+        // The adapters change only here, together with the catalogue, so the catalogue's revision, which keys what is
+        // kept from them (`Model::device_names_key`), covers them; the order of the two assignments does not matter.
         self.adapters = nets;
         *self.series = infos.into_iter().map(|i| (i.id, i)).collect();
         self.name_devices();
