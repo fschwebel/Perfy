@@ -1322,7 +1322,10 @@ for the statuses the helper sends during a run (follow-up review I-4); event 2 i
 event 3 an error). Step `helper-running` fails when the pinned driver runs and no verified start was written within
 60 s, when the helper holds any privilege but SeChangeNotifyPrivilege (SG3b-03), or when the newest rmsdk state after
 the verified start is not Running (SG5-F10; each source's evidence reads only its own `<source>: ` events, which
-interleave, SG5-F11); step `collector-admitted` fails
+interleave, SG5-F11), except two states recorded with a note: a read failure caused outside the installation
+(HELPER-OUTSIDE, BC-2911), and records of zeros of the Ryzen Master SDK, which the step waits for at most 5 s more,
+as for a contended bus, and records as no reading proven, their cause not established (item 292 follow-up review
+L-2); step `collector-admitted` fails
 without event 2; the newest state and the helper's privileges are recorded. Then the data tree, the installed state with `RmsdkDir` and the broker event
 source and without `RmsdkDisabled` (no SDK side effect), the MSI-T4 comparison of the pre- and post-state, and the
 log check. Tests: `scripts/admin/tests/MsiUpgrade.Tests.ps1` (both shells, non-elevated, valid with Perfy

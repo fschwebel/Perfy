@@ -10718,17 +10718,31 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `Panicked`, other details, and an outside failure without a verified start still fail (SG5-F10). The last prefix is
   the helper's `rmsdk_helper::NOT_READINGS`, which starts every refusal of its judge, and `Sdk(` is the helper's read
   error for an SDK status (`rmsdk_helper::read_error`); a test of the helper checks both against this list (item 292
-  review I1).
+  review I1). Each recorded state carries the note its cause supports: a state whose cause is not established is
+  waited for, bounded, and then recorded as such, never as a failure outside the installation
+  (`Test-PerfyEvidenceUnfilled`, `rmsdk_helper::ZEROS`, item 292 follow-up review L-2).
 - **Regression test**: `scripts/admin/tests/MsiUpgrade.Tests.ps1` (HELPER-OUTSIDE: the 0.1.878 refused read, an SDK
   error status, a persisting Contended state, reasons and Transient details that still fail, a Transient PawnIO state,
-  no verified start, exact reason names; item 292: the state event of a record of zeros, alone and with the event
-  budget's count); `perfy-broker` `broker::rmsdk_helper::tests`
+  no verified start, exact reason names; item 292: the state events of records of zeros, alone, with the event
+  budget's count and at the end of a run, recorded as no reading proven, waited for and then recorded, or followed by
+  a reading; texts that are not records of zeros); `perfy-broker` `broker::rmsdk_helper::tests`
   `every_refusal_detail_starts_with_the_prefix_the_staged_steps_allow`,
   `the_staged_steps_allow_the_refusals_by_their_prefix` (the module lists the prefix),
-  `the_staged_steps_allow_an_sdk_status_and_not_an_exception`.
+  `the_staged_steps_allow_an_sdk_status_and_not_an_exception`,
+  `the_staged_steps_know_the_states_of_the_records_of_zeros`.
 - **Instances**:
   - 2026-11-06: `helper-running`, `pawnio-helper-running` of the upgrade and the re-enable steps (one shared function,
     fixed).
+  - 2026-11-16 (item 292 follow-up review L-2), the converse: a pass with a note its cause does not support. The
+    allow-list prefix `...: GetCPUParameters: not readings (` also covered the state of a skipped record of zeros,
+    and `Get-PerfyHelperRunningDetail` then said that the reads fail "for a reason outside the installation", a
+    cause established for #152 and `Sdk(` (AMD Software's `CPUMetricsServer.exe` holding the SDK), not for the
+    records of zeros; a staged step whose helper never produced a reading passed with that note. Fixed: such a
+    state is `Test-PerfyEvidenceUnfilled`'s, not an outside failure; `Wait-PerfyBrokerEvidence` waits for it as for
+    `Contended` (5 s more at most) and records `zerosSeen`; the note says that no reading is proven and that the
+    cause is not established. Searched: the other notes of the staged steps on broker states (the Contended note of
+    `Invoke-PerfyMsiUpgradeStep`, the "not proven" note of a stopped driver in `Invoke-PerfyHelperReenableStep`):
+    each says what its state proves.
 
 ### BC-2910 A test that takes an asynchronous end for done
 

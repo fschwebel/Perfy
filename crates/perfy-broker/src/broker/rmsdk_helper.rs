@@ -484,13 +484,16 @@ const CLOCK_SETTINGS: [RmField; 2] = [RmField::FclkFreq, RmField::CclkFmax];
 /// The start of the detail of every [`Refusal`]. After a verified start, the staged install and re-enable steps
 /// record instead of failing a newest state event that starts with "rmsdk: Unavailable (Transient): " and this
 /// prefix: a read failure caused outside the installation (`Test-PerfyEvidenceOutside` in
-/// `scripts/admin/PerfyAdmin.psm1`, HELPER-OUTSIDE, BC-2911; item 292 review I1).
+/// `scripts/admin/PerfyAdmin.psm1`, HELPER-OUTSIDE, BC-2911; item 292 review I1), or records of zeros ([`ZEROS`]).
 pub const NOT_READINGS: &str = "GetCPUParameters: not readings (";
 
 /// The status detail of a skipped record of zeros ([`Refusal::Unfilled`]).
 pub const UNFILLED: &str = "GetCPUParameters: not readings (every reading 0)";
 
-/// The start of the details of the records of zeros: [`UNFILLED`] and [`unfilled_end`].
+/// The start of the details of the records of zeros: [`UNFILLED`] and [`unfilled_end`]. After a verified start, the
+/// staged steps wait for a newest state that starts with "rmsdk: Unavailable (Transient): " and this text (at most
+/// 5 s more, as for `Contended`), then record it with the note that no reading is proven, since the cause of the
+/// records of zeros is not established (`Test-PerfyEvidenceUnfilled`, item 292 follow-up review L-2).
 pub const ZEROS: &str = "GetCPUParameters: not readings (every reading 0";
 
 /// The status detail of a run of records of zeros that reached [`UNFILLED_LIMIT`], before the helper ends (item 292
@@ -1853,6 +1856,29 @@ mod tests {
         assert!(!sdk.fatal && event(&sdk).starts_with(allowed), "{sdk:?}");
         let seh = read_error(ShimError::Seh(0xc000_0005));
         assert!(seh.fatal && !event(&seh).starts_with(allowed), "{seh:?}");
+    }
+
+    /// Item 292 follow-up review L-2: the staged steps wait for a newest state of records of zeros, then record it
+    /// with the note that no reading is proven (`Test-PerfyEvidenceUnfilled`): "rmsdk: Unavailable (Transient): " and
+    /// ZEROS, then ")" (a skipped record) or " for <n> s)" (the end of a run at its bound). The module holds that
+    /// text, and both details have those forms, so a change here that the module misses fails here.
+    #[test]
+    fn the_staged_steps_know_the_states_of_the_records_of_zeros() {
+        let module = include_str!("../../../../scripts/admin/PerfyAdmin.psm1");
+        let state = format!("'rmsdk: Unavailable (Transient): {ZEROS}'");
+        assert!(module.contains(&state), "{state}");
+        assert_eq!(UNFILLED, format!("{ZEROS})"));
+        assert_eq!(
+            unfilled_end(),
+            format!("{ZEROS} for {} s)", UNFILLED_LIMIT.as_secs())
+        );
+        for detail in [UNFILLED.to_owned(), unfilled_end()] {
+            assert!(detail.starts_with(NOT_READINGS), "{detail}");
+            assert!(
+                detail.len() <= perfy_wire::broker::DETAIL_LEN && detail.is_ascii(),
+                "{detail}"
+            );
+        }
     }
 
     /// Item 292 (D4, BC-08): beside a reading that is not 0, each reading and clock setting of exactly 0 (or -0) is a
