@@ -210,9 +210,49 @@ struct State {
     left_open: u64,
     /// The episode of failing commits seen after the last command.
     failure: Option<CommitFailure>,
+    /// The bound of the command queue: the most commands a drain before a timed pass handles.
+    capacity: usize,
 }
 
 impl State {
+    fn new(writer: Writer, config: ThreadConfig) -> State {
+        State {
+            stage_commits: writer.stage_commits(),
+            last_stage_commit: None,
+            left_open: writer.transactions_rolled_back(),
+            failure: None,
+            writer,
+            clock: config.clock,
+            jobs: config.jobs,
+            grace: config.grace,
+            daily_pass_budget: config.daily_pass_budget,
+            accepted: 0,
+            rejected: 0,
+            last_error: None,
+            section: None,
+            capacity: config.capacity,
+        }
+    }
+
+    /// Handles the commands that wait in the queue before a timed pass (`next` takes one without waiting), at most
+    /// the queue's capacity of them, which bounds what was queued when the drain began (std's channel has no
+    /// length; `Supervisor::drain` of perfy-collect is bounded the same way). Draining until the queue is empty
+    /// never ended while frames arrived at least as fast as the writer handles them (a slow disk), and the pass,
+    /// with its seals, daily job and retention, never ran (BC-2981). True when one of them was the shutdown.
+    fn drain_queued(&mut self, mut next: impl FnMut() -> Option<Command>) -> bool {
+        for _ in 0..self.capacity.max(1) {
+            match next() {
+                Some(command) => {
+                    if self.handle(command) {
+                        return true;
+                    }
+                }
+                None => break,
+            }
+        }
+        false
+    }
+
     /// Records the time of a stage commit made by the command just handled, and reports the start, a change of
     /// reason and the end of an episode of failing commits in `last_error` (S-F06 of the 0.2.4 audit). A full
     /// disk has its own field ([`WriterStatus::disk_full_since`]); its end is not repeated here.
@@ -494,10 +534,8 @@ impl State {
             {
                 // The commands that arrived meanwhile go first: a daily job that goes on pass after pass must
                 // not hold the frames that wait behind it.
-                while let Ok(command) = receiver.try_recv() {
-                    if self.handle(command) {
-                        return;
-                    }
+                if self.drain_queued(|| receiver.try_recv().ok()) {
+                    return;
                 }
                 next = Some(self.timed_pass(every));
             }
@@ -714,22 +752,8 @@ pub struct WriterHandle {
 /// the first command is read.
 pub fn spawn(writer: Writer, config: ThreadConfig) -> std::io::Result<WriterHandle> {
     let (sender, receiver) = mpsc::sync_channel::<Command>(config.capacity);
-    let state = State {
-        stage_commits: writer.stage_commits(),
-        last_stage_commit: None,
-        left_open: writer.transactions_rolled_back(),
-        failure: None,
-        writer,
-        clock: config.clock,
-        jobs: config.jobs,
-        grace: config.grace,
-        daily_pass_budget: config.daily_pass_budget,
-        accepted: 0,
-        rejected: 0,
-        last_error: None,
-        section: None,
-    };
     let every = config.maintenance_every;
+    let state = State::new(writer, config);
     let thread = std::thread::Builder::new()
         .name("perfy-writer".to_owned())
         .spawn(move || state.run(receiver, every))?;

@@ -303,7 +303,10 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   is spent and it did one unit, so every pass makes progress and overruns its budget by one unit at most. Each
   step goes on from its own `job_state` mark, so a pass that stopped, or a kill between two units, leaves what a
   crash at that point always left. The `daily` mark is set by the pass that ends the job (with the vacuum), and
-  the next pass follows at once, after the commands that wait in the queue. A pass on request runs the whole job. Before, the job held
+  the next pass follows at once, after the commands that wait in the queue. Before a timed pass the thread handles
+  at most the queue's capacity of waiting commands (1024 by default; BC-2981, 2026-11-17: draining until the queue
+  was empty never ended while frames arrived at least as fast as the writer handled them, and no pass ran, so idle
+  groups were not sealed and the daily job and retention never ran). A pass on request runs the whole job. Before, the job held
   the queue for its whole run (322 ms for 50 series, about 2.6 s at 400; frames waited, up to the queue
   capacity, then the senders blocked).
 - Loss bound: ≤ 5 s on a process crash (tested). On a BSOD or power loss, the loss is bounded by the last fsynced stage

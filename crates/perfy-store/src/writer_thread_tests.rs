@@ -566,3 +566,22 @@ fn a_timed_pass_gives_the_daily_job_its_budget_and_goes_on_at_once() {
     };
     assert_eq!((rows("rollup"), rows("stage")), (6, 1));
 }
+
+/// BC-2981: the drain before a timed pass handles at most the queue's capacity of commands (what can have been
+/// queued when it began), so that commands arriving at least as fast as the writer handles them (here an endless
+/// supply, cut at 1,000 so that the test ends) never hold the pass, its seals and its daily job.
+#[test]
+fn the_drain_before_a_timed_pass_is_bounded_by_the_queue_capacity() {
+    let dir = TestDir::new("thread-drain-bound");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    let clock = clock_at(BASE);
+    let mut config = config(&clock, None);
+    config.capacity = 8;
+    let mut state = State::new(w, config);
+    let mut taken = 0;
+    let stopped = state.drain_queued(|| {
+        taken += 1;
+        (taken <= 1000).then(|| Command::Status(mpsc::channel().0))
+    });
+    assert_eq!((stopped, taken), (false, 8));
+}
