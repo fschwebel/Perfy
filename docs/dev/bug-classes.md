@@ -12432,6 +12432,86 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     lanes). Checked, not affected: the lanes' hover (Measurements' own cursor) and their click on a workload
     session (a zoom of the shared range).
 
+### BC-2970 A part's fault boundary that the page's fault checks do not read
+
+- **Class**: a part of a page gets a fault boundary of its own (AGENTS.md section 15: it fails alone, its notice in
+  its place), and the checks that a page draws without a panic (the hostile-data campaigns, a test's "no fault"
+  assertion) read the page's own fault only: a panic caught at the part's boundary passes them.
+- **Seen in**: 2026-11-16, item 298 (`guard::Part::HistoryLanes`, the lanes item of Measurements): `ui_faults`
+  `failed_pages` and `a_page_that_panics_shows_a_notice_while_the_other_pages_keep_working`, `ui_power`
+  `hostile_series_never_break_the_power_views` and `ui_recording` read `App::page_fault(page)`, which never names a
+  part's fault.
+- **Search**: `rg -n "page_fault\(" crates/perfy/tests crates/perfy/src crates/perfy/examples`, and for each check of
+  a page that draws a part with `App::draw_part`, whether it reads the part's faults.
+- **Prevention**: `App::faults_on(page)` gives the page's own fault and those of its parts; the fault checks of a
+  page with parts read it.
+- **Regression test**: `ui_history_lanes`
+  `a_failing_lanes_item_shows_a_notice_while_the_charts_keep_drawing_in_both_themes` (the part's fault is in
+  `faults_on`, the page's own is none), `ui::guard::tests::a_part_of_a_page_fails_alone`.
+- **Instances**:
+  - 2026-11-16 (item 298): fixed before the boundary was committed: `ui_faults` (both checks), `ui_power` (hostile
+    series) and `ui_recording` (the banner on every page) read `faults_on`. Checked, not affected: the checks of
+    Learn, Settings and Components (`ui_learn`, `ui_recording`, `ui_support`), pages without a part boundary.
+  - 2026-11-17 (F8 of the review of item 298): fixed: the fault battery's text (testing.md section 18.1) told the
+    window's fault tests to read `App::page_fault` and did not name the lanes item's boundary, so that a test
+    written from it would miss a part's fault; it names `App::faults_on` and the boundary with its tests.
+
+### BC-2971 A one-time migration applied by one page while the save writes the migrated form
+
+- **Class**: a stored setting written by an earlier version is to be migrated once, but the step that applies the
+  migration runs only while one page is drawn, and the save writes the new form (or drops the old marker) whether or
+  not the step ran: a session that never shows that page stores the content unmigrated under the new form, and the
+  migration never comes.
+- **Seen in**: 2026-11-17, review of item 298 (F2): `App::restore_history_charts` set the lanes item's offer
+  (`HistoryState::offer_lanes`), only `history::show` settled it, and `App::save_view` wrote `layout = 2` whenever
+  named charts existed: a window that started on Now and closed without showing Measurements stored the former
+  Overview with `layout = 2` and without the lanes item, which then never came, and the untouched list read "Custom
+  charts".
+- **Search**: the one-time migrations of `ui.toml`
+  (`rg -n "offer_lanes|sections\.remove|layout|LAYOUT_" crates/perfy/src/ui`): for each, where the step that applies
+  it runs (a page's `show`, or `App::poll` for every page), and whether the save writes the new form, or removes the
+  old marker, before that step ran.
+- **Prevention**: a one-time migration is settled in `App::poll`, whatever the page shown
+  (`HistoryState::settle_stored`), and the save keeps the earlier form while it waits
+  (`HistoryState::lanes_offer_pending`).
+- **Regression test**: `ui_history_lanes`
+  `a_former_overview_gets_the_lanes_in_a_session_that_stays_on_now_in_both_themes` (failed: the session on Now saved
+  `layout = 2` without the lanes item), `a_stored_former_overview_gets_the_lanes_once_in_both_themes` (a list saved
+  while the offer waits keeps its earlier form; failed: written with `layout = 2`).
+- **Instances**:
+  - 2026-11-17 (item 298, F2 of its review): the lanes item's offer (fixed). Checked, not affected: the power chart
+    that an open `[sections] history_power` becomes (`power::settle`, applied by Measurements only, but the section
+    stays stored until the step that adds the chart removes it).
+
+### BC-2972 A room worked out from positions compared exactly with the width it was measured from
+
+- **Class**: a column is sized from a measured text width (the widest name plus a gap), and the room each text gets
+  is worked out again by arithmetic on screen positions or on that width (`(left + gutter) - left - gap`); in f32 the
+  result can be a hair under the measured width at some positions and display scales, and an exact `<=` then cuts a
+  text that fits, with an ellipsis.
+- **Seen in**: 2026-11-17, review of item 298 (F5): the lane names of Measurements' lanes item (`lanes::show_at`) and
+  the heat strip's row labels (`heat_strip::history`), which set the page's left gutter (`lanes::names_width`), were
+  given the room left of the plot from screen positions; at 125 %, "Workload" alone in its gutter was cut at 74 of
+  the 2 500 pixels of a 2 000-point page, and the lane's hover then gave its description, not the name.
+- **Search**: `rg -n "elide\(" crates/perfy/src` and every comparison of a measured text width with a room
+  (`rg -n "size\(\)\.x\s*(<=|<|>|>=)|<= room|fits\(" crates/perfy/src/ui`): is the room worked out from the width
+  it is compared with? Searched 2026-11-17: `lanes::lane_name` (through `show`: the name column is the widest name
+  plus the gap, less the gap; through `show_at`: positions) and `heat_strip::history` (positions) are instances;
+  `widgets::header_text` (the room is the width available, not derived from the text), `widgets::WideForm` (0.5
+  point of tolerance), `widgets::live::cell` (a bleed), the limiter fields of `widgets` and the columns of
+  Components (the width available) are not.
+- **Prevention**: `lanes::elide` keeps a text whole within `ELIDE_SLACK` (half a point) of its room, which runs into
+  the gap after it; a new comparison of a measured width with a room derived from it takes the same tolerance.
+- **Regression test**: `perfy` `ui::lanes::tests::a_name_keeps_its_measured_room_wherever_the_page_stands` (every
+  name the gutter is measured from, at 100, 125 and 150 % and every pixel of a 2 000-point page; failed: "Workload at
+  1.25: cut at 74 positions"); `ui_history_lanes`
+  `the_gutter_holds_the_lane_names_and_the_strip_labels_whole_in_both_themes` (the layout at 100, 125 and 150 %).
+- **Instances**:
+  - 2026-11-17 (item 298, F5 of its review): Measurements' lane names and heat strip labels; the lane names of
+    Bottlenecks (`lanes::show`: a widest name of 122.4 or 126.4 points at 125 %, or 122.7, 124.7 or 126.7 at 150 %,
+    loses a hair through the gap added and taken off, computed in f32 over the widths a pixel-aligned layout gives)
+    (fixed by the tolerance in `lanes::elide`).
+
 ### BC-2973 A test harness's layout taken for the window's
 
 - **Class**: positions or sizes found on an egui_kittest harness are used as the window's, while egui_kittest draws a
@@ -13177,83 +13257,3 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     on one page. All take the catalogue's order now (`Model::adapter_order`, given to the lists by
     `DeviceNames::with_adapters`; a lane's code is mapped to its adapter by the 8 hex digits,
     `DeviceNames::adapter_number_by_code`); the places in the list stay without a catalogue.
-
-### BC-2970 A part's fault boundary that the page's fault checks do not read
-
-- **Class**: a part of a page gets a fault boundary of its own (AGENTS.md section 15: it fails alone, its notice in
-  its place), and the checks that a page draws without a panic (the hostile-data campaigns, a test's "no fault"
-  assertion) read the page's own fault only: a panic caught at the part's boundary passes them.
-- **Seen in**: 2026-11-16, item 298 (`guard::Part::HistoryLanes`, the lanes item of Measurements): `ui_faults`
-  `failed_pages` and `a_page_that_panics_shows_a_notice_while_the_other_pages_keep_working`, `ui_power`
-  `hostile_series_never_break_the_power_views` and `ui_recording` read `App::page_fault(page)`, which never names a
-  part's fault.
-- **Search**: `rg -n "page_fault\(" crates/perfy/tests crates/perfy/src crates/perfy/examples`, and for each check of
-  a page that draws a part with `App::draw_part`, whether it reads the part's faults.
-- **Prevention**: `App::faults_on(page)` gives the page's own fault and those of its parts; the fault checks of a
-  page with parts read it.
-- **Regression test**: `ui_history_lanes`
-  `a_failing_lanes_item_shows_a_notice_while_the_charts_keep_drawing_in_both_themes` (the part's fault is in
-  `faults_on`, the page's own is none), `ui::guard::tests::a_part_of_a_page_fails_alone`.
-- **Instances**:
-  - 2026-11-16 (item 298): fixed before the boundary was committed: `ui_faults` (both checks), `ui_power` (hostile
-    series) and `ui_recording` (the banner on every page) read `faults_on`. Checked, not affected: the checks of
-    Learn, Settings and Components (`ui_learn`, `ui_recording`, `ui_support`), pages without a part boundary.
-  - 2026-11-17 (F8 of the review of item 298): fixed: the fault battery's text (testing.md section 18.1) told the
-    window's fault tests to read `App::page_fault` and did not name the lanes item's boundary, so that a test
-    written from it would miss a part's fault; it names `App::faults_on` and the boundary with its tests.
-
-### BC-2971 A one-time migration applied by one page while the save writes the migrated form
-
-- **Class**: a stored setting written by an earlier version is to be migrated once, but the step that applies the
-  migration runs only while one page is drawn, and the save writes the new form (or drops the old marker) whether or
-  not the step ran: a session that never shows that page stores the content unmigrated under the new form, and the
-  migration never comes.
-- **Seen in**: 2026-11-17, review of item 298 (F2): `App::restore_history_charts` set the lanes item's offer
-  (`HistoryState::offer_lanes`), only `history::show` settled it, and `App::save_view` wrote `layout = 2` whenever
-  named charts existed: a window that started on Now and closed without showing Measurements stored the former
-  Overview with `layout = 2` and without the lanes item, which then never came, and the untouched list read "Custom
-  charts".
-- **Search**: the one-time migrations of `ui.toml`
-  (`rg -n "offer_lanes|sections\.remove|layout|LAYOUT_" crates/perfy/src/ui`): for each, where the step that applies
-  it runs (a page's `show`, or `App::poll` for every page), and whether the save writes the new form, or removes the
-  old marker, before that step ran.
-- **Prevention**: a one-time migration is settled in `App::poll`, whatever the page shown
-  (`HistoryState::settle_stored`), and the save keeps the earlier form while it waits
-  (`HistoryState::lanes_offer_pending`).
-- **Regression test**: `ui_history_lanes`
-  `a_former_overview_gets_the_lanes_in_a_session_that_stays_on_now_in_both_themes` (failed: the session on Now saved
-  `layout = 2` without the lanes item), `a_stored_former_overview_gets_the_lanes_once_in_both_themes` (a list saved
-  while the offer waits keeps its earlier form; failed: written with `layout = 2`).
-- **Instances**:
-  - 2026-11-17 (item 298, F2 of its review): the lanes item's offer (fixed). Checked, not affected: the power chart
-    that an open `[sections] history_power` becomes (`power::settle`, applied by Measurements only, but the section
-    stays stored until the step that adds the chart removes it).
-
-### BC-2972 A room worked out from positions compared exactly with the width it was measured from
-
-- **Class**: a column is sized from a measured text width (the widest name plus a gap), and the room each text gets
-  is worked out again by arithmetic on screen positions or on that width (`(left + gutter) - left - gap`); in f32 the
-  result can be a hair under the measured width at some positions and display scales, and an exact `<=` then cuts a
-  text that fits, with an ellipsis.
-- **Seen in**: 2026-11-17, review of item 298 (F5): the lane names of Measurements' lanes item (`lanes::show_at`) and
-  the heat strip's row labels (`heat_strip::history`), which set the page's left gutter (`lanes::names_width`), were
-  given the room left of the plot from screen positions; at 125 %, "Workload" alone in its gutter was cut at 74 of
-  the 2 500 pixels of a 2 000-point page, and the lane's hover then gave its description, not the name.
-- **Search**: `rg -n "elide\(" crates/perfy/src` and every comparison of a measured text width with a room
-  (`rg -n "size\(\)\.x\s*(<=|<|>|>=)|<= room|fits\(" crates/perfy/src/ui`): is the room worked out from the width
-  it is compared with? Searched 2026-11-17: `lanes::lane_name` (through `show`: the name column is the widest name
-  plus the gap, less the gap; through `show_at`: positions) and `heat_strip::history` (positions) are instances;
-  `widgets::header_text` (the room is the width available, not derived from the text), `widgets::WideForm` (0.5
-  point of tolerance), `widgets::live::cell` (a bleed), the limiter fields of `widgets` and the columns of
-  Components (the width available) are not.
-- **Prevention**: `lanes::elide` keeps a text whole within `ELIDE_SLACK` (half a point) of its room, which runs into
-  the gap after it; a new comparison of a measured width with a room derived from it takes the same tolerance.
-- **Regression test**: `perfy` `ui::lanes::tests::a_name_keeps_its_measured_room_wherever_the_page_stands` (every
-  name the gutter is measured from, at 100, 125 and 150 % and every pixel of a 2 000-point page; failed: "Workload at
-  1.25: cut at 74 positions"); `ui_history_lanes`
-  `the_gutter_holds_the_lane_names_and_the_strip_labels_whole_in_both_themes` (the layout at 100, 125 and 150 %).
-- **Instances**:
-  - 2026-11-17 (item 298, F5 of its review): Measurements' lane names and heat strip labels; the lane names of
-    Bottlenecks (`lanes::show`: a widest name of 122.4 or 126.4 points at 125 %, or 122.7, 124.7 or 126.7 at 150 %,
-    loses a hair through the gap added and taken off, computed in f32 over the widths a pixel-aligned layout gives)
-    (fixed by the tolerance in `lanes::elide`).
