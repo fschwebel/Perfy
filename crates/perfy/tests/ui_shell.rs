@@ -1865,21 +1865,25 @@ fn bug_class_ids_are_unique() {
 
 /// Item 292 security review F4: an edit of one class deleted the heading of the next one, BC-2912, so its body read
 /// as part of BC-2909 and three references named a heading that no longer existed. Every ID the catalogue names has
-/// its `### BC-nn` heading.
+/// its `### BC-nn` heading, except the former numbers a class's "Numbering" line records (a number another track
+/// holds, or one never used).
 #[test]
 fn every_bug_class_named_has_its_heading() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/dev/bug-classes.md");
     let text = std::fs::read_to_string(path).expect("docs/dev/bug-classes.md");
     assert_eq!(
-        bug_class_ids_without_heading("### BC-7 A class\n\nAs BC-7 and BC-70 (BC-8); ABC-9.\n"),
+        bug_class_ids_without_heading(
+            "### BC-7 A class\n\n- **Numbering**: recorded as BC-6,\n  then BC-5.\n- As BC-7 and BC-70 (BC-8); \
+             ABC-9.\n"
+        ),
         ["BC-70", "BC-8"],
         "the check itself"
     );
     assert_eq!(bug_class_ids_without_heading(&text), Vec::<String>::new());
 }
 
-/// The `BC-nn` IDs that `text` names without a `### BC-nn` heading, in the order of their first mention (an ID inside
-/// a longer word, as `ABC-9`, is not one).
+/// The `BC-nn` IDs that `text` names without a `### BC-nn` heading, in the order of their first mention: not those of
+/// a "Numbering" bullet (its first line and the lines that continue it), nor an ID inside a longer word (`ABC-9`).
 fn bug_class_ids_without_heading(text: &str) -> Vec<String> {
     let id = |rest: &str| -> String { rest.chars().take_while(char::is_ascii_digit).collect() };
     let headings: std::collections::BTreeSet<String> = text
@@ -1889,19 +1893,30 @@ fn bug_class_ids_without_heading(text: &str) -> Vec<String> {
         .filter(|digits| !digits.is_empty())
         .collect();
     let mut missing: Vec<String> = Vec::new();
-    for (at, _) in text.match_indices("BC-") {
-        let inside_a_word = text[..at]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_alphanumeric);
-        let digits = id(&text[at + 3..]);
-        let named = format!("BC-{digits}");
-        if !inside_a_word
-            && !digits.is_empty()
-            && !headings.contains(&digits)
-            && !missing.contains(&named)
-        {
-            missing.push(named);
+    let mut numbering = false;
+    for line in text.lines() {
+        if line.starts_with("- **Numbering**") {
+            numbering = true;
+        } else if !line.starts_with("  ") {
+            numbering = false;
+        }
+        if numbering {
+            continue;
+        }
+        for (at, _) in line.match_indices("BC-") {
+            let inside_a_word = line[..at]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+            let digits = id(&line[at + 3..]);
+            let named = format!("BC-{digits}");
+            if !inside_a_word
+                && !digits.is_empty()
+                && !headings.contains(&digits)
+                && !missing.contains(&named)
+            {
+                missing.push(named);
+            }
         }
     }
     missing

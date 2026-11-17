@@ -12378,6 +12378,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Class**: a task bounded at a time inside the stored blocks (a cover, a cut-off) selects the blocks by their start
   and then processes every tick of each, so the ticks of a block that holds both sides of the bound are handled as
   if they lay before it; a day compaction widens the block to the whole day.
+- **Numbering**: recorded as BC-2981 on item 301's track, the number that main gave meanwhile to "A loop that
+  empties a queue before periodic work, which a fast producer never lets end" (item 260, a38610ee); BC-2985 from
+  its first commit on main, 22208c54, with item 301's next three classes (BC-2982 to BC-2984 on the track, BC-2986
+  to BC-2988 on main).
 - **Seen in**: item 301 review F3 (2026-11-17): the Ryzen Master records' repair selected the blocks starting before
   its cover and judged every tick of them, so the records that the new build's broker stored after the cover, in
   the cover's 4 h block or in its compacted day block, were judged and flagged as well.
@@ -12399,6 +12403,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Class**: a task rewrites stored rows in place (same row id, same row count) and changes what they decode to,
   while a reader that keeps what it computed from those rows checks them by their count and newest id, so it keeps
   serving the values from before the rewrite.
+- **Numbering**: recorded as BC-2982 on item 301's track (main's BC-2982 is item 265's); BC-2986 from its first
+  commit on main, b22b9cb6.
 - **Seen in**: item 301 review F2 (2026-11-17): the Ryzen Master records' repair rewrote chunks with `UPDATE
   raw_chunk ... WHERE series = ?1 AND block_start = ?2`; the readers' cache of the sealed part of a day (main, item
   258, `sealed_days`) checks a day by the count and newest id of its ticks and chunk rows, so a day cached before
@@ -12422,6 +12428,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Class**: a function tells one kind of failure (SQLITE_FULL: wait and try again) by matching some of the types
   that wrap a SQLite error, so the same failure through another wrapping (a rollup's write, a read, the catalogue)
   is taken for another failure.
+- **Numbering**: recorded as BC-2983 on item 301's track (main's BC-2983 is item 261's); BC-2987 from its first
+  commit on main, bfa31611.
 - **Seen in**: item 301 review F4 (2026-11-17): `RepairError::is_disk_full` matched `RepairError::Sqlite` and
   `JobError::Sqlite` only; SQLITE_FULL at the INSERT of the rollups written again (`rollup::store`, as
   `JobError::Rollup(StoreError::Sqlite)`) stopped the repair until the next start and set the writer's last error.
@@ -12445,6 +12453,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Class**: a best-effort task of the writer thread that reports its state on its own (a progress in the status, a
   log line) also sets the thread's `last_error`, which the host logs as an Error and the Health page shows as
   "Writes failed" until the next start, while samples are still written; the same failure is logged twice.
+- **Numbering**: recorded as BC-2984 on item 301's track (main's BC-2984 is item 259's); BC-2988 from its first
+  commit on main, 731df31e.
 - **Seen in**: item 301 review F5 (2026-11-17): a failed pass of the Ryzen Master records' repair set `last_error`
   although `WriterStatus::repair` (`Progress::Failed`) carried it, logged once at Warn.
 - **Search**: `rg -n "last_error = Some" crates/perfy-store/src/writer_thread.rs`; for each, is it a failure of the
@@ -12470,7 +12480,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `DEC-nn` that decisions.md names against the IDs of its rows (`rg -o "DEC-[0-9]+" docs/decisions.md` against
   `rg -o "^\| DEC-[0-9]+" docs/decisions.md`).
 - **Prevention**: `ui_shell` `every_bug_class_named_has_its_heading` fails on an ID that the catalogue names without
-  its heading.
+  its heading; the former numbers that a "Numbering" line records are not references (another track may hold one).
 - **Regression test**: `perfy` `ui_shell` `every_bug_class_named_has_its_heading` (failed before the fix: BC-2912).
 - **Instances**:
   - 2026-11-17 (item 292 integration): BC-2912's heading (restored). Checked, not affected: every other ID that
