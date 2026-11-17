@@ -6,12 +6,14 @@
 //! The window receives the end of the session (`WM_ENDSESSION`), Restart Manager's close (`ENDSESSION_CLOSEAPP`)
 //! and `WM_CLOSE`: the handler sets the stop flag and waits (at most [`STOP_WAIT`]) for the connection thread,
 //! which closes the pipe; the process may end as soon as the handler returns. When the connection thread ends by
-//! itself (an account that is no longer a reader, or the collector's maintenance notice) it sets the same flag,
-//! which ends the window.
+//! itself (an account that is no longer a reader, or the collector's maintenance notice) it requests the same
+//! stop, which ends the window. The window waits for a message or that stop without a time-out ([`Stop`], item
+//! 255).
 
 use crate::args::Target;
 use crate::exit;
 use crate::link::{self, Ending, Sources};
+use crate::stop::Stop;
 use perfy_model::log::Logger;
 use perfy_win::window::{SessionEvent, SessionWindow};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -80,7 +82,13 @@ pub fn run(
             return exit::FAILED;
         }
     };
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = match Stop::new() {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            log.error("worker", &format!("the stop event cannot be created: {e}"));
+            return exit::FAILED;
+        }
+    };
     let thread: Shared = {
         let (target, stop, tlog) = (target.clone(), Arc::clone(&stop), Arc::clone(log));
 
@@ -105,7 +113,7 @@ pub fn run(
                     )
                 }))
                 .unwrap_or(Ending::Failed);
-                stop.store(true, Ordering::SeqCst);
+                stop.request();
                 ending
             });
         match spawned {
@@ -126,13 +134,13 @@ pub fn run(
                 return;
             }
             log.info("worker", &format!("{event:?}: stopping"));
-            stop.store(true, Ordering::SeqCst);
+            stop.request();
             // The process may end once this returns: let the connection close first.
             let _ = join_within(&thread, STOP_WAIT);
         }
     };
-    window.run(&stop, handler);
-    stop.store(true, Ordering::SeqCst);
+    window.run_until(stop.event(), handler);
+    stop.request();
     let ending = join_within(&thread, STOP_WAIT).unwrap_or(Ending::Stopped);
     log.info("worker", &format!("ending: {ending:?}"));
     code(ending)

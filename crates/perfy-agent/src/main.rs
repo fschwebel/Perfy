@@ -25,6 +25,7 @@ mod logging;
 mod nvidia;
 mod preflight;
 mod sources;
+mod stop;
 mod supervisor;
 mod worker;
 

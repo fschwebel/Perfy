@@ -595,6 +595,7 @@ mod tests {
             ("preflight_tests.rs", include_str!("preflight_tests.rs")),
             ("source_scan_tests.rs", include_str!("source_scan_tests.rs")),
             ("sources.rs", include_str!("sources.rs")),
+            ("stop.rs", include_str!("stop.rs")),
             ("supervisor.rs", include_str!("supervisor.rs")),
             ("worker.rs", include_str!("worker.rs")),
             (

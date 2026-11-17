@@ -25,6 +25,7 @@
 
 use crate::args::Target;
 use crate::contain::{HANG_LIMIT, Runner, Spec};
+use crate::stop::Stop;
 use perfy_ipc::client::{ServerCheck, authenticate};
 use perfy_ipc::conn::{FrameConn, Incoming};
 use perfy_model::log::Logger;
@@ -35,7 +36,6 @@ use perfy_wire::agent::{
 };
 use perfy_wire::ui::{ClientKind, Hello};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Waits between connection attempts: `first`, doubling to `max`.
@@ -73,7 +73,9 @@ pub fn denied_backoff(target: &Target) -> Backoff {
 }
 /// How long a write may take before the connection is given up.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long one read waits before the sources are polled again.
+/// How long one read waits before the sources' messages are drained again. The read stays bounded (item 255): the
+/// sources hand their messages over through channels, which cannot end a pipe read; that needs a framed read that
+/// also ends on a wake-up event (`perfy_ipc::conn::FrameConn` has none yet).
 const POLL: Duration = Duration::from_millis(100);
 
 /// Something the agent reports (foreground app, input idle, GPU values, ...). Each source is built and used on a
@@ -233,7 +235,7 @@ fn send_or_drop(
 /// reconnection.
 fn session(
     link: &mut Link,
-    stop: &AtomicBool,
+    stop: &Stop,
     sources: &mut [Runner],
     generation: u64,
     log: &Logger,
@@ -244,7 +246,7 @@ fn session(
     let mut pending = Vec::new();
     let mut last_dropped = String::new();
     loop {
-        if stop.load(Ordering::SeqCst) {
+        if stop.is_set() {
             return Ok(Ending::Stopped);
         }
         match link.receive(Instant::now() + POLL)? {
@@ -299,18 +301,6 @@ pub fn start_sources(specs: Sources, log: &Arc<Logger>) -> Vec<Runner> {
         .collect()
 }
 
-/// Waits `d` unless `stop` is set first; returns whether it was set.
-fn sleep_unless(stop: &AtomicBool, d: Duration) -> bool {
-    let end = Instant::now() + d;
-    while Instant::now() < end {
-        if stop.load(Ordering::SeqCst) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    stop.load(Ordering::SeqCst)
-}
-
 /// Keeps a connection to the collector of `target` until the agent must end; connection problems are logged once
 /// per change of their text. `specs` are the agent's sources, started at the first accepted `Hello`
 /// ([`start_sources`]) and kept across reconnections. `recheck` is the start check
@@ -318,7 +308,7 @@ fn sleep_unless(stop: &AtomicBool, d: Duration) -> bool {
 pub fn run(
     target: &Target,
     check: &ServerCheck,
-    stop: &AtomicBool,
+    stop: &Stop,
     specs: Sources,
     log: &Arc<Logger>,
     recheck: &dyn Fn() -> Result<(), String>,
@@ -331,7 +321,7 @@ pub fn run(
     let mut denied_wait: Option<Duration> = None;
     let mut last_problem = String::new();
     loop {
-        if stop.load(Ordering::SeqCst) {
+        if stop.is_set() {
             return Ending::Stopped;
         }
         let (problem, wait) = match connect(target, check) {
@@ -400,7 +390,7 @@ pub fn run(
             log.warn("link", &format!("{problem}; retrying"));
             last_problem = problem;
         }
-        if sleep_unless(stop, wait) {
+        if stop.sleep(wait) {
             return Ending::Stopped;
         }
     }
@@ -413,6 +403,7 @@ mod tests {
     use perfy_ipc::server::{Connection, Handler, Listener, ListenerConfig};
     use perfy_wire::ui::HelloAck;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc;
 
     /// A fake collector that accepts the Hello and forwards every later message.
@@ -467,12 +458,12 @@ mod tests {
         let (_server, rx) = fake(&name);
         let target = Target::Console(name);
         let mut link = connect(&target, &check_for(&target)).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Stop::new().unwrap());
         let stopper = {
             let stop = Arc::clone(&stop);
             std::thread::spawn(move || {
                 let first = rx.recv_timeout(Duration::from_secs(7)).unwrap();
-                stop.store(true, Ordering::SeqCst);
+                stop.request();
                 first
             })
         };
@@ -562,13 +553,13 @@ mod tests {
         let (_server, rx) = fake(&name);
         let target = Target::Console(name);
         let mut link = connect(&target, &check_for(&target)).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Stop::new().unwrap());
         let mut sources = runner("invalid", || Box::new(Invalid(false)));
         let stopper = {
             let stop = Arc::clone(&stop);
             std::thread::spawn(move || {
                 let first = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-                stop.store(true, Ordering::SeqCst);
+                stop.request();
                 first
             })
         };
@@ -605,7 +596,7 @@ mod tests {
     fn os_a_denied_open_by_a_reader_is_retried_until_the_pipe_is_served() {
         let name = perfy_ipc::name::test_name();
         let squatter = denying(&name);
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Stop::new().unwrap());
         let rechecks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let agent = {
             let (target, stop, rechecks) = (
@@ -650,8 +641,55 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(20)).unwrap(),
             AgentMessage::Heartbeat
         );
-        stop.store(true, Ordering::SeqCst);
+        stop.request();
         assert_eq!(agent.join().unwrap(), Ending::Stopped);
+    }
+
+    /// Item 255: a stop ends the wait between two connection attempts at once (here a wait of an hour after a denied
+    /// open), not at its end.
+    #[test]
+    fn os_a_stop_ends_the_wait_between_connection_attempts() {
+        let name = perfy_ipc::name::test_name();
+        let _squatter = denying(&name);
+        let stop = Arc::new(Stop::new().unwrap());
+        let rechecks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        {
+            let (target, stop, rechecks) = (
+                Target::Console(name),
+                Arc::clone(&stop),
+                Arc::clone(&rechecks),
+            );
+            std::thread::spawn(move || {
+                let recheck = move || {
+                    rechecks.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                };
+                let hour = Duration::from_secs(3600);
+                let _ = tx.send(run(
+                    &target,
+                    &check_for(&target),
+                    &stop,
+                    Vec::new(),
+                    &crate::logging::logger(None),
+                    &recheck,
+                    Backoff {
+                        first: hour,
+                        max: hour,
+                    },
+                ));
+            });
+        }
+        let end = Instant::now() + Duration::from_secs(20);
+        while rechecks.load(Ordering::SeqCst) < 1 {
+            assert!(Instant::now() < end, "no denied open");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stop.request();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(20)),
+            Ok(Ending::Stopped)
+        );
     }
 
     /// A denied open after which the start check fails ends the agent (exit 3, never restarted).
@@ -660,7 +698,7 @@ mod tests {
         let name = perfy_ipc::name::test_name();
         let _squatter = denying(&name);
         let target = Target::Console(name);
-        let stop = AtomicBool::new(false);
+        let stop = Stop::new().unwrap();
         let ending = run(
             &target,
             &check_for(&target),
@@ -758,7 +796,7 @@ mod tests {
             let ending = run(
                 &target,
                 &check_for(&target),
-                &AtomicBool::new(false),
+                &Stop::new().unwrap(),
                 vec![counted(&builds)],
                 &crate::logging::logger(None),
                 &|| Ok(()),
@@ -781,7 +819,7 @@ mod tests {
             vec![CollectorMessage::Shutdown(ShutdownReason::Stop)],
         );
         let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Stop::new().unwrap());
         let agent = {
             let (target, stop, spec) = (Target::Console(name), Arc::clone(&stop), counted(&builds));
             std::thread::spawn(move || {
@@ -800,7 +838,7 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(20)).unwrap(),
             AgentMessage::Heartbeat
         );
-        stop.store(true, Ordering::SeqCst);
+        stop.request();
         assert_eq!(agent.join().unwrap(), Ending::Stopped);
         assert_eq!(
             (hellos.load(Ordering::SeqCst), builds.load(Ordering::SeqCst)),
