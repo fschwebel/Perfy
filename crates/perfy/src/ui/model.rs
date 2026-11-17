@@ -710,6 +710,9 @@ pub struct Model {
     /// What is computed from the catalogue and the inventory and asked several times per pass (P-F06), kept until
     /// one of them changes.
     kept: KeptFacts,
+    /// The network adapters' entity keys in the catalogue's order ([`Model::adapter_order`]), set with the catalogue
+    /// (so its revision covers them).
+    adapters: Vec<String>,
 }
 
 /// The values the model keeps between passes, each with the revisions of the parts it is computed from.
@@ -717,8 +720,8 @@ pub struct Model {
 struct KeptFacts {
     /// [`Model::cpu_facts`]: the catalogue and the inventory.
     cpu_facts: Kept<(u64, u64), crate::ui::cpu_view::CpuFacts>,
-    /// [`Model::device_names`]: the inventory.
-    device_names: Kept<u64, std::sync::Arc<crate::ui::device_names::DeviceNames>>,
+    /// [`Model::device_names`]: the inventory, and the catalogue for the adapters' order (item 302).
+    device_names: Kept<(u64, u64), std::sync::Arc<crate::ui::device_names::DeviceNames>>,
     /// [`Model::support`]: the status, the catalogue, the inventory and the adapters connected now.
     support: Kept<SupportKey, std::sync::Arc<crate::ui::support::Support>>,
 }
@@ -767,6 +770,7 @@ impl Default for Model {
             off_seen: std::collections::BTreeSet::new(),
             off_back: BTreeMap::new(),
             kept: KeptFacts::default(),
+            adapters: Vec::new(),
         }
     }
 }
@@ -1011,9 +1015,18 @@ impl Model {
                 );
             }
         }
+        // The adapters first: the catalogue's new revision, which keys what is kept from them, comes after.
+        self.adapters = nets;
         *self.series = infos.into_iter().map(|i| (i.id, i)).collect();
         self.name_devices();
         self.mark_vcache();
+    }
+
+    /// The network adapters' entity keys in the catalogue's order, which numbers an adapter without a name of its own
+    /// ("Network adapter 2", from 1): Measurements' labels, and through [`Model::device_names`]
+    /// (`DeviceNames::with_adapters`) the lanes, the score lanes and the Explain rows of Bottlenecks (item 302).
+    pub fn adapter_order(&self) -> &[String] {
+        &self.adapters
     }
 
     /// Names the core groups and cores in the label of every CCD and core entity (`CPU CCD 0 (V-Cache)`, `CPU
@@ -1095,13 +1108,19 @@ impl Model {
         .with_packages(packages)
     }
 
-    /// The devices the inventory names (BC-375), for texts that name a device by its entity key. Kept until the
-    /// inventory changes (P-F06: built about ten times in a pass of Now).
+    /// The devices the inventory names (BC-375), for texts that name a device by its entity key, with the catalogue's
+    /// adapters in its order, which numbers an adapter without an alias as Measurements labels it
+    /// (`DeviceNames::adapter_number`, item 302). Kept until the inventory or the catalogue changes (P-F06: built about
+    /// ten times in a pass of Now).
     pub fn device_names(&self) -> std::sync::Arc<crate::ui::device_names::DeviceNames> {
-        self.kept.device_names.get(self.inventory.revision(), || {
-            std::sync::Arc::new(crate::ui::device_names::DeviceNames::from_snapshot(
-                self.inventory.as_ref().and_then(Option::as_ref),
-            ))
+        let key = (self.inventory.revision(), self.series.revision());
+        self.kept.device_names.get(key, || {
+            std::sync::Arc::new(
+                crate::ui::device_names::DeviceNames::from_snapshot(
+                    self.inventory.as_ref().and_then(Option::as_ref),
+                )
+                .with_adapters(self.adapters.clone()),
+            )
         })
     }
 
@@ -1139,13 +1158,10 @@ impl Model {
             return;
         }
         let mut names: BTreeMap<String, String> = BTreeMap::new();
-        // The adapters' catalogue ordinals, as [`Model::set_catalog`] numbers them.
-        let mut nets: Vec<String> = Vec::new();
+        // The adapters' catalogue ordinals ([`Model::adapter_order`]), which every page numbers them by.
+        let nets = self.adapters.clone();
         for info in self.series.values() {
             let key = info.desc.key.entity.as_str();
-            if key.starts_with("net/") && !nets.iter().any(|k| k == key) {
-                nets.push(key.to_owned());
-            }
             if names.contains_key(key) {
                 continue;
             }
@@ -2076,6 +2092,64 @@ mod tests {
         );
         m.apply(inventory(&listed));
         assert_eq!(label(&m, 2), "Network adapter 2");
+    }
+
+    /// Item 302: the adapters have one numbering, the catalogue's order (not the GUIDs'): Measurements' labels and
+    /// the order Bottlenecks numbers its lanes and rows by (the model's kept `device_names`, through
+    /// `DeviceNames::with_adapters`) give each the same number, also after a catalogue in another order (BC-2976:
+    /// the kept names follow the catalogue).
+    #[test]
+    fn adapters_are_numbered_by_one_catalogue_order() {
+        use perfy_model::identity::EntityKey;
+        let net = |hex: &str| {
+            EntityKey::net(&format!("{{{hex}-0000-0000-0000-000000000000}}")).expect("net")
+        };
+        let (c, a, b) = (net("0000000c"), net("0000000a"), net("0000000b"));
+        let mut m = model_with(
+            &[
+                ("net.rx", c.as_str(), "iphlp"),
+                ("net.rx", a.as_str(), "iphlp"),
+                ("cpu.busy", "cpu/pkg0", "pdh-cpu"),
+                ("net.rx", b.as_str(), "iphlp"),
+            ],
+            &[],
+        );
+        let devices = m.device_names();
+        for (id, key, n) in [(1, &c, 1), (2, &a, 2), (4, &b, 3)] {
+            assert_eq!(
+                m.series[&SeriesId(id)].entity_label,
+                format!("Network adapter {n}")
+            );
+            assert_eq!(devices.adapter_number(key.as_str()), Some(n));
+        }
+        // A catalogue that lists the adapters in another order renumbers them on every list.
+        let other = model_with(
+            &[
+                ("net.rx", b.as_str(), "iphlp"),
+                ("net.rx", c.as_str(), "iphlp"),
+                ("net.rx", a.as_str(), "iphlp"),
+            ],
+            &[],
+        );
+        m.apply(Event::Catalog(CatalogReply::Full {
+            epoch: 2,
+            series: other
+                .series
+                .values()
+                .map(|info| perfy_wire::ui::CatalogEntry {
+                    id: info.id,
+                    desc: info.desc.clone(),
+                })
+                .collect(),
+        }));
+        let devices = m.device_names();
+        for (id, key, n) in [(1, &b, 1), (2, &c, 2), (3, &a, 3)] {
+            assert_eq!(
+                m.series[&SeriesId(id)].entity_label,
+                format!("Network adapter {n}")
+            );
+            assert_eq!(devices.adapter_number(key.as_str()), Some(n));
+        }
     }
 
     /// DEC-119: from the moment the connection is lost, no live value is answered (the pages show a dash), while the

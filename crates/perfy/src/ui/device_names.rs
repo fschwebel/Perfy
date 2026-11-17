@@ -62,6 +62,9 @@ pub struct DeviceNames {
     gone_nets: Vec<Net>,
     /// The CPU facts of the same snapshot ([`DeviceNames::cpu`]).
     cpu: CpuFacts,
+    /// The network adapters' entity keys (`net/{guid}`) in the catalogue's order ([`DeviceNames::with_adapters`]);
+    /// empty without a catalogue.
+    adapters: Vec<String>,
 }
 
 /// The slot of instance `n`, the list grown to hold it (at most 64 instances of a kind).
@@ -196,6 +199,41 @@ impl DeviceNames {
         }
         names.cpu = CpuFacts::from_items(cpu);
         names
+    }
+
+    /// The devices with the network adapters of the catalogue, by their entity keys in its order
+    /// (`Model::adapter_order`): an adapter without an alias is then numbered by its place there, as Measurements
+    /// labels it ("Network adapter 2"), in every list of the window ([`DeviceNames::adapter_number`], item 302).
+    pub fn with_adapters(mut self, keys: Vec<String>) -> DeviceNames {
+        self.adapters = keys;
+        self
+    }
+
+    /// The number of the adapter `entity` (`net/{guid}`, in any case) among the catalogue's adapters, from 1, as
+    /// Measurements labels it ("Network adapter 2"); `None` for an adapter the catalogue does not hold and without a
+    /// catalogue.
+    pub fn adapter_number(&self, entity: &str) -> Option<usize> {
+        let at = self
+            .adapters
+            .iter()
+            .position(|k| k.eq_ignore_ascii_case(entity))?;
+        at.checked_add(1)
+    }
+
+    /// [`DeviceNames::adapter_number`] of the adapter a network code names by the first 8 hex digits of its GUID
+    /// ([`net_code_digits`]), when a single adapter of the catalogue has them; `None` otherwise.
+    pub fn adapter_number_by_code(&self, rest: &str) -> Option<usize> {
+        let prefix = format!("net/{{{}", net_code_digits(rest)?);
+        let mut found = self
+            .adapters
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| k.to_ascii_lowercase().starts_with(&prefix));
+        let (at, _) = found.next()?;
+        if found.next().is_some() {
+            return None;
+        }
+        at.checked_add(1)
     }
 
     /// The devices without the aliases of the adapters, the user's free text (CR-R10-F01), for a text that leaves the

@@ -983,18 +983,37 @@ pub fn lane_names(codes: &[String]) -> Vec<String> {
 
 /// [`lane_names`] with the devices named from the inventory: a GPU lane reads the GPU's name, so two GPUs the
 /// inventory names need no PCI id. Network lanes that would read the same are numbered, "Network adapter 2": the
-/// instance of their codes is the first digits of the adapter's GUID, no name (item 302, BC-2999).
+/// instance of their codes is the first digits of the adapter's GUID, no name (item 302, BC-2999). The number is the
+/// adapter's place among the catalogue's adapters (`DeviceNames::adapter_number_by_code`), the one Measurements, the
+/// score lanes and the Explain rows give it, when the catalogue tells it for each of those lanes; else their order
+/// here.
 pub fn lane_names_with(codes: &[String], devices: &DeviceNames) -> Vec<String> {
     let names: Vec<String> = codes.iter().map(|c| lane_name_with(c, devices).0).collect();
+    let numbers: Vec<Option<usize>> = codes
+        .iter()
+        .map(|c| match c.split_once(' ') {
+            Some(("NET", rest)) => devices.adapter_number_by_code(rest),
+            _ => None,
+        })
+        .collect();
     names
         .iter()
         .zip(codes)
+        .zip(&numbers)
         .enumerate()
-        .map(|(i, (name, code))| {
+        .map(|(i, ((name, code), number))| {
             let twice = names.iter().filter(|n| *n == name).count() > 1;
             match code.split_once(' ') {
                 Some(("NET", _)) if twice => {
-                    let n = names.iter().take(i + 1).filter(|n| *n == name).count();
+                    let by_catalogue = names
+                        .iter()
+                        .zip(&numbers)
+                        .filter(|(n, _)| *n == name)
+                        .all(|(_, k)| k.is_some());
+                    let n = match number {
+                        Some(k) if by_catalogue => *k,
+                        _ => names.iter().take(i + 1).filter(|n| *n == name).count(),
+                    };
                     format!("Network adapter {n}")
                 }
                 Some((_, instance)) if twice && !name.ends_with(instance) => {
@@ -2500,6 +2519,8 @@ fn status(ui: &mut egui::Ui, text: &str) {
 }
 
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
+    // Item 302: with the catalogue's adapters, which number an adapter without an alias as Measurements does
+    // (kept by the model, `Model::device_names`).
     app.timeline.devices = app.model.device_names();
     ui.heading("Bottlenecks");
     if app.take_page_refresh() {
@@ -4127,6 +4148,47 @@ mod tests {
                 &devices
             ),
             ["Network Wi-Fi", "Network"]
+        );
+    }
+
+    /// Item 302 (BC-2999): an adapter without an alias has one number on every list, its place among the catalogue's
+    /// adapters, as Measurements labels it. Three unnamed adapters, the catalogue's order not the GUIDs': the runs
+    /// name the 2nd and 3rd, the record and the score lanes all three. The resource lane "Network adapter 1" was the
+    /// 2nd adapter while the score lane "Network adapter 1 score" was the 1st.
+    #[test]
+    fn unnamed_adapters_have_one_number_on_every_list() {
+        use perfy_analyze::score::ResourceKind as K;
+        use perfy_model::identity::EntityKey;
+        let guid = |hex: &str| format!("{{{hex}-0000-0000-0000-000000000000}}");
+        let key = |hex: &str| EntityKey::net(&guid(hex)).expect("net");
+        let (first, second, third) = (key("0000000c"), key("0000000a"), key("0000000b"));
+        let devices = DeviceNames::default().with_adapters(
+            [&first, &second, &third]
+                .map(|k| k.as_str().to_owned())
+                .to_vec(),
+        );
+        let codes = |c: &[&str]| c.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let lanes = lane_names_with(
+            &codes(&["NET {0000000a...}", "NET {0000000b...}"]),
+            &devices,
+        );
+        assert_eq!(lanes, ["Network adapter 2", "Network adapter 3"]);
+        let mut list = vec![(K::Net, &first), (K::Net, &second), (K::Net, &third)];
+        list.sort_by_key(|(k, e)| scores::catalogue_rank(*k, e));
+        let named = scores::resource_names(&list, &devices);
+        let number = |entity: &EntityKey| {
+            list.iter()
+                .zip(&named)
+                .find(|((_, e), _)| *e == entity)
+                .map(|(_, n)| n.full.clone())
+        };
+        assert_eq!(number(&first).as_deref(), Some("Network adapter 1"));
+        assert_eq!(number(&second), lanes.first().cloned());
+        assert_eq!(number(&third), lanes.get(1).cloned());
+        // Without a catalogue, by their places in each list.
+        assert_eq!(
+            lane_names(&codes(&["NET {0000000a...}", "NET {0000000b...}"])),
+            ["Network adapter 1", "Network adapter 2"]
         );
     }
 

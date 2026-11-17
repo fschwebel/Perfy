@@ -374,10 +374,12 @@ pub struct Named {
 }
 
 /// The names of the resources `list` shown together, in its order (the rows and the not-saturated list of one second,
-/// the score lanes of a range; BC-2999): `full` by [`resource_name`] with each one's place among those of its kind;
-/// `name` the kind's word alone when the list holds one resource of the kind (item 282), else a drive the inventory
-/// lists with drive letters by its letters and medium when no other has that label ("Disk D: (HDD)", as its resource
-/// lane reads, LD-08), else `full`.
+/// the score lanes of a range; BC-2999): `full` by [`resource_name`] with each one's place among those of its kind,
+/// an adapter's among the catalogue's adapters when the catalogue tells it for each adapter of the list
+/// ([`DeviceNames::adapter_number`]: the number Measurements and the resource lanes give it, item 302); `name` the
+/// kind's word alone when the list holds one resource of the kind (item 282), else a drive the inventory lists with
+/// drive letters by its letters and medium when no other has that label ("Disk D: (HDD)", as its resource lane reads,
+/// LD-08), else `full`.
 pub fn resource_names(list: &[(ResourceKind, &EntityKey)], devices: &DeviceNames) -> Vec<Named> {
     let count = |kind: ResourceKind| list.iter().filter(|(k, _)| *k == kind).count();
     let labels: Vec<Option<String>> = list
@@ -387,11 +389,19 @@ pub fn resource_names(list: &[(ResourceKind, &EntityKey)], devices: &DeviceNames
             _ => None,
         })
         .collect();
+    let by_catalogue = list
+        .iter()
+        .filter(|(k, _)| *k == ResourceKind::Net)
+        .all(|(_, e)| devices.adapter_number(e.as_str()).is_some());
     list.iter()
         .enumerate()
         .zip(&labels)
         .map(|((i, (kind, entity)), label)| {
-            let place = list.iter().take(i + 1).filter(|(k, _)| k == kind).count();
+            let place = match kind {
+                ResourceKind::Net if by_catalogue => devices.adapter_number(entity.as_str()),
+                _ => None,
+            }
+            .unwrap_or_else(|| list.iter().take(i + 1).filter(|(k, _)| k == kind).count());
             let full = resource_name(*kind, entity, devices, Some(place));
             let name = match label {
                 _ if count(*kind) == 1 => glossary::resource(*kind).to_owned(),

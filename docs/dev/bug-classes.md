@@ -12743,7 +12743,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: a classifier resource is named by `scores::resource_name` and `scores::resource_names`: the
   device as `DeviceNames::resource_device` names it, as the Limited-by lane and the verdict do ("Disk D:
   ST8000DM004-2CX188 (HDD)"; a drive the inventory does not list by the model its key holds), and a device known by
-  identifiers only by its PCI ids or its place among those of its kind ("Network adapter 2"). A catalogue entity
+  identifiers only by its PCI ids or its place among those of its kind, an adapter by its place among the catalogue's
+  adapters, as Measurements numbers it ("Network adapter 2"; `Model::adapter_order`,
+  `DeviceNames::adapter_number`). A catalogue entity
   keeps `model::entity_label` (a drive's model, "Network adapter N", a GPU's name or PCI ids). A code's identifier
   goes to the hover text only (`glossary::share_name_with`: a GPU's PCI ids, an adapter's GUID digits, recognised by
   the one shape the collector writes, `device_names::net_code_digits`; any other instance is a word and stays), and
@@ -12757,7 +12759,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `ui::pages::timeline::score_lanes::tests::lanes_name_drives_by_their_device_and_skip_drives_no_longer_connected`,
   `ui::glossary::tests::the_limiter_hover_never_shows_an_entity_key`, `network_codes_name_the_adapter_never_its_guid`,
   `network_kind_codes_keep_their_words`, `adapter_rows_never_show_an_interface_guid`,
-  `ui::pages::timeline::tests::network_lanes_read_the_alias_or_a_number`; `report`
+  `ui::pages::timeline::tests::network_lanes_read_the_alias_or_a_number`,
+  `unnamed_adapters_have_one_number_on_every_list`, `ui::model::tests::adapters_are_numbered_by_one_catalogue_order`;
+  `report`
   `a_network_limiter_is_named_without_its_alias_in_the_report`.
 - **Instances**:
   - 2026-11-16 (item 302): fixed: the Saturation rows and their list of the resources left out
@@ -12794,3 +12798,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     as a rename, where another interface sat at that index (`glossary::change_row`: "identifier changed" after the
     other changes now). Checked, not affected: `glossary::event_text` (one key, the identifier alone reads
     "identifier changed"); Compare's anchors, which keep the row's text and leave the identifier's facts out (LC-05).
+  - 2026-11-17 (item 302): fixed: the first fix numbered an adapter without an alias by three orders: its place among
+    the adapters of the record or the range, hidden ones included (the Explain rows and the score lanes,
+    `scores::resource_names`), among the lanes that read the same (the resource lanes, `timeline::lane_names_with`)
+    and in the catalogue (Measurements' labels, `model::entity_label`), so "Network adapter 1" could be two adapters
+    on one page. All take the catalogue's order now (`Model::adapter_order`, given to the lists by
+    `DeviceNames::with_adapters`; a lane's code is mapped to its adapter by the 8 hex digits,
+    `DeviceNames::adapter_number_by_code`); the places in the list stay without a catalogue.
