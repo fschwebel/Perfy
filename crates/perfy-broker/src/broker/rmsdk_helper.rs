@@ -46,7 +46,9 @@ use perfy_wire::broker::{
 };
 use std::time::{Duration, Instant};
 
-/// Exit codes of the helper process (the broker reads the status records; the code is a fallback).
+/// Exit codes of the helper process. The broker reads the status records, and the code decides whether the last
+/// status explains the end: only after `OK` or `FAILED` does it (`supervisor::ends_itself`, item 292 review L2); any
+/// other code, `USAGE` and `BUILT_WITHOUT_FEATURE` included, is a crash with that code.
 pub mod exit {
     /// Stopped by the broker, or the broker went away.
     pub const OK: u8 = 0;
@@ -526,7 +528,8 @@ impl Refusal {
 /// their unit ([`MAX_LIMIT_W`], [`MAX_LIMIT_A`], [`MAX_LIMIT_C`]): each is dropped, and the record judged without it
 /// (item 292 review L3: the SDK failure of item 292 stored a TDC limit of 3 910.9 A, an EDC limit of 9.8e8 A and a
 /// PPT limit of 7.8e8 W). A high limit is never a reason to refuse the record, as a low one is: a limit set to
-/// "unlimited" reads high too (users report PBO limits set to "Motherboard" reading 1 000 W), and the same setting
+/// "unlimited" reads high too (PBO limits set to "Motherboard" are reported to read 1 000 W, *unverified here*,
+/// sensors.md §3.4), and the same setting
 /// raises the PPT, TDC and EDC limits together, so neither a high PPT limit nor several high limits mark a record
 /// that is not readings, and refusing would turn such a setting into failed reads and helper restarts. Values as far
 /// above any setting as 9.8e8 A mark a record the SDK filled wrongly; they were seen only beside readings of 0, which
@@ -1667,8 +1670,9 @@ mod tests {
         }
     }
 
-    /// Item 292 review L3: every limit up to the ceiling of its unit is kept: a limit at its ceiling, the PBO limits
-    /// set to "Motherboard" that users report (PPT 1 000 W, TDC and EDC 540 A), and a desktop CPU's own limits.
+    /// Item 292 review L3: every limit up to the ceiling of its unit is kept: a limit at its ceiling, the values
+    /// reported for PBO limits set to "Motherboard" (PPT 1 000 W, TDC and EDC 540 A; unverified here), and a desktop
+    /// CPU's own limits.
     #[test]
     fn limits_up_to_the_ceiling_of_their_unit_are_kept() {
         for (field, value) in [
