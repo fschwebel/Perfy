@@ -262,7 +262,11 @@ fn a_frame_of_another_group_between_a_section_and_its_frame_keeps_the_section() 
 }
 
 /// Samples of the previous day (accepted before the thread starts) are sealed by the pass at start, the
-/// daily job runs, and a frame in the sealed block is refused.
+/// daily job runs, and a frame in the sealed block is refused. The job has no time budget here, so the pass at
+/// start ends it before the first command: with the budget of a timed pass (item 260) a loaded PC left the job
+/// to later passes, which run after the queued frames, and the status then showed a job still to end and the
+/// frame of today staged by it (`a_timed_pass_gives_the_daily_job_its_budget_and_goes_on_at_once` covers the
+/// budget).
 #[test]
 fn maintenance_at_start_seals_idle_groups_and_runs_the_daily_job() {
     let dir = TestDir::new("thread-start");
@@ -273,7 +277,11 @@ fn maintenance_at_start_seals_idle_groups_and_runs_the_daily_job() {
         assert!(w.accept(&one(s, day_before + i * SECOND)).expect("accept"));
     }
     let clock = clock_at(BASE + DAY + HOUR);
-    let handle = spawn(w, config(&clock, Some(Duration::from_secs(3600)))).expect("spawn");
+    let config = ThreadConfig {
+        daily_pass_budget: None,
+        ..config(&clock, Some(Duration::from_secs(3600)))
+    };
+    let handle = spawn(w, config).expect("spawn");
     handle
         .send(one(s, day_before + 20 * SECOND))
         .expect("sealed");

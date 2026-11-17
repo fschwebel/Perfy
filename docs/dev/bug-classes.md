@@ -13460,3 +13460,23 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     on one page. All take the catalogue's order now (`Model::adapter_order`, given to the lists by
     `DeviceNames::with_adapters`; a lane's code is mapped to its adapter by the 8 hex digits,
     `DeviceNames::adapter_number_by_code`); the places in the list stay without a catalogue.
+
+### BC-3000 A test that reads once the result of work a time budget can spread over later passes
+
+- **Class**: a test starts a thread whose periodic work has a time budget, sends its commands and reads the
+  result once. On a quiet PC the work ends inside its first pass, before the commands; on a loaded PC the budget
+  ends first, the rest runs after the commands, and the single read sees work still to end (and state that the
+  later passes changed).
+- **Seen in**: 2026-11-17, `perfy-store`
+  `writer_thread::tests::maintenance_at_start_seals_idle_groups_and_runs_the_daily_job`: since the daily job of a
+  timed pass has a budget of 200 ms (item 260), the test failed once in four runs of the package under load and
+  once in a gate (`daily_done` read before the job ended).
+- **Search**: the tests that start the writer thread (`perfy-store` `writer_thread_tests.rs`, and in
+  `perfy-collector` the users of `store_thread` and `WriterHandle`): the others run without timed passes, ask
+  for a pass (which runs the whole job) or wait for `daily_done`.
+- **Prevention**: a test that is not about the budget runs the work without one (`daily_pass_budget: None`); a
+  test about the budget waits for the end state with a deadline instead of reading once.
+- **Regression test**: the test itself; with a budget of zero its former body fails every time (`daily_done` is
+  `None`), which is how the cause was confirmed.
+- **Instances**:
+  - 2026-11-18: `maintenance_at_start_seals_idle_groups_and_runs_the_daily_job` (fixed).
