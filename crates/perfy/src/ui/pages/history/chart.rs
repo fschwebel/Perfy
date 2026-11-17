@@ -916,9 +916,17 @@ pub(super) fn marks_of(
     let all = tails.map_or(drawn, |(a, b)| (drawn.0.min(a), drawn.1.max(b)));
     let range = shown_bounds(&bounds, all, span);
     let grid = value_grid_of(dual);
-    let left = y_formatter(view.profile.clone(), scale.symbol);
-    let right =
-        dual.map(|d| right_formatter(view.profile.clone(), d.right_scale.symbol, d.left, d.right));
+    let left = y_formatter(view.profile.clone(), scale.symbol, scale.decimals);
+    let right = dual.map(|d| {
+        let right = &d.right_scale;
+        right_formatter(
+            view.profile.clone(),
+            right.symbol,
+            right.decimals,
+            d.left,
+            d.right,
+        )
+    });
     let mut marks = ChartMarks {
         left: Vec::new(),
         right: right.as_ref().map(|_| Vec::new()),
@@ -991,12 +999,19 @@ fn paint_axes(
     let rows = frame
         .y_range()
         .expand(ui.text_style_height(&egui::TextStyle::Body));
-    let format = y_formatter(view.profile.clone(), scale.symbol);
+    let format = y_formatter(view.profile.clone(), scale.symbol, scale.decimals);
     let marks = labelled_marks(range, frame.height(), &grid, &|m| format(m, &shown));
     let gutter = egui::Rect::from_x_y_ranges(left..=frame.left(), rows);
     paint_marks(ui, transform, &marks, false, gutter);
     if let Some(d) = dual {
-        let format = right_formatter(view.profile.clone(), d.right_scale.symbol, d.left, d.right);
+        let right = &d.right_scale;
+        let format = right_formatter(
+            view.profile.clone(),
+            right.symbol,
+            right.decimals,
+            d.left,
+            d.right,
+        );
         let marks = labelled_marks(range, frame.height(), &grid, &|m| format(m, &shown));
         let gutter =
             egui::Rect::from_x_y_ranges(frame.right()..=frame.right() + view.column.right, rows);
@@ -2700,7 +2715,7 @@ mod tests {
     /// bounds that are not finite or have no height, and a bounded number for absurd ones.
     #[test]
     fn the_labelled_marks_are_the_grid_marks_far_enough_apart() {
-        let format = y_formatter(FormatProfile::en_us(), "%");
+        let format = y_formatter(FormatProfile::en_us(), "%", 1);
         let grid = value_spacer();
         let marks = labelled_marks((0.0, 100.0), 153.0, &grid, &|m| format(m, &(0.0..=100.0)));
         let texts: Vec<&str> = marks.iter().map(|m| m.text.as_str()).collect();

@@ -743,9 +743,12 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `ui_history` `a_two_unit_chart_keys_its_axes_in_both_themes_and_the_narrowest_window`.
 - Value marks (UIR-D13, item 291, `axis::y_formatter`, `axis::right_formatter`): each mark carries its unit after a
   no-break space, and the marks of one axis share one number of decimals, the fewest that write its step
-  (`axis::step_decimals`, at most two): "0.00" to "1.00" by 0.25, "0.0" to "1.0" by 0.5, "70.0 °C" and "72.5 °C" by
-  2.5 °C, "70 °C" by 5 °C. Before, a whole mark had none and the others the unit's: the score axis read "1", "0.50"
-  and "0" (BC-2957). Tests: `axis::tests::the_marks_of_an_axis_share_the_decimals_of_its_step`; `ui_history_views`
+  (`axis::step_decimals`), at most the decimals of the axis's unit (`format::display_scale`) and at least two: "0.00"
+  to "1.00" by 0.25, "0.0" to "1.0" by 0.5, "70.0 °C" and "72.5 °C" by 2.5 °C, "70 °C" by 5 °C, "1.100 V" and
+  "1.105 V" by 0.005 V. Before, a whole mark had none and the others the unit's: the score axis read "1", "0.50"
+  and "0"; then the marks had two decimals at most, and a voltage over 13 mV on a 160-point chart read "1.10 V",
+  "1.10 V" and "1.11 V" (BC-2957). Tests: `axis::tests::the_marks_of_an_axis_share_the_decimals_of_its_step`,
+  `the_marks_of_a_volt_axis_by_five_millivolts_read_apart`; `ui_history_views`
   `the_saturation_scores_read_from_0_to_1_without_a_percent_sign_in_both_themes`.
 - Time marks (UIR-16, item 295, `axis::time_step`): the charts' time axes, Bottlenecks' lanes and the overview of the
   whole history take one step rule, the first step whose marks stand at least 90 points apart: 1 s to 30 s, 1 min to

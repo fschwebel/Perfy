@@ -478,26 +478,44 @@ pub fn temperature_bounds(min: f64, max: f64) -> (f64, f64) {
 }
 
 /// The decimals of the marks of a value axis whose labelled marks stand `step` apart (item 291, BC-2957): the
-/// fewest, at most two, that write the step, so that every mark of the axis has as many ("0.00", "0.25" to "1.00";
-/// "70.0 °C", "72.5 °C"); none for a whole step, or one that is not finite or not positive. Before, a whole mark had
-/// none and the others the unit's: a score axis read "1", "0.50" and "0".
-pub(super) fn step_decimals(step: f64) -> usize {
+/// fewest that write the step, at most `most` (and six), so that every mark of the axis has as many and neighbours
+/// read apart ("0.00", "0.25" to "1.00"; "70.0 °C", "72.5 °C"; "1.100 V", "1.105 V"); none for a whole step, or one
+/// that is not finite or not positive. Before, a whole mark had none and the others the unit's: a score axis read
+/// "1", "0.50" and "0"; then the marks had two at most, and a volt axis by 0.005 V read "1.10 V" twice.
+pub(super) fn step_decimals(step: f64, most: usize) -> usize {
     if !(step.is_finite() && step > 0.0) {
         return 0;
     }
-    [(0, 1.0), (1, 10.0), (2, 100.0)]
-        .into_iter()
-        .find(|(_, scale)| {
+    let most = most.min(STEP_SCALES.len() - 1);
+    STEP_SCALES
+        .iter()
+        .take(most + 1)
+        .position(|scale| {
             let scaled = step * scale;
             (scaled - scaled.round()).abs() <= scaled.abs().max(1.0) * 1e-6
         })
-        .map_or(2, |(decimals, _)| decimals)
+        .unwrap_or(most)
 }
 
-/// The text of a value mark of an axis whose marks stand `step` apart: the axis's decimals ([`step_decimals`]) and the
-/// unit `symbol` after a no-break space (UIR-D13, BC-225).
-fn mark_text(profile: &FormatProfile, step: f64, symbol: &str, value: f64) -> String {
-    let number = profile.number(value, step_decimals(step));
+/// The powers of ten that write a step with 0 to 6 decimals ([`step_decimals`]).
+const STEP_SCALES: [f64; 7] = [1.0, 10.0, 100.0, 1e3, 1e4, 1e5, 1e6];
+
+/// The most decimals of the marks of an axis whose unit is written with `decimals` (its display scale's,
+/// `format::display_scale`): the unit's, and at least two, so that a step of 0.25 reads whole on any axis (BC-2957:
+/// three for volts, whose marks by 0.005 V read alike with two).
+fn most_decimals(decimals: usize) -> usize {
+    decimals.max(2)
+}
+
+/// The text of a value mark of an axis whose marks stand `step` apart: the axis's decimals ([`step_decimals`], at most
+/// `most`) and the unit `symbol` after a no-break space (UIR-D13, BC-225).
+fn mark_text(
+    profile: &FormatProfile,
+    (step, most): (f64, usize),
+    symbol: &str,
+    value: f64,
+) -> String {
+    let number = profile.number(value, step_decimals(step, most));
     if symbol.is_empty() {
         number
     } else {
@@ -505,12 +523,15 @@ fn mark_text(profile: &FormatProfile, step: f64, symbol: &str, value: f64) -> St
     }
 }
 
-/// The value marks with the chart's unit `symbol` (UIR-D13), each with the decimals of its axis's step.
+/// The value marks with the chart's unit `symbol` (UIR-D13), each with the decimals of its axis's step, at most the
+/// unit's `decimals` (its display scale's) and at least two ([`most_decimals`]).
 pub(super) fn y_formatter(
     profile: FormatProfile,
     symbol: &'static str,
+    decimals: usize,
 ) -> impl Fn(GridMark, &RangeInclusive<f64>) -> String {
-    move |mark, _| mark_text(&profile, mark.step_size, symbol, mark.value)
+    let most = most_decimals(decimals);
+    move |mark, _| mark_text(&profile, (mark.step_size, most), symbol, mark.value)
 }
 
 /// The intervals of each axis of a chart with two units (UIR-30, UIR-D14).
@@ -609,16 +630,19 @@ pub(super) fn dual_spacer(axis: SharedAxis) -> impl Fn(GridInput) -> Vec<GridMar
 }
 
 /// The marks of the right axis of a chart with two units: the left axis's marks read in the right axis's units
-/// (`right` mapped onto `left`), with the decimals of the right axis's step.
+/// (`right` mapped onto `left`), with the decimals of the right axis's step, at most its unit's `decimals` and at
+/// least two ([`most_decimals`]).
 pub(super) fn right_formatter(
     profile: FormatProfile,
     symbol: &'static str,
+    decimals: usize,
     left: SharedAxis,
     right: SharedAxis,
 ) -> impl Fn(GridMark, &RangeInclusive<f64>) -> String {
+    let most = most_decimals(decimals);
     move |mark, _| {
         let value = right.start + (mark.value - left.start) / left.step * right.step;
-        mark_text(&profile, right.step, symbol, value)
+        mark_text(&profile, (right.step, most), symbol, value)
     }
 }
 
@@ -936,10 +960,10 @@ mod tests {
     #[test]
     fn value_marks_join_number_and_unit_with_a_no_break_space() {
         let mark = |value: f64, step_size: f64| GridMark { value, step_size };
-        let celsius = y_formatter(profile(), "°C");
+        let celsius = y_formatter(profile(), "°C", 1);
         assert_eq!(celsius(mark(70.0, 5.0), &(55.0..=75.0)), "70\u{a0}°C");
         assert_eq!(celsius(mark(72.5, 2.5), &(55.0..=75.0)), "72,5\u{a0}°C");
-        let count = y_formatter(profile(), "");
+        let count = y_formatter(profile(), "", 0);
         assert_eq!(count(mark(4.0, 1.0), &(0.0..=5.0)), "4");
     }
 
@@ -949,11 +973,13 @@ mod tests {
     /// had no decimals and the others the unit's: "1", "0,50", "0".
     #[test]
     fn the_marks_of_an_axis_share_the_decimals_of_its_step() {
+        // The unit's decimals: two for a saturation score, one for degrees Celsius (`format::display_scale`).
         let texts = |lo: f64, hi: f64, height: f64, symbol: &'static str| -> Vec<String> {
             let ppv = height / (hi - lo);
             let marks = value_grid(lo, hi, ppv);
             let step = marks.iter().map(|m| m.step_size).fold(0.0, f64::max);
-            let format = y_formatter(profile(), symbol);
+            let decimals = if symbol.is_empty() { 2 } else { 1 };
+            let format = y_formatter(profile(), symbol, decimals);
             marks
                 .into_iter()
                 .filter(|m| m.step_size == step)
@@ -993,7 +1019,7 @@ mod tests {
             start: 0.0,
             step: 0.25,
         };
-        let right = right_formatter(profile(), "", left, score);
+        let right = right_formatter(profile(), "", 2, left, score);
         let marks: Vec<String> = (0..=4)
             .map(|k| {
                 let mark = GridMark {
@@ -1005,8 +1031,33 @@ mod tests {
             .collect();
         assert_eq!(marks, ["0,00", "0,25", "0,50", "0,75", "1,00"]);
         for step in [f64::NAN, f64::INFINITY, -1.0, 0.0, 1e-9, 1e30] {
-            assert!(step_decimals(step) <= 2, "{step}");
+            for most in [0, 2, 3, usize::MAX] {
+                assert!(step_decimals(step, most) <= most.min(6), "{step} {most}");
+            }
         }
+    }
+
+    /// Item 291 (BC-2957): the marks of a volt axis by 0.005 V take three decimals, the unit's, so that neighbours read
+    /// apart: "1,100 V", "1,105 V", "1,110 V" for a SoC voltage over 13 mV on a 160-point chart. Before, the marks
+    /// had two decimals at most and neighbours read the same.
+    #[test]
+    fn the_marks_of_a_volt_axis_by_five_millivolts_read_apart() {
+        let volts = crate::ui::format::display_scale(
+            perfy_model::units::Unit::Volt,
+            "cpu.voltage.soc",
+            1.1,
+        );
+        let (lo, hi) = (1.0985, 1.1115);
+        let marks = value_grid(lo, hi, 160.0 / (hi - lo));
+        let step = marks.iter().map(|m| m.step_size).fold(0.0, f64::max);
+        assert!((step - 0.005).abs() < 1e-12, "{step}");
+        let format = y_formatter(profile(), volts.symbol, volts.decimals);
+        let texts: Vec<String> = marks
+            .into_iter()
+            .filter(|m| m.step_size == step)
+            .map(|m| format(m, &(lo..=hi)))
+            .collect();
+        assert_eq!(texts, ["1,100\u{a0}V", "1,105\u{a0}V", "1,110\u{a0}V"]);
     }
 
     /// UIR-30: each axis of a two-unit chart has 4 intervals on a 1-2-2.5-5 step covering its values; ratios span
@@ -1150,7 +1201,7 @@ mod tests {
             start: 55.0,
             step: 5.0,
         };
-        let f = right_formatter(profile(), "°C", left, right);
+        let f = right_formatter(profile(), "°C", 1, left, right);
         let mark = |value: f64| GridMark {
             value,
             step_size: 25.0,

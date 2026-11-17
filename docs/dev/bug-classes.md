@@ -11904,16 +11904,25 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Seen in**: 2026-11-16, review of item 291: the saturation score axis of Measurements read "1", "0.50" and "0".
 - **Search**: every formatter of axis marks (`rg -n "x_axis_formatter|y_axis_formatter|fn .*formatter|mark_text"
   crates/perfy/src/ui`): does a mark's number of decimals come from the axis (its step), or from the mark's value?
-- **Prevention**: `axis::step_decimals`: the marks of an axis take the decimals of its step, the fewest (at most two)
-  that write the step, for the left axis, the right axis of a chart with two units and the page's time column, which
-  measures the same texts.
-- **Regression test**: `perfy` `axis::tests::the_marks_of_an_axis_share_the_decimals_of_its_step`;
+  And is it capped below what the step needs, so that neighbouring marks round to the same text?
+- **Prevention**: `axis::step_decimals`: the marks of an axis take the decimals of its step, the fewest that write
+  the step, at most the decimals of the axis's unit (`format::display_scale`) and at least two
+  (`axis::most_decimals`: three for volts), for the left axis, the right axis of a chart with two units and the
+  page's time column, which measures the same texts.
+- **Regression test**: `perfy` `axis::tests::the_marks_of_an_axis_share_the_decimals_of_its_step`,
+  `the_marks_of_a_volt_axis_by_five_millivolts_read_apart` (failed: "1,10 V", "1,10 V", "1,11 V");
   `ui_history_views` `the_saturation_scores_read_from_0_to_1_without_a_percent_sign_in_both_themes` (the painted
   marks of the score axis).
 - **Instances**:
   - 2026-11-16 (item 291): the value axes of the Measurements charts (`axis::y_formatter`, `axis::right_formatter`;
     fixed). Checked, not affected: the time axes of the charts and of Bottlenecks' lanes and the overview's labels
     (times and dates, `axis::time_label`), the CPU heat strip (row names); Now's tile charts write no value marks.
+  - 2026-11-17 (item 291): the marks had two decimals at most, so a step under 0.01 gave neighbours that read the
+    same: a SoC voltage over 13 mV on a 160-point chart, by 0.005 V, read "1,10 V", "1,10 V", "1,11 V" (fixed: up to
+    the unit's decimals). The two-decimal cap came from the formatter before item 291.
+    Not covered: a step finer than the unit's last decimal (a voltage that moves by less than about 5 mV, or a
+    2.5 step a decade below it, 0.0025 V) still rounds its marks; the axis's steps are not bounded by the unit's
+    resolution.
 
 ### BC-2958 A lookup by time takes the latest match instead of the entity it is asked for
 
