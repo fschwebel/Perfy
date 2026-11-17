@@ -2915,16 +2915,21 @@ fn settle_phases_whose_snapshots_all_complete_late_end_after_their_restarts() {
     );
 }
 
-/// Review SR-R2-01 (BC-2906): a snapshot slower than the settle interval but not than the heartbeat (here 1 s on the
-/// machine's clock; the interval is 50 ms, the heartbeat 1.5 s) does not start the phase again: the next snapshot is
-/// due an interval after it completed. Due an interval after it began, as the phase's first snapshot was before, the
-/// next step would begin almost a second late and, with its own second, complete later than due by more than the
-/// heartbeat, which starts the phase again (review SR-R2-02's rule).
+/// Review SR-R2-01 (BC-2906): a snapshot slower than the settle interval but not than the heartbeat (here 2 s on the
+/// machine's clock; the interval is 50 ms, the heartbeat 3 s) does not start the phase again: the next snapshot is
+/// due an interval after it completed, so the next step completes about 2 s after its due time. Due an interval after
+/// the first snapshot began, as before, the next step would begin almost 2 s late and, with its own 2 s, complete about
+/// 4 s after its due time, later than due by more than the heartbeat, which starts the phase again (review SR-R2-02's
+/// rule). The margin is about 1 s on each side, for a test thread delayed under load.
 #[test]
 fn a_snapshot_slower_than_the_settle_interval_does_not_start_the_phase_again() {
     let machine = FakeMachine::default();
-    machine.lock().slow_snapshots = Duration::from_secs(1);
-    let (s, hub) = start("ok", &machine);
+    machine.lock().slow_snapshots = Duration::from_secs(2);
+    let timings = Timings {
+        heartbeat: Duration::from_secs(3),
+        ..FAST
+    };
+    let (s, hub) = start_with("ok", &machine, timings);
     let line = settle_line(&machine, "the broker started");
     wait_for(&hub, "running", is(State::Running, None));
     s.stop();

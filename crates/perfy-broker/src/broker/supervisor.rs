@@ -40,13 +40,16 @@
 //!    re-initialisation, about 2-3 s. A resume that no running helper takes (one during a backoff or a gate's
 //!    wait), and one whose settle phase the run did not finish, make the next start settle first (item 292 security
 //!    review F1), and so does a wait between runs that ends later than due by more than the heartbeat (a sleep of the
-//!    PC, which `Instant` counts), before the `Resume` event comes (integration follow-up review SR-02). A snapshot of
-//!    a settle phase completed later than due by more than the heartbeat (a sleep before or during it, review SR-02-R1
-//!    and its review SR-R2-02) starts the phase again, as a `Resume` event does, at most [`SETTLE_RESTARTS`] times
-//!    between two `Resume` events; then a state event says so and the phase ends on two equal snapshots or at its cap
-//!    (review SR-R2-01: snapshots all slower than the heartbeat restarted it for ever). Not detected (residuals,
-//!    BC-2906): a sleep during the helper's `Init`, whose `Resume` comes before the first `Running` and is dropped, and
-//!    a sleep longer than the cap in a phase whose restarts were used up without a `Resume` event.
+//!    PC, which `Instant` counts), before the `Resume` event comes (integration follow-up review SR-02). A later
+//!    snapshot of a settle phase completed later than due by more than the heartbeat (a sleep before or during it,
+//!    review SR-02-R1 and its review SR-R2-02) starts the phase again, as a `Resume` event does, at most
+//!    [`SETTLE_RESTARTS`] times per phase between two `Resume` events; then a state event says so and the phase ends on
+//!    two equal snapshots or at its cap (review SR-R2-01: snapshots all slower than the heartbeat restarted it for
+//!    ever). Each restart starts the cap again, so without a `Resume` a phase lasts at most about four caps plus its
+//!    snapshots. A phase's first snapshot has no due time: the phase's start and its next due time are read after it,
+//!    so a sleep during it leaves the phase as a restart would. Not detected (residuals, BC-2906; each can cost a false
+//!    stop, never a missed side effect): a sleep during the helper's `Init`, whose `Resume` comes before the first
+//!    `Running` and is dropped, and a sleep in a phase whose restarts were used up without a `Resume` event.
 //! 6. A helper that ended is restarted with exponential backoff ([`Timings::backoff`]); after
 //!    [`Timings::crash_loop_after`] failures in a row the status is `Unavailable{CrashLoop}` (still retried, every
 //!    [`Timings::crash_loop_retry`], #150; a system resume shortens that wait to [`Timings::backoff_max`]). A run
@@ -447,6 +450,9 @@ const SETTLE_CHANGES_KEPT: usize = 20;
 /// a late snapshot is compared as any other, so the phase ends on two equal snapshots or at its cap: with snapshots
 /// that are all slower than the heartbeat (a loaded or failing service manager), the restarts would otherwise go on
 /// for ever, the source would stay `Starting`, and a run's phase would never take its events (its `Stop` included).
+/// Each restart starts the cap again, so without a `Resume` a phase lasts at most about this many caps plus one, and
+/// its snapshots. A run that ends during its phase leaves the resume to the next start, whose phase has as many again:
+/// one `Resume` can lead to twice this many restarts and two state events.
 const SETTLE_RESTARTS: u32 = 3;
 
 /// What a settle phase followed, in its log line.
@@ -1301,7 +1307,9 @@ impl Run {
     /// The first snapshot of a settle phase (at its start or after a `Resume` event): the phase, and when its next
     /// snapshot is due. The phase's start and that due time are read from the clock after the snapshot (review
     /// SR-R2-01): read before it, a snapshot slower than the interval and the heartbeat together made the next one
-    /// late, and the phase started again at every step.
+    /// late, and the phase started again at every step. This snapshot has no due time to be late against, and needs
+    /// none: after a sleep during it the phase is as a restart in [`Self::settle_step`] leaves it (this snapshot first,
+    /// the cap counted from after it); only the restart count does not show it.
     fn settle_begin(&mut self) -> (Settle, Instant) {
         let first = self.machine.snapshot();
         let now = self.machine.now();

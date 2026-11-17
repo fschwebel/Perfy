@@ -10555,8 +10555,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     sleep that began during a snapshot was not seen at all. Fixed (`Run::settle_begin`, `Run::settle_step`): the next
     snapshot is due one interval after the previous one completed; a snapshot completed later than due by more than
     the heartbeat (a sleep before or during it, or a snapshot that slow) starts the phase again at most
-    `SETTLE_RESTARTS` (3) times between two `Resume` events; the third writes one state event, later late snapshots
-    are compared as any other, and the settle event gives the restarts. Searched: the supervisor's other rules that
+    `SETTLE_RESTARTS` (3) times per phase between two `Resume` events; the third writes one state event, later late
+    snapshots are compared as any other (a sleep then is not detected: a false stop at most), and the settle event
+    gives the restarts. A phase's first snapshot needs no due time: its start is read after it, which leaves the
+    phase as a restart would. Searched: the supervisor's other rules that
     start a phase or a wait again (`Run::woke` and the `Resume` handlers set a flag or start the phase once per
     event) and its other due times (`idle_resumable`, `wait_for_listener`, `next_look`; the rmsdk helper's
     `next_read` and `next_audit`): each is read after the work it follows, or with no slow call before the wait.
