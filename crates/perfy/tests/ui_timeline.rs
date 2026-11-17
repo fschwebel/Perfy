@@ -3443,9 +3443,10 @@ fn one_timeline_request_per_key_serves_both_pages_in_both_themes() {
         .click();
         h.run();
         h.run();
-        let shares = value_of(&h, "Measurements limiter shares");
+        // Item 299: the view's limiter shares are the legend of its lanes item.
+        let shares = value_of(&h, &perfy::ui::pages::history::lanes_node("shares"));
         assert!(
-            shares.starts_with("Limited by, over the range shown: "),
+            shares.starts_with("Limited by") && shares.contains("the range shown"),
             "{shares}"
         );
         assert_eq!(count(&asked), 1, "the limiter shares' key");
@@ -3684,7 +3685,7 @@ fn the_readout_keeps_the_second_the_pointer_left_and_its_button_opens_bottleneck
 #[test]
 fn what_limited_this_and_the_shares_keep_to_the_last_31_days_of_a_longer_range_in_both_themes() {
     use egui::accesskit::Role;
-    use perfy::ui::pages::history::{OUTSIDE_BOTTLENECKS, SHARES_HEAD_LAST, WHAT_LIMITED};
+    use perfy::ui::pages::history::{OUTSIDE_BOTTLENECKS, WHAT_LIMITED, lanes_node};
     const DAY_US: i64 = 86_400_000_000;
     for look in [DARK, LIGHT] {
         let (mut source, asked) = Labelled::new(seconds());
@@ -3761,8 +3762,12 @@ fn what_limited_this_and_the_shares_keep_to_the_last_31_days_of_a_longer_range_i
             .click();
         h.run();
         h.run();
-        let shares = value_of(&h, "Measurements limiter shares");
-        assert!(shares.starts_with(SHARES_HEAD_LAST), "{look:?}: {shares}");
+        // Item 299: the view's limiter shares are the legend of its lanes item.
+        let shares = value_of(&h, &lanes_node("shares"));
+        assert!(
+            shares.contains("in the last 31 days of the range"),
+            "{look:?}: {shares}"
+        );
     }
 }
 
@@ -4758,7 +4763,8 @@ mod superseded {
         (h, asked, gate)
     }
 
-    /// Measurements on "What limited my machine?", its limiter shares answered.
+    /// Measurements on "What limited my machine?", its limiter shares answered (item 299: the legend of the lanes
+    /// item, which shows it only with an answer).
     fn limiter_view(h: &mut Harness<'static, App>) {
         open(h, "Measurements");
         tall(h);
@@ -4769,13 +4775,8 @@ mod superseded {
         .click();
         h.run();
         h.run();
-        let shares = value_of(h, "Measurements limiter shares");
-        assert!(
-            shares.starts_with("Limited by, over the range shown: ")
-                && !shares.contains("waiting for the service's answer")
-                && !shares.contains("not available"),
-            "answered: {shares}"
-        );
+        let shares = value_of(h, &perfy::ui::pages::history::lanes_node("shares"));
+        assert!(shares.starts_with("Limited by"), "answered: {shares}");
     }
 
     /// The Timeline requests the service was asked at `per` for the 15 minutes ending `before` µs before the end of
@@ -4829,8 +4830,9 @@ mod superseded {
                 1,
                 "the stepped range of the limiter shares is asked of the service"
             );
-            let shares = value_of(&h, "Measurements limiter shares");
-            assert!(!shares.contains("waiting"), "{shares}");
+            // Item 299: the lanes' legend, drawn once their runs are answered.
+            let shares = value_of(&h, &perfy::ui::pages::history::lanes_node("shares"));
+            assert!(shares.starts_with("Limited by"), "{shares}");
         }
     }
 

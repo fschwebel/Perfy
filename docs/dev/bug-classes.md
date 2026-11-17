@@ -2231,6 +2231,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `ui::pages::history::context::tests::the_percentages_add_up_to_100`,
     `the_legend_lists_every_share_or_an_other_share`; `ui_history_lanes`
     `more_than_six_shares_end_with_an_other_share_in_both_themes`.
+  - Item 299 2026-11-16: the open instance above, the line of limiter shares of "What limited my machine?" (item
+    296's one line, `limiters::line`: at most six shares, those under 0.5 % left out, neither counted), left the
+    page with the scores' chart it stood over (fixed: the view is the lanes item, whose legend counts every share or
+    an "Other" share; `ui_history_views` `the_first_view_is_the_lanes_and_the_load_charts_in_both_themes`).
 
 ### BC-136 Result shown against the current inputs instead of the inputs of its request
 

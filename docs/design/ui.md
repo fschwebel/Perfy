@@ -560,13 +560,14 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   the page's width, and the line wraps whole cells, so that its shape depends on the page's width only: at text size
   100 %, one row on a page of 2 213 points, two on 1 350 and 1 090 points. A text longer than its cell is cut with an
   ellipsis; its node's value and its hover text hold it whole. The disconnected note and the off-source lines
-  (DEC-166) follow it only when present, then, on "What limited my machine?", the limiter shares in one line (views,
-  below). Before, the page stacked the range line, the notes, the limiter shares (a heading, up to ten lines and a
-  note), the navigator with its gap lane and gap line, and the cursor's row: the first chart started at 31 % to 48 %
-  of a 1 158-point high page (E3 of the 2026-11-16 review note). At 1 158 points high and text size 100 %, the first
-  time element (the first chart's plot; on the Overview, the Bottlenecks lanes item's plot, item 298) now starts at
-  most 265, 327 and 358 points from the window's top on pages 2 213, 1 350 and 1 090 points wide (286, 348 and 379 on
-  "What limited my machine?"), against 336, 336 and 398 (470, 470 and 532) with item 295's layout. Tests:
+  (DEC-166) follow it only when present. Before, the page stacked the range line, the notes, the limiter shares (a
+  heading, up to ten lines and a note), the navigator with its gap lane and gap line, and the cursor's row: the first
+  chart started at 31 % to 48 % of a 1 158-point high page (E3 of the 2026-11-16 review note). At 1 158 points high
+  and text size 100 %, the first time element (the first chart's plot; on the Overview and on "What limited my
+  machine?", the Bottlenecks lanes item's plot, items 298 and 299) now starts at most 265, 327 and 358 points from the
+  window's top on pages 2 213, 1 350 and 1 090 points wide, against 336, 336 and 398 (470, 470 and 532 on "What
+  limited my machine?") with item 295's layout; until item 299, that view's limiter shares in one line under the
+  status line put it at 286, 348 and 379 points. Tests:
   `ui_history_chart` `the_status_line_keeps_its_shape_across_data_sets_in_both_themes`
   (`tests/common/shape.rs`, a sleep and a cursor), `ui_history_views`
   `the_first_chart_starts_under_one_status_line_on_wide_and_narrow_pages`; `readout::tests`.
@@ -593,42 +594,41 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   (Timeline, Advice, Compare, reports) and the Explain trace name a gone GPU by its last-known name too.
 - Views (D10, DEC-134, `pages/history/views.rs`): a "View" row above the charts with Overview (the Bottlenecks lanes
   item, then the default charts; item 298) and six views, each named by the question it answers: What limited my
-  machine? (the saturation scores, from 0 to 1 as on Bottlenecks, D3: values with two decimals and no percent sign,
-  the axis from 0 to 1 and 5 % of room above it, so that a score of exactly 1.00 is not drawn on the plot's frame,
-  item 291, BC-261), Is it running hot?
-  (every temperature), Is the cooling keeping up? (coolant, pump and fans; heat load), Is the CPU held back by its
-  limits? (PPT, TDC and EDC with their limits; clock and load), Is memory running out? (memory, commit and its limit,
-  hard page-ins; standby and compressed) and Do my games run smoothly? (frame rate and 99th percentile; frame build
-  time; GPU load and VRAM). A view uses stored metrics only, at most two units per chart, and leaves out a chart without
-  series. Choosing a view replaces the charts; an edit leaves no option chosen ("Custom charts"); the view is derived
-  from the charts, which are stored by series key, so a stored layout that equals a view shows it as chosen; a layout
-  is compared by the kind and the series of each item, so that the lanes item and the power chart, which have no
-  series, are told apart. The estimated wall power chart belongs to no view: a layout with it reads "Custom charts"
-  (DEC-214). "Add series"
-  ends the row (item 296; it was a line of its own): the options wrap in the room left of it, and it stands
-  after them on their first row. On "What limited my machine?" the limiter shares of the range shown, from the
-  Timeline's runs (H2-18, `pages/history/limiters.rs`), are one line, "Measurements limiter shares" (item 296; before,
-  a heading, up to six share lines, a line of activity and a note): "Limited by, over the range shown: CPU (all cores)
-  60 %, CPU (single thread) 30 %, Not limited 10 % over 1 min 40 s of activity", a limiter by its resource's name,
-  the largest share first, at most six, a share that rounds to 0 % left out; "... : no limited or unconstrained
-  second", "... : waiting for the service's answer" or "... : not available, <cause>". The runs are those of the
-  shared Timeline range from the window's cache (item 297, see the time context above: the key Bottlenecks asks for
-  the same range without a filter, so that the service is asked once); over a range shown longer than 31 days the
-  line starts "Limited by, over the last 31 days of the range shown" (SD9). It is cut with an ellipsis to
-  the page's width (the whole text in its node and on hover); its hover text adds what it leaves out (idle seconds;
-  the runs the service left out of its answer) and what the scores of the view's chart are. Tests:
-  `ui_history_views` `the_first_view_states_the_limiter_shares_in_one_line`,
-  `the_limiter_shares_say_when_they_are_not_available`; `ui_history_chart`
+  machine? (item 299, SD3 of DEC-214, which changes the view of DEC-134: the Bottlenecks lanes item, then the load
+  charts of the CPU, the GPU, the memory and the disks, "CPU load" (the CPU chart of the Overview), "GPU load",
+  "Memory" (in use and committed) and "Disk active time", the series Now shows, one source per quantity; before, one
+  chart of the nine saturation scores, which are no loads: they stay in the series picker, read from 0 to 1 as on
+  Bottlenecks (D3: two decimals, no percent sign, an axis from 0 to 1 with 5 % of room above it, so that a score of
+  exactly 1.00 is not drawn on the plot's frame, item 291, BC-261), and on Bottlenecks' score lanes, item 283),
+  Is it running hot? (every temperature), Is the cooling keeping up? (coolant, pump and fans; heat load), Is the CPU
+  held back by its limits? (PPT, TDC and EDC with their limits; clock and load), Is memory running out? (memory,
+  commit and its limit, hard page-ins; standby and compressed) and Do my games run smoothly? (frame rate and 99th
+  percentile; frame build time; GPU load and VRAM). A view uses stored metrics or chart kinds only, at most two units
+  per chart, and leaves out a chart without series. Choosing a view replaces the charts; an edit leaves no option
+  chosen ("Custom charts"); the view is derived from the charts, which are stored by series key, so a stored layout
+  that equals a view shows it as chosen; a layout is compared by the kind and the series of each item, so that the
+  lanes item and the power chart, which have no series, are told apart. A layout stored as the former first view
+  (the scores' chart) reads "Custom charts" and keeps its chart. The estimated wall power chart belongs to no view: a
+  layout with it reads "Custom charts" (DEC-214). "Add series" ends the row (item 296; it was a line of its own): the
+  options wrap in the room left of it, and it stands after them on their first row. The limiter shares of "What
+  limited my machine?" are the legend of its lanes item,
+  every share or the five largest and "Other (n)" (H2-18, BC-135; below). Before item 299 they were one line under
+  the status line, "Measurements limiter shares" (item 296), which listed at most six shares and left out those
+  under 0.5 % without counting them. Tests: `ui_history_views` `each_view_replaces_the_charts_with_its_own`,
+  `the_first_view_is_the_lanes_and_the_load_charts_in_both_themes`,
+  `the_first_view_is_recognised_and_its_former_layout_stays_custom_in_both_themes`,
+  `the_first_view_says_when_the_lanes_are_not_available`; `ui_history_chart`
   `add_series_ends_the_view_row_in_both_themes`; `ui_timeline`
   `what_limited_this_and_the_shares_keep_to_the_last_31_days_of_a_longer_range_in_both_themes` (a custom range of 40
-  days); `limiters::tests`.
+  days: the legend's shares count its last 31 days); `views::tests`.
 - Bottlenecks lanes (item 298 CONTEXT-LANES, DEC-214 step 9, SD6 to SD9, UIR-46, `pages/history/context.rs`): the
   Workload, Limited by and Not recorded lanes of Bottlenecks (as it draws them with Details off, without shading by
   confidence) as an item of the chart list (`compose::ChartKind::Lanes`) that is no chart: no number (the first chart
   under it is chart 1), no size, "+ Series", rename, duplicate or sources item; one per page. It is first in the
-  Overview; it is added from the series picker's first section, "Bottlenecks" (the entry "Workload, Limited by and
-  Not recorded lanes", node "Bottlenecks: Workload, Limited by and Not recorded lanes", at the top of the page
-  whatever the target; checked and greyed, ", on the page", while the page has it). Its header: the title
+  Overview and in "What limited my machine?" (item 299); it is added from the series picker's first section,
+  "Bottlenecks" (the entry "Workload, Limited by and Not recorded lanes", node "Bottlenecks: Workload, Limited by and
+  Not recorded lanes", at the top of the page whatever the target; checked and greyed, ", on the page", while the
+  page has it). Its header: the title
   "Bottlenecks lanes", "Lanes menu" ("Collapse lanes" or "Expand lanes", "Move lanes up", "Move lanes down") and
   "Remove lanes"; collapsed, the title and the cursor row ("At 13:41:07: Gaming · Limited by: GPU, high confidence (86
   %)", "Last ..." without a cursor; node "Measurements Bottlenecks lanes: cursor row").

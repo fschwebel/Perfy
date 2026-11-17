@@ -438,7 +438,7 @@ fn scenes() -> Vec<Scene> {
                 "history",
                 Full,
                 "full-1h-limited",
-                "Measurements, full data, range 1 h, the view 'What limited my machine?' (saturation scores from 0 to 1, the limiter shares in one line)",
+                "Measurements, full data, range 1 h, the view 'What limited my machine?' (the Bottlenecks lanes with the CPU, GPU, memory and disk load charts)",
             )
         },
         Scene {

@@ -12,7 +12,7 @@ use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use perfy::ui::app::App;
-use perfy::ui::pages::history::{VIEWS, view_names};
+use perfy::ui::pages::history::{LANES_NODE, VIEWS, lanes_node, view_names};
 use perfy::ui::source::trace::TraceSource;
 use perfy_model::frame::{Sample, SampleFlags};
 use perfy_model::identity::{EntityKey, SeriesId};
@@ -21,6 +21,24 @@ use perfy_replay::trace::{Trace, TraceSeries};
 /// The fixture trace with a series for every metric of every view that the fixture lacks, each on the first entity
 /// the catalogue accepts, and a value that changes along the trace.
 fn trace_with_views() -> Trace {
+    trace_with_metrics(&[])
+}
+
+/// The nine saturation scores: the one chart of "What limited my machine?" until item 299.
+const FORMER_SCORES: [&str; 9] = [
+    "label.score.cpu_all",
+    "label.score.cpu_1t",
+    "label.score.mem",
+    "label.score.commit",
+    "label.score.mem_bw",
+    "label.score.gpu",
+    "label.score.vram",
+    "label.score.disk",
+    "label.score.net",
+];
+
+/// [`trace_with_views`] with a series of each of `extra` too, where the fixture lacks it.
+fn trace_with_metrics(extra: &[&str]) -> Trace {
     let mut trace = fixture_trace();
     let group = trace
         .header
@@ -59,33 +77,38 @@ fn trace_with_views() -> Trace {
         .max()
         .unwrap_or(0);
     let mut added: Vec<SeriesId> = Vec::new();
-    for (_, charts) in VIEWS {
-        for (_, metrics) in charts {
-            for metric in *metrics {
-                if trace
-                    .header
-                    .series
-                    .iter()
-                    .any(|s| s.desc.key.metric.as_str() == *metric)
-                {
-                    continue;
-                }
-                let spec = perfy_model::metrics::rows(metric)
-                    .next()
-                    .expect("catalogued");
-                let desc = candidates
-                    .iter()
-                    .find_map(|e| perfy_model::metrics::desc(metric, e.clone(), spec.source).ok())
-                    .unwrap_or_else(|| panic!("no entity fits {metric}"));
-                next += 1;
-                trace.header.series.push(TraceSeries {
-                    id: SeriesId(next),
-                    group,
-                    desc,
-                });
-                added.push(SeriesId(next));
-            }
+    let wanted: Vec<&str> = VIEWS
+        .iter()
+        .flat_map(|(_, charts)| {
+            charts
+                .iter()
+                .flat_map(|(_, metrics)| metrics.iter().copied())
+        })
+        .chain(extra.iter().copied())
+        .collect();
+    for metric in wanted {
+        if trace
+            .header
+            .series
+            .iter()
+            .any(|s| s.desc.key.metric.as_str() == metric)
+        {
+            continue;
         }
+        let spec = perfy_model::metrics::rows(metric)
+            .next()
+            .expect("catalogued");
+        let desc = candidates
+            .iter()
+            .find_map(|e| perfy_model::metrics::desc(metric, e.clone(), spec.source).ok())
+            .unwrap_or_else(|| panic!("no entity fits {metric}"));
+        next += 1;
+        trace.header.series.push(TraceSeries {
+            id: SeriesId(next),
+            group,
+            desc,
+        });
+        added.push(SeriesId(next));
     }
     for (i, frame) in trace
         .frames
@@ -160,15 +183,27 @@ fn the_view_row_offers_overview_and_the_six_questions_with_overview_chosen() {
     }
 }
 
-/// Each view shows its charts, by their titles, and is the chosen option; Overview brings the default charts back.
+/// Each view shows its charts, by their titles, and is the chosen option; Overview brings the default charts back. A
+/// view that holds the Bottlenecks lanes item (item 299: "What limited my machine?", the one definition without
+/// metrics) shows it.
 #[test]
 fn each_view_replaces_the_charts_with_its_own() {
     for look in [DARK, LIGHT] {
         let mut h = history(look);
         for (question, charts) in VIEWS {
             pick(&mut h, question);
-            let expected: Vec<&str> = charts.iter().map(|(title, _)| *title).collect();
+            let expected: Vec<&str> = charts
+                .iter()
+                .filter(|(_, metrics)| !metrics.is_empty())
+                .map(|(title, _)| *title)
+                .collect();
             assert_eq!(chart_titles(&h), expected, "{question}");
+            let lanes = charts.iter().any(|(_, metrics)| metrics.is_empty());
+            assert_eq!(
+                h.query_by_label("Remove lanes").is_some(),
+                lanes,
+                "{question}"
+            );
             assert_eq!(chosen(&h), [question], "{question}");
         }
         pick(&mut h, "Overview");
@@ -199,13 +234,14 @@ fn an_edit_makes_the_charts_custom() {
 }
 
 /// A view whose metrics have no series on the machine shows no chart for them (as the default charts do) instead of
-/// an error: the fixture without the synthetic series has none of the saturation scores.
+/// an error: a CPU of a load, a score and PPT has no coolant, pump, fan or power of the cooling view. (The saturation
+/// scores of "What limited my machine?" served here until item 299.)
 #[test]
 fn a_view_without_series_shows_no_chart_and_no_error() {
     for look in [DARK, LIGHT] {
-        let mut h = source_harness(fixture_source(), look);
+        let mut h = source_harness(TraceSource::new(three_units_trace()), look);
         open(&mut h, "Measurements");
-        pick(&mut h, "What limited my machine?");
+        pick(&mut h, "Is the cooling keeping up?");
         assert!(chart_titles(&h).is_empty());
         assert!(!has_value(&h, "Measurements error"));
         pick(&mut h, "Overview");
@@ -286,18 +322,47 @@ fn timeline_of(
     }
 }
 
-/// The node of the limiter shares' line.
+/// [`timeline_of`] moved to end at the trace's last whole second, so that its runs lie in the page range.
+fn recent_timeline(
+    runs: &[(u32, perfy_wire::timeline::LabelState, Option<&str>)],
+) -> perfy_wire::timeline::TimelineReply {
+    let reply = timeline_of(runs);
+    let end = last_tick(&trace()).micros().div_euclid(1_000_000) * 1_000_000;
+    let shift = end - reply.to.micros();
+    let moved = |t: perfy_model::time::Timestamp| {
+        perfy_model::time::Timestamp::from_micros(t.micros() + shift)
+    };
+    perfy_wire::timeline::TimelineReply {
+        from: moved(reply.from),
+        to: moved(reply.to),
+        runs: reply
+            .runs
+            .iter()
+            .map(|r| perfy_wire::timeline::TimelineRun {
+                from: moved(r.from),
+                to: moved(r.to),
+                ..r.clone()
+            })
+            .collect(),
+        ..reply.clone()
+    }
+}
+
+/// The node of the limiter shares' line of item 296, which item 299 took off the page.
 const SHARES: &str = "Measurements limiter shares";
 
-/// H2-18, item 296: "What limited my machine?" states the limiter shares in one line over the range shown, the share
-/// of each limiter over the seconds that were not idle, from the Timeline's runs of the range, the largest first,
-/// with the time counted; what the line leaves out and what the scores are in its hover text; the other views have no
-/// such line. Before, the shares took a heading, a line each, a line of activity and a note. In both themes.
+/// The load charts of "What limited my machine?" (item 299), by their titles.
+const LOAD_CHARTS: [&str; 4] = ["CPU load", "GPU load", "Memory", "Disk active time"];
+
+/// Item 299 (SD3 of DEC-214, which changes the view of DEC-134): "What limited my machine?" is the Bottlenecks lanes
+/// item, above the load charts of the CPU, the GPU, the memory and the disks; the limiter shares are the lanes'
+/// legend, and neither the saturation scores nor a line of limiter shares stand on the page. In both themes. Before,
+/// the view was one chart of the nine saturation scores with the shares in one line over it (item 296).
 #[test]
-fn the_first_view_states_the_limiter_shares_in_one_line() {
+fn the_first_view_is_the_lanes_and_the_load_charts_in_both_themes() {
     use perfy_wire::timeline::LabelState::{Idle, Limited, Unconstrained};
     for look in [DARK, LIGHT] {
-        let reply = timeline_of(&[
+        let reply = recent_timeline(&[
             (600, Idle, None),
             (60, Limited, Some("CPU_ALL")),
             (30, Limited, Some("CPU_1T")),
@@ -309,38 +374,85 @@ fn the_first_view_states_the_limiter_shares_in_one_line() {
         );
         open(&mut h, "Measurements");
         tall(&mut h);
-        assert!(!has_value(&h, SHARES), "only in the view");
         pick(&mut h, "What limited my machine?");
         h.run();
         h.run();
+        assert_eq!(chart_titles(&h), LOAD_CHARTS);
+        assert_eq!(chosen(&h), ["What limited my machine?"]);
+        let lanes = h.get_by_label(LANES_NODE).rect();
+        assert!(
+            lanes.bottom() < history_plot_frames(&h)[0].top(),
+            "the lanes first"
+        );
         let p = profile(look);
-        let pct = |v: f64| format!("{}\u{a0}%", p.number(v, 0));
         assert_eq!(
-            value_of(&h, SHARES),
+            value_of(&h, &lanes_node("shares")),
             format!(
-                "Limited by, over the range shown: CPU (all cores) {}, CPU (single thread) {}, Not limited {} \
-                 over {} of activity",
-                pct(60.0),
-                pct(30.0),
-                pct(10.0),
+                "Limited by, over {} of activity in the range shown:",
                 p.duration(100.0)
             )
         );
-        assert_eq!(
-            h.query_all_by_label_contains("Measurements limiter share")
-                .count(),
-            1,
-            "one line"
+        assert!(!has_value(&h, SHARES), "no line of limiter shares");
+        assert!(
+            h.query_all_by_label_contains(" score").next().is_none(),
+            "no saturation score"
         );
-        h.get_by_label(SHARES).hover();
-        h.run_steps(60);
-        let hint = h
-            .get_by_label_contains("Idle seconds are left out.")
-            .value()
-            .unwrap_or_default();
-        assert!(hint.lines().count() >= 2, "and what the scores are: {hint}");
-        pick(&mut h, "Is memory running out?");
-        assert!(!has_value(&h, SHARES));
+    }
+}
+
+/// Item 299: a stored layout of "What limited my machine?" (the lanes item and the load charts) shows that view as
+/// chosen in the next session; a layout stored as the former view (the saturation scores' chart) is no view any more:
+/// it reads "Custom charts" and keeps its chart. In both themes.
+#[test]
+fn the_first_view_is_recognised_and_its_former_layout_stays_custom_in_both_themes() {
+    use perfy::ui::prefs::PrefsStore;
+    use perfy::ui::source::session::InlineFeed;
+    let trace = trace_with_metrics(&FORMER_SCORES);
+    for look in [DARK, LIGHT] {
+        let dir = TempDir::new("history-limited");
+        let path = dir.0.join("Perfy").join("ui.toml");
+        let new = || {
+            let feed = Box::new(InlineFeed::new(TraceSource::new(trace.clone())));
+            let mut h = harness(app(feed, look, Some(PrefsStore::at(&path)), None));
+            h.run();
+            open(&mut h, "Measurements");
+            tall(&mut h);
+            h
+        };
+        let mut h = new();
+        pick(&mut h, "What limited my machine?");
+        h.state_mut().save_view();
+        let h = new();
+        assert_eq!(chosen(&h), ["What limited my machine?"]);
+        assert_eq!(chart_titles(&h), LOAD_CHARTS);
+        // The former view, as an earlier version stored it: one chart of the scores, no `layout` key.
+        let scores: Vec<String> = trace
+            .header
+            .series
+            .iter()
+            .filter(|s| FORMER_SCORES.contains(&s.desc.key.metric.as_str()))
+            .map(|s| {
+                let key = format!(
+                    "{} {} {}",
+                    s.desc.key.metric.as_str(),
+                    s.desc.key.entity.as_str(),
+                    s.desc.key.source.as_str()
+                );
+                // A TOML basic string: a GPU's key holds backslashes.
+                format!("\"{}\"", key.replace('\\', "\\\\").replace('"', "\\\""))
+            })
+            .collect();
+        assert!(scores.len() >= FORMER_SCORES.len(), "{scores:?}");
+        std::fs::write(
+            &path,
+            format!("[history]\ncharts = 1\nchart_0 = [{}]\n", scores.join(", ")),
+        )
+        .expect("an earlier file");
+        let h = new();
+        assert!(chosen(&h).is_empty(), "{:?}", chosen(&h));
+        assert_eq!(value_of(&h, "Measurements view"), "Custom charts");
+        assert_eq!(chart_titles(&h).len(), 1, "{:?}", chart_titles(&h));
+        assert!(h.query_by_label("Remove lanes").is_none());
     }
 }
 
@@ -391,19 +503,20 @@ fn first_plot_top(h: &Harness<'static, App>) -> f32 {
 }
 
 /// Item 296 (E3 of the 2026-11-16 review note): between the View row and the first chart, one status line: on pages
-/// 2 213, 1 350 and 1 090 points wide and 1 158 points high (text size 100 %), the first chart's plot starts at most
-/// at 265, 327 and 358 points on the Overview and at 286, 348 and 379 points on "What limited my machine?" (its
-/// limiter shares in one line), in both themes. The status line is one row at 2 213 points and two at 1 350 and
-/// 1 090. Measured before the status line (item 295's layout, the navigator strip already gone): 336, 336 and 398
-/// points, and 470, 470 and 532.
+/// 2 213, 1 350 and 1 090 points wide and 1 158 points high (text size 100 %), the first time element (the lanes item's
+/// plot since items 298 and 299) starts at most at 265, 327 and 358 points on the Overview and on "What limited my
+/// machine?", in both themes. The status line is one row at 2 213 points and two at 1 350 and 1 090. Measured before
+/// the status line (item 295's layout, the navigator strip already gone): 336, 336 and 398 points, and 470, 470 and
+/// 532 on "What limited my machine?", which had its limiter shares in one line under the status line until item 299
+/// (286, 348 and 379).
 #[test]
 fn the_first_chart_starts_under_one_status_line_on_wide_and_narrow_pages() {
     use perfy_wire::timeline::LabelState::{Idle, Limited, Unconstrained};
     for look in [DARK, LIGHT] {
         for (page, most) in [
-            (2213.0, [265.0, 286.0]),
-            (1350.0, [327.0, 348.0]),
-            (1090.0, [358.0, 379.0]),
+            (2213.0, [265.0, 265.0]),
+            (1350.0, [327.0, 327.0]),
+            (1090.0, [358.0, 358.0]),
         ] {
             let reply = timeline_of(&[
                 (600, Idle, None),
@@ -484,13 +597,15 @@ fn left_axis_texts(h: &Harness<'static, App>, index: usize) -> Vec<String> {
         .collect()
 }
 
-/// The picker's check boxes of the series that `words` finds.
+/// The picker's check boxes of the series that `words` finds (typed over the search the picker kept, if any).
 fn picker_boxes(h: &mut Harness<'static, App>, words: &str) -> Vec<String> {
     h.get_by_label("Add series").click();
     h.run();
     h.run();
     let role = egui::accesskit::Role::TextInput;
     h.get_by_role_and_label(role, "Search:").click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     h.run();
     h.get_by_role_and_label(role, "Search:").type_text(words);
     h.run();
@@ -502,14 +617,26 @@ fn picker_boxes(h: &mut Harness<'static, App>, words: &str) -> Vec<String> {
 /// D3 (BC-2961): Measurements shows the saturation scores on the 0 to 1 scale of Bottlenecks (Explain's "Saturation"
 /// rows, the score lanes), two decimals and no percent sign: the legend's values, the value axis (bounds 0 to 1 with
 /// room above, marks without a unit and with one number of decimals, item 291), the cursor row of the collapsed chart
-/// and the picker's unit; in both themes. Before, they read "62,0 %" on a 0-100 % axis.
+/// and the picker's unit; in both themes. Before, they read "62,0 %" on a 0-100 % axis. Since item 299 the scores are
+/// no view's: they are added from the picker.
 #[test]
 fn the_saturation_scores_read_from_0_to_1_without_a_percent_sign_in_both_themes() {
     for look in [DARK, LIGHT] {
         let mut h = source_harness(TraceSource::new(scores_trace()), look);
         open(&mut h, "Measurements");
         tall(&mut h);
-        pick(&mut h, "What limited my machine?");
+        let boxes: Vec<String> = picker_boxes(&mut h, "score")
+            .into_iter()
+            .filter(|b| b.contains(" score"))
+            .collect();
+        assert_eq!(boxes.len(), 2, "{boxes:?}");
+        for b in &boxes {
+            h.get_by_role_and_label(egui::accesskit::Role::CheckBox, b)
+                .click();
+            h.run();
+        }
+        h.get_by_label("Add 2 series").click();
+        h.run();
         h.run();
         let p = profile(look);
         let score = |v: f64| p.number(v, 2);
@@ -551,7 +678,12 @@ fn the_saturation_scores_read_from_0_to_1_without_a_percent_sign_in_both_themes(
         h.get_by_label("Collapse chart 1").click();
         h.run();
         h.run();
-        let row = value_of(&h, "Measurements Saturation scores: cursor row");
+        let name = h
+            .query_all_by_label_contains(": cursor row")
+            .filter_map(|n| n.accesskit_node().label())
+            .find(|l| l.starts_with("Measurements ") && l.contains(" score"))
+            .expect("the cursor row of the scores' chart");
+        let row = value_of(&h, &name);
         assert!(
             row.contains(&format!("CPU (all cores) score {}", score(0.62))) && !row.contains('%'),
             "{row}"
@@ -569,9 +701,10 @@ fn the_saturation_scores_read_from_0_to_1_without_a_percent_sign_in_both_themes(
     }
 }
 
-/// H2-18, failure isolation: a service without a timeline gives a notice, not an error, and the charts stay.
+/// H2-18, failure isolation: on "What limited my machine?", a service without a timeline gives a notice in the
+/// lanes item's place, not an error, and the charts stay (item 299: before, in the line of limiter shares).
 #[test]
-fn the_limiter_shares_say_when_they_are_not_available() {
+fn the_first_view_says_when_the_lanes_are_not_available() {
     for look in [DARK, LIGHT] {
         let mut h = source_harness(TraceSource::new(trace_with_views()), look);
         open(&mut h, "Measurements");
@@ -579,13 +712,10 @@ fn the_limiter_shares_say_when_they_are_not_available() {
         pick(&mut h, "What limited my machine?");
         h.run();
         h.run();
-        assert!(
-            value_of(&h, SHARES).starts_with("Limited by, over the range shown: not available, "),
-            "{}",
-            value_of(&h, SHARES)
-        );
+        let state = value_of(&h, &lanes_node("state"));
+        assert!(state.starts_with("Not available: "), "{state}");
         assert!(!has_value(&h, "Measurements error"));
-        assert!(!chart_titles(&h).is_empty());
+        assert_eq!(chart_titles(&h), LOAD_CHARTS);
     }
 }
 

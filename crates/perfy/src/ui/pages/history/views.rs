@@ -10,6 +10,12 @@
 //!
 //! Item 298: the Overview starts with the Bottlenecks lanes item ([`LANES`], a chart definition without metrics,
 //! which stands for the item); a view may hold it too, so that views stay static (stored metrics or chart kinds).
+//!
+//! Item 299 (SD3 of DEC-214, which changes the view of DEC-134): "What limited my machine?" is the lanes item with the
+//! load charts of the CPU, the GPU, the memory and the disks, the series Now shows, one source per quantity. Before,
+//! it was one chart of the nine saturation scores, which are no loads and answered the question only to someone who
+//! knows the classifier; they stay in the series picker and on Bottlenecks' score lanes (item 283), and the limiter
+//! shares are the lanes' legend.
 
 use super::{Chart, ChartKind, HistoryState, defaults};
 use crate::ui::app::App;
@@ -40,20 +46,15 @@ pub type View = (&'static str, &'static [ChartDef]);
 pub const VIEWS: [View; 6] = [
     (
         "What limited my machine?",
-        &[(
-            "Saturation scores",
-            &[
-                "label.score.cpu_all",
-                "label.score.cpu_1t",
-                "label.score.mem",
-                "label.score.commit",
-                "label.score.mem_bw",
-                "label.score.gpu",
-                "label.score.vram",
-                "label.score.disk",
-                "label.score.net",
-            ],
-        )],
+        // Item 299: the lanes, then the load of each resource the Limited by lane names, as Now shows it: the CPU chart
+        // of the Overview (UIR-13), the GPU's load, the memory in use and committed, the drives' active time.
+        &[
+            LANES,
+            ("CPU load", &["cpu.busy", "cpu.thread.max_busy"]),
+            ("GPU load", &["gpu.util"]),
+            ("Memory", &["mem.used", "mem.commit"]),
+            ("Disk active time", &["disk.busy"]),
+        ],
     ),
     (
         "Is it running hot?",
@@ -273,11 +274,17 @@ mod tests {
     use super::*;
 
     /// Every metric of every view is a catalogued metric, and a chart has at most two units (ui.md section 3.2:
-    /// a third unit is refused).
+    /// a third unit is refused); a view holds at most four charts and the lanes item (item 299), which is the one
+    /// definition without metrics.
     #[test]
     fn the_views_use_catalogue_metrics_and_at_most_two_units_per_chart() {
         for (question, charts) in VIEWS {
-            assert!(!charts.is_empty() && charts.len() <= 3, "{question}");
+            let lanes = charts.iter().filter(|(_, m)| m.is_empty()).count();
+            assert!(lanes <= 1, "{question}");
+            assert!(
+                charts.len() > lanes && charts.len() - lanes <= 4,
+                "{question}"
+            );
             for (title, metrics) in charts {
                 let mut units = Vec::new();
                 for metric in *metrics {
@@ -295,6 +302,97 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A model of `series`: (metric, entity, source) each.
+    fn model_of(series: &[(&str, perfy_model::identity::EntityKey, &str)]) -> Model {
+        use crate::ui::model::{Domain, SeriesInfo};
+        let mut model = Model::default();
+        for (i, (metric, entity, source)) in series.iter().enumerate() {
+            let id = SeriesId(u32::try_from(i + 1).expect("few"));
+            let desc = perfy_model::metrics::desc(metric, entity.clone(), source)
+                .unwrap_or_else(|e| panic!("{metric} {source}: {e:?}"));
+            model.series.insert(
+                id,
+                SeriesInfo {
+                    id,
+                    desc,
+                    domain: Domain::Other,
+                    metric_label: (*metric).to_owned(),
+                    entity_label: entity.as_str().to_owned(),
+                },
+            );
+        }
+        model
+    }
+
+    /// Item 299 (SD3 of DEC-214): "What limited my machine?" is the lanes item, then the load charts of the CPU, the
+    /// GPU, the memory and the disks, one source per quantity as on Now: of a GPU's load from ADLX and from PDH, the
+    /// one Now prefers. A chart without series is left out, the lanes item never; no saturation score is charted.
+    #[test]
+    fn the_first_view_is_the_lanes_and_the_load_charts() {
+        use perfy_model::identity::EntityKey;
+        let gpu = EntityKey::gpu("PCI\\VEN_1002&DEV_7550&SUBSYS_00000000&REV_00\\0&0&0&00000002")
+            .expect("a GPU");
+        let disk = EntityKey::disk("WDC WD80EAZZ", "SERIAL-1").expect("a disk");
+        let source = |metric: &str| {
+            perfy_model::metrics::rows(metric)
+                .next()
+                .expect("catalogued")
+                .source
+        };
+        let model = model_of(&[
+            ("cpu.busy", EntityKey::cpu_package(0), source("cpu.busy")),
+            ("gpu.util", gpu.clone(), "adlx"),
+            ("gpu.util", gpu, "pdh"),
+            ("mem.used", EntityKey::memory(), source("mem.used")),
+            ("mem.commit", EntityKey::memory(), source("mem.commit")),
+            ("disk.busy", disk, source("disk.busy")),
+            (
+                "label.score.cpu_all",
+                EntityKey::cpu_package(0),
+                source("label.score.cpu_all"),
+            ),
+        ]);
+        let charts = charts(&model, 1);
+        let shown: Vec<(ChartKind, Vec<&str>)> = charts
+            .iter()
+            .map(|c| {
+                let metrics = c
+                    .series
+                    .iter()
+                    .filter_map(|id| model.series.get(id))
+                    .map(|s| s.metric())
+                    .collect();
+                (c.kind, metrics)
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (ChartKind::Lanes, vec![]),
+                (ChartKind::Series, vec!["cpu.busy"]),
+                (ChartKind::Series, vec!["gpu.util"]),
+                (ChartKind::Series, vec!["mem.used", "mem.commit"]),
+                (ChartKind::Series, vec!["disk.busy"]),
+            ]
+        );
+        let gpu_source = charts
+            .get(2)
+            .and_then(|c| c.series.first())
+            .and_then(|id| model.series.get(id))
+            .map(|s| s.desc.key.source.as_str().to_owned());
+        assert_eq!(gpu_source.as_deref(), Some("adlx"));
+        // A machine without a GPU or a drive: the lanes and the charts it has.
+        let small = model_of(&[("cpu.busy", EntityKey::cpu_package(0), source("cpu.busy"))]);
+        let kinds: Vec<ChartKind> = charts_kinds(&small, 1);
+        assert_eq!(kinds, [ChartKind::Lanes, ChartKind::Series]);
+        assert_eq!(charts_kinds(&Model::default(), 1), [ChartKind::Lanes]);
+    }
+
+    /// The kinds of the charts of option `index` for `model`.
+    fn charts_kinds(model: &Model, index: usize) -> Vec<ChartKind> {
+        charts(model, index).iter().map(|c| c.kind).collect()
     }
 
     #[test]

@@ -45,7 +45,6 @@ pub use defaults::DEFAULT_CHARTS;
 pub use legend::{
     LegendAction, LegendRow, RowValues, at_cursor, gap_label, in_sentence, row_values, summary,
 };
-pub use limiters::HEAD_LAST as SHARES_HEAD_LAST;
 pub use navigator::{
     HEIGHT as OVERVIEW_HEIGHT, INSET as OVERVIEW_INSET, NAME as OVERVIEW_NAME, NAV_PX,
 };
@@ -161,7 +160,7 @@ pub struct HistoryState {
     view_snapshot: views::Layout,
     /// The list of charts last examined for a view, so that a custom layout is examined once.
     view_checked: Option<views::Layout>,
-    /// The limiter shares in words of the first view, from the Timeline (`limiters`, H2-18).
+    /// The Timeline runs of the page range, which the lanes item reads (`limiters`, H2-18, item 298).
     limiters: limiters::Limiters,
     /// The estimated wall power chart's query, answer and plot data (DEC-144, DEC-214).
     pub(crate) power: power::PowerView,
@@ -447,7 +446,6 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 .collect();
             crate::ui::off::history_lines(ui, &app.model, &charted);
             limiters::request(app);
-            limiters::show(ui, app, (from, to));
             ui.add_space(4.0);
             // Item 293: one time column for every chart, from the value marks of all of them, in view or not; the charts'
             // CPU charts are built once for the column and the charts.
