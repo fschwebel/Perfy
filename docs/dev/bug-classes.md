@@ -14263,3 +14263,52 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     transfer), the SMN and MSR registers (one 32- or 64-bit read each), the Kraken report (one HID report), the EMI
     measurement (one IOCTL per channel set), the config words of the Super I/O detection (`ioctl_superio_inw`, one
     module call; the base address is read twice and must agree).
+
+### BC-3061 A value cached from a periodic read sent after that read failed
+
+- **Class**: a reader that reads a setting less often than it sends it keeps the last decoded value between reads and
+  assigns a new one only when a read succeeds; when the read starts failing (or is held back after failures) the old
+  value goes on being sent as a reading, for as long as the reads fail.
+- **Seen in**: item 309, ING-09 (audit of 2026-11-18): the IntelMSR lane assigned `cpu.target`, `cpu.unit` and
+  `cpu.limit` only when 0x1A2, 0x606 and 0x610 read, so a failed or held-back read (a hold-back lasts up to an hour,
+  N3F-F02) left the earlier TjMax and limits sent every second as `cpu.temp.limit`, `cpu.pl1.limit`,
+  `cpu.pl2.limit`, `cpu.pl1.time`, and `cpu.temp.package` computed from the cached TjMax. Not active: the module has
+  no pin.
+- **Search**: fields assigned under `if let Some(v) = read(...)` or `if ok { self.x = ... }` and sent on every cycle:
+  `rg -n "if let Some\(v\) = read|last_good|cached" crates/perfy-broker/src/broker crates/perfy-agent/src
+  crates/perfy-collect/src/providers`; for each, what is sent when the read fails?
+- **Prevention**: a value is the result of its last read attempt: assign the read's `Option` (a failure, a hold-back
+  and a value that does not decode all give none), or keep the read's time and send the value only within a stated
+  age.
+- **Regression test**: `perfy-broker`
+  `intel_msr::tests::a_slow_msr_whose_read_fails_or_is_held_back_sends_no_earlier_value` (0x610 failing after a good
+  read, 0x606 failing, 0x1A2 held back; fails on the earlier assignment, which kept the values).
+- **Instances**:
+  - 2026-11-18 (item 309, ING-09): the IntelMSR lane's slow MSRs (fixed). Checked: the PawnIO buses send each cycle's
+    reads only; the Ryzen Master helper sends each record's values; the collector's held samples are the first half
+    of item 309 (DEC-223).
+
+### BC-3062 A shared plausible range wider than any configuration a part can have
+
+- **Class**: a metric's plausible range (DEC-125), the one judge every source of the metric shares, is set for
+  "anything that is not negative" because the value is a setting; a source without a judge of its own then stores a
+  zero-filled or garbage record's values (a limit of 0 or 9.8e8 A) as readings.
+- **Seen in**: item 309, ING-08 (audit of 2026-11-18): `P_LIMIT` (0 to 1e9) on the PPT, TDC, EDC, PL1 and PL2 limits,
+  and `cpu.power.noncore` from -100 W. The development PC's exports of 2026-10-19 to 2026-11-17 hold values outside
+  the new bounds only on the days of the Ryzen Master SDK failures (2026-11-06: 28 146 PPT limits below 1 W, 48 EDC
+  and 3 TDC limits above 10 000 A; 2026-11-08: 45 EDC limits of 9.8e8 A; 2026-11-10: a PPT limit of 7.8e8 W), all of
+  them records DEC-217 and DEC-220 refuse; the non-core power never went below 17.1 W.
+- **Search**: the rows of `perfy_model::metrics::PLAUSIBLE` whose bound is a placeholder (`1e9`, `-100`, "only a
+  negative one is impossible"): for each, is there a value no configuration of any part reaches (a floor, a
+  ceiling ten times the highest setting found)?
+- **Prevention**: per-metric bounds for configurations no part has: `cpu.ppt.limit` from 1 W
+  (`rmsdk::MIN_LIMIT`), power and current limits to DEC-217's 10 000 W and 10 000 A (`rmsdk::MAX_LIMIT_W`,
+  `MAX_LIMIT_A`, so the store and the Ryzen Master judge share them), `cpu.power.noncore` from -5 W. The writer
+  flags a value outside them at write time; stored samples keep their flags (the store does not re-apply ranges).
+  Per-source judges stay for exact zeros, which a shared range cannot refuse.
+- **Regression test**: `perfy-model`
+  `metrics::tests::limits_and_the_non_core_power_have_the_bounds_of_a_running_cpu` (fails on the former ranges).
+- **Instances**:
+  - 2026-11-18 (item 309, ING-08): the CPU limit and non-core power ranges (fixed). Checked: `cpu.htc.limit` and
+    `cpu.temp.limit` (P_TEMP, -40 to 200 °C), `gpu.power.limit` (P_POWER, to 3 000 W), `mem.commit.limit` (bytes);
+    `cpu.pl1.time` keeps 0 to 1e9 s (a time window, not a power).

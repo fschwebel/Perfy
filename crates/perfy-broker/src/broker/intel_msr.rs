@@ -33,7 +33,10 @@
 //!   supervisor's burst (N3F-F01). Only a fatal error (a call the helper may not make, the call budget) ends the
 //!   cycle.
 //! - Cadence: the package and per-core status every [`MSR_PERIOD`]; 0x1A2, 0x606 and 0x610 every [`SLOW_PERIOD`]
-//!   (they change only through firmware or tuning tools), their last values sent every second.
+//!   (they change only through firmware or tuning tools), the values of their last slow cycle sent every second.
+//!   A slow read that fails or is held back clears its value until a read succeeds (item 309, ING-09): the target
+//!   (and with it `cpu.temp.limit` and `cpu.temp.package`), the unit (and with it the limits) or the limits are then
+//!   not sent, never the value of an earlier read.
 
 use super::pawnio_calls::{Call, IntelMsr};
 use super::pawnio_helper::{CallError, Device, Exec, Session};
@@ -280,6 +283,8 @@ pub struct IntelCpu {
     pub restore_failures: u64,
     slow: Vec<Slow>,
     last_slow: Option<Instant>,
+    /// The values of the last slow cycle: `None` when that cycle's read failed, was held back or did not decode
+    /// (item 309, ING-09).
     target: Option<msr::TemperatureTarget>,
     unit: Option<msr::PowerUnit>,
     limit: Option<msr::PowerLimit>,
@@ -568,15 +573,14 @@ pub fn read_cycle<E: Exec>(
             .is_none_or(|t| start.saturating_duration_since(t) >= SLOW_PERIOD)
         {
             cpu.last_slow = Some(start);
-            if let Some(v) = read(s, cpu, IntelMsr::TemperatureTarget, 0, start)? {
-                cpu.target = msr::temperature_target(v);
-            }
-            if let Some(v) = read(s, cpu, IntelMsr::RaplPowerUnit, 0, start)? {
-                cpu.unit = msr::power_unit(v);
-            }
-            if let Some(v) = read(s, cpu, IntelMsr::PkgPowerLimit, 0, start)? {
-                cpu.limit = cpu.unit.and_then(|u| msr::pkg_power_limit(v, u));
-            }
+            // ING-09: each value is this cycle's read or nothing, never an earlier read kept after a failure.
+            cpu.target = read(s, cpu, IntelMsr::TemperatureTarget, 0, start)?
+                .and_then(msr::temperature_target);
+            cpu.unit = read(s, cpu, IntelMsr::RaplPowerUnit, 0, start)?.and_then(msr::power_unit);
+            let limit = read(s, cpu, IntelMsr::PkgPowerLimit, 0, start)?;
+            cpu.limit = limit
+                .zip(cpu.unit)
+                .and_then(|(v, u)| msr::pkg_power_limit(v, u));
         }
         let pln = cpu.pln;
         let package = read(s, cpu, IntelMsr::PackageThermStatus, 0, start)?

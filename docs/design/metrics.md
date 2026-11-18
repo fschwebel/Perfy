@@ -81,16 +81,16 @@ broker (`perfy-collector/src/broker_client.rs`), or the planned component.
 | `cpu.power.package` | pkg | W | 0.1 W | 0 W to 3000 W | gauge | `emi` | power | M2a | RAPL package power (not PPT) |
 | `cpu.power.core` | core | W | 0.1 W | 0 W to 3000 W | gauge | `emi` | power | M2a | RAPL core power |
 | `cpu.power.cores` | ccd, pkg | W | 0.1 W | 0 W to 3000 W | gauge | `emi` | power | M2a | sum of the RAPL core channels; without core channels (Intel) the package's PP0 channel |
-| `cpu.power.noncore` | pkg | W | 0.1 W | -100 W to 3000 W | gauge | `emi` | power | M2a | package minus the sum of the cores (or PP0) |
+| `cpu.power.noncore` | pkg | W | 0.1 W | -5 W to 3000 W | gauge | `emi` | power | M2a | package minus the sum of the cores (or PP0) |
 | `cpu.energy.package` | pkg | J | 1 mJ | 0 J to 30000 J | delta | `emi` | power | M2a | RAPL package energy per tick (64-bit counter) |
 | `cpu.energy.core` | core | J | 1 mJ | 0 J to 30000 J | delta | `emi` | power | M2a | RAPL core energy per tick (64-bit counter) |
 | `cpu.tctl` | pkg | °C | 0.125 °C | -40 °C to 200 °C | gauge | `rmsdk` | broker client | M4b | Tctl (`dTemperature`; native LSB 0.125 °C) |
 | `cpu.ppt` | pkg | W | 0.1 W | 0 W to 3000 W | gauge | `rmsdk` | broker client | M4b | package power tracking (PPT) value |
-| `cpu.ppt.limit` | pkg | W | 0.1 W | 0 W to 1e9 W | gauge | `rmsdk` | broker client | M4b | PPT limit |
+| `cpu.ppt.limit` | pkg | W | 0.1 W | 1 W to 10000 W | gauge | `rmsdk` | broker client | M4b | PPT limit |
 | `cpu.tdc` | pkg | A | 0.1 A | 0 A to 3000 A | gauge | `rmsdk` | broker client | M4b | VDD thermal design current (TDC) value |
-| `cpu.tdc.limit` | pkg | A | 0.1 A | 0 A to 1e9 A | gauge | `rmsdk` | broker client | M4b | VDD TDC limit |
+| `cpu.tdc.limit` | pkg | A | 0.1 A | 0 A to 10000 A | gauge | `rmsdk` | broker client | M4b | VDD TDC limit |
 | `cpu.edc` | pkg | A | 0.1 A | 0 A to 3000 A | gauge | `rmsdk` | broker client | M4b | VDD electrical design current (EDC) value |
-| `cpu.edc.limit` | pkg | A | 0.1 A | 0 A to 1e9 A | gauge | `rmsdk` | broker client | M4b | VDD EDC limit |
+| `cpu.edc.limit` | pkg | A | 0.1 A | 0 A to 10000 A | gauge | `rmsdk` | broker client | M4b | VDD EDC limit |
 | `cpu.htc.limit` | pkg | °C | 0.1 °C | -40 °C to 200 °C | gauge | `rmsdk` | broker client | M4b | hardware thermal control (cHTC) limit |
 | `cpu.voltage.core` | pkg | V | 0.001 V | 0 V to 3 V | gauge | `rmsdk` | broker client | M4b | peak core voltage (`dPeakCoreVoltage`) |
 | `cpu.voltage.soc` | pkg | V | 0.001 V | 0.5 V to 2 V | gauge | `rmsdk` | broker client | M4b | SoC voltage (`dSocVoltage`) |
@@ -106,8 +106,8 @@ broker (`perfy-collector/src/broker_client.rs`), or the planned component.
 | `cpu.temp.core` | core | °C | 1 °C | -40 °C to 200 °C | gauge | `pawnio` | broker client | planned CS | Intel core temperature: TjMax minus the `IA32_THERM_STATUS` readout, when valid (native LSB 1 °C) |
 | `cpu.temp.limit` | pkg | °C | 1 °C | -40 °C to 200 °C | gauge | `pawnio` | broker client | planned CS | Intel temperature limit: TjMax minus the TCC offset (`MSR_TEMPERATURE_TARGET`) |
 | `cpu.throttle` | pkg | count | 1 | any finite | state | `pawnio` | broker client | planned CS | Intel throttle reasons as a Perfy bitmask (cpu-support.md §4.3), OR of the package and every core in the tick |
-| `cpu.pl1.limit` | pkg | W | 0.125 W | 0 W to 1e9 W | gauge | `pawnio` | broker client | planned CS | Intel PL1 from `MSR_PKG_POWER_LIMIT`, when enabled |
-| `cpu.pl2.limit` | pkg | W | 0.125 W | 0 W to 1e9 W | gauge | `pawnio` | broker client | planned CS | Intel PL2 from `MSR_PKG_POWER_LIMIT`, when enabled |
+| `cpu.pl1.limit` | pkg | W | 0.125 W | 0 W to 10000 W | gauge | `pawnio` | broker client | planned CS | Intel PL1 from `MSR_PKG_POWER_LIMIT`, when enabled |
+| `cpu.pl2.limit` | pkg | W | 0.125 W | 0 W to 10000 W | gauge | `pawnio` | broker client | planned CS | Intel PL2 from `MSR_PKG_POWER_LIMIT`, when enabled |
 | `cpu.pl1.time` | pkg | s | 0.001 s | 0 s to 1e9 s | gauge | `pawnio` | broker client | planned CS | Intel PL1 time window (Tau) from `MSR_PKG_POWER_LIMIT` |
 | `cpu.voltage.core` | core | V | 0.001 V | 0 V to 3 V | gauge | `pawnio` | broker client | planned CS | Intel core VID from `IA32_PERF_STATUS` (decoding unverified) |
 | `cpu.power.graphics` | pkg | W | 0.1 W | 0 W to 3000 W | gauge | `emi` | power | CS | Intel RAPL PP1 (integrated graphics) power (channel seen on a Core i5-8250U, check T1) |

@@ -149,7 +149,8 @@ pub const MIN_LIMIT: f64 = 1.0;
 
 /// The highest PPT limit a record holds, W: ten times the highest setting found, the PPT limit of 1 000 W that boards
 /// set for PBO limits "Motherboard" *(forum reports)*. A limit is a configuration value, and "unlimited" settings
-/// read high (the store's limit range goes to 1e9, DEC-125), so the ceiling sits far above every setting found and
+/// read high (the store's ranges of a power or current limit end at the same ceilings since item 309, ING-08), so the
+/// ceiling sits far above every setting found and
 /// refuses only values no setting reaches: the limits stored beside other values on 2026-11-06 and 2026-11-10
 /// (5.0e4 A, 1.8e6 A, 7.8e8 W) lie above it. A false refusal would be systematic, since limits rarely change.
 pub const MAX_LIMIT_W: f64 = 10_000.0;

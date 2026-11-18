@@ -783,8 +783,16 @@ const P_POWER: Option<Plausible> = Plausible::new(0.0, 3_000.0);
 const P_ENERGY: Option<Plausible> = Plausible::new(0.0, 30_000.0);
 /// Currents: 3 000 A (3 000 W at 1 V).
 const P_CURRENT: Option<Plausible> = Plausible::new(0.0, 3_000.0);
-/// Limits are configuration values ("unlimited" can read very high): only a negative one is impossible.
-const P_LIMIT: Option<Plausible> = Plausible::new(0.0, 1e9);
+/// Power limits, W (item 309, ING-08): configuration values, below a ceiling no firmware sets, DEC-217's 10 000 W
+/// (ten times the highest setting found); Intel's 15-bit "no limit" at 1/8 W, 4 095.875 W, stays inside. The SDK
+/// failures of 2026-11-06 to 2026-11-10 stored limits of 1.6e7 W and 7.8e8 W under the former bound of 1e9.
+const P_POWER_LIMIT: Option<Plausible> = Plausible::new(0.0, crate::rmsdk::MAX_LIMIT_W);
+/// Current limits, A (item 309, ING-08): below DEC-217's 10 000 A (the power ceiling at 1 V); the same failures
+/// stored EDC limits of 1.3e7 A and 9.8e8 A and a TDC limit of 1.8e8 A.
+const P_CURRENT_LIMIT: Option<Plausible> = Plausible::new(0.0, crate::rmsdk::MAX_LIMIT_A);
+/// Time windows of power limits, s: configuration values ("unlimited" can read very high); only a negative one is
+/// impossible.
+const P_TIME_LIMIT: Option<Plausible> = Plausible::new(0.0, 1e9);
 /// CPU and GPU supply voltages: silicon is destroyed long before 3 V.
 const P_CORE_VOLT: Option<Plausible> = Plausible::new(0.0, 3.0);
 /// SoC voltage of a running CPU (SOC-SANE, DEC-181): AMD's limits are near 1.3 V and a running SoC never reads below
@@ -830,17 +838,22 @@ pub const PLAUSIBLE: &[(&str, Option<Plausible>)] = &[
     ("cpu.power.package", P_POWER),
     ("cpu.power.core", P_POWER),
     ("cpu.power.cores", P_POWER),
-    // Package minus the sum of the cores: two RAPL channels read together, so only a small negative is jitter.
-    ("cpu.power.noncore", Plausible::new(-100.0, 3_000.0)),
+    // Package minus the sum of the cores (item 309, ING-08): the two come from one EMI measurement (one time base),
+    // so their difference over a tick departs from the non-core power only by the counters' update step (about
+    // 1 ms in a 1 s tick, 0.1 % of each channel: under 1 W at a 400 W package). -5 W keeps five times that; below
+    // it the cores would draw more than their package, a total below its parts (the former bound let -100 W
+    // through). The development PC's stored values of 2026-10-19 to 2026-11-17 never went below 17.1 W.
+    ("cpu.power.noncore", Plausible::new(-5.0, 3_000.0)),
     ("cpu.energy.package", P_ENERGY),
     ("cpu.energy.core", P_ENERGY),
     ("cpu.tctl", P_TEMP),
     ("cpu.ppt", P_POWER),
-    ("cpu.ppt.limit", P_LIMIT),
+    // No CPU has a PPT limit below 1 W (a handheld's is several watts; DEC-217's floor, `rmsdk::MIN_LIMIT`).
+    ("cpu.ppt.limit", Plausible::new(crate::rmsdk::MIN_LIMIT, crate::rmsdk::MAX_LIMIT_W)),
     ("cpu.tdc", P_CURRENT),
-    ("cpu.tdc.limit", P_LIMIT),
+    ("cpu.tdc.limit", P_CURRENT_LIMIT),
     ("cpu.edc", P_CURRENT),
-    ("cpu.edc.limit", P_LIMIT),
+    ("cpu.edc.limit", P_CURRENT_LIMIT),
     ("cpu.htc.limit", P_TEMP),
     ("cpu.voltage.core", P_CORE_VOLT),
     ("cpu.voltage.soc", P_SOC_VOLT),
@@ -849,9 +862,9 @@ pub const PLAUSIBLE: &[(&str, Option<Plausible>)] = &[
     ("cpu.temp.core", P_TEMP),
     ("cpu.temp.limit", P_TEMP),
     ("cpu.throttle", P_NONE),
-    ("cpu.pl1.limit", P_LIMIT),
-    ("cpu.pl2.limit", P_LIMIT),
-    ("cpu.pl1.time", P_LIMIT),
+    ("cpu.pl1.limit", P_POWER_LIMIT),
+    ("cpu.pl2.limit", P_POWER_LIMIT),
+    ("cpu.pl1.time", P_TIME_LIMIT),
     ("cpu.power.graphics", P_POWER),
     ("cpu.energy.graphics", P_ENERGY),
     ("cpu.power.dram", P_POWER),
@@ -1580,6 +1593,40 @@ mod tests {
                 Err(format!("{metric}: {v:e} gave {value:?} {flags:?}"))
             }
         });
+    }
+
+    /// Item 309, ING-08: the limits and the non-core power have the bounds of configurations a CPU can have: a
+    /// PPT limit from 1 W, power and current limits up to 10 000 W and 10 000 A (Intel's 4 095.875 W "no limit"
+    /// inside), a non-core power from -5 W. Failed before: a PPT limit of 0, the EDC limit of 9.8e8 A and a
+    /// non-core power of -100 W were not flagged.
+    #[test]
+    fn limits_and_the_non_core_power_have_the_bounds_of_a_running_cpu() {
+        let flagged = |metric: &str, v: f64| {
+            plausibility(plausible_range(metric), v).1 == SampleFlags::IMPLAUSIBLE
+        };
+        for (metric, v, want) in [
+            ("cpu.ppt.limit", 0.0, true),
+            ("cpu.ppt.limit", 0.2, true),
+            ("cpu.ppt.limit", 1.0, false),
+            ("cpu.ppt.limit", 200.0, false),
+            ("cpu.ppt.limit", 10_000.0, false),
+            ("cpu.ppt.limit", 7.81e8, true),
+            ("cpu.tdc.limit", 0.0, false),
+            ("cpu.tdc.limit", 3_910.9, false),
+            ("cpu.tdc.limit", 1.85e8, true),
+            ("cpu.edc.limit", 225.0, false),
+            ("cpu.edc.limit", 9.83e8, true),
+            ("cpu.pl1.limit", 4_095.875, false),
+            ("cpu.pl2.limit", 4_095.875, false),
+            ("cpu.pl1.limit", 10_000.5, true),
+            ("cpu.pl1.time", 28.0, false),
+            ("cpu.power.noncore", 17.1, false),
+            ("cpu.power.noncore", -5.0, false),
+            ("cpu.power.noncore", -5.1, true),
+            ("cpu.power.noncore", -100.0, true),
+        ] {
+            assert_eq!(flagged(metric, v), want, "{metric} {v}");
+        }
     }
 
     #[test]

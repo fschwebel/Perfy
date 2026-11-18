@@ -1353,7 +1353,10 @@ Rules:
     `perfy_model::board::intel_msr::ADDRESSES`: 0x198, 0x19C, 0x1A2, 0x1B1, 0x606, 0x610, 0x64F; bit 7 is a restore
     of the thread's affinity that failed (the cycle's samples are kept and the next cycle restores again, N3B-F02);
     no mask means no problem. The collector writes `cpu.throttle` only as an exact integer below 2^24
-    (N3B-F09). Package and cores every second, 0x1A2, 0x606 and 0x610 every 10 s. Series (source `pawnio`):
+    (N3B-F09). Package and cores every second, 0x1A2, 0x606 and 0x610 every 10 s; the values of the last slow
+    cycle are sent every second, and a slow read that fails or is held back clears its value until a read succeeds
+    (item 309, ING-09: no `cpu.temp.limit` or `cpu.temp.package` without a TjMax of the last slow cycle, no
+    `cpu.pl1.limit`, `cpu.pl2.limit` or `cpu.pl1.time` without that cycle's 0x606 and 0x610). Series (source `pawnio`):
     `cpu.temp.package`, `cpu.temp.limit`, `cpu.throttle`,
     `cpu.pl1.limit`, `cpu.pl2.limit`, `cpu.pl1.time` on `cpu/pkg0`, `cpu.temp.core` and `cpu.voltage.core` on the core
     entity of each core rank (cpu-support.md §4.3).

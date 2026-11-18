@@ -351,10 +351,12 @@ fn the_dry_run_counts_what_the_repair_changes_and_writes_nothing() {
     assert_eq!(plan.reported, fixture_reported());
     assert_eq!((plan.dropped, plan.samples), (dropped, samples));
     assert_eq!(plan.days, 2);
-    // Nine series hold a sample to flag in the 12:00 and 20:00 blocks of day 1: the SoC voltages of those records are
-    // flagged already (0 V lies outside its range). In the 00:00 block of day 0 the SoC voltage holds one too (item
-    // 304): that of the record with a Tctl of 0, 1.025 V, refused with its record.
-    assert_eq!(plan.chunks, 10 + 9 + 9);
+    // Eight series hold a sample to flag in the 12:00 and 20:00 blocks of day 1: the SoC voltages of those records are
+    // flagged already (0 V lies outside its range), and so are, since item 309 (ING-08), the PPT limit of 0.2 W at
+    // 12:00 (below 1 W) and the EDC limit of 9.8e8 A at 20:30 (above 10 000 A). In the 00:00 block of day 0 the SoC
+    // voltage holds one too (item 304): that of the record with a Tctl of 0, 1.025 V, refused with its record; the
+    // limit series hold the samples of the records refused there whose limits lie in their ranges.
+    assert_eq!(plan.chunks, 10 + 8 + 8);
     assert_eq!(plan.first, Some(ts(BASE + HOUR)));
     assert_eq!(
         plan.last,
@@ -733,11 +735,13 @@ fn the_repair_waits_while_commits_fail() {
     );
 }
 
-/// A record of readings with an EDC limit above its ceiling: the judgement refuses it. After the cover it stands for a
+/// A record of readings with a Tctl of 0, a field the fixture reports: the judgement refuses it, and every value lies
+/// inside its store range, so the writer flags none (an EDC limit above its ceiling, which this record held before
+/// item 309, is outside the store's range since ING-08 and flagged as written). After the cover it stands for a
 /// record the repair leaves to the broker (the broker of this build refuses it as it reads it; one of a later
 /// judgement may store what this one refuses), so the repair must leave it as it is.
-fn high_limit(t: i64) -> Rec {
-    with(good(t), &[(6, Some(1.8e6))])
+fn refused_in_range(t: i64) -> Rec {
+    with(good(t), &[(0, Some(0.0))])
 }
 
 /// Every `rmsdk` series holds samples in `[from, to)`, none of them flagged.
@@ -766,7 +770,7 @@ fn the_records_after_the_cover_in_its_block_are_not_judged() {
         &mut store,
         BASE + DAY + 21 * HOUR,
         BASE + DAY + 22 * HOUR,
-        high_limit,
+        refused_in_range,
     );
     seal_day_1(&mut store);
     let seen = passes(&mut store.w, 8);
@@ -784,7 +788,7 @@ fn the_records_after_the_cover_in_its_block_are_not_judged() {
 /// of both sides of the cover; only those before it are judged, and the day's rollups are written again. The block
 /// is built as the compaction leaves it (one day block of the group; this fixture's 4 h blocks are kept by the
 /// daily job, a day block of their data not being smaller): the records of the build before to 10:00, with the
-/// cover its successor set there, then the new build's, ten minutes of them with an EDC limit the judgement
+/// cover its successor set there, then the new build's, ten minutes of them with a Tctl of 0 the judgement
 /// refuses.
 #[test]
 fn a_day_compacted_before_the_repair_is_judged_up_to_the_cover() {
@@ -796,7 +800,7 @@ fn a_day_compacted_before_the_repair_is_judged_up_to_the_cover() {
         if t < cover {
             record(t)
         } else if (BASE + 12 * HOUR..BASE + 12 * HOUR + 10 * 60 * SECOND).contains(&t) {
-            high_limit(t)
+            refused_in_range(t)
         } else {
             good(t)
         }

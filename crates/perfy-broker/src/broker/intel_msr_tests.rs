@@ -368,6 +368,73 @@ fn an_unlimited_board_reports_the_fifteen_bit_maximum() {
     assert_eq!((p[3], p[4]), (Some(4095.875), Some(4095.875)));
 }
 
+/// Item 309, ING-09: the slow MSRs' values are those of their last slow cycle. 0x610 failing after a good read
+/// sends no PL1, PL2 or Tau until it reads again; 0x606 failing clears the limits too (they need its units); 0x1A2
+/// held back after three failures sends no temperature limit and no package temperature while it is held back.
+/// The package status, the mask and the cores keep sampling. Failed before: the earlier values were sent every
+/// second (up to an hour while held back).
+#[test]
+fn a_slow_msr_whose_read_fails_or_is_held_back_sends_no_earlier_value() {
+    let mut r = rig(scenario("idle"));
+    let limits = |s: &[BoardSample]| {
+        let p = package(s);
+        (p[3], p[4], p[5])
+    };
+    assert_eq!(
+        limits(&r.cycle(0.0).unwrap()),
+        (Some(125.0), Some(253.0), Some(28.0))
+    );
+    r.exec.flaky.push((None, IntelMsr::PkgPowerLimit, 1));
+    for at in 10..20 {
+        let s = r.cycle(f64::from(at)).unwrap();
+        assert_eq!(
+            limits(&s),
+            (None, None, None),
+            "0x610 failed at 10 s; at {at} s"
+        );
+        assert_eq!(
+            (package(&s)[0], package(&s)[1]),
+            (Some(40.0), Some(100.0)),
+            "at {at} s"
+        );
+        assert!(
+            group(&s, BoardGroup::IntelCoreTemperature)
+                .unwrap()
+                .get(0)
+                .is_some()
+        );
+    }
+    assert_eq!(
+        limits(&r.cycle(20.0).unwrap()),
+        (Some(125.0), Some(253.0), Some(28.0)),
+        "read again"
+    );
+    r.exec.flaky.push((None, IntelMsr::RaplPowerUnit, 1));
+    assert_eq!(
+        limits(&r.cycle(30.0).unwrap()),
+        (None, None, None),
+        "0x606 failed"
+    );
+    assert_eq!(
+        limits(&r.cycle(40.0).unwrap()),
+        (Some(125.0), Some(253.0), Some(28.0))
+    );
+    // 0x1A2 fails at 50, 60 and 70 s, the third failure holds it back for 60 s (until 130 s).
+    r.exec.flaky.push((None, IntelMsr::TemperatureTarget, 3));
+    for at in [50, 60, 70, 80, 90, 100, 110, 120, 125] {
+        let s = r.cycle(f64::from(at)).unwrap();
+        let p = package(&s);
+        assert_eq!((p[0], p[1]), (None, None), "no TjMax read at {at} s");
+        assert_eq!(p[2], mask(0), "the mask still samples at {at} s");
+    }
+    let p = package(&r.cycle(130.0).unwrap());
+    assert_eq!(
+        (p[0], p[1]),
+        (Some(40.0), Some(100.0)),
+        "read again after the hold-back"
+    );
+}
+
 /// `no-64f` (N3B-F06): the limit-reasons read fails; after three failed reads in a row the MSR is held back for
 /// 60 s, then read once again (and held back again when it still fails). The status bits still give the mask
 /// and nothing else is lost (failure per MSR, AGENTS.md §15); the devices line names the MSR.
