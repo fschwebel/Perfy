@@ -1342,7 +1342,13 @@ Rules:
   0x50-0x57 on SMBus port 0 whose device type reads 0x51 0x18 and whose sensor is enabled, MR49-MR50 every 5 s.
   Series (source `pawnio`): `cpu.tctl` on `cpu/pkg0`, `cpu.temp.ccd` on `cpu/pkg0/ccdN`, `board.temp`,
   `board.voltage`, `board.fan.speed`, `board.fan.duty` on `chip/nct6687d-r.<input>` (`temp<i>`, `vin<i>`, `fan<i>`),
-  `mem.dimm.temp` on `chip/spd5118-5X`; a series exists only once its input reported a value. A group's latest
+  `mem.dimm.temp` on `chip/spd5118-5X`; a series exists only once its input reported a value. A Super I/O
+  temperature or voltage input without a name in §10.1, and a fan header's speed, become a series only once they
+  read a value other than 0 (item 309, ING-01 and ING-03): the register pair of an unconnected input reads 0x00 0x00
+  (0 °C, 0 V) and an empty header 0 rpm, and on the development board temp4 to temp15, vin13 and the headers fan0,
+  fan2 and fan6 read 0 every second from 2026-11-08 to 2026-11-16 and were stored as readings. Once a series exists
+  its 0 is a reading (a fan that stops); a case fan in zero-rpm mode at start gets its series when it first spins;
+  the duties stay series (the controller's output, a reading also on an empty header). A group's latest
   sample older than 2.5 of its periods is STALE; a contended cycle (another holder kept the bus mutex for the whole
   100 ms wait) is SOURCE_ERROR, except the first one after a measurement, which carries that measurement flagged
   ESTIMATED while it is within the same age limit (LUI-04: on a development PC with other hardware monitors and
@@ -1422,6 +1428,8 @@ reported, "after" the same register image decoded by the corrected table (golden
   other headers on this chip (0x163 read 100 % with nothing at 0x146).
 - Registers 0x144-0x14E read 0 while HWiNFO showed four system fans turning, which matches the DR mapping.
 - An input keeps its number when the table is corrected; new inputs are appended (entity names, §15).
+- The inputs without a name that read 0 (temp4 to temp15 and vin13 on this board) and the headers without a fan
+  get no series (item 309, §10): `broker_client::described_after_nonzero`.
 - Generic NCT6687D (non-DR boards; Perfy has no board selection and uses the table above): LibreHardwareMonitor
   reads the same temperature and voltage registers with the factors x12, x5 and x2 (0x128, "DIMM") and names them
   +12V, +5V, Vcore, Voltage #1, DIMM, CPU I/O, CPU System Agent, Voltage #2, AVCC3, CPU Termination (0x13A), VRef

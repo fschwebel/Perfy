@@ -17,7 +17,8 @@
 //!
 //! A second provider, [`PawnioProvider`] (source `pawnio`, M9.7), reads the same connection's PawnIO statuses and
 //! board samples: it describes a series for each input the board has reported a value for (so absent fans and
-//! inputs never become series), writes the latest sample of each group, STALE when it is older than its group's
+//! inputs never become series; an unnamed Super I/O input and a fan header only once they read a value other than
+//! 0, [`described_after_nonzero`]), writes the latest sample of each group, STALE when it is older than its group's
 //! limit ([`board_max_age`]) and SOURCE_ERROR for a contended cycle, except that the first contended cycle after
 //! a measurement carries it, flagged ESTIMATED (LUI-04). The Intel groups (cpu-support.md §4.3) map to the package
 //! series `cpu.temp.package`, `cpu.temp.limit`, `cpu.throttle`, `cpu.pl1.limit`, `cpu.pl2.limit` and
@@ -217,6 +218,29 @@ impl Shared {
         }
     }
 
+    /// Takes a board sample read at `qpc`: the latest sample of its group, and the latest measured one with the
+    /// contended cycles since (LUI-04).
+    fn board(&mut self, qpc: u64, board: BoardSample) {
+        if board.contended {
+            if let Some(m) = self
+                .measured
+                .iter_mut()
+                .find(|m| m.sample.group == board.group)
+            {
+                m.contended_after = m.contended_after.saturating_add(1);
+            }
+        } else {
+            self.measured.retain(|m| m.sample.group != board.group);
+            self.measured.push(Measured {
+                qpc,
+                sample: board.clone(),
+                contended_after: 0,
+            });
+        }
+        self.boards.retain(|(_, b)| b.group != board.group);
+        self.boards.push((qpc, board));
+    }
+
     /// Forgets what the connection carried (it ended).
     fn clear(&mut self, why: String) {
         self.link = Link::Down(why);
@@ -374,26 +398,7 @@ fn pump_stream(
                     }
                     s.pawnio_status = Some(st);
                 }
-                Ok(Event::Board(qpc, board)) => {
-                    if board.contended {
-                        if let Some(m) = s
-                            .measured
-                            .iter_mut()
-                            .find(|m| m.sample.group == board.group)
-                        {
-                            m.contended_after = m.contended_after.saturating_add(1);
-                        }
-                    } else {
-                        s.measured.retain(|m| m.sample.group != board.group);
-                        s.measured.push(Measured {
-                            qpc,
-                            sample: (*board).clone(),
-                            contended_after: 0,
-                        });
-                    }
-                    s.boards.retain(|(_, b)| b.group != board.group);
-                    s.boards.push((qpc, *board));
-                }
+                Ok(Event::Board(qpc, board)) => s.board(qpc, *board),
                 Err(why) => return why,
             }
         }
@@ -797,6 +802,32 @@ pub fn board_series(
     }
 }
 
+/// Whether input `input` of `group` becomes a series only once it reads a value other than 0 (item 309, ING-01 and
+/// ING-03, BC-08): a Super I/O temperature or voltage input without a name in the profile the helper reads
+/// (`perfy_model::board::nct6687::MSI`), whose register pair reads 0x00 0x00 (0 °C, 0 V) when nothing is
+/// connected to it, and every fan header's speed (an empty header reads 0 rpm). Measured on the development board
+/// from 2026-11-08 to 2026-11-16: the 13 unnamed inputs temp4 to temp15 and vin13 and the three empty headers read 0
+/// every second, and were stored as readings. Once described, the series keeps every value, 0 included (a fan that
+/// stops). A named input is connected by the board's design, so its first value describes it; a duty is the
+/// controller's output, a reading also on an empty header.
+fn described_after_nonzero(group: BoardGroup, input: usize) -> bool {
+    use perfy_model::board::nct6687::MSI;
+    match group {
+        BoardGroup::SuperIoTemperature => MSI
+            .temperatures
+            .get(input)
+            .is_none_or(|t| t.label.is_none()),
+        BoardGroup::SuperIoVoltage => MSI.voltages.get(input).is_none_or(|v| v.label.is_none()),
+        BoardGroup::SuperIoFanSpeed => true,
+        BoardGroup::SuperIoFanDuty
+        | BoardGroup::CpuTemperature
+        | BoardGroup::DimmTemperature
+        | BoardGroup::IntelPackage
+        | BoardGroup::IntelCoreTemperature
+        | BoardGroup::IntelCoreVoltage => false,
+    }
+}
+
 /// The `pawnio` provider: the PawnIO values of the broker connection held by a [`BrokerClient`].
 pub struct PawnioProvider {
     shared: Arc<Mutex<Shared>>,
@@ -817,21 +848,26 @@ impl BrokerClient {
 
     /// The `pawnio` provider with the given core entities by rank (cpu-support.md §4.3; tests pass a layout).
     pub fn pawnio_with_cores(&self, cores: CoreEntities) -> PawnioProvider {
+        PawnioProvider::new(Arc::clone(&self.shared), cores)
+    }
+}
+
+impl PawnioProvider {
+    fn new(shared: Arc<Mutex<Shared>>, cores: CoreEntities) -> PawnioProvider {
         PawnioProvider {
-            shared: Arc::clone(&self.shared),
+            shared,
             seen: Vec::new(),
             changed: false,
             cores,
         }
     }
-}
 
-impl PawnioProvider {
-    /// Adds the inputs of the latest samples that carry a value and are not series yet.
+    /// Adds the inputs of the latest samples that carry a value and are not series yet; an input of
+    /// [`described_after_nonzero`] only once its value is not 0.
     fn note_inputs(&mut self, boards: &[(u64, BoardSample)]) {
         for (_, b) in boards {
             for (i, v) in b.values.iter().enumerate() {
-                if v.is_some()
+                if v.is_some_and(|v| v != 0.0 || !described_after_nonzero(b.group, i))
                     && !self.seen.contains(&(b.group, i))
                     && board_series(b.group, i, &self.cores).is_some()
                 {
@@ -998,3 +1034,7 @@ pub fn service_providers(
 #[cfg(test)]
 #[path = "broker_client_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "broker_client_ingest_tests.rs"]
+mod ingest_tests;

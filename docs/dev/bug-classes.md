@@ -243,6 +243,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `rmsdk_helper::judge` drops each reading and clock setting of exactly 0 and refuses a record whose readings are
     all 0 (`rmsdk_helper` tests `a_record_whose_every_reading_is_0_is_refused`,
     `each_reading_of_exactly_0_is_dropped_and_the_rest_kept`, `the_helper_sends_no_reading_of_0`).
+  - Item 309 (ING-01, ING-03) 2026-11-18: the `pawnio` provider described every Super I/O input that reported a
+    value, so the 13 unconnected NCT6687D-R inputs (temp4 to temp15, vin13: register pair 0x00 0x00) and the three
+    empty fan headers were stored as 0 °C, 0 V and 0 rpm every second (about 1.1 million zero samples a day,
+    2026-11-08 to 2026-11-16); only the window hid them. An unnamed temperature or voltage input and a fan header's
+    speed now become a series only once they read a value other than 0 (`broker_client::described_after_nonzero`;
+    `broker_client::ingest_tests` `an_unnamed_input_or_a_fan_header_that_reads_only_0_gets_no_series`,
+    `a_fan_header_that_turned_keeps_its_series_and_its_0_rpm_is_written`). Searched: the providers of the collector
+    and `perfy-collect` (`rg 'put\([^)]*0\.0\)|=> 0\.0'`: two Game Mode codes, which are readings); the Kraken
+    decoder reads an empty header as absent (0xFFFF). The decoder side (a 0x00 0x00 pair decoded as 0) and the
+    stored zero series are left to the broker and store part of item 309.
 
 ### BC-09 Blocking calls on the 1 Hz path
 
