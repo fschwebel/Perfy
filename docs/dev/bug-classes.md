@@ -14421,3 +14421,32 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     tail of Measurements' charts, the amounts' interval labels and the collector's cost figures (fixed).
   - 2026-11-18 (item 309, review): fixed: the upper median of an even count (BC-2901: 1 s and 600 s gave 600 s), and
     a `gaps` field holding more than 9 intervals kept its oldest ones (`note_gap` popped one).
+
+### BC-3049 A text composed of parts that can exceed its wire cap, so the whole message is dropped
+
+- **Class**: a status detail (or another capped wire text) is built by joining or formatting texts of unbounded length
+  (a vendor's detail, a panic message, an error string), and nothing bounds the result to the field's cap: the message
+  cannot be encoded, the sender drops it whole, and the receiver keeps the message before it, so the state it carried
+  never shows.
+- **Seen in**: item 309, review of the window follow-up (2026-11-18): the agent's merged GPU status
+  (`perfy_agent::gpus::merge_status`) joined each vendor's name, reason and detail; two details of about 200 bytes
+  (a frozen ADLX sample beside a refused NVML) made a detail over the wire's 256 bytes (`perfy_wire::model::MAX_DETAIL`),
+  `encode_text` refused it and `link::send_or_drop` dropped the `GpuStatus`.
+- **Search**: every status detail or capped text a process sends built from a variable text (`rg -n "detail:
+  format!|detail: .*\.detail|\.join\(" crates/perfy-agent/src crates/perfy-broker/src crates/perfy-collector/src`):
+  is it bounded before the encoder? Fine: the broker's helper statuses (`perfy_wire::broker::Status::new` cuts to
+  `DETAIL_LEN`), the collector's provider details (`sanitize::text(_, MAX_DETAIL)` where they come from a peer), the
+  agent's GPU and NVML details that go through `merge_status`.
+- **Prevention**: a composed detail is cut to the cap where it is composed, keeping its structure (heads and
+  separators whole, `gpus::merged_detail`), or through `sanitize::text(_, MAX_DETAIL)` (`contain::status_detail`).
+- **Regression test**: `perfy-agent` `gpus::tests::a_merged_detail_fits_the_wire_with_each_vendors_part`,
+  `contain::tests::a_long_panic_message_or_build_error_still_makes_a_status_that_encodes`,
+  `cooler::tests::a_long_read_error_still_makes_a_status_that_encodes` (each failed before: 454 bytes; a status that
+  did not encode).
+- **Instances**:
+  - 2026-11-18 (item 309): `gpus::merge_status` (fixed: each vendor's detail cut on a character boundary to an equal
+    share of the room the names, reasons and separators leave).
+  - 2026-11-18 (item 309): `contain` (fixed: a panic message or a rebuild's error went whole into the Panicked status
+    of any contained source; the cause is cut to 128 bytes and the detail to 256).
+  - 2026-11-18 (item 309): `cooler::CoolerSource::fail` (fixed: an OS read or open error went whole into the
+    status detail; cut to 256 bytes).

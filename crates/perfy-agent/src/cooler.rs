@@ -174,7 +174,12 @@ impl CoolerSource {
     /// Closes the interface after a failure.
     fn fail(&mut self, now: Instant, reason: ReasonCode, detail: String) {
         self.close(now);
-        self.status = SourceStatus::Unavailable { reason, detail };
+        // BC-3049: an OS error text of any length; a detail over the wire's cap cannot be encoded, and the link
+        // would drop the whole status.
+        self.status = SourceStatus::Unavailable {
+            reason,
+            detail: perfy_model::sanitize::text(&detail, perfy_wire::model::MAX_DETAIL),
+        };
     }
 
     fn read_reports(&mut self, now: Instant) {
@@ -613,6 +618,30 @@ mod tests {
             )),
             "{out:?}"
         );
+    }
+
+    /// BC-3049 (item 309): a read error of 300 bytes made a status detail the wire cannot carry; the link dropped
+    /// the status whole. It is cut to the wire's 256 bytes and the status encodes.
+    #[test]
+    fn a_long_read_error_still_makes_a_status_that_encodes() {
+        let (mut s, q, _) = source(true);
+        let t = Instant::now();
+        q.borrow_mut().push_back(Ok(Some(report())));
+        let mut out = Vec::new();
+        s.poll(t, &mut out);
+        q.borrow_mut().push_back(Err("r".repeat(300)));
+        s.poll(t + Duration::from_millis(100), &mut out);
+        let Some(last @ AgentMessage::CoolerStatus(SourceStatus::Unavailable { detail, .. })) =
+            out.last()
+        else {
+            panic!("{out:?}")
+        };
+        assert!(
+            detail.len() <= perfy_wire::model::MAX_DETAIL,
+            "{} bytes",
+            detail.len()
+        );
+        assert!(last.to_payload().is_ok());
     }
 
     #[test]

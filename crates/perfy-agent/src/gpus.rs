@@ -18,6 +18,7 @@
 use crate::link::Source;
 use perfy_model::status::{ReasonCode, SourceStatus};
 use perfy_wire::agent::{AgentMessage, Configure, GpuDecl, MAX_GPUS, MAX_SERIES, Samples};
+use perfy_wire::model::MAX_DETAIL;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -115,14 +116,11 @@ pub fn merge_status(statuses: &[(&str, Option<&SourceStatus>)]) -> Option<Source
         let Some(first) = problems.iter().find(|p| p.3).or_else(|| problems.first()) else {
             return Some(SourceStatus::Ok);
         };
-        let detail = problems
-            .iter()
-            .map(|(n, r, d, _)| format!("{n}: {r:?}: {d}"))
-            .collect::<Vec<_>>()
-            .join("; ");
+        let parts: Vec<(&str, ReasonCode, &str)> =
+            problems.iter().map(|(n, r, d, _)| (*n, *r, *d)).collect();
         return Some(SourceStatus::Degraded {
             reason: first.1,
-            detail,
+            detail: merged_detail(&parts),
         });
     }
     let unavailable: Vec<(&str, ReasonCode, &str)> = known
@@ -140,12 +138,66 @@ pub fn merge_status(statuses: &[(&str, Option<&SourceStatus>)]) -> Option<Source
         .iter()
         .find(|(_, r, _)| *r != ReasonCode::NotPresent)
         .map_or(first.1, |(_, r, _)| *r);
-    let detail = unavailable
+    Some(SourceStatus::Unavailable {
+        reason,
+        detail: merged_detail(&unavailable),
+    })
+}
+
+/// The merged detail of the vendors' `parts` (name, reason, detail): "<name>: <reason>: <detail>" joined by "; ",
+/// within the wire's `MAX_DETAIL` bytes (BC-3049). A status whose detail is longer cannot be encoded, and the link
+/// drops the whole message (`link::send_or_drop`), so the collector kept the status before it. The names, reasons
+/// and separators are kept whole, so that a reader can still split the parts; each vendor's detail is cut on a
+/// character boundary, ended with "…", to an equal share of the room left, and a share a short detail does not use
+/// goes to the longer ones.
+pub fn merged_detail(parts: &[(&str, ReasonCode, &str)]) -> String {
+    const SEPARATOR: &str = "; ";
+    let heads = parts.iter().fold(0usize, |sum, (n, r, _)| {
+        sum.saturating_add(format!("{n}: {r:?}: ").len())
+    });
+    let separators = SEPARATOR
+        .len()
+        .saturating_mul(parts.len().saturating_sub(1));
+    let mut room = MAX_DETAIL.saturating_sub(heads.saturating_add(separators));
+    // Shares, shortest detail first: each takes what it needs up to an equal share of what is left.
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by_key(|i| parts.get(*i).map_or(0, |p| p.2.len()));
+    let mut shares = vec![0usize; parts.len()];
+    for (k, i) in order.iter().enumerate() {
+        let left = order.len().saturating_sub(k).max(1);
+        let need = parts.get(*i).map_or(0, |p| p.2.len());
+        let share = need.min(room / left);
+        if let Some(s) = shares.get_mut(*i) {
+            *s = share;
+        }
+        room = room.saturating_sub(share);
+    }
+    let joined = parts
         .iter()
-        .map(|(n, r, d)| format!("{n}: {r:?}: {d}"))
+        .zip(&shares)
+        .map(|((n, r, d), share)| {
+            let d = cut(d, *share);
+            format!("{n}: {r:?}: {d}")
+        })
         .collect::<Vec<_>>()
         .join("; ");
-    Some(SourceStatus::Unavailable { reason, detail })
+    cut(&joined, MAX_DETAIL)
+}
+
+/// `text` within `max` bytes: whole when it fits, else cut on a character boundary and ended with "…" (empty when
+/// not even "…" fits).
+fn cut(text: &str, max: usize) -> String {
+    const ELLIPSIS: &str = "\u{2026}";
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let Some(mut end) = max.checked_sub(ELLIPSIS.len()) else {
+        return String::new();
+    };
+    while !text.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    format!("{}{ELLIPSIS}", text.get(..end).unwrap_or_default())
 }
 
 impl GpuSources {
@@ -418,6 +470,65 @@ mod tests {
                 detail: "adlx: NotSupported: timestamp; nvml: SignatureInvalid: signer".to_owned()
             })
         );
+    }
+
+    /// BC-3049 (item 309): two vendors' details of 200 bytes each made a merged detail over the wire's 256 bytes; the
+    /// `GpuStatus` message could not be encoded and the link dropped it whole, so the collector kept the status
+    /// before it. Each vendor's detail is now cut to its share, on a character boundary, and the names, reasons and
+    /// separators stay whole; a short detail leaves its share to the long one.
+    #[test]
+    fn a_merged_detail_fits_the_wire_with_each_vendors_part() {
+        let frozen = SourceStatus::Degraded {
+            reason: ReasonCode::Hung,
+            detail: format!("the ADLX sample of GPU 0 is frozen: {}", "é".repeat(90)),
+        };
+        let refused = SourceStatus::Unavailable {
+            reason: ReasonCode::SignatureInvalid,
+            detail: "x".repeat(200),
+        };
+        let Some(merged) = merge_status(&[("adlx", Some(&frozen)), ("nvml", Some(&refused))])
+        else {
+            panic!("a merged status")
+        };
+        let SourceStatus::Degraded { detail, .. } = &merged else {
+            panic!("degraded: {merged:?}")
+        };
+        assert!(detail.len() <= MAX_DETAIL, "{} bytes", detail.len());
+        assert!(
+            AgentMessage::GpuStatus(merged.clone()).to_payload().is_ok(),
+            "the message encodes"
+        );
+        let (adlx, nvml) = detail
+            .split_once("; nvml: SignatureInvalid: ")
+            .expect("both parts");
+        assert!(
+            adlx.starts_with("adlx: Hung: the ADLX sample of GPU 0 is frozen: é"),
+            "{adlx}"
+        );
+        assert!(
+            adlx.ends_with('\u{2026}') && nvml.ends_with('\u{2026}'),
+            "{detail}"
+        );
+        // Equal shares of the room left by the heads and the separator: (256 - 38) / 2 bytes each.
+        let adlx_detail = adlx.strip_prefix("adlx: Hung: ").expect("the head");
+        assert_eq!((adlx_detail.len(), nvml.len()), (109, 109), "{detail}");
+        // A short detail keeps its text whole and leaves the rest of its share to the long one.
+        let short = SourceStatus::Degraded {
+            reason: ReasonCode::NotSupported,
+            detail: "timestamp".to_owned(),
+        };
+        let Some(SourceStatus::Degraded { detail, .. }) =
+            merge_status(&[("adlx", Some(&short)), ("nvml", Some(&refused))])
+        else {
+            panic!("degraded")
+        };
+        assert!(detail.starts_with("adlx: NotSupported: timestamp; nvml: SignatureInvalid: xxx"));
+        assert!(
+            detail.len() <= MAX_DETAIL && detail.len() > MAX_DETAIL - 4,
+            "{}",
+            detail.len()
+        );
+        assert_eq!(merged_detail(&[]), "");
     }
 
     /// The values of each vendor move to the positions of its GPUs in the merged declaration, which is sent again

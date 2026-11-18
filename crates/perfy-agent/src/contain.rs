@@ -103,6 +103,16 @@ pub struct Runner {
     hung_for: Option<u64>,
 }
 
+/// The most bytes of a panic message or a build error in a status detail ([`status_detail`]): the rest of the
+/// detail (the restart count and the wait) then fits too.
+const CAUSE_MAX: usize = 128;
+
+/// A status detail within the wire's `MAX_DETAIL` bytes (BC-3049): a longer one cannot be encoded, and the link
+/// drops the whole status message (`link::send_or_drop`), so the collector kept the status before the panic.
+fn status_detail(detail: &str) -> String {
+    perfy_model::sanitize::text(detail, perfy_wire::model::MAX_DETAIL)
+}
+
 fn panic_message(payload: &(dyn Any + Send)) -> String {
     payload
         .downcast_ref::<&str>()
@@ -407,10 +417,11 @@ impl SourceThread {
                     self.build_at = Instant::now().checked_add(FORGET);
                     let failure = SourceStatus::Unavailable {
                         reason: ReasonCode::Panicked,
-                        detail: format!(
-                            "rebuilt after a panic, not started: {why}; tried again in {} s",
+                        detail: status_detail(&format!(
+                            "rebuilt after a panic, not started: {}; tried again in {} s",
+                            perfy_model::sanitize::text(&why, CAUSE_MAX),
                             FORGET.as_secs()
-                        ),
+                        )),
                     };
                     if let (Some(status), Some(g)) = (self.spec.status, self.generation) {
                         let _ = self.out.send((g, vec![status(failure.clone())]));
@@ -465,7 +476,10 @@ impl SourceThread {
         {
             self.panics = 0;
         }
-        let message = format!("panicked in {call}: {}", panic_message(payload));
+        let message = format!(
+            "panicked in {call}: {}",
+            perfy_model::sanitize::text(&panic_message(payload), CAUSE_MAX)
+        );
         let detail = if self.leaks >= MAX_LEAKS {
             // T5-F04: every rebuild would leak again (vendor sessions, handles, threads): the one give-up.
             self.build_at = None;
@@ -496,7 +510,7 @@ impl SourceThread {
             .error("source", &format!("source {}: {detail}", self.spec.name));
         let failure = SourceStatus::Unavailable {
             reason: ReasonCode::Panicked,
-            detail,
+            detail: status_detail(&detail),
         };
         if let (Some(status), Some(g)) = (self.spec.status, self.generation) {
             let _ = self.out.send((g, vec![status(failure.clone())]));

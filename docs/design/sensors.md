@@ -912,7 +912,9 @@ definition; a threshold needs load measurements)*.
   and sends one `GpuStatus`: `Ok` when a vendor runs and no other is refused or Degraded, `Degraded` when one runs
   (Ok or Degraded) and another is refused (R26-F03) or a vendor is Degraded (security review of item 309, N1: an
   Ok NVML source hid the AMD source's Degraded timestamp or frozen sample), with a refusal's reason first and each
-  such vendor's name, reason and detail, otherwise the most telling reason with each vendor's detail. The module audits are process-wide: every vendor's audit accepts the files any vendor verified
+  such vendor's name, reason and detail, otherwise the most telling reason with each vendor's detail ("<vendor>:
+  <reason>: <detail>" joined by "; "; each vendor's detail is cut to an equal share of the wire's 256 bytes, so that the
+  status always encodes, item 309, BC-3049). The module audits are process-wide: every vendor's audit accepts the files any vendor verified
   and loaded, and modules directly in the driver-store folder of such a file (§9 step 7, R26-F01, R26-F02). `[vendors] adlx` (`Configure.gpu`) switches both vendors until
   `Configure` gains a switch of its own. The collector's `nvml` provider writes the series and follows the `adlx`
   provider's verdicts; the judge uses the NVML die temperature of an NVIDIA GPU (§5.6). Tests: a first-party fake

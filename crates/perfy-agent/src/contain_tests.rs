@@ -232,6 +232,46 @@ fn a_source_down_after_a_panic_reports_it_to_a_new_connection() {
     assert!(rx.try_recv().is_err());
 }
 
+/// BC-3049 (item 309): a panic message or a build error of 300 bytes made a status detail over the wire's 256
+/// bytes, which cannot be encoded: the link dropped the status whole and the collector kept the one before the
+/// panic. The cause is cut to 128 bytes and the detail keeps its restart count and wait.
+#[test]
+fn a_long_panic_message_or_build_error_still_makes_a_status_that_encodes() {
+    let (tx, rx) = mpsc::channel();
+    let mut thread = bare_thread();
+    thread.spec.status = Some(AgentMessage::GpuStatus);
+    thread.spec.make = Box::new(|| Err("e".repeat(300)));
+    thread.out = tx;
+    thread.command(Command::Connected(5));
+    thread.panicked("poll", &"p".repeat(300));
+    thread.build();
+    let mut details = Vec::new();
+    while let Ok((_, sent)) = rx.try_recv() {
+        for m in sent {
+            assert!(m.to_payload().is_ok(), "{m:?}");
+            if let AgentMessage::GpuStatus(SourceStatus::Unavailable { detail, .. }) = m {
+                details.push(detail);
+            }
+        }
+    }
+    assert_eq!(details.len(), 2, "{details:?}");
+    assert!(
+        details[0].ends_with("; restart 1 of 5 in 1 s"),
+        "{}",
+        details[0]
+    );
+    assert!(
+        details[1].ends_with("; tried again in 600 s"),
+        "{}",
+        details[1]
+    );
+    assert!(
+        details
+            .iter()
+            .all(|d| d.len() <= perfy_wire::model::MAX_DETAIL)
+    );
+}
+
 /// T5-F03: a rebuild after a panic that returns `Err` (a transient vendor error at init) is tried again after
 /// FORGET instead of never, and the status a new connection receives carries the build error, not the stale
 /// "tried again" panic report.
