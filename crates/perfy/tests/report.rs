@@ -168,6 +168,51 @@ fn the_report_names_states_devices_and_sources_as_the_window_does() {
     assert_eq!(text.matches("  - pdh: ok").count(), 1, "{text}");
 }
 
+/// Item 338: the collector gives the agent's one merged GPU status to `adlx`, `adl` and `nvml`; the report's sources
+/// say each by its own state and its own part, as the window does, never the merged status on all three lines (a
+/// frozen ADLX sample made the NVIDIA line degraded, and an NVIDIA refusal the AMD lines).
+#[test]
+fn the_report_says_each_gpu_source_by_its_own_state() {
+    use perfy_model::identity::SourceName;
+    use perfy_model::status::{ReasonCode, SourceStatus};
+    use perfy_wire::ui::{ServiceState, SourceEntry, StatusReply};
+    let merged = SourceStatus::Degraded {
+        reason: ReasonCode::SignatureInvalid,
+        detail: "adlx: Hung: the ADLX sample of GPU 0 is frozen: neither its timestamp nor its values changed for 3 \
+                 reads in a row; its values are not sent; nvml: SignatureInvalid: signer"
+            .to_owned(),
+    };
+    let status = StatusReply {
+        state: ServiceState::Running,
+        config_error: false,
+        no_agent_in_session: false,
+        sources: ["adlx", "adl", "nvml"]
+            .into_iter()
+            .map(|s| SourceEntry {
+                source: SourceName::new(s).expect("source"),
+                status: merged.clone(),
+            })
+            .collect(),
+    };
+    let text = render(&ReportInput {
+        advice: &docs::advice(),
+        status: Some(&status),
+        inventory: None,
+        generated: Timestamp::from_secs(docs::AT + 60),
+        version: "0.1.0-test",
+        redactor: None,
+        declines: &Declines::new(),
+    });
+    for line in [
+        "  - adlx: degraded: the driver repeats the same GPU sample \\(the ADLX sample of GPU 0 is frozen: neither \
+         its timestamp nor its values changed for 3 reads in a row; its values are not sent\\)\n",
+        "  - adl: ok\n",
+        "  - nvml: unavailable: the vendor component signature is invalid or unexpected \\(signer\\)\n",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
+}
+
 /// Item 302 (BC-2999, CR-R10-F01): Advice names a network limiter by its adapter's kind (`NET Wi-Fi`, `NET wired`),
 /// which the report, redacted or not, keeps ("Network Wi-Fi"; the first fix of BC-2999 read "Network"); a code with the GUID
 /// digits of the Timeline's codes (`NET {65616a6e...}`) reads "Network". Never the alias, the user's free text, nor

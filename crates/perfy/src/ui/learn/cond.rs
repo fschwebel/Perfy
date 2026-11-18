@@ -33,8 +33,9 @@ pub const MAX_STRING: usize = 120;
 /// Most digits of a number (a longer one is not a number Perfy compares).
 const MAX_DIGITS: usize = 24;
 
-/// What the conditions and the slots read: the inventory facts and the merged state of each source. `None` while
-/// the service has sent none: every atom but `always` is then unknown.
+/// What the conditions and the slots read: the inventory facts and the state of each source as About shows it (one
+/// per source name, each of the agent's GPU sources by its own state: `pages::learn::Inputs`). `None` while the
+/// service has sent none: every atom but `always` is then unknown.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Machine<'a> {
     pub facts: Option<&'a BTreeMap<String, String>>,

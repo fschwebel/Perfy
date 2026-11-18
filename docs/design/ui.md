@@ -1712,7 +1712,12 @@ one is Unavailable with its own reason. About's Sources table and Components' so
 (ADLX): ..."), never the reason's code name, and the GPU named by its label when the catalogue's ADLX series are of
 one GPU and the inventory lists one AMD GPU, "one GPU" when it lists several (`Model::adlx_gpu_words`; the agent's
 "GPU 0" is a position in ADLX's list); Now's lines say the source's own part in short ("AMD GPU (ADLX): the driver
-repeats the same sample of AMD Radeon RX 9070", `cards::source_reason`).
+repeats the same sample of AMD Radeon RX 9070", `cards::source_reason`). Know your PC's conditions and slots read
+the same own states (`sensors::shown_sources`, item 338), and the hardware report's Sources table and summary and
+`perfy report`'s sources say each source's own state and its own parts only, another vendor's part being on that
+vendor's line (`source_names::own_words`): "degraded: the driver repeats the same GPU sample (<the agent's
+detail>) (code 18)" on `adlx`, "ok" on `adl` and `nvml`; "ok, with a note: the driver gives no sample time (...)"
+for an unkept timestamp; "unavailable: <reason> (<detail>) (code n)" for a refused vendor.
 
 A component with a limitation line is Partial (Not supported where its rule says so); otherwise it is Not checked
 when a passing line stands or when nothing of its rule delivers and no device is absent, None when its device is
@@ -2037,8 +2042,9 @@ PATTERN: a key whose segments may hold one * standing for an index: cpu.pkg*.ccd
 - `where`: PATTERN ends with an index (`gpu.*`, `disk.*`, `memory.slot.*`) and the keys inside are relative to the
   instance: `any(gpu.* where device ^= "1002:" and kind = "discrete")`. `any ... where` is unknown without
   instances; `count ... where` counts the instances whose condition is true. At most 64 instances.
-- `source(NAME) ok` holds for Ok and Degraded, `unavailable` for Unavailable and Disabled (the merged status of
-  About's Sources table); a source the status does not list is unknown.
+- `source(NAME) ok` holds for Ok and Degraded, `unavailable` for Unavailable and Disabled (the status About's
+  Sources table shows: one per source name, each of the agent's GPU sources by its own state, §3.8.1,
+  `sensors::shown_sources`; item 338); a source the status does not list is unknown.
 - Bounds: 2 048 bytes, 64 atoms, nesting depth 8; a malformed condition is a parse error.
 
 #### 3.10.3 Slots

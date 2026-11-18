@@ -462,8 +462,15 @@ pub fn render(input: &ReportInput<'_>) -> String {
             w.line("- Sources:");
         }
         // LV-08 (BC-405): one line per source, the worse status of the providers that share a name ("pdh" twice).
+        // Item 338: each of the agent's GPU sources by its own state and its own part of the agent's merged GPU
+        // status, as the window shows it (`source_names::own_words`).
         for e in &crate::ui::pages::sensors::merged_sources(&s.sources) {
-            let (n, st) = (w.md(e.source.as_str()), w.md(&e.status.to_string()));
+            let id = e.source.as_str();
+            let st = match crate::ui::source_names::own_words(id, &e.status) {
+                Some(own) => own.text(&|text, _| w.md(text)),
+                None => w.md(&e.status.to_string()),
+            };
+            let n = w.md(id);
             w.line(&format!("  - {n}: {st}"));
         }
         if s.no_agent_in_session {

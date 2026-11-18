@@ -358,7 +358,12 @@ pub fn render(input: &HardwareInput<'_>) -> String {
             // is named after it.
             let mut unlisted: Vec<String> = Vec::new();
             for (id, r) in &rows {
-                match &r.status {
+                // Item 338: each of the agent's GPU sources by its own state, as About counts it.
+                let shown = r
+                    .status
+                    .as_ref()
+                    .map(|s| crate::ui::pages::sensors::shown_status(id, s));
+                match shown.as_deref() {
                     Some(s) if support::no_device(id, s) => absent.push(name(id)),
                     Some(s) if *s != SourceStatus::Ok => not_ok.push(name(id)),
                     Some(_) => {}
@@ -494,6 +499,37 @@ fn metrics_text(metrics: &BTreeMap<String, BTreeSet<String>>) -> String {
     out
 }
 
+/// The Status cell of the source `id`, whose status is `s` as received: "ok"; "off: ..." for a source switched off
+/// (DEC-166), not as unavailable support; else the status with its reason, detail and code. Each of the agent's GPU
+/// sources says its own state and each part of its own of the agent's merged GPU status with that part's code
+/// (`source_names::own_words`, item 338), as About, Components and Now show them: a frozen ADLX sample is "degraded:
+/// the driver repeats the same GPU sample (...)" on `adlx` only, a timestamp the driver does not keep "ok, with a
+/// note: ...", a refused vendor "unavailable: <reason> (<detail>)"; another vendor's part is left to its own row.
+fn status_cell(id: &str, s: &SourceStatus, md: Md<'_>) -> String {
+    if let Some(own) = crate::ui::source_names::own_words(id, s) {
+        return own.text(&|text, reason| format!("{} (code {})", md.text(text), reason.code()));
+    }
+    match s {
+        SourceStatus::Ok => "ok".to_owned(),
+        SourceStatus::Unavailable { reason, .. } | SourceStatus::Disabled { reason }
+            if crate::ui::tone::standing(s) == crate::ui::tone::Standing::Off =>
+        {
+            let detail = crate::ui::off::detail(s);
+            let text = if detail.is_empty() {
+                format!("off: {}", reason.describe())
+            } else {
+                format!("off: {} ({detail})", reason.describe())
+            };
+            format!("{} (code {})", md.text(&text), reason.code())
+        }
+        SourceStatus::Degraded { reason, .. }
+        | SourceStatus::Unavailable { reason, .. }
+        | SourceStatus::Disabled { reason } => {
+            format!("{} (code {})", md.text(&s.to_string()), reason.code())
+        }
+    }
+}
+
 fn sources_section(
     o: &mut Out,
     input: &HardwareInput<'_>,
@@ -537,24 +573,7 @@ fn sources_section(
         let status = match &row.status {
             None if input.status.is_ok() => "not in the status".to_owned(),
             None => "not read".to_owned(),
-            Some(SourceStatus::Ok) => "ok".to_owned(),
-            // DEC-166: a source switched off is said as off, not as unavailable support.
-            Some(
-                s @ (SourceStatus::Unavailable { reason, .. } | SourceStatus::Disabled { reason }),
-            ) if crate::ui::tone::standing(s) == crate::ui::tone::Standing::Off => {
-                let detail = crate::ui::off::detail(s);
-                let text = if detail.is_empty() {
-                    format!("off: {}", reason.describe())
-                } else {
-                    format!("off: {} ({detail})", reason.describe())
-                };
-                format!("{} (code {})", md.text(&text), reason.code())
-            }
-            Some(
-                s @ (SourceStatus::Degraded { reason, .. }
-                | SourceStatus::Unavailable { reason, .. }
-                | SourceStatus::Disabled { reason }),
-            ) => format!("{} (code {})", md.text(&s.to_string()), reason.code()),
+            Some(s) => status_cell(id, s, md),
         };
         // A source the diagnostics do not list has no provider there: it read nothing.
         let reads = match (&input.diagnostics, row.reads) {

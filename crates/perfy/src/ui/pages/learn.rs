@@ -82,7 +82,9 @@ impl LearnState {
     }
 }
 
-/// The facts and merged source states the conditions read; `None` while the service has sent none.
+/// The facts and source states the conditions read; `None` while the service has sent none. The source states are
+/// those About's Sources table shows (`sensors::shown_sources`): one per source name, and each of the agent's GPU
+/// sources by its own state, not the agent's merged GPU status (item 338).
 pub struct Inputs {
     pub facts: Option<BTreeMap<String, String>>,
     pub sources: Option<BTreeMap<String, perfy_model::status::SourceStatus>>,
@@ -93,7 +95,7 @@ impl Inputs {
         Inputs {
             facts: crate::ui::facts::from_model(&app.model),
             sources: app.model.status.as_ref().map(|s| {
-                crate::ui::pages::sensors::merged_sources(&s.sources)
+                crate::ui::pages::sensors::shown_sources(&s.sources)
                     .into_iter()
                     .map(|e| (e.source.as_str().to_owned(), e.status))
                     .collect()

@@ -414,6 +414,68 @@ pub fn own_status(id: &str, status: &SourceStatus) -> Option<SourceStatus> {
     }
 }
 
+/// What a text report (`perfy report --hardware`'s Sources table, `perfy report`'s sources) says of the agent's GPU
+/// source whose status is the agent's merged GPU status ([`own_words`], item 338).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnWords {
+    /// Its own state ([`own_status`]): "ok", "ok, with a note" (a timestamp the driver does not keep), "off",
+    /// "degraded" or "unavailable".
+    pub word: &'static str,
+    /// Each part of its own with its reason: "the driver repeats the same GPU sample (<the agent's detail>)" for a
+    /// [`GpuSample`] state, else the reason's description with the vendor's detail in brackets.
+    pub parts: Vec<(String, ReasonCode)>,
+}
+
+impl OwnWords {
+    /// "<word>: <part>; <part>", each part written by `part`; the word alone without a part.
+    pub fn text(&self, part: &dyn Fn(&str, ReasonCode) -> String) -> String {
+        if self.parts.is_empty() {
+            return self.word.to_owned();
+        }
+        let parts: Vec<String> = self.parts.iter().map(|(t, r)| part(t, *r)).collect();
+        format!("{}: {}", self.word, parts.join("; "))
+    }
+}
+
+/// The words of the agent's GPU source `id` for a text report, from its own part of the agent's merged GPU `status`,
+/// as About, Components and Now show it: its own state and each part of its own; another vendor's part is left to
+/// that vendor's line. `None` when [`own_status`] keeps the status (another source, a detail that is not the merged
+/// one, a part whose reason is not known), and for a state other than Ok without a part of its own: the report then
+/// says the status as received.
+pub fn own_words(id: &str, status: &SourceStatus) -> Option<OwnWords> {
+    use crate::ui::tone::{Standing, standing};
+    let own = own_status(id, status)?;
+    let (SourceStatus::Degraded { detail, .. } | SourceStatus::Unavailable { detail, .. }) = status
+    else {
+        return None;
+    };
+    let parts: Vec<(String, ReasonCode)> = vendor_parts(detail)?
+        .iter()
+        .filter(|p| is_own_part(id, p))
+        .filter_map(|p| {
+            let reason = p.reason?;
+            let what = p.gpu_sample().map_or_else(
+                || reason.describe().to_owned(),
+                |(state, _)| gpu_sample_phrase(state, None),
+            );
+            Some(if p.text.is_empty() {
+                (what, reason)
+            } else {
+                (format!("{what} ({})", p.text), reason)
+            })
+        })
+        .collect();
+    let word = match (&own, standing(&own)) {
+        (SourceStatus::Ok, _) if parts.is_empty() => "ok",
+        (SourceStatus::Ok, _) => "ok, with a note",
+        _ if parts.is_empty() => return None,
+        (_, Standing::Off) => "off",
+        (SourceStatus::Degraded { .. }, _) => "degraded",
+        _ => "unavailable",
+    };
+    Some(OwnWords { word, parts })
+}
+
 /// The sentence of a GPU sample state, naming the GPU `gpu` (as the window names it) when it is known.
 pub fn gpu_sample_sentence(state: GpuSample, gpu: Option<&str>) -> String {
     match (state, gpu) {

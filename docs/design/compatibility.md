@@ -161,8 +161,10 @@ has no battery *(inferred)*; Hyper-V and Windows Sandbox pass a battery through 
 - Format 1 (HR-1, `crates/perfy/src/cli/hwreport.rs`): the title `# Perfy hardware report` and the header line
   `- Report: hardware, format 1`; a header with the generation time (UTC), the Perfy version, the service's build,
   protocol and uptime, the Windows version and the redaction state; the Hardware support card's rows (ui.md §3.8.1);
-  a Sources table (status with its reason code, reads since the service started, and the metrics the store holds for
-  the source with their count of devices or inputs; entity keys are not printed); the AMD runtimes checked without
+  a Sources table (status with its reason code, each of the agent's GPU sources with its own state and its own part
+  of the agent's merged GPU status as the window shows them, ui.md §3.8.1; reads since the service started, and the
+  metrics the store holds for the source with their count of devices or inputs; entity keys are not printed); the
+  AMD runtimes checked without
   loading them, the V-Cache driver, the BIOS and the microcode; and the inventory. Each part that is not read says
   so, and every heading is written. `--at` is refused (the report is the current state); `--out` and `--no-redact`
   work as in `perfy report`.

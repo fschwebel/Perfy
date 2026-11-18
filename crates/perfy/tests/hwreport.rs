@@ -468,6 +468,94 @@ fn the_nvidia_library_for_another_reason_stays_not_ok() {
     }
 }
 
+/// The Status cell of the row of `id` in the report's Sources table.
+fn status_cell<'t>(text: &'t str, id: &str) -> &'t str {
+    text.lines()
+        .find(|l| l.starts_with(&format!("| {id} |")))
+        .unwrap_or_else(|| panic!("a row of {id}: {text}"))
+        .split(" | ")
+        .nth(2)
+        .expect("a status cell")
+}
+
+/// The agent's merged GPU status details, as the agent writes them (`perfy_agent::gpus::merge_status`,
+/// `perfy_agent::gpu::stamp_status`).
+const FROZEN: &str = "adlx: Hung: the ADLX sample of GPU 0 is frozen: neither its timestamp nor its values changed \
+                      for 3 reads in a row; its values are not sent";
+const UNDATED: &str = "adlx: NotSupported: the driver does not advance the ADLX timestamp of GPU 1 while its values \
+                       change; its values are sent without that check until the session reopens";
+
+/// `status` with each of the agent's GPU sources listed with `merged`: the collector gives the agent's one merged GPU
+/// status to `adlx`, `adl` and `nvml`.
+fn with_gpu_status(mut status: StatusReply, merged: &SourceStatus) -> StatusReply {
+    for id in ["adlx", "adl", "nvml"] {
+        set(&mut status, id, merged.clone());
+    }
+    status
+}
+
+/// Item 338: the Sources table says each of the agent's GPU sources by its own state and its own part of the agent's
+/// merged GPU status, with that part's code, as About and Components show them; another vendor's part is left to
+/// that vendor's row, and the summary counts each source by its own state. The table said the merged status on all
+/// three rows, and the summary counted all three not ok.
+#[test]
+fn each_gpu_source_reads_its_own_state_and_reason_in_the_sources_table() {
+    let refused = SourceStatus::Degraded {
+        reason: ReasonCode::SignatureInvalid,
+        detail: format!("{FROZEN}; nvml: SignatureInvalid: signer"),
+    };
+    let text = report_of(&with_gpu_status(status(), &refused));
+    assert_eq!(
+        status_cell(&text, "adlx"),
+        "degraded: the driver repeats the same GPU sample \\(the ADLX sample of GPU 0 is frozen: neither its \
+         timestamp nor its values changed for 3 reads in a row; its values are not sent\\) (code 18)"
+    );
+    assert_eq!(status_cell(&text, "adl"), "ok");
+    assert_eq!(
+        status_cell(&text, "nvml"),
+        "unavailable: the vendor component signature is invalid or unexpected \\(signer\\) (code 9)"
+    );
+    assert!(
+        summary_line(&text).ends_with(
+            "20 sources listed, 2 not ok: adlx, nvml; 1 with no device on this computer: battery. With series but not in the status: only-in-catalogue."
+        ),
+        "{text}"
+    );
+    // A timestamp the driver does not keep: Ok with its note on adlx, Ok without one on the others.
+    let undated = SourceStatus::Degraded {
+        reason: ReasonCode::NotSupported,
+        detail: UNDATED.to_owned(),
+    };
+    let text = report_of(&with_gpu_status(status(), &undated));
+    assert_eq!(
+        status_cell(&text, "adlx"),
+        "ok, with a note: the driver gives no sample time \\(the driver does not advance the ADLX timestamp of GPU \
+         1 while its values change; its values are sent without that check until the session reopens\\) (code 2)"
+    );
+    assert_eq!(status_cell(&text, "adl"), "ok");
+    assert_eq!(status_cell(&text, "nvml"), "ok");
+    assert!(
+        summary_line(&text).ends_with(
+            "20 sources listed, all ok except 1 with no device on this computer: battery. With series but not in the status: only-in-catalogue."
+        ),
+        "{text}"
+    );
+    // A detail of another form (the collector's own) keeps the received status on every row.
+    let odd = SourceStatus::Unavailable {
+        reason: ReasonCode::NoAgentInSession,
+        detail: "no agent in the console session".to_owned(),
+    };
+    let text = report_of(&with_gpu_status(status(), &odd));
+    for id in ["adlx", "adl", "nvml"] {
+        assert_eq!(
+            status_cell(&text, id),
+            "unavailable: the Perfy agent is not running in this session \\(no agent in the console session\\) \
+             (code 6)",
+            "{id}"
+        );
+    }
+}
+
 /// DEC-167: a real failure of a device source stays not ok: Degraded or Unavailable for another reason, and a
 /// source that is not a device source (PawnIO not installed reports `NotPresent` too).
 #[test]

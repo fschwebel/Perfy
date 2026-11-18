@@ -10437,7 +10437,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   events' and evidence's inventory keys, items' scores and the order line (quoted as recorded for an issue, H2-05).
 - **Prevention**: a report line the window also shows goes through the window's naming function
   (`glossary::share_name_with` with the inventory, `sensors::merged_sources`; the hardware report counts the status's
-  sources and names a catalogue-only source after it).
+  sources and names a catalogue-only source after it). A source's state goes through the window's state function
+  (`sensors::shown_status`, `sensors::shown_sources`, `source_names::own_words` for the agent's GPU sources), in the
+  reports and in what else derives from the state (Know your PC's conditions and slots).
 - **Regression test**: `report` `the_report_names_states_devices_and_sources_as_the_window_does`; `hwreport` summary
   tests and goldens; `perfy-analyze`
   `advice::watch::tests::post_bios_pairs_gpus_by_identity_after_the_integrated_gpu_is_turned_off`
@@ -10445,6 +10447,17 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-03 (LV-08): `cli::report::Writer::workload` shares, the appendix, `cli::hwreport::render` summary (fixed).
   - 2026-11-03 (LV-08, rest): `advice::watch::gpu_name` showed "1002:13C0" in post-BIOS notes (fixed: snapshot name).
+  - 2026-11-18 (item 338): fixed: after item 309 the window shows each of the agent's GPU sources (`adlx`, `adl`,
+    `nvml`) by its own part of the agent's merged GPU status, but the hardware report's Sources table and summary,
+    `perfy report`'s sources and Know your PC's `source(NAME)` conditions and `{source_count}` slot still read the
+    merged status: an NVIDIA source refused beside a running AMD one was "degraded" on all three rows and "3 not ok",
+    and `source(nvml) unavailable` was false. They now read the own states (`sensors::shown_sources`,
+    `source_names::own_words`). Searched: every reader of `StatusReply::sources` in `crates/perfy` (`model`, `off`,
+    `support`, `components::reads`, `sensors`, `learn`, `cli::report`, `cli::hwreport`) and `perfy-collector`'s
+    `client status`, which prints the service's statuses as stored (kept: a dump of the service's own state). Tests:
+    `hwreport` `each_gpu_source_reads_its_own_state_and_reason_in_the_sources_table`, `report`
+    `the_report_says_each_gpu_source_by_its_own_state`, `ui_learn`
+    `a_gpu_source_condition_follows_that_vendors_own_state_in_both_themes` (each failed before).
 
 ### BC-2863 A PowerShell loop variable that is a typed parameter under another case
 

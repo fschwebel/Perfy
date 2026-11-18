@@ -903,6 +903,70 @@ fn why_on_a_hardware_support_row_opens_its_lesson() {
     assert_eq!(value_of(&h, page::LESSON_NAME), expected.title);
 }
 
+/// The fixture machine whose agent's GPU sources (`adlx`, `adl`, `nvml`) are all listed with `status`, as the
+/// collector gives the agent's one merged GPU status to each, on Know your PC in `look`.
+fn with_gpu_status(status: perfy_model::status::SourceStatus, look: Look) -> Harness<'static, App> {
+    use perfy::ui::source::DataSource;
+    let mut source = fixture_source();
+    source.connect().expect("connects");
+    let mut reply = source.status().expect("a status");
+    reply
+        .sources
+        .retain(|e| !["adlx", "adl", "nvml"].contains(&e.source.as_str()));
+    for id in ["adlx", "adl", "nvml"] {
+        reply.sources.push(perfy_wire::ui::SourceEntry {
+            source: perfy_model::identity::SourceName::new(id).expect("name"),
+            status: status.clone(),
+        });
+    }
+    let mut h = source_harness(source.with_status(reply), look);
+    on_learn(&mut h);
+    h
+}
+
+/// Item 338: a condition on one of the agent's GPU sources reads that source's own state, as Now, About and
+/// Components show it, not the agent's merged GPU status: an NVIDIA source refused beside a running AMD one makes the
+/// merged status Degraded for all three, and `source(nvml) unavailable` held false (Degraded counts as delivering).
+/// With a frozen ADLX sample, `adl` (whose values the agent still sends) and `nvml` stay Ok. In both themes.
+#[test]
+fn a_gpu_source_condition_follows_that_vendors_own_state_in_both_themes() {
+    use perfy::ui::learn::Truth;
+    use perfy::ui::learn::cond::Cond;
+    use perfy_model::status::{ReasonCode, SourceStatus};
+    let truth = |h: &Harness<'static, App>, text: &str| {
+        let inputs = page::Inputs::of(h.state());
+        Cond::parse(text).expect("parses").eval(&inputs.machine())
+    };
+    for look in [DARK, LIGHT] {
+        let refused = SourceStatus::Degraded {
+            reason: ReasonCode::SignatureInvalid,
+            detail: "nvml: SignatureInvalid: signer".to_owned(),
+        };
+        let h = with_gpu_status(refused, look);
+        no_fault(&h);
+        assert_eq!(truth(&h, "source(nvml) unavailable"), Truth::True);
+        assert_eq!(truth(&h, "source(nvml) ok"), Truth::False);
+        assert_eq!(truth(&h, "source(adlx) ok"), Truth::True);
+        assert_eq!(truth(&h, "source(adl) ok"), Truth::True);
+        let frozen = SourceStatus::Degraded {
+            reason: ReasonCode::Hung,
+            detail: "adlx: Hung: the ADLX sample of GPU 0 is frozen: neither its timestamp nor its values \
+                     changed for 3 reads in a row; its values are not sent"
+                .to_owned(),
+        };
+        let h = with_gpu_status(frozen, look);
+        no_fault(&h);
+        for (text, expected) in [
+            ("source(adlx) ok", Truth::True),
+            ("source(adl) ok", Truth::True),
+            ("source(nvml) ok", Truth::True),
+            ("source(nvml) unavailable", Truth::False),
+        ] {
+            assert_eq!(truth(&h, text), expected, "{text}");
+        }
+    }
+}
+
 // --- The redesigned page (DEC-174) ----------------------------------------------------------------------------
 
 /// The height of the short window of the scroll test: a lesson is taller than it.

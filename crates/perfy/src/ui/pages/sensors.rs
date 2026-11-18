@@ -1118,17 +1118,24 @@ pub fn part_notices(entries: &[perfy_wire::ui::SourceEntry]) -> Vec<PartNotice> 
         .collect()
 }
 
-/// "13 of 16 sources Ok; 2 have no device on this computer; 3 need the agent", each source name counted once. A
-/// source whose device this computer does not have ([`crate::ui::support::no_device`], DEC-167) is counted apart,
-/// not in the "of 16".
-pub fn sources_summary(status: &perfy_wire::ui::StatusReply) -> String {
-    let sources: Vec<perfy_wire::ui::SourceEntry> = merged_sources(&status.sources)
+/// The collector's source entries as the window shows them: one entry per source name ([`merged_sources`]), and
+/// each of the agent's GPU sources with its own state ([`shown_status`]). About's summary and Know your PC's
+/// conditions and slots read these (item 338), so that they say what Now, About and Components show.
+pub fn shown_sources(entries: &[perfy_wire::ui::SourceEntry]) -> Vec<perfy_wire::ui::SourceEntry> {
+    merged_sources(entries)
         .into_iter()
         .map(|mut e| {
             e.status = shown_status(e.source.as_str(), &e.status).into_owned();
             e
         })
-        .collect();
+        .collect()
+}
+
+/// "13 of 16 sources Ok; 2 have no device on this computer; 3 need the agent", each source name counted once. A
+/// source whose device this computer does not have ([`crate::ui::support::no_device`], DEC-167) is counted apart,
+/// not in the "of 16".
+pub fn sources_summary(status: &perfy_wire::ui::StatusReply) -> String {
+    let sources = shown_sources(&status.sources);
     let absent = sources
         .iter()
         .filter(|e| crate::ui::support::no_device(e.source.as_str(), &e.status))
