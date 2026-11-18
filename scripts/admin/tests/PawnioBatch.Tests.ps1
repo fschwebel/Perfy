@@ -41,13 +41,13 @@ try {
     $board = [System.IO.File]::ReadAllText((Join-Path $repo 'crates\perfy-model\src\board.rs'))
     $labels = Get-ModuleValue { $script:PawnioValueLabels }
     # BC-276: the labels are the names of the MSI profile's table in board.rs, input by input (an input without a
-    # name is temp<i>, vin<i> or fan<i>); the fan duties share the fan names.
+    # name, or a gap() the profile does not read, is temp<i>, vin<i> or fan<i>); the fan duties share the fan names.
     $msi = $board.Substring($board.IndexOf('pub const MSI: Profile'))
     $msi = $msi.Substring(0, $msi.IndexOf('};'))
     foreach ($kind in @(@('temperatures', 'SuperIoTemperature', 'temp'), @('voltages', 'SuperIoVoltage', 'vin'), @('fans', 'SuperIoFanSpeed', 'fan'), @('fans', 'SuperIoFanDuty', 'fan'))) {
         $list = $msi.Substring($msi.IndexOf($kind[0] + ': &['))
         $list = $list.Substring(0, $list.IndexOf('],'))
-        $inputs = @([regex]::Matches($list, '\b[tvf]_?\((0x[0-9A-F]+)(?:, (?:Some\(0x[0-9A-F]+\)|None|[0-9.]+))?(?:, "([^"]*)")?\)') | ForEach-Object { $_ })
+        $inputs = @([regex]::Matches($list, '\b(?:[tvf]_?\((0x[0-9A-F]+)(?:, (?:Some\(0x[0-9A-F]+\)|None|[0-9.]+))?(?:, "([^"]*)")?\)|gap\(\))') | ForEach-Object { $_ })
         $want = @(for ($i = 0; $i -lt $inputs.Count; $i++) { if ($inputs[$i].Groups[2].Success) { $inputs[$i].Groups[2].Value } else { $kind[2] + $i } })
         Assert-That (($inputs.Count -gt 0) -and ((@($labels[$kind[1]]) -join '|') -ceq ($want -join '|'))) ($kind[1] + ' labels are the board.rs names: ' + ($want -join ', '))
     }

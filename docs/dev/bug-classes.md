@@ -253,6 +253,23 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     and `perfy-collect` (`rg 'put\([^)]*0\.0\)|=> 0\.0'`: two Game Mode codes, which are readings); the Kraken
     decoder reads an empty header as absent (0xFFFF). The decoder side (a 0x00 0x00 pair decoded as 0) and the
     stored zero series are left to the broker and store part of item 309.
+  - Item 309 (ING-01, ING-05, ING-06) 2026-11-18 (with BC-2909): the PawnIO decoders kept zeros that are not
+    readings. The NCT6687D-R inputs without a name that read 0x00 0x00 (temperatures 4-15 and voltage 13 of the
+    development board, every second for nine days) decoded to 0 °C and 0 V; an image whose ATX rails all read 0 V
+    was decoded; a Tctl register whose bits 31-21 are 0, an SPD5118 word of 0x0000 and a Kraken report with coolant
+    and pump at 0 decoded to 0 °C and 0 rpm. Fixed in `perfy_model::board`: `nct6687::decode` leaves an unnamed
+    0x00 0x00 input absent, `nct6687::rails_at_zero` refuses the image (an error of the cycle, the chip detected
+    again), `zen_thermal::tctl`, `spd5118::temperature` and `kraken::status` refuse their zeros; temperatures 11-15
+    and voltage 13 are no longer read (`nct6687::MSI`, voltage 13 a gap). Searched: every decoder of `board.rs`
+    (CCD temperatures need their valid bit; the IntelMSR decoders read registers that `RDMSR` fills or faults, so a
+    zero is a value: a package readout of 0 is TjMax, a disabled power limit has its enable bit clear) and the
+    Super I/O fan headers (0 rpm is a stopped fan, kept; the collector describes a header only once it turned,
+    first half of item 309). Tests: `board::tests` `an_unnamed_input_that_reads_0x00_0x00_is_absent`,
+    `an_image_whose_atx_rails_all_read_0_v_is_refused`, `a_tctl_register_of_zeros_is_not_a_reading`,
+    `a_temperature_word_of_zeros_is_not_a_reading`, `a_report_with_coolant_and_pump_at_0_is_refused_whole`,
+    `the_inputs_that_read_0_are_not_read_and_the_others_keep_their_numbers`; `pawnio_helper::tests`
+    `an_image_whose_rails_read_0_v_is_an_error_and_the_chip_is_detected_again`,
+    `a_refused_super_io_image_leaves_the_other_buses_sampling`, `a_tctl_or_dimm_register_of_zeros_is_sent_as_absent`.
 
 ### BC-09 Blocking calls on the 1 Hz path
 
@@ -3436,6 +3453,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `Model::is_unconnected`; test `ui_history` `the_picker_leaves_out_the_unconnected_board_inputs_in_both_themes`).
     Checked: Sensors & coverage lists the metrics of each source, not its readings; the default charts and the
     views take named quantities.
+  - 2026-11-18 (item 309, ING-01): the window hid them, but the store held them as readings of 0 every second.
+    Fixed at the source: the decoder leaves an unnamed input that reads 0x00 0x00 absent, and temperatures 11-15
+    and voltage 13 are no longer read (instance under BC-08); the window's rule stays for the stored data.
 
 ### BC-287 A caveat that outlives the check it waits for
 
@@ -10646,9 +10666,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   them for about five minutes.
 - **Search**: vendor readers whose record carries values that cannot all be possible together (limits, a sum and its
   parts): `rg -n "fn read|from_raw" crates/perfy-broker/src/broker crates/perfy-gpu-amd/src
-  crates/perfy-gpu-nvidia/src`: can a record of zeros pass? Not judged yet: NVML records, ADLX values (judged on
-  their sample's timestamp only, item 309) and PawnIO chip reads other than fan speeds (zeros are possible readings
-  there); follow up when one returns a false success. A judge on one kind of
+  crates/perfy-gpu-nvidia/src`: can a record of zeros pass? Not judged yet: NVML records and ADLX values (judged on
+  their sample's timestamp only, item 309; zeros are possible readings there); follow up when one returns a false
+  success. PawnIO chip reads are judged since item 309 where a zero is impossible on a running PC
+  (`perfy_model::board`: ATX rails, Tctl, SPD5118, the Kraken's coolant and pump together) and for fan speed steps
+  (the collector's `broker_client::FanSteps`); for a register or report decoder, ask which of its zeros no running
+  PC reads. A judge on one kind of
   nonsense misses the others: a record that a caller zeroes before the call holds 0 in every field the vendor did
   not fill, so judge every one of its readings as well as its limits, not one field, and judge the readings apart
   from the fields that are not readings (clock settings), so that a filled setting cannot make a record of zeros
@@ -10802,6 +10825,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     and a written reading ends the run. The ADLX timestamp (`gpu::advanced`) leaves its counts as they are at a
     failed read, which has no values: the reads around it are still compared with each other, so a failure adds no
     evidence and the counts stay as they are.
+  - 2026-11-18 (item 309, ING-05, ING-06): the PawnIO chip reads, "not judged yet" above, are judged on facts no
+    running PC breaks: a Super I/O image whose ATX rails all read 0 V is refused whole, as the all-0xFF image is
+    (SG5-F05); a Tctl register whose bits 31-21 are 0 and an SPD5118 word of 0x0000 are absent; a Kraken report with
+    coolant at 0.0 °C and the pump at 0 rpm is refused whole. Instance details and tests under BC-08. Still not
+    judged here: ADLX and NVML records (the first half of item 309 judges ADLX samples that do not advance).
 
 ### BC-2912 A layout whose shape depends on what an earlier pass measured
 

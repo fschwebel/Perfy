@@ -853,7 +853,8 @@ pub fn board_series(
 
 /// Whether input `input` of `group` becomes a series only once it reads a value other than 0 (item 309, ING-01 and
 /// ING-03, BC-08): a Super I/O temperature or voltage input without a name in the profile the helper reads
-/// (`perfy_model::board::nct6687::MSI`), whose register pair reads 0x00 0x00 (0 °C, 0 V) when nothing is
+/// (`perfy_model::board::nct6687::MSI`; a gap of the table, a number no longer read, has none), whose register pair
+/// reads 0x00 0x00 (0 °C, 0 V) when nothing is
 /// connected to it, and every fan header's speed (an empty header reads 0 rpm). Measured on the development board
 /// from 2026-11-08 to 2026-11-16: the 13 unnamed inputs temp4 to temp15 and vin13 and the three empty headers read 0
 /// every second, and were stored as readings. Once described, the series keeps every value, 0 included (a fan that
@@ -865,8 +866,15 @@ fn described_after_nonzero(group: BoardGroup, input: usize) -> bool {
         BoardGroup::SuperIoTemperature => MSI
             .temperatures
             .get(input)
+            .copied()
+            .flatten()
             .is_none_or(|t| t.label.is_none()),
-        BoardGroup::SuperIoVoltage => MSI.voltages.get(input).is_none_or(|v| v.label.is_none()),
+        BoardGroup::SuperIoVoltage => MSI
+            .voltages
+            .get(input)
+            .copied()
+            .flatten()
+            .is_none_or(|v| v.label.is_none()),
         BoardGroup::SuperIoFanSpeed => true,
         BoardGroup::SuperIoFanDuty
         | BoardGroup::CpuTemperature

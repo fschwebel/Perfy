@@ -1378,15 +1378,22 @@ Rules:
   reads at ≤ 1 Hz.
 - Implemented (M9.1-M9.10, not run elevated yet; security-architecture.md §6.1): the helper detects the NCT6687D
   (chip ID word 0xD5xx, monitor device 0x0B, a stable base address) and reads the registers of the MSI profile
-  (`perfy_model::board::nct6687::MSI`, §10.1: 16 temperatures at 0x100-0x11E, 16 voltages with the board
-  dividers, 8 fan speeds at 0x140, 0x142 and 0x154-0x15E, 2 duties at 0x160-0x161) every 2 s; Tctl from SMN 0x59800 and, on family 1Ah models
+  (`perfy_model::board::nct6687::MSI`, §10.1: 11 temperatures at 0x100-0x114, 15 voltages with the board
+  dividers (number 13 is not read), 8 fan speeds at 0x140, 0x142 and 0x154-0x15E, 2 duties at 0x160-0x161; 70
+  registers) every 2 s; Tctl from SMN 0x59800 and, on family 1Ah models
   40h-4Fh, the CCD registers at 0x59800 + 0x308 + 4n whose valid bit is set, every second (the Zen 2 and Zen 3
   desktop layout at 0x154 and the Zen 4 desktop layout at 0x308 are listed in `zen_thermal::CCD_LAYOUTS` but not
   checked, so those CPUs read Tctl only until a tester report checks them, cpu-support.md §3.2, T8); the SPD5118 hubs at
   0x50-0x57 on SMBus port 0 whose device type reads 0x51 0x18 and whose sensor is enabled, MR49-MR50 every 5 s.
   Series (source `pawnio`): `cpu.tctl` on `cpu/pkg0`, `cpu.temp.ccd` on `cpu/pkg0/ccdN`, `board.temp`,
   `board.voltage`, `board.fan.speed`, `board.fan.duty` on `chip/nct6687d-r.<input>` (`temp<i>`, `vin<i>`, `fan<i>`),
-  `mem.dimm.temp` on `chip/spd5118-5X`; a series exists only once its input reported a value. A Super I/O
+  `mem.dimm.temp` on `chip/spd5118-5X`; a series exists only once its input reported a value. Values that are not
+  readings are not sent (item 309): a temperature or voltage input without a name whose two bytes read 0x00 0x00
+  (nothing connected) is absent, not 0 °C or 0 V (ING-01; a named input and a fan header keep a 0); a register image
+  in which every ATX rail of the profile (+12 V, +5 V, +3.3 V: vin0, vin1, vin8) was read and reads 0 V is an
+  error of the cycle and the chip is detected again, as for an all-0xFF image (ING-05,
+  `nct6687::rails_at_zero`; one rail at 0 V beside rails that read is kept); a Tctl register whose bits 31-21 are
+  all 0 and an SPD5118 temperature word of 0x0000 are absent (ING-06). A Super I/O
   temperature or voltage input without a name in §10.1, and a fan header's speed, become a series only once they
   read a value other than 0 (item 309, ING-01 and ING-03): the register pair of an unconnected input reads 0x00 0x00
   (0 °C, 0 V) and an empty header 0 rpm, and on the development board temp4 to temp15, vin13 and the headers fan0,
@@ -1480,8 +1487,8 @@ reported, "after" the same register image decoded by the corrected table (golden
 | temp1 | 0x102 | System | | 38.5 °C | 38.5 °C | System 38.5 °C |
 | temp2 | 0x104 | VRM MOS | | 46.5 °C | 46.5 °C | MOS 48.0 °C |
 | temp3 | 0x106 | Chipset | | 39 °C | 39 °C | Chipset A 39.0 °C |
-| temp4-10 | 0x108-0x114 | (none; read 0) | | 0 °C | 0 °C | not shown |
-| temp11-15 | 0x116-0x11E | (none; added) | | not read | next batch | T15 48.0 °C: probably one of these |
+| temp4-10 | 0x108-0x114 | (none; read 0) | | 0 °C | absent (0x00 0x00, item 309) | not shown |
+| temp11-15 | 0x116-0x11E | (none; added, then removed: read 0, item 309) | | not read | not read | T15 48.0 °C: not among them |
 | vin0 | 0x120 | +12 V | 12 | 12.096 V | 12.096 V | +12V 12.096 V |
 | vin1 | 0x122 | +5 V | 5 | 5.070 V | 5.070 V | +5V 5.070 V |
 | vin2 | 0x124 | CPU SoC (was Vcore) | 1 | 1.026 V | 1.026 V | CPU NB/SoC 1.024 V |
@@ -1495,7 +1502,7 @@ reported, "after" the same register image decoded by the corrected table (golden
 | vin10 | 0x13E | (none; was VREF) | 1 | 0.744 V | 0.744 V | not shown |
 | vin11 | 0x136 | VTT (was VSB) | 1 (was 2) | 4.088 V | 2.044 V | VTT 2.044 V |
 | vin12 | 0x138 | VBAT (was AVSB) | 1 (was 2) | 6.264 V | 3.132 V | VBAT 3.128 V |
-| vin13 | 0x13C | (none; was VBAT) | 1 (was 2) | 0 V | 0 V | not shown |
+| vin13 | 0x13C | (none; was VBAT; not read since item 309) | 1 (was 2) | 0 V | not read | not shown |
 | vin14, vin15 | 0x132, 0x134 | (none; added) | 1 | not read | next batch | 3VSB 3.324 V, AVSB 3.328 V: not among the inputs read |
 | fan0 | 0x140 (duty 0x160) | CPU_FAN1 | | 0 rpm | 0 rpm | not shown (no fan) |
 | fan1 | 0x142 (duty 0x161) | PUMP_SYS1 | | 1558 rpm | 1558 rpm | PUMP SYS1 1678 rpm (min 1261) |
@@ -1505,7 +1512,11 @@ reported, "after" the same register image decoded by the corrected table (golden
   only (DEC-107), so SYS_FAN1-6 have speeds and no duty. The duty bytes 0x162-0x167 the old table read belong to
   other headers on this chip (0x163 read 100 % with nothing at 0x146).
 - Registers 0x144-0x14E read 0 while HWiNFO showed four system fans turning, which matches the DR mapping.
-- An input keeps its number when the table is corrected; new inputs are appended (entity names, §15).
+- An input keeps its number when the table is corrected; new inputs are appended (entity names, §15). An input
+  removed from the table stays as a gap (`gap()`, a number the profile does not read) when inputs follow it: vin13
+  since item 309 (ING-01), whose register 0x13C and the temperatures 11-15 read 0 in the batch of 2026-10-06 and in
+  every stored sample from 2026-11-08 to 2026-11-16 (`perfy export`, 85 295 to 86 375 samples a day each, minimum
+  and maximum 0); temperatures 11-15 were the last inputs and are simply gone.
 - The inputs without a name that read 0 (temp4 to temp15 and vin13 on this board) and the headers without a fan
   get no series (item 309, §10): `broker_client::described_after_nonzero`.
 - Generic NCT6687D (non-DR boards; Perfy has no board selection and uses the table above): LibreHardwareMonitor
@@ -1566,7 +1577,10 @@ reported, "after" the same register image decoded by the corrected table (golden
   `cooler.fan.duty` on `chip/kraken`.
 - A speed of 0xFFFF and a duty of 0xFF decode as absent (the all-ones "no reading" of a header without a fan,
   BC-08; D32, DEC-137, without a confirming capture: the user does not unplug the fan); a coolant whose tenths
-  byte is not 0-9 (0xFF 0xFF for a missing probe) is absent too. Other values are kept as read (DEC-125).
+  byte is not 0-9 (0xFF 0xFF for a missing probe) is absent too. A report with a coolant of 0.0 °C and a pump at
+  0 rpm is refused whole, as a message that is not a status report (item 309, ING-06: a pump that really stopped
+  still has coolant above 0 °C; the agent keeps its last report, and a cooler that sends only such reports goes
+  silent after 10 s). Other values are kept as read (DEC-125).
 - Each report is sent once and each message written once (item 309, ING-12, DEC-223): the agent sends a decoded
   report at the first send after it, never again, and none that waited more than 1.1 s (one send period and one
   drain; `cooler::MAX_AGE`, it was 3 s of the same report re-sent); the `kraken` provider writes a message at the

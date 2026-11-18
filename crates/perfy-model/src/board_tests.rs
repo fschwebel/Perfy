@@ -78,11 +78,123 @@ mod nct {
         assert!(regs.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(regs.first(), Some(&0x100));
         assert_eq!(regs.last(), Some(&0x161));
-        let duties = MSI.fans.iter().filter(|f| f.duty.is_some()).count();
+        let duties = MSI
+            .fans
+            .iter()
+            .flatten()
+            .filter(|f| f.duty.is_some())
+            .count();
+        assert_eq!(regs.len(), 2 * MSI.pairs().count() + duties);
         assert_eq!(
             regs.len(),
-            2 * (MSI.temperatures.len() + MSI.voltages.len() + MSI.fans.len()) + duties
+            70,
+            "11 temperatures, 15 voltages, 8 fans, 2 duties"
         );
+    }
+
+    /// Item 309, ING-01: the inputs that read 0 in the batch of 2026-10-06 and in nine days of stored data are not
+    /// read: temperatures 11-15 (0x116-0x11E) and voltage 13 (0x13C), which stays a gap so that voltages 14 and 15
+    /// keep their numbers (`chip/nct6687d-r.vin14` is still 0x132). Failed before: 82 registers, 0x13C read.
+    #[test]
+    fn the_inputs_that_read_0_are_not_read_and_the_others_keep_their_numbers() {
+        let regs = MSI.registers();
+        for gone in [0x116u16, 0x118, 0x11A, 0x11C, 0x11E, 0x13C] {
+            assert!(!regs.contains(&gone), "{gone:#x} is read");
+        }
+        assert_eq!(MSI.temperatures.len(), 11);
+        assert_eq!(MSI.voltages.len(), 16);
+        assert_eq!(MSI.voltages[13], None, "vin13 is a gap");
+        assert_eq!(MSI.voltages[14].map(|v| v.register), Some(0x132));
+        assert_eq!(MSI.voltages[15].map(|v| v.register), Some(0x134));
+        assert_eq!(MSI.voltages[12].and_then(|v| v.label), Some("VBAT"));
+    }
+
+    /// Item 309, ING-01: an input without a name whose bytes read 0x00 0x00 (nothing connected) is absent, not
+    /// 0 °C or 0 V; a named input and a fan header keep their 0, and an unnamed input that reads keeps its value.
+    /// Failed before: temp4 decoded to 0 °C and vin5 to 0 V.
+    #[test]
+    fn an_unnamed_input_that_reads_0x00_0x00_is_absent() {
+        let mut image = std::collections::BTreeMap::new();
+        for r in MSI.registers() {
+            image.insert(r, 0u8);
+        }
+        // vin0 (+12 V) reads, so that the rails are not all at 0 V; temp5 (unnamed) reads 30 °C.
+        image.extend([(0x120, 0x3F), (0x121, 0x00), (0x10A, 30), (0x10B, 0)]);
+        let r = decode(&MSI, |a| image.get(&a).copied());
+        assert_eq!(r.temperatures[4], None, "temp4: unnamed, 0x00 0x00");
+        assert_eq!(r.temperatures[5], Some(30.0), "temp5: unnamed, reads");
+        assert_eq!(r.temperatures[0], Some(0.0), "temp0 (CPU): named, kept");
+        assert_eq!(r.voltages[5], None, "vin5: unnamed, 0x00 0x00");
+        assert_eq!(r.voltages[1], Some(0.0), "vin1 (+5 V): named, kept");
+        assert_eq!(r.voltages[13], None, "vin13: a gap");
+        assert_eq!(r.fan_speeds[0], Some(0.0), "a stopped fan is a reading");
+        assert_eq!(r.fan_duties[0], Some(0.0));
+        // An unnamed voltage of 0 mV with data in the low nibble of its second byte is not 0x00 0x00: kept.
+        image.extend([(0x12A, 0x00), (0x12B, 0x05)]);
+        assert_eq!(
+            decode(&MSI, |a| image.get(&a).copied()).voltages[5],
+            Some(0.0)
+        );
+    }
+
+    /// Item 309, ING-05: an image whose ATX rails (+12 V, +5 V, +3.3 V: vin0, vin1, vin8) all read 0 V is not a
+    /// reading, whether every byte is 0 or the rails alone are; one rail at 0 V among rails that read, an image
+    /// without one of the rails read, and a profile without rails are not judged. Failed before: no such rule.
+    #[test]
+    fn an_image_whose_atx_rails_all_read_0_v_is_refused() {
+        let rails: Vec<usize> = MSI
+            .voltages
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| {
+                v.and_then(|v| v.label)
+                    .is_some_and(|l| ATX_RAILS.contains(&l))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(rails, [0, 1, 8], "+12 V, +5 V, +3.3 V");
+        let zeros = |_: u16| Some(0u8);
+        assert!(rails_at_zero(&MSI, zeros), "every byte 0");
+        let image = msi800_batch_image();
+        let rails_only = |a: u16| {
+            if matches!(a, 0x120 | 0x121 | 0x122 | 0x123 | 0x130 | 0x131) {
+                Some(0)
+            } else {
+                image.get(&a).copied()
+            }
+        };
+        assert!(rails_at_zero(&MSI, rails_only), "the rails alone at 0 V");
+        assert!(
+            !rails_at_zero(&MSI, |a| image.get(&a).copied()),
+            "the batch image"
+        );
+        let one_rail = |a: u16| {
+            if matches!(a, 0x122 | 0x123) {
+                Some(0)
+            } else {
+                image.get(&a).copied()
+            }
+        };
+        assert!(!rails_at_zero(&MSI, one_rail), "+5 V alone at 0 V: kept");
+        assert_eq!(decode(&MSI, one_rail).voltages[1], Some(0.0));
+        let cut_short = |a: u16| (a < 0x130).then_some(0u8);
+        assert!(
+            !rails_at_zero(&MSI, cut_short),
+            "+3.3 V not read: not judged"
+        );
+        assert!(!rails_at_zero(&MSI, |_| None), "nothing read");
+        let low_nibble = |a: u16| Some(if a == 0x121 { 0x10 } else { 0 });
+        assert!(
+            !rails_at_zero(&MSI, low_nibble),
+            "+12 V reads 12 mV: not 0 V"
+        );
+        let no_rails = Profile {
+            name: "test",
+            temperatures: &[],
+            voltages: &[],
+            fans: &[],
+        };
+        assert!(!rails_at_zero(&no_rails, zeros), "a profile without rails");
     }
 
     /// A synthesised register image of the MSI profile decodes input by input; a byte that was not read leaves
@@ -255,12 +367,11 @@ mod nct {
             (2, "VRM MOS", 48.0, 2.0),
             (3, "Chipset", 39.0, 2.0),
         ] {
-            if MSI.temperatures[i].label != Some(label)
-                || !close(r.temperatures[i], want, tolerance)
-            {
+            let name = MSI.temperatures[i].and_then(|t| t.label);
+            if name != Some(label) || !close(r.temperatures[i], want, tolerance) {
                 wrong.push(format!(
-                    "temp{i} {:?} {:?}, HWiNFO {label} {want}",
-                    MSI.temperatures[i].label, r.temperatures[i]
+                    "temp{i} {name:?} {:?}, HWiNFO {label} {want}",
+                    r.temperatures[i]
                 ));
             }
         }
@@ -276,14 +387,17 @@ mod nct {
             (12, "VBAT", 3.128, false),
         ] {
             let tolerance = want * if rough { 0.05 } else { 0.02 };
-            if MSI.voltages[i].label != Some(label) || !close(r.voltages[i], want, tolerance) {
+            let name = MSI.voltages[i].and_then(|v| v.label);
+            if name != Some(label) || !close(r.voltages[i], want, tolerance) {
                 wrong.push(format!(
-                    "vin{i} {:?} {:?}, HWiNFO {label} {want}",
-                    MSI.voltages[i].label, r.voltages[i]
+                    "vin{i} {name:?} {:?}, HWiNFO {label} {want}",
+                    r.voltages[i]
                 ));
             }
         }
-        if MSI.fans[1].label != Some("PUMP_SYS1") || !close(r.fan_speeds[1], 1678.0, 1678.0 * 0.1) {
+        if MSI.fans[1].and_then(|f| f.label) != Some("PUMP_SYS1")
+            || !close(r.fan_speeds[1], 1678.0, 1678.0 * 0.1)
+        {
             wrong.push(format!("fan1 {:?}, HWiNFO PUMP SYS1 1678", r.fan_speeds[1]));
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
@@ -299,35 +413,41 @@ mod nct {
         let name = |l: Option<&str>| l.unwrap_or("-").to_owned();
         let mut out = String::new();
         for (i, (t, v)) in MSI.temperatures.iter().zip(&r.temperatures).enumerate() {
-            out += &format!(
-                "temp{i} {:#05x} {} = {}
-",
-                t.register,
-                name(t.label),
-                show(*v)
-            );
+            out += &match t {
+                Some(t) => format!(
+                    "temp{i} {:#05x} {} = {}\n",
+                    t.register,
+                    name(t.label),
+                    show(*v)
+                ),
+                None => format!("temp{i} not read\n"),
+            };
         }
         for (i, (input, v)) in MSI.voltages.iter().zip(&r.voltages).enumerate() {
-            out += &format!(
-                "vin{i} {:#05x} x{} {} = {}
-",
-                input.register,
-                input.factor,
-                name(input.label),
-                show(*v)
-            );
+            out += &match input {
+                Some(input) => format!(
+                    "vin{i} {:#05x} x{} {} = {}\n",
+                    input.register,
+                    input.factor,
+                    name(input.label),
+                    show(*v)
+                ),
+                None => format!("vin{i} not read\n"),
+            };
         }
         for (i, fan) in MSI.fans.iter().enumerate() {
-            out += &format!(
-                "fan{i} {:#05x} {} = {} rpm, duty {} {}
-",
-                fan.register,
-                name(fan.label),
-                show(r.fan_speeds[i]),
-                fan.duty
-                    .map_or_else(|| "-".to_owned(), |d| format!("{d:#05x}")),
-                show(r.fan_duties[i])
-            );
+            out += &match fan {
+                Some(fan) => format!(
+                    "fan{i} {:#05x} {} = {} rpm, duty {} {}\n",
+                    fan.register,
+                    name(fan.label),
+                    show(r.fan_speeds[i]),
+                    fan.duty
+                        .map_or_else(|| "-".to_owned(), |d| format!("{d:#05x}")),
+                    show(r.fan_duties[i])
+                ),
+                None => format!("fan{i} not read\n"),
+            };
         }
         let golden = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/golden/nct6687-msi800-batch.txt");
@@ -404,7 +524,7 @@ mod zen {
             Some(94.0),
             "one select bit: no offset"
         );
-        assert_eq!(tctl(0), Some(0.0));
+        assert_eq!(tctl(1 << 21), Some(0.125), "the lowest reading");
         assert_eq!(
             tctl(0xFFE0_0000),
             Some(255.875),
@@ -414,6 +534,20 @@ mod zen {
             tctl(u32::MAX),
             None,
             "all ones: the SMN read did not answer"
+        );
+    }
+
+    /// Item 309, ING-06: a Tctl register whose bits 31-21 are all 0 is not a reading (0.000 °C, or -49 °C with
+    /// the range-select or temperature-select bits), whatever its lower bits. Failed before: `tctl(0)` was 0 °C.
+    #[test]
+    fn a_tctl_register_of_zeros_is_not_a_reading() {
+        for reg in [0, 1 << 19, 3 << 16, (1 << 21) - 1] {
+            assert_eq!(tctl(reg), None, "{reg:#x}");
+        }
+        assert_eq!(
+            tctl((393 << 21) | (1 << 19)),
+            Some(0.125),
+            "-49 °C offset: kept"
         );
     }
 
@@ -697,6 +831,15 @@ mod spd {
         assert_eq!(temperature(0xFFF8), Some(-0.5), "not all ones");
     }
 
+    /// Item 309, ING-06: a temperature word of 0x0000 (0.00 °C) is not a reading; the next step up and down are.
+    /// Failed before: 0x0000 decoded to 0 °C.
+    #[test]
+    fn a_temperature_word_of_zeros_is_not_a_reading() {
+        assert_eq!(temperature(0x0000), None);
+        assert_eq!(temperature(1 << 2), Some(0.25));
+        assert_eq!(temperature(0x7FF << 2), Some(-0.25));
+    }
+
     #[test]
     fn the_device_type_and_the_sensor_switch_are_read() {
         assert!(is_spd5118(0x1851));
@@ -792,6 +935,51 @@ mod cooler {
                 s.fan_duty
             ),
             (Some(31.4), None, None, None, None)
+        );
+    }
+
+    /// Item 309, ING-06: a report with a coolant of 0.0 °C and a pump at 0 rpm is refused whole (a report whose
+    /// fields were not filled); a stopped pump with coolant above 0 °C, and a coolant of 0.0 °C with the pump
+    /// turning, are kept as read. Failed before: the report of zeros decoded to 0 °C and 0 rpm.
+    #[test]
+    fn a_report_with_coolant_and_pump_at_0_is_refused_whole() {
+        let mut zeros = vec![0u8; 64];
+        zeros[..2].copy_from_slice(&[0x75, 0x02]);
+        assert_eq!(status(&zeros), None, "every field 0");
+        let mut r = report();
+        r[15] = 0;
+        r[16] = 0;
+        r[17..19].copy_from_slice(&[0, 0]);
+        assert_eq!(
+            status(&r),
+            None,
+            "coolant 0.0 °C and pump 0 rpm beside a fan that reads"
+        );
+        let mut stopped = report();
+        stopped[17..19].copy_from_slice(&[0, 0]);
+        let s = status(&stopped).unwrap();
+        assert_eq!(
+            (s.coolant, s.pump_speed),
+            (Some(31.4), Some(0.0)),
+            "a stopped pump"
+        );
+        let mut cold = report();
+        cold[15] = 0;
+        cold[16] = 0;
+        let s = status(&cold).unwrap();
+        assert_eq!(
+            (s.coolant, s.pump_speed),
+            (Some(0.0), Some(2000.0)),
+            "kept (DEC-125)"
+        );
+        let mut tenth = report();
+        tenth[15] = 0;
+        tenth[16] = 1;
+        tenth[17..19].copy_from_slice(&[0, 0]);
+        assert_eq!(
+            status(&tenth).unwrap().coolant,
+            Some(0.1),
+            "0.1 °C is not 0.0 °C"
         );
     }
 

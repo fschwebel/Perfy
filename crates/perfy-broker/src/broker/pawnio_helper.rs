@@ -72,7 +72,8 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::time::{Duration, Instant};
 
-/// Super I/O cycle (temperatures, voltages, fans: 82 EC registers, about 492 port calls when the EC is idle).
+/// Super I/O cycle (temperatures, voltages, fans: 70 EC registers on the MSI profile since item 309, about 420
+/// port calls when the EC is idle).
 pub const SUPERIO_PERIOD: Duration = Duration::from_secs(2);
 /// CPU temperature cycle (Tctl and the CCDs: up to 9 SMN reads).
 pub const CPU_PERIOD: Duration = Duration::from_secs(1);
@@ -555,13 +556,16 @@ pub enum SuperioRead {
     Samples(Vec<BoardSample>),
     /// Every byte read was 0xFF: the monitor's I/O range does not answer (SG5-F05); the chip is detected again.
     Floating,
+    /// Every ATX rail of the profile read 0 V (`nct6687::rails_at_zero`, item 309, ING-05): not a reading; the chip
+    /// is detected again.
+    RailsAtZero,
     /// The EC page register stayed selected (busy) at the cycle's first register, so nothing was read: the bus is
     /// in use by another tool, or a page register a dead tool left selected; the cycle is contended (SG5-F17).
     Busy,
 }
 
 /// One Super I/O cycle: every register of the profile, decoded into the four Super I/O groups; a floating image
-/// (all bytes 0xFF) is not decoded.
+/// (all bytes 0xFF) and an image whose ATX rails all read 0 V are not decoded.
 pub fn read_superio<E: Exec>(
     s: &mut Session<'_, E>,
     superio: SuperIo,
@@ -584,6 +588,9 @@ pub fn read_superio<E: Exec>(
     }
     if nct6687::is_floating(profile, |a| image.get(&a).copied()) {
         return Ok(SuperioRead::Floating);
+    }
+    if nct6687::rails_at_zero(profile, |a| image.get(&a).copied()) {
+        return Ok(SuperioRead::RailsAtZero);
     }
     let r = nct6687::decode(profile, |a| image.get(&a).copied());
     Ok(SuperioRead::Samples(vec![
@@ -863,6 +870,16 @@ impl<E: Exec, L: Locks> Hardware<E, L> {
                                     detail:
                                         "the Super I/O monitor registers all read 0xFF (no answer)"
                                             .to_owned(),
+                                    fatal: false,
+                                })
+                            }
+                            SuperioRead::RailsAtZero => {
+                                // Not a reading either (ING-05): the same treatment as a floating image.
+                                devices.superio = Device::Unknown;
+                                Err(CallError {
+                                    code: 0,
+                                    detail: "the Super I/O ATX rails all read 0 V (not a reading)"
+                                        .to_owned(),
                                     fatal: false,
                                 })
                             }

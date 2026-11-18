@@ -8159,10 +8159,11 @@ $script:PawnioBusMutexDacl = 'D:(A;;0x1F0001;;;SY)(A;;0x1F0001;;;BA)'
 $script:PawnioBatchSeconds = 120
 $script:PawnioGroups = @('SuperIoTemperature', 'SuperIoVoltage', 'SuperIoFanSpeed', 'SuperIoFanDuty', 'CpuTemperature', 'DimmTemperature')
 # Labels of the values for the comparison with HWiNFO: the names of perfy-model board.rs nct6687::MSI, input by
-# input (an input without a name is temp<i>, vin<i> or fan<i>, its entity name; PawnioBatch.Tests.ps1 checks
-# the lists against board.rs, BC-276), Tctl and CCD 0 to 7, and the SPD5118 hubs at SMBus 0x50 to 0x57.
+# input (an input without a name, or a number the profile does not read, is temp<i>, vin<i> or fan<i>, its entity
+# name; PawnioBatch.Tests.ps1 checks the lists against board.rs, BC-276), Tctl and CCD 0 to 7, and the SPD5118
+# hubs at SMBus 0x50 to 0x57.
 $script:PawnioValueLabels = [ordered]@{
-    SuperIoTemperature = @('CPU', 'System', 'VRM MOS', 'Chipset', 'temp4', 'temp5', 'temp6', 'temp7', 'temp8', 'temp9', 'temp10', 'temp11', 'temp12', 'temp13', 'temp14', 'temp15')
+    SuperIoTemperature = @('CPU', 'System', 'VRM MOS', 'Chipset', 'temp4', 'temp5', 'temp6', 'temp7', 'temp8', 'temp9', 'temp10')
     SuperIoVoltage     = @('+12 V', '+5 V', 'CPU SoC', 'CPU VDDIO', 'Vcore', 'vin5', 'vin6', 'vin7', '+3.3 V', 'VREF', 'vin10', 'VTT', 'VBAT', 'vin13', 'vin14', 'vin15')
     SuperIoFanSpeed    = @('CPU_FAN1', 'PUMP_SYS1', 'SYS_FAN1', 'SYS_FAN2', 'SYS_FAN3', 'SYS_FAN4', 'SYS_FAN5', 'SYS_FAN6')
     SuperIoFanDuty     = @('CPU_FAN1', 'PUMP_SYS1', 'SYS_FAN1', 'SYS_FAN2', 'SYS_FAN3', 'SYS_FAN4', 'SYS_FAN5', 'SYS_FAN6')

@@ -338,12 +338,13 @@ fn board_input(name: &str) -> Option<(&str, Option<&'static str>)> {
         .find(|c: char| c.is_ascii_digit())
         .unwrap_or(input.len());
     let (kind, number) = input.split_at(split);
-    // The names of the one Super I/O profile, from its table (BC-276: one table, no copy here).
+    // The names of the MSI profile, from its table (BC-276: one table, no copy here); an input number it does not
+    // read (a gap) has no name.
     let profile = &perfy_model::board::nct6687::MSI;
     let probable = number.parse::<usize>().ok().and_then(|n| match kind {
-        "temp" => profile.temperatures.get(n)?.label,
-        "vin" => profile.voltages.get(n)?.label,
-        "fan" => profile.fans.get(n)?.label,
+        "temp" => (*profile.temperatures.get(n)?)?.label,
+        "vin" => (*profile.voltages.get(n)?)?.label,
+        "fan" => (*profile.fans.get(n)?)?.label,
         _ => None,
     });
     Some((input, probable))

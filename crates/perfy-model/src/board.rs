@@ -101,51 +101,58 @@ pub mod nct6687 {
 
     /// Which registers a board uses, with their factors and names in one table: an input's index in these lists
     /// is its number in the entity names (`chip/nct6687d-r.temp<i>`, sensors.md §15), so an input keeps its
-    /// index when the table is corrected and new inputs are appended.
+    /// index when the table is corrected and new inputs are appended. A `None` entry is a number the profile does
+    /// not read (an input removed from the table, or one whose register meaning differs on the profile's boards):
+    /// it stays in the list so that the inputs after it keep their numbers (item 309, ING-01, ING-04).
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct Profile {
         pub name: &'static str,
-        pub temperatures: &'static [Temperature],
-        pub voltages: &'static [VoltageInput],
-        pub fans: &'static [Fan],
+        pub temperatures: &'static [Option<Temperature>],
+        pub voltages: &'static [Option<VoltageInput>],
+        pub fans: &'static [Option<Fan>],
     }
 
-    const fn t(register: u16, label: &'static str) -> Temperature {
-        Temperature {
+    const fn t(register: u16, label: &'static str) -> Option<Temperature> {
+        Some(Temperature {
             register,
             label: Some(label),
-        }
+        })
     }
 
-    const fn t_(register: u16) -> Temperature {
-        Temperature {
+    const fn t_(register: u16) -> Option<Temperature> {
+        Some(Temperature {
             register,
             label: None,
-        }
+        })
     }
 
-    const fn v(register: u16, factor: f32, label: &'static str) -> VoltageInput {
-        VoltageInput {
+    const fn v(register: u16, factor: f32, label: &'static str) -> Option<VoltageInput> {
+        Some(VoltageInput {
             register,
             factor,
             label: Some(label),
-        }
+        })
     }
 
-    const fn v_(register: u16) -> VoltageInput {
-        VoltageInput {
+    const fn v_(register: u16) -> Option<VoltageInput> {
+        Some(VoltageInput {
             register,
             factor: 1.0,
             label: None,
-        }
+        })
     }
 
-    const fn f(register: u16, duty: Option<u16>, label: &'static str) -> Fan {
-        Fan {
+    const fn f(register: u16, duty: Option<u16>, label: &'static str) -> Option<Fan> {
+        Some(Fan {
             register,
             duty,
             label: Some(label),
-        }
+        })
+    }
+
+    /// An input number the profile does not read (see [`Profile`]).
+    const fn gap<T>() -> Option<T> {
+        None
     }
 
     /// The chipsets of MSI's 800-series boards, the family whose layout [`MSI`] follows: AMD AM5 X870E, X870,
@@ -176,10 +183,12 @@ pub mod nct6687 {
     /// names for the same registers. The system fans read at 0x15E down to 0x154 (LibreHardwareMonitor's
     /// NCT6687DR mapping and the `nct6687d` driver's `msi_alt1` list of 800-series boards); their duties are on EC
     /// page 0x0E, which Perfy does not select (DEC-107), so only CPU_FAN1 and PUMP_SYS1 have a duty. Inputs
-    /// without a name read in the batch but are not shown by HWiNFO (temperatures 4-10 read 0; voltages 5-7, 10
-    /// and 13), or were added to find HWiNFO's 3VSB, AVSB and T15 (temperatures 11-15 at 0x116-0x11E, voltages
-    /// 14-15 at 0x132 and 0x134) *(unverified: the system-fan registers and the added inputs until the next
-    /// staged batch)*.
+    /// without a name read in the batch but are not shown by HWiNFO (temperatures 4-10 read 0; voltages 5-7 and
+    /// 10), or were added to find HWiNFO's 3VSB and AVSB (voltages 14-15 at 0x132 and 0x134) *(unverified: the
+    /// system-fan registers and the added inputs until the next staged batch)*. Not read (item 309, ING-01): the
+    /// temperatures 11-15 at 0x116-0x11E, added to find HWiNFO's T15, and the voltage 13 at 0x13C, which read 0 in
+    /// the batch of 2026-10-06 and in every stored sample from 2026-11-08 to 2026-11-16; voltage 13 stays a gap so
+    /// that voltages 14 and 15 keep their numbers.
     pub const MSI: Profile = Profile {
         name: "nct6687d-r",
         temperatures: &[
@@ -194,11 +203,6 @@ pub mod nct6687 {
             t_(0x110),
             t_(0x112),
             t_(0x114),
-            t_(0x116),
-            t_(0x118),
-            t_(0x11A),
-            t_(0x11C),
-            t_(0x11E),
         ],
         voltages: &[
             v(0x120, 12.0, "+12 V"),
@@ -214,7 +218,7 @@ pub mod nct6687 {
             v_(0x13E),
             v(0x136, 1.0, "VTT"),
             v(0x138, 1.0, "VBAT"),
-            v_(0x13C),
+            gap(),
             v_(0x132),
             v_(0x134),
         ],
@@ -239,16 +243,24 @@ pub mod nct6687 {
         pub fn registers(&self) -> Vec<u16> {
             let pair = |r: u16| [r, r.saturating_add(1)];
             let mut out: Vec<u16> = self
-                .temperatures
-                .iter()
-                .flat_map(|t| pair(t.register))
-                .chain(self.voltages.iter().flat_map(|v| pair(v.register)))
-                .chain(self.fans.iter().flat_map(|f| pair(f.register)))
-                .chain(self.fans.iter().filter_map(|f| f.duty))
+                .pairs()
+                .flat_map(pair)
+                .chain(self.fans.iter().flatten().filter_map(|f| f.duty))
                 .collect();
             out.sort_unstable();
             out.dedup();
             out
+        }
+
+        /// The first register of every two-byte input the profile reads (temperatures, voltages, fan speeds), in
+        /// table order.
+        pub fn pairs(&self) -> impl Iterator<Item = u16> + '_ {
+            self.temperatures
+                .iter()
+                .flatten()
+                .map(|t| t.register)
+                .chain(self.voltages.iter().flatten().map(|v| v.register))
+                .chain(self.fans.iter().flatten().map(|f| f.register))
         }
 
         /// Whether the profile is well formed: at most [`MAX_INPUTS`] inputs per kind, registers in the monitor
@@ -256,13 +268,9 @@ pub mod nct6687 {
         pub fn is_valid(&self) -> bool {
             let in_page = |r: u16| (0x100..=0x1FE).contains(&r);
             let mut bytes: Vec<u16> = self
-                .temperatures
-                .iter()
-                .map(|t| t.register)
-                .chain(self.voltages.iter().map(|v| v.register))
-                .chain(self.fans.iter().map(|f| f.register))
+                .pairs()
                 .flat_map(|r| [r, r.saturating_add(1)])
-                .chain(self.fans.iter().filter_map(|f| f.duty))
+                .chain(self.fans.iter().flatten().filter_map(|f| f.duty))
                 .collect();
             let count = bytes.len();
             bytes.sort_unstable();
@@ -281,18 +289,36 @@ pub mod nct6687 {
             .iter()
             .all(|&n| n <= MAX_INPUTS)
                 && bytes.len() == count
-                && self.temperatures.iter().all(|t| in_page(t.register))
+                && self
+                    .temperatures
+                    .iter()
+                    .flatten()
+                    .all(|t| in_page(t.register))
                 && self
                     .fans
                     .iter()
+                    .flatten()
                     .all(|f| in_page(f.register) && f.duty.is_none_or(in_page))
                 && self
                     .voltages
                     .iter()
+                    .flatten()
                     .all(|v| in_page(v.register) && v.factor.is_finite() && v.factor > 0.0)
-                && unique(self.temperatures.iter().filter_map(|t| t.label).collect())
-                && unique(self.voltages.iter().filter_map(|v| v.label).collect())
-                && unique(self.fans.iter().filter_map(|f| f.label).collect())
+                && unique(
+                    self.temperatures
+                        .iter()
+                        .flatten()
+                        .filter_map(|t| t.label)
+                        .collect(),
+                )
+                && unique(
+                    self.voltages
+                        .iter()
+                        .flatten()
+                        .filter_map(|v| v.label)
+                        .collect(),
+                )
+                && unique(self.fans.iter().flatten().filter_map(|f| f.label).collect())
         }
     }
 
@@ -328,8 +354,9 @@ pub mod nct6687 {
     }
 
     /// The decoded inputs of one read cycle, in profile order (`fan_duties` in fan order, `None` for a header
-    /// without a duty register); an input whose bytes were not read, or that carries no reading (an open
-    /// temperature input, both bytes 0xFF), is `None`. A value outside its physical range is kept (DEC-125).
+    /// without a duty register); an input whose bytes were not read, that the profile does not read (a gap), or
+    /// that carries no reading (an open temperature input, both bytes 0xFF, both bytes 0x00 on an input without a
+    /// name) is `None`. A value outside its physical range is kept (DEC-125).
     #[derive(Debug, Clone, PartialEq, Default)]
     pub struct Readings {
         pub temperatures: Vec<Option<f32>>,
@@ -351,6 +378,32 @@ pub mod nct6687 {
         all_ones && read > 0
     }
 
+    /// The names of the ATX supply rails a profile may monitor (item 309, ING-05).
+    pub const ATX_RAILS: [&str; 3] = ["+12 V", "+5 V", "+3.3 V"];
+
+    /// Whether every ATX rail the profile names ([`ATX_RAILS`]: vin0, vin1 and vin8 on [`MSI`]) was read and
+    /// decodes to 0 V, the profile naming at least one: such an image is not a reading (item 309, ING-05, the
+    /// mirror of SG5-F05's all-ones rule), since a running board never has its ATX rails at 0 V. An EC that
+    /// answers the page handshake while its monitor registers read 0x00 (while it restarts its monitor after a
+    /// reset or a resume, for example) would give it, with 0 °C on every temperature and 0 rpm on every fan, all
+    /// inside their ranges. One rail at 0 V beside rails that read is kept as read (DEC-125); an image in which a
+    /// rail was not read (a cycle the EC cut short) is not judged.
+    pub fn rails_at_zero(profile: &Profile, byte: impl Fn(u16) -> Option<u8>) -> bool {
+        let rails: Vec<VoltageInput> = profile
+            .voltages
+            .iter()
+            .flatten()
+            .filter(|v| v.label.is_some_and(|l| ATX_RAILS.contains(&l)))
+            .copied()
+            .collect();
+        // 0 mV: the high byte 0 and no millivolt in the high nibble of the low byte ([`voltage`]).
+        !rails.is_empty()
+            && rails.iter().all(|v| {
+                let pair = byte(v.register).zip(v.register.checked_add(1).and_then(&byte));
+                pair.is_some_and(|(hi, lo)| hi == 0 && lo >> 4 == 0)
+            })
+    }
+
     /// Decodes a register image (`byte(register)` gives a byte read in this cycle, `None` for one not read). A
     /// floating image ([`is_floating`]) decodes to no value at all: 0xFF would otherwise read as -0.5 °C,
     /// 4.095 V or 8.19 V and a 100 % duty, all plausible values (SG5-F05).
@@ -358,6 +411,12 @@ pub mod nct6687 {
     /// A monitor can also stop answering part-way through a cycle (R3-F01): each two-byte input whose bytes both
     /// read 0xFF is absent, and when any did, so is each duty of 0xFF (it cannot be told from a floating byte;
     /// a duty below 0xFF was read while the monitor answered).
+    ///
+    /// A temperature or voltage input without a name whose bytes both read 0x00 is absent, not 0 °C or 0 V
+    /// (item 309, ING-01): that is what an input with nothing connected reads (temperatures 4-15 and voltage 13 of
+    /// the development board read so in every sample from 2026-11-08 to 2026-11-16), and an input without a name
+    /// has no reading Perfy can check. A named input keeps a 0 (the ATX rails are judged on the whole image,
+    /// [`rails_at_zero`]), and so does a fan header: 0 rpm is a stopped fan.
     pub fn decode(profile: &Profile, byte: impl Fn(u16) -> Option<u8>) -> Readings {
         if is_floating(profile, &byte) {
             return Readings {
@@ -370,33 +429,45 @@ pub mod nct6687 {
         let all_ones = |p: &(u8, u8)| *p == (0xFF, 0xFF);
         let raw = |r: u16| Some((byte(r)?, byte(r.checked_add(1)?)?));
         let pair = |r: u16| raw(r).filter(|p| !all_ones(p));
+        // An input without a name reads 0x00 0x00 when nothing is connected to it.
+        let named_or_read = |label: Option<&str>, p: &(u8, u8)| label.is_some() || *p != (0, 0);
         let floated = profile
-            .temperatures
-            .iter()
-            .map(|t| t.register)
-            .chain(profile.voltages.iter().map(|v| v.register))
-            .chain(profile.fans.iter().map(|f| f.register))
+            .pairs()
             .any(|r| raw(r).is_some_and(|p| all_ones(&p)));
         Readings {
             temperatures: profile
                 .temperatures
                 .iter()
-                .map(|t| pair(t.register).and_then(|(a, b)| temperature(a, b)))
+                .map(|t| {
+                    let t = (*t)?;
+                    pair(t.register)
+                        .filter(|p| named_or_read(t.label, p))
+                        .and_then(|(a, b)| temperature(a, b))
+                })
                 .collect(),
             voltages: profile
                 .voltages
                 .iter()
-                .map(|v| pair(v.register).map(|(a, b)| voltage(a, b, v.factor)))
+                .map(|v| {
+                    let v = (*v)?;
+                    pair(v.register)
+                        .filter(|p| named_or_read(v.label, p))
+                        .map(|(a, b)| voltage(a, b, v.factor))
+                })
                 .collect(),
             fan_speeds: profile
                 .fans
                 .iter()
-                .map(|f| pair(f.register).map(|(a, b)| fan_speed(a, b)))
+                .map(|f| pair((*f)?.register).map(|(a, b)| fan_speed(a, b)))
                 .collect(),
             fan_duties: profile
                 .fans
                 .iter()
-                .map(|f| byte(f.duty?).filter(|&b| !(floated && b == 0xFF)).map(duty))
+                .map(|f| {
+                    byte((*f)?.duty?)
+                        .filter(|&b| !(floated && b == 0xFF))
+                        .map(duty)
+                })
                 .collect(),
         }
     }
@@ -413,9 +484,11 @@ pub mod zen_thermal {
 
     /// Tctl from `THM_TCON_CUR_TMP`: bits 31-21 in steps of 0.125 °C, minus 49 °C when the range-select bit 19
     /// is set or both temperature-select bits 17-16 are set. `None` for an all-ones register (the SMN read did
-    /// not answer, SG5-F05); any other value is kept as read (DEC-125).
+    /// not answer, SG5-F05) and for a register whose bits 31-21 are all 0 (item 309, ING-06: 0.000 °C, or
+    /// -49 °C with the offset, is what a register that was not filled reads; the Ryzen Master helper drops a Tctl
+    /// of 0 for the same metric, DEC-220); any other value is kept as read (DEC-125).
     pub fn tctl(reg: u32) -> Option<f32> {
-        if reg == u32::MAX {
+        if reg == u32::MAX || reg >> 21 == 0 {
             return None;
         }
         let raw = f32::from(u16::try_from(reg >> 21).unwrap_or(u16::MAX)) * 0.125;
@@ -858,9 +931,10 @@ pub mod spd5118 {
 
     /// The temperature from the word read at [`TEMPERATURE`]: bits 12-2 as an 11-bit two's complement number of
     /// 0.25 °C steps, kept as read (DEC-125). An all-ones word (what a bus that does not answer returns) is not a
-    /// reading: it would decode to -0.25 °C (SG5-F05).
+    /// reading: it would decode to -0.25 °C (SG5-F05); nor is a word of 0x0000 (item 309, ING-06: 0.00 °C, what a
+    /// transfer that returned no data reads; a DIMM in a running PC is never at 0 °C).
     pub fn temperature(word: u16) -> Option<f32> {
-        if word == u16::MAX {
+        if word == u16::MAX || word == 0 {
             return None;
         }
         let raw = (word >> 2) & 0x7FF;
@@ -938,7 +1012,9 @@ pub mod kraken {
     /// in 23-24, fan duty % in 25. `None` for any other message; a field the report does not carry, or a coolant
     /// whose tenths byte is not 0-9 (the cooler reports 0xFF 0xFF for a missing probe), a speed of 0xFFFF and a
     /// duty of 0xFF (the all-ones "no reading" of a header without a fan, BC-08; D32, DEC-137) are absent. Every
-    /// other field is kept as read, inside its range or not (DEC-125).
+    /// other field is kept as read, inside its range or not (DEC-125). A report with a coolant of 0.0 °C and a
+    /// pump at 0 rpm is refused whole, as a report that is not a status (item 309, ING-06): a pump that really
+    /// stopped still has coolant above 0 °C, so both at 0 is a report whose fields were not filled.
     pub fn status(report: &[u8]) -> Option<Status> {
         let head = report.get(..2)?;
         if !STATUS_HEADERS.iter().any(|h| h == head) {
@@ -955,9 +1031,14 @@ pub mod kraken {
             }
             _ => None,
         };
+        let pump_speed = word(17);
+        // A coolant of 0.0 °C: whole 0, tenths 0.
+        if (b(15), b(16)) == (Some(0), Some(0)) && pump_speed == Some(0) {
+            return None;
+        }
         Some(Status {
             coolant,
-            pump_speed: word(17).map(f32::from),
+            pump_speed: pump_speed.map(f32::from),
             pump_duty: percent(19),
             fan_speed: word(23).map(f32::from),
             fan_duty: percent(25),

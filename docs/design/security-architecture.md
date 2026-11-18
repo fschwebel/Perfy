@@ -640,7 +640,8 @@ mode is left with the exit key after each slot's detection on every path (both r
 budget, SG5-F04); a busy controller ends the cycle's reads, and a cycle that read nothing (the page register stayed
 selected from the first register: another tool, or one that died holding it) is sent as contended (SG5-F17); a register image whose bytes all read 0xFF (the
 monitor's I/O range does not answer) is refused, not decoded: the cycle is an error and the chip is detected again
-(SG5-F05); the SMBus port must still read 0
+(SG5-F05), and so is an image whose ATX rails (+12 V, +5 V, +3.3 V) all read 0 V (item 309, ING-05: an EC that
+answers the page handshake while its monitor registers read 0x00); the SMBus port must still read 0
 before each DIMM cycle (another tool moved it: the cycle is skipped as contended); the Super I/O chip ID and a stable
 base address (read twice) are required before the module's BAR scan.
 

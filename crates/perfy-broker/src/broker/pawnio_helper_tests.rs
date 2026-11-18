@@ -133,6 +133,8 @@ struct Board {
     /// Page-register reads that return busy before each register read (a busy controller that still answers).
     busy_each: u32,
     busy_left: Option<u32>,
+    /// After this many data reads, every monitor register reads 0x00 (an EC whose monitor restarts).
+    zero_after_reads: Option<u32>,
     // SMN.
     smn: BTreeMap<u32, u32>,
     // SMBus.
@@ -184,6 +186,7 @@ impl Board {
             busy_after_reads: None,
             busy_each: 0,
             busy_left: None,
+            zero_after_reads: None,
             smn,
             port: 0,
             spd,
@@ -309,7 +312,14 @@ impl Exec for Board {
                 }
                 self.busy_left = None;
                 let addr = (u16::from(self.page) << 8) | u16::from(self.index);
-                u64::from(self.image.get(&addr).copied().unwrap_or(0))
+                match self.zero_after_reads.as_mut() {
+                    Some(0) => 0,
+                    Some(n) => {
+                        *n -= 1;
+                        u64::from(self.image.get(&addr).copied().unwrap_or(0))
+                    }
+                    None => u64::from(self.image.get(&addr).copied().unwrap_or(0)),
+                }
             }
             Call::ReadSmn(r) => u64::from(self.smn.get(&r.address()).copied().unwrap_or(0)),
             Call::SmbusIdentity => return Ok([0, 0x0B00, 0x790B_1022]),
@@ -547,7 +557,7 @@ fn run_busy(
 /// one period later: no budget second holds two cycles, whether Resume comes just after a loop cycle or not.
 #[test]
 fn start_and_resume_read_the_super_io_once_per_budget_second() {
-    assert_eq!(nct6687::MSI.registers().len(), 82, "the MS-7E49 read list");
+    assert_eq!(nct6687::MSI.registers().len(), 70, "the MS-7E49 read list");
     let first = MonitorRegister::new(nct6687::MSI.registers()[0]).unwrap();
     for resume in [2.05, 2.5, 3.5, 4.0] {
         let (code, _, seconds) = run_busy(0, resume, 8.5);
@@ -694,6 +704,86 @@ fn an_all_ones_register_image_is_an_error_and_the_chip_is_detected_again() {
         other => panic!("{other:?}"),
     }
     assert_eq!(scans(&hw), before + 2, "detected again once it answers");
+}
+
+/// Item 309, ING-05: an image whose ATX rails all read 0 V (here every monitor register reads 0x00, as an EC that
+/// answers the page handshake while its monitor restarts) sends no value: the cycle fails (Unavailable,
+/// Transient) and the next one detects the chip again; values come back once the rails read. The same with only
+/// the rails at 0 V. Failed before: the image was decoded and sent (0 °C, 0 V, 0 rpm).
+#[test]
+fn an_image_whose_rails_read_0_v_is_an_error_and_the_chip_is_detected_again() {
+    for rails_only in [false, true] {
+        let mut hw = hardware();
+        run_for(&mut hw, 0.5);
+        let scans = |hw: &Hardware<Board, FakeLocks>| {
+            hw.exec
+                .calls
+                .iter()
+                .filter(|(c, _)| matches!(c, Call::FindBars))
+                .count()
+        };
+        let saved = hw.exec.image.clone();
+        if rails_only {
+            // The simulated board reads 0 at +5 V and +3.3 V already; +12 V goes to 0 V too.
+            hw.exec.image.extend([(0x120, 0), (0x121, 0)]);
+        } else {
+            hw.exec.image.clear();
+        }
+        let now = Instant::now();
+        let at = |k: u32| now + SUPERIO_PERIOD * k;
+        let before = scans(&hw);
+        for round in 1..=2 {
+            let e = hw.cycle(Bus::Isa, at(round)).unwrap_err();
+            assert!(!e.fatal && e.detail.contains("0 V"), "{e:?}");
+            assert_eq!(hw.devices.superio, Device::Unknown, "round {round}");
+        }
+        assert_eq!(
+            scans(&hw),
+            before + 1,
+            "the second cycle detected the chip again"
+        );
+        hw.exec.image = saved;
+        match hw.cycle(Bus::Isa, at(3)) {
+            Ok(Cycle::Samples(samples)) => assert_eq!(samples[0].get(0), Some(45.5)),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// Item 309, ING-05 and AGENTS.md section 15: while the Super I/O image is refused cycle after cycle, the CPU and
+/// DIMM buses keep sampling at their periods and the helper keeps running (each good cycle reports Running again).
+#[test]
+fn a_refused_super_io_image_leaves_the_other_buses_sampling() {
+    // At the start: the detection's first image is refused and the start fails, as for an all-ones image.
+    let mut hw = hardware();
+    hw.exec.image.clear();
+    let (code, sent) = run_for(&mut hw, 10.5);
+    assert_eq!(code, exit::FAILED);
+    assert!(!sent.iter().any(
+        |(_, r)| matches!(&r.body, Body::Board(b) if b.group == BoardGroup::SuperIoTemperature)
+    ));
+    // Once running: the start reads the real image, then every monitor register reads 0x00.
+    let mut hw = hardware();
+    hw.exec.zero_after_reads = Some(u32::try_from(nct6687::MSI.registers().len()).unwrap());
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock).at(10.5, Command::Stop);
+    let mut audit = CountAudit::default();
+    assert_eq!(
+        run(&mut hw, &mut audit, &mut channel, &clock, 0),
+        exit::OK,
+        "{:?}",
+        channel.states()
+    );
+    assert!(channel.boards(BoardGroup::SuperIoTemperature).is_empty());
+    assert_eq!(channel.boards(BoardGroup::CpuTemperature).len(), 10);
+    assert_eq!(channel.boards(BoardGroup::DimmTemperature).len(), 2);
+    let refusals = channel
+        .states()
+        .iter()
+        .filter(|(s, r)| *s == State::Unavailable && *r == Some(ReasonCode::Transient))
+        .count();
+    assert_eq!(refusals, 5, "one per Super I/O cycle");
+    assert_eq!(channel.states().last(), Some(&(State::Running, None)));
 }
 
 /// SG5-F17: a controller busy only after some registers sends the values it read (not contended).
@@ -1198,6 +1288,41 @@ fn implausible_readings_of_detected_devices_are_sent_as_decoded() {
     assert_eq!((dimm.get(1), dimm.get(3)), (Some(25.5), Some(255.75)));
 }
 
+/// Item 309, ING-06: a Tctl register of zeros and an SPD5118 temperature word of 0x0000 are not readings: once
+/// the devices are detected, the CPU group is sent without Tctl (its CCDs still read) and the DIMM without its
+/// value (the other DIMM still reads); at detection, a Tctl of zeros leaves the CPU absent. Failed before: 0 °C
+/// was sent for both.
+#[test]
+fn a_tctl_or_dimm_register_of_zeros_is_sent_as_absent() {
+    let mut hw = hardware();
+    run_for(&mut hw, 0.5);
+    hw.exec.smn.insert(zen_thermal::TCTL_REGISTER, 0);
+    if let Some(regs) = hw.exec.spd.get_mut(&0x53) {
+        regs.insert(0x31, 0);
+    }
+    let now = Instant::now();
+    let cpu = match hw.cycle(Bus::Pci, now) {
+        Ok(Cycle::Samples(s)) => s[0].clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        (cpu.get(0), cpu.get(1), cpu.get(2)),
+        (None, Some(40.0), Some(41.0))
+    );
+    let dimm = match hw.cycle(Bus::Smbus, now) {
+        Ok(Cycle::Samples(s)) => s[0].clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!((dimm.get(1), dimm.get(3)), (Some(25.5), None));
+    let mut hw = hardware();
+    hw.exec.smn.insert(zen_thermal::TCTL_REGISTER, 0);
+    let (_, sent) = run_for(&mut hw, 0.5);
+    assert_eq!(
+        devices_line(&sent),
+        "devices io=D592@0A20 ccd=none dimm=51,53"
+    );
+}
+
 /// Module errors in five cycles in a row end the helper; a good cycle in between resets the count.
 #[test]
 fn repeated_call_errors_end_the_helper() {
@@ -1441,6 +1566,8 @@ fn os_a_held_real_mutex_makes_the_cycle_contended() {
 /// IntelMSR work. A 5.5 s run over the simulated board against the golden recorded on the code before CS-B2
 /// (`tests/fixtures/pawnio-amd-run.txt`): the count of each call kind, and the SHA-256 of the whole transcript
 /// (every call with the mutex held at that time, every record with its virtual time). `PERFY_BLESS=1` rewrites it.
+/// Re-recorded at item 309 for the AMD path's own changes: ING-01 (70 EC registers a cycle instead of 82: 36
+/// fewer of each EC call kind over the run's three Super I/O reads; the same 17 records).
 #[test]
 fn the_amd_run_matches_the_golden_recorded_before_the_intel_work() {
     let clock = FakeClock::new();
