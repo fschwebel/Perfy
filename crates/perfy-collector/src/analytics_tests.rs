@@ -2072,6 +2072,46 @@ fn a_classifier_panic_is_contained_and_the_following_seconds_are_labelled() {
     );
 }
 
+/// 322 (BC-3029): after a panic caught by the worker, the classifier settles its waiting seconds with the samples
+/// that exist and starts again, as after a gap: the stored labels are those of an engine finished at the panic.
+/// Second 9 is the first busy one: settled across the panic it would be LIMITED (its window holds 10 and 11).
+#[test]
+fn after_a_caught_panic_the_classifier_settles_and_starts_again() {
+    let mut h = Harness::new("analytics-panic-restart", true);
+    for t in 0..10 {
+        h.feed(&second(t, 9));
+    }
+    h.inject_panic();
+    for t in 10..20 {
+        h.feed(&second(t, 9));
+    }
+    h.stop();
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let stored = stored_labels(
+        &view,
+        Timestamp::from_secs(T0),
+        Timestamp::from_secs(T0 + 20),
+    );
+    let mut engine = LabelEngine::new(
+        h.mapper.layout().clone(),
+        MachineFacts::from_items(&synth::reference_facts()),
+        ClassifierConfig::default(),
+    );
+    let mut settled = Vec::new();
+    for (k, input) in h.expected.iter().enumerate() {
+        if k == 10 {
+            engine.finish(&mut settled);
+        }
+        engine.push(input.clone(), &mut settled);
+    }
+    engine.finish(&mut settled);
+    let expected: Vec<StoredLabel> = settled
+        .iter()
+        .map(|s| quantized(&s.label, engine.bound()))
+        .collect();
+    assert_eq!(stored, expected);
+}
+
 /// A second of a GPU-bound game at the board power limit: the dGPU 98 % busy in 3D, 217.5 W of a 220 W limit and a
 /// 70 °C hotspot (the agent's readings), the game in front with frames.
 pub(crate) fn at_power_limit(t: i64) -> SecondInput {

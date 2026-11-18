@@ -1388,6 +1388,12 @@ impl Worker {
             }));
             if let Err(payload) = handled {
                 self.panicked("a second", &*payload, &mut panics);
+                // The classifier's state may hold half a second: its waiting seconds settle with the samples
+                // that exist and it starts again, as after a gap (322, BC-3029).
+                let restarted = catch_unwind(AssertUnwindSafe(|| self.restart()));
+                if let Err(payload) = restarted {
+                    self.panicked("a restart", &*payload, &mut panics);
+                }
             }
         }
         // The collector stops: the seconds waiting for their look-ahead are labelled with the samples that exist,
@@ -1406,6 +1412,18 @@ impl Worker {
         }));
         if let Err(payload) = finished {
             self.panicked("the stop", &*payload, &mut panics);
+        }
+    }
+
+    /// Settles the engine's waiting seconds, writes them and ends its open episodes, and starts it again: the
+    /// recovery after a panic caught while handling a message.
+    fn restart(&mut self) {
+        let mut settled = std::mem::take(&mut self.settled);
+        let episodes = self.engine.finish(&mut settled);
+        self.emit(&mut settled);
+        let layout = self.engine.layout().clone();
+        for e in episodes {
+            self.send_episode(&e, &layout);
         }
     }
 

@@ -13990,6 +13990,29 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-18 (item 323): `scores::saturation` (fixed).
 
+### BC-3029 A step that commits part of its state before work that can still fail
+
+- **Class**: a step of a stateful stage records part of its result (a clock, a window entry) before work that can
+  still panic; a caller that catches the panic and goes on keeps a state that holds half a step, so later results
+  are computed from inconsistent parts.
+- **Seen in**: 2026-11-18, security review of cf1adb0a (item 322, L1): `Classifier::push_detailed` set its clock
+  and `arrive` pushed the raw S into the smoothing windows before the AI evaluation and the rest of the arrival; a
+  panic there, caught by the analytics worker, left a raw S without its waiting slot and no gap for the next second,
+  so the windows settled around the lost second mixed the wrong seconds.
+- **Search**: the state the classifier commits during a step (`rg -n "self\.(last_t|tracks|slots|stall_run)"
+  crates/perfy-analyze/src/pipeline.rs`) against the calls after it, and the callers that catch a panic and go on
+  (`rg -n "catch_unwind" crates/perfy-collector/src crates/perfy-analyze/src`): the analytics worker is the only one
+  that keeps the classifier after a panic.
+- **Prevention**: a step commits its clock, windows and slot last, after everything that can fail, so a failed
+  arrival leaves no trace and the next second sees a gap; the analytics worker also settles the waiting seconds and
+  restarts the engine after a caught panic (`Worker::restart`).
+- **Regression test**: `perfy-analyze`
+  `pipeline::tests::a_second_whose_arrival_panics_is_a_gap_and_shifts_no_later_window`, `perfy-collector`
+  `analytics::tests::after_a_caught_panic_the_classifier_settles_and_starts_again` (both failed before).
+- **Instances**:
+  - 2026-11-18 (item 322, L1): `Classifier::push_detailed` and `arrive` (fixed); `analytics::Worker::run` (restart
+    added).
+
 ### BC-3044 A value that means "not filled" dropped in a field the device reports
 
 - **Class**: a judgement of a vendor record treats one value as "not filled" (the 0 a caller's zeroing leaves) and

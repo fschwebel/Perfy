@@ -402,6 +402,9 @@ pub struct Classifier {
     stall_run: u32,
     /// The seconds of the run waiting for their look-ahead, oldest first: at most [`LOOKAHEAD`] between calls.
     slots: VecDeque<Slot>,
+    /// The fault battery: `arrive` panics at this second, after all its other work (the last fallible point).
+    #[cfg(test)]
+    fail_at: Option<Timestamp>,
 }
 
 /// One second waiting for its look-ahead: its input and what was computed on its arrival.
@@ -468,6 +471,8 @@ impl Classifier {
             last_t: None,
             stall_run: 0,
             slots: VecDeque::with_capacity(LOOKAHEAD.saturating_add(1)),
+            #[cfg(test)]
+            fail_at: None,
         }
     }
 
@@ -607,8 +612,11 @@ impl Classifier {
             self.flush_detailed(sink);
             self.reset();
         }
-        self.last_t = Some(input.t);
+        // The clock moves only once the second has arrived: an arrival that panics (caught by the caller) leaves
+        // no raw S in the windows and no slot, and the next second sees a gap, which settles the waiting seconds
+        // and restarts the state, so no later window is shifted by the lost second.
         let kind = self.arrive(&input);
+        self.last_t = Some(input.t);
         self.slots.push_back(Slot { input, kind });
         self.settle_ready(sink);
     }
@@ -661,6 +669,7 @@ impl Classifier {
             self.tagger.reset();
             self.offload_secs = 0;
             self.spin.reset();
+            // Last, after everything that can fail.
             for &r in &self.resources {
                 self.tracks.entry(r).or_default().push(Some(0.0));
             }
@@ -722,11 +731,6 @@ impl Classifier {
             ));
         }
 
-        // c) The smoothing windows take the raw scores; S̃ and the ON-mask of this second come with the
-        // look-ahead. MEM_BW is not smoothed: S̃ = raw, ON while a rule holds.
-        for sc in &scores {
-            self.tracks.entry(sc.resource).or_default().push(sc.s);
-        }
         let mem_bw_on = scores
             .iter()
             .any(|s| s.resource == ResourceId::MEM_BW && s.s == Some(1.0));
@@ -744,6 +748,15 @@ impl Classifier {
         // AI inference (ai-inference.md §4): placement and phase; the limiter needs the second's tags.
         let ai = self.ai.evaluate(input, &inv, &decision, mem_bw_on);
         let game = self.tagger.game_target(&decision, input);
+        #[cfg(test)]
+        if self.fail_at == Some(input.t) {
+            std::panic::panic_any("injected fault: arrive");
+        }
+        // c) The smoothing windows take the raw scores, last, after everything that can fail; S̃ and the
+        // ON-mask of this second come with the look-ahead. MEM_BW is not smoothed: S̃ = raw, ON while a rule holds.
+        for sc in &scores {
+            self.tracks.entry(sc.resource).or_default().push(sc.s);
+        }
         SlotKind::Active(Arrived {
             gate,
             vr,
@@ -2074,5 +2087,37 @@ mod tests {
         let inputs: Vec<Timestamp> = out.iter().map(|s| s.input.t).collect();
         assert_eq!(ticks, frames.iter().map(|f| f.t).collect::<Vec<_>>());
         assert_eq!(inputs, ticks, "each label comes with its own input");
+    }
+    #[test]
+    fn a_second_whose_arrival_panics_is_a_gap_and_shifts_no_later_window() {
+        // Varied disk levels, so that every window tells its seconds apart; the arrival of second 12 panics after
+        // all its work (the caller catches it, as the collector's worker does).
+        let level = |t: i64| [0.1, 0.9, 0.3, 0.7, 0.5, 0.95, 0.2][(t % 7) as usize];
+        let mut frames = trace(|_| 0.5, 30);
+        for f in &mut frames {
+            let t = f.t.micros() / SECOND_US;
+            f.disks.push(DiskSignals {
+                disk: 0,
+                queue: Some(1.0),
+                latency_ms: Some(2.0 + 8.0 * level(t)),
+                ..DiskSignals::default()
+            });
+        }
+        let lost = Timestamp::from_secs(12);
+        let mut c = Classifier::new(Inventory::reference_machine(), ClassifierConfig::default());
+        c.fail_at = Some(lost);
+        let mut out = Vec::new();
+        for f in &frames {
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                c.push(f.clone(), &mut out);
+            }));
+            assert_eq!(caught.is_err(), f.t == lost);
+        }
+        c.flush(&mut out);
+        // The same input with second 12 dropped before the classifier: a gap.
+        let without: Vec<SecondInput> = frames.iter().filter(|f| f.t != lost).cloned().collect();
+        let (expected, _) = run(&without);
+        let got: Vec<TickLabel> = out.into_iter().map(|s| s.label).collect();
+        assert_eq!(got, expected);
     }
 }
