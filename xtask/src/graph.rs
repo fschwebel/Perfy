@@ -346,8 +346,8 @@ fn test_features_off() -> bool {
     let mut ok = true;
     let packages: BTreeSet<&str> = POLICIES.iter().map(|p| p.package).collect();
     for package in packages {
-        let output = Command::new(env!("CARGO"))
-            .args([
+        let output = crate::gaterun::output_within(
+            Command::new(env!("CARGO")).args([
                 "tree",
                 "--locked",
                 "--package",
@@ -359,8 +359,9 @@ fn test_features_off() -> bool {
                 "none",
                 "--format",
                 "{p} [{f}]",
-            ])
-            .output();
+            ]),
+            crate::gaterun::TOOL_LIMIT,
+        );
         match output {
             Ok(out) if out.status.success() => {
                 let found = test_features(&String::from_utf8_lossy(&out.stdout));
@@ -404,8 +405,8 @@ pub fn violations(policy: &Policy, linked: &BTreeSet<String>) -> Vec<String> {
 pub fn run() -> bool {
     let mut ok = true;
     for policy in POLICIES {
-        let output = Command::new(env!("CARGO"))
-            .args([
+        let output = crate::gaterun::output_within(
+            Command::new(env!("CARGO")).args([
                 "tree",
                 "--locked",
                 "--package",
@@ -419,8 +420,9 @@ pub fn run() -> bool {
                 "none",
                 "--format",
                 "{p} {f}",
-            ])
-            .output();
+            ]),
+            crate::gaterun::TOOL_LIMIT,
+        );
         let output = match output {
             Ok(out) if out.status.success() => out,
             Ok(out) => {

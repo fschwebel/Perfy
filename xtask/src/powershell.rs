@@ -6,6 +6,24 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
+
+/// Item 333: how long one PowerShell process of the step may run (an analyzer process, a parse check, a behaviour
+/// test): several times the whole step's normal duration (75-110 s). A process that runs longer is killed with its
+/// tree and reported as a problem of the step, so a hung PSScriptAnalyzer (seen 2026-11-18: a crash, then 47
+/// minutes at 0 % CPU) fails the step instead of holding the gate. The re-run of a crashed analysis has the same
+/// limit.
+const PROCESS_LIMIT: Duration = Duration::from_secs(600);
+
+/// The message of a PowerShell process that did not run to its end: "cannot run <shell>: <cause>", or, for a
+/// process that ran past its limit, "<shell> timed out after N s; its process tree was killed".
+fn run_error(shell: &str, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::TimedOut {
+        format!("{shell} {e}")
+    } else {
+        format!("cannot run {shell}: {e}")
+    }
+}
 
 /// Parses every file listed in `PERFY_PS_FILES`; valid in Windows PowerShell 5.1 and PowerShell 7.
 const PARSE_SCRIPT: &str = r#"
@@ -108,6 +126,7 @@ fn run_analyzer(
     prelude: &str,
     env: &[(&str, &std::ffi::OsStr)],
     last: bool,
+    limit: Duration,
 ) -> Result<(bool, String, String), String> {
     let mut command = Command::new("pwsh.exe");
     command
@@ -125,9 +144,8 @@ fn run_analyzer(
     for (name, value) in env {
         command.env(name, value);
     }
-    let out = command
-        .output()
-        .map_err(|e| format!("cannot run pwsh.exe: {e}"))?;
+    let out = crate::gaterun::output_within(&mut command, limit)
+        .map_err(|e| run_error("pwsh.exe", &e))?;
     if out.status.success() {
         return Ok((
             true,
@@ -153,11 +171,12 @@ fn analyze(
     settings: &Path,
     prelude: &str,
     env: &[(&str, &std::ffi::OsStr)],
+    limit: Duration,
 ) -> (Vec<String>, Vec<String>) {
     let mut found = Vec::new();
     let mut noted = Vec::new();
     let mut retry = Vec::new();
-    match run_analyzer(files, settings, prelude, env, false) {
+    match run_analyzer(files, settings, prelude, env, false, limit) {
         Ok((ok, stdout, stderr)) => {
             noted.extend(notes(&stdout).into_iter().map(str::to_owned));
             retry.extend(retries(&stdout).into_iter().map(str::to_owned));
@@ -171,7 +190,7 @@ fn analyze(
         Err(e) => found.push(e),
     }
     if !retry.is_empty() {
-        match run_analyzer(&retry.join("\n"), settings, prelude, env, true) {
+        match run_analyzer(&retry.join("\n"), settings, prelude, env, true, limit) {
             Ok((true, _, _)) => {}
             Ok((false, stdout, stderr)) => found.push(format!(
                 "PSScriptAnalyzer in a new process ({stderr}): {}",
@@ -226,10 +245,11 @@ pub fn non_ascii_lines(text: &[u8]) -> Vec<usize> {
 }
 
 fn tracked_scripts(repo: &Path) -> Result<Vec<PathBuf>, String> {
-    let out = crate::gitcmd::git(repo)
-        .args(["ls-files", "-z", "--", "*.ps1", "*.psm1", "*.psd1"])
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
+    let out = crate::gaterun::output_within(
+        crate::gitcmd::git(repo).args(["ls-files", "-z", "--", "*.ps1", "*.psm1", "*.psd1"]),
+        crate::gaterun::SHORT_LIMIT,
+    )
+    .map_err(|e| format!("cannot run git: {e}"))?;
     if !out.status.success() {
         return Err("git ls-files failed".to_owned());
     }
@@ -243,19 +263,21 @@ fn tracked_scripts(repo: &Path) -> Result<Vec<PathBuf>, String> {
 
 /// Runs a script in a shell; returns its standard output on success.
 fn run_shell(shell: &str, script: &str, files: &str, settings: &Path) -> Result<String, String> {
-    let out = Command::new(shell)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-        ])
-        .arg("-EncodedCommand")
-        .arg(encoded_command(script))
-        .env("PERFY_PS_FILES", files)
-        .env("PERFY_PSSA_SETTINGS", settings)
-        .output()
-        .map_err(|e| format!("cannot run {shell}: {e}"))?;
+    let out = crate::gaterun::output_within(
+        Command::new(shell)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+            ])
+            .arg("-EncodedCommand")
+            .arg(encoded_command(script))
+            .env("PERFY_PS_FILES", files)
+            .env("PERFY_PSSA_SETTINGS", settings),
+        PROCESS_LIMIT,
+    )
+    .map_err(|e| run_error(shell, &e))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -386,7 +408,7 @@ pub fn problems(repo: &Path) -> Vec<String> {
             .iter()
             .map(|group| {
                 let settings = &settings;
-                s.spawn(move || analyze(&joined(group), settings, "", &[]))
+                s.spawn(move || analyze(&joined(group), settings, "", &[], PROCESS_LIMIT))
             })
             .collect();
         let tests = s.spawn(|| behaviour_tests(&files));
@@ -415,16 +437,18 @@ pub fn problems(repo: &Path) -> Vec<String> {
 
 /// One behaviour test in one shell: the problem, if it failed.
 fn behaviour_test(test: &Path, shell: &str) -> Option<String> {
-    let result = Command::new(shell)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        ])
-        .arg(test)
-        .output();
+    let result = crate::gaterun::output_within(
+        Command::new(shell)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(test),
+        PROCESS_LIMIT,
+    );
     match result {
         Ok(o) if o.status.success() => None,
         Ok(o) => Some(format!(
@@ -432,7 +456,7 @@ fn behaviour_test(test: &Path, shell: &str) -> Option<String> {
             test.display(),
             String::from_utf8_lossy(&o.stdout).trim()
         )),
-        Err(e) => Some(format!("cannot run {shell}: {e}")),
+        Err(e) => Some(format!("{}: {}", test.display(), run_error(shell, &e))),
     }
 }
 
@@ -537,6 +561,8 @@ function Invoke-ScriptAnalyzer {
         'finding' { [pscustomobject]@{ Line = 3; RuleName = 'PSFake'; Message = 'bad thing' } }
         'crash-once' { if ($n -eq 1) { throw 'Object reference not set to an instance of an object.' } }
         'crash-always' { throw ('crash number ' + $n) }
+        'hang' { Start-Sleep -Seconds 600 }
+        'crash-then-hang' { if ($n -eq 1) { throw 'Object reference not set to an instance of an object.' } else { Start-Sleep -Seconds 600 } }
     }
 }
 "#;
@@ -552,6 +578,15 @@ function Invoke-ScriptAnalyzer {
     /// Runs [`analyze`] against the stand-in analyzer on one script: the notes, the problems, how many times the
     /// analyzer was called and in how many processes.
     fn analyse_with_fake(case: &str, mode: &str, script_exists: bool) -> Fake {
+        analyse_with_fake_within(case, mode, script_exists, Duration::from_secs(600))
+    }
+
+    fn analyse_with_fake_within(
+        case: &str,
+        mode: &str,
+        script_exists: bool,
+        limit: Duration,
+    ) -> Fake {
         let dir =
             std::env::temp_dir().join(format!("perfy-xtask-pssa-{case}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -574,6 +609,7 @@ function Invoke-ScriptAnalyzer {
             &settings,
             FAKE_ANALYZER,
             &env,
+            limit,
         );
         let calls = std::fs::read_to_string(&counter)
             .ok()
@@ -648,6 +684,42 @@ function Invoke-ScriptAnalyzer {
         assert!(
             f.found.len() == 1
                 && f.found[0].contains("crashed again in a new process (crash number 2)"),
+            "{:?}",
+            f.found
+        );
+    }
+
+    /// Item 333: an analyzer that hangs (it was seen waiting at 0 % CPU for 47 minutes) is killed at its limit
+    /// and fails the step with the timeout in its problem, instead of the step waiting for it.
+    #[test]
+    fn a_hung_analyzer_is_killed_at_its_limit_and_fails_the_step() {
+        let start = std::time::Instant::now();
+        let f = analyse_with_fake_within("hang", "hang", true, Duration::from_secs(8));
+        assert!(start.elapsed() < Duration::from_secs(120), "{:?}", f.found);
+        assert!(
+            f.found.len() == 1 && f.found[0].contains("pwsh.exe timed out after 8 s"),
+            "{:?}",
+            f.found
+        );
+        assert_eq!(f.calls, 1);
+    }
+
+    /// Item 333: the re-run of a crashed analysis in a new process has the limit too: the crash is retried, the
+    /// retry hangs, the step fails with the timeout and keeps the note of the first crash.
+    #[test]
+    fn a_hung_retry_after_a_crash_is_killed_at_its_limit_and_fails_the_step() {
+        let start = std::time::Instant::now();
+        let f = analyse_with_fake_within(
+            "retry-hang",
+            "crash-then-hang",
+            true,
+            Duration::from_secs(8),
+        );
+        assert!(start.elapsed() < Duration::from_secs(120), "{:?}", f.found);
+        assert_eq!((f.calls, f.processes), (2, 2), "{:?}", f.found);
+        assert_eq!(f.noted.len(), 1, "{:?}", f.noted);
+        assert!(
+            f.found.len() == 1 && f.found[0].contains("pwsh.exe timed out after 8 s"),
             "{:?}",
             f.found
         );

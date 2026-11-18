@@ -147,10 +147,11 @@ pub fn named_paths(script: &str, text: &str, tracked: &BTreeSet<String>) -> BTre
 
 // Every tracked file (git index paths, `/`-separated).
 fn tracked_files(repo: &Path) -> Result<BTreeSet<String>, String> {
-    let out = crate::gitcmd::git(repo)
-        .args(["ls-files", "-z"])
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
+    let out = crate::gaterun::output_within(
+        crate::gitcmd::git(repo).args(["ls-files", "-z"]),
+        crate::gaterun::SHORT_LIMIT,
+    )
+    .map_err(|e| format!("cannot run git: {e}"))?;
     if !out.status.success() {
         return Err("git ls-files failed".to_owned());
     }
@@ -201,17 +202,19 @@ pub fn input_files(repo: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
 
 /// The standard output of `script` in `shell`, which must exit 0.
 fn shell_output(shell: &str, script: &str) -> Result<String, String> {
-    let out = Command::new(shell)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-        ])
-        .arg("-EncodedCommand")
-        .arg(crate::powershell::encoded_command(script))
-        .output()
-        .map_err(|e| format!("cannot run {shell}: {e}"))?;
+    let out = crate::gaterun::output_within(
+        Command::new(shell)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+            ])
+            .arg("-EncodedCommand")
+            .arg(crate::powershell::encoded_command(script)),
+        crate::gaterun::TOOL_LIMIT,
+    )
+    .map_err(|e| format!("cannot run {shell}: {e}"))?;
     if !out.status.success() {
         return Err(format!("{shell} could not report its versions"));
     }

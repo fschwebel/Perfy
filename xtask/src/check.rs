@@ -24,7 +24,7 @@
 
 use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Every step, in the order of the summary.
 pub const STEPS: [&str; 15] = [
@@ -74,11 +74,53 @@ pub const LANES: [&[&str]; 6] = [
 /// The nextest profile of `--full` (`.config/nextest.toml`): the default one with a longer hang limit.
 const FULL_PROFILE: &str = "full";
 
-fn cargo(args: &[&str]) -> Result<(), String> {
-    let status = Command::new(env!("CARGO"))
-        .args(args)
-        .status()
-        .map_err(|e| format!("cannot run cargo: {e}"))?;
+/// Item 333: the time limit of each step, in seconds, the one place that sets them. Past its limit a step's
+/// process tree is killed and the step fails, so a hung process ends the gate instead of holding its locks. Each
+/// limit is several times the step's normal duration (measured 2026-11-18: tests 350-500 s, powershell 75-110 s,
+/// a cold clippy build several minutes, the other steps seconds to a minute or two), with room for a cold build
+/// directory (`--tree`, a new worktree) and a loaded machine.
+pub const STEP_LIMITS: [(&str, u64); 15] = [
+    ("env pins", 120),
+    ("changelog", 300),
+    ("fmt", 600),
+    ("clippy", 2400),
+    ("tests", 3600),
+    ("doctests", 1800),
+    ("graph", 600),
+    ("manifests", 900),
+    ("elevated test names", 1800),
+    ("powershell", 1800),
+    ("cargo deny", 600),
+    ("cargo vet", 900),
+    ("dependency count", 300),
+    ("leakcheck", 900),
+    ("licence", 300),
+];
+
+/// `--full` runs the full-tier tests and builds more: its limits are this many times longer.
+const FULL_FACTOR: u64 = 2;
+
+/// How long the runner waits beyond a step's limit before it kills the step's process tree itself: the step
+/// bounds its own external commands first and reports them by name; this is the backstop for a step that hangs
+/// in its own code.
+const BACKSTOP: Duration = Duration::from_secs(60);
+
+/// The time limit of the step `name` (an unknown name gets the longest one).
+pub fn limit_of(name: &str, full: bool) -> Duration {
+    let secs = STEP_LIMITS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(3600, |(_, s)| *s);
+    Duration::from_secs(if full { secs * FULL_FACTOR } else { secs })
+}
+
+/// How long the nested gate of a `--tree` run may take in all, the wait for another gate on this PC included
+/// (every gate that holds the PC's lock is bounded by the step limits above).
+const TREE_GATE_LIMIT: Duration = Duration::from_secs(6 * 3600);
+
+fn cargo(args: &[&str], limit: Duration) -> Result<(), String> {
+    let status = crate::gaterun::status_within(Command::new(env!("CARGO")).args(args), limit)
+        .map_err(|e| format!("cannot run cargo {}: {e}", args.join(" ")))?;
     if status.success() {
         Ok(())
     } else {
@@ -103,24 +145,24 @@ fn see_above(ok: bool) -> Result<(), String> {
 fn tests_step(repo: &Path, options: &Options) -> Result<(), String> {
     let mut args = vec!["nextest", "run", "--workspace", "--locked"];
     if options.full {
-        full_tier_listed(repo)?;
+        full_tier_listed(repo, limit_of("tests", true))?;
         args.extend(["--profile", FULL_PROFILE]);
     }
     if let Some(filter) = &options.filter {
         args.extend(["-E", filter.as_str()]);
     }
-    cargo(&args)
+    cargo(&args, limit_of("tests", options.full))
 }
 
 /// Item 233: every test of the full-tier list is a test of the workspace (a renamed one would silently run in no
 /// tier but `--full`, and a stale name would hide nothing).
-fn full_tier_listed(repo: &Path) -> Result<(), String> {
+fn full_tier_listed(repo: &Path, limit: Duration) -> Result<(), String> {
     let tier = full_tier(repo)?;
     let Some(filter) = crate::gatescope::full_tier_filter(&tier) else {
         return Ok(());
     };
-    let out = Command::new(env!("CARGO"))
-        .args([
+    let out = crate::gaterun::output_within(
+        Command::new(env!("CARGO")).args([
             "nextest",
             "list",
             "--workspace",
@@ -130,9 +172,10 @@ fn full_tier_listed(repo: &Path) -> Result<(), String> {
             "--ignore-default-filter",
             "-E",
             &filter,
-        ])
-        .output()
-        .map_err(|e| format!("cannot run cargo nextest list: {e}"))?;
+        ]),
+        limit,
+    )
+    .map_err(|e| format!("cannot run cargo nextest list: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "cargo nextest list failed: {}",
@@ -169,37 +212,47 @@ fn full_tier(repo: &Path) -> Result<Vec<(String, String)>, String> {
 /// Runs the step `name` in this process; `None` for an unknown name.
 fn run_step(name: &str, repo: &Path, options: &Options) -> Option<Result<(), String>> {
     let use_cache = !options.no_cache;
+    let limit = limit_of(name, options.full);
     Some(match name {
         "env pins" => from_problems(crate::envpins::current_problems()),
-        "fmt" => cargo(&["fmt", "--all", "--", "--check"]),
-        "clippy" => cargo(&[
-            "clippy",
-            "--workspace",
-            "--all-targets",
-            "--locked",
-            "--quiet",
-            "--",
-            "-D",
-            "warnings",
-        ]),
+        "fmt" => cargo(&["fmt", "--all", "--", "--check"], limit),
+        "clippy" => cargo(
+            &[
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--locked",
+                "--quiet",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            limit,
+        ),
         // No --no-tests=pass: a filter mistake that selects no test must fail the gate.
         "tests" => tests_step(repo, options),
-        "doctests" => cargo(&["test", "--doc", "--workspace", "--locked", "--quiet"]),
+        "doctests" => cargo(
+            &["test", "--doc", "--workspace", "--locked", "--quiet"],
+            limit,
+        ),
         "graph" => see_above(crate::graph::run()),
         "manifests" => see_above(crate::manifests::run()),
         // DEC-169: which elevated test may run in which staged batch, read from the crate's source, and the debug
         // test binary's own list compared with it.
         "elevated test names" => from_problems(crate::elevnames::gate(repo)),
         "powershell" => from_problems(crate::powershell::step(repo, use_cache)),
-        "cargo deny" => cargo(&["deny", "--frozen", "check"]),
+        "cargo deny" => cargo(&["deny", "--frozen", "check"], limit),
         // cargo-vet 0.10.2 does not apply `[build] target` to its `cargo metadata` call, so the platform filter is
         // passed explicitly (docs/security/dependencies.md section 3.1).
-        "cargo vet" => cargo(&[
-            "vet",
-            "--locked",
-            "--frozen",
-            crate::inventory::VET_PLATFORM_FILTER,
-        ]),
+        "cargo vet" => cargo(
+            &[
+                "vet",
+                "--locked",
+                "--frozen",
+                crate::inventory::VET_PLATFORM_FILTER,
+            ],
+            limit,
+        ),
         "dependency count" => from_problems(crate::inventory::problems(repo)),
         "leakcheck" => from_problems(crate::leak::leakcheck(repo)),
         "licence" => from_problems(crate::licence::problems(repo)),
@@ -218,10 +271,10 @@ fn drifted_paths(porcelain: &str) -> Vec<String> {
 }
 
 fn index_drift(repo: &Path) -> Vec<String> {
-    match crate::gitcmd::git(repo)
-        .args(["status", "--porcelain=v1", "--untracked-files=all"])
-        .output()
-    {
+    match crate::gaterun::output_within(
+        crate::gitcmd::git(repo).args(["status", "--porcelain=v1", "--untracked-files=all"]),
+        crate::gaterun::SHORT_LIMIT,
+    ) {
         Ok(out) if out.status.success() => drifted_paths(&String::from_utf8_lossy(&out.stdout)),
         _ => vec!["(git status failed; the index could not be compared)".to_owned()],
     }
@@ -365,6 +418,7 @@ pub fn run(args: &[String]) -> bool {
     let selected: Vec<&'static str> = STEPS.iter().copied().filter(|s| scope.runs(s)).collect();
     let skipped: Vec<&'static str> = STEPS.iter().copied().filter(|s| !scope.runs(s)).collect();
     println!("check: {}", describe(&scope, filter.as_deref()));
+    let limit_for = |name: &str| limit_of(name, options.full) + BACKSTOP;
     let command_for = |name: &str| {
         let mut command = Command::new(&exe);
         command.args(["check", "--step", name]);
@@ -399,7 +453,8 @@ pub fn run(args: &[String]) -> bool {
         quick.len(),
         rest.len()
     );
-    let mut finished = crate::gaterun::run_lanes(&quick_refs, command_for, &mut std::io::stdout());
+    let mut finished =
+        crate::gaterun::run_lanes(&quick_refs, command_for, limit_for, &mut std::io::stdout());
     let quick_failed = !crate::gaterun::failed(&finished).is_empty();
     if !quick_failed && !rest.is_empty() {
         let rest_lanes = lanes_of(&rest);
@@ -407,6 +462,7 @@ pub fn run(args: &[String]) -> bool {
         finished.extend(crate::gaterun::run_lanes(
             &rest_refs,
             command_for,
+            limit_for,
             &mut std::io::stdout(),
         ));
     }
@@ -415,10 +471,11 @@ pub fn run(args: &[String]) -> bool {
     for name in STEPS {
         match finished.iter().find(|f| f.name == name) {
             Some(f) => println!(
-                "  {:<20} {:<6} {:>7.1} s",
+                "  {:<20} {:<6} {:>7.1} s{}",
                 f.name,
                 if f.passed { "ok" } else { "FAILED" },
-                f.secs
+                f.secs,
+                if f.timed_out { " (timed out)" } else { "" }
             ),
             None if skipped.contains(&name) => println!("  {name:<20} skipped (out of scope)"),
             None => println!("  {name:<20} not run (a quick step failed)"),
@@ -476,10 +533,11 @@ fn gate_tree_of(repo: &Path) -> Result<std::path::PathBuf, String> {
 }
 
 fn git_in(dir: &Path, args: &[&str]) -> Result<(), String> {
-    let out = crate::gitcmd::git(dir)
-        .args(args)
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
+    let out = crate::gaterun::output_within(
+        crate::gitcmd::git(dir).args(args),
+        crate::gaterun::SHORT_LIMIT,
+    )
+    .map_err(|e| format!("cannot run git: {e}"))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -568,8 +626,7 @@ fn run_in_gate_tree(repo: &Path, options: &Options) -> bool {
         if options.no_cache {
             command.arg("--no-cache");
         }
-        let status = command
-            .status()
+        let status = crate::gaterun::status_within(&mut command, TREE_GATE_LIMIT)
             .map_err(|e| format!("cannot run the gate in {}: {e}", tree.display()))?;
         if status.success() {
             crate::gatestamp::write(repo, &record)?;
@@ -672,6 +729,20 @@ mod tests {
             .map(|s| STEPS.iter().position(|x| x == s).expect("a step"))
             .collect();
         assert!(positions.is_sorted(), "{positions:?}");
+    }
+
+    /// Item 333: every step has exactly one time limit, none is shorter than a minute, `--full` doubles it, and
+    /// the list holds no step that does not exist.
+    #[test]
+    fn every_step_has_one_time_limit() {
+        for step in STEPS {
+            let listed = STEP_LIMITS.iter().filter(|(n, _)| *n == step).count();
+            assert_eq!(listed, 1, "{step}");
+            assert!(limit_of(step, false) >= Duration::from_secs(60), "{step}");
+            assert_eq!(limit_of(step, true), limit_of(step, false) * 2, "{step}");
+        }
+        assert!(STEP_LIMITS.iter().all(|(n, _)| STEPS.contains(n)));
+        assert_eq!(STEP_LIMITS.len(), STEPS.len());
     }
 
     #[test]

@@ -95,6 +95,20 @@ tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
   are captured together and printed as one block (`check: ---- <step> ----`, the output, `check: <step> ok|FAILED
   (<s> s)`) when the step ends, so outputs never interleave; a summary lists every step with its time, then the
   index note, then the result with the wall time. A failing step fails the gate as before; the others still run.
+- Time limits (item 333): every step has a time limit (`STEP_LIMITS` in `xtask/src/check.rs`, the one place): env
+  pins 120 s, changelog 300 s, fmt 600 s, clippy 2400 s, tests 3600 s, doctests 1800 s, graph 600 s, manifests
+  900 s, elevated test names 1800 s, powershell 1800 s, cargo deny 600 s, cargo vet 900 s, dependency count 300 s,
+  leakcheck 900 s, licence 300 s; `--full` doubles them. Each is several times the step's measured duration
+  (tests 350-500 s, powershell 75-110 s, a cold clippy build several minutes). A step bounds its own external
+  commands first (a PowerShell process 600 s, a tool such as `cargo metadata` or `cargo tree` 300 s, a `git` call
+  120 s, `cargo` calls the step's limit) and says which one timed out; the runner adds 60 s and then kills the step's
+  whole process tree (`taskkill /T /F` from System32; std has no process tree and xtask forbids `unsafe`). The step
+  is reported `FAILED` with `check: <step> timed out after <N> s; its process tree was killed` in its block, the
+  other lanes finish, and the gate ends and releases its locks. A step that hangs, such as a PSScriptAnalyzer that
+  crashed and then waited at 0 % CPU for 47 minutes (2026-11-18), therefore fails the gate instead of holding it
+  and the PC's gate lock (BC-21). The nested gate of `--tree` has a 6 h limit; the wait for another gate on this PC
+  is bounded by that gate's own limits. Tests: `gaterun::tests`, `powershell::tests`
+  (`a_hung_analyzer_is_killed_at_its_limit_and_fails_the_step`, `a_hung_retry_after_a_crash_is_killed_at_its_limit_and_fails_the_step`).
 - PowerShell pass record: step 9 is skipped when its inputs equal those of a run that passed, and prints
   `powershell: unchanged since a passing run (<first 12 hex digits of the key>)`. The key (`xtask/src/pscache.rs`)
   is the SHA-256 of: every tracked `.ps1`/`.psm1`/`.psd1` file and every other tracked file under `scripts/` (paths

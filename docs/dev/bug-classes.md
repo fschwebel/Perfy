@@ -681,6 +681,31 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     empty identifier set is a problem in the leak scans.
   - N4-PS-05 2026-11-01: probe parts checked the path of the restored `C:\ProgramData\Perfy`, not the folder they
     created; `Invoke-PerfyProbeFolderCleanup` and `Get-PerfyLeftFolder -Restored` fix it.
+  - 2026-11-18 (item 333): a hang is a failure to check. In a `--full` gate the PSScriptAnalyzer process of the
+    powershell step crashed on `PerfyAdmin.psm1` (`NullReferenceException`) and then waited at 0 % CPU for 47
+    minutes, holding the gate lock (`checklock`) so that every other gate on the PC waited; no step had a time
+    limit. Fixed: every step has a limit (`check::STEP_LIMITS`, `--full` doubles it) enforced by the runner
+    (`gaterun::run_captured`) with a kill of the step's process tree (`taskkill /T /F`), and the external commands
+    inside the steps are bounded one by one. Regression tests: `gaterun::tests`
+    `a_step_past_its_limit_is_killed_and_failed_and_the_other_lanes_finish`,
+    `a_killed_step_does_not_leave_its_child_holding_the_output` and `kill_tree_ends_a_process_the_child_started`
+    (these two fail with the tree kill removed),
+    `output_within_times_a_process_out_and_returns_the_output_of_a_quick_one`, `status_within_times_a_process_out`,
+    `a_step_under_its_limit_passes`; `powershell::tests` `a_hung_analyzer_is_killed_at_its_limit_and_fails_the_step`
+    and `a_hung_retry_after_a_crash_is_killed_at_its_limit_and_fails_the_step` (the re-run of a crashed analysis);
+    `check::tests::every_step_has_one_time_limit`. Searched: every `Command::new`, `gitcmd::git`, `.output()`,
+    `.status()`, `.spawn()`, `.wait()` and `wait_with_output` in `xtask/src` outside test modules. Bounded now,
+    each with its own limit: `check.rs` (every `cargo` call, `nextest list`, `git status`, the `git` calls and the
+    nested gate of `--tree`), `gatescope.rs` and `gatestamp.rs` (git and `hash-object`, whose path list is now
+    written from a thread), `powershell.rs` (the analyzer processes and their re-run, the parse checks, the
+    behaviour tests, `git ls-files`), `changelog.rs`, `envpins.rs` (`rustc`), `graph.rs` and `inventory.rs` (`cargo
+    tree`, `cargo metadata`), `leak.rs` (the identifier query), `pscache.rs`, `elevnames.rs` (`git show`, `git
+    status`, the test binary's list). Bounded only by the step's limit (the runner's backstop kill of the whole
+    tree): `index.rs` (the leakcheck's `git ls-files` and `cat-file`) and the in-process code of every step. Not gate
+    steps, not bounded (run by hand or by the staging flow): `artifacts.rs`, `benchformat.rs`, `calibrate.rs`,
+    `facts.rs`, `hardening.rs`, `hwinfo.rs`, `msi.rs`, `msirecord.rs`, `pawnio.rs`, `presentmon.rs`, `replay.rs`,
+    `screenshots.rs`, `snapshot.rs`, `stage.rs`, `tools.rs`, `toolset.rs`, `leak::expand_cabinet`. The PC's gate lock
+    is still waited for without limit, by design; it is now held for at most the sum of one lane's step limits.
 
 ### BC-22 Counter semantics assumed across device classes
 

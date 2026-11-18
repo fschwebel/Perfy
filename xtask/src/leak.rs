@@ -167,17 +167,19 @@ pub fn parse_identifiers(output: &str) -> (Vec<Identifier>, Vec<String>) {
 }
 
 pub fn read_identifiers() -> Result<Vec<Identifier>, String> {
-    let out = Command::new("pwsh.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-        ])
-        .arg("-EncodedCommand")
-        .arg(encoded_command(QUERY))
-        .output()
-        .map_err(|e| format!("cannot run pwsh: {e}"))?;
+    let out = crate::gaterun::output_within(
+        Command::new("pwsh.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+            ])
+            .arg("-EncodedCommand")
+            .arg(encoded_command(QUERY)),
+        crate::gaterun::TOOL_LIMIT,
+    )
+    .map_err(|e| format!("cannot run pwsh: {e}"))?;
     if !out.status.success() {
         return Err("the identifier query failed".to_owned());
     }

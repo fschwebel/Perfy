@@ -186,11 +186,10 @@ pub fn current_problems() -> Vec<String> {
     let toolchain = std::fs::read_to_string(repo.join("rust-toolchain.toml")).unwrap_or_default();
     match pinned_channel(&toolchain) {
         None => out.push("rust-toolchain.toml has no channel".to_owned()),
-        Some(channel) => match Command::new("rustc")
-            .arg("--version")
-            .current_dir(&repo)
-            .output()
-        {
+        Some(channel) => match crate::gaterun::output_within(
+            Command::new("rustc").arg("--version").current_dir(&repo),
+            crate::gaterun::SHORT_LIMIT,
+        ) {
             Ok(o) if o.status.success() => {
                 out.extend(toolchain_problem(
                     &String::from_utf8_lossy(&o.stdout),

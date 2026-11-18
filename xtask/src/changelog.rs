@@ -505,10 +505,11 @@ fn parse_args(args: &[String]) -> Result<DraftOptions, String> {
 }
 
 fn git_lines(repo: &Path, args: &[&str]) -> Result<Vec<String>, String> {
-    let out = crate::gitcmd::git(repo)
-        .args(args)
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
+    let out = crate::gaterun::output_within(
+        crate::gitcmd::git(repo).args(args),
+        crate::gaterun::SHORT_LIMIT,
+    )
+    .map_err(|e| format!("cannot run git: {e}"))?;
     if !out.status.success() {
         return Err(format!("git {} failed", args.join(" ")));
     }

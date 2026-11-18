@@ -24,10 +24,11 @@ pub struct Stamp {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
-    let out = crate::gitcmd::git(repo)
-        .args(args)
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
+    let out = crate::gaterun::output_within(
+        crate::gitcmd::git(repo).args(args),
+        crate::gaterun::SHORT_LIMIT,
+    )
+    .map_err(|e| format!("cannot run git: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "git {} failed: {}",
@@ -51,14 +52,13 @@ fn blob_ids(repo: &Path, paths: &[String]) -> Result<Vec<String>, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot run git hash-object: {e}"))?;
-    {
-        let mut stdin = child.stdin.take().ok_or("git hash-object: no stdin")?;
-        for p in paths {
-            writeln!(stdin, "{p}").map_err(|e| format!("git hash-object: {e}"))?;
-        }
-    }
-    let out = child
-        .wait_with_output()
+    // Written on its own thread: git answers each path as it reads it, and a full output pipe must not block it.
+    let mut stdin = child.stdin.take().ok_or("git hash-object: no stdin")?;
+    let list: String = paths.iter().map(|p| format!("{p}\n")).collect();
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(list.as_bytes());
+    });
+    let out = crate::gaterun::collect_within(child, crate::gaterun::SHORT_LIMIT)
         .map_err(|e| format!("git hash-object: {e}"))?;
     if !out.status.success() {
         return Err(format!(

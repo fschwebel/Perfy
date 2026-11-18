@@ -49,20 +49,22 @@ pub fn recorded_count(doc: &str) -> Option<usize> {
 
 /// `cargo metadata` for the Windows target, with every feature (as cargo-vet and cargo-deny resolve it).
 fn windows_metadata(repo: &Path) -> Result<String, String> {
-    let out = Command::new(env!("CARGO"))
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--locked",
-            "--offline",
-            "--all-features",
-            "--filter-platform",
-            TARGET,
-        ])
-        .current_dir(repo)
-        .output()
-        .map_err(|e| format!("cannot run cargo metadata: {e}"))?;
+    let out = crate::gaterun::output_within(
+        Command::new(env!("CARGO"))
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--locked",
+                "--offline",
+                "--all-features",
+                "--filter-platform",
+                TARGET,
+            ])
+            .current_dir(repo),
+        crate::gaterun::TOOL_LIMIT,
+    )
+    .map_err(|e| format!("cannot run cargo metadata: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "cargo metadata failed: {}",

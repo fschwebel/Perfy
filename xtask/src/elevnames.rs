@@ -696,10 +696,11 @@ pub fn working_tree_names(repo: &Path) -> Result<Vec<String>, Vec<String>> {
 pub fn committed_problems(repo: &Path, head: &str) -> Vec<String> {
     let show = |file: &str| -> Result<String, String> {
         let spec = format!("{head}:{CRATE_DIR}/{file}");
-        let out = crate::gitcmd::git(repo)
-            .args(["show", &spec])
-            .output()
-            .map_err(|e| format!("git show {spec}: {e}"))?;
+        let out = crate::gaterun::output_within(
+            crate::gitcmd::git(repo).args(["show", &spec]),
+            crate::gaterun::SHORT_LIMIT,
+        )
+        .map_err(|e| format!("git show {spec}: {e}"))?;
         if !out.status.success() {
             return Err(format!("git show {spec} failed"));
         }
@@ -736,10 +737,10 @@ pub fn gate(repo: &Path) -> Vec<String> {
             exes.len()
         )];
     }
-    match std::process::Command::new(&exes[0])
-        .args(["--list", "--format", "terse"])
-        .output()
-    {
+    match crate::gaterun::output_within(
+        std::process::Command::new(&exes[0]).args(["--list", "--format", "terse"]),
+        crate::gaterun::TOOL_LIMIT,
+    ) {
         Ok(out) if out.status.success() => {
             list_problems(&names, &listed_tests(&String::from_utf8_lossy(&out.stdout)))
         }
@@ -771,11 +772,13 @@ pub fn record_path(repo: &Path, file_name: &str) -> PathBuf {
 
 /// Whether [`RECORD_INPUTS`] are unchanged against `HEAD` (`clean`) or not (`dirty`).
 pub fn tree_state(repo: &Path) -> Result<&'static str, String> {
-    let out = crate::gitcmd::git(repo)
-        .args(["status", "--porcelain", "--"])
-        .args(RECORD_INPUTS)
-        .output()
-        .map_err(|e| format!("git status: {e}"))?;
+    let out = crate::gaterun::output_within(
+        crate::gitcmd::git(repo)
+            .args(["status", "--porcelain", "--"])
+            .args(RECORD_INPUTS),
+        crate::gaterun::SHORT_LIMIT,
+    )
+    .map_err(|e| format!("git status: {e}"))?;
     if !out.status.success() {
         return Err("git status failed".to_owned());
     }
