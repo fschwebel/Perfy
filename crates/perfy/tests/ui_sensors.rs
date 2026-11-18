@@ -1388,8 +1388,10 @@ fn the_local_checks_run_on_a_worker_and_show_checking() {
 }
 
 /// LUI-29 (BC-262): the keys the agent and the X3D, BitLocker and network readers write are named in words and
-/// grouped, adapters numbered from 1, GUIDs kept to the hover text and plan item ids left out; before, the rows read
-/// "Game mode", "Bitlocker c", "X3d service", "Net 0 alias" under "Other" and "... read by the agent (M4a)".
+/// grouped, adapters numbered from 1, GUIDs kept out of the shown text and plan item ids left out; before, the rows read
+/// "Game mode", "Bitlocker c", "X3d service", "Net 0 alias" under "Other" and "... read by the agent (M4a)". The
+/// adapter is the trace's, which its catalogue numbers 1 (BC-3041: an adapter the catalogue does not hold comes
+/// after the catalogue's).
 #[test]
 fn agent_x3d_bitlocker_and_network_keys_are_named_and_grouped_in_both_themes() {
     let item = |k: &str, v: &str| perfy_wire::ui::InventoryItem {
@@ -1404,7 +1406,7 @@ fn agent_x3d_bitlocker_and_network_keys_are_named_and_grouped_in_both_themes() {
             item("x3d.service", "stopped"),
             item("x3d.service_start", "automatic"),
             item("net.count", "1"),
-            item("net.0.entity", "net/{90d4b67a-7e60-48e3-81de-72c9b142a576}"),
+            item("net.0.entity", "net/{00000000-0000-0000-0000-000000000001}"),
             item("net.0.alias", "Wi-Fi"),
             item(
                 "not_available.bitlocker",

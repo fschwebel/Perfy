@@ -869,8 +869,9 @@ pub fn share_name(code: &str) -> (String, Option<String>) {
 /// (item 302); a device the inventory does not name keeps [`share_name`]'s text. A network code whose instance is in
 /// braces, the collector's first 8 hex digits of the adapter's GUID or any other braced text
 /// ([`crate::ui::device_names::net_code_identifier`]), never shows the instance, in the name or in the code (DEC-218):
-/// "Network", code "NET". The adapter's kind that Compare and Advice send stays ("NET wired" → "Network wired"; item
-/// 302).
+/// an adapter without an alias reads "Network adapter 2" by its place among the catalogue's adapters
+/// (`DeviceNames::adapter_number_by_code`, BC-3041), else "Network", code "NET". The adapter's kind that Compare and
+/// Advice send stays ("NET wired" → "Network wired"; item 302).
 pub fn share_name_with(code: &str, devices: &DeviceNames) -> (String, Option<String>) {
     if let Some(s) = state_by_name(code) {
         return (state(s).to_owned(), Some(code.to_owned()));
@@ -883,7 +884,13 @@ pub fn share_name_with(code: &str, devices: &DeviceNames) -> (String, Option<Str
         || kind == ResourceKind::Net && crate::ui::device_names::net_code_identifier(rest);
     let name = match devices.of_share(kind, rest) {
         Some(device) => format!("{} {device}", resource(kind)),
-        None if rest.is_empty() || is_pci_id(rest) || identifier() => resource(kind).to_owned(),
+        // BC-3041: an adapter without an alias by its place among the catalogue's adapters, as Measurements and the
+        // lanes number it.
+        None if identifier() => devices.adapter_number_by_code(rest).map_or_else(
+            || resource(kind).to_owned(),
+            |n| format!("Network adapter {n}"),
+        ),
+        None if rest.is_empty() || is_pci_id(rest) => resource(kind).to_owned(),
         None => format!("{} {rest}", resource(kind)),
     };
     (name, Some(shown_code(code)))
@@ -1427,6 +1434,36 @@ mod tests {
         assert_eq!(
             share_name("NET {65616a6e...}"),
             ("Network".to_owned(), Some("NET".to_owned()))
+        );
+    }
+
+    /// BC-3041 (item 307): a network code of an adapter without an alias reads its place among the catalogue's
+    /// adapters, the number Measurements gives it, in every run, episode, session and share text; it read "Network",
+    /// one word for every adapter without an alias. Without a catalogue, or for digits the catalogue does not hold
+    /// once, it stays "Network".
+    #[test]
+    fn network_codes_number_an_adapter_without_an_alias() {
+        let (wifi, unnamed) = (
+            "net/{65616a6e-0000-0000-0000-000000000000}",
+            "net/{9b8c7d6e-0000-0000-0000-000000000000}",
+        );
+        let items = [("net.0.entity", wifi), ("net.0.alias", "Wi-Fi")];
+        let devices =
+            DeviceNames::from_items(items).with_adapters(vec![unnamed.to_owned(), wifi.to_owned()]);
+        assert_eq!(
+            share_name_with("NET {9b8c7d6e...}", &devices),
+            ("Network adapter 1".to_owned(), Some("NET".to_owned()))
+        );
+        assert_eq!(
+            share_name_with("NET {65616a6e...}", &devices).0,
+            "Network Wi-Fi"
+        );
+        for code in ["NET {00000000...}", "NET {9b8c...}", "NET"] {
+            assert_eq!(share_name_with(code, &devices).0, "Network", "{code}");
+        }
+        assert_eq!(
+            share_name_with("NET {9b8c7d6e...}", &DeviceNames::from_items(items)).0,
+            "Network"
         );
     }
 

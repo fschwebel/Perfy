@@ -428,8 +428,10 @@ fn cpu_group_label(
 }
 
 /// The display label of an entity key (`cpu/pkg0` → `CPU package 0`; disks show their model; GPUs their PCI vendor
-/// and device ids; network adapters their position in the catalogue).
-fn entity_label(key: &str, net_ordinal: usize) -> String {
+/// and device ids; network adapters their position in the catalogue). `ordinal` is an adapter's position in the
+/// catalogue, and a drive's number among the catalogue's drives of its model when it shares it with another
+/// (`device_names::drive_number`, BC-3041: "WD_BLACK SN850X 4000GB #2"; 0 for a drive alone of its model).
+fn entity_label(key: &str, ordinal: usize) -> String {
     let mut parts = key.split('/');
     let kind = parts.next().unwrap_or_default();
     let rest: Vec<&str> = parts.collect();
@@ -456,8 +458,14 @@ fn entity_label(key: &str, net_ordinal: usize) -> String {
                 _ => "GPU".to_owned(),
             }
         }
-        ("disk", [model, _]) => unescape_part(model).unwrap_or_else(|| "Disk".to_owned()),
-        ("net", _) => format!("Network adapter {net_ordinal}"),
+        ("disk", [model, _]) => {
+            let model = unescape_part(model).unwrap_or_else(|| "Disk".to_owned());
+            match ordinal {
+                0 => model,
+                n => format!("{model} #{n}"),
+            }
+        }
+        ("net", _) => format!("Network adapter {ordinal}"),
         ("chip", [name]) => {
             unescape_part(name).map_or_else(|| "Chip".to_owned(), |n| chip_label(&n))
         }
@@ -713,6 +721,8 @@ pub struct Model {
     /// The network adapters' entity keys in the catalogue's order ([`Model::adapter_order`]), set with the catalogue
     /// (so its revision covers them).
     adapters: Vec<String>,
+    /// The drives' entity keys in the catalogue's order ([`Model::drive_order`]), set with the catalogue.
+    drives: Vec<String>,
 }
 
 /// The values the model keeps between passes, each with the revisions of the parts it is computed from.
@@ -771,6 +781,7 @@ impl Default for Model {
             off_back: BTreeMap::new(),
             kept: KeptFacts::default(),
             adapters: Vec::new(),
+            drives: Vec::new(),
         }
     }
 }
@@ -982,6 +993,14 @@ impl Model {
             return;
         };
         let mut nets: Vec<String> = Vec::new();
+        // BC-3041: the drives first, so that each drive of a model two drives share has its number.
+        let mut drives: Vec<String> = Vec::new();
+        for e in &series {
+            let key = e.desc.key.entity.as_str();
+            if key.starts_with("disk/") && !drives.iter().any(|k| k == key) {
+                drives.push(key.to_owned());
+            }
+        }
         let mut infos: Vec<SeriesInfo> = series
             .into_iter()
             .map(|e| {
@@ -989,7 +1008,11 @@ impl Model {
                 if key.starts_with("net/") && !nets.contains(&key) {
                     nets.push(key.clone());
                 }
-                let ordinal = nets.iter().position(|k| *k == key).map_or(0, |p| p + 1);
+                let ordinal = if key.starts_with("disk/") {
+                    crate::ui::device_names::drive_number(&drives, &key).unwrap_or(0)
+                } else {
+                    nets.iter().position(|k| *k == key).map_or(0, |p| p + 1)
+                };
                 let metric = e.desc.key.metric.as_str();
                 SeriesInfo {
                     id: e.id,
@@ -1015,9 +1038,11 @@ impl Model {
                 );
             }
         }
-        // The adapters change only here, together with the catalogue, so the catalogue's revision, which keys what is
-        // kept from them (`Model::device_names_key`), covers them; the order of the two assignments does not matter.
+        // The adapters and drives change only here, together with the catalogue, so the catalogue's revision, which
+        // keys what is kept from them (`Model::device_names_key`), covers them; the order of the assignments does not
+        // matter.
         self.adapters = nets;
+        self.drives = drives;
         *self.series = infos.into_iter().map(|i| (i.id, i)).collect();
         self.name_devices();
         self.mark_vcache();
@@ -1028,6 +1053,13 @@ impl Model {
     /// (`DeviceNames::with_adapters`) the lanes, the score lanes and the Explain rows of Bottlenecks (item 302).
     pub fn adapter_order(&self) -> &[String] {
         &self.adapters
+    }
+
+    /// The drives' entity keys in the catalogue's order, which numbers two drives of one model ("WD_BLACK SN850X
+    /// 4000GB #2", `device_names::drive_number`, BC-3041): Measurements' labels, and through [`Model::device_names`]
+    /// (`DeviceNames::with_drives`) every name of a drive.
+    pub fn drive_order(&self) -> &[String] {
+        &self.drives
     }
 
     /// Names the core groups and cores in the label of every CCD and core entity (`CPU CCD 0 (V-Cache)`, `CPU
@@ -1119,7 +1151,8 @@ impl Model {
                 crate::ui::device_names::DeviceNames::from_snapshot(
                     self.inventory.as_ref().and_then(Option::as_ref),
                 )
-                .with_adapters(self.adapters.clone()),
+                .with_adapters(self.adapters.clone())
+                .with_drives(self.drives.clone()),
             )
         })
     }
@@ -1881,7 +1914,8 @@ mod tests {
     /// Bug class BC-375 (PA-03): History named its series by the catalogue label ("GPU 1002:7550: Temperature",
     /// "Network adapter 1: Received") although the inventory names the devices; every view now takes the
     /// inventory's name (GPU name, drive letters and model with its medium, adapter alias), and a name two entities
-    /// would share keeps the catalogue label.
+    /// would share keeps the catalogue label. BC-3041 (item 307): two drives of one model are numbered by their places
+    /// among the catalogue's drives of that model ("Twin HDD #1", "Twin HDD #2"); both read "Twin HDD".
     #[test]
     fn devices_take_their_inventory_names() {
         use perfy_model::identity::EntityKey;
@@ -1901,6 +1935,13 @@ mod tests {
             &[],
         );
         assert_eq!(m.series[&SeriesId(1)].entity_label, "GPU 1002:7550");
+        // Without an inventory, the twins are numbered too.
+        assert_eq!(m.series[&SeriesId(3)].entity_label, "Twin HDD #1");
+        assert_eq!(m.series[&SeriesId(4)].entity_label, "Twin HDD #2");
+        assert_eq!(
+            m.series[&SeriesId(2)].entity_label,
+            "WD_BLACK SN850X 4000GB"
+        );
         let items = [
             ("gpu.0.device", "1002:7550"),
             ("gpu.0.name", "AMD Radeon RX 9070"),
@@ -1925,7 +1966,8 @@ mod tests {
         let label = |id: u32| m.series[&SeriesId(id)].entity_label.clone();
         assert_eq!(label(1), "AMD Radeon RX 9070");
         assert_eq!(label(2), "C: WD_BLACK SN850X 4000GB (NVMe)");
-        assert_eq!(label(3), "Twin HDD");
+        assert_eq!(label(3), "Twin HDD #1");
+        assert_eq!(label(4), "Twin HDD #2");
         assert_eq!(label(5), "Ethernet");
     }
 

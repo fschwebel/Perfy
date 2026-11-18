@@ -65,6 +65,9 @@ pub struct DeviceNames {
     /// The network adapters' entity keys (`net/{guid}`) in the catalogue's order ([`DeviceNames::with_adapters`]);
     /// empty without a catalogue.
     adapters: Vec<String>,
+    /// The drives' entity keys (`disk/<model>/<serial>`) in the catalogue's order ([`DeviceNames::with_drives`]);
+    /// empty without a catalogue.
+    drives: Vec<String>,
 }
 
 /// The slot of instance `n`, the list grown to hold it (at most 64 instances of a kind).
@@ -146,6 +149,27 @@ fn disk_model_of(entity: &str) -> Option<String> {
     unescape_part(parts.next()?)
 }
 
+/// The number of the drive `key` (`disk/<model>/<serial>`) among the drives of its model in `drives` (entity keys in
+/// the catalogue's order), from 1, when two or more drives there have its model (compared word by word,
+/// `same_disk_model`): two drives of one model differ by their serial numbers only, which the window never shows
+/// (DEC-218), so they are told apart by this number ("WD_BLACK SN850X 4000GB #2", BC-3041). `None` for a drive alone
+/// of its model, one `drives` does not hold, and a key that is no drive's.
+pub fn drive_number(drives: &[String], key: &str) -> Option<usize> {
+    let model = disk_model_of(key)?;
+    let mut same: Vec<&str> = Vec::new();
+    for k in drives {
+        if !same.contains(&k.as_str())
+            && disk_model_of(k).is_some_and(|m| same_disk_model(&m, &model))
+        {
+            same.push(k);
+        }
+    }
+    if same.len() < 2 {
+        return None;
+    }
+    same.iter().position(|k| *k == key)?.checked_add(1)
+}
+
 impl DeviceNames {
     /// The devices of `(key, value)` inventory items.
     pub fn from_items<'a>(items: impl IntoIterator<Item = (&'a str, &'a str)>) -> DeviceNames {
@@ -214,6 +238,50 @@ impl DeviceNames {
     pub fn with_adapters(mut self, keys: Vec<String>) -> DeviceNames {
         self.adapters = keys;
         self
+    }
+
+    /// The devices with the drives of the catalogue, by their entity keys in its order (`Model::drive_order`): two
+    /// drives of one model are then numbered by their places among the drives of that model ([`drive_number`],
+    /// BC-3041), as Measurements labels them.
+    pub fn with_drives(mut self, keys: Vec<String>) -> DeviceNames {
+        self.drives = keys;
+        self
+    }
+
+    /// The number of the drive `key` among the catalogue's drives of its model ([`drive_number`]), unless the
+    /// inventory lists a single disk of that model: then one drive of that model is connected and the others are past
+    /// keys (a drive the collector once keyed otherwise, one unplugged since), and the drive keeps the name and letters
+    /// of the one disk listed, as before.
+    fn drive_place(&self, key: &str) -> Option<usize> {
+        let n = drive_number(&self.drives, key)?;
+        let model = disk_model_of(key)?;
+        let listed = self
+            .disks
+            .iter()
+            .filter(|d| {
+                d.model
+                    .as_deref()
+                    .is_some_and(|listed| same_disk_model(listed, &model))
+            })
+            .count();
+        (listed != 1).then_some(n)
+    }
+
+    /// The name of a drive that shares its model with another drive of the catalogue ([`DeviceNames::drive_place`]):
+    /// its model, its number among them and its medium, "WD_BLACK SN850X 4000GB #2 (NVMe)", never its letters, which
+    /// the inventory gives per model and cannot attribute to one of them (it holds no serial number); `None` for a
+    /// drive alone of its model.
+    fn numbered_drive(&self, key: &str) -> Option<String> {
+        let n = self.drive_place(key)?;
+        let model = sanitize::text(disk_model_of(key)?.trim(), MAX_NAME);
+        let class = self
+            .disk_of_model(&model)
+            .and_then(|d| d.class.as_deref())
+            .and_then(disk_class);
+        Some(match class {
+            Some(c) => format!("{model} #{n} ({c})"),
+            None => format!("{model} #{n}"),
+        })
     }
 
     /// The number of the adapter `entity` (`net/{guid}`, in any case) among the catalogue's adapters, from 1, as
@@ -313,13 +381,30 @@ impl DeviceNames {
         })
     }
 
+    /// The drive letters of the disk of model `model` when the inventory lists a single disk of that model; with two
+    /// or more, which letters are whose cannot be told (the inventory holds no serial number), and none are given
+    /// (BC-3041: both drives read the first one's letters).
+    fn letters_of(&self, model: &str) -> Option<&str> {
+        let mut of = self.disks.iter().filter(|d| {
+            d.model
+                .as_deref()
+                .is_some_and(|listed| same_disk_model(listed, model))
+        });
+        let d = of.next()?;
+        if of.next().is_some() {
+            return None;
+        }
+        d.volumes.as_deref()
+    }
+
     /// The name of a disk by its model: "C: D: <model> (NVMe)" with the drive letters when the inventory lists
-    /// them, else "<model> (HDD)"; the model alone for an unknown medium. `None` when no disk has this model.
+    /// them for the one disk of that model, else "<model> (HDD)"; the model alone for an unknown medium. `None` when
+    /// no disk has this model.
     pub fn disk_by_model(&self, model: &str) -> Option<String> {
         let model = model.trim();
         let d = self.disk_of_model(model)?;
         let mut name = String::new();
-        if let Some(v) = &d.volumes {
+        if let Some(v) = self.letters_of(model) {
             name.push_str(v);
             name.push(' ');
         }
@@ -344,12 +429,13 @@ impl DeviceNames {
             .and_then(|d| d.class.as_deref())
     }
 
-    /// The short name of a disk by its model for the limiter line (DEC-128): "Disk D: (HDD)", the letters and the
-    /// medium without the model; `None` when no disk has this model.
+    /// The short name of a disk by its model for the limiter line (DEC-128): "Disk D: (HDD)", the letters (of the one
+    /// disk of that model, [`DeviceNames::letters_of`]) and the medium without the model; `None` when no disk has this
+    /// model.
     pub fn disk_short(&self, model: &str) -> Option<String> {
         let d = self.disk_of_model(model)?;
         let mut name = "Disk".to_owned();
-        if let Some(v) = &d.volumes {
+        if let Some(v) = self.letters_of(model) {
             name.push(' ');
             name.push_str(v);
         }
@@ -360,8 +446,12 @@ impl DeviceNames {
     }
 
     /// The label of the drive `key` (`disk/<model>/<serial>`) as its resource lane reads (LD-08): its letters and
-    /// medium, "Disk D: (HDD)", for a drive the inventory lists with drive letters; `None` otherwise.
+    /// medium, "Disk D: (HDD)", for a drive the inventory lists with drive letters; `None` otherwise, and for a drive
+    /// numbered among the drives of its model ([`DeviceNames::drive_place`]).
     pub fn disk_label(&self, key: &str) -> Option<String> {
+        if self.drive_place(key).is_some() {
+            return None;
+        }
         let short = self.disk_short(&disk_model_of(key)?)?;
         short.contains(':').then_some(short)
     }
@@ -389,9 +479,10 @@ impl DeviceNames {
     /// verdict name it after the resource's word (`glossary::share_name_with` on the collector's code, BC-2999): a GPU
     /// by its inventory name, "AMD Radeon RX 9070" (one the inventory no longer lists by its last-known name, LE-11);
     /// a drive by its letters, model and medium, "D: ST8000DM004-2CX188 (HDD)", or by the model its key holds when the
-    /// inventory does not list it, "CBM Flash Disk", never by its serial number; an adapter by its alias, "Wi-Fi".
-    /// `None` for a device the window knows by an identifier only (a GPU by its PCI ids, an adapter by its interface
-    /// GUID), for a resource that is no device, and for a key of another kind of device.
+    /// inventory does not list it, "CBM Flash Disk", never by its serial number, and one of two drives of one model by
+    /// its number among them, "WD_BLACK SN850X 4000GB #2 (NVMe)" (BC-3041); an adapter by its alias, "Wi-Fi". `None`
+    /// for a device the window knows by an identifier only (a GPU by its PCI ids, an adapter by its interface GUID),
+    /// for a resource that is no device, and for a key of another kind of device.
     pub fn resource_device(
         &self,
         kind: perfy_analyze::score::ResourceKind,
@@ -402,17 +493,21 @@ impl DeviceNames {
             (K::Gpu | K::Vram, "gpu") | (K::Net, "net") => self.entity(key),
             (K::Disk, "disk") => {
                 let model = disk_model_of(key)?;
-                self.disk_by_model(&model).or_else(|| {
-                    Some(sanitize::text(model.trim(), MAX_NAME)).filter(|m| !m.is_empty())
-                })
+                self.numbered_drive(key)
+                    .or_else(|| self.disk_by_model(&model))
+                    .or_else(|| {
+                        Some(sanitize::text(model.trim(), MAX_NAME)).filter(|m| !m.is_empty())
+                    })
             }
             _ => None,
         }
     }
 
     /// The name of the limiting device in the limiter line: a GPU as [`DeviceNames::entity`] with its resource
-    /// ("GPU AMD Radeon RX 9070"), a disk by letter and medium ("Disk D: (HDD)"), an adapter by its alias with
-    /// "Network"; `None` for other entities and unnamed devices.
+    /// ("GPU AMD Radeon RX 9070"), a disk by letter and medium ("Disk D: (HDD)"), one of two drives of one model by
+    /// its model and number ("Disk WD_BLACK SN850X 4000GB #2 (NVMe)"), an adapter by its alias with "Network", one
+    /// without an alias by its place among the catalogue's adapters ("Network adapter 2", BC-3041); `None` for other
+    /// entities and unnamed devices.
     pub fn entity_short(
         &self,
         key: &str,
@@ -420,7 +515,10 @@ impl DeviceNames {
     ) -> Option<String> {
         use perfy_analyze::score::ResourceKind;
         match key.split('/').next()? {
-            "disk" => self.disk_short(&disk_model_of(key)?),
+            "disk" => match self.numbered_drive(key) {
+                Some(name) => Some(format!("Disk {name}")),
+                None => self.disk_short(&disk_model_of(key)?),
+            },
             "gpu" => {
                 let name = self.entity(key)?;
                 Some(match kind {
@@ -428,7 +526,12 @@ impl DeviceNames {
                     _ => format!("GPU {name}"),
                 })
             }
-            "net" => self.entity(key).map(|n| format!("Network {n}")),
+            "net" => match self.entity(key) {
+                Some(n) => Some(format!("Network {n}")),
+                None => self
+                    .adapter_number(key)
+                    .map(|n| format!("Network adapter {n}")),
+            },
             _ => None,
         }
     }
@@ -454,15 +557,18 @@ impl DeviceNames {
             .clone()
     }
 
-    /// The name of an entity key: a GPU (`gpu/...`), a disk (`disk/<model>/<serial>`) or a network adapter
-    /// (`net/{guid}`); a GPU or adapter the snapshot no longer lists by its last-known name, without a mark (a
-    /// limiter of an earlier time named it; LE-11); `None` for other entities and devices the inventory does not name.
+    /// The name of an entity key: a GPU (`gpu/...`), a disk (`disk/<model>/<serial>`; one of two drives of one model
+    /// by its number among them, BC-3041) or a network adapter (`net/{guid}`); a GPU or adapter the snapshot no longer
+    /// lists by its last-known name, without a mark (a limiter of an earlier time named it; LE-11); `None` for other
+    /// entities and devices the inventory does not name.
     pub fn entity(&self, key: &str) -> Option<String> {
         match key.split('/').next()? {
             "gpu" => self
                 .gpu_by_pci(&gpu_pci_id(key)?)
                 .or_else(|| self.last_known_name(key)),
-            "disk" => self.disk_by_model(&disk_model_of(key)?),
+            "disk" => self
+                .numbered_drive(key)
+                .or_else(|| self.disk_by_model(&disk_model_of(key)?)),
             "net" => self
                 .net_by_entity(key)
                 .or_else(|| self.last_known_name(key)),
@@ -1035,5 +1141,106 @@ mod tests {
             Some("Disk D: (HDD)")
         );
         assert_eq!(n.disk_label(usb.as_str()), None);
+    }
+
+    /// BC-3041 (item 307): two drives of one model differ by their serial numbers only, which the window never shows
+    /// (DEC-218): each is numbered by its place among the catalogue's drives of that model, in every name, without
+    /// letters, which the inventory gives per model and cannot attribute; both read "C: Twin SSD (NVMe)", the first
+    /// one's letters. A drive alone of its model keeps its letters; a code of the model (both drives at once) reads
+    /// the model and medium without letters.
+    #[test]
+    fn two_drives_of_one_model_are_numbered_without_letters() {
+        use perfy_analyze::score::ResourceKind as K;
+        let twin = |serial: &str| {
+            EntityKey::disk("Twin SSD", serial)
+                .expect("disk")
+                .as_str()
+                .to_owned()
+        };
+        let (a, b) = (twin("S3R1AL-0001"), twin("S3R1AL-0002"));
+        let other = drive("WD_BLACK SN850X 4000GB").as_str().to_owned();
+        let catalogue = vec![b.clone(), other.clone(), a.clone(), b.clone()];
+        assert_eq!(drive_number(&catalogue, &b), Some(1));
+        assert_eq!(drive_number(&catalogue, &a), Some(2));
+        assert_eq!(drive_number(&catalogue, &other), None);
+        assert_eq!(drive_number(&catalogue, &twin("S3R1AL-0003")), None);
+        assert_eq!(drive_number(&catalogue, "net/{x}"), None);
+        assert_eq!(
+            drive_number(std::slice::from_ref(&a), &a),
+            None,
+            "alone of its model"
+        );
+        let n = DeviceNames::from_items([
+            ("disk.0.model", "Twin SSD"),
+            ("disk.0.class", "nvme"),
+            ("disk.0.volumes", "C:"),
+            ("disk.0.system", "yes"),
+            ("disk.1.model", "Twin SSD"),
+            ("disk.1.class", "nvme"),
+            ("disk.1.volumes", "D:"),
+            ("disk.2.model", "WD_BLACK SN850X 4000GB"),
+            ("disk.2.class", "nvme"),
+            ("disk.2.volumes", "E:"),
+        ])
+        .with_drives(catalogue);
+        let some = |s: &str| Some(s.to_owned());
+        assert_eq!(n.entity(&b), some("Twin SSD #1 (NVMe)"));
+        assert_eq!(n.entity(&a), some("Twin SSD #2 (NVMe)"));
+        assert_eq!(n.resource_device(K::Disk, &a), some("Twin SSD #2 (NVMe)"));
+        assert_eq!(n.entity_short(&a, K::Disk), some("Disk Twin SSD #2 (NVMe)"));
+        assert_eq!(n.disk_label(&a), None);
+        assert_eq!(n.of_share(K::Disk, "Twin SSD"), some("Twin SSD (NVMe)"));
+        assert_eq!(n.disk_short("Twin SSD"), some("Disk (NVMe)"));
+        // The drive alone of its model keeps its letters.
+        assert_eq!(n.entity(&other), some("E: WD_BLACK SN850X 4000GB (NVMe)"));
+        assert_eq!(n.disk_label(&other), some("Disk E: (NVMe)"));
+        // Without a catalogue, nothing is numbered and no letters are given to either.
+        let bare = DeviceNames::from_items([
+            ("disk.0.model", "Twin SSD"),
+            ("disk.0.volumes", "C:"),
+            ("disk.1.model", "Twin SSD"),
+            ("disk.1.volumes", "D:"),
+        ]);
+        assert_eq!(bare.entity(&a), some("Twin SSD"));
+        assert_eq!(bare.disk_label(&a), None);
+        // The inventory lists one disk of the model: one of the catalogue's keys is connected, the other a past key
+        // of it (a drive keyed otherwise once, one unplugged since); both keep the listed disk's name and letters.
+        let one = DeviceNames::from_items([
+            ("disk.0.model", "Twin SSD"),
+            ("disk.0.class", "hdd"),
+            ("disk.0.volumes", "D:"),
+        ])
+        .with_drives(vec![a.clone(), b.clone()]);
+        for key in [&a, &b] {
+            assert_eq!(one.entity(key), some("D: Twin SSD (HDD)"));
+            assert_eq!(one.disk_label(key), some("Disk D: (HDD)"));
+            assert_eq!(one.entity_short(key, K::Disk), some("Disk D: (HDD)"));
+        }
+    }
+
+    /// BC-3041 (item 307): the live limiter line names an adapter without an alias by its place among the catalogue's
+    /// adapters, as every other list does; it read "Network", one word for two adapters.
+    #[test]
+    fn the_limiter_line_numbers_an_adapter_without_an_alias() {
+        use perfy_analyze::score::ResourceKind as K;
+        let (wifi, unnamed) = (
+            "net/{0000000a-0000-0000-0000-000000000000}",
+            "net/{0000000b-0000-0000-0000-000000000000}",
+        );
+        let n = DeviceNames::from_items([("net.0.entity", wifi), ("net.0.alias", "Wi-Fi")])
+            .with_adapters(vec![unnamed.to_owned(), wifi.to_owned()]);
+        assert_eq!(
+            n.entity_short(unnamed, K::Net).as_deref(),
+            Some("Network adapter 1")
+        );
+        assert_eq!(
+            n.entity_short(wifi, K::Net).as_deref(),
+            Some("Network Wi-Fi")
+        );
+        assert_eq!(
+            n.entity_short("net/{0000000c-0000-0000-0000-000000000000}", K::Net),
+            None,
+            "an adapter the catalogue does not hold"
+        );
     }
 }

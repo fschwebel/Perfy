@@ -13607,3 +13607,49 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     source details of About (no identifier in the collector's texts found); the connection details (pipe name and
     build ids). Not machine identifiers, kept: PCI vendor and device ids, the monitor's EDID manufacturer and product
     code, the GUID of a power scheme Windows defines (`power.plan_guid`, written for Windows' own schemes only).
+
+### BC-3041 Devices that only an identifier tells apart read alike, or by another number on another list
+
+- **Class**: two devices that differ only by an identifier the window does not show (two drives of one model, by
+  their serial numbers; adapters without an alias, by their interface GUIDs) read the same name where the user must
+  tell them apart, or one list numbers them by another order than the others, so that one name means two devices;
+  or a fact the inventory gives per model (a drive's letters) is given to every device of that model.
+- **Seen in**: 2026-11-18, item 307's fixture (two adapters, one without an alias, two drives of one model): Now,
+  Components and Measurements named both drives "Fixture SSD 2TB" (Measurements' captions then took the source's
+  name, "Fixture SSD 2TB: Read, GPU and disk counters", as for two sources of one series); the classifier's code of
+  that model read "Disk C: Fixture SSD 2TB (NVMe)", the first drive's letters, on the lanes, the visible period, the
+  session peaks and Measurements' lanes item; Components' details numbered the adapters by the inventory's order (by
+  GUID), "Network adapter 1" being the Wi-Fi adapter, beside live values whose "Network adapter 1" was the other one
+  (the catalogue's order); the runs, episodes, sessions and the live limiter line read "Network" for the adapter
+  without an alias.
+- **Search**: every place that names a device or numbers devices of a kind (`rg -n "Network adapter|entity_label|
+  disk_by_model|disk_short|disk_label|entity_short|of_share|share_name_with|resource_names|inventory_groups"
+  crates/perfy/src/ui`), asking: would two drives of one model or two adapters without an alias read the same here,
+  and is the number the one `Model::adapter_order` and `Model::drive_order` give?
+- **Prevention**: one order per kind, the catalogue's: `Model::adapter_order` (`DeviceNames::adapter_number`,
+  `adapter_number_by_code`) for adapters, now also in `glossary::share_name_with`, `DeviceNames::entity_short` and
+  Components' rows (`sensors::inventory_groups_with`, `net_positions`); `Model::drive_order` and
+  `device_names::drive_number` for drives of one model, in `model::entity_label` and every `DeviceNames` name of a
+  drive (`DeviceNames::drive_place`: not while the inventory lists a single disk of that model, whose name and
+  letters the catalogue's past keys of it keep); a drive's letters only for the one disk of its model the inventory
+  lists (`DeviceNames::letters_of`). A first version numbered by the catalogue alone and took the letters from a
+  drive whose old key the catalogue still held (`ui_shell`
+  `the_limiter_line_names_the_drive_by_letter_and_medium` caught it).
+- **Regression test**: `ui_identifiers` `devices_told_apart_by_identifiers_only_read_apart_in_both_themes`
+  (AccessKit, every page, both themes; failed with both drives named "Fixture SSD 2TB"); `perfy`
+  `ui::device_names::tests::two_drives_of_one_model_are_numbered_without_letters`,
+  `the_limiter_line_numbers_an_adapter_without_an_alias`; `ui::glossary::tests`
+  `network_codes_number_an_adapter_without_an_alias`; `ui::pages::sensors::tests`
+  `adapter_rows_follow_the_catalogue_and_show_no_identifier`; `ui::model::tests::devices_take_their_inventory_names`
+  (updated: the twins are "Twin HDD #1" and "#2").
+- **Instances**:
+  - 2026-11-18 (item 307): fixed: the instances above. Checked, not affected: the score lanes and the Explain rows
+    (`scores::resource_names`, by the catalogue's adapter order and each drive's own name), the resource lanes'
+    numbering without a catalogue (`timeline::lane_names_with`, their order in the list). Left: a change row names an
+    inventory slot ("Network adapter 2: alias Wi-Fi -> not recorded; identifier changed"), the adapter at that index
+    then, whose number is the inventory's index at that time and may differ from the catalogue's; two GPUs of one
+    model read alike (same name and PCI ids); the collector's classifier codes name a drive by its model alone
+    (`DISK <model>`), so the lane of two drives of one model is one lane for both, which the window cannot split
+    (`perfy_collector::timeline::entity_label`, a service change); `perfy report` names drives through the same
+    `DeviceNames` without the catalogue, so it gives no letters to a model the inventory lists twice and numbers
+    none.

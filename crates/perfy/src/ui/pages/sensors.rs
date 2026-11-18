@@ -2254,10 +2254,63 @@ pub fn has_battery(items: &[(String, String)]) -> bool {
 }
 
 /// The inventory as groups of rows (UIR-41): instance keys (`memory.0.*`) become one row per instance with the
-/// rated and configured speeds side by side; single keys keep a row each. Values are escaped.
+/// rated and configured speeds side by side; single keys keep a row each. Values are escaped. Without a catalogue:
+/// [`inventory_groups_with`] numbers the adapters by the catalogue's order.
 pub fn inventory_groups(
     profile: &FormatProfile,
     items: &[(String, String)],
+) -> Vec<(&'static str, Vec<InventoryRow>)> {
+    inventory_groups_with(profile, items, &[])
+}
+
+/// The network adapters' display positions (`net.N.*`, by N), BC-3041: an adapter of the catalogue at its place among
+/// the catalogue's adapters (`adapters`, `Model::adapter_order`), the number Measurements, the lanes and the live
+/// values give it, so that "Network adapter 2" is one adapter on every page (the inventory's own order, by GUID, gave
+/// that number to another adapter beside its live values); the others after them, in the inventory's order. Without
+/// a catalogue, the inventory's order.
+fn net_positions(
+    items: &[(String, String)],
+    adapters: &[String],
+) -> std::collections::BTreeMap<u32, u32> {
+    let mut nets: Vec<(u32, Option<usize>)> = Vec::new();
+    for (key, _) in items {
+        let Some((family, n, _)) = instance(key) else {
+            continue;
+        };
+        if family.prefix != "net" || nets.iter().any(|(m, _)| *m == n) {
+            continue;
+        }
+        let entity = format!("net.{n}.entity");
+        let place = items.iter().find(|(k, _)| *k == entity).and_then(|(_, v)| {
+            adapters
+                .iter()
+                .position(|a| a.eq_ignore_ascii_case(v.trim()))
+        });
+        nets.push((n, place));
+    }
+    nets.sort_by_key(|(n, place)| (place.is_none(), *place, *n));
+    let mut after = u32::try_from(adapters.len()).unwrap_or(u32::MAX);
+    nets.iter()
+        .map(|(n, place)| {
+            let at = match place {
+                Some(p) => u32::try_from(*p).unwrap_or(u32::MAX),
+                None => {
+                    let at = after;
+                    after = after.saturating_add(1);
+                    at
+                }
+            };
+            (*n, at)
+        })
+        .collect()
+}
+
+/// [`inventory_groups`] with the catalogue's adapters (`Model::adapter_order`), which number the adapters' rows as
+/// every other page numbers them ([`net_positions`], BC-3041).
+pub fn inventory_groups_with(
+    profile: &FormatProfile,
+    items: &[(String, String)],
+    adapters: &[String],
 ) -> Vec<(&'static str, Vec<InventoryRow>)> {
     use std::collections::BTreeMap;
     let order: Vec<&'static str> = GROUPS
@@ -2268,6 +2321,7 @@ pub fn inventory_groups(
     let battery = has_battery(items);
     let gpu_at = gpu_positions(items);
     let disk_at = disk_positions(items);
+    let net_at = net_positions(items, adapters);
     let vcache =
         crate::ui::cpu_view::vcache_ccd(items.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     let cpu_facts = crate::ui::cpu_view::CpuFacts::from_items(
@@ -2297,10 +2351,12 @@ pub fn inventory_groups(
             .unwrap_or(order.len().saturating_sub(1));
         let (row, label, field) = match instance(key) {
             Some((f, n, field)) => {
-                // GPU-ORDER, LB-13: a GPU's and a disk's number is its display position.
+                // GPU-ORDER, LB-13: a GPU's and a disk's number is its display position; BC-3041: an adapter's its
+                // place in the catalogue.
                 let n = match f.prefix {
                     "gpu" => gpu_at.get(&n).copied().unwrap_or(n),
                     "disk" => disk_at.get(&n).copied().unwrap_or(n),
+                    "net" => net_at.get(&n).copied().unwrap_or(n),
                     _ => n,
                 };
                 (
@@ -3043,5 +3099,85 @@ mod tests {
             &items(&[("bios.vendor", "A\u{202e}B")]),
         );
         assert_eq!(groups[0].1[0].text, "A\\u{202e}B");
+    }
+
+    /// The Network group's rows as (label, text, first raw line).
+    fn adapter_rows(adapters: &[String], list: &[(&str, &str)]) -> Vec<(String, String, String)> {
+        inventory_groups_with(&FormatProfile::en_us(), &items(list), adapters)
+            .into_iter()
+            .find(|(g, _)| *g == "Network")
+            .map(|(_, rows)| {
+                rows.into_iter()
+                    .filter(|r| r.label.starts_with("Network adapter "))
+                    .map(|r| (r.label, r.text, r.raw.first().cloned().unwrap_or_default()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// DEC-218 (BC-3040): an adapter's row keeps its keys in the hover text and writes its identifier in words, never
+    /// a digit of its GUID ("net.0.entity = net/{65616a6e…}" before). BC-3041: the rows are numbered by the
+    /// adapters' places among the catalogue's adapters, as their live values and every other page number them; the
+    /// inventory's order (by GUID) gave the Wi-Fi adapter the number its live values gave the other adapter. Adapters
+    /// the catalogue does not hold come after, in the inventory's order; without a catalogue, the inventory's order.
+    #[test]
+    fn adapter_rows_follow_the_catalogue_and_show_no_identifier() {
+        let wifi = "net/{65616a6e-0000-0000-0000-000000000000}";
+        let unnamed = "net/{9b8c7d6e-0000-0000-0000-000000000000}";
+        let spare = "net/{c0ffee00-0000-0000-0000-000000000000}";
+        let list = [
+            ("net.count", "3"),
+            ("net.0.entity", wifi),
+            ("net.0.alias", "Wi-Fi"),
+            ("net.1.entity", unnamed),
+            ("net.2.entity", spare),
+            ("net.2.alias", "VPN"),
+        ];
+        let catalogue = [unnamed, "net/{dead0000-0000-0000-0000-000000000000}", wifi]
+            .map(str::to_owned)
+            .to_vec();
+        let rows = adapter_rows(&catalogue, &list);
+        let shown: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .map(|(l, t, r)| (l.as_str(), t.as_str(), r.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "Network adapter 1",
+                    "",
+                    "net.1.entity = (interface identifier)"
+                ),
+                (
+                    "Network adapter 3",
+                    "Wi-Fi",
+                    "net.0.entity = (interface identifier)"
+                ),
+                (
+                    "Network adapter 4",
+                    "VPN",
+                    "net.2.entity = (interface identifier)"
+                ),
+            ]
+        );
+        let bare = adapter_rows(&[], &list);
+        let labels: Vec<(&str, &str)> = bare
+            .iter()
+            .map(|(l, t, _)| (l.as_str(), t.as_str()))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("Network adapter 1", "Wi-Fi"),
+                ("Network adapter 2", ""),
+                ("Network adapter 3", "VPN")
+            ]
+        );
+        for (_, _, raw) in rows.iter().chain(&bare) {
+            for digits in ["65616a6e", "9b8c7d6e", "c0ffee00", "net/"] {
+                assert!(!raw.contains(digits), "{raw}");
+            }
+        }
     }
 }

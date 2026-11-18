@@ -552,7 +552,8 @@ fn inventory_line(
                 .iter()
                 .map(|i| (i.key.as_str().to_owned(), i.value.clone()))
                 .collect();
-            sensors::inventory_groups(profile, &items)
+            // BC-3041: the adapters numbered as the live values below and every other page number them.
+            sensors::inventory_groups_with(profile, &items, model.adapter_order())
         }
     }
 }

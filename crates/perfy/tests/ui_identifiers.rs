@@ -460,53 +460,133 @@ fn open_minor_folds(h: &mut Harness<'static, App>) {
 #[test]
 fn no_page_shows_a_part_of_a_machine_identifier_in_both_themes() {
     for look in [DARK, LIGHT] {
-        let mut h = harness(app(
-            Box::new(perfy::ui::source::session::InlineFeed::new(source())),
-            look,
-            None,
-            None,
-        ));
-        h.run();
         let mut found = Vec::new();
         let mut read = 0;
-        // Measurements last: its series picker, a window left open, would take the side bar's next click.
-        let pages = Page::ALL
-            .into_iter()
-            .filter(|p| *p != Page::History)
-            .chain([Page::History]);
-        for page in pages {
-            for (where_, texts) in visit(&mut h, page) {
-                read += texts.len();
-                found.extend(leaks(&where_, &texts));
-            }
+        for (where_, texts) in every_page(look) {
+            read += texts.len();
+            found.extend(leaks(&where_, &texts));
         }
         assert!(read > 500, "the pages were read: {read} texts");
         assert!(found.is_empty(), "{look:?}: {found:#?}");
     }
 }
 
-/// The fixture reaches the pages: the devices are listed where the test reads (a test that reads nothing passes).
-#[test]
-fn the_fixture_devices_reach_the_pages() {
+/// The fixture's harness in `look`.
+fn fixture_harness(look: Look) -> Harness<'static, App> {
     let mut h = harness(app(
         Box::new(perfy::ui::source::session::InlineFeed::new(source())),
-        DARK,
+        look,
         None,
         None,
     ));
     h.run();
+    h
+}
+
+/// The texts of every page ([`visit`]), by where they were seen.
+fn every_page(look: Look) -> Vec<(String, Vec<String>)> {
+    let mut h = fixture_harness(look);
+    // Measurements last: its series picker, a window left open, would take the side bar's next click.
+    Page::ALL
+        .into_iter()
+        .filter(|p| *p != Page::History)
+        .chain([Page::History])
+        .flat_map(|page| visit(&mut h, page))
+        .collect()
+}
+
+/// BC-3041 (item 307): the devices told apart only by their identifiers read apart without them, by the numbers
+/// every page gives them. The two drives of one model are "Fixture SSD 2TB #1" and "#2" on Now, Components and
+/// Measurements, without letters (the inventory, which holds no serial number, cannot say which drive holds C:);
+/// they were one name twice, and the merged code of both read "Disk C: Fixture SSD 2TB (NVMe)". The adapter without
+/// an alias is "Network adapter 1", its place among the catalogue's adapters, on Components' details and live values,
+/// on the lanes and in Sessions & events; Components' details numbered it 2, by the inventory's order, beside its
+/// live values numbered 1, and the lanes and sessions read "Network". In both themes.
+#[test]
+fn devices_told_apart_by_identifiers_only_read_apart_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let pages = every_page(look);
+        let all: Vec<&String> = pages.iter().flat_map(|(_, t)| t).collect();
+        let drives = |n: &str| {
+            all.iter()
+                .any(|t| t.starts_with(&format!("{DRIVE} #{n} (NVMe): Read")))
+        };
+        assert!(
+            drives("1") && drives("2"),
+            "{look:?}: both drives by number"
+        );
+        for t in &all {
+            assert!(
+                !t.contains(&format!("C: {DRIVE}")) && !t.contains(&format!("D: {DRIVE}")),
+                "{look:?}: letters of one of two drives of a model: {t}"
+            );
+        }
+        let texts_of_page = |prefix: &str| -> Vec<&String> {
+            pages
+                .iter()
+                .filter(|(w, _)| w.starts_with(prefix))
+                .flat_map(|(_, t)| t)
+                .collect()
+        };
+        let now = texts_of_page("Now");
+        for n in ["1", "2"] {
+            assert!(
+                now.iter()
+                    .any(|t| t.as_str() == format!("{DRIVE} #{n} (NVMe)")),
+                "{look:?}: Now's drive {n}"
+            );
+        }
+        let lanes = texts_of_page("Bottlenecks");
+        assert!(lanes.iter().any(|t| t.as_str() == "Network adapter 1"));
+        assert!(lanes.iter().any(|t| t.as_str() == "Network Wi-Fi"));
+        assert!(
+            lanes
+                .iter()
+                .any(|t| t.contains("Limited by Network adapter 1")),
+            "{look:?}: the visible period names the unnamed adapter"
+        );
+        let sessions = texts_of_page("Sessions");
+        assert!(
+            sessions
+                .iter()
+                .any(|t| t.starts_with("Limited by: Network adapter 1 ")
+                    && t.contains("Network Wi-Fi")),
+            "{look:?}: {sessions:#?}"
+        );
+        let mut h = fixture_harness(look);
+        open(&mut h, "Components");
+        tall(&mut h);
+        open_component_rows(&mut h);
+        assert_eq!(value_of(&h, "Network adapter 2"), "Wi-Fi");
+        let description = |name: &str| {
+            h.get_by_role_and_label(egui::accesskit::Role::Unknown, name)
+                .accesskit_node()
+                .description()
+                .unwrap_or_default()
+        };
+        // The adapter without an alias (net.1 in the inventory) is the catalogue's first, as its live values say.
+        assert!(description("Network adapter 1").starts_with("net.1.entity = "));
+        for live in ["Network adapter 1: Received", "Wi-Fi: Received"] {
+            assert!(h.query_all_by_label(live).next().is_some(), "{live}");
+        }
+    }
+}
+
+/// The fixture reaches the pages: the devices are listed where the test reads (a test that reads nothing passes).
+#[test]
+fn the_fixture_devices_reach_the_pages() {
+    let mut h = fixture_harness(DARK);
     open(&mut h, "Components");
     tall(&mut h);
     open_component_rows(&mut h);
-    assert_eq!(value_of(&h, "Network adapter 1"), "Wi-Fi");
-    assert!(has_value(&h, "Network adapter 2"));
+    assert!(has_value(&h, "Network adapter 1") && has_value(&h, "Network adapter 2"));
     assert!(has_value(&h, "Disk 1") && has_value(&h, "Disk 2"));
     let description = h
-        .get_by_role_and_label(egui::accesskit::Role::Unknown, "Network adapter 1")
+        .get_by_role_and_label(egui::accesskit::Role::Unknown, "Network adapter 2")
         .accesskit_node()
         .description()
         .unwrap_or_default();
-    assert!(description.contains("net.0.entity = "), "{description}");
+    assert!(description.contains(".entity = "), "{description}");
     open(&mut h, "Bottlenecks");
     h.get_by_label("Details: off").click();
     h.run();
