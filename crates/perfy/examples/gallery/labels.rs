@@ -127,7 +127,8 @@ fn record(s: i64) -> Record {
             None,
             vec![
                 ("cpu_all", low(0.21), 0.0),
-                ("cpu_1t", low(0.42), 1.0),
+                // On between the thresholds: at 0.4 or more whatever the wave (item 322, DEC-224).
+                ("cpu_1t", low(0.48), 1.0),
                 ("mem", 0.3, 0.0),
                 ("commit", 0.1, 0.0),
                 ("mem_bw", 0.0, 0.0),
