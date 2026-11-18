@@ -789,6 +789,13 @@ try {
     $pZeros = Get-PerfyRmsdkEvidence -Events @((& $ev 1 'pawnio: Unavailable (Transient): GetCPUParameters: not readings (every reading 0)'), (& $ev 1 'pawnio: Running after a passed side-effect check (modules=24; privileges=SeChangeNotifyPrivilege)')) -Source pawnio
     Assert-That (-not (Test-PerfyEvidenceUnfilled -Evidence $pZeros)) 'records of zeros are the rmsdk helper''s state only'
     Assert-That (-not (Get-PerfyHelperRunningDetail -Evidence (Get-PerfyRmsdkEvidence -Events @($cAdmitted, $cRunning))).Contains('recorded')) 'a running helper has no note'
+    # Item 304 (follow-up review N1): the state event of a field the helper un-learned is a Running one, the newest of a
+    # healthy broker: no problem, no note.
+    $unlearnedLine = & $ev 1 'rmsdk: Running: Tctl of 0 dropped again: 10 runs of 0 in 1 h'
+    $le = Get-PerfyRmsdkEvidence -Events @($unlearnedLine, $cAdmitted, $cRunning)
+    Assert-That ((@(Get-PerfyHelperRunningProblem -Evidence $le -Driver $cDriverOn).Count -eq 0) -and -not (Get-PerfyHelperRunningDetail -Evidence $le).Contains('recorded')) ('an un-learned field after a verified start is Running: ' + ((Get-PerfyHelperRunningProblem -Evidence $le -Driver $cDriverOn) -join '; '))
+    $leOld = Get-PerfyRmsdkEvidence -Events @((& $ev 1 'rmsdk: Tctl of 0 dropped again: 10 runs of 0 in 1 h'), $cAdmitted, $cRunning)
+    Assert-That (@(Get-PerfyHelperRunningProblem -Evidence $leOld -Driver $cDriverOn).Count -eq 1) 'the form without Running is not Running'
     # Integration security review I5: the result says whether a reading is proven, and the newest state when it is not:
     # a recorded state of skipped records, or of a read failure outside the installation, passes the step. A Running
     # state proves readings only as confirmed by the wait (integration follow-up review SR-01).

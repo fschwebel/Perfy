@@ -224,10 +224,11 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
     L3): 10 runs of records refused for its 0, each starting right after a record of readings, within an hour, with
     more records of readings than such refusals since the first of those runs. Its zeros are dropped again and it
     is not learned again until the broker restarts; the helper says so once, a `Running` status whose code names
-    the field (`Tctl of 0 dropped again: 10 runs of 0 in 1 h`), which the supervisor writes as a state event and
-    takes over. The SDK's failures come in runs (a run counts once however long it lasts) and the development PC's
-    data holds no run of zeros right after a record of readings, so its garbage un-learns nothing; a CPU that reads
-    a field as 0 at times loses at most those 10 runs, then its garbage zeros in that field pass as before;
+    the field (`Tctl of 0 dropped again: 10 runs of 0 in 1 h`), which the supervisor publishes as a `Running` status
+    (the state event `rmsdk: Running: Tctl of 0 dropped again: ...`, once per field, within the budget of the
+    helper's statuses; follow-up review N1, N2) and takes over. The SDK's failures come in runs (a run counts once
+    however long it lasts) and the development PC's data holds no run of zeros right after a record of readings,
+    so its garbage un-learns nothing; a CPU that reads a field as 0 at times loses at most those 10 runs, then its garbage zeros in that field pass as before;
   - the supervisor learns from the samples it publishes with the same rules, and passes the fields to each helper
     start (`--reported <bits> --unlearned <bits>`, decimal bits of the six stored readings, no field in both; no
     wire change); a hold (below) forgets its field only (follow-up review L1), so that the start ending the hold

@@ -3224,7 +3224,7 @@ fn a_field_the_helper_un_learns_is_un_learned_for_the_broker_process() {
         ["reported=0 unlearned=0", "reported=299 unlearned=1024"]
     );
     let line = format!(
-        "rmsdk: {}",
+        "rmsdk: Running: {}",
         crate::broker::rmsdk_helper::unlearned_detail(perfy_model::rmsdk::Field::SocVoltage)
     );
     let infos = machine.lock().infos.clone();
@@ -3275,6 +3275,56 @@ fn a_held_source_starts_the_helper_once_a_day_and_runs_once_the_field_is_no_long
     s.stop();
     assert_eq!(holds(), 2, "the fourth run reads");
     assert_eq!(reported_at_each_start(&machine).len(), 4);
+}
+
+/// The `Running` status of the helper that un-learns `field`.
+fn unlearn_status(field: perfy_model::rmsdk::Field) -> Status {
+    Status::new(
+        State::Running,
+        None,
+        crate::broker::rmsdk_helper::refusal_code(&perfy_model::rmsdk::Refusal::Zero(field)),
+        &crate::broker::rmsdk_helper::unlearned_detail(field),
+    )
+}
+
+/// Item 304 follow-up review N1: the state event of an un-learned field is that of a `Running` status, so that the
+/// newest state event of a healthy broker still starts with "rmsdk: Running", which the staged checks require
+/// (`Get-PerfyHelperRunningProblem`; MsiUpgrade.Tests.ps1 checks that the module takes the line). Follow-up review N2:
+/// written once per field however often the helper sends it, never for a field that cannot be reported, and from the
+/// budget of the helper's statuses: the supervisor's own budget is untouched. Before, every such status wrote
+/// "rmsdk: SoC voltage of 0 dropped again: ..." from the supervisor's budget.
+#[test]
+fn an_un_learned_field_is_one_running_state_event_from_the_helpers_budget() {
+    use perfy_model::rmsdk::Field;
+    let machine = FakeMachine::default();
+    let mut run = test_run(&machine);
+    for _ in 0..50 {
+        assert!(run.unlearned(&unlearn_status(Field::SocVoltage)));
+    }
+    assert!(!run.unlearned(&unlearn_status(Field::EdcLimit)), "a limit");
+    let wrong = Status::new(State::Running, None, 1, "Tctl of 0 dropped");
+    assert!(!run.unlearned(&wrong), "another detail");
+    let lines: Vec<String> = machine.lock().infos.clone();
+    let line = format!(
+        "rmsdk: Running: {}",
+        crate::broker::rmsdk_helper::unlearned_detail(Field::SocVoltage)
+    );
+    assert_eq!(lines, std::slice::from_ref(&line));
+    assert!(line.starts_with("rmsdk: Running"));
+    assert_eq!(
+        run.budget,
+        Budget::new(),
+        "the supervisor's own budget untouched"
+    );
+    assert_eq!(
+        run.learner.unlearned(),
+        Reported::NONE.with(Field::SocVoltage)
+    );
+    let module = include_str!("../../../../scripts/admin/PerfyAdmin.psm1");
+    assert!(
+        module.contains("StartsWith($source + ': Running', [System.StringComparison]::Ordinal)"),
+        "the staged checks take a newest state that starts with the source and Running"
+    );
 }
 
 /// Item 306 follow-up review I2: a run that published readings ends what the run before it refused, so that the hold

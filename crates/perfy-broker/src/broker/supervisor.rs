@@ -454,6 +454,10 @@ enum Note {
     NewText,
     /// Always: the evidence of a verified start and the end of a settle phase.
     Always,
+    /// Always, within the budget of the helper's statuses (`Run::relay_budget`): a line the helper's own status asks
+    /// for, the un-learning of a field (item 304 follow-up review N2: from the supervisor's budget, a helper that
+    /// sends such statuses could empty it and leave out the evidence of a start, the ends of runs and the holds).
+    HelperLine,
 }
 
 /// Most changes a settle phase keeps for its log line.
@@ -960,7 +964,7 @@ impl Run {
         let repeated = match rule {
             Note::Relay | Note::Change => self.noted == Some((state, reason)),
             Note::NewText => self.noted_text == text,
-            Note::Always => false,
+            Note::Always | Note::HelperLine => false,
         };
         if repeated {
             return;
@@ -968,7 +972,7 @@ impl Run {
         self.noted = Some((state, reason));
         text.clone_into(&mut self.noted_text);
         let now = Instant::now();
-        let taken = if rule == Note::Relay {
+        let taken = if matches!(rule, Note::Relay | Note::HelperLine) {
             self.relay_budget.take(now)
         } else {
             self.budget.take(now)
@@ -1330,18 +1334,25 @@ impl Run {
     }
 
     /// Item 304 follow-up review L3: a `Running` status of the Ryzen Master helper that says it un-learned a field
-    /// (its code names the field, its detail is [`super::rmsdk_helper::unlearned_detail`]) un-learns the field for
-    /// this broker process, and one state event says so. Returns whether the status was one.
+    /// (its code names a field that can be reported, its detail is [`super::rmsdk_helper::unlearned_detail`])
+    /// un-learns the field for this broker process, and is published as a `Running` status is, its state event
+    /// "rmsdk: Running: Tctl of 0 dropped again: ..." (follow-up review N1: written as "rmsdk: Tctl of 0 ...", the
+    /// newest state event of a healthy broker did not start with "rmsdk: Running", which the staged checks require).
+    /// Follow-up review N2: written once per field, when the field is not un-learned already, from the budget of the
+    /// helper's statuses ([`Note::HelperLine`]). Returns whether the status was one (a repeat included).
     fn unlearned(&mut self, status: &Status) -> bool {
         let Some(field) = super::rmsdk_helper::refused_field(status.code)
+            .filter(|f| Reported::can_hold(*f))
             .filter(|f| status.detail == super::rmsdk_helper::unlearned_detail(*f))
             .filter(|_| self.source == Source::Rmsdk)
         else {
             return false;
         };
+        if self.learner.unlearned().contains(field) {
+            return true;
+        }
         self.learner.unlearn(field);
-        let text = format!("{}: {}", self.source.name(), status.detail);
-        self.note(State::Running, None, Note::Always, &text);
+        self.publish_as(State::Running, None, 0, &status.detail, Note::HelperLine);
         true
     }
 
