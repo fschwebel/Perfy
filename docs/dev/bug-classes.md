@@ -10735,6 +10735,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `a_suspect_gpu_is_stale_from_its_first_disagreeing_second_and_the_other_gpu_keeps_its_values`,
     `one_read_the_agent_left_out_does_not_make_the_gpu_suspect`). Searched: NVML and ADL PMLog give no sample
     timestamp (the getters read the current value); left to the write-once rule (BC-3047).
+  - 2026-11-18 (item 309, ING-11): the NVMe SMART / Health log: `parse_nvme_health` checks only the page's length,
+    so a driver that answered with success and a zeroed page would have stored 0 % spare, 0 wear and no errors.
+    Fixed in `perfy-collect` `disk_health::judged`: a log whose power-on hours and power cycles are both 0, or
+    whose power-on hours went below the drive's latest accepted log, is a failed read (`disk_health::tests`
+    `a_health_log_of_zeros_is_a_source_error_and_the_other_disk_is_read`,
+    `power_on_hours_that_went_back_make_the_read_a_source_error`,
+    `a_drive_that_answers_only_logs_of_zeros_is_not_answering`, `only_a_log_of_zeros_or_with_fewer_hours_is_refused`).
+    Searched: the ATA statistics (supported and valid bits per entry; a zeroed page fails its header check) and the
+    SMART attributes (empty slots skipped): a zeroed answer gives absent series, not zeros.
 
 ### BC-2912 A layout whose shape depends on what an earlier pass measured
 

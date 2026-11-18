@@ -15,6 +15,8 @@
 //! - Bytes written and thermal-throttle time are deltas per tick of the drive's cumulative counters: the first
 //!   sample after start, resume or a failed read is invalid with RESET (BC-02), a decrease is a counter reset
 //!   (RESET, BC-05).
+//! - An NVMe health log of zeros (power-on hours and power cycles both 0), or one whose power-on hours went below
+//!   the drive's latest accepted log, is not a reading: a failed read ([`judged`], item 309, ING-11).
 //! - A disk that `GetDevicePowerState` reports powered down is not queried, whatever its protocol (the queries
 //!   are device commands, which would bring a spun-down hard disk or an NVMe drive in a low-power device state
 //!   back up); its series are invalid without a flag for that tick, and its counters of the read before stay.
@@ -359,6 +361,9 @@ fn enumerate() -> Vec<Found> {
 struct Slot {
     entity: EntityKey,
     prev: Option<NvmeCounters>,
+    /// The power-on hours of the drive's latest NVMe health log that was a reading (item 309, ING-11): a later log
+    /// with fewer is not one ([`judged`]). Kept across a resume; a drive that arrives (again) starts without one.
+    hours: Option<u64>,
     /// Positions in the protocol's metric list that this drive offers and that are therefore described
     /// (LV-01, BC-2870): a series is described per device capability, not per protocol.
     offered: Vec<usize>,
@@ -522,6 +527,45 @@ enum Reading {
     SpunDown,
 }
 
+/// The failed read of an NVMe health log of zeros ([`judged`]).
+pub const ZEROED_LOG: perfy_win::Error = perfy_win::Error::Malformed {
+    api: "NVMe health log",
+    what: "power-on hours and power cycles both 0, a log of zeros",
+};
+
+/// The failed read of an NVMe health log whose power-on hours went back ([`judged`]).
+pub const HOURS_BACK: perfy_win::Error = perfy_win::Error::Malformed {
+    api: "NVMe health log",
+    what: "power-on hours below an earlier log of the drive",
+};
+
+/// Item 309 (ING-11, BC-2909): `reading` with an NVMe health log that is not a reading turned into a failed read
+/// (SOURCE_ERROR for that read): a log whose power-on hours and power cycles are both 0 (a drive that answers has
+/// been powered on at least once, so this is a page of zeros, which `parse_nvme_health` accepts as it checks only
+/// the length), or whose power-on hours are below `hours`, the highest of the drive's earlier logs (the drive's
+/// count never goes back). A driver that answered the query with success and a zeroed page would have stored
+/// `disk.spare` 0 % (no spare left), `disk.wear` 0 and error counts of 0 as readings. An equal count is a reading
+/// (the hours advance once an hour, the log is read every 30 s).
+fn judged(reading: Reading, hours: Option<u64>) -> Reading {
+    match reading {
+        Reading::Nvme(Ok(h)) if h.power_on_hours == 0 && h.power_cycles == 0 => {
+            Reading::Nvme(Err(ZEROED_LOG))
+        }
+        Reading::Nvme(Ok(h)) if hours.is_some_and(|last| h.power_on_hours < last) => {
+            Reading::Nvme(Err(HOURS_BACK))
+        }
+        other => other,
+    }
+}
+
+/// The power-on hours of an NVMe health log that was a reading.
+fn hours_of(reading: Option<&Result<Reading, perfy_win::Error>>) -> Option<u64> {
+    match reading {
+        Some(Ok(Reading::Nvme(Ok(h)))) => Some(h.power_on_hours),
+        _ => None,
+    }
+}
+
 fn read(protocol: Protocol, number: u32) -> Result<Reading, perfy_win::Error> {
     let disk = storage::Disk::open(number)?;
     Ok(reading(
@@ -610,6 +654,8 @@ impl DiskHealth {
         let started = Instant::now();
         for f in found {
             let (reading, pending) = access.read_within(protocol, f.number, started);
+            // A log of zeros is a failed read (item 309, ING-11): a drive that only answers so is not answering.
+            let reading = reading.map(|r| judged(r, None));
             match &reading {
                 Ok(Reading::Nvme(Ok(_)) | Reading::SpunDown) => answering = true,
                 Ok(Reading::Ata { stats, smart }) if stats.is_some() || smart.is_some() => {
@@ -622,6 +668,7 @@ impl DiskHealth {
             disks.push(Slot {
                 entity: f.entity,
                 prev: None,
+                hours: hours_of(Some(&reading)),
                 offered,
                 pending,
             });
@@ -676,11 +723,13 @@ impl DiskHealth {
             } else {
                 (Err(LATE), None)
             };
+            let reading = reading.map(|r| judged(r, None));
             outstanding = outstanding.saturating_add(usize::from(pending.is_some()));
             let offered = offered_by(&f, reading.as_ref().ok(), &*self.access.solid_state);
             disks.push(Slot {
                 entity: f.entity,
                 prev: None,
+                hours: hours_of(Some(&reading)),
                 offered,
                 pending,
             });
@@ -781,10 +830,12 @@ impl Provider for DiskHealth {
                     let (reading, pending) = access.read_within(self.protocol, number, started);
                     outstanding = outstanding.saturating_add(usize::from(pending.is_some()));
                     slot.pending = pending;
-                    Some(reading)
+                    // Item 309 (ING-11): a log of zeros, or one whose hours went back, is a failed read.
+                    Some(reading.map(|r| judged(r, slot.hours)))
                 }
                 None => None,
             };
+            slot.hours = hours_of(reading.as_ref()).or(slot.hours);
             let (values, prev): (Vec<Out>, Option<NvmeCounters>) = match reading {
                 // Absent (removed or renumbered away), not openable or not answering in time: nothing read
                 // this tick.

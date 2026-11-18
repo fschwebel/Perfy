@@ -1028,6 +1028,12 @@ definition; a threshold needs load measurements)*.
     deltas are invalid with RESET on the first read, after resume or a failed read, and on a decrease (BC-02,
     BC-05); a composite of 0 K is "not reported" (invalid, no flag; BC-08); a spare, wear or temperature outside its
     metric's plausible range is kept and flagged IMPLAUSIBLE (DEC-125; it was SOURCE_ERROR);
+  - a health log whose power-on hours and power cycles are both 0 (a page of zeros: a drive that answers has been
+    powered on at least once), or whose power-on hours are below those of the drive's latest accepted log (the
+    count never goes back; an equal count is a reading), is not a reading: a failed read, SOURCE_ERROR for that
+    read, the deltas starting again with RESET (item 309, ING-11, `disk_health::judged`; before, a zeroed page would
+    have stored 0 % spare, 0 wear and no errors with flag NONE). At the factory a drive that answers only logs of
+    zeros does not count as answering;
   - a factory without a disk of its protocol gives `Unavailable{NotPresent}`, one whose disks all fail the query
     gives the error's reason. Measured here (hw test, 2026-10-04): NVMe read 0.53 ms, ATA read 122 ms.
 

@@ -204,6 +204,7 @@ fn slot(model: &str, offered: Vec<usize>) -> Slot {
     Slot {
         entity: key(model),
         prev: None,
+        hours: None,
         offered,
         pending: None,
     }
@@ -434,6 +435,34 @@ enum Disk {
     Panics,
     /// Powered down on its second read, answering on the others.
     PoweredDownOnce,
+    /// Answers a log of zeros on its second read (item 309, ING-11), a log on the others.
+    ZeroedOnce,
+    /// Answers a log of zeros on every read.
+    Zeroed,
+    /// Answers a log whose power-on hours are one below the others' on its second read.
+    HoursBackOnce,
+}
+
+/// An NVMe health log of zeros: what a driver that answers the query with success and a zeroed page returns.
+fn zeroed() -> NvmeHealth {
+    NvmeHealth {
+        critical_warning: 0,
+        composite_kelvin: 0,
+        available_spare: 0,
+        available_spare_threshold: 0,
+        percentage_used: 0,
+        data_units_read: 0,
+        data_units_written: 0,
+        power_cycles: 0,
+        power_on_hours: 0,
+        unsafe_shutdowns: 0,
+        media_errors: 0,
+        warning_temp_minutes: 0,
+        critical_temp_minutes: 0,
+        sensors_kelvin: [0; 8],
+        thermal_transitions: [0, 0],
+        thermal_seconds: [0, 0],
+    }
 }
 
 /// NVMe disks 0, 1, ... of a script, the reads started per disk, and the release of the reads that hang.
@@ -481,6 +510,15 @@ impl Script {
                 Disk::Panics => panic!("injected fault: disk read"),
                 Disk::PoweredDownOnce if n == 2 => Ok(Reading::SpunDown),
                 Disk::PoweredDownOnce => answer(),
+                Disk::ZeroedOnce if n == 2 => Ok(Reading::Nvme(Ok(zeroed()))),
+                Disk::Zeroed => Ok(Reading::Nvme(Ok(zeroed()))),
+                Disk::ZeroedOnce => answer(),
+                Disk::HoursBackOnce if n == 2 => Ok(Reading::Nvme(Ok(NvmeHealth {
+                    power_on_hours: health().power_on_hours - 1,
+                    data_units_written: n as u64 * 1_000,
+                    ..health()
+                }))),
+                Disk::HoursBackOnce => answer(),
             }
         };
         let present = Arc::new(std::sync::Mutex::new(vec![true; found.len()]));
@@ -733,6 +771,7 @@ fn a_powered_down_tick_keeps_the_counters_of_the_read_before_it() {
                 data_units_written: 500,
                 thermal_seconds: [10, 20],
             }),
+            hours: None,
             offered: (0..NVME_METRICS.len()).collect(),
             pending: None,
         }],
@@ -854,4 +893,83 @@ fn hw_nvme_and_sata_health_in_physical_ranges() {
     eprintln!("disk health: NVMe read {nvme_ms:.2} ms, ATA read {ata_ms:.1} ms");
     assert!(nvme_ms < 50.0);
     assert!(ata_ms < 2_000.0);
+}
+
+/// Item 309 (ING-11, BC-2909): a health log of zeros (power-on hours and power cycles both 0) is a source error of
+/// its read, not readings of 0 % spare, 0 wear and no errors (before: stored with flag NONE); the other disk is
+/// read; the next log is read, its deltas starting again (RESET), as after a failed read.
+#[test]
+fn a_health_log_of_zeros_is_a_source_error_and_the_other_disk_is_read() {
+    let script = Script::new(&[Disk::ZeroedOnce, Disk::Answers], LONG, LONG);
+    let mut provider = script.provider();
+    let zeros = tick(&mut provider);
+    assert!(all_source_errors(&zeros[0]), "{:?}", zeros[0]);
+    assert_eq!(zeros[1][0], (Some(316.0 - 273.0), SampleFlags::NONE));
+    let next = tick(&mut provider);
+    assert_eq!(next[0][0], (Some(316.0 - 273.0), SampleFlags::NONE));
+    assert_eq!(next[0][WRITTEN], (None, SampleFlags::RESET));
+}
+
+/// Item 309 (ING-11): a log whose power-on hours are below an earlier log's is a source error of its read; a log
+/// with the same hours as the one before is a reading (the hours advance once an hour, the log is read every
+/// 30 s).
+#[test]
+fn power_on_hours_that_went_back_make_the_read_a_source_error() {
+    let script = Script::new(&[Disk::HoursBackOnce, Disk::Answers], LONG, LONG);
+    let mut provider = script.provider();
+    let back = tick(&mut provider);
+    assert!(all_source_errors(&back[0]), "{:?}", back[0]);
+    assert_eq!(back[1][0], (Some(316.0 - 273.0), SampleFlags::NONE));
+    let same = tick(&mut provider);
+    assert_eq!(same[0][0], (Some(316.0 - 273.0), SampleFlags::NONE));
+}
+
+/// Item 309 (ING-11): a drive that answers only logs of zeros does not count as answering: alone, the provider
+/// does not start (Unavailable with the reason, BC-21); beside a drive that answers, it offers every series (a
+/// failed read says nothing of what it offers) and writes source errors.
+#[test]
+fn a_drive_that_answers_only_logs_of_zeros_is_not_answering() {
+    let alone = Script::new(&[Disk::Zeroed], LONG, LONG);
+    match DiskHealth::with_access(Protocol::Nvme, alone.access.clone()) {
+        Err(ProviderError::Unavailable { detail, .. }) => {
+            assert!(
+                detail.contains("power-on hours and power cycles both 0"),
+                "{detail}"
+            );
+        }
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("a provider of a drive that answers only zeros"),
+    }
+    let beside = Script::new(&[Disk::Zeroed, Disk::Answers], LONG, LONG);
+    let mut provider = beside.provider();
+    let got = tick(&mut provider);
+    assert_eq!(got[0].len(), NVME_METRICS.len(), "every series offered");
+    assert!(all_source_errors(&got[0]), "{:?}", got[0]);
+    assert_eq!(got[1][0], (Some(316.0 - 273.0), SampleFlags::NONE));
+}
+
+/// Item 309 (ING-11): the judge itself, on the log of the development PC's system drive and on garbage.
+#[test]
+fn only_a_log_of_zeros_or_with_fewer_hours_is_refused() {
+    let nvme_err = |r: Reading| match r {
+        Reading::Nvme(Err(e)) => Some(e),
+        _ => None,
+    };
+    let log = |hours: u64, cycles: u64| {
+        Reading::Nvme(Ok(NvmeHealth {
+            power_on_hours: hours,
+            power_cycles: cycles,
+            ..health()
+        }))
+    };
+    assert_eq!(nvme_err(judged(log(0, 0), None)), Some(ZEROED_LOG));
+    assert_eq!(nvme_err(judged(log(0, 1), None)), None, "a new drive");
+    assert_eq!(nvme_err(judged(log(5, 0), None)), None);
+    assert_eq!(nvme_err(judged(log(999, 5), Some(1000))), Some(HOURS_BACK));
+    assert_eq!(nvme_err(judged(log(1000, 5), Some(1000))), None);
+    assert_eq!(nvme_err(judged(log(u64::MAX, 5), Some(1000))), None);
+    assert!(matches!(
+        judged(Reading::SpunDown, Some(1000)),
+        Reading::SpunDown
+    ));
 }
