@@ -287,7 +287,9 @@ Runtime order:
    of range for 1800 s", and the restart initialises the SDK again (follow-up review L-3), so a false refusal on other
    hardware costs readings and one restart and `Init` per 30 minutes while it lasts (integration security review L1);
    two runs in a row that end on records refused for the same field hold the source `Unavailable{NotSupported}` with the
-   field and its value, and no helper starts until a resume or the next broker start (integration security review M1);
+   field and its value, and no helper starts until a resume, the next broker start (integration security review M1)
+   or the hold's daily start (item 306, DEC-222: 24 h after the hold began, settled first as after a resume, one `Init`;
+   the status says "retried in 24 h");
    in any other record a reading or clock setting of exactly 0 is dropped (item 292: a field the CPU has not
    reported); 5 failed reads in a row end the
    helper, and the supervisor's restarts (backoff, then `CrashLoop`) each initialise the SDK again; results go to the

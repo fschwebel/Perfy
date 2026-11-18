@@ -3026,7 +3026,7 @@ fn two_runs_that_end_on_the_same_refused_field_hold_the_source_not_supported() {
         "not supported",
         is(State::Unavailable, Some(ReasonCode::NotSupported)),
     );
-    assert_eq!(st.detail, REFUSED_SOC);
+    assert_eq!(st.detail, hold_detail(REFUSED_SOC));
     std::thread::sleep(FAST.backoff_max * 5);
     assert_eq!(
         machine.lock().preflights,
@@ -3042,11 +3042,14 @@ fn two_runs_that_end_on_the_same_refused_field_hold_the_source_not_supported() {
         "not supported again",
         is(State::Unavailable, Some(ReasonCode::NotSupported)),
     );
-    assert_eq!(st.detail, REFUSED_SOC);
+    assert_eq!(st.detail, hold_detail(REFUSED_SOC));
     std::thread::sleep(FAST.backoff_max * 5);
     s.stop();
     assert_eq!(machine.lock().preflights, 3, "one start after the resume");
-    let held = format!("rmsdk: Unavailable (NotSupported): {REFUSED_SOC}");
+    let held = format!(
+        "rmsdk: Unavailable (NotSupported): {}",
+        hold_detail(REFUSED_SOC)
+    );
     let infos = machine.lock().infos.clone();
     assert_eq!(infos.iter().filter(|t| **t == held).count(), 2, "{infos:?}");
 }
@@ -3190,6 +3193,106 @@ fn a_restarted_helper_gets_the_fields_its_cpu_reported_and_a_hold_clears_them() 
         reported_at_each_start(&machine),
         ["reported=0", SIX_READINGS, "reported=0"]
     );
+}
+
+/// Item 306 (DEC-222): a held source starts the helper again once a day on the supervisor's clock, besides a resume
+/// and a broker start, and says so in the hold's status. Within the day no helper starts; a day later the start
+/// settles first, as after a resume, and its run ending on the same field holds the source again; a day after that the
+/// field is no longer refused (the fake helper's fourth start reads), and the source runs again. Before the fix the
+/// hold lasted until a resume or the next broker start.
+#[test]
+fn a_held_source_starts_the_helper_once_a_day_and_runs_once_the_field_is_no_longer_refused() {
+    let dir = perfy_testkit::TestDir::new("rmsdk-hold-daily");
+    let machine = FakeMachine::default();
+    let (s, hub) = start_learned_runs(3, &machine, &dir);
+    let held = format!(
+        "rmsdk: Unavailable (NotSupported): {}",
+        hold_detail(REFUSED_SOC)
+    );
+    assert_eq!(
+        hold_detail(REFUSED_SOC),
+        "not readings (SoC voltage 0.4 V); retried in 24 h"
+    );
+    let holds = || machine.lock().infos.iter().filter(|t| **t == held).count();
+    wait_until("held after two runs", || holds() == 1);
+    std::thread::sleep(FAST.recheck * 5);
+    assert_eq!(
+        reported_at_each_start(&machine).len(),
+        2,
+        "no start within the day"
+    );
+    assert!(settle_line_within(&machine, AFTER_HOLD, Duration::ZERO).is_none());
+    machine.lock().skew += HOLD_RETRY;
+    wait_until("held again after the daily start", || holds() == 2);
+    assert_eq!(reported_at_each_start(&machine).len(), 3, "one start a day");
+    assert!(
+        settle_line_within(&machine, AFTER_HOLD, Duration::from_secs(5)).is_some(),
+        "the daily start settles first: {:?}",
+        machine.lock().infos
+    );
+    machine.lock().skew += HOLD_RETRY;
+    wait_until("a fourth start", || {
+        reported_at_each_start(&machine).len() == 4
+    });
+    wait_for(&hub, "running", is(State::Running, None));
+    std::thread::sleep(FAST.recheck * 5);
+    s.stop();
+    assert_eq!(holds(), 2, "the fourth run reads");
+    assert_eq!(reported_at_each_start(&machine).len(), 4);
+}
+
+/// Item 306: the hold's detail is the refused record's without `GetCPUParameters: ` and the daily start, within the
+/// wire's 64 printable ASCII characters for every refusal the helper sends (the record's detail cut first), and the
+/// staged steps know it (`Test-PerfyEvidenceUnfilled`: the module holds its start and its suffix).
+#[test]
+fn the_holds_detail_says_when_it_is_retried_within_the_wire_detail() {
+    use perfy_model::rmsdk::{FIELDS, Refusal};
+    assert_eq!(
+        HOLD_SUFFIX,
+        format!("; retried in {} h", HOLD_RETRY.as_secs() / 3600)
+    );
+    let mut records = vec![
+        crate::broker::rmsdk_helper::out_of_range_end(),
+        "x".repeat(DETAIL_LEN),
+        "GetCPUParameters: \u{e9}".to_owned(),
+    ];
+    for field in FIELDS {
+        for value in [-3.4e38, -9_999.9, 0.0, 2.34, 1.0e4, f64::MAX, f64::NAN] {
+            for refusal in [
+                Refusal::OutOfRange(field, value),
+                Refusal::HighLimit(field, value),
+                Refusal::NegativeLimit(field, value),
+                Refusal::Zero(field),
+            ] {
+                records.push(crate::broker::rmsdk_helper::refusal_detail(&refusal));
+            }
+        }
+    }
+    for record in &records {
+        let detail = hold_detail(record);
+        assert!(
+            detail.len() <= DETAIL_LEN
+                && detail.ends_with(HOLD_SUFFIX)
+                && detail.bytes().all(|b| (b' '..=b'~').contains(&b)),
+            "{detail}"
+        );
+        if record.starts_with(crate::broker::rmsdk_helper::NOT_READINGS) && record.len() <= 64 {
+            assert!(
+                detail.starts_with(perfy_model::rmsdk::NOT_READINGS),
+                "{detail}"
+            );
+        }
+    }
+    let module = include_str!("../../../../scripts/admin/PerfyAdmin.psm1");
+    for line in [
+        format!(
+            "$script:PerfyHoldState = 'rmsdk: Unavailable (NotSupported): {}'",
+            perfy_model::rmsdk::NOT_READINGS
+        ),
+        format!("$script:PerfyHoldSuffix = '{HOLD_SUFFIX}'"),
+    ] {
+        assert!(module.contains(&line), "{line}");
+    }
 }
 
 /// Sends a record of the fake helper.

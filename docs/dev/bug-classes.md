@@ -10638,7 +10638,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   limit above a ceiling no setting reaches (ten times the highest setting found, since "unlimited" settings read
   high) and a reading outside its physical range refuse the record whole (item 301, BC-2997), skipped as a record of
   zeros is, so a false refusal costs readings and, while it lasts, one restart of the vendor code per bound of the
-  skip (BC-2995), and a refusal that two restarts in a row meet holds the source not supported. When the judges lead to
+  skip (BC-2995), and a refusal that two restarts in a row meet holds the source not supported, with a start once a
+  day to look again (BC-3046). When the judges lead to
   different treatments (a record skipped, a failed read that restarts the vendor code), the one that names the
   state comes first: a record whose every reading is 0 is unfilled whatever its limits, so the same unfilled state
   never gets two treatments. One judgement serves the reader and the store's repair (`perfy_model::rmsdk::judge`).
@@ -13793,3 +13794,26 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     not affected: the judgement's other exceptions name their range (a reading of exactly 0 as stored in a field not
     reported; a value outside its range in a field the store does not hold); no other judge of a vendor record has
     such an exception.
+
+### BC-3046 A hold that only events unrelated to its cause end
+
+- **Class**: a source held off after repeated failures waits for events that have nothing to do with the cause of the
+  hold (a system resume, a restart of the service), so on a machine without them the source stays off for weeks after
+  the cause is gone.
+- **Seen in**: item 306 (2026-11-18): the broker held the Ryzen Master source `NotSupported` after two runs ended on
+  records refused for the same field (integration security review M1, 2026-11-17) until a resume or the next broker
+  start; a desktop PC that does not sleep restarts the broker at an upgrade or a reboot only.
+- **Search**: the holds and stopped states of sources: `rg -n "NotSupported|fn hold|CrashLoop|until a resume|until the next"
+  crates/perfy-broker/src/broker crates/perfy-collector/src crates/perfy-agent/src crates/perfy-collect/src`; for each
+  state entered after failures, what ends it, and how often is it tried again?
+- **Prevention**: give every hold a retry on its own clock, as costly as what the hold bounds (here one `Init` a day,
+  where the hold replaced one per 30 minutes), with the safety steps of any start (the settle phase before it), and
+  say when in the hold's status.
+- **Regression test**: `perfy-broker` `supervisor::tests::a_held_source_starts_the_helper_once_a_day_and_runs_once_the_field_is_no_longer_refused`
+  (the supervisor's clock moved 24 h; fails without the daily start: no third start),
+  `the_holds_detail_says_when_it_is_retried_within_the_wire_detail`.
+- **Instances**:
+  - 2026-11-18 (item 306, DEC-222): the supervisor's hold of the Ryzen Master source, fixed. Checked, not affected:
+    `CrashLoop` is tried again every 10 minutes (#150); `Disabled{UnexpectedSideEffect}` waits for an administrator by
+    design (TM-20: a side effect is a security stop); the `NotSupported` states of the collector's and agent's sources
+    are capabilities found at the start and at a device change (DEC-243), not holds after failures.

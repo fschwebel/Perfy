@@ -62,8 +62,10 @@
 //!    ([`unexplained_detail`], follow-up review I-1).
 //!    A run that ends on records refused for the same field as the run before it (the rmsdk helper's end of a run
 //!    of records out of range, item 301) holds the source `Unavailable{NotSupported}` with the refused record's
-//!    detail, the field and its value: no helper starts until a system resume (the start then settles first) or the
-//!    next broker start (integration security review M1, AGENTS.md section 15; [`Run::hold_not_supported`]).
+//!    detail, the field and its value: no helper starts until a system resume (the start then settles first), the
+//!    next broker start (integration security review M1, AGENTS.md section 15; [`Run::hold_not_supported`]) or, a day
+//!    after the hold began, the daily start of item 306 ([`HOLD_RETRY`], settled first as after a resume), whose run
+//!    holds the source again when it ends on the same field.
 //!    The end of a run is a state event when its text differs from the last state event ([`Note`]):
 //!    the helper's statuses are written only when their state or reason changes, so a crash after its own
 //!    `Unavailable{Transient}` statuses would otherwise leave no event (item 292 follow-up review L-1).
@@ -108,7 +110,7 @@ use perfy_model::rmsdk::{Dropped, Reported, Verdict};
 use perfy_model::status::ReasonCode;
 use perfy_win::helper::{CommandWriter, Helper, Job, JobLimits, RecordReader};
 use perfy_wire::broker::{
-    Body, CODE_MARK_NOT_WRITTEN, Command, RECORD_LEN, Record, Source, State, Status,
+    Body, CODE_MARK_NOT_WRITTEN, Command, DETAIL_LEN, RECORD_LEN, Record, Source, State, Status,
 };
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
@@ -467,6 +469,36 @@ const SETTLE_RESTARTS: u32 = 3;
 const AFTER_RESUME: &str = "a resume";
 const AFTER_BROKER_START: &str = "the broker started";
 const AFTER_IDLE_RESUME: &str = "a resume while idle";
+/// The daily start of a hold (item 306, [`HOLD_RETRY`]).
+const AFTER_HOLD: &str = "a day held not supported";
+
+/// Item 306 (DEC-222): how long the source holds `NotSupported` ([`Run::hold_not_supported`]) before the supervisor
+/// starts the helper again to see whether the field is still refused: one `Init` a day, besides a resume and a broker
+/// start, after the settle phase of a start after a resume (DEC-91, TM-20), on the supervisor's clock
+/// ([`Machine::now`], which counts a sleep of the PC). A run that ends on the same field holds the source again.
+pub const HOLD_RETRY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// What the hold's status detail puts after the refused record's detail: the daily start ([`HOLD_RETRY`]; item 306).
+/// The staged steps know the hold's state by it (`$script:PerfyHoldSuffix`, `scripts/admin/PerfyAdmin.psm1`).
+pub const HOLD_SUFFIX: &str = "; retried in 24 h";
+
+/// The hold's status detail (item 306): the refused record's detail without the helper's `GetCPUParameters: `
+/// ([`super::rmsdk_helper::CALL`]), then [`HOLD_SUFFIX`], within the wire's [`DETAIL_LEN`] printable ASCII
+/// characters (the record's detail is cut first, so the daily start always shows): "not readings (SoC voltage
+/// 2.3 V); retried in 24 h".
+fn hold_detail(record: &str) -> String {
+    let record = record
+        .strip_prefix(super::rmsdk_helper::CALL)
+        .unwrap_or(record);
+    let room = DETAIL_LEN.saturating_sub(HOLD_SUFFIX.len());
+    let mut detail: String = record
+        .chars()
+        .map(|c| if (' '..='~').contains(&c) { c } else { '?' })
+        .take(room)
+        .collect();
+    detail.push_str(HOLD_SUFFIX);
+    detail
+}
 
 /// The start of the idle status's detail (RS-3); the number of seconds of [`Timings::idle_after`] follows.
 pub const IDLE_PREFIX: &str = "idle: no collector for ";
@@ -594,7 +626,7 @@ impl Settle {
 
 impl Settled {
     /// The log line of the settle phase (an Information state event) of the source `name`; `after`: what it
-    /// followed ([`AFTER_RESUME`], [`AFTER_BROKER_START`] or [`AFTER_IDLE_RESUME`]).
+    /// followed ([`AFTER_RESUME`], [`AFTER_BROKER_START`], [`AFTER_IDLE_RESUME`] or [`AFTER_HOLD`]).
     fn text(&self, name: &str, after: &str) -> String {
         let how = if self.capped {
             "the cap was reached before two consecutive snapshots were equal"
@@ -1204,8 +1236,12 @@ impl Run {
 
     /// Integration security review M1 (AGENTS.md section 15): two runs in a row ended on records refused for the same
     /// field. The source is `Unavailable{NotSupported}` with the detail of the record that ended the last run (the
-    /// field and its value), and no helper starts until a system resume (the start then settles first, DEC-91; a run
-    /// that ends on the same field again holds the source again) or the next broker start. Returns `true` on a stop.
+    /// field and its value) and the daily start ([`hold_detail`]), and no helper starts until a system resume (the
+    /// start then settles first, DEC-91; a run that ends on the same field again holds the source again), the next
+    /// broker start or, item 306 (DEC-222), [`HOLD_RETRY`] after the hold began on the supervisor's clock: that start
+    /// settles first as after a resume ([`AFTER_HOLD`]). Before, only the first two ended the hold, so a PC that
+    /// neither slept nor restarted the broker kept the source held after its cause was gone. The clock is read every
+    /// [`Timings::recheck`]. Returns `true` on a stop.
     fn hold_not_supported(&mut self, detail: &str) -> bool {
         // Item 304: the start that ends the hold judges afresh (`Run::reported`).
         self.reported = Reported::NONE;
@@ -1213,17 +1249,25 @@ impl Run {
             State::Unavailable,
             Some(ReasonCode::NotSupported),
             0,
-            detail,
+            &hold_detail(detail),
         );
+        let due = self.machine.now().checked_add(HOLD_RETRY);
         loop {
-            match self.events.recv() {
-                Ok(Event::Control(Control::Stop)) | Err(_) => return true,
+            match self.events.recv_timeout(self.timings.recheck) {
+                Ok(Event::Control(Control::Stop)) | Err(RecvTimeoutError::Disconnected) => {
+                    return true;
+                }
                 Ok(Event::Control(Control::Resume)) => {
                     self.settle.get_or_insert(AFTER_RESUME);
                     return false;
                 }
                 // A stale helper's message: no helper runs.
-                Ok(Event::Helper(..)) => {}
+                Ok(Event::Helper(..)) | Err(RecvTimeoutError::Timeout) => {}
+            }
+            if due.is_some_and(|due| self.machine.now() >= due) {
+                // Item 306: the daily start.
+                self.settle.get_or_insert(AFTER_HOLD);
+                return false;
             }
         }
     }

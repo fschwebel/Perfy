@@ -5844,6 +5844,12 @@ $script:PerfyNotReadingsState = 'rmsdk: Unavailable (Transient): GetCPUParameter
 # above its ceiling (its name, value and unit, then "too high") or a single limit below 0 (then "below 0", item
 # 305). A limit below 1 beside readings (#152), a name with " limit " and neither mark, is a failed read
 # (Test-PerfyEvidenceOutside). A test of the rmsdk helper checks the helper's texts against this form.
+# Item 306: the start of the state event of a source held after two runs ended on records refused for the same field
+# (DEC-222): "rmsdk: Unavailable (NotSupported): " and the refused record's detail without "GetCPUParameters: ",
+# then the daily start, supervisor::HOLD_SUFFIX ("...(SoC voltage 2.3 V); retried in 24 h"). A test of the
+# supervisor compares these texts.
+$script:PerfyHoldState = 'rmsdk: Unavailable (NotSupported): not readings ('
+$script:PerfyHoldSuffix = '; retried in 24 h'
 $script:PerfyOutOfRangeRecord = '(?:(?![A-Za-z ]* limit )[A-Za-z][A-Za-z ]* [^ ()]+ (?:C|W|A|V|MHz)|[A-Za-z]+ limit [^ ()]+ [A-Za-z]+ (?:too high|below 0))\)'
 
 function Test-PerfyEvidenceUnfilled {
@@ -5856,7 +5862,9 @@ function Test-PerfyEvidenceUnfilled {
     high)", "...(TDC limit -2.0 A below 0)", item 305) or a reading of 0 in a field the CPU reports ("...(Tctl 0 C)",
     item 304), or a run of them reached its
     bound and the helper ends to initialise the SDK again ("...(every reading 0
-    for 1800 s)", "...(values out of range for 1800 s)"); each may carry the event budget's count. Runs of records of
+    for 1800 s)", "...(values out of range for 1800 s)"), or two such runs ended on the same field and the broker
+    holds the source until a resume, its next start or its daily start ("rmsdk: Unavailable (NotSupported): not
+    readings (SoC voltage 2.3 V); retried in 24 h", item 306); each may carry the event budget's count. Runs of records of
     zeros ended on their own after up to 21 minutes, and the cause of such records is not established, so the state
     proves no reading and says nothing about the installation. Another source, or any other text, is not. Pure.
     #>
@@ -5870,7 +5878,8 @@ function Test-PerfyEvidenceUnfilled {
     $patterns = @(
         ('\A' + [regex]::Escape($script:PerfyZerosState) + '(\)| for [0-9]{1,6} s\))' + $budget),
         ('\A' + [regex]::Escape($script:PerfyOutOfRangeState) + ' for [0-9]{1,6} s\)' + $budget),
-        ('\A' + [regex]::Escape($script:PerfyNotReadingsState) + $script:PerfyOutOfRangeRecord + $budget)
+        ('\A' + [regex]::Escape($script:PerfyNotReadingsState) + $script:PerfyOutOfRangeRecord + $budget),
+        ('\A' + [regex]::Escape($script:PerfyHoldState) + '(?:' + $script:PerfyOutOfRangeRecord + '|values out of range for [0-9]{1,6} s\))' + [regex]::Escape($script:PerfyHoldSuffix) + $budget)
     )
     $state = [string]$Evidence.state
     foreach ($pattern in $patterns) {
