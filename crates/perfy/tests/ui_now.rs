@@ -814,6 +814,71 @@ fn an_empty_fan_header_says_no_fan_is_detected() {
     }
 }
 
+/// Bug class BC-3048 (item 309, DEC-223): a fan speed written once per 2 s Super I/O reading, one reading of which
+/// was found a tick late and the next on time, keeps its 2 s period: 4 s after its last reading (a step pending its
+/// confirmation writes nothing for one cycle) its row reads fresh; with the shortest interval as the period (1 s) it
+/// read "stale: no sample for 4 s". 6 s after it, it is old. In both themes.
+#[test]
+fn a_two_second_fan_reads_fresh_across_a_pending_cycle() {
+    use perfy_model::identity::EntityKey;
+    use perfy_replay::scenario::Signal;
+    let fan = EntityKey::chip("nct6687d-r.fan0").expect("key");
+    // Readings at the even offsets, the one at 50 found at 51; `last` is the offset of the last one (the clock reads
+    // offset 100).
+    let source = |last: usize| {
+        let mut trace = scenario_trace(
+            1,
+            vec![
+                (
+                    "board.fan.speed",
+                    fan.clone(),
+                    "pawnio",
+                    Signal::constant(1200.0),
+                ),
+                (
+                    "mem.used",
+                    EntityKey::memory(),
+                    "pdh-mem",
+                    Signal::constant(8.0e9),
+                ),
+            ],
+        );
+        let id = trace
+            .header
+            .series
+            .iter()
+            .find(|s| s.desc.key.source.as_str() == "pawnio")
+            .map(|s| s.id)
+            .expect("the fan series");
+        for (i, frame) in trace.frames.iter_mut().enumerate() {
+            let read = (i % 2 == 0 && i != 50 || i == 51) && i <= last;
+            if !read {
+                frame.samples.retain(|(s, _)| *s != id);
+            }
+        }
+        TraceSource::new(trace).with_status(StatusReply {
+            state: ServiceState::Running,
+            config_error: false,
+            no_agent_in_session: false,
+            sources: vec![
+                entry("pawnio", SourceStatus::Ok),
+                entry("pdh-mem", SourceStatus::Ok),
+            ],
+        })
+    };
+    let state = "Board fan0 (CPU_FAN1): Speed status";
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(source(96), look);
+        tall(&mut h);
+        let fresh = value_of(&h, state);
+        assert!(fresh.starts_with("fresh;"), "{fresh}");
+        let mut h = source_harness(source(94), look);
+        tall(&mut h);
+        let old = value_of(&h, state);
+        assert!(old.starts_with("stale: no sample for 6\u{a0}s"), "{old}");
+    }
+}
+
 /// DEC-202 (item 241): an ACPI thermal zone is a Board row named by its zone while no CPU temperature is read, and
 /// is left out while one is; in both themes.
 #[test]

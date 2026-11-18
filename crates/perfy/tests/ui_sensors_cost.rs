@@ -87,6 +87,7 @@ fn set_cost(h: &mut Harness<'static, App>, cost: &Cost, last_raw: Option<f64>) {
             .map(|(t, v)| (Timestamp::from_micros(*t), Some(*v), SampleFlags::NONE)),
         ring: samples.into_iter().collect(),
         period_us: Some(1_000_000),
+        ..Default::default()
     };
     let mut add = |id: u32, metric: &str, entity: &str, source: &str| {
         let id = SeriesId(id);
@@ -318,6 +319,7 @@ fn set_relabel(h: &mut Harness<'static, App>, ms_per_s: f64) {
                 .map(|(t, v)| (Timestamp::from_micros(*t), Some(*v), SampleFlags::NONE)),
             ring: samples.into_iter().collect(),
             period_us: Some(1_000_000),
+            ..Default::default()
         },
     );
     h.run();
@@ -470,6 +472,7 @@ fn set_progress(h: &mut Harness<'static, App>, progress: Progress) {
                     .map(|(t, v)| (Timestamp::from_micros(*t), Some(*v), SampleFlags::NONE)),
                 ring: samples.into_iter().collect(),
                 period_us: Some(1_000_000),
+                ..Default::default()
             },
         );
     }

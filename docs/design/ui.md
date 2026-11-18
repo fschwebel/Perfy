@@ -2416,7 +2416,9 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   coolant, pump and fan) and Frame timing (fps, frame times, vsync, present mode, and the classifier's
   state such as "CAPPED (vsync)"); the session line shows the foreground image name (from the process rows; the
   pipe has no process message yet), Game Mode and input. Each row shows its unit, its freshness (the latest sample
-  without a value, or no sample for more than 2.5 periods) and its source's status (accessible as
+  without a value, or no sample for more than 2.5 periods; a series' period is the median of its latest 9 intervals
+  between two samples, so that a 2 s Super I/O series written once per reading, one reading of which came a tick
+  late, stays a 2 s series, `Live::note_gap`, BC-3048) and its source's status (accessible as
   `<caption> status`); a value undefined without activity (a disk latency without operations, the frame values
   without frames) reads as a dash with the reason in its hover text and no warning (BC-302). A card whose source
   delivers no fresh value names the reason (`broker not running`, `PawnIO not configured`, `no agent in this

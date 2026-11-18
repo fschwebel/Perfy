@@ -31,6 +31,11 @@ pub const EMPTY_FAN_SPAN_US: i64 = 60 * 1_000_000;
 /// The sampling period of a source not listed as slow, in µs: one second (BC-2901, [`Model::judged_period`]).
 pub const PER_SECOND_US: i64 = 1_000_000;
 
+/// How many of a series' latest intervals between two samples its period is the median of ([`Live::period_us`],
+/// BC-3048): a few irregular intervals (fewer than 5 of the last 9) leave the period as it was, and a series whose
+/// cadence changes for good takes its new period at the fifth interval.
+pub const PERIOD_GAPS: usize = 9;
+
 /// The Now page's sections, in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Domain {
@@ -527,8 +532,33 @@ pub struct Live {
     pub last: Option<(Timestamp, Option<f64>, SampleFlags)>,
     /// (tick µs, value) of valid samples, oldest first.
     pub ring: VecDeque<(i64, f64)>,
-    /// The shortest interval seen between two samples, in µs: the series' period.
+    /// The series' period in µs: the median of its latest [`PERIOD_GAPS`] intervals between two samples (the upper
+    /// one of an even count), `None` before its second sample (BC-3048). A source written once per reading (DEC-223)
+    /// leaves its series out of the ticks between two readings, and one reading found a tick late is followed by one
+    /// found a tick early: the shortest interval made a 2 s series a 1 s one for the whole connection, and its value
+    /// then read as old at every cycle without a sample (a fan step pending its confirmation, a busy bus).
     pub period_us: Option<i64>,
+    /// The latest intervals between two samples, in µs, oldest first: at most [`PERIOD_GAPS`].
+    pub gaps: VecDeque<i64>,
+}
+
+impl Live {
+    /// Notes the interval `gap` (µs, positive) before a new sample and takes the period again ([`Live::period_us`]).
+    pub fn note_gap(&mut self, gap: i64) {
+        if self.gaps.len() >= PERIOD_GAPS {
+            self.gaps.pop_front();
+        }
+        self.gaps.push_back(gap);
+        let mut sorted = [0i64; PERIOD_GAPS];
+        for (slot, g) in sorted.iter_mut().zip(&self.gaps) {
+            *slot = *g;
+        }
+        let n = self.gaps.len().min(PERIOD_GAPS);
+        self.period_us = sorted.get_mut(..n).and_then(|held| {
+            held.sort_unstable();
+            held.get(n / 2).copied()
+        });
+    }
 }
 
 /// How current the latest sample of a series is.
@@ -706,7 +736,7 @@ pub struct Model {
     /// A connection was made and is being made again ([`Event::Connecting`] while connected): the values of the
     /// previous connection are not current any more and not yet replaced.
     reconnecting: bool,
-    /// The shortest period between two samples of any series on this connection, µs.
+    /// The shortest period ([`Live::period_us`]) any series had on this connection, µs.
     fastest_period_us: Option<i64>,
     /// The drive the Storage tile follows on this connection ([`Model::followed_disk`]).
     followed_disk: Option<SeriesId>,
@@ -957,11 +987,11 @@ impl Model {
                     if let Some((t, _, _)) = live.last
                         && tick > t
                     {
-                        let gap = tick.micros_since(t);
-                        let period = live.period_us.map_or(gap, |p| p.min(gap));
-                        live.period_us = Some(period);
-                        self.fastest_period_us =
-                            Some(self.fastest_period_us.map_or(period, |p| p.min(period)));
+                        live.note_gap(tick.micros_since(t));
+                        if let Some(period) = live.period_us {
+                            self.fastest_period_us =
+                                Some(self.fastest_period_us.map_or(period, |p| p.min(period)));
+                        }
                     }
                     if live.last.is_none_or(|(t, _, _)| tick >= t) {
                         live.last = Some((tick, sample.value, sample.flags));
@@ -1371,8 +1401,8 @@ impl Model {
         self.period_of(id).unwrap_or(PER_SECOND_US)
     }
 
-    /// The sampling period of `id` in µs: the shortest interval seen between two of its samples on this
-    /// connection, else, for a source that samples less often than once a second, its period
+    /// The sampling period of `id` in µs: the median of its latest intervals between two samples on this connection
+    /// ([`Live::period_us`], BC-3048), else, for a source that samples less often than once a second, its period
     /// ([`perfy_model::metrics::slow_period_us`]: SMART every 10 min), so that a slow series is judged by its own
     /// period from its first sample on (LD-02, BC-2300); `None` before two samples of any other series.
     pub fn period_of(&self, id: SeriesId) -> Option<i64> {
@@ -2457,6 +2487,84 @@ mod tests {
             Some(Freshness::Old { .. })
         ));
         assert!(!m.recently_valid(SeriesId(1)));
+    }
+
+    /// A model with one series (metric, entity key, source) sampled at the ticks `at`, in seconds.
+    fn sampled_at(series: (&str, &str, &str), at: &[i64]) -> Model {
+        let value = [Some(1.0)];
+        let frames: Vec<(i64, &[Option<f64>])> = at.iter().map(|t| (*t, &value[..])).collect();
+        model_with(&[series], &frames)
+    }
+
+    /// Bug class BC-3048 (item 309, DEC-223): a Super I/O series is written once per 2 s reading. One reading found a
+    /// tick late (23) and the next on time (24) left a 1 s interval, which as the shortest interval seen made the
+    /// series' period 1 s, so that its value read as old 2.5 s after a reading: across a fan step pending its
+    /// confirmation (no sample at 30) it read "stale" at 32.3 s. The median of its latest intervals keeps 2 s: the
+    /// value is current for 5 s and old after.
+    #[test]
+    fn a_late_reading_then_an_early_one_keep_a_2_s_period_across_a_pending_cycle() {
+        let fan = ("board.fan.speed", "chip/nct6687d-r.fan1", "pawnio");
+        let mut ticks: Vec<i64> = (0..=20).step_by(2).collect();
+        ticks.extend([23, 24, 26, 28]);
+        let mut m = sampled_at(fan, &ticks);
+        assert_eq!(m.period_of(SeriesId(1)), Some(2_000_000));
+        let at = |ms: i64| Timestamp::from_micros(ms * 1_000);
+        m.set_now(at(32_300));
+        assert_eq!(m.freshness(SeriesId(1)), Some(Freshness::Fresh));
+        assert!(m.recently_valid(SeriesId(1)));
+        m.set_now(at(33_100));
+        assert_eq!(
+            m.freshness(SeriesId(1)),
+            Some(Freshness::Old { age_us: 5_100_000 })
+        );
+        assert!(!m.recently_valid(SeriesId(1)));
+    }
+
+    /// BC-3048: a series that slows down for good is old by its former period until most of its latest intervals are
+    /// the new ones: a 1 s series sampled every 4 s from 20 on reads old 3 s after each of its first four slow
+    /// samples, and from the fifth on is judged by 4 s (old after 10 s).
+    #[test]
+    fn a_series_that_slows_down_is_old_until_its_new_cadence_is_most_of_its_intervals() {
+        let busy = ("cpu.busy", "cpu/pkg0", "pdh-cpu");
+        let at = |s: i64| Timestamp::from_micros(s * 1_000_000);
+        let mut ticks: Vec<i64> = (0..=20).collect();
+        let old = |m: &Model| matches!(m.freshness(SeriesId(1)), Some(Freshness::Old { .. }));
+        for slow in [24, 28, 32, 36] {
+            let mut m = sampled_at(busy, &ticks);
+            m.set_now(at(slow - 1));
+            assert!(old(&m), "3 s after the sample before {slow}");
+            ticks.push(slow);
+        }
+        let mut m = sampled_at(busy, &ticks);
+        m.set_now(at(39));
+        assert!(old(&m), "four slow intervals of nine");
+        ticks.push(40);
+        let mut m = sampled_at(busy, &ticks);
+        assert_eq!(m.period_of(SeriesId(1)), Some(4_000_000));
+        m.set_now(at(49));
+        assert!(!old(&m), "9 s after a sample of a 4 s series");
+        m.set_now(at(51));
+        assert!(old(&m), "11 s after a sample of a 4 s series");
+    }
+
+    /// BC-3048: the period of a series' first intervals is their median, the longer of two (one late sample at the
+    /// start of the replay makes no 1 s period), and a series with one sample has none.
+    #[test]
+    fn the_period_of_few_intervals_is_their_upper_median() {
+        let fan = ("board.fan.speed", "chip/nct6687d-r.fan1", "pawnio");
+        assert_eq!(sampled_at(fan, &[10]).period_of(SeriesId(1)), None);
+        assert_eq!(
+            sampled_at(fan, &[10, 13]).period_of(SeriesId(1)),
+            Some(3_000_000)
+        );
+        assert_eq!(
+            sampled_at(fan, &[10, 13, 14]).period_of(SeriesId(1)),
+            Some(3_000_000)
+        );
+        assert_eq!(
+            sampled_at(fan, &[10, 13, 14, 16]).period_of(SeriesId(1)),
+            Some(2_000_000)
+        );
     }
 
     /// LD-03 (BC-2301): the rings start at the connection's oldest tick while they cover less than 15 minutes, and

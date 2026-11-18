@@ -14353,3 +14353,33 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-18 (item 309, ING-08): the CPU limit and non-core power ranges (fixed). Checked: `cpu.htc.limit` and
     `cpu.temp.limit` (P_TEMP, -40 to 200 °C), `gpu.power.limit` (P_POWER, to 3 000 W), `mem.commit.limit` (bytes);
     `cpu.pl1.time` keeps 0 to 1e9 s (a time window, not a power).
+
+### BC-3048 A sampling period learned from the shortest interval between samples
+
+- **Class**: a series' period is taken as the shortest interval ever seen between two of its samples, so one sample
+  that came early (after one that came late) shortens it for good, and every bound drawn from the period (2.5
+  periods of staleness, a chart's holes, an interval's label) then judges a regular series as late.
+- **Seen in**: item 309 (2026-11-18, DEC-223): with each sensor reading written once, a 2 s Super I/O series has no
+  sample at the tick between two readings; one reading found a tick late and the next on time leave a 1 s interval,
+  and `Model::period_of` (the shortest interval since the connection) made the series a 1 s one, so its value read
+  "stale: no sample for 4 s" across a fan step pending its confirmation (one cycle without a sample) and at every
+  contended cycle, although DEC-223 keeps such a value current for 2.5 periods (5 s).
+- **Search**: every period, cadence or "usual interval" derived from the data (`rg -n "period_us|\.min\(gap|
+  shortest|windows\(2\)" crates/perfy/src`), and in the service crates (`rg -n "period" crates/perfy-analyze/src
+  crates/perfy-collector/src`): is it a minimum, or a robust statistic? Fine: `widgets::tile` (the median gap),
+  `history::chart::reach` and `history::cpu` (the median step), `source::trace` (the group's period from the trace
+  header), the power estimate (the store's period, `CountEnvelope::period_us`), `perfy_analyze::mapper::CARRY_US`
+  (a constant).
+- **Prevention**: `Live::note_gap` keeps the latest `PERIOD_GAPS` (9) intervals and the period is their median (the
+  upper one of an even count): fewer than 5 irregular intervals of the last 9 leave it, and a cadence that changes
+  for good is taken at the fifth interval. Every reader of the period (`Model::freshness`, `recently_valid`,
+  `first_sample_late`, `history::chart::live_tail`, `cards::amount_label`, `sensors::collector_figures`,
+  `power::held`) takes it from there.
+- **Regression test**: `perfy` `ui::model::tests`
+  `a_late_reading_then_an_early_one_keep_a_2_s_period_across_a_pending_cycle`,
+  `a_series_that_slows_down_is_old_until_its_new_cadence_is_most_of_its_intervals`,
+  `the_period_of_few_intervals_is_their_upper_median`; `ui_now` `a_two_second_fan_reads_fresh_across_a_pending_cycle`
+  (both themes); each fails with the shortest interval as the period.
+- **Instances**:
+  - 2026-11-18 (item 309): `Model` (`Live::period_us`), read by Now's freshness and states, `recently_valid`, the live
+    tail of Measurements' charts, the amounts' interval labels and the collector's cost figures (fixed).

@@ -2551,6 +2551,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             period_us: Some(s(1)),
+            ..Default::default()
         };
         let tail = live_tail(&live, Timestamp::from_micros(s(1)), Map::factor(100.0));
         let points: Vec<Vec<(f64, f64)>> = tail
