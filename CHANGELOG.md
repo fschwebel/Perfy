@@ -3,6 +3,24 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.2.907 - 2026-11-18
+
+- Bottlenecks: the lanes and the verdicts now line up with the curves of Measurements; a score is smoothed over the
+  two seconds before and after its second instead of the five before. Stored history is relabelled once.
+- Bottlenecks: a resource is the limiter only while its score is at 0.4 or more, so no limiter shows an empty bar.
+- Explain: a single graphics card reads "GPU" and "VRAM"; only the rows that count carry a word (limiter, on), and
+  "not saturated" is the one name of that state, in the fold, the legend and the hover texts.
+- No identifier of the machine appears in the window any more: network adapters are named by their alias or
+  "Network adapter 1, 2...", and two drives of one model "#1" and "#2", the same on every page.
+- Drives whose model name holds a double space are classified by their medium again, so a flash drive is no longer
+  judged as a hard disk. Compare no longer fails on a damaged inventory.
+- Ryzen Master: a record that reads 0 in a field the processor normally reports, or a limit below 0, is refused; a
+  helper put on hold is tried again once a day; the one-time repair of stored records runs again under these rules.
+- Board sensors: inputs with nothing connected and empty fan headers no longer store zeros, a fan reading that
+  jumps for one cycle is confirmed before it is kept, and the board layout is chosen from the board's model.
+- Graphics and drives: a GPU reading that stops changing is marked stale, and NVMe health logs that read all zeros
+  or whose hours go backwards are refused.
+
 ## 0.2.850 - 2026-11-17
 
 - Measurements and Bottlenecks share one range, Follow live and selected second: switching pages keeps the time
