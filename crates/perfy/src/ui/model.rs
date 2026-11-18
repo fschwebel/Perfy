@@ -532,8 +532,9 @@ pub struct Live {
     pub last: Option<(Timestamp, Option<f64>, SampleFlags)>,
     /// (tick µs, value) of valid samples, oldest first.
     pub ring: VecDeque<(i64, f64)>,
-    /// The series' period in µs: the median of its latest [`PERIOD_GAPS`] intervals between two samples (the upper
-    /// one of an even count), `None` before its second sample (BC-3048). A source written once per reading (DEC-223)
+    /// The series' period in µs: the median of its latest [`PERIOD_GAPS`] intervals between two samples (the lower
+    /// one of an even count: 1 s and 600 s give 1 s, not a 600 s period that keeps a lost value current for 25
+    /// minutes, BC-2901), `None` before its second sample (BC-3048). A source written once per reading (DEC-223)
     /// leaves its series out of the ticks between two readings, and one reading found a tick late is followed by one
     /// found a tick early: the shortest interval made a 2 s series a 1 s one for the whole connection, and its value
     /// then read as old at every cycle without a sample (a fan step pending its confirmation, a busy bus).
@@ -545,7 +546,7 @@ pub struct Live {
 impl Live {
     /// Notes the interval `gap` (µs, positive) before a new sample and takes the period again ([`Live::period_us`]).
     pub fn note_gap(&mut self, gap: i64) {
-        if self.gaps.len() >= PERIOD_GAPS {
+        while self.gaps.len() >= PERIOD_GAPS {
             self.gaps.pop_front();
         }
         self.gaps.push_back(gap);
@@ -554,9 +555,10 @@ impl Live {
             *slot = *g;
         }
         let n = self.gaps.len().min(PERIOD_GAPS);
+        // The lower median: the middle one of an odd count, the shorter middle one of an even count.
         self.period_us = sorted.get_mut(..n).and_then(|held| {
             held.sort_unstable();
-            held.get(n / 2).copied()
+            held.get(n.saturating_sub(1) / 2).copied()
         });
     }
 }
@@ -2603,24 +2605,40 @@ mod tests {
         assert!(old(&m), "11 s after a sample of a 4 s series");
     }
 
-    /// BC-3048: the period of a series' first intervals is their median, the longer of two (one late sample at the
-    /// start of the replay makes no 1 s period), and a series with one sample has none.
+    /// BC-3048: the period of a series' first intervals is their median, the shorter of two, and a series with one
+    /// sample has none. BC-2901: a 1 s series with one 600 s interval (a drive unplugged and plugged in again) keeps
+    /// 1 s; the longer of two made it a 600 s series whose last value read current for 25 minutes.
     #[test]
-    fn the_period_of_few_intervals_is_their_upper_median() {
+    fn the_period_of_few_intervals_is_their_lower_median() {
         let fan = ("board.fan.speed", "chip/nct6687d-r.fan1", "pawnio");
-        assert_eq!(sampled_at(fan, &[10]).period_of(SeriesId(1)), None);
-        assert_eq!(
-            sampled_at(fan, &[10, 13]).period_of(SeriesId(1)),
-            Some(3_000_000)
-        );
-        assert_eq!(
-            sampled_at(fan, &[10, 13, 14]).period_of(SeriesId(1)),
-            Some(3_000_000)
-        );
-        assert_eq!(
-            sampled_at(fan, &[10, 13, 14, 16]).period_of(SeriesId(1)),
-            Some(2_000_000)
-        );
+        let period = |ticks: &[i64]| sampled_at(fan, ticks).period_of(SeriesId(1));
+        assert_eq!(period(&[10]), None);
+        assert_eq!(period(&[10, 13]), Some(3_000_000));
+        assert_eq!(period(&[10, 13, 14]), Some(1_000_000));
+        assert_eq!(period(&[10, 13, 14, 16]), Some(2_000_000));
+        let busy = ("disk.busy", "disk/USB%20DISK/S0", "pdh");
+        let mut m = sampled_at(busy, &[10, 11, 611]);
+        assert_eq!(m.period_of(SeriesId(1)), Some(1_000_000));
+        m.set_now(Timestamp::from_micros(615_000_000));
+        assert!(matches!(
+            m.freshness(SeriesId(1)),
+            Some(Freshness::Old { .. })
+        ));
+    }
+
+    /// BC-3048: the period is taken from the newest `PERIOD_GAPS` intervals, also when more are held (the field is
+    /// public): the interval noted last is in, the oldest ones are out.
+    #[test]
+    fn the_period_is_the_median_of_the_newest_intervals_only() {
+        let mut live = Live {
+            gaps: std::iter::repeat_n(5_000_000, 12).collect(),
+            ..Default::default()
+        };
+        for _ in 0..5 {
+            live.note_gap(1_000_000);
+        }
+        assert_eq!(live.gaps.len(), PERIOD_GAPS);
+        assert_eq!(live.period_us, Some(1_000_000));
     }
 
     /// LD-03 (BC-2301): the rings start at the connection's oldest tick while they cover less than 15 minutes, and

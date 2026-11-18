@@ -10584,6 +10584,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-04: `Model::freshness` (fixed).
   - 2026-11-04: `Model::recently_valid`, `recent_value` and `cards::gone`'s test (fixed).
+  - 2026-11-18 (item 309, review of BC-3048): fixed: the median of an even count of intervals took the longer one,
+    so a 1 s series with intervals of 1 s and 600 s was judged by 600 s and its last value read current for 25
+    minutes; it takes the shorter one now (`ui::model::tests::the_period_of_few_intervals_is_their_lower_median`).
 
 ### BC-2902 A position counted over other items than the ones shown
 
@@ -14403,15 +14406,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   header), the power estimate (the store's period, `CountEnvelope::period_us`), `perfy_analyze::mapper::CARRY_US`
   (a constant).
 - **Prevention**: `Live::note_gap` keeps the latest `PERIOD_GAPS` (9) intervals and the period is their median (the
-  upper one of an even count): fewer than 5 irregular intervals of the last 9 leave it, and a cadence that changes
-  for good is taken at the fifth interval. Every reader of the period (`Model::freshness`, `recently_valid`,
-  `first_sample_late`, `history::chart::live_tail`, `cards::amount_label`, `sensors::collector_figures`,
-  `power::held`) takes it from there.
+  lower one of an even count, so that one long interval among two never makes the period, BC-2901): fewer than 5
+  irregular intervals of the last 9 leave it, and a cadence that changes for good is taken at the fifth interval.
+  Every reader of the period (`Model::freshness`, `recently_valid`, `first_sample_late`, `history::chart::live_tail`,
+  `cards::amount_label`, `sensors::collector_figures`, `power::held`) takes it from there.
 - **Regression test**: `perfy` `ui::model::tests`
   `a_late_reading_then_an_early_one_keep_a_2_s_period_across_a_pending_cycle`,
   `a_series_that_slows_down_is_old_until_its_new_cadence_is_most_of_its_intervals`,
-  `the_period_of_few_intervals_is_their_upper_median`; `ui_now` `a_two_second_fan_reads_fresh_across_a_pending_cycle`
-  (both themes); each fails with the shortest interval as the period.
+  `the_period_of_few_intervals_is_their_lower_median`, `the_period_is_the_median_of_the_newest_intervals_only`;
+  `ui_now` `a_two_second_fan_reads_fresh_across_a_pending_cycle` (both themes); each fails with the shortest interval
+  as the period.
 - **Instances**:
   - 2026-11-18 (item 309): `Model` (`Live::period_us`), read by Now's freshness and states, `recently_valid`, the live
     tail of Measurements' charts, the amounts' interval labels and the collector's cost figures (fixed).
+  - 2026-11-18 (item 309, review): fixed: the upper median of an even count (BC-2901: 1 s and 600 s gave 600 s), and
+    a `gaps` field holding more than 9 intervals kept its oldest ones (`note_gap` popped one).
