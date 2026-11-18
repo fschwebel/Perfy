@@ -304,11 +304,13 @@ pub mod nct6687 {
     }
 
     /// The profile of a board from its SMBIOS board product (item 309, ING-04): [`MSI`] on an MSI 800-series board
-    /// ([`msi_800_board`]), [`GENERIC`] on any other board, and [`COMMON`] when the product cannot be read (security
-    /// review of item 309, L2).
+    /// ([`msi_800_board`]), [`COMMON`] when the product cannot be read (security review of item 309, L2) or names an
+    /// 800-series chipset without an MS code (N2: it may be such a board under another product string, whose system
+    /// fans [`GENERIC`] would read as 0 rpm at 0x144-0x14E), and [`GENERIC`] on any other board.
     pub fn profile_for(product: Option<&str>) -> &'static Profile {
         match product {
             Some(p) if msi_800_board(p) => &MSI,
+            Some(p) if msi_800_series(p) => &COMMON,
             Some(_) => &GENERIC,
             None => &COMMON,
         }

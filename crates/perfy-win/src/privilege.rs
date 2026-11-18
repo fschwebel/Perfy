@@ -102,7 +102,8 @@ mod tests {
     use super::*;
 
     /// Runs in its own process under nextest: afterwards the token holds SeChangeNotifyPrivilege only,
-    /// and a removed privilege cannot be enabled again.
+    /// and a removed privilege cannot be enabled again. The SMBIOS table still reads then (item 309 security
+    /// review N3): the PawnIO helper reads the board product after it removed its privileges this way.
     #[test]
     fn every_privilege_but_change_notify_is_removed_for_good() {
         let before: Vec<String> = token_dump()
@@ -121,6 +122,11 @@ mod tests {
             .map(|(n, _)| n)
             .collect();
         assert_eq!(after, [KEPT]);
+        let smbios = crate::smbios::table();
+        assert!(
+            smbios.is_ok(),
+            "the SMBIOS read after the removal: {smbios:?}"
+        );
         if let Some(name) = removed.first() {
             assert_eq!(
                 enable(name),

@@ -1027,12 +1027,13 @@ fn a_super_io_refused_alone_does_not_end_the_helper() {
     );
 }
 
-/// Item 309 security review L1: a refusal that lasts detects the chip again at each of `SUPERIO_REFUSAL_LIMIT`
-/// cycles (30 s), then leaves the Super I/O absent, with no further detection or read, until the next `Resume`,
-/// which detects it again. Failed before: the chip was detected again every 2 s without end (29 detections in a
-/// minute).
+/// Item 309 security review L1 and N1: a refusal that lasts detects the chip again at each of
+/// `SUPERIO_REFUSAL_LIMIT` cycles (30 s), then holds the Super I/O: no detection, no read and no ISA mutex wait
+/// until the next `Resume`, which detects it again, while its groups are still sent without values each period, so
+/// that its series stay SOURCE_ERROR and do not turn STALE. Failed before L1: the chip was detected again every 2 s
+/// without end (29 detections in a minute); before N1: the groups stopped after the 15th refusal.
 #[test]
-fn a_refusal_that_lasts_leaves_the_super_io_absent_until_the_next_resume() {
+fn a_refusal_that_lasts_holds_the_super_io_until_the_next_resume() {
     let clock = FakeClock::new();
     let mut channel = FakeChannel::new(&clock)
         .at(61.0, Command::Resume)
@@ -1042,19 +1043,27 @@ fn a_refusal_that_lasts_leaves_the_super_io_absent_until_the_next_resume() {
     let mut audit = CountAudit::default();
     assert_eq!(run(&mut hw, &mut audit, &mut channel, &clock, 0), exit::OK);
     let limit = usize::try_from(SUPERIO_REFUSAL_LIMIT).unwrap();
-    let refusals = sent_boards(&channel.sent, BoardGroup::SuperIoTemperature);
-    assert_eq!(
-        refusals.len(),
-        limit,
-        "one refused group per cycle up to the limit"
-    );
-    // The start's detection, then one per refusal but the last (the cycle after it does not detect).
-    let resumed = 1;
+    // A Super I/O cycle every 2 s from 2 s to 60 s: 30 periods, each with its groups without values.
+    for g in [
+        BoardGroup::SuperIoTemperature,
+        BoardGroup::SuperIoVoltage,
+        BoardGroup::SuperIoFanSpeed,
+        BoardGroup::SuperIoFanDuty,
+    ] {
+        let sent = sent_boards(&channel.sent, g);
+        assert_eq!(sent.len(), 30, "{g:?}: one per period, past the limit too");
+        assert!(sent.iter().all(refused), "{g:?}");
+    }
+    // The start's detection, then one per refusal but the last (the cycle after it does not detect), then the
+    // Resume's.
     assert_eq!(
         scans(&hw),
-        1 + (limit - 1) + resumed,
+        1 + (limit - 1) + 1,
         "no detection between 30 s and the Resume"
     );
+    // ISA mutex waits: the start, the 15 refused cycles, the Resume; none while held.
+    let isa_waits = hw.locks.waits.iter().filter(|b| **b == Bus::Isa).count();
+    assert_eq!(isa_waits, 1 + limit + 1, "no mutex wait while held");
     let line = channel
         .sent
         .iter()
@@ -1067,6 +1076,80 @@ fn a_refusal_that_lasts_leaves_the_super_io_absent_until_the_next_resume() {
     assert_eq!(
         line, "devices io=? ccd=2 dimm=51,53",
         "the Resume detected the chip again"
+    );
+}
+
+/// Item 309 security review N3: when the board product is not known, the start's first status says why, within the
+/// wire's 64 characters: the cause of a failed SMBIOS read, or a table without a board product; the layout is then
+/// the common inputs. A known product gives the layout alone. Failed before: the status named the layout only.
+#[test]
+fn the_start_says_why_the_board_product_is_not_known() {
+    let mut devices = Devices::new("AuthenticAMD", (0x1A, 0x44), &nct6687::MSI);
+    devices.set_board(Err(perfy_win::error::Error::win32(
+        "GetSystemFirmwareTable",
+        5,
+    )));
+    assert!(devices.profile == &nct6687::COMMON);
+    assert_eq!(
+        devices.detecting_detail(),
+        "detecting the devices; layout common; SMBIOS error 0x00000005"
+    );
+    devices.set_board(Ok(perfy_win::smbios::parse(&smbios(&[(
+        0,
+        vec![1],
+        &["Vendor"],
+    )]))
+    .unwrap()));
+    assert_eq!(
+        devices.detecting_detail(),
+        "detecting the devices; layout common; no board product in SMBIOS"
+    );
+    devices.set_board(Ok(perfy_win::smbios::parse(&smbios(&[(
+        2,
+        vec![1, 2],
+        &["Micro-Star", "MPG X870E CARBON WIFI (MS-7E49)"],
+    )]))
+    .unwrap()));
+    assert!(devices.profile == &nct6687::MSI);
+    assert_eq!(
+        devices.detecting_detail(),
+        "detecting the devices; Super I/O layout MSI 800-series"
+    );
+    for e in [
+        perfy_win::error::Error::win32("GetSystemFirmwareTable", u32::MAX),
+        perfy_win::error::Error::TooLarge {
+            api: "GetSystemFirmwareTable",
+            needed: usize::MAX,
+        },
+        perfy_win::error::Error::Malformed {
+            api: "GetSystemFirmwareTable",
+            what: "SMBIOS structure out of bounds",
+        },
+    ] {
+        devices.set_board(Err(e));
+        let detail = devices.detecting_detail();
+        assert!(detail.len() <= perfy_wire::broker::DETAIL_LEN, "{detail}");
+        assert!(detail.contains("SMBIOS"), "{detail}");
+    }
+    // The helper sends it as its first status.
+    let held = Rc::new(Cell::new(None));
+    let mut devices = Devices::new("AuthenticAMD", (0x1A, 0x44), &nct6687::MSI);
+    devices.set_board(Err(perfy_win::error::Error::win32(
+        "GetSystemFirmwareTable",
+        5,
+    )));
+    let mut hw = Hardware::new(Board::new(Rc::clone(&held)), FakeLocks::new(held), devices);
+    let (_, sent) = run_for(&mut hw, 0.5);
+    let first = sent
+        .iter()
+        .find_map(|(_, r)| match &r.body {
+            Body::Status(s) => Some(s.detail.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        first,
+        "detecting the devices; layout common; SMBIOS error 0x00000005"
     );
 }
 

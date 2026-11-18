@@ -487,8 +487,10 @@ mod nct {
     }
 
     /// Item 309, ING-04: the profile follows the SMBIOS board product: MSI 800-series boards (an MS code and an
-    /// 800-series chipset) read [`MSI`]; another MSI board, a board without an MS code, and an unknown product read
-    /// [`GENERIC`]. Failed before: every NCT6687D board was read with the 800-series table.
+    /// 800-series chipset) read [`MSI`]; another board reads [`GENERIC`]; a product that names an 800-series chipset
+    /// without an MS code (security review of item 309, N2) and an unknown product (L2) read [`COMMON`]. Failed
+    /// before: every NCT6687D board was read with the 800-series table; before N2, an 800-series product without an
+    /// MS code read [`GENERIC`] (its system fans at 0x144-0x14E, 0 rpm on a DR board).
     #[test]
     fn the_profile_follows_the_board() {
         let msi = |p: Option<&str>| profile_for(p) == &MSI;
@@ -497,12 +499,21 @@ mod nct {
         for other in [
             Some("MAG B650 TOMAHAWK WIFI (MS-7D75)"),
             Some("PRO Z790-A WIFI (MS-7E07)"),
-            Some("X870 AORUS ELITE WIFI7"),
-            Some("MPG X870E CARBON WIFI (MS-7E4)"),
-            Some("MPG X870E CARBON WIFI MS-7E49"),
+            Some("B650 AORUS ELITE AX"),
             Some(""),
         ] {
             assert!(profile_for(other) == &GENERIC, "{other:?}");
+        }
+        for chipset_without_code in [
+            Some("X870 AORUS ELITE WIFI7"),
+            Some("MPG X870E CARBON WIFI (MS-7E4)"),
+            Some("MPG X870E CARBON WIFI MS-7E49"),
+            Some("PRO B850M-A WIFI"),
+        ] {
+            assert!(
+                profile_for(chipset_without_code) == &COMMON,
+                "{chipset_without_code:?}"
+            );
         }
         assert!(
             profile_for(None) == &COMMON,

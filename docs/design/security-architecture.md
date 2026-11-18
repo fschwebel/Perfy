@@ -651,9 +651,10 @@ selected from the first register: another tool, or one that died holding it) is 
 monitor's I/O range does not answer) is refused, not decoded, and the chip is detected again (SG5-F05), and so is
 an image whose ATX rails (+12 V, +5 V, +3.3 V) all read 0 V (item 309, ING-05: an EC that answers the page handshake
 while its monitor registers read 0x00); a refusal sends the Super I/O groups without values, no status, and does not
-count as a failed cycle or fail the start (security review of item 309, M1), and 15 refusals in a row (30 s) leave the
-Super I/O absent until the next `Resume`, which bounds the detections (configuration mode and BAR scan) a monitor
-that gives no readings causes (L1); the SMBus port must still read 0
+count as a failed cycle or fail the start (security review of item 309, M1), and 15 refusals in a row (30 s) hold the
+Super I/O until the next `Resume`, with no call and no mutex wait while its groups are still sent without values,
+which bounds the detections (configuration mode and BAR scan) a monitor that gives no readings causes (L1, N1); the
+SMBus port must still read 0
 before each DIMM cycle (another tool moved it: the cycle is skipped as contended); the Super I/O chip ID and a stable
 base address (read twice) are required before the module's BAR scan.
 

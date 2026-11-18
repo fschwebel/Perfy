@@ -108,7 +108,9 @@ pub const SUPERIO_CYCLE_CALLS: u32 = 1800;
 /// next start or `Resume` (item 309 security review L1): 30 s of 2 s cycles. Each refusal detects the chip again
 /// (the configuration mode and the BAR scan's device selections), which a monitor that stops answering for a moment
 /// (a reset or a resume, after which `Resume` detects again anyway) needs once or twice; a refusal that lasts 30 s is
-/// a monitor that does not give readings, and detecting it every 2 s would make those selections without end.
+/// a monitor that does not give readings, and detecting it every 2 s would make those selections without end. Once
+/// absent this way, the Super I/O makes no call (no mutex wait either) and its groups are still sent without values
+/// each period, so that its series stay SOURCE_ERROR (N1).
 pub const SUPERIO_REFUSAL_LIMIT: u32 = 15;
 /// Detections in a row whose Tctl register reads 0 (not filled yet) after which the CPU is absent until the next start
 /// or `Resume` (security review of item 309, L3): 30 s of 1 s cycles. A register of zeros is not the wrong register
@@ -397,6 +399,9 @@ pub struct Devices {
     /// CPU detections in a row whose Tctl register read 0; at [`TCTL_UNFILLED_LIMIT`] the CPU is absent until the
     /// next start or `Resume`.
     pub tctl_unfilled: u32,
+    /// Why the board product is not known, for the start's first status ([`Devices::detecting_detail`]; security
+    /// review of item 309, N3): the SMBIOS read failed, or the table names no board product. `None` when it is known.
+    pub board_note: Option<String>,
     /// Test builds only: read the CCD registers of an unchecked layout too (cpu-support.md §3.2, CS-B5), so that
     /// the code path of the Zen 2 to Zen 4 rows is tested with the simulated board. Production reads checked
     /// layouts only, and the allow-list still refuses every offset but 0x308.
@@ -415,9 +420,40 @@ impl Devices {
             profile,
             superio_refusals: 0,
             tctl_unfilled: 0,
+            board_note: None,
             #[cfg(test)]
             unchecked_ccd_layouts: false,
         }
+    }
+
+    /// The Super I/O layout of the board, from the SMBIOS read (`nct6687::profile_for` of [`board_product`]), and
+    /// why the product is not known when it is not ([`Devices::board_note`]): the cause of a failed read (security
+    /// review of item 309, N3), or a table without a board product.
+    pub fn set_board(&mut self, table: perfy_win::error::Result<perfy_win::smbios::Table>) {
+        let (product, note) = match table {
+            Ok(t) => match board_product(&t) {
+                Some(p) => (Some(p), None),
+                None => (None, Some("no board product in SMBIOS".to_owned())),
+            },
+            Err(e) => (None, Some(smbios_cause(&e))),
+        };
+        self.profile = nct6687::profile_for(product.as_deref());
+        self.board_note = note;
+    }
+
+    /// The detail of the start's first status: the Super I/O layout, and why the board product is not known when it
+    /// is not, in at most the wire's 64 printable characters (`detecting the devices; Super I/O layout MSI
+    /// 800-series`, `detecting the devices; layout common; SMBIOS error 0x00000005`).
+    pub fn detecting_detail(&self) -> String {
+        let layout = self.profile.layout;
+        let text = match &self.board_note {
+            None => format!("detecting the devices; Super I/O layout {layout}"),
+            Some(note) => format!("detecting the devices; layout {layout}; {note}"),
+        };
+        text.chars()
+            .map(|c| if (' '..='~').contains(&c) { c } else { '?' })
+            .take(perfy_wire::broker::DETAIL_LEN)
+            .collect()
     }
 
     /// After a CPU detection: a Tctl register of zeros left the CPU unknown (security review of item 309, L3), and after
@@ -508,8 +544,10 @@ impl Devices {
     }
 
     /// The devices found, in at most 64 characters (the detail of the `Starting` status sent just before
-    /// `Running`): `devices io=D592@0A20 ccd=2 dimm=51,53`; `none` for an absent device, `?` for one that was
-    /// contended at the start through the detection's retry (DEC-118).
+    /// `Running`): `devices io=D592@0A20 ccd=2 dimm=51,53`; `none` for an absent device, `?` for one not known yet,
+    /// which the loop's next cycle of its bus detects: contended at the start through the detection's retry
+    /// (DEC-118), a Super I/O whose image was refused (`io=?`, security review of item 309, M1), or a CPU whose Tctl
+    /// register read 0 (`ccd=?`, L3).
     pub fn evidence(&self) -> String {
         let superio = match &self.superio {
             Device::Present(s) => format!("{:04X}@{:04X}", s.chip, s.base.get()),
@@ -932,6 +970,13 @@ impl<E: Exec, L: Locks> Hardware<E, L> {
             self.devices.absent(bus, why);
             return Ok(Cycle::Nothing);
         }
+        // N1 (security review of item 309): a Super I/O refused SUPERIO_REFUSAL_LIMIT times in a row is held, with no
+        // hardware call and no mutex wait, and its groups are still sent without values each period, so that its
+        // series stay SOURCE_ERROR rather than turn STALE as for a helper that stopped, until the next start or
+        // `Resume` forgets it.
+        if bus == Bus::Isa && self.devices.superio_refusals >= SUPERIO_REFUSAL_LIMIT {
+            return Ok(Cycle::Refused);
+        }
         let Hardware {
             exec,
             locks,
@@ -1086,15 +1131,7 @@ fn start<E: Exec, L: Locks, C: Channel, K: Clock>(
         .and_then(|at| at.checked_add(RESUME_QUIET))
         .map_or(Duration::ZERO, |end| end.saturating_duration_since(now));
     out.clock.sleep(hw.budget.left(now).max(quiet));
-    out.status(
-        State::Starting,
-        None,
-        0,
-        &format!(
-            "detecting the devices; Super I/O layout {}",
-            hw.devices.profile.layout
-        ),
-    )?;
+    out.status(State::Starting, None, 0, &hw.devices.detecting_detail())?;
     for bus in Bus::ALL {
         hw.devices.forget(bus);
         // A first read under the mutex detects the device; its values are not sent before Running.
@@ -1695,6 +1732,21 @@ pub fn board_product(table: &perfy_win::smbios::Table) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The cause of a failed SMBIOS read, short enough for the start's first status (security review of item 309, N3):
+/// `SMBIOS error 0x00000005` for a failed call, else what went wrong in one or two words.
+pub fn smbios_cause(e: &perfy_win::error::Error) -> String {
+    use perfy_win::error::Error;
+    match e {
+        Error::Os { code, .. } => format!("SMBIOS error 0x{code:08X}"),
+        Error::Malformed { .. } => "SMBIOS table malformed".to_owned(),
+        Error::TooLarge { needed, .. } => format!("SMBIOS table of {needed} B too large"),
+        Error::Timeout { .. } => "SMBIOS read timed out".to_owned(),
+        Error::OsBuildNotAllowed { .. } | Error::Unsupported { .. } => {
+            "SMBIOS read not supported".to_owned()
+        }
+    }
+}
+
 /// The pinned modules the helper reads and loads on the CPU of `devices`: a module with a bus where the helper uses
 /// that bus ([`Devices::served`], the predicate of the bus cycles: LpcIO on any vendor, AMDFamily17 on `AuthenticAMD`
 /// families 17h-1Ah, SmbusPIIX4 on `AuthenticAMD`, so `[LpcIo]` on an Intel CPU; N3B-F03, N4-BRK-02), a module without
@@ -1780,11 +1832,8 @@ pub fn main(args: &[String]) -> u8 {
         };
     // ING-04: the Super I/O layout follows the board. Read after `load` removed every privilege but
     // SeChangeNotifyPrivilege (security review of item 309), so the SMBIOS parser never runs with SYSTEM's; a table
-    // that cannot be read gives the common inputs (L2).
-    let board = perfy_win::smbios::table()
-        .ok()
-        .and_then(|t| board_product(&t));
-    devices.profile = nct6687::profile_for(board.as_deref());
+    // that cannot be read gives the common inputs (L2), and the start's first status says why (N3).
+    devices.set_board(perfy_win::smbios::table());
     let seq = out.seq;
     let loaded = exec.executors.iter().any(|(m, _)| *m == Module::IntelMsr);
     let mut hw = Hardware::new(exec, locks, devices);

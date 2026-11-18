@@ -1812,12 +1812,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-18 (item 309 security review L1): a lasting Super I/O refusal detected the chip again (configuration mode
     and the BAR scan) every 2 s without end. Fixed: after `SUPERIO_REFUSAL_LIMIT` (15) refusals in a row the Super
     I/O is absent until the next start or `Resume`. Test: `pawnio_helper::tests`
-    `a_refusal_that_lasts_leaves_the_super_io_absent_until_the_next_resume`.
+    `a_refusal_that_lasts_holds_the_super_io_until_the_next_resume`.
   - 2026-11-18 (item 309 security review L3): a Tctl register of zeros at the CPU's detection (not filled yet)
     left the CPU absent for the whole run. Fixed: the CPU stays unknown and is detected again, at most
     `TCTL_UNFILLED_LIMIT` (30) times in a row. Tests: `pawnio_helper::tests`
     `a_tctl_of_zeros_at_the_detection_is_detected_again`,
     `a_tctl_that_keeps_reading_0_is_detected_a_bounded_number_of_times`.
+  - 2026-11-18 (item 309 re-review N1): once the Super I/O was absent after its refusals, the helper sent nothing
+    for it, so its series turned STALE as for a stopped helper. Fixed: the held Super I/O sends its groups without
+    values each period, with no call. Test: `pawnio_helper::tests`
+    `a_refusal_that_lasts_holds_the_super_io_until_the_next_resume`.
 
 ### BC-96 Staleness check over files the artefact is not built from
 
@@ -3370,6 +3374,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `profile_for(None)` is `nct6687::COMMON`, the inputs both layouts share. Tests: `board::tests::nct`
     `an_unknown_board_reads_only_the_inputs_both_layouts_share`, `the_profile_follows_the_board`;
     `pawnio_helper::tests::the_board_product_chooses_the_super_io_layout`.
+  - 2026-11-18 (item 309 re-review N2): a product naming an 800-series chipset without an MS code read
+    `nct6687::GENERIC` (system fans at 0x144-0x14E, 0 rpm on a DR board). Fixed: such a product reads
+    `nct6687::COMMON`. Test: `board::tests::nct::the_profile_follows_the_board`.
 
 ### BC-280 A second system-wide snapshot in the same tick
 

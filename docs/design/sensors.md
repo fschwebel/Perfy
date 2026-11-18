@@ -1401,8 +1401,10 @@ Rules:
   (not contended; the collector writes SOURCE_ERROR for the Super I/O inputs), with no status and without counting
   as a failed cycle, so the CPU and DIMM groups keep their state and the helper keeps running; at the start the
   devices line shows `io=?` and Running follows. The chip is detected again at the next cycle, and after 15 refusals
-  in a row (30 s, `SUPERIO_REFUSAL_LIMIT`, review L1) it is absent until the next start or `Resume`, so that a
-  monitor that gives no readings is not detected again (configuration mode and the BAR scan) every 2 s. A Tctl
+  in a row (30 s, `SUPERIO_REFUSAL_LIMIT`, review L1) it is held until the next start or `Resume`, so that a
+  monitor that gives no readings is not detected again (configuration mode and the BAR scan) every 2 s: no call and no
+  mutex wait, and its groups are still sent without values each period, so its series stay SOURCE_ERROR rather than
+  turn STALE (N1). A Tctl
   register whose bits 31-21 are
   all 0 and an SPD5118 temperature word of 0x0000 are absent (ING-06); at the CPU's detection such a Tctl leaves the
   CPU unknown (`ccd=?`), detected again at the next cycles, and after 30 such detections in a row (30 s,
@@ -1488,10 +1490,12 @@ or with the form-factor letter M or I (`perfy_model::board::nct6687::msi_800_boa
 reads this table only on those boards: it reads the SMBIOS board product (`GetSystemFirmwareTable('RSMB')`, the
 type 2 product string only, after it removed its privileges; neither sent nor logged) and chooses
 `nct6687::profile_for`; its first `Starting` status names the layout (`detecting the devices; Super I/O layout
-MSI 800-series`, `generic` or `common`). Every other NCT6687D board is read with the generic layout
-(`nct6687::GENERIC`, below); a board whose product cannot be read is read with the inputs both layouts share
-(`nct6687::COMMON`: the temperatures, +12 V, +5 V, CPU_FAN1 and PUMP_SYS1, no system fan; security review of
-item 309, L2), since the generic system-fan registers read 0 on an 800-series board while its fans turn. On any board outside the family (an MSI 600-series board, for example) the names
+MSI 800-series`, `generic` or `common`), and when the product is not known, why instead (`detecting the devices;
+layout common; SMBIOS error 0x00000005`, or `no board product in SMBIOS`; N3). Every other NCT6687D board is read
+with the generic layout (`nct6687::GENERIC`, below); a board whose product cannot be read, or whose product names an
+800-series chipset without an MS code (N2), is read with the inputs both layouts share (`nct6687::COMMON`: the
+temperatures, +12 V, +5 V, CPU_FAN1 and PUMP_SYS1, no system fan; security review of item 309, L2), since the
+generic system-fan registers read 0 on an 800-series board while its fans turn. On any board outside the family (an MSI 600-series board, for example) the names
 stay marked unverified, and Components' Hardware support counts that as a limitation (BC-287).
 
 Sources (facts only, no code taken): LibreHardwareMonitor `Nct677X.cs`, `SuperIOHardware.cs` and `LpcIO.cs` at
