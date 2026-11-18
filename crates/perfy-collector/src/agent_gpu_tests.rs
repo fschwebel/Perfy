@@ -260,7 +260,9 @@ fn the_agents_gpu_status_is_the_source_status() {
     assert!(p.sample(&f.ctx(), &mut FrameWriter::new()).is_ok());
 }
 
-/// SG3a-03: values of a GPU whose edge temperature stays more than 10 °C from D3DKMT's for 10 s are not used.
+/// SG3a-03: values of a GPU whose edge temperature stays more than 10 °C from D3DKMT's for 10 s are not used;
+/// item 309 (ING-07): from the first disagreeing second they are not written as readings (STALE; before, the
+/// first 9 s were written with flag NONE).
 #[test]
 fn a_gpu_that_disagrees_with_d3dkmt_is_excluded_until_it_agrees() {
     let f = fixture();
@@ -274,7 +276,7 @@ fn a_gpu_that_disagrees_with_d3dkmt_is_excluded_until_it_agrees() {
         out.clear();
         p.sample(&f.ctx(), &mut out).unwrap();
         let expected = if second + 1 < DISAGREE_TICKS {
-            (0, Some(0.5), SampleFlags::NONE)
+            (0, None, SampleFlags::STALE)
         } else {
             (0, None, SampleFlags::SOURCE_ERROR)
         };
@@ -344,7 +346,7 @@ fn ticks_without_a_reference_do_not_reset_the_disagreement_count() {
     let after = flags_over(&f, &mut p, id, Some(30.0), 60.0, 1);
     assert_eq!(
         (
-            during.iter().all(|flags| *flags == SampleFlags::NONE),
+            during.iter().all(|flags| *flags == SampleFlags::STALE),
             after
         ),
         (true, vec![SampleFlags::SOURCE_ERROR])
@@ -474,7 +476,7 @@ fn the_cross_check_keeps_an_excluded_state_over_the_cap() {
             f.hub.gpu_verdict(&gpu(all[0])).map(|(_, e)| e),
             kept <= MAX_COMPARED
         ),
-        (Some(true), true)
+        (Some(Verdict::Excluded), true)
     );
 }
 
@@ -532,7 +534,7 @@ fn a_gpu_without_an_edge_temperature_is_excluded_when_d3dkmt_has_one() {
         out.clear();
         p.sample(&f.ctx(), &mut out).unwrap();
         let expected = if second + 1 < DISAGREE_TICKS {
-            (0, Some(0.5), SampleFlags::NONE)
+            (0, None, SampleFlags::STALE)
         } else {
             (0, None, SampleFlags::SOURCE_ERROR)
         };
@@ -578,7 +580,7 @@ fn the_adl_series_of_an_excluded_gpu_is_a_source_error() {
     for _ in 1..DISAGREE_TICKS {
         assert_eq!(
             tick(60.0, &mut out, &mut adlx, &mut adl),
-            (0, Some(0.25), SampleFlags::NONE)
+            (0, None, SampleFlags::STALE)
         );
     }
     assert_eq!(
@@ -612,7 +614,7 @@ fn a_gpu_declared_with_the_adl_metric_only_is_judged() {
         adl.sample(&f.ctx(), &mut out).unwrap();
         f.advance(1);
         let expected = if second + 1 < DISAGREE_TICKS {
-            (0, Some(0.25), SampleFlags::NONE)
+            (0, None, SampleFlags::STALE)
         } else {
             (0, None, SampleFlags::SOURCE_ERROR)
         };
@@ -725,6 +727,122 @@ fn the_nvml_series_follow_the_judge_with_the_nvml_temperature() {
         tick(60.0),
         (0, None, SampleFlags::SOURCE_ERROR),
         "disagrees for 10 s"
+    );
+}
+
+// --- each reading once (item 309, ING-12) and the values of a suspect GPU (ING-07) ----------------------------
+
+/// A second GPU of the fixture's D3DKMT.
+const SECOND: &str = r"PCI\VEN_1002&DEV_13C0&SUBSYS_00000000&REV_C0\4&2&0&0";
+
+/// One tick of `p` at the fixture's clock: the entries written.
+fn tick_of(f: &Fixture, p: &mut GpuProvider) -> Vec<(usize, Option<f64>, SampleFlags)> {
+    let mut out = FrameWriter::new();
+    p.sample(&f.ctx(), &mut out).unwrap();
+    out.entries().to_vec()
+}
+
+/// Item 309 (ING-12, DEC-223): a reading is written once; a tick without a newer reading writes nothing for the
+/// series while the reading is within one interval and 0.5 s, then the series is STALE. This is what the agent's
+/// leaving out a read whose ADLX timestamp did not advance (ING-07), or a stop, gives. Before, the reading was
+/// written again at every tick for 2.5 s.
+#[test]
+fn a_reading_is_written_once_and_carried_one_interval_and_a_half() {
+    let f = fixture();
+    let mut p = f.provider();
+    let id = f.agent();
+    p.description_changed();
+    f.read(id, 0.25, 40.0);
+    assert_eq!(
+        tick_of(&f, &mut p),
+        [
+            (0, Some(0.25), SampleFlags::NONE),
+            (1, Some(40.0), SampleFlags::NONE)
+        ]
+    );
+    f.advance(1);
+    assert_eq!(tick_of(&f, &mut p), [], "the same reading 1 s later");
+    f.advance(1);
+    assert_eq!(
+        tick_of(&f, &mut p),
+        [(0, None, SampleFlags::STALE), (1, None, SampleFlags::STALE)],
+        "2 s old"
+    );
+    f.read(id, 0.5, 41.0);
+    assert_eq!(
+        tick_of(&f, &mut p),
+        [
+            (0, Some(0.5), SampleFlags::NONE),
+            (1, Some(41.0), SampleFlags::NONE)
+        ]
+    );
+}
+
+/// Item 309 (ING-07): one read the agent leaves out (its ADLX timestamp did not advance) is no disagreement with
+/// D3DKMT: the judge keeps comparing the edge temperature of the last reading for two intervals and 0.5 s, so the
+/// GPU stays usable, and the tick has no sample (the reading was written).
+#[test]
+fn one_read_the_agent_left_out_does_not_make_the_gpu_suspect() {
+    let f = fixture();
+    let mut p = f.provider();
+    let id = f.agent();
+    p.description_changed();
+    *f.reference.lock().unwrap() = Some(40.0);
+    f.read(id, 0.25, 41.0);
+    assert_eq!(tick_of(&f, &mut p).len(), 2);
+    f.advance(1);
+    assert_eq!(tick_of(&f, &mut p), [], "the left-out read: no sample");
+    f.advance(1);
+    f.read(id, 0.3, 41.5);
+    assert_eq!(
+        tick_of(&f, &mut p),
+        [
+            (0, Some(0.3), SampleFlags::NONE),
+            (1, Some(41.5), SampleFlags::NONE)
+        ]
+    );
+}
+
+/// Item 309 (ING-07): from its first second more than 10 °C from D3DKMT's temperature, a GPU's values are STALE (no
+/// value), where the first 9 s were written as readings; the other GPU, which agrees, keeps its values.
+#[test]
+fn a_suspect_gpu_is_stale_from_its_first_disagreeing_second_and_the_other_gpu_keeps_its_values() {
+    let f = fixture_knowing(vec![KNOWN.to_owned(), SECOND.to_owned()]);
+    let mut p = f.provider();
+    let id = f.agent();
+    redeclare(&f, &mut p, id, &[KNOWN, SECOND]);
+    *f.reference.lock().unwrap() = Some(40.0);
+    let value = |gpu: u8, metric: AgentMetric, value: f64| GpuValue { gpu, metric, value };
+    let mut seen = Vec::new();
+    for edge in [41.0, 60.0, 60.0, 41.0] {
+        f.hub
+            .apply(
+                id,
+                AgentMessage::Samples(Samples {
+                    qpc: f.qpc.load(Ordering::SeqCst),
+                    values: vec![
+                        value(0, AgentMetric::Usage, 0.5),
+                        value(0, AgentMetric::Temperature, edge),
+                        value(1, AgentMetric::Usage, 0.25),
+                        value(1, AgentMetric::Temperature, 41.0),
+                    ],
+                }),
+            )
+            .unwrap();
+        let entries = tick_of(&f, &mut p);
+        let usage = |i: usize| entries.iter().find(|e| e.0 == i).map(|e| (e.1, e.2));
+        seen.push((usage(0), usage(2)));
+        f.advance(1);
+    }
+    let other = Some((Some(0.25), SampleFlags::NONE));
+    assert_eq!(
+        seen,
+        [
+            (Some((Some(0.5), SampleFlags::NONE)), other),
+            (Some((None, SampleFlags::STALE)), other),
+            (Some((None, SampleFlags::STALE)), other),
+            (Some((Some(0.5), SampleFlags::NONE)), other)
+        ]
     );
 }
 

@@ -14,7 +14,9 @@
 //!   ADLX metrics outside the set (chip power, intake temperature, NPU, shared memory) are only logged.
 //! - Reads: `GetCurrentGPUMetrics` every `Configure.gpu_interval_ms` (1 s by default); values converted to SI
 //!   ([`to_si`]: % to ratio, MHz to Hz, MiB to bytes since ADLX "MB" is MiB (M0b.6), mV to V) and sent with the
-//!   QPC time of the read. A value the GPU failed to read is left out (the collector marks it STALE).
+//!   QPC time of the read. A value the GPU failed to read is left out (the collector marks it STALE), and so are
+//!   all the ADLX values of a GPU whose sample's ADLX timestamp did not advance since its previous read: the same
+//!   sample again, which the agent's QPC stamp would make a new reading (item 309, ING-07, [`advanced`]).
 //! - Limits (#79): the board power cap (the ADLX manual power tuning getters, a percentage converted with the
 //!   board-power sensor range) and the hotspot limit (the hotspot sensor range maximum), sent with every read. The
 //!   tuning is read at open and again every [`CAPS_EVERY`] with a read; a cap first known at a re-read is declared
@@ -129,11 +131,17 @@ pub fn same_gpus(sample: &[GpuRead], at_open: &[String]) -> bool {
 }
 
 /// The GPU values of one read, for the declared GPUs and their supported metrics (the read's GPU order checked
-/// with [`same_gpus`] first).
-pub fn values(sample: &[GpuRead], slots: &[Option<u8>], decls: &[GpuDecl]) -> Vec<GpuValue> {
+/// with [`same_gpus`] first), of the GPUs whose sample is new (`fresh`, by position: [`advanced`]; item 309,
+/// ING-07).
+pub fn values(
+    sample: &[GpuRead],
+    fresh: &[bool],
+    slots: &[Option<u8>],
+    decls: &[GpuDecl],
+) -> Vec<GpuValue> {
     let mut out = Vec::new();
-    for (read, slot) in sample.iter().zip(slots) {
-        let (Ok(read), Some(gpu)) = (&read.values, slot) else {
+    for (i, (read, slot)) in sample.iter().zip(slots).enumerate() {
+        let (Ok(read), Some(gpu), Some(true)) = (&read.values, slot, fresh.get(i).copied()) else {
             continue;
         };
         let Some(decl) = decls.get(usize::from(*gpu)) else {
@@ -375,6 +383,44 @@ struct Open {
     ranges: Vec<(Option<f64>, Option<f64>)>,
     /// Per declaration, the power cap (W) and hotspot limit (°C) last read (#79).
     caps: Vec<(Option<f64>, Option<f64>)>,
+    /// Per ADLX GPU, the timestamp of its last read sample and whether that read had not advanced (item 309,
+    /// ING-07, [`advanced`]).
+    stamps: Vec<Stamp>,
+}
+
+/// The ADLX timestamp of a GPU's last read sample, and whether a read of it did not advance since the open
+/// ([`advanced`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stamp {
+    pub last: Option<i64>,
+    pub seen_stuck: bool,
+}
+
+/// Item 309 (ING-07, BC-3047): which GPUs of a read (in the order of ADLX's GPU list, checked with [`same_gpus`])
+/// carry a new sample: those whose ADLX timestamp advanced since the GPU's previous read, or that have none before.
+/// A sample whose timestamp did not advance is the one ADLX gave before (or its clock went back, which starts the
+/// comparison again from it): its values are not sent, since the agent stamps each read with its own QPC time and
+/// the collector would take them as a new reading. A failed read has no values. `stamps` keeps each GPU's latest
+/// timestamp; the GPUs whose read did not advance for the first time since the open are returned too, for the
+/// log (once per open, so a timestamp that stalls now and then does not fill it).
+pub fn advanced(sample: &[GpuRead], stamps: &mut Vec<Stamp>) -> (Vec<bool>, Vec<usize>) {
+    stamps.resize(sample.len(), Stamp::default());
+    let mut fresh = Vec::with_capacity(sample.len());
+    let mut first_stuck = Vec::new();
+    for (i, (read, stamp)) in sample.iter().zip(stamps.iter_mut()).enumerate() {
+        let Some(now) = read.stamp else {
+            fresh.push(false);
+            continue;
+        };
+        let new = stamp.last.is_none_or(|last| now > last);
+        stamp.last = Some(now);
+        if !new && !stamp.seen_stuck {
+            stamp.seen_stuck = true;
+            first_stuck.push(i);
+        }
+        fresh.push(new);
+    }
+    (fresh, first_stuck)
 }
 
 /// The GPU source.
@@ -541,6 +587,7 @@ impl GpuSource {
                     adl_index,
                     ranges,
                     caps,
+                    stamps: Vec::new(),
                 });
             }
             Err(u) => {
@@ -625,7 +672,18 @@ impl Source for GpuSource {
                         out.push(AgentMessage::Gpus(open.decls.clone()));
                     }
                 }
-                let mut values = values(&sample, &open.slots, &open.decls);
+                // Item 309 (ING-07): a GPU whose ADLX sample did not advance sends no values for this read.
+                let (fresh, first_stuck) = advanced(&sample, &mut open.stamps);
+                for gpu in first_stuck {
+                    self.log.warn(
+                        "adlx",
+                        &format!(
+                            "the ADLX sample of GPU {gpu} did not advance since the previous read: the values of \
+                             such a read are left out (logged once per open)"
+                        ),
+                    );
+                }
+                let mut values = values(&sample, &fresh, &open.slots, &open.decls);
                 values.extend(cap_values(&open.caps, &open.decls));
                 if let Some(adl) = &open.adl {
                     values.extend(adl_values(adl, &open.adl_index));
@@ -1075,6 +1133,7 @@ mod tests {
     fn a_changed_gpu_list_is_detected() {
         let read = |pnp: &str| GpuRead {
             pnp: Some(pnp.to_owned()),
+            stamp: Some(1),
             values: Ok(Vec::new()),
         };
         let at_open = ["A".to_owned(), "B".to_owned()];
@@ -1087,6 +1146,7 @@ mod tests {
         );
         let unknown = GpuRead {
             pnp: None,
+            stamp: Some(1),
             values: Ok(Vec::new()),
         };
         assert!(!same_gpus(&[read("A"), unknown], &at_open), "an unread id");
@@ -1125,6 +1185,7 @@ mod tests {
         let v = |metric, value| MetricValue { metric, value };
         let sample = vec![GpuRead {
             pnp: Some(r"PCI\VEN_1002&DEV_7550\4&1&0&0".to_owned()),
+            stamp: Some(1),
             values: Ok(vec![
                 v("GPUUsage", Ok(25.0)),
                 v("GPUFanSpeed", Err(12)),
@@ -1133,7 +1194,84 @@ mod tests {
             ]),
         }];
         assert_eq!(
-            values(&sample, &slots, &decls),
+            values(&sample, &[true], &slots, &decls),
+            [GpuValue {
+                gpu: 0,
+                metric: AgentMetric::Usage,
+                value: 0.25
+            }]
+        );
+        assert_eq!(
+            values(&sample, &[false], &slots, &decls),
+            [],
+            "a sample that did not advance sends nothing"
+        );
+    }
+
+    /// One read of two GPUs with these ADLX timestamps (`None`: the read failed), each with its usage.
+    fn stamped(stamps: [Option<i64>; 2]) -> Vec<GpuRead> {
+        stamps
+            .iter()
+            .enumerate()
+            .map(|(i, &stamp)| GpuRead {
+                pnp: Some(format!("GPU{i}")),
+                stamp,
+                values: match stamp {
+                    Some(_) => Ok(vec![MetricValue {
+                        metric: "GPUUsage",
+                        value: Ok(25.0),
+                    }]),
+                    None => Err(-1),
+                },
+            })
+            .collect()
+    }
+
+    /// Item 309 (ING-07, BC-3047): a GPU's read whose ADLX timestamp did not advance since its previous read is not
+    /// a new reading and sends no values, while the other GPU's read that advanced does; a timestamp that went back
+    /// starts the comparison again from it; a failed read has none; the first stall of a GPU is reported once.
+    #[test]
+    fn a_read_whose_adlx_timestamp_did_not_advance_is_not_a_new_reading() {
+        let mut stamps = Vec::new();
+        let mut run = |s: [Option<i64>; 2]| advanced(&stamped(s), &mut stamps);
+        assert_eq!(run([Some(1000), Some(5000)]), (vec![true, true], vec![]));
+        assert_eq!(
+            run([Some(2000), Some(5000)]),
+            (vec![true, false], vec![1]),
+            "GPU 1 gave the same sample again"
+        );
+        assert_eq!(run([Some(3000), Some(5000)]), (vec![true, false], vec![]));
+        assert_eq!(run([Some(3000), Some(6000)]), (vec![false, true], vec![0]));
+        assert_eq!(
+            run([Some(500), Some(7000)]),
+            (vec![false, true], vec![]),
+            "a clock that went back"
+        );
+        assert_eq!(run([Some(1500), None]), (vec![true, false], vec![]));
+        assert_eq!(
+            run([Some(2500), Some(6500)]),
+            (vec![true, false], vec![]),
+            "a failed read keeps the GPU's last timestamp"
+        );
+        assert_eq!(run([Some(3500), Some(7500)]), (vec![true, true], vec![]));
+    }
+
+    /// Item 309 (ING-07): the values of a read are those of the GPUs whose sample advanced.
+    #[test]
+    fn only_the_gpus_whose_sample_advanced_send_values() {
+        let gpus = [
+            facts(r"PCI\VEN_1002&DEV_7550\4&1&0&0", &["GPUUsage"]),
+            facts(r"PCI\VEN_1002&DEV_13C0\4&2&0&0", &["GPUUsage"]),
+        ];
+        let (decls, slots) = declare(&gpus);
+        let mut stamps = Vec::new();
+        let first = stamped([Some(1000), Some(1000)]);
+        let (fresh, _) = advanced(&first, &mut stamps);
+        assert_eq!(values(&first, &fresh, &slots, &decls).len(), 2);
+        let second = stamped([Some(2000), Some(1000)]);
+        let (fresh, _) = advanced(&second, &mut stamps);
+        assert_eq!(
+            values(&second, &fresh, &slots, &decls),
             [GpuValue {
                 gpu: 0,
                 metric: AgentMetric::Usage,
@@ -1168,7 +1306,7 @@ mod hw_tests {
         let (decls, slots) = declare(&gpus);
         std::thread::sleep(Duration::from_millis(1100));
         let sample = m.sample().unwrap();
-        let values = values(&sample, &slots, &decls);
+        let values = values(&sample, &vec![true; sample.len()], &slots, &decls);
         gpus.iter()
             .zip(&slots)
             .filter_map(|(g, slot)| {
@@ -1324,7 +1462,7 @@ mod hw_tests {
         for _ in 0..5 {
             let sample = m.sample().unwrap();
             let reference = resident_local(RX_9070);
-            let used = values(&sample, &slots, &decls)
+            let used = values(&sample, &vec![true; sample.len()], &slots, &decls)
                 .into_iter()
                 .find(|v| v.gpu == i && v.metric == AgentMetric::VramUsed)
                 .expect("used VRAM")
@@ -1335,5 +1473,31 @@ mod hw_tests {
         errors.sort_by(f64::total_cmp);
         eprintln!("used VRAM relative errors against D3DKMT: {errors:?}");
         assert!(errors[2] <= 0.01, "{errors:?}");
+    }
+
+    /// Item 309 (ING-07): on this machine, reads a second apart (the agent's interval) carry samples whose ADLX
+    /// timestamp advanced on every GPU, so the rule that leaves out a sample that did not advance drops nothing in
+    /// normal operation; the timestamp counts milliseconds.
+    #[test]
+    fn hw_adlx_timestamps_advance_between_reads_a_second_apart() {
+        let m = Monitor::open(&Options::for_this_process().unwrap()).unwrap();
+        let mut stamps = Vec::new();
+        let mut last = Vec::new();
+        for read in 0..5 {
+            let sample = m.sample().unwrap();
+            let (fresh, _) = advanced(&sample, &mut stamps);
+            assert!(
+                fresh.iter().all(|f| *f),
+                "read {read}: {fresh:?} {stamps:?}"
+            );
+            let now: Vec<i64> = sample.iter().filter_map(|r| r.stamp).collect();
+            if read > 0 {
+                for (a, b) in last.iter().zip(&now) {
+                    assert!((800..=1500).contains(&(b - a)), "{a} -> {b}");
+                }
+            }
+            last = now;
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
 }

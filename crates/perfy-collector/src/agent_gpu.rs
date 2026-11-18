@@ -6,14 +6,18 @@
 //! - Series: one per (GPU, metric) the active agent declared supported, for GPUs the collector knows from D3DKMT
 //!   (the hub refuses others). When the declaration changes (a new agent, a resume, `[vendors] adlx` toggled) the
 //!   provider reports it (`description_changed`) and the runtime registers the new series before the next tick.
-//! - Values: the latest reading, if it is at most two GPU intervals plus 0.5 s old (QPC of the agent's read against
-//!   the tick's QPC); otherwise STALE.
+//! - Values: the latest reading, written once, at the first tick that finds it; the next ticks write nothing for the
+//!   series while the reading is at most one GPU interval plus 0.5 s old (QPC of the agent's read against the tick's
+//!   QPC); after that STALE (item 309, ING-12, DEC-223; before, the reading was written again for two intervals and
+//!   0.5 s). The agent sends no values of a GPU whose ADLX sample did not advance (ING-07).
 //! - Status: no agent in the console session is `Absent{NoAgentInSession}`; the agent's own GPU status (a refused
 //!   runtime: `HashNotAllowListed`, `SignatureInvalid`, ...; `DisabledByConfig`; `NotPresent`) is reported as
 //!   `Absent` with its reason, so the source shows why and recovers by itself.
 //! - Cross-check (SG3a-03): the edge temperature is compared with D3DKMT's `ADAPTERPERFDATA` temperature of the same
 //!   GPU; after [`DISAGREE_TICKS`] consecutive seconds more than [`DISAGREE_C`] apart, every value of that GPU is
-//!   written invalid with SOURCE_ERROR (so analytics and advice never use it) until they agree again. When D3DKMT
+//!   written invalid with SOURCE_ERROR (so analytics and advice never use it) until they agree again, and from the
+//!   first disagreeing second until then it is written invalid with STALE (item 309, ING-07: those seconds were
+//!   written as readings). When D3DKMT
 //!   has a temperature for the GPU, a missing or stale agent edge temperature counts as a disagreement
 //!   (SG3A-F02): an agent cannot pass the check by leaving the temperature out. The `adlx` provider judges every
 //!   GPU of the declaration, whatever metrics it declares (SG3AR-F01: a GPU declared with the ADL metric only is
@@ -27,7 +31,7 @@
 //!   reference), so dropping and declaring it again does not end it either (review R2 L1). The PDH
 //!   engine-utilisation cross-check of SG3a-03 is deferred (DEC-100 item 6).
 
-use crate::agent_hub::AgentHub;
+use crate::agent_hub::{AgentHub, Verdict};
 use perfy_collect::provider::{Cadence, FrameWriter, Provider, ProviderError, TickCtx};
 use perfy_collect::providers::gpu_settle::{Gate, SLOW_READ};
 use perfy_model::frame::SampleFlags;
@@ -179,6 +183,9 @@ pub struct GpuProvider {
     /// `nvml`).
     reference: Option<Reference>,
     disagree: HashMap<EntityKey, Compared>,
+    /// Per series, the QPC time of the reading written last (item 309, ING-12, DEC-223): a later tick that finds
+    /// the same reading writes nothing.
+    written: HashMap<(EntityKey, AgentMetric), u64>,
 }
 
 /// The cross-check state of a GPU that was compared with its reference.
@@ -206,6 +213,7 @@ impl GpuProvider {
             declared: Vec::new(),
             reference,
             disagree: HashMap::new(),
+            written: HashMap::new(),
         };
         p.refresh();
         p
@@ -228,34 +236,54 @@ impl GpuProvider {
             .filter(|(_, m)| m.source() == self.source)
             .collect();
         let changed = series != self.series;
+        self.written.retain(|key, _| series.contains(key));
         self.generation = generation;
         self.series = series;
         self.declared = declared;
         changed
     }
 
-    fn max_age(&self) -> Duration {
-        let interval = Duration::from_millis(u64::from(self.hub.configure().gpu_interval_ms));
-        interval * 2 + Duration::from_millis(500)
+    fn interval(&self) -> Duration {
+        Duration::from_millis(u64::from(self.hub.configure().gpu_interval_ms))
     }
 
-    /// Whether the GPU `entity` disagrees with `reference` (its D3DKMT temperature, if it has one now) for long
-    /// enough to be excluded. With a reference, a missing or stale edge temperature (`edge` `None`) disagrees.
-    /// Without one there is nothing to compare: a GPU that was never compared is not excluded, and a GPU that was
-    /// keeps its count and its verdict for [`HOLD_TICKS`] ticks (the reference is not read during a settle time of
-    /// the D3DKMT calls or before stale adapters are opened again, and an exclusion must not end for that), then
-    /// counts as a GPU without a D3DKMT temperature.
-    fn judge(&mut self, entity: &EntityKey, reference: Option<f64>, edge: Option<f64>) -> bool {
+    /// How old the edge temperature the judge compares, and a verdict, may be: two GPU intervals and 0.5 s, so a
+    /// single read the agent missed or left out (ING-07) does not count as a disagreement.
+    fn max_age(&self) -> Duration {
+        self.interval() * 2 + Duration::from_millis(500)
+    }
+
+    /// How long a reading is carried (item 309, ING-12, DEC-223): one GPU interval and 0.5 s. A reading is written
+    /// once, at the first tick that finds it; within the carry the next ticks write nothing for the series; after
+    /// it the series is STALE. It was two intervals and 0.5 s of repeated values.
+    fn carry(&self) -> Duration {
+        self.interval() + Duration::from_millis(500)
+    }
+
+    /// The verdict on the GPU `entity` against `reference` (its D3DKMT temperature, if it has one now): excluded
+    /// after [`DISAGREE_TICKS`] disagreeing ticks in a row, suspect while fewer disagreed in a row (item 309,
+    /// ING-07: its values are not used from the first disagreeing tick on, where they were used for 9 s), agreeing
+    /// otherwise. With a reference, a missing or stale edge temperature (`edge` `None`) disagrees. Without one there
+    /// is nothing to compare: a GPU that was never compared agrees, and a GPU that was keeps its count and its
+    /// verdict for [`HOLD_TICKS`] ticks (the reference is not read during a settle time of the D3DKMT calls or
+    /// before stale adapters are opened again, and an exclusion must not end for that), then counts as a GPU
+    /// without a D3DKMT temperature.
+    fn judge(&mut self, entity: &EntityKey, reference: Option<f64>, edge: Option<f64>) -> Verdict {
+        let of = |count: u32| match count {
+            0 => Verdict::Agrees,
+            c if c >= DISAGREE_TICKS => Verdict::Excluded,
+            _ => Verdict::Suspect,
+        };
         let Some(reference) = reference else {
             let Some(compared) = self.disagree.get_mut(entity) else {
-                return false;
+                return Verdict::Agrees;
             };
             compared.without = compared.without.saturating_add(1);
             if compared.without > HOLD_TICKS {
                 self.disagree.remove(entity);
-                return false;
+                return Verdict::Agrees;
             }
-            return compared.count >= DISAGREE_TICKS;
+            return of(compared.count);
         };
         let compared = self.disagree.entry(entity.clone()).or_default();
         compared.without = 0;
@@ -263,7 +291,7 @@ impl GpuProvider {
             Some(a) if (a - reference).abs() <= DISAGREE_C => compared.count = 0,
             _ => compared.count = compared.count.saturating_add(1),
         }
-        compared.count >= DISAGREE_TICKS
+        of(compared.count)
     }
 
     /// After the verdicts of a tick: the state of a compared GPU the declaration no longer lists is kept as for a
@@ -362,30 +390,45 @@ impl Provider for GpuProvider {
                 let edge = fresh(&self.hub, &entity, AgentMetric::Temperature)
                     .or_else(|| fresh(&self.hub, &entity, AgentMetric::NvmlTemperature))
                     .map(|r| r.value);
-                let excluded = self.judge(&entity, reference, edge);
-                verdicts.push((entity, excluded));
+                let verdict = self.judge(&entity, reference, edge);
+                verdicts.push((entity, verdict));
             }
             self.hold_undeclared();
             self.hub.set_gpu_verdicts(ctx.qpc.0, verdicts);
         }
-        // A GPU's values are used only with a recent "not excluded" verdict: without one (no judge, or a judge that
+        // A GPU's values are used only with a recent verdict that it agrees: without one (no judge, or a judge that
         // stopped) they cannot be cross-checked (SG3AR-F01).
-        let usable = |entity: &EntityKey| match self.hub.gpu_verdict(entity) {
-            Some((qpc, excluded)) => {
-                !excluded
-                    && qpc_micros_between(QpcInstant(qpc), ctx.qpc, ctx.qpc_frequency).abs()
-                        <= max_age
+        let verdict = |entity: &EntityKey| match self.hub.gpu_verdict(entity) {
+            Some((qpc, verdict))
+                if qpc_micros_between(QpcInstant(qpc), ctx.qpc, ctx.qpc_frequency).abs()
+                    <= max_age =>
+            {
+                Some(verdict)
             }
-            None => false,
+            _ => None,
         };
+        let carry = i64::try_from(self.carry().as_micros()).unwrap_or(i64::MAX);
         for (i, (entity, metric)) in self.series.iter().enumerate() {
-            if !usable(entity) {
-                out.invalid(i, SampleFlags::SOURCE_ERROR);
-                continue;
-            }
-            match fresh(&self.hub, entity, *metric) {
-                Some(r) => out.put(i, r.value),
-                None => out.invalid(i, SampleFlags::STALE),
+            match verdict(entity) {
+                None | Some(Verdict::Excluded) => out.invalid(i, SampleFlags::SOURCE_ERROR),
+                // Item 309 (ING-07): while the GPU's edge temperature disagrees with D3DKMT's, its values are not
+                // readings that can be used: no value, STALE, from the first disagreeing tick.
+                Some(Verdict::Suspect) => out.invalid(i, SampleFlags::STALE),
+                Some(Verdict::Agrees) => {
+                    let reading = self.hub.reading(entity, *metric).filter(|r| {
+                        qpc_micros_between(QpcInstant(r.qpc), ctx.qpc, ctx.qpc_frequency) <= carry
+                    });
+                    let key = (entity.clone(), *metric);
+                    match reading {
+                        // Item 309 (ING-12): written at an earlier tick; nothing again.
+                        Some(r) if self.written.get(&key) == Some(&r.qpc) => {}
+                        Some(r) => {
+                            out.put(i, r.value);
+                            self.written.insert(key, r.qpc);
+                        }
+                        None => out.invalid(i, SampleFlags::STALE),
+                    }
+                }
             }
         }
         Ok(())

@@ -85,11 +85,14 @@ impl GpuFacts {
     }
 }
 
-/// One GPU of a read: its PnP instance id at the read (upper case; `None` when ADLX did not give it) and its current
-/// values in ADLX units, or the ADLX code of a failed read of that GPU.
+/// One GPU of a read: its PnP instance id at the read (upper case; `None` when ADLX did not give it), the ADLX
+/// timestamp of the sample in milliseconds (`IADLXGPUMetrics::TimeStamp`; `None` when the read failed) and its
+/// current values in ADLX units, or the ADLX code of a failed read of that GPU. Item 309 (ING-07): the caller
+/// compares the timestamp with the previous read's, so a sample that did not advance is not taken as a new reading.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuRead {
     pub pnp: Option<String>,
+    pub stamp: Option<i64>,
     pub values: Result<Vec<MetricValue>, i32>,
 }
 
@@ -217,9 +220,13 @@ impl Monitor {
             .session
             .gpus()?
             .iter()
-            .map(|gpu| GpuRead {
-                pnp: gpu.pnp().ok().map(|p| p.to_ascii_uppercase()),
-                values: perf.current(gpu).map(|(_, values, _)| values),
+            .map(|gpu| {
+                let current = perf.current(gpu);
+                GpuRead {
+                    pnp: gpu.pnp().ok().map(|p| p.to_ascii_uppercase()),
+                    stamp: current.as_ref().ok().map(|(stamp, _, _)| *stamp),
+                    values: current.map(|(_, values, _)| values),
+                }
             })
             .collect())
     }

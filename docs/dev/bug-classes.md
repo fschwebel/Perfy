@@ -10640,8 +10640,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   them for about five minutes.
 - **Search**: vendor readers whose record carries values that cannot all be possible together (limits, a sum and its
   parts): `rg -n "fn read|from_raw" crates/perfy-broker/src/broker crates/perfy-gpu-amd/src
-  crates/perfy-gpu-nvidia/src`: can a record of zeros pass? Not judged yet: ADLX and NVML records and PawnIO chip
-  reads (zeros are possible readings there); follow up when one returns a false success. A judge on one kind of
+  crates/perfy-gpu-nvidia/src`: can a record of zeros pass? Not judged yet: NVML records, ADLX values (judged on
+  their sample's timestamp only, item 309) and PawnIO chip reads other than fan speeds (zeros are possible readings
+  there); follow up when one returns a false success. A judge on one kind of
   nonsense misses the others: a record that a caller zeroes before the call holds 0 in every field the vendor did
   not fill, so judge every one of its readings as well as its limits, not one field, and judge the readings apart
   from the fields that are not readings (clock settings), so that a filled setting cannot make a record of zeros
@@ -10723,6 +10724,17 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     (`perfy export`, a reading that leaves both neighbours by these bounds while they agree): the Kraken's pump and
     fan and ADLX's GPU fan had none, the board's PUMP_SYS1 2,720 and its four system fans none. The PawnIO
     temperature and voltage inputs: their torn two-byte reads (ING-10) belong to the broker part of item 309.
+  - 2026-11-18 (item 309, ING-07): ADLX samples: the sample's timestamp (`IADLXGPUMetrics::TimeStamp`) was read
+    and dropped, and the agent stamps each read with its own QPC, so a sample ADLX gave again would have been
+    stored as new readings. Fixed: `perfy_gpu_amd::monitor::GpuRead::stamp`; the agent leaves out the values of a
+    GPU whose timestamp did not advance (`perfy-agent` `gpu::advanced`; tests
+    `a_read_whose_adlx_timestamp_did_not_advance_is_not_a_new_reading`,
+    `only_the_gpus_whose_sample_advanced_send_values`, hw `hw_adlx_timestamps_advance_between_reads_a_second_apart`).
+    The D3DKMT cross-check let the first 9 s of a disagreement through as readings; a suspect GPU's values are
+    STALE from its first disagreeing second (`agent_hub::Verdict`; `agent_gpu::tests`
+    `a_suspect_gpu_is_stale_from_its_first_disagreeing_second_and_the_other_gpu_keeps_its_values`,
+    `one_read_the_agent_left_out_does_not_make_the_gpu_suspect`). Searched: NVML and ADL PMLog give no sample
+    timestamp (the getters read the current value); left to the write-once rule (BC-3047).
 
 ### BC-2912 A layout whose shape depends on what an earlier pass measured
 
@@ -13903,3 +13915,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     every tick for 2.5 s, and again flagged ESTIMATED under a Contended status (BC-351); fixed, carried 1.5 s
     (`broker_client::tests` `an_rmsdk_sample_is_written_once_and_carried_one_second_and_a_half`,
     `a_contended_status_carries_the_fresh_sample_without_writing_it_again`).
+  - 2026-11-18 (item 309, with ING-07): the `adlx`, `adl` and `nvml` providers (`agent_gpu::GpuProvider`) wrote an
+    agent's latest reading at every tick for two GPU intervals and 0.5 s; fixed, written once per reading and
+    carried one interval and 0.5 s (`agent_gpu::tests`
+    `a_reading_is_written_once_and_carried_one_interval_and_a_half`).

@@ -445,11 +445,23 @@ struct Inner {
 }
 
 /// The D3DKMT cross-check verdicts of one tick: its QPC and, for every GPU of the active agent's declaration,
-/// whether that GPU's agent values are excluded.
+/// the verdict on that GPU's agent values.
 #[derive(Clone, Debug, PartialEq)]
 struct GpuVerdicts {
     qpc: u64,
-    excluded: Vec<(EntityKey, bool)>,
+    verdicts: Vec<(EntityKey, Verdict)>,
+}
+
+/// The cross-check verdict on a GPU's agent values (SG3a-03; item 309, ING-07).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// The edge temperature agrees with D3DKMT's, or the GPU has nothing to compare: the values are used.
+    Agrees,
+    /// The edge temperature disagreed at the latest ticks, fewer than `agent_gpu::DISAGREE_TICKS` in a row: the
+    /// values are written STALE (no value) until it agrees again or is excluded.
+    Suspect,
+    /// Excluded after `agent_gpu::DISAGREE_TICKS` disagreeing ticks in a row: the values are SOURCE_ERROR.
+    Excluded,
 }
 
 impl std::fmt::Debug for AgentHub {
@@ -788,20 +800,20 @@ impl AgentHub {
 
     /// Records the cross-check verdicts of the tick at `qpc` for every GPU of the declaration (the `adlx` provider
     /// judges; SG3a-03, SG3A-F02, SG3AR-F01). They replace the previous tick's verdicts.
-    pub fn set_gpu_verdicts(&self, qpc: u64, excluded: Vec<(EntityKey, bool)>) {
-        lock(&self.inner).verdicts = Some(GpuVerdicts { qpc, excluded });
+    pub fn set_gpu_verdicts(&self, qpc: u64, verdicts: Vec<(EntityKey, Verdict)>) {
+        lock(&self.inner).verdicts = Some(GpuVerdicts { qpc, verdicts });
     }
 
-    /// The latest cross-check verdict of GPU `entity`: the QPC of the judged tick and whether its agent values are
-    /// excluded; `None` when the GPU was not judged at the latest judged tick.
-    pub fn gpu_verdict(&self, entity: &EntityKey) -> Option<(u64, bool)> {
+    /// The latest cross-check verdict of GPU `entity`: the QPC of the judged tick and the verdict on its agent
+    /// values; `None` when the GPU was not judged at the latest judged tick.
+    pub fn gpu_verdict(&self, entity: &EntityKey) -> Option<(u64, Verdict)> {
         let inner = lock(&self.inner);
         let verdicts = inner.verdicts.as_ref()?;
         verdicts
-            .excluded
+            .verdicts
             .iter()
             .find(|(e, _)| e == entity)
-            .map(|&(_, excluded)| (verdicts.qpc, excluded))
+            .map(|&(_, verdict)| (verdicts.qpc, verdict))
     }
 
     /// The active agent's GPU source status, if it sent one.
