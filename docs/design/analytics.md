@@ -97,7 +97,8 @@ periods and the slack, PawnIO's measurement carried over a cycle skipped on a bu
 skipped keeps the PPT, TDC and EDC values with their limits and the thermal run, as when the providers wrote the
 value again. A sample without a value but with a flag (STALE, SOURCE_ERROR, IMPLAUSIBLE) ends the hold. The online
 path (`analytics::Online::analysed_values`) and the recompute (`recompute`) both leave the seconds without a sample
-out of the mapper's input, so they hold alike.
+out of the mapper's input, so they hold alike. The hold changes labels at contended seconds; that change is covered
+by classifier version 15 (DEC-224), raised in the same package.
 
 The online classifier binds the series registered at its start and, from the next second, each series registered
 later (LE-02, `perfy-collector` `analytics::extended_layout`): the agent's GPU series once an agent declares them,
