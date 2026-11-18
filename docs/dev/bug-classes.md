@@ -2637,6 +2637,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - UIF-04 2026-10-06: History chart (fixed: no in-plot legend, band named apart, one style, UIR-03, track H2).
   - M5.112 2026-10-06: Now CPU card CCD swatches took another colour than the History CPU chart (fixed).
+  - 2026-11-18 (item 318): Bottlenecks' legend listed the resource lanes' roles with Details off, when no resource
+    lane is drawn (fixed: `timeline::legend` lists them while Details is on, as it lists the score lanes' entries while
+    they are drawn; test `ui_timeline`
+    `the_resource_lanes_legend_says_not_saturated_and_only_with_details_in_both_themes`). Checked: the legend's
+    workloads (those of the range), "Filtered out" (while a filter is on) and the score lanes' entries (while drawn);
+    Measurements' lanes item draws no resource lane.
 
 ### BC-170 Blocking call without a time limit of its own in a staged step
 
@@ -9626,6 +9632,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `without_a_collector_now_shows_no_waiting_lines`.
 - **Instances**:
   - 2026-11-01: Now, Measurements, Bottlenecks, Sessions & events, Components, Advice, Hardware support (fixed, LE-28).
+  - 2026-11-18 (item 318): a resource's lowest state on Bottlenecks read "Off" in the legend and "empty while it is
+    off" in a resource lane's hover text, and "Not saturated" in Explain's fold (fixed: the legend's entry is
+    `scores::NOT_SATURATED` and the hover text says "empty while it is not saturated"; test `ui_timeline`
+    `the_resource_lanes_legend_says_not_saturated_and_only_with_details_in_both_themes`). Searched: the window's
+    texts for the state (`rg -n "\"Off\"|while it is off|while off" crates/perfy/src/ui`): the other "Off" words name
+    a source switched off (DEC-166), Game Mode or the power saver, another state; Explain's role words name no word
+    for it ("nothing while off", a code comment).
 
 ### BC-2731 A Windows-managed change of a non-driver service read as a vendor side effect
 

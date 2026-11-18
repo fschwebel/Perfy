@@ -13,7 +13,7 @@
 //!   lanes" (resources without an ON second in the period).
 //! - Lanes ([`crate::ui::lanes`]): workload (neutral, the name in the bar), limiter (DEC-130: Limited in the colour of the
 //!   resource's family, [`palette::Family`], with the resource named; Not limited light, Idle faint, Capped hatched), one lane per resource with an ON second (a role, not a
-//!   load: solid while it is the dominant limiter, light while it is on, empty while off, LUI-32; episodes
+//!   load: solid while it is the dominant limiter, light while it is on, empty while not saturated, LUI-32; episodes
 //!   outlined), one lane per tag of the period named in words (LUI-37), events, and the seconds without a label;
 //!   a legend under the lanes names each colour in words (LUI-31).
 //! - Explain panel (right of the lanes, under them in a narrow window): one second in words (the second with the
@@ -1722,7 +1722,8 @@ const LIMITER_LANE: usize = 1;
 /// The index of the workload lane.
 const WORKLOAD_LANE: usize = 0;
 
-const RESOURCE_LANE: &str = "solid while it is the dominant limiter, light while it is on, empty while it is off; outlined: an episode";
+/// The hover text of a resource lane's name, after its name; its lowest state by Explain's word (item 318).
+const RESOURCE_LANE: &str = "solid while it is the dominant limiter, light while it is on, empty while it is not saturated; outlined: an episode";
 
 /// The tag codes of a reply's runs, in the order of the tag list (analytics.md §6), then any other code.
 pub fn tag_codes(reply: &TimelineReply) -> Vec<String> {
@@ -1861,7 +1862,7 @@ fn build_lanes(
         };
         for r in &reply.runs {
             // A role, not a load (LUI-32): solid while the resource is the dominant limiter, light while it is on,
-            // nothing while it is off.
+            // nothing while it is not saturated.
             let fill = if r.limiter.as_ref().is_some_and(|l| l.as_str() == name) {
                 c.resource(&name)
             } else if r.also_on.iter().any(|o| o.as_str() == name) {
@@ -2600,7 +2601,12 @@ fn lanes_part(
     {
         out.response.on_hover_text_at_pointer(text);
     }
-    legend(ui, reply, &colours, (&built.workloads, !scored.is_empty()));
+    legend(
+        ui,
+        reply,
+        &colours,
+        (&built.workloads, app.timeline.details, !scored.is_empty()),
+    );
     ui.add_space(4.0);
     widgets::named_value(ui, "Bottlenecks cursor", &value, false);
     period_widget(ui, &built.period);
@@ -2657,13 +2663,16 @@ fn legend_entry(ui: &mut egui::Ui, fill: Fill, name: &str, colour: &str) {
 }
 
 /// The legend under the lanes: the resource families of the Limited by and resource lanes (DEC-130), the neutral
-/// fills of the states, and the roles of the resource lanes.
-/// `workloads` are those of the reply ([`workloads_shown`]); `scores`: whether score lanes are drawn.
+/// fills of the states, and, while the resource lanes are drawn (Details on), their roles: "Dominant", "On" and
+/// [`scores::NOT_SATURATED`], the word Explain gives the same state (item 318; it read "Off", and the roles were
+/// listed with Details off, without the lanes they describe).
+/// `workloads` are those of the reply ([`workloads_shown`]); `details`: whether the resource lanes are drawn;
+/// `scores`: whether score lanes are drawn.
 fn legend(
     ui: &mut egui::Ui,
     reply: &TimelineReply,
     c: &Colours,
-    (workloads, scores): (&[u8], bool),
+    (workloads, details, scores): (&[u8], bool, bool),
 ) {
     // LC-17: the Workload lane's colours, for the workloads of the visible range, and its empty seconds.
     ui.horizontal_wrapped(|ui| {
@@ -2716,23 +2725,30 @@ fn legend(
                 "very faint grey",
             );
         }
-        let next = widgets::item_width(ui, "Resource lanes:", 0.0);
-        widgets::separate(ui, next);
-        ui.label(RichText::new("Resource lanes:").weak());
-        for (fill, name, colour) in [
-            (
-                Fill::Solid(c.limited),
-                "Dominant",
-                "solid, in the family colour",
-            ),
-            (
-                Fill::Solid(c.unconstrained),
-                "On",
-                "light, in the family colour",
-            ),
-            (Fill::Solid(Color32::TRANSPARENT), "Off", "empty"),
-        ] {
-            legend_entry(ui, fill, name, colour);
+        // Item 318: the resource lanes' roles while the lanes are drawn, the lowest by Explain's word.
+        if details {
+            let next = widgets::item_width(ui, "Resource lanes:", 0.0);
+            widgets::separate(ui, next);
+            ui.label(RichText::new("Resource lanes:").weak());
+            for (fill, name, colour) in [
+                (
+                    Fill::Solid(c.limited),
+                    "Dominant",
+                    "solid, in the family colour",
+                ),
+                (
+                    Fill::Solid(c.unconstrained),
+                    "On",
+                    "light, in the family colour",
+                ),
+                (
+                    Fill::Solid(Color32::TRANSPARENT),
+                    scores::NOT_SATURATED,
+                    "empty",
+                ),
+            ] {
+                legend_entry(ui, fill, name, colour);
+            }
         }
         // Item 283: the score lanes, while drawn.
         if scores {

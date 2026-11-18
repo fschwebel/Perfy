@@ -1198,8 +1198,13 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   Rendering plum, DEC-172),
   with the workload name in the bar (black or white ink, at least 4.5:1, also at the lowest confidence shading); a
   second without a workload stays the lane's background. The legend's first row names the workloads of the
-  visible range and "No workload"; the next lists the families, the states and the roles of the resource lanes.
-  Tests: `palette` `the_family_colours_stay_apart_contrast_and_avoid_the_status_hues`
+  visible range and "No workload"; the next lists the families, the states and, while Details draws the resource
+  lanes, their roles: "Dominant", "On" and "Not saturated" (item 318, LEGEND-OFF: the word Explain gives the same
+  state, `scores::NOT_SATURATED`, also in a resource lane's hover text, "empty while it is not saturated"; it read
+  "Off", and the roles were listed with Details off, without the lanes they describe). Tests: `ui_timeline`
+  `the_resource_lanes_legend_says_not_saturated_and_only_with_details_in_both_themes`,
+  `the_legend_names_the_colours_of_the_lanes_in_both_themes`; `palette`
+  `the_family_colours_stay_apart_contrast_and_avoid_the_status_hues`
   (colour-vision simulation, contrast against the plot, status hues), `timeline` `lane_colours_follow_the_resource_family`.
 - Score lanes (item 283, SCORE-LANES, `timeline/score_lanes.rs`): with "Details" on, one heat lane per resource of
   the stored saturation score (`label.score.*`), "GPU score", "VRAM score", ..., in the catalogue order of the

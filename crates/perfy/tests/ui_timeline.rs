@@ -983,12 +983,13 @@ fn a_long_lane_name_is_elided_left_of_the_lanes_in_both_themes() {
 
 /// Bug class BC-326 (LUI-31): nothing on the page said which colour is which workload or limiter state. The legend
 /// under the lanes names the colour of each workload in the period and the fills of the limiter and resource lanes,
-/// each swatch a node that says its colour in words, in both themes.
+/// each swatch a node that says its colour in words, in both themes (the resource lanes' with Details on, item 318).
 #[test]
 fn the_legend_names_the_colours_of_the_lanes_in_both_themes() {
     for look in [DARK, LIGHT] {
         let (source, _) = Labelled::new(seconds());
-        let h = timeline_harness(source, look);
+        let mut h = timeline_harness(source, look);
+        show_details(&mut h);
         for entry in [
             "Legend: CPU, blue, a second shade for the second resource",
             "Legend: GPU and VRAM, orange, a second shade for the second resource",
@@ -1000,7 +1001,7 @@ fn the_legend_names_the_colours_of_the_lanes_in_both_themes() {
             "Legend: Capped, hatched",
             "Legend: Dominant, solid, in the family colour",
             "Legend: On, light, in the family colour",
-            "Legend: Off, empty",
+            "Legend: Not saturated, empty",
             // LC-17: the workload of the range (Compiling) by its colour, and the seconds without a workload.
             "Legend: Compiling, olive",
             "Legend: No workload, empty",
@@ -1009,6 +1010,61 @@ fn the_legend_names_the_colours_of_the_lanes_in_both_themes() {
         }
         // Only the workloads of the visible range are listed.
         assert!(h.query_by_label_contains("Legend: Gaming").is_none());
+    }
+}
+
+/// Item 318 (LEGEND-OFF): the resource lanes' lowest state reads as Explain reads it, "Not saturated", in the legend
+/// and in a resource lane's hover text; it read "Off" there and "Not saturated" in Explain. The legend lists the
+/// resource lanes' roles only while Details draws those lanes; it listed them with Details off too. In both themes.
+#[test]
+fn the_resource_lanes_legend_says_not_saturated_and_only_with_details_in_both_themes() {
+    const ROLES: [&str; 3] = [
+        "Legend: Dominant, solid, in the family colour",
+        "Legend: On, light, in the family colour",
+        "Legend: Not saturated, empty",
+    ];
+    for look in [DARK, LIGHT] {
+        let (source, _) = Labelled::new(seconds());
+        let mut h = timeline_harness(source, look);
+        for entry in ROLES {
+            assert!(h.query_by_label(entry).is_none(), "Details off: {entry}");
+        }
+        assert!(h.query_by_label("Resource lanes:").is_none());
+        // The limiter lane's states stay.
+        assert!(
+            h.query_by_label("Legend: Not limited, light grey")
+                .is_some()
+        );
+        show_details(&mut h);
+        for entry in ROLES {
+            assert!(h.query_by_label(entry).is_some(), "Details on: {entry}");
+        }
+        assert!(h.query_by_label("Legend: Off, empty").is_none());
+        // A resource lane's name, hovered: its states in the legend's words.
+        let plot = h.get_by_label("Bottlenecks lanes").rect();
+        h.query_all_by_role(egui::accesskit::Role::Label)
+            .find(|n| {
+                n.rect().right() <= plot.left() + 0.5
+                    && n.value().as_deref() == Some("CPU (all cores)")
+            })
+            .expect("the CPU lane's name")
+            .hover();
+        h.run_steps(60);
+        let hover = h
+            .query_all_by(|n| {
+                n.label()
+                    .or_else(|| n.value())
+                    .is_some_and(|t| t.starts_with("CPU (all cores) (CPU_ALL): "))
+            })
+            .find_map(|n| n.accesskit_node().label().or_else(|| n.value()))
+            .unwrap_or_else(|| {
+                let mut texts = Vec::new();
+                all_texts(&h.root().accesskit_node(), &mut texts);
+                let cpu: Vec<&String> = texts.iter().filter(|t| t.contains("CPU")).collect();
+                panic!("the lane's hover text: {cpu:#?}")
+            });
+        assert!(hover.contains("empty while it is not saturated"), "{hover}");
+        assert!(!hover.contains("while it is off"), "{hover}");
     }
 }
 
