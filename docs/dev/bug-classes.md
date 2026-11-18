@@ -580,6 +580,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - `895caeb` 2026-10-03: `xtask/src/powershell.rs` formatting; the note was added in the same commit.
   - `dc499d5` 2026-10-03: committed although the gate had failed; `git commit` was chained on the exit status of
     `grep` over the gate output.
+  - 2026-11-18 (item 235): `cargo xtask check --tree` copied the changed files into `<checkout>-gate` with
+    `std::fs::copy`, which keeps the source's modification time on Windows; an edit older than the gate
+    worktree's last build looked up to date to cargo, and a per-commit gate passed without building or running
+    the commit's new tests (seen on a branch whose later fresh `--full` gate covered it). Fixed: `copy_fresh`
+    dates each copy now. Regression test: `xtask` `a_change_copied_into_the_gate_worktree_is_dated_now` (fails
+    with the source's time kept). Searched: the other `fs::copy` calls of xtask copy built outputs or results
+    into new folders (`msi.rs`, `benchformat.rs`), not build inputs; no other instance.
 
 ### BC-21 Checks that pass without checking
 

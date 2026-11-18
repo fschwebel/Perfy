@@ -491,6 +491,17 @@ fn git_in(dir: &Path, args: &[&str]) -> Result<(), String> {
     }
 }
 
+/// Copies a changed file into the gate worktree and dates it now. `std::fs::copy` keeps the source's modification
+/// time on Windows, so an edit older than the gate worktree's last build looked up to date to cargo, which then
+/// tested stale binaries (BC-20).
+fn copy_fresh(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::copy(from, to)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(to)?
+        .set_modified(std::time::SystemTime::now())
+}
+
 /// Item 235: the gate in the sibling worktree. The checkout's changes are recorded, the gate worktree is set to the
 /// checkout's `HEAD` (created when missing, its untracked files removed, its ignored `target` kept), the changed
 /// files are copied into it and the deleted ones removed; the gate worktree must then hold exactly the recorded
@@ -525,7 +536,7 @@ fn run_in_gate_tree(repo: &Path, options: &Options) -> bool {
                         std::fs::create_dir_all(dir)
                             .map_err(|e| format!("{}: {e}", dir.display()))?;
                     }
-                    std::fs::copy(repo.join(path), &to).map_err(|e| format!("{path}: {e}"))?;
+                    copy_fresh(&repo.join(path), &to).map_err(|e| format!("{path}: {e}"))?;
                 }
                 None => {
                     if to.is_file() {
@@ -616,6 +627,32 @@ mod tests {
             drifted_paths(porcelain),
             ["unstaged.rs", "both.rs", "new.rs"]
         );
+    }
+
+    /// BC-20: a change copied into the gate worktree is dated at the copy, not at its edit, so cargo rebuilds it
+    /// even when the gate worktree was built after the edit.
+    #[test]
+    fn a_change_copied_into_the_gate_worktree_is_dated_now() {
+        let dir =
+            std::env::temp_dir().join(format!("perfy-xtask-copy-fresh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let (from, to) = (dir.join("edited.rs"), dir.join("copied.rs"));
+        std::fs::write(&from, "fn edited() {}\n").expect("write");
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&from)
+            .expect("open")
+            .set_modified(old)
+            .expect("date the edit");
+        let before = std::time::SystemTime::now() - std::time::Duration::from_secs(2);
+        copy_fresh(&from, &to).expect("copy");
+        let dated = std::fs::metadata(&to)
+            .and_then(|m| m.modified())
+            .expect("mtime");
+        let same = std::fs::read(&to).expect("read") == std::fs::read(&from).expect("read");
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!((same, dated >= before), (true, true));
     }
 
     #[test]
