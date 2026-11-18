@@ -47,11 +47,8 @@ const STEPS_PER_CHECK: usize = 64;
 /// (N3R-F17).
 const LABEL_PERIOD_US: i64 = perfy_collect::groups::LABEL_GROUP.period_us;
 /// A silence after the last stored second longer than this ends every open session and episode (the session merge
-/// gap and the episode merge gap, analytics.md §8 d, §11.2).
-const SILENCE: i64 = (perfy_analyze::session::MERGE_GAP_SECONDS
-    + perfy_analyze::pipeline::EPISODE_MERGE_GAP_SECONDS
-    + 1)
-    * SECOND_US;
+/// gap and the episode merge gap, analytics.md §8 d, §11.2); the same span ends an unlabelled run (`label_feed`).
+const SILENCE: i64 = crate::label_feed::RUN_END_SECONDS * SECOND_US;
 
 const UNSET: ChunkSample = ChunkSample {
     value: None,
@@ -509,7 +506,10 @@ pub(crate) fn plan_block_with(
             // waiting for its look-ahead (`label_feed`).
             let stored = versions.get(&input.t.micros()).copied();
             let t = input.t;
-            r.take(input, stored.is_some(), stored.flatten(), host)?;
+            // LV-03: a second the idle gate cannot judge has no label online either; the classifier decides
+            // between a short stall and the end of the run, as online.
+            let labelled = stored.is_some() || !perfy_analyze::pipeline::judged(&input);
+            r.take(input, labelled, stored.flatten(), host)?;
             if t >= b && !r.open_in_block() {
                 tail_done = true;
                 break;

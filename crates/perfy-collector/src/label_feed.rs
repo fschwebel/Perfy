@@ -8,14 +8,22 @@
 //! their run of consecutive seconds (no labelled second follows before a gap or the end of the data) are a crash's
 //! tail, and the first [`LOOKAHEAD`] of them are stepped as look-ahead only (their own labels are not recorded, as
 //! the online classifier wrote none); unlabelled seconds that a labelled one follows in the run were dropped and are
-//! not stepped, so the classifier sees a gap there, as online. Left apart: a drop in the last seconds of a run
-//! before a stop reads as a crash's tail.
+//! not stepped, so the classifier sees a gap there, as online. An unlabelled run longer than [`RUN_END_SECONDS`]
+//! is a crash's tail whatever follows. Left apart: a drop in the last seconds of a run, at any gap after it, reads
+//! as a crash's tail. A second the idle gate cannot judge (LV-03) has no label online either: the callers take it
+//! as labelled, so the classifier decides between a short stall and the end of the run, as online.
 
 use perfy_analyze::pipeline::LOOKAHEAD;
 use perfy_analyze::signals::SecondInput;
 use perfy_model::time::Timestamp;
 
 const SECOND_US: i64 = 1_000_000;
+/// An unlabelled run longer than this after a labelled second is a crash's tail whatever follows: the
+/// relabel's silence, after which the next second ends every open session and episode (the session and the
+/// episode merge gaps, + 1 s; analytics.md §8 d, §11.2), and the span Explain reads past its look-ahead.
+pub(crate) const RUN_END_SECONDS: i64 = perfy_analyze::session::MERGE_GAP_SECONDS
+    + perfy_analyze::pipeline::EPISODE_MERGE_GAP_SECONDS
+    + 1;
 
 /// A second to step, and whether it is look-ahead only (its label is not recorded).
 pub(crate) struct Fed {
@@ -32,6 +40,8 @@ pub(crate) struct LabelFeed {
     held: Vec<SecondInput>,
     /// Whether the current run of consecutive seconds is in its unlabelled part after a labelled second.
     in_tail: bool,
+    /// The unlabelled seconds of that part so far.
+    run: i64,
 }
 
 impl LabelFeed {
@@ -58,6 +68,10 @@ impl LabelFeed {
                 if self.held.len() < LOOKAHEAD {
                     self.held.push(input);
                 }
+                self.run = self.run.saturating_add(1);
+                if self.run > RUN_END_SECONDS {
+                    self.end(out);
+                }
                 return;
             }
         }
@@ -68,6 +82,7 @@ impl LabelFeed {
             });
         } else if consecutive && prev_labelled {
             self.in_tail = true;
+            self.run = 1;
             self.held.push(input);
         }
     }
@@ -79,6 +94,7 @@ impl LabelFeed {
             look_ahead: true,
         }));
         self.in_tail = false;
+        self.run = 0;
     }
 }
 
@@ -125,5 +141,16 @@ mod tests {
     fn unlabelled_seconds_not_after_a_labelled_one_are_not_stepped() {
         let got = fed(&[(1, false), (2, false), (5, true)]);
         assert_eq!(got, [(5, false)]);
+    }
+    /// 322 (review L3, BC-3024): an unlabelled run longer than [`RUN_END_SECONDS`] after a labelled second is a
+    /// crash's tail whatever follows, for the relabel (whose silence ends the run there) and Explain alike.
+    #[test]
+    fn an_unlabelled_run_longer_than_the_run_end_is_a_crash_tail() {
+        let run = RUN_END_SECONDS + 1;
+        let mut seconds = vec![(1, true)];
+        seconds.extend((2..2 + run).map(|t| (t, false)));
+        seconds.push((2 + run, true));
+        let got = fed(&seconds);
+        assert_eq!(got, [(1, false), (2, true), (3, true), (2 + run, false)]);
     }
 }

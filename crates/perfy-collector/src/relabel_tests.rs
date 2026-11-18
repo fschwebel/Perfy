@@ -1191,6 +1191,25 @@ fn a_crash_tail_is_look_ahead_for_the_relabel_and_stays_unlabelled() {
     );
 }
 
+/// 322 (review M1, BC-3024): a short LV-03 stall has inputs and no stored label, as a dropped second; the relabel
+/// steps it (the classifier carries its state across, LV-SR-03) instead of reading a gap, so it gives the online
+/// labels.
+#[test]
+fn a_short_stall_is_relabelled_as_the_online_classifier_labelled_it() {
+    let inputs = crate::analytics::tests::short_stall_run();
+    let h = live("relabel-stall-live", &inputs, false);
+    let dir = TestDir::new("relabel-stall");
+    let db = copy(&h.dir.join("perfy.db"), &dir);
+    let (from, to) = (at(0), at(40));
+    let online = labels(&db, from, to);
+    assert_eq!(online.len(), 37, "the 3 stall seconds have no label");
+    age(&db);
+    relabel_all(&db);
+    let key = |l: &StoredLabel| (l.t, l.state, l.dominant().map(|d| d.kind));
+    let relabelled: Vec<_> = labels(&db, from, to).iter().map(key).collect();
+    assert_eq!(relabelled, online.iter().map(key).collect::<Vec<_>>());
+}
+
 /// N3R-F07: the store pins the label group to the id the collector registers its label series in.
 #[test]
 fn the_store_pins_the_collectors_label_group() {

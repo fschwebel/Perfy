@@ -1240,6 +1240,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     a target has at most ten series, SQLite caps a blob), but the letter of AGENTS.md section 15 asks for checked
     arithmetic on stored data: they saturate now. Searched: the other sums and products of `rmsdk_repair.rs`, all
     saturating already. No test can reach an overflow.
+  - 2026-11-18 (item 322, reviews I7 and L4): `timeline::render_explain` rounded the asked second down to whole
+    seconds, subtracted the warm-up and added the look-ahead with unchecked arithmetic, and `render_timeline` rounded
+    its end the same way: a second at the ends of the time scale (`query explain`, `query timeline`) panicked on
+    the overflow. They saturate now. Searched: `rg -nE "micros\(\) [-+]|div_euclid\(1_000_000\) \*"
+    crates/perfy-collector/src`. Test: `timeline::tests::explain_of_a_second_at_the_ends_of_the_time_scale_is_an_error`
+    (failed before).
 
 ### BC-67 Shutdown path waiting on peer-paced work
 
@@ -13927,6 +13933,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-18 (item 322, security review L3): Explain's recompute stepped a second the online queue dropped, so
     it disagreed with the stored labels around it; it follows the relabel's rule (fixed; test
     `recompute::tests::explain_treats_a_dropped_second_as_a_gap`, failed before).
+  - 2026-11-18 (item 322, second review L3): the relabel ended an unlabelled run at its 76 s silence and Explain
+    read 120 s past its look-ahead, so a run of 76 to 120 s was a crash's tail for one and a drop for the other;
+    `label_feed::RUN_END_SECONDS` (76 s) ends such a run for both (fixed; test
+    `label_feed::tests::an_unlabelled_run_longer_than_the_run_end_is_a_crash_tail`, failed before).
+  - 2026-11-18 (item 322, second review M1): a short LV-03 stall has no stored label value; the replays step it
+    because the worker's empty label frame leaves its tick stored (checked: the relabel and Explain already gave
+    the online labels across a 3 s stall, `relabel::tests::a_short_stall_is_relabelled_as_the_online_classifier_labelled_it`
+    and `recompute::tests::explain_carries_the_state_across_a_short_stall` passed before); a second
+    the gate cannot judge is now taken as labelled whatever the store holds for it (hardened).
 
 ### BC-3025 A text that still describes a rule that changed
 

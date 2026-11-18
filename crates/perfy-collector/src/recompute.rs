@@ -35,10 +35,6 @@ use std::collections::{BTreeMap, HashMap};
 
 /// Seconds read before an explained second, so that smoothing, hysteresis and the 60 s windows are warm.
 pub const WARM_UP_SECONDS: i64 = 300;
-/// Seconds read after an explained second's look-ahead, so that the relabel's rule (`label_feed`) sees where a run
-/// of unlabelled seconds after it ends: a labelled second (they were dropped) or a gap (a crash's tail). A longer
-/// unlabelled run reads as a crash's tail.
-pub const RUN_END_SECONDS: i64 = 120;
 
 /// Stored values of one tick.
 type Values = Vec<(SeriesId, Option<f64>)>;
@@ -521,6 +517,7 @@ impl Stored {
         let mut out = Vec::new();
         for i in &self.inputs {
             let labelled = i.t == at
+                || !perfy_analyze::pipeline::judged(i)
                 || self
                     .labelled
                     .as_ref()

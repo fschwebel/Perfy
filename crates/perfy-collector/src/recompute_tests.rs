@@ -573,3 +573,30 @@ fn explain_treats_a_dropped_second_as_a_gap() {
         );
     }
 }
+
+/// 322 (review M1, BC-3024): a short LV-03 stall has inputs and no stored label; Explain steps it as the online
+/// classifier did (its state carried across, LV-SR-03) instead of reading a gap.
+#[test]
+fn explain_carries_the_state_across_a_short_stall() {
+    let mut h = Harness::new("recompute-stall", true);
+    for i in &crate::analytics::tests::short_stall_run() {
+        h.feed(i);
+    }
+    h.stop();
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let from = Timestamp::from_secs(T0);
+    let stored = stored_labels(&view, from, Timestamp::from_secs(T0 + 40));
+    let data = read(&view, from, Timestamp::from_secs(T0 + 40)).expect("read");
+    for s in stored
+        .iter()
+        .filter(|s| (12..30).contains(&(s.t.micros_since(from) / 1_000_000)))
+    {
+        let e = data.explain(s.t).expect("explained");
+        assert_eq!(
+            (Some(e.label.state), e.label.dominant.map(|d| d.kind)),
+            (s.state, s.dominant().map(|d| d.kind)),
+            "second {}",
+            s.t.micros_since(from) / 1_000_000
+        );
+    }
+}

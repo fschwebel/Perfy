@@ -864,6 +864,34 @@ fn process(pid: u32, image: &str, cpu: f64, top: Option<f64>) -> ProcessSample {
 }
 
 /// Idle until `busy_from`, then an all-core compile.
+/// 40 seconds with a short LV-03 stall (LV-SR-03): idle to 12, a build at full load at 13 and 14, no CPU busy time
+/// and no process section at 15 to 17 (unjudged, a stall the classifier carries its state across), then the
+/// build with CPU_ALL's score between .4 and .6 (u .8765 and .8935 in turn): CPU_ALL stays on online, and a
+/// classifier reset at the stall would leave it off, with the single thread the limiter.
+pub(crate) fn short_stall_run() -> Vec<SecondInput> {
+    (0..40)
+        .map(|t| match t {
+            0..13 => second(t, 100),
+            13..15 => second(t, 0),
+            15..18 => {
+                let mut i = second(t, 0);
+                i.cpu.busy = None;
+                i.cpu.busy_core = None;
+                i.cpu.ready_threads = None;
+                i.processes = None;
+                i
+            }
+            _ => {
+                let mut i = second(t, 0);
+                let u = if t % 2 == 0 { 0.8765 } else { 0.8935 };
+                i.cpu.busy = Some(u);
+                i.cpu.busy_core = Some(u);
+                i
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn second(t: i64, busy_from: i64) -> SecondInput {
     let mut i = SecondInput::empty(Timestamp::from_secs(T0 + t));
     let busy = t >= busy_from;

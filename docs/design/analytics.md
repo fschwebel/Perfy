@@ -762,10 +762,12 @@ before it runs as a service (AGENTS.md §6).
     neither, so the replay, the relabel and Explain's recompute alike, tells them apart by the run of the
     seconds: unlabelled seconds right after a labelled one that end their run of consecutive seconds are a
     crash's tail, and the first two are stepped as look-ahead only (their labels are not written, as online);
-    unlabelled seconds that a labelled one follows in the run are a gap. A drop in the last seconds of a run
-    before a stop reads as a crash's tail, so the replay settles the seconds before it with more samples than the
-    online classifier did; Explain reads 120 s past the second for this rule (`RUN_END_SECONDS`), and a longer
-    unlabelled run reads as a crash's tail.
+    unlabelled seconds that a labelled one follows in the run are a gap, and an unlabelled run longer than 76 s
+    (`label_feed::RUN_END_SECONDS`, the relabel's silence; Explain reads that far past its look-ahead) is a
+    crash's tail whatever follows. A drop in the last seconds of a run, at any gap after it, reads as a crash's
+    tail, so the replay settles the seconds before it with more samples than the online classifier did. A second
+    the idle gate cannot judge has no label online either and is stepped, so a short stall (LV-SR-03) carries the
+    state across in the replays as online.
   - An Explain of one of the newest 2 s is provisional: its stored label is not written yet, and the recompute
     settles it with the seconds that exist.
   - A new layout (LE-02) or a new `[analytics]` configuration settles the online classifier's waiting seconds with

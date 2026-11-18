@@ -521,7 +521,7 @@ pub fn render_timeline(
         .unwrap_or(i64::MAX)
         .saturating_mul(60_000_000);
     // Whole seconds: the range ends after the last complete second before `end`.
-    let end = Timestamp::from_micros(end.micros().div_euclid(1_000_000) * 1_000_000);
+    let end = Timestamp::from_micros(end.micros().div_euclid(1_000_000).saturating_mul(1_000_000));
     let from = Timestamp::from_micros(end.micros().saturating_sub(span));
     let per = per.unwrap_or(if minutes <= PER_SECOND_MINUTES {
         Per::Second
@@ -600,14 +600,18 @@ pub fn render_explain(
     at: Timestamp,
     cfg: &perfy_analyze::ClassifierConfig,
 ) -> Result<String, String> {
-    let at = Timestamp::from_micros(at.micros().div_euclid(1_000_000) * 1_000_000);
-    let from = Timestamp::from_micros(at.micros() - recompute::WARM_UP_SECONDS * 1_000_000);
+    let at = Timestamp::from_micros(at.micros().div_euclid(1_000_000).saturating_mul(1_000_000));
+    let from = Timestamp::from_micros(
+        at.micros()
+            .saturating_sub(recompute::WARM_UP_SECONDS.saturating_mul(1_000_000)),
+    );
     // The seconds after `at` that its centred S̃ reads (DEC-224): the stored label was settled with them; and
     // those that tell whether unlabelled seconds after it end their run (`label_feed`).
     let ahead = i64::try_from(perfy_analyze::pipeline::LOOKAHEAD).unwrap_or(0);
     let after = ahead
         .saturating_add(1)
-        .saturating_add(recompute::RUN_END_SECONDS);
+        .saturating_add(crate::label_feed::RUN_END_SECONDS)
+        .saturating_add(1);
     let to = Timestamp::from_micros(at.micros().saturating_add(after.saturating_mul(1_000_000)));
     let data = recompute::read(view, from, to)?.with_config(cfg.clone());
     let Some(explanation) = data.explain(at) else {

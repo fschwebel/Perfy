@@ -342,3 +342,21 @@ fn explain_names_the_gpus_of_the_inventory() {
         "{header}"
     );
 }
+
+/// 322 (review I7, L4): a second at the ends of the time scale is asked without an overflow: no stored data there.
+#[test]
+fn explain_of_a_second_at_the_ends_of_the_time_scale_is_an_error() {
+    let h = scenario("timeline-explain-extreme");
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    for t in [i64::MIN, i64::MAX] {
+        let got = render_explain(
+            &view,
+            Timestamp::from_micros(t),
+            &perfy_analyze::ClassifierConfig::default(),
+        );
+        assert!(got.is_err(), "{t}");
+        // The same rounding to whole seconds in the timeline.
+        let text = render_timeline(&view, 4, Timestamp::from_micros(t), None).expect("timeline");
+        assert!(!text.is_empty());
+    }
+}
