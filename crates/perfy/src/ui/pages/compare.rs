@@ -1201,7 +1201,12 @@ fn rows(app: &App, r: &CompareReply, comparable: bool) -> Vec<Row> {
                 named.join(", ")
             }
         };
-        let codes: Vec<String> = r.limiters.iter().map(|l| s(l.name.as_str())).collect();
+        // DEC-218: a code's identifier-shaped instance is not shown ("NET", never digits of a GUID).
+        let codes: Vec<String> = r
+            .limiters
+            .iter()
+            .map(|l| glossary::shown_code(&s(l.name.as_str())))
+            .collect();
         let value = |name: &str, text: String| Cell::Value {
             name: name.to_owned(),
             text,

@@ -2800,26 +2800,56 @@ pub fn net_adapters(model: &crate::ui::model::Model) -> Vec<(String, String)> {
     out
 }
 
-/// `line` with each shortened interface GUID of the collector's trace header ("Network 0 = {90d4b67a...}") named
-/// by its adapter from `adapters` ([`net_adapters`]): "Network 0 = Wi-Fi" (LE-17). A GUID the window does not know
-/// stays as it is.
+/// The words of the classifier's trace for an adapter the window does not name ([`adapter_names`], DEC-218).
+pub const UNKNOWN_ADAPTER: &str = "(unknown adapter)";
+
+/// The length of an interface identifier at the start of `text`: the collector's shortened form `{90d4b67a...}` (13
+/// bytes) or a whole braced GUID (38 bytes); `None` otherwise.
+fn interface_id_len(text: &str) -> Option<usize> {
+    let hex8 = |t: &str| {
+        t.get(1..9)
+            .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    if text
+        .get(..13)
+        .is_some_and(|t| hex8(t) && t.ends_with("...}"))
+    {
+        return Some(13);
+    }
+    let whole = text.get(..38).is_some_and(|t| {
+        t.ends_with('}')
+            && t.get(1..37).is_some_and(|g| {
+                g.char_indices().all(|(i, c)| {
+                    if matches!(i, 8 | 13 | 18 | 23) {
+                        c == '-'
+                    } else {
+                        c.is_ascii_hexdigit()
+                    }
+                })
+            })
+    });
+    whole.then_some(38)
+}
+
+/// `line` with each interface identifier of the collector's trace header ("Network 0 = {90d4b67a...}", or a whole
+/// braced GUID) named by its adapter from `adapters` ([`net_adapters`]): "Network 0 = Wi-Fi" (LE-17). An identifier
+/// the window does not name (an adapter not in the catalogue, or 8 hex digits two adapters share) reads
+/// [`UNKNOWN_ADAPTER`]: no digit of an interface GUID is shown (DEC-218; it stayed as it was).
 pub fn adapter_names(line: &str, adapters: &[(String, String)]) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     while let Some(at) = rest.find('{') {
-        let token = rest.get(at..at + 13);
-        let named = token
-            .filter(|t| t.ends_with("...}"))
-            .and_then(|t| t.get(1..9))
-            .and_then(|hex| {
-                let hex = hex.to_ascii_lowercase();
-                adapters.iter().find(|(p, _)| *p == hex).map(|(_, n)| n)
-            });
-        match named {
-            Some(name) => {
+        let tail = &rest[at..];
+        match interface_id_len(tail) {
+            Some(len) => {
+                let hex = tail.get(1..9).unwrap_or_default().to_ascii_lowercase();
+                let name = adapters
+                    .iter()
+                    .find(|(p, _)| *p == hex)
+                    .map_or(UNKNOWN_ADAPTER, |(_, n)| n.as_str());
                 out.push_str(&rest[..at]);
                 out.push_str(name);
-                rest = &rest[at + 13..];
+                rest = tail.get(len..).unwrap_or_default();
             }
             None => {
                 out.push_str(&rest[..=at]);
@@ -3528,8 +3558,8 @@ fn events_part(ui: &mut egui::Ui, app: &App, reply: &TimelineReply, events: Opti
 mod tests {
     use super::*;
 
-    /// LE-17: the trace header's shortened interface GUID reads as the adapter's name; an unknown GUID, a brace
-    /// that is not one and text that is not ASCII stay as they are, without a panic.
+    /// LE-17: the trace header's shortened interface GUID reads as the adapter's name; a brace that is not one and
+    /// text that is not ASCII stay as they are, without a panic.
     #[test]
     fn the_trace_names_network_adapters() {
         let adapters = vec![("90d4b67a".to_owned(), "Wi-Fi".to_owned())];
@@ -3541,7 +3571,6 @@ mod tests {
             "resources: GPU 0 = AMD Radeon RX 9070, Network 0 = Wi-Fi"
         );
         for kept in [
-            "Network 1 = {0badc0de...}",
             "a { brace",
             "{90d4b67a}",
             "{90d4b67\u{e9}...}",
@@ -3551,6 +3580,30 @@ mod tests {
         ] {
             assert_eq!(adapter_names(kept, &adapters), kept);
         }
+    }
+
+    /// DEC-218 (BC-3040): an interface identifier the window does not name, the shortened form or a whole braced
+    /// GUID, reads as an unknown adapter, never by its digits; it stayed "Network 1 = {0badc0de...}". A whole GUID
+    /// of a named adapter reads its name.
+    #[test]
+    fn the_trace_shows_no_digit_of_an_interface_guid() {
+        let adapters = vec![("90d4b67a".to_owned(), "Wi-Fi".to_owned())];
+        assert_eq!(
+            adapter_names("Network 1 = {0badc0de...}, x", &adapters),
+            format!("Network 1 = {UNKNOWN_ADAPTER}, x")
+        );
+        assert_eq!(
+            adapter_names(
+                "a {0BADC0DE-1111-2222-3333-444455556666} b {90d4b67a-1111-2222-3333-444455556666}",
+                &adapters
+            ),
+            format!("a {UNKNOWN_ADAPTER} b Wi-Fi")
+        );
+        // 8 hex digits two adapters share are no name either (`net_adapters` leaves them out).
+        assert_eq!(
+            adapter_names("{90d4b67a...}", &[]),
+            UNKNOWN_ADAPTER.to_owned()
+        );
     }
 
     /// BC-762: a confidence read from the pipe may be NaN or infinite; egui's `gamma_multiply` panics on a factor

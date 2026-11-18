@@ -133,6 +133,13 @@ pub fn net_code_digits(rest: &str) -> Option<String> {
     (hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_ascii_lowercase())
 }
 
+/// Whether the instance of a network code starts with a brace: the collector's first 8 hex digits of the adapter's
+/// GUID ([`net_code_digits`]) or any other braced text, cut or not, the shape of an interface identifier, which the
+/// window never shows (DEC-218). The adapter's kind that Compare and Advice send (`Wi-Fi`, `wired`) is not.
+pub fn net_code_identifier(rest: &str) -> bool {
+    rest.trim().starts_with('{')
+}
+
 /// The model of a disk entity key (`disk/<model>/<serial>`).
 fn disk_model_of(entity: &str) -> Option<String> {
     let mut parts = entity.strip_prefix("disk/")?.split('/');

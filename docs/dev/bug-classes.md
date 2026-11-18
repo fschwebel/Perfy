@@ -13464,9 +13464,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     (`DeviceNames::entity_short`); the classifier trace under Explain (the collector writes drives by model and
     adapters by 8 hex digits, which `timeline::adapter_names` replaces with the adapter's name); the hardware report
     copied from Support (counts of entities only); the support report's connected adapters and the preferences file
-    (keys compared or stored, never shown). Left as designed: the raw `key = value` lines of an inventory row,
-    shown in its hover text and accessible description on Components (`sensors::inventory_rows`, UIR-41), hold
-    `net.N.entity`; the hover text of a lane or a share keeps the collector's code ("NET {90d4b67a...}").
+    (keys compared or stored, never shown). Left as designed then, fixed on 2026-11-18 under DEC-218 (BC-3040): the
+    raw `key = value` lines of an inventory row, shown in its hover text and accessible description on Components
+    (`sensors::inventory_rows`, UIR-41), hold `net.N.entity`; the hover text of a lane or a share keeps the
+    collector's code ("NET {90d4b67a...}").
   - 2026-11-17 (item 302): fixed: the first fix read every network code whose instance names no adapter
     "Network", so the codes of Compare and Advice, which carry the adapter's kind (`NET Wi-Fi`, `NET wired`,
     `perfy_collector::workload_cmd::Names::resource`), read "Network" on Compare, Advice and in `perfy report`
@@ -13564,3 +13565,45 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `a_comparison_whose_inventory_reads_succeed_ends_a_run_of_failed_reads`.
 - **Instances**:
   - 2026-11-18 (item 308): `compare_cmd::inventory_read` (fixed).
+### BC-3040 A machine identifier in a text of the window
+
+- **Class**: a part of a machine identifier (an interface GUID or its first 8 hex digits, a disk serial number, a GPU
+  PnP instance id, a UUID, a MAC address, an entity key that holds one) reaches a text of the window: a shown text, a
+  hover text, an AccessKit name, value or description, or a text the window copies (DEC-218). BC-2999 is its case of
+  a device named by its key; this class also covers a raw value, a code and a line of the classifier's trace that
+  keep an identifier while the device is named otherwise.
+- **Seen in**: 2026-11-18, item 302's review (F2, F6): on Components, the hover text and the accessible description of
+  an adapter's inventory row read "net.0.entity = net/{65616a6e…}" (`sensors::inventory_groups`, the raw lines,
+  whose values `glossary::inventory_value` cut to the first 8 hex digits; `HIDDEN_FIELDS` kept `entity` out of the
+  shown text only); on Bottlenecks the hover text of a network lane read "Network Wi-Fi (NET {65616a6e...}): ..."
+  (`timeline::lane_name_with` wrote the collector's code whole, from `glossary::share_name_with`).
+- **Search**: every text built from an inventory value, an entity key or a classifier code, and every hover text,
+  accessible description and copied text (`rg -n "on_hover_text|on_hover_ui|hover: Some|set_description|copy_text|
+  current_text_value" crates/perfy/src/ui`), asking for each: can it hold an identifier the collector or the inventory
+  wrote? Then the AccessKit walk of `ui_identifiers` over every page with a fixture of devices told apart only by
+  identifiers.
+- **Prevention**: an inventory key's value goes through `glossary::identifier_value` (an identifier key reads
+  "(interface identifier)") and `glossary::inventory_value` (a braced GUID reads "(identifier)"); a classifier code in a
+  hover text through `glossary::shown_code` ("NET" for an identifier-shaped instance, `device_names::net_code_identifier`);
+  the classifier's trace through `timeline::adapter_names` ("(unknown adapter)" for an adapter the window does not
+  name); a device's name through `DeviceNames` and `model::entity_label` (BC-2999).
+- **Regression test**: `ui_identifiers` `no_page_shows_a_part_of_a_machine_identifier_in_both_themes` (AccessKit, every
+  page, both themes, with the device lanes' hover texts; failed with "net.0.entity = net/{65616a6e…}" on Components
+  and "Network Wi-Fi (NET {65616a6e...})" on Bottlenecks); `perfy` `ui::glossary::tests`
+  `shown_codes_hold_no_interface_identifier`, `inventory_identifiers_are_written_in_words`,
+  `network_codes_name_the_adapter_never_its_guid`; `ui::pages::timeline::tests`
+  `the_trace_shows_no_digit_of_an_interface_guid`.
+- **Instances**:
+  - 2026-11-18 (item 307): fixed: Components' raw inventory lines (`net.N.entity` and any braced GUID in a value);
+    the code in the hover texts of the resource lanes, of Advice's state and limiter shares and of Compare's limiter
+    shares (`shown_code`; Compare and Advice send the adapter's kind, the lanes the GUID digits); a network code
+    whose instance is braced but not of the collector's 8-digit shape, shown as it was ("Network {6561...}"); the
+    classifier's trace, which kept the GUID digits of an adapter the window does not name. Checked, not affected:
+    change rows ("identifier changed", item 302); the live limiter line and its hover text; the run, episode and
+    session texts, the verdicts and the Explain rows (display names only); Now's headings (an adapter's hover text is
+    its catalogue label, a GPU's its PCI ids); Measurements' legends, picker and lanes item; Components' live values
+    and drive health; the Support rows and their copied text (aliases redacted, no entity key); the off command
+    copied from About (fixed registry paths); Advice items (the collector passes no serial, `advice::inputs`); the
+    source details of About (no identifier in the collector's texts found); the connection details (pipe name and
+    build ids). Not machine identifiers, kept: PCI vendor and device ids, the monitor's EDID manufacturer and product
+    code, the GUID of a power scheme Windows defines (`power.plan_guid`, written for Windows' own schemes only).

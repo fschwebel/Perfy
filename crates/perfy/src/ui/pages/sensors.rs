@@ -1464,7 +1464,8 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
 
 /// The rows of one inventory group (UIR-41): the label in a column of fixed width and the value in the rest, so that a
 /// long value wraps instead of widening the page (BC-137). The raw keys and values are the hover text and the
-/// accessible description. Shown by the Components page, which took the inventory over from this one (D15).
+/// accessible description, an identifier's value in words (`glossary::identifier_value`, DEC-218). Shown by the
+/// Components page, which took the inventory over from this one (D15).
 pub fn inventory_rows(ui: &mut egui::Ui, rows: &[InventoryRow]) {
     let width = ui.available_width();
     let key_width = (width * 0.3).min(260.0);
@@ -1723,7 +1724,8 @@ pub const NONE_SEALED: &str = "none sealed yet";
 pub const NOT_READ_NO_AGENT: &str = "Not read: the Perfy agent is not running";
 
 /// Fields kept out of the shown text (in the hover text only): raw ids and byte counts another field states, and
-/// the monitor's EDID id (LA-24: the display's name says which monitor it is).
+/// the monitor's EDID id (LA-24: the display's name says which monitor it is). An adapter's `entity` is an identifier,
+/// which the hover text writes in words (DEC-218).
 const HIDDEN_FIELDS: [&str; 4] = ["device", "dedicated_bytes", "entity", "monitor"];
 
 /// Single keys shown in the hover text of another key's row (LA-24): the power plan's GUID under its name.
@@ -2333,9 +2335,13 @@ pub fn inventory_groups(
     }
     let mut out: Vec<(&'static str, Vec<InventoryRow>)> = Vec::new();
     for ((group, prefix, _), (label, fields)) in rows {
+        // DEC-218: every key stays, an identifier's value in words ("net.0.entity = (interface identifier)").
         let raw = fields
             .iter()
-            .map(|(_, _, k, v)| format!("{k} = {v}"))
+            .map(|(_, _, k, v)| {
+                let v = crate::ui::glossary::identifier_value(k).unwrap_or(v);
+                format!("{k} = {v}")
+            })
             .collect();
         let text = match FAMILIES.iter().find(|f| f.prefix == prefix) {
             None if prefix == "pagefile.mode" => pagefile_text(profile, &fields),

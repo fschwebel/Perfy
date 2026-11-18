@@ -735,6 +735,24 @@ pub fn id_change(key: &str) -> bool {
     key.ends_with(".entity")
 }
 
+/// The words that stand for the value of an identifier key ([`id_change`]) wherever the window writes the key
+/// (DEC-218): "(interface identifier)" for an adapter's `net.N.entity`, "(identifier)" for any other; `None` for a
+/// key whose value may be shown.
+pub fn identifier_value(key: &str) -> Option<&'static str> {
+    if !id_change(key) {
+        return None;
+    }
+    let family = key.strip_prefix("gone.").unwrap_or(key);
+    Some(if family.starts_with("net.") {
+        "(interface identifier)"
+    } else {
+        "(identifier)"
+    })
+}
+
+/// The words that stand for a GUID inside an inventory value ([`inventory_value`], DEC-218).
+pub const GUID_VALUE: &str = "(identifier)";
+
 /// Whether `key` has the shape of an inventory key (`game_mode`, `memory.0.speed`): lower-case words, digits,
 /// dots and underscores, starting with a letter.
 fn is_inventory_key(key: &str) -> bool {
@@ -753,10 +771,11 @@ fn change_value(value: &str) -> String {
     }
 }
 
-/// An inventory value as shown: braced GUIDs cut to their first 8 hex digits (`{65616a6e…}`; the full value stays
-/// in the hover text where the page has one), and plan item ids such as " (M4a)" left out (LUI-29).
+/// An inventory value as shown, in a row, its hover text and a change row: each braced GUID written as
+/// [`GUID_VALUE`], none of its digits (DEC-218: even the first 8 hex digits of an interface GUID are a stable token
+/// of the machine; they read `{65616a6e…}` before), and plan item ids such as " (M4a)" left out (LUI-29).
 pub fn inventory_value(value: &str) -> String {
-    short_guids(&strip_milestones(value))
+    without_guids(&strip_milestones(value))
 }
 
 /// `text` without parenthesised plan item ids (" (M4a)", " (M10)").
@@ -791,15 +810,15 @@ fn is_guid(text: &str) -> bool {
         })
 }
 
-/// `text` with each braced GUID cut to its first 8 hex digits and an ellipsis.
-fn short_guids(text: &str) -> String {
+/// `text` with each braced GUID, braces included, written as [`GUID_VALUE`].
+fn without_guids(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('{') {
         let inner = rest.get(at + 1..at + 37);
         if inner.is_some_and(is_guid) && rest.as_bytes().get(at + 37) == Some(&b'}') {
-            out.push_str(&rest[..at + 9]);
-            out.push_str("\u{2026}}");
+            out.push_str(&rest[..at]);
+            out.push_str(GUID_VALUE);
             rest = &rest[at + 38..];
         } else {
             out.push_str(&rest[..=at]);
@@ -837,19 +856,21 @@ fn is_pci_id(text: &str) -> bool {
 
 /// A share or limiter name written by the collector, as the window shows it, and the code behind it for the hover
 /// text: a state code (`LIMITED` → "Limited"), a resource code with its instance (`CPU_ALL` → "CPU (all cores)",
-/// `DISK nvme0` → "Disk nvme0", `NET Wi-Fi` → "Network Wi-Fi"; a GPU's PCI id and the GUID digits of an adapter go to
-/// the hover text only, `GPU 1002:7550` → "GPU", `NET {90d4b67a...}` → "Network", BC-2999). Any other text is
-/// returned as it is, with no hover text. The caller escapes the text first. [`share_name_with`] names the device
-/// from the inventory.
+/// `DISK nvme0` → "Disk nvme0", `NET Wi-Fi` → "Network Wi-Fi"; a GPU's PCI id goes to the hover text only, `GPU
+/// 1002:7550` → "GPU", and the GUID digits of an adapter nowhere, `NET {90d4b67a...}` → "Network" with the code
+/// "NET", BC-2999, DEC-218). Any other text is returned as it is, with no hover text. The caller escapes the text
+/// first. [`share_name_with`] names the device from the inventory.
 pub fn share_name(code: &str) -> (String, Option<String>) {
     share_name_with(code, &DeviceNames::default())
 }
 
 /// [`share_name`] with the device named from the inventory (LUI-07, LUI-30): `GPU 1002:7550` → "GPU AMD Radeon RX
 /// 9070", `DISK WDC WD80EAZZ-00BKLB0` → "Disk WDC WD80EAZZ-00BKLB0 (HDD)", `NET {65616a6e...}` → "Network Wi-Fi"
-/// (item 302); a device the inventory does not name keeps [`share_name`]'s text. Only the collector's GUID-digit
-/// instance of a network code reads "Network" ([`crate::ui::device_names::net_code_digits`]): the adapter's kind that
-/// Compare and Advice send stays ("NET wired" → "Network wired"; item 302).
+/// (item 302); a device the inventory does not name keeps [`share_name`]'s text. A network code whose instance is in
+/// braces, the collector's first 8 hex digits of the adapter's GUID or any other braced text
+/// ([`crate::ui::device_names::net_code_identifier`]), never shows the instance, in the name or in the code (DEC-218):
+/// "Network", code "NET". The adapter's kind that Compare and Advice send stays ("NET wired" → "Network wired"; item
+/// 302).
 pub fn share_name_with(code: &str, devices: &DeviceNames) -> (String, Option<String>) {
     if let Some(s) = state_by_name(code) {
         return (state(s).to_owned(), Some(code.to_owned()));
@@ -858,14 +879,26 @@ pub fn share_name_with(code: &str, devices: &DeviceNames) -> (String, Option<Str
     let Some(kind) = resource_by_name(head) else {
         return (code.to_owned(), None);
     };
-    let guid_digits =
-        || kind == ResourceKind::Net && crate::ui::device_names::net_code_digits(rest).is_some();
+    let identifier =
+        || kind == ResourceKind::Net && crate::ui::device_names::net_code_identifier(rest);
     let name = match devices.of_share(kind, rest) {
         Some(device) => format!("{} {device}", resource(kind)),
-        None if rest.is_empty() || is_pci_id(rest) || guid_digits() => resource(kind).to_owned(),
+        None if rest.is_empty() || is_pci_id(rest) || identifier() => resource(kind).to_owned(),
         None => format!("{} {rest}", resource(kind)),
     };
-    (name, Some(code.to_owned()))
+    (name, Some(shown_code(code)))
+}
+
+/// A classifier code as the window writes it in a hover text (DEC-218): a network code whose instance is in braces
+/// (`NET {65616a6e...}`, [`crate::ui::device_names::net_code_identifier`]) is "NET" alone; any other code as it is
+/// ("GPU 1002:7550", "NET Wi-Fi", "DISK WDC WD80EAZZ-00BKLB0", "CPU_ALL").
+pub fn shown_code(code: &str) -> String {
+    match code.split_once(' ') {
+        Some(("NET", rest)) if crate::ui::device_names::net_code_identifier(rest) => {
+            "NET".to_owned()
+        }
+        _ => code.to_owned(),
+    }
 }
 
 /// Whether a share rounds to 0.0 % at one decimal and is left out of a share list (LUI-30).
@@ -1347,9 +1380,9 @@ mod tests {
 
     /// BC-2999 (item 302): a network code names its adapter by its alias, found by the first 8 hex digits of its
     /// interface GUID that the collector writes (`NET {65616a6e...}`), an adapter the snapshot no longer lists by its
-    /// last-known alias; an adapter the inventory does not name and digits two adapters share read "Network". The
-    /// digits stay in the hover text's code only; they read "Network {65616a6e...}". An instance of another shape is
-    /// shown as it is, as any resource's ("NET {6561...}" reads "Network {6561...}"; the collector writes none).
+    /// last-known alias; an adapter the inventory does not name and digits two adapters share read "Network"; they
+    /// read "Network {65616a6e...}". DEC-218 (BC-3040): the digits are in the code of the hover text no more ("NET"),
+    /// and an instance of another braced shape is no name either ("NET {6561...}" read "Network {6561...}").
     #[test]
     fn network_codes_name_the_adapter_never_its_guid() {
         let devices = DeviceNames::from_items([
@@ -1367,10 +1400,7 @@ mod tests {
         ]);
         assert_eq!(
             share_name_with("NET {65616a6e...}", &devices),
-            (
-                "Network Wi-Fi".to_owned(),
-                Some("NET {65616a6e...}".to_owned())
-            )
+            ("Network Wi-Fi".to_owned(), Some("NET".to_owned()))
         );
         assert_eq!(
             share_name_with("NET {65616A6E...}", &devices).0,
@@ -1380,18 +1410,86 @@ mod tests {
             share_name_with("NET {0000000a...}", &devices).0,
             "Network USB Ethernet"
         );
-        for code in ["NET {12345678...}", "NET {ffffffff...}", "NET"] {
-            assert_eq!(share_name_with(code, &devices).0, "Network", "{code}");
+        for code in [
+            "NET {12345678...}",
+            "NET {ffffffff...}",
+            "NET",
+            "NET {6561...}",
+            "NET {65616a6e}",
+            "NET {65616a6e",
+        ] {
+            assert_eq!(
+                share_name_with(code, &devices),
+                ("Network".to_owned(), Some("NET".to_owned())),
+                "{code}"
+            );
         }
-        assert_eq!(share_name("NET {65616a6e...}").0, "Network");
         assert_eq!(
-            share_name_with("NET {6561...}", &devices).0,
-            "Network {6561...}"
+            share_name("NET {65616a6e...}"),
+            ("Network".to_owned(), Some("NET".to_owned()))
+        );
+    }
+
+    /// DEC-218 (BC-3040): the code a hover text shows keeps no part of an interface identifier; any other code is
+    /// written as the collector sent it.
+    #[test]
+    fn shown_codes_hold_no_interface_identifier() {
+        for (code, shown) in [
+            ("NET {65616a6e...}", "NET"),
+            ("NET {65616A6E-1111-2222-3333-444455556666}", "NET"),
+            ("NET  {6561", "NET"),
+            ("NET Wi-Fi", "NET Wi-Fi"),
+            ("NET wired", "NET wired"),
+            ("NET", "NET"),
+            ("GPU 1002:7550", "GPU 1002:7550"),
+            ("DISK WDC WD80EAZZ-00BKLB0", "DISK WDC WD80EAZZ-00BKLB0"),
+            ("CPU_ALL", "CPU_ALL"),
+            ("LIMITED", "LIMITED"),
+        ] {
+            assert_eq!(shown_code(code), shown, "{code}");
+        }
+    }
+
+    /// DEC-218 (BC-3040): an identifier key keeps its key and reads its value in words; a braced GUID inside any
+    /// inventory value reads "(identifier)", none of its digits (it read `{65616a6e…}`).
+    #[test]
+    fn inventory_identifiers_are_written_in_words() {
+        assert_eq!(
+            identifier_value("net.3.entity"),
+            Some("(interface identifier)")
         );
         assert_eq!(
-            share_name_with("NET {65616a6e}", &devices).0,
-            "Network {65616a6e}"
+            identifier_value("gone.net.0.entity"),
+            Some("(interface identifier)")
         );
+        assert_eq!(identifier_value("other.0.entity"), Some("(identifier)"));
+        for shown in [
+            "net.0.alias",
+            "gpu.0.device",
+            "disk.1.model",
+            "power.plan_guid",
+        ] {
+            assert_eq!(identifier_value(shown), None, "{shown}");
+        }
+        assert_eq!(
+            inventory_value("net/{65616A6E-1111-2222-3333-444455556666}"),
+            "net/(identifier)"
+        );
+        assert_eq!(
+            inventory_value(
+                "a {65616a6e-1111-2222-3333-444455556666}, b {00000000-0000-0000-0000-000000000001}"
+            ),
+            "a (identifier), b (identifier)"
+        );
+        // Not a braced GUID: kept.
+        for kept in [
+            "{65616a6e}",
+            "{65616a6e-1111-2222-3333-44445555666}",
+            "{",
+            "\u{e9}{x",
+        ] {
+            assert_eq!(inventory_value(kept), kept);
+        }
     }
 
     /// Item 302: Compare and Advice name a network limiter by its adapter's kind, `NET Wi-Fi` or `NET
