@@ -720,8 +720,23 @@ pub fn show(
                         );
                     }
                     response.on_hover_text(format!("{}: {value}", row.full));
-                    if let Some(word) = row.role_word().filter(|_| !minute) {
+                    // Item 334: a row not saturated draws no word (its bar says it, and its hover and value keep
+                    // the word), so that "not saturated" on screen is the fold alone.
+                    if let Some(word) = row.role_word().filter(|_| !minute && row.is_on()) {
                         ui.label(RichText::new(word).color(text));
+                    } else if !minute {
+                        // The word's column keeps the width of the longest word, so that the panel does not change
+                        // width from one second to the next with the roles.
+                        let blank = egui::WidgetText::from(NOT_SATURATED_WORD)
+                            .into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Extend),
+                                f32::INFINITY,
+                                egui::TextStyle::Body,
+                            )
+                            .size()
+                            .x;
+                        ui.add_space(blank);
                     }
                 });
             },

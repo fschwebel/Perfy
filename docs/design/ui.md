@@ -1103,7 +1103,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     Limited by lane (DEC-130; at least 3:1 against the track in both themes), and the role word from `label.role`
     ("limiter", "on", "not counted", "not saturated"; item 318: the classifier's "off" has one word, the legend's,
     the fold's and Measurements' value of a `label.role.*` series, where a row had none and the hover texts and
-    Measurements said "off"). No number is drawn; each row is one AccessKit node "Explain score GPU"
+    Measurements said "off"); a row not saturated draws no word, only its bar, so that "not saturated" on screen is
+    the fold's title alone (item 334), while its hover and node keep the word. No number is drawn; each row is one
+    AccessKit node "Explain score GPU"
     valued "0.97, limiter", with the same words on hover. A resource is named as the Limited by lane and the verdict
     name its device (item 302, BC-2999, `scores::resource_names`): the kind alone when one resource of that kind
     is listed that second (item 323: an integrated GPU without a score does not count), else a drive the inventory lists with letters by its letters and medium ("Disk D: (HDD)", as its

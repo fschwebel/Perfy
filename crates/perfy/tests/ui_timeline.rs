@@ -4287,6 +4287,14 @@ fn the_seconds_record_gives_the_verdict_and_the_score_rows_in_both_themes() {
             // Item 318 (review m3): an off row by the one word of that state.
             format!("{}, not saturated", profile(look).number(0.05, 2))
         );
+        // Item 334: on screen, a row not saturated draws no word; the words drawn are those of the rows that count.
+        assert!(h.query_by_label("limiter").is_some(), "{look:?}");
+        assert!(h.query_all_by_label("on").count() >= 1, "{look:?}");
+        assert!(
+            h.query_by_label(perfy::ui::pages::timeline::scores::NOT_SATURATED_WORD)
+                .is_none(),
+            "an off row draws no word ({look:?})"
+        );
         // Item 302: the resources with a score and no row are in a fold, collapsed by default.
         assert_eq!(fold_open(&h, 4), Some(false));
         assert!(!has_value(&h, "Explain not saturated"), "inside the fold");
