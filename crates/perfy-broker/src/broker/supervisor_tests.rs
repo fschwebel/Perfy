@@ -188,23 +188,34 @@ fn self_exe() -> String {
 
 /// The fake helper in mode `mode` (see [`fake_helper`]), with the production mitigation set and job shape.
 fn launch(mode: &str) -> Launch {
+    launch_counted(mode, None)
+}
+
+/// [`launch`], with the file in which the fake helper counts its starts (`PERFY_T_COUNTER`).
+fn launch_counted(mode: &str, counter: Option<&str>) -> Launch {
     let root = std::env::var("SystemRoot").unwrap();
+    let mut env = vec![
+        ("SystemRoot".to_owned(), root.clone()),
+        ("PATH".to_owned(), format!("{root}\\System32;{root}")),
+        ("PERFY_T_HELPER".to_owned(), mode.to_owned()),
+    ];
+    if let Some(path) = counter {
+        env.push(("PERFY_T_COUNTER".to_owned(), path.to_owned()));
+    }
     Launch {
         exe: self_exe(),
-        // The SDK folder appended by the supervisor is one more (non-matching) test filter for libtest.
+        // The SDK folder and the arguments after it (`--reported <bits>`, item 304) that the supervisor appends follow
+        // `--`, so libtest takes them as more (non-matching) test filters, not as options.
         args: [
             "--exact",
             "broker::supervisor::tests::fake_helper",
             "--ignored",
+            "--",
         ]
         .map(str::to_owned)
         .to_vec(),
         cwd: format!("{root}\\System32"),
-        env: vec![
-            ("SystemRoot".to_owned(), root.clone()),
-            ("PATH".to_owned(), format!("{root}\\System32;{root}")),
-            ("PERFY_T_HELPER".to_owned(), mode.to_owned()),
-        ],
+        env,
         policy: perfy_win::helper::mitigation_policy(perfy_win::helper::Optional::default()),
         cpu_percent: 50,
         pipe_sddl: {
@@ -588,6 +599,7 @@ fn test_run(machine: &FakeMachine) -> Run {
         settle: None,
         listening: Listening::new(Instant::now(), Audience::default()),
         refused: None,
+        reported: Reported::NONE,
     }
 }
 
@@ -3112,6 +3124,74 @@ fn a_refused_end_is_the_end_of_a_run_out_of_range_with_a_fields_code() {
     assert!(!refused_again(Some(&soc), None));
 }
 
+/// The supervisor of the fake helper in mode `learned-run:11:<refused_runs>` (the SoC voltage's field code), its
+/// starts counted in a file of `dir`; each run that ends does so at once, as the end of a run of 30 minutes would
+/// (`stable_run` 0).
+fn start_learned_runs(
+    refused_runs: u32,
+    machine: &FakeMachine,
+    dir: &perfy_testkit::TestDir,
+) -> (Supervisor, Arc<Hub>) {
+    let timings = Timings {
+        stable_run: Duration::ZERO,
+        ..FAST
+    };
+    let counter = dir.join("starts.txt");
+    let hub = Arc::new(Hub::default());
+    let m = Machined {
+        shared: machine.clone(),
+        store: SharedStore(machine.clone()),
+    };
+    let launch = launch_counted(
+        &format!("learned-run:11:{refused_runs}"),
+        Some(counter.to_str().unwrap()),
+    );
+    let s = Supervisor::start(Box::new(m), launch, Arc::clone(&hub), timings, true).unwrap();
+    (s, hub)
+}
+
+/// The `reported=<bits>` detail of each verified start of the fake helper in mode `learned-run`, in order.
+fn reported_at_each_start(machine: &FakeMachine) -> Vec<String> {
+    machine
+        .lock()
+        .infos
+        .iter()
+        .filter_map(|t| {
+            t.strip_prefix("rmsdk: Running after a passed side-effect check (")
+                .and_then(|rest| rest.split(')').next())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// The bits of the six stored readings (positions 0, 1, 3, 5, 8 and 10 of the record).
+const SIX_READINGS: &str = "reported=1323";
+
+/// Item 304 (DEC-220): the fields that the samples of the broker process reported are passed to each later helper
+/// start (`--reported <bits>`), so that a helper started again after a run of skipped records refuses a reading of 0
+/// in them from its first record; the hold clears them, so the start after it (here a resume's) judges afresh. Before
+/// the fix the helper received no such argument and each start began with nothing reported.
+#[test]
+fn a_restarted_helper_gets_the_fields_its_cpu_reported_and_a_hold_clears_them() {
+    let dir = perfy_testkit::TestDir::new("rmsdk-reported");
+    let machine = FakeMachine::default();
+    let (s, hub) = start_learned_runs(2, &machine, &dir);
+    wait_for(
+        &hub,
+        "held after two runs",
+        is(State::Unavailable, Some(ReasonCode::NotSupported)),
+    );
+    s.resume();
+    wait_until("a third verified start", || {
+        reported_at_each_start(&machine).len() >= 3
+    });
+    s.stop();
+    assert_eq!(
+        reported_at_each_start(&machine),
+        ["reported=0", SIX_READINGS, "reported=0"]
+    );
+}
+
 /// Sends a record of the fake helper.
 fn send(channel: &mut perfy_win::helper::ChildChannel, seq: &mut u64, body: Body) {
     let r = Record {
@@ -3503,7 +3583,90 @@ fn fake_helper() {
                 &mut channel,
                 &crate::broker::rmsdk_helper::SystemClock,
                 &mut pci,
+                Reported::NONE,
             );
+            return;
+        }
+        other if other.starts_with("learned-run:") => {
+            // Item 304 and item 306: counts its start in the file `PERFY_T_COUNTER`; reports Running with the fields
+            // the supervisor passed (`reported=<bits>`, the argument after `--reported`, or `none`), sends one sample
+            // whose six stored readings are other than 0, then, while its start number is at most the given count of
+            // refused runs, the status of a record refused for the SoC voltage and the end of a run of records out of
+            // range with the given code (the helper's own exit FAILED); a later start runs as `ok` until stopped.
+            let mut parts = other.trim_start_matches("learned-run:").split(':');
+            let code: u32 = parts.next().unwrap().parse().unwrap();
+            let refused_runs: u32 = parts.next().unwrap().parse().unwrap();
+            let counter = std::env::var("PERFY_T_COUNTER").unwrap();
+            let start = std::fs::read_to_string(&counter)
+                .ok()
+                .and_then(|t| t.trim().parse::<u32>().ok())
+                .unwrap_or(0)
+                + 1;
+            std::fs::write(&counter, start.to_string()).unwrap();
+            let args: Vec<String> = std::env::args().collect();
+            let reported = args
+                .iter()
+                .position(|a| a == crate::broker::rmsdk_helper::REPORTED_FLAG)
+                .and_then(|at| args.get(at + 1))
+                .map_or("none", String::as_str);
+            send(&mut channel, &mut seq, status(State::Starting, None));
+            send(
+                &mut channel,
+                &mut seq,
+                Body::Status(Status::new(
+                    State::Running,
+                    None,
+                    0,
+                    &format!("reported={reported}"),
+                )),
+            );
+            let mut raw = [1.0; RmField::COUNT];
+            raw[0] = 55.5;
+            send(
+                &mut channel,
+                &mut seq,
+                Body::Sample(RmSample::from_raw(4, &raw)),
+            );
+            if start <= refused_runs {
+                // The sample above is published before the run's end.
+                std::thread::sleep(Duration::from_millis(200));
+                for (code, detail) in [
+                    (0, REFUSED_SOC.to_owned()),
+                    (code, crate::broker::rmsdk_helper::out_of_range_end()),
+                ] {
+                    send(
+                        &mut channel,
+                        &mut seq,
+                        Body::Status(Status::new(
+                            State::Unavailable,
+                            Some(ReasonCode::Transient),
+                            code,
+                            &detail,
+                        )),
+                    );
+                }
+                std::process::exit(i32::from(crate::broker::rmsdk_helper::exit::FAILED));
+            }
+            let mut command = [0u8; COMMAND_LEN];
+            while Instant::now() < end {
+                match channel.poll_command(&mut command).unwrap() {
+                    perfy_win::helper::Poll::Command => match Command::decode(&command).unwrap() {
+                        Command::Stop => return,
+                        Command::Resume => {
+                            send(&mut channel, &mut seq, status(State::Starting, None));
+                            send(&mut channel, &mut seq, status(State::Running, None));
+                        }
+                    },
+                    perfy_win::helper::Poll::Closed => return,
+                    perfy_win::helper::Poll::Empty => {}
+                }
+                send(
+                    &mut channel,
+                    &mut seq,
+                    Body::Sample(RmSample::from_raw(4, &raw)),
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
             return;
         }
         other => panic!("unknown mode {other}"),

@@ -63,7 +63,13 @@
 //!   counted). A day not rolled up yet is rolled up later from the flagged samples. Days whose raw data retention
 //!   deleted keep their rollups: the repair cannot tell their refused records any more.
 //! - **Version**: the done mark names `perfy_model::rmsdk::VERSION`; a later judgement that refuses more raises it,
-//!   and the repair runs again with its own cover.
+//!   and the repair runs again with its own cover. Version 4 (item 304) runs on stores that 0.2.850's repair
+//!   (version 3) processed: each version's marks are its own, every record before version 4's cover is judged again,
+//!   the samples version 3 flagged are neither counted nor flagged again, and the guard counts every record version 4
+//!   refuses, those version 3 refused included (storage.md §10, "Second run").
+//! - **Reported fields** (item 304, DEC-220): the judgement refuses a stored reading of exactly 0 in a field the
+//!   machine reports; the repair takes, per target, the stored readings with a usable sample other than 0 ([`reported`],
+//!   read once before the dry run), so it never refuses a record for a field whose every stored sample is 0.
 //! - **Bounds**: the memory of one block, counted per pass ([`Progress::Done`] `peak_bytes`): its ticks, its blobs,
 //!   the values of its target series as `f64` with one flag each, one decoded chunk and one bit per sample to flag
 //!   (about 10.7 MB for a day block of 86 400 ticks and ten series). The apply holds less: the columns are gone when
@@ -80,7 +86,7 @@ use crate::rollup::{DAY_US, day_start};
 use crate::ticks::decode_ticks;
 use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_model::identity::SeriesId;
-use perfy_model::rmsdk::{self, Field, Refusal, Verdict};
+use perfy_model::rmsdk::{self, Field, Refusal, Reported, Verdict};
 use perfy_model::time::Timestamp;
 use perfy_model::units::Resolution;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
@@ -97,12 +103,61 @@ pub const BUDGET: Duration = Duration::from_millis(200);
 
 /// The `job_state` row that marks the repair of this judgement's version done (`done_until`: its cover, µs).
 pub fn done_key() -> String {
-    format!("repair/rmsdk/v{}", rmsdk::VERSION)
+    done_key_of(rmsdk::VERSION)
+}
+
+/// The done mark of the repair of the judgement of `version`: each version's repair has its own marks and cover
+/// (item 304: the repair of version 4 runs on a store that the repair of version 3, in 0.2.850, already marked done).
+fn done_key_of(version: u32) -> String {
+    format!("repair/rmsdk/v{version}")
 }
 
 /// A `job_state` row under the done key: `cover` (µs), `refused` and `flagged` (counts), `first` and `last` (µs).
 fn key(part: &str) -> String {
-    format!("{}/{part}", done_key())
+    key_of(rmsdk::VERSION, part)
+}
+
+/// A `job_state` row under the done key of `version`.
+fn key_of(version: u32, part: &str) -> String {
+    format!("{}/{part}", done_key_of(version))
+}
+
+/// The judgement a repair applies and the version its marks name: this build's ([`Judgement::CURRENT`]); a test stands
+/// in the repair of an earlier build with its own (`Repair::of_judgement`).
+#[derive(Debug, Clone, Copy)]
+struct Judgement {
+    version: u32,
+    judge: fn(&rmsdk::Values, Reported) -> Verdict,
+}
+
+impl Judgement {
+    /// [`rmsdk::VERSION`] and [`rmsdk::judge`], with the fields the store's samples report.
+    const CURRENT: Judgement = Judgement {
+        version: rmsdk::VERSION,
+        judge: rmsdk::judge,
+    };
+}
+
+/// How the records of one target are judged: the judgement, and the fields the store's samples of the target report
+/// (item 304, [`reported`]).
+#[derive(Debug, Clone, Copy)]
+struct Judge {
+    judge: fn(&rmsdk::Values, Reported) -> Verdict,
+    reported: Reported,
+}
+
+impl Judge {
+    fn verdict(&self, values: &rmsdk::Values) -> Verdict {
+        (self.judge)(values, self.reported)
+    }
+}
+
+/// How the records of target `at` are judged: `judgement` with the fields of `reported` (one set per target).
+fn judge_of(judgement: Judgement, reported: &[Reported], at: usize) -> Judge {
+    Judge {
+        judge: judgement.judge,
+        reported: reported.get(at).copied().unwrap_or(Reported::NONE),
+    }
 }
 
 #[derive(Debug)]
@@ -220,11 +275,15 @@ pub fn held(plan: &Counts) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Counts {
     /// Records the judgement refuses, by reason: every reading 0, a low limit (#152), a high limit, a value out of
-    /// its range (item 301).
+    /// its range (item 301), a reading of 0 in a field the store's samples report (item 304).
     pub unfilled: u64,
     pub low_limit: u64,
     pub high_limit: u64,
     pub out_of_range: u64,
+    pub reported_zero: u64,
+    /// The fields the store's samples report, of every target judged (item 304, [`reported`]): the dry run judged
+    /// with them.
+    pub reported: Reported,
     /// Values the records it keeps drop: a reading or clock setting of exactly 0, a single limit below 1 other than
     /// the PPT limit.
     pub dropped: u64,
@@ -256,6 +315,7 @@ impl Counts {
             .saturating_add(self.low_limit)
             .saturating_add(self.high_limit)
             .saturating_add(self.out_of_range)
+            .saturating_add(self.reported_zero)
     }
 
     fn refusal(&mut self, refusal: &Refusal) {
@@ -264,6 +324,7 @@ impl Counts {
             Refusal::LowLimit(..) => &mut self.low_limit,
             Refusal::HighLimit(..) => &mut self.high_limit,
             Refusal::OutOfRange(..) => &mut self.out_of_range,
+            Refusal::Zero(..) => &mut self.reported_zero,
         };
         *n = n.saturating_add(1);
     }
@@ -278,6 +339,8 @@ impl Counts {
         self.low_limit = self.low_limit.saturating_add(other.low_limit);
         self.high_limit = self.high_limit.saturating_add(other.high_limit);
         self.out_of_range = self.out_of_range.saturating_add(other.out_of_range);
+        self.reported_zero = self.reported_zero.saturating_add(other.reported_zero);
+        self.reported = self.reported.union(other.reported);
         self.dropped = self.dropped.saturating_add(other.dropped);
         self.judged = self.judged.saturating_add(other.judged);
         self.days_over_half = self.days_over_half.saturating_add(other.days_over_half);
@@ -364,6 +427,11 @@ pub struct Repair {
     stage: Stage,
     cover: Option<Timestamp>,
     targets: Vec<Target>,
+    /// The fields the store's samples of each target report (item 304, [`reported`]), read once before the dry run;
+    /// the apply judges with the same sets.
+    reported: Vec<Reported>,
+    /// The judgement applied and the version the marks name ([`Judgement::CURRENT`]).
+    judgement: Judgement,
     /// The days the dry run reads, then the days it found something to flag in, which the apply writes.
     units: Vec<Unit>,
     affected: Vec<Unit>,
@@ -379,10 +447,26 @@ impl Default for Repair {
 
 impl Repair {
     pub fn new() -> Repair {
+        Repair::with(Judgement::CURRENT)
+    }
+
+    /// The repair of the judgement of `version`, `judge`: a test stands in the repair of an earlier build (0.2.850's,
+    /// version 3) to repair a store before this build's repair runs on it (item 304).
+    #[cfg(test)]
+    pub(crate) fn of_judgement(
+        version: u32,
+        judge: fn(&rmsdk::Values, Reported) -> Verdict,
+    ) -> Repair {
+        Repair::with(Judgement { version, judge })
+    }
+
+    fn with(judgement: Judgement) -> Repair {
         Repair {
             stage: Stage::Start,
             cover: None,
             targets: Vec::new(),
+            reported: Vec::new(),
+            judgement,
             units: Vec::new(),
             affected: Vec::new(),
             progress: None,
@@ -418,6 +502,7 @@ impl Repair {
         unsealed: impl Fn(GroupId) -> Option<(Timestamp, Timestamp)>,
     ) -> Result<(), RepairError> {
         let started = Instant::now();
+        let version = self.judgement.version;
         loop {
             match &mut self.stage {
                 Stage::Start => {
@@ -429,7 +514,7 @@ impl Repair {
                         .iter()
                         .filter_map(|t| unsealed(t.group).map(|(_, last)| last))
                         .max();
-                    let cover = match jobs::mark(conn, &key("cover"))? {
+                    let cover = match jobs::mark(conn, &key_of(version, "cover"))? {
                         Some(cover) => cover,
                         None => match latest_stored(conn)?.max(open) {
                             Some(latest) => {
@@ -451,7 +536,7 @@ impl Repair {
                                     return Ok(());
                                 }
                                 let cover = after.min(ceiling);
-                                jobs::set_mark(conn, &key("cover"), cover)?;
+                                jobs::set_mark(conn, &key_of(version, "cover"), cover)?;
                                 if after > ceiling {
                                     // The host logs the cap (at Warn) before the next pass goes on.
                                     self.cover = Some(cover);
@@ -463,7 +548,7 @@ impl Repair {
                             }
                             None => {
                                 // Nothing stored from the source: nothing to repair, ever, with this judgement.
-                                finish(conn, None, &Counts::default())?;
+                                finish(conn, version, None, &Counts::default())?;
                                 self.stage = Stage::Finished;
                                 self.progress = Some(Progress::Done {
                                     cover: None,
@@ -493,9 +578,20 @@ impl Repair {
                         return Ok(());
                     }
                     self.units = units(conn, &self.targets, cover)?;
+                    self.reported = self
+                        .targets
+                        .iter()
+                        .map(|t| reported(conn, t))
+                        .collect::<Result<_, _>>()?;
                     self.stage = Stage::Plan {
                         at: 0,
-                        plan: Counts::default(),
+                        plan: Counts {
+                            reported: self
+                                .reported
+                                .iter()
+                                .fold(Reported::NONE, |all, r| all.union(*r)),
+                            ..Counts::default()
+                        },
                     };
                 }
                 Stage::Plan { at, plan } => {
@@ -512,7 +608,8 @@ impl Repair {
                         let Some(target) = self.targets.get(unit.target) else {
                             break;
                         };
-                        let (counts, peak) = scan_day(conn, target, unit.day, cover)?;
+                        let judge = judge_of(self.judgement, &self.reported, unit.target);
+                        let (counts, peak) = scan_day(conn, target, judge, unit.day, cover)?;
                         self.peak_bytes = self.peak_bytes.max(peak);
                         if counts.samples > 0 {
                             self.affected.push(*unit);
@@ -524,7 +621,7 @@ impl Repair {
                     let plan = *plan;
                     if plan.samples == 0 {
                         // Nothing to flag (an earlier run did it all, or the store holds no refused record).
-                        finish(conn, Some(cover), &plan)?;
+                        finish(conn, version, Some(cover), &plan)?;
                         self.stage = Stage::Finished;
                         self.progress = Some(Progress::Done {
                             cover: Some(cover),
@@ -532,9 +629,11 @@ impl Repair {
                             done: Counts::default(),
                             peak_bytes: self.peak_bytes,
                         });
-                    } else if held(&plan) && jobs::mark(conn, &key("planned"))?.is_none() {
+                    } else if held(&plan)
+                        && jobs::mark(conn, &key_of(version, "planned"))?.is_none()
+                    {
                         // Review L1: too much of the store refused; the host logs the plan at Warn.
-                        hold(conn, cover, &plan)?;
+                        hold(conn, version, cover, &plan)?;
                         self.stage = Stage::Finished;
                         self.progress = Some(Progress::Held { cover, plan });
                     } else {
@@ -542,7 +641,7 @@ impl Repair {
                         // starts, so that a dry run again after a kill during the apply applies too. Its refused
                         // share can rise meanwhile (raw retention removes older days, refused or not), and holding
                         // then would leave the store partly repaired under a held mark that says nothing changed.
-                        jobs::set_mark(conn, &key("planned"), cover)?;
+                        jobs::set_mark(conn, &key_of(version, "planned"), cover)?;
                         self.stage = Stage::Planned { plan };
                         self.progress = Some(Progress::Planned { cover, plan });
                     }
@@ -570,14 +669,15 @@ impl Repair {
                         let Some(target) = self.targets.get(unit.target) else {
                             break;
                         };
-                        let (counts, peak) = apply_day(conn, target, unit.day, cover)?;
+                        let judge = judge_of(self.judgement, &self.reported, unit.target);
+                        let (counts, peak) = apply_day(conn, target, judge, unit.day, cover)?;
                         self.peak_bytes = self.peak_bytes.max(peak);
                         done.add(&counts);
                         *at = at.saturating_add(1);
                         steps = steps.saturating_add(1);
                     }
                     let (plan, done) = (*plan, *done);
-                    finish(conn, Some(cover), &done)?;
+                    finish(conn, version, Some(cover), &done)?;
                     self.stage = Stage::Finished;
                     self.progress = Some(Progress::Done {
                         cover: Some(cover),
@@ -624,25 +724,59 @@ fn stored_after(
     Ok(false)
 }
 
-/// Writes the done mark with the counts of what was changed, in one transaction.
-fn finish(conn: &Connection, cover: Option<Timestamp>, done: &Counts) -> Result<(), RepairError> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let count = |n: u64| Timestamp::from_micros(i64::try_from(n).unwrap_or(i64::MAX));
-    jobs::set_mark(&tx, &key("refused"), count(done.refused()))?;
-    jobs::set_mark(&tx, &key("flagged"), count(done.samples))?;
-    for (part, t) in [("first", done.first), ("last", done.last)] {
-        if let Some(t) = t {
-            jobs::set_mark(&tx, &key(part), t)?;
+/// The fields that the store's samples of `target` report (item 304, DEC-220): each stored reading with a usable sample
+/// other than 0 in a sealed chunk, before the cover or after it. Read from the chunk rows' minimum and maximum, which
+/// leave the IMPLAUSIBLE samples out (as the seal does, and as the apply keeps them), so a value the collector flagged
+/// (outside its range) or an earlier repair flagged (a record that was not readings) reports nothing; and a field
+/// whose every stored sample is 0 (a CPU that does not support it) is not reported, so its zeros are dropped as
+/// before, never refused.
+fn reported(conn: &Connection, target: &Target) -> Result<Reported, RepairError> {
+    let mut st = conn.prepare(
+        "SELECT EXISTS (SELECT 1 FROM raw_chunk WHERE series = ?1 AND valid_count > 0 \
+         AND (min_value <> 0 OR max_value <> 0))",
+    )?;
+    let mut out = Reported::NONE;
+    for (series, field, _) in &target.series {
+        if Reported::can_hold(*field) && st.query_row([i64::from(series.0)], |r| r.get(0))? {
+            out = out.with(*field);
         }
     }
-    jobs::set_mark(&tx, &done_key(), cover.unwrap_or(Timestamp::from_micros(0)))?;
+    Ok(out)
+}
+
+/// Writes the done mark with the counts of what was changed, in one transaction.
+fn finish(
+    conn: &Connection,
+    version: u32,
+    cover: Option<Timestamp>,
+    done: &Counts,
+) -> Result<(), RepairError> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let count = |n: u64| Timestamp::from_micros(i64::try_from(n).unwrap_or(i64::MAX));
+    jobs::set_mark(&tx, &key_of(version, "refused"), count(done.refused()))?;
+    jobs::set_mark(&tx, &key_of(version, "flagged"), count(done.samples))?;
+    for (part, t) in [("first", done.first), ("last", done.last)] {
+        if let Some(t) = t {
+            jobs::set_mark(&tx, &key_of(version, part), t)?;
+        }
+    }
+    jobs::set_mark(
+        &tx,
+        &done_key_of(version),
+        cover.unwrap_or(Timestamp::from_micros(0)),
+    )?;
     tx.commit()?;
     Ok(())
 }
 
 /// Writes the held mark (`<done key>/held`, its cover) with the counts of the plan the guard held (`.../held/judged`,
 /// `.../held/refused`, `.../held/days_over_half`, `.../held/samples`), in one transaction, instead of the done mark.
-fn hold(conn: &Connection, cover: Timestamp, plan: &Counts) -> Result<(), RepairError> {
+fn hold(
+    conn: &Connection,
+    version: u32,
+    cover: Timestamp,
+    plan: &Counts,
+) -> Result<(), RepairError> {
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let count = |n: u64| Timestamp::from_micros(i64::try_from(n).unwrap_or(i64::MAX));
     for (part, n) in [
@@ -651,9 +785,9 @@ fn hold(conn: &Connection, cover: Timestamp, plan: &Counts) -> Result<(), Repair
         ("held/days_over_half", plan.days_over_half),
         ("held/samples", plan.samples),
     ] {
-        jobs::set_mark(&tx, &key(part), count(n))?;
+        jobs::set_mark(&tx, &key_of(version, part), count(n))?;
     }
-    jobs::set_mark(&tx, &key("held"), cover)?;
+    jobs::set_mark(&tx, &key_of(version, "held"), cover)?;
     tx.commit()?;
     Ok(())
 }
@@ -807,10 +941,14 @@ impl Fix {
 }
 
 /// Judges every record of a block before the cover (module documentation, Cover: the records at or after it are the
-/// broker's): counts what the judgement refuses and drops into `counts`, and returns the samples to flag and the
-/// bytes the block took; `Err` with the reason for a chunk that does not decode or does not match the block.
+/// broker's), with `judge` (item 304: the fields the store's samples report): counts what the judgement refuses and drops into
+/// `counts`, and returns the samples to flag and the bytes the block took; `Err` with the reason for a chunk that does
+/// not decode or does not match the block. A record is judged on its stored values, flagged or not, so a record whose
+/// 0 an earlier repair flagged as dropped is refused once its field is reported; its samples flagged already are
+/// neither counted nor flagged again.
 fn judge_block(
     target: &Target,
+    judge: Judge,
     block: &Block,
     cover: Timestamp,
     counts: &mut Counts,
@@ -865,7 +1003,7 @@ fn judge_block(
             continue;
         }
         counts.judged = counts.judged.saturating_add(1);
-        let verdict = rmsdk::judge(&record);
+        let verdict = judge.verdict(&record);
         let flag_if = |field: Field| match &verdict {
             Verdict::Refuse(_) => true,
             Verdict::Keep(dropped) => dropped.contains(field),
@@ -924,6 +1062,7 @@ fn judge_block(
 fn scan_day(
     conn: &Connection,
     target: &Target,
+    judge: Judge,
     day: Timestamp,
     cover: Timestamp,
 ) -> Result<(Counts, u64), RepairError> {
@@ -939,7 +1078,7 @@ fn scan_day(
                 return Ok((counts, peak));
             }
         };
-        match judge_block(target, &block, cover, &mut day_counts) {
+        match judge_block(target, judge, &block, cover, &mut day_counts) {
             Ok((_, bytes)) => peak = peak.max(bytes),
             Err(_) => {
                 counts.corrupt_days = 1;
@@ -962,6 +1101,7 @@ fn scan_day(
 fn apply_day(
     conn: &Connection,
     target: &Target,
+    judge: Judge,
     day: Timestamp,
     cover: Timestamp,
 ) -> Result<(Counts, u64), RepairError> {
@@ -979,7 +1119,7 @@ fn apply_day(
             Ok(None) => continue,
             Err(_) => return Ok((skip(Counts::default()), peak)),
         };
-        let (fix, bytes) = match judge_block(target, &block, cover, &mut counts) {
+        let (fix, bytes) = match judge_block(target, judge, &block, cover, &mut counts) {
             Ok(f) => f,
             Err(_) => return Ok((skip(Counts::default()), peak)),
         };

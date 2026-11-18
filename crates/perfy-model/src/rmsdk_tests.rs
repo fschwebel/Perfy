@@ -10,6 +10,26 @@
 use super::*;
 use perfy_testkit::check;
 
+/// The judgement of a machine that has reported no field: that of version 3 (a reading of 0 dropped). The tests of
+/// item 304 call [`super::judge`] with the set they need.
+fn judge(values: &Values) -> Verdict {
+    super::judge(values, Reported::NONE)
+}
+
+/// The six readings the store keeps, every one reported: the development PC's set (its stored records hold each of
+/// them with values other than 0).
+fn every_stored_reading() -> Reported {
+    FIELDS.into_iter().fold(Reported::NONE, Reported::with)
+}
+
+/// A random set of reported fields.
+fn some_reported(rng: &mut perfy_testkit::Rng) -> Reported {
+    FIELDS
+        .into_iter()
+        .filter(|_| rng.below(2) == 1)
+        .fold(Reported::NONE, Reported::with)
+}
+
 /// A record of the given fields, the others absent.
 fn record(pairs: &[(Field, f64)]) -> Values {
     let mut values = [None; COUNT];
@@ -535,7 +555,7 @@ fn the_details_are_short_printable_ascii_and_name_the_value() {
     ];
     for field in FIELDS {
         for value in values {
-            let mut refusals = vec![Refusal::OutOfRange(field, value)];
+            let mut refusals = vec![Refusal::OutOfRange(field, value), Refusal::Zero(field)];
             if field.kind() == Kind::Limit {
                 refusals.extend([
                     Refusal::LowLimit(field, value),
@@ -700,6 +720,260 @@ fn the_verdict_follows_the_rule_on_any_record() {
                     return Err(format!("{refusal:?} names a value of its range"));
                 }
             }
+        }
+        Ok(())
+    });
+}
+
+/// Item 304 (DEC-220): in a field the machine reports, a stored reading of exactly 0 refuses the record whole, its
+/// first such field named; in a field it has not reported, the 0 is dropped as before. Each of the six stored
+/// readings, read as 0, -0 and a value stored as 0 (a Tctl of 0.05 °C, a current or power of 0.04, a voltage of
+/// 0.0004 V).
+#[test]
+fn a_stored_reading_of_0_in_a_field_the_machine_reports_refuses_the_record() {
+    let readings: Vec<Field> = FIELDS
+        .into_iter()
+        .filter(|f| Reported::can_hold(*f))
+        .collect();
+    assert_eq!(
+        readings,
+        [
+            Field::Temperature,
+            Field::PptValue,
+            Field::TdcValue,
+            Field::EdcValue,
+            Field::PeakCoreVoltage,
+            Field::SocVoltage
+        ]
+    );
+    for field in readings {
+        let tiny = match field {
+            Field::Temperature => 0.05,
+            Field::PeakCoreVoltage | Field::SocVoltage => 4.0e-4,
+            _ => 0.04,
+        };
+        for zero in [0.0, -0.0, tiny] {
+            let values = desktop_with(&[(field, zero)]);
+            assert_eq!(
+                super::judge(&values, Reported::NONE.with(field)),
+                Verdict::Refuse(Refusal::Zero(field)),
+                "{field:?} {zero}"
+            );
+            assert_eq!(
+                super::judge(&values, every_stored_reading()),
+                Verdict::Refuse(Refusal::Zero(field)),
+                "{field:?} {zero}"
+            );
+            let others = every_stored_reading()
+                .fields()
+                .filter(|f| *f != field)
+                .fold(Reported::NONE, Reported::with);
+            assert_eq!(
+                super::judge(&values, others),
+                Verdict::Keep(Dropped::NONE.with(field)),
+                "{field:?} {zero}: never reported, dropped"
+            );
+        }
+    }
+}
+
+/// Item 304: the false negatives of 2026-11-06 (sensors.md §3.4): 1 680 stored records of a PPT of 4.4 W beside a
+/// Tctl and core and SoC voltages of 0, which the judgement of version 3 kept (the zeros dropped). On the development
+/// PC, which reports the six stored readings, the record is refused for its Tctl of 0.
+#[test]
+fn the_records_of_a_ppt_beside_zeros_of_2026_11_06_are_refused() {
+    let record = record(&[
+        (Field::Temperature, 0.0),
+        (Field::PptValue, 4.4),
+        (Field::PeakCoreVoltage, 0.0),
+        (Field::SocVoltage, 0.0),
+    ]);
+    assert_eq!(
+        judge(&record),
+        Verdict::Keep(
+            Dropped::NONE
+                .with(Field::Temperature)
+                .with(Field::PeakCoreVoltage)
+                .with(Field::SocVoltage)
+        ),
+        "version 3 kept it"
+    );
+    assert_eq!(
+        super::judge(&record, every_stored_reading()),
+        Verdict::Refuse(Refusal::Zero(Field::Temperature))
+    );
+    assert_eq!(
+        Refusal::Zero(Field::Temperature).detail(),
+        "not readings (Tctl 0 C)"
+    );
+}
+
+/// Item 304: every record of zeros stays a record of zeros ([`Refusal::Unfilled`], skipped alike by the helper)
+/// whatever the machine reports, and a clock setting or a reading the store does not keep, read as 0, is dropped
+/// whatever it reports (no such field can be reported).
+#[test]
+fn records_of_zeros_stay_unfilled_and_unkept_fields_of_0_stay_dropped() {
+    for values in [
+        zeros_beside(&[]),
+        zeros_beside(&[(Field::TdcLimit, 3_910.9)]),
+        zeros_beside(&[(Field::PptLimit, 0.2)]),
+        record(&[(Field::Temperature, 0.0)]),
+    ] {
+        assert_eq!(
+            super::judge(&values, every_stored_reading()),
+            Verdict::Refuse(Refusal::Unfilled),
+            "{values:?}"
+        );
+    }
+    let all = FIELDS.into_iter().fold(Reported::NONE, Reported::with);
+    assert_eq!(all, every_stored_reading(), "only the stored readings");
+    for field in FIELDS.into_iter().filter(|f| !Reported::can_hold(*f)) {
+        if field.kind() == Kind::Limit {
+            continue;
+        }
+        assert_eq!(
+            super::judge(&desktop_with(&[(field, 0.0)]), all),
+            Verdict::Keep(Dropped::NONE.with(field)),
+            "{field:?}"
+        );
+    }
+}
+
+/// Item 304: a record of readings reports each stored reading it keeps with a stored value other than 0; a dropped
+/// value, a value stored as 0, a limit, a clock setting, a field the store does not keep and every value of a refused
+/// record report nothing.
+#[test]
+fn a_record_of_readings_reports_its_stored_readings_other_than_0() {
+    let desktop = record(&DESKTOP);
+    let verdict = judge(&desktop);
+    assert_eq!(
+        Reported::NONE.with_record(&desktop, &verdict),
+        every_stored_reading()
+    );
+    let partial = desktop_with(&[(Field::Temperature, 0.05), (Field::SocVoltage, 0.0)]);
+    let verdict = judge(&partial);
+    assert_eq!(
+        Reported::NONE
+            .with_record(&partial, &verdict)
+            .fields()
+            .collect::<Vec<_>>(),
+        [
+            Field::PptValue,
+            Field::TdcValue,
+            Field::EdcValue,
+            Field::PeakCoreVoltage
+        ]
+    );
+    let garbage = desktop_with(&[(Field::SocVoltage, 2.34)]);
+    let verdict = judge(&garbage);
+    assert!(verdict.is_refused());
+    assert_eq!(
+        Reported::NONE.with_record(&garbage, &verdict),
+        Reported::NONE
+    );
+    // Reported fields stay reported.
+    let tctl = Reported::NONE.with(Field::Temperature);
+    assert_eq!(tctl.with_record(&garbage, &verdict), tctl);
+}
+
+/// Item 304: the broker passes the set to a helper start as a number; only the six stored readings make one.
+#[test]
+fn the_bits_of_a_reported_set_name_stored_readings_only() {
+    let all = every_stored_reading();
+    assert_eq!(Reported::from_bits(all.bits()), Some(all));
+    assert_eq!(Reported::from_bits(0), Some(Reported::NONE));
+    for field in FIELDS {
+        let bit = Dropped::bit(field);
+        assert_eq!(
+            Reported::from_bits(bit).is_some(),
+            Reported::can_hold(field),
+            "{field:?}"
+        );
+    }
+    assert_eq!(Reported::from_bits(u16::MAX), None);
+}
+
+/// Item 304: the judgement of version 4 refuses more than that of version 3, never otherwise: over random records and
+/// random reported sets, a record refused with fewer fields reported (none: version 3) is refused for the same reason
+/// with more (a refusal for a 0 may then name an earlier field), a record kept with more fields reported is kept
+/// alike with fewer, and each refusal for a 0 names a reported field whose stored value is 0.
+#[test]
+fn reporting_more_fields_only_refuses_more_records() {
+    let ranges = FIELDS.map(Field::range);
+    check("rmsdk-reported-monotonic", 20_000, |rng, _| {
+        let values = perfy_testkit::prop::values_in_ranges(rng, &ranges);
+        let fewer = some_reported(rng);
+        let more = fewer.union(some_reported(rng));
+        // Compared as text: a refusal of a NaN holds a NaN, which equals nothing.
+        let text = |v: Verdict| format!("{v:?}");
+        let (none, small, large) = (
+            super::judge(&values, Reported::NONE),
+            super::judge(&values, fewer),
+            super::judge(&values, more),
+        );
+        for (a, b) in [(none, small), (small, large), (none, large)] {
+            let same = match (a, b) {
+                (Verdict::Refuse(Refusal::Zero(_)), Verdict::Refuse(Refusal::Zero(_))) => true,
+                (Verdict::Refuse(_), _) => text(a) == text(b),
+                (Verdict::Keep(_), Verdict::Keep(_)) => a == b,
+                (Verdict::Keep(_), Verdict::Refuse(r)) => matches!(r, Refusal::Zero(_)),
+            };
+            if !same {
+                return Err(format!("{a:?} then {b:?}: {values:?}"));
+            }
+        }
+        if let Verdict::Refuse(Refusal::Zero(field)) = large {
+            let stored = values[field.index()].map(|v| field.as_stored(v));
+            if !more.contains(field) || stored != Some(0.0) {
+                return Err(format!("{large:?} with {more:?}: {values:?}"));
+            }
+        }
+        Ok(())
+    });
+}
+
+/// Item 304 (DEC-220): the broker and the store's repair agree. What the broker keeps of a record (the stored fields
+/// it does not drop, each as the store keeps it) is kept whole by the repair whatever the store's samples report, so
+/// the repair never refuses a record the broker stored; and the fields the broker learns from that record are those
+/// whose stored samples are other than 0, the repair's own rule for a reported field.
+#[test]
+fn the_broker_and_the_repair_agree_on_any_record() {
+    let ranges = FIELDS.map(Field::range);
+    check("rmsdk-broker-repair", 20_000, |rng, _| {
+        let values = perfy_testkit::prop::values_in_ranges(rng, &ranges);
+        let broker = some_reported(rng);
+        let verdict = super::judge(&values, broker);
+        let Verdict::Keep(dropped) = verdict else {
+            return Ok(());
+        };
+        let mut stored = [None; COUNT];
+        for field in FIELDS.into_iter().filter(|f| f.metric().is_some()) {
+            if !dropped.contains(field) {
+                stored[field.index()] = values[field.index()].map(|v| field.as_stored(v));
+            }
+        }
+        for repair in [
+            Reported::NONE,
+            broker,
+            every_stored_reading(),
+            some_reported(rng),
+        ] {
+            let again = super::judge(&stored, repair);
+            if again != Verdict::Keep(Dropped::NONE) {
+                return Err(format!(
+                    "the broker kept {values:?} with {broker:?}; the repair, with {repair:?}, gives {again:?}"
+                ));
+            }
+        }
+        let learned = Reported::NONE.with_record(&values, &verdict);
+        let in_store = FIELDS
+            .into_iter()
+            .filter(|f| stored[f.index()].is_some_and(|v| v != 0.0))
+            .fold(Reported::NONE, Reported::with);
+        if learned != in_store {
+            return Err(format!(
+                "learned {learned:?}, stored {in_store:?}: {values:?}"
+            ));
         }
         Ok(())
     });

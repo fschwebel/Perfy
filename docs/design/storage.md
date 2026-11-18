@@ -593,7 +593,7 @@ Resolution = max(sensor LSB, analysis step):
     sealed-until mark after it (the bound the writer refuses frames before, so a sealed block that starts before the
     clock may hold ticks after it), keeps no cover and judges nothing until a pass whose clock lies after them, logged
     at Warn, integration security review I2 and integration follow-up review SR-04), kept in
-    `job_state` (`repair/rmsdk/v3/cover`, the version of the judgement in the key) so that a
+    `job_state` (`repair/rmsdk/v4/cover`, the version of the judgement in the key) so that a
     restart keeps it. A stage that judges records without a cover judges nothing and stops the repair until the
     next start (review I4). That pass is normally the one at start, before the writer takes any frame; a later one when
     that pass ran the daily job or the rewrite of older blobs, failed, or met failing commits (Bounds below), and its
@@ -605,18 +605,27 @@ Resolution = max(sensor LSB, analysis step):
     then (`perfy-broker` `broker::rmsdk_version_tests` compares the broker's verdicts with the judgement's over seeded
     records and pins the version). Only sealed chunks are rewritten,
     so the repair waits until every tick of the target groups before the cover is sealed (at most one 4 h block).
+  - Reported fields (item 304, DEC-220): the judgement refuses a stored reading of exactly 0 in a field the machine
+    reports. The repair takes, per target, the stored readings with a usable sample other than 0 in a sealed chunk,
+    before its cover or after it, from the chunk rows' minimum and maximum (which leave IMPLAUSIBLE samples out, so
+    a value the collector or an earlier repair flagged reports nothing; `rmsdk_repair::reported`), once before the
+    dry run, and the apply judges with the same sets. A field whose every stored sample is 0 is not reported: its
+    zeros are dropped as before, never a reason to refuse. A record is judged on its stored values, flagged or not,
+    so a record whose 0 an earlier repair flagged as dropped is refused once its field is reported. The dry run
+    logs the reported fields by their metric (`reported=cpu.tctl,...`) and the refusals for a 0 among the reasons
+    (`reported_zero`).
   - Steps: the dry run counts the records the judgement refuses (by reason), the values it drops, the samples to
     flag, the chunks, the days, the first and the last refused record, the records judged and the group-days with more
     than half of their records refused; the host logs it (`WriterStatus::repair`). A guard (review L1,
     `rmsdk_repair::held`) holds a plan that refuses more than a quarter of the judged records, or more than half of them
-    on more than three group-days: nothing changes, a held mark (`repair/rmsdk/v3/held`, its cover, with the plan's
+    on more than three group-days: nothing changes, a held mark (`repair/rmsdk/v4/held`, its cover, with the plan's
     counts under `.../held/`) replaces the done mark, so the repair of this version does not run again, and the host
     logs the plan at Warn; a later build, or a decision, acts on it. Otherwise the decision is kept
-    (`repair/rmsdk/v3/planned`, its cover), so that a dry run again after a kill during the apply applies too, even
+    (`repair/rmsdk/v4/planned`, its cover), so that a dry run again after a kill during the apply applies too, even
     once raw retention has removed older days and raised the refused share (integration security review I3), and
     the apply starts at the next maintenance pass (60 s later): one transaction per group and UTC day with something
     to flag (its chunks and the rollups of its changed series; failpoint `repair.before_commit`), then one
-    transaction with the done mark `repair/rmsdk/v3` (its cover) and the counts (`.../refused`, `.../flagged`,
+    transaction with the done mark `repair/rmsdk/v4` (its cover) and the counts (`.../refused`, `.../flagged`,
     `.../first`, `.../last`); the host logs what changed and, when samples were flagged, tells the Advice worker that
     the stored telemetry changed (item 254's trigger: a kept Advice result is evaluated again from the flagged
     samples). No event kind of §4 fits a repair of stored data (they
@@ -636,8 +645,26 @@ Resolution = max(sensor LSB, analysis step):
     2026-11-10 leaves the raw tier from 2026-12-06 to 2026-12-10, so the build must ship before then; the minute
     rollups of those days are kept 365 days and the hour rollups forever.
   - Version: `perfy_model::rmsdk::VERSION` names the judgement in the done mark; a later judgement that refuses more,
-    or a change of the broker's verdicts, raises it, and the repair runs again with a cover of its own. It is 2 since
-    the broker's helper applies the judgement (the integration of items 292 and 301; 1 never shipped).
+    or a change of the broker's verdicts, raises it, and the repair runs again with a cover of its own. It is 4 since
+    a reading of 0 in a reported field refuses the record (item 304); 0.2.850 shipped the repair of version 3
+    (the stored fields judged as stored; 2 since the broker's helper applies the judgement, 1 never shipped).
+  - Second run, version 4 on a store that 0.2.850's repair (version 3) processed (item 304): the marks of each
+    version are its own, so version 3's done or held mark leaves version 4 pending, and version 4 keeps version 3's
+    marks as they are. Its cover is set at the first start of the build that has version 4, so it covers the
+    records version 3 judged and those the broker of 0.2.850 stored since. Every record before it is judged again
+    with version 4's judgement: the records version 3 refused are refused again (same reason: the new check comes
+    after the others), and those it kept with a 0 dropped in a field the store reports are refused now. The samples
+    version 3 flagged are neither counted among the samples to flag nor written again, so the apply flags only the
+    other values of the newly refused records and rewrites only their chunks and the rollups of their series-days.
+    The guard's shares count every record version 4 refuses, those version 3 refused included: they measure this
+    judgement on the store, so a store version 3 applied may be held by version 4 (nothing changes then, and version
+    3's flags stay). A record that the broker of 0.2.850 kept with its zeros dropped is stored without those fields:
+    the repair cannot tell it from a record without them, and keeps it. On the development PC's exports (2026-10-19
+    to 2026-11-18) version 4 refuses 1 792 records more than version 3, on 2026-11-06 and 2026-11-09, 33 260 of
+    1 056 373 in all (3.1 %), two days over half: under the guard. Tested: `rmsdk_repair_tests.rs`
+    `version_4_refuses_what_version_3_kept_on_a_store_it_repaired`, `the_guard_of_version_4_counts_what_version_3_refused`
+    and `a_field_whose_every_stored_sample_is_0_or_flagged_is_not_reported` (a test stands in version 3's repair
+    with its judgement, `Repair::of_judgement`).
   - Bounds: 200 ms per maintenance pass (`rmsdk_repair::BUDGET`) and at least one day, in a pass of its own: not one
     that ran the daily job (whose budget the pass spent, and which runs again at once when it stopped at it) nor one
     that rewrote older blobs, so a pass still spends at most one such budget besides its seals and a vacuum's

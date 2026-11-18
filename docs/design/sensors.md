@@ -210,8 +210,12 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   `fVDDCR_VDD_Power`, `fVDDCR_SOC_Power` (W); TDC and EDC limits and values for VDD (and `_1`), SOC and CCD (A);
   `fcHTCLimit` (°C); `fFCLKP0Freq`, `fCCLK_Fmax` (MHz). The helper judges each record with the judgement of a whole
   record below, the one the store's repair applies (`rmsdk_helper::judge` calls `perfy_model::rmsdk::judge`; item
-  301), and sends a record of readings as a sample without the fields it drops. A refused record never reaches a
-  sample:
+  301), and sends a record of readings as a sample without the fields it drops. It judges with the fields its CPU
+  reports (item 304, DEC-220): those to which the records of readings of the broker process gave a value other
+  than 0. The supervisor learns them from the samples it publishes and passes them to each helper start
+  (`--reported <bits>`, decimal bits of the six stored readings; no wire change), the helper adds those of its own
+  records, and the supervisor clears them when it holds the source `NotSupported` (below), so that the start ending
+  the hold judges afresh. A refused record never reaches a sample:
   - a record whose PPT limit, or two or more of its PPT, TDC, EDC and cHTC limits, are present and below 1 (W, A,
     °C), beside a reading that is not 0 or with no reading present, is a failed read (#152, BC-2909: on 2026-11-06,
     after AMD Software's own SDK client had run, `GetCPUParameters` returned success with a PPT limit of 0.2 W and
@@ -221,9 +225,10 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   - every other refused record is skipped, as a sample on a held PCI mutex is: a record of zeros (item 292, D4: from
     2026-11-08 to 2026-11-10, in runs of up to 21 minutes, records with Tctl 0 °C, PPT 0 W, TDC and EDC 0 A and core
     voltage 0 V, some beside a TDC limit of 3 910.9 A or an EDC limit of 9.8e8 A, were stored, and the 7-day CPU
-    temperature chart of Measurements fell to 0 °C), and a record with a limit above its ceiling or a value outside
-    its range (item 301). No sample, an `Unavailable{Transient}` status per record that names its kind ("every
-    reading 0", or the field with its value and unit, `EDC limit 9.8e8 A too high`, `SoC voltage 2.3 V`), and neither
+    temperature chart of Measurements fell to 0 °C), a record with a limit above its ceiling or a value outside its
+    range (item 301), and a record with a reading of 0 in a field the CPU reports (item 304). No sample, an
+    `Unavailable{Transient}` status per record that names its kind ("every reading 0", or the field with its value
+    and unit, `EDC limit 9.8e8 A too high`, `SoC voltage 2.3 V`, `Tctl 0 C`), and neither
     a failed read nor one that ends a run of failed reads; the next record with readings follows `Running` (review
     L1: counted, every 5 records of zeros ended the helper and each restart initialised the SDK again, while the SDK
     fills its record again on its own; one run lasted 1 239 s on 2026-11-10 and ended without a restart). A run of
@@ -242,8 +247,8 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
 - Judgement of a record (item 301, DEC-217, `perfy_model::rmsdk::judge`, BC-2997). Rule (2026-11-16): a record that
   holds any physically impossible value is not readings and is refused whole, since one impossible value shows that
   the SDK did not fill the record. The exceptions are the values a record of readings drops: a reading or clock
-  setting of exactly 0 is a field the SDK did not fill (the shim zeroes `CPUParameters` before each call, and no
-  reading or clock setting of a running CPU is exactly 0: a Tctl of 0.000 °C needs sub-zero cooling), and a single
+  setting of exactly 0 in a field the machine has not reported is a field the SDK did not fill or one the CPU does
+  not support (the shim zeroes `CPUParameters` before each call, so such a field reads 0 in every record), and a single
   limit below 1 other than the PPT limit is a limit the CPU may not have (a CPU may report one as 0 rather than -1;
   #152 review M1, as the broker's helper has dropped it since #152), and a value outside its range in one of the six
   fields the collector does not store (the average core voltage, the peak core clock, the VDD and SoC powers and the
@@ -272,12 +277,27 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
      A reading or clock setting outside its physical range refuses the record too: the store's range of its quantity
      (Tctl -40 to 200 °C; the PPT, VDD and SoC powers 0 to 3 000 W; TDC and EDC 0 to 3 000 A; the core voltages 0
      to 3 V; the SoC voltage 0.5 to 2 V, DEC-181; the clocks 0 to 15 000 MHz), as does a value that is not finite.
+     In any other record a reading or clock setting of exactly 0 is dropped;
+  4. a stored reading of exactly 0 in a field the machine reports refuses the record (item 304, DEC-220,
+     2026-11-18; `not readings (Tctl 0 C)`, the first such field): the six readings the store keeps (Tctl, the PPT
+     power, the TDC and EDC currents, the peak core and SoC voltages) can be reported, once a record of readings
+     gave the field a value other than 0 (`perfy_model::rmsdk::Reported`; the broker's set above, the repair's from
+     the store's usable samples, [storage.md](storage.md) §10). No such reading of a running CPU that reports the
+     field is 0: the package draws power and current while it runs the call, its cores and SoC are powered, and at
+     the stored resolutions (0.125 °C, 0.1 W, 0.1 A, 0.001 V) only values below half a step are 0. A Tctl of 0 °C
+     needs sub-ambient cooling: a CPU passing through it loses the records read within 0.0625 °C of 0, and one held
+     inside that step for 30 minutes would hold the source, which no cooling does while the CPU works (accepted).
+     This check comes last, so a record the judgement of version 3 refused keeps its reason, and with no field
+     reported the judgement is that of version 3.
 
   A refusal's detail names the field and its value in at most 46 printable ASCII characters (`not readings (PPT
   limit 0.2 W)`; a limit above its ceiling adds `too high`: `not readings (EDC limit 9.8e8 A too high)`), which the
   broker's status detail holds after `GetCPUParameters: `. The helper and the store's one-time repair apply this one
-  judgement, so they agree on every record. `rmsdk::VERSION` (3 since the broker judges the stored fields as stored
-  and drops a field it does not store outside its range; 2 since the helper applies it) is raised when the
+  judgement, so they agree on every record (`perfy-model` `rmsdk::tests::the_broker_and_the_repair_agree_on_any_record`:
+  what the broker keeps of a record, as stored, the repair keeps whole whatever the store reports). `rmsdk::VERSION`
+  (4 since a reading of 0 in a reported field refuses the record, item 304; 3 since the broker judges the stored
+  fields as stored and drops a field it does not store outside its range; 2 since the helper applies it) is raised
+  when the
   judgement or the broker's verdicts refuse or drop more, so that the repair runs again over the records stored
   before ([storage.md](storage.md) §10; `perfy-broker` `broker::rmsdk_version_tests` compares the broker's verdicts
   with the judgement's over 20 000 seeded records and pins the version). Checked on the development PC's stored
@@ -297,11 +317,16 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   flagged: the repair also refuses those whose missing value was flagged and is not 0 (a SoC voltage of 0 V, flagged
   since DEC-181, is dropped). Their count needs a read of the store, which the data folder's DACL gives to the
   service and administrators only; the repair's dry run logs it at the first start of the build
-  ([storage.md](storage.md) §10). Kept although they are not readings, open: records of a few fields with values
-  inside their ranges, on 2026-11-06 1 680 records of a PPT of 4.4 W beside a Tctl and core and SoC voltages of 0
-  (dropped), on 2026-11-08 116 records of PPT 141 W above a PPT limit of 116.5 W and TDC 458 A above a TDC limit of
-  386 A, on 2026-11-09 91 records of a PPT of 2 979.6 W and 58 of a Tctl alone, on 2026-11-10 4 413 records of a PPT
-  of 8 W alone.
+  ([storage.md](storage.md) §10). Refused since item 304 (DEC-220; exports of 2026-10-19 to 2026-11-18, 2026-11-18,
+  1 056 373 records, judged by the example with the fields reported in them, the six readings): the records of a
+  reading of 0 beside readings, 1 701 on 2026-11-06 (1 680 of a PPT of 4.4 W beside a Tctl and core and SoC voltages
+  of 0) and 91 on 2026-11-09 (a PPT of 2 979.6 W beside an EDC of 0), so 33 260 refused in all (3.1 %): 2026-11-06
+  31 727 of its 31 728 records, 2026-11-09 211 of 269, 2026-11-08 82 of 198, 2026-11-10 1 240 of 5 653; no stored
+  reading of 0 on the other days. Kept although they are not readings, open: records of a few fields with values
+  inside their ranges and no reading of 0 stored, on 2026-11-08 116 records of PPT 141 W above a PPT limit of
+  116.5 W and TDC 458 A above a TDC limit of 386 A, on 2026-11-09 58 records of a Tctl alone, on 2026-11-10 4 413
+  records of a PPT of 8 W alone. A record that a broker of version 2 or 3 (from 2026-11-16) kept with its zeros
+  dropped is stored without those fields, and the repair cannot tell it from a record without them.
 - Shim (feature `rmsdk`, `perfy-broker`): `build.rs` reads `PERFY_RMSDK_DIR` (a development build input, never read at
   runtime); a missing folder or header with the feature on is a build error. `rm_shim.cpp` defines `RMRONLYSDK` before
   the SDK headers and asserts the layout of the public SDK 3.1.1.5478 headers, read at M0b.3:

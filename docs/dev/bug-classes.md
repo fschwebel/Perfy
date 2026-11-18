@@ -10632,7 +10632,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: judge the record where it is read, on facts no hardware breaks (a PPT limit of at least 1 W; no
   reading or clock setting of a running CPU is exactly 0), and turn a failed record into a failed read with its
   reason; a fact one CPU might lack (one other limit below 1) drops that value only, as does a reading of exactly 0
-  beside readings that are not 0 (a Tctl of 0.000 °C needs sub-zero cooling). Judge a value from both sides: a
+  beside readings that are not 0 in a field the CPU has not reported, while a 0 in a field it reports refuses the
+  record (BC-3044, item 304). Judge a value from both sides: a
   limit above a ceiling no setting reaches (ten times the highest setting found, since "unlimited" settings read
   high) and a reading outside its physical range refuse the record whole (item 301, BC-2997), skipped as a record of
   zeros is, so a false refusal costs readings and, while it lasts, one restart of the vendor code per bound of the
@@ -13377,8 +13378,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   each, does an impossible value drop or flag that value only, while the others are stored?
 - **Prevention**: judge such a record as a whole, with one function the reader and the store share
   (`perfy_model::rmsdk::judge`): any physically impossible value refuses the record, and the exceptions are named (a
-  value of 0 that the caller's zeroing left, a single limit below 1 other than the PPT limit, a value outside its range
-  in a field the store does not hold, BC-1054), each value judged as the store keeps it (BC-602); records stored under
+  value of 0 that the caller's zeroing left in a field the device has not reported, BC-3044; a single limit below 1
+  other than the PPT limit, a value outside its range in a field the store does not hold, BC-1054), each value
+  judged as the store keeps it (BC-602); records stored under
   an older judgement are repaired (BC-2998). A bound on a setting (a limit) lies far above every setting found, ten
   times the highest: a setting rarely changes, so a bound that refused a real one would refuse every record of that
   machine (item 301 review F1).
@@ -13424,6 +13426,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-16 (item 301): the Ryzen Master records that #152, item 292 and item 301 refuse, stored before them:
     repaired once after an upgrade (`rmsdk_repair`, [storage.md](../design/storage.md) §10).
+  - 2026-11-18 (item 304, DEC-220): the judgement refuses a reading of 0 in a field the machine reports
+    (`rmsdk::VERSION` 4): the repair runs again with a cover of its own, on stores that 0.2.850's repair (version
+    3) already repaired, judging every record before its cover; the samples version 3 flagged are neither counted
+    nor flagged again, and its guard counts every record version 4 refuses
+    (`version_4_refuses_what_version_3_kept_on_a_store_it_repaired`,
+    `the_guard_of_version_4_counts_what_version_3_refused`). A record that a broker of version 2 or 3 kept with
+    its zeros dropped is stored without those fields and stays: the repair cannot tell it from a record without
+    them.
   - DEC-181 (SOC-SANE, 2026-11-07): the range of `cpu.voltage.soc` became 0.5 to 2 V, and the SoC voltages of 0 V
     to 0.04 V stored before stay unflagged; the source `rmsdk` alone writes the metric, and the repair flags them:
     a SoC voltage of 0 is dropped and one outside its range refuses its record.
@@ -13721,3 +13731,38 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-18 (item 307, review m4): fixed: `sensors::net_positions` gave one catalogue place to two inventory slots
     with one entity value (in any case), whose rows then merged; the first slot takes the place, the others come after
     the catalogue's adapters (test `sensors` `two_slots_of_one_adapter_keep_two_rows`).
+### BC-3044 A value that means "not filled" dropped in a field the device reports
+
+- **Class**: a judgement of a vendor record treats one value as "not filled" (the 0 a caller's zeroing leaves) and
+  drops it, keeping the rest of the record as readings. That is right for a field the device does not support, which
+  reads that value in every record; in a field the device reports, the same value shows that the vendor did not fill
+  the record, and its other values are no more readings than the dropped one.
+- **Seen in**: item 304 (2026-11-18), the development PC's stored Ryzen Master records: 1 701 records of 2026-11-06
+  (1 680 of a PPT of 4.4 W beside a Tctl and core and SoC voltages of 0) and 91 of 2026-11-09 (a PPT of 2 979.6 W
+  beside an EDC of 0), which the record judgement of version 3 kept with their zeros dropped (DEC-217); the CPU
+  reports all six stored readings, and none of its records of the other days holds a 0.
+- **Search**: the judges of vendor records that drop a sentinel value: `rg -n "fn judge|Dropped|== 0.0" crates/perfy-model/src
+  crates/perfy-broker/src/broker crates/perfy-gpu-amd/src crates/perfy-gpu-nvidia/src crates/perfy-agent/src`; for
+  each dropped sentinel, does the device report the field, and is the sentinel a reading it can give?
+- **Prevention**: keep, per device, the fields it reports (a record of readings gave them a value other than the
+  sentinel); in those fields the sentinel refuses the record, in the others it is dropped
+  (`perfy_model::rmsdk::Reported`). Learn the set from records of readings only, never from a refused record. Where
+  the set is kept across restarts of the vendor code, clear it when the source is held, so that a field reported once
+  by mistake cannot hold the source. A repair of stored data takes the set from the usable stored samples, so it never
+  refuses a record for a field whose every stored value is the sentinel.
+- **Regression test**: `perfy-model` `rmsdk::tests` (`a_stored_reading_of_0_in_a_field_the_machine_reports_refuses_the_record`,
+  `the_records_of_a_ppt_beside_zeros_of_2026_11_06_are_refused`, `reporting_more_fields_only_refuses_more_records`,
+  `the_broker_and_the_repair_agree_on_any_record`); `perfy-broker` `rmsdk_helper::tests`
+  (`a_reading_of_0_in_a_field_the_cpu_reported_is_skipped_not_sent`,
+  `a_helper_started_with_reported_fields_refuses_a_0_from_its_first_record`), `rmsdk_version_tests`
+  (`the_broker_refuses_a_reading_of_0_in_a_field_the_cpu_reports`), `supervisor::tests`
+  (`a_restarted_helper_gets_the_fields_its_cpu_reported_and_a_hold_clears_them`); `perfy-store` `rmsdk_repair::tests`
+  (`version_4_refuses_what_version_3_kept_on_a_store_it_repaired`, `the_guard_of_version_4_counts_what_version_3_refused`,
+  `a_field_whose_every_stored_sample_is_0_or_flagged_is_not_reported`). Each fails with the refusal for a 0 turned off
+  (or, for the supervisor test, the reported fields not passed to the start).
+- **Instances**:
+  - 2026-11-18 (item 304, DEC-220): the Ryzen Master record judgement (`perfy_model::rmsdk::judge`), fixed;
+    `rmsdk::VERSION` 4 repairs the stored records. Checked, not affected: no other judge of a whole vendor record
+    exists; the ADLX, NVML and PawnIO readers read each value on its own (BC-2909 lists them as not judged), and the
+    PDH CPU frequency's filter of values above 0 (`perfy-collect` `providers::cpu::derive`) is a per-value rule on a
+    counter that can read 0.

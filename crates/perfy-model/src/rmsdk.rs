@@ -5,16 +5,18 @@
 //!
 //! Rule (2026-11-16, item 301, DEC-217): a record that holds any physically impossible value is not readings and is
 //! refused whole, since one impossible value shows that the SDK did not fill the record. The exceptions are the values
-//! a record of readings drops: a reading or clock setting of exactly 0 (the shim zeroes `CPUParameters` before each
-//! call, so a field the SDK did not fill reads 0; item 292), a single limit below [`MIN_LIMIT`] other than the PPT
-//! limit (a CPU may report a limit it does not have as 0 rather than -1; #152 review M1, as the broker's helper has
-//! dropped it since), and a value outside its range in one of the six fields the store does not hold
-//! ([`Field::metric`] `None`: the average core voltage, the peak core clock, the VDD and SoC powers and the two clock
-//! settings; integration security review M1, 2026-11-17: no stored value depends on them, and their ranges rest on 40
-//! samples of one PC, so a range that a CPU's normal value left would refuse every record of that CPU). Each value is
-//! judged as the store keeps it: a stored field rounded to the resolution of its series ([`Field::as_stored`],
-//! integration security review I1: a Tctl of 0.05 °C is stored as 0 °C, so it is judged as 0); a refusal names the
-//! value as read.
+//! a record of readings drops: a reading or clock setting of exactly 0 in a field this machine has not reported (the
+//! shim zeroes `CPUParameters` before each call, so a field the SDK did not fill reads 0, and a field a CPU does not
+//! support reads 0 in every record; item 292), a single limit below [`MIN_LIMIT`] other than the PPT limit (a CPU may
+//! report a limit it does not have as 0 rather than -1; #152 review M1, as the broker's helper has dropped it since),
+//! and a value outside its range in one of the six fields the store does not hold ([`Field::metric`] `None`: the
+//! average core voltage, the peak core clock, the VDD and SoC powers and the two clock settings; integration security
+//! review M1, 2026-11-17: no stored value depends on them, and their ranges rest on 40 samples of one PC, so a range
+//! that a CPU's normal value left would refuse every record of that CPU). Since 2026-11-18 (item 304, DEC-220) a
+//! stored reading of exactly 0 in a field this machine reports ([`Reported`]) is an impossible value too: no reading
+//! of a running CPU that reports the field is 0. Each value is judged as the store keeps it: a stored field rounded to
+//! the resolution of its series ([`Field::as_stored`], integration security review I1: a Tctl of 0.05 °C is stored as
+//! 0 °C, so it is judged as 0); a refusal names the value as read.
 //!
 //! [`judge`] applies, in this order:
 //! 0. The fields the store does not hold: a value other than 0 outside its range is dropped, as if absent.
@@ -24,17 +26,21 @@
 //!    ([`Refusal::LowLimit`], the first one named); a single other limit below it is dropped.
 //! 3. Every other value (item 301): a limit above the ceiling of its unit ([`MAX_LIMIT_W`], [`MAX_LIMIT_A`],
 //!    [`MAX_LIMIT_C`]) refuses the record ([`Refusal::HighLimit`]); a reading or clock setting of exactly 0 is
-//!    dropped; any other reading or clock setting outside its physical range ([`Field::range`]), or a value that is
-//!    not finite, refuses the record ([`Refusal::OutOfRange`]).
+//!    dropped, or refused at step 4 when the machine reports its field; any other reading or clock setting outside its
+//!    physical range ([`Field::range`]), or a value that is not finite, refuses the record ([`Refusal::OutOfRange`]).
+//! 4. A stored reading of exactly 0 in a field this machine reports refuses the record (item 304,
+//!    [`Refusal::Zero`], the first such field named).
 //!
 //! The order decides which reason a refused record gives, and with it what the broker's helper does with it
 //! (`perfy-broker` `rmsdk_helper`): a record of zeros is [`Refusal::Unfilled`] whatever its limits, the record of #152
 //! (every value 0 beside a PPT limit of 0.2 W) among them, so that every record of zeros is skipped alike (item 292
 //! follow-up review I-2); a record with readings and a PPT limit of 0.2 W is [`Refusal::LowLimit`], a failed read
-//! (#152); the helper skips the records refused for a high limit or a value out of range as records of zeros, so a
-//! false refusal costs readings and, while it lasts, one restart of the helper and `Init` of the SDK per 30 minutes
-//! (`UNFILLED_LIMIT`), until two runs in a row end on the same field and the broker holds the source `NotSupported`
-//! (TM-57; integration security review M1 and L1).
+//! (#152); the helper skips the records refused for any other reason as records of zeros, so a false refusal costs
+//! readings and, while it lasts, one restart of the helper and `Init` of the SDK per 30 minutes (`UNFILLED_LIMIT`),
+//! until two runs in a row end on the same field and the broker holds the source `NotSupported` (TM-57; integration
+//! security review M1 and L1). Step 4 comes last, so a record that the judgement of version 3 refused gets the same
+//! refusal: the judgement of version 4 refuses more, never otherwise ([`judge`] with [`Reported::NONE`] is that of
+//! version 3).
 
 #![deny(
     clippy::indexing_slicing,
@@ -52,11 +58,12 @@ pub const COUNT: usize = 16;
 /// change: the repair judges only the records stored before the first start of its build, and the broker judged the
 /// later ones, so a new version runs the repair again, with a cover of its own, over the records stored before it
 /// (`perfy-broker` `broker::rmsdk_version_tests` compares the broker's verdicts with this judgement's and pins the
-/// version). 3: a value outside its range in a field the store does not hold is dropped, and each stored field is
+/// version). 4: a stored reading of exactly 0 in a field the machine reports refuses the record (item 304, DEC-220;
+/// after 0.2.850, whose repair was version 3); 3: a value outside its range in a field the store does not hold is dropped, and each stored field is
 /// judged as the store keeps it (integration security review M1 and I1; the broker's verdicts change, the repair's do
 /// not); 2: the broker's helper applies this judgement (item 301 integration); 1 was the repair's alone, beside a
 /// helper that applied only the checks of #152 and item 292.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// The fields of a record, in the order of the shim's record of `GetCPUParameters` (the broker's
 /// `perfy_wire::broker::RmField::ALL`, whose variants carry the same names).
@@ -294,6 +301,9 @@ pub enum Refusal {
     HighLimit(Field, f64),
     /// A reading or a clock setting outside its physical range, or a value that is not finite (item 301).
     OutOfRange(Field, f64),
+    /// A stored reading of exactly 0 (as the store keeps it, [`Field::as_stored`]) in a field this machine reports
+    /// ([`Reported`], item 304): its detail names the field and the value 0, `not readings (Tctl 0 C)`.
+    Zero(Field),
 }
 
 /// The start of every refusal's detail.
@@ -310,14 +320,16 @@ impl Refusal {
             Refusal::LowLimit(f, _) | Refusal::HighLimit(f, _) | Refusal::OutOfRange(f, _) => {
                 Some(*f)
             }
+            Refusal::Zero(f) => Some(*f),
             Refusal::Unfilled => None,
         }
     }
 
     /// The detail: printable ASCII, at most [`MAX_DETAIL`] bytes for the refusals [`judge`] gives, starting with
     /// [`NOT_READINGS`]: `not readings (every reading 0)` or the field with its value and unit, `not readings (PPT
-    /// limit 0.2 W)`, `not readings (SoC voltage 2.3 V)`, in scientific notation from 10^4 on, and a limit above its
-    /// ceiling with [`TOO_HIGH`]: `not readings (EDC limit 9.8e8 A too high)`.
+    /// limit 0.2 W)`, `not readings (SoC voltage 2.3 V)`, in scientific notation from 10^4 on, a limit above its
+    /// ceiling with [`TOO_HIGH`]: `not readings (EDC limit 9.8e8 A too high)`, and a reading of 0 in a field the
+    /// machine reports with the value as stored: `not readings (Tctl 0 C)` (a Tctl read as 0.05 °C is stored as 0).
     pub fn detail(&self) -> String {
         let shown = |v: f64| {
             if v.abs() < 1.0e4 {
@@ -337,6 +349,7 @@ impl Refusal {
                 shown(*v),
                 f.unit()
             ),
+            Refusal::Zero(f) => format!("{NOT_READINGS}{} 0 {})", f.name(), f.unit()),
         }
     }
 }
@@ -382,6 +395,106 @@ impl Dropped {
     }
 }
 
+/// The stored readings this machine reports (item 304, DEC-220): the fields in which a reading of exactly 0 refuses a
+/// record ([`Refusal::Zero`]). Only the six readings the store keeps can be reported ([`Reported::can_hold`]: Tctl,
+/// the PPT power, the TDC and EDC currents, the peak core and SoC voltages); the six fields the store does not keep
+/// and the limits keep their own rules.
+///
+/// Why: the shim zeroes the SDK's record before each call, so a field the SDK did not fill reads 0, and a field a CPU
+/// does not support reads 0 in every record (refusing those would refuse every record of that CPU). A field that a
+/// record of readings has given a value other than 0 is one this CPU supports, and none of these readings of a
+/// running CPU is 0: the package draws power and current while it runs the very call, its cores and SoC are powered,
+/// and the stored resolutions (0.125 °C, 0.1 W, 0.1 A, 0.001 V) keep only values below half a step at 0. A Tctl of
+/// 0 °C needs sub-ambient cooling; a CPU held there loses the records read within half a step of 0 °C (a Tctl that
+/// stays inside that step for 30 minutes would hold the source, which no cooling holds that still). The development
+/// PC's stored records (2026-10-19 to 2026-11-18, about 1.1 million) hold no reading of 0 outside the four days of
+/// SDK failures (2026-11-06, 2026-11-08 to 2026-11-10).
+///
+/// Who decides: the broker's helper, from the records of readings of its broker process ([`Reported::with_record`],
+/// passed to each helper start, cleared when the source is held `NotSupported`); the store's repair, from the
+/// stored `rmsdk` samples ([`Reported::with`] for each field with a usable sample other than 0), so that it never
+/// refuses a record for a field whose every stored sample is 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Reported(u16);
+
+impl Reported {
+    /// No field reported: a reading of 0 is dropped, as by the judgement of version 3.
+    pub const NONE: Reported = Reported(0);
+
+    /// Whether `field` can be reported: a reading the store keeps.
+    pub fn can_hold(field: Field) -> bool {
+        field.kind() == Kind::Reading && field.metric().is_some()
+    }
+
+    /// `self` with `field` reported too (unchanged when the field cannot be, [`Reported::can_hold`]).
+    #[must_use]
+    pub fn with(self, field: Field) -> Reported {
+        if Reported::can_hold(field) {
+            Reported(self.0 | Dropped::bit(field))
+        } else {
+            self
+        }
+    }
+
+    /// Whether `field` is reported.
+    pub fn contains(self, field: Field) -> bool {
+        self.0 & Dropped::bit(field) != 0
+    }
+
+    /// Whether no field is reported.
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The reported fields, in record order.
+    pub fn fields(self) -> impl Iterator<Item = Field> {
+        FIELDS.into_iter().filter(move |f| self.contains(*f))
+    }
+
+    /// The fields reported by either set.
+    #[must_use]
+    pub fn union(self, other: Reported) -> Reported {
+        Reported(self.0 | other.0)
+    }
+
+    /// The set as a number: bit `i` for the field at position `i` of a record (the broker passes it to a helper start
+    /// as `--reported <bits>`).
+    pub fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// The set of `bits` ([`Reported::bits`]); `None` when a bit names a field that cannot be reported.
+    pub fn from_bits(bits: u16) -> Option<Reported> {
+        let all = FIELDS
+            .into_iter()
+            .filter(|f| Reported::can_hold(*f))
+            .fold(0u16, |all, f| all | Dropped::bit(f));
+        (bits & !all == 0).then_some(Reported(bits))
+    }
+
+    /// `self` with the fields that `values`, judged `verdict`, report: for a record of readings, each reading the store
+    /// keeps that the record keeps (present and not dropped) with a stored value other than 0. A refused record reports
+    /// nothing: its values are not readings (a garbage record's SoC voltage of 0.001 V or PPT of 4.4 W proves nothing).
+    #[must_use]
+    pub fn with_record(self, values: &Values, verdict: &Verdict) -> Reported {
+        let Verdict::Keep(dropped) = verdict else {
+            return self;
+        };
+        FIELDS
+            .into_iter()
+            .filter(|f| Reported::can_hold(*f) && !dropped.contains(*f))
+            .filter(|f| {
+                values
+                    .get(f.index())
+                    .copied()
+                    .flatten()
+                    .map(|v| f.as_stored(v))
+                    .is_some_and(|v| v.is_finite() && v != 0.0)
+            })
+            .fold(self, Reported::with)
+    }
+}
+
 /// The judgement of a record.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Verdict {
@@ -398,9 +511,9 @@ impl Verdict {
     }
 }
 
-/// Judges a record (module documentation: the rule and the order of the checks). Each check takes the value the store
-/// keeps ([`Field::as_stored`]); a refusal names the value as read.
-pub fn judge(values: &Values) -> Verdict {
+/// Judges a record of a machine that reports `reported` (module documentation: the rule and the order of the checks).
+/// Each check takes the value the store keeps ([`Field::as_stored`]); a refusal names the value as read.
+pub fn judge(values: &Values, reported: Reported) -> Verdict {
     let read = |field: Field| values.get(field.index()).copied().flatten();
     // 0. A field the store does not hold, outside its range (0 is left to the steps below): dropped, as if absent
     // (integration security review M1).
@@ -441,6 +554,7 @@ pub fn judge(values: &Values) -> Verdict {
         }
     }
     // 3. Every other value (item 301).
+    let mut zero = None;
     for field in FIELDS {
         let Some(value) = present(field) else {
             continue;
@@ -462,12 +576,21 @@ pub fn judge(values: &Values) -> Verdict {
             }
             Kind::Reading | Kind::Setting => {
                 if stored == 0.0 {
+                    // Step 4 refuses it when the machine reports the field (item 304).
+                    if zero.is_none() && reported.contains(field) {
+                        zero = Some(field);
+                    }
                     dropped = dropped.with(field);
                 } else if stored < min || stored > max {
                     return Verdict::Refuse(Refusal::OutOfRange(field, value));
                 }
             }
         }
+    }
+    // 4. A stored reading of 0 in a field the machine reports (item 304): after every check of version 3, so that a
+    // record that version refused keeps its refusal.
+    if let Some(field) = zero {
+        return Verdict::Refuse(Refusal::Zero(field));
     }
     Verdict::Keep(dropped)
 }

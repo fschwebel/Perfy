@@ -1591,6 +1591,7 @@ fn log_repair(progress: &perfy_store::rmsdk_repair::Progress, log: &Logger) {
             ("low_limit", c.low_limit.to_string()),
             ("high_limit", c.high_limit.to_string()),
             ("out_of_range", c.out_of_range.to_string()),
+            ("reported_zero", c.reported_zero.to_string()),
             ("dropped", c.dropped.to_string()),
             ("samples", c.samples.to_string()),
             ("chunks", c.chunks.to_string()),
@@ -1600,6 +1601,15 @@ fn log_repair(progress: &perfy_store::rmsdk_repair::Progress, log: &Logger) {
             ("last", time(c.last)),
             ("judged", c.judged.to_string()),
             ("days_over_half", c.days_over_half.to_string()),
+            // Item 304: the fields the store's samples report, by their metric (a reading of 0 in them refuses).
+            (
+                "reported",
+                c.reported
+                    .fields()
+                    .filter_map(perfy_model::rmsdk::Field::metric)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
         ]
     };
     let (message, fields): (&str, Vec<(&str, String)>) = match progress {
@@ -2821,6 +2831,10 @@ pub(crate) mod tests {
             days: 1,
             first: Some(Timestamp::from_secs(1_793_900_000)),
             last: Some(Timestamp::from_secs(1_793_901_239)),
+            reported: perfy_model::rmsdk::FIELDS.into_iter().fold(
+                perfy_model::rmsdk::Reported::NONE,
+                perfy_model::rmsdk::Reported::with,
+            ),
             ..Counts::default()
         };
         for progress in [
@@ -2876,7 +2890,12 @@ pub(crate) mod tests {
             lines[1].starts_with("INFO  store: rmsdk repair, dry run")
                 && lines[1].contains(" refused=1240 every_reading_0=1239 ")
                 && lines[1].contains(" samples=11152 chunks=9 days=1 ")
-                && lines[1].contains(" first=2026-11-05T17:33:20Z last=2026-11-05T17:53:59Z"),
+                && lines[1].contains(" first=2026-11-05T17:33:20Z last=2026-11-05T17:53:59Z")
+                // Item 304: the refusals for a reading of 0 in a reported field, and those fields.
+                && lines[1].contains(" out_of_range=0 reported_zero=0 dropped=0 ")
+                && lines[1].contains(
+                    " reported=cpu.tctl,cpu.ppt,cpu.tdc,cpu.edc,cpu.voltage.core,cpu.voltage.soc"
+                ),
             "{}",
             lines[1]
         );

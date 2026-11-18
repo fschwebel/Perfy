@@ -1,4 +1,4 @@
-//! The production Ryzen Master helper, `perfy-broker --helper rmsdk --sdk-dir <bin folder>` (M4b,
+//! The production Ryzen Master helper, `perfy-broker --helper rmsdk --sdk-dir <bin folder> [--reported <bits>]` (M4b,
 //! security-architecture.md §4, threat model §9.5). The broker creates it as a child in a job, with the helper
 //! mitigation set at creation, a System32-only `PATH`, the install folder as working folder and two anonymous
 //! pipes ([`perfy_win::helper::spawn_piped`]); the broker also runs the driver pre-flight and the service
@@ -25,9 +25,12 @@
 //!    and `Running` at the next sample, CR-R11-F01/F02), and sends each sample as a fixed-layout record, judged by the
 //!    record judgement that the store's repair applies too ([`judge`], `perfy_model::rmsdk::judge`, item 301): a
 //!    record with a limit below 1 beside readings is a failed read (#152); a record of zeros, or one with a limit
-//!    above its ceiling or a value outside its range, is skipped too, with a `Transient` status per record (item 292,
-//!    item 301; a run of them that lasts [`UNFILLED_LIMIT`] of awake time ends the helper, follow-up review L-3); the
-//!    samples and statuses are the broker's heartbeat; audits the modules
+//!    above its ceiling, a value outside its range or a reading of 0 in a field the CPU reports, is skipped too, with
+//!    a `Transient` status per record (item 292, item 301, item 304; a run of them that lasts [`UNFILLED_LIMIT`] of
+//!    awake time ends the helper, follow-up review L-3); the fields the CPU reports are those the records of readings
+//!    of this broker process gave a value other than 0: the broker passes them to each start (`--reported <bits>`,
+//!    [`parse_args`]) and the helper adds those of its own records; the samples and statuses are the broker's
+//!    heartbeat; audits the modules
 //!    every [`AUDIT_EVERY`] while it samples (SG3A-F06: the SDK can load modules after the audit of step 6), and a
 //!    foreign module ends the helper with the reason;
 //! 8. on `Resume` (sent by the broker after a system resume) un-initialises and initialises the SDK again,
@@ -42,7 +45,7 @@
 //! traits, so that the default test tier drives it with Rust doubles and the `rmsdk` tests drive it with the
 //! real shim on the first-party fake SDK (`shim/rm_fake.cpp`); no test loads an AMD file.
 
-use perfy_model::rmsdk::{self, Refusal, Verdict};
+use perfy_model::rmsdk::{self, Refusal, Reported, Verdict};
 use perfy_model::status::ReasonCode;
 use perfy_wire::broker::{
     Body, COMMAND_LEN, Command, Record, RmField, RmSample, Source, State, Status,
@@ -276,19 +279,21 @@ fn start<S: Sdk, C: Channel, K: Clock>(
     Ok(true)
 }
 
-/// The loop after the SDK is loaded (steps 6 to 8 of the module documentation). Returns the exit code.
+/// The loop after the SDK is loaded (steps 6 to 8 of the module documentation), for a CPU that the broker's earlier
+/// helpers found to report `reported` (item 304). Returns the exit code.
 pub fn run<S: Sdk, C: Channel, K: Clock, L: PciLock>(
     sdk: &mut S,
     channel: &mut C,
     clock: &K,
     lock: &mut L,
+    reported: Reported,
 ) -> u8 {
     let mut out = Out {
         channel,
         clock,
         seq: 0,
     };
-    let code = match sample_loop(sdk, &mut out, lock) {
+    let code = match sample_loop(sdk, &mut out, lock, reported) {
         Ok(code) => code,
         // The broker is gone: nothing to report to.
         Err(_) => exit::OK,
@@ -305,6 +310,7 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
     sdk: &mut S,
     out: &mut Out<'_, C, K>,
     lock: &mut L,
+    mut reported: Reported,
 ) -> Result<u8, String> {
     if !start(sdk, out)? {
         return Ok(exit::FAILED);
@@ -375,8 +381,14 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
         // At most one call per MIN_PERIOD: the next one is due a full period after this one started.
         next_read = now + MIN_PERIOD;
         let read = match lock.with_pci(|| sdk.read()) {
-            Ok(Ok(record)) => match judge(record) {
-                Ok(sample) => Ok(sample),
+            Ok(Ok(record)) => match judge(record, reported) {
+                Ok(sample) => {
+                    // Item 304: the stored readings this record of readings gives other than 0 are reported from
+                    // now on (the sample holds no dropped field).
+                    let values: rmsdk::Values = sample.values.map(|v| v.map(f64::from));
+                    reported = reported.with_record(&values, &Verdict::Keep(rmsdk::Dropped::NONE));
+                    Ok(sample)
+                }
                 // #152 (BC-2909): a record the SDK returns as a success with limits no CPU has beside readings, or
                 // with no reading present, is a failed read, never a sample (beside readings of 0 it is skipped
                 // below, follow-up review I-2).
@@ -389,7 +401,9 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
                 // and neither a failed read nor a read that ends a run of them. The SDK fills its record again on
                 // its own (runs of up to 21 minutes, 2026-11-08 to 2026-11-10); ending the helper would run the
                 // SDK's `Init` again, outside the PCI mutex (TM-57), at every restart. Item 301: so is a record with
-                // a limit above its ceiling or a value outside its range. One status per skipped record, naming its
+                // a limit above its ceiling or a value outside its range; item 304: and one with a reading of 0 in a
+                // field the CPU reports (its end of a run is that of a value out of range, its code names the field).
+                // One status per skipped record, naming its
                 // kind and at most one a second (the reads' period), keeps the broker's heartbeat. Follow-up review
                 // L-3: a run of skipped records, whatever their kinds, that lasts UNFILLED_LIMIT ends the helper, so
                 // that the supervisor's restart initialises the SDK again: a false refusal on hardware nobody here
@@ -515,8 +529,9 @@ pub fn unfilled_end() -> String {
 }
 
 /// The status detail of a run of skipped records that reached [`UNFILLED_LIMIT`] on a record with a limit above its
-/// ceiling or a value outside its range, before the helper ends (item 301): "GetCPUParameters: not readings (values
-/// out of range for 1800 s)".
+/// ceiling, a value outside its range or a reading of 0 in a field the CPU reports (item 304: a value outside what that
+/// field holds on this CPU), before the helper ends (item 301): "GetCPUParameters: not readings (values out of range
+/// for 1800 s)".
 pub fn out_of_range_end() -> String {
     format!("{OUT_OF_RANGE} for {} s)", UNFILLED_LIMIT.as_secs())
 }
@@ -574,12 +589,15 @@ pub fn refusal_detail(refusal: &Refusal) -> String {
 ///    a limit is a setting and "unlimited" reads high; DEC-217), or a reading or clock setting outside the store's
 ///    range of its quantity (DEC-125, DEC-181), refuses the record, since one impossible value shows that the SDK did
 ///    not fill it (item 301; item 292 review L3 dropped such a limit and kept the rest); a reading or clock setting
-///    of exactly 0 is dropped.
+///    of exactly 0 is dropped;
+/// 4. a stored reading of exactly 0 in a field the CPU reports (`reported`: the records of readings of this broker
+///    process gave it a value other than 0) refuses the record (item 304, DEC-220): no reading of a running CPU that
+///    reports the field is 0, so the 0 shows that the SDK did not fill the record.
 ///
 /// The shim's record holds no value that is not finite, and no -1 (`RmSample::from_raw`).
-pub fn judge(mut sample: RmSample) -> Result<RmSample, Refusal> {
+pub fn judge(mut sample: RmSample, reported: Reported) -> Result<RmSample, Refusal> {
     let values: rmsdk::Values = sample.values.map(|v| v.map(f64::from));
-    match rmsdk::judge(&values) {
+    match rmsdk::judge(&values, reported) {
         Verdict::Keep(dropped) => {
             for field in dropped.fields() {
                 if let Some(slot) = sample.values.get_mut(field.index()) {
@@ -817,15 +835,40 @@ fn exe_dir() -> Option<String> {
     Some(dir.strip_prefix("\\\\?\\").unwrap_or(dir).to_owned())
 }
 
-/// Parses `rmsdk --sdk-dir <dir>` (the arguments after `--helper`).
-pub fn parse_args(args: &[String]) -> Result<String, String> {
-    match args {
-        [kind, flag, dir] if kind == "rmsdk" && flag == "--sdk-dir" => {
-            super::settings::check_sdk_dir(dir)?;
-            Ok(dir.clone())
+/// The flag before the fields the CPU reports, as [`Reported::bits`] in decimal (item 304).
+pub const REPORTED_FLAG: &str = "--reported";
+
+/// Parses `rmsdk --sdk-dir <dir> [--reported <bits>]` (the arguments after `--helper`): the SDK folder, and the fields
+/// the broker's earlier helpers found the CPU to report (item 304; none when the flag is absent). The bits are 1 to 5
+/// decimal digits naming stored readings only ([`Reported::from_bits`]); anything else is a usage error.
+pub fn parse_args(args: &[String]) -> Result<(String, Reported), String> {
+    let usage = || {
+        "usage: perfy-broker --helper rmsdk --sdk-dir <the SDK's bin folder> [--reported <bits>]"
+            .to_owned()
+    };
+    let (kind, flag, dir, reported) = match args {
+        [kind, flag, dir] => (kind, flag, dir, None),
+        [kind, flag, dir, reported_flag, bits] if reported_flag == REPORTED_FLAG => {
+            (kind, flag, dir, Some(bits))
         }
-        _ => Err("usage: perfy-broker --helper rmsdk --sdk-dir <the SDK's bin folder>".to_owned()),
+        _ => return Err(usage()),
+    };
+    if kind != "rmsdk" || flag != "--sdk-dir" {
+        return Err(usage());
     }
+    super::settings::check_sdk_dir(dir)?;
+    let reported = match reported {
+        None => Reported::NONE,
+        Some(bits) => bits
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| bits.parse::<u16>().ok())
+            .flatten()
+            .filter(|_| (1..=5).contains(&bits.len()))
+            .and_then(Reported::from_bits)
+            .ok_or_else(usage)?,
+    };
+    Ok((dir.clone(), reported))
 }
 
 /// `perfy-broker --helper ...`: returns the process exit code.
@@ -841,8 +884,8 @@ pub fn main(args: &[String]) -> u8 {
         clock: &clock,
         seq: 0,
     };
-    let sdk_dir = match parse_args(args) {
-        Ok(d) => d,
+    let (sdk_dir, reported) = match parse_args(args) {
+        Ok(parsed) => parsed,
         Err(e) => {
             let _ = out.status(State::Unavailable, Some(ReasonCode::NotSupported), 0, &e);
             return exit::USAGE;
@@ -885,7 +928,7 @@ pub fn main(args: &[String]) -> u8 {
             return exit::FAILED;
         }
     };
-    run(&mut sdk, &mut channel, &clock, &mut pci)
+    run(&mut sdk, &mut channel, &clock, &mut pci, reported)
 }
 
 #[cfg(test)]
@@ -894,6 +937,22 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
+
+    /// The judgement of a helper whose CPU has reported no field yet (the first start of a broker process): a reading
+    /// of 0 is dropped. The tests of item 304 call [`super::judge`] with the set they need.
+    fn judge(sample: RmSample) -> Result<RmSample, Refusal> {
+        super::judge(sample, Reported::NONE)
+    }
+
+    /// The loop of a helper started with no field reported (the first start of a broker process).
+    fn run<S: Sdk, C: Channel, K: Clock, L: PciLock>(
+        sdk: &mut S,
+        channel: &mut C,
+        clock: &K,
+        lock: &mut L,
+    ) -> u8 {
+        super::run(sdk, channel, clock, lock, Reported::NONE)
+    }
 
     /// Virtual time: `sleep` advances it.
     struct FakeClock {
@@ -1865,21 +1924,26 @@ mod tests {
         ]
         .into_iter()
         .chain(every_record_of_2026_11_08_to_10());
-        let mut kinds = [0; 4];
-        for record in refused {
-            let refusal = judge(record.clone()).expect_err("refused");
+        let tctl = Reported::NONE.with(rmsdk::Field::Temperature);
+        let mut kinds = [0; 5];
+        for (record, reported) in refused
+            .map(|r| (r, Reported::NONE))
+            .chain([(a_ppt_beside_zeros(), tctl)])
+        {
+            let refusal = super::judge(record.clone(), reported).expect_err("refused");
             kinds[match refusal {
                 Refusal::LowLimit(..) => 0,
                 Refusal::Unfilled => 1,
                 Refusal::HighLimit(..) => 2,
                 Refusal::OutOfRange(..) => 3,
+                Refusal::Zero(..) => 4,
             }] += 1;
             assert!(
                 refusal_detail(&refusal).starts_with(NOT_READINGS),
                 "{record:?}: {refusal:?}"
             );
         }
-        assert_eq!(kinds, [4, 21, 1, 1], "every kind of refusal");
+        assert_eq!(kinds, [4, 21, 1, 1, 1], "every kind of refusal");
     }
 
     /// Item 292 review I1: the staged steps allow a refusal after a verified start by the state event the broker
@@ -1988,7 +2052,7 @@ mod tests {
                 field.unit()
             );
             for value in values {
-                let refusals = if field.kind() == rmsdk::Kind::Limit {
+                let mut refusals = if field.kind() == rmsdk::Kind::Limit {
                     vec![
                         Refusal::HighLimit(field, value),
                         Refusal::LowLimit(field, value),
@@ -1996,6 +2060,10 @@ mod tests {
                 } else {
                     vec![Refusal::OutOfRange(field, value)]
                 };
+                // Item 304: a reading of 0 in a field the CPU reports has the form of a reading out of its range.
+                if Reported::can_hold(field) {
+                    refusals.push(Refusal::Zero(field));
+                }
                 for refusal in refusals {
                     let detail = refusal_detail(&refusal);
                     let rest = detail.strip_prefix(NOT_READINGS).unwrap_or_default();
@@ -2614,6 +2682,7 @@ mod tests {
             for refusal in [
                 Refusal::OutOfRange(field, 1.0e9),
                 Refusal::HighLimit(field, 1.0e9),
+                Refusal::Zero(field),
             ] {
                 assert_eq!(refused_field(refusal_code(&refusal)), Some(field));
             }
@@ -2622,6 +2691,137 @@ mod tests {
         assert_eq!(refused_field(0), None);
         assert_eq!(refused_field(17), None);
         assert_eq!(refused_field(u32::MAX), None);
+    }
+
+    /// The record of 2026-11-06 that the judgement of version 3 kept (item 304, sensors.md §3.4): a PPT of 4.4 W
+    /// beside a Tctl and core and SoC voltages of 0.
+    fn a_ppt_beside_zeros() -> RmSample {
+        record_of(&[
+            (RmField::Temperature, 0.0),
+            (RmField::PptValue, 4.4),
+            (RmField::PeakCoreVoltage, 0.0),
+            (RmField::SocVoltage, 0.0),
+        ])
+    }
+
+    /// The details of the statuses a run sent with reason `Transient`.
+    fn transient_details(channel: &FakeChannel<'_>) -> Vec<String> {
+        channel
+            .sent
+            .iter()
+            .filter_map(|(_, r)| match &r.body {
+                Body::Status(s) if s.reason == Some(ReasonCode::Transient) => {
+                    Some(s.detail.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Item 304 (DEC-220): once a record of readings gave Tctl a value, a later record with a Tctl of 0 is not readings:
+    /// skipped as a record of zeros is (no sample, a `Transient` status naming the field, neither a failed read nor the
+    /// end of a run of them: more than MAX_READ_FAILURES of them leave the helper running), and the next record of
+    /// readings follows Running. Before the fix the record was sent with the PPT of 4.4 W, its zeros dropped.
+    #[test]
+    fn a_reading_of_0_in_a_field_the_cpu_reported_is_skipped_not_sent() {
+        let skipped = 2 * MAX_READ_FAILURES;
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock).at(f64::from(skipped) + 2.5, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        sdk.reads.push_back(Ok(a_sample()));
+        for _ in 0..skipped {
+            sdk.reads.push_back(Ok(a_ppt_beside_zeros()));
+        }
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::OK);
+        let samples: Vec<&RmSample> = channel
+            .sent
+            .iter()
+            .filter_map(|(_, r)| match &r.body {
+                Body::Sample(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            samples.iter().all(|s| s.get(RmField::PptValue).is_none()),
+            "no PPT of 4.4 W: {samples:?}"
+        );
+        assert_eq!(samples.len(), 3, "the record before and the two after");
+        let details = transient_details(&channel);
+        assert_eq!(details.len(), skipped as usize, "{details:?}");
+        assert!(
+            details
+                .iter()
+                .all(|d| d == "GetCPUParameters: not readings (Tctl 0 C)"),
+            "{details:?}"
+        );
+        assert_eq!(sdk.init_calls, 1, "neither failed reads nor a restart");
+        assert_eq!(channel.states().last(), Some(&(State::Running, None)));
+    }
+
+    /// Item 304: a reading of 0 in a field no record of readings has given a value (a CPU that does not support it
+    /// reads 0 in every record) is dropped and the rest sent, as before.
+    #[test]
+    fn a_reading_of_0_in_a_field_never_reported_is_dropped() {
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock).at(3.5, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        for _ in 0..3 {
+            sdk.reads.push_back(Ok(a_ppt_beside_zeros()));
+        }
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::OK);
+        let samples: Vec<RmSample> = channel
+            .sent
+            .iter()
+            .filter_map(|(_, r)| match &r.body {
+                Body::Sample(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(samples.len() >= 3, "{samples:?}");
+        for s in &samples[..3] {
+            assert_eq!(s.get(RmField::PptValue), Some(4.4_f32));
+            assert_eq!(s.get(RmField::Temperature), None);
+            assert_eq!(s.get(RmField::SocVoltage), None);
+        }
+        assert!(transient_details(&channel).is_empty());
+    }
+
+    /// Item 304: a helper started with the fields its CPU reported to the broker's earlier helpers (`--reported`)
+    /// refuses a reading of 0 in them from its first record, and the run of such records ends at its bound as a run of
+    /// records out of range, its code naming the field, so that the supervisor's hold applies to it.
+    #[test]
+    fn a_helper_started_with_reported_fields_refuses_a_0_from_its_first_record() {
+        let runs = UNFILLED_LIMIT.as_secs() + 2;
+        let clock = FakeClock::new();
+        // A stop after the bound: a helper that sent the records as samples would stop there, with OK.
+        #[allow(clippy::cast_precision_loss)]
+        let mut channel = FakeChannel::new(&clock).at(runs as f64 + 10.0, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        for _ in 0..runs {
+            sdk.reads.push_back(Ok(a_ppt_beside_zeros()));
+        }
+        let tctl = Reported::NONE.with(rmsdk::Field::Temperature);
+        assert_eq!(
+            super::run(&mut sdk, &mut channel, &clock, &mut Free, tctl),
+            exit::FAILED
+        );
+        assert!(channel.sample_times().is_empty());
+        let last: Vec<(u32, String)> = channel
+            .sent
+            .iter()
+            .filter_map(|(_, r)| match &r.body {
+                Body::Status(s) => Some((s.code, s.detail.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            last[last.len() - 2..],
+            [
+                (0, "GetCPUParameters: not readings (Tctl 0 C)".to_owned()),
+                (1, out_of_range_end())
+            ]
+        );
+        assert_eq!(refused_field(1), Some(rmsdk::Field::Temperature));
     }
 
     #[test]
@@ -2650,18 +2850,57 @@ mod tests {
         assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::FAILED);
     }
 
+    /// The SDK's bin folder, and (item 304) the fields the CPU reported to the broker's earlier helpers: decimal bits
+    /// of stored readings only.
     #[test]
-    fn helper_arguments_name_the_sdk_bin_folder_only() {
+    fn helper_arguments_name_the_sdk_bin_folder_and_the_reported_fields_only() {
         let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         assert_eq!(
             parse_args(&args(&["rmsdk", "--sdk-dir", r"C:\SDK\bin"])).unwrap(),
-            r"C:\SDK\bin"
+            (r"C:\SDK\bin".to_owned(), Reported::NONE)
         );
+        let six = rmsdk::FIELDS
+            .into_iter()
+            .fold(Reported::NONE, Reported::with);
+        let bits = six.bits().to_string();
+        assert_eq!(
+            parse_args(&args(&[
+                "rmsdk",
+                "--sdk-dir",
+                r"C:\SDK\bin",
+                REPORTED_FLAG,
+                &bits
+            ]))
+            .unwrap(),
+            (r"C:\SDK\bin".to_owned(), six)
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "rmsdk",
+                "--sdk-dir",
+                r"C:\SDK\bin",
+                "--reported",
+                "0"
+            ]))
+            .unwrap()
+            .1,
+            Reported::NONE
+        );
+        // The PPT limit's bit (position 2) names no reading; 65 536 is no u16.
         for bad in [
             args(&["rmsdk"]),
             args(&["pawnio", "--sdk-dir", r"C:\SDK\bin"]),
             args(&["rmsdk", "--sdk-dir", r"C:\SDK"]),
             args(&["rmsdk", "--sdk-dir", r"C:\SDK\bin", "--x"]),
+            args(&["rmsdk", "--sdk-dir", r"C:\SDK\bin", "--reported"]),
+            args(&["rmsdk", "--sdk-dir", r"C:\SDK\bin", "--reported", "4"]),
+            args(&["rmsdk", "--sdk-dir", r"C:\SDK\bin", "--reported", "65536"]),
+            args(&["rmsdk", "--sdk-dir", r"C:\SDK\bin", "--reported", "-1"]),
+            args(&["rmsdk", "--sdk-dir", r"C:\SDK\bin", "--reported", "+1"]),
+            args(&["rmsdk", "--sdk-dir", r"C:\SDK\bin", "--reported", ""]),
+            args(&["rmsdk", "--sdk-dir", r"C:\SDK\bin", "--reported", "0x3"]),
+            args(&["rmsdk", "--sdk-dir", r"C:\SDK\bin", "--reported", "1", "2"]),
+            args(&["rmsdk", "--sdk-dir", r"C:\SDK\bin", "--x", "1"]),
         ] {
             assert!(parse_args(&bad).is_err(), "{bad:?}");
         }

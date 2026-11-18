@@ -7,16 +7,17 @@
 //! verdicts last changed, so that such a change cannot pass without its review.
 
 use super::rmsdk_helper::judge;
-use perfy_model::rmsdk::{self, FIELDS, Field, Values, Verdict};
+use perfy_model::rmsdk::{self, FIELDS, Field, Reported, Values, Verdict};
 use perfy_testkit::check;
 use perfy_testkit::prop::values_in_ranges;
 use perfy_wire::broker::{RmField, RmSample};
 
-/// The version of the judgement at which the broker's verdicts last changed: 3, when a value outside its range in a
-/// field the collector does not store was dropped instead of refusing the record, and each stored field was judged as
-/// the store keeps it (integration security review M1 and I1); 2, when its helper started to apply the whole
-/// judgement (a limit above its ceiling or a value outside its range refuses the record, item 301).
-const BROKER_VERDICTS: u32 = 3;
+/// The version of the judgement at which the broker's verdicts last changed: 4, when a stored reading of 0 in a field
+/// the CPU reports started to refuse the record (item 304, DEC-220); 3, when a value outside its range in a field the
+/// collector does not store was dropped instead of refusing the record, and each stored field was judged as the store
+/// keeps it (integration security review M1 and I1); 2, when its helper started to apply the whole judgement (a limit
+/// above its ceiling or a value outside its range refuses the record, item 301).
+const BROKER_VERDICTS: u32 = 4;
 
 /// A record of a desktop CPU at work with `changes` applied, as the shim gives it (-1: absent).
 fn record(changes: &[(RmField, f64)]) -> RmSample {
@@ -71,15 +72,23 @@ fn the_version_is_the_one_of_the_brokers_verdicts() {
 
 /// Over records drawn as the judgement's own property test draws them (absent fields, absurd values, the edges of each
 /// field's range and values inside it), sent through the shim's record (-1 and values that are not finite are
-/// absent, the rest an `f32`): the broker refuses a record exactly when the judgement does, for the same reason, and
-/// keeps every other one with the judgement's dropped fields left out.
+/// absent, the rest an `f32`), with a random set of fields the CPU reported (item 304): the broker refuses a record
+/// exactly when the judgement does, for the same reason, and keeps every other one with the judgement's dropped
+/// fields left out.
 #[test]
 fn the_broker_gives_the_judgements_verdict_on_any_record() {
     let ranges = FIELDS.map(Field::range);
     check("rmsdk-broker-verdict", 20_000, |rng, _| {
         let drawn = values_in_ranges(rng, &ranges);
+        let reported = FIELDS
+            .into_iter()
+            .filter(|_| rng.below(2) == 1)
+            .fold(Reported::NONE, Reported::with);
         let sample = RmSample::from_raw(16, &drawn.map(|v| v.unwrap_or(-1.0)));
-        match (judge(sample.clone()), rmsdk::judge(&values(&sample))) {
+        match (
+            judge(sample.clone(), reported),
+            rmsdk::judge(&values(&sample), reported),
+        ) {
             (Ok(kept), Verdict::Keep(dropped)) => {
                 for field in FIELDS {
                     let read = sample.values.get(field.index()).copied().flatten();
@@ -119,9 +128,43 @@ fn the_broker_refuses_what_only_the_whole_judgement_refuses() {
     ] {
         let sample = record(&changes);
         assert!(
-            rmsdk::judge(&values(&sample)).is_refused(),
+            rmsdk::judge(&values(&sample), Reported::NONE).is_refused(),
             "{changes:?}: the whole judgement refuses it"
         );
-        assert!(judge(sample).is_err(), "{changes:?}: the broker refuses it");
+        assert!(
+            judge(sample, Reported::NONE).is_err(),
+            "{changes:?}: the broker refuses it"
+        );
+    }
+}
+
+/// Item 304: the records of 2026-11-06 and 2026-11-09 that the judgement of version 3 kept beside readings of 0 (a PPT
+/// of 4.4 W beside a Tctl and core and SoC voltages of 0; a PPT of 2 979.6 W beside an EDC of 0, sensors.md §3.4): the
+/// broker of a CPU that reports those fields refuses them, as the repair does on a store that holds them.
+#[test]
+fn the_broker_refuses_a_reading_of_0_in_a_field_the_cpu_reports() {
+    let reported = FIELDS.into_iter().fold(Reported::NONE, Reported::with);
+    for changes in [
+        vec![
+            (RmField::Temperature, 0.0),
+            (RmField::PptValue, 4.4),
+            (RmField::PeakCoreVoltage, 0.0),
+            (RmField::SocVoltage, 0.0),
+        ],
+        vec![(RmField::PptValue, 2_979.6), (RmField::EdcValue, 0.0)],
+    ] {
+        let sample = record(&changes);
+        assert!(
+            !rmsdk::judge(&values(&sample), Reported::NONE).is_refused(),
+            "{changes:?}: version 3 kept it"
+        );
+        assert!(
+            rmsdk::judge(&values(&sample), reported).is_refused(),
+            "{changes:?}: the whole judgement refuses it"
+        );
+        assert!(
+            judge(sample, reported).is_err(),
+            "{changes:?}: the broker refuses it"
+        );
     }
 }

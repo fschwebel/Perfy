@@ -10,7 +10,8 @@
 //! 2. A service snapshot, then the helper ([`Launch`]). At the first helper start of the broker process the
 //!    services settle first, under the rule of step 5 (DEC-103: at boot devices still enumerate); the last
 //!    settle snapshot is the reference. Later starts (restarts after a failure) snapshot right before the spawn.
-//!    The helper runs in a job (kill on close, one process, 256 MiB, die on
+//!    The Ryzen Master helper gets the fields its CPU reported to this broker process (`--reported <bits>`, item
+//!    304, [`Run::reported`]). The helper runs in a job (kill on close, one process, 256 MiB, die on
 //!    unhandled exception, CPU cap), the helper mitigation set and the restricted child-process policy at
 //!    creation, a System32-only `PATH`, the install folder as working folder, two anonymous pipes and nothing else
 //!    inherited.
@@ -103,6 +104,7 @@ use super::effects::{Snapshot, compare, side_effects};
 use super::hub::{Audience, Hub};
 use super::notice::Budget;
 use super::settings::{DisabledStore, disabled_text};
+use perfy_model::rmsdk::{Dropped, Reported, Verdict};
 use perfy_model::status::ReasonCode;
 use perfy_win::helper::{CommandWriter, Helper, Job, JobLimits, RecordReader};
 use perfy_wire::broker::{
@@ -297,10 +299,16 @@ impl Launch {
         Ok(l)
     }
 
-    fn spawn(&self, sdk_dir: &str) -> Result<(Helper, Job, RecordReader, CommandWriter), String> {
+    /// Starts the helper with the SDK folder appended to the arguments, then `extra` ([`Run::helper_args`]).
+    fn spawn(
+        &self,
+        sdk_dir: &str,
+        extra: &[String],
+    ) -> Result<(Helper, Job, RecordReader, CommandWriter), String> {
         let job = Job::new(JobLimits::helper(self.cpu_percent)).map_err(|e| e.to_string())?;
         let mut args: Vec<&str> = self.args.iter().map(String::as_str).collect();
         args.push(sdk_dir);
+        args.extend(extra.iter().map(String::as_str));
         let env: Vec<(&str, &str)> = self
             .env
             .iter()
@@ -772,6 +780,7 @@ impl Supervisor {
                     settle: Some(AFTER_BROKER_START),
                     listening: Listening::new(Instant::now(), hub_audience),
                     refused: None,
+                    reported: Reported::NONE,
                 };
                 run.main(with_feature);
             })
@@ -835,6 +844,14 @@ struct Run {
     /// The end of the last run when it was on records refused for a field (integration security review M1): a second
     /// such end in a row on the same field holds the source `NotSupported` ([`Run::hold_not_supported`]).
     refused: Option<Refused>,
+    /// Item 304 (DEC-220): the stored readings to which the Ryzen Master samples of this broker process gave a value
+    /// other than 0 ([`Reported::with_record`] of each sample published), passed to each helper start
+    /// (`--reported <bits>`, [`Run::helper_args`]) so that a helper started again refuses a reading of 0 in them from
+    /// its first record: a restart after a run of skipped records may meet the SDK still failing, as the restarts of
+    /// #152 did on 2026-11-06. Cleared when the source is held `NotSupported` ([`Run::hold_not_supported`]), so that
+    /// the start that ends the hold judges afresh: a field once given a value by a record that was not readings would
+    /// otherwise keep the source held until the broker restarts. Empty for the PawnIO source.
+    reported: Reported,
 }
 
 /// A running helper: the job (dropping it kills the helper), the process and the command pipe.
@@ -1190,6 +1207,8 @@ impl Run {
     /// field and its value), and no helper starts until a system resume (the start then settles first, DEC-91; a run
     /// that ends on the same field again holds the source again) or the next broker start. Returns `true` on a stop.
     fn hold_not_supported(&mut self, detail: &str) -> bool {
+        // Item 304: the start that ends the hold judges afresh (`Run::reported`).
+        self.reported = Reported::NONE;
         self.publish(
             State::Unavailable,
             Some(ReasonCode::NotSupported),
@@ -1207,6 +1226,30 @@ impl Run {
                 Ok(Event::Helper(..)) => {}
             }
         }
+    }
+
+    /// The arguments after the SDK folder: for the Ryzen Master helper, the fields its CPU reported to this broker
+    /// process (item 304, `--reported <bits>`, [`Run::reported`]); none for the PawnIO helper.
+    fn helper_args(&self) -> Vec<String> {
+        match self.source {
+            Source::Rmsdk => vec![
+                super::rmsdk_helper::REPORTED_FLAG.to_owned(),
+                self.reported.bits().to_string(),
+            ],
+            Source::Pawnio | Source::Broker => Vec::new(),
+        }
+    }
+
+    /// Item 304: the fields a published Ryzen Master sample reports (a record of readings the helper judged, its
+    /// dropped fields left out).
+    fn learn(&mut self, sample: &perfy_wire::broker::RmSample) {
+        if self.source != Source::Rmsdk {
+            return;
+        }
+        let values: perfy_model::rmsdk::Values = sample.values.map(|v| v.map(f64::from));
+        self.reported = self
+            .reported
+            .with_record(&values, &Verdict::Keep(Dropped::NONE));
     }
 
     /// Starts the record reader of the helper of `generation`; an error when its thread could not be created.
@@ -1254,7 +1297,8 @@ impl Run {
         let mut before = Some(reference);
         self.publish(State::Starting, None, 0, "starting the helper");
         let started = Instant::now();
-        let (helper, job, records, commands) = match self.launch.spawn(sdk_dir) {
+        let extra = self.helper_args();
+        let (helper, job, records, commands) = match self.launch.spawn(sdk_dir, &extra) {
             Ok(parts) => parts,
             // CreateProcessW is the last fallible step of the spawn: no helper process existed, so no vendor
             // code ran and there is nothing to compare.
@@ -1733,7 +1777,10 @@ impl Run {
                                 // the sample is discarded, after it took from the flood limit (N1r2b-I01).
                                 Ok(true) if settling.is_some() => {}
                                 Ok(true) => match record.body {
-                                    Body::Sample(sample) => self.hub.sample(record.qpc, sample),
+                                    Body::Sample(sample) => {
+                                        self.learn(&sample);
+                                        self.hub.sample(record.qpc, sample);
+                                    }
                                     // The decoder accepts board samples from the pawnio source only, and the
                                     // source check above admits only this helper's.
                                     Body::Board(board) => self.hub.board(record.qpc, board),

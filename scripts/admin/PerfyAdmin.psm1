@@ -5839,7 +5839,8 @@ $script:PerfyZerosState = 'rmsdk: Unavailable (Transient): GetCPUParameters: not
 $script:PerfyOutOfRangeState = 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (values out of range'
 $script:PerfyNotReadingsState = 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings ('
 # Item 301: what follows PerfyNotReadingsState in the state event of a record the helper skips for a value outside its
-# range: a reading or clock setting (a name without " limit ", its value, one of the judgement's units), or a limit
+# range: a reading or clock setting (a name without " limit ", its value, one of the judgement's units; item 304: a
+# reading of 0 in a field the CPU reports has this form, "Tctl 0 C"), or a limit
 # above its ceiling (its name, value and unit, then "too high"). A limit below 1 beside readings (#152), a name with
 # " limit " and no "too high", is a failed read (Test-PerfyEvidenceOutside). A test of the rmsdk helper checks the
 # helper's texts against this form.
@@ -5852,7 +5853,8 @@ function Test-PerfyEvidenceUnfilled {
     (Get-PerfyRmsdkEvidence) says that the helper's newest records were records it skips, which are not readings: the
     SDK returned success without filling its record ("rmsdk: Unavailable (Transient): GetCPUParameters: not readings
     (every reading 0)"), or with a value outside its range ("...(SoC voltage 2.3 V)", "...(EDC limit 1.8e6 A too
-    high)"), or a run of them reached its bound and the helper ends to initialise the SDK again ("...(every reading 0
+    high)") or a reading of 0 in a field the CPU reports ("...(Tctl 0 C)", item 304), or a run of them reached its
+    bound and the helper ends to initialise the SDK again ("...(every reading 0
     for 1800 s)", "...(values out of range for 1800 s)"); each may carry the event budget's count. Runs of records of
     zeros ended on their own after up to 21 minutes, and the cause of such records is not established, so the state
     proves no reading and says nothing about the installation. Another source, or any other text, is not. Pure.

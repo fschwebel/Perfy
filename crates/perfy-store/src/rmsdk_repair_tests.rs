@@ -256,10 +256,35 @@ fn start(store: &mut Store) {
     seal_day_1(store);
 }
 
+/// The fields the fixture's stored samples report (item 304): its records of readings hold the six stored readings
+/// with values other than 0, so a reading of 0 in any of them refuses its record.
+fn fixture_reported() -> Reported {
+    rmsdk::FIELDS
+        .into_iter()
+        .fold(Reported::NONE, Reported::with)
+}
+
+/// The judgement of a record of the fixture, whose samples report the six stored readings.
+fn judged(values: &rmsdk::Values) -> Verdict {
+    rmsdk::judge(values, fixture_reported())
+}
+
+/// The counts of a plan by reason, in the oracle's order.
+fn by_reason(c: &Counts) -> [u64; 5] {
+    [
+        c.unfilled,
+        c.low_limit,
+        c.high_limit,
+        c.out_of_range,
+        c.reported_zero,
+    ]
+}
+
 /// What the judgement makes of the fixture's records over `[from, to)`: refused records by reason (every reading 0,
-/// low limit, high limit, out of range), dropped values, and the samples to flag (present and not out of range).
-fn oracle(from: i64, to: i64) -> ([u64; 4], u64, u64) {
-    let mut refused = [0u64; 4];
+/// low limit, high limit, out of range, a reading of 0 in a reported field), dropped values, and the samples to flag
+/// (present and not out of range).
+fn oracle(from: i64, to: i64) -> ([u64; 5], u64, u64) {
+    let mut refused = [0u64; 5];
     let (mut dropped, mut samples) = (0u64, 0u64);
     let mut t = from;
     while t < to {
@@ -272,7 +297,7 @@ fn oracle(from: i64, to: i64) -> ([u64; 4], u64, u64) {
             let (m, _) = GOOD[i];
             r[i].is_some_and(|v| plausibility(plausible_range(m), v).1 != SampleFlags::NONE)
         };
-        match rmsdk::judge(&values) {
+        match judged(&values) {
             Verdict::Keep(d) => {
                 for (i, (m, _)) in GOOD.iter().enumerate() {
                     if d.contains(Field::from_metric(m).expect("field")) {
@@ -287,6 +312,7 @@ fn oracle(from: i64, to: i64) -> ([u64; 4], u64, u64) {
                     Refusal::LowLimit(..) => 1,
                     Refusal::HighLimit(..) => 2,
                     Refusal::OutOfRange(..) => 3,
+                    Refusal::Zero(..) => 4,
                 }] += 1;
                 samples += (0..10)
                     .filter(|i| r[*i].is_some() && !stored_flagged(*i))
@@ -311,27 +337,22 @@ fn the_dry_run_counts_what_the_repair_changes_and_writes_nothing() {
     // The cover: the tick after the last record stored or in the open block at the first pass (day 1 20:59:50).
     assert_eq!(cover, ts(COVER));
     let (refused, dropped, samples) = oracle(BASE, BASE + DAY + 21 * HOUR);
-    assert_eq!(
-        [
-            plan.unfilled,
-            plan.low_limit,
-            plan.high_limit,
-            plan.out_of_range
-        ],
-        refused
-    );
+    assert_eq!(by_reason(&plan), refused);
     // The 6 records of #152 (every value 0) are records of zeros: judged by their zeros first (item 292 follow-up
-    // review I-2).
+    // review I-2). The record with a Tctl of 0 among readings (day 0 02:00) is refused (item 304: the store's samples
+    // report Tctl), where version 3 dropped its 0.
     assert_eq!(
         refused,
-        [60 + 6 + 6, 0, 1, 1],
+        [60 + 6 + 6, 0, 1, 1, 1],
         "the fixture's refused records"
     );
+    assert_eq!(plan.reported, fixture_reported());
     assert_eq!((plan.dropped, plan.samples), (dropped, samples));
     assert_eq!(plan.days, 2);
-    // Nine series hold a sample to flag in the 00:00 block of day 0 and in the 12:00 and 20:00 blocks of day 1: the
-    // SoC voltages of those records are flagged already (0 V and 2.34 V lie outside its range).
-    assert_eq!(plan.chunks, 9 + 9 + 9);
+    // Nine series hold a sample to flag in the 12:00 and 20:00 blocks of day 1: the SoC voltages of those records are
+    // flagged already (0 V lies outside its range). In the 00:00 block of day 0 the SoC voltage holds one too (item
+    // 304): that of the record with a Tctl of 0, 1.025 V, refused with its record.
+    assert_eq!(plan.chunks, 10 + 9 + 9);
     assert_eq!(plan.first, Some(ts(BASE + HOUR)));
     assert_eq!(
         plan.last,
@@ -379,7 +400,7 @@ fn the_repair_flags_the_refused_records_and_the_dropped_values_only() {
             let field = Field::from_metric(m).expect("field");
             let out_of_range =
                 r[i].is_some_and(|v| plausibility(plausible_range(m), v).1 != SampleFlags::NONE);
-            let expected = match rmsdk::judge(&values) {
+            let expected = match judged(&values) {
                 Verdict::Refuse(_) => r[i].is_some(),
                 Verdict::Keep(d) => d.contains(field) || out_of_range,
             };
@@ -444,9 +465,9 @@ fn the_rollups_are_written_again_from_the_usable_values_and_the_others_kept() {
     let Some(Progress::Done { done, .. }) = seen.last() else {
         panic!("{seen:?}");
     };
-    // Day 0 is rolled up: the rollups of its nine changed series are written again (the SoC voltage's samples were
-    // flagged already); day 1 is not rolled up yet.
-    assert_eq!((done.rollups, done.rollups_kept), (9, 0));
+    // Day 0 is rolled up: the rollups of its ten changed series are written again (the SoC voltage's for the record
+    // with a Tctl of 0, refused since item 304); day 1 is not rolled up yet.
+    assert_eq!((done.rollups, done.rollups_kept), (10, 0));
     for level in [Level::L1, Level::L2] {
         // Tctl 45 °C at 0.125 °C per LSB.
         assert_eq!(min_of(&store.w, tctl, level, BASE), Some(360), "{level:?}");
@@ -543,7 +564,11 @@ fn a_repaired_chunk_takes_a_new_row_id() {
         .filter(|(key, blob)| blobs.get(key) != Some(blob))
         .map(|((series, start), _)| (series, day_start(ts(start)).micros()))
         .collect();
-    assert_eq!(rewritten.len(), 9 + 9, "day 0 and day 1 of nine series");
+    assert_eq!(
+        rewritten.len(),
+        10 + 9,
+        "day 0 of ten series (item 304) and day 1 of nine"
+    );
     let after = row_identities(&store.w);
     assert_eq!(after.len(), identities.len());
     for (key, (count, id)) in &identities {
@@ -747,15 +772,7 @@ fn the_records_after_the_cover_in_its_block_are_not_judged() {
         panic!("{seen:?}");
     };
     let (refused, dropped, samples) = oracle(BASE, COVER);
-    assert_eq!(
-        [
-            plan.unfilled,
-            plan.low_limit,
-            plan.high_limit,
-            plan.out_of_range
-        ],
-        refused
-    );
+    assert_eq!(by_reason(plan), refused);
     assert_eq!((plan.dropped, done.samples), (dropped, samples));
     assert!(done.last.is_some_and(|t| t < ts(COVER)), "{done:?}");
     unflagged(&store.w, &store.rmsdk, COVER, BASE + DAY + 22 * HOUR);
@@ -823,17 +840,10 @@ fn a_day_compacted_before_the_repair_is_judged_up_to_the_cover() {
         panic!("{seen:?}");
     };
     let (refused, dropped, samples) = oracle(BASE, cover);
-    assert_eq!(
-        [
-            plan.unfilled,
-            plan.low_limit,
-            plan.high_limit,
-            plan.out_of_range
-        ],
-        refused
-    );
+    assert_eq!(by_reason(plan), refused);
     assert_eq!((plan.dropped, done.samples), (dropped, samples));
-    assert_eq!((done.rollups, done.rollups_kept), (9, 0));
+    // The ten series of the day: the SoC voltage's for the record with a Tctl of 0 (item 304).
+    assert_eq!((done.rollups, done.rollups_kept), (10, 0));
     unflagged(&w, &rmsdk, cover, BASE + DAY);
 }
 
@@ -1110,7 +1120,7 @@ fn the_cover_is_capped_at_the_writers_clock() {
         panic!("{seen:?}");
     };
     assert_eq!(*done_cover, cover);
-    assert_eq!(done.refused(), 66 + 6 + 1 + 1);
+    assert_eq!(done.refused(), 66 + 6 + 1 + 1 + 1);
 }
 
 /// Integration security review I2 (BC-124): a first pass whose clock is behind the stored records (the service started
@@ -1152,7 +1162,7 @@ fn a_clock_behind_the_stored_records_keeps_no_cover_until_it_passes_them() {
         panic!("{seen:?}");
     };
     assert_eq!(*cover, ts(COVER));
-    assert_eq!(done.refused(), 66 + 6 + 1 + 1);
+    assert_eq!(done.refused(), 66 + 6 + 1 + 1 + 1);
 }
 
 /// Integration follow-up review SR-04 (BC-124): a clock inside the last sealed block, behind records sealed in it (the
@@ -1193,7 +1203,7 @@ fn a_clock_inside_the_last_sealed_block_keeps_no_cover_until_it_passes_the_seal(
         panic!("{seen:?}");
     };
     assert_eq!(*cover, ts(COVER));
-    assert_eq!(done.refused(), 66 + 6 + 1 + 1);
+    assert_eq!(done.refused(), 66 + 6 + 1 + 1 + 1);
 }
 
 /// Item 301 review I6: a real SQLITE_FULL inside a day's apply (`PRAGMA max_page_count` at the database's size, the
@@ -1435,7 +1445,12 @@ fn the_bytes_of_a_block_count_what_it_holds() {
         blobs: vec![Some(blob.clone()); GOOD.len()],
     };
     let mut counts = Counts::default();
-    let (fix, bytes) = judge_block(&target, &block, ts(BASE + DAY), &mut counts).expect("judged");
+    let judge = Judge {
+        judge: rmsdk::judge,
+        reported: Reported::NONE,
+    };
+    let (fix, bytes) =
+        judge_block(&target, judge, &block, ts(BASE + DAY), &mut counts).expect("judged");
     assert_eq!(counts.refused(), n as u64, "every record refused");
     assert_eq!(counts.samples, (n * GOOD.len()) as u64);
     let bits = fix.bytes();
@@ -1910,4 +1925,317 @@ fn slow_the_repair_of_30_days_of_raw_data() {
             .min();
         assert_eq!(min, Some(360), "{level:?}: Tctl 45 °C, no 0 left");
     }
+}
+
+/// The judgement of version 3, which the repair of 0.2.850 applied: a reading of 0 dropped whatever the store's
+/// samples report (item 304).
+fn version_3(values: &rmsdk::Values, _: Reported) -> Verdict {
+    rmsdk::judge(values, Reported::NONE)
+}
+
+/// Runs `repair` on the writer's store, as the maintenance passes of a build run it, with an unlimited budget until it
+/// is finished (at most `max` passes); returns the progress after each pass.
+fn run_repair(w: &Writer, repair: &mut Repair, max: usize) -> Vec<Progress> {
+    let mut seen = Vec::new();
+    for _ in 0..max {
+        let block = w.block();
+        repair
+            .pass(w.connection(), now(), Duration::MAX, |g| {
+                block.tick_range(g)
+            })
+            .expect("pass");
+        seen.extend(repair.progress().cloned());
+        if repair.is_finished() {
+            break;
+        }
+    }
+    seen
+}
+
+/// Item 304: a record of 2026-11-06 that the judgement of version 3 kept (sensors.md §3.4): a PPT of 4.4 W beside a
+/// Tctl and core and SoC voltages of 0, stored as read before item 292 dropped the zeros.
+fn ppt_beside_zeros(_: i64) -> Rec {
+    [
+        Some(0.0),
+        Some(4.4),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(0.0),
+        Some(0.0),
+    ]
+}
+
+/// Item 304: a record of 2026-11-09 that the judgement of version 3 kept: a PPT of 2 979.6 W beside an EDC of 0.
+fn ppt_beside_edc_0(_: i64) -> Rec {
+    let mut r = [None; 10];
+    r[1] = Some(2_979.6);
+    r[5] = Some(0.0);
+    r
+}
+
+/// A record that the broker of 0.2.850 (version 3) stored from a record like [`ppt_beside_zeros`]: its zeros dropped,
+/// so the store holds the PPT alone.
+fn ppt_alone(_: i64) -> Rec {
+    let mut r = [None; 10];
+    r[1] = Some(4.4);
+    r
+}
+
+/// A store with the fixture's series and no record yet (hourly stage rows).
+fn empty_store(dir: &Path) -> Store {
+    let policy = StagePolicy {
+        interval_us: HOUR,
+        ..StagePolicy::default()
+    };
+    let (mut w, series) = fixture(dir, policy);
+    let (rmsdk, pawnio) = register(&mut w);
+    let others = series.get(&GROUP).cloned().unwrap_or_default();
+    Store {
+        w,
+        rmsdk,
+        pawnio,
+        others,
+    }
+}
+
+/// The records of a day of the store: the first two hours, one every [`STEP`] (720), the `k`-th from `kind(k)`.
+fn write_day(store: &mut Store, day: i64, kind: impl Fn(i64) -> fn(i64) -> Rec) {
+    let start = BASE + day * DAY;
+    write(store, start, start + 2 * HOUR, |t| {
+        kind((t - start) / STEP)(t)
+    });
+}
+
+/// A store as 0.2.850 left it, in which its repair (version 3) is still to run: day 0 holds 60 records of a PPT beside
+/// zeros (2026-11-06), 30 records of zeros (item 292), 9 records of a PPT beside an EDC of 0 (2026-11-09), one with a
+/// SoC voltage of 2.34 V (item 301) and readings; every block sealed, the day rolled up.
+fn before_version_3(dir: &Path) -> Store {
+    let mut store = empty_store(dir);
+    write_day(&mut store, 0, |k| match k {
+        0..60 => ppt_beside_zeros,
+        60..90 => zeros,
+        90..99 => ppt_beside_edc_0,
+        99 => |t| with(good(t), &[(9, Some(2.34))]),
+        _ => good,
+    });
+    store.w.seal_due(ts(BASE + DAY)).expect("seal");
+    store
+        .w
+        .run_daily(ts(BASE + DAY + HOUR), &JobPolicy::default())
+        .expect("daily");
+    store
+}
+
+/// Whether the sample of series `id` at `t` is flagged IMPLAUSIBLE (`None`: no sample, or a tick without a value).
+fn flagged_at(w: &Writer, id: SeriesId, t: i64) -> Option<bool> {
+    read_series(w.connection(), None, id, ts(t), ts(t + 1))
+        .expect("read")
+        .points
+        .first()
+        .filter(|p| p.value.is_some())
+        .map(|p| p.flags.contains(SampleFlags::IMPLAUSIBLE))
+}
+
+/// Item 304 (DEC-220): the repair of version 4 on a store that the repair of 0.2.850 (version 3) already repaired, the
+/// broker of 0.2.850 having stored a day of records since. Version 3 dropped the zeros of the records of a PPT beside
+/// zeros and of a PPT beside an EDC of 0 and kept their PPT; version 4, whose store's samples report the six readings,
+/// refuses those records and flags their PPT, the only samples not flagged yet: nothing is counted or flagged twice. Its
+/// plan counts every record it refuses, those version 3 refused included (the guard's shares are those of this
+/// version's judgement). Each version keeps its own marks and cover: version 4's cover lies after the broker's day, and
+/// the marks of version 3 stay as they were. The records the broker of 0.2.850 stored with its zeros dropped (a PPT
+/// alone) cannot be told from a record without those fields, and stay. Before the fix, version 4's plan was version 3's
+/// with nothing to flag, and the PPT of 4.4 W and of 2 979.6 W stayed readings.
+#[test]
+fn version_4_refuses_what_version_3_kept_on_a_store_it_repaired() {
+    let dir = TestDir::new("rmsdk-repair-v3-v4");
+    let mut store = before_version_3(dir.path());
+    let mut v3 = Repair::of_judgement(3, version_3);
+    let seen = run_repair(&store.w, &mut v3, 8);
+    let Some(Progress::Done {
+        cover: Some(v3_cover),
+        plan: v3_plan,
+        ..
+    }) = seen.last().cloned()
+    else {
+        panic!("version 3 done: {seen:?}");
+    };
+    assert_eq!(
+        (
+            v3_plan.unfilled,
+            v3_plan.out_of_range,
+            v3_plan.reported_zero
+        ),
+        (30, 1, 0)
+    );
+    assert_eq!(v3_plan.dropped, 60 * 3 + 9, "the zeros dropped");
+    // The broker of 0.2.850 stores a day more: 30 records of a PPT alone, then readings.
+    write_day(&mut store, 1, |k| if k < 30 { ppt_alone } else { good });
+    store.w.seal_due(ts(BASE + 2 * DAY)).expect("seal");
+    let conn = store.w.connection();
+    let v3_marks: Vec<Option<Timestamp>> = ["", "/cover", "/refused", "/flagged"]
+        .iter()
+        .map(|p| jobs::mark(conn, &format!("repair/rmsdk/v3{p}")).expect("mark"))
+        .collect();
+    assert!(pending(conn).expect("pending"), "version 4 still to run");
+    let before = chunks(&store.w);
+    // This build's repair (the writer's own, version 4).
+    let seen = passes(&mut store.w, 8);
+    let Some(Progress::Done {
+        cover: Some(v4_cover),
+        plan,
+        done,
+        ..
+    }) = seen.last().cloned()
+    else {
+        panic!("version 4 done: {seen:?}");
+    };
+    assert_eq!(plan.reported, fixture_reported());
+    assert_eq!(
+        by_reason(&plan),
+        [30, 0, 0, 1, 60 + 9],
+        "every record version 4 refuses"
+    );
+    assert_eq!(plan.judged, 2 * 720);
+    assert_eq!(plan.dropped, 0);
+    assert_eq!(
+        (plan.samples, done.samples),
+        (69, 69),
+        "the PPT of the 69 records, the only samples not flagged yet"
+    );
+    assert!(
+        v4_cover > v3_cover && v4_cover > ts(BASE + DAY + HOUR),
+        "{v4_cover:?}"
+    );
+    let conn = store.w.connection();
+    let after_marks: Vec<Option<Timestamp>> = ["", "/cover", "/refused", "/flagged"]
+        .iter()
+        .map(|p| jobs::mark(conn, &format!("repair/rmsdk/v3{p}")).expect("mark"))
+        .collect();
+    assert_eq!(after_marks, v3_marks, "version 3's marks as they were");
+    assert_eq!(
+        jobs::mark(conn, &key("cover")).expect("mark"),
+        Some(v4_cover)
+    );
+    // Every sample of the refused records flagged; the PPT alone and the readings not.
+    let ppt = store.rmsdk[1].1;
+    for k in 0..99 {
+        let t = BASE + k * STEP;
+        if (60..90).contains(&k) {
+            continue;
+        }
+        for (m, id) in &store.rmsdk {
+            assert_ne!(flagged_at(&store.w, *id, t), Some(false), "{m} at {k}");
+        }
+    }
+    for k in 0..30 {
+        assert_eq!(
+            flagged_at(&store.w, ppt, BASE + DAY + k * STEP),
+            Some(false)
+        );
+    }
+    unflagged(&store.w, &store.rmsdk, BASE + 100 * STEP, BASE + 2 * HOUR);
+    // Only the PPT's chunk changed: the zeros and the EDC of 0 were flagged by version 3.
+    let after = chunks(&store.w);
+    let changed: Vec<i64> = before
+        .iter()
+        .filter(|(key, blob)| after.get(key) != Some(blob))
+        .map(|((series, _), _)| *series)
+        .collect();
+    assert_eq!(changed, [i64::from(ppt.0)]);
+    // A second start changes nothing.
+    let path = dir.join("perfy.db");
+    drop(store);
+    let conn = db::open(&path, Access::ReadWrite).expect("open");
+    let w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    assert!(!pending(w.connection()).expect("pending"));
+}
+
+/// Item 304: the guard of version 4 counts every record this version refuses, those version 3 refused and flagged
+/// included. A store whose records of zeros version 3 refused (a fifth of them, under its quarter) and applied, with as
+/// many again of a PPT beside zeros that it kept, is held by version 4 (more than a third refused): nothing changes,
+/// version 4's held mark is written beside version 3's done mark, and version 3's flags stay. Its new refusals alone
+/// (a seventh) would have passed the guard.
+#[test]
+fn the_guard_of_version_4_counts_what_version_3_refused() {
+    let dir = TestDir::new("rmsdk-repair-v3-held");
+    let mut store = empty_store(dir.path());
+    for day in 0..4 {
+        write_day(&mut store, day, |k| match k {
+            0..150 => zeros,
+            150..250 => ppt_beside_zeros,
+            _ => good,
+        });
+    }
+    store.w.seal_due(ts(BASE + 4 * DAY)).expect("seal");
+    store
+        .w
+        .run_daily(ts(BASE + 4 * DAY + HOUR), &JobPolicy::default())
+        .expect("daily");
+    let seen = run_repair(&store.w, &mut Repair::of_judgement(3, version_3), 8);
+    let Some(Progress::Done { plan: v3_plan, .. }) = seen.last() else {
+        panic!("version 3 applied: {seen:?}");
+    };
+    assert_eq!((v3_plan.judged, v3_plan.refused()), (2_880, 600));
+    assert!(!held(v3_plan));
+    let before = (chunks(&store.w), rollups(&store.w));
+    let seen = passes(&mut store.w, 8);
+    let Some(Progress::Held { plan, .. }) = seen.last() else {
+        panic!("version 4 held: {seen:?}");
+    };
+    assert_eq!((plan.judged, plan.refused()), (2_880, 1_000));
+    assert_eq!(plan.reported_zero, 400, "its new refusals: 14 %");
+    assert_eq!((chunks(&store.w), rollups(&store.w)), before);
+    let conn = store.w.connection();
+    assert!(jobs::mark(conn, &key("held")).expect("mark").is_some());
+    assert!(jobs::mark(conn, &done_key()).expect("mark").is_none());
+    assert!(jobs::mark(conn, "repair/rmsdk/v3").expect("mark").is_some());
+    // Version 3's flags stay (a record of zeros), and the PPT of a record of a PPT beside zeros stays a reading.
+    assert_eq!(flagged_at(&store.w, store.rmsdk[1].1, BASE), Some(true));
+    assert_eq!(
+        flagged_at(&store.w, store.rmsdk[1].1, BASE + 150 * STEP),
+        Some(false)
+    );
+}
+
+/// Item 304 (DEC-220): a field whose every stored sample is 0, or flagged (a CPU that does not report it; values the
+/// collector or an earlier repair flagged report nothing), is not reported, and its zeros are dropped as before, never a
+/// reason to refuse; the fields with a usable sample other than 0 are reported.
+#[test]
+fn a_field_whose_every_stored_sample_is_0_or_flagged_is_not_reported() {
+    // TDC always 0, the SoC voltage always 0.3 V (flagged by the collector: under its range).
+    let dir = TestDir::new("rmsdk-repair-unreported");
+    let mut store = empty_store(dir.path());
+    write_day(&mut store, 0, |_| {
+        |t| with(good(t), &[(3, Some(0.0)), (9, Some(0.3))])
+    });
+    store.w.seal_due(ts(BASE + DAY)).expect("seal");
+    let targets = targets(store.w.connection()).expect("targets");
+    let [target] = targets.as_slice() else {
+        panic!("{targets:?}");
+    };
+    let got = reported(store.w.connection(), target).expect("reported");
+    assert_eq!(
+        got.fields().collect::<Vec<_>>(),
+        [
+            Field::Temperature,
+            Field::PptValue,
+            Field::EdcValue,
+            Field::PeakCoreVoltage
+        ]
+    );
+    // TDC always 0 beside readings: each 0 dropped (flagged as version 3 did), no record refused.
+    let dir = TestDir::new("rmsdk-repair-tdc-0");
+    let mut store = empty_store(dir.path());
+    write_day(&mut store, 0, |_| |t| with(good(t), &[(3, Some(0.0))]));
+    store.w.seal_due(ts(BASE + DAY)).expect("seal");
+    let seen = passes(&mut store.w, 8);
+    let Some(Progress::Done { plan, .. }) = seen.last() else {
+        panic!("{seen:?}");
+    };
+    assert!(!plan.reported.contains(Field::TdcValue));
+    assert_eq!((plan.refused(), plan.dropped), (0, 720));
 }
