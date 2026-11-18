@@ -9635,10 +9635,26 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-18 (item 318): a resource's lowest state on Bottlenecks read "Off" in the legend and "empty while it is
     off" in a resource lane's hover text, and "Not saturated" in Explain's fold (fixed: the legend's entry is
     `scores::NOT_SATURATED` and the hover text says "empty while it is not saturated"; test `ui_timeline`
-    `the_resource_lanes_legend_says_not_saturated_and_only_with_details_in_both_themes`). Searched: the window's
-    texts for the state (`rg -n "\"Off\"|while it is off|while off" crates/perfy/src/ui`): the other "Off" words name
-    a source switched off (DEC-166), Game Mode or the power saver, another state; Explain's role words name no word
-    for it ("nothing while off", a code comment).
+    `the_resource_lanes_legend_says_not_saturated_and_only_with_details_in_both_themes`). The first search
+    (`rg -n "\"Off\"|while it is off|while off" crates/perfy/src/ui`) matched only the capitalised word and missed
+    the rest, which review m3 found.
+  - 2026-11-18 (item 318, review m3): fixed: the same state still read "off" in the Saturation heading's hover text
+    ("A resource turns on ... and off after 5 s below 0.4"), the fold's ("... that are off and below 0.4") and
+    Measurements' value of a `label.role.*` series ("off"), and an off row of Explain had no word. One word,
+    `scores::NOT_SATURATED`: the role word of an off row ("0.05, not saturated"), the value "not saturated", the hover
+    texts "is on after 3 s at 0.6 or more, and not saturated again after 5 s below 0.4" and "The resources not
+    saturated this second, below 0.4 and without a row; the CPU, memory and a discrete GPU always have a row" (the
+    fold is not every resource not saturated, so the legend's "Not saturated", the lanes' empty state, claims no more
+    than the fold). Search: `rg -n -i '"off"|turns? off|\boff (after|and|below)|while (it is )?off|are off'
+    crates/perfy/src/ui/pages/timeline.rs crates/perfy/src/ui/pages/timeline crates/perfy/src/ui/format.rs
+    crates/perfy/src/ui/glossary.rs crates/perfy/src/ui/lanes.rs`: before, it finds the five places above; after,
+    only other states (Game Mode, the power saver, the sync interval) and comments that cite the classifier's code
+    name. Tests: `scores_tests` `the_lowest_state_has_one_word`,
+    `rows_are_sorted_by_score_and_the_rest_listed_under_them`
+    (updated), `format` `the_classifier_codes_of_the_label_series_read_as_words` (updated), `ui_timeline`
+    `the_seconds_record_gives_the_verdict_and_the_score_rows_in_both_themes` and
+    `two_seconds_with_different_leaders_order_their_rows_differently` (an off row reads "0,05, not saturated"; failed
+    before with "0,05").
 
 ### BC-2731 A Windows-managed change of a non-driver service read as a vendor side effect
 

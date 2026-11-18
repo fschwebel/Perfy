@@ -1096,11 +1096,13 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     broken by priority."), a higher bar not counted ("GPU scores higher but is caused by another resource.", "... but
     is ruled out by the frame timing."), frames held to vsync steps, a lead under 0.3 when the confidence is not
     high ("Leads CPU (all cores) by 0.08."); for a second not limited or capped, a resource on but not counted.
-    Then "Saturation" ("Explain saturation"; hover: "Score from 0 to 1, not a utilisation. A resource turns on after
-    3 s at 0.6 or more and off after 5 s below 0.4."), one row per resource: its name (cut with "…", the full name
-    on hover), a bar on a 0-1 track with a tick at 0.6, in the resource's family colour and shade of the Limited by
-    lane (DEC-130; at least 3:1 against the track in both themes), and the role word from `label.role` ("limiter",
-    "on", "not counted", none while off). No number is drawn; each row is one AccessKit node "Explain score GPU"
+    Then "Saturation" ("Explain saturation"; hover: "Score from 0 to 1, not a utilisation. A resource is on after 3 s
+    at 0.6 or more, and not saturated again after 5 s below 0.4."), one row per resource: its name (cut with "…", the
+    full name on hover), a bar on a 0-1 track with a tick at 0.6, in the resource's family colour and shade of the
+    Limited by lane (DEC-130; at least 3:1 against the track in both themes), and the role word from `label.role`
+    ("limiter", "on", "not counted", "not saturated"; item 318: the classifier's "off" has one word, the legend's,
+    the fold's and Measurements' value of a `label.role.*` series, where a row had none and the hover texts and
+    Measurements said "off"). No number is drawn; each row is one AccessKit node "Explain score GPU"
     valued "0.97, limiter", with the same words on hover. A resource is named as the Limited by lane and the verdict
     name its device (item 302, BC-2999, `scores::resource_names`): the kind alone when the record holds one resource
     of that kind, else a drive the inventory lists with letters by its letters and medium ("Disk D: (HDD)", as its
@@ -1121,9 +1123,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     (at the stored 0.001) keep the catalogue order (CPU (all cores), CPU (single thread), memory, each GPU and its
     VRAM, then the others); each row's egui id is its resource's entity, not its place (BC-2955). Under them the
     fold "Not saturated (4)" (item 302, EXPLAIN-FOOTER; it was a line "Off: ..."), collapsed by default, with the
-    resources that have a score and no row (off and below 0.4) inside, one node "Explain not saturated" valued
-    "Commit charge, Memory bandwidth, Disk, Network"; its header is the AccessKit button "Not saturated (4)" with its
-    expanded state, its hover text "The resources scored this second that are off and below 0.4: they have no row."
+    resources that have a score and no row (not saturated and below 0.4) inside, one node "Explain not saturated"
+    valued "Commit charge, Memory bandwidth, Disk, Network"; its header is the AccessKit button "Not saturated (4)"
+    with its expanded state, its hover text "The resources not saturated this second, below 0.4 and without a row;
+    the CPU, memory and a discrete GPU always have a row." (the fold is not every resource not saturated, item 318)
     (past the raw retention "The resources whose minute mean is below 0.4: they have no row.", no role being read),
     and it keeps its own id, so that it stays open or closed from one second to the next whatever its count. A
     resource without a score this second (a drive not connected now, a source not read) is not listed: the line "No

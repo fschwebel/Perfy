@@ -37,18 +37,25 @@ use std::collections::BTreeMap;
 
 /// The score at and above which a resource turns on (after 3 s), drawn as the track's tick.
 pub const ON_LEVEL: f64 = 0.6;
-/// The score below which a resource turns off (after 5 s).
+/// The score below which a resource is not saturated again (after 5 s; the classifier's role "off").
 pub const OFF_LEVEL: f64 = 0.4;
 /// The lead of the limiter under which the panel says by how much it leads.
 pub const CLOSE_LEAD: f64 = 0.3;
 /// The heading of the block and its hover text.
 pub const HEADING: &str = "Saturation";
-pub const HEADING_HOVER: &str = "Score from 0 to 1, not a utilisation. A resource turns on after 3 s at 0.6 or \
-                                 more and off after 5 s below 0.4.";
-/// The fold of the resources with a score and no row (item 302), headed "Not saturated (n)", and its hover text.
+pub const HEADING_HOVER: &str = "Score from 0 to 1, not a utilisation. A resource is on after 3 s at 0.6 or more, \
+                                 and not saturated again after 5 s below 0.4.";
+/// The word of a resource's lowest state, the classifier's role "off", everywhere the window names it (item 318):
+/// the fold of the resources with a score and no row (item 302), headed "Not saturated (n)", the role word of a row,
+/// the legend of the resource lanes, a resource lane's hover text and the value of a `label.role.*` series.
 pub const NOT_SATURATED: &str = "Not saturated";
-pub const NOT_SATURATED_HOVER: &str =
-    "The resources scored this second that are off and below 0.4: they have no row.";
+/// [`NOT_SATURATED`] after a comma or as a value: "0.21, not saturated".
+pub const NOT_SATURATED_WORD: &str = "not saturated";
+/// The fold's hover text: the resources not saturated and below 0.4 that have no row; others not saturated keep
+/// theirs (CPU (all cores), CPU (single thread), memory, each discrete GPU and its VRAM always have one), so the
+/// fold is not every resource not saturated (review m3).
+pub const NOT_SATURATED_HOVER: &str = "The resources not saturated this second, below 0.4 and without a row; the \
+                                       CPU, memory and a discrete GPU always have a row.";
 /// The fold's hover text past the raw retention, where the rows are the minute's means and no role is known.
 pub const NOT_SATURATED_MINUTE_HOVER: &str =
     "The resources whose minute mean is below 0.4: they have no row.";
@@ -293,13 +300,15 @@ pub struct ScoreRow {
 }
 
 impl ScoreRow {
-    /// The role in words: "limiter", "on", "not counted"; nothing while off.
+    /// The role in words: "limiter", "on", "not counted", "not saturated" (the classifier's "off", by the one word of
+    /// that state, [`NOT_SATURATED`]; item 318, review m3: the row had no word, while the legend and the fold named
+    /// the state).
     pub fn role_word(&self) -> Option<&'static str> {
         match self.role? {
             Role::Dominant => Some("limiter"),
             Role::On => Some("on"),
             Role::Excluded => Some("not counted"),
-            Role::Off => None,
+            Role::Off => Some(NOT_SATURATED_WORD),
         }
     }
 

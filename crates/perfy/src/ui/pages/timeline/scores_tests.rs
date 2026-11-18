@@ -75,7 +75,14 @@ fn rows_are_sorted_by_score_and_the_rest_listed_under_them() {
     let words: Vec<Option<&str>> = b.rows.iter().map(ScoreRow::role_word).collect();
     assert_eq!(
         words,
-        [Some("limiter"), Some("on"), None, Some("on"), None, None]
+        [
+            Some("limiter"),
+            Some("on"),
+            Some("not saturated"),
+            Some("on"),
+            Some("not saturated"),
+            Some("not saturated")
+        ]
     );
 }
 
@@ -575,4 +582,36 @@ fn bars_contrast_with_their_track_in_both_themes() {
             assert!(c >= 3.0, "{theme:?} {kind:?}: {c:.2}:1");
         }
     }
+}
+
+/// Item 318 (review m3): the classifier's role "off" has one word wherever Bottlenecks and Measurements name it: an
+/// off row's word, the value of a `label.role.*` series, the Saturation heading's and the fold's hover texts. They
+/// read "off" or nothing ("A resource turns on ... and off after 5 s below 0.4", "... that are off and below 0.4").
+/// The fold's hover text says that the fold is not every resource not saturated: the CPU, memory and a discrete GPU
+/// keep their rows.
+#[test]
+fn the_lowest_state_has_one_word() {
+    let row = ScoreRow {
+        kind: ResourceKind::Mem,
+        entity: EntityKey::memory(),
+        name: "Memory".to_owned(),
+        full: "Memory".to_owned(),
+        score: 0.05,
+        role: Some(Role::Off),
+    };
+    assert_eq!(row.role_word(), Some(NOT_SATURATED_WORD));
+    assert_eq!(
+        crate::ui::format::state_text("label.role.mem", 0.0).as_deref(),
+        Some(NOT_SATURATED_WORD)
+    );
+    assert!(NOT_SATURATED_WORD.eq_ignore_ascii_case(NOT_SATURATED));
+    for hover in [HEADING_HOVER, NOT_SATURATED_HOVER] {
+        let words: Vec<&str> = hover
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        assert!(!words.contains(&"off"), "{hover}");
+        assert!(hover.contains(NOT_SATURATED_WORD), "{hover}");
+    }
+    assert!(NOT_SATURATED_HOVER.contains("always have a row"));
 }

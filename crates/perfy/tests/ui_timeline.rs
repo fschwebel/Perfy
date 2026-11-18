@@ -4284,7 +4284,8 @@ fn the_seconds_record_gives_the_verdict_and_the_score_rows_in_both_themes() {
         );
         assert_eq!(
             value_of(&h, "Explain score Memory"),
-            profile(look).number(0.05, 2)
+            // Item 318 (review m3): an off row by the one word of that state.
+            format!("{}, not saturated", profile(look).number(0.05, 2))
         );
         // Item 302: the resources with a score and no row are in a fold, collapsed by default.
         assert_eq!(fold_open(&h, 4), Some(false));
@@ -4326,7 +4327,7 @@ fn two_seconds_with_different_leaders_order_their_rows_differently() {
     );
     assert_eq!(
         value_of(&h, "Explain score GPU"),
-        profile(DARK).number(0.05, 2)
+        format!("{}, not saturated", profile(DARK).number(0.05, 2))
     );
 }
 

@@ -4419,7 +4419,7 @@ mod tests {
 
     /// LUI-32: the resource lanes drew the load heat map at fixed levels (95, 60, 8 %), so they read as load. They
     /// draw a role: solid while the resource is the dominant limiter (the limiter lane's fill), light while it is
-    /// on, nothing while it is off.
+    /// on, nothing while it is not saturated.
     /// AI.4 (AI-D2): the AI phase lane names the phase of each AI run from its tags, merges adjacent seconds of one
     /// phase, and is absent while the period holds no AI second; the lane is there with and without details.
     #[test]

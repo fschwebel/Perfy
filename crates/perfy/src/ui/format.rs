@@ -414,7 +414,10 @@ pub fn state_text(metric: &str, v: f64) -> Option<String> {
             .and_then(perfy_analyze::record::Role::from_code)
             .map(|r| {
                 match r {
-                    perfy_analyze::record::Role::Off => "off",
+                    // Item 318 (review m3): the one word of that state, as Bottlenecks names it.
+                    perfy_analyze::record::Role::Off => {
+                        crate::ui::pages::timeline::scores::NOT_SATURATED_WORD
+                    }
                     perfy_analyze::record::Role::On => "on",
                     perfy_analyze::record::Role::Excluded => "on, behind another resource",
                     perfy_analyze::record::Role::Dominant => "dominant",
@@ -702,7 +705,11 @@ mod tests {
             state_text("label.role.gpu", 3.0).as_deref(),
             Some("dominant")
         );
-        assert_eq!(state_text("label.role.mem", 0.0).as_deref(), Some("off"));
+        // Item 318 (review m3): the role "off" by the one word of the state; it read "off".
+        assert_eq!(
+            state_text("label.role.mem", 0.0).as_deref(),
+            Some("not saturated")
+        );
         assert_eq!(state_text("label.role.mem", 9.0), None);
         let build = perfy_analyze::workload::Workload::Build;
         assert_eq!(
