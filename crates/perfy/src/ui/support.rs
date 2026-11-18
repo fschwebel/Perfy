@@ -525,17 +525,18 @@ fn got(input: &Input, source: &str, wants: &dyn Fn(&str) -> bool) -> Got {
         };
     };
     let has = input.has(source, wants);
-    // DEC-166: a source switched off is one cause, not a limitation of each component it feeds.
-    if crate::ui::tone::standing(status) == crate::ui::tone::Standing::Off {
-        return Got::Off {
-            stop: crate::ui::tone::safety_stop(status),
-        };
-    }
     // Item 309: the agent's GPU sources share the agent's merged status; each is judged by its own state
     // (`source_names::own_status`, decided 2026-11-18), so an AMD GPU's frozen sample does not make the NVIDIA
     // readings, or ADL's memory controller load, partly read (review M1). A timestamp the driver does not keep is Ok
     // with a note.
     let shown = crate::ui::pages::sensors::shown_status(source, status);
+    // DEC-166: a source switched off is one cause, not a limitation of each component it feeds; a GPU vendor switched
+    // off by its own part of the agent's merged status too (item 339).
+    if crate::ui::tone::standing(&shown) == crate::ui::tone::Standing::Off {
+        return Got::Off {
+            stop: crate::ui::tone::safety_stop(&shown),
+        };
+    }
     let detail = crate::ui::off::detail(status);
     let sample = match source_names::gpu_share(source, &detail) {
         source_names::GpuShare::Own(part) => part.gpu_sample().map(|(s, _)| s),

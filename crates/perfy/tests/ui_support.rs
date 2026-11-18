@@ -798,6 +798,64 @@ fn a_gpu_status_of_another_form_is_shown_as_received_in_both_themes() {
     }
 }
 
+/// Item 339: a GPU vendor the agent switched off keeps a part of its own in the agent's merged GPU status
+/// ("adlx: DisabledByConfig: ", Degraded only to carry it beside the running NVIDIA source; before, the off vendor had
+/// no part and showed Ok). Its sources read "Off" on Now, About and Components, in the weak tone, with the window's
+/// words for a source turned off in the configuration, and the Hardware support card says it is off, not a limitation
+/// ("not read"); the NVIDIA source, which runs, stays Ok: an off vendor does not count in another's state. With a
+/// frozen ADLX sample beside an NVIDIA source switched off, NVML reads Off and ADLX Degraded. In both themes.
+#[test]
+fn a_gpu_vendor_switched_off_reads_off_in_both_themes() {
+    const OFF: &str = "adlx: DisabledByConfig: ";
+    const CONFIG: &str = "It is turned off in config.toml.";
+    let amd_off = || degraded_gpu(ReasonCode::DisabledByConfig, OFF, true);
+    for look in [DARK, LIGHT] {
+        // Now: the state of each ADLX value names its source off.
+        let mut h = source_harness(amd_off(), look);
+        tall(&mut h);
+        let states: Vec<String> = h
+            .query_all_by_label_contains(" status")
+            .filter_map(|n| n.value())
+            .filter(|v| v.contains("source AMD GPU (ADLX)"))
+            .collect();
+        assert!(!states.is_empty(), "Now shows ADLX values");
+        for state in &states {
+            assert!(state.ends_with("source AMD GPU (ADLX) Off"), "{state}");
+        }
+        let h = on_about(amd_off(), look);
+        let v = visuals(&h);
+        for id in ["adlx", "adl"] {
+            assert_eq!(value_of(&h, &format!("{id} status")), "Off", "{id}");
+            assert_eq!(value_of(&h, &format!("{id} reason")), CONFIG, "{id}");
+            assert_eq!(
+                dot_before(&h, &format!("{id} status")),
+                Some(Tone::Weak.colour_in(&v)),
+                "{id}"
+            );
+        }
+        assert_eq!(value_of(&h, "nvml status"), "Ok");
+        let h = on_components(amd_off(), look);
+        for id in ["adlx", "adl"] {
+            assert_eq!(value_of(&h, &format!("GPU: {id} status")), "Off", "{id}");
+        }
+        let lines = lines(&h, Component::Gpu);
+        assert!(
+            lines.contains(
+                &"Temperatures, clocks, power, fan and VRAM: off. It is turned off in the service's configuration."
+                    .to_owned()
+            ),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("not read.")), "{lines:?}");
+        let both = format!("{FROZEN}; nvml: DisabledByConfig: ");
+        let h = on_about(degraded_gpu(ReasonCode::Hung, &both, true), look);
+        assert_eq!(value_of(&h, "nvml status"), "Off");
+        assert!(value_of(&h, "nvml reason").starts_with(CONFIG));
+        assert_eq!(value_of(&h, "adlx status"), "Degraded");
+        assert_eq!(value_of(&h, "adl status"), "Ok");
+    }
+}
+
 #[test]
 fn the_now_line_names_the_limits_and_opens_the_card_in_both_themes() {
     for look in [DARK, LIGHT] {

@@ -293,13 +293,14 @@ pub fn dismiss_key(id: &str, reason: ReasonCode) -> String {
     format!("{DISMISS_PREFIX}{id}.{}", reason.code())
 }
 
-/// The sources in the Off standing, each once with its merged status, in the order of the status; none before the
-/// first status.
+/// The sources in the Off standing, each once with its status as About shows it (`sensors::shown_sources`: a GPU
+/// vendor switched off by its own part of the agent's merged GPU status, item 339), in the order of the status; none
+/// before the first status.
 pub fn off_sources(model: &Model) -> Vec<(String, SourceStatus)> {
     let Some(status) = &*model.status else {
         return Vec::new();
     };
-    crate::ui::pages::sensors::merged_sources(&status.sources)
+    crate::ui::pages::sensors::shown_sources(&status.sources)
         .into_iter()
         .filter(|e| tone::standing(&e.status) == Standing::Off)
         .map(|e| (e.source.as_str().to_owned(), e.status))
@@ -545,6 +546,47 @@ mod tests {
         assert_eq!(
             dismiss_key("pawnio", ReasonCode::UnexpectedSideEffect),
             "off.pawnio.13"
+        );
+    }
+
+    /// Item 339: the agent's merged GPU status, Degraded with the part of the AMD vendor switched off beside a running
+    /// NVIDIA one, is given to `adlx`, `adl` and `nvml`; Measurements' off lines name the AMD sources off, each by its
+    /// own state, and leave NVML, which runs, out. They read the merged status, which is not off.
+    #[test]
+    fn a_gpu_vendor_switched_off_is_an_off_source_by_its_own_state() {
+        use perfy_model::identity::SourceName;
+        use perfy_wire::ui::{ServiceState, SourceEntry, StatusReply};
+        let merged = SourceStatus::Degraded {
+            reason: ReasonCode::DisabledByConfig,
+            detail: "adlx: DisabledByConfig: ".to_owned(),
+        };
+        let mut model = Model::default();
+        model.apply(crate::ui::source::Event::Status(StatusReply {
+            state: ServiceState::Running,
+            config_error: false,
+            no_agent_in_session: false,
+            sources: ["pdh", "adlx", "adl", "nvml"]
+                .into_iter()
+                .map(|id| SourceEntry {
+                    source: SourceName::new(id).expect("name"),
+                    status: if id == "pdh" {
+                        SourceStatus::Ok
+                    } else {
+                        merged.clone()
+                    },
+                })
+                .collect(),
+        }));
+        let off: Vec<String> = off_sources(&model).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(off, ["adlx", "adl"]);
+        assert!(is_off(&model, "adlx") && !is_off(&model, "nvml"));
+        let (_, status) = off_sources(&model)
+            .into_iter()
+            .next()
+            .expect("an off source");
+        assert_eq!(
+            history_text("adlx", &status),
+            "AMD GPU (ADLX) is off: its series have no data while it is turned off in the configuration."
         );
     }
 }

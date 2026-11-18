@@ -1707,7 +1707,12 @@ on `adlx` with a passing line, "...: not read now. The driver repeats the same G
 values." ("partly read now ... of one GPU" when the inventory lists several AMD GPUs), and a timestamp the driver
 does not keep (`NotSupported`; the values still sent) is Ok with a note, "...: read. The driver gives no sample
 time; Perfy shows the GPU's values without checking their age.", no limitation. A refused vendor beside a running
-one is Unavailable with its own reason. About's Sources table and Components' sources say each part as a sentence
+one is Unavailable with its own reason. A vendor switched off has a part of its own without a detail ("nvml:
+DisabledByConfig: ", item 339; the agent's merged status is Degraded only to carry it beside a running vendor): its
+sources are Off, as any source turned off in the configuration ("Off" with a weak dot, "It is turned off in
+config.toml." on About and Components, "...: disabled in config.toml" on Now, "...: off. It is turned off in the
+service's configuration." on the Hardware support card, no limitation), and the running vendor's sources stay Ok;
+an older agent left that part out, and the vendor read Ok. About's Sources table and Components' sources say each part as a sentence
 (`source_names::gpu_reason_line`): the source's own first, the others headed by their source's name ("AMD GPU
 (ADLX): ..."), never the reason's code name, and the GPU named by its label when the catalogue's ADLX series are of
 one GPU and the inventory lists one AMD GPU, "one GPU" when it lists several (`Model::adlx_gpu_words`; the agent's

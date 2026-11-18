@@ -9867,6 +9867,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `LineKind::Off`).
   - 2026-11-02: Now drew a red line per card and about 45 "source error" rows (fixed: one off notice, `left_to_line`).
   - 2026-11-02: Components drew a row of dashes per PawnIO series (fixed: one weak "off" line per card).
+  - 2026-11-18 (item 339): a GPU vendor switched off by its own part of the agent's merged GPU status was a "not
+    read" limitation on the Hardware support card, which judged "off" on the received merged status (Degraded)
+    (fixed: `support::got` judges the shown status; BC-3030).
 
 ### BC-2751 A sentence that promises a behaviour the code does not have
 
@@ -14549,3 +14552,36 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     of any contained source; the cause is cut to 128 bytes and the detail to 256).
   - 2026-11-18 (item 309): `cooler::CoolerSource::fail` (fixed: an OS read or open error went whole into the
     status detail; cut to 256 bytes).
+
+### BC-3030 A merged status that leaves out a member's state, so that the member reads as another's
+
+- **Class**: a status that stands for several members (the agent's one GPU status for its AMD and NVIDIA vendors)
+  keeps a part for some states only; a reader that splits it per member takes a member without a part for Ok or for
+  the whole's state, though the member is in a state the merge left out.
+- **Seen in**: item 339 (2026-11-18): `perfy_agent::gpus::merge_status` left out a vendor switched off (`Disabled`)
+  beside a running one, so the merged status was Ok or held the other vendor's part only, and the window, which shows
+  each GPU source by its own part since item 309, showed the off vendor Ok on Now, About, Components and the Hardware
+  support card. Both vendors follow one switch (`Configure.gpu`, `[vendors] adlx`) until `Configure` gains a switch
+  per vendor, so the state does not occur with the current collector.
+- **Search**: every merge of member statuses into one (`merge_status` in `perfy-agent`; `sensors::merged_sources`
+  in the window, which takes the worse status per source name), and every reader that splits a merged status
+  (`source_names::own_status`, `gpu_share`) or judges a state on the received merged status before the split
+  (`support::got`'s off check, `off::off_sources`).
+- **Prevention**: a merge keeps a part for each member whose state differs from the merged one (a vendor switched off:
+  "<name>: DisabledByConfig: "), and a reader judges each member by its own state (`sensors::shown_status`,
+  `sensors::shown_sources`), never by the merged one.
+- **Regression test**: `perfy-agent` `gpus::tests::a_vendor_switched_off_keeps_a_part_of_its_own`; `perfy`
+  `ui::off::tests::a_gpu_vendor_switched_off_is_an_off_source_by_its_own_state`,
+  `ui::source_names::tests::a_gpu_vendor_switched_off_reads_off_by_its_own_part`; `ui_support`
+  `a_gpu_vendor_switched_off_reads_off_in_both_themes`.
+- **Instances**:
+  - 2026-11-18 (item 339): `merge_status` (fixed: a vendor switched off keeps a part of its own; beside a running
+    vendor the merged status is Degraded only to carry it, its reason the merged one only when it is the only part;
+    beside vendors that do not run, it follows their parts under their reason).
+  - 2026-11-18 (item 339): `support::got` judged "off" on the received merged status (fixed: on the shown status;
+    BC-2750).
+  - 2026-11-18 (item 339): `off::off_sources` (Measurements' off lines) read the merged status (fixed:
+    `sensors::shown_sources`).
+  - Kept: a vendor not present (`NotPresent`) beside a running one has no part by design (R26-F03: no problem), and its
+    sources read Ok (`ui_sensors`
+    `a_refused_nvidia_source_shows_its_own_state_and_an_amd_only_machine_is_not_flagged`).

@@ -385,8 +385,10 @@ pub fn gpu_share<'a>(id: &str, detail: &'a str) -> GpuShare<'a> {
 ///   says it.
 /// - A frozen sample ([`GpuSample::Frozen`], the values withheld) is Degraded `Hung`, on `adlx` only.
 /// - Any other part is a vendor that does not run (the agent lists a running vendor only with a sample state):
-///   Unavailable with that part's reason.
-/// - No part of `id` in a Degraded status (another vendor's state): Ok.
+///   Unavailable with that part's reason; a vendor switched off ("nvml: DisabledByConfig: ", item 339) is then in
+///   the Off standing and reads "Off".
+/// - No part of `id` in a Degraded status (another vendor's state): Ok. The agent gives a vendor switched off a part
+///   of its own since item 339; an older agent left it out, and such a vendor reads Ok.
 ///
 /// The detail stays the merged one, so that the texts still find each part.
 pub fn own_status(id: &str, status: &SourceStatus) -> Option<SourceStatus> {
@@ -910,5 +912,55 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Item 339: the agent gives a vendor switched off a part without a detail ("nvml: DisabledByConfig: ",
+    /// `perfy_agent::gpus::merge_status`). Its sources are in the Off standing with the configuration's sentence and
+    /// the reports' "off" word; the running vendor's sources stay Ok.
+    #[test]
+    fn a_gpu_vendor_switched_off_reads_off_by_its_own_part() {
+        use crate::ui::tone::{Standing, standing};
+        let detail = format!("{FROZEN}; nvml: DisabledByConfig: ");
+        let parts = vendor_parts(&detail).expect("parts");
+        assert_eq!(
+            parts[1],
+            VendorPart {
+                vendor: "nvml",
+                reason: Some(ReasonCode::DisabledByConfig),
+                text: ""
+            }
+        );
+        let merged = SourceStatus::Degraded {
+            reason: ReasonCode::Hung,
+            detail: detail.clone(),
+        };
+        let nvml = own_status("nvml", &merged).expect("its own state");
+        assert_eq!(standing(&nvml), Standing::Off);
+        assert_eq!(
+            own_status("adl", &merged),
+            Some(SourceStatus::Ok),
+            "the AMD vendor runs"
+        );
+        let none = |_: u32| None;
+        assert!(
+            gpu_reason_line("nvml", &detail, &none)
+                .expect("a line")
+                .starts_with("It is turned off in config.toml. AMD GPU (ADLX): ")
+        );
+        let words = own_words("nvml", &merged).expect("words");
+        assert_eq!(
+            words.text(&|t, r| format!("{t} (code {})", r.code())),
+            "off: disabled in the configuration (code 15)"
+        );
+        // Alone beside a running vendor: Degraded only to carry the part.
+        let alone = SourceStatus::Degraded {
+            reason: ReasonCode::DisabledByConfig,
+            detail: "nvml: DisabledByConfig: ".to_owned(),
+        };
+        assert_eq!(own_status("adlx", &alone), Some(SourceStatus::Ok));
+        assert_eq!(
+            own_status("nvml", &alone).map(|s| standing(&s)),
+            Some(Standing::Off)
+        );
     }
 }

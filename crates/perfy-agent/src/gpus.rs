@@ -11,7 +11,10 @@
 //!   `Degraded` when one runs and another is unavailable for a reason other than `NotPresent` (R26-F03: a refusal
 //!   of vendor code stays visible) or a vendor is `Degraded` (security review of item 309, N1), with a refusal's
 //!   reason first and each such vendor's name, reason and detail; `Disabled` when all are off; else `Unavailable`
-//!   with the most telling reason (a refusal before `NotPresent`) and every vendor's detail.
+//!   with the most telling reason (a refusal before `NotPresent`) and every vendor's detail. A vendor switched off
+//!   (`Disabled`) beside another keeps a part of its own, "<name>: DisabledByConfig: " without a detail, so that the
+//!   window shows it off rather than Ok (item 339): `Degraded` when one runs, carrying that part (its reason is the
+//!   merged one only when no other vendor has a part), and in `Unavailable` among the others' parts.
 //! - Nothing merged is sent before every vendor reported its status, at start and after a new connection.
 //! - A resume (`resumed`) is passed to each vendor source.
 
@@ -98,22 +101,27 @@ pub fn merge_status(statuses: &[(&str, Option<&SourceStatus>)]) -> Option<Source
         .iter()
         .any(|(_, s)| matches!(s, SourceStatus::Ok | SourceStatus::Degraded { .. }))
     {
-        let problems: Vec<(&str, ReasonCode, &str, bool)> = known
+        // The rank of a part's reason for the merged reason: a refusal, then a Degraded vendor, then a vendor
+        // switched off.
+        let problems: Vec<(&str, ReasonCode, &str, u8)> = known
             .iter()
             .filter_map(|(n, s)| match s {
                 SourceStatus::Unavailable { reason, detail }
                     if *reason != ReasonCode::NotPresent =>
                 {
-                    Some((*n, *reason, detail.as_str(), true))
+                    Some((*n, *reason, detail.as_str(), 0))
                 }
                 SourceStatus::Degraded { reason, detail } => {
-                    Some((*n, *reason, detail.as_str(), false))
+                    Some((*n, *reason, detail.as_str(), 1))
                 }
+                // Item 339: a vendor switched off keeps a part of its own, so that the window shows it off rather
+                // than Ok; the merged status is Degraded only to carry it.
+                SourceStatus::Disabled { reason } => Some((*n, *reason, "", 2)),
                 _ => None,
             })
             .collect();
-        // A refusal's reason first: it is the one that says vendor code was refused.
-        let Some(first) = problems.iter().find(|p| p.3).or_else(|| problems.first()) else {
+        // A refusal's reason first: it is the one that says vendor code was refused (the first of the best rank).
+        let Some(first) = problems.iter().min_by_key(|p| p.3) else {
             return Some(SourceStatus::Ok);
         };
         let parts: Vec<(&str, ReasonCode, &str)> =
@@ -138,9 +146,18 @@ pub fn merge_status(statuses: &[(&str, Option<&SourceStatus>)]) -> Option<Source
         .iter()
         .find(|(_, r, _)| *r != ReasonCode::NotPresent)
         .map_or(first.1, |(_, r, _)| *r);
+    // Item 339: a vendor switched off keeps its part beside the others', in vendor order.
+    let parts: Vec<(&str, ReasonCode, &str)> = known
+        .iter()
+        .filter_map(|(n, s)| match s {
+            SourceStatus::Unavailable { reason, detail } => Some((*n, *reason, detail.as_str())),
+            SourceStatus::Disabled { reason } => Some((*n, *reason, "")),
+            _ => None,
+        })
+        .collect();
     Some(SourceStatus::Unavailable {
         reason,
-        detail: merged_detail(&unavailable),
+        detail: merged_detail(&parts),
     })
 }
 
@@ -470,6 +487,80 @@ mod tests {
                 detail: "adlx: NotSupported: timestamp; nvml: SignatureInvalid: signer".to_owned()
             })
         );
+    }
+
+    /// Item 339: a vendor switched off (`Disabled`) beside a running one had no part in the merged status, which was
+    /// Ok or held the other vendor's part only, so the window showed the off vendor Ok. It keeps a part of its own,
+    /// "<name>: DisabledByConfig: " (no detail); its reason is the merged one only when no other vendor has a part,
+    /// and the merged status is Degraded only to carry it (Ok has no detail). Beside a vendor that does not run, its
+    /// part follows the other's under the other's reason. Every vendor off stays Disabled. The detail still fits the
+    /// wire.
+    #[test]
+    fn a_vendor_switched_off_keeps_a_part_of_its_own() {
+        let off = SourceStatus::Disabled {
+            reason: ReasonCode::DisabledByConfig,
+        };
+        assert_eq!(
+            merge_status(&[("adlx", Some(&SourceStatus::Ok)), ("nvml", Some(&off))]),
+            Some(SourceStatus::Degraded {
+                reason: ReasonCode::DisabledByConfig,
+                detail: "nvml: DisabledByConfig: ".to_owned()
+            })
+        );
+        let frozen = SourceStatus::Degraded {
+            reason: ReasonCode::Hung,
+            detail: "the ADLX sample of GPU 0 is frozen".to_owned(),
+        };
+        assert_eq!(
+            merge_status(&[("adlx", Some(&frozen)), ("nvml", Some(&off))]),
+            Some(SourceStatus::Degraded {
+                reason: ReasonCode::Hung,
+                detail: "adlx: Hung: the ADLX sample of GPU 0 is frozen; nvml: DisabledByConfig: "
+                    .to_owned()
+            })
+        );
+        let failing = SourceStatus::Degraded {
+            reason: ReasonCode::Transient,
+            detail: "a read failed".to_owned(),
+        };
+        assert_eq!(
+            merge_status(&[("adlx", Some(&off)), ("nvml", Some(&failing))]),
+            Some(SourceStatus::Degraded {
+                reason: ReasonCode::Transient,
+                detail: "adlx: DisabledByConfig: ; nvml: Transient: a read failed".to_owned()
+            }),
+            "the off vendor first, the other's reason"
+        );
+        let gone = SourceStatus::Unavailable {
+            reason: ReasonCode::NotPresent,
+            detail: "nvml.dll not found".to_owned(),
+        };
+        assert_eq!(
+            merge_status(&[("adlx", Some(&off)), ("nvml", Some(&gone))]),
+            Some(SourceStatus::Unavailable {
+                reason: ReasonCode::NotPresent,
+                detail: "adlx: DisabledByConfig: ; nvml: NotPresent: nvml.dll not found".to_owned()
+            })
+        );
+        assert_eq!(
+            merge_status(&[("adlx", Some(&off)), ("nvml", Some(&off))]),
+            Some(off.clone())
+        );
+        let long = SourceStatus::Degraded {
+            reason: ReasonCode::Hung,
+            detail: "x".repeat(400),
+        };
+        let Some(merged) = merge_status(&[("adlx", Some(&long)), ("nvml", Some(&off))]) else {
+            panic!("a merged status")
+        };
+        assert!(
+            AgentMessage::GpuStatus(merged.clone()).to_payload().is_ok(),
+            "{merged:?}"
+        );
+        let SourceStatus::Degraded { detail, .. } = merged else {
+            panic!("degraded")
+        };
+        assert!(detail.ends_with("; nvml: DisabledByConfig: "), "{detail}");
     }
 
     /// BC-3049 (item 309): two vendors' details of 200 bytes each made a merged detail over the wire's 256 bytes; the

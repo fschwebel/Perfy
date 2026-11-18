@@ -914,7 +914,11 @@ definition; a threshold needs load measurements)*.
   Ok NVML source hid the AMD source's Degraded timestamp or frozen sample), with a refusal's reason first and each
   such vendor's name, reason and detail, otherwise the most telling reason with each vendor's detail ("<vendor>:
   <reason>: <detail>" joined by "; "; each vendor's detail is cut to an equal share of the wire's 256 bytes, so that the
-  status always encodes, item 309, BC-3049). The module audits are process-wide: every vendor's audit accepts the files any vendor verified
+  status always encodes, item 309, BC-3049). A vendor switched off (`Disabled`) beside another keeps a part of its
+  own, "<vendor>: DisabledByConfig: " without a detail, so that the window shows it off rather than Ok (item 339,
+  BC-3030): with a running vendor the status is `Degraded` to carry it, with the off vendor's reason only when no
+  other vendor has a part; with vendors that do not run, it follows their parts in `Unavailable`; with every vendor
+  off it stays `Disabled`. The module audits are process-wide: every vendor's audit accepts the files any vendor verified
   and loaded, and modules directly in the driver-store folder of such a file (§9 step 7, R26-F01, R26-F02). `[vendors] adlx` (`Configure.gpu`) switches both vendors until
   `Configure` gains a switch of its own. The collector's `nvml` provider writes the series and follows the `adlx`
   provider's verdicts; the judge uses the NVML die temperature of an NVIDIA GPU (§5.6). Tests: a first-party fake
