@@ -69,7 +69,9 @@
 //!   refuses, those version 3 refused included (storage.md §10, "Second run").
 //! - **Reported fields** (item 304, DEC-220): the judgement refuses a stored reading of exactly 0 in a field the
 //!   machine reports; the repair takes, per target, the stored readings with a usable sample other than 0 ([`reported`],
-//!   read once before the dry run), so it never refuses a record for a field whose every stored sample is 0.
+//!   read once before the dry run and kept with the planned mark, so that a dry run again after a kill during the
+//!   apply judges with the same sets, follow-up review L4), so it never refuses a record for a field whose every
+//!   stored sample is 0.
 //! - **Bounds**: the memory of one block, counted per pass ([`Progress::Done`] `peak_bytes`): its ticks, its blobs,
 //!   the values of its target series as `f64` with one flag each, one decoded chunk and one bit per sample to flag
 //!   (about 10.7 MB for a day block of 86 400 ticks and ten series). The apply holds less: the columns are gone when
@@ -583,11 +585,23 @@ impl Repair {
                         return Ok(());
                     }
                     self.units = units(conn, &self.targets, cover)?;
-                    self.reported = self
-                        .targets
-                        .iter()
-                        .map(|t| reported(conn, t))
-                        .collect::<Result<_, _>>()?;
+                    // Item 304 follow-up review L4: a dry run again after a kill during the apply judges with
+                    // the sets of the dry run that decided to apply, kept with its planned mark.
+                    let planned = jobs::mark(conn, &key_of(version, "planned"))?.is_some();
+                    self.reported = Vec::with_capacity(self.targets.len());
+                    for target in &self.targets {
+                        let kept = if planned {
+                            jobs::mark(conn, &reported_key(version, target))?
+                                .and_then(|bits| u16::try_from(bits.micros()).ok())
+                                .and_then(Reported::from_bits)
+                        } else {
+                            None
+                        };
+                        self.reported.push(match kept {
+                            Some(set) => set,
+                            None => reported(conn, target)?,
+                        });
+                    }
                     self.stage = Stage::Plan {
                         at: 0,
                         plan: Counts {
@@ -646,7 +660,7 @@ impl Repair {
                         // starts, so that a dry run again after a kill during the apply applies too. Its refused
                         // share can rise meanwhile (raw retention removes older days, refused or not), and holding
                         // then would leave the store partly repaired under a held mark that says nothing changed.
-                        jobs::set_mark(conn, &key_of(version, "planned"), cover)?;
+                        plan_apply(conn, version, cover, &self.targets, &self.reported)?;
                         self.stage = Stage::Planned { plan };
                         self.progress = Some(Progress::Planned { cover, plan });
                     }
@@ -657,7 +671,12 @@ impl Repair {
                     self.stage = Stage::Apply {
                         at: 0,
                         plan: *plan,
-                        done: Counts::default(),
+                        // Item 304 follow-up review I5: the done counts name the fields judged with, as the
+                        // plan does (the done log line showed none).
+                        done: Counts {
+                            reported: plan.reported,
+                            ..Counts::default()
+                        },
                     };
                 }
                 Stage::Apply { at, plan, done } => {
@@ -747,6 +766,39 @@ fn reported(conn: &Connection, target: &Target) -> Result<Reported, RepairError>
         }
     }
     Ok(out)
+}
+
+/// The `job_state` row that keeps, with the planned mark, the fields the store's samples of `target` reported to the
+/// dry run that decided to apply (item 304 follow-up review L4; `done_until`: the bits, [`Reported::bits`]).
+fn reported_key(version: u32, target: &Target) -> String {
+    key_of(
+        version,
+        &format!("planned/reported/{}/{}", target.group.0, target.entity),
+    )
+}
+
+/// Writes the planned mark (the guard's decision to apply, its cover) with the fields of each target the dry run
+/// judged with, in one transaction (item 304 follow-up review L4): a dry run again after a kill during the apply
+/// takes the same sets, whatever the samples read then (raw retention, a sample flagged meanwhile), so the apply and
+/// its continuation judge alike.
+fn plan_apply(
+    conn: &Connection,
+    version: u32,
+    cover: Timestamp,
+    targets: &[Target],
+    reported: &[Reported],
+) -> Result<(), RepairError> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    for (target, set) in targets.iter().zip(reported) {
+        jobs::set_mark(
+            &tx,
+            &reported_key(version, target),
+            Timestamp::from_micros(i64::from(set.bits())),
+        )?;
+    }
+    jobs::set_mark(&tx, &key_of(version, "planned"), cover)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Writes the done mark with the counts of what was changed, in one transaction.

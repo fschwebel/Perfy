@@ -2107,6 +2107,8 @@ fn version_4_refuses_what_version_3_kept_on_a_store_it_repaired() {
         panic!("version 4 done: {seen:?}");
     };
     assert_eq!(plan.reported, fixture_reported());
+    // Follow-up review I5: the done counts name the fields judged with too.
+    assert_eq!(done.reported, fixture_reported());
     assert_eq!(
         by_reason(&plan),
         [30, 0, 0, 1, 0, 60 + 9],
@@ -2289,4 +2291,56 @@ fn version_4_refuses_the_records_of_a_single_limit_below_0_that_version_3_kept()
         }
     }
     unflagged(&store.w, &store.rmsdk, BASE + 10 * STEP, BASE + 2 * HOUR);
+}
+
+/// Item 304 follow-up review L4: the fields a dry run judged with are kept with its planned mark, and a dry run again
+/// after a kill during the apply takes them, whatever the samples read then: here the samples of EDC read as 0
+/// meanwhile (their chunk rows' minimum and maximum set to 0), yet the 50 records with an EDC of 0 are refused, as by
+/// the dry run that decided to apply. Before, the dry run again read the set afresh and kept those records.
+#[test]
+fn a_dry_run_again_after_a_kill_judges_with_the_planned_fields() {
+    let dir = TestDir::new("rmsdk-repair-planned-set");
+    let mut store = empty_store(dir.path());
+    write_day(&mut store, 0, |k| {
+        if k < 50 {
+            |t| with(good(t), &[(5, Some(0.0))])
+        } else {
+            good
+        }
+    });
+    store.w.seal_due(ts(BASE + DAY)).expect("seal");
+    let edc = store.rmsdk[5].1;
+    let mut planned = false;
+    for _ in 0..8 {
+        store.w.continue_repair(now(), Duration::MAX).expect("pass");
+        if let Some(Progress::Planned { plan, .. }) = store.w.repair_progress() {
+            assert_eq!(plan.reported_zero, 50);
+            planned = true;
+            break;
+        }
+    }
+    assert!(planned, "{:?}", store.w.repair_progress());
+    // A kill before the apply, and the samples of EDC read as 0 at the next start.
+    let path = dir.join("perfy.db");
+    drop(store);
+    let conn = db::open(&path, Access::ReadWrite).expect("open");
+    conn.execute(
+        "UPDATE raw_chunk SET min_value = 0, max_value = 0 WHERE series = ?1",
+        [i64::from(edc.0)],
+    )
+    .expect("edc read as 0");
+    let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    let seen = passes(&mut w, 8);
+    let Some(Progress::Done { plan, done, .. }) = seen.last() else {
+        panic!("{seen:?}");
+    };
+    assert!(
+        plan.reported.contains(Field::EdcValue),
+        "{:?}",
+        plan.reported
+    );
+    assert_eq!((plan.reported_zero, done.reported_zero), (50, 50));
+    for k in 0..50 {
+        assert_eq!(flagged_at(&w, edc, BASE + k * STEP), Some(true), "{k}");
+    }
 }

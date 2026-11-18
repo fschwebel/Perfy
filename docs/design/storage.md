@@ -609,11 +609,17 @@ Resolution = max(sensor LSB, analysis step):
     reports. The repair takes, per target, the stored readings with a usable sample other than 0 in a sealed chunk,
     before its cover or after it, from the chunk rows' minimum and maximum (which leave IMPLAUSIBLE samples out, so
     a value the collector or an earlier repair flagged reports nothing; `rmsdk_repair::reported`), once before the
-    dry run, and the apply judges with the same sets. A field whose every stored sample is 0 is not reported: its
+    dry run, and the apply judges with the same sets. The sets of the dry run that decides to apply are written
+    with its planned mark, in one transaction (`repair/rmsdk/v4/planned/reported/<group>/<entity>`, the bits), and
+    a dry run again after a kill during the apply takes them instead of reading the samples again, which raw
+    retention or a flag set meanwhile can change (follow-up review L4, 2026-11-18: the apply and its continuation
+    judged with sets read at different times). The set is still read from the usable samples of every record,
+    those the same run refuses included; a field given a value only by records it refuses is reported, and the
+    guard holds a plan that refuses every record for it. A field whose every stored sample is 0 is not reported: its
     zeros are dropped as before, never a reason to refuse. A record is judged on its stored values, flagged or not,
     so a record whose 0 an earlier repair flagged as dropped is refused once its field is reported. The dry run
     logs the reported fields by their metric (`reported=cpu.tctl,...`) and the refusals for a 0 among the reasons
-    (`reported_zero`).
+    (`reported_zero`); the done line names the same fields (follow-up review I5: it named none).
   - Steps: the dry run counts the records the judgement refuses (by reason), the values it drops, the samples to
     flag, the chunks, the days, the first and the last refused record, the records judged and the group-days with more
     than half of their records refused; the host logs it (`WriterStatus::repair`). A guard (review L1,
