@@ -13919,7 +13919,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `engine::tests::a_snapshot_applies_from_the_second_after_it_was_taken_and_only_when_facts_change`;
   `perfy-collector` `analytics::tests::the_online_path_stores_a_record_per_second_and_the_keep_hint_of_the_idle_gate`
   (a record for every second, the last two included).
-- **Instances**: none shipped (found in design).
+- **Instances**:
+  - 2026-11-18 (item 322, design): every end of a classifier settles its waiting seconds (fixed before shipping).
+  - 2026-11-18 (item 322, security review L2): a crash leaves the seconds the classifier was waiting on without
+    labels; the relabel skipped them as dropped seconds, so the seconds before them got less look-ahead than
+    online. `label_feed` steps a crash's tail as look-ahead only (fixed; test `relabel::tests::a_crash_tail_is_look_ahead_for_the_relabel_and_stays_unlabelled`, failed before; `label_feed::tests`).
+  - 2026-11-18 (item 322, security review L3): Explain's recompute stepped a second the online queue dropped, so
+    it disagreed with the stored labels around it; it follows the relabel's rule (fixed; test
+    `recompute::tests::explain_treats_a_dropped_second_as_a_gap`, failed before).
 
 ### BC-3025 A text that still describes a rule that changed
 

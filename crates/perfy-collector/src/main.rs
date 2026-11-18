@@ -46,6 +46,7 @@ mod format;
 mod frametiming;
 mod host;
 mod ipc;
+mod label_feed;
 mod layout;
 mod logging;
 mod migrate_cmd;

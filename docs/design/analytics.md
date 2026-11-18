@@ -757,6 +757,23 @@ before it runs as a service (AGENTS.md §6).
   - A dropped second (queue full) at the boundary with a newer block already relabelled reads as a restart (a
     version change across a gap) and ends the replay's episodes and session there; the online classifier continued
     them.
+  - Look-ahead (DEC-224; `label_feed`): a stored second without a stored label was dropped by the online queue (a
+    gap for the classifier) or was waiting for its look-ahead when the collector crashed. The store records
+    neither, so the replay, the relabel and Explain's recompute alike, tells them apart by the run of the
+    seconds: unlabelled seconds right after a labelled one that end their run of consecutive seconds are a
+    crash's tail, and the first two are stepped as look-ahead only (their labels are not written, as online);
+    unlabelled seconds that a labelled one follows in the run are a gap. A drop in the last seconds of a run
+    before a stop reads as a crash's tail, so the replay settles the seconds before it with more samples than the
+    online classifier did; Explain reads 120 s past the second for this rule (`RUN_END_SECONDS`), and a longer
+    unlabelled run reads as a crash's tail.
+  - An Explain of one of the newest 2 s is provisional: its stored label is not written yet, and the recompute
+    settles it with the seconds that exist.
+  - A new layout (LE-02) or a new `[analytics]` configuration settles the online classifier's waiting seconds with
+    fewer samples and restarts it, as at a stop; the replays do not see these restarts and settle those seconds
+    with their full look-ahead.
+  - A panic while the analytics worker writes the labels one call settled drops the rest of that call's labels;
+    the worker then settles its waiting seconds and restarts the classifier (BC-3029), and the replays label the
+    dropped seconds.
 - **What is rewritten**, in one transaction on the writer thread (`Writer::relabel_block`), in the label group only
   (pinned to id 10, `relabel::LABEL_GROUP_ID`; a rewrite of another group, of a series whose metric does not start
   with `label.`, or whose labels were read from another series than `label.version` is refused; label metrics in

@@ -1149,6 +1149,48 @@ fn a_rewrite_applied_twice_is_stale_the_second_time() {
     assert_eq!(rows(&db), once, "no row inserted twice");
 }
 
+/// 322 (review L2, BC-3024): a crash leaves the last two seconds the online classifier read without labels (it was
+/// waiting for their look-ahead). The relabel steps them as look-ahead only: the second before them gets the
+/// label it had online (busy from second 17, so LIMITED with seconds 18 and 19 in its window), and they stay
+/// without a label. Here the store holds the flushed label of a stop at second 17 (UNCONSTRAINED), which the
+/// aged copy relabels.
+#[test]
+fn a_crash_tail_is_look_ahead_for_the_relabel_and_stays_unlabelled() {
+    let inputs: Vec<SecondInput> = (0..20)
+        .map(|t| crate::analytics::tests::second(t, 17))
+        .collect();
+    let mut h = Harness::new("relabel-crash-live", true);
+    for (k, i) in inputs.iter().enumerate() {
+        if k < 18 {
+            h.feed(i);
+        } else {
+            h.feed_unclassified(i);
+        }
+    }
+    let h = sealed_live(h, &[], false, |_, _| {});
+    let dir = TestDir::new("relabel-crash");
+    let db = copy(&h.dir.join("perfy.db"), &dir);
+    let (from, to) = (at(0), at(20));
+    assert_eq!(labels(&db, from, to).len(), 18);
+    age(&db);
+    relabel_all(&db);
+    let relabelled = labels(&db, from, to);
+    let ticks: Vec<i64> = relabelled
+        .iter()
+        .map(|l| l.t.micros_since(from) / SECOND_US)
+        .collect();
+    assert_eq!(
+        ticks,
+        (0..18).collect::<Vec<_>>(),
+        "18 and 19 keep no label"
+    );
+    assert_eq!(
+        relabelled.last().and_then(|l| l.state),
+        Some(perfy_analyze::label::State::Limited),
+        "second 17 with 18 and 19 in its window"
+    );
+}
+
 /// N3R-F07: the store pins the label group to the id the collector registers its label series in.
 #[test]
 fn the_store_pins_the_collectors_label_group() {

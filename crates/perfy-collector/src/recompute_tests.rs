@@ -75,12 +75,14 @@ fn read_without_references(view: &StoreView, from: Timestamp, to: Timestamp) -> 
     let (mut stream, facts) =
         InputStream::open(view, from, to, to, References::Ignore).expect("stream");
     let inputs = stream.next(view, to).expect("inputs");
+    let labelled = stream.labelled(view, from, to).expect("labelled");
     Stored {
         layout: stream.layout,
         facts: facts.facts,
         snapshots: facts.snapshots,
         inputs,
         cfg: ClassifierConfig::default(),
+        labelled,
     }
 }
 
@@ -535,5 +537,39 @@ fn replayed_fixtures_give_the_records_the_offline_recompute_gives() {
                 "{name}: replayed second differs offline"
             );
         }
+    }
+}
+
+/// 322 (review L3, BC-3024): a second the online queue dropped (stored, never classified) is a gap for Explain's
+/// recompute as for the relabel and the online classifier: the seconds around it are explained with the labels
+/// stored for them. Busy from second 9 and second 10 dropped: online, second 9 was settled at the gap with 7 to 9
+/// (UNCONSTRAINED); stepping 10 would put 10 and 11 in its window (LIMITED).
+#[test]
+fn explain_treats_a_dropped_second_as_a_gap() {
+    let mut h = Harness::new("recompute-dropped", true);
+    for t in 0..20 {
+        let i = crate::analytics::tests::second(t, 9);
+        if t == 10 {
+            h.feed_unclassified(&i);
+        } else {
+            h.feed(&i);
+        }
+    }
+    h.stop();
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let from = Timestamp::from_secs(T0);
+    let stored = stored_labels(&view, from, Timestamp::from_secs(T0 + 20));
+    let data = read(&view, from, Timestamp::from_secs(T0 + 20)).expect("read");
+    for s in stored
+        .iter()
+        .filter(|s| (7..13).contains(&(s.t.micros_since(from) / 1_000_000)))
+    {
+        let e = data.explain(s.t).expect("explained");
+        assert_eq!(
+            (Some(e.label.state), e.label.dominant.map(|d| d.kind)),
+            (s.state, s.dominant().map(|d| d.kind)),
+            "second {}",
+            s.t.micros_since(from) / 1_000_000
+        );
     }
 }

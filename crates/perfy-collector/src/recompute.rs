@@ -35,6 +35,10 @@ use std::collections::{BTreeMap, HashMap};
 
 /// Seconds read before an explained second, so that smoothing, hysteresis and the 60 s windows are warm.
 pub const WARM_UP_SECONDS: i64 = 300;
+/// Seconds read after an explained second's look-ahead, so that the relabel's rule (`label_feed`) sees where a run
+/// of unlabelled seconds after it ends: a labelled second (they were dropped) or a gap (a crash's tail). A longer
+/// unlabelled run reads as a crash's tail.
+pub const RUN_END_SECONDS: i64 = 120;
 
 /// Stored values of one tick.
 type Values = Vec<(SeriesId, Option<f64>)>;
@@ -51,6 +55,9 @@ pub struct Stored {
     /// The classifier's configuration (the `[analytics]` app map, M8.15); the compiled defaults unless
     /// [`Stored::with_config`] sets it.
     pub cfg: ClassifierConfig,
+    /// The ticks (µs) with a stored label (`label.version`), which Explain's recompute steps by the relabel's rule
+    /// (`label_feed`); `None` without the series: every second is stepped.
+    pub labelled: Option<std::collections::HashSet<i64>>,
 }
 
 fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
@@ -174,6 +181,8 @@ pub struct InputStream {
     /// The stored `label.state` and `label.confidence` series of the system (RND-SR-01): a second without stored
     /// process rows whose stored label is IDLE with a confidence above 0 was thinned by the store's IDLE grid.
     idle_labels: (Option<SeriesId>, Option<SeriesId>),
+    /// The stored `label.version` series of the system: a tick with a stored label.
+    version_labels: Option<SeriesId>,
     /// The decoded sealed blocks kept from one slice to the next ([`InputStream::keep_blocks`], item 260); `None`:
     /// each read decodes its blocks.
     kept: Option<DecodedBlocks>,
@@ -258,6 +267,7 @@ impl InputStream {
             label_series("label.state"),
             label_series("label.confidence"),
         );
+        let version_labels = label_series("label.version");
         let (before, within) = view
             .inventory_history(from, facts_to)
             .map_err(ctx("inventory"))?;
@@ -281,6 +291,7 @@ impl InputStream {
                 first: true,
                 references,
                 idle_labels,
+                version_labels,
                 kept: None,
             },
             facts,
@@ -310,6 +321,26 @@ impl InputStream {
 
     pub fn layout(&self) -> &Layout {
         &self.layout
+    }
+
+    /// The ticks (µs) of `[from, to)` with a stored label; `None` without the `label.version` series.
+    pub fn labelled(
+        &mut self,
+        view: &StoreView,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<Option<std::collections::HashSet<i64>>, String> {
+        let Some(id) = self.version_labels else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.read_series(view, id, from, to)
+                .map_err(ctx("stored label versions"))?
+                .points
+                .iter()
+                .map(|p| p.ts.micros())
+                .collect(),
+        ))
     }
 
     /// The inputs of the stored seconds of the analysed group in `[position, to)`, in tick order.
@@ -422,12 +453,14 @@ impl InputStream {
 pub fn read(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<Stored, String> {
     let (mut stream, facts) = InputStream::open(view, from, to, to, References::Read)?;
     let inputs = stream.next(view, to)?;
+    let labelled = stream.labelled(view, from, to)?;
     Ok(Stored {
         layout: stream.layout,
         facts: facts.facts,
         snapshots: facts.snapshots,
         inputs,
         cfg: ClassifierConfig::default(),
+        labelled,
     })
 }
 
@@ -474,30 +507,60 @@ impl Stored {
     }
 
     /// The Explain trace of the second `at`: the seconds before it warm the classifier up, and the two after it
-    /// (when the input has them) complete its S̃, as online.
+    /// (when the input has them) complete its S̃, as online. The stored seconds are stepped by the relabel's rule
+    /// (`label_feed`, analytics.md §11.3): a second the online queue dropped is a gap, a crash's tail is
+    /// look-ahead; `at` itself is stepped whether or not it has a stored label.
     pub fn explain(&self, at: Timestamp) -> Option<Explanation> {
         if !self.inputs.iter().any(|i| i.t == at) {
             return None;
         }
         let mut engine = self.engine();
+        let mut feed = crate::label_feed::LabelFeed::new();
+        let mut fed = Vec::new();
         let mut warm = Vec::new();
         let mut out = Vec::new();
         for i in &self.inputs {
-            // A second is settled by its own push or a later one: the pushes before `at` need no trace.
-            if i.t < at {
-                engine.push(i.clone(), &mut warm);
-                warm.clear();
-                continue;
+            let labelled = i.t == at
+                || self
+                    .labelled
+                    .as_ref()
+                    .is_none_or(|s| s.contains(&i.t.micros()));
+            feed.take(i.clone(), labelled, &mut fed);
+            if let Some(e) = explain_fed(&mut engine, &mut fed, at, &mut warm, &mut out) {
+                return Some(e);
             }
-            engine.push_explained(i.clone(), &mut out);
-            if let Some(found) = out.iter().position(|e| e.label.t == at) {
-                return Some(out.swap_remove(found));
-            }
-            out.clear();
+        }
+        feed.end(&mut fed);
+        if let Some(e) = explain_fed(&mut engine, &mut fed, at, &mut warm, &mut out) {
+            return Some(e);
         }
         engine.flush_explained(&mut out);
         out.into_iter().find(|e| e.label.t == at)
     }
+}
+
+/// Steps the seconds `fed` (a second is settled by its own push or a later one, so the pushes before `at` need no
+/// trace); returns the trace of `at` once it is settled.
+fn explain_fed(
+    engine: &mut LabelEngine,
+    fed: &mut Vec<crate::label_feed::Fed>,
+    at: Timestamp,
+    warm: &mut Vec<perfy_analyze::pipeline::Settled>,
+    out: &mut Vec<Explanation>,
+) -> Option<Explanation> {
+    for f in fed.drain(..) {
+        if f.input.t < at {
+            engine.push(f.input, warm);
+            warm.clear();
+            continue;
+        }
+        engine.push_explained(f.input, out);
+        if let Some(found) = out.iter().position(|e| e.label.t == at) {
+            return Some(out.swap_remove(found));
+        }
+        out.clear();
+    }
+    None
 }
 
 #[cfg(test)]

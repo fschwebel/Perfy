@@ -10,6 +10,7 @@
 //! without inputs keeps its label, and its block is recorded as kept.
 
 use crate::analytics::{ANALYSED_GROUP, episode_row, session_row};
+use crate::label_feed::{Fed, LabelFeed};
 use crate::recompute::{InputStream, References};
 use perfy_analyze::ClassifierConfig;
 use perfy_analyze::engine::LabelEngine;
@@ -201,6 +202,10 @@ struct Replay<'a> {
     /// The last second stepped.
     last_t: Option<Timestamp>,
     replayed: u64,
+    /// Which stored seconds are stepped (`label_feed`: a dropped second is a gap, a crash's tail is look-ahead).
+    feed: LabelFeed,
+    /// The seconds stepped as look-ahead only, whose labels are not recorded.
+    look_ahead: Vec<Timestamp>,
 }
 
 impl Replay<'_> {
@@ -233,6 +238,17 @@ impl Replay<'_> {
             .any(|(_, o)| *o)
     }
 
+    /// The end of the stored data or of its run: the seconds the feed holds are a crash's tail, stepped as
+    /// look-ahead; then everything open ends ([`Replay::stop`]).
+    fn end(&mut self, host: &mut dyn Host) -> Result<(), String> {
+        let mut fed = Vec::new();
+        self.feed.end(&mut fed);
+        for f in fed {
+            self.step(f.input, None, f.look_ahead, host)?;
+        }
+        self.stop(host)
+    }
+
     /// Ends the open episodes and session, as at a stop of the collector: the seconds waiting for their look-ahead
     /// are labelled with the samples that exist first.
     fn stop(&mut self, host: &mut dyn Host) -> Result<(), String> {
@@ -249,6 +265,11 @@ impl Replay<'_> {
     fn record(&mut self, settled: Vec<Settled>, host: &mut dyn Host) -> Result<(), String> {
         for Settled { label, input } in settled {
             let t = label.t;
+            // A crash's tail: the online classifier wrote no label for it.
+            if let Some(k) = self.look_ahead.iter().position(|s| *s == t) {
+                self.look_ahead.swap_remove(k);
+                continue;
+            }
             if self.in_block(t)
                 && let Ok(i) = self.block.ticks.binary_search(&t)
                 && self.older.get(i).copied().unwrap_or(false)
@@ -275,14 +296,37 @@ impl Replay<'_> {
         Ok(())
     }
 
-    /// Steps one stored second whose stored label has `stored` as its version.
+    /// Takes one stored second, `labelled` when it has a stored label (with `stored` as its version), through the
+    /// feed's rule.
+    fn take(
+        &mut self,
+        input: perfy_analyze::signals::SecondInput,
+        labelled: bool,
+        stored: Option<u32>,
+        host: &mut dyn Host,
+    ) -> Result<(), String> {
+        let mut fed = Vec::new();
+        self.feed.take(input, labelled, &mut fed);
+        for Fed { input, look_ahead } in fed {
+            let stored = if look_ahead { None } else { stored };
+            self.step(input, stored, look_ahead, host)?;
+        }
+        Ok(())
+    }
+
+    /// Steps one stored second whose stored label has `stored` as its version; `look_ahead`: a crash's tail,
+    /// whose label is not recorded.
     fn step(
         &mut self,
         input: perfy_analyze::signals::SecondInput,
         stored: Option<u32>,
+        look_ahead: bool,
         host: &mut dyn Host,
     ) -> Result<(), String> {
         let t = input.t;
+        if look_ahead {
+            self.look_ahead.push(t);
+        }
         // A restart by another build: the stored version changes across a gap in the seconds (the service stopped,
         // the new build started). The online classifier ended its episodes and session at its stop. A change
         // without a gap is a block the relabel already rewrote (newest first), not a restart.
@@ -428,6 +472,8 @@ pub(crate) fn plan_block_with(
         last_version: None,
         last_t: None,
         replayed: 0,
+        feed: LabelFeed::new(),
+        look_ahead: Vec::new(),
     };
     let mut steps = 0usize;
     let mut tail_done = false;
@@ -459,12 +505,11 @@ pub(crate) fn plan_block_with(
                     return Ok(Planned::Stopped);
                 }
             }
-            // A second without a stored label was not classified online (its queue was full): not stepped.
-            let Some(stored) = versions.get(&input.t.micros()).copied() else {
-                continue;
-            };
+            // A second without a stored label was dropped online (its queue was full: a gap) or left by a crash
+            // waiting for its look-ahead (`label_feed`).
+            let stored = versions.get(&input.t.micros()).copied();
             let t = input.t;
-            r.step(input, stored, host)?;
+            r.take(input, stored.is_some(), stored.flatten(), host)?;
             if t >= b && !r.open_in_block() {
                 tail_done = true;
                 break;
@@ -474,7 +519,7 @@ pub(crate) fn plan_block_with(
         // block: the next second, whenever it comes, ends what is open (as the collector's stop did, if it
         // stopped), so they end here and the tail need not read on.
         if !tail_done && to >= b && r.last_t.is_none_or(|last| to.micros_since(last) > SILENCE) {
-            r.stop(host)?;
+            r.end(host)?;
             tail_done = true;
         }
         from = to;
@@ -484,7 +529,7 @@ pub(crate) fn plan_block_with(
         if limit < cap {
             return Ok(Planned::NotReady);
         }
-        r.stop(host)?;
+        r.end(host)?;
     }
     let episodes: Vec<_> = r
         .episodes

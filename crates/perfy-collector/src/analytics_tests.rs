@@ -734,6 +734,44 @@ impl Harness {
         self.expected.push(expected);
     }
 
+    /// Stores one second (its frame and process rows) without the online classifier seeing it: a second its
+    /// queue dropped, or one that a crash left without a label.
+    pub fn feed_unclassified(&mut self, input: &SecondInput) {
+        let mut samples: Vec<(SeriesId, Sample)> = self
+            .synth
+            .values(input)
+            .into_iter()
+            .filter_map(|(k, v)| {
+                Some((
+                    *self.ids.get(&k)?,
+                    Sample {
+                        value: v,
+                        flags: SampleFlags::NONE,
+                    },
+                ))
+            })
+            .collect();
+        samples.sort_by_key(|(id, _)| *id);
+        let sender = self.handle.as_ref().expect("running").sender();
+        if let Some(data) = synth::process_tick(input) {
+            sender
+                .send_processes(ProcessSection {
+                    group: G1,
+                    tick: input.t,
+                    activity: Activity::Active,
+                    data,
+                })
+                .expect("section");
+        }
+        sender
+            .send(GroupFrame {
+                group: G1,
+                tick: input.t,
+                samples,
+            })
+            .expect("frame");
+    }
+
     /// The input the online path should give the classifier for this frame (the sink's rules, restated).
     fn expect(&mut self, frame: &GroupFrame, tick: Option<&ProcessTick>) -> SecondInput {
         let samples: Vec<(SeriesId, Option<f64>)> = frame
