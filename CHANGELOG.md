@@ -3,6 +3,15 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.2.924 - 2026-11-18
+
+- Graphics: each GPU source (AMD ADLX, AMD ADL, NVIDIA NVML) shows its own state and reason on Now, About,
+  Components and Support, in the Know your PC lessons and in the reports; a source switched off reads Off.
+- Graphics: the status texts say what happens next, for example that Perfy retries a GPU that stopped responding,
+  and a driver that does not date its samples reads Ok with a note.
+- Sensors written every 2 s, and a fan reading waiting for confirmation, no longer show as Old.
+- An estimated value says what it is estimated from.
+
 ## 0.2.907 - 2026-11-18
 
 - Bottlenecks: the lanes and the verdicts now line up with the curves of Measurements; a score is smoothed over the
