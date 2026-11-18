@@ -4144,10 +4144,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   PawnIO helper reports contention with contended board samples, BC-342, and sends `Unavailable` only for a failed
   cycle).
 - **Prevention**: a status that only reports a skipped sample (`Unavailable{Contended}`) keeps the latest sample;
-  the provider carries it, flagged ESTIMATED, while it is within `MAX_AGE`, and reports the source Absent with the
-  reason once it is older.
+  the provider carries it while it is within `MAX_AGE`, and reports the source Absent with the reason once it is
+  older. Since item 309 (DEC-223, BC-3047) the carried sample is not written again (it was, flagged ESTIMATED): the
+  ticks of the carry have no sample, and the window keeps showing the reading.
 - **Regression test**: `perfy-collector`
-  `broker_client::tests::a_contended_status_carries_the_fresh_sample_flagged_estimated`.
+  `broker_client::tests::a_contended_status_carries_the_fresh_sample_without_writing_it_again`.
 - **Instances**:
   - 2026-10-10: `broker_client` `pump` and `BrokerClient::sample` (fixed).
 
@@ -13894,3 +13895,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `an_absent_input_is_a_source_error_once_and_a_garbage_value_is_written_once`.
 - **Instances**:
   - 2026-11-18 (item 309, ING-12): `broker_client::PawnioProvider` (fixed, with its contended carry, LUI-04).
+  - 2026-11-18 (item 309, ING-12): the Kraken path: the agent's cooler source sent its last report again at every
+    send for 3 s, and `agent_cooler::CoolerProvider` wrote the latest message at every tick for 5 s (both fixed;
+    `perfy-agent` `cooler::tests` `each_report_is_sent_once`, `a_report_older_than_one_send_period_is_not_sent`;
+    `agent_cooler::tests` `a_cooler_message_is_written_once_and_carried_one_period_and_a_half`).
+  - 2026-11-18 (item 309): the `rmsdk` provider (`BrokerClient::sample`) wrote the latest Ryzen Master sample at
+    every tick for 2.5 s, and again flagged ESTIMATED under a Contended status (BC-351); fixed, carried 1.5 s
+    (`broker_client::tests` `an_rmsdk_sample_is_written_once_and_carried_one_second_and_a_half`,
+    `a_contended_status_carries_the_fresh_sample_without_writing_it_again`).

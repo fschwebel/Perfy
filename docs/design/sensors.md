@@ -400,10 +400,13 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   of its series as the record judgement takes it (one outside the metric's plausible range is flagged IMPLAUSIBLE,
   DEC-125, so the flag is that of the stored value: a value read within half a step outside its range is stored on
   the range's edge unflagged, which keeps the repair of DEC-217 reversible, integration follow-up review SR-05); a
-  sample older than 2.5 s is STALE; while the broker is absent the
+  sample is written once, at the first tick that finds it, the next ticks write nothing while it is within 1.5 s
+  (one period and 0.5 s), and it is STALE after that (item 309, ING-12, DEC-223; before, the latest sample was
+  written again at every tick for 2.5 s); while the broker is absent the
   source is `Unavailable{BrokerNotRunning}` and while the helper is not running it carries the broker's reason. A
   `Contended` status (a sample skipped on a held `Global\Access_PCI`, retried 250 ms later) carries the latest
-  sample, flagged ESTIMATED, while it is within 2.5 s (BC-351). The
+  sample the same way while it is within 1.5 s, without writing it again (BC-351; it was written again flagged
+  ESTIMATED). The
   service starts the client only when the `PerfyBroker` service exists; the console host with `--broker-pipe`.
   Batch 3 (capabilities.md §5): -1 for the second-CCD voltage, TDC and EDC values and every SoC and CCD TDC/EDC
   field; the VDD TDC/EDC, PPT, cHTC (95 °C), Fmax and FCLK values are reported.
@@ -1506,6 +1509,11 @@ reported, "after" the same register image decoded by the corrected table (golden
 - A speed of 0xFFFF and a duty of 0xFF decode as absent (the all-ones "no reading" of a header without a fan,
   BC-08; D32, DEC-137, without a confirming capture: the user does not unplug the fan); a coolant whose tenths
   byte is not 0-9 (0xFF 0xFF for a missing probe) is absent too. Other values are kept as read (DEC-125).
+- Each report is sent once and each message written once (item 309, ING-12, DEC-223): the agent sends a decoded
+  report at the first send after it, never again, and none that waited more than 1.1 s (one send period and one
+  drain; `cooler::MAX_AGE`, it was 3 s of the same report re-sent); the `kraken` provider writes a message at the
+  first tick that finds it, nothing at the next ticks while it is within 1.5 s (`agent_cooler::CARRY`), then STALE
+  (it wrote the latest message at every tick for 5 s).
 
 ## 12. Inventory and change events
 

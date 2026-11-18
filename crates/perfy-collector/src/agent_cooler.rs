@@ -1,12 +1,13 @@
 //! The `kraken` provider (M9.9, sensors.md §11): the NZXT Kraken cooler's values the console session's agent reads
 //! from the cooler's HID reports (coolant temperature, pump and fan speed and duty), on `chip/kraken`, every second.
 //!
-//! The values are untrusted agent data (ipc.md §7.3): the hub keeps only finite values (one outside its physical
-//! range is stored flagged IMPLAUSIBLE by the assembler, DEC-125), at
-//! most two messages a second, with read times that never go back. A value older than [`MAX_AGE`] is STALE; a
-//! metric the latest message did not carry is SOURCE_ERROR. Without an agent in the console session the provider
-//! reports `Absent{NoAgentInSession}`; while the agent's cooler source is not Ok (no listed Kraken, the interface
-//! cannot be opened, a cooler that sends no status report) it reports the agent's reason and detail.
+//! The values are untrusted agent data (ipc.md §7.3): the hub keeps only finite values (one outside its physical range
+//! is stored flagged IMPLAUSIBLE by the assembler, DEC-125), at most two messages a second, with read times that never
+//! go back. Each message is written once, at the first tick that finds it, and the next ticks write nothing while it is
+//! within [`CARRY`] (one second and 0.5 s); after it the series are STALE (item 309, ING-12, DEC-223). A metric the
+//! message did not carry is SOURCE_ERROR, once. Without an agent in the console session the provider reports
+//! `Absent{NoAgentInSession}`; while the agent's cooler source is not Ok (no listed Kraken, the interface cannot be
+//! opened, a cooler that sends no status report) it reports the agent's reason and detail.
 
 use crate::agent_hub::AgentHub;
 use perfy_collect::provider::{Cadence, FrameWriter, Provider, ProviderError, TickCtx};
@@ -18,19 +19,24 @@ use perfy_wire::agent::{COOLER_SOURCE, CoolerMetric};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// A cooler message older than this is not used (the agent sends one per second).
-pub const MAX_AGE: Duration = Duration::from_secs(5);
+/// How long the latest cooler message is carried (item 309, ING-12, DEC-223): the agent's period (one message a
+/// second) plus 0.5 s. Each message is written once, at the first tick that finds it; within the carry a later
+/// tick writes nothing for the series (no sample at that tick); past it the series are STALE. It was 5 s, and the
+/// message was written again at every tick meanwhile.
+pub const CARRY: Duration = Duration::from_millis(1500);
 /// The cooler's entity.
 pub const CHIP: &str = "kraken";
 
 /// The `kraken` provider.
 pub struct CoolerProvider {
     hub: Arc<AgentHub>,
+    /// The QPC time of the message whose values were written last (item 309, ING-12).
+    written: Option<u64>,
 }
 
 impl CoolerProvider {
     pub fn new(hub: Arc<AgentHub>) -> CoolerProvider {
-        CoolerProvider { hub }
+        CoolerProvider { hub, written: None }
     }
 }
 
@@ -85,17 +91,25 @@ impl Provider for CoolerProvider {
         }
         let latest = self.hub.cooler().filter(|(qpc, _)| {
             let age = qpc_micros_between(QpcInstant(*qpc), ctx.qpc, ctx.qpc_frequency);
-            age <= i64::try_from(MAX_AGE.as_micros()).unwrap_or(i64::MAX)
+            age <= i64::try_from(CARRY.as_micros()).unwrap_or(i64::MAX)
         });
+        let Some((qpc, values)) = latest else {
+            for i in 0..CoolerMetric::ALL.len() {
+                out.invalid(i, SampleFlags::STALE);
+            }
+            return Ok(());
+        };
+        // Item 309 (ING-12): a message is written once; within its carry the next ticks write nothing.
+        if self.written == Some(qpc) {
+            return Ok(());
+        }
         for (i, metric) in CoolerMetric::ALL.iter().enumerate() {
-            match &latest {
-                None => out.invalid(i, SampleFlags::STALE),
-                Some((_, values)) => match values.iter().find(|v| v.metric == *metric) {
-                    Some(v) => out.put(i, v.value),
-                    None => out.invalid(i, SampleFlags::SOURCE_ERROR),
-                },
+            match values.iter().find(|v| v.metric == *metric) {
+                Some(v) => out.put(i, v.value),
+                None => out.invalid(i, SampleFlags::SOURCE_ERROR),
             }
         }
+        self.written = Some(qpc);
         Ok(())
     }
 }
@@ -283,6 +297,76 @@ mod tests {
                 }),
                 0
             )
+        );
+    }
+
+    /// Item 309 (ING-12, DEC-223): a message is written once, at the first tick that finds it; the next ticks write
+    /// nothing while it is within one second and a half of its read (before, it was written again at every tick
+    /// for 5 s), then the series are STALE; the next message is written. A metric the message does not carry is
+    /// SOURCE_ERROR once, and a value outside its range is written once as received. The agent's session values
+    /// keep coming meanwhile.
+    #[test]
+    fn a_cooler_message_is_written_once_and_carried_one_period_and_a_half() {
+        let now = 100 * FREQ;
+        let h = hub(now);
+        let mut p = CoolerProvider::new(Arc::clone(&h));
+        let mut session = crate::agent_source::SessionProvider::new(Arc::clone(&h));
+        let id = h.register(identity()).unwrap();
+        let tick = |p: &mut CoolerProvider, at: u64| {
+            let mut out = FrameWriter::new();
+            p.sample(&ctx(at), &mut out).unwrap();
+            out.entries().to_vec()
+        };
+        h.apply(
+            id,
+            cooler(
+                now - FREQ / 10,
+                &[
+                    (CoolerMetric::CoolantTemperature, 38.6),
+                    (CoolerMetric::PumpDuty, 3.5),
+                ],
+            ),
+        )
+        .unwrap();
+        let first = tick(&mut p, now);
+        assert_eq!(
+            first,
+            [
+                (0, Some(38.6), SampleFlags::NONE),
+                (1, None, SampleFlags::SOURCE_ERROR),
+                (2, Some(3.5), SampleFlags::NONE),
+                (3, None, SampleFlags::SOURCE_ERROR),
+                (4, None, SampleFlags::SOURCE_ERROR)
+            ]
+        );
+        assert_eq!(tick(&mut p, now + FREQ / 2), [], "the same message again");
+        assert_eq!(tick(&mut p, now + FREQ), [], "1.1 s old: carried");
+        let stale = tick(&mut p, now + 3 * FREQ / 2);
+        assert!(
+            stale.len() == 5 && stale.iter().all(|e| e.2 == SampleFlags::STALE),
+            "1.6 s old: {stale:?}"
+        );
+        h.apply(
+            id,
+            // The hub's clock stays at `now`: a read time at most 1 s ahead of it (MAX_QPC_AHEAD).
+            cooler(
+                now + 9 * FREQ / 10,
+                &[(CoolerMetric::CoolantTemperature, 38.8)],
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            tick(&mut p, now + 2 * FREQ)[0],
+            (0, Some(38.8), SampleFlags::NONE)
+        );
+        h.apply(id, AgentMessage::GameMode(perfy_wire::agent::GameMode::On))
+            .unwrap();
+        let mut out = FrameWriter::new();
+        session.sample(&ctx(now + 2 * FREQ), &mut out).unwrap();
+        assert!(
+            out.entries().contains(&(1, Some(1.0), SampleFlags::NONE)),
+            "the session provider of the same agent: {:?}",
+            out.entries()
         );
     }
 

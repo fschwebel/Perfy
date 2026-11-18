@@ -223,6 +223,36 @@ fn ctx_after(p: &PawnioProvider) -> TickCtx {
     c
 }
 
+/// A tick 10 ms after the connection's latest rmsdk sample (now without one), so a test judges a sample a fake broker
+/// sent at a known age, whatever the load delays the test thread by.
+fn ctx_after_sample(p: &BrokerClient) -> TickCtx {
+    let latest = lock(&p.shared).sample.as_ref().map(|(q, _)| *q);
+    let mut c = ctx();
+    if let Some(q) = latest {
+        c.qpc = QpcInstant(q + c.qpc_frequency / 100);
+    }
+    c
+}
+
+/// [`until`] with the tick of [`ctx_after_sample`].
+fn until_after_sample(
+    p: &mut BrokerClient,
+    what: &str,
+    f: impl Fn(&Result<(), ProviderError>, &FrameWriter) -> bool,
+) -> FrameWriter {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let mut out = FrameWriter::new();
+        let c = ctx_after_sample(p);
+        let r = p.sample(&c, &mut out);
+        if f(&r, &out) {
+            return out;
+        }
+        assert!(Instant::now() < end, "{what}: {r:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Polls the provider until `f` accepts its outcome (at most 20 s).
 fn until(
     p: &mut BrokerClient,
@@ -276,8 +306,8 @@ fn the_provider_writes_values_then_follows_statuses_and_the_link() {
     for d in p.describe() {
         perfy_model::metrics::check(&d).unwrap();
     }
-    let out = until(&mut p, "values", |r, o| {
-        r.is_ok() && !o.entries().is_empty()
+    let out = until_after_sample(&mut p, "values", |r, o| {
+        r.is_ok() && o.entries().iter().any(|e| e.1.is_some())
     });
     let values: Vec<(usize, Option<f64>)> =
         out.entries().iter().map(|(i, v, _)| (*i, *v)).collect();
@@ -336,8 +366,8 @@ fn the_provider_writes_each_value_as_the_store_keeps_it() {
         std::thread::sleep(Duration::from_millis(1500));
     });
     let mut p = BrokerClient::start(Target::Console(name), spawn_thread).unwrap();
-    let out = until(&mut p, "values", |r, o| {
-        r.is_ok() && !o.entries().is_empty()
+    let out = until_after_sample(&mut p, "values", |r, o| {
+        r.is_ok() && o.entries().iter().any(|e| e.1.is_some())
     });
     let written = |metric: &str| {
         let index = SERIES
@@ -394,11 +424,13 @@ fn an_old_sample_is_stale() {
 /// `Global\Access_PCI` for its whole 100 ms wait, and `Running` with the next sample about 265 ms later (its
 /// retry). A tick in between used to write SOURCE_ERROR for every rmsdk series (`cpu.tctl` in 122 of 1,081
 /// seconds, single seconds 9-10 s apart: the beat of a hold every ~2.3 s against the 1 s tick). While the
-/// latest sample is within MAX_AGE it is carried, flagged ESTIMATED; once it is older, the source is Absent with
-/// the reason Contended.
+/// latest sample is within MAX_AGE it is carried; once it is older, the source is Absent with the reason Contended.
+/// Item 309 (ING-12, DEC-223): the carried sample is not written again (it was, flagged ESTIMATED): a tick under the
+/// Contended status writes nothing once the sample was written.
 #[test]
-fn a_contended_status_carries_the_fresh_sample_flagged_estimated() {
-    let (name, broker) = fake_broker(|p| {
+fn a_contended_status_carries_the_fresh_sample_without_writing_it_again() {
+    let (next_tx, next_rx) = std::sync::mpsc::channel::<()>();
+    let (name, broker) = fake_broker(move |p| {
         write(p, &ack(0));
         write(p, &running(1));
         write(
@@ -410,6 +442,7 @@ fn a_contended_status_carries_the_fresh_sample_flagged_estimated() {
                 sample_body(61.5),
             ),
         );
+        let _ = next_rx.recv_timeout(Duration::from_secs(20));
         let held = Status::new(
             State::Unavailable,
             Some(ReasonCode::Contended),
@@ -420,6 +453,11 @@ fn a_contended_status_carries_the_fresh_sample_flagged_estimated() {
         std::thread::sleep(Duration::from_millis(4000));
     });
     let mut p = BrokerClient::start(Target::Console(name), spawn_thread).unwrap();
+    let out = until_after_sample(&mut p, "the sample", |r, o| {
+        r.is_ok() && o.entries().iter().any(|e| e.1.is_some())
+    });
+    assert_eq!(out.entries()[0], (0, Some(61.5), SampleFlags::NONE));
+    next_tx.send(()).unwrap();
     let end = Instant::now() + Duration::from_secs(20);
     while !lock(&p.shared)
         .status
@@ -430,17 +468,12 @@ fn a_contended_status_carries_the_fresh_sample_flagged_estimated() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let mut out = FrameWriter::new();
-    let r = p.sample(&ctx(), &mut out);
+    let r = p.sample(&ctx_after_sample(&p), &mut out);
     assert!(r.is_ok(), "{r:?}");
     assert_eq!(
-        out.entries()[0],
-        (0, Some(61.5), SampleFlags::ESTIMATED),
-        "cpu.tctl carried"
-    );
-    assert!(
-        out.entries()
-            .iter()
-            .all(|(_, v, f)| v.is_some() && *f == SampleFlags::ESTIMATED)
+        out.entries(),
+        [],
+        "carried: the window keeps showing the sample, nothing is stored again"
     );
     until(&mut p, "contended once the sample is old", |r, _| {
         matches!(
@@ -453,6 +486,57 @@ fn a_contended_status_carries_the_fresh_sample_flagged_estimated() {
     });
     drop(p);
     broker.join().unwrap();
+}
+
+/// The sample of [`sample_body`] with Tctl `temp`.
+fn rm_sample(temp: f64) -> RmSample {
+    match sample_body(temp) {
+        Body::Sample(s) => s,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Item 309 (ING-12, DEC-223, BC-3047): an rmsdk sample is written once, at the first tick that finds it; the next
+/// tick writes nothing while it is within MAX_AGE (one second and 0.5 s), and the series are STALE after it (before:
+/// written again at every tick for 2.5 s); the next sample is written. Deterministic: the provider's connection
+/// state is set directly, and each tick has its own QPC time.
+#[test]
+fn an_rmsdk_sample_is_written_once_and_carried_one_second_and_a_half() {
+    let shared = Arc::new(Mutex::new(Shared::new()));
+    let f = perfy_win::clock::qpc_frequency();
+    let q0 = 1_000 * f;
+    {
+        let mut s = lock(&shared);
+        s.link = Link::Up;
+        s.status = Some(Status::new(State::Running, None, 0, ""));
+        s.sample = Some((q0, rm_sample(61.5)));
+    }
+    let mut p = BrokerClient {
+        shared: Arc::clone(&shared),
+        stop: Arc::new(AtomicBool::new(false)),
+        events: None,
+        thread: None,
+        written: None,
+    };
+    let tick = |p: &mut BrokerClient, ms: u64| {
+        let c = TickCtx {
+            tick: perfy_model::time::Timestamp::from_micros(0),
+            qpc: QpcInstant(q0 + ms * f / 1000),
+            qpc_frequency: f,
+        };
+        let mut out = FrameWriter::new();
+        p.sample(&c, &mut out).unwrap();
+        out.entries().to_vec()
+    };
+    assert_eq!(tick(&mut p, 100)[0], (0, Some(61.5), SampleFlags::NONE));
+    assert_eq!(tick(&mut p, 1100), [], "the same sample 1.1 s old");
+    let stale = tick(&mut p, 1600);
+    assert!(
+        stale.len() == SERIES.len() && stale.iter().all(|e| *e == (e.0, None, SampleFlags::STALE)),
+        "1.6 s old: {stale:?}"
+    );
+    lock(&shared).sample = Some((q0 + 1700 * f / 1000, rm_sample(62.0)));
+    assert_eq!(tick(&mut p, 1800)[0], (0, Some(62.0), SampleFlags::NONE));
 }
 
 /// SG3b-02: a squatter that owns a pipe of the broker's shape is refused by the production check (owner

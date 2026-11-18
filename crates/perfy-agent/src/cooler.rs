@@ -1,14 +1,14 @@
-//! The cooler source (M9.9, sensors.md §11, gate item SG5-06): the status reports of an NZXT Kraken of the models
-//! in `perfy_model::board::kraken::MODELS`, read from its vendor-defined HID interface in the reader's session.
-//!
-//! The Kraken 2023 sends a status report by itself about every 300 ms (measured, read passively; report header
-//! 0x75 0x02), so the agent only reads: the interface is opened with read access only
-//! (`perfy_win::hid::HidDevice::open`), nothing is ever written to the cooler, and no setting changes. Each poll
-//! drains the reports the HID driver buffered (without waiting), decodes them with
-//! `perfy_model::board::kraken::status` (one layout for every listed model; the source is due every 100 ms while
-//! the interface is open, and at its next open otherwise, item 255), and once a second sends the latest
-//! decoded values, with the QPC time of the read. The other listed models send their report in answer to a
-//! request, according to the sources, and Perfy sends none *(unverified)*.
+//! The cooler source (M9.9, sensors.md §11, gate item SG5-06): the status reports of an NZXT Kraken of the models in
+//! `perfy_model::board::kraken::MODELS`, read from its vendor-defined HID interface in the reader's session. The Kraken
+//! 2023 sends a status report by itself about every 300 ms (measured, read passively; report header 0x75 0x02), so the
+//! agent only reads: the interface is opened with read access only (`perfy_win::hid::HidDevice::open`), nothing is ever
+//! written to the cooler, and no setting changes. Each poll drains the reports the HID driver buffered (without
+//! waiting), decodes them with `perfy_model::board::kraken::status` (one layout for every listed model; the source is
+//! due every 100 ms while the interface is open, and at its next open otherwise, item 255), and once a second sends the
+//! latest decoded values, with the QPC time of the read: each report once, and none older than [`MAX_AGE`] (item 309,
+//! ING-12, DEC-223; before, the last report went out again at every send for 3 s after the cooler stopped). The other
+//! listed models send their report in answer to a request, according to the sources, and Perfy sends none
+//! *(unverified)*.
 //!
 //! The source reports its state as `CoolerStatus`: `Unavailable{NotPresent}` without a listed Kraken (an NZXT
 //! product of any other ID is never opened), `Unavailable{Transient}` after a read error or 10 s without a status
@@ -29,8 +29,10 @@ pub const SEND_EVERY: Duration = Duration::from_secs(1);
 /// QPC time stays within this of the report's arrival. Recommendation 20 of the 0.2.4 audit (P-F17, a read kept
 /// pending) would replace this drain.
 pub const DRAIN_EVERY: Duration = Duration::from_millis(100);
-/// Values older than this are not sent.
-pub const MAX_AGE: Duration = Duration::from_secs(3);
+/// A report older than this is not sent (item 309, ING-12, DEC-223): one send period and one drain, the most a
+/// report waits for the next send while the cooler sends; an older one is a report of a cooler that stopped
+/// sending. It was 3 s, and the same report went out again at every send meanwhile.
+pub const MAX_AGE: Duration = Duration::from_millis(1100);
 /// Without a status report for this long, the interface is closed and opened again.
 pub const SILENCE: Duration = Duration::from_secs(10);
 /// Most reports read in one poll (the HID driver buffers 32 by default).
@@ -126,6 +128,8 @@ pub struct CoolerSource {
     backoff: Duration,
     /// The latest decoded report: when it was read, its QPC time and its values.
     latest: Option<(Instant, u64, Vec<CoolerValue>)>,
+    /// Whether `latest` was decoded since the last send (item 309, ING-12): each report is sent once.
+    unsent: bool,
     next_send: Option<Instant>,
     opened_at: Option<Instant>,
     status: SourceStatus,
@@ -143,6 +147,7 @@ impl CoolerSource {
             next_open: None,
             backoff: BACKOFF_FIRST,
             latest: None,
+            unsent: false,
             next_send: None,
             opened_at: None,
             status: SourceStatus::Unavailable {
@@ -182,6 +187,7 @@ impl CoolerSource {
                 Ok(Some(report)) => {
                     if let Some(s) = kraken::status(&report) {
                         self.latest = Some((now, (self.qpc)(), values(&s)));
+                        self.unsent = true;
                         self.heard = true;
                     }
                 }
@@ -245,7 +251,9 @@ impl Source for CoolerSource {
         }
         if self.next_send.is_none_or(|t| now >= t) {
             self.next_send = Some(now + SEND_EVERY);
+            // Item 309 (ING-12): each report once, never the same one again.
             if let Some((at, qpc, values)) = &self.latest
+                && self.unsent
                 && now.saturating_duration_since(*at) <= MAX_AGE
                 && self.status.is_ok()
             {
@@ -253,6 +261,7 @@ impl Source for CoolerSource {
                     qpc: *qpc,
                     values: values.clone(),
                 }));
+                self.unsent = false;
             }
         }
     }
@@ -507,6 +516,55 @@ mod tests {
         assert!(out.is_empty(), "at most one message a second: {out:?}");
         s.poll(t + Duration::from_millis(1000), &mut out);
         assert!(matches!(out[0], AgentMessage::Cooler(_)));
+    }
+
+    /// The cooler messages among `out`.
+    fn coolers(out: &[AgentMessage]) -> usize {
+        out.iter()
+            .filter(|m| matches!(m, AgentMessage::Cooler(_)))
+            .count()
+    }
+
+    /// Item 309 (ING-12, DEC-223): a report is sent once; a send with no report since sends nothing (before, the
+    /// last report went out again at every send for 3 s), and the next report is sent at the next send. The
+    /// source stays Ok meanwhile.
+    #[test]
+    fn each_report_is_sent_once() {
+        let (mut s, q, _) = source(true);
+        let t = Instant::now();
+        q.borrow_mut().push_back(Ok(Some(report())));
+        let mut out = Vec::new();
+        s.poll(t, &mut out);
+        assert_eq!(coolers(&out), 1);
+        out.clear();
+        s.poll(t + Duration::from_millis(1000), &mut out);
+        assert_eq!(coolers(&out), 0, "the same report again: {out:?}");
+        q.borrow_mut().push_back(Ok(Some(report())));
+        s.poll(t + Duration::from_millis(1500), &mut out);
+        s.poll(t + Duration::from_millis(2000), &mut out);
+        assert_eq!(coolers(&out), 1, "the next report: {out:?}");
+        assert!(
+            !out.iter()
+                .any(|m| matches!(m, AgentMessage::CoolerStatus(_)))
+        );
+    }
+
+    /// Item 309 (ING-12): a report that waited more than one send period and one drain is not sent: the cooler
+    /// stopped sending (before, up to 3 s).
+    #[test]
+    fn a_report_older_than_one_send_period_is_not_sent() {
+        let (mut s, q, _) = source(true);
+        let t = Instant::now();
+        let mut out = Vec::new();
+        s.poll(t, &mut out);
+        q.borrow_mut().push_back(Ok(Some(report())));
+        s.poll(t + Duration::from_millis(500), &mut out);
+        assert_eq!(coolers(&out), 0, "before the next send");
+        s.poll(t + Duration::from_millis(1700), &mut out);
+        assert_eq!(coolers(&out), 0, "1.2 s old at the send: {out:?}");
+        q.borrow_mut().push_back(Ok(Some(report())));
+        s.poll(t + Duration::from_millis(2700), &mut out);
+        assert_eq!(coolers(&out), 1, "a fresh report goes out");
     }
 
     #[test]

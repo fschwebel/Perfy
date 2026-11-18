@@ -15,16 +15,16 @@
 //! stopped from Settings (#88, [`RecordingSwitch`]) the thread drops its connection and makes none, so the broker
 //! sees no subscriber and idles its helpers (RS-3); it connects again at once when recording restarts.
 //!
-//! A second provider, [`PawnioProvider`] (source `pawnio`, M9.7), reads the same connection's PawnIO statuses and
-//! board samples: it describes a series for each input the board has reported a value for (so absent fans and
-//! inputs never become series; an unnamed Super I/O input and a fan header only once they read a value other than
-//! 0, [`described_after_nonzero`]), writes each sample of a group once, at the first tick that finds it, and nothing
-//! at the next ticks while the sample is within its carry of one period and 0.5 s ([`board_carry`]; item 309,
-//! ING-12, DEC-223), STALE after it, and SOURCE_ERROR for a contended cycle, except that the first contended cycle
-//! after a measurement is one more tick without a sample (LUI-04). The Intel groups (cpu-support.md §4.3) map to the package
-//! series `cpu.temp.package`, `cpu.temp.limit`, `cpu.throttle`, `cpu.pl1.limit`, `cpu.pl2.limit` and
-//! `cpu.pl1.time`, and per core rank to `cpu.temp.core` and `cpu.voltage.core` on the collector's core entity of
-//! that rank ([`CoreEntities`]); a rank the collector's layout does not hold is not a series.
+//! A second provider, [`PawnioProvider`] (source `pawnio`, M9.7), reads the same connection's PawnIO statuses and board
+//! samples: it describes a series for each input the board has reported a value for (so absent fans and inputs never
+//! become series; an unnamed Super I/O input and a fan header only once they read a value other than 0,
+//! [`described_after_nonzero`]), writes each sample of a group once, at the first tick that finds it, and nothing at
+//! the next ticks while the sample is within its carry of one period and 0.5 s ([`board_carry`]; item 309, ING-12,
+//! DEC-223), STALE after it, and SOURCE_ERROR for a contended cycle, except that the first contended cycle after a
+//! measurement is one more tick without a sample (LUI-04). The Intel groups (cpu-support.md §4.3) map to the package
+//! series `cpu.temp.package`, `cpu.temp.limit`, `cpu.throttle`, `cpu.pl1.limit`, `cpu.pl2.limit` and `cpu.pl1.time`,
+//! and per core rank to `cpu.temp.core` and `cpu.voltage.core` on the collector's core entity of that rank
+//! ([`CoreEntities`]); a rank the collector's layout does not hold is not a series.
 //!
 //! The provider (source `rmsdk`, the package entity, fast lane) reads what the thread holds: while there is no
 //! connection it reports `Absent{BrokerNotRunning}` (the source is Unavailable and the provider keeps being
@@ -32,10 +32,11 @@
 //! (`DriverNotRunning`, `UnexpectedSideEffect`, `CrashLoop`, ...; [`absent_reason`]: a safety stop whose mark
 //! the broker could not write is `StopNotRecorded`, DEC-173); while it runs it writes the latest sample's
 //! values as the store keeps them (`rmsdk_stored`: the assembler then takes the DEC-125 flag on the stored value, which
-//! the repair of the stored records relies on, DEC-217), or STALE when the latest sample is older than [`MAX_AGE`].
-//! A `Contended` status (the helper skipped a
-//! sample on a held PCI mutex and retries 250 ms later) carries the latest sample, flagged ESTIMATED, while it is
-//! within [`MAX_AGE`]; then the source is `Absent{Contended}` (BC-351).
+//! the repair of the stored records relies on, DEC-217), once per sample: the next ticks write nothing while the
+//! sample is within [`MAX_AGE`] (one second and 0.5 s), and STALE after it (item 309, ING-12, DEC-223). A
+//! `Contended` status (the helper skipped a sample on a held PCI mutex and retries 250 ms later) carries the latest
+//! sample the same way while it is within [`MAX_AGE`] (no sample at those ticks; it was written again flagged
+//! ESTIMATED); then the source is `Absent{Contended}` (BC-351).
 
 use crate::settings_control::RecordingSwitch;
 use perfy_collect::provider::{Cadence, FrameWriter, Provider, ProviderError, TickCtx, Unstarted};
@@ -56,8 +57,10 @@ use std::time::Duration;
 
 /// The source name of the series.
 pub const SOURCE: &str = "rmsdk";
-/// A sample older than this is not used (the helper samples once per second).
-pub const MAX_AGE: Duration = Duration::from_millis(2500);
+/// How long the latest sample is carried: the helper's period (one sample a second) and [`CARRY_SLACK`] (item 309,
+/// ING-12, DEC-223). A sample is written once, at the first tick that finds it; within this the next ticks write
+/// nothing, after it the series are STALE. It was 2.5 s, and the sample was written again at every tick.
+pub const MAX_AGE: Duration = Duration::from_millis(1500);
 /// The longest wait between two connection attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -415,6 +418,8 @@ pub struct BrokerClient {
     /// polls every [`READ_POLL`] as before.
     events: Option<Arc<Events>>,
     thread: Option<JoinHandle<()>>,
+    /// The QPC time of the sample whose values were written last (item 309, ING-12).
+    written: Option<u64>,
 }
 
 /// Starts a thread named `name` running the closure ([`spawn_thread`]; tests give one that fails, because a thread
@@ -460,6 +465,7 @@ impl BrokerClient {
             stop,
             events,
             thread: Some(thread),
+            written: None,
         })
     }
 }
@@ -643,11 +649,11 @@ impl Provider for BrokerClient {
             let age = qpc_micros_between(QpcInstant(*qpc), ctx.qpc, ctx.qpc_frequency);
             age <= i64::try_from(MAX_AGE.as_micros()).unwrap_or(i64::MAX)
         });
-        let carried = match &s.status {
-            Some(st) if st.state == State::Running => false,
+        match &s.status {
+            Some(st) if st.state == State::Running => {}
             // The helper skipped a sample on a held PCI mutex and retries 250 ms later: the latest sample is
-            // carried, flagged ESTIMATED, while it is within MAX_AGE (BC-351).
-            Some(st) if is_contended(st) && fresh.is_some() => true,
+            // carried while it is within MAX_AGE (BC-351), as at any tick: written once, then nothing (DEC-223).
+            Some(st) if is_contended(st) && fresh.is_some() => {}
             Some(st) => {
                 return Err(ProviderError::Absent {
                     reason: absent_reason(st),
@@ -663,17 +669,23 @@ impl Provider for BrokerClient {
                     detail: "no status from the broker yet".to_owned(),
                 });
             }
+        }
+        let Some((qpc, sample)) = fresh else {
+            for i in 0..SERIES.len() {
+                out.invalid(i, SampleFlags::STALE);
+            }
+            return Ok(());
         };
+        // Item 309 (ING-12): a sample is written once; within its carry the next ticks write nothing.
+        if self.written == Some(*qpc) {
+            return Ok(());
+        }
         for (i, (metric, field)) in SERIES.iter().enumerate() {
-            match fresh {
-                Some((_, sample)) => match sample.get(*field).map(|v| rmsdk_stored(metric, v)) {
-                    Some(v) if carried => out.put_flagged(i, v, SampleFlags::ESTIMATED),
-                    Some(v) => out.put(i, v),
-                    None => {}
-                },
-                None => out.invalid(i, SampleFlags::STALE),
+            if let Some(v) = sample.get(*field).map(|v| rmsdk_stored(metric, v)) {
+                out.put(i, v);
             }
         }
+        self.written = Some(*qpc);
         Ok(())
     }
 }
@@ -872,14 +884,14 @@ pub const FAN_STEP_DOWN: f64 = 0.13;
 /// A step is written when the next reading is within this fraction of it ([`FanSteps`]).
 pub const FAN_CONFIRM: f64 = 0.10;
 
-/// The step check of one fan header's speed readings (item 309, ING-02, BC-2909): a reading more than
-/// [`FAN_STEP_UP`] above or [`FAN_STEP_DOWN`] below the last reading written is written only when the next reading
-/// confirms it (within [`FAN_CONFIRM`] of it); a step that is not confirmed is SOURCE_ERROR for its cycle, and a
-/// confirmed one costs that cycle (one 2 s cycle of a real change, measured on the development board: 13 to 22 a day
-/// on the pump, 2 in two days on the four system fans). Two miscounts in a row confirm each other and are written,
-/// as is a 6/7 miscount after a low reading (48 to 147 a day on the pump together); a comparison with the cooler's own report of the pump would refuse them, and is not
-/// made (fans are outside DEC-127's comparison). The first reading, and every reading of a header with nothing
-/// written yet, is written. A fan that stops reads 0 rpm twice and is written at the second.
+/// The step check of one fan header's speed readings (item 309, ING-02, BC-2909): a reading more than [`FAN_STEP_UP`]
+/// above or [`FAN_STEP_DOWN`] below the last reading written is written only when the next reading confirms it (within
+/// [`FAN_CONFIRM`] of it); a step that is not confirmed is SOURCE_ERROR for its cycle, and a confirmed one costs that
+/// cycle (one 2 s cycle of a real change, measured on the development board: 13 to 22 a day on the pump, 2 in two days
+/// on the four system fans). Two miscounts in a row confirm each other and are written, as is a 6/7 miscount after a
+/// low reading (48 to 147 a day on the pump together); a comparison with the cooler's own report of the pump would
+/// refuse them, and is not made (fans are outside DEC-127's comparison). The first reading, and every reading of a
+/// header with nothing written yet, is written. A fan that stops reads 0 rpm twice and is written at the second.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct FanSteps {
     /// The last reading written.
