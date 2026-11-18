@@ -14034,6 +14034,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-18 (item 322, L1): `Classifier::push_detailed` and `arrive` (fixed); `analytics::Worker::run` (restart
     added).
+  - 2026-11-18 (item 322, second review L1): the analytics worker moved its settled-label buffer into a local
+    before `LabelEngine::push`; a push that settled labels first (a gap, a change of facts, the end of a run) and
+    then panicked lost them with the local. The worker pushes into `Worker::settled`, which `Worker::restart`
+    writes first; the same for a new configuration, a new layout and the stop (fixed; test
+    `analytics::tests::labels_settled_before_a_panic_are_written_by_the_restart`, failed before). Left: a panic
+    inside `settle` or while writing loses the labels of that call (analytics.md §11.3).
 
 ### BC-3044 A value that means "not filled" dropped in a field the device reports
 

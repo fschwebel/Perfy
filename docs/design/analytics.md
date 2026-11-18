@@ -773,9 +773,12 @@ before it runs as a service (AGENTS.md §6).
   - A new layout (LE-02) or a new `[analytics]` configuration settles the online classifier's waiting seconds with
     fewer samples and restarts it, as at a stop; the replays do not see these restarts and settle those seconds
     with their full look-ahead.
-  - A panic while the analytics worker writes the labels one call settled drops the rest of that call's labels;
-    the worker then settles its waiting seconds and restarts the classifier (BC-3029), and the replays label the
-    dropped seconds.
+  - A panic in the analytics worker after a label was settled and before it was written keeps it for the restart
+    (BC-3029), but a panic while a second is being settled (`Classifier::settle`) or while the worker writes the
+    labels of one call loses those labels: the worker then settles its waiting seconds and restarts the
+    classifier, the store holds the lost seconds as dropped ones, and the relabel reads them as a gap, so its
+    labels of the four or five seconds around them can differ from the online ones; Explain steps the explained
+    second itself.
 - **What is rewritten**, in one transaction on the writer thread (`Writer::relabel_block`), in the label group only
   (pinned to id 10, `relabel::LABEL_GROUP_ID`; a rewrite of another group, of a series whose metric does not start
   with `label.`, or whose labels were read from another series than `label.version` is refused; label metrics in

@@ -811,6 +811,17 @@ impl Harness {
         self.sink.online_mut().expect("online")
     }
 
+    /// The fault battery: the analytics worker takes `input` (mapped as given), then panics before it writes
+    /// the labels the second settled.
+    pub fn panic_after_push(&self, input: SecondInput) {
+        let _ = self
+            .sink
+            .online()
+            .expect("online")
+            .tx
+            .send(Msg::PanicAfterPush(Box::new(input)));
+    }
+
     /// The fault battery: makes the analytics worker panic on its next message.
     pub fn inject_panic(&self) {
         let _ = self.sink.online().expect("online").tx.send(Msg::Panic);
@@ -2176,6 +2187,29 @@ fn after_a_caught_panic_the_classifier_settles_and_starts_again() {
         .map(|s| quantized(&s.label, engine.bound()))
         .collect();
     assert_eq!(stored, expected);
+}
+
+/// 322 (second review L1, BC-3029): a second that settles labels (here at a gap, second 12 after 9) and whose
+/// handling then panics loses none of them: the worker keeps them until they are written, and its restart
+/// writes them.
+#[test]
+fn labels_settled_before_a_panic_are_written_by_the_restart() {
+    let mut h = Harness::new("analytics-panic-settled", true);
+    for t in 0..10 {
+        h.feed(&second(t, 9));
+    }
+    h.panic_after_push(second(12, 9));
+    for t in 13..16 {
+        h.feed(&second(t, 9));
+    }
+    h.stop();
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let from = Timestamp::from_secs(T0);
+    let ticks: Vec<i64> = stored_labels(&view, from, Timestamp::from_secs(T0 + 16))
+        .iter()
+        .map(|l| l.t.micros_since(from) / 1_000_000)
+        .collect();
+    assert_eq!(ticks, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15]);
 }
 
 /// A second of a GPU-bound game at the board power limit: the dGPU 98 % busy in 3D, 217.5 W of a 220 W limit and a

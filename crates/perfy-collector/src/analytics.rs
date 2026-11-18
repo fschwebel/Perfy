@@ -375,6 +375,9 @@ enum Msg {
     /// The fault battery: the worker panics while handling it.
     #[cfg(test)]
     Panic,
+    /// The fault battery: the worker takes the second, then panics before it writes what it settled.
+    #[cfg(test)]
+    PanicAfterPush(Box<SecondInput>),
 }
 
 /// Hands inventory snapshots to the analytics thread (from the inventory thread).
@@ -1347,8 +1350,8 @@ impl Worker {
     /// the new layout keeps every instance index ([`extended_layout`]).
     fn rebind(&mut self, layout: Layout) {
         // The old engine's waiting seconds settle and are written with its binding before it is replaced.
+        let episodes = self.engine.finish(&mut self.settled);
         let mut settled = std::mem::take(&mut self.settled);
-        let episodes = self.engine.finish(&mut settled);
         self.emit(&mut settled);
         let mut engine = LabelEngine::new(layout, self.facts.clone(), self.engine.config().clone());
         for (at, facts) in &self.pending_facts {
@@ -1377,14 +1380,19 @@ impl Worker {
                 }
                 Msg::Facts(at, facts) => self.snapshot(at, facts),
                 Msg::Config(cfg) => {
+                    self.engine.set_config(*cfg, &mut self.settled);
                     let mut settled = std::mem::take(&mut self.settled);
-                    self.engine.set_config(*cfg, &mut settled);
                     self.emit(&mut settled);
                 }
                 Msg::Layout(layout) => self.rebind(*layout),
                 Msg::Stop => {}
                 #[cfg(test)]
                 Msg::Panic => std::panic::panic_any("injected fault: analytics"),
+                #[cfg(test)]
+                Msg::PanicAfterPush(input) => {
+                    self.push_second(*input);
+                    std::panic::panic_any("injected fault: analytics after a push");
+                }
             }));
             if let Err(payload) = handled {
                 self.panicked("a second", &*payload, &mut panics);
@@ -1399,8 +1407,8 @@ impl Worker {
         // The collector stops: the seconds waiting for their look-ahead are labelled with the samples that exist,
         // and open episodes and the open session end here.
         let finished = catch_unwind(AssertUnwindSafe(|| {
+            let episodes = self.engine.finish(&mut self.settled);
             let mut settled = std::mem::take(&mut self.settled);
-            let episodes = self.engine.finish(&mut settled);
             self.emit(&mut settled);
             if let Some(s) = self.sessions.finish() {
                 self.send_session(&s);
@@ -1418,8 +1426,9 @@ impl Worker {
     /// Settles the engine's waiting seconds, writes them and ends its open episodes, and starts it again: the
     /// recovery after a panic caught while handling a message.
     fn restart(&mut self) {
+        // Labels a panicked call settled but did not write are still in `self.settled`: written first.
+        let episodes = self.engine.finish(&mut self.settled);
         let mut settled = std::mem::take(&mut self.settled);
-        let episodes = self.engine.finish(&mut settled);
         self.emit(&mut settled);
         let layout = self.engine.layout().clone();
         for e in episodes {
@@ -1448,9 +1457,15 @@ impl Worker {
     }
 
     fn second(&mut self, input: SecondInput) {
+        self.push_second(input);
         let mut settled = std::mem::take(&mut self.settled);
-        self.engine.push(input, &mut settled);
         self.emit(&mut settled);
+    }
+
+    /// Takes one second into the engine; the labels it settles wait in `self.settled` until they are written,
+    /// so that a panic before (in a flush, then the second's arrival) leaves them to [`Worker::restart`].
+    fn push_second(&mut self, input: SecondInput) {
+        self.engine.push(input, &mut self.settled);
     }
 
     /// Writes the labels the engine settled (each about 2 s after its second, 322), with the binding they were
