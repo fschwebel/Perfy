@@ -606,6 +606,7 @@ fn test_run(machine: &FakeMachine) -> Run {
         refused: None,
         learner: Learner::new(FAST.evidence, Reported::NONE, Reported::NONE),
         origin: Instant::now(),
+        published: false,
     }
 }
 
@@ -3274,6 +3275,43 @@ fn a_held_source_starts_the_helper_once_a_day_and_runs_once_the_field_is_no_long
     s.stop();
     assert_eq!(holds(), 2, "the fourth run reads");
     assert_eq!(reported_at_each_start(&machine).len(), 4);
+}
+
+/// Item 306 follow-up review I2: a run that published readings ends what the run before it refused, so that the hold
+/// needs two runs in a row on the same field again: a refused run, a run that reads then ends on the field, and a third
+/// refused run hold the source at the third end, not the second. Before, the refusal outlived the run that read.
+#[test]
+fn a_run_that_published_readings_ends_what_the_run_before_it_refused() {
+    let dir = perfy_testkit::TestDir::new("rmsdk-refusal-cleared");
+    let machine = FakeMachine::default();
+    let (s, hub) = start_script("RSR", &machine, &dir);
+    wait_for(
+        &hub,
+        "held",
+        is(State::Unavailable, Some(ReasonCode::NotSupported)),
+    );
+    std::thread::sleep(FAST.backoff_max * 5);
+    s.stop();
+    assert_eq!(
+        reported_at_each_start(&machine).len(),
+        3,
+        "held at the third end"
+    );
+}
+
+/// Item 306 follow-up review L5: the status while the services settle before a start fits the wire's detail after
+/// each thing it follows ("a day held not supported" made it 65 characters).
+#[test]
+fn every_settling_status_fits_the_wire_detail() {
+    for after in [
+        AFTER_RESUME,
+        AFTER_BROKER_START,
+        AFTER_IDLE_RESUME,
+        AFTER_HOLD,
+    ] {
+        let detail = settling_detail(after);
+        assert!(detail.len() <= DETAIL_LEN && detail.is_ascii(), "{detail}");
+    }
 }
 
 /// Item 306: the hold's detail is the refused record's without `GetCPUParameters: ` and the daily start, within the

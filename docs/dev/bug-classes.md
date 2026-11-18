@@ -13827,3 +13827,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `CrashLoop` is tried again every 10 minutes (#150); `Disabled{UnexpectedSideEffect}` waits for an administrator by
     design (TM-20: a side effect is a security stop); the `NotSupported` states of the collector's and agent's sources
     are capabilities found at the start and at a device change (DEC-243), not holds after failures.
+  - 2026-11-18 (item 306, follow-up review I2): the refusal that led to a hold outlived the daily run that read
+    normally, so that run's first end on the same field held the source again at once; fixed: a run that published
+    readings ends what the runs before it refused
+    (`supervisor::tests::a_run_that_published_readings_ends_what_the_run_before_it_refused`).

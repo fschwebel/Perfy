@@ -473,8 +473,15 @@ const SETTLE_RESTARTS: u32 = 3;
 const AFTER_RESUME: &str = "a resume";
 const AFTER_BROKER_START: &str = "the broker started";
 const AFTER_IDLE_RESUME: &str = "a resume while idle";
-/// The daily start of a hold (item 306, [`HOLD_RETRY`]).
-const AFTER_HOLD: &str = "a day held not supported";
+/// The daily start of a hold (item 306, [`HOLD_RETRY`]); short enough for [`settling_detail`] (follow-up review
+/// L5: "a day held not supported" made it 65 characters, over the wire's 64).
+const AFTER_HOLD: &str = "a day held";
+
+/// The status detail while the services settle before a start, after `after` (one of the `AFTER_*` texts): within
+/// the wire's [`DETAIL_LEN`] for each of them.
+fn settling_detail(after: &str) -> String {
+    format!("waiting for the services to settle after {after}")
+}
 
 /// Item 306 (DEC-222): how long the source holds `NotSupported` ([`Run::hold_not_supported`]) before the supervisor
 /// starts the helper again to see whether the field is still refused: one `Init` a day, besides a resume and a broker
@@ -818,6 +825,7 @@ impl Supervisor {
                     refused: None,
                     learner: Learner::new(timings.evidence, Reported::NONE, Reported::NONE),
                     origin: Instant::now(),
+                    published: false,
                 };
                 run.main(with_feature);
             })
@@ -891,6 +899,8 @@ struct Run {
     learner: Learner,
     /// The origin of the learner's clock (`Instant`, which counts a sleep of the PC).
     origin: Instant,
+    /// Whether the current or last run published a sample (item 306 follow-up review I2).
+    published: bool,
 }
 
 /// A running helper: the job (dropping it kills the helper), the process and the command pipe.
@@ -1163,6 +1173,12 @@ impl Run {
                 } => refused.clone(),
                 _ => None,
             };
+            // Item 306 follow-up review I2: a run that published readings ends what the runs before it refused, so
+            // that a later refusal needs two runs in a row again (a hold's daily run that read for days would
+            // otherwise hold the source again at its first end on the same field).
+            if self.published {
+                self.refused = None;
+            }
             let again = refused_again(self.refused.as_ref(), refused.as_ref());
             self.refused = refused;
             if again {
@@ -1372,6 +1388,7 @@ impl Run {
             None => self.machine.snapshot(),
         };
         let mut before = Some(reference);
+        self.published = false;
         self.publish(State::Starting, None, 0, "starting the helper");
         let started = Instant::now();
         let extra = self.helper_args();
@@ -1480,12 +1497,7 @@ impl Run {
     /// [`Run::supervise`]), and so does a snapshot completed a heartbeat later than due ([`Self::settle_step`]: a
     /// sleep of the PC during the phase), a bounded number of times. Returns the reference, or `None` on a stop.
     fn settle_before_start(&mut self, after: &'static str) -> Option<Snapshot> {
-        self.publish(
-            State::Starting,
-            None,
-            0,
-            &format!("waiting for the services to settle after {after}"),
-        );
+        self.publish(State::Starting, None, 0, &settling_detail(after));
         let (mut settle, mut next) = self.settle_begin();
         loop {
             match self
@@ -1862,12 +1874,16 @@ impl Run {
                                 Ok(true) if settling.is_some() => {}
                                 Ok(true) => match record.body {
                                     Body::Sample(sample) => {
+                                        self.published = true;
                                         self.learn(&sample);
                                         self.hub.sample(record.qpc, sample);
                                     }
                                     // The decoder accepts board samples from the pawnio source only, and the
                                     // source check above admits only this helper's.
-                                    Body::Board(board) => self.hub.board(record.qpc, board),
+                                    Body::Board(board) => {
+                                        self.published = true;
+                                        self.hub.board(record.qpc, board);
+                                    }
                                     Body::Status(_) | Body::HelloAck { .. } => {}
                                 },
                                 Err(why) => {

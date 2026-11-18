@@ -290,7 +290,8 @@ Runtime order:
    two runs in a row that end on records refused for the same field hold the source `Unavailable{NotSupported}` with the
    field and its value, and no helper starts until a resume, the next broker start (integration security review M1)
    or the hold's daily start (item 306, DEC-222: 24 h after the hold began, settled first as after a resume, one `Init`;
-   the status says "retried in 24 h");
+   the status says "retried in 24 h"; a run that published readings ends what the runs before it refused, so a later
+   refusal needs two runs in a row again, follow-up review I2);
    in any other record a reading or clock setting of exactly 0 is dropped (item 292: a field the CPU has not
    reported); 5 failed reads in a row end the
    helper, and the supervisor's restarts (backoff, then `CrashLoop`) each initialise the SDK again; results go to the

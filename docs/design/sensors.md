@@ -269,7 +269,9 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
     (item 306, DEC-222: `supervisor::HOLD_RETRY` on the supervisor's clock, which counts a sleep; the start settles
     first as after a resume, then one `Init`; a run that ends on the same field holds the source again for a day, one
     that reads goes on). The hold's status says so, within the wire's 64 characters: `not readings (SoC voltage 2.3 V);
-    retried in 24 h`. Runs that end on records of zeros are restarted as before.
+    retried in 24 h`. A run that published readings ends what the runs before it refused (follow-up review I2), so a
+    later refusal needs two runs in a row again: a hold's daily run that read for days would otherwise hold the
+    source again at its first end on the same field. Runs that end on records of zeros are restarted as before.
 - Judgement of a record (item 301, DEC-217, `perfy_model::rmsdk::judge`, BC-2997). Rule (2026-11-16): a record that
   holds any physically impossible value is not readings and is refused whole, since one impossible value shows that
   the SDK did not fill the record. The exceptions are the values a record of readings drops: a reading or clock
