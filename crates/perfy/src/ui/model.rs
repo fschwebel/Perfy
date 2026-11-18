@@ -430,7 +430,7 @@ fn cpu_group_label(
 /// The display label of an entity key (`cpu/pkg0` → `CPU package 0`; disks show their model; GPUs their PCI vendor
 /// and device ids; network adapters their position in the catalogue). `ordinal` is an adapter's position in the
 /// catalogue, and a drive's number among the catalogue's drives of its model when it shares it with another
-/// (`device_names::drive_number`, BC-3041: "WD_BLACK SN850X 4000GB #2"; 0 for a drive alone of its model).
+/// (`device_names::drive_numbers`, BC-3041: "WD_BLACK SN850X 4000GB #2"; 0 for a drive without a number).
 fn entity_label(key: &str, ordinal: usize) -> String {
     let mut parts = key.split('/');
     let kind = parts.next().unwrap_or_default();
@@ -723,6 +723,9 @@ pub struct Model {
     adapters: Vec<String>,
     /// The drives' entity keys in the catalogue's order ([`Model::drive_order`]), set with the catalogue.
     drives: Vec<String>,
+    /// The numbers of the drives whose names carry one ([`Model::drive_numbers`]), with their own revision, which
+    /// [`Model::device_names_key`] folds in.
+    drive_numbers: Tracked<BTreeMap<String, usize>>,
 }
 
 /// The values the model keeps between passes, each with the revisions of the parts it is computed from.
@@ -782,6 +785,7 @@ impl Default for Model {
             kept: KeptFacts::default(),
             adapters: Vec::new(),
             drives: Vec::new(),
+            drive_numbers: Tracked::default(),
         }
     }
 }
@@ -993,25 +997,32 @@ impl Model {
             return;
         };
         let mut nets: Vec<String> = Vec::new();
-        // BC-3041: the drives first, so that each drive of a model two drives share has its number.
+        // The adapters' ordinals by key, so that each series finds its adapter's at once (BC-3041 m5).
+        let mut net_at: BTreeMap<String, usize> = BTreeMap::new();
+        // BC-3041: the drives first, so that each drive of a model two drives share has its number; whether the
+        // inventory's one disk of a model is one of them is told by `name_devices`, which knows what is collected.
         let mut drives: Vec<String> = Vec::new();
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for e in &series {
             let key = e.desc.key.entity.as_str();
-            if key.starts_with("disk/") && !drives.iter().any(|k| k == key) {
+            if key.starts_with("disk/") && seen.insert(key.to_owned()) {
                 drives.push(key.to_owned());
             }
         }
+        let numbers =
+            crate::ui::device_names::drive_numbers(&drives, &self.inventory_names(), |_| false);
         let mut infos: Vec<SeriesInfo> = series
             .into_iter()
             .map(|e| {
                 let key = e.desc.key.entity.as_str().to_owned();
-                if key.starts_with("net/") && !nets.contains(&key) {
+                if key.starts_with("net/") && !net_at.contains_key(&key) {
+                    net_at.insert(key.clone(), nets.len().saturating_add(1));
                     nets.push(key.clone());
                 }
                 let ordinal = if key.starts_with("disk/") {
-                    crate::ui::device_names::drive_number(&drives, &key).unwrap_or(0)
+                    numbers.get(&key).copied().unwrap_or(0)
                 } else {
-                    nets.iter().position(|k| *k == key).map_or(0, |p| p + 1)
+                    net_at.get(&key).copied().unwrap_or(0)
                 };
                 let metric = e.desc.key.metric.as_str();
                 SeriesInfo {
@@ -1027,10 +1038,18 @@ impl Model {
         // the label names the source by its display name (LA-16: "Tctl, Ryzen Master SDK", not "Tctl (rmsdk)"), so
         // that every caption stays unique.
         let captions: Vec<String> = infos.iter().map(SeriesInfo::caption).collect();
+        // Counted once (BC-3041 m5: counted per series, a catalogue of thousands of series took seconds).
+        let mut count: BTreeMap<&String, usize> = BTreeMap::new();
+        for caption in &captions {
+            let n = count.entry(caption).or_insert(0);
+            *n = n.saturating_add(1);
+        }
+        let shared: Vec<bool> = captions
+            .iter()
+            .map(|c| count.get(c).is_some_and(|n| *n > 1))
+            .collect();
         for (i, info) in infos.iter_mut().enumerate() {
-            if let Some(own) = captions.get(i)
-                && captions.iter().filter(|c| *c == own).count() > 1
-            {
+            if shared.get(i).copied().unwrap_or(false) {
                 info.metric_label = format!(
                     "{}, {}",
                     info.metric_label,
@@ -1043,9 +1062,29 @@ impl Model {
         // matter.
         self.adapters = nets;
         self.drives = drives;
+        if *self.drive_numbers != numbers {
+            *self.drive_numbers = numbers;
+        }
         *self.series = infos.into_iter().map(|i| (i.id, i)).collect();
         self.name_devices();
         self.mark_vcache();
+    }
+
+    /// The device names of the inventory alone, without the catalogue's numbers: what [`device_names::drive_numbers`]
+    /// counts the listed disks of a model from.
+    ///
+    /// [`device_names::drive_numbers`]: crate::ui::device_names::drive_numbers
+    fn inventory_names(&self) -> crate::ui::device_names::DeviceNames {
+        crate::ui::device_names::DeviceNames::from_snapshot(
+            self.inventory.as_ref().and_then(Option::as_ref),
+        )
+    }
+
+    /// The numbers of the catalogue's drives whose names carry one (BC-3041, `device_names::drive_numbers`), set with
+    /// the catalogue and, with what is collected now, at each inventory: Measurements' labels and every name of a
+    /// drive ([`Model::device_names`]) take them.
+    pub fn drive_numbers(&self) -> &BTreeMap<String, usize> {
+        &self.drive_numbers
     }
 
     /// The network adapters' entity keys in the catalogue's order, which numbers an adapter without a name of its own
@@ -1056,8 +1095,7 @@ impl Model {
     }
 
     /// The drives' entity keys in the catalogue's order, which numbers two drives of one model ("WD_BLACK SN850X
-    /// 4000GB #2", `device_names::drive_number`, BC-3041): Measurements' labels, and through [`Model::device_names`]
-    /// (`DeviceNames::with_drives`) every name of a drive.
+    /// 4000GB #2", [`Model::drive_numbers`], BC-3041).
     pub fn drive_order(&self) -> &[String] {
         &self.drives
     }
@@ -1152,15 +1190,20 @@ impl Model {
                     self.inventory.as_ref().and_then(Option::as_ref),
                 )
                 .with_adapters(self.adapters.clone())
-                .with_drives(self.drives.clone()),
+                .with_drive_numbers((*self.drive_numbers).clone()),
             )
         })
     }
 
-    /// The key [`Model::device_names`] are kept under, the revisions of the inventory and of the catalogue: a page
-    /// that keeps what it built from the device names keys it on this too (item 298, Measurements' lanes item).
+    /// The key [`Model::device_names`] are kept under, the revisions of the inventory and of the catalogue, the
+    /// latter folded with that of the drives' numbers (revisions only grow, so the larger of two changes when either
+    /// does): a page that keeps what it built from the device names keys it on this too (item 298, Measurements'
+    /// lanes item).
     pub fn device_names_key(&self) -> (u64, u64) {
-        (self.inventory.revision(), self.series.revision())
+        (
+            self.inventory.revision(),
+            self.series.revision().max(self.drive_numbers.revision()),
+        )
     }
 
     /// How well Perfy supports each component of this PC (`support::assess` of [`support::Input::from_model`]), for
@@ -1190,8 +1233,18 @@ impl Model {
     /// (integrated, not present)" (LE-11, DEC-173), else a GPU by its PCI ids, "AMD GPU 1002:13C0 (not present)"; one
     /// whose series still report has its last-known name without the mark. It runs at each inventory (every refresh)
     /// and catalogue, so a label follows that state; a GPU or adapter without a name of its own has its catalogue
-    /// label again.
+    /// label again. BC-3041 (review M1): first the drives' numbers, with which key of a model the inventory lists
+    /// once is collected now (`device_names::drive_numbers`), so that the labels and every other name of a drive
+    /// (the limiter line, Explain, the lanes, through [`Model::device_names`]) follow one rule; the labels numbered
+    /// such a key while the other names gave it the listed disk's letters.
     fn name_devices(&mut self) {
+        let numbers =
+            crate::ui::device_names::drive_numbers(&self.drives, &self.inventory_names(), |key| {
+                self.collects_nothing_of(key)
+            });
+        if *self.drive_numbers != numbers {
+            *self.drive_numbers = numbers;
+        }
         let devices = self.device_names();
         if devices.is_empty() {
             return;
@@ -1213,21 +1266,30 @@ impl Model {
                 names.insert(key.to_owned(), name);
             }
         }
+        // How many entities share each name, and each adapter's ordinal, counted once (BC-3041 m5: counted per series,
+        // a catalogue of thousands of drives took seconds).
+        let mut shared: BTreeMap<&String, usize> = BTreeMap::new();
+        for name in names.values() {
+            let n = shared.entry(name).or_insert(0);
+            *n = n.saturating_add(1);
+        }
+        let net_at: BTreeMap<&str, usize> = nets
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), i.saturating_add(1)))
+            .collect();
         let changes = self
             .series
             .values()
             .filter_map(|info| {
                 let key = info.desc.key.entity.as_str();
                 let label = match names.get(key) {
-                    Some(name) if names.values().filter(|n| *n == name).count() == 1 => {
-                        name.clone()
-                    }
+                    Some(name) if shared.get(name) == Some(&1) => name.clone(),
                     // N4-UI-03: also after an earlier snapshot named it ("(not present)" while nothing of it
                     // reported).
                     _ if key.starts_with("gpu/") => entity_label(key, 0),
                     _ if key.starts_with("net/") => {
-                        let ordinal = nets.iter().position(|k| k == key).map_or(0, |p| p + 1);
-                        entity_label(key, ordinal)
+                        entity_label(key, net_at.get(key).copied().unwrap_or(0))
                     }
                     _ => return None,
                 };
@@ -2098,6 +2160,115 @@ mod tests {
         m.apply(frame_of(1013, &[1, 2]));
         m.apply(discrete_gpu_only_with_last_name());
         assert_eq!(label(&m), "AMD Radeon 780M Graphics (integrated)");
+    }
+
+    /// BC-3041 (item 307, review M1): a drive the inventory lists once while the catalogue holds it under two keys
+    /// (an old key the collector no longer reads, series 1, and the one it reads, series 2): the label of each key,
+    /// which Now's heading and Measurements' captions show, and the names of the limiter line and Explain follow one
+    /// rule. The collected key is the listed disk, with its letters; the old key is numbered, without letters. The
+    /// labels numbered both keys while the limiter line gave both "Disk D: (HDD)". Before the second key reports,
+    /// which one is the listed disk cannot be told and both are numbered.
+    #[test]
+    fn a_drive_listed_once_under_two_keys_has_one_name_on_every_page() {
+        use perfy_analyze::score::ResourceKind as K;
+        use perfy_model::identity::EntityKey;
+        let old = EntityKey::disk("Twin HDD", "OLD-0001").expect("disk");
+        let now = EntityKey::disk("Twin HDD", "NEW-0002").expect("disk");
+        let mut m = model_with(
+            &[
+                ("disk.busy", old.as_str(), "pdh"),
+                ("disk.busy", now.as_str(), "pdh"),
+            ],
+            &[],
+        );
+        m.set_now(at(1000));
+        connect(&mut m);
+        m.apply(Event::Status(perfy_wire::ui::StatusReply {
+            state: perfy_wire::ui::ServiceState::Running,
+            config_error: false,
+            no_agent_in_session: false,
+            sources: vec![perfy_wire::ui::SourceEntry {
+                source: perfy_model::identity::SourceName::new("pdh").expect("source"),
+                status: perfy_model::status::SourceStatus::Ok,
+            }],
+        }));
+        let inventory = || {
+            Event::Inventory(Some(perfy_wire::ui::InventorySnapshot {
+                taken_at: at(1012),
+                items: [
+                    ("disk.count", "1"),
+                    ("disk.0.model", "Twin HDD"),
+                    ("disk.0.class", "hdd"),
+                    ("disk.0.volumes", "D:"),
+                ]
+                .iter()
+                .map(|(k, v)| perfy_wire::ui::InventoryItem {
+                    key: perfy_wire::ui::InventoryKey::new(k).expect("key"),
+                    value: (*v).to_owned(),
+                })
+                .collect(),
+            }))
+        };
+        m.apply(inventory());
+        let label = |m: &Model, id: u32| m.series[&SeriesId(id)].entity_label.clone();
+        // Nothing reported yet: which key is the listed disk is not known.
+        assert_eq!(label(&m, 1), "Twin HDD #1 (HDD)");
+        assert_eq!(label(&m, 2), "Twin HDD #2 (HDD)");
+        assert_eq!(
+            m.device_names()
+                .entity_short(now.as_str(), K::Disk)
+                .as_deref(),
+            Some("Disk Twin HDD #2 (HDD)")
+        );
+        for tick in 1000..=1012 {
+            m.set_now(at(tick));
+            m.apply(frame_of(tick, &[2]));
+        }
+        m.apply(inventory());
+        assert_eq!(label(&m, 2), "D: Twin HDD (HDD)");
+        assert_eq!(label(&m, 1), "Twin HDD #1 (HDD)");
+        let devices = m.device_names();
+        assert_eq!(
+            devices.entity_short(now.as_str(), K::Disk).as_deref(),
+            Some("Disk D: (HDD)")
+        );
+        assert_eq!(
+            devices.resource_device(K::Disk, now.as_str()).as_deref(),
+            Some("D: Twin HDD (HDD)")
+        );
+        assert_eq!(
+            devices.entity_short(old.as_str(), K::Disk).as_deref(),
+            Some("Disk Twin HDD #1 (HDD)")
+        );
+        assert_eq!(
+            devices.resource_device(K::Disk, old.as_str()).as_deref(),
+            Some("Twin HDD #1 (HDD)")
+        );
+        assert_eq!(devices.disk_label(old.as_str()), None);
+    }
+
+    /// BC-3041 (review m5): a catalogue at its largest, 16 384 series of drives of one model, is labelled in a bounded
+    /// time; the numbers were looked up by scanning the catalogue for each series.
+    #[test]
+    fn a_catalogue_of_many_drives_of_one_model_is_labelled_at_once() {
+        use perfy_model::identity::EntityKey;
+        let keys: Vec<String> = (0..16_384)
+            .map(|i| {
+                EntityKey::disk("Twin HDD", &format!("S{i:05}"))
+                    .expect("disk")
+                    .as_str()
+                    .to_owned()
+            })
+            .collect();
+        let series: Vec<(&str, &str, &str)> = keys
+            .iter()
+            .map(|k| ("disk.busy", k.as_str(), "pdh"))
+            .collect();
+        let started = std::time::Instant::now();
+        let m = model_with(&series, &[]);
+        let took = started.elapsed();
+        assert_eq!(m.series[&SeriesId(16_384)].entity_label, "Twin HDD #16384");
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     }
 
     /// LE-11: an adapter the snapshot no longer lists takes its last-known alias (it read "Network adapter 2"), and

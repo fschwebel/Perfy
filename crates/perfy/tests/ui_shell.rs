@@ -2489,7 +2489,8 @@ fn the_window_size_is_sent_at_the_stored_text_size() {
 /// both themes.
 #[test]
 fn the_limiter_line_names_the_drive_by_letter_and_medium() {
-    let disk = EntityKey::disk("WDC WD80EAZZ-00BKLB0", "0000").expect("key");
+    // The trace's own drive (its key in the committed trace): a second key of the model is another drive (BC-3041).
+    let disk = EntityKey::disk("WDC WD80EAZZ-00BKLB0", "SERIAL-1").expect("key");
     let limited: &[(&str, &str, f64)] = &[
         ("label.state", "sys", 2.0),
         ("label.workload", "sys", 2.0),

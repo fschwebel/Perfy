@@ -356,6 +356,35 @@ fn device_name(section: &Section) -> String {
 /// The text of a row's open Details without inventory facts.
 pub const NO_FACTS: &str = "The inventory lists nothing for this component.";
 
+/// The accessible name of the Storage details' line on drives of one model ([`unmatched_text`]).
+pub const UNMATCHED_NAME: &str = "Storage drives of one model";
+
+/// The line under the Storage details for drives of one model that the inventory lists with their letters while
+/// every other page numbers them by the catalogue (BC-3041, review m1): "Which of Fixture SSD 2TB #1 and #2 holds
+/// which drive letters is not known: the inventory reads no serial number." The Details' "Disk 1" and "Disk 2" are
+/// the inventory's own rows, ordered by their letters, and cannot be matched to the numbers; the line says so rather
+/// than giving the rows the numbers by guess. `None` without such a model.
+pub fn unmatched_text(devices: &DeviceNames) -> Option<String> {
+    let lines: Vec<String> = devices
+        .unmatched_drives()
+        .into_iter()
+        .map(|(model, numbers)| {
+            let marks: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
+            let listed = match marks.split_last() {
+                Some((last, rest)) if !rest.is_empty() => {
+                    format!("{} and {last}", rest.join(", "))
+                }
+                _ => marks.join(""),
+            };
+            format!(
+                "Which of {model} {listed} holds which drive letters is not known: the inventory reads no serial \
+                 number."
+            )
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join(" "))
+}
+
 /// The text of a row's open Live values without any.
 pub const NO_VALUES: &str = "No live values.";
 
@@ -602,6 +631,13 @@ fn content(
                 ui.label(RichText::new(NO_FACTS).weak());
             } else {
                 sensors::inventory_rows(ui, &d.facts);
+            }
+            // BC-3041 (review m1): the inventory's disks of one model cannot be matched to their numbers.
+            if title == "Storage"
+                && let Some(text) = unmatched_text(&model.device_names())
+            {
+                let weak = ui.visuals().weak_text_color();
+                widgets::named_value_coloured(ui, UNMATCHED_NAME, &text, weak);
             }
             ui.add_space(6.0);
             reads::heading(ui, title, "Live values");
@@ -1003,5 +1039,54 @@ mod tests {
             natural_cmp("99999999999999999999999", "1"),
             Ordering::Greater
         );
+    }
+}
+
+#[cfg(test)]
+mod unmatched_tests {
+    use super::{DeviceNames, unmatched_text};
+    use perfy_model::identity::EntityKey;
+
+    fn key(model: &str, serial: &str) -> String {
+        EntityKey::disk(model, serial)
+            .expect("disk")
+            .as_str()
+            .to_owned()
+    }
+
+    /// BC-3041 (review m1): the Storage details' disks of one model ("Disk 1", "Disk 2", by their letters) cannot be
+    /// matched to the numbers every other page gives the drives ("#1", "#2", by the catalogue): a line says so, once
+    /// per model, and nothing is said for a model listed once or numbered once.
+    #[test]
+    fn drives_of_one_model_listed_with_letters_get_one_line() {
+        let catalogue = [
+            key("Twin SSD", "A"),
+            key("Twin SSD", "B"),
+            key("Twin SSD", "C"),
+            key("Solo HDD", "D"),
+        ]
+        .to_vec();
+        let inventory = DeviceNames::from_items([
+            ("disk.0.model", "Twin SSD"),
+            ("disk.0.volumes", "C:"),
+            ("disk.1.model", "Twin  SSD"),
+            ("disk.1.volumes", "D:"),
+            ("disk.2.model", "Solo HDD"),
+        ]);
+        let numbers = crate::ui::device_names::drive_numbers(&catalogue, &inventory, |_| false);
+        let names = inventory.clone().with_drive_numbers(numbers);
+        assert_eq!(
+            unmatched_text(&names).as_deref(),
+            Some(
+                "Which of Twin SSD #1, #2 and #3 holds which drive letters is not known: the inventory reads no \
+                 serial number."
+            )
+        );
+        // One disk of the model listed: its collected key has its letters, nothing to say.
+        let one = DeviceNames::from_items([("disk.0.model", "Twin SSD")]);
+        let numbers =
+            crate::ui::device_names::drive_numbers(&catalogue, &one, |k| !k.ends_with("/A"));
+        assert_eq!(unmatched_text(&one.with_drive_numbers(numbers)), None);
+        assert_eq!(unmatched_text(&inventory), None, "no catalogue, no numbers");
     }
 }

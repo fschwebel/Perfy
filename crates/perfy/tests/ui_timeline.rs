@@ -215,7 +215,9 @@ fn entity_of(kind: &str) -> EntityKey {
         "cpu_all" | "cpu_1t" => EntityKey::cpu_package(0),
         "mem" | "commit" | "mem_bw" => EntityKey::memory(),
         "gpu" | "vram" => gpu_entity(),
-        "disk" => EntityKey::disk("WDC WD80EAZZ-00BKLB0", "0").expect("key"),
+        // The trace's own drive (its key in the committed trace), so that the label series are of the drive the
+        // inventory lists (BC-3041: a second key of the model is another drive).
+        "disk" => EntityKey::disk("WDC WD80EAZZ-00BKLB0", "SERIAL-1").expect("key"),
         _ => EntityKey::net("{00000000-0000-0000-0000-000000000001}").expect("key"),
     }
 }

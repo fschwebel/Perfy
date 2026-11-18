@@ -1343,7 +1343,11 @@ differ from Sensors & coverage, which is no longer a page (its technical cards a
     "(identifier)" (`glossary::inventory_value`). The adapters' rows are numbered by their places among the
     catalogue's adapters, as their live values below and every other page number them, those the catalogue does not
     hold after them (`sensors::inventory_groups_with`, BC-3041; the inventory's order, by GUID, gave "Network adapter
-    1" to another adapter than its live values).
+    1" to another adapter than its live values). Under Storage's rows, for a model the inventory lists two or more
+    times while the catalogue numbers its drives, one weak line, "Storage drives of one model": "Which of
+    WD_BLACK SN850X 4000GB #1 and #2 holds which drive letters is not known: the inventory reads no serial number."
+    (`components::unmatched_text`, review m1: the rows "Disk 1" and "Disk 2" are the inventory's, by letter, and
+    cannot be matched to the numbers the live values and every other page give).
   - Live values: the name, latest value and the 15-minute minimum and maximum, in fixed-width cells under
     right-aligned headings (a dash for a state code or a process id, which have no range, as on Now and in
     Measurements' legend, LV-09). LV-05 (option B): a table keeps its Min and Max columns while its names (up to 280

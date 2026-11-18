@@ -558,6 +558,15 @@ fn devices_told_apart_by_identifiers_only_read_apart_in_both_themes() {
         tall(&mut h);
         open_component_rows(&mut h);
         assert_eq!(value_of(&h, "Network adapter 2"), "Wi-Fi");
+        // Review m1: the Storage details list "Disk 1" (C:) and "Disk 2" (D:) by the inventory; which of the
+        // numbered drives is which is said not to be known.
+        assert_eq!(
+            value_of(&h, perfy::ui::pages::components::UNMATCHED_NAME),
+            format!(
+                "Which of {DRIVE} #1 and #2 holds which drive letters is not known: the inventory reads no serial \
+                 number."
+            )
+        );
         let description = |name: &str| {
             h.get_by_role_and_label(egui::accesskit::Role::Unknown, name)
                 .accesskit_node()

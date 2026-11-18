@@ -13641,20 +13641,25 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   and is the number the one `Model::adapter_order` and `Model::drive_order` give?
 - **Prevention**: one order per kind, the catalogue's: `Model::adapter_order` (`DeviceNames::adapter_number`,
   `adapter_number_by_code`) for adapters, now also in `glossary::share_name_with`, `DeviceNames::entity_short` and
-  Components' rows (`sensors::inventory_groups_with`, `net_positions`); `Model::drive_order` and
-  `device_names::drive_number` for drives of one model, in `model::entity_label` and every `DeviceNames` name of a
-  drive (`DeviceNames::drive_place`: not while the inventory lists a single disk of that model, whose name and
-  letters the catalogue's past keys of it keep); a drive's letters only for the one disk of its model the inventory
-  lists (`DeviceNames::letters_of`). A first version numbered by the catalogue alone and took the letters from a
-  drive whose old key the catalogue still held (`ui_shell`
-  `the_limiter_line_names_the_drive_by_letter_and_medium` caught it).
+  Components' rows (`sensors::inventory_groups_with`, `net_positions`); for drives of one model, one map of numbers,
+  `device_names::drive_numbers`, computed once per catalogue and at each inventory with what is collected
+  (`Model::drive_numbers`, folded into `Model::device_names_key`), that both `model::entity_label` (the labels) and
+  every `DeviceNames` name take: while the inventory lists a single disk of the model, the key still collected is that
+  disk, with its letters, and the others are numbered; all are numbered when that key cannot be told. A drive's letters
+  only for the one disk of its model the inventory lists (`DeviceNames::letters_of`); Components says under its
+  Storage details which numbers cannot be matched to the listed disks' letters (`components::unmatched_text`). Every
+  count over the catalogue is done once, never per series (the numbers, the shared names, the captions).
 - **Regression test**: `ui_identifiers` `devices_told_apart_by_identifiers_only_read_apart_in_both_themes`
   (AccessKit, every page, both themes; failed with both drives named "Fixture SSD 2TB"); `perfy`
   `ui::device_names::tests::two_drives_of_one_model_are_numbered_without_letters`,
+  `the_collected_key_of_a_single_listed_drive_keeps_its_letters`,
+  `a_catalogue_of_many_drives_of_one_model_is_numbered_at_once`,
   `the_limiter_line_numbers_an_adapter_without_an_alias`; `ui::glossary::tests`
   `network_codes_number_an_adapter_without_an_alias`; `ui::pages::sensors::tests`
   `adapter_rows_follow_the_catalogue_and_show_no_identifier`; `ui::model::tests::devices_take_their_inventory_names`
-  (updated: the twins are "Twin HDD #1" and "#2").
+  (updated: the twins are "Twin HDD #1" and "#2"), `a_drive_listed_once_under_two_keys_has_one_name_on_every_page`,
+  `a_catalogue_of_many_drives_of_one_model_is_labelled_at_once`; `ui::pages::components::unmatched_tests`
+  `drives_of_one_model_listed_with_letters_get_one_line`.
 - **Instances**:
   - 2026-11-18 (item 307): fixed: the instances above. Checked, not affected: the score lanes and the Explain rows
     (`scores::resource_names`, by the catalogue's adapter order and each drive's own name), the resource lanes'
@@ -13666,3 +13671,17 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     (`perfy_collector::timeline::entity_label`, a service change); `perfy report` names drives through the same
     `DeviceNames` without the catalogue, so it gives no letters to a model the inventory lists twice and numbers
     none.
+  - 2026-11-18 (item 307, review M1): fixed: a drive the inventory lists once while the catalogue holds it under two
+    keys had two names: the labels (Now, Components, Measurements) numbered both keys ("Model #2"), from the
+    catalogue alone, while `DeviceNames` (the limiter line, Explain, the lanes) gave both the listed disk's letters
+    ("Disk D: (HDD)"). One map now (`Model::drive_numbers`): the collected key has the letters, the past key a number.
+    The first version of this item numbered by the catalogue alone and took the letters from a drive whose old key
+    the catalogue still held (`ui_shell` `the_limiter_line_names_the_drive_by_letter_and_medium` caught it), then
+    fixed `DeviceNames` alone.
+  - 2026-11-18 (item 307, review m1): fixed: Components' Storage details list the disks of one model as "Disk 1" and
+    "Disk 2" by their letters while the live values below number them "#1" and "#2" by the catalogue; the two cannot
+    be matched (no serial number in the inventory), and a weak line now says which numbers are not matched to letters
+    rather than renumbering the rows by guess.
+  - 2026-11-18 (item 307, review m5): fixed: `drive_number` scanned the catalogue for each series and each name
+    (16 384 drives of one model: the labels took over 120 s in a debug build); `set_catalog` also counted shared
+    captions and the adapters' ordinals per series, and `name_devices` shared names per series. Each is counted once.

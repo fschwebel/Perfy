@@ -65,9 +65,9 @@ pub struct DeviceNames {
     /// The network adapters' entity keys (`net/{guid}`) in the catalogue's order ([`DeviceNames::with_adapters`]);
     /// empty without a catalogue.
     adapters: Vec<String>,
-    /// The drives' entity keys (`disk/<model>/<serial>`) in the catalogue's order ([`DeviceNames::with_drives`]);
-    /// empty without a catalogue.
-    drives: Vec<String>,
+    /// The numbers of the catalogue's drives whose names carry one ([`DeviceNames::with_drive_numbers`],
+    /// [`drive_numbers`]); empty without a catalogue.
+    drive_numbers: std::collections::BTreeMap<String, usize>,
 }
 
 /// The slot of instance `n`, the list grown to hold it (at most 64 instances of a kind).
@@ -149,26 +149,79 @@ fn disk_model_of(entity: &str) -> Option<String> {
     unescape_part(parts.next()?)
 }
 
-/// The number of the drive `key` (`disk/<model>/<serial>`) among the drives of its model in `drives` (entity keys in
-/// the catalogue's order), from 1, when two or more drives there have its model (compared word by word,
-/// `same_disk_model`): two drives of one model differ by their serial numbers only, which the window never shows
-/// (DEC-218), so they are told apart by this number ("WD_BLACK SN850X 4000GB #2", BC-3041). `None` for a drive alone
-/// of its model, one `drives` does not hold, and a key that is no drive's.
-pub fn drive_number(drives: &[String], key: &str) -> Option<usize> {
-    let model = disk_model_of(key)?;
-    let mut same: Vec<&str> = Vec::new();
-    for k in drives {
-        if !same.contains(&k.as_str())
-            && disk_model_of(k).is_some_and(|m| same_disk_model(&m, &model))
-        {
-            same.push(k);
+/// A model as `same_disk_model` compares it: its words joined by one space.
+fn model_words(model: &str) -> String {
+    model.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The catalogue's drives (`drives`, entity keys `disk/<model>/<serial>` in the catalogue's order) grouped by model
+/// (compared word by word, `same_disk_model`), each group's keys once, in that order; keys that are no drive's are
+/// left out. One pass over the catalogue (BC-3041 m5: a lookup per name scanned the catalogue).
+pub fn drives_by_model(drives: &[String]) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut groups: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for key in drives {
+        if !seen.insert(key.as_str()) {
+            continue;
+        }
+        if let Some(model) = disk_model_of(key) {
+            groups
+                .entry(model_words(&model))
+                .or_default()
+                .push(key.clone());
         }
     }
-    if same.len() < 2 {
-        return None;
-    }
-    same.iter().position(|k| *k == key)?.checked_add(1)
+    groups
 }
+
+/// The numbers of the catalogue's drives (`drives`, in the catalogue's order) whose names carry one, from 1 by their
+/// places among the drives of their model (BC-3041): two drives of one model differ by their serial numbers only,
+/// which the window never shows (DEC-218), so they are told apart by this number ("WD_BLACK SN850X 4000GB #2"). A
+/// drive alone of its model has none. While the inventory (`names`) lists a single disk of a model, that disk's name
+/// and letters go to the one drive of the model still collected (`past` is false for it alone), when there is one,
+/// and only the others are numbered: they are past keys of a drive the collector once keyed otherwise, or drives
+/// unplugged since. When it cannot tell which one is collected (none or several are; or more than [`PRESENCE_MAX`]
+/// drives of the model, whose presence is not asked), all of them are numbered. `past` is asked only then.
+pub fn drive_numbers(
+    drives: &[String],
+    names: &DeviceNames,
+    past: impl Fn(&str) -> bool,
+) -> std::collections::BTreeMap<String, usize> {
+    let mut out = std::collections::BTreeMap::new();
+    for (model, keys) in drives_by_model(drives) {
+        if keys.len() < 2 {
+            continue;
+        }
+        let listed = names
+            .disks
+            .iter()
+            .filter(|d| {
+                d.model
+                    .as_deref()
+                    .is_some_and(|listed| same_disk_model(listed, &model))
+            })
+            .count();
+        let present: Option<&String> = if listed == 1 && keys.len() <= PRESENCE_MAX {
+            let mut collected = keys.iter().filter(|k| !past(k));
+            match (collected.next(), collected.next()) {
+                (Some(one), None) => Some(one),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        for (i, key) in keys.iter().enumerate() {
+            if Some(key) != present {
+                out.insert(key.clone(), i.saturating_add(1));
+            }
+        }
+    }
+    out
+}
+
+/// The most drives of one model whose presence [`drive_numbers`] asks (each answer reads the model's series).
+pub const PRESENCE_MAX: usize = 8;
 
 impl DeviceNames {
     /// The devices of `(key, value)` inventory items.
@@ -240,39 +293,54 @@ impl DeviceNames {
         self
     }
 
-    /// The devices with the drives of the catalogue, by their entity keys in its order (`Model::drive_order`): two
-    /// drives of one model are then numbered by their places among the drives of that model ([`drive_number`],
-    /// BC-3041), as Measurements labels them.
-    pub fn with_drives(mut self, keys: Vec<String>) -> DeviceNames {
-        self.drives = keys;
+    /// The devices with the numbers of the catalogue's drives whose names carry one ([`drive_numbers`], BC-3041), the
+    /// ones Measurements' labels carry (`Model::drive_numbers`), so that every page names a drive alike.
+    pub fn with_drive_numbers(
+        mut self,
+        numbers: std::collections::BTreeMap<String, usize>,
+    ) -> DeviceNames {
+        self.drive_numbers = numbers;
         self
     }
 
-    /// The number of the drive `key` among the catalogue's drives of its model ([`drive_number`]), unless the
-    /// inventory lists a single disk of that model: then one drive of that model is connected and the others are past
-    /// keys (a drive the collector once keyed otherwise, one unplugged since), and the drive keeps the name and letters
-    /// of the one disk listed, as before.
-    fn drive_place(&self, key: &str) -> Option<usize> {
-        let n = drive_number(&self.drives, key)?;
-        let model = disk_model_of(key)?;
-        let listed = self
-            .disks
-            .iter()
-            .filter(|d| {
-                d.model
-                    .as_deref()
-                    .is_some_and(|listed| same_disk_model(listed, &model))
+    /// The models whose numbered drives cannot be matched to the disks the inventory lists (BC-3041, review m1): two
+    /// or more disks of the model listed, with their letters, and two or more of its drives numbered, with their
+    /// numbers in order. The inventory reads no serial number, so which number holds which letters is not known;
+    /// Components says so under its Storage details. Models sorted, each once.
+    pub fn unmatched_drives(&self) -> Vec<(String, Vec<usize>)> {
+        let mut by_model: std::collections::BTreeMap<String, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (key, n) in &self.drive_numbers {
+            if let Some(model) = disk_model_of(key) {
+                by_model.entry(model_words(&model)).or_default().push(*n);
+            }
+        }
+        by_model
+            .into_iter()
+            .filter(|(model, numbers)| {
+                let listed = self
+                    .disks
+                    .iter()
+                    .filter(|d| {
+                        d.model
+                            .as_deref()
+                            .is_some_and(|listed| same_disk_model(listed, model))
+                    })
+                    .count();
+                listed >= 2 && numbers.len() >= 2
             })
-            .count();
-        (listed != 1).then_some(n)
+            .map(|(model, mut numbers)| {
+                numbers.sort_unstable();
+                (sanitize::text(&model, MAX_NAME), numbers)
+            })
+            .collect()
     }
 
-    /// The name of a drive that shares its model with another drive of the catalogue ([`DeviceNames::drive_place`]):
-    /// its model, its number among them and its medium, "WD_BLACK SN850X 4000GB #2 (NVMe)", never its letters, which
-    /// the inventory gives per model and cannot attribute to one of them (it holds no serial number); `None` for a
-    /// drive alone of its model.
+    /// The name of a drive that has a number ([`drive_numbers`]): its model, its number among the drives of that model
+    /// and its medium, "WD_BLACK SN850X 4000GB #2 (NVMe)", never its letters, which the inventory gives per model and
+    /// cannot attribute to one of them (it holds no serial number); `None` for a drive without a number.
     fn numbered_drive(&self, key: &str) -> Option<String> {
-        let n = self.drive_place(key)?;
+        let n = *self.drive_numbers.get(key)?;
         let model = sanitize::text(disk_model_of(key)?.trim(), MAX_NAME);
         let class = self
             .disk_of_model(&model)
@@ -447,9 +515,9 @@ impl DeviceNames {
 
     /// The label of the drive `key` (`disk/<model>/<serial>`) as its resource lane reads (LD-08): its letters and
     /// medium, "Disk D: (HDD)", for a drive the inventory lists with drive letters; `None` otherwise, and for a drive
-    /// numbered among the drives of its model ([`DeviceNames::drive_place`]).
+    /// with a number among the drives of its model ([`drive_numbers`]).
     pub fn disk_label(&self, key: &str) -> Option<String> {
-        if self.drive_place(key).is_some() {
+        if self.drive_numbers.contains_key(key) {
             return None;
         }
         let short = self.disk_short(&disk_model_of(key)?)?;
@@ -1159,18 +1227,14 @@ mod tests {
         };
         let (a, b) = (twin("S3R1AL-0001"), twin("S3R1AL-0002"));
         let other = drive("WD_BLACK SN850X 4000GB").as_str().to_owned();
-        let catalogue = vec![b.clone(), other.clone(), a.clone(), b.clone()];
-        assert_eq!(drive_number(&catalogue, &b), Some(1));
-        assert_eq!(drive_number(&catalogue, &a), Some(2));
-        assert_eq!(drive_number(&catalogue, &other), None);
-        assert_eq!(drive_number(&catalogue, &twin("S3R1AL-0003")), None);
-        assert_eq!(drive_number(&catalogue, "net/{x}"), None);
-        assert_eq!(
-            drive_number(std::slice::from_ref(&a), &a),
-            None,
-            "alone of its model"
-        );
-        let n = DeviceNames::from_items([
+        let catalogue = vec![
+            b.clone(),
+            other.clone(),
+            a.clone(),
+            b.clone(),
+            "net/{x}".to_owned(),
+        ];
+        let inventory = DeviceNames::from_items([
             ("disk.0.model", "Twin SSD"),
             ("disk.0.class", "nvme"),
             ("disk.0.volumes", "C:"),
@@ -1181,8 +1245,14 @@ mod tests {
             ("disk.2.model", "WD_BLACK SN850X 4000GB"),
             ("disk.2.class", "nvme"),
             ("disk.2.volumes", "E:"),
-        ])
-        .with_drives(catalogue);
+        ]);
+        let numbers = drive_numbers(&catalogue, &inventory, |_| false);
+        assert_eq!(
+            numbers,
+            [(b.clone(), 1), (a.clone(), 2)].into_iter().collect(),
+            "the twins, by their places; the drive alone of its model and the adapter have none"
+        );
+        let n = inventory.with_drive_numbers(numbers);
         let some = |s: &str| Some(s.to_owned());
         assert_eq!(n.entity(&b), some("Twin SSD #1 (NVMe)"));
         assert_eq!(n.entity(&a), some("Twin SSD #2 (NVMe)"));
@@ -1203,19 +1273,77 @@ mod tests {
         ]);
         assert_eq!(bare.entity(&a), some("Twin SSD"));
         assert_eq!(bare.disk_label(&a), None);
-        // The inventory lists one disk of the model: one of the catalogue's keys is connected, the other a past key
-        // of it (a drive keyed otherwise once, one unplugged since); both keep the listed disk's name and letters.
-        let one = DeviceNames::from_items([
+    }
+
+    /// BC-3041 (item 307, review M1): while the inventory lists a single disk of a model the catalogue holds under
+    /// two keys, the key still collected is that disk, by its name and letters, and the other key, a past one (a
+    /// drive keyed otherwise once, one unplugged since), is numbered; every name reads so. When the collected key
+    /// cannot be told (both or neither are collected), both are numbered, without letters. The first fix gave both
+    /// keys the letters in the limiter line and Explain while Now and Measurements numbered them.
+    #[test]
+    fn the_collected_key_of_a_single_listed_drive_keeps_its_letters() {
+        use perfy_analyze::score::ResourceKind as K;
+        let key = |serial: &str| {
+            EntityKey::disk("Twin SSD", serial)
+                .expect("disk")
+                .as_str()
+                .to_owned()
+        };
+        let (old, now) = (key("OLD-0001"), key("NEW-0002"));
+        let catalogue = vec![old.clone(), now.clone()];
+        let inventory = DeviceNames::from_items([
             ("disk.0.model", "Twin SSD"),
             ("disk.0.class", "hdd"),
             ("disk.0.volumes", "D:"),
-        ])
-        .with_drives(vec![a.clone(), b.clone()]);
-        for key in [&a, &b] {
-            assert_eq!(one.entity(key), some("D: Twin SSD (HDD)"));
-            assert_eq!(one.disk_label(key), some("Disk D: (HDD)"));
-            assert_eq!(one.entity_short(key, K::Disk), some("Disk D: (HDD)"));
+        ]);
+        let some = |s: &str| Some(s.to_owned());
+        let numbers = drive_numbers(&catalogue, &inventory, |k| k == old);
+        assert_eq!(numbers, [(old.clone(), 1)].into_iter().collect());
+        let n = inventory.clone().with_drive_numbers(numbers);
+        assert_eq!(n.entity(&now), some("D: Twin SSD (HDD)"));
+        assert_eq!(n.entity_short(&now, K::Disk), some("Disk D: (HDD)"));
+        assert_eq!(n.disk_label(&now), some("Disk D: (HDD)"));
+        assert_eq!(n.entity(&old), some("Twin SSD #1 (HDD)"));
+        assert_eq!(n.resource_device(K::Disk, &old), some("Twin SSD #1 (HDD)"));
+        assert_eq!(n.disk_label(&old), None);
+        for unknown in [
+            drive_numbers(&catalogue, &inventory, |_| false),
+            drive_numbers(&catalogue, &inventory, |_| true),
+        ] {
+            assert_eq!(unknown.len(), 2, "both numbered: {unknown:?}");
+            let n = inventory.clone().with_drive_numbers(unknown);
+            assert_eq!(n.entity(&now), some("Twin SSD #2 (HDD)"));
+            assert_eq!(
+                n.entity_short(&old, K::Disk),
+                some("Disk Twin SSD #1 (HDD)")
+            );
         }
+    }
+
+    /// BC-3041 (review m5): the numbers of a catalogue at its largest (16 384 series, every one a drive of one model)
+    /// come in one pass, and each name is a lookup; a lookup scanned the catalogue (16 384 x 16 384 comparisons per
+    /// name), which held the window. More drives of the model than [`PRESENCE_MAX`]: their presence is not asked.
+    #[test]
+    fn a_catalogue_of_many_drives_of_one_model_is_numbered_at_once() {
+        let started = std::time::Instant::now();
+        let keys: Vec<String> = (0..16_384)
+            .map(|i| {
+                EntityKey::disk("Twin  SSD", &format!("S{i:05}"))
+                    .expect("disk")
+                    .as_str()
+                    .to_owned()
+            })
+            .collect();
+        let inventory = DeviceNames::from_items([("disk.0.model", "Twin SSD")]);
+        let numbers = drive_numbers(&keys, &inventory, |_| panic!("presence not asked"));
+        assert_eq!(numbers.len(), keys.len());
+        let n = inventory.with_drive_numbers(numbers);
+        for (i, key) in keys.iter().enumerate() {
+            let name = n.entity(key).expect("a name");
+            assert!(name.ends_with(&format!(" #{}", i + 1)), "{name}");
+        }
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 
     /// BC-3041 (item 307): the live limiter line names an adapter without an alias by its place among the catalogue's
