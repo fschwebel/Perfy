@@ -400,12 +400,12 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   of its series as the record judgement takes it (one outside the metric's plausible range is flagged IMPLAUSIBLE,
   DEC-125, so the flag is that of the stored value: a value read within half a step outside its range is stored on
   the range's edge unflagged, which keeps the repair of DEC-217 reversible, integration follow-up review SR-05); a
-  sample is written once, at the first tick that finds it, the next ticks write nothing while it is within 1.5 s
-  (one period and 0.5 s), and it is STALE after that (item 309, ING-12, DEC-223; before, the latest sample was
+  sample is written once, at the first tick that finds it, the next ticks write nothing while it is within 1.8 s
+  (one period and 0.8 s), and it is STALE after that (item 309, ING-12, DEC-223; before, the latest sample was
   written again at every tick for 2.5 s); while the broker is absent the
   source is `Unavailable{BrokerNotRunning}` and while the helper is not running it carries the broker's reason. A
   `Contended` status (a sample skipped on a held `Global\Access_PCI`, retried 250 ms later) carries the latest
-  sample the same way while it is within 1.5 s, without writing it again (BC-351; it was written again flagged
+  sample the same way while it is within 1.8 s, without writing it again (BC-351; it was written again flagged
   ESTIMATED). The
   service starts the client only when the `PerfyBroker` service exists; the console host with `--broker-pipe`.
   Batch 3 (capabilities.md §5): -1 for the second-CCD voltage, TDC and EDC values and every SoC and CCD TDC/EDC
@@ -781,7 +781,7 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   `gpu.clock.memory`, `gpu.temp`, `gpu.temp.hotspot`, `gpu.temp.memory`, `gpu.power.board`, `gpu.fan.speed`,
   `gpu.fan.duty`, `gpu.vram.used`, `gpu.voltage`, source `adlx`), registered when the declaration changes; each
   reading is written once, at the first tick that finds it, the next ticks write nothing while it is within one
-  interval plus 0.5 s, and it is STALE after that (item 309, ING-12, DEC-223; before, values were written again
+  interval plus 0.8 s, and it is STALE after that (item 309, ING-12, DEC-223; before, values were written again
   until two intervals plus 0.5 s). The agent keeps each GPU's ADLX timestamp (`IADLXGPUMetrics::TimeStamp`, ms)
   and sends no ADLX values of a GPU whose sample's timestamp did not advance since its previous read (item 309,
   ING-07, `gpu::advanced`; its first such read per open is logged): the agent stamps each read with its own QPC,
@@ -1371,11 +1371,15 @@ Rules:
   written once, at the first tick that finds it (item 309, ING-12, DEC-223): the provider ticks every second, so
   the tick between two Super I/O readings and the four between two DIMM readings have no sample of the series
   (before, the latest sample was written again at every tick, each Super I/O reading twice and each DIMM reading
-  five times, without a flag). A group's latest sample is carried one period of its cycle plus 0.5 s
-  (`broker_client::board_carry`: 1.5 s for the CPU and IntelMSR groups, 2.5 s for Super I/O, 5.5 s for the DIMMs;
-  it was 2.5 periods), with no sample at those ticks; after it the group's series are STALE. A contended cycle
+  five times, without a flag). A group's latest sample is carried one period of its cycle plus 0.8 s
+  (`broker_client::board_carry`: 1.8 s for the CPU and IntelMSR groups, 2.8 s for Super I/O, 5.8 s for the DIMMs;
+  it was 2.5 periods), with no sample at those ticks; after it the group's series are STALE. The slack of 0.8 s
+  covers a cycle retried after a timed-out mutex wait, which the helper stamps up to about 0.5 s after the period
+  (the 100 ms wait, the 250 ms delay, a second wait, the reads and the delivery), with 0.3 s to spare (security
+  review of item 309, L5; it was 0.5 s). The classifier holds such a series' last value through the ticks without a
+  sample, as when the provider wrote the value again (`perfy_analyze::mapper::CARRY_US`). A contended cycle
   (another holder kept the bus mutex for the whole 100 ms wait) is SOURCE_ERROR, written once, except the first one
-  after a measurement within two periods and 0.5 s, which is one more tick without a sample: the window keeps
+  after a measurement within two periods and 0.8 s, which is one more tick without a sample: the window keeps
   showing the measurement (LUI-04: on a development PC with other hardware monitors and vendor services running,
   212 of 1,081 seconds of the CPU group were contended on 2026-10-09, mostly single seconds every 3 s; the Super I/O
   group 10). Before item 309 that cycle wrote the measurement again flagged ESTIMATED. A fan speed reading more
@@ -1534,7 +1538,7 @@ reported, "after" the same register image decoded by the corrected table (golden
 - Each report is sent once and each message written once (item 309, ING-12, DEC-223): the agent sends a decoded
   report at the first send after it, never again, and none that waited more than 1.1 s (one send period and one
   drain; `cooler::MAX_AGE`, it was 3 s of the same report re-sent); the `kraken` provider writes a message at the
-  first tick that finds it, nothing at the next ticks while it is within 1.5 s (`agent_cooler::CARRY`), then STALE
+  first tick that finds it, nothing at the next ticks while it is within 1.8 s (`agent_cooler::CARRY`), then STALE
   (it wrote the latest message at every tick for 5 s).
 
 ## 12. Inventory and change events

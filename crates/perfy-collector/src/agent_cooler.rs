@@ -4,7 +4,7 @@
 //! The values are untrusted agent data (ipc.md §7.3): the hub keeps only finite values (one outside its physical range
 //! is stored flagged IMPLAUSIBLE by the assembler, DEC-125), at most two messages a second, with read times that never
 //! go back. Each message is written once, at the first tick that finds it, and the next ticks write nothing while it is
-//! within [`CARRY`] (one second and 0.5 s); after it the series are STALE (item 309, ING-12, DEC-223). A metric the
+//! within [`CARRY`] (one second and 0.8 s); after it the series are STALE (item 309, ING-12, DEC-223). A metric the
 //! message did not carry is SOURCE_ERROR, once. Without an agent in the console session the provider reports
 //! `Absent{NoAgentInSession}`; while the agent's cooler source is not Ok (no listed Kraken, the interface cannot be
 //! opened, a cooler that sends no status report) it reports the agent's reason and detail.
@@ -20,10 +20,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// How long the latest cooler message is carried (item 309, ING-12, DEC-223): the agent's period (one message a
-/// second) plus 0.5 s. Each message is written once, at the first tick that finds it; within the carry a later
+/// second) plus 0.8 s. Each message is written once, at the first tick that finds it; within the carry a later
 /// tick writes nothing for the series (no sample at that tick); past it the series are STALE. It was 5 s, and the
-/// message was written again at every tick meanwhile.
-pub const CARRY: Duration = Duration::from_millis(1500);
+/// message was written again at every tick meanwhile. Margin: a message carries the cooler's latest report, read up
+/// to about 0.4 s before the send (one report interval of 0.3 s and one drain of 0.1 s), and the next send comes at
+/// most 1.1 s later (one send period and one drain), so a tick finds a message at most about 1.5 s old while the
+/// cooler reports: 0.3 s to spare (1.5 s, the first carry, left none; security review of item 309, L5).
+pub const CARRY: Duration = Duration::from_millis(1800);
 /// The cooler's entity.
 pub const CHIP: &str = "kraken";
 
@@ -301,12 +304,12 @@ mod tests {
     }
 
     /// Item 309 (ING-12, DEC-223): a message is written once, at the first tick that finds it; the next ticks write
-    /// nothing while it is within one second and a half of its read (before, it was written again at every tick
-    /// for 5 s), then the series are STALE; the next message is written. A metric the message does not carry is
+    /// nothing while it is within one second and 0.8 s of its read (before, it was written again at every tick for
+    /// 5 s), then the series are STALE; the next message is written. A metric the message does not carry is
     /// SOURCE_ERROR once, and a value outside its range is written once as received. The agent's session values
     /// keep coming meanwhile.
     #[test]
-    fn a_cooler_message_is_written_once_and_carried_one_period_and_a_half() {
+    fn a_cooler_message_is_written_once_and_carried_one_period_and_the_slack() {
         let now = 100 * FREQ;
         let h = hub(now);
         let mut p = CoolerProvider::new(Arc::clone(&h));
@@ -341,10 +344,11 @@ mod tests {
         );
         assert_eq!(tick(&mut p, now + FREQ / 2), [], "the same message again");
         assert_eq!(tick(&mut p, now + FREQ), [], "1.1 s old: carried");
-        let stale = tick(&mut p, now + 3 * FREQ / 2);
+        assert_eq!(tick(&mut p, now + 17 * FREQ / 10), [], "1.8 s old: carried");
+        let stale = tick(&mut p, now + 18 * FREQ / 10);
         assert!(
             stale.len() == 5 && stale.iter().all(|e| e.2 == SampleFlags::STALE),
-            "1.6 s old: {stale:?}"
+            "1.9 s old: {stale:?}"
         );
         h.apply(
             id,

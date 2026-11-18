@@ -743,11 +743,11 @@ fn tick_of(f: &Fixture, p: &mut GpuProvider) -> Vec<(usize, Option<f64>, SampleF
 }
 
 /// Item 309 (ING-12, DEC-223): a reading is written once; a tick without a newer reading writes nothing for the
-/// series while the reading is within one interval and 0.5 s, then the series is STALE. This is what the agent's
+/// series while the reading is within one interval and 0.8 s, then the series is STALE. This is what the agent's
 /// leaving out a read whose ADLX timestamp did not advance (ING-07), or a stop, gives. Before, the reading was
 /// written again at every tick for 2.5 s.
 #[test]
-fn a_reading_is_written_once_and_carried_one_interval_and_a_half() {
+fn a_reading_is_written_once_and_carried_one_interval_and_the_slack() {
     let f = fixture();
     let mut p = f.provider();
     let id = f.agent();

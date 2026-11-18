@@ -19,7 +19,7 @@
 //! samples: it describes a series for each input the board has reported a value for (so absent fans and inputs never
 //! become series; an unnamed Super I/O input and a fan header only once they read a value other than 0,
 //! [`described_after_nonzero`]), writes each sample of a group once, at the first tick that finds it, and nothing at
-//! the next ticks while the sample is within its carry of one period and 0.5 s ([`board_carry`]; item 309, ING-12,
+//! the next ticks while the sample is within its carry of one period and 0.8 s ([`board_carry`]; item 309, ING-12,
 //! DEC-223), STALE after it, and SOURCE_ERROR for a contended cycle, except that the first contended cycle after a
 //! measurement is one more tick without a sample (LUI-04). The Intel groups (cpu-support.md §4.3) map to the package
 //! series `cpu.temp.package`, `cpu.temp.limit`, `cpu.throttle`, `cpu.pl1.limit`, `cpu.pl2.limit` and `cpu.pl1.time`,
@@ -33,7 +33,7 @@
 //! the broker could not write is `StopNotRecorded`, DEC-173); while it runs it writes the latest sample's
 //! values as the store keeps them (`rmsdk_stored`: the assembler then takes the DEC-125 flag on the stored value, which
 //! the repair of the stored records relies on, DEC-217), once per sample: the next ticks write nothing while the
-//! sample is within [`MAX_AGE`] (one second and 0.5 s), and STALE after it (item 309, ING-12, DEC-223). A
+//! sample is within [`MAX_AGE`] (one second and 0.8 s), and STALE after it (item 309, ING-12, DEC-223). A
 //! `Contended` status (the helper skipped a sample on a held PCI mutex and retries 250 ms later) carries the latest
 //! sample the same way while it is within [`MAX_AGE`] (no sample at those ticks; it was written again flagged
 //! ESTIMATED); then the source is `Absent{Contended}` (BC-351).
@@ -60,7 +60,7 @@ pub const SOURCE: &str = "rmsdk";
 /// How long the latest sample is carried: the helper's period (one sample a second) and [`CARRY_SLACK`] (item 309,
 /// ING-12, DEC-223). A sample is written once, at the first tick that finds it; within this the next ticks write
 /// nothing, after it the series are STALE. It was 2.5 s, and the sample was written again at every tick.
-pub const MAX_AGE: Duration = Duration::from_millis(1500);
+pub const MAX_AGE: Duration = Duration::from_millis(1800);
 /// The longest wait between two connection attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -749,9 +749,12 @@ pub fn board_period(group: BoardGroup) -> Duration {
 }
 
 /// How much later than one period the next sample of a source may come before the source counts as stopped (item
-/// 309, ING-12, DEC-223): the PawnIO helper's second try of a timed-out mutex wait (250 ms after the 100 ms wait,
-/// BC-350), the reads and the delivery, with a margin.
-pub const CARRY_SLACK: Duration = Duration::from_millis(500);
+/// 309, ING-12, DEC-223). The helpers stamp a sample when they send it; a cycle whose 100 ms mutex wait timed out is
+/// tried again 250 ms after that wait (BC-350) and may wait up to 100 ms more, so with the reads and the delivery
+/// its sample comes up to about 0.5 s after the period (Ryzen Master: about 1.27 s after the sample before, BC-351;
+/// up to 1.45 s); 0.8 s leaves at least 0.3 s of margin. It was 0.5 s, which left none for a retried PawnIO cycle
+/// (security review of item 309, L5).
+pub const CARRY_SLACK: Duration = Duration::from_millis(800);
 
 /// How long a group's latest sample is carried (item 309, ING-12, DEC-223): one period of the group's cycle plus
 /// [`CARRY_SLACK`]. Within it, a tick that finds the sample's entry already written writes nothing for the series
@@ -1100,7 +1103,7 @@ enum BoardEntry {
 /// sample is `measured`, when the series last had the entry of the sample read at `written` written (item 309,
 /// ING-12, DEC-223: a reading is written once, at the first tick that finds it):
 ///
-/// - STALE when the latest sample is older than the group's carry ([`board_carry`]: one period and 0.5 s), or
+/// - STALE when the latest sample is older than the group's carry ([`board_carry`]: one period and 0.8 s), or
 ///   when there is none;
 /// - nothing ([`BoardEntry::Written`]) when the latest sample's entry was written already: the series has no
 ///   sample at this tick, and the window keeps showing the reading;
@@ -1108,7 +1111,7 @@ enum BoardEntry {
 ///   that is not one ([`stored`]).
 ///
 /// A contended cycle (another tool held the bus mutex for the whole wait) has no reading. When it is the only
-/// contended cycle since a measurement that is within two periods and 0.5 s, it is carried as one more tick without
+/// contended cycle since a measurement that is within two periods and 0.8 s, it is carried as one more tick without
 /// a sample after that measurement (LUI-04: about one second in five was contended on the reference machine with
 /// HWiNFO and a board vendor's utility running, mostly single seconds), and the measurement is written there if no
 /// tick had written it yet; otherwise it is SOURCE_ERROR. Before item 309 that carry wrote the measurement again,

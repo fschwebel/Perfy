@@ -1081,7 +1081,11 @@ fn intel_package_series_reach_the_msr_signals() {
     );
     assert_eq!(bad.cpu.msr.and_then(|s| s.throttle), None, "not a mask");
     assert!(bad.cpu.msr.is_some());
-    let none = m.second(Timestamp::from_secs(3), &[(SeriesId(6), Some(0.5))], None);
+    // Samples without a value (STALE): the PawnIO series are written once, so a series left out would be held from
+    // second 1 (item 309, DEC-223).
+    let mut stale: Vec<(SeriesId, Option<f64>)> = (0..6).map(|i| (SeriesId(i), None)).collect();
+    stale.push((SeriesId(6), Some(0.5)));
+    let none = m.second(Timestamp::from_secs(3), &stale, None);
     assert_eq!(none.cpu.msr, None);
 }
 
@@ -1844,4 +1848,138 @@ fn the_sdk_tctl_counts_over_pawnio_in_the_same_second_in_any_order() {
             );
         }
     }
+}
+
+// --- item 309 (M1 of its security review, DEC-223): a written-once reading held for its carry -------------------
+
+/// The series of one package for the hold tests: `cpu.tctl`, `cpu.htc.limit`, `cpu.ppt` and `cpu.ppt.limit` of the
+/// Ryzen Master SDK (written once), and the package clock (written each second).
+fn sdk_keys() -> Vec<SeriesKey> {
+    let pkg = EntityKey::cpu_package(0);
+    let sdk = |metric: &str| SeriesKey {
+        metric: MetricName::new(metric).expect("name"),
+        entity: pkg.clone(),
+        source: SourceName::new("rmsdk").expect("source"),
+    };
+    vec![
+        sdk("cpu.tctl"),
+        sdk("cpu.htc.limit"),
+        sdk("cpu.ppt"),
+        sdk("cpu.ppt.limit"),
+        key("cpu.freq.actual", pkg.clone()),
+    ]
+}
+
+/// One second of [`sdk_keys`] at a package's limits (Tctl 94 °C at a 95 °C cHTC limit, PPT 199 W of 200 W, 4 GHz), or
+/// with the SDK's series left out (`sdk` false: a second without a sample of them, the helper skipped its read on a
+/// busy bus).
+fn sdk_second(sdk: bool) -> Vec<(SeriesId, Option<f64>)> {
+    let mut s = vec![(SeriesId(4), Some(4.0e9))];
+    if sdk {
+        s.extend([
+            (SeriesId(0), Some(94.0)),
+            (SeriesId(1), Some(95.0)),
+            (SeriesId(2), Some(199.0)),
+            (SeriesId(3), Some(200.0)),
+        ]);
+    }
+    s
+}
+
+/// Item 309 (M1, DEC-223): a series of a written-once source left out of a second keeps its last value for its carry
+/// (two seconds), as when its provider wrote the value again; a third second without it is not held; a sample without
+/// a value (STALE) ends the hold; a series written each second is never held. Before, a second without the SDK's
+/// sample had no SDK signals at all.
+#[test]
+fn a_written_once_series_left_out_of_a_second_is_held_for_its_carry() {
+    let mut m = Mapper::new(layout(&sdk_keys()));
+    let at = Timestamp::from_secs;
+    let ppt = |m: &mut Mapper, s: i64, samples: &[(SeriesId, Option<f64>)]| {
+        m.second(at(s), samples, None)
+            .cpu
+            .sdk
+            .and_then(|x| x.ppt_w.zip(x.ppt_limit_w))
+    };
+    assert_eq!(ppt(&mut m, 1, &sdk_second(true)), Some((199.0, 200.0)));
+    assert_eq!(ppt(&mut m, 2, &sdk_second(false)), Some((199.0, 200.0)));
+    assert_eq!(ppt(&mut m, 3, &sdk_second(false)), Some((199.0, 200.0)));
+    assert_eq!(ppt(&mut m, 4, &sdk_second(false)), None, "past the carry");
+    assert_eq!(ppt(&mut m, 5, &sdk_second(true)), Some((199.0, 200.0)));
+    let stale = [
+        (SeriesId(4), Some(4.0e9)),
+        (SeriesId(0), None),
+        (SeriesId(1), None),
+        (SeriesId(2), None),
+        (SeriesId(3), None),
+    ];
+    assert_eq!(ppt(&mut m, 6, &stale), None, "STALE is no hold");
+    assert_eq!(ppt(&mut m, 7, &sdk_second(false)), None, "nor after it");
+    let clock = |m: &mut Mapper, s: i64, samples: &[(SeriesId, Option<f64>)]| {
+        m.second(at(s), samples, None).cpu.freq_mhz
+    };
+    let mut m = Mapper::new(layout(&sdk_keys()));
+    assert_eq!(clock(&mut m, 1, &sdk_second(true)), Some(4000.0));
+    assert_eq!(clock(&mut m, 2, &[]), None, "written each second: not held");
+}
+
+/// The tags of each of `seconds`, with the CPU_ALL gate open.
+fn tags_per_second(
+    keys: &[SeriesKey],
+    seconds: &[Vec<(SeriesId, Option<f64>)>],
+) -> Vec<crate::label::Tags> {
+    let l = layout(keys);
+    let inv = l.inventory(&MachineFacts::default());
+    let mut m = Mapper::new(l);
+    let mut state = crate::tags::TagState::new();
+    seconds
+        .iter()
+        .enumerate()
+        .map(|(s, samples)| {
+            let input = m.second(Timestamp::from_secs(1 + s as i64), samples, None);
+            let ctx = crate::score::ScoreContext {
+                inv: &inv,
+                wan_bps: None,
+                workload: None,
+                frames: None,
+                frames_applicable: false,
+                vram: &[],
+                render_gpu: None,
+                model_gpu: None,
+            };
+            let capped = crate::label::CappedTest::default();
+            let ti = crate::tags::TagInputs {
+                input: &input,
+                ctx: &ctx,
+                top: None,
+                cpu_all_smoothed: Some(1.0),
+                capped: &capped,
+                vram: &[],
+                gpu_on: &[],
+                net_on: &[],
+            };
+            state.evaluate(&ti).0
+        })
+        .collect()
+}
+
+/// Item 309 (M1): a contended second (the SDK's sample left out, about one tick in nine on the development PC,
+/// BC-351) keeps the PPT tag, which needs the value and its limit in the same second, and the thermal run, which
+/// needs three seconds in a row at the cHTC limit: the run reaches its third second at the contended one. Before the
+/// hold, the contended second had no PPT tag and reset the run.
+#[test]
+fn a_contended_second_keeps_the_ppt_tag_and_the_thermal_run() {
+    use crate::label::Tag;
+    let tags = tags_per_second(
+        &sdk_keys(),
+        &[
+            sdk_second(true),
+            sdk_second(true),
+            sdk_second(false),
+            sdk_second(true),
+        ],
+    );
+    let contended = &tags[2];
+    assert!(contended.contains(Tag::PptLimit), "{contended}");
+    assert!(contended.contains(Tag::ThermalLimit), "{contended}");
+    assert!(tags[3].contains(Tag::ThermalLimit), "{}", tags[3]);
 }

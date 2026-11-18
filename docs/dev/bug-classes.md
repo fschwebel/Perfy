@@ -13905,29 +13905,46 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   qpc_micros_between" crates/perfy-collector/src`): every provider fed by the broker or an agent (`broker_client`,
   `agent_gpu`, `agent_cooler`), and the agent sources that send their latest value on a timer (`rg -n "SEND_EVERY|
   MAX_AGE" crates/perfy-agent/src`). Not instances: a state that holds until it changes (the agent's Game Mode and
-  listing, `agent_source`), and providers that read their source at each tick.
+  listing, `agent_source`), and providers that read their source at each tick. Also a state: the GPU's power cap
+  and hotspot limit, which the agent sends with every read (the caps of the tuning getters re-read every minute
+  and the hotspot sensor's range, #79) and the `adlx` provider writes every second as a setting that holds until
+  it changes, not as a new reading (security review of item 309, I1). The readers of the written series: a
+  consumer that needs a value every second (the classifier) holds a written-once series through the ticks
+  without a sample (`perfy_analyze::mapper::CARRY_US`, security review M1).
 - **Prevention**: DEC-223. Each written entry is keyed on its source's read time (the helper's or the agent's
   QPC); a reading is written once, at the first tick that finds it; a later tick that finds the same reading writes
   nothing for the series (no sample at that tick, which the window shows as the reading still current); the
-  carry lasts one period of the source's cycle plus 0.5 s, then STALE. A sender re-sends nothing it sent.
+  carry lasts one period of the source's cycle plus 0.8 s, then STALE (0.3 s to spare over the latest a source
+  that keeps sending can be: a retried helper cycle, a Kraken report waiting for the agent's send; security
+  review L5). A sender re-sends nothing it sent. The classifier holds the series' last value through the ticks
+  without a sample, at most two periods and the slack (`mapper::CARRY_US`), so its labels are those of a value
+  written again (security review M1: a contended second lost the PPT tag and reset the thermal run).
 - **Regression test**: `perfy-collector` `broker_client::ingest_tests`
   `each_super_io_reading_is_written_once_and_the_tick_between_has_no_sample`,
   `a_dimm_reading_is_written_once_per_cycle`,
   `after_the_helper_stops_a_group_its_reading_is_carried_one_period_then_stale`,
   `a_contended_cycle_writes_nothing_and_a_second_one_is_a_source_error_once`,
   `a_sample_sent_again_with_the_same_qpc_writes_nothing`,
-  `an_absent_input_is_a_source_error_once_and_a_garbage_value_is_written_once`.
+  `an_absent_input_is_a_source_error_once_and_a_garbage_value_is_written_once`; `perfy-analyze`
+  `mapper::tests` `a_written_once_series_left_out_of_a_second_is_held_for_its_carry`,
+  `a_contended_second_keeps_the_ppt_tag_and_the_thermal_run`; `perfy-collector` `analytics::tests`
+  `the_analysed_inputs_leave_out_the_seconds_without_a_sample`.
 - **Instances**:
   - 2026-11-18 (item 309, ING-12): `broker_client::PawnioProvider` (fixed, with its contended carry, LUI-04).
   - 2026-11-18 (item 309, ING-12): the Kraken path: the agent's cooler source sent its last report again at every
     send for 3 s, and `agent_cooler::CoolerProvider` wrote the latest message at every tick for 5 s (both fixed;
     `perfy-agent` `cooler::tests` `each_report_is_sent_once`, `a_report_older_than_one_send_period_is_not_sent`;
-    `agent_cooler::tests` `a_cooler_message_is_written_once_and_carried_one_period_and_a_half`).
+    `agent_cooler::tests` `a_cooler_message_is_written_once_and_carried_one_period_and_the_slack`).
   - 2026-11-18 (item 309): the `rmsdk` provider (`BrokerClient::sample`) wrote the latest Ryzen Master sample at
-    every tick for 2.5 s, and again flagged ESTIMATED under a Contended status (BC-351); fixed, carried 1.5 s
-    (`broker_client::tests` `an_rmsdk_sample_is_written_once_and_carried_one_second_and_a_half`,
+    every tick for 2.5 s, and again flagged ESTIMATED under a Contended status (BC-351); fixed, carried 1.8 s
+    (`broker_client::tests` `an_rmsdk_sample_is_written_once_and_carried_one_period_and_the_slack`,
     `a_contended_status_carries_the_fresh_sample_without_writing_it_again`).
   - 2026-11-18 (item 309, with ING-07): the `adlx`, `adl` and `nvml` providers (`agent_gpu::GpuProvider`) wrote an
     agent's latest reading at every tick for two GPU intervals and 0.5 s; fixed, written once per reading and
-    carried one interval and 0.5 s (`agent_gpu::tests`
-    `a_reading_is_written_once_and_carried_one_interval_and_a_half`).
+    carried one interval and 0.8 s (`agent_gpu::tests`
+    `a_reading_is_written_once_and_carried_one_interval_and_the_slack`).
+  - 2026-11-18 (item 309, security review M1): the classifier (`perfy_analyze::mapper`) read each second's frame
+    without a hold for 1 s groups, so the seconds the written-once providers leave out had no SDK, PawnIO or GPU
+    values: a contended second (about one tick in nine on the development PC, BC-351) lost the PPT, TDC and
+    EDC tags and reset the thermal run. Fixed: the mapper holds such a series for `CARRY_US`, and the online
+    path and the recompute both leave the seconds without a sample out.

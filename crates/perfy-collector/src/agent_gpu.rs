@@ -7,7 +7,7 @@
 //!   (the hub refuses others). When the declaration changes (a new agent, a resume, `[vendors] adlx` toggled) the
 //!   provider reports it (`description_changed`) and the runtime registers the new series before the next tick.
 //! - Values: the latest reading, written once, at the first tick that finds it; the next ticks write nothing for the
-//!   series while the reading is at most one GPU interval plus 0.5 s old (QPC of the agent's read against the tick's
+//!   series while the reading is at most one GPU interval plus 0.8 s old (QPC of the agent's read against the tick's
 //!   QPC); after that STALE (item 309, ING-12, DEC-223; before, the reading was written again for two intervals and
 //!   0.5 s). The agent sends no values of a GPU whose ADLX sample did not advance (ING-07).
 //! - Status: no agent in the console session is `Absent{NoAgentInSession}`; the agent's own GPU status (a refused
@@ -253,11 +253,13 @@ impl GpuProvider {
         self.interval() * 2 + Duration::from_millis(500)
     }
 
-    /// How long a reading is carried (item 309, ING-12, DEC-223): one GPU interval and 0.5 s. A reading is written
+    /// How long a reading is carried (item 309, ING-12, DEC-223): one GPU interval and 0.8 s. A reading is written
     /// once, at the first tick that finds it; within the carry the next ticks write nothing for the series; after
-    /// it the series is STALE. It was two intervals and 0.5 s of repeated values.
+    /// it the series is STALE. It was two intervals and 0.5 s of repeated values. The agent reads every interval and
+    /// stamps the read when it ends, about 0.1 s late at most, so 0.8 s leaves 0.7 s to spare; the slack is the
+    /// broker's ([`crate::broker_client::CARRY_SLACK`]), one rule for every source.
     fn carry(&self) -> Duration {
-        self.interval() + Duration::from_millis(500)
+        self.interval() + crate::broker_client::CARRY_SLACK
     }
 
     /// The verdict on the GPU `entity` against `reference` (its D3DKMT temperature, if it has one now): excluded

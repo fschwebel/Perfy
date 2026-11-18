@@ -501,7 +501,7 @@ fn rm_sample(temp: f64) -> RmSample {
 /// written again at every tick for 2.5 s); the next sample is written. Deterministic: the provider's connection
 /// state is set directly, and each tick has its own QPC time.
 #[test]
-fn an_rmsdk_sample_is_written_once_and_carried_one_second_and_a_half() {
+fn an_rmsdk_sample_is_written_once_and_carried_one_period_and_the_slack() {
     let shared = Arc::new(Mutex::new(Shared::new()));
     let f = perfy_win::clock::qpc_frequency();
     let q0 = 1_000 * f;
@@ -530,13 +530,14 @@ fn an_rmsdk_sample_is_written_once_and_carried_one_second_and_a_half() {
     };
     assert_eq!(tick(&mut p, 100)[0], (0, Some(61.5), SampleFlags::NONE));
     assert_eq!(tick(&mut p, 1100), [], "the same sample 1.1 s old");
-    let stale = tick(&mut p, 1600);
+    assert_eq!(tick(&mut p, 1800), [], "the same sample 1.8 s old");
+    let stale = tick(&mut p, 1900);
     assert!(
         stale.len() == SERIES.len() && stale.iter().all(|e| *e == (e.0, None, SampleFlags::STALE)),
-        "1.6 s old: {stale:?}"
+        "1.9 s old: {stale:?}"
     );
-    lock(&shared).sample = Some((q0 + 1700 * f / 1000, rm_sample(62.0)));
-    assert_eq!(tick(&mut p, 1800)[0], (0, Some(62.0), SampleFlags::NONE));
+    lock(&shared).sample = Some((q0 + 2000 * f / 1000, rm_sample(62.0)));
+    assert_eq!(tick(&mut p, 2100)[0], (0, Some(62.0), SampleFlags::NONE));
 }
 
 /// SG3b-02: a squatter that owns a pipe of the broker's shape is refused by the production check (owner
@@ -763,7 +764,7 @@ fn intel_inputs_map_to_the_package_and_the_core_of_their_rank() {
         BoardGroup::IntelCoreVoltage,
     ] {
         assert_eq!(board_period(g), Duration::from_secs(1), "{g:?}");
-        assert_eq!(board_carry(g), Duration::from_millis(1500), "{g:?}");
+        assert_eq!(board_carry(g), Duration::from_millis(1800), "{g:?}");
     }
 }
 
@@ -1216,9 +1217,9 @@ fn a_contended_cycle_carries_no_reading_older_than_the_group_limit() {
         "no tick wrote it yet"
     );
     assert_eq!(
-        board_entry(Some(&busy), Some(&measured(2600)), 0, &ctx, Some(ago(2600))),
+        board_entry(Some(&busy), Some(&measured(2900)), 0, &ctx, Some(ago(2900))),
         BoardEntry::Failed { qpc: ago(0) },
-        "older than the 2.5 s of the CPU group's period, a skipped cycle and the slack"
+        "older than the 2.8 s of the CPU group's period, a skipped cycle and the slack"
     );
     assert_eq!(
         board_entry(Some(&busy), None, 0, &ctx, None),

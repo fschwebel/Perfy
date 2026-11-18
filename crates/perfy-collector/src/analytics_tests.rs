@@ -670,8 +670,10 @@ impl Harness {
         }
     }
 
-    /// Leaves the values of `sources` out of the frames from now on (`&[]`: none), as when the agent
-    /// disconnects; their series stay registered.
+    /// Writes the series of `sources` without a value and flagged SOURCE_ERROR from now on (`&[]`: none), as the
+    /// runtime does when the agent disconnects (its providers report the source absent); their series stay
+    /// registered. Item 309 (DEC-223): a series left out of a frame instead would be a second without a sample,
+    /// through which the classifier holds a written-once series' last value.
     pub fn mute(&mut self, sources: &[&str]) {
         self.muted = sources.iter().map(|s| (*s).to_owned()).collect();
     }
@@ -689,15 +691,19 @@ impl Harness {
             .synth
             .values(input)
             .into_iter()
-            .filter(|(k, _)| !muted.iter().any(|m| m == k.source.as_str()))
             .filter_map(|(k, v)| {
-                Some((
-                    *self.ids.get(&k)?,
+                let sample = if muted.iter().any(|m| m == k.source.as_str()) {
+                    Sample {
+                        value: None,
+                        flags: SampleFlags::SOURCE_ERROR,
+                    }
+                } else {
                     Sample {
                         value: v,
                         flags: SampleFlags::NONE,
-                    },
-                ))
+                    }
+                };
+                Some((*self.ids.get(&k)?, sample))
             })
             .collect();
         samples.sort_by_key(|(id, _)| *id);
@@ -1999,6 +2005,38 @@ fn the_classifier_inputs_leave_implausible_samples_out() {
     let values = h.online().live_values(&frame);
     assert_eq!(values.len(), h.ids.len());
     assert!(values.iter().all(|(_, v)| v.is_none()));
+    h.stop();
+}
+
+/// Item 309 (M1, DEC-223): the analysed group's inputs leave out the samples that have neither a value nor a flag
+/// (a second without a sample of the series, as the store keeps it and as `recompute` reads it), so the mapper holds
+/// a written-once series through them; a sample without a value but with a flag (STALE) stays, and ends the hold.
+#[test]
+fn the_analysed_inputs_leave_out_the_seconds_without_a_sample() {
+    let mut h = Harness::new("analytics-no-sample", true);
+    let ids: Vec<SeriesId> = h.ids.values().copied().take(3).collect();
+    let sample = |value: Option<f64>, flags| Sample { value, flags };
+    let frame = GroupFrame {
+        group: G1,
+        tick: Timestamp::from_secs(T0),
+        samples: vec![
+            (ids[0], sample(Some(0.5), SampleFlags::NONE)),
+            (ids[1], sample(None, SampleFlags::NONE)),
+            (ids[2], sample(None, SampleFlags::STALE)),
+        ],
+    };
+    let kept: Vec<SeriesId> = h
+        .online()
+        .analysed_values(&frame)
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(kept, [ids[0], ids[2]]);
+    assert_eq!(
+        h.online().live_values(&frame).len(),
+        3,
+        "the slow path keeps all"
+    );
     h.stop();
 }
 

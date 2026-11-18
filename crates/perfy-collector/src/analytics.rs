@@ -831,6 +831,19 @@ impl Online {
             .collect()
     }
 
+    /// [`Online::live_values`] of a frame of the analysed group, without the samples that have neither a value
+    /// nor a flag: the seconds without a sample of a series, as the store keeps them, which the mapper reads as
+    /// such (item 309, DEC-223: it holds a written-once series' last value through them; `recompute` leaves them
+    /// out the same way, so the relabel gives the live labels).
+    pub(crate) fn analysed_values(&self, frame: &GroupFrame) -> Vec<(SeriesId, Option<f64>)> {
+        frame
+            .samples
+            .iter()
+            .filter(|(_, s)| s.value.is_some() || !s.flags.is_empty())
+            .map(|(id, s)| (*id, self.stored(*id, s.usable())))
+            .collect()
+    }
+
     /// The stored value of a live sample: quantized at the series resolution.
     fn stored(&self, id: SeriesId, value: Option<f64>) -> Option<f64> {
         let v = value?;
@@ -877,7 +890,7 @@ impl Online {
             }
             None => None,
         };
-        let samples = self.live_values(frame);
+        let samples = self.analysed_values(frame);
         let mapped = self.mapper.map(frame.tick, &samples);
         let rows = section.as_ref().map(|s| stored_second(&s.data));
         let input = mapped.with(rows.as_ref());

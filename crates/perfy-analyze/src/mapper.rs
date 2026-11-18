@@ -51,6 +51,13 @@
 //!   readings ([`PackageSignals`]), which the tag rules judge against that package's own limits, and as the single
 //!   values the clock package's ([`busiest_clock`]: the busiest package with a clock reading), each value and its
 //!   limit from that one package, the OR of the throttle bits and the highest DPC and interrupt time.
+//! - Readings written once (item 309, DEC-223): the providers of [`WRITTEN_ONCE`] write each reading of their
+//!   source once and leave the series out of the next seconds while the reading is carried (a second without a sample:
+//!   left out of the live frame, stored as an invalid sample without a flag). The mapper holds such a series' last
+//!   value through those seconds, at most [`CARRY_US`] after it, so a second the source's helper skipped on a busy bus
+//!   keeps the value and its limit (the PPT, TDC and EDC tags) and a thermal run, as when the provider wrote the
+//!   value again. A sample without a value but with a flag (STALE, SOURCE_ERROR, IMPLAUSIBLE) ends the hold; the
+//!   callers leave the seconds without a sample out of the samples they pass ([`Mapper::map`]).
 //!
 //! Missing inputs follow §3: a signal without a series is `None` (never zero load). Sources the classifier
 //! knows but Perfy does not collect yet are listed in [`SecondInput::unavailable`].
@@ -83,6 +90,15 @@ const KIB: f64 = 1024.0;
 const NVME_SOURCE: &str = "nvme";
 /// Source of the Ryzen Master SDK series: its `cpu.tctl` counts over PawnIO's in the same second (FPS-F01).
 const RMSDK_SOURCE: &str = "rmsdk";
+/// The sources whose providers write each reading once and leave the series out of the seconds that carry it
+/// (item 309, DEC-223): the broker's helpers and the agent's GPU sources. Their 1 s series are held by the mapper
+/// ([`CARRY_US`]).
+pub const WRITTEN_ONCE: [&str; 5] = ["rmsdk", "pawnio", "adlx", "adl", "nvml"];
+/// How long after its second the mapper holds the last value of a series of [`WRITTEN_ONCE`] through the seconds
+/// that have no sample of it: two periods of 1 s and the providers' slack of 0.8 s, the longest such a provider
+/// leaves a 1 s series out (PawnIO's measurement carried over one cycle skipped on a busy bus; a reading of any of
+/// them is carried at most one period and the slack). Two seconds at most are held.
+pub const CARRY_US: i64 = 2_800_000;
 
 use EntityForm::{CpuCcd, CpuLogical, CpuPackage, Disk, Gpu, Mem, Net, Sys};
 
@@ -408,6 +424,9 @@ struct Slot {
     /// A present value of this series counts over those of the other sources of a CPU field in the same second,
     /// in any feed order (FPS-F01: the Ryzen Master SDK's `cpu.tctl` over PawnIO's).
     preferred: bool,
+    /// The series' source writes each reading once ([`WRITTEN_ONCE`]): its last value is held through the seconds
+    /// without a sample ([`CARRY_US`]).
+    carried: bool,
 }
 
 /// Topology numbers of a CPU entity key (`cpu/pkgP[/ccdC[/coreK[/lpN]]]`), canonical decimals only as the keys are
@@ -605,12 +624,14 @@ impl Layout {
                 _ => {}
             }
             let preferred = f == Field::Cpu(CpuField::Tctl) && key.source.as_str() == RMSDK_SOURCE;
+            let carried = WRITTEN_ONCE.contains(&key.source.as_str());
             layout.slots.insert(
                 id,
                 Slot {
                     field: f,
                     index,
                     preferred,
+                    carried,
                 },
             );
         }
@@ -1273,6 +1294,9 @@ pub struct Mapper {
     evicted_total: Vec<f64>,
     throttle_total: Vec<f64>,
     prev_compressed: Option<(Timestamp, f64)>,
+    /// The last value of each series of [`WRITTEN_ONCE`] and its second (item 309, DEC-223): held through the seconds
+    /// without a sample of it, at most [`CARRY_US`] after that second.
+    carried: HashMap<SeriesId, (Timestamp, f64)>,
 }
 
 impl Mapper {
@@ -1284,6 +1308,7 @@ impl Mapper {
             slow: HashMap::new(),
             accumulated_slow: HashMap::new(),
             prev_compressed: None,
+            carried: HashMap::new(),
         }
     }
 
@@ -1324,12 +1349,39 @@ impl Mapper {
 
     /// One second without its process data (the online path decides from it whether the store keeps the
     /// process rows of the second, then gives the classifier what the store keeps): see [`Mapped::with`].
+    ///
+    /// `samples` holds the series that have a sample this second: a value, or `None` for a sample without one
+    /// (invalid or flagged); a series without a sample (left out of the frame, stored as an invalid sample without a
+    /// flag) is left out. A series of [`WRITTEN_ONCE`] left out keeps its last value for [`CARRY_US`] (item 309).
     pub fn map(&mut self, t: Timestamp, samples: &[(SeriesId, Option<f64>)]) -> Mapped {
         let l = &self.layout;
         let mut v = Values::new(l);
         for (id, value) in samples {
             if let Some(slot) = l.slots.get(id) {
                 v.put(*slot, *value);
+                if slot.carried {
+                    match value.filter(|x| x.is_finite()) {
+                        Some(x) => {
+                            self.carried.insert(*id, (t, x));
+                        }
+                        // A sample without a value (STALE, SOURCE_ERROR, IMPLAUSIBLE) ends the hold.
+                        None => {
+                            self.carried.remove(id);
+                        }
+                    }
+                }
+            }
+        }
+        // Item 309 (DEC-223): a series written once and left out of this second keeps its last value while it is
+        // carried, as when its provider wrote the value again.
+        self.carried
+            .retain(|_, (at, _)| *at <= t && t.micros_since(*at) <= CARRY_US);
+        for (id, (at, value)) in &self.carried {
+            if *at < t
+                && !samples.iter().any(|(s, _)| s == id)
+                && let Some(slot) = l.slots.get(id)
+            {
+                v.put(*slot, Some(*value));
             }
         }
         // Per slow series, the newest sample whose window holds this second.

@@ -89,6 +89,16 @@ gives process rows in their stored form before mapping them, so a recomputed sec
 collector stored. `mapper::READS` lists every (metric, entity form) read; the test
 `every_metric_the_mapper_reads_is_in_the_catalogue` checks each against `perfy_model::metrics`.
 
+Readings written once (item 309, DEC-223): the providers of the broker's helpers and of the agent's GPU sources
+(`mapper::WRITTEN_ONCE`) write each reading once and leave the series out of the next seconds while they carry it
+(one period and 0.8 s); the store records those seconds as invalid samples without a flag. The mapper holds such a
+series' last value through the seconds without a sample of it, at most 2.8 s after it (`mapper::CARRY_US`: two
+periods and the slack, PawnIO's measurement carried over a cycle skipped on a busy bus), so a second the helper
+skipped keeps the PPT, TDC and EDC values with their limits and the thermal run, as when the providers wrote the
+value again. A sample without a value but with a flag (STALE, SOURCE_ERROR, IMPLAUSIBLE) ends the hold. The online
+path (`analytics::Online::analysed_values`) and the recompute (`recompute`) both leave the seconds without a sample
+out of the mapper's input, so they hold alike.
+
 The online classifier binds the series registered at its start and, from the next second, each series registered
 later (LE-02, `perfy-collector` `analytics::extended_layout`): the agent's GPU series once an agent declares them,
 the broker's board series, a device that appears. The extension keeps every instance index: a new series of a

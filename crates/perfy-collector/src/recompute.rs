@@ -335,9 +335,13 @@ impl InputStream {
                 .map_err(ctx("series"))?;
             for p in read.points {
                 if group == ANALYSED_GROUP {
-                    fast.entry(p.ts.micros())
-                        .or_default()
-                        .push((id, p.usable()));
+                    let second = fast.entry(p.ts.micros()).or_default();
+                    // Item 309 (DEC-223): a tick without a sample of the series (an invalid sample without a flag) is
+                    // left out, as the live path leaves it out (`Online::analysed_values`): the mapper holds a
+                    // written-once series' last value through it.
+                    if p.value.is_some() || !p.flags.is_empty() {
+                        second.push((id, p.usable()));
+                    }
                 } else if period > 1_000_000 {
                     self.slow
                         .entry((p.ts.micros(), group.0))
