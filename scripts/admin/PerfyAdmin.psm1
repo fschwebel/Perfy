@@ -8170,6 +8170,17 @@ $script:PawnioValueLabels = [ordered]@{
     CpuTemperature     = @('Tctl', 'CCD0', 'CCD1', 'CCD2', 'CCD3', 'CCD4', 'CCD5', 'CCD6', 'CCD7')
     DimmTemperature    = @('DIMM 0x50', 'DIMM 0x51', 'DIMM 0x52', 'DIMM 0x53', 'DIMM 0x54', 'DIMM 0x55', 'DIMM 0x56', 'DIMM 0x57')
 }
+# The Super I/O voltage inputs each board layout reads, by the labels above (perfy-model board.rs nct6687::MSI,
+# GENERIC and COMMON: the `layout` name the helper states in its first status, and the voltage inputs of the profile,
+# a gap() not read; PawnioBatch.Tests.ps1 checks both against board.rs, BC-276). The generic and common layouts
+# read the chip's own +12 V and +5 V only. pawnio-plausible requires the rails of PawnioJudgedVoltages that the
+# helper's layout reads.
+$script:PawnioLayoutVoltages = [ordered]@{
+    'MSI 800-series' = @('+12 V', '+5 V', 'CPU SoC', 'CPU VDDIO', 'Vcore', 'vin5', 'vin6', 'vin7', '+3.3 V', 'VREF', 'vin10', 'VTT', 'VBAT', 'vin14', 'vin15')
+    'generic'        = @('+12 V', '+5 V')
+    'common'         = @('+12 V', '+5 V')
+}
+$script:PawnioJudgedVoltages = @('+12 V', '+5 V', 'Vcore', '+3.3 V')
 $script:PawnioValueUnits = @{ SuperIoTemperature = 'degC'; SuperIoVoltage = 'V'; SuperIoFanSpeed = 'rpm'; SuperIoFanDuty = 'ratio'; CpuTemperature = 'degC'; DimmTemperature = 'degC' }
 
 function Get-PerfyDevPipeName {
@@ -8482,12 +8493,15 @@ function ConvertFrom-PerfyPawnioConsole {
     helper's devices line, the other PawnIO states, and the board lines ('pawnio: <group>: <i>=<value> ...' or
     'contended'), with the values parsed in the invariant culture (values: group to a hashtable of input index to
     the values). lastState is the last PawnIO state seen (Starting, Running, Unavailable or Disabled) and
-    afterStart lists every Unavailable or Disabled line after the first verified start (SG5-F10).
+    afterStart lists every Unavailable or Disabled line after the first verified start (SG5-F10). layout is the
+    Super I/O layout the helper's first status names ('detecting the devices; Super I/O layout <name>', or
+    'layout common; <why the board product is not known>'; item 309, ING-04): one of the names of
+    PawnioLayoutVoltages, or '' when no such status was printed.
     #>
     [CmdletBinding()]
     [OutputType([System.Collections.Specialized.OrderedDictionary])]
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
-    $out = [ordered]@{ running = $false; modules = -1; privileges = ''; devices = ''; lastState = ''; afterStart = New-Object System.Collections.ArrayList; states = New-Object System.Collections.ArrayList; lines = [ordered]@{}; contended = [ordered]@{}; values = [ordered]@{}; other = 0 }
+    $out = [ordered]@{ running = $false; modules = -1; privileges = ''; devices = ''; layout = ''; lastState = ''; afterStart = New-Object System.Collections.ArrayList; states = New-Object System.Collections.ArrayList; lines = [ordered]@{}; contended = [ordered]@{}; values = [ordered]@{}; other = 0 }
     foreach ($g in $script:PawnioGroups) { $out.lines[$g] = 0; $out.contended[$g] = 0; $out.values[$g] = @{} }
     $groups = $script:PawnioGroups -join '|'
     foreach ($raw in ($Text -split "`r?`n")) {
@@ -8519,6 +8533,7 @@ function ConvertFrom-PerfyPawnioConsole {
         elseif ($line -cmatch '\A(perfy-broker: )?pawnio: (Starting|Running|Unavailable|Disabled)\b') {
             $state = $Matches[2]
             $out.lastState = $state
+            if (($out.layout -ceq '') -and ($line -cmatch '\A(perfy-broker: )?pawnio: Starting detecting the devices; (Super I/O )?layout (MSI 800-series|generic|common)(; .+)?\z')) { $out.layout = $Matches[3] }
             if ($out.running -and (($state -ceq 'Unavailable') -or ($state -ceq 'Disabled')) -and ($out.afterStart.Count -lt 40)) { $null = $out.afterStart.Add($line) }
             if (($out.states.Count -lt 40) -and -not $out.states.Contains($line)) { $null = $out.states.Add($line) }
         }
@@ -8611,16 +8626,38 @@ function Get-PerfyPawnioPlausibilityProblem {
     Plausibility of every value of the run on a running desktop (the decoders already refuse values outside the
     physical ranges): Tctl and the CCDs 20 to 100 degC, DIMMs 15 to 90 degC, +12 V, +5 V and +3.3 V within
     10 % of nominal, Vcore 0.2 to 1.7 V, each judged on its minimum and maximum over the window, not only its
-    last value. The rows the comparison needs must be there: +12 V, +5 V, Vcore and +3.3 V (found by name in
-    the SuperIoVoltage labels, BC-276), Tctl (CpuTemperature 0) and at least one DIMM (SG5-F12). The other
-    values are listed for the user's comparison only.
+    last value. The rows the comparison needs must be there: Tctl (CpuTemperature 0), at least one DIMM (SG5-F12)
+    and the Super I/O rails +12 V, +5 V, Vcore and +3.3 V (found by name in the SuperIoVoltage labels, BC-276) that
+    the helper's board layout reads (-Layout, the name ConvertFrom-PerfyPawnioConsole read from its first status;
+    PawnioLayoutVoltages): all four on the MSI 800-series layout, +12 V and +5 V on the generic and common layouts,
+    which do not read the others (item 309, ING-04; the check required Vcore and +3.3 V of every board, 335).
+    No stated layout (-Layout '') requires the rails of the 800-series layout, so that a status line that was not
+    printed never turns a run into a pass; a Super I/O voltage row the layout does not read is a problem, and so is
+    an unknown layout name. The other values are listed for the user's comparison only.
     #>
     [CmdletBinding()]
     [OutputType([string[]])]
-    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Row)
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Row,
+        [string]$Layout = ''
+    )
     $out = New-Object System.Collections.ArrayList
     $c = [System.Globalization.CultureInfo]::InvariantCulture
-    foreach ($need in @(@('SuperIoVoltage', '+12 V'), @('SuperIoVoltage', '+5 V'), @('SuperIoVoltage', 'Vcore'), @('SuperIoVoltage', '+3.3 V'), @('CpuTemperature', 'Tctl'))) {
+    $layouts = $script:PawnioLayoutVoltages
+    $judged = $script:PawnioJudgedVoltages
+    if ($Layout -ceq '') { $Layout = 'MSI 800-series' }
+    elseif (@($layouts.Keys) -cnotcontains $Layout) {
+        $null = $out.Add('unknown Super I/O layout ' + $Layout)
+        $Layout = 'MSI 800-series'
+    }
+    $read = @($layouts[$Layout])
+    foreach ($r in @($Row | Where-Object { ($_.group -ceq 'SuperIoVoltage') -and ($read -cnotcontains $_.label) })) {
+        $null = $out.Add([string]::Format($c, '{0} {1} has a value but the {2} layout does not read it', $r.group, $r.label, $Layout))
+    }
+    $needs = New-Object System.Collections.ArrayList
+    foreach ($rail in $judged) { if ($read -ccontains $rail) { $null = $needs.Add(@('SuperIoVoltage', $rail)) } }
+    $null = $needs.Add(@('CpuTemperature', 'Tctl'))
+    foreach ($need in $needs) {
         $index = [array]::IndexOf([string[]]@($script:PawnioValueLabels[$need[0]]), [string]$need[1])
         if (@($Row | Where-Object { ($_.group -ceq $need[0]) -and ([int]$_.index -eq $index) }).Count -eq 0) {
             $null = $out.Add([string]::Format($c, '{0} {1} (input {2}) has no value', $need[0], $need[1], $index))
@@ -8770,7 +8807,7 @@ function Invoke-PerfyPawnioBatchStep {
     Add-PerfyStep -Result $Result -Name 'bus-mutexes' -Ok ($mutex.Count -eq 0) -Detail ($mutex -join '; ')
     $text = if (Test-Path -LiteralPath $output -PathType Leaf) { Read-PerfySharedText -Path $output } else { '' }
     $summary = ConvertFrom-PerfyPawnioConsole -Text $text
-    $Result.console = [ordered]@{ running = $summary.running; modules = $summary.modules; privileges = $summary.privileges; devices = $summary.devices; lastState = $summary.lastState; afterStart = @($summary.afterStart); states = @($summary.states); lines = $summary.lines; contended = $summary.contended }
+    $Result.console = [ordered]@{ running = $summary.running; modules = $summary.modules; privileges = $summary.privileges; devices = $summary.devices; layout = $summary.layout; lastState = $summary.lastState; afterStart = @($summary.afterStart); states = @($summary.states); lines = $summary.lines; contended = $summary.contended }
     $running = @(Get-PerfyPawnioRunningProblem -Summary $summary)
     Add-PerfyStep -Result $Result -Name 'pawnio-running' -Ok ($running.Count -eq 0) -Detail ((@('modules ' + $summary.modules + '; privileges ' + $summary.privileges + '; last state ' + $summary.lastState) + $running) -join '; ')
     $devices = Get-PerfyPawnioDeviceCheck -Summary $summary
@@ -8783,8 +8820,9 @@ function Invoke-PerfyPawnioBatchStep {
     Add-PerfyStep -Result $Result -Name 'pawnio-contended' -Ok (($total -gt 0) -and ($contended * 10 -le $total)) -Detail (Get-PerfyPawnioContendedDetail -Contended $contended -Total $total)
     $rows = @(Get-PerfyPawnioValueRow -Summary $summary)
     $Result.values = $rows
-    $plausible = @(Get-PerfyPawnioPlausibilityProblem -Row $rows)
-    Add-PerfyStep -Result $Result -Name 'pawnio-plausible' -Ok ($plausible.Count -eq 0) -Detail ($plausible -join '; ')
+    $plausible = @(Get-PerfyPawnioPlausibilityProblem -Row $rows -Layout $summary.layout)
+    $layoutNote = if ($summary.layout -cne '') { 'Super I/O layout ' + $summary.layout } else { 'no Super I/O layout stated: the 800-series rows are required' }
+    Add-PerfyStep -Result $Result -Name 'pawnio-plausible' -Ok ($plausible.Count -eq 0) -Detail ((@($layoutNote) + $plausible) -join '; ')
     $csv = Join-Path $ResultFolder ('pawnio-values-' + $stamp + '.csv')
     [System.IO.File]::WriteAllText($csv, (ConvertTo-PerfyPawnioValueCsv -Row $rows), (New-Object System.Text.UTF8Encoding($false)))
     $Result.valueTable = $csv

@@ -3381,6 +3381,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-18 (item 309 re-review N2): a product naming an 800-series chipset without an MS code read
     `nct6687::GENERIC` (system fans at 0x144-0x14E, 0 rpm on a DR board). Fixed: such a product reads
     `nct6687::COMMON`. Test: `board::tests::nct::the_profile_follows_the_board`.
+  - 2026-11-18 (item 335): the staged PawnIO batch's `pawnio-plausible` required the +3.3 V and Vcore rows of every
+    board, rows that only the 800-series layout reads, so it would fail on any other board although PawnIO works.
+    Fixed: `Get-PerfyPawnioPlausibilityProblem` requires the rails of the layout the helper's first status names
+    (`ConvertFrom-PerfyPawnioConsole` `layout`; `$script:PawnioLayoutVoltages`, checked against `board.rs`), the
+    800-series ones when no layout was stated, and refuses a voltage row the layout does not read. Searched the
+    other staged checks of `PerfyAdmin.psm1` for a criterion that assumes one machine's hardware: `pawnio-devices`
+    requires `io=D592` (the only Super I/O chip the helper reads, so not an instance), `dimm=` (SPD5118, DDR5) and
+    `ccd=1` to `8`; the last is an instance for a Zen CPU whose CCD layout is unchecked (Tctl only, `ccd=0`) and
+    is left unchanged for a decision: nothing in the helper's output tells that case from a failed CCD read. The
+    MSI upgrade and rmsdk steps judge the installed services, not board registers. Tests:
+    `PawnioBatch.Tests.ps1` (layout rows of each layout pass, an implausible value and a run without Super I/O
+    voltage fail, a layout table equal to `board.rs`).
 
 ### BC-280 A second system-wide snapshot in the same tick
 

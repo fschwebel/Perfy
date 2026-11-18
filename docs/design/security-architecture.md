@@ -737,8 +737,10 @@ CCD in the Running data, the detail saying which way it passed (DEC-118); a valu
 contended (`pawnio-contended`; with a contended line its detail adds that another tool may hold the same bus,
 HWiNFO or a board vendor's utility: the bus mutexes are observed by name only, so the holder is not known); Tctl and the CCDs
 20 to 100 °C, DIMMs 15 to 90 °C, +12 V, +5 V and +3.3 V within 10 % and Vcore 0.2 to 1.7 V, every value of the run
-(its minimum and maximum), with the +12 V, +5 V, Vcore, +3.3 V,
-Tctl and at least one DIMM rows required (`pawnio-plausible`, SG5-F12); the helper seen, running as SYSTEM, with the helper mitigations
+(its minimum and maximum), with the Tctl, at least one DIMM and the Super I/O rails of the helper's board layout
+rows required: +12 V, +5 V, Vcore and +3.3 V on the MSI 800-series layout (also when the helper stated none),
++12 V and +5 V on the generic and common layouts, which read no others (`pawnio-plausible`, SG5-F12; the layout is
+the one named in the helper's first status, item 309 ING-04, item 335); the helper seen, running as SYSTEM, with the helper mitigations
 plus the dynamic-code prohibition and the Win32k disable and without strict CFG, CET strict mode or
 Microsoft-signed-only (`helper-observed`, `helper-account`, `helper-mitigations`); every bus mutex present during
 the run, and one created by the broker carrying `D:(A;;0x1F0001;;;SY)(A;;0x1F0001;;;BA)` (`bus-mutexes`); no driver

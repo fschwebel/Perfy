@@ -240,6 +240,86 @@ try {
     $found = (Get-PerfyPawnioPlausibilityProblem -Row @(Get-PerfyPawnioValueRow -Summary $window)) -join '; '
     Assert-That ($found.Contains('SuperIoVoltage +12 V is 10.2') -and $found.Contains('DimmTemperature DIMM 0x51 is 95')) ('a value out of range earlier in the window is reported although the last one is in range: ' + $found)
 
+    # 335 (BC-276): the rows pawnio-plausible requires are those of the Super I/O layout the helper read, which its first
+    # status names (item 309, ING-04): the 800-series rows only on an MSI 800-series board; the generic and common
+    # layouts read +12 V and +5 V only. A run that states no layout keeps the strictest requirement.
+    $statusMsi = 'pawnio: Starting detecting the devices; Super I/O layout MSI 800-series'
+    $statusGeneric = 'pawnio: Starting detecting the devices; Super I/O layout generic'
+    $statusCommon = 'pawnio: Starting detecting the devices; layout common; SMBIOS error 0x00000005'
+    $statusCommonKnown = 'pawnio: Starting detecting the devices; Super I/O layout common'
+    foreach ($case in @(@($statusMsi, 'MSI 800-series'), @($statusGeneric, 'generic'), @($statusCommon, 'common'), @($statusCommonKnown, 'common'), @('pawnio: Starting detecting the devices', ''), @('pawnio: Starting devices io=D592@0A20 ccd=2 dimm=51,53', ''), @('pawnio: Starting detecting the devices; Super I/O layout unheard-of', ''))) {
+        $got = [string](ConvertFrom-PerfyPawnioConsole -Text $case[0]).layout
+        Assert-That ($got -ceq $case[1]) ('the layout of "' + $case[0] + '" is "' + $case[1] + '", got "' + $got + '"')
+    }
+    $layoutRun = {
+        param([string]$Status, [string]$Voltages, [string]$Cpu = '0=48.5 1=44', [string]$Dimm = '1=38.25 3=39')
+        $lines = @($Status, ('pawnio: CpuTemperature: ' + $Cpu), ('pawnio: DimmTemperature: ' + $Dimm), 'pawnio: SuperIoFanSpeed: 0=812 1=2350')
+        if ($Voltages -ne '') { $lines += ('pawnio: SuperIoVoltage: ' + $Voltages) }
+        $s = ConvertFrom-PerfyPawnioConsole -Text ($lines -join "`r`n")
+        return (@(Get-PerfyPawnioPlausibilityProblem -Row @(Get-PerfyPawnioValueRow -Summary $s) -Layout ([string]$s.layout)) -join '; ')
+    }
+    $msiVolts = '0=12.096 1=5.04 4=1.1 8=3.344'
+    $sharedVolts = '0=12.096 1=5.04'
+    foreach ($case in @(@('MSI 800-series rows pass', $statusMsi, $msiVolts), @('generic rows without +3.3 V and Vcore pass', $statusGeneric, $sharedVolts), @('common rows without +3.3 V and Vcore pass', $statusCommon, $sharedVolts), @('a generic board holding the shared rails only passes', $statusGeneric, '0=11.9 1=5.1'))) {
+        $found = & $layoutRun $case[1] $case[2]
+        Assert-That ($found -ceq '') ($case[0] + ': ' + $found)
+    }
+    $found = & $layoutRun $statusMsi $sharedVolts
+    Assert-That ($found.Contains('SuperIoVoltage Vcore (input 4) has no value') -and $found.Contains('SuperIoVoltage +3.3 V (input 8) has no value')) ('the 800-series layout still requires Vcore and +3.3 V: ' + $found)
+    foreach ($case in @(@($statusGeneric, 'generic'), @($statusCommon, 'common'))) {
+        $found = & $layoutRun $case[0] '0=12.096'
+        Assert-That ($found.Contains('SuperIoVoltage +5 V (input 1) has no value') -and -not $found.Contains('Vcore') -and -not $found.Contains('+3.3 V')) ('the ' + $case[1] + ' layout requires +5 V and no more: ' + $found)
+        $found = & $layoutRun $case[0] ''
+        Assert-That ($found.Contains('SuperIoVoltage +12 V (input 0) has no value') -and $found.Contains('SuperIoVoltage +5 V (input 1) has no value')) ('a run without Super I/O voltage fails on the ' + $case[1] + ' layout: ' + $found)
+        $found = & $layoutRun $case[0] '0=9.5 1=5.04'
+        Assert-That ($found.Contains('SuperIoVoltage +12 V is 9.5')) ('an implausible rail fails on the ' + $case[1] + ' layout: ' + $found)
+        $found = & $layoutRun $case[0] $sharedVolts '0=12 1=44'
+        Assert-That ($found.Contains('CpuTemperature Tctl is 12')) ('an implausible Tctl fails on the ' + $case[1] + ' layout: ' + $found)
+        $found = & $layoutRun $case[0] $sharedVolts '0=48.5' '1=95 3=39'
+        Assert-That ($found.Contains('DimmTemperature DIMM 0x51 is 95')) ('an implausible DIMM fails on the ' + $case[1] + ' layout: ' + $found)
+        $found = & $layoutRun $case[0] $sharedVolts '0=48.5' ''
+        Assert-That ($found.Contains('no DIMM temperature has a value')) ('a missing DIMM fails on the ' + $case[1] + ' layout: ' + $found)
+        $found = & $layoutRun $case[0] $msiVolts
+        Assert-That ($found.Contains('has a value but the ' + $case[1] + ' layout does not read it')) ('a row the layout does not read is a problem on the ' + $case[1] + ' layout: ' + $found)
+    }
+    $found = & $layoutRun $statusMsi '0=12.096 1=5.04 4=2.6 8=3.344'
+    Assert-That ($found.Contains('SuperIoVoltage Vcore is 2.6')) ('an implausible Vcore fails on the 800-series layout: ' + $found)
+    $found = & $layoutRun $statusMsi ''
+    Assert-That ($found.Contains('SuperIoVoltage Vcore (input 4) has no value') -and $found.Contains('SuperIoVoltage +12 V (input 0) has no value')) ('a run without Super I/O voltage fails on the 800-series layout: ' + $found)
+    # Without a stated layout (the status was not printed) the strictest requirement applies, so that a lost line
+    # never turns a run without Vcore into a pass; an unknown layout name is a problem too.
+    $noStatus = ConvertFrom-PerfyPawnioConsole -Text ("pawnio: SuperIoVoltage: " + $sharedVolts + "`r`npawnio: CpuTemperature: 0=48.5`r`npawnio: DimmTemperature: 1=38.25")
+    $found = (Get-PerfyPawnioPlausibilityProblem -Row @(Get-PerfyPawnioValueRow -Summary $noStatus) -Layout ([string]$noStatus.layout)) -join '; '
+    Assert-That ($found.Contains('Vcore (input 4) has no value') -and $found.Contains('+3.3 V (input 8) has no value')) ('no stated layout keeps the 800-series requirement: ' + $found)
+    $found = (Get-PerfyPawnioPlausibilityProblem -Row @(Get-PerfyPawnioValueRow -Summary $noStatus) -Layout 'bogus') -join '; '
+    Assert-That ($found.Contains('unknown Super I/O layout bogus')) ('an unknown layout name is reported: ' + $found)
+    # BC-276: the module's layout table is the one of board.rs: each profile's name and the voltage inputs it reads
+    # (a gap() is not read), under the labels of the MSI numbering; the judged rails are labels of that numbering.
+    $layoutTable = Get-ModuleValue { $script:PawnioLayoutVoltages }
+    $voltageLabels = @($labels['SuperIoVoltage'])
+    $profileBlock = {
+        param([string]$Name)
+        $text = $board.Substring($board.IndexOf('pub const ' + $Name + ': Profile'))
+        return $text.Substring(0, $text.IndexOf('};'))
+    }
+    foreach ($p in @(@('MSI', 'MSI 800-series'), @('GENERIC', 'generic'), @('COMMON', 'common'))) {
+        $block = & $profileBlock $p[0]
+        Assert-That ($block.Contains('layout: "' + $p[1] + '",')) ('board.rs ' + $p[0] + ' has the layout name ' + $p[1])
+        if ($block.Contains('voltages: GENERIC.voltages,')) { $block = & $profileBlock 'GENERIC' }
+        $list = $block.Substring($block.IndexOf('voltages: &['))
+        $list = $list.Substring(0, $list.IndexOf('],'))
+        $entries = @([regex]::Matches($list, '\b(?:[vf]_?\(0x[0-9A-F]+[^)]*\)|gap\(\))') | ForEach-Object { $_.Value })
+        $read = New-Object System.Collections.ArrayList
+        for ($i = 0; $i -lt $entries.Count; $i++) {
+            if ($entries[$i].StartsWith('gap')) { continue }
+            $null = $read.Add($voltageLabels[$i])
+            if ($entries[$i] -cmatch '"([^"]*)"') { Assert-That ($Matches[1] -ceq $voltageLabels[$i]) ('board.rs ' + $p[0] + ' voltage ' + $i + ' is named ' + $Matches[1] + ', the module says ' + $voltageLabels[$i]) }
+        }
+        Assert-That (($entries.Count -gt 0) -and ($layoutTable.Contains($p[1])) -and ((@($layoutTable[$p[1]]) -join '|') -ceq ($read -join '|'))) ('the module reads the voltages of the ' + $p[1] + ' layout as board.rs ' + $p[0] + ' does: ' + ($read -join ', '))
+    }
+    Assert-That (@($layoutTable.Keys).Count -eq 3) 'the module knows the three board.rs layouts'
+    foreach ($rail in (Get-ModuleValue { $script:PawnioJudgedVoltages })) { Assert-That ($voltageLabels -ccontains $rail) ('the judged rail ' + $rail + ' is a voltage label') }
+
     # --- the PawnIO helper's mitigations -------------------------------------------------------------------------------
     $all = [ordered]@{}
     foreach ($n in ((Get-ModuleValue { $script:HelperMitigationsOn }) + (Get-ModuleValue { $script:PawnioHelperMitigationsExtra }))) { $all[$n] = 'ON' }
