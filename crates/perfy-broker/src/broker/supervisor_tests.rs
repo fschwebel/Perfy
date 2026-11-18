@@ -23,6 +23,11 @@ const FAST: Timings = Timings {
     // RS-3: an hour, so that only the idle tests idle.
     idle_after: Duration::from_secs(3600),
     listener_check: Duration::from_millis(50),
+    // Item 304: one sample makes a field reported, so that a test's fake helper teaches it at once.
+    evidence: Evidence {
+        records: 1,
+        span: Duration::ZERO,
+    },
 };
 
 #[derive(Default)]
@@ -599,7 +604,8 @@ fn test_run(machine: &FakeMachine) -> Run {
         settle: None,
         listening: Listening::new(Instant::now(), Audience::default()),
         refused: None,
-        reported: Reported::NONE,
+        learner: Learner::new(FAST.evidence, Reported::NONE, Reported::NONE),
+        origin: Instant::now(),
     }
 }
 
@@ -3127,11 +3133,10 @@ fn a_refused_end_is_the_end_of_a_run_out_of_range_with_a_fields_code() {
     assert!(!refused_again(Some(&soc), None));
 }
 
-/// The supervisor of the fake helper in mode `learned-run:11:<refused_runs>` (the SoC voltage's field code), its
-/// starts counted in a file of `dir`; each run that ends does so at once, as the end of a run of 30 minutes would
-/// (`stable_run` 0).
-fn start_learned_runs(
-    refused_runs: u32,
+/// The supervisor of the fake helper in mode `script:11:<letters>` (the SoC voltage's field code), its starts counted
+/// in a file of `dir`; each run that ends does so at once, as the end of a run of 30 minutes would (`stable_run` 0).
+fn start_script(
+    letters: &str,
     machine: &FakeMachine,
     dir: &perfy_testkit::TestDir,
 ) -> (Supervisor, Arc<Hub>) {
@@ -3146,14 +3151,14 @@ fn start_learned_runs(
         store: SharedStore(machine.clone()),
     };
     let launch = launch_counted(
-        &format!("learned-run:11:{refused_runs}"),
+        &format!("script:11:{letters}"),
         Some(counter.to_str().unwrap()),
     );
     let s = Supervisor::start(Box::new(m), launch, Arc::clone(&hub), timings, true).unwrap();
     (s, hub)
 }
 
-/// The `reported=<bits>` detail of each verified start of the fake helper in mode `learned-run`, in order.
+/// The `reported=<bits> unlearned=<bits>` detail of each verified start of the fake helper in mode `script`, in order.
 fn reported_at_each_start(machine: &FakeMachine) -> Vec<String> {
     machine
         .lock()
@@ -3167,18 +3172,19 @@ fn reported_at_each_start(machine: &FakeMachine) -> Vec<String> {
         .collect()
 }
 
-/// The bits of the six stored readings (positions 0, 1, 3, 5, 8 and 10 of the record).
-const SIX_READINGS: &str = "reported=1323";
+/// The bits of the six stored readings (positions 0, 1, 3, 5, 8 and 10 of the record), none un-learned.
+const SIX_READINGS: &str = "reported=1323 unlearned=0";
 
 /// Item 304 (DEC-220): the fields that the samples of the broker process reported are passed to each later helper
 /// start (`--reported <bits>`), so that a helper started again after a run of skipped records refuses a reading of 0
-/// in them from its first record; the hold clears them, so the start after it (here a resume's) judges afresh. Before
-/// the fix the helper received no such argument and each start began with nothing reported.
+/// in them from its first record. A hold forgets its field only (follow-up review L1): the start after it (here a
+/// resume's) gets the five other readings (299: the six without the SoC voltage, 1024). Before the follow-up the hold
+/// cleared the whole set, and that start began with nothing reported.
 #[test]
-fn a_restarted_helper_gets_the_fields_its_cpu_reported_and_a_hold_clears_them() {
+fn a_restarted_helper_gets_the_fields_its_cpu_reported_and_a_hold_forgets_its_field_only() {
     let dir = perfy_testkit::TestDir::new("rmsdk-reported");
     let machine = FakeMachine::default();
-    let (s, hub) = start_learned_runs(2, &machine, &dir);
+    let (s, hub) = start_script("SR", &machine, &dir);
     wait_for(
         &hub,
         "held after two runs",
@@ -3191,8 +3197,37 @@ fn a_restarted_helper_gets_the_fields_its_cpu_reported_and_a_hold_clears_them() 
     s.stop();
     assert_eq!(
         reported_at_each_start(&machine),
-        ["reported=0", SIX_READINGS, "reported=0"]
+        [
+            "reported=0 unlearned=0",
+            SIX_READINGS,
+            "reported=299 unlearned=0"
+        ]
     );
+}
+
+/// Item 304 follow-up review L3: the helper's Running status that un-learns a field (its code names the field, its
+/// detail is `rmsdk_helper::unlearned_detail`) un-learns it for the broker process: the next start gets it among the
+/// un-learned fields and not among the reported ones, and one state event says so. Before the follow-up nothing
+/// un-learned a field.
+#[test]
+fn a_field_the_helper_un_learns_is_un_learned_for_the_broker_process() {
+    let dir = perfy_testkit::TestDir::new("rmsdk-unlearned");
+    let machine = FakeMachine::default();
+    let (s, _hub) = start_script("U", &machine, &dir);
+    wait_until("a second verified start", || {
+        reported_at_each_start(&machine).len() >= 2
+    });
+    s.stop();
+    assert_eq!(
+        reported_at_each_start(&machine)[..2],
+        ["reported=0 unlearned=0", "reported=299 unlearned=1024"]
+    );
+    let line = format!(
+        "rmsdk: {}",
+        crate::broker::rmsdk_helper::unlearned_detail(perfy_model::rmsdk::Field::SocVoltage)
+    );
+    let infos = machine.lock().infos.clone();
+    assert_eq!(infos.iter().filter(|t| **t == line).count(), 1, "{infos:?}");
 }
 
 /// Item 306 (DEC-222): a held source starts the helper again once a day on the supervisor's clock, besides a resume
@@ -3204,7 +3239,7 @@ fn a_restarted_helper_gets_the_fields_its_cpu_reported_and_a_hold_clears_them() 
 fn a_held_source_starts_the_helper_once_a_day_and_runs_once_the_field_is_no_longer_refused() {
     let dir = perfy_testkit::TestDir::new("rmsdk-hold-daily");
     let machine = FakeMachine::default();
-    let (s, hub) = start_learned_runs(3, &machine, &dir);
+    let (s, hub) = start_script("SRR", &machine, &dir);
     let held = format!(
         "rmsdk: Unavailable (NotSupported): {}",
         hold_detail(REFUSED_SOC)
@@ -3687,31 +3722,39 @@ fn fake_helper() {
                 &crate::broker::rmsdk_helper::SystemClock,
                 &mut pci,
                 Reported::NONE,
+                Reported::NONE,
             );
             return;
         }
-        other if other.starts_with("learned-run:") => {
-            // Item 304 and item 306: counts its start in the file `PERFY_T_COUNTER`; reports Running with the fields
-            // the supervisor passed (`reported=<bits>`, the argument after `--reported`, or `none`), sends one sample
-            // whose six stored readings are other than 0, then, while its start number is at most the given count of
-            // refused runs, the status of a record refused for the SoC voltage and the end of a run of records out of
-            // range with the given code (the helper's own exit FAILED); a later start runs as `ok` until stopped.
-            let mut parts = other.trim_start_matches("learned-run:").split(':');
+        other if other.starts_with("script:") => {
+            // Items 304 and 306: counts its start in the file `PERFY_T_COUNTER` and does what the letter of that start
+            // says (`script:<code>:<letters>`, the first letter for the first start; past the letters, `O`). Every start
+            // reports Running with the fields the supervisor passed (`reported=<bits> unlearned=<bits>`, the arguments
+            // after `--reported` and `--unlearned`, or `none`); then
+            // - `S`: one sample whose six stored readings are other than 0, then the end of a run of records refused for
+            //   the SoC voltage, with the given code (the helper's own exit FAILED);
+            // - `R`: the same end without the sample;
+            // - `U`: one sample, the Running status that un-learns the SoC voltage (item 304 follow-up review L3), then
+            //   an orderly failure (a Transient status, exit FAILED);
+            // - `O`: samples until stopped, as mode `ok`.
+            let mut parts = other.trim_start_matches("script:").split(':');
             let code: u32 = parts.next().unwrap().parse().unwrap();
-            let refused_runs: u32 = parts.next().unwrap().parse().unwrap();
+            let letters: Vec<char> = parts.next().unwrap_or("").chars().collect();
             let counter = std::env::var("PERFY_T_COUNTER").unwrap();
             let start = std::fs::read_to_string(&counter)
                 .ok()
-                .and_then(|t| t.trim().parse::<u32>().ok())
+                .and_then(|t| t.trim().parse::<usize>().ok())
                 .unwrap_or(0)
                 + 1;
             std::fs::write(&counter, start.to_string()).unwrap();
+            let letter = letters.get(start - 1).copied().unwrap_or('O');
             let args: Vec<String> = std::env::args().collect();
-            let reported = args
-                .iter()
-                .position(|a| a == crate::broker::rmsdk_helper::REPORTED_FLAG)
-                .and_then(|at| args.get(at + 1))
-                .map_or("none", String::as_str);
+            let after = |flag: &str| {
+                args.iter()
+                    .position(|a| a == flag)
+                    .and_then(|at| args.get(at + 1))
+                    .map_or("none".to_owned(), String::clone)
+            };
             send(&mut channel, &mut seq, status(State::Starting, None));
             send(
                 &mut channel,
@@ -3720,35 +3763,59 @@ fn fake_helper() {
                     State::Running,
                     None,
                     0,
-                    &format!("reported={reported}"),
+                    &format!(
+                        "reported={} unlearned={}",
+                        after(crate::broker::rmsdk_helper::REPORTED_FLAG),
+                        after(crate::broker::rmsdk_helper::UNLEARNED_FLAG)
+                    ),
                 )),
             );
             let mut raw = [1.0; RmField::COUNT];
             raw[0] = 55.5;
-            send(
-                &mut channel,
-                &mut seq,
-                Body::Sample(RmSample::from_raw(4, &raw)),
-            );
-            if start <= refused_runs {
-                // The sample above is published before the run's end.
+            if matches!(letter, 'S' | 'U') {
+                send(
+                    &mut channel,
+                    &mut seq,
+                    Body::Sample(RmSample::from_raw(4, &raw)),
+                );
+                // The sample is published before what follows.
                 std::thread::sleep(Duration::from_millis(200));
-                for (code, detail) in [
-                    (0, REFUSED_SOC.to_owned()),
-                    (code, crate::broker::rmsdk_helper::out_of_range_end()),
-                ] {
+            }
+            let transient = |code: u32, detail: &str| {
+                Body::Status(Status::new(
+                    State::Unavailable,
+                    Some(ReasonCode::Transient),
+                    code,
+                    detail,
+                ))
+            };
+            match letter {
+                'S' | 'R' => {
+                    send(&mut channel, &mut seq, transient(0, REFUSED_SOC));
+                    send(
+                        &mut channel,
+                        &mut seq,
+                        transient(code, &crate::broker::rmsdk_helper::out_of_range_end()),
+                    );
+                    std::process::exit(i32::from(crate::broker::rmsdk_helper::exit::FAILED));
+                }
+                'U' => {
+                    let soc = perfy_model::rmsdk::Field::SocVoltage;
                     send(
                         &mut channel,
                         &mut seq,
                         Body::Status(Status::new(
-                            State::Unavailable,
-                            Some(ReasonCode::Transient),
+                            State::Running,
+                            None,
                             code,
-                            &detail,
+                            &crate::broker::rmsdk_helper::unlearned_detail(soc),
                         )),
                     );
+                    std::thread::sleep(Duration::from_millis(200));
+                    send(&mut channel, &mut seq, transient(0, "fake"));
+                    std::process::exit(i32::from(crate::broker::rmsdk_helper::exit::FAILED));
                 }
-                std::process::exit(i32::from(crate::broker::rmsdk_helper::exit::FAILED));
+                _ => {}
             }
             let mut command = [0u8; COMMAND_LEN];
             while Instant::now() < end {

@@ -54,6 +54,8 @@
 )]
 
 use crate::units::{Quantized, Resolution};
+use std::collections::VecDeque;
+use std::time::Duration;
 
 /// Fields per record.
 pub const COUNT: usize = 16;
@@ -432,10 +434,11 @@ impl Dropped {
 /// PC's stored records (2026-10-19 to 2026-11-18, about 1.1 million) hold no reading of 0 outside the four days of
 /// SDK failures (2026-11-06, 2026-11-08 to 2026-11-10).
 ///
-/// Who decides: the broker's helper, from the records of readings of its broker process ([`Reported::with_record`],
-/// passed to each helper start, cleared when the source is held `NotSupported`); the store's repair, from the
-/// stored `rmsdk` samples ([`Reported::with`] for each field with a usable sample other than 0), so that it never
-/// refuses a record for a field whose every stored sample is 0.
+/// Who decides: the broker, from the records of readings of its process ([`Learner`]: enough of them, passed to each
+/// helper start, the held field forgotten when the source is held `NotSupported`, and a field un-learned when its
+/// zeros come and go among readings); the store's repair, from the stored `rmsdk` samples ([`Reported::with`] for each
+/// field with a usable sample other than 0), so that it never refuses a record for a field whose every stored sample
+/// is 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Reported(u16);
 
@@ -479,6 +482,18 @@ impl Reported {
         Reported(self.0 | other.0)
     }
 
+    /// `self` without `field`.
+    #[must_use]
+    pub fn without(self, field: Field) -> Reported {
+        Reported(self.0 & !Dropped::bit(field))
+    }
+
+    /// The fields of `self` that `other` does not hold.
+    #[must_use]
+    pub fn minus(self, other: Reported) -> Reported {
+        Reported(self.0 & !other.0)
+    }
+
     /// The set as a number: bit `i` for the field at position `i` of a record (the broker passes it to a helper start
     /// as `--reported <bits>`).
     pub fn bits(self) -> u16 {
@@ -514,6 +529,178 @@ impl Reported {
                     .is_some_and(|v| v.is_finite() && v != 0.0)
             })
             .fold(self, Reported::with)
+    }
+}
+
+/// The records of readings a field needs before it counts as reported ([`Learner`], item 304 follow-up review L2):
+/// 600, ten minutes of the broker's samples (one a second).
+pub const REPORT_RECORDS: u32 = 600;
+
+/// The least time from the first to the last of those records ([`Learner`]).
+pub const REPORT_SPAN: Duration = Duration::from_secs(600);
+
+/// The stored readings other than 0 that a record of readings must hold to count as evidence ([`Learner`]).
+pub const REPORT_READINGS: usize = 3;
+
+/// The runs of refused zeros of a reported field, each right after a record of readings, that un-learn the field
+/// within [`UNLEARN_WINDOW`] ([`Learner`], item 304 follow-up review L3).
+pub const UNLEARN_RUNS: usize = 10;
+
+/// The window of [`UNLEARN_RUNS`].
+pub const UNLEARN_WINDOW: Duration = Duration::from_secs(3600);
+
+/// How much evidence makes a field reported ([`Learner`]): the records of readings that give it a value other than 0,
+/// and the least time from the first of them to the last. [`Evidence::PRODUCTION`] in the broker; the supervisor's tests
+/// shrink it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Evidence {
+    pub records: u32,
+    pub span: Duration,
+}
+
+impl Evidence {
+    /// [`REPORT_RECORDS`] over [`REPORT_SPAN`].
+    pub const PRODUCTION: Evidence = Evidence {
+        records: REPORT_RECORDS,
+        span: REPORT_SPAN,
+    };
+}
+
+/// The broker's knowledge of the fields its CPU reports (item 304, DEC-220), learned from the records it judges.
+///
+/// - **Learning** (follow-up review L2): a field is reported once [`Evidence::records`] records of readings, the first
+///   and the last at least [`Evidence::span`] apart, gave it a stored value other than 0, counting only the records
+///   that hold at least [`REPORT_READINGS`] stored readings other than 0. One record no longer makes a field reported:
+///   a CPU that never fills a field would then lose its readings until the broker restarts. Production: 600 records
+///   over 10 minutes. The development PC's records of readings hold the six readings; the records the SDK did not fill
+///   that the judgement keeps held at most two (2026-11-08: a PPT and a TDC over 115 s; 2026-11-10: a PPT alone in
+///   4 413 records over 74 minutes), so no garbage of that PC counts as evidence, and ten minutes add a margin against
+///   a fuller one. A CPU that reports fewer than three of the six readings learns nothing: its zeros are dropped, as by
+///   the judgement of version 3.
+/// - **Un-learning** (follow-up review L3): a reported field whose zeros come and go among readings is one the CPU
+///   reads as 0 at times, not garbage: [`UNLEARN_RUNS`] runs of records refused for its 0, each starting right after a
+///   record of readings, within [`UNLEARN_WINDOW`], with more records of readings than such refusals in that time,
+///   un-learn it for the life of the learner (the broker process): its zeros are dropped again and it is never
+///   learned again. The SDK's failures come in runs (one run each, however long), and the development PC's data holds
+///   no run of zeros right after a record of readings; ten an hour bound what a CPU with intermittent zeros loses.
+/// - **Forgetting** (follow-up review L1): when the broker holds the source for a refused field, that field alone is
+///   forgotten, so that the start ending the hold learns it again from its records.
+///
+/// Time is the caller's: any clock that counts from one origin.
+#[derive(Debug, Clone)]
+pub struct Learner {
+    evidence: Evidence,
+    reported: Reported,
+    unlearned: Reported,
+    /// Per field: when the first record of evidence came, and how many.
+    seen: [Option<(Duration, u32)>; COUNT],
+    /// Records of readings judged, and refusals for a 0 per field.
+    kept: u64,
+    zeros: [u64; COUNT],
+    /// Whether the last record judged was a record of readings.
+    after_kept: bool,
+    /// Per field: the last [`UNLEARN_RUNS`] starts of a run of refusals for its 0 (time, records of readings and
+    /// refusals of the field so far).
+    runs: [VecDeque<(Duration, u64, u64)>; COUNT],
+}
+
+impl Learner {
+    /// A learner that knows `reported` and `unlearned` already (a helper started by a broker that learned them).
+    pub fn new(evidence: Evidence, reported: Reported, unlearned: Reported) -> Learner {
+        Learner {
+            evidence,
+            reported: reported.minus(unlearned),
+            unlearned,
+            seen: [None; COUNT],
+            kept: 0,
+            zeros: [0; COUNT],
+            after_kept: false,
+            runs: std::array::from_fn(|_| VecDeque::new()),
+        }
+    }
+
+    /// The fields reported now: [`judge`] takes them.
+    pub fn reported(&self) -> Reported {
+        self.reported
+    }
+
+    /// The fields un-learned for good.
+    pub fn unlearned(&self) -> Reported {
+        self.unlearned
+    }
+
+    /// Learns from a record judged `verdict` at `at`. Returns the field it un-learned now, if any.
+    pub fn observe(&mut self, values: &Values, verdict: &Verdict, at: Duration) -> Option<Field> {
+        match verdict {
+            Verdict::Keep(_) => {
+                self.kept = self.kept.saturating_add(1);
+                self.after_kept = true;
+                let given = Reported::NONE.with_record(values, verdict);
+                if given.fields().count() < REPORT_READINGS {
+                    return None;
+                }
+                for field in given.minus(self.reported).minus(self.unlearned).fields() {
+                    let Some(slot) = self.seen.get_mut(field.index()) else {
+                        continue;
+                    };
+                    let (first, count) = slot.get_or_insert((at, 0));
+                    *count = count.saturating_add(1);
+                    if *count >= self.evidence.records
+                        && at.saturating_sub(*first) >= self.evidence.span
+                    {
+                        self.reported = self.reported.with(field);
+                    }
+                }
+                None
+            }
+            Verdict::Refuse(Refusal::Zero(field)) => {
+                let field = *field;
+                let started = std::mem::replace(&mut self.after_kept, false);
+                let zeros = self.zeros.get_mut(field.index())?;
+                *zeros = zeros.saturating_add(1);
+                let zeros = *zeros;
+                if !started {
+                    return None;
+                }
+                let kept = self.kept;
+                let runs = self.runs.get_mut(field.index())?;
+                runs.push_back((at, kept, zeros));
+                while runs.len() > UNLEARN_RUNS {
+                    runs.pop_front();
+                }
+                let (first, kept_then, zeros_then) = *runs.front()?;
+                let unlearn = runs.len() == UNLEARN_RUNS
+                    && at.saturating_sub(first) <= UNLEARN_WINDOW
+                    && kept.saturating_sub(kept_then) > zeros.saturating_sub(zeros_then);
+                if unlearn {
+                    self.unlearn(field);
+                    return Some(field);
+                }
+                None
+            }
+            Verdict::Refuse(_) => {
+                self.after_kept = false;
+                None
+            }
+        }
+    }
+
+    /// Forgets `field` and its evidence (the field of a hold, follow-up review L1): learned again from new records.
+    pub fn forget(&mut self, field: Field) {
+        self.reported = self.reported.without(field);
+        if let Some(slot) = self.seen.get_mut(field.index()) {
+            *slot = None;
+        }
+    }
+
+    /// Un-learns `field` for good: its zeros are dropped again (follow-up review L3; the broker's supervisor applies
+    /// its helper's decision with it).
+    pub fn unlearn(&mut self, field: Field) {
+        self.forget(field);
+        self.unlearned = self.unlearned.with(field);
+        if let Some(runs) = self.runs.get_mut(field.index()) {
+            runs.clear();
+        }
     }
 }
 

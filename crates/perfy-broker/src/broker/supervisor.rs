@@ -106,7 +106,7 @@ use super::effects::{Snapshot, compare, side_effects};
 use super::hub::{Audience, Hub};
 use super::notice::Budget;
 use super::settings::{DisabledStore, disabled_text};
-use perfy_model::rmsdk::{Dropped, Reported, Verdict};
+use perfy_model::rmsdk::{Dropped, Evidence, Learner, Reported, Verdict};
 use perfy_model::status::ReasonCode;
 use perfy_win::helper::{CommandWriter, Helper, Job, JobLimits, RecordReader};
 use perfy_wire::broker::{
@@ -150,6 +150,9 @@ pub struct Timings {
     pub idle_after: Duration,
     /// RS-3: how often the hub's subscribers are looked at.
     pub listener_check: Duration,
+    /// Item 304 (follow-up review L2): the records of readings, and their span, that make a
+    /// field of the Ryzen Master record reported ([`Learner`]).
+    pub evidence: Evidence,
 }
 
 impl Timings {
@@ -168,6 +171,7 @@ impl Timings {
         settle_cap: Duration::from_secs(30),
         idle_after: Duration::from_secs(60),
         listener_check: Duration::from_secs(1),
+        evidence: Evidence::PRODUCTION,
     };
 
     /// The delay before restart number `failures` (1, 2, ...).
@@ -812,7 +816,8 @@ impl Supervisor {
                     settle: Some(AFTER_BROKER_START),
                     listening: Listening::new(Instant::now(), hub_audience),
                     refused: None,
-                    reported: Reported::NONE,
+                    learner: Learner::new(timings.evidence, Reported::NONE, Reported::NONE),
+                    origin: Instant::now(),
                 };
                 run.main(with_feature);
             })
@@ -876,14 +881,16 @@ struct Run {
     /// The end of the last run when it was on records refused for a field (integration security review M1): a second
     /// such end in a row on the same field holds the source `NotSupported` ([`Run::hold_not_supported`]).
     refused: Option<Refused>,
-    /// Item 304 (DEC-220): the stored readings to which the Ryzen Master samples of this broker process gave a value
-    /// other than 0 ([`Reported::with_record`] of each sample published), passed to each helper start
-    /// (`--reported <bits>`, [`Run::helper_args`]) so that a helper started again refuses a reading of 0 in them from
-    /// its first record: a restart after a run of skipped records may meet the SDK still failing, as the restarts of
-    /// #152 did on 2026-11-06. Cleared when the source is held `NotSupported` ([`Run::hold_not_supported`]), so that
-    /// the start that ends the hold judges afresh: a field once given a value by a record that was not readings would
-    /// otherwise keep the source held until the broker restarts. Empty for the PawnIO source.
-    reported: Reported,
+    /// Item 304 (DEC-220): the fields the Ryzen Master samples of this broker process reported ([`Learner`]: enough
+    /// records of readings, follow-up review L2) and those its helper un-learned (follow-up review L3), passed to each
+    /// helper start (`--reported <bits> --unlearned <bits>`, [`Run::helper_args`]) so that a helper started again
+    /// refuses a reading of 0 in them from its first record: a restart after a run of skipped records may meet the SDK
+    /// still failing, as the restarts of #152 did on 2026-11-06. A hold forgets its field only
+    /// ([`Run::hold_not_supported`], follow-up review L1), so that the start ending the hold learns that field again
+    /// while the others keep refusing their zeros. Empty for the PawnIO source.
+    learner: Learner,
+    /// The origin of the learner's clock (`Instant`, which counts a sleep of the PC).
+    origin: Instant,
 }
 
 /// A running helper: the job (dropping it kills the helper), the process and the command pipe.
@@ -1243,8 +1250,15 @@ impl Run {
     /// neither slept nor restarted the broker kept the source held after its cause was gone. The clock is read every
     /// [`Timings::recheck`]. Returns `true` on a stop.
     fn hold_not_supported(&mut self, detail: &str) -> bool {
-        // Item 304: the start that ends the hold judges afresh (`Run::reported`).
-        self.reported = Reported::NONE;
+        // Item 304 follow-up review L1: the start that ends the hold learns the held field again; the others stay
+        // reported (`Run::learner`).
+        if let Some(field) = self
+            .refused
+            .as_ref()
+            .and_then(|r| super::rmsdk_helper::refused_field(r.code))
+        {
+            self.learner.forget(field);
+        }
         self.publish(
             State::Unavailable,
             Some(ReasonCode::NotSupported),
@@ -1273,12 +1287,15 @@ impl Run {
     }
 
     /// The arguments after the SDK folder: for the Ryzen Master helper, the fields its CPU reported to this broker
-    /// process (item 304, `--reported <bits>`, [`Run::reported`]); none for the PawnIO helper.
+    /// process and those it un-learned (item 304, `--reported <bits> --unlearned <bits>`, [`Run::learner`]); none for
+    /// the PawnIO helper.
     fn helper_args(&self) -> Vec<String> {
         match self.source {
             Source::Rmsdk => vec![
                 super::rmsdk_helper::REPORTED_FLAG.to_owned(),
-                self.reported.bits().to_string(),
+                self.learner.reported().bits().to_string(),
+                super::rmsdk_helper::UNLEARNED_FLAG.to_owned(),
+                self.learner.unlearned().bits().to_string(),
             ],
             Source::Pawnio | Source::Broker => Vec::new(),
         }
@@ -1291,9 +1308,25 @@ impl Run {
             return;
         }
         let values: perfy_model::rmsdk::Values = sample.values.map(|v| v.map(f64::from));
-        self.reported = self
-            .reported
-            .with_record(&values, &Verdict::Keep(Dropped::NONE));
+        let at = Instant::now().saturating_duration_since(self.origin);
+        self.learner
+            .observe(&values, &Verdict::Keep(Dropped::NONE), at);
+    }
+
+    /// Item 304 follow-up review L3: a `Running` status of the Ryzen Master helper that says it un-learned a field
+    /// (its code names the field, its detail is [`super::rmsdk_helper::unlearned_detail`]) un-learns the field for
+    /// this broker process, and one state event says so. Returns whether the status was one.
+    fn unlearned(&mut self, status: &Status) -> bool {
+        let Some(field) = super::rmsdk_helper::refused_field(status.code)
+            .filter(|f| status.detail == super::rmsdk_helper::unlearned_detail(*f))
+            .filter(|_| self.source == Source::Rmsdk)
+        else {
+            return false;
+        };
+        self.learner.unlearn(field);
+        let text = format!("{}: {}", self.source.name(), status.detail);
+        self.note(State::Running, None, Note::Always, &text);
+        true
     }
 
     /// Starts the record reader of the helper of `generation`; an error when its thread could not be created.
@@ -1741,6 +1774,13 @@ impl Run {
                     }
                     match record.body {
                         Body::Status(s) => match s.state {
+                            // Item 304 follow-up review L3: the helper un-learned a field (sent while it samples, so
+                            // after its verified start, whether or not a resume is under way).
+                            State::Running if verified && self.unlearned(&s) => {
+                                if !resuming {
+                                    deadline = Instant::now() + self.timings.heartbeat;
+                                }
+                            }
                             State::Running if resuming => {
                                 // The helper recovered from a read error before it saw the Resume.
                                 deadline = Instant::now() + self.timings.init_timeout;

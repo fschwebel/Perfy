@@ -660,7 +660,9 @@ Resolution = max(sensor LSB, analysis step):
     The guard's shares count every record version 4 refuses, those version 3 refused included: they measure this
     judgement on the store, so a store version 3 applied may be held by version 4 (nothing changes then, and version
     3's flags stay). A record that the broker of 0.2.850 kept with its zeros dropped is stored without those fields:
-    the repair cannot tell it from a record without them, and keeps it. On the development PC's exports (2026-10-19
+    the repair cannot tell it from a record without them, and keeps it; so is a record that a broker of version 4
+    kept with a 0 dropped in a field it had not learned yet (the first 10 minutes of readings after each broker
+    start, sensors.md §3.4), which lies after the cover of version 4 and is judged by no repair. On the development PC's exports (2026-10-19
     to 2026-11-18) version 4 refuses 1 792 records more than version 3, on 2026-11-06 and 2026-11-09, 33 260 of
     1 056 373 in all (3.1 %), two days over half: under the guard. Tested: `rmsdk_repair_tests.rs`
     `version_4_refuses_what_version_3_kept_on_a_store_it_repaired`, `the_guard_of_version_4_counts_what_version_3_refused`

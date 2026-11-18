@@ -2,7 +2,7 @@
 //! processes and forwards their fixed-layout records to the collector only.
 //!
 //! Modes: `--service` is the service `PerfyBroker` and `--console --pipe <name>` the development host
-//! ([`broker::host`]); `--helper rmsdk --sdk-dir <dir> [--reported <bits>]` is the Ryzen Master helper
+//! ([`broker::host`]); `--helper rmsdk --sdk-dir <dir> [--reported <bits> [--unlearned <bits>]]` is the Ryzen Master helper
 //! ([`broker::rmsdk_helper`]) and
 //! `--helper pawnio --pawnio-dir <dir> --modules-dir <dir>` the PawnIO helper ([`broker::pawnio_helper`]), created
 //! only by the broker; they are dispatched before the broker's own mitigation set, which they cannot run under

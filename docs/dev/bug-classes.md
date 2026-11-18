@@ -13749,23 +13749,33 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   each dropped sentinel, does the device report the field, and is the sentinel a reading it can give?
 - **Prevention**: keep, per device, the fields it reports (a record of readings gave them a value other than the
   sentinel); in those fields the sentinel refuses the record, in the others it is dropped
-  (`perfy_model::rmsdk::Reported`). Learn the set from records of readings only, never from a refused record. Where
-  the set is kept across restarts of the vendor code, clear it when the source is held, so that a field reported once
-  by mistake cannot hold the source. A repair of stored data takes the set from the usable stored samples, so it never
-  refuses a record for a field whose every stored value is the sentinel.
+  (`perfy_model::rmsdk::Reported`). Learn the set from records of readings only, never from a refused record, and
+  only from enough of them over enough time, counting only records that look like readings (several fields filled;
+  `rmsdk::Learner`: 600 records over 10 minutes with three readings or more), so that a single garbage record
+  cannot mark a field; un-learn a field whose sentinel comes and goes among readings (10 runs in an hour), since
+  that is the device's own value at times. Where the set is kept across restarts of the vendor code, forget the
+  held field when the source is held, so that a field reported by mistake cannot hold the source, and keep the
+  others. A repair of stored data takes the set from the usable stored samples, so it never refuses a record for a
+  field whose every stored value is the sentinel.
 - **Regression test**: `perfy-model` `rmsdk::tests` (`a_stored_reading_of_0_in_a_field_the_machine_reports_refuses_the_record`,
   `the_records_of_a_ppt_beside_zeros_of_2026_11_06_are_refused`, `reporting_more_fields_only_refuses_more_records`,
   `the_broker_and_the_repair_agree_on_any_record`); `perfy-broker` `rmsdk_helper::tests`
   (`a_reading_of_0_in_a_field_the_cpu_reported_is_skipped_not_sent`,
   `a_helper_started_with_reported_fields_refuses_a_0_from_its_first_record`), `rmsdk_version_tests`
   (`the_broker_refuses_a_reading_of_0_in_a_field_the_cpu_reports`), `supervisor::tests`
-  (`a_restarted_helper_gets_the_fields_its_cpu_reported_and_a_hold_clears_them`); `perfy-store` `rmsdk_repair::tests`
+  (`a_restarted_helper_gets_the_fields_its_cpu_reported_and_a_hold_forgets_its_field_only`,
+  `a_field_the_helper_un_learns_is_un_learned_for_the_broker_process`); `rmsdk::tests::a_field_is_reported_after_enough_records_of_readings_over_a_span`,
+  `rmsdk::tests::a_field_whose_zeros_come_and_go_among_readings_is_un_learned`, the helper's
+  `a_field_is_reported_only_after_enough_records_of_readings` and `a_field_whose_zeros_come_and_go_among_readings_is_un_learned`
+  (follow-up review L1 to L3); `perfy-store` `rmsdk_repair::tests`
   (`version_4_refuses_what_version_3_kept_on_a_store_it_repaired`, `the_guard_of_version_4_counts_what_version_3_refused`,
   `a_field_whose_every_stored_sample_is_0_or_flagged_is_not_reported`). Each fails with the refusal for a 0 turned off
   (or, for the supervisor test, the reported fields not passed to the start).
 - **Instances**:
   - 2026-11-18 (item 304, DEC-220): the Ryzen Master record judgement (`perfy_model::rmsdk::judge`), fixed;
-    `rmsdk::VERSION` 4 repairs the stored records. Checked, not affected: no other judge of a whole vendor record
+    `rmsdk::VERSION` 4 repairs the stored records. Follow-up review of 2026-11-18: one record made a field reported
+    (L2), intermittent zeros were refused without bound (L3), and a hold cleared every field (L1): fixed in
+    `rmsdk::Learner`. Checked, not affected: no other judge of a whole vendor record
     exists; the ADLX, NVML and PawnIO readers read each value on its own (BC-2909 lists them as not judged), and the
     PDH CPU frequency's filter of values above 0 (`perfy-collect` `providers::cpu::derive`) is a per-value rule on a
     counter that can read 0.

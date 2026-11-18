@@ -275,10 +275,11 @@ Runtime order:
    review I-2), and a record with a limit above 10 000 W, 10 000 A or 200 °C or a reading or clock setting outside the
    store's range of its quantity (item 301; item 292 review L3 dropped such a limit and kept the record), and a
    record with a single limit below 0 other than the PPT limit (item 305, DEC-221), and a
-   record with a stored reading of exactly 0 in a field the CPU reports (item 304, DEC-220: a field to which a
-   record of readings of the broker process gave a value other than 0; the broker passes these fields to each
-   helper start as `--reported <bits>`, decimal bits of the six stored readings that the helper's argument check
-   refuses otherwise, and clears them when it holds the source), are
+   record with a stored reading of exactly 0 in a field the CPU reports (item 304, DEC-220: a field to which 600
+   records of readings of the broker process over at least 10 minutes gave a value other than 0, until its zeros come
+   and go among readings, which un-learns it for the process; the broker passes these fields to each helper start
+   as `--reported <bits> --unlearned <bits>`, decimal bits of the six stored readings that the helper's argument
+   check refuses otherwise, and forgets the held field when it holds the source), are
    skipped: no sample, an `Unavailable{Transient}` status per record that names its kind ("every reading 0", or the
    field and its value), and neither a failed read nor one that ends a run of them, so the helper keeps its
    initialisation while the SDK fills its record again (item 292, review L1: a run lasted 1 239 s on 2026-11-10;
@@ -307,7 +308,7 @@ diff, the COM preset result and mitigation compatibility in `docs/hardware/capab
 writing.
 
 Implementation (M4b.1, `crates/perfy-broker/src/broker/rmsdk_helper.rs`): the helper is `perfy-broker --helper
-rmsdk --sdk-dir <bin folder> [--reported <bits>]` (item 304), dispatched in `main` after `SetDefaultDllDirectories` and before the broker's own
+rmsdk --sdk-dir <bin folder> [--reported <bits> [--unlearned <bits>]]` (item 304), dispatched in `main` after `SetDefaultDllDirectories` and before the broker's own
 mitigation set (which it cannot run under: MicrosoftSignedOnly would refuse the AMD DLLs; its set comes from the
 creation attributes). Order inside the helper: channel from the two inherited pipe ends; arguments (the folder must be
 a plain local `...\bin` path); privileges removed but SeChangeNotifyPrivilege; COM preset; preload of

@@ -211,11 +211,33 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   `fcHTCLimit` (°C); `fFCLKP0Freq`, `fCCLK_Fmax` (MHz). The helper judges each record with the judgement of a whole
   record below, the one the store's repair applies (`rmsdk_helper::judge` calls `perfy_model::rmsdk::judge`; item
   301), and sends a record of readings as a sample without the fields it drops. It judges with the fields its CPU
-  reports (item 304, DEC-220): those to which the records of readings of the broker process gave a value other
-  than 0. The supervisor learns them from the samples it publishes and passes them to each helper start
-  (`--reported <bits>`, decimal bits of the six stored readings; no wire change), the helper adds those of its own
-  records, and the supervisor clears them when it holds the source `NotSupported` (below), so that the start ending
-  the hold judges afresh. A refused record never reaches a sample:
+  reports (item 304, DEC-220; `perfy_model::rmsdk::Learner`):
+  - a field is reported once 600 records of readings, the first and the last at least 10 minutes apart, gave it a
+    value other than 0, counting only the records with at least three of the six stored readings other than 0
+    (follow-up review L2: one record made it reported, and a CPU that never fills a field could lose its readings
+    for the rest of the broker process after one garbage record). The development PC's records of readings hold the
+    six readings at one a second; the records the SDK did not fill that the judgement keeps held at most two (a PPT
+    and a TDC over 115 s on 2026-11-08, a PPT alone in 4 413 records over 74 minutes on 2026-11-10), so none of them
+    counts, and the ten minutes add a margin against a fuller garbage record. A CPU that reports fewer than three
+    of the six readings learns nothing: its zeros are dropped, as by the judgement of version 3;
+  - a reported field whose zeros come and go among readings is un-learned for the broker process (follow-up review
+    L3): 10 runs of records refused for its 0, each starting right after a record of readings, within an hour, with
+    more records of readings than such refusals since the first of those runs. Its zeros are dropped again and it
+    is not learned again until the broker restarts; the helper says so once, a `Running` status whose code names
+    the field (`Tctl of 0 dropped again: 10 runs of 0 in 1 h`), which the supervisor writes as a state event and
+    takes over. The SDK's failures come in runs (a run counts once however long it lasts) and the development PC's
+    data holds no run of zeros right after a record of readings, so its garbage un-learns nothing; a CPU that reads
+    a field as 0 at times loses at most those 10 runs, then its garbage zeros in that field pass as before;
+  - the supervisor learns from the samples it publishes with the same rules, and passes the fields to each helper
+    start (`--reported <bits> --unlearned <bits>`, decimal bits of the six stored readings, no field in both; no
+    wire change); a hold (below) forgets its field only (follow-up review L1), so that the start ending the hold
+    learns that field again while the others keep refusing their zeros;
+  - at a broker start the set is empty until 10 minutes of records of readings have been read: a record of zeros
+    beside readings in that window is kept with its zeros dropped, as by the judgement of version 3, and lies after
+    the store repair's cover, so no repair refuses it later (storage.md §10). Keeping the set across broker starts
+    would close that window; not built (DEC-220 states the option recommended).
+
+  A refused record never reaches a sample:
   - a record whose PPT limit, or two or more of its PPT, TDC, EDC and cHTC limits, are present and below 1 (W, A,
     °C), beside a reading that is not 0 or with no reading present, is a failed read (#152, BC-2909: on 2026-11-06,
     after AMD Software's own SDK client had run, `GetCPUParameters` returned success with a PPT limit of 0.2 W and

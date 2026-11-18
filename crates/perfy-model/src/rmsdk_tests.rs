@@ -1027,3 +1027,133 @@ fn the_broker_and_the_repair_agree_on_any_record() {
         Ok(())
     });
 }
+
+/// A record of readings judged with `reported`, at `at` seconds.
+fn learn(learner: &mut Learner, values: &Values, at: u64) -> (Verdict, Option<Field>) {
+    let verdict = super::judge(values, learner.reported());
+    let unlearned = learner.observe(values, &verdict, std::time::Duration::from_secs(at));
+    (verdict, unlearned)
+}
+
+/// Item 304 follow-up review L2: a field is reported once REPORT_RECORDS records of readings, REPORT_SPAN apart from
+/// the first to the last, gave it a value other than 0, counting only the records with at least REPORT_READINGS stored
+/// readings other than 0: one record, many records within less than the span, or many records of a PPT alone (4 413
+/// of them over 74 minutes on 2026-11-10) leave it unreported. An un-learned field is never learned again.
+#[test]
+fn a_field_is_reported_after_enough_records_of_readings_over_a_span() {
+    let desktop = record(&DESKTOP);
+    let mut learner = Learner::new(Evidence::PRODUCTION, Reported::NONE, Reported::NONE);
+    learn(&mut learner, &desktop, 0);
+    assert_eq!(learner.reported(), Reported::NONE, "one record");
+    // Many records within less than the span.
+    let mut learner = Learner::new(Evidence::PRODUCTION, Reported::NONE, Reported::NONE);
+    for at in 0..2_000 {
+        learn(&mut learner, &desktop, at / 4);
+    }
+    assert_eq!(learner.reported(), Reported::NONE, "2 000 records in 500 s");
+    learn(&mut learner, &desktop, 600);
+    assert_eq!(
+        learner.reported(),
+        every_stored_reading(),
+        "and one 600 s after the first"
+    );
+    // Records of a PPT alone, or of two readings.
+    let mut learner = Learner::new(Evidence::PRODUCTION, Reported::NONE, Reported::NONE);
+    for at in 0..4_413 {
+        learn(&mut learner, &record(&[(Field::PptValue, 8.0)]), at);
+        learn(
+            &mut learner,
+            &record(&[(Field::PptValue, 141.0), (Field::TdcValue, 458.0)]),
+            at,
+        );
+    }
+    assert_eq!(
+        learner.reported(),
+        Reported::NONE,
+        "records of fewer than three readings"
+    );
+    // At the thresholds exactly, and never an un-learned field.
+    let soc = Reported::NONE.with(Field::SocVoltage);
+    let mut learner = Learner::new(Evidence::PRODUCTION, Reported::NONE, soc);
+    for at in 0..=u64::from(REPORT_RECORDS) {
+        learn(&mut learner, &desktop, at);
+    }
+    assert_eq!(learner.reported(), every_stored_reading().minus(soc));
+    assert_eq!(learner.unlearned(), soc);
+    // A learner started with fields reported refuses their zeros at once.
+    let mut learner = Learner::new(Evidence::PRODUCTION, every_stored_reading(), Reported::NONE);
+    let (verdict, _) = learn(&mut learner, &desktop_with(&[(Field::Temperature, 0.0)]), 0);
+    assert_eq!(verdict, Verdict::Refuse(Refusal::Zero(Field::Temperature)));
+}
+
+/// Item 304 follow-up review L3: UNLEARN_RUNS runs of refusals for a field's 0, each right after a record of readings,
+/// within UNLEARN_WINDOW and with more records of readings than such refusals since the first of them, un-learn the
+/// field: the learner says so once, its zeros are dropped from then on, and it is not learned again. A run of refused
+/// records, however long, counts once; runs spread over more than the window, or with as many refusals as readings,
+/// do not un-learn. Forgetting a field (the hold of follow-up review L1) leaves the others reported.
+#[test]
+fn a_field_whose_zeros_come_and_go_among_readings_is_un_learned() {
+    let desktop = record(&DESKTOP);
+    let tctl_0 = desktop_with(&[(Field::Temperature, 0.0)]);
+    let reported = || Learner::new(Evidence::PRODUCTION, every_stored_reading(), Reported::NONE);
+    // Two readings, then a 0: the tenth run un-learns Tctl.
+    let mut learner = reported();
+    let mut at = 0;
+    let mut unlearned = Vec::new();
+    for _ in 0..UNLEARN_RUNS {
+        for values in [&desktop, &desktop, &tctl_0] {
+            at += 1;
+            unlearned.extend(learn(&mut learner, values, at).1);
+        }
+    }
+    assert_eq!(unlearned, [Field::Temperature]);
+    assert_eq!(
+        learner.reported(),
+        every_stored_reading().without(Field::Temperature)
+    );
+    assert_eq!(learner.unlearned(), Reported::NONE.with(Field::Temperature));
+    let (verdict, again) = learn(&mut learner, &tctl_0, at + 1);
+    assert_eq!(
+        verdict,
+        Verdict::Keep(Dropped::NONE.with(Field::Temperature))
+    );
+    assert_eq!(again, None);
+    for later in 0..2_000 {
+        learn(&mut learner, &desktop, at + 2 + later);
+    }
+    assert!(
+        !learner.reported().contains(Field::Temperature),
+        "never learned again"
+    );
+    // One long run of refusals (an SDK failure) counts once.
+    let mut learner = reported();
+    learn(&mut learner, &desktop, 0);
+    for t in 1..5_000 {
+        assert_eq!(learn(&mut learner, &tctl_0, t).1, None);
+    }
+    // Runs as many as readings, or spread over more than the window.
+    for (readings, step) in [(1, 1), (2, UNLEARN_WINDOW.as_secs() / 5)] {
+        let mut learner = reported();
+        let mut at = 0;
+        for _ in 0..2 * UNLEARN_RUNS {
+            for _ in 0..readings {
+                at += step;
+                learn(&mut learner, &desktop, at);
+            }
+            at += step;
+            assert_eq!(
+                learn(&mut learner, &tctl_0, at).1,
+                None,
+                "{readings} {step}"
+            );
+        }
+    }
+    // Forgetting one field.
+    let mut learner = reported();
+    learner.forget(Field::SocVoltage);
+    assert_eq!(
+        learner.reported(),
+        every_stored_reading().without(Field::SocVoltage)
+    );
+    assert_eq!(learner.unlearned(), Reported::NONE);
+}

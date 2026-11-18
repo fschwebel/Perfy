@@ -24,6 +24,7 @@ const FAST: Timings = Timings {
     // RS-3: an hour, so that only the idle tests idle.
     idle_after: Duration::from_secs(3600),
     listener_check: Duration::from_millis(50),
+    evidence: perfy_model::rmsdk::Evidence::PRODUCTION,
 };
 
 /// A machine of the PawnIO source: configured, pre-flight passes, empty snapshots, events kept.
