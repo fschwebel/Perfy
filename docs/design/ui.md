@@ -1722,7 +1722,9 @@ the same own states (`sensors::shown_sources`, item 338), and the hardware repor
 `perfy report`'s sources say each source's own state and its own parts only, another vendor's part being on that
 vendor's line (`source_names::own_words`): "degraded: the driver repeats the same GPU sample (<the agent's
 detail>) (code 18)" on `adlx`, "ok" on `adl` and `nvml`; "ok, with a note: the driver gives no sample time (...)"
-for an unkept timestamp; "unavailable: <reason> (<detail>) (code n)" for a refused vendor.
+for an unkept timestamp; "unavailable: <reason> (<detail>) (code n)" for a refused vendor. The review gallery draws
+the two AMD states on Now, About and Components (scenes `gpu-frozen` and `gpu-undated`) and an estimated value's
+hover text on Now (`now-value-estimated`; item 340).
 
 A component with a limitation line is Partial (Not supported where its rule says so); otherwise it is Not checked
 when a passing line stands or when nothing of its rule delivers and no device is absent, None when its device is
@@ -2274,7 +2276,9 @@ repeated local hour visible.
    View row of Measurements before another option than the window, so that the README scene chose "Do my games run
    smoothly?" instead of "Is memory running out?" (item 296). Test: the gallery example's
    `the_readme_measurements_scene_chooses_its_view_in_the_window`, which draws the scene as eframe does and injects
-   the click found on the twin.
+   the click found on the twin. A hover whose node lies below the fold of the window (`Action::HoverInView`, item
+   340) is preceded by wheel scrolls over the page, found and injected the same way, until the node is in view; a
+   hover off the window shows no tooltip.
 5. Review the images by eye. The README embeds the dark versions right after its intro paragraph (dark theme, English).
    Keep each file under 400 KB: when one is larger, recompress it losslessly (RGB instead of the screenshot's opaque
    RGBA, zlib level 9, for example Pillow's `optimize=True`) and check that the pixels are unchanged.

@@ -39,7 +39,7 @@ use perfy::ui::source::session::{Feed, InlineFeed};
 use perfy::ui::source::trace::TraceSource;
 use perfy::ui::source::{DataSource, ErrorKind, SourceError, TopProcesses};
 use perfy::ui::tz::TimeZone;
-use perfy_model::identity::SourceName;
+use perfy_model::identity::{EntityKey, SourceName};
 use perfy_model::status::{ReasonCode, SourceStatus};
 use perfy_model::time::{ManualClock, Timestamp};
 use perfy_replay::trace::Trace;
@@ -178,6 +178,23 @@ const README_SCENES: [(&str, &str); 8] = [
 /// How long the frames have stopped in the stale state, in µs.
 const STALE_FOR_US: i64 = 30_000_000;
 
+/// The agent's merged GPU status details of [`State::GpuFrozen`] and [`State::GpuUndated`], as the agent writes them
+/// (`perfy_agent::gpus::merge_status`, `perfy_agent::gpu::stamp_status`). The gallery machine's discrete GPU is the
+/// first of ADLX's list.
+const FROZEN_DETAIL: &str = "adlx: Hung: the ADLX sample of GPU 0 is frozen: neither its timestamp nor its values \
+                             changed for 3 reads in a row; its values are not sent";
+const UNDATED_DETAIL: &str = "adlx: NotSupported: the driver does not advance the ADLX timestamp of GPU 0 while its \
+                              values change; its values are sent without that check until the session reopens";
+
+/// How long the ADLX values have stopped in [`State::GpuFrozen`], in seconds.
+const FROZEN_FOR_S: i64 = 20;
+
+/// The last samples of the second CCD's effective clocks flagged ESTIMATED in [`State::Estimated`].
+const ESTIMATED_SAMPLES: usize = 5;
+
+/// The CPU card's cell whose hover text says the value is estimated ([`State::Estimated`]).
+const ESTIMATED_CELL: &str = "CPU CCD 1: Effective clock";
+
 /// Most parts of one scrolled page.
 const MAX_PARTS: u32 = 8;
 
@@ -210,6 +227,15 @@ enum State {
     Laptop,
     /// Full data with the collector's own cost and a relabel after a classifier upgrade paused by the game (DEC-170).
     Relabel,
+    /// Full data, but the driver repeats the same ADLX sample: the agent's merged GPU status is Degraded `Hung` with
+    /// the ADLX part, given to `adlx`, `adl` and `nvml`, and the ADLX values stopped 20 s ago (item 309).
+    GpuFrozen,
+    /// Full data, but the driver does not advance the ADLX timestamp: the agent's merged GPU status is Degraded
+    /// `NotSupported` with the ADLX part, the values still sent (item 309).
+    GpuUndated,
+    /// Full data, with the effective clocks of the second CCD's cores flagged ESTIMATED for the last seconds (the CPU
+    /// provider's means over part of their logical processors, item 309).
+    Estimated,
 }
 
 /// A user action, located on the kittest twin.
@@ -223,6 +249,9 @@ enum Action {
     /// (DEC-214; the tile is below the fold of the smallest window).
     PowerChart,
     Hover(&'static str),
+    /// Scrolls the page (wheel scrolls over it, as the captures do) until the node is in the window, then hovers it:
+    /// a hover text below the fold of the window.
+    HoverInView(&'static str),
     /// Hover inside the chart under the title.
     HoverChart(&'static str),
     /// Zoom (ctrl + wheel) by a factor inside the chart under the title.
@@ -240,9 +269,14 @@ enum Input {
     /// [`Action::PowerChart`].
     PowerChart,
     Hover(Pos2),
+    /// A wheel scroll by this many points at a position ([`Action::HoverInView`]).
+    Scroll(Pos2, f32),
     Zoom(Pos2, f32),
     Pause(f64),
 }
+
+/// The most wheel scrolls [`Action::HoverInView`] makes to bring its node into the window.
+const MAX_SCROLLS: u32 = 8;
 
 struct Scene {
     page: Page,
@@ -771,6 +805,65 @@ fn scenes() -> Vec<Scene> {
             "no-broker",
             "About with the broker not running",
         ),
+        scene(
+            Now,
+            "now",
+            GpuFrozen,
+            "gpu-frozen",
+            "Now while the driver repeats the same ADLX sample (ADLX values withheld for 20 s): the GPU card's line says so",
+        ),
+        scene(
+            About,
+            "about",
+            GpuFrozen,
+            "gpu-frozen",
+            "About with a frozen ADLX sample: ADLX Degraded with what happens, ADL and NVML Ok with ADLX's part headed by its name",
+        ),
+        Scene {
+            actions: &[Action::Click("Component: GPU")],
+            ..scene(
+                Components,
+                "components",
+                GpuFrozen,
+                "gpu-frozen",
+                "Components with a frozen ADLX sample, the GPU row open: its sources and the support line",
+            )
+        },
+        scene(
+            Now,
+            "now",
+            GpuUndated,
+            "gpu-undated",
+            "Now while the driver does not advance the ADLX timestamp (values still sent): the GPU rows read Ok",
+        ),
+        scene(
+            About,
+            "about",
+            GpuUndated,
+            "gpu-undated",
+            "About with an ADLX timestamp the driver does not keep: every GPU source Ok, ADLX with its note",
+        ),
+        Scene {
+            actions: &[Action::Click("Component: GPU")],
+            ..scene(
+                Components,
+                "components",
+                GpuUndated,
+                "gpu-undated",
+                "Components with an ADLX timestamp the driver does not keep, the GPU row open: Supported, the note line",
+            )
+        },
+        Scene {
+            actions: &[Action::HoverInView(ESTIMATED_CELL)],
+            scroll: false,
+            ..scene(
+                Now,
+                "now",
+                Estimated,
+                "value-estimated",
+                "Now with the second CCD's effective clock estimated (part of its logical processors had no reading): the hover text says so",
+            )
+        },
         Scene {
             range: Some(RangePreset::Day7),
             ..scene(
@@ -1569,8 +1662,58 @@ fn history_settings() -> perfy_wire::settings::SettingsReply {
 
 /// Every source of the trace Ok, and the battery source without a battery, as the service reports a desktop (#121,
 /// DEC-167: the sources summary counts it apart).
+fn full_status(trace: &Trace) -> StatusReply {
+    status_of(trace, &[("battery", ReasonCode::NotPresent, "")], false)
+}
+
+/// `status` with the agent's merged GPU status Degraded `reason` with `detail` on each of the agent's GPU sources
+/// (`adlx`, `adl`, `nvml`), as the collector gives it to all three; the sources it lacks are added.
+fn with_gpu_status(mut status: StatusReply, reason: ReasonCode, detail: &str) -> StatusReply {
+    let merged = SourceStatus::Degraded {
+        reason,
+        detail: detail.to_owned(),
+    };
+    for id in ["adlx", "adl", "nvml"] {
+        status.sources.retain(|e| e.source.as_str() != id);
+        status.sources.push(SourceEntry {
+            source: SourceName::new(id).unwrap_or_else(|e| panic!("source {id}: {e:?}")),
+            status: merged.clone(),
+        });
+    }
+    status
+}
+
+/// `trace` with the last [`ESTIMATED_SAMPLES`] samples of the second CCD's effective clocks flagged ESTIMATED: the
+/// CPU provider's means over part of a core's logical processors when one had no reading (item 309).
+fn estimated(mut trace: Trace) -> Trace {
+    let ccd1 = EntityKey::cpu_ccd(0, 1);
+    let ids: BTreeSet<_> = trace
+        .header
+        .series
+        .iter()
+        .filter(|s| {
+            s.desc.key.metric.as_str() == "cpu.freq.effective"
+                && s.desc.key.source.as_str() == "pdh-cpu"
+                && s.desc.key.entity.as_str().starts_with(ccd1.as_str())
+        })
+        .map(|s| s.id)
+        .collect();
+    assert!(!ids.is_empty(), "the second CCD's effective clocks");
+    let from = trace.frames.len().saturating_sub(ESTIMATED_SAMPLES);
+    for frame in &mut trace.frames[from..] {
+        for (id, sample) in &mut frame.samples {
+            if ids.contains(id) {
+                sample.flags = perfy_model::frame::SampleFlags::ESTIMATED;
+            }
+        }
+    }
+    trace
+}
+
+/// A source over `trace` with [`full_status`], this machine's inventory, the advice, a comparison and the history
+/// settings.
 fn full_source(trace: Trace) -> TraceSource {
-    let status = status_of(&trace, &[("battery", ReasonCode::NotPresent, "")], false);
+    let status = full_status(&trace);
     TraceSource::new(trace)
         .with_status(status)
         .with_inventory(machine::inventory())
@@ -1714,6 +1857,29 @@ fn feed(state: State, data: &Data) -> Box<dyn Feed> {
                 full_source(trace).with_status(status),
             )))
         }
+        // The agent withholds a frozen sample's values until they change; the collector gives the agent's one GPU
+        // status to each of its GPU sources.
+        State::GpuFrozen => {
+            let trace = silence(data.live.clone(), &["adlx"], FROZEN_FOR_S);
+            let status = with_gpu_status(full_status(&trace), ReasonCode::Hung, FROZEN_DETAIL);
+            Box::new(InlineFeed::new(Served::new(
+                full_source(trace).with_status(status),
+            )))
+        }
+        State::GpuUndated => {
+            let trace = data.live.clone();
+            let status = with_gpu_status(
+                full_status(&trace),
+                ReasonCode::NotSupported,
+                UNDATED_DETAIL,
+            );
+            Box::new(InlineFeed::new(Served::new(
+                full_source(trace).with_status(status),
+            )))
+        }
+        State::Estimated => Box::new(InlineFeed::new(Served::new(full_source(estimated(
+            data.live.clone(),
+        ))))),
         State::Week => {
             let mut source = TraceSource::new(data.week.clone())
                 .with_inventory(machine::inventory())
@@ -1850,6 +2016,7 @@ fn twin(
         let label = match action {
             Action::Click(l)
             | Action::Hover(l)
+            | Action::HoverInView(l)
             | Action::HoverChart(l)
             | Action::ZoomChart(l, _) => *l,
             Action::Pause(s) => {
@@ -1869,6 +2036,32 @@ fn twin(
                 continue;
             }
         };
+        if let Action::HoverInView(_) = action {
+            // Wheel scrolls over the page, as the captures scroll, until the node's bottom is in the window.
+            for _ in 0..MAX_SCROLLS {
+                let bottom = h
+                    .query_all_by_label(label)
+                    .next()
+                    .map(|n| n.rect().bottom())
+                    .ok_or_else(|| format!("no node labelled {label:?}"))?;
+                let below = bottom - points.y * 0.8;
+                if below <= 0.0 {
+                    break;
+                }
+                let input = Input::Scroll(
+                    egui::pos2(points.x * 0.6, points.y * 0.55),
+                    -below.min(points.y * 0.7),
+                );
+                for events in input_frames(input) {
+                    for e in events {
+                        h.event(e);
+                    }
+                    h.run_steps(1);
+                }
+                h.run_steps(60);
+                inputs.push(input);
+            }
+        }
         let rect = match action {
             Action::HoverChart(_) | Action::ZoomChart(..) => {
                 h.query_all_by_label_contains(label).next()
@@ -1883,7 +2076,7 @@ fn twin(
         );
         let input = match action {
             Action::Click(_) => Input::Click(rect.center()),
-            Action::Hover(_) => Input::Hover(rect.center()),
+            Action::Hover(_) | Action::HoverInView(_) => Input::Hover(rect.center()),
             Action::HoverChart(_) => Input::Hover(in_chart),
             Action::ZoomChart(_, f) => Input::Zoom(in_chart, *f),
             Action::Pause(s) => Input::Pause(*s),
@@ -1918,6 +2111,18 @@ fn input_frames(input: Input) -> Vec<Vec<Event>> {
             vec![Event::PointerGone],
         ],
         Input::Hover(p) => vec![vec![Event::PointerMoved(p)]],
+        Input::Scroll(p, dy) => vec![
+            vec![
+                Event::PointerMoved(p),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, dy),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![Event::PointerGone],
+        ],
         Input::Zoom(p, f) => vec![
             vec![Event::PointerMoved(p)],
             vec![Event::Zoom(f)],
@@ -3050,5 +3255,91 @@ mod tests {
     fn other_scenes_show_no_raw_identifier() {
         let found = raw_ids_on(None);
         assert!(found.is_empty(), "{found:#?}");
+    }
+
+    /// The twin of the gallery scene `page`-`state`, dark, at 1280 x 800, after the scene's actions.
+    fn twin_of(page: &str, state: &str, data: &Data) -> Harness<'static, App> {
+        let scene = scenes()
+            .into_iter()
+            .find(|s| s.page_token == page && s.state_token == state)
+            .unwrap_or_else(|| panic!("a gallery scene {page}-{state}"));
+        twin(&scene, &SIZES[0], egui::ThemePreference::Dark, data)
+            .unwrap_or_else(|e| panic!("{page}-{state}: {e}"))
+            .0
+    }
+
+    /// The value of the first node labelled `name`.
+    fn value_named(h: &Harness<'static, App>, name: &str) -> String {
+        h.query_all_by_label(name)
+            .next()
+            .and_then(|n| n.accesskit_node().value())
+            .unwrap_or_else(|| panic!("no value named {name:?}"))
+    }
+
+    /// The labels and values of every node of `h` that contain `text`.
+    fn texts_with(h: &Harness<'static, App>, text: &str) -> Vec<String> {
+        h.query_all_by(|_| true)
+            .flat_map(|n| {
+                let n = n.accesskit_node();
+                [n.label(), n.value()]
+            })
+            .flatten()
+            .filter(|t| t.contains(text))
+            .collect()
+    }
+
+    /// Item 340: the review scenes of the GPU sample states and of an estimated value show each state in its own
+    /// words (item 309): a frozen ADLX sample Degraded on ADLX alone, with the driver's repeated sample of "one GPU"
+    /// (the gallery machine has two AMD GPUs) on Now, About and Components; an ADLX timestamp the driver does not keep
+    /// Ok on every GPU source, with its note; and the hover text of an estimated effective clock.
+    #[test]
+    fn the_gpu_state_and_estimated_scenes_show_their_states() {
+        const REPEATS: &str =
+            "The driver repeats the same sample of one GPU; Perfy waits for new values.";
+        const NO_TIME: &str = "The driver gives no sample time";
+        let data = data();
+        let h = twin_of("now", "gpu-frozen", &data);
+        assert!(
+            !texts_with(&h, "the driver repeats the same sample of one GPU").is_empty(),
+            "Now's GPU line"
+        );
+        let h = twin_of("about", "gpu-frozen", &data);
+        assert_eq!(value_named(&h, "adlx status"), "Degraded");
+        assert_eq!(value_named(&h, "adlx reason"), REPEATS);
+        for id in ["adl", "nvml"] {
+            assert_eq!(value_named(&h, &format!("{id} status")), "Ok", "{id}");
+            assert_eq!(
+                value_named(&h, &format!("{id} reason")),
+                format!("AMD GPU (ADLX): {REPEATS}"),
+                "{id}"
+            );
+        }
+        let h = twin_of("components", "gpu-frozen", &data);
+        assert_eq!(value_named(&h, "GPU: adlx status"), "Degraded");
+        assert!(
+            !texts_with(&h, &format!("partly read now. {REPEATS}")).is_empty(),
+            "the support line"
+        );
+        let h = twin_of("now", "gpu-undated", &data);
+        assert!(texts_with(&h, "source AMD GPU (ADLX) Degraded").is_empty());
+        assert!(!texts_with(&h, "source AMD GPU (ADLX) Ok").is_empty());
+        let h = twin_of("about", "gpu-undated", &data);
+        for id in ["adlx", "adl", "nvml"] {
+            assert_eq!(value_named(&h, &format!("{id} status")), "Ok", "{id}");
+        }
+        assert!(value_named(&h, "adlx reason").starts_with(NO_TIME));
+        let h = twin_of("components", "gpu-undated", &data);
+        assert_eq!(value_named(&h, "GPU: adlx status"), "Ok");
+        assert!(!texts_with(&h, NO_TIME).is_empty(), "the note");
+        // The cell is below the fold of the 800-pixel window: the scene scrolls it into view before the hover.
+        let mut h = twin_of("now", "value-estimated", &data);
+        let cell = h.get_by_label(ESTIMATED_CELL).rect();
+        assert!(cell.bottom() <= SIZES[0].points().y, "{cell:?}");
+        // A tooltip shows once the pointer rests (the window waits 1.4 s after a hover).
+        h.run_steps(60);
+        assert!(
+            !texts_with(&h, perfy::ui::model::ESTIMATED_TEXT).is_empty(),
+            "the hover text"
+        );
     }
 }
