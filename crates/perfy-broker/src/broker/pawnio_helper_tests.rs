@@ -1623,6 +1623,12 @@ fn detection_refuses_an_implausible_first_reading() {
     hw.exec.smn.insert(0x0005_9B0C, 0x800 | 0x7FF);
     let (_, sent) = run_for(&mut hw, 0.5);
     assert_eq!(devices_line(&sent), "devices io=D592@0A20 ccd=1 dimm=51,53");
+    // Item 342: a checked layout whose CCD registers all fail reads `ccd=0`, never `ccd=unchecked`.
+    let mut hw = hardware();
+    hw.exec.smn.insert(0x0005_9B08, 0x800 | 0x7FF);
+    hw.exec.smn.insert(0x0005_9B0C, 0x800 | 0x7FF);
+    let (_, sent) = run_for(&mut hw, 0.5);
+    assert_eq!(devices_line(&sent), "devices io=D592@0A20 ccd=0 dimm=51,53");
 }
 
 /// DEC-125 at the broker boundary: once the devices are detected, readings outside their physical range are
@@ -2944,9 +2950,11 @@ fn unchecked_ccd_layouts_are_not_read() {
         (sampled, hw.devices.evidence(), smn)
     };
     let tctl_only = |smn: &[u32]| smn.iter().all(|a| *a == zen_thermal::TCTL_REGISTER);
+    // Item 342: the devices line says the layout is unchecked, so that a staged check tells it from a CCD read
+    // that failed (ccd=0, below).
     let (sampled, evidence, smn) = cycle((0x19, 0x61), false);
     assert!(
-        sampled && evidence.contains("ccd=0") && tctl_only(&smn),
+        sampled && evidence.contains("ccd=unchecked ") && tctl_only(&smn),
         "{evidence} {smn:x?}"
     );
     let (sampled, evidence, smn) = cycle((0x19, 0x61), true);

@@ -547,7 +547,8 @@ impl Devices {
     /// `Running`): `devices io=D592@0A20 ccd=2 dimm=51,53`; `none` for an absent device, `?` for one not known yet,
     /// which the loop's next cycle of its bus detects: contended at the start through the detection's retry
     /// (DEC-118), a Super I/O whose image was refused (`io=?`, security review of item 309, M1), or a CPU whose Tctl
-    /// register read 0 (`ccd=?`, L3).
+    /// register read 0 (`ccd=?`, L3); `ccd=unchecked` for a CPU whose CCD layout is not checked, which reads Tctl
+    /// only (item 342).
     pub fn evidence(&self) -> String {
         let superio = match &self.superio {
             Device::Present(s) => format!("{:04X}@{:04X}", s.chip, s.base.get()),
@@ -555,6 +556,11 @@ impl Devices {
             Device::Unknown => "?".to_owned(),
         };
         let cpu = match &self.cpu {
+            // Item 342: a CPU whose CCD layout is not checked reads Tctl only (cpu-support.md §3.2); `unchecked`
+            // tells that from a checked layout whose CCD registers gave no plausible reading (`ccd=0`).
+            Device::Present(c) if c.is_empty() && self.ccd_offset().is_none() => {
+                "unchecked".to_owned()
+            }
             Device::Present(c) => c.len().to_string(),
             Device::Absent(_) => "none".to_owned(),
             Device::Unknown => "?".to_owned(),

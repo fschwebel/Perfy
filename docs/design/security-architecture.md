@@ -579,7 +579,8 @@ table on those boards, the chip's own inputs elsewhere, the inputs both share wh
 sensors.md §10.1; the same register page and the same calls, so the allow-list is unchanged; a Tctl register of
 zeros leaves the CPU unknown and detected again, at most 30 times in a row, L3); on `GenuineIntel` one IntelMSR cycle without a mutex, whose values
 are not sent (N3B-F06); a second module audit; `Starting` with the devices
-(`devices io=D592@<base> ccd=<n> dimm=<addresses>`, then ` msr=<cores>` on `GenuineIntel`, with `!<mask>` when an
+(`devices io=D592@<base> ccd=<n> dimm=<addresses>`, `ccd=unchecked` for a CPU whose CCD layout is not checked and
+which is read for Tctl only (item 342), then ` msr=<cores>` on `GenuineIntel`, with `!<mask>` when an
 MSR read failed, sensors.md §10; the supervisor publishes a helper's non-empty `Starting` detail, so the console
 host prints this line, M9.17), then `Running` with the evidence of the rmsdk helper
 (`modules=<n>; privileges=SeChangeNotifyPrivilege`). With load's status the first start sends four statuses, the
@@ -733,7 +734,8 @@ Pass criteria (one result step each): the task finished with exit code 0 and was
 `Unavailable` or `Disabled` PawnIO state after it, and `Running` as the last state (`pawnio-running`, SG5-F10);
 the devices line `devices io=D592@<base> ccd=<1-8> dimm=...` (`pawnio-devices`; expected `ccd=2 dimm=51,53`, DIMM
 addresses unverified), or `ccd=?` (the PCI bus contended at the helper's start) with a temperature of at least one
-CCD in the Running data, the detail saying which way it passed (DEC-118); a value in each of the six groups (`pawnio-values`); at most 10 % of the board lines
+CCD in the Running data, or `ccd=unchecked` with a Tctl value in the Running data (item 342; `ccd=0`, a checked
+layout whose CCD registers gave nothing, still fails), the detail saying which way it passed (DEC-118); a value in each of the six groups (`pawnio-values`); at most 10 % of the board lines
 contended (`pawnio-contended`; with a contended line its detail adds that another tool may hold the same bus,
 HWiNFO or a board vendor's utility: the bus mutexes are observed by name only, so the holder is not known); Tctl and the CCDs
 20 to 100 °C, DIMMs 15 to 90 °C, +12 V, +5 V and +3.3 V within 10 % and Vcore 0.2 to 1.7 V, every value of the run

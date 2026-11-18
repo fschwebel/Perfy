@@ -179,7 +179,14 @@ try {
     $tctlOnly = ConvertFrom-PerfyPawnioConsole -Text "pawnio: Starting devices io=D592@0A20 ccd=? dimm=51,53`r`npawnio: CpuTemperature: 0=48.5`r`npawnio: CpuTemperature: contended"
     $check = Get-PerfyPawnioDeviceCheck -Summary $tctlOnly
     Assert-That ((-not $check.ok) -and ($check.detail -ceq 'devices io=D592@0A20 ccd=? dimm=51,53; ccd=? at start and no CCD temperature in the Running data')) ('ccd=? with Tctl only fails: ' + $check.detail)
-    foreach ($line in 'devices io=? ccd=2 dimm=51,53', 'devices io=D592@0A20 ccd=0 dimm=51,53', 'devices io=D592@0A20 ccd=2', 'devices io=? ccd=? dimm=51,53') {
+    # Item 342: a CPU whose CCD layout is not checked (ccd=unchecked) passes on its Tctl, and fails without it.
+    $unchecked = ConvertFrom-PerfyPawnioConsole -Text "pawnio: Starting devices io=D592@0A20 ccd=unchecked dimm=51,53`r`npawnio: CpuTemperature: 0=48.5"
+    $check = Get-PerfyPawnioDeviceCheck -Summary $unchecked
+    Assert-That ($check.ok -and ($check.detail -ceq 'devices io=D592@0A20 ccd=unchecked dimm=51,53; CCD layout unchecked, Tctl only')) ('ccd=unchecked passes on Tctl: ' + $check.detail)
+    $uncheckedNoTctl = ConvertFrom-PerfyPawnioConsole -Text "pawnio: Starting devices io=D592@0A20 ccd=unchecked dimm=51,53`r`npawnio: DimmTemperature: 1=38.25"
+    $check = Get-PerfyPawnioDeviceCheck -Summary $uncheckedNoTctl
+    Assert-That ((-not $check.ok) -and ($check.detail -ceq 'devices io=D592@0A20 ccd=unchecked dimm=51,53; CCD layout unchecked and no Tctl in the Running data')) ('ccd=unchecked without Tctl fails: ' + $check.detail)
+    foreach ($line in 'devices io=? ccd=2 dimm=51,53', 'devices io=D592@0A20 ccd=0 dimm=51,53', 'devices io=? ccd=unchecked dimm=51,53', 'devices io=D592@0A20 ccd=2', 'devices io=? ccd=? dimm=51,53') {
         $s = ConvertFrom-PerfyPawnioConsole -Text ('pawnio: Starting ' + $line + "`r`npawnio: CpuTemperature: 0=48.5 1=44")
         $check = Get-PerfyPawnioDeviceCheck -Summary $s
         Assert-That ((-not $check.ok) -and ($check.detail -ceq $line)) ('the io= and dimm= requirements are unchanged: ' + $line + ' -> ' + $check.detail)

@@ -8566,8 +8566,10 @@ function Get-PerfyPawnioDeviceCheck {
     The pawnio-devices criterion on the run's summary (ConvertFrom-PerfyPawnioConsole): the devices line shows the
     NCT6687D (io=D592@<base>) and a dimm= field, and the CPU's CCDs either on that line (ccd=1 to 8) or, when it
     shows ccd=? (the PCI bus mutex held by another tool while the helper started, DEC-118), in the Running data: a
-    CpuTemperature value for at least one CCD (inputs 1 to 8, CCD0 to CCD7). Returns ok and a detail that says
-    which way it passed. Pure.
+    CpuTemperature value for at least one CCD (inputs 1 to 8, CCD0 to CCD7), or, when it shows ccd=unchecked (a
+    CPU whose CCD layout is not checked reads Tctl only, item 342), a Tctl value in the Running data. ccd=0 (a
+    checked layout whose CCD registers gave no plausible reading) fails. Returns ok and a detail that says which
+    way it passed. Pure.
     #>
     [CmdletBinding()]
     [OutputType([System.Collections.Specialized.OrderedDictionary])]
@@ -8575,6 +8577,13 @@ function Get-PerfyPawnioDeviceCheck {
     $devices = [string]$Summary.devices
     if ($devices -eq '') { return [ordered]@{ ok = $false; detail = 'no devices line' } }
     if ($devices -cmatch '\Adevices io=D592@[0-9A-F]{4} ccd=[1-8] dimm=') { return [ordered]@{ ok = $true; detail = $devices + '; CCDs from the devices line' } }
+    if ($devices -cmatch '\Adevices io=D592@[0-9A-F]{4} ccd=unchecked dimm=') {
+        # Item 342: a CPU whose CCD layout is not checked reads Tctl only; it passes on a Tctl value in the Running
+        # data, while ccd=0 (a checked layout whose CCD registers gave nothing) still fails.
+        $tctl = @($Summary.values['CpuTemperature'].Keys | Where-Object { [int]$_ -eq 0 })
+        if ($tctl.Count -eq 0) { return [ordered]@{ ok = $false; detail = $devices + '; CCD layout unchecked and no Tctl in the Running data' } }
+        return [ordered]@{ ok = $true; detail = $devices + '; CCD layout unchecked, Tctl only' }
+    }
     if ($devices -cnotmatch '\Adevices io=D592@[0-9A-F]{4} ccd=\? dimm=') { return [ordered]@{ ok = $false; detail = $devices } }
     $labels = $script:PawnioValueLabels['CpuTemperature']
     $ccds = @($Summary.values['CpuTemperature'].Keys | Where-Object { ([int]$_ -ge 1) -and ([int]$_ -le 8) } | Sort-Object | ForEach-Object { $labels[[int]$_] })

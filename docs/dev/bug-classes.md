@@ -3388,8 +3388,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     800-series ones when no layout was stated, and refuses a voltage row the layout does not read. Searched the
     other staged checks of `PerfyAdmin.psm1` for a criterion that assumes one machine's hardware: `pawnio-devices`
     requires `io=D592` (the only Super I/O chip the helper reads, so not an instance), `dimm=` (SPD5118, DDR5) and
-    `ccd=1` to `8`; the last is an instance for a Zen CPU whose CCD layout is unchecked (Tctl only, `ccd=0`) and
-    is left unchanged for a decision: nothing in the helper's output tells that case from a failed CCD read. The
+    `ccd=1` to `8`; the last is an instance for a Zen CPU whose CCD layout is unchecked (Tctl only, `ccd=0`),
+    which nothing in the helper's output told from a failed CCD read. Fixed by item 342 (2026-11-18): the helper's
+    devices line says `ccd=unchecked` for such a CPU, and `pawnio-devices` passes it on a Tctl value while `ccd=0`
+    still fails; tests `pawnio_helper` `unchecked_ccd_layouts_are_not_read` (fails before) and
+    `detection_refuses_an_implausible_first_reading`, `PawnioBatch.Tests.ps1` (ccd=unchecked with and without Tctl). The
     MSI upgrade and rmsdk steps judge the installed services, not board registers. Tests:
     `PawnioBatch.Tests.ps1` (layout rows of each layout pass, an implausible value and a run without Super I/O
     voltage fail, a layout table equal to `board.rs`).
