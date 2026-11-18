@@ -62,8 +62,13 @@ use perfy_model::time::Timestamp;
 /// 11 (#200): the VR streaming runtimes and the AI tools of APP-COVERAGE. 12 (#202, DEC-196): the VR compositor rule
 /// (wired headsets) and the `vr` mapping counted on the dGPU 3D or Compute share. 13 (249, AR-08): tags only: the
 /// `smr_cliff` write run continues through busy seconds that still write at 1 MB/s or more, and a hit needs reads below
-/// 5 MB/s; the relabel of DEC-153 recomputes the stored seconds.
-pub const CLASSIFIER_VERSION: u32 = 13;
+/// 5 MB/s; the relabel of DEC-153 recomputes the stored seconds. 14 (308, BC-2952): a drive's facts are found when
+/// its inventory model holds a whitespace run its entity key collapses (`mapper::MachineFacts::disk`, word by word):
+/// such a drive had no class unless NVMe health series made it flash, so it was scored with the hard-disk formula and
+/// had none of the tags that need a class (`smr_cliff`, `stutter_disk`, `nvme_thermal`). Its DISK score, so the state and
+/// the dominant resource of its seconds, can change in any workload; labels of machines without such a drive do not
+/// change. The relabel of DEC-153 recomputes the stored seconds.
+pub const CLASSIFIER_VERSION: u32 = 14;
 /// Source of the label series.
 pub const SOURCE: &str = "analytics";
 

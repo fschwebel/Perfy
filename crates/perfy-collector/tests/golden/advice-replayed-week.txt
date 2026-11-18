@@ -14,7 +14,7 @@ Inputs (read-only):
   System log: not read (no source yet)
   platform facts: built in, as of 2026-10-03
 
-Telemetry advice as of 2026-10-12; data 2026-09-12T12:00:00Z to 2026-10-12T12:00:00Z; classifier version 13
+Telemetry advice as of 2026-10-12; data 2026-09-12T12:00:00Z to 2026-10-12T12:00:00Z; classifier version 14
 Per workload: free fixes first (by score), then purchases; purchases only once the evidence minimum is met.
 
 BUILD: 10 sessions, 0.8 h on 5 days, mean confidence 0.99 (High)

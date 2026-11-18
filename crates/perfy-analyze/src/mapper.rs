@@ -642,10 +642,8 @@ impl Layout {
             let device = gpu_device(e)?;
             facts.gpus.iter().find(|g| g.device == device)
         };
-        let disk_fact = |e: &EntityKey| {
-            let model = disk_model(e)?;
-            facts.disks.iter().find(|d| d.model == model)
-        };
+        // BC-2952 (item 308): the key's model has the whitespace runs of the inventory's collapsed.
+        let disk_fact = |e: &EntityKey| facts.disk(&disk_model(e)?);
         Inventory {
             logical_processors: u32::try_from(self.lp_core.len()).unwrap_or(u32::MAX),
             ccds: {
@@ -779,8 +777,9 @@ pub struct GpuFact {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiskFact {
-    /// The model text of the disk's entity key (`disk/<model>/<serial>`; no serial number is kept in the
-    /// inventory). Two disks of one model share their class.
+    /// The inventory's `disk.N.model`, matched against the model of the disk's entity key (`disk/<model>/<serial>`;
+    /// no serial number is kept in the inventory) word by word ([`MachineFacts::disk`]): it keeps the whitespace runs
+    /// the key collapses. Two disks of one model share their class.
     pub model: String,
     pub class: DiskClass,
 }
@@ -817,6 +816,13 @@ pub fn same_disk_model(listed: &str, model: &str) -> bool {
 }
 
 impl MachineFacts {
+    /// The facts of the first disk the inventory lists with the model `model`, the model of an entity key
+    /// ([`disk_model`]), compared word by word ([`same_disk_model`]). Compared whole, a drive whose ids hold a double
+    /// space had no facts: the classifier scored it without its class and the tags that need one (BC-2952, item 308).
+    pub fn disk(&self, model: &str) -> Option<&DiskFact> {
+        self.disks.iter().find(|d| same_disk_model(&d.model, model))
+    }
+
     /// Reads the facts from snapshot items: `gpu.N.device` (`VVVV:DDDD`), `gpu.N.kind` (`discrete`,
     /// `integrated`), `gpu.N.dedicated_bytes` (decimal), `gpu.N.hags` (`on`, `off`), `disk.N.model`,
     /// `disk.N.class` (`nvme`, `ssd`, `hdd`), `display.0.mode` (`<w>x<h> <rate> Hz`), `display.0.vrr`,

@@ -59,9 +59,11 @@ fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
 /// SteamVR's server and Virtual Desktop's streamer, rule 1, and more AI runtimes) can move seconds from any workload
 /// to VR and from VM, MEDIA and OTHER to AI, and v12 (#202, DEC-196: VR from a compositor's GPU use, wired
 /// headsets, and the `vr` mapping counted on it) can move seconds from any workload to VR, and v13 (249: the
-/// `smr_cliff` write run and its concurrent-read test) changes a tag only. A raise needs its row
-/// here (`every_classifier_version_has_its_row`).
-const LABEL_CHANGES: [(u32, &[Workload]); 12] = [
+/// `smr_cliff` write run and its concurrent-read test) changes a tag only, and v14 (308, BC-2952: a drive's class
+/// found when its inventory model holds a whitespace run its key collapses) can change the DISK score, so the state
+/// and the dominant resource, in any workload; the workload rules read no disk fact, and only machines with such a
+/// drive see a change. A raise needs its row here (`every_classifier_version_has_its_row`).
+const LABEL_CHANGES: [(u32, &[Workload]); 13] = [
     (2, &[Workload::Ai, Workload::Other]),
     (3, &[Workload::Game, Workload::Other]),
     (4, &[]),
@@ -131,6 +133,19 @@ const LABEL_CHANGES: [(u32, &[Workload]); 12] = [
         ],
     ),
     (13, &[]),
+    (
+        14,
+        &[
+            Workload::Vr,
+            Workload::Game,
+            Workload::Build,
+            Workload::Render,
+            Workload::Ai,
+            Workload::Vm,
+            Workload::Media,
+            Workload::Other,
+        ],
+    ),
 ];
 
 /// The classifier version that wrote the rules a stored label of `version` and `workload` was labelled by, for

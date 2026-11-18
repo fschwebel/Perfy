@@ -1118,6 +1118,61 @@ fn without_facts_an_nvme_health_series_makes_a_disk_flash() {
     assert!(inv.gpus.iter().all(|g| g.kind == GpuKind::Discrete));
 }
 
+/// A drive whose descriptor ids hold a double space: its entity key collapses the run
+/// (`perfy_model::identity::escape_part`), the inventory's `disk.0.model` keeps it.
+fn double_space_flash_disk() -> (Layout, MachineFacts) {
+    let entity = EntityKey::disk("Generic  Flash Disk", "S3R1AL-0001").expect("key");
+    assert_eq!(
+        disk_model(&entity).as_deref(),
+        Some("Generic Flash Disk"),
+        "the key collapses the run"
+    );
+    let facts = MachineFacts::from_items(&[
+        Item::new("disk.0.model", "Generic  Flash Disk").expect("item"),
+        Item::new("disk.0.class", "ssd").expect("item"),
+    ]);
+    (layout(&[key("disk.busy", entity)]), facts)
+}
+
+/// BC-2952 (item 308): the classifier's inventory finds the facts of a drive whose inventory model holds a double
+/// space; compared whole with the key's model, the drive had none (class unknown).
+#[test]
+fn a_drives_facts_are_found_whatever_the_whitespace_runs_of_its_model() {
+    let (layout, facts) = double_space_flash_disk();
+    let inv = layout.inventory(&facts);
+    assert_eq!(
+        inv.disks.iter().map(|d| d.class).collect::<Vec<_>>(),
+        [DiskClass::Nvme]
+    );
+}
+
+/// BC-2952 (item 308): the seconds of such a flash drive are scored with the flash formula: active time alone, at
+/// 100 % with a queue and 1 ms of latency, does not saturate it. Without its facts it was scored with the hard-disk
+/// formula, which reads that second as saturated.
+#[test]
+fn a_flash_drive_whose_model_holds_a_double_space_is_scored_as_flash() {
+    let (layout, facts) = double_space_flash_disk();
+    let inv = layout.inventory(&facts);
+    let second = DiskSignals {
+        disk: 0,
+        busy: Some(1.0),
+        queue: Some(1.5),
+        latency_ms: Some(1.0),
+        ..DiskSignals::default()
+    };
+    let ctx = crate::score::ScoreContext {
+        inv: &inv,
+        wan_bps: None,
+        workload: None,
+        frames: None,
+        frames_applicable: false,
+        vram: &[],
+        render_gpu: None,
+        model_gpu: None,
+    };
+    assert_eq!(crate::score::disk(&second, &ctx).s, Some(0.0));
+}
+
 #[test]
 fn a_synthesized_second_maps_back_to_its_signals() {
     let series = synth::reference_series();

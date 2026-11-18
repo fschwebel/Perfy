@@ -115,6 +115,13 @@ pub(crate) fn age(path: &Path) {
 /// [`age`] for the seconds before `until` and the rows that start before it (the build before an upgrade at
 /// `until`).
 fn age_until(path: &Path, until: Timestamp) {
+    stamp(path, until, OLD, true);
+}
+
+/// Rewrites the label blocks as classifier `version` stored them, for the seconds before `until` and the rows that
+/// start before it: `version` on every labelled second, episode and session; with `v4`, also the CAPPED seconds as
+/// version 4 labelled them ([`age`]). Without it the labels stay this build's (a raise that changes none of them).
+fn stamp(path: &Path, until: Timestamp, version: u32, v4: bool) {
     let mut w = writer(path);
     let view = sealed(path).expect("view");
     let labels = view.label_series().expect("labels").expect("some");
@@ -157,7 +164,7 @@ fn age_until(path: &Path, until: Timestamp) {
         };
         let capped: Vec<bool> = decoded(labels.state)
             .iter()
-            .map(|s| s.value == Some(i64::from(State::Capped.code())))
+            .map(|s| v4 && s.value == Some(i64::from(State::Capped.code())))
             .collect();
         let mask: Vec<bool> = block.ticks.iter().map(|t| *t < until).collect();
         let mut rewrite = Rewrite::new(labels.group, start, block.ticks_blob.clone(), u32::MAX);
@@ -170,7 +177,7 @@ fn age_until(path: &Path, until: Timestamp) {
                 .zip(&mask)
                 .filter(|(_, keep)| **keep)
                 .map(|((s, c), _)| match m.as_str() {
-                    "label.version" if s.value.is_some() => value(f64::from(OLD)),
+                    "label.version" if s.value.is_some() => value(f64::from(version)),
                     "label.state" if *c => value(f64::from(State::Limited.code())),
                     "label.reason" if *c => value(f64::from(LabelReason::DominantMax.code())),
                     "label.headroom" if *c => UNSET,
@@ -198,18 +205,23 @@ fn age_until(path: &Path, until: Timestamp) {
             .iter()
             .filter(|e| in_block(e.start))
             .map(|e| EpisodeRow {
-                version: OLD,
+                version,
                 ..e.clone()
             })
             .collect();
         rewrite.sessions = sessions
             .iter()
             .filter(|s| in_block(s.start))
-            .map(|s| SessionRow {
-                version: OLD,
-                states: vec![(State::Limited.code(), s.seconds)],
-                limiters: vec![(ResourceKind::Cpu1T as u8, "cpu:0".to_owned(), s.seconds)],
-                ..s.clone()
+            .map(|s| {
+                let mut s = SessionRow {
+                    version,
+                    ..s.clone()
+                };
+                if v4 {
+                    s.states = vec![(State::Limited.code(), s.seconds)];
+                    s.limiters = vec![(ResourceKind::Cpu1T as u8, "cpu:0".to_owned(), s.seconds)];
+                }
+                s
             })
             .collect();
         assert!(matches!(
@@ -422,6 +434,35 @@ fn an_aged_f10d_store_is_relabelled_to_the_live_labels() {
     );
     assert_eq!(rows(&db), rows(&live_db), "episodes and sessions");
     assert!(pending_starts(&db).is_empty());
+}
+
+/// A raise of `CLASSIFIER_VERSION` (item 308: 13 to 14) makes every block the previous build labelled pending, and
+/// the relabel gives each of its seconds this build's version; where the new rules agree with the old ones (here no
+/// drive whose model holds a whitespace run) the labels, episodes and sessions are the live store's.
+#[test]
+fn the_seconds_of_the_previous_version_are_relabelled_to_this_one() {
+    let inputs = f10d(4 * 3600 - 1500);
+    let h = live("relabel-previous-live", &inputs, false);
+    let live_db = h.dir.join("perfy.db");
+    let (from, to) = span(&inputs);
+    let reference = labels(&live_db, from, to);
+    let dir = TestDir::new("relabel-previous");
+    let db = copy(&live_db, &dir);
+    let previous = NOW.checked_sub(1).expect("a raise");
+    stamp(&db, Timestamp::from_micros(i64::MAX), previous, false);
+    assert!(
+        labels(&db, from, to)
+            .iter()
+            .all(|l| l.version == Some(previous)),
+        "stored as the previous build"
+    );
+    assert_eq!(pending_starts(&db), [at(4 * 3600), at(0)], "both blocks");
+    relabel_all(&db);
+    assert_eq!(
+        (labels(&db, from, to), rows(&db), pending_starts(&db)),
+        (reference, rows(&live_db), Vec::new()),
+        "every second, episode and session of this version"
+    );
 }
 
 /// The day block of a compacted, rolled-up day: the relabel writes its label rollups and the numeric rollups of its

@@ -11950,10 +11950,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   crates/perfy-collector/src`) and every filter that keeps a device when its fact is missing.
 - **Prevention**: a device absent from the current inventory is "not connected now", decided before any fact-keyed
   filter; an inventory without devices leaves every device in. A drive's model read from its entity key and the
-  inventory's `disk.N.model` are compared word by word (`perfy_analyze::mapper::same_disk_model`): the key collapses
-  the whitespace runs that the inventory keeps.
+  inventory's `disk.N.model` are compared word by word (`perfy_analyze::mapper::same_disk_model`, or
+  `MachineFacts::disk` for the parsed facts): the key collapses the whitespace runs that the inventory keeps.
 - **Regression test**: `perfy-analyze` `advice::rules::facts_tests::d11_leaves_out_a_drive_no_longer_connected`,
   `d11_without_inventory_disks_judges_every_drive`, `d11_finds_a_drive_whose_inventory_model_holds_a_double_space`;
+  (item 308) `mapper::tests::a_drives_facts_are_found_whatever_the_whitespace_runs_of_its_model`,
+  `a_flash_drive_whose_model_holds_a_double_space_is_scored_as_flash`;
   `perfy` (item 302) `ui::pages::timeline::scores::tests::devices_no_longer_connected_are_not_listed`,
   `ui::device_names::tests::a_device_is_listed_by_the_inventory_or_left_in_without_one`,
   `a_drive_is_found_whatever_the_whitespace_runs_of_its_model`,
@@ -11981,12 +11983,24 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `disk_rank`); D11 left it out as no longer connected (`ssd::removable_or_virtual`) and did not read its class
     (`drive_info`); the collector read a hard disk's write data (`advice_drive::hard_disk`), gave a limiting disk no
     medium (`workload_cmd::Names::resource`) and did not pause the relabel for a second limited by the store's own
-    disk (`relabel_worker::LiveLoad::load`). All compare word by word now (`mapper::same_disk_model`). Open: the
-    classifier's disk facts (`mapper::Layout::inventory`) still compare whole, so such a drive has no class there and
-    is scored with the hard-disk formula unless it has NVMe health series; changing it changes labels, which takes
-    a `CLASSIFIER_VERSION` raise and a relabel (analytics.md 11.3). Checked, not affected: comparisons of two
-    models both read from keys (D11's NVMe health series, `workload_cmd::nvme_temp_peaks`), GAME.disk's NVMe test
-    (classes only).
+    disk (`relabel_worker::LiveLoad::load`). All compare word by word now (`mapper::same_disk_model`). Open (fixed
+    2026-11-18, item 308): the classifier's disk facts (`mapper::Layout::inventory`) still compare whole, so such a
+    drive has no class there and is scored with the hard-disk formula unless it has NVMe health series; changing it
+    changes labels, which takes a `CLASSIFIER_VERSION` raise and a relabel (analytics.md 11.3). Checked, not
+    affected: comparisons of two models both read from keys (D11's NVMe health series,
+    `workload_cmd::nvme_temp_peaks`), GAME.disk's NVMe test (classes only).
+  - 2026-11-18 (item 308): fixed: the classifier's inventory (`mapper::Layout::inventory`) looked a drive's facts up
+    by its whole model, so a drive whose `disk.N.model` holds a whitespace run had no class: it was scored with the
+    hard-disk formula (a flash drive at 100 % active time with a queue read as saturated) unless NVMe health series
+    made it flash, and it had none of the tags that need a class (`smr_cliff`, `stutter_disk`, `nvme_thermal`). The
+    lookup is `MachineFacts::disk` now, word by word, which `workload_cmd::Names::resource` also uses;
+    `CLASSIFIER_VERSION` 14 and the relabel of DEC-153 recompute the stored seconds. Searched again: every reader of
+    `MachineFacts::disks` and of `disk.N.model` in `perfy-analyze`, `perfy-collector`, `perfy-collect` and `perfy`
+    (`rg -n "\.disks\.iter\(\)|disk_model\(|disk\.\{i\}\.model|model ==|== model" crates`). Checked, not affected:
+    the classifier has no other disk fact (`DiskInfo::pagefile` and the rated and learned throughputs are not
+    collected); `relabel_worker::store_disk_model` and the window's component, support and learn texts read the
+    inventory alone; D-rule SMR matches compare the key's model with the facts table (`SmrDrive::matches`), not with
+    the inventory.
 
 ### BC-2953 A test's lower time bound started after the instant the product counts from
 
