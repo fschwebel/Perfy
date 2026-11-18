@@ -222,8 +222,11 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
     of the six readings learns nothing: its zeros are dropped, as by the judgement of version 3;
   - a reported field whose zeros come and go among readings is un-learned for the broker process (follow-up review
     L3): 10 runs of records refused for its 0, each starting right after a record of readings, within an hour, with
-    more records of readings than such refusals since the first of those runs. Its zeros are dropped again and it
-    is not learned again until the broker restarts; the helper says so once, a `Running` status whose code names
+    more records of readings than such refusals since the first of those runs. Its zeros are dropped again for a
+    day, then it is learned again from fresh evidence, and at most two fields are un-learned within a day (re-review
+    N3: a SDK that flickers field after field would otherwise un-learn them one after another for as long as the
+    broker runs; a third field that meets the rule within the day keeps refusing its zeros, bounded by the hold); the
+    helper says so once, a `Running` status whose code names
     the field (`Tctl of 0 dropped again: 10 runs of 0 in 1 h`), which the supervisor publishes as a `Running` status
     (the state event `rmsdk: Running: Tctl of 0 dropped again: ...`, once per field, within the budget of the
     helper's statuses; follow-up review N1, N2) and takes over. The SDK's failures come in runs (a run counts once

@@ -3327,6 +3327,55 @@ fn an_un_learned_field_is_one_running_state_event_from_the_helpers_budget() {
     );
 }
 
+/// Item 304 re-review I-d: whatever a learner went through (records judged with its own sets, holds, un-learnings,
+/// expiries, at any times), the arguments the supervisor passes to a helper start are ones the helper's argument check
+/// takes, and give the helper the learner's sets.
+#[test]
+fn the_helper_arguments_always_pass_the_helpers_check() {
+    use perfy_model::rmsdk::{FIELDS, Field};
+    let machine = FakeMachine::default();
+    let mut run = test_run(&machine);
+    let ranges = FIELDS.map(Field::range);
+    perfy_testkit::check("supervisor-helper-args", 2_000, |rng, _| {
+        run.learner = Learner::new(
+            Evidence {
+                records: 1 + u32::try_from(rng.below(3)).unwrap(),
+                span: Duration::from_secs(rng.below(5)),
+            },
+            Reported::NONE,
+            Reported::NONE,
+        );
+        let mut at = Duration::ZERO;
+        for _ in 0..rng.below(300) {
+            at += Duration::from_secs(rng.below(4_000));
+            let field = FIELDS[usize::try_from(rng.below(16)).unwrap()];
+            match rng.below(8) {
+                0 => run.learner.forget(field),
+                1 => {
+                    run.learner.unlearn(field, at);
+                }
+                2 => run.learner.expire(at),
+                _ => {
+                    let values = perfy_testkit::prop::values_in_ranges(rng, &ranges);
+                    let verdict = perfy_model::rmsdk::judge(&values, run.learner.reported());
+                    run.learner.observe(&values, &verdict, at);
+                }
+            }
+        }
+        let mut args: Vec<String> = ["rmsdk", "--sdk-dir", r"C:\SDK\bin"]
+            .map(str::to_owned)
+            .to_vec();
+        args.extend(run.helper_args());
+        let parsed =
+            crate::broker::rmsdk_helper::parse_args(&args).map_err(|e| format!("{args:?}: {e}"))?;
+        if (parsed.reported, parsed.unlearned) != (run.learner.reported(), run.learner.unlearned())
+        {
+            return Err(format!("{args:?} gave {parsed:?}"));
+        }
+        Ok(())
+    });
+}
+
 /// Item 306 follow-up review I2: a run that published readings ends what the run before it refused, so that the hold
 /// needs two runs in a row on the same field again: a refused run, a run that reads then ends on the field, and a third
 /// refused run hold the source at the third end, not the second. Before, the refusal outlived the run that read.

@@ -1157,3 +1157,89 @@ fn a_field_whose_zeros_come_and_go_among_readings_is_un_learned() {
     );
     assert_eq!(learner.unlearned(), Reported::NONE);
 }
+
+/// Item 304 re-review N3 (the fake clock: the learner's times): an un-learning expires after UNLEARN_EXPIRY, and the field
+/// is then learned again from fresh evidence; at most UNLEARN_CAP un-learnings happen within it, so a third field that
+/// meets the rule within the day stays reported and its zeros refused; the un-learnings a learner starts with count from
+/// its origin. Before, an un-learning lasted for the rest of the process, and every field could be un-learned in turn.
+#[test]
+fn an_un_learning_expires_after_a_day_and_at_most_two_happen_in_one() {
+    let t = std::time::Duration::from_secs;
+    let desktop = record(&DESKTOP);
+    let mut learner = Learner::new(Evidence::PRODUCTION, every_stored_reading(), Reported::NONE);
+    assert!(learner.unlearn(Field::Temperature, t(0)));
+    assert!(learner.unlearn(Field::PeakCoreVoltage, t(100)));
+    assert!(
+        !learner.unlearn(Field::SocVoltage, t(200)),
+        "a third within the day"
+    );
+    assert!(
+        !learner.unlearn(Field::TdcLimit, t(200)),
+        "no limit is un-learned"
+    );
+    assert!(learner.reported().contains(Field::SocVoltage));
+    learner.expire(t(86_399));
+    assert!(
+        learner.unlearned().contains(Field::Temperature),
+        "still within the day"
+    );
+    learner.expire(t(86_400));
+    assert_eq!(
+        learner.unlearned(),
+        Reported::NONE.with(Field::PeakCoreVoltage)
+    );
+    assert!(
+        !learner.reported().contains(Field::Temperature),
+        "learned again only from evidence"
+    );
+    assert!(
+        learner.unlearn(Field::SocVoltage, t(86_400)),
+        "one of the day's two left"
+    );
+    for s in 0..=u64::from(REPORT_RECORDS) {
+        learn(&mut learner, &desktop, 86_400 + s);
+    }
+    assert!(
+        learner.reported().contains(Field::Temperature),
+        "learned again"
+    );
+    // Started with two un-learned fields: the cap is used until a day after the origin.
+    let two = Reported::NONE
+        .with(Field::Temperature)
+        .with(Field::EdcValue);
+    let mut learner = Learner::new(Evidence::PRODUCTION, every_stored_reading(), two);
+    assert!(!learner.unlearn(Field::SocVoltage, t(1)));
+    learner.expire(t(86_400));
+    assert_eq!(learner.unlearned(), Reported::NONE);
+    assert!(learner.unlearn(Field::SocVoltage, t(86_400)));
+}
+
+/// Item 304 re-review N3: a SDK that flickers field after field (Tctl, then the core voltage, then the SoC voltage, each
+/// with its zeros among readings) un-learns two of them within the day; the third keeps refusing its zeros.
+#[test]
+fn a_flickering_sdk_un_learns_at_most_two_fields_a_day() {
+    let desktop = record(&DESKTOP);
+    let mut learner = Learner::new(Evidence::PRODUCTION, every_stored_reading(), Reported::NONE);
+    let mut at = 0;
+    let mut unlearned = Vec::new();
+    for field in [
+        Field::Temperature,
+        Field::PeakCoreVoltage,
+        Field::SocVoltage,
+    ] {
+        let zero = desktop_with(&[(field, 0.0)]);
+        for _ in 0..UNLEARN_RUNS {
+            for values in [&desktop, &desktop, &zero] {
+                at += 1;
+                unlearned.extend(learn(&mut learner, values, at).1);
+            }
+        }
+    }
+    assert_eq!(unlearned, [Field::Temperature, Field::PeakCoreVoltage]);
+    let (verdict, _) = learn(
+        &mut learner,
+        &desktop_with(&[(Field::SocVoltage, 0.0)]),
+        at + 1,
+    );
+    assert_eq!(verdict, Verdict::Refuse(Refusal::Zero(Field::SocVoltage)));
+}

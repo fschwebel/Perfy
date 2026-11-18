@@ -549,6 +549,13 @@ pub const UNLEARN_RUNS: usize = 10;
 /// The window of [`UNLEARN_RUNS`].
 pub const UNLEARN_WINDOW: Duration = Duration::from_secs(3600);
 
+/// How long an un-learning lasts ([`Learner`], item 304 re-review N3): a day, as the hold's daily start; the field is
+/// then learned again from fresh evidence.
+pub const UNLEARN_EXPIRY: Duration = Duration::from_secs(24 * 3600);
+
+/// The most un-learnings within [`UNLEARN_EXPIRY`] ([`Learner`], item 304 re-review N3).
+pub const UNLEARN_CAP: usize = 2;
+
 /// How much evidence makes a field reported ([`Learner`]): the records of readings that give it a value other than 0,
 /// and the least time from the first of them to the last. [`Evidence::PRODUCTION`] in the broker; the supervisor's tests
 /// shrink it.
@@ -580,9 +587,15 @@ impl Evidence {
 /// - **Un-learning** (follow-up review L3): a reported field whose zeros come and go among readings is one the CPU
 ///   reads as 0 at times, not garbage: [`UNLEARN_RUNS`] runs of records refused for its 0, each starting right after a
 ///   record of readings, within [`UNLEARN_WINDOW`], with more records of readings than such refusals in that time,
-///   un-learn it for the life of the learner (the broker process): its zeros are dropped again and it is never
-///   learned again. The SDK's failures come in runs (one run each, however long), and the development PC's data holds
-///   no run of zeros right after a record of readings; ten an hour bound what a CPU with intermittent zeros loses.
+///   un-learn it: its zeros are dropped again. The SDK's failures come in runs (one run each, however long), and the
+///   development PC's data holds no run of zeros right after a record of readings; ten an hour bound what a CPU with
+///   intermittent zeros loses. Re-review N3: an un-learning lasts [`UNLEARN_EXPIRY`] (a day; the field is then
+///   learned again from fresh evidence, as the hold's daily start looks again), and at most [`UNLEARN_CAP`] (two)
+///   happen within it: a SDK that flickers field after field would otherwise un-learn Tctl, then the core voltage,
+///   then the SoC voltage, for as long as the broker runs. A CPU that reads one or two of its readings as 0 at times
+///   (the TDC and EDC currents of the same rail at deep idle are the likely pair) needs two; a third within a day is
+///   more likely the SDK, so that field stays refused and the hold bounds its cost. So at most two of the six
+///   readings let garbage zeros through at any time, each for at most a day before it is learned again.
 /// - **Forgetting** (follow-up review L1): when the broker holds the source for a refused field, that field alone is
 ///   forgotten, so that the start ending the hold learns it again from its records.
 ///
@@ -592,6 +605,10 @@ pub struct Learner {
     evidence: Evidence,
     reported: Reported,
     unlearned: Reported,
+    /// Per field: when it was un-learned (re-review N3: it expires after [`UNLEARN_EXPIRY`]).
+    unlearned_at: [Option<Duration>; COUNT],
+    /// When the un-learnings of the last [`UNLEARN_EXPIRY`] happened (re-review N3: at most [`UNLEARN_CAP`]).
+    unlearnings: VecDeque<Duration>,
     /// Per field: when the first record of evidence came, and how many.
     seen: [Option<(Duration, u32)>; COUNT],
     /// Records of readings judged, and refusals for a 0 per field.
@@ -605,12 +622,20 @@ pub struct Learner {
 }
 
 impl Learner {
-    /// A learner that knows `reported` and `unlearned` already (a helper started by a broker that learned them).
+    /// A learner that knows `reported` and `unlearned` already (a helper started by a broker that learned them): the
+    /// un-learnings count as made at the origin of its clock, for their expiry and the cap.
     pub fn new(evidence: Evidence, reported: Reported, unlearned: Reported) -> Learner {
         Learner {
             evidence,
             reported: reported.minus(unlearned),
             unlearned,
+            unlearned_at: std::array::from_fn(|i| {
+                FIELDS
+                    .get(i)
+                    .filter(|f| unlearned.contains(**f))
+                    .map(|_| Duration::ZERO)
+            }),
+            unlearnings: unlearned.fields().map(|_| Duration::ZERO).collect(),
             seen: [None; COUNT],
             kept: 0,
             zeros: [0; COUNT],
@@ -631,6 +656,7 @@ impl Learner {
 
     /// Learns from a record judged `verdict` at `at`. Returns the field it un-learned now, if any.
     pub fn observe(&mut self, values: &Values, verdict: &Verdict, at: Duration) -> Option<Field> {
+        self.expire(at);
         match verdict {
             Verdict::Keep(_) => {
                 self.kept = self.kept.saturating_add(1);
@@ -672,8 +698,7 @@ impl Learner {
                 let unlearn = runs.len() == UNLEARN_RUNS
                     && at.saturating_sub(first) <= UNLEARN_WINDOW
                     && kept.saturating_sub(kept_then) > zeros.saturating_sub(zeros_then);
-                if unlearn {
-                    self.unlearn(field);
+                if unlearn && self.unlearn(field, at) {
                     return Some(field);
                 }
                 None
@@ -693,13 +718,51 @@ impl Learner {
         }
     }
 
-    /// Un-learns `field` for good: its zeros are dropped again (follow-up review L3; the broker's supervisor applies
-    /// its helper's decision with it).
-    pub fn unlearn(&mut self, field: Field) {
+    /// Un-learns `field` at `at` for [`UNLEARN_EXPIRY`]: its zeros are dropped again (follow-up review L3; the broker's
+    /// supervisor applies its helper's decision with it). Returns whether it did: not for a field that cannot be
+    /// reported or is un-learned already, nor past [`UNLEARN_CAP`] un-learnings within [`UNLEARN_EXPIRY`] (re-review
+    /// N3).
+    pub fn unlearn(&mut self, field: Field, at: Duration) -> bool {
+        self.expire(at);
+        if !Reported::can_hold(field)
+            || self.unlearned.contains(field)
+            || self.unlearnings.len() >= UNLEARN_CAP
+        {
+            return false;
+        }
         self.forget(field);
         self.unlearned = self.unlearned.with(field);
+        if let Some(slot) = self.unlearned_at.get_mut(field.index()) {
+            *slot = Some(at);
+        }
+        self.unlearnings.push_back(at);
         if let Some(runs) = self.runs.get_mut(field.index()) {
             runs.clear();
+        }
+        true
+    }
+
+    /// Ends the un-learnings made [`UNLEARN_EXPIRY`] or more before `at` (re-review N3): each field is learned again
+    /// from fresh evidence; and forgets them for the cap.
+    pub fn expire(&mut self, at: Duration) {
+        for field in self.unlearned.fields() {
+            let Some(slot) = self.unlearned_at.get_mut(field.index()) else {
+                continue;
+            };
+            if slot.is_some_and(|since| at.saturating_sub(since) >= UNLEARN_EXPIRY) {
+                *slot = None;
+                self.unlearned = self.unlearned.without(field);
+                if let Some(seen) = self.seen.get_mut(field.index()) {
+                    *seen = None;
+                }
+            }
+        }
+        while self
+            .unlearnings
+            .front()
+            .is_some_and(|first| at.saturating_sub(*first) >= UNLEARN_EXPIRY)
+        {
+            self.unlearnings.pop_front();
         }
     }
 }

@@ -13753,8 +13753,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   only from enough of them over enough time, counting only records that look like readings (several fields filled;
   `rmsdk::Learner`: 600 records over 10 minutes with three readings or more), so that a single garbage record
   cannot mark a field; un-learn a field whose sentinel comes and goes among readings (10 runs in an hour), since
-  that is the device's own value at times. Where the set is kept across restarts of the vendor code, forget the
-  held field when the source is held, so that a field reported by mistake cannot hold the source, and keep the
+  that is the device's own value at times, for a day at most and two fields a day at most, so that a vendor that
+  flickers field after field cannot un-learn them all (re-review N3). Where the set is kept across restarts of the
+  vendor code, forget the held field when the source is held, so that a field reported by mistake cannot hold the
+  source, and keep the
   others. A repair of stored data takes the set from the usable stored samples, so it never refuses a record for a
   field whose every stored value is the sentinel.
 - **Regression test**: `perfy-model` `rmsdk::tests` (`a_stored_reading_of_0_in_a_field_the_machine_reports_refuses_the_record`,
@@ -13767,7 +13769,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `a_field_the_helper_un_learns_is_un_learned_for_the_broker_process`); `rmsdk::tests::a_field_is_reported_after_enough_records_of_readings_over_a_span`,
   `rmsdk::tests::a_field_whose_zeros_come_and_go_among_readings_is_un_learned`, the helper's
   `a_field_is_reported_only_after_enough_records_of_readings` and `a_field_whose_zeros_come_and_go_among_readings_is_un_learned`
-  (follow-up review L1 to L3); `perfy-store` `rmsdk_repair::tests`
+  (follow-up review L1 to L3); `rmsdk::tests::an_un_learning_expires_after_a_day_and_at_most_two_happen_in_one`,
+  `a_flickering_sdk_un_learns_at_most_two_fields_a_day` (re-review N3); `perfy-store` `rmsdk_repair::tests`
   (`version_4_refuses_what_version_3_kept_on_a_store_it_repaired`, `the_guard_of_version_4_counts_what_version_3_refused`,
   `a_field_whose_every_stored_sample_is_0_or_flagged_is_not_reported`). Each fails with the refusal for a 0 turned off
   (or, for the supervisor test, the reported fields not passed to the start).

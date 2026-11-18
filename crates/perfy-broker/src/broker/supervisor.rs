@@ -1348,11 +1348,11 @@ impl Run {
         else {
             return false;
         };
-        if self.learner.unlearned().contains(field) {
-            return true;
+        // A field un-learned already, or one past the cap of the day (re-review N3): taken, no line.
+        let at = Instant::now().saturating_duration_since(self.origin);
+        if self.learner.unlearn(field, at) {
+            self.publish_as(State::Running, None, 0, &status.detail, Note::HelperLine);
         }
-        self.learner.unlearn(field);
-        self.publish_as(State::Running, None, 0, &status.detail, Note::HelperLine);
         true
     }
 
@@ -1402,6 +1402,9 @@ impl Run {
         self.published = false;
         self.publish(State::Starting, None, 0, "starting the helper");
         let started = Instant::now();
+        // Re-review N3: the un-learnings of a day ago end before the start is given its fields.
+        self.learner
+            .expire(Instant::now().saturating_duration_since(self.origin));
         let extra = self.helper_args();
         let (helper, job, records, commands) = match self.launch.spawn(sdk_dir, &extra) {
             Ok(parts) => parts,
