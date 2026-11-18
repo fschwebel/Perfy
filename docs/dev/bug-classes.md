@@ -13954,6 +13954,42 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `workload_cmd::tests::a_replayed_week_gives_build_advice_ai_early_signals_and_cross_workload_items`.
 - **Instances**:
   - 2026-11-18 (item 322): `workload_cmd_tests::week` (fixed).
+
+### BC-3027 A difference printed clamped at zero
+
+- **Class**: a text prints a difference that is meant to be positive through `.max(0.0)`, so a negative or zero
+  difference reads as "by 0.00" instead of the text being left out.
+- **Seen in**: 2026-11-18, Bottlenecks' Explain panel: "Leads CPU (single thread) by 0.00." for a limiter whose bar
+  was below the next row's (`scores::why_line`, item 323).
+- **Search**: `rg -nE "(lead|margin|diff|delta|gap|ahead)[a-z_]*\.max\(0" crates/perfy/src crates/perfy-analyze/src
+  crates/perfy-collector/src` and the texts that name a lead or a gap (`rg -n "Leads |by \{\}" crates/perfy/src`):
+  no other instance.
+- **Prevention**: a difference is printed only when it is positive at the precision printed; otherwise the line is
+  left out.
+- **Regression test**: `perfy` `ui::pages::timeline::scores::tests::no_lead_is_named_when_the_limiter_does_not_lead`
+  (failed before).
+- **Instances**:
+  - 2026-11-18 (item 323): `scores::why_line` (fixed).
+
+### BC-3028 A name's form decided over items that are not shown
+
+- **Class**: a list chooses between a short name ("GPU") and a long one ("GPU AMD Radeon RX 9070") by counting every
+  item of its kind in the data, including items it then leaves out, so the one item shown carries a long name cut
+  with "…".
+- **Seen in**: 2026-11-18, Bottlenecks' Explain panel: "GPU AMD Radeo…" and "VRAM AMD Radeo…" for the only GPU
+  shown, the integrated GPU of the record having no score that second (`scores::saturation`, item 323).
+- **Search**: the callers of `scores::resource_names` (`rg -n "resource_names\(" crates/perfy/src`):
+  `scores::saturation` (fixed); `score_lanes::lanes` is not an instance: a lane reads as the resource's rows over
+  the range ("Disk E: (HDD) score" while the rows of its seconds name two drives, item 302, LD-08), so it counts
+  every resource with columns in the range (`ui_timeline`
+  `score_lanes_name_drives_by_their_device_and_leave_out_unplugged_ones_in_both_themes` failed when it counted the
+  lanes drawn); the adapter-number test of `timeline.rs` shows every adapter.
+- **Prevention**: `scores::resource_names_shown` takes which items are shown; the short form counts those.
+- **Regression test**: `perfy` `ui::pages::timeline::scores::tests::a_single_shown_gpu_is_named_by_its_kind` (failed
+  before), `devices_no_longer_connected_are_not_listed` (updated).
+- **Instances**:
+  - 2026-11-18 (item 323): `scores::saturation` (fixed).
+
 ### BC-3044 A value that means "not filled" dropped in a field the device reports
 
 - **Class**: a judgement of a vendor record treats one value as "not filled" (the 0 a caller's zeroing leaves) and

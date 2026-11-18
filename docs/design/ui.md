@@ -1095,7 +1095,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     one "Explain why" line when the bars do not explain the verdict, in this order: a tie ("Tie with GPU at 1.00,
     broken by priority."), a higher bar not counted ("GPU scores higher but is caused by another resource.", "... but
     is ruled out by the frame timing."), frames held to vsync steps, a lead under 0.3 when the confidence is not
-    high ("Leads CPU (all cores) by 0.08."); for a second not limited or capped, a resource on but not counted.
+    high ("Leads CPU (all cores) by 0.08."; only a lead positive at the two decimals printed, item 323); for a
+    second not limited or capped, a resource on but not counted.
     Then "Saturation" ("Explain saturation"; hover: "Score from 0 to 1, not a utilisation. A resource is on at 0.6 or
     more, and not saturated again below 0.4."; DEC-224), one row per resource: its name (cut with "…", the
     full name on hover), a bar on a 0-1 track with a tick at 0.6, in the resource's family colour and shade of the
@@ -1104,8 +1105,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     the fold's and Measurements' value of a `label.role.*` series, where a row had none and the hover texts and
     Measurements said "off"). No number is drawn; each row is one AccessKit node "Explain score GPU"
     valued "0.97, limiter", with the same words on hover. A resource is named as the Limited by lane and the verdict
-    name its device (item 302, BC-2999, `scores::resource_names`): the kind alone when the record holds one resource
-    of that kind, else a drive the inventory lists with letters by its letters and medium ("Disk D: (HDD)", as its
+    name its device (item 302, BC-2999, `scores::resource_names`): the kind alone when one resource of that kind
+    is listed that second (item 323: an integrated GPU without a score does not count), else a drive the inventory lists with letters by its letters and medium ("Disk D: (HDD)", as its
     lane, LD-08) and any other device by its name ("GPU AMD Radeon RX 9070", "Network Wi-Fi"); the hover text gives
     the full name ("Disk D: ST8000DM004-2CX188 (HDD)"), a drive the inventory does not list by the model its key
     holds ("Disk CBM Flash Disk"), a device known by identifiers only by its PCI ids ("GPU 1002:7550") or its place

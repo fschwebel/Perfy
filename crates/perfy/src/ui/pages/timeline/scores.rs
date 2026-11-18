@@ -389,7 +389,23 @@ pub struct Named {
 /// drive letters by its letters and medium when no other has that label ("Disk D: (HDD)", as its resource lane reads,
 /// LD-08), else `full`.
 pub fn resource_names(list: &[(ResourceKind, &EntityKey)], devices: &DeviceNames) -> Vec<Named> {
-    let count = |kind: ResourceKind| list.iter().filter(|(k, _)| *k == kind).count();
+    resource_names_shown(list, &vec![true; list.len()], devices)
+}
+
+/// [`resource_names`] where `shown` tells which resources of `list` are on screen (item 323): the kind's word alone is
+/// used when one resource of the kind is shown (a discrete GPU next to an integrated one without a score this second
+/// reads "GPU"), while `full` keeps each one's place in the whole list.
+pub fn resource_names_shown(
+    list: &[(ResourceKind, &EntityKey)],
+    shown: &[bool],
+    devices: &DeviceNames,
+) -> Vec<Named> {
+    let count = |kind: ResourceKind| {
+        list.iter()
+            .zip(shown.iter().chain(std::iter::repeat(&true)))
+            .filter(|((k, _), s)| *k == kind && **s)
+            .count()
+    };
     let labels: Vec<Option<String>> = list
         .iter()
         .map(|(kind, entity)| match kind {
@@ -438,26 +454,34 @@ fn integrated(entity: &EntityKey, devices: &DeviceNames) -> bool {
 /// catalogue order. The resources with a score and no row are listed in [`Saturation::off`]; a resource without a
 /// score this second is left out (item 302). A device the inventory no longer lists ([`DeviceNames::lists_device`],
 /// a drive unplugged since) is left out of both, unless it is the second's limiter, which the verdict names (item
-/// 302, BC-2952). Names come from [`resource_names`] over every resource of the record (BC-2999).
+/// 302, BC-2952). Names come from [`resource_names_shown`] over every resource of the record (BC-2999), the kind's word
+/// alone when one resource of the kind is listed (item 323).
 pub fn saturation(resources: &[StoredResource], minute: bool, devices: &DeviceNames) -> Saturation {
     let mut out = Saturation::default();
     let mut sorted: Vec<&StoredResource> = resources.iter().collect();
     sorted.sort_by_key(|r| catalogue_rank(r.kind, &r.entity));
     let list: Vec<(ResourceKind, &EntityKey)> =
         sorted.iter().map(|r| (r.kind, &r.entity)).collect();
-    let names = resource_names(&list, devices);
-    for (r, named) in sorted.into_iter().zip(names) {
-        // Item 302: a resource without a score this second (a drive not connected, a source not read) is not
-        // listed.
-        let Some(score) = r.score.filter(|s| s.is_finite()).map(|s| s.clamp(0.0, 1.0)) else {
+    // Item 302: a resource without a score this second (a drive not connected, a source not read) is not listed.
+    // BC-2952: whether the device is connected now is decided before any fact of the inventory is read; one the
+    // inventory no longer lists is shown only as the limiter.
+    let score_of =
+        |r: &StoredResource| r.score.filter(|s| s.is_finite()).map(|s| s.clamp(0.0, 1.0));
+    let role_of = |r: &StoredResource| if minute { None } else { r.role };
+    let shown: Vec<bool> = sorted
+        .iter()
+        .map(|r| {
+            score_of(r).is_some()
+                && (devices.lists_device(r.entity.as_str()) || role_of(r) == Some(Role::Dominant))
+        })
+        .collect();
+    let names = resource_names_shown(&list, &shown, devices);
+    for ((r, named), shown) in sorted.into_iter().zip(names).zip(shown) {
+        let (Some(score), true) = (score_of(r), shown) else {
             continue;
         };
-        let role = if minute { None } else { r.role };
-        // BC-2952: whether the device is connected now is decided before any fact of the inventory is read.
+        let role = role_of(r);
         let present = devices.lists_device(r.entity.as_str());
-        if !present && role != Some(Role::Dominant) {
-            continue;
-        }
         let row = ScoreRow {
             kind: r.kind,
             entity: r.entity.clone(),
@@ -551,8 +575,11 @@ pub fn why_line(
             let unsure = confidence.is_some_and(|c| {
                 perfy_analyze::label::class(c) != perfy_analyze::label::ConfidenceClass::High
             });
-            (unsure && lead < CLOSE_LEAD)
-                .then(|| format!("Leads {} by {}.", next.name, p.number(lead.max(0.0), 2)))
+            // Item 323: only a lead that shows as positive at the two decimals printed; a limiter level with or
+            // below the next row leads nothing.
+            let shown = (lead * 100.0).round() >= 1.0;
+            (unsure && shown && lead < CLOSE_LEAD)
+                .then(|| format!("Leads {} by {}.", next.name, p.number(lead, 2)))
         }
         (State::Unconstrained | State::Capped, _) => {
             let on = on_others().max_by(|a, b| a.score.total_cmp(&b.score))?;

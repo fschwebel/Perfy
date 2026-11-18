@@ -277,8 +277,9 @@ fn devices_no_longer_connected_are_not_listed() {
         drive("General USB Flash Disk", 0.7, Role::On),
     ];
     let b = saturation(&second, false, &drives_inventory());
-    assert_eq!(names(&b), ["GPU AMD Radeon RX 9070", "CPU (all cores)"]);
-    assert_eq!(b.off, ["Disk D: (HDD)"]);
+    // Item 323: the one GPU and the one drive listed read as their kinds.
+    assert_eq!(names(&b), ["GPU", "CPU (all cores)"]);
+    assert_eq!(b.off, ["Disk"]);
     let mut limited = second.clone();
     limited.push(drive("Kingston DT 100 G2", 0.99, Role::Dominant));
     let b = saturation(&limited, false, &drives_inventory());
@@ -294,11 +295,7 @@ fn devices_no_longer_connected_are_not_listed() {
     let b = saturation(&second, false, &gpus_only);
     assert_eq!(
         names(&b),
-        [
-            "Disk General USB Flash Disk",
-            "GPU 1002:7550",
-            "CPU (all cores)"
-        ]
+        ["Disk General USB Flash Disk", "GPU", "CPU (all cores)"]
     );
     assert_eq!(b.off, ["Disk CBM Flash Disk", "Disk ST8000DM004-2CX188"]);
 }
@@ -398,6 +395,58 @@ fn the_why_line_says_what_the_bars_do_not() {
         Some("GPU is on but is caused by another resource.")
     );
     assert_eq!(why(State::Idle, None, Vec::new()), None);
+}
+
+/// Item 323: the limiter's line never names a lead that is not positive at the two decimals printed; a limiter whose
+/// bar is level with or below the next row's (a held burst seen on live data) gets no line.
+#[test]
+fn no_lead_is_named_when_the_limiter_does_not_lead() {
+    use ResourceKind as K;
+    let p = p();
+    for (disk, cpu) in [(0.0, 0.31), (0.5, 0.5), (0.504, 0.5)] {
+        let rows = vec![
+            res(K::Disk, Some(disk), Role::Dominant),
+            res(K::Cpu1T, Some(cpu), Role::Off),
+        ];
+        let b = saturation(&rows, false, &drives_inventory());
+        assert_eq!(
+            why_line(Some(State::Limited), None, &b.rows, &p, Some(0.42)),
+            None,
+            "limiter {disk}, next {cpu}"
+        );
+    }
+}
+
+/// Item 323: an integrated GPU without a score this second is not listed, so the discrete GPU and its VRAM, the only
+/// ones shown of their kinds, read "GPU" and "VRAM" (live data showed "GPU AMD Radeon..." cut short); the hover text
+/// keeps the full name.
+#[test]
+fn a_single_shown_gpu_is_named_by_its_kind() {
+    use ResourceKind as K;
+    let devices = DeviceNames::from_items([
+        ("gpu.0.device", "1002:7550"),
+        ("gpu.0.name", "AMD Radeon RX 9070"),
+        ("gpu.0.kind", "discrete"),
+        ("gpu.1.device", "1002:13C0"),
+        ("gpu.1.name", "AMD Radeon(TM) Graphics"),
+        ("gpu.1.kind", "integrated"),
+    ]);
+    let unscored = |kind| StoredResource {
+        kind,
+        entity: gpu("13C0"),
+        score: None,
+        role: Some(Role::Off),
+    };
+    let rows = vec![
+        res(K::CpuAll, Some(0.2), Role::Off),
+        res(K::Gpu, Some(0.95), Role::Dominant),
+        res(K::Vram, Some(0.5), Role::On),
+        unscored(K::Gpu),
+        unscored(K::Vram),
+    ];
+    let b = saturation(&rows, false, &devices);
+    assert_eq!(names(&b), ["GPU", "VRAM", "CPU (all cores)"]);
+    assert_eq!(b.rows[0].full, "GPU AMD Radeon RX 9070");
 }
 
 fn label(state: State, reason: Option<LabelReason>, resources: Vec<StoredResource>) -> StoredLabel {
