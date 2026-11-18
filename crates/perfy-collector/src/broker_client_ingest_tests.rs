@@ -48,6 +48,11 @@ impl Fixture {
         lock(&self.shared).board(qpc(ms), BoardSample::new(group, values));
     }
 
+    /// A cycle of `group` the helper skipped at `ms` (another tool held the bus mutex for the whole wait).
+    fn busy(&self, ms: u64, group: BoardGroup) {
+        lock(&self.shared).board(qpc(ms), BoardSample::contended(group));
+    }
+
     /// The described series, `<metric> <entity>`, in order.
     fn series(&self) -> Vec<String> {
         self.provider
@@ -174,5 +179,233 @@ fn a_fan_header_that_turned_keeps_its_series_and_its_0_rpm_is_written() {
         values.last(),
         Some(&Some(0.0)),
         "the stopped fan reads 0 rpm: {values:?}"
+    );
+}
+
+/// The value and flags of `series` at each tick (each tick one list: empty when nothing was written).
+fn per_tick(entries: &[Vec<Entry>], series: &str) -> Vec<Vec<(Option<f64>, SampleFlags)>> {
+    entries
+        .iter()
+        .map(|tick| of(tick, series).iter().map(|e| (e.1, e.2)).collect())
+        .collect()
+}
+
+const TEMP0: &str = "board.temp chip/nct6687d-r.temp0";
+const TCTL: &str = "cpu.tctl cpu/pkg0";
+const DIMM: &str = "mem.dimm.temp chip/spd5118-51";
+
+fn value(v: f64) -> Vec<(Option<f64>, SampleFlags)> {
+    vec![(Some(v), SampleFlags::NONE)]
+}
+
+fn flagged(flags: SampleFlags) -> Vec<(Option<f64>, SampleFlags)> {
+    vec![(None, flags)]
+}
+
+/// ING-12 (DEC-223): the Super I/O group is read every 2 s and the provider ticks every second; each reading is
+/// written once, at the first tick that finds it, and the tick between two readings has no sample of the series
+/// (before, the reading was written again there as a new reading, so each one was stored twice). A reading whose
+/// value equals the previous one is still a reading: what counts is the sample's QPC time, not its value.
+#[test]
+fn each_super_io_reading_is_written_once_and_the_tick_between_has_no_sample() {
+    let mut f = Fixture::new();
+    let mut ticks = Vec::new();
+    for (cycle, celsius) in [41.0f32, 41.5, 41.5].into_iter().enumerate() {
+        let at = u64::try_from(cycle).unwrap() * 2000;
+        f.read(at, BoardGroup::SuperIoTemperature, &[Some(celsius)]);
+        ticks.push(f.tick(at + 100));
+        ticks.push(f.tick(at + 1100));
+    }
+    assert_eq!(
+        per_tick(&ticks, TEMP0),
+        [
+            value(41.0),
+            vec![],
+            value(41.5),
+            vec![],
+            value(41.5),
+            vec![]
+        ]
+    );
+}
+
+/// ING-12: a DIMM reading (5 s cycle) is written once, not five times.
+#[test]
+fn a_dimm_reading_is_written_once_per_cycle() {
+    let mut f = Fixture::new();
+    let mut ticks = Vec::new();
+    for (cycle, celsius) in [36.25f32, 36.5].into_iter().enumerate() {
+        let at = u64::try_from(cycle).unwrap() * 5000;
+        f.read(at, BoardGroup::DimmTemperature, &[None, Some(celsius)]);
+        for second in 0..5 {
+            ticks.push(f.tick(at + second * 1000 + 100));
+        }
+    }
+    assert_eq!(
+        per_tick(&ticks, DIMM),
+        [
+            value(36.25),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            value(36.5),
+            vec![],
+            vec![],
+            vec![],
+            vec![]
+        ]
+    );
+}
+
+/// ING-12 (DEC-223): after the helper stops sending a group, its last reading is carried one period of the group's
+/// cycle and 0.5 s (no sample at those ticks), then its series are STALE: from 2.1 s for the 1 s CPU group, from
+/// 3.1 s for the 2 s Super I/O group, from 6.1 s for the 5 s DIMM group (before: 2.5 periods of repeated values,
+/// up to 4 s and 12 s). A group that keeps coming keeps its values meanwhile.
+#[test]
+fn after_the_helper_stops_a_group_its_reading_is_carried_one_period_then_stale() {
+    let mut f = Fixture::new();
+    f.read(0, BoardGroup::SuperIoTemperature, &[Some(40.0)]);
+    f.read(0, BoardGroup::DimmTemperature, &[None, Some(36.0)]);
+    let mut ticks = Vec::new();
+    for second in 0..7u64 {
+        let at = second * 1000;
+        // The CPU group keeps coming until 3 s, then stops too.
+        if second < 4 {
+            let celsius = 48.0 + f32::from(u8::try_from(second).unwrap());
+            f.read(at, BoardGroup::CpuTemperature, &[Some(celsius)]);
+        }
+        ticks.push(f.tick(at + 100));
+    }
+    let stale = flagged(SampleFlags::STALE);
+    assert_eq!(
+        per_tick(&ticks, TEMP0),
+        [
+            value(40.0),
+            vec![],
+            vec![],
+            stale.clone(),
+            stale.clone(),
+            stale.clone(),
+            stale.clone()
+        ]
+    );
+    assert_eq!(
+        per_tick(&ticks, DIMM),
+        [
+            value(36.0),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            stale.clone()
+        ]
+    );
+    assert_eq!(
+        per_tick(&ticks, TCTL),
+        [
+            value(48.0),
+            value(49.0),
+            value(50.0),
+            value(51.0),
+            vec![],
+            stale.clone(),
+            stale
+        ],
+        "the CPU group kept its values while the others stopped, then stopped itself after 3 s"
+    );
+}
+
+/// ING-12 with LUI-04 (DEC-223): a contended cycle after a measurement writes nothing (the window keeps showing the
+/// measurement; before, it was written again flagged ESTIMATED), a second contended cycle in a row is SOURCE_ERROR
+/// written once, and the next measurement is written. The Super I/O group of the same stream keeps its readings.
+#[test]
+fn a_contended_cycle_writes_nothing_and_a_second_one_is_a_source_error_once() {
+    let mut f = Fixture::new();
+    let mut ticks = Vec::new();
+    f.read(0, BoardGroup::CpuTemperature, &[Some(48.5)]);
+    for second in 0..6u64 {
+        let at = second * 1000;
+        if second == 1 || second == 2 {
+            f.busy(at, BoardGroup::CpuTemperature);
+        }
+        if second == 5 {
+            f.read(at, BoardGroup::CpuTemperature, &[Some(49.5)]);
+        }
+        if second % 2 == 0 {
+            let celsius = 40.0 + f32::from(u8::try_from(second).unwrap());
+            f.read(at, BoardGroup::SuperIoTemperature, &[Some(celsius)]);
+        }
+        ticks.push(f.tick(at + 100));
+    }
+    assert_eq!(
+        per_tick(&ticks, TCTL),
+        [
+            value(48.5),
+            vec![],
+            flagged(SampleFlags::SOURCE_ERROR),
+            vec![],
+            flagged(SampleFlags::STALE),
+            value(49.5)
+        ]
+    );
+    assert_eq!(
+        per_tick(&ticks, TEMP0),
+        [
+            value(40.0),
+            vec![],
+            value(42.0),
+            vec![],
+            value(44.0),
+            vec![]
+        ]
+    );
+}
+
+/// ING-12: a sample the helper sends again with the same QPC time (the same reading) writes nothing.
+#[test]
+fn a_sample_sent_again_with_the_same_qpc_writes_nothing() {
+    let mut f = Fixture::new();
+    f.read(0, BoardGroup::CpuTemperature, &[Some(48.5)]);
+    let first = f.tick(100);
+    f.read(0, BoardGroup::CpuTemperature, &[Some(48.5)]);
+    let again = f.tick(600);
+    assert_eq!(
+        (per_tick(&[first], TCTL), per_tick(&[again], TCTL)),
+        (vec![value(48.5)], vec![vec![]])
+    );
+}
+
+/// ING-12 fault cases: an input a later sample does not carry is SOURCE_ERROR once for that sample; a garbage
+/// value is written once as decoded (the assembler flags it IMPLAUSIBLE, DEC-125); the input next to it keeps its
+/// readings.
+#[test]
+fn an_absent_input_is_a_source_error_once_and_a_garbage_value_is_written_once() {
+    let mut f = Fixture::new();
+    let system = "board.temp chip/nct6687d-r.temp1";
+    let mut ticks = Vec::new();
+    f.read(
+        0,
+        BoardGroup::SuperIoTemperature,
+        &[Some(40.0), Some(1.0e30)],
+    );
+    ticks.push(f.tick(100));
+    ticks.push(f.tick(1100));
+    f.read(2000, BoardGroup::SuperIoTemperature, &[Some(40.5), None]);
+    ticks.push(f.tick(2100));
+    ticks.push(f.tick(3100));
+    assert_eq!(
+        per_tick(&ticks, system),
+        [
+            value(f64::from(1.0e30f32)),
+            vec![],
+            flagged(SampleFlags::SOURCE_ERROR),
+            vec![]
+        ]
+    );
+    assert_eq!(
+        per_tick(&ticks, TEMP0),
+        [value(40.0), vec![], value(40.5), vec![]]
     );
 }

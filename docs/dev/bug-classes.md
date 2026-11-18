@@ -4030,9 +4030,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   cause: the PawnIO helper skips a whole period on a 100 ms timeout; a retry within the period is a broker change
   needing its own review.
 - **Prevention**: a skip marker updates the source's state and reason; it never evicts the last measurement before
-  the measurement's own age limit, and a carried value is flagged (ESTIMATED).
+  the measurement's own age limit. Since item 309 (DEC-223, BC-3047) the measurement is not written again: the
+  first skipped cycle after it is a tick without a sample, which the window shows as the measurement still current;
+  before, the carried value was written again flagged ESTIMATED.
 - **Regression test**: `perfy-collector`
-  `broker_client::tests::one_contended_cycle_carries_the_last_reading_flagged_estimated` and
+  `broker_client::tests::one_contended_cycle_writes_nothing_and_a_second_is_an_error` and
   `a_contended_cycle_carries_no_reading_older_than_the_group_limit`.
 - **Instances**:
   - LUI-04 2026-10-10: `perfy-collector` `broker_client::PawnioProvider` (fixed).
@@ -13851,3 +13853,30 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     normally, so that run's first end on the same field held the source again at once; fixed: a run that published
     readings ends what the runs before it refused
     (`supervisor::tests::a_run_that_published_readings_ends_what_the_run_before_it_refused`).
+
+### BC-3047 A held reading written again as a new reading
+
+- **Class**: a provider that writes the latest value another process sent (a broker helper, an agent) writes it
+  at every tick until an age limit, so one reading is stored several times as new readings without a flag, and
+  after the source stops it keeps being stored for readings that were never made.
+- **Seen in**: item 309 ingest audit, ING-12 (2026-11-18): the `pawnio` provider wrote each Super I/O reading (2 s
+  cycle) twice and each DIMM reading (5 s cycle) five times, and kept a group's last values for 4 s (Super I/O) or
+  12 s (DIMMs) after the helper stopped sending it; only its contended carry was flagged (ESTIMATED).
+- **Search**: the providers that hold a received value and judge it by age only (`rg -n "MAX_AGE|max_age|fn fresh|
+  qpc_micros_between" crates/perfy-collector/src`): every provider fed by the broker or an agent (`broker_client`,
+  `agent_gpu`, `agent_cooler`), and the agent sources that send their latest value on a timer (`rg -n "SEND_EVERY|
+  MAX_AGE" crates/perfy-agent/src`). Not instances: a state that holds until it changes (the agent's Game Mode and
+  listing, `agent_source`), and providers that read their source at each tick.
+- **Prevention**: DEC-223. Each written entry is keyed on its source's read time (the helper's or the agent's
+  QPC); a reading is written once, at the first tick that finds it; a later tick that finds the same reading writes
+  nothing for the series (no sample at that tick, which the window shows as the reading still current); the
+  carry lasts one period of the source's cycle plus 0.5 s, then STALE. A sender re-sends nothing it sent.
+- **Regression test**: `perfy-collector` `broker_client::ingest_tests`
+  `each_super_io_reading_is_written_once_and_the_tick_between_has_no_sample`,
+  `a_dimm_reading_is_written_once_per_cycle`,
+  `after_the_helper_stops_a_group_its_reading_is_carried_one_period_then_stale`,
+  `a_contended_cycle_writes_nothing_and_a_second_one_is_a_source_error_once`,
+  `a_sample_sent_again_with_the_same_qpc_writes_nothing`,
+  `an_absent_input_is_a_source_error_once_and_a_garbage_value_is_written_once`.
+- **Instances**:
+  - 2026-11-18 (item 309, ING-12): `broker_client::PawnioProvider` (fixed, with its contended carry, LUI-04).

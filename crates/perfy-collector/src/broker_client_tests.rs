@@ -212,6 +212,17 @@ fn ctx() -> TickCtx {
     }
 }
 
+/// A tick 10 ms after the newest board sample the connection holds (now without one): the pawnio tests judge the
+/// samples a fake broker sent at a known age, whatever the load delays the test thread by.
+fn ctx_after(p: &PawnioProvider) -> TickCtx {
+    let newest = lock(&p.shared).boards.iter().map(|(q, _)| *q).max();
+    let mut c = ctx();
+    if let Some(q) = newest {
+        c.qpc = QpcInstant(q + c.qpc_frequency / 100);
+    }
+    c
+}
+
 /// Polls the provider until `f` accepts its outcome (at most 20 s).
 fn until(
     p: &mut BrokerClient,
@@ -667,7 +678,8 @@ fn intel_inputs_map_to_the_package_and_the_core_of_their_rank() {
         BoardGroup::IntelCoreTemperature,
         BoardGroup::IntelCoreVoltage,
     ] {
-        assert_eq!(board_max_age(g), Duration::from_millis(2500), "{g:?}");
+        assert_eq!(board_period(g), Duration::from_secs(1), "{g:?}");
+        assert_eq!(board_carry(g), Duration::from_millis(1500), "{g:?}");
     }
 }
 
@@ -679,41 +691,61 @@ fn a_throttle_value_that_is_not_a_mask_is_a_source_error() {
     use perfy_wire::broker::{BoardGroup, BoardSample};
     assert_eq!(INTEL_PACKAGE_SERIES[THROTTLE_INPUT], "cpu.throttle");
     let c = ctx();
+    let q = c.qpc.0;
     let entry = |mask: f32| {
         let sample = BoardSample::new(BoardGroup::IntelPackage, &[Some(-300.5), None, Some(mask)]);
-        let latest = (c.qpc.0, sample);
+        let latest = (q, sample);
         (
-            board_entry(Some(&latest), None, THROTTLE_INPUT, &c),
-            board_entry(Some(&latest), None, 0, &c),
+            board_entry(Some(&latest), None, THROTTLE_INPUT, &c, None),
+            board_entry(Some(&latest), None, 0, &c, None),
         )
     };
     for mask in [0.0, 9.0, 511.0, 16_777_215.0] {
         assert_eq!(
             entry(mask),
             (
-                (Some(f64::from(mask)), SampleFlags::NONE),
-                (Some(-300.5), SampleFlags::NONE)
+                BoardEntry::Reading {
+                    qpc: q,
+                    value: f64::from(mask)
+                },
+                BoardEntry::Reading {
+                    qpc: q,
+                    value: -300.5
+                }
             ),
             "{mask}"
         );
     }
     for bad in [2.5, -1.0, 16_777_216.0, 1.0e30, f32::MIN_POSITIVE] {
-        assert_eq!(entry(bad).0, (None, SampleFlags::SOURCE_ERROR), "{bad:e}");
-        assert_eq!(entry(bad).1, (Some(-300.5), SampleFlags::NONE));
+        assert_eq!(entry(bad).0, BoardEntry::Failed { qpc: q }, "{bad:e}");
+        assert_eq!(
+            entry(bad).1,
+            BoardEntry::Reading {
+                qpc: q,
+                value: -300.5
+            }
+        );
     }
-    // A contended cycle carries only a measured mask that is one.
-    let busy = (c.qpc.0, BoardSample::contended(BoardGroup::IntelPackage));
+    // A contended cycle writes a measured mask that no tick wrote yet only when it is one.
+    let busy = (q, BoardSample::contended(BoardGroup::IntelPackage));
+    let before = q - c.qpc_frequency / 2;
     for (mask, want) in [
-        (9.0, (Some(9.0), SampleFlags::ESTIMATED)),
-        (2.5, (None, SampleFlags::SOURCE_ERROR)),
+        (
+            9.0,
+            BoardEntry::Reading {
+                qpc: before,
+                value: 9.0,
+            },
+        ),
+        (2.5, BoardEntry::Failed { qpc: q }),
     ] {
         let measured = Measured {
-            qpc: c.qpc.0,
+            qpc: before,
             sample: BoardSample::new(BoardGroup::IntelPackage, &[None, None, Some(mask)]),
             contended_after: 1,
         };
         assert_eq!(
-            board_entry(Some(&busy), Some(&measured), THROTTLE_INPUT, &c),
+            board_entry(Some(&busy), Some(&measured), THROTTLE_INPUT, &c, None),
             want,
             "{mask}"
         );
@@ -801,7 +833,7 @@ fn the_pawnio_provider_describes_reported_inputs_and_writes_their_values() {
         let end = Instant::now() + Duration::from_secs(20);
         loop {
             let mut out = FrameWriter::new();
-            let r = p.sample(&ctx(), &mut out);
+            let r = p.sample(&ctx_after(p), &mut out);
             if f(&r, &out) {
                 return out;
             }
@@ -814,8 +846,10 @@ fn the_pawnio_provider_describes_reported_inputs_and_writes_their_values() {
     });
     let values: Vec<(usize, Option<f64>)> = out.entries().iter().map(|e| (e.0, e.1)).collect();
     assert_eq!(values, [(0, Some(48.5)), (1, Some(44.0)), (2, Some(45.0))]);
+    // Each entry is written once (item 309, ING-12): the ticks between show nothing.
     let out = poll(&mut p, &|r, o| {
         r.is_ok()
+            && !o.entries().is_empty()
             && o.entries()
                 .iter()
                 .all(|e| e.1.is_none() && e.2 == SampleFlags::SOURCE_ERROR)
@@ -908,7 +942,7 @@ fn the_pawnio_provider_maps_the_intel_groups_to_their_series() {
         ]
     );
     let mut out = FrameWriter::new();
-    p.sample(&ctx(), &mut out).unwrap();
+    p.sample(&ctx_after(&p), &mut out).unwrap();
     let values: Vec<Option<f64>> = out.entries().iter().map(|e| e.1).collect();
     assert_eq!(
         values,
@@ -982,12 +1016,12 @@ fn os_the_shipped_pawnio_provider_maps_intel_core_ranks_to_this_machines_cores()
     broker.join().unwrap();
 }
 
-/// LUI-04: a single contended cycle (another tool held the bus mutex for the whole wait, about one second in
-/// five on this machine with HWiNFO and a board vendor's utility running) carries the group's last reading, flagged
-/// ESTIMATED, so the CPU card does not lose Tctl and the CCD temperatures for that second; a second contended
-/// cycle in a row is SOURCE_ERROR, as before.
+/// LUI-04 with item 309 (ING-12, DEC-223): a single contended cycle (another tool held the bus mutex for the whole
+/// wait, about one second in five on this machine with HWiNFO and a board vendor's utility running) writes
+/// nothing, so the CPU card keeps showing Tctl and the CCD temperatures of the last reading for that second
+/// without the reading being stored twice; a second contended cycle in a row is SOURCE_ERROR, as before.
 #[test]
-fn one_contended_cycle_carries_the_last_reading_flagged_estimated() {
+fn one_contended_cycle_writes_nothing_and_a_second_is_an_error() {
     use perfy_wire::broker::{BoardGroup, BoardSample};
     use std::sync::mpsc;
     let (next_tx, next_rx) = mpsc::channel::<()>();
@@ -1017,7 +1051,7 @@ fn one_contended_cycle_carries_the_last_reading_flagged_estimated() {
         loop {
             p.description_changed();
             let mut out = FrameWriter::new();
-            let r = p.sample(&ctx(), &mut out);
+            let r = p.sample(&ctx_after(p), &mut out);
             if r.is_ok() && !out.entries().is_empty() && f(&out) {
                 return out.entries().iter().map(|e| (e.1, e.2)).collect();
             }
@@ -1036,16 +1070,21 @@ fn one_contended_cycle_carries_the_last_reading_flagged_estimated() {
         ]
     );
     next_tx.send(()).unwrap();
-    let carried = poll(&mut p, &|o| {
-        o.entries().iter().all(|e| e.2 != SampleFlags::NONE)
-    });
+    let end = Instant::now() + Duration::from_secs(20);
+    while !lock(&p.shared)
+        .measured
+        .iter()
+        .any(|m| m.contended_after == 1)
+    {
+        assert!(Instant::now() < end, "the contended cycle did not arrive");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut out = FrameWriter::new();
+    p.sample(&ctx_after(&p), &mut out).unwrap();
     assert_eq!(
-        carried,
-        [
-            (Some(48.5), SampleFlags::ESTIMATED),
-            (Some(44.0), SampleFlags::ESTIMATED)
-        ],
-        "one contended cycle carries the last reading"
+        out.entries(),
+        [],
+        "one contended cycle writes nothing: the reading is not stored twice"
     );
     next_tx.send(()).unwrap();
     let failed = poll(&mut p, &|o| o.entries().iter().all(|e| e.1.is_none()));
@@ -1063,8 +1102,9 @@ fn one_contended_cycle_carries_the_last_reading_flagged_estimated() {
     broker.join().unwrap();
 }
 
-/// LUI-04: the carried reading of a contended cycle is never older than the group's limit, and a group without a
-/// measurement has nothing to carry.
+/// LUI-04 with item 309 (DEC-223): the measurement a contended cycle follows is carried over that one cycle as a
+/// tick without a sample, and written there only if no tick wrote it yet; it is never older than two periods and
+/// 0.5 s, and a group without a measurement has nothing to carry.
 #[test]
 fn a_contended_cycle_carries_no_reading_older_than_the_group_limit() {
     use perfy_wire::broker::{BoardGroup, BoardSample};
@@ -1079,23 +1119,37 @@ fn a_contended_cycle_carries_no_reading_older_than_the_group_limit() {
         contended_after: 1,
     };
     assert_eq!(
-        board_entry(Some(&busy), Some(&measured(1000)), 0, &ctx),
-        (Some(48.5), SampleFlags::ESTIMATED)
+        board_entry(Some(&busy), Some(&measured(1000)), 0, &ctx, Some(ago(1000))),
+        BoardEntry::Written,
+        "written at its own tick: nothing again"
     );
     assert_eq!(
-        board_entry(Some(&busy), Some(&measured(2600)), 0, &ctx),
-        (None, SampleFlags::SOURCE_ERROR),
-        "older than the 2.5 s limit of the CPU group"
+        board_entry(Some(&busy), Some(&measured(1000)), 0, &ctx, None),
+        BoardEntry::Reading {
+            qpc: ago(1000),
+            value: 48.5
+        },
+        "no tick wrote it yet"
     );
     assert_eq!(
-        board_entry(Some(&busy), None, 0, &ctx),
-        (None, SampleFlags::SOURCE_ERROR),
+        board_entry(Some(&busy), Some(&measured(2600)), 0, &ctx, Some(ago(2600))),
+        BoardEntry::Failed { qpc: ago(0) },
+        "older than the 2.5 s of the CPU group's period, a skipped cycle and the slack"
+    );
+    assert_eq!(
+        board_entry(Some(&busy), None, 0, &ctx, None),
+        BoardEntry::Failed { qpc: ago(0) },
         "nothing measured yet"
     );
     assert_eq!(
-        board_entry(Some(&busy), Some(&measured(1000)), 1, &ctx),
-        (None, SampleFlags::SOURCE_ERROR),
+        board_entry(Some(&busy), Some(&measured(1000)), 1, &ctx, None),
+        BoardEntry::Failed { qpc: ago(0) },
         "an input the measurement does not carry"
+    );
+    assert_eq!(
+        board_entry(Some(&busy), None, 0, &ctx, Some(ago(0))),
+        BoardEntry::Written,
+        "the cycle's SOURCE_ERROR is written once as well"
     );
 }
 

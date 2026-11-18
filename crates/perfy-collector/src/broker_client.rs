@@ -18,9 +18,10 @@
 //! A second provider, [`PawnioProvider`] (source `pawnio`, M9.7), reads the same connection's PawnIO statuses and
 //! board samples: it describes a series for each input the board has reported a value for (so absent fans and
 //! inputs never become series; an unnamed Super I/O input and a fan header only once they read a value other than
-//! 0, [`described_after_nonzero`]), writes the latest sample of each group, STALE when it is older than its group's
-//! limit ([`board_max_age`]) and SOURCE_ERROR for a contended cycle, except that the first contended cycle after
-//! a measurement carries it, flagged ESTIMATED (LUI-04). The Intel groups (cpu-support.md §4.3) map to the package
+//! 0, [`described_after_nonzero`]), writes each sample of a group once, at the first tick that finds it, and nothing
+//! at the next ticks while the sample is within its carry of one period and 0.5 s ([`board_carry`]; item 309,
+//! ING-12, DEC-223), STALE after it, and SOURCE_ERROR for a contended cycle, except that the first contended cycle
+//! after a measurement is one more tick without a sample (LUI-04). The Intel groups (cpu-support.md §4.3) map to the package
 //! series `cpu.temp.package`, `cpu.temp.limit`, `cpu.throttle`, `cpu.pl1.limit`, `cpu.pl2.limit` and
 //! `cpu.pl1.time`, and per core rank to `cpu.temp.core` and `cpu.voltage.core` on the collector's core entity of
 //! that rank ([`CoreEntities`]); a rank the collector's layout does not hold is not a series.
@@ -720,20 +721,34 @@ pub const PAWNIO_SOURCE: &str = "pawnio";
 /// `perfy_model::board::nct6687`.
 pub const SUPERIO_CHIP: &str = "nct6687d-r";
 
-/// The longest age of a group's latest sample before its series are STALE: two and a half periods of the
-/// helper's cycle (Super I/O 2 s, CPU and IntelMSR 1 s, DIMMs 5 s).
-pub fn board_max_age(group: BoardGroup) -> Duration {
+/// The period of the helper's cycle of `group` (sensors.md §10): Super I/O 2 s, DIMMs 5 s, CPU and IntelMSR 1 s.
+pub fn board_period(group: BoardGroup) -> Duration {
     match group {
         BoardGroup::CpuTemperature
         | BoardGroup::IntelPackage
         | BoardGroup::IntelCoreTemperature
-        | BoardGroup::IntelCoreVoltage => Duration::from_millis(2500),
-        BoardGroup::DimmTemperature => Duration::from_millis(12_500),
+        | BoardGroup::IntelCoreVoltage => Duration::from_secs(1),
+        BoardGroup::DimmTemperature => Duration::from_secs(5),
         BoardGroup::SuperIoTemperature
         | BoardGroup::SuperIoVoltage
         | BoardGroup::SuperIoFanSpeed
-        | BoardGroup::SuperIoFanDuty => Duration::from_secs(5),
+        | BoardGroup::SuperIoFanDuty => Duration::from_secs(2),
     }
+}
+
+/// How much later than one period the next sample of a source may come before the source counts as stopped (item
+/// 309, ING-12, DEC-223): the PawnIO helper's second try of a timed-out mutex wait (250 ms after the 100 ms wait,
+/// BC-350), the reads and the delivery, with a margin.
+pub const CARRY_SLACK: Duration = Duration::from_millis(500);
+
+/// How long a group's latest sample is carried (item 309, ING-12, DEC-223): one period of the group's cycle plus
+/// [`CARRY_SLACK`]. Within it, a tick that finds the sample's entry already written writes nothing for the series
+/// (the series has no sample at that tick); past it the helper has stopped sending the group and its series are
+/// STALE. Before, the latest sample was written again at every tick for two and a half periods, so each Super I/O
+/// reading was stored twice and each DIMM reading five times as new readings, and a group whose helper stopped
+/// kept its last values for 4 s (Super I/O) or 12 s (DIMMs).
+pub fn board_carry(group: BoardGroup) -> Duration {
+    board_period(group).saturating_add(CARRY_SLACK)
 }
 
 /// The collector's core entities by core rank (cores ranked by their lowest logical processor, cpu-support.md §5.1
@@ -836,6 +851,9 @@ pub struct PawnioProvider {
     changed: bool,
     /// The core entities by rank, for the Intel per-core groups.
     cores: CoreEntities,
+    /// Per series (the index of `seen`): the QPC time of the group sample whose entry the series had written last
+    /// (item 309, ING-12): a later tick that finds the same sample writes nothing.
+    written: Vec<Option<u64>>,
 }
 
 impl BrokerClient {
@@ -859,6 +877,7 @@ impl PawnioProvider {
             seen: Vec::new(),
             changed: false,
             cores,
+            written: Vec::new(),
         }
     }
 
@@ -872,6 +891,7 @@ impl PawnioProvider {
                     && board_series(b.group, i, &self.cores).is_some()
                 {
                     self.seen.push((b.group, i));
+                    self.written.push(None);
                     self.changed = true;
                 }
             }
@@ -933,50 +953,107 @@ impl Provider for PawnioProvider {
         for (index, &(group, input)) in self.seen.iter().enumerate() {
             let latest = s.boards.iter().find(|(_, b)| b.group == group);
             let measured = s.measured.iter().find(|m| m.sample.group == group);
-            match board_entry(latest, measured, input, ctx) {
-                (Some(v), flags) if flags == SampleFlags::NONE => out.put(index, v),
-                (Some(v), flags) => out.put_flagged(index, v, flags),
-                (None, flags) => out.invalid(index, flags),
+            let written = self.written.get(index).copied().flatten();
+            let wrote = match board_entry(latest, measured, input, ctx, written) {
+                BoardEntry::Reading { qpc, value } => {
+                    out.put(index, value);
+                    qpc
+                }
+                BoardEntry::Failed { qpc } => {
+                    out.invalid(index, SampleFlags::SOURCE_ERROR);
+                    qpc
+                }
+                BoardEntry::Stale => {
+                    out.invalid(index, SampleFlags::STALE);
+                    continue;
+                }
+                BoardEntry::Written => continue,
+            };
+            if let Some(w) = self.written.get_mut(index) {
+                *w = Some(wrote);
             }
         }
         Ok(())
     }
 }
 
+/// What the pawnio provider writes for one series at a tick ([`board_entry`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BoardEntry {
+    /// The reading of the group sample read at `qpc`, written once.
+    Reading { qpc: u64, value: f64 },
+    /// SOURCE_ERROR for the group sample read at `qpc`, written once: the sample does not carry the input, or the
+    /// cycle was skipped on a busy bus.
+    Failed { qpc: u64 },
+    /// STALE: no sample of the group within its carry ([`board_carry`]), the helper stopped sending it.
+    Stale,
+    /// Nothing: the entry of the group's current sample was written at an earlier tick, so the series has no sample
+    /// at this tick (item 309, ING-12, DEC-223).
+    Written,
+}
+
 /// What the pawnio provider writes for `input` of a group whose latest sample is `latest` and latest measured
-/// sample is `measured`: the value; STALE when the latest sample is older than the group's limit
-/// ([`board_max_age`]); SOURCE_ERROR for an input the sample does not carry. A contended cycle (another tool held
-/// the bus mutex for the whole wait) carries the measured value, flagged ESTIMATED, when it is the only contended
-/// cycle since that measurement and the measurement is within the limit (LUI-04: about one second in five
-/// was contended on the reference machine with HWiNFO and a board vendor's utility running); otherwise it is
-/// SOURCE_ERROR. A throttle mask that is not one ([`stored`]) is SOURCE_ERROR too.
+/// sample is `measured`, when the series last had the entry of the sample read at `written` written (item 309,
+/// ING-12, DEC-223: a reading is written once, at the first tick that finds it):
+///
+/// - STALE when the latest sample is older than the group's carry ([`board_carry`]: one period and 0.5 s), or
+///   when there is none;
+/// - nothing ([`BoardEntry::Written`]) when the latest sample's entry was written already: the series has no
+///   sample at this tick, and the window keeps showing the reading;
+/// - otherwise the value of the input, or SOURCE_ERROR for an input the sample does not carry or a throttle mask
+///   that is not one ([`stored`]).
+///
+/// A contended cycle (another tool held the bus mutex for the whole wait) has no reading. When it is the only
+/// contended cycle since a measurement that is within two periods and 0.5 s, it is carried as one more tick without
+/// a sample after that measurement (LUI-04: about one second in five was contended on the reference machine with
+/// HWiNFO and a board vendor's utility running, mostly single seconds), and the measurement is written there if no
+/// tick had written it yet; otherwise it is SOURCE_ERROR. Before item 309 that carry wrote the measurement again,
+/// flagged ESTIMATED, and the ordinary hold wrote it again without a flag.
 fn board_entry(
     latest: Option<&(u64, BoardSample)>,
     measured: Option<&Measured>,
     input: usize,
     ctx: &TickCtx,
-) -> (Option<f64>, SampleFlags) {
+    written: Option<u64>,
+) -> BoardEntry {
     let Some((qpc, board)) = latest else {
-        return (None, SampleFlags::STALE);
+        return BoardEntry::Stale;
     };
-    let max = i64::try_from(board_max_age(board.group).as_micros()).unwrap_or(i64::MAX);
-    let fresh = |qpc: u64| qpc_micros_between(QpcInstant(qpc), ctx.qpc, ctx.qpc_frequency) <= max;
-    if !fresh(*qpc) {
-        return (None, SampleFlags::STALE);
+    let within = |qpc: u64, limit: Duration| {
+        let limit = i64::try_from(limit.as_micros()).unwrap_or(i64::MAX);
+        qpc_micros_between(QpcInstant(qpc), ctx.qpc, ctx.qpc_frequency) <= limit
+    };
+    if !within(*qpc, board_carry(board.group)) {
+        return BoardEntry::Stale;
     }
     if board.contended {
-        return match measured
-            .filter(|m| m.contended_after == 1 && fresh(m.qpc))
-            .and_then(|m| m.sample.get(input))
-            .and_then(|v| stored(board.group, input, v))
+        let over_one_skip = board_period(board.group)
+            .saturating_mul(2)
+            .saturating_add(CARRY_SLACK);
+        if let Some(m) = measured.filter(|m| m.contended_after == 1 && within(m.qpc, over_one_skip))
         {
-            Some(v) => (Some(v), SampleFlags::ESTIMATED),
-            None => (None, SampleFlags::SOURCE_ERROR),
-        };
+            if written == Some(m.qpc) {
+                return BoardEntry::Written;
+            }
+            if let Some(value) = m
+                .sample
+                .get(input)
+                .and_then(|v| stored(board.group, input, v))
+            {
+                return BoardEntry::Reading { qpc: m.qpc, value };
+            }
+        }
+        if written == Some(*qpc) {
+            return BoardEntry::Written;
+        }
+        return BoardEntry::Failed { qpc: *qpc };
+    }
+    if written == Some(*qpc) {
+        return BoardEntry::Written;
     }
     match board.get(input).and_then(|v| stored(board.group, input, v)) {
-        Some(v) => (Some(v), SampleFlags::NONE),
-        None => (None, SampleFlags::SOURCE_ERROR),
+        Some(value) => BoardEntry::Reading { qpc: *qpc, value },
+        None => BoardEntry::Failed { qpc: *qpc },
     }
 }
 

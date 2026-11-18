@@ -1348,12 +1348,18 @@ Rules:
   (0 °C, 0 V) and an empty header 0 rpm, and on the development board temp4 to temp15, vin13 and the headers fan0,
   fan2 and fan6 read 0 every second from 2026-11-08 to 2026-11-16 and were stored as readings. Once a series exists
   its 0 is a reading (a fan that stops); a case fan in zero-rpm mode at start gets its series when it first spins;
-  the duties stay series (the controller's output, a reading also on an empty header). A group's latest
-  sample older than 2.5 of its periods is STALE; a contended cycle (another holder kept the bus mutex for the whole
-  100 ms wait) is SOURCE_ERROR, except the first one after a measurement, which carries that measurement flagged
-  ESTIMATED while it is within the same age limit (LUI-04: on a development PC with other hardware monitors and
-  vendor services running, 212 of 1,081 seconds of the CPU group were contended on 2026-10-09, mostly single seconds
-  every 3 s; the Super I/O group 10). The names and
+  the duties stay series (the controller's output, a reading also on an empty header). Each sample of a group is
+  written once, at the first tick that finds it (item 309, ING-12, DEC-223): the provider ticks every second, so
+  the tick between two Super I/O readings and the four between two DIMM readings have no sample of the series
+  (before, the latest sample was written again at every tick, each Super I/O reading twice and each DIMM reading
+  five times, without a flag). A group's latest sample is carried one period of its cycle plus 0.5 s
+  (`broker_client::board_carry`: 1.5 s for the CPU and IntelMSR groups, 2.5 s for Super I/O, 5.5 s for the DIMMs;
+  it was 2.5 periods), with no sample at those ticks; after it the group's series are STALE. A contended cycle
+  (another holder kept the bus mutex for the whole 100 ms wait) is SOURCE_ERROR, written once, except the first one
+  after a measurement within two periods and 0.5 s, which is one more tick without a sample: the window keeps
+  showing the measurement (LUI-04: on a development PC with other hardware monitors and vendor services running,
+  212 of 1,081 seconds of the CPU group were contended on 2026-10-09, mostly single seconds every 3 s; the Super I/O
+  group 10). Before item 309 that cycle wrote the measurement again flagged ESTIMATED. The names and
   dividers of the MSI profile were checked against HWiNFO at the staged batch of 2026-10-06 (§10.1); the DR
   variant's system-fan registers and the inputs added then are checked at the next batch
   (security-architecture.md §6.2). The SPD/EXPO data read (page register writes) is not implemented and not part of v1 (DEC-105 Q3).
