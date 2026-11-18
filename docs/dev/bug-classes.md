@@ -10631,7 +10631,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (`rg -n "temperature|deci|kelvin" crates/perfy-collect/src/providers crates/perfy-model/src/board.rs`).
 - **Prevention**: judge the record where it is read, on facts no hardware breaks (a PPT limit of at least 1 W; no
   reading or clock setting of a running CPU is exactly 0), and turn a failed record into a failed read with its
-  reason; a fact one CPU might lack (one other limit below 1) drops that value only, as does a reading of exactly 0
+  reason; a fact one CPU might lack (one other limit from 0 to below 1; one below 0 is impossible, BC-3045) drops
+  that value only, as does a reading of exactly 0
   beside readings that are not 0 in a field the CPU has not reported, while a 0 in a field it reports refuses the
   record (BC-3044, item 304). Judge a value from both sides: a
   limit above a ceiling no setting reaches (ten times the highest setting found, since "unlimited" settings read
@@ -13379,7 +13380,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: judge such a record as a whole, with one function the reader and the store share
   (`perfy_model::rmsdk::judge`): any physically impossible value refuses the record, and the exceptions are named (a
   value of 0 that the caller's zeroing left in a field the device has not reported, BC-3044; a single limit below 1
-  other than the PPT limit, a value outside its range in a field the store does not hold, BC-1054), each value
+  from 0 other than the PPT limit, BC-3045, a value outside its range in a field the store does not hold, BC-1054),
+  each value
   judged as the store keeps it (BC-602); records stored under
   an older judgement are repaired (BC-2998). A bound on a setting (a limit) lies far above every setting found, ten
   times the highest: a setting rarely changes, so a bound that refused a real one would refuse every record of that
@@ -13766,3 +13768,28 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     exists; the ADLX, NVML and PawnIO readers read each value on its own (BC-2909 lists them as not judged), and the
     PDH CPU frequency's filter of values above 0 (`perfy-collect` `providers::cpu::derive`) is a per-value rule on a
     counter that can read 0.
+
+### BC-3045 An exception for a missing setting that also takes values no setting has
+
+- **Class**: a judgement drops a value as "the device does not have this setting" and keeps the rest of the record,
+  for a reason that holds for one value only (a missing limit reads 0), while the exception covers a wider range
+  (every value below 1, negative ones included), so a value no setting can take passes as a missing setting and the
+  record's other values stay readings.
+- **Seen in**: item 305 (2026-11-18): the Ryzen Master record judgement dropped a single TDC, EDC or cHTC limit below 1
+  whatever its value, -5 A and -3e38 A included, where #152 review M1 meant a limit reported as 0.
+- **Search**: the exceptions of a judgement and their ranges: `rg -n "dropped|Dropped::with|does not have" crates/perfy-model/src/rmsdk.rs
+  crates/perfy-broker/src/broker`; for each, does the range it drops match the reason it rests on?
+- **Prevention**: bound an exception by its reason: a limit the CPU does not have reads 0 (or the SDK's -1, absent),
+  so the exception covers 0 to below 1; below 0 the value is impossible and refuses the record, on the same path as a
+  limit above its ceiling.
+- **Regression test**: `perfy-model` `rmsdk::tests::a_single_limit_below_0_other_than_the_ppt_limit_refuses_the_record`,
+  `the_verdict_follows_the_rule_on_any_record` (a dropped limit lies from 0 to below 1); `perfy-broker`
+  `rmsdk_helper::tests::a_single_limit_below_0_is_skipped_not_sent_nor_a_failed_read`,
+  `the_staged_steps_know_the_states_of_the_records_out_of_range`, `rmsdk_version_tests::the_broker_refuses_a_single_limit_below_0`;
+  `perfy-store` `rmsdk_repair::tests::version_4_refuses_the_records_of_a_single_limit_below_0_that_version_3_kept`. Each
+  fails with the limit below 0 dropped.
+- **Instances**:
+  - 2026-11-18 (item 305, DEC-221): the Ryzen Master record judgement (`perfy_model::rmsdk::judge`), fixed. Checked,
+    not affected: the judgement's other exceptions name their range (a reading of exactly 0 as stored in a field not
+    reported; a value outside its range in a field the store does not hold); no other judge of a vendor record has
+    such an exception.

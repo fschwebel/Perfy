@@ -270,21 +270,22 @@ fn judged(values: &rmsdk::Values) -> Verdict {
 }
 
 /// The counts of a plan by reason, in the oracle's order.
-fn by_reason(c: &Counts) -> [u64; 5] {
+fn by_reason(c: &Counts) -> [u64; 6] {
     [
         c.unfilled,
         c.low_limit,
         c.high_limit,
         c.out_of_range,
+        c.negative_limit,
         c.reported_zero,
     ]
 }
 
 /// What the judgement makes of the fixture's records over `[from, to)`: refused records by reason (every reading 0,
-/// low limit, high limit, out of range, a reading of 0 in a reported field), dropped values, and the samples to flag
-/// (present and not out of range).
-fn oracle(from: i64, to: i64) -> ([u64; 5], u64, u64) {
-    let mut refused = [0u64; 5];
+/// low limit, high limit, out of range, a single limit below 0, a reading of 0 in a reported field), dropped values,
+/// and the samples to flag (present and not out of range).
+fn oracle(from: i64, to: i64) -> ([u64; 6], u64, u64) {
+    let mut refused = [0u64; 6];
     let (mut dropped, mut samples) = (0u64, 0u64);
     let mut t = from;
     while t < to {
@@ -312,7 +313,8 @@ fn oracle(from: i64, to: i64) -> ([u64; 5], u64, u64) {
                     Refusal::LowLimit(..) => 1,
                     Refusal::HighLimit(..) => 2,
                     Refusal::OutOfRange(..) => 3,
-                    Refusal::Zero(..) => 4,
+                    Refusal::NegativeLimit(..) => 4,
+                    Refusal::Zero(..) => 5,
                 }] += 1;
                 samples += (0..10)
                     .filter(|i| r[*i].is_some() && !stored_flagged(*i))
@@ -343,7 +345,7 @@ fn the_dry_run_counts_what_the_repair_changes_and_writes_nothing() {
     // report Tctl), where version 3 dropped its 0.
     assert_eq!(
         refused,
-        [60 + 6 + 6, 0, 1, 1, 1],
+        [60 + 6 + 6, 0, 1, 1, 0, 1],
         "the fixture's refused records"
     );
     assert_eq!(plan.reported, fixture_reported());
@@ -1928,9 +1930,20 @@ fn slow_the_repair_of_30_days_of_raw_data() {
 }
 
 /// The judgement of version 3, which the repair of 0.2.850 applied: a reading of 0 dropped whatever the store's
-/// samples report (item 304).
+/// samples report (item 304), and a single limit below 0 other than the PPT limit dropped (item 305), the rest of
+/// the record judged alike.
 fn version_3(values: &rmsdk::Values, _: Reported) -> Verdict {
-    rmsdk::judge(values, Reported::NONE)
+    match rmsdk::judge(values, Reported::NONE) {
+        Verdict::Refuse(Refusal::NegativeLimit(field, _)) => {
+            let mut rest = *values;
+            rest[field.index()] = None;
+            match rmsdk::judge(&rest, Reported::NONE) {
+                Verdict::Keep(dropped) => Verdict::Keep(dropped.with(field)),
+                refused => refused,
+            }
+        }
+        verdict => verdict,
+    }
 }
 
 /// Runs `repair` on the writer's store, as the maintenance passes of a build run it, with an unlimited budget until it
@@ -2096,7 +2109,7 @@ fn version_4_refuses_what_version_3_kept_on_a_store_it_repaired() {
     assert_eq!(plan.reported, fixture_reported());
     assert_eq!(
         by_reason(&plan),
-        [30, 0, 0, 1, 60 + 9],
+        [30, 0, 0, 1, 0, 60 + 9],
         "every record version 4 refuses"
     );
     assert_eq!(plan.judged, 2 * 720);
@@ -2238,4 +2251,42 @@ fn a_field_whose_every_stored_sample_is_0_or_flagged_is_not_reported() {
     };
     assert!(!plan.reported.contains(Field::TdcValue));
     assert_eq!((plan.refused(), plan.dropped), (0, 720));
+}
+
+/// Item 305 (DEC-221): the repair of version 4 on a store that version 3 repaired refuses the records of readings with a
+/// single limit below 0 other than the PPT limit, which version 3 kept with the limit dropped (the collector had flagged
+/// it already, a limit lying from 0 to 1e9): their nine other values are flagged now, the limit not counted again.
+#[test]
+fn version_4_refuses_the_records_of_a_single_limit_below_0_that_version_3_kept() {
+    let dir = TestDir::new("rmsdk-repair-v3-negative");
+    let mut store = empty_store(dir.path());
+    write_day(&mut store, 0, |k| {
+        if k < 10 {
+            |t| with(good(t), &[(4, Some(-2.0))])
+        } else {
+            good
+        }
+    });
+    store.w.seal_due(ts(BASE + DAY)).expect("seal");
+    let seen = run_repair(&store.w, &mut Repair::of_judgement(3, version_3), 8);
+    let Some(Progress::Done { plan: v3, .. }) = seen.last() else {
+        panic!("version 3 done: {seen:?}");
+    };
+    assert_eq!((v3.refused(), v3.dropped, v3.samples), (0, 10, 0));
+    let seen = passes(&mut store.w, 8);
+    let Some(Progress::Done { plan, done, .. }) = seen.last() else {
+        panic!("version 4 done: {seen:?}");
+    };
+    assert_eq!((plan.negative_limit, plan.refused()), (10, 10));
+    assert_eq!(done.samples, 10 * 9, "the nine other values of each record");
+    for k in 0..10 {
+        for (m, id) in &store.rmsdk {
+            assert_eq!(
+                flagged_at(&store.w, *id, BASE + k * STEP),
+                Some(true),
+                "{m} at {k}"
+            );
+        }
+    }
+    unflagged(&store.w, &store.rmsdk, BASE + 10 * STEP, BASE + 2 * HOUR);
 }

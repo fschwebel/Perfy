@@ -25,8 +25,9 @@
 //!    and `Running` at the next sample, CR-R11-F01/F02), and sends each sample as a fixed-layout record, judged by the
 //!    record judgement that the store's repair applies too ([`judge`], `perfy_model::rmsdk::judge`, item 301): a
 //!    record with a limit below 1 beside readings is a failed read (#152); a record of zeros, or one with a limit
-//!    above its ceiling, a value outside its range or a reading of 0 in a field the CPU reports, is skipped too, with
-//!    a `Transient` status per record (item 292, item 301, item 304; a run of them that lasts [`UNFILLED_LIMIT`] of
+//!    above its ceiling, a value outside its range, a single limit below 0 other than the PPT limit or a reading of 0
+//!    in a field the CPU reports, is skipped too, with a `Transient` status per record (item 292, item 301, item
+//!    305, item 304; a run of them that lasts [`UNFILLED_LIMIT`] of
 //!    awake time ends the helper, follow-up review L-3); the fields the CPU reports are those the records of readings
 //!    of this broker process gave a value other than 0: the broker passes them to each start (`--reported <bits>`,
 //!    [`parse_args`]) and the helper adds those of its own records; the samples and statuses are the broker's
@@ -401,8 +402,9 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
                 // and neither a failed read nor a read that ends a run of them. The SDK fills its record again on
                 // its own (runs of up to 21 minutes, 2026-11-08 to 2026-11-10); ending the helper would run the
                 // SDK's `Init` again, outside the PCI mutex (TM-57), at every restart. Item 301: so is a record with
-                // a limit above its ceiling or a value outside its range; item 304: and one with a reading of 0 in a
-                // field the CPU reports (its end of a run is that of a value out of range, its code names the field).
+                // a limit above its ceiling or a value outside its range; item 305: one with a single limit below 0
+                // other than the PPT limit; item 304: one with a reading of 0 in a field the CPU reports (the end of a
+                // run of either is that of a value out of range, its code naming the field).
                 // One status per skipped record, naming its
                 // kind and at most one a second (the reads' period), keeps the broker's heartbeat. Follow-up review
                 // L-3: a run of skipped records, whatever their kinds, that lasts UNFILLED_LIMIT ends the helper, so
@@ -583,8 +585,9 @@ pub fn refusal_detail(refusal: &Refusal) -> String {
 ///    so a field the SDK did not fill reads exactly 0, and no reading of a running CPU is exactly 0): judged first, so
 ///    that every record of zeros is skipped alike, the record of #152 among them (item 292 follow-up review I-2);
 /// 2. a PPT limit below 1 W, or two or more limits below 1 (W, A, °C), refuse the record (#152, a failed read); a
-///    single other limit below 1 is dropped (review M1: a CPU may report a limit it does not have as 0 rather than
-///    -1);
+///    single other limit from 0 to below 1 is dropped (review M1: a CPU may report a limit it does not have as 0
+///    rather than -1), and one below 0 refuses the record after the checks of step 3 (item 305, DEC-221: no limit
+///    setting is negative), skipped as a value out of range is;
 /// 3. a limit above the ceiling of its unit (10 000 W, 10 000 A, 200 °C: ten times the highest setting found, since
 ///    a limit is a setting and "unlimited" reads high; DEC-217), or a reading or clock setting outside the store's
 ///    range of its quantity (DEC-125, DEC-181), refuses the record, since one impossible value shows that the SDK did
@@ -1668,8 +1671,15 @@ mod tests {
                 assert!(detail.ends_with(')'), "{detail}");
             }
         }
-        // One other limit below 1, whatever its value: dropped, the rest kept.
-        for low in [0.0, 0.5, -5.0] {
+        // One other limit from 0 to below 1: dropped, the rest kept; below 0, refused (item 305).
+        assert_eq!(
+            judge(with(&[
+                (RmField::HtcLimit, -5.0),
+                (RmField::PptLimit, 200.0)
+            ])),
+            Err(Refusal::NegativeLimit(rmsdk::Field::HtcLimit, -5.0))
+        );
+        for low in [0.0, 0.5] {
             let kept = judge(with(&[
                 (RmField::HtcLimit, low),
                 (RmField::PptLimit, 200.0),
@@ -1925,11 +1935,14 @@ mod tests {
         .into_iter()
         .chain(every_record_of_2026_11_08_to_10());
         let tctl = Reported::NONE.with(rmsdk::Field::Temperature);
-        let mut kinds = [0; 5];
-        for (record, reported) in refused
-            .map(|r| (r, Reported::NONE))
-            .chain([(a_ppt_beside_zeros(), tctl)])
-        {
+        let mut kinds = [0; 6];
+        for (record, reported) in refused.map(|r| (r, Reported::NONE)).chain([
+            (a_ppt_beside_zeros(), tctl),
+            (
+                record_of(&[(RmField::Temperature, 47.875), (RmField::TdcLimit, -2.0)]),
+                Reported::NONE,
+            ),
+        ]) {
             let refusal = super::judge(record.clone(), reported).expect_err("refused");
             kinds[match refusal {
                 Refusal::LowLimit(..) => 0,
@@ -1937,13 +1950,14 @@ mod tests {
                 Refusal::HighLimit(..) => 2,
                 Refusal::OutOfRange(..) => 3,
                 Refusal::Zero(..) => 4,
+                Refusal::NegativeLimit(..) => 5,
             }] += 1;
             assert!(
                 refusal_detail(&refusal).starts_with(NOT_READINGS),
                 "{record:?}: {refusal:?}"
             );
         }
-        assert_eq!(kinds, [4, 21, 1, 1, 1], "every kind of refusal");
+        assert_eq!(kinds, [4, 21, 1, 1, 1, 1], "every kind of refusal");
     }
 
     /// Item 292 review I1: the staged steps allow a refusal after a verified start by the state event the broker
@@ -2017,7 +2031,8 @@ mod tests {
         let units = "(?:C|W|A|V|MHz)";
         assert!(
             pattern.contains(" limit ")
-                && pattern.contains(rmsdk::TOO_HIGH)
+                && pattern.contains(rmsdk::TOO_HIGH.trim_start())
+                && pattern.contains(rmsdk::BELOW_0.trim_start())
                 && pattern.contains(units),
             "{pattern}"
         );
@@ -2056,6 +2071,7 @@ mod tests {
                     vec![
                         Refusal::HighLimit(field, value),
                         Refusal::LowLimit(field, value),
+                        Refusal::NegativeLimit(field, value),
                     ]
                 } else {
                     vec![Refusal::OutOfRange(field, value)]
@@ -2067,15 +2083,27 @@ mod tests {
                 for refusal in refusals {
                     let detail = refusal_detail(&refusal);
                     let rest = detail.strip_prefix(NOT_READINGS).unwrap_or_default();
-                    let (named, marked) = match refusal {
-                        Refusal::HighLimit(..) => (true, true),
-                        Refusal::LowLimit(..) => (true, false),
-                        _ => (false, false),
+                    // A limit refused on the skip path is marked (`too high`, item 305: `below 0`); a limit below
+                    // 1 beside readings (#152, a failed read) is not.
+                    let (named, mark) = match refusal {
+                        Refusal::HighLimit(..) => (true, Some(rmsdk::TOO_HIGH)),
+                        Refusal::NegativeLimit(..) => (true, Some(rmsdk::BELOW_0)),
+                        Refusal::LowLimit(..) => (true, None),
+                        _ => (false, None),
                     };
                     assert_eq!(rest.contains(" limit "), named, "{detail}");
-                    assert_eq!(rest.ends_with(" too high)"), marked, "{detail}");
+                    assert_eq!(
+                        rest.ends_with(" too high)"),
+                        mark == Some(rmsdk::TOO_HIGH),
+                        "{detail}"
+                    );
+                    assert_eq!(
+                        rest.ends_with(" below 0)"),
+                        mark == Some(rmsdk::BELOW_0),
+                        "{detail}"
+                    );
                     assert!(
-                        rest.ends_with(&format!(" {})", field.unit())) || marked,
+                        rest.ends_with(&format!(" {})", field.unit())) || mark.is_some(),
                         "{detail}"
                     );
                     details.push(detail);
@@ -2822,6 +2850,49 @@ mod tests {
             ]
         );
         assert_eq!(refused_field(1), Some(rmsdk::Field::Temperature));
+    }
+
+    /// Item 305 (DEC-221): a record of readings with a single limit below 0 other than the PPT limit is not readings:
+    /// skipped (no sample, a `Transient` status naming the limit with `below 0`, neither a failed read nor the end of
+    /// a run of them), and a run of such records ends at its bound as a run of records out of range, its code naming
+    /// the limit. Before the fix the limit was dropped and the readings sent.
+    #[test]
+    fn a_single_limit_below_0_is_skipped_not_sent_nor_a_failed_read() {
+        let negative = record_of(&[
+            (RmField::Temperature, 47.875),
+            (RmField::PptValue, 45.5),
+            (RmField::TdcLimit, -2.0),
+        ]);
+        let runs = UNFILLED_LIMIT.as_secs() + 2;
+        let clock = FakeClock::new();
+        #[allow(clippy::cast_precision_loss)]
+        let mut channel = FakeChannel::new(&clock).at(runs as f64 + 10.0, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        for _ in 0..runs {
+            sdk.reads.push_back(Ok(negative.clone()));
+        }
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::FAILED);
+        assert!(channel.sample_times().is_empty());
+        assert_eq!(sdk.init_calls, 1, "neither failed reads nor a restart");
+        let statuses: Vec<(u32, String)> = channel
+            .sent
+            .iter()
+            .filter_map(|(_, r)| match &r.body {
+                Body::Status(s) if s.reason == Some(ReasonCode::Transient) => {
+                    Some((s.code, s.detail.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let record = "GetCPUParameters: not readings (TDC limit -2.0 A below 0)";
+        assert!(
+            statuses[..statuses.len() - 1]
+                .iter()
+                .all(|(code, d)| *code == 0 && d == record),
+            "{statuses:?}"
+        );
+        assert_eq!(statuses.last(), Some(&(5, out_of_range_end())));
+        assert_eq!(refused_field(5), Some(rmsdk::Field::TdcLimit));
     }
 
     #[test]

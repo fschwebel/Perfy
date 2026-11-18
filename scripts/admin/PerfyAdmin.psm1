@@ -5841,10 +5841,10 @@ $script:PerfyNotReadingsState = 'rmsdk: Unavailable (Transient): GetCPUParameter
 # Item 301: what follows PerfyNotReadingsState in the state event of a record the helper skips for a value outside its
 # range: a reading or clock setting (a name without " limit ", its value, one of the judgement's units; item 304: a
 # reading of 0 in a field the CPU reports has this form, "Tctl 0 C"), or a limit
-# above its ceiling (its name, value and unit, then "too high"). A limit below 1 beside readings (#152), a name with
-# " limit " and no "too high", is a failed read (Test-PerfyEvidenceOutside). A test of the rmsdk helper checks the
-# helper's texts against this form.
-$script:PerfyOutOfRangeRecord = '(?:(?![A-Za-z ]* limit )[A-Za-z][A-Za-z ]* [^ ()]+ (?:C|W|A|V|MHz)|[A-Za-z]+ limit [^ ()]+ [A-Za-z]+ too high)\)'
+# above its ceiling (its name, value and unit, then "too high") or a single limit below 0 (then "below 0", item
+# 305). A limit below 1 beside readings (#152), a name with " limit " and neither mark, is a failed read
+# (Test-PerfyEvidenceOutside). A test of the rmsdk helper checks the helper's texts against this form.
+$script:PerfyOutOfRangeRecord = '(?:(?![A-Za-z ]* limit )[A-Za-z][A-Za-z ]* [^ ()]+ (?:C|W|A|V|MHz)|[A-Za-z]+ limit [^ ()]+ [A-Za-z]+ (?:too high|below 0))\)'
 
 function Test-PerfyEvidenceUnfilled {
     <#
@@ -5853,7 +5853,8 @@ function Test-PerfyEvidenceUnfilled {
     (Get-PerfyRmsdkEvidence) says that the helper's newest records were records it skips, which are not readings: the
     SDK returned success without filling its record ("rmsdk: Unavailable (Transient): GetCPUParameters: not readings
     (every reading 0)"), or with a value outside its range ("...(SoC voltage 2.3 V)", "...(EDC limit 1.8e6 A too
-    high)") or a reading of 0 in a field the CPU reports ("...(Tctl 0 C)", item 304), or a run of them reached its
+    high)", "...(TDC limit -2.0 A below 0)", item 305) or a reading of 0 in a field the CPU reports ("...(Tctl 0 C)",
+    item 304), or a run of them reached its
     bound and the helper ends to initialise the SDK again ("...(every reading 0
     for 1800 s)", "...(values out of range for 1800 s)"); each may carry the event budget's count. Runs of records of
     zeros ended on their own after up to 21 minutes, and the cause of such records is not established, so the state

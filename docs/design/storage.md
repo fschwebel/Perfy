@@ -653,7 +653,8 @@ Resolution = max(sensor LSB, analysis step):
     marks as they are. Its cover is set at the first start of the build that has version 4, so it covers the
     records version 3 judged and those the broker of 0.2.850 stored since. Every record before it is judged again
     with version 4's judgement: the records version 3 refused are refused again (same reason: the new check comes
-    after the others), and those it kept with a 0 dropped in a field the store reports are refused now. The samples
+    after the others), and those it kept with a 0 dropped in a field the store reports, or with a single limit below
+    0 dropped (item 305, `negative_limit`), are refused now. The samples
     version 3 flagged are neither counted among the samples to flag nor written again, so the apply flags only the
     other values of the newly refused records and rewrites only their chunks and the rollups of their series-days.
     The guard's shares count every record version 4 refuses, those version 3 refused included: they measure this

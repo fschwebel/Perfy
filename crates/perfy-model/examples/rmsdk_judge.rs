@@ -21,11 +21,12 @@ use perfy_model::rmsdk::{COUNT, FIELDS, Field, Refusal, Reported, Values, Verdic
 use std::collections::BTreeMap;
 
 /// The reasons in report order.
-const REASONS: [&str; 5] = [
+const REASONS: [&str; 6] = [
     "every reading 0",
     "low limit",
     "high limit",
     "out of range",
+    "single limit below 0",
     "0 in a reported field",
 ];
 
@@ -35,7 +36,8 @@ fn reason(r: &Refusal) -> usize {
         Refusal::LowLimit(..) => 1,
         Refusal::HighLimit(..) => 2,
         Refusal::OutOfRange(..) => 3,
-        Refusal::Zero(..) => 4,
+        Refusal::NegativeLimit(..) => 4,
+        Refusal::Zero(..) => 5,
     }
 }
 
@@ -61,7 +63,7 @@ fn rows(text: &str) -> impl Iterator<Item = (Field, i64, &str, f64)> + '_ {
 #[derive(Default)]
 struct Totals {
     records: u64,
-    refused: [u64; 5],
+    refused: [u64; 6],
     dropped: BTreeMap<&'static str, u64>,
     /// Records by the fields they hold (a bit per field of `FIELDS`).
     sets: BTreeMap<u16, u64>,
@@ -166,7 +168,7 @@ fn main() {
         }
         let mut day = Totals::default();
         // Runs of refused records: start, last second, utc text, reasons, the first record's values.
-        let mut runs: Vec<(i64, i64, String, [u64; 5], String)> = Vec::new();
+        let mut runs: Vec<(i64, i64, String, [u64; 6], String)> = Vec::new();
         for (t, (utc, values)) in &records {
             day.records += 1;
             let set = FIELDS
@@ -192,7 +194,7 @@ fn main() {
                             run.3[k] += 1;
                         }
                         _ => {
-                            let mut reasons = [0; 5];
+                            let mut reasons = [0; 6];
                             reasons[k] = 1;
                             let shown: Vec<String> = FIELDS
                                 .into_iter()

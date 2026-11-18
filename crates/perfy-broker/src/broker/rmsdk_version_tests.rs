@@ -138,6 +138,34 @@ fn the_broker_refuses_what_only_the_whole_judgement_refuses() {
     }
 }
 
+/// Item 305: a record of readings with a single limit below 0 other than the PPT limit, which the judgement of version
+/// 3 kept with the limit dropped: the broker refuses it whatever the CPU reports, as the repair does.
+#[test]
+fn the_broker_refuses_a_single_limit_below_0() {
+    for field in [RmField::TdcLimit, RmField::EdcLimit, RmField::HtcLimit] {
+        let sample = record(&[(field, -2.0)]);
+        for reported in [
+            Reported::NONE,
+            FIELDS.into_iter().fold(Reported::NONE, Reported::with),
+        ] {
+            assert!(
+                matches!(
+                    rmsdk::judge(&values(&sample), reported),
+                    Verdict::Refuse(rmsdk::Refusal::NegativeLimit(..))
+                ),
+                "{field:?}: the whole judgement refuses it"
+            );
+            assert!(
+                matches!(
+                    judge(sample.clone(), reported),
+                    Err(rmsdk::Refusal::NegativeLimit(..))
+                ),
+                "{field:?}: the broker refuses it"
+            );
+        }
+    }
+}
+
 /// Item 304: the records of 2026-11-06 and 2026-11-09 that the judgement of version 3 kept beside readings of 0 (a PPT
 /// of 4.4 W beside a Tctl and core and SoC voltages of 0; a PPT of 2 979.6 W beside an EDC of 0, sensors.md §3.4): the
 /// broker of a CPU that reports those fields refuses them, as the repair does on a store that holds them.

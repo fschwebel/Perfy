@@ -226,9 +226,10 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
     2026-11-08 to 2026-11-10, in runs of up to 21 minutes, records with Tctl 0 °C, PPT 0 W, TDC and EDC 0 A and core
     voltage 0 V, some beside a TDC limit of 3 910.9 A or an EDC limit of 9.8e8 A, were stored, and the 7-day CPU
     temperature chart of Measurements fell to 0 °C), a record with a limit above its ceiling or a value outside its
-    range (item 301), and a record with a reading of 0 in a field the CPU reports (item 304). No sample, an
-    `Unavailable{Transient}` status per record that names its kind ("every reading 0", or the field with its value
-    and unit, `EDC limit 9.8e8 A too high`, `SoC voltage 2.3 V`, `Tctl 0 C`), and neither
+    range (item 301), a record with a single limit below 0 other than the PPT limit (item 305) and a record with a
+    reading of 0 in a field the CPU reports (item 304). No sample, an `Unavailable{Transient}` status per record that
+    names its kind ("every reading 0", or the field with its value and unit, `EDC limit 9.8e8 A too high`, `TDC
+    limit -2.0 A below 0`, `SoC voltage 2.3 V`, `Tctl 0 C`), and neither
     a failed read nor one that ends a run of failed reads; the next record with readings follows `Running` (review
     L1: counted, every 5 records of zeros ended the helper and each restart initialised the SDK again, while the SDK
     fills its record again on its own; one run lasted 1 239 s on 2026-11-10 and ended without a restart). A run of
@@ -249,7 +250,8 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   the SDK did not fill the record. The exceptions are the values a record of readings drops: a reading or clock
   setting of exactly 0 in a field the machine has not reported is a field the SDK did not fill or one the CPU does
   not support (the shim zeroes `CPUParameters` before each call, so such a field reads 0 in every record), and a single
-  limit below 1 other than the PPT limit is a limit the CPU may not have (a CPU may report one as 0 rather than -1;
+  limit from 0 to below 1 other than the PPT limit is a limit the CPU may not have (a CPU may report one as 0 rather
+  than -1;
   #152 review M1, as the broker's helper has dropped it since #152), and a value outside its range in one of the six
   fields the collector does not store (the average core voltage, the peak core clock, the VDD and SoC powers and the
   two clock settings) is dropped as if absent (integration security review M1, 2026-11-17: no stored value depends on
@@ -265,7 +267,7 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
      whatever its limits, low or high, and its clock settings: judged first, so that every record of zeros is skipped
      alike, the record of #152 among them (item 292 follow-up review I-2);
   2. the limits below 1 (W, A, °C; #152): a PPT limit below 1, or two or more limits below 1, refuse the record; a
-     single other limit below 1 is dropped;
+     single other limit from 0 to below 1 is dropped, and one below 0 refuses the record at step 4;
   3. a limit above the ceiling of its unit refuses the record: 10 000 W for the PPT limit, 10 000 A for the TDC and
      EDC limits, 200 °C for the cHTC limit. A limit is a setting, and "unlimited" settings read high (the store's
      limit range goes to 1e9, DEC-125), so the PPT ceiling is ten times the highest setting found, the PPT limit of
@@ -278,7 +280,10 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
      (Tctl -40 to 200 °C; the PPT, VDD and SoC powers 0 to 3 000 W; TDC and EDC 0 to 3 000 A; the core voltages 0
      to 3 V; the SoC voltage 0.5 to 2 V, DEC-181; the clocks 0 to 15 000 MHz), as does a value that is not finite.
      In any other record a reading or clock setting of exactly 0 is dropped;
-  4. a stored reading of exactly 0 in a field the machine reports refuses the record (item 304, DEC-220,
+  4. a single limit below 0 other than the PPT limit refuses the record (item 305, DEC-221, 2026-11-18; `not
+     readings (TDC limit -2.0 A below 0)`, skipped by the helper as a value out of range is, not a failed read): no
+     limit setting is negative, and a CPU reports a limit it does not have as 0 or -1 (absent);
+  5. a stored reading of exactly 0 in a field the machine reports refuses the record (item 304, DEC-220,
      2026-11-18; `not readings (Tctl 0 C)`, the first such field): the six readings the store keeps (Tctl, the PPT
      power, the TDC and EDC currents, the peak core and SoC voltages) can be reported, once a record of readings
      gave the field a value other than 0 (`perfy_model::rmsdk::Reported`; the broker's set above, the repair's from
@@ -287,18 +292,19 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
      the stored resolutions (0.125 °C, 0.1 W, 0.1 A, 0.001 V) only values below half a step are 0. A Tctl of 0 °C
      needs sub-ambient cooling: a CPU passing through it loses the records read within 0.0625 °C of 0, and one held
      inside that step for 30 minutes would hold the source, which no cooling does while the CPU works (accepted).
-     This check comes last, so a record the judgement of version 3 refused keeps its reason, and with no field
-     reported the judgement is that of version 3.
+     Checks 4 and 5 come last, so a record the judgement of version 3 refused keeps its reason, and with no field
+     reported the judgement is that of version 3 on every record without a single limit below 0.
 
   A refusal's detail names the field and its value in at most 46 printable ASCII characters (`not readings (PPT
-  limit 0.2 W)`; a limit above its ceiling adds `too high`: `not readings (EDC limit 9.8e8 A too high)`), which the
+  limit 0.2 W)`; a limit above its ceiling adds `too high`: `not readings (EDC limit 9.8e8 A too high)`, and a
+  single limit below 0 adds `below 0`), which the
   broker's status detail holds after `GetCPUParameters: `. The helper and the store's one-time repair apply this one
   judgement, so they agree on every record (`perfy-model` `rmsdk::tests::the_broker_and_the_repair_agree_on_any_record`:
   what the broker keeps of a record, as stored, the repair keeps whole whatever the store reports). `rmsdk::VERSION`
-  (4 since a reading of 0 in a reported field refuses the record, item 304; 3 since the broker judges the stored
+  (4 since a reading of 0 in a reported field and a single limit below 0 refuse the record, items 304 and 305; 3
+  since the broker judges the stored
   fields as stored and drops a field it does not store outside its range; 2 since the helper applies it) is raised
-  when the
-  judgement or the broker's verdicts refuse or drop more, so that the repair runs again over the records stored
+  when the judgement or the broker's verdicts refuse or drop more, so that the repair runs again over the records stored
   before ([storage.md](storage.md) §10; `perfy-broker` `broker::rmsdk_version_tests` compares the broker's verdicts
   with the judgement's over 20 000 seeded records and pins the version). Checked on the development PC's stored
   records of 2026-10-17 to 2026-11-16 (`perfy export` of the ten series, the `perfy-model` example `rmsdk_judge`;
@@ -315,7 +321,8 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   logs them at the first start of the build. The 6 379 records of those four days that the judgement keeps hold
   fewer than the ten fields, and the export cannot tell a field the SDK left out (-1) from a sample the writer
   flagged: the repair also refuses those whose missing value was flagged and is not 0 (a SoC voltage of 0 V, flagged
-  since DEC-181, is dropped). Their count needs a read of the store, which the data folder's DACL gives to the
+  since DEC-181, was dropped; since item 304 it refuses its record where the SoC voltage is reported). Their count
+  needs a read of the store, which the data folder's DACL gives to the
   service and administrators only; the repair's dry run logs it at the first start of the build
   ([storage.md](storage.md) §10). Refused since item 304 (DEC-220; exports of 2026-10-19 to 2026-11-18, 2026-11-18,
   1 056 373 records, judged by the example with the fields reported in them, the six readings): the records of a

@@ -274,6 +274,7 @@ Runtime order:
    limits nor the two clock settings) is 0, whatever its limits (the #152 record of 2026-11-06 included, follow-up
    review I-2), and a record with a limit above 10 000 W, 10 000 A or 200 °C or a reading or clock setting outside the
    store's range of its quantity (item 301; item 292 review L3 dropped such a limit and kept the record), and a
+   record with a single limit below 0 other than the PPT limit (item 305, DEC-221), and a
    record with a stored reading of exactly 0 in a field the CPU reports (item 304, DEC-220: a field to which a
    record of readings of the broker process gave a value other than 0; the broker passes these fields to each
    helper start as `--reported <bits>`, decimal bits of the six stored readings that the helper's argument check

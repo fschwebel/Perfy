@@ -193,13 +193,13 @@ fn a_low_ppt_limit_or_two_low_limits_refuse_the_record() {
     }
 }
 
-/// #152 review M1: a CPU may report a limit it does not have as 0 rather than -1, so a single limit below 1 other than
-/// the PPT limit is dropped and the rest kept, as the broker's helper has dropped it since #152 (item 301
-/// integration: one rule for the helper and the repair).
+/// #152 review M1: a CPU may report a limit it does not have as 0 rather than -1, so a single limit from 0 to below 1
+/// other than the PPT limit is dropped and the rest kept, as the broker's helper has dropped it since #152 (item 301
+/// integration: one rule for the helper and the repair). A limit of -0.001 is stored as 0.
 #[test]
-fn a_single_limit_below_1_other_than_the_ppt_limit_is_dropped() {
+fn a_single_limit_from_0_to_below_1_other_than_the_ppt_limit_is_dropped() {
     for field in [Field::TdcLimit, Field::EdcLimit, Field::HtcLimit] {
-        for low in [0.0, -0.0, 0.5, 0.94, -1.0e-3, -5.0, -3.0e38] {
+        for low in [0.0, -0.0, 0.5, 0.94, -1.0e-3] {
             assert_eq!(
                 judge(&desktop_with(&[(field, low)])),
                 Verdict::Keep(Dropped::NONE.with(field)),
@@ -207,6 +207,48 @@ fn a_single_limit_below_1_other_than_the_ppt_limit_is_dropped() {
             );
         }
     }
+}
+
+/// Item 305 (DEC-221): a single limit below 0 other than the PPT limit is impossible (no limit setting is negative; a
+/// CPU reports a limit it does not have as 0, or as the SDK's -1, which the shim's record leaves out) and refuses the
+/// record, where version 3 dropped it. Its detail says `below 0`. Checked after version 3's checks: two limits below 1
+/// stay a failed read (#152), a record of zeros stays one, and a value out of range beside it gives its refusal.
+#[test]
+fn a_single_limit_below_0_other_than_the_ppt_limit_refuses_the_record() {
+    for field in [Field::TdcLimit, Field::EdcLimit, Field::HtcLimit] {
+        // -0.06 is stored as -0.1 (a step of 0.1).
+        for low in [-0.06, -0.5, -1.0, -5.0, -3.0e38, f64::MIN] {
+            for reported in [Reported::NONE, every_stored_reading()] {
+                assert_eq!(
+                    super::judge(&desktop_with(&[(field, low)]), reported),
+                    Verdict::Refuse(Refusal::NegativeLimit(field, low)),
+                    "{field:?} {low}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        judge(&desktop_with(&[
+            (Field::TdcLimit, -2.0),
+            (Field::HtcLimit, 0.0)
+        ])),
+        Verdict::Refuse(Refusal::LowLimit(Field::TdcLimit, -2.0))
+    );
+    assert_eq!(
+        judge(&zeros_beside(&[(Field::TdcLimit, -2.0)])),
+        Verdict::Refuse(Refusal::Unfilled)
+    );
+    assert_eq!(
+        judge(&desktop_with(&[
+            (Field::TdcLimit, -2.0),
+            (Field::SocVoltage, 2.34)
+        ])),
+        Verdict::Refuse(Refusal::OutOfRange(Field::SocVoltage, 2.34))
+    );
+    assert_eq!(
+        Refusal::NegativeLimit(Field::TdcLimit, -2.0).detail(),
+        "not readings (TDC limit -2.0 A below 0)"
+    );
 }
 
 /// Item 301: a limit above the ceiling of its unit is impossible, and refuses the record whose other values are
@@ -560,6 +602,7 @@ fn the_details_are_short_printable_ascii_and_name_the_value() {
                 refusals.extend([
                     Refusal::LowLimit(field, value),
                     Refusal::HighLimit(field, value),
+                    Refusal::NegativeLimit(field, value),
                 ]);
             }
             for refusal in refusals {
@@ -673,9 +716,8 @@ fn the_verdict_follows_the_rule_on_any_record() {
                     let kept_ok = if dropped.contains(field) {
                         unheld(field, v)
                             || match field.kind() {
-                                Kind::Limit => {
-                                    stored(field, v).is_finite() && stored(field, v) < MIN_LIMIT
-                                }
+                                // Item 305: a dropped limit lies from 0 to below MIN_LIMIT.
+                                Kind::Limit => (0.0..MIN_LIMIT).contains(&stored(field, v)),
                                 Kind::Reading | Kind::Setting => stored(field, v) == 0.0,
                             }
                     } else {
@@ -707,10 +749,17 @@ fn the_verdict_follows_the_rule_on_any_record() {
                 let Some(v) = present(field) else {
                     return Err(format!("{refusal:?} names an absent field"));
                 };
-                if matches!(refusal, Refusal::LowLimit(..) | Refusal::HighLimit(..))
-                    && field.kind() != Kind::Limit
+                if matches!(
+                    refusal,
+                    Refusal::LowLimit(..) | Refusal::HighLimit(..) | Refusal::NegativeLimit(..)
+                ) && field.kind() != Kind::Limit
                 {
                     return Err(format!("{refusal:?} names a field that is not a limit"));
+                }
+                if matches!(refusal, Refusal::NegativeLimit(..))
+                    && (field == Field::PptLimit || stored(field, v) >= 0.0)
+                {
+                    return Err(format!("{refusal:?}: {values:?}"));
                 }
                 if field.metric().is_none() {
                     return Err(format!("{refusal:?} names a field the store does not hold"));

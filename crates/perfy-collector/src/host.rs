@@ -1591,6 +1591,7 @@ fn log_repair(progress: &perfy_store::rmsdk_repair::Progress, log: &Logger) {
             ("low_limit", c.low_limit.to_string()),
             ("high_limit", c.high_limit.to_string()),
             ("out_of_range", c.out_of_range.to_string()),
+            ("negative_limit", c.negative_limit.to_string()),
             ("reported_zero", c.reported_zero.to_string()),
             ("dropped", c.dropped.to_string()),
             ("samples", c.samples.to_string()),
@@ -2891,8 +2892,9 @@ pub(crate) mod tests {
                 && lines[1].contains(" refused=1240 every_reading_0=1239 ")
                 && lines[1].contains(" samples=11152 chunks=9 days=1 ")
                 && lines[1].contains(" first=2026-11-05T17:33:20Z last=2026-11-05T17:53:59Z")
-                // Item 304: the refusals for a reading of 0 in a reported field, and those fields.
-                && lines[1].contains(" out_of_range=0 reported_zero=0 dropped=0 ")
+                // Item 305: the refusals for a single limit below 0; item 304: for a reading of 0 in a reported
+                // field, and those fields.
+                && lines[1].contains(" out_of_range=0 negative_limit=0 reported_zero=0 dropped=0 ")
                 && lines[1].contains(
                     " reported=cpu.tctl,cpu.ppt,cpu.tdc,cpu.edc,cpu.voltage.core,cpu.voltage.soc"
                 ),

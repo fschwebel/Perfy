@@ -275,17 +275,19 @@ pub fn held(plan: &Counts) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Counts {
     /// Records the judgement refuses, by reason: every reading 0, a low limit (#152), a high limit, a value out of
-    /// its range (item 301), a reading of 0 in a field the store's samples report (item 304).
+    /// its range (item 301), a single limit below 0 other than the PPT limit (item 305), a reading of 0 in a field the
+    /// store's samples report (item 304).
     pub unfilled: u64,
     pub low_limit: u64,
     pub high_limit: u64,
     pub out_of_range: u64,
+    pub negative_limit: u64,
     pub reported_zero: u64,
     /// The fields the store's samples report, of every target judged (item 304, [`reported`]): the dry run judged
     /// with them.
     pub reported: Reported,
-    /// Values the records it keeps drop: a reading or clock setting of exactly 0, a single limit below 1 other than
-    /// the PPT limit.
+    /// Values the records it keeps drop: a reading or clock setting of exactly 0 in a field not reported, a single
+    /// limit from 0 to below 1 other than the PPT limit.
     pub dropped: u64,
     /// Records judged: the ticks before the cover that hold a sample of a target series.
     pub judged: u64,
@@ -315,6 +317,7 @@ impl Counts {
             .saturating_add(self.low_limit)
             .saturating_add(self.high_limit)
             .saturating_add(self.out_of_range)
+            .saturating_add(self.negative_limit)
             .saturating_add(self.reported_zero)
     }
 
@@ -324,6 +327,7 @@ impl Counts {
             Refusal::LowLimit(..) => &mut self.low_limit,
             Refusal::HighLimit(..) => &mut self.high_limit,
             Refusal::OutOfRange(..) => &mut self.out_of_range,
+            Refusal::NegativeLimit(..) => &mut self.negative_limit,
             Refusal::Zero(..) => &mut self.reported_zero,
         };
         *n = n.saturating_add(1);
@@ -339,6 +343,7 @@ impl Counts {
         self.low_limit = self.low_limit.saturating_add(other.low_limit);
         self.high_limit = self.high_limit.saturating_add(other.high_limit);
         self.out_of_range = self.out_of_range.saturating_add(other.out_of_range);
+        self.negative_limit = self.negative_limit.saturating_add(other.negative_limit);
         self.reported_zero = self.reported_zero.saturating_add(other.reported_zero);
         self.reported = self.reported.union(other.reported);
         self.dropped = self.dropped.saturating_add(other.dropped);
