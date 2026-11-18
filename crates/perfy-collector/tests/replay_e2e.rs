@@ -291,7 +291,9 @@ fn os_the_pipe_serves_the_replayed_frames() {
     // LV-03: a second the idle gate cannot judge is unlabelled and pushes no label frame (this trace records CPU
     // busy time for the package only, which the classifier does not read), so the label frames are the trace's
     // judged seconds, in order. LV-SR-04: the list is exact (a golden of the labelled seconds, as offsets from the
-    // trace's first second; `PERFY_BLESS=1` rewrites it), so a label frame lost for any other reason fails.
+    // trace's first second; `PERFY_BLESS=1` rewrites it), so a label frame lost for any other reason fails. DEC-224:
+    // a label is settled with the two seconds after it, so the trace's last two seconds wait for the host's stop,
+    // after this read, while the host serves the pipe on.
     assert!(
         labelled.iter().all(|t| seconds.contains(t)),
         "a label frame for a second of the trace only: {labelled:?}"

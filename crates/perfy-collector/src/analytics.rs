@@ -18,10 +18,12 @@
 //!   live: a full queue drops the second (counted and logged; the classifier then sees a gap). During a replay
 //!   (`--source replay:`) the sink waits instead, so a replay at maximum speed classifies every second. Frames
 //!   of slower groups go to the mapper's slow window.
-//! - The analytics thread ([`Worker`]) classifies each second ([`Classifier::step`]) and sends its record as a
-//!   frame of the `labels` group to the writer thread; it may wait on the writer's queue, never the reverse.
-//!   With a pipe server, the same frame then enters the live ring (after the writer's queue, as the runtime's
-//!   frames: ipc.md §6.3), so a subscriber sees the live label (UIR-08) within the second (BC-310).
+//! - The analytics thread ([`Worker`]) classifies each second ([`LabelEngine::push`]) and sends each settled record
+//!   as a frame of the `labels` group to the writer thread; it may wait on the writer's queue, never the reverse.
+//!   A second's label is settled when the second 2 s later arrives (the centred median, DEC-224), and at a stop
+//!   with the samples that exist. With a pipe server, the same frame then enters the live ring (after the
+//!   writer's queue, as the runtime's frames: ipc.md §6.3), so a subscriber sees each label (UIR-08) within the
+//!   second it is settled in (BC-310).
 //!   Inventory snapshots reach it through [`FactsTap`] and apply by the rule of [`LabelEngine`].
 //!
 //! - Foreground (M8.14, M8.18): the active session's agent reports the foreground process's PID, CreateTime and
@@ -63,7 +65,7 @@ use crate::ipc::ring::LiveRing;
 use perfy_analyze::engine::LabelEngine;
 use perfy_analyze::mapper::{Layout, MachineFacts, Mapper, READS, stored_second};
 use perfy_analyze::pipeline::Episode;
-use perfy_analyze::pipeline::{TickLabel, is_active};
+use perfy_analyze::pipeline::{Settled, TickLabel, is_active};
 use perfy_analyze::record;
 use perfy_analyze::score::ResourceId;
 use perfy_analyze::session::{Session, SessionTracker};
@@ -1278,6 +1280,9 @@ struct Worker {
     pending_facts: VecDeque<(Timestamp, MachineFacts)>,
     /// Told each session and each episode handed to the store (item 254).
     ended: Option<EndedListener>,
+    /// The seconds the engine settled in the current message (322: a label is settled 2 s after its second),
+    /// reused from one second to the next.
+    settled: Vec<Settled>,
 }
 
 /// Snapshots kept for an engine restart, at most (they wait for the next second; a few in practice).
@@ -1304,6 +1309,7 @@ impl Worker {
             facts: p.facts.clone(),
             pending_facts: VecDeque::new(),
             ended: p.ended.clone(),
+            settled: Vec::with_capacity(perfy_analyze::pipeline::LOOKAHEAD.saturating_add(1)),
         }
     }
 
@@ -1340,13 +1346,17 @@ impl Worker {
     /// the old engine's open episodes end here with their resources of the old layout. The open session goes on:
     /// the new layout keeps every instance index ([`extended_layout`]).
     fn rebind(&mut self, layout: Layout) {
+        // The old engine's waiting seconds settle and are written with its binding before it is replaced.
+        let mut settled = std::mem::take(&mut self.settled);
+        let episodes = self.engine.finish(&mut settled);
+        self.emit(&mut settled);
         let mut engine = LabelEngine::new(layout, self.facts.clone(), self.engine.config().clone());
         for (at, facts) in &self.pending_facts {
             engine.snapshot(*at, facts.clone());
         }
-        let mut old = std::mem::replace(&mut self.engine, engine);
+        let old = std::mem::replace(&mut self.engine, engine);
         let old_layout = old.layout().clone();
-        for e in old.finish() {
+        for e in episodes {
             self.send_episode(&e, &old_layout);
         }
     }
@@ -1363,10 +1373,14 @@ impl Worker {
             let handled = catch_unwind(AssertUnwindSafe(|| match msg {
                 Msg::Second(input) => {
                     self.facts_at(input.t);
-                    self.second(&input);
+                    self.second(*input);
                 }
                 Msg::Facts(at, facts) => self.snapshot(at, facts),
-                Msg::Config(cfg) => self.engine.set_config(*cfg),
+                Msg::Config(cfg) => {
+                    let mut settled = std::mem::take(&mut self.settled);
+                    self.engine.set_config(*cfg, &mut settled);
+                    self.emit(&mut settled);
+                }
                 Msg::Layout(layout) => self.rebind(*layout),
                 Msg::Stop => {}
                 #[cfg(test)]
@@ -1376,13 +1390,17 @@ impl Worker {
                 self.panicked("a second", &*payload, &mut panics);
             }
         }
-        // The collector stops: open episodes and the open session end here.
+        // The collector stops: the seconds waiting for their look-ahead are labelled with the samples that exist,
+        // and open episodes and the open session end here.
         let finished = catch_unwind(AssertUnwindSafe(|| {
+            let mut settled = std::mem::take(&mut self.settled);
+            let episodes = self.engine.finish(&mut settled);
+            self.emit(&mut settled);
             if let Some(s) = self.sessions.finish() {
                 self.send_session(&s);
             }
             let layout = self.engine.layout().clone();
-            for e in self.engine.finish() {
+            for e in episodes {
                 self.send_episode(&e, &layout);
             }
         }));
@@ -1411,15 +1429,25 @@ impl Worker {
         *panics = panics.saturating_add(1);
     }
 
-    fn second(&mut self, input: &SecondInput) {
-        let label = self.engine.step(input);
-        if let Some(live) = &self.live {
-            live.note(&label, self.engine.bound());
+    fn second(&mut self, input: SecondInput) {
+        let mut settled = std::mem::take(&mut self.settled);
+        self.engine.push(input, &mut settled);
+        self.emit(&mut settled);
+    }
+
+    /// Writes the labels the engine settled (each about 2 s after its second, 322), with the binding they were
+    /// classified with, and hands on the sessions and episodes they end; `settled` is kept, empty, for the next.
+    fn emit(&mut self, settled: &mut Vec<Settled>) {
+        for s in settled.drain(..) {
+            if let Some(live) = &self.live {
+                live.note(&s.label, self.engine.labels_bound());
+            }
+            self.write(&s.label);
+            if let Some(session) = self.sessions.observe(&s.input, &s.label) {
+                self.send_session(&session);
+            }
         }
-        self.write(&label);
-        if let Some(s) = self.sessions.observe(input, &label) {
-            self.send_session(&s);
-        }
+        self.settled = std::mem::take(settled);
         let layout = self.engine.layout().clone();
         for e in self.engine.take_episodes() {
             self.send_episode(&e, &layout);
@@ -1452,7 +1480,7 @@ impl Worker {
         if let Some(id) = self.label_ids.get(key) {
             return Some(*id);
         }
-        let desc = record::series(self.engine.bound())
+        let desc = record::series(self.engine.labels_bound())
             .into_iter()
             .find(|d| &d.key == key)?;
         match self
@@ -1474,7 +1502,7 @@ impl Worker {
 
     fn write(&mut self, label: &TickLabel) {
         let mut samples: Vec<(SeriesId, Sample)> = Vec::new();
-        for (key, value) in record::values(label, self.engine.bound()) {
+        for (key, value) in record::values(label, self.engine.labels_bound()) {
             if let Some(id) = self.id_of(&key) {
                 samples.push((
                     id,

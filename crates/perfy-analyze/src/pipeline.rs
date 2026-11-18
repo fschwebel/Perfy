@@ -6,6 +6,12 @@
 //! previous one by exactly one second is a gap: smoothing, hysteresis, run counters and open episode runs
 //! restart.
 //!
+//! S̃ of a second is the median of the raw S of the run's seconds within two of it (DEC-224), so the label of a
+//! second is settled when the input [`LOOKAHEAD`] seconds later arrives: [`Classifier::push`] advances on arrival
+//! every state the raw scores read and settles the labels whose look-ahead is complete, oldest first; the end of a
+//! run (a gap, an unjudged second that is not a short stall, [`Classifier::flush`]) settles the waiting seconds
+//! with the samples that exist.
+//!
 //! IDLE seconds compute no label; for smoothing and episodes they count as raw S = 0 for every resource
 //! (an IDLE second is measured low load, not missing data). A second the idle gate cannot judge (no CPU busy time
 //! and no process section, and no other input that makes it ACTIVE) gets no label at all: the classifier leaves
@@ -28,15 +34,15 @@ use crate::workload::{Workload, WorkloadDecision, WorkloadTagger};
 use perfy_model::time::Timestamp;
 use std::collections::{BTreeMap, VecDeque};
 
-/// Smoothing window: S̃ = median of the last 5 raw S (§8 c).
+/// Smoothing window: S̃(t) = median of the raw S of t − 2 … t + 2, centred on its second (§8 c, DEC-224).
 pub const SMOOTHING_WINDOW: usize = 5;
+/// The seconds after a second that its S̃ reads: its label is settled when the input this much later arrives.
+pub const LOOKAHEAD: usize = (SMOOTHING_WINDOW - 1) / 2;
 /// Unjudged seconds in a row that are missing scores rather than a gap (LV-SR-03): the smoothing window, so a
 /// stall never outlasts the median it leaves untouched.
 pub const SHORT_STALL_SECONDS: u32 = SMOOTHING_WINDOW as u32;
-/// OFF → ON when S̃ ≥ .6 for 3 consecutive samples; ON → OFF when S̃ < .4 for 5 (§8 c).
-pub const ON_SAMPLES: u32 = 3;
+/// Hysteresis without time holds (§8 c, DEC-224): OFF → ON when S̃ ≥ .6 ([`ONSET`]); ON → OFF when S̃ < .4.
 pub const OFF_THRESHOLD: f64 = 0.4;
-pub const OFF_SAMPLES: u32 = 5;
 /// Episodes (§8 d): runs of raw S ≥ .4; shorter than 10 s is a transient; gaps ≤ 15 s merge; ≥ 60 s is
 /// sustained [MS].
 pub const EPISODE_RUN: f64 = 0.4;
@@ -199,42 +205,80 @@ pub fn classify(
     cfg: &ClassifierConfig,
 ) -> (Vec<TickLabel>, Vec<Episode>) {
     let mut c = Classifier::new(inventory.clone(), cfg.clone());
-    let labels = frames.iter().map(|f| c.step(f)).collect();
+    let mut settled = Vec::with_capacity(frames.len());
+    for f in frames {
+        c.push(f.clone(), &mut settled);
+    }
+    c.flush(&mut settled);
+    let labels = settled.into_iter().map(|s| s.label).collect();
     (labels, c.finish())
 }
 
+/// A second whose label is settled, with its input.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settled {
+    pub label: TickLabel,
+    pub input: SecondInput,
+}
+
+/// One resource's smoothing window and ON state (§8 c).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Track {
-    pub raw: VecDeque<Option<f64>>,
+    /// The raw S of the run's last [`SMOOTHING_WINDOW`] seconds, oldest first.
+    raw: VecDeque<Option<f64>>,
     pub on: bool,
-    pub up: u32,
-    pub down: u32,
 }
 
 impl Track {
-    fn push(&mut self, raw: Option<f64>) -> Option<f64> {
+    /// A second's raw S, on its arrival.
+    fn push(&mut self, raw: Option<f64>) {
         self.raw.push_back(raw);
         while self.raw.len() > SMOOTHING_WINDOW {
             self.raw.pop_front();
         }
-        let s = median(self.raw.iter().flatten().copied().collect());
-        match s {
-            None => {
-                self.on = false;
-                self.up = 0;
-                self.down = 0;
-            }
-            Some(s) => {
-                self.up = if s >= ONSET { self.up + 1 } else { 0 };
-                self.down = if s < OFF_THRESHOLD { self.down + 1 } else { 0 };
-                if !self.on && self.up >= ON_SAMPLES {
-                    self.on = true;
-                } else if self.on && self.down >= OFF_SAMPLES {
-                    self.on = false;
-                }
-            }
+    }
+
+    /// S̃ of the second followed by the window's last `ahead` raw S: the median of the raw S from two seconds
+    /// before it to `ahead` after it (missing ones left out).
+    fn smoothed(&self, ahead: usize) -> Option<f64> {
+        let keep = LOOKAHEAD
+            .saturating_add(1)
+            .saturating_add(ahead)
+            .min(self.raw.len());
+        let skip = self.raw.len().saturating_sub(keep);
+        median_of(self.raw.iter().skip(skip).flatten().copied())
+    }
+
+    /// The hysteresis without time holds (DEC-224): ON at S̃ ≥ .6, OFF below .4, unchanged between; OFF without S̃.
+    fn settle(&mut self, s: Option<f64>) {
+        self.on = match s {
+            Some(s) if s >= ONSET => true,
+            Some(s) if s >= OFF_THRESHOLD => self.on,
+            _ => false,
+        };
+    }
+}
+
+/// [`median`] of at most [`SMOOTHING_WINDOW`] values, without allocating (the classifier's per-second path).
+fn median_of(values: impl Iterator<Item = f64>) -> Option<f64> {
+    let mut buf = [0.0_f64; SMOOTHING_WINDOW];
+    let mut n = 0usize;
+    for v in values {
+        if let Some(slot) = buf.get_mut(n) {
+            *slot = v;
+            n = n.saturating_add(1);
         }
-        s
+    }
+    let v = buf.get_mut(..n)?;
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    let mid = n / 2;
+    if n % 2 == 1 {
+        v.get(mid).copied()
+    } else {
+        Some((v.get(mid.checked_sub(1)?)? + v.get(mid)?) / 2.0)
     }
 }
 
@@ -320,7 +364,8 @@ pub(crate) struct Detail {
     pub active: bool,
     pub workload: Option<WorkloadDecision>,
     pub scores: Vec<Score>,
-    pub tracks: Vec<(ResourceId, Option<f64>, Option<f64>, Track)>,
+    /// Per resource: raw S, S̃ and whether it is ON.
+    pub tracks: Vec<(ResourceId, Option<f64>, Option<f64>, bool)>,
     pub capped: CappedTest,
     pub quantised_override: Option<ResourceId>,
     pub dominant_note: Vec<String>,
@@ -355,6 +400,49 @@ pub struct Classifier {
     last_t: Option<Timestamp>,
     /// Unjudged seconds in a row taken as missing scores without a gap reset ([`SHORT_STALL_SECONDS`], LV-SR-03).
     stall_run: u32,
+    /// The seconds of the run waiting for their look-ahead, oldest first: at most [`LOOKAHEAD`] between calls.
+    slots: VecDeque<Slot>,
+}
+
+/// One second waiting for its look-ahead: its input and what was computed on its arrival.
+struct Slot {
+    input: SecondInput,
+    kind: SlotKind,
+}
+
+// The slots live in a queue of at most LOOKAHEAD + 1 entries, allocated once: a box would allocate every second.
+#[allow(clippy::large_enum_variant)]
+enum SlotKind {
+    /// A short stall (LV-SR-03): no label; its missing scores count in the medians of the seconds around it.
+    Stall(Vec<(String, bool)>),
+    Idle {
+        gate: Vec<(String, bool)>,
+        fg_top: Option<TopThread>,
+    },
+    Active(Arrived),
+}
+
+/// What an ACTIVE second computed on arrival, for its label once its S̃ is known.
+struct Arrived {
+    gate: Vec<(String, bool)>,
+    vr: bool,
+    frames: Option<FrameView>,
+    vram_ev: Vec<VramEvidence>,
+    render_gpu: Option<usize>,
+    model_gpu: Option<usize>,
+    top: Option<TopThread>,
+    scores: Vec<Score>,
+    capped: CappedTest,
+    quantised_override: Option<ResourceId>,
+    /// The causes that do not read the ON-mask of a smoothed resource (COMMIT, MEM_BW).
+    fixed_marks: Vec<(ResourceId, Mark)>,
+    verdict: Option<crate::label::FrameVerdict>,
+    vram_tags: Vec<(usize, Option<f64>, bool)>,
+    ai: Option<crate::ai::AiSecond>,
+    mem_bw_on: bool,
+    cpu_inference: bool,
+    game: Option<ProcessKey>,
+    decision: WorkloadDecision,
 }
 
 impl Classifier {
@@ -379,6 +467,7 @@ impl Classifier {
             transients: 0,
             last_t: None,
             stall_run: 0,
+            slots: VecDeque::with_capacity(LOOKAHEAD.saturating_add(1)),
         }
     }
 
@@ -406,8 +495,10 @@ impl Classifier {
             .map(|r| Timestamp::from_micros(r.start))
     }
 
-    /// Closes every open run and returns all remaining episodes, in start order.
+    /// Settles the seconds still waiting for their look-ahead (their labels are dropped: [`Classifier::flush`] first
+    /// to keep them), closes every open run and returns all remaining episodes, in start order.
     pub fn finish(mut self) -> Vec<Episode> {
+        self.flush_detailed(&mut |_, _, _| {});
         let resources: Vec<ResourceId> = self.episodes.keys().copied().collect();
         for r in resources {
             self.close_run(r);
@@ -420,72 +511,132 @@ impl Classifier {
         out
     }
 
-    /// Classifies one second.
-    pub fn step(&mut self, input: &SecondInput) -> TickLabel {
-        self.step_detailed(input).0
+    /// Takes one second (§8). Every state that a second's raw scores need advances now; the second's label is
+    /// settled once the input [`LOOKAHEAD`] seconds later has arrived (the centred median of §8 c). The labels this
+    /// call settles are appended to `out`, oldest first, each with its input. Every input gets exactly one label, in
+    /// input order: from this call, a later one or [`Classifier::flush`].
+    pub fn push(&mut self, input: SecondInput, out: &mut Vec<Settled>) {
+        self.push_detailed(input, &mut |label, _, input| {
+            out.push(Settled { label, input });
+        });
+    }
+
+    /// Settles every second still waiting for its look-ahead, with the samples that exist (§8 c: the median of the
+    /// run's seconds within two of it). For the end of the input: a stop, a restart of the classifier.
+    pub fn flush(&mut self, out: &mut Vec<Settled>) {
+        self.flush_detailed(&mut |label, _, input| {
+            out.push(Settled { label, input });
+        });
+    }
+
+    /// The oldest second still waiting for its look-ahead.
+    pub fn pending(&self) -> Option<Timestamp> {
+        self.slots.front().map(|s| s.input.t)
     }
 
     /// LV-SR-03: a short stall (an unjudged second right after a classified or stalled one, at most
     /// [`SHORT_STALL_SECONDS`] in a row) is a second whose scores are all missing, not a gap: each resource's
-    /// smoothing window gets no value (the median ignores it) and its hysteresis is kept, so a build stays LIMITED
+    /// smoothing window gets no value (the median ignores it) and its hysteresis goes on, so a build stays LIMITED
     /// across a stall of a few seconds. A longer stall leaves the clock at its last short-stall second, and the next
-    /// judged second resets the classifier as after a gap.
-    fn note_stall(&mut self, t: Timestamp) {
+    /// judged second resets the classifier as after a gap. Returns whether the second is such a stall second.
+    fn note_stall(&mut self, t: Timestamp) -> bool {
         let next = self
             .last_t
             .is_some_and(|last| t.micros_since(last) == SECOND_US);
         if !next || self.stall_run >= SHORT_STALL_SECONDS {
-            return;
+            return false;
         }
         self.stall_run = self.stall_run.saturating_add(1);
-        for (r, tr) in self.tracks.iter_mut() {
-            if r.kind == ResourceKind::MemBw {
-                tr.raw.push_back(None);
-                while tr.raw.len() > SMOOTHING_WINDOW {
-                    tr.raw.pop_front();
-                }
-            } else {
-                tr.push(None);
-            }
+        for tr in self.tracks.values_mut() {
+            tr.push(None);
         }
         self.last_t = Some(t);
+        true
     }
 
-    fn handle_gap(&mut self, t: Timestamp) {
-        let gap = self
-            .last_t
-            .is_some_and(|last| t.micros_since(last) != SECOND_US);
-        if gap {
-            self.tracks.clear();
-            self.tagger.reset();
-            self.tag_state.reset();
-            self.ai.reset();
-            self.offload_secs = 0;
-            self.prev_evicted.clear();
-            self.commit_window.clear();
-            self.spin.reset();
-            let rs: Vec<ResourceId> = self.episodes.keys().copied().collect();
-            for r in rs {
-                self.close_run(r);
-            }
+    fn is_gap(&self, t: Timestamp) -> bool {
+        self.last_t
+            .is_some_and(|last| t.micros_since(last) != SECOND_US)
+    }
+
+    /// A gap: smoothing, hysteresis, run counters and open episode runs restart.
+    fn reset(&mut self) {
+        self.tracks.clear();
+        self.tagger.reset();
+        self.tag_state.reset();
+        self.ai.reset();
+        self.offload_secs = 0;
+        self.prev_evicted.clear();
+        self.commit_window.clear();
+        self.spin.reset();
+        let rs: Vec<ResourceId> = self.episodes.keys().copied().collect();
+        for r in rs {
+            self.close_run(r);
         }
-        self.last_t = Some(t);
     }
 
-    pub(crate) fn step_detailed(&mut self, input: &SecondInput) -> (TickLabel, Detail) {
+    pub(crate) fn push_detailed(
+        &mut self,
+        input: SecondInput,
+        sink: &mut dyn FnMut(TickLabel, Detail, SecondInput),
+    ) {
         // LV-03 (BC-2820): without CPU busy time and a process section (and, off the IDLE grid, any other gate
         // input) the gate cannot tell an idle PC from a collection stall; unless another input makes the second
-        // ACTIVE it gets no label and changes no state.
-        if !judged(input) {
-            let (active, gate) = gate_of(input, &self.inv, &self.cfg);
+        // ACTIVE it gets no label.
+        if !judged(&input) {
+            let (active, gate) = gate_of(&input, &self.inv, &self.cfg);
             if !active {
-                self.note_stall(input.t);
-                return unlabelled_second(input, gate);
+                if self.note_stall(input.t) {
+                    self.slots.push_back(Slot {
+                        input,
+                        kind: SlotKind::Stall(gate),
+                    });
+                    self.settle_ready(sink);
+                } else {
+                    // The run ends here (the next judged second sees a gap): the seconds waiting for their
+                    // look-ahead settle first, so that the labels keep the input order.
+                    self.flush_detailed(sink);
+                    let (label, detail) = unlabelled_second(&input, gate);
+                    sink(label, detail, input);
+                }
+                return;
             }
         }
         self.stall_run = 0;
-        self.handle_gap(input.t);
-        self.flush_pending(input.t);
+        if self.is_gap(input.t) {
+            self.flush_detailed(sink);
+            self.reset();
+        }
+        self.last_t = Some(input.t);
+        let kind = self.arrive(&input);
+        self.slots.push_back(Slot { input, kind });
+        self.settle_ready(sink);
+    }
+
+    /// Settles the oldest second once [`LOOKAHEAD`] seconds follow it.
+    fn settle_ready(&mut self, sink: &mut dyn FnMut(TickLabel, Detail, SecondInput)) {
+        while self.slots.len() > LOOKAHEAD {
+            let Some(slot) = self.slots.pop_front() else {
+                return;
+            };
+            let ahead = self.slots.len();
+            let (label, detail) = self.settle(slot.kind, &slot.input, ahead);
+            sink(label, detail, slot.input);
+        }
+    }
+
+    pub(crate) fn flush_detailed(&mut self, sink: &mut dyn FnMut(TickLabel, Detail, SecondInput)) {
+        while let Some(slot) = self.slots.pop_front() {
+            let ahead = self.slots.len();
+            let (label, detail) = self.settle(slot.kind, &slot.input, ahead);
+            sink(label, detail, slot.input);
+        }
+    }
+
+    /// The part of a second that does not depend on S̃ (§8 a, b, the raw scores, the CAPPED tests, the causes that
+    /// do not read the ON-mask, the AI placement and phase): every state the next seconds' raw scores read
+    /// advances here, in input order.
+    fn arrive(&mut self, input: &SecondInput) -> SlotKind {
         let inv = self.inv.clone();
         let no_vram: Vec<VramEvidence> = Vec::new();
         // PG-06: the card the second's frames are drawn on, and the one the model is on, once per second.
@@ -507,7 +658,13 @@ impl Classifier {
         let (active, gate) = idle_gate(input, &base_ctx, fg_top.as_ref());
         self.update_commit_window(input);
         if !active {
-            return self.idle_second(input, fg_top.as_ref(), gate);
+            self.tagger.reset();
+            self.offload_secs = 0;
+            self.spin.reset();
+            for &r in &self.resources {
+                self.tracks.entry(r).or_default().push(Some(0.0));
+            }
+            return SlotKind::Idle { gate, fg_top };
         }
 
         // b) Workload.
@@ -565,21 +722,115 @@ impl Classifier {
             ));
         }
 
+        // c) The smoothing windows take the raw scores; S̃ and the ON-mask of this second come with the
+        // look-ahead. MEM_BW is not smoothed: S̃ = raw, ON while a rule holds.
+        for sc in &scores {
+            self.tracks.entry(sc.resource).or_default().push(sc.s);
+        }
+        let mem_bw_on = scores
+            .iter()
+            .any(|s| s.resource == ResourceId::MEM_BW && s.s == Some(1.0));
+        let fixed_marks = self.fixed_causality(mem_bw_on);
+        let verdict = frame_verdict(frames, &capped);
+        let vram_tags: Vec<(usize, Option<f64>, bool)> = input
+            .gpus
+            .iter()
+            .filter(|g| score::scored_gpu(&inv, g.adapter))
+            .map(|g| {
+                let (sc, spill) = score::vram(g, &ctx);
+                (g.adapter, sc.terms.first().and_then(|t| t.value), spill)
+            })
+            .collect();
+        // AI inference (ai-inference.md §4): placement and phase; the limiter needs the second's tags.
+        let ai = self.ai.evaluate(input, &inv, &decision, mem_bw_on);
+        let game = self.tagger.game_target(&decision, input);
+        SlotKind::Active(Arrived {
+            gate,
+            vr,
+            frames,
+            vram_ev,
+            render_gpu,
+            model_gpu,
+            top,
+            scores,
+            capped,
+            quantised_override,
+            fixed_marks,
+            verdict,
+            vram_tags,
+            ai,
+            mem_bw_on,
+            cpu_inference: self.mem_bw_rules.cpu_inference,
+            game,
+            decision,
+        })
+    }
+
+    /// The label of a second whose look-ahead has arrived (`ahead` seconds of its run follow it: [`LOOKAHEAD`], or
+    /// fewer at the end of the input).
+    fn settle(&mut self, kind: SlotKind, input: &SecondInput, ahead: usize) -> (TickLabel, Detail) {
+        match kind {
+            SlotKind::Stall(gate) => {
+                for (r, tr) in self.tracks.iter_mut() {
+                    if r.kind != ResourceKind::MemBw {
+                        let s = tr.smoothed(ahead);
+                        tr.settle(s);
+                    }
+                }
+                unlabelled_second(input, gate)
+            }
+            SlotKind::Idle { gate, fg_top } => {
+                self.flush_pending(input.t);
+                self.idle_second(input, fg_top.as_ref(), gate, ahead)
+            }
+            SlotKind::Active(a) => {
+                self.flush_pending(input.t);
+                self.settle_active(a, input, ahead)
+            }
+        }
+    }
+
+    fn settle_active(
+        &mut self,
+        a: Arrived,
+        input: &SecondInput,
+        ahead: usize,
+    ) -> (TickLabel, Detail) {
+        let Arrived {
+            gate,
+            vr,
+            frames,
+            vram_ev,
+            render_gpu,
+            model_gpu,
+            top,
+            scores,
+            capped,
+            quantised_override,
+            fixed_marks,
+            verdict,
+            vram_tags,
+            mut ai,
+            mem_bw_on,
+            cpu_inference,
+            game,
+            decision,
+        } = a;
+
         // c) Smoothing and hysteresis (MEM_BW: S̃ = raw, ON while a rule holds).
-        let mut tracks_out = Vec::new();
+        let mut tracks_out: Vec<(ResourceId, Option<f64>, Option<f64>, bool)> =
+            Vec::with_capacity(scores.len());
         for sc in &scores {
             let tr = self.tracks.entry(sc.resource).or_default();
             let smoothed = if sc.resource.kind == ResourceKind::MemBw {
-                tr.raw.push_back(sc.s);
-                while tr.raw.len() > SMOOTHING_WINDOW {
-                    tr.raw.pop_front();
-                }
                 tr.on = sc.s == Some(1.0);
                 sc.s
             } else {
-                tr.push(sc.s)
+                let s = tr.smoothed(ahead);
+                tr.settle(s);
+                s
             };
-            tracks_out.push((sc.resource, sc.s, smoothed, tr.clone()));
+            tracks_out.push((sc.resource, sc.s, smoothed, tr.on));
         }
         let smoothed_of = |r: ResourceId| {
             tracks_out
@@ -589,15 +840,16 @@ impl Classifier {
         };
         let on: Vec<ResourceId> = tracks_out
             .iter()
-            .filter(|(.., tr)| tr.on)
+            .filter(|(.., on)| *on)
             .map(|(r, ..)| *r)
             .collect();
 
         // e) Causality, and the frame verdict (§7.2, BC-311): when the second's frames show which side limits
         // them, the other side never becomes the dominant (a render thread that spins while it waits for the
         // GPU reads as a saturated thread).
-        let mut marks = self.causality(input, &on, &vram_ev);
-        if let Some(v) = frame_verdict(frames, &capped) {
+        let mut marks = on_causality(&self.inv, input, &on, &vram_ev);
+        marks.extend(fixed_marks);
+        if let Some(v) = verdict {
             for r in frame_excluded(v, render_gpu) {
                 if on.contains(&r) {
                     marks.push((r, Mark::Frames(v)));
@@ -729,15 +981,6 @@ impl Classifier {
         }
 
         // Tags.
-        let vram_tags: Vec<(usize, Option<f64>, bool)> = input
-            .gpus
-            .iter()
-            .filter(|g| score::scored_gpu(&inv, g.adapter))
-            .map(|g| {
-                let (sc, spill) = score::vram(g, &ctx);
-                (g.adapter, sc.terms.first().and_then(|t| t.value), spill)
-            })
-            .collect();
         let gpu_on: Vec<usize> = on
             .iter()
             .filter(|r| r.kind == ResourceKind::Gpu)
@@ -748,6 +991,16 @@ impl Classifier {
             .filter(|r| r.kind == ResourceKind::Net)
             .map(|r| usize::from(r.index))
             .collect();
+        let ctx = ScoreContext {
+            inv: &self.inv,
+            wan_bps: self.cfg.wan_bps,
+            workload: Some(&decision),
+            frames,
+            frames_applicable: decision.workload == Workload::Game,
+            vram: &vram_ev,
+            render_gpu,
+            model_gpu,
+        };
         let (mut tags, mut tag_notes) = self.tag_state.evaluate(&TagInputs {
             input,
             ctx: &ctx,
@@ -764,31 +1017,24 @@ impl Classifier {
             tags.set(Tag::RenderGpu, u.routes.gpu);
             tags.set(Tag::RenderHwenc, u.routes.encode);
         }
-        // AI inference (ai-inference.md §4): placement, phase, limiter and the AI tags.
-        let ai = self.ai.evaluate(
-            input,
-            &inv,
-            &decision,
-            &self.mem_bw_rules,
-            on.contains(&ResourceId::MEM_BW),
-            tags,
-        );
-        if let Some(a) = &ai {
+        // AI inference (ai-inference.md §4): the limiter from the second's tags, and the AI tags.
+        if let Some(a) = ai.as_mut() {
+            a.settle(tags, mem_bw_on, cpu_inference);
             tags = tags.union(a.tags);
             tag_notes.extend(a.tag_notes.iter().cloned());
         }
 
         // h) Attribution, and the episode runs.
         let mut top_lists = Vec::new();
-        for (r, raw, _, tr) in &tracks_out {
+        for (r, raw, _, r_on) in &tracks_out {
             let use_by = consumption(*r, input, top.as_ref());
             let other = other_use(*r, input);
-            if tr.on {
+            if *r_on {
                 top_lists.push(top_list(*r, &use_by, other, top.as_ref()));
             }
             let sample = RunSample {
                 raw: *raw,
-                on: tr.on,
+                on: *r_on,
                 confidence: conf_of(*r).value,
                 tags: resource_tags(tags, r.kind),
                 workload: Some(decision.workload),
@@ -806,7 +1052,7 @@ impl Classifier {
             t: input.t,
             state,
             dominant,
-            on: on.clone(),
+            on,
             smoothed,
             tags,
             confidence: conf.value,
@@ -816,7 +1062,7 @@ impl Classifier {
             marks,
             top: top_lists,
             reference_mhz: self.tag_state.reference_mhz(),
-            game: self.tagger.game_target(&decision, input),
+            game,
         };
         let detail = Detail {
             gate,
@@ -841,25 +1087,24 @@ impl Classifier {
         input: &SecondInput,
         fg_top: Option<&TopThread>,
         gate: Vec<(String, bool)>,
+        ahead: usize,
     ) -> (TickLabel, Detail) {
-        self.tagger.reset();
-        self.offload_secs = 0;
-        self.spin.reset();
         let tags = self.tag_state.evaluate_idle(input, fg_top);
-        let mut tracks_out = Vec::new();
-        for &r in &self.resources.clone() {
+        let mut tracks_out = Vec::with_capacity(self.resources.len());
+        for i in 0..self.resources.len() {
+            let Some(&r) = self.resources.get(i) else {
+                continue;
+            };
             let tr = self.tracks.entry(r).or_default();
             let s = if r.kind == ResourceKind::MemBw {
-                tr.raw.push_back(Some(0.0));
-                while tr.raw.len() > SMOOTHING_WINDOW {
-                    tr.raw.pop_front();
-                }
                 tr.on = false;
                 Some(0.0)
             } else {
-                tr.push(Some(0.0))
+                let s = tr.smoothed(ahead);
+                tr.settle(s);
+                s
             };
-            tracks_out.push((r, Some(0.0), s, tr.clone()));
+            tracks_out.push((r, Some(0.0), s, tr.on));
             self.feed_run(
                 r,
                 input.t,
@@ -1026,29 +1271,11 @@ impl Classifier {
         }
     }
 
-    fn causality(
-        &self,
-        input: &SecondInput,
-        on: &[ResourceId],
-        vram_ev: &[VramEvidence],
-    ) -> Vec<(ResourceId, Mark)> {
+    /// The causes (§8 e) that do not read the ON-mask of a smoothed resource, computed on a second's arrival with the
+    /// commit window, the MEM_BW rules and the model's card of that second: COMMIT's, and MEM_BW's (ON while a rule
+    /// holds, `mem_bw_on`).
+    fn fixed_causality(&self, mem_bw_on: bool) -> Vec<(ResourceId, Mark)> {
         let mut marks = Vec::new();
-        let h = finite(input.mem.pages_input_per_s);
-        if on.contains(&ResourceId::MEM) && h.is_some_and(|h| h >= PAGING_PAGES_PER_S) {
-            for (i, d) in self.inv.disks.iter().enumerate() {
-                if d.pagefile {
-                    marks.push((ResourceId::disk(i), Mark::CausedBy(ResourceId::MEM)));
-                }
-            }
-        }
-        for (a, ev) in vram_ev.iter().enumerate() {
-            if on.contains(&ResourceId::vram(a)) && ev.s.is_some_and(|s| s >= SPILL_S) {
-                marks.push((ResourceId::gpu(a), Mark::CausedBy(ResourceId::vram(a))));
-            }
-        }
-        if on.contains(&ResourceId::CPU_ALL) {
-            marks.push((ResourceId::CPU_1T, Mark::Suppressed));
-        }
         if let (Some(first), Some(last)) = (self.commit_window.front(), self.commit_window.back())
             && let (Some(c0), Some(c1)) = (first.0, last.0)
             && c1 > c0
@@ -1067,7 +1294,7 @@ impl Classifier {
                 marks.push((ResourceId::COMMIT, Mark::CausedByVm));
             }
         }
-        if on.contains(&ResourceId::MEM_BW) {
+        if mem_bw_on {
             marks.push((ResourceId::CPU_ALL, Mark::CausedBy(ResourceId::MEM_BW)));
             marks.push((ResourceId::CPU_1T, Mark::CausedBy(ResourceId::MEM_BW)));
             // D24 (DEC-135): while rule (i) (partial offload) holds, the model does not fit in VRAM, so MEM_BW is
@@ -1199,6 +1426,34 @@ impl Classifier {
             top,
         });
     }
+}
+
+/// The causes (§8 e) that read the ON-mask of a smoothed resource, once the second's S̃ is known: a pagefile disk
+/// caused by MEM, a GPU caused by its VRAM, CPU_1T suppressed by CPU_ALL.
+fn on_causality(
+    inv: &Inventory,
+    input: &SecondInput,
+    on: &[ResourceId],
+    vram_ev: &[VramEvidence],
+) -> Vec<(ResourceId, Mark)> {
+    let mut marks = Vec::new();
+    let h = finite(input.mem.pages_input_per_s);
+    if on.contains(&ResourceId::MEM) && h.is_some_and(|h| h >= PAGING_PAGES_PER_S) {
+        for (i, d) in inv.disks.iter().enumerate() {
+            if d.pagefile {
+                marks.push((ResourceId::disk(i), Mark::CausedBy(ResourceId::MEM)));
+            }
+        }
+    }
+    for (a, ev) in vram_ev.iter().enumerate() {
+        if on.contains(&ResourceId::vram(a)) && ev.s.is_some_and(|s| s >= SPILL_S) {
+            marks.push((ResourceId::gpu(a), Mark::CausedBy(ResourceId::vram(a))));
+        }
+    }
+    if on.contains(&ResourceId::CPU_ALL) {
+        marks.push((ResourceId::CPU_1T, Mark::Suppressed));
+    }
+    marks
 }
 
 /// Resources that count in the mean coverage of an UNCONSTRAINED or CAPPED second: the machine-wide ones
@@ -1558,25 +1813,37 @@ mod tests {
     }
 
     #[test]
-    fn hysteresis_turns_on_after_three_and_off_after_five() {
+    fn hysteresis_switches_at_its_thresholds_without_time_holds() {
         let mut tr = Track::default();
-        let ons: Vec<bool> = [1.0, 1.0, 1.0, 1.0, 1.0]
-            .iter()
-            .map(|s| {
-                tr.push(Some(*s));
-                tr.on
-            })
-            .collect();
-        // S~: 1, 1, 1 -> ON at the third sample.
-        assert_eq!(ons, [false, false, true, true, true]);
-        let offs: Vec<bool> = (0..8)
-            .map(|_| {
-                tr.push(Some(0.0));
-                tr.on
-            })
-            .collect();
-        // S~ < .4 from the third zero; OFF after five such samples.
-        assert_eq!(offs, [true, true, true, true, true, true, false, false]);
+        let states: Vec<bool> = [
+            Some(0.59),
+            Some(0.6),
+            Some(0.4),
+            Some(0.39),
+            Some(0.59),
+            Some(0.9),
+            None,
+        ]
+        .iter()
+        .map(|s| {
+            tr.settle(*s);
+            tr.on
+        })
+        .collect();
+        assert_eq!(states, [false, true, true, false, false, true, false]);
+    }
+
+    #[test]
+    fn the_smoothed_score_is_the_median_centred_on_its_second() {
+        let mut tr = Track::default();
+        for s in [0.0, 0.2, 1.0, 1.0, 0.0] {
+            tr.push(Some(s));
+        }
+        // Second 2 with two seconds on each side: median of 0, .2, 1, 1, 0.
+        assert_eq!(tr.smoothed(2), Some(0.2));
+        // At the end of the input: second 3 has 1 to 4 (one after it), second 4 has 2 to 4.
+        assert_eq!(tr.smoothed(1), Some(0.6));
+        assert_eq!(tr.smoothed(0), Some(1.0));
     }
 
     #[test]
@@ -1599,8 +1866,9 @@ mod tests {
     fn short_bursts_are_transients() {
         let frames = trace(|t| if (50..56).contains(&t) { 1.0 } else { 0.02 }, 100);
         let mut c = Classifier::new(Inventory::reference_machine(), ClassifierConfig::default());
+        let mut out = Vec::new();
         for f in &frames {
-            c.step(f);
+            c.push(f.clone(), &mut out);
         }
         assert_eq!(c.transients(), 1);
         assert!(c.finish().is_empty());
@@ -1650,14 +1918,161 @@ mod tests {
     }
 
     #[test]
-    fn a_time_gap_restarts_hysteresis() {
-        let mut frames = trace(|_| 1.0, 10);
+    fn a_time_gap_restarts_smoothing_and_hysteresis() {
+        // Busy before the gap; after it two seconds at S = 0, then busy again. Across the gap the window of the
+        // first second after it would hold the busy seconds before it (median 1).
+        let mut frames = trace(|t| if t == 5 || t == 6 { 0.5 } else { 1.0 }, 10);
         for (i, f) in frames.iter_mut().enumerate().skip(5) {
             f.t = Timestamp::from_secs(100 + i as i64);
         }
         let (labels, _) = run(&frames);
         assert!(labels[4].is_on(ResourceId::CPU_ALL));
+        assert_eq!(labels[5].state, State::Unconstrained);
+        assert_eq!(labels[5].smoothed_of(ResourceId::CPU_ALL), Some(0.0));
         assert!(!labels[5].is_on(ResourceId::CPU_ALL));
         assert!(labels[7].is_on(ResourceId::CPU_ALL));
+    }
+
+    /// Seconds 0..n at CPU busy .5 (ACTIVE, CPU S = 0) with the NVMe disk 0 at queue 2 and 20 ms latency over
+    /// `busy` and idle elsewhere.
+    fn disk_trace(busy: std::ops::Range<i64>, n: i64) -> Vec<SecondInput> {
+        let mut frames = trace(|_| 0.5, n);
+        for f in &mut frames {
+            let t = f.t.micros() / SECOND_US;
+            let on = busy.contains(&t);
+            f.disks.push(DiskSignals {
+                disk: 0,
+                queue: Some(if on { 2.0 } else { 0.0 }),
+                latency_ms: Some(if on { 20.0 } else { 0.0 }),
+                ..DiskSignals::default()
+            });
+        }
+        frames
+    }
+
+    #[test]
+    fn a_disk_burst_is_limiter_exactly_over_its_seconds() {
+        let frames = disk_trace(10..20, 30);
+        let (labels, _) = run(&frames);
+        let disk = ResourceId::disk(0);
+        let s = |t: usize| labels[t].smoothed_of(disk);
+        assert_eq!(
+            (s(9), s(10), s(19), s(20)),
+            (Some(0.0), Some(1.0), Some(1.0), Some(0.0))
+        );
+        let limiter: Vec<usize> = labels
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.dominant == Some(disk))
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(
+            limiter,
+            (10..20).collect::<Vec<_>>(),
+            "no onset delay and no tail"
+        );
+    }
+
+    #[test]
+    fn a_spike_of_one_or_two_seconds_turns_nothing_on() {
+        for len in [1, 2] {
+            let frames = disk_trace(10..10 + len, 30);
+            let (labels, _) = run(&frames);
+            assert!(
+                labels.iter().all(|l| !l.is_on(ResourceId::disk(0))),
+                "a spike of {len} s"
+            );
+        }
+    }
+
+    #[test]
+    fn a_score_between_the_thresholds_does_not_flap() {
+        // CPU_ALL S = ramp(u, .8, .97): u .8765 and .8935 give S .45 and .55. ON from a busy run, it stays ON
+        // through the band; OFF from S = 0, it stays OFF through it.
+        let band = |t: i64| if t % 2 == 0 { 0.8765 } else { 0.8935 };
+        let frames = trace(
+            |t| match t {
+                0..10 => 1.0,
+                10..40 => band(t),
+                40..60 => 0.5,
+                _ => band(t),
+            },
+            90,
+        );
+        let (labels, _) = run(&frames);
+        for (t, l) in labels.iter().enumerate() {
+            let s = l.smoothed_of(ResourceId::CPU_ALL).unwrap_or(0.0);
+            if (12..38).contains(&t) || (62..88).contains(&t) {
+                assert!((0.4..0.6).contains(&s), "second {t}: S~ {s} is in the band");
+            }
+            let expected = t < 40;
+            assert_eq!(
+                l.is_on(ResourceId::CPU_ALL),
+                expected,
+                "second {t} (S~ {s})"
+            );
+        }
+    }
+
+    #[test]
+    fn on_follows_the_smoothed_score_and_its_thresholds() {
+        // For any sequence of scores, a resource is never ON below .4 and always ON from .6 (DEC-224).
+        perfy_testkit::check("on-follows-s-tilde", 500, |rng, _| {
+            let n = 20 + rng.below(40) as i64;
+            let levels: Vec<f64> = (0..n).map(|_| rng.unit_f64()).collect();
+            let mut frames = trace(|_| 0.5, n);
+            for (f, level) in frames.iter_mut().zip(&levels) {
+                // NVMe latency term: S = ramp(L, 2, 10) at queue 1.
+                f.disks.push(DiskSignals {
+                    disk: 0,
+                    queue: Some(1.0),
+                    latency_ms: Some(2.0 + 8.0 * level),
+                    ..DiskSignals::default()
+                });
+            }
+            let (labels, _) = run(&frames);
+            let disk = ResourceId::disk(0);
+            for l in &labels {
+                let s = l
+                    .smoothed_of(disk)
+                    .ok_or_else(|| format!("{:?}: no S~", l.t))?;
+                if l.is_on(disk) && s < OFF_THRESHOLD {
+                    return Err(format!("{:?}: ON at S~ {s}", l.t));
+                }
+                if l.dominant == Some(disk) && s < OFF_THRESHOLD {
+                    return Err(format!("{:?}: limiter at S~ {s}", l.t));
+                }
+                if s >= ONSET && !l.is_on(disk) {
+                    return Err(format!("{:?}: OFF at S~ {s}", l.t));
+                }
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn the_end_of_the_input_settles_the_last_seconds_with_the_samples_that_exist() {
+        let frames = disk_trace(0..8, 10);
+        let mut c = Classifier::new(Inventory::reference_machine(), ClassifierConfig::default());
+        let mut out = Vec::new();
+        for f in &frames {
+            c.push(f.clone(), &mut out);
+        }
+        assert_eq!(out.len(), 8, "seconds 8 and 9 wait for their look-ahead");
+        assert_eq!(c.pending(), Some(Timestamp::from_secs(8)));
+        c.flush(&mut out);
+        assert_eq!(c.pending(), None);
+        let disk = ResourceId::disk(0);
+        let tail: Vec<(Option<f64>, bool)> = out
+            .iter()
+            .skip(8)
+            .map(|s| (s.label.smoothed_of(disk), s.label.is_on(disk)))
+            .collect();
+        // Second 8: median of 6..9 (1, 1, 0, 0) = .5, in the band after ON; second 9: median of 7..9 = 0.
+        assert_eq!(tail, [(Some(0.5), true), (Some(0.0), false)]);
+        let ticks: Vec<Timestamp> = out.iter().map(|s| s.label.t).collect();
+        let inputs: Vec<Timestamp> = out.iter().map(|s| s.input.t).collect();
+        assert_eq!(ticks, frames.iter().map(|f| f.t).collect::<Vec<_>>());
+        assert_eq!(inputs, ticks, "each label comes with its own input");
     }
 }

@@ -52,11 +52,26 @@ fn at(inputs: &[SecondInput], start: i64) -> Vec<SecondInput> {
         .collect()
 }
 
-/// The week: two F2 builds a day on days 0-4 (10 builds), 120 s of F14 inference on days 1, 3 and 5 (three
+/// The week: two F2 builds a day on days 0-4 (10 builds, each cut to 295 s of compiling: two a day stay under the
+/// 10 min of a recurring day, with the labels of DEC-224 that follow the load from its first second), 120 s of F14 inference on days 1, 3 and 5 (three
 /// AI sessions, below the AI minimum of 1 h), 120 s of F5b commit pressure on days 0, 2, 4 and 6, and the F6
 /// SMR copy on day 7.
 fn week() -> Vec<SecondInput> {
     let f2 = traces::f2();
+    let idle = f2.first().expect("F2").clone();
+    let f2: Vec<SecondInput> = f2
+        .iter()
+        .map(|i| {
+            let t = i.t.micros() / 1_000_000;
+            let mut out = if (325..330).contains(&t) {
+                idle.clone()
+            } else {
+                i.clone()
+            };
+            out.t = i.t;
+            out
+        })
+        .collect();
     let f14 = traces::f14();
     let f5b = traces::f5b();
     let mut out = Vec::new();
@@ -178,7 +193,7 @@ fn a_replayed_week_gives_build_advice_ai_early_signals_and_cross_workload_items(
         .iter()
         .find(|i| i.rule.id() == "BUILD.cpu")
         .expect("BUILD.cpu");
-    // 248 (DEC-205): 50 min of builds over 5 days hold under 10 min of all-core time a day: not recurring yet.
+    // 248 (DEC-205): 49 min of builds over 5 days hold under 10 min of all-core time a day: not recurring yet.
     assert_eq!(cpu.phase, Phase::EarlySignal);
     assert!(
         cpu.notes.iter().any(|n| n.starts_with("Not advised yet")),

@@ -822,8 +822,8 @@ fn the_workload_line_shows_the_live_label() {
             clock.advance_micros(tick.micros_since(last_tick(&common::trace())));
             h.run();
             assert_eq!(value_of(&h, "Workload"), expected);
-            wait(&mut h, &clock, 4);
-            assert_eq!(value_of(&h, "Workload"), "label stale (4\u{a0}s)");
+            wait(&mut h, &clock, 6);
+            assert_eq!(value_of(&h, "Workload"), "label stale (6\u{a0}s)");
         }
     }
 }

@@ -11,37 +11,37 @@ idle gate: active
   [ ] Memory S 0.00 > 0
 workload rule: Game: Game Mode is active
 resources:
-  CPU (all cores): raw 0.000, S~ 0.000, off (up 0, down 71), coverage 0.80, onsets 0
+  CPU (all cores): raw 0.000, S~ 0.000, off, coverage 0.80, onsets 0
     u = 0.250; ramp 0.8..0.97 [PAL] -> 0.000
     u_core = 0.300; ramp 0.9..0.98 [P] -> 0.000
     q [u >= .7] = 0.000; ramp 2..10 [PAL] -> 0.000
     missing: SDK
-  CPU (single thread): raw 0.000, S~ 0.000, off (up 0, down 71), coverage 1.00, onsets 0
+  CPU (single thread): raw 0.000, S~ 0.000, off, coverage 1.00, onsets 0
     t = 0.600; ramp 0.85..0.97 [P] -> 0.000
     note: top thread 5001 of game.exe (k = 0, w = 1)
     note: PresentMon corroborator: CPU busy / F 0.48 >= .9 and GPU busy / F 0.96 <= .75: false
-  Memory: raw 0.000, S~ 0.000, off (up 0, down 71), coverage 1.00, onsets 0
+  Memory: raw 0.000, S~ 0.000, off, coverage 1.00, onsets 0
     1 - a = 0.440; ramp 0.9..0.95 [PAL] -> 0.000
     h (pages input/s) = 5.000; ramp 250..2500 [P] -> 0.000
-  Commit charge: raw 0.000, S~ 0.000, off (up 0, down 71), coverage 1.00, onsets 0
+  Commit charge: raw 0.000, S~ 0.000, off, coverage 1.00, onsets 0
     c = 0.680; ramp 0.9..0.98 [PAL] -> 0.000
-  Memory bandwidth: raw 0.000, S~ 0.000, off (up 0, down 0), coverage 1.00, onsets 0
-  GPU 0: raw 1.000, S~ 1.000, on (up 71, down 0), coverage 1.00, onsets 3
+  Memory bandwidth: raw 0.000, S~ 0.000, off, coverage 1.00, onsets 0
+  GPU 0: raw 1.000, S~ 1.000, on, coverage 1.00, onsets 3
     g = max(overall, 3D, Compute) = 0.980; ramp 0.85..0.97 [MS] -> 1.000
     rb = GPU busy / F = 0.964; ramp 0.8..0.95 [P] -> 1.000
-  VRAM 0: raw 0.000, S~ 0.000, off (up 0, down 71), coverage 1.00, onsets 0
+  VRAM 0: raw 0.000, S~ 0.000, off, coverage 1.00, onsets 0
     v [spill] = 0.127; ramp 0.9..0.98 [P] -> 0.000
     s [spill] = 0.000; ramp 0.02..0.1 [P] -> 0.000
     note: spill: s >= 0.02 false, host buffers of a CPU/GPU split false, evictions rising false, stutter with non-local growth false
-  Disk 0: raw 0.000, S~ 0.000, off (up 0, down 71), coverage 1.00, onsets 0
+  Disk 0: raw 0.000, S~ 0.000, off, coverage 1.00, onsets 0
     L [Q >= 1] (ms) = 0.100; ramp 2..10 [MS] -> 0.000
     throughput / C_obs = 0.000; ramp 0.8..0.95 [P] -> 0.000
-  Disk 1: raw 0.000, S~ 0.000, off (up 0, down 71), coverage 1.00, onsets 0
+  Disk 1: raw 0.000, S~ 0.000, off, coverage 1.00, onsets 0
     b [Q >= 1] = 0.000; ramp 0.8..0.97 [PAL] -> 0.000
     L [Q > 1] (ms) = 0.000; ramp 15..35 [G] -> 0.000
-  Network 0: raw 0.000, S~ 0.000, off (up 0, down 71), coverage 1.00, onsets 0
+  Network 0: raw 0.000, S~ 0.000, off, coverage 1.00, onsets 0
     u_net = 0.000; ramp 0.7..0.95 [P] -> 0.000
-  Network 1: raw -, S~ -, off (up 0, down 0), coverage 0.00, onsets 0
+  Network 1: raw -, S~ -, off, coverage 0.00, onsets 0
     u_net = -; ramp 0.7..0.95 [P] -> -
     missing: throughput, capacity, errors
 frames: usable; F 8.30 ms, T 16.67 ms, n 1, G 7.50 ms, C 4.00 ms, H 0.10; quantised false, vsync false, app false, quantised-limited -

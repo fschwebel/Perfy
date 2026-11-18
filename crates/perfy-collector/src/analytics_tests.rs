@@ -911,13 +911,19 @@ fn the_online_path_stores_a_record_per_second_and_the_keep_hint_of_the_idle_gate
         MachineFacts::from_items(&synth::reference_facts()),
         ClassifierConfig::default(),
     );
-    for (input, s) in h.expected.iter().zip(&stored) {
-        let label = engine.step(input);
+    // The collector's stop settled the last seconds with the samples that existed, as the engine's finish does.
+    let mut settled = Vec::new();
+    for input in &h.expected {
+        engine.push(input.clone(), &mut settled);
+    }
+    engine.finish(&mut settled);
+    assert_eq!(settled.len(), stored.len());
+    for (label, s) in settled.iter().map(|x| &x.label).zip(&stored) {
         assert_eq!(
-            &quantized(&label, engine.bound()),
+            &quantized(label, engine.bound()),
             s,
             "second {}",
-            input.t.micros()
+            label.t.micros()
         );
     }
     let states: Vec<&str> = stored

@@ -13,7 +13,7 @@ use crate::analytics::{ANALYSED_GROUP, episode_row, session_row};
 use crate::recompute::{InputStream, References};
 use perfy_analyze::ClassifierConfig;
 use perfy_analyze::engine::LabelEngine;
-use perfy_analyze::pipeline::{Episode, TickLabel};
+use perfy_analyze::pipeline::{Episode, Settled, TickLabel};
 use perfy_analyze::record;
 use perfy_analyze::session::{Session, SessionTracker};
 use perfy_model::frame::SampleFlags;
@@ -214,18 +214,71 @@ impl Replay<'_> {
     fn open_in_block(&self) -> bool {
         self.engine.open_starts().any(|s| self.owns(s))
             || self.sessions.open_since().is_some_and(|s| self.owns(s))
+            || self.waiting_in_block()
     }
 
-    /// Ends the open episodes and session, as at a stop of the collector.
-    fn stop(&mut self) {
-        self.episodes.extend(self.engine.finish());
+    /// Whether an older second of the block still waits for its look-ahead (its label is settled 2 s after it,
+    /// DEC-224): every second stepped from the oldest waiting one on waits.
+    fn waiting_in_block(&self) -> bool {
+        let (Some(from), Some(last)) = (self.engine.pending_since(), self.last_t) else {
+            return false;
+        };
+        let i = self.block.ticks.partition_point(|t| *t < from);
+        let ticks = self.block.ticks.get(i..).unwrap_or_default();
+        let older = self.older.get(i..).unwrap_or_default();
+        ticks
+            .iter()
+            .zip(older)
+            .take_while(|(t, _)| **t <= last)
+            .any(|(_, o)| *o)
+    }
+
+    /// Ends the open episodes and session, as at a stop of the collector: the seconds waiting for their look-ahead
+    /// are labelled with the samples that exist first.
+    fn stop(&mut self, host: &mut dyn Host) -> Result<(), String> {
+        let mut settled = Vec::new();
+        let episodes = self.engine.finish(&mut settled);
+        self.record(settled, host)?;
+        self.episodes.extend(episodes);
         self.ended.extend(self.sessions.finish());
+        Ok(())
+    }
+
+    /// Records the labels the engine settled: those of the block's older seconds become its new samples; every one
+    /// goes to the session tracker with its input.
+    fn record(&mut self, settled: Vec<Settled>, host: &mut dyn Host) -> Result<(), String> {
+        for Settled { label, input } in settled {
+            let t = label.t;
+            if self.in_block(t)
+                && let Ok(i) = self.block.ticks.binary_search(&t)
+                && self.older.get(i).copied().unwrap_or(false)
+            {
+                record_label(
+                    &label,
+                    self.engine.labels_bound(),
+                    &mut self.catalogue,
+                    &mut self.columns,
+                    self.count,
+                    host,
+                )?;
+                if let Some(r) = self.relabelled.get_mut(i) {
+                    *r = true;
+                }
+                self.count += 1;
+                if !label.is_labelled() {
+                    self.unlabelled += 1;
+                }
+            }
+            self.ended.extend(self.sessions.observe(&input, &label));
+        }
+        self.episodes.extend(self.engine.take_episodes());
+        Ok(())
     }
 
     /// Steps one stored second whose stored label has `stored` as its version.
     fn step(
         &mut self,
-        input: &perfy_analyze::signals::SecondInput,
+        input: perfy_analyze::signals::SecondInput,
         stored: Option<u32>,
         host: &mut dyn Host,
     ) -> Result<(), String> {
@@ -240,37 +293,16 @@ impl Replay<'_> {
             && v != last
             && gap
         {
-            self.stop();
+            self.stop(host)?;
         }
         if stored.is_some() {
             self.last_version = stored;
         }
         self.last_t = Some(t);
-        let label = self.engine.step(input);
+        let mut settled = Vec::with_capacity(perfy_analyze::pipeline::LOOKAHEAD.saturating_add(1));
+        self.engine.push(input, &mut settled);
         self.replayed += 1;
-        if self.in_block(t)
-            && let Ok(i) = self.block.ticks.binary_search(&t)
-            && self.older.get(i).copied().unwrap_or(false)
-        {
-            record_label(
-                &label,
-                self.engine.bound(),
-                &mut self.catalogue,
-                &mut self.columns,
-                self.count,
-                host,
-            )?;
-            if let Some(r) = self.relabelled.get_mut(i) {
-                *r = true;
-            }
-            self.count += 1;
-            if !label.is_labelled() {
-                self.unlabelled += 1;
-            }
-        }
-        self.ended.extend(self.sessions.observe(input, &label));
-        self.episodes.extend(self.engine.take_episodes());
-        Ok(())
+        self.record(settled, host)
     }
 
     /// Whether a row that starts at `start` belongs to the block: it starts at a relabelled second.
@@ -418,7 +450,7 @@ pub(crate) fn plan_block_with(
             })
             .collect();
         drop(view);
-        for input in &inputs {
+        for input in inputs {
             steps += 1;
             if steps.is_multiple_of(STEPS_PER_CHECK) {
                 let passed = block.ticks.partition_point(|t| *t < input.t);
@@ -431,8 +463,9 @@ pub(crate) fn plan_block_with(
             let Some(stored) = versions.get(&input.t.micros()).copied() else {
                 continue;
             };
+            let t = input.t;
             r.step(input, stored, host)?;
-            if input.t >= b && !r.open_in_block() {
+            if t >= b && !r.open_in_block() {
                 tail_done = true;
                 break;
             }
@@ -441,7 +474,7 @@ pub(crate) fn plan_block_with(
         // block: the next second, whenever it comes, ends what is open (as the collector's stop did, if it
         // stopped), so they end here and the tail need not read on.
         if !tail_done && to >= b && r.last_t.is_none_or(|last| to.micros_since(last) > SILENCE) {
-            r.stop();
+            r.stop(host)?;
             tail_done = true;
         }
         from = to;
@@ -451,7 +484,7 @@ pub(crate) fn plan_block_with(
         if limit < cap {
             return Ok(Planned::NotReady);
         }
-        r.stop();
+        r.stop(host)?;
     }
     let episodes: Vec<_> = r
         .episodes

@@ -456,25 +456,47 @@ impl Stored {
         Vec<(perfy_analyze::score::ResourceId, EntityKey)>,
     )> {
         let mut engine = self.engine();
-        self.inputs
-            .iter()
-            .map(|i| {
-                let l = engine.step(i);
-                (l, engine.bound().to_vec())
-            })
-            .collect()
+        let mut out = Vec::new();
+        let mut settled = Vec::new();
+        let mut take = |settled: &mut Vec<perfy_analyze::pipeline::Settled>,
+                        engine: &LabelEngine| {
+            for s in settled.drain(..) {
+                out.push((s.label, engine.labels_bound().to_vec()));
+            }
+        };
+        for i in &self.inputs {
+            engine.push(i.clone(), &mut settled);
+            take(&mut settled, &engine);
+        }
+        engine.finish(&mut settled);
+        take(&mut settled, &engine);
+        out
     }
 
-    /// The Explain trace of the second `at` (the seconds before it warm the classifier up).
+    /// The Explain trace of the second `at`: the seconds before it warm the classifier up, and the two after it
+    /// (when the input has them) complete its S̃, as online.
     pub fn explain(&self, at: Timestamp) -> Option<Explanation> {
-        let mut engine = self.engine();
-        for i in &self.inputs {
-            if i.t == at {
-                return Some(engine.step_explained(i));
-            }
-            engine.step(i);
+        if !self.inputs.iter().any(|i| i.t == at) {
+            return None;
         }
-        None
+        let mut engine = self.engine();
+        let mut warm = Vec::new();
+        let mut out = Vec::new();
+        for i in &self.inputs {
+            // A second is settled by its own push or a later one: the pushes before `at` need no trace.
+            if i.t < at {
+                engine.push(i.clone(), &mut warm);
+                warm.clear();
+                continue;
+            }
+            engine.push_explained(i.clone(), &mut out);
+            if let Some(found) = out.iter().position(|e| e.label.t == at) {
+                return Some(out.swap_remove(found));
+            }
+            out.clear();
+        }
+        engine.flush_explained(&mut out);
+        out.into_iter().find(|e| e.label.t == at)
     }
 }
 

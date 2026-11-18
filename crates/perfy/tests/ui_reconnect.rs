@@ -310,7 +310,7 @@ fn a_stall_after_the_replay_caught_up_still_reads_stale() {
     let (mut h, _, clock) = backlog_harness(DARK);
     click_reconnect(&mut h);
     assert!(!h.state().model.waiting_for_data());
-    clock.advance_micros(4_000_000);
+    clock.advance_micros(6_000_000);
     h.run();
-    assert!(workload(&h).contains("stale (4"), "{}", workload(&h));
+    assert!(workload(&h).contains("stale (6"), "{}", workload(&h));
 }

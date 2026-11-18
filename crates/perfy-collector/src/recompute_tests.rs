@@ -98,12 +98,19 @@ fn labels_and_episodes(
     let mut engine = offline.engine();
     let mut labels = Vec::with_capacity(offline.inputs.len());
     let mut episodes = Vec::new();
+    let mut settled = Vec::new();
     for i in &offline.inputs {
-        let l = engine.step(i);
-        labels.push((l, engine.bound().to_vec()));
+        engine.push(i.clone(), &mut settled);
+        for s in settled.drain(..) {
+            labels.push((s.label, engine.labels_bound().to_vec()));
+        }
         episodes.extend(engine.take_episodes());
     }
-    episodes.extend(engine.finish());
+    // The collector's stop settles the last seconds with the samples that exist.
+    episodes.extend(engine.finish(&mut settled));
+    for s in settled.drain(..) {
+        labels.push((s.label, engine.labels_bound().to_vec()));
+    }
     (labels, episodes)
 }
 

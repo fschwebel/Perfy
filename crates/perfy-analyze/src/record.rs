@@ -67,8 +67,13 @@ use perfy_model::time::Timestamp;
 /// such a drive had no class unless NVMe health series made it flash, so it was scored with the hard-disk formula and
 /// had none of the tags that need a class (`smr_cliff`, `stutter_disk`, `nvme_thermal`). Its DISK score, so the state and
 /// the dominant resource of its seconds, can change in any workload; labels of machines without such a drive do not
-/// change. The relabel of DEC-153 recomputes the stored seconds.
-pub const CLASSIFIER_VERSION: u32 = 14;
+/// change. The relabel of DEC-153 recomputes the stored seconds. 15 (322, DEC-224): S̃ is the median of the raw S of
+/// t − 2 … t + 2, centred on its second (a label is settled 2 s after its second), and the ON/OFF hysteresis has no
+/// time holds (ON at S̃ ≥ .6, OFF below .4): the state, roles, dominant resource and tags of seconds of every workload
+/// can change. The same raise covers the 1 s readings the collector holds across a written-once gap (309, DEC-223), so that
+/// a contended second keeps its `ppt_limit`, `tdc_limit` or `edc_limit` tag and its thermal run. The relabel of
+/// DEC-153 recomputes the stored seconds.
+pub const CLASSIFIER_VERSION: u32 = 15;
 /// Source of the label series.
 pub const SOURCE: &str = "analytics";
 

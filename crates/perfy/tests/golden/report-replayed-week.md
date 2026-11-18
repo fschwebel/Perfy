@@ -5,9 +5,9 @@ Summary: 0 items to act on (0 alerts). Workloads with data: BUILD (evidence mini
 As of: 2026-10-11 (data window 2026-09-11T12:00:00Z to 2026-10-11T12:00:00Z UTC)
 
 - Generated: 2026-10-11T12:05:00Z
-- Perfy version: <version>; classifier version: 14
+- Perfy version: <version>; classifier version: 15
 - Inventory: no snapshot
-- Coverage: labels over the last 30 days: 3360 labelled active seconds on 6 days, 13 sessions, 16 episodes
+- Coverage: labels over the last 30 days: 3310 labelled active seconds on 6 days, 13 sessions, 16 episodes
 - Redaction: on (user name, computer name, user-profile paths, e-mail addresses, SIDs, UUIDs, MAC addresses, interface aliases)
 - Order: alerts, then advice, the cheapest first, then by score; then information, early signals, passed checks, checks waiting for data and declined items; checks that do not apply to this PC are left out
 
@@ -30,6 +30,25 @@ Nothing to act on.
 
 ## Early signals
 
+### BUILD.cpu All-core CPU-bound builds (Compiling)
+
+- State: early signal \(cost free, confidence low, score 0.490\)
+- Finding: All CPU cores were busy and limited compiling in 100 % of 49 min of compiling over 5 days: the build used the whole processor, as a parallel build is designed to. Perfy is not sure yet: there is too little data for advice so far.
+- Free fixes:
+  1. Use a compiler cache \(sccache, ccache or buildcache\) for repeated builds: cl.exe ran without one.
+- Evidence:
+  - cause: cl.exe 19 % of CPU time, MsMpEng.exe 7.8 %, other 73 %; Compiling 100 %
+  - when: 10 times on 5 days, 49 min in all; longest 4 min on 2026-10-04 10:00 UTC, 4 min on 2026-10-04 12:00, 4 min on 2026-10-05 10:00
+  - telemetry label.role.cpu\_all: all cores limited 100 % of compiling time
+  - telemetry workload\_session.top: compilers among the busiest programs, without a compiler cache: cl.exe
+  - telemetry recurrence: every core limited compiling for 10 min or more on 0 days; advice needs 3 days
+  - telemetry data period: 49 min of compiling in 10 sessions on 5 days, 2026-10-04 to 2026-10-08
+- Missing inputs:
+  - fact: CPU line-up for this CPU
+- Notes:
+  - Not advised yet: every core limited compiling for 10 min or more on 0 days; advice needs 3 days. A single evening or burst is not a pattern.
+  - Early signal from 49 min of compiling in 10 sessions on 5 days, 2026-10-04 to 2026-10-08: shown as information until it recurs.
+
 ### AI.membw Part of the model runs from system memory (Local AI)
 
 - State: early signal \(cost free, confidence low, score 0.490\)
@@ -45,25 +64,6 @@ Nothing to act on.
 - Notes:
   - The Memory profile check has no conclusion yet; check it first.
   - Early signal from 6 min of local AI use in 3 sessions on 3 days, 2026-10-05 to 2026-10-09: shown as information until the evidence minimum \(≥ 3 sessions and ≥ 1 h\) is met.
-
-### BUILD.cpu All-core CPU-bound builds (Compiling)
-
-- State: early signal \(cost free, confidence low, score 0.483\)
-- Finding: All CPU cores were busy and limited compiling in 99 % of 50 min of compiling over 5 days: the build used the whole processor, as a parallel build is designed to. Perfy is not sure yet: there is too little data for advice so far.
-- Free fixes:
-  1. Use a compiler cache \(sccache, ccache or buildcache\) for repeated builds: cl.exe ran without one.
-- Evidence:
-  - cause: cl.exe 19 % of CPU time, MsMpEng.exe 7.8 %, other 73 %; Compiling 100 %
-  - when: 10 times on 5 days, 50 min in all; longest 5 min on 2026-10-04 10:00 UTC, 5 min on 2026-10-04 12:00, 5 min on 2026-10-05 10:00
-  - telemetry label.role.cpu\_all: all cores limited 99 % of compiling time
-  - telemetry workload\_session.top: compilers among the busiest programs, without a compiler cache: cl.exe
-  - telemetry recurrence: every core limited compiling for 10 min or more on 0 days; advice needs 3 days
-  - telemetry data period: 50 min of compiling in 10 sessions on 5 days, 2026-10-04 to 2026-10-08
-- Missing inputs:
-  - fact: CPU line-up for this CPU
-- Notes:
-  - Not advised yet: every core limited compiling for 10 min or more on 0 days; advice needs 3 days. A single evening or burst is not a pattern.
-  - Early signal from 50 min of compiling in 10 sessions on 5 days, 2026-10-04 to 2026-10-08: shown as information until it recurs.
 
 ## All good
 
@@ -90,8 +90,8 @@ Nothing to act on.
 
 - Evidence: 10 sessions, 0.8 h on 5 days
 - Evidence minimum ≥ 10 builds or ≥ 2 h: met
-- States: Limited 98.7 %, Not limited 1.3 %
-- Limiters (share of the workload's seconds as dominant): CPU \(all cores\) 98.7 %
+- States: Limited 100.0 %
+- Limiters (share of the workload's seconds as dominant): CPU \(all cores\) 100.0 %
 
 ### AI
 
@@ -114,7 +114,7 @@ None in the data window.
   - disks with health series: 1
   - drives with a stored write rate: 2; fill level on 0 drive-days of the last 90 days, long writes read on 0 of them \(at most 180\)
   - primary network interface over the last 24 h: no data; NET episodes from the stored labels
-  - labels over the last 30 days: 3360 labelled active seconds on 6 days, 13 sessions, 16 episodes
+  - labels over the last 30 days: 3310 labelled active seconds on 6 days, 13 sessions, 16 episodes
   - cool-start clock of the CPU: first 10 s of 13 of 13 all-core runs since 2026-09-11 \(at most 100\), 3 started at least 15 °C below the temperature limit: none \(fewer than 5\)
   - peak VRAM per main process \(gaming sessions\) and per AI process \(local AI sessions\): no data
   - parked flags of the CCD without V-Cache during gaming sessions: no V-Cache CCD in the inventory, or no data

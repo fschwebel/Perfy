@@ -35,16 +35,15 @@ use perfy_wire::timeline::TimelineRun;
 use perfy_wire::ui::{MAX_QUERY_IDS, SeriesData, SeriesQuery, Tier};
 use std::collections::BTreeMap;
 
-/// The score at and above which a resource turns on (after 3 s), drawn as the track's tick.
+/// The smoothed score at and above which a resource turns on, drawn as the track's tick.
 pub const ON_LEVEL: f64 = 0.6;
-/// The score below which a resource is not saturated again (after 5 s; the classifier's role "off").
+/// The smoothed score below which a resource is not saturated again (the classifier's role "off").
 pub const OFF_LEVEL: f64 = 0.4;
 /// The lead of the limiter under which the panel says by how much it leads.
 pub const CLOSE_LEAD: f64 = 0.3;
 /// The heading of the block and its hover text.
 pub const HEADING: &str = "Saturation";
-pub const HEADING_HOVER: &str = "Score from 0 to 1, not a utilisation. A resource is on after 3 s at 0.6 or more, \
-                                 and not saturated again after 5 s below 0.4.";
+pub const HEADING_HOVER: &str = "Score from 0 to 1, not a utilisation. A resource is on at 0.6 or more, and not saturated again below 0.4.";
 /// The word of a resource's lowest state, the classifier's role "off", everywhere the window names it (item 318):
 /// the fold of the resources with a score and no row (item 302), headed "Not saturated (n)", the role word of a row,
 /// the legend of the resource lanes, a resource lane's hover text and the value of a `label.role.*` series.

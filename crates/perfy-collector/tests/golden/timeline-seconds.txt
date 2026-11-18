@@ -1,13 +1,12 @@
 labels from 2026-10-04T00:00:00Z to 2026-10-04T00:04:00Z (4 min, per second)
-240 second(s) labelled; classifier version 14
-from      to          s  state          limiter  also on  workload  confidence  reason        tags
-00:00:00  00:00:59   60  IDLE           -        -        -               75 %  -             -
-00:01:00  00:01:03    4  UNCONSTRAINED  -        -        BUILD           70 %  -             -
-00:01:04  00:02:59  116  LIMITED        CPU_ALL  -        BUILD           80 %  DOMINANT_MAX  -
-00:03:00  00:03:59   60  IDLE           -        -        -               75 %  -             -
+240 second(s) labelled; classifier version 15
+from      to          s  state    limiter  also on  workload  confidence  reason        tags
+00:00:00  00:00:59   60  IDLE     -        -        -               75 %  -             -
+00:01:00  00:02:59  120  LIMITED  CPU_ALL  -        BUILD           80 %  DOMINANT_MAX  -
+00:03:00  00:03:59   60  IDLE     -        -        -               75 %  -             -
 episodes (1):
 start                 end                     s  resource  sustained  confidence  workload  tags  top images
-2026-10-04T00:01:00Z  2026-10-04T00:03:00Z  120  CPU_ALL   yes              79 %  BUILD     -     cl.exe 27 %
+2026-10-04T00:01:00Z  2026-10-04T00:03:00Z  120  CPU_ALL   yes              80 %  BUILD     -     cl.exe 27 %
 sessions (1):
 start                 end                   workload    s  limiters (share of its seconds)  top images   fps p50/p1
-2026-10-04T00:01:00Z  2026-10-04T00:03:00Z  BUILD     120  CPU_ALL 97 %                     cl.exe 27 %  -
+2026-10-04T00:01:00Z  2026-10-04T00:03:00Z  BUILD     120  CPU_ALL 100 %                    cl.exe 27 %  -

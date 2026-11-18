@@ -4,12 +4,14 @@
 //!
 //! - a snapshot applies from the first second strictly after it was taken (`t > taken_at`);
 //! - it changes something only when the inventory it gives (from the [`Layout`] and the facts) differs from the
-//!   inventory in use; then the classifier restarts (its state is lost, as in a gap).
+//!   inventory in use; then the classifier restarts (its state is lost, as in a gap): the seconds the old one has
+//!   waiting for their look-ahead settle first, with the samples that exist, under the old resource binding
+//!   ([`LabelEngine::labels_bound`]).
 
 use crate::explain::Explanation;
 use crate::inventory::{ClassifierConfig, Inventory};
 use crate::mapper::{Layout, MachineFacts};
-use crate::pipeline::{Classifier, Episode, TickLabel};
+use crate::pipeline::{Classifier, Episode, Settled};
 use crate::record;
 use crate::score::ResourceId;
 use crate::signals::SecondInput;
@@ -25,6 +27,8 @@ pub struct LabelEngine {
     pending: VecDeque<(Timestamp, MachineFacts)>,
     classifier: Classifier,
     bound: Vec<(ResourceId, EntityKey)>,
+    /// The binding of the labels the last call settled, when a change of facts replaced it in that call.
+    settled_bound: Option<Vec<(ResourceId, EntityKey)>>,
     /// Episodes of classifiers replaced by a change of facts, not taken yet.
     retired: Vec<Episode>,
 }
@@ -41,26 +45,30 @@ impl LabelEngine {
             inventory,
             pending: VecDeque::new(),
             bound,
+            settled_bound: None,
             retired: Vec::new(),
         }
     }
 
-    /// An inventory snapshot's facts, taken at `taken_at`; applied by the first [`LabelEngine::step`] after it.
+    /// An inventory snapshot's facts, taken at `taken_at`; applied by the first [`LabelEngine::push`] after it.
     pub fn snapshot(&mut self, taken_at: Timestamp, facts: MachineFacts) {
         self.pending.push_back((taken_at, facts));
     }
 
     /// Applies a new `[analytics]` configuration from the next second on (M8.15, a reload): when it differs, the
-    /// classifier restarts as after a gap and its open episodes end here.
-    pub fn set_config(&mut self, cfg: ClassifierConfig) {
+    /// classifier restarts as after a gap; the seconds it has waiting settle into `out` and its open episodes end
+    /// here.
+    pub fn set_config(&mut self, cfg: ClassifierConfig, out: &mut Vec<Settled>) {
+        self.settled_bound = None;
         if cfg == self.cfg {
             return;
         }
         self.cfg = cfg;
-        let old = std::mem::replace(
+        let mut old = std::mem::replace(
             &mut self.classifier,
             Classifier::new(self.inventory.clone(), self.cfg.clone()),
         );
+        old.flush(out);
         self.retired.extend(old.finish());
     }
 
@@ -82,7 +90,17 @@ impl LabelEngine {
         &self.bound
     }
 
-    fn apply_facts(&mut self, t: Timestamp) {
+    /// The resources and entities of the labels the last call settled: [`LabelEngine::bound`], or the binding a
+    /// change of facts in that call replaced (the old classifier's seconds settle with it; the new one settles
+    /// at most an unlabelled second in that call, which has no resource values).
+    pub fn labels_bound(&self) -> &[(ResourceId, EntityKey)] {
+        self.settled_bound.as_deref().unwrap_or(&self.bound)
+    }
+
+    /// Applies the snapshots due at `t`; returns the classifier they replaced, with its binding, when the
+    /// inventory changed (once, however many snapshots applied: the classifiers between saw no second).
+    fn apply_facts(&mut self, t: Timestamp) -> Option<Classifier> {
+        let mut changed = false;
         while self.pending.front().is_some_and(|(at, _)| t > *at) {
             let Some((_, facts)) = self.pending.pop_front() else {
                 break;
@@ -96,25 +114,49 @@ impl LabelEngine {
                 continue;
             }
             self.inventory = inventory;
-            self.bound = record::bind(&self.layout, &self.inventory);
-            let old = std::mem::replace(
-                &mut self.classifier,
-                Classifier::new(self.inventory.clone(), self.cfg.clone()),
-            );
+            changed = true;
+        }
+        if !changed {
+            return None;
+        }
+        let bound = record::bind(&self.layout, &self.inventory);
+        self.settled_bound = Some(std::mem::replace(&mut self.bound, bound));
+        Some(std::mem::replace(
+            &mut self.classifier,
+            Classifier::new(self.inventory.clone(), self.cfg.clone()),
+        ))
+    }
+
+    /// Takes one second ([`Classifier::push`]): the labels it settles go to `out`, oldest first, with their
+    /// inputs; their binding is [`LabelEngine::labels_bound`].
+    pub fn push(&mut self, input: SecondInput, out: &mut Vec<Settled>) {
+        self.settled_bound = None;
+        if let Some(mut old) = self.apply_facts(input.t) {
+            old.flush(out);
             self.retired.extend(old.finish());
         }
+        self.classifier.push(input, out);
     }
 
-    /// Classifies one second.
-    pub fn step(&mut self, input: &SecondInput) -> TickLabel {
-        self.apply_facts(input.t);
-        self.classifier.step(input)
+    /// [`LabelEngine::push`] with the Explain trace of each second it settles.
+    pub fn push_explained(&mut self, input: SecondInput, out: &mut Vec<Explanation>) {
+        self.settled_bound = None;
+        if let Some(mut old) = self.apply_facts(input.t) {
+            old.flush_explained(out);
+            self.retired.extend(old.finish());
+        }
+        self.classifier.push_explained(input, out);
     }
 
-    /// Classifies one second with its Explain trace.
-    pub fn step_explained(&mut self, input: &SecondInput) -> Explanation {
-        self.apply_facts(input.t);
-        self.classifier.step_explained(input)
+    /// Settles the seconds waiting for their look-ahead, with the samples that exist, and their traces.
+    pub fn flush_explained(&mut self, out: &mut Vec<Explanation>) {
+        self.settled_bound = None;
+        self.classifier.flush_explained(out);
+    }
+
+    /// The oldest second waiting for its look-ahead ([`Classifier::pending`]).
+    pub fn pending_since(&self) -> Option<Timestamp> {
+        self.classifier.pending()
     }
 
     /// The starts of the episode runs still open ([`Classifier::open_starts`]).
@@ -129,15 +171,19 @@ impl LabelEngine {
         out
     }
 
-    /// Closes the open runs and returns the remaining episodes; the engine starts again (as after a gap).
-    pub fn finish(&mut self) -> Vec<Episode> {
-        let old = std::mem::replace(
+    /// The end of the input (a stop): the seconds waiting for their look-ahead settle into `out` with the samples
+    /// that exist, the open runs close and the remaining episodes are returned; the engine starts again (as after a
+    /// gap).
+    pub fn finish(&mut self, out: &mut Vec<Settled>) -> Vec<Episode> {
+        self.settled_bound = None;
+        let mut old = std::mem::replace(
             &mut self.classifier,
             Classifier::new(self.inventory.clone(), self.cfg.clone()),
         );
-        let mut out = std::mem::take(&mut self.retired);
-        out.extend(old.finish());
-        out
+        old.flush(out);
+        let mut episodes = std::mem::take(&mut self.retired);
+        episodes.extend(old.finish());
+        episodes
     }
 }
 
@@ -177,40 +223,53 @@ mod tests {
             13,
             "both GPUs count as discrete without facts"
         );
+        let mut out = Vec::new();
         for t in 0..5 {
-            e.step(&busy(t));
+            e.push(busy(t), &mut out);
         }
         e.snapshot(
             Timestamp::from_micros(5_500_000),
             MachineFacts::from_items(&synth::reference_facts()),
         );
-        e.step(&busy(5));
+        out.clear();
+        e.push(busy(5), &mut out);
         assert_eq!(
             e.bound().len(),
             13,
             "not before the second after the snapshot"
         );
-        let label = e.step(&busy(6));
+        out.clear();
+        e.push(busy(6), &mut out);
         assert_eq!(
             e.bound().len(),
             11,
             "the integrated GPU is no longer scored"
         );
-        assert!(
-            !label.is_on(ResourceId::CPU_ALL),
-            "the classifier restarted"
+        let settled: Vec<i64> = out.iter().map(|s| s.label.t.micros() / 1_000_000).collect();
+        assert_eq!(
+            settled,
+            [4, 5],
+            "the classifier restarted: the old one's waiting seconds settle"
+        );
+        assert_eq!(
+            e.labels_bound().len(),
+            13,
+            "they keep the binding they were classified with"
         );
         e.snapshot(
             Timestamp::from_secs(7),
             MachineFacts::from_items(&synth::reference_facts()),
         );
-        for t in 7..12 {
-            e.step(&busy(t));
+        out.clear();
+        e.push(busy(7), &mut out);
+        assert!(out.is_empty(), "second 6 waits for second 8");
+        for t in 8..13 {
+            out.clear();
+            e.push(busy(t), &mut out);
+            assert_eq!(out.len(), 1, "equal facts change nothing (second {t})");
+            assert_eq!(e.labels_bound().len(), 11);
         }
-        assert!(
-            e.step(&busy(12)).is_on(ResourceId::CPU_ALL),
-            "equal facts change nothing"
-        );
+        assert!(out[0].label.is_on(ResourceId::CPU_ALL));
     }
 
     #[test]

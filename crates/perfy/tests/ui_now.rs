@@ -3445,9 +3445,9 @@ fn the_limiter_line_is_hidden_without_label_series() {
 fn an_old_label_reads_as_stale() {
     for look in [DARK, LIGHT] {
         let (mut h, clock) = clocked(fixture_source(), look);
-        clock.advance_micros(5_000_000);
+        clock.advance_micros(6_000_000);
         h.run();
-        assert_eq!(value_of(&h, "Limiter"), "label stale (5\u{a0}s)");
+        assert_eq!(value_of(&h, "Limiter"), "label stale (6\u{a0}s)");
     }
 }
 

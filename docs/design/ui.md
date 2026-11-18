@@ -1096,8 +1096,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     broken by priority."), a higher bar not counted ("GPU scores higher but is caused by another resource.", "... but
     is ruled out by the frame timing."), frames held to vsync steps, a lead under 0.3 when the confidence is not
     high ("Leads CPU (all cores) by 0.08."); for a second not limited or capped, a resource on but not counted.
-    Then "Saturation" ("Explain saturation"; hover: "Score from 0 to 1, not a utilisation. A resource is on after 3 s
-    at 0.6 or more, and not saturated again after 5 s below 0.4."), one row per resource: its name (cut with "…", the
+    Then "Saturation" ("Explain saturation"; hover: "Score from 0 to 1, not a utilisation. A resource is on at 0.6 or
+    more, and not saturated again below 0.4."; DEC-224), one row per resource: its name (cut with "…", the
     full name on hover), a bar on a 0-1 track with a tick at 0.6, in the resource's family colour and shade of the
     Limited by lane (DEC-130; at least 3:1 against the track in both themes), and the role word from `label.role`
     ("limiter", "on", "not counted", "not saturated"; item 318: the classifier's "off" has one word, the legend's,

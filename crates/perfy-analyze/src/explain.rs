@@ -1,5 +1,5 @@
 //! Explain (docs/design/analytics.md §12): re-runs the classifier with tracing over the raw data around one
-//! second and reports why it got its label: per-resource raw S, S̃, ON/OFF and hysteresis counters; every
+//! second and reports why it got its label: per-resource raw S, S̃ and ON/OFF; every
 //! contributing signal with its value, thresholds and provenance; the rule path (idle gate, workload rule,
 //! causality marks, suppressions, tie-break, CAPPED tests); the confidence breakdown; missing sources with
 //! their `Unavailable` reason; and the error signals that create no score.
@@ -38,9 +38,6 @@ pub struct ResourceExplain {
     pub raw: Option<f64>,
     pub smoothed: Option<f64>,
     pub on: bool,
-    /// Consecutive samples with S̃ ≥ .6 and with S̃ < .4.
-    pub up: u32,
-    pub down: u32,
     pub coverage: f64,
     pub missing: Vec<&'static str>,
     pub terms: Vec<Term>,
@@ -72,13 +69,32 @@ pub struct Explanation {
 }
 
 impl Classifier {
-    /// Classifies one second and returns its trace.
-    pub fn step_explained(&mut self, input: &SecondInput) -> Explanation {
-        let (label, detail) = self.step_detailed(input);
-        let mut e = build(label, detail, input);
-        e.missing_sources = missing_sources(&input.unavailable, self.inventory());
-        e
+    /// [`Classifier::push`] with the trace of each second it settles, appended to `out`.
+    pub fn push_explained(&mut self, input: SecondInput, out: &mut Vec<Explanation>) {
+        let inv = self.inventory().clone();
+        self.push_detailed(input, &mut |label, detail, input| {
+            out.push(explained(label, detail, &input, &inv));
+        });
     }
+
+    /// [`Classifier::flush`] with the trace of each second it settles, appended to `out`.
+    pub fn flush_explained(&mut self, out: &mut Vec<Explanation>) {
+        let inv = self.inventory().clone();
+        self.flush_detailed(&mut |label, detail, input| {
+            out.push(explained(label, detail, &input, &inv));
+        });
+    }
+}
+
+fn explained(
+    label: TickLabel,
+    detail: Detail,
+    input: &SecondInput,
+    inv: &Inventory,
+) -> Explanation {
+    let mut e = build(label, detail, input);
+    e.missing_sources = missing_sources(&input.unavailable, inv);
+    e
 }
 
 /// The missing sources of a second for the CPU's vendor (N3C-F10): without either the Ryzen Master SDK or the
@@ -99,36 +115,45 @@ pub fn missing_sources(
 
 /// Re-runs the classifier over `frames` (the raw data around `at`, oldest first) and explains the second `at`.
 /// Returns `None` when `at` is not in `frames`. The frames before `at` warm up smoothing, hysteresis and the
-/// run counters; Explain gives the online result only when they cover the same history (at least the longest
-/// window, 60 s).
+/// run counters, and the [`crate::pipeline::LOOKAHEAD`] frames after it complete its S̃ (without them the
+/// second is settled with the samples that exist, as at the end of a run); Explain gives the online result only
+/// when they cover the same history (at least the longest window, 60 s).
 pub fn explain(
     frames: &[SecondInput],
     inventory: &Inventory,
     cfg: &ClassifierConfig,
     at: Timestamp,
 ) -> Option<Explanation> {
-    let end = frames.iter().position(|f| f.t == at)?;
+    frames.iter().position(|f| f.t == at)?;
     let mut c = Classifier::new(inventory.clone(), cfg.clone());
-    let (before, rest) = frames.split_at(end);
-    for f in before {
-        c.step(f);
+    let mut warm = Vec::new();
+    let mut out = Vec::new();
+    for f in frames {
+        if f.t < at {
+            c.push(f.clone(), &mut warm);
+            warm.clear();
+        } else {
+            c.push_explained(f.clone(), &mut out);
+            if let Some(i) = out.iter().position(|e| e.label.t == at) {
+                return Some(out.swap_remove(i));
+            }
+        }
     }
-    rest.first().map(|f| c.step_explained(f))
+    c.flush_explained(&mut out);
+    out.into_iter().find(|e| e.label.t == at)
 }
 
 fn build(label: TickLabel, d: Detail, input: &SecondInput) -> Explanation {
     let resources = d
         .tracks
         .iter()
-        .map(|(r, raw, smoothed, tr)| {
+        .map(|(r, raw, smoothed, on)| {
             let sc = d.scores.iter().find(|s| s.resource == *r);
             ResourceExplain {
                 resource: *r,
                 raw: *raw,
                 smoothed: *smoothed,
-                on: tr.on,
-                up: tr.up,
-                down: tr.down,
+                on: *on,
                 coverage: sc.map_or(0.0, |s| s.coverage.value()),
                 missing: sc.map_or_else(Vec::new, |s| s.coverage.missing.clone()),
                 terms: sc.map_or_else(Vec::new, |s| s.terms.clone()),
@@ -330,13 +355,11 @@ impl Explanation {
         for r in self.resources.iter().filter(|_| self.active) {
             let _ = writeln!(
                 s,
-                "  {}: raw {}, S~ {}, {} (up {}, down {}), coverage {:.2}, onsets {}{}",
+                "  {}: raw {}, S~ {}, {}, coverage {:.2}, onsets {}{}",
                 resource_text(r.resource),
                 opt(r.raw, 3),
                 opt(r.smoothed, 3),
                 if r.on { "on" } else { "off" },
-                r.up,
-                r.down,
                 r.coverage,
                 r.onsets,
                 if r.marks.is_empty() {

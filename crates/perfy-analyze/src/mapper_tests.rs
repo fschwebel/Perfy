@@ -1983,3 +1983,33 @@ fn a_contended_second_keeps_the_ppt_tag_and_the_thermal_run() {
     assert!(contended.contains(Tag::ThermalLimit), "{contended}");
     assert!(tags[3].contains(Tag::ThermalLimit), "{}", tags[3]);
 }
+
+/// Items 309 and 322 (DEC-223, DEC-224): the held readings add no lag under the centred S~. A run at the package's
+/// limits whose SDK sample is left out of every third second (the contended seconds) gets, second by second, the
+/// labels of the same run written every second: state, scores, ON-mask and tags, the PPT and thermal tags included.
+#[test]
+fn held_readings_label_each_second_as_readings_written_every_second() {
+    let l = layout(&sdk_keys());
+    let inv = l.inventory(&MachineFacts::default());
+    let inputs = |contended: bool| -> Vec<SecondInput> {
+        let mut m = Mapper::new(l.clone());
+        (0..30)
+            .map(|s| {
+                let sdk = !(contended && s % 3 == 2);
+                let mut i = m.second(Timestamp::from_secs(1 + s), &sdk_second(sdk), None);
+                i.cpu.busy = Some(1.0);
+                i.cpu.busy_core = Some(1.0);
+                i.mem.available = Some(0.5);
+                i
+            })
+            .collect()
+    };
+    let cfg = crate::inventory::ClassifierConfig::default();
+    let (held, _) = crate::pipeline::classify(&inputs(true), &inv, &cfg);
+    let (written, _) = crate::pipeline::classify(&inputs(false), &inv, &cfg);
+    assert_eq!(held, written);
+    assert!(
+        held.iter()
+            .all(|l| l.tags.contains(crate::label::Tag::PptLimit))
+    );
+}

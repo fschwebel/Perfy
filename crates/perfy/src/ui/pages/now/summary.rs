@@ -56,7 +56,7 @@ fn age_and_limiter(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
 }
 
 /// The live limiter line (UIR-08): "Workload: Gaming   Limited by: GPU   High confidence" (the top bar's fields) with the dominant resource's swatch and
-/// the classifier's codes in the hover text; "label stale (n s)" in the warning colour beyond 3 s; nothing when
+/// the classifier's codes in the hover text; "label stale (n s)" in the warning colour beyond 5 s; nothing when
 /// the catalogue has no label series.
 fn limiter_line(ui: &mut egui::Ui, model: &Model) {
     if !model.has_label_series() {

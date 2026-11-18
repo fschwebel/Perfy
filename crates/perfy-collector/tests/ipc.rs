@@ -410,10 +410,11 @@ fn os_subscribe_continues_without_hole_or_duplicate() {
 }
 
 /// BC-310 (LUI-01, UIR-08): with the native source the online classifier labels every second, and a
-/// `Subscribe(All)` subscriber receives `label.state` on `sys` within 2 s of the first frame of the 1 s group
-/// (before the fix the labels went to the store only, so the UI read "Waiting for the classifier").
+/// `Subscribe(All)` subscriber receives `label.state` on `sys` within 4 s of the first frame of the 1 s group
+/// (before the fix the labels went to the store only, so the UI read "Waiting for the classifier"): 2 s, and the
+/// 2 s after the first second that its label is settled with (DEC-224, `pipeline::LOOKAHEAD`).
 #[test]
-fn os_a_subscriber_receives_the_live_label_within_2_s() {
+fn os_a_subscriber_receives_the_live_label_within_4_s() {
     let mut host = Host::start_native("ipc-live-label");
     let mut c = host.client();
     let state = series_id(&mut c, "label.state");
@@ -444,8 +445,9 @@ fn os_a_subscriber_receives_the_live_label_within_2_s() {
     }
     host.stop();
     let after = label_after.expect("no label.state frame within 30 s");
+    let ahead = u64::try_from(perfy_analyze::pipeline::LOOKAHEAD).expect("look-ahead");
     assert!(
-        after <= Duration::from_secs(2),
+        after <= Duration::from_secs(2 + ahead),
         "label.state after {after:?}"
     );
 }

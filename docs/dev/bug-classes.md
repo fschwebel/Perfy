@@ -3700,7 +3700,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: a component that builds frames for the store is given the ring as well, and pushes after the
   writer's queue accepted the frame (the ring/store seam of ipc.md §6.3).
 - **Regression test**: `perfy-collector` `analytics::tests::every_stored_label_frame_enters_the_live_ring`,
-  `tests/ipc.rs` `os_a_subscriber_receives_the_live_label_within_2_s`, and `tests/replay_e2e.rs`
+  `tests/ipc.rs` `os_a_subscriber_receives_the_live_label_within_4_s` (2 s until DEC-224), and `tests/replay_e2e.rs`
   `os_the_pipe_serves_the_replayed_frames`.
 - **Instances**:
   - 2026-10-09: `perfy-collector` `analytics::Worker::write` (fixed).
@@ -13841,6 +13841,119 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-18 (item 307, review m4): fixed: `sensors::net_positions` gave one catalogue place to two inventory slots
     with one entity value (in any case), whose rows then merged; the first slot takes the place, the others come after
     the catalogue's adapters (test `sensors` `two_slots_of_one_adapter_keep_two_rows`).
+
+### BC-3021 A per-second state computed from a trailing window, so that it describes earlier seconds
+
+- **Class**: a value stored or shown for second t is a statistic of t − n … t (a trailing median or mean), so a change
+  of the load shows about n / 2 seconds late, and the label disagrees with the raw curve drawn beside it.
+- **Seen in**: 2026-11-18, live data on the development PC: over 1 092 s the stored `label.score.<kind>` equalled the
+  trailing median of 5 of the raw scores exactly, so the labels trailed the raw data by about 2 s
+  (`pipeline::Track::push`, item 322).
+- **Search**: the classifier's windows (`rg -n "median\(|SMOOTHING_WINDOW|VecDeque" crates/perfy-analyze/src`) and the
+  window's (`rg -ni "moving average|rolling|trailing" crates/perfy/src`). The other windows are rules over the past
+  by definition, stated as durations (commit growth over the last 60 s, throttle bits in 3 of the last 5 s,
+  `thermal_limit` for 3 samples, the spin run, the VR compositor's 5 s, the encoder and SMR runs): not instances.
+  The window draws no moving average.
+- **Prevention**: a smoothed value of a second is centred on it (S̃ = median of t − 2 … t + 2, DEC-224); the label
+  is settled when its look-ahead has arrived (`pipeline::LOOKAHEAD`).
+- **Regression test**: `perfy-analyze` `pipeline::tests::a_disk_burst_is_limiter_exactly_over_its_seconds` (failed
+  before: S̃ 0, 0, 1, 1 at seconds 9, 10, 19, 20), `the_smoothed_score_is_the_median_centred_on_its_second`.
+- **Instances**:
+  - 2026-11-18 (item 322): `pipeline::Track` (fixed).
+
+### BC-3022 A time hold that keeps a state after its own condition ended
+
+- **Class**: a state machine needs its condition for n samples before it switches, or keeps the state for n samples
+  after the condition ended, so the state is shown while its own measure says the opposite (a limiter with a bar
+  at 0).
+- **Seen in**: 2026-11-18, Bottlenecks' Explain panel: a disk named limiter with its bar at 0, 4 s after its burst
+  ended (ON after 3 samples at S̃ ≥ .6, OFF after 5 below .4; item 322).
+- **Search**: hold counters (`rg -n "_SAMPLES|_HOLD|up >=|down >=" crates/perfy-analyze/src`). `THERMAL_SAMPLES`
+  (a tag that needs 3 samples) and `VR_COMPOSITOR_HOLD_SECONDS` (a VR session that survives 15 s) are documented
+  rules [P] of a tag and of a workload, not of a state shown with a measure that contradicts it: kept.
+- **Prevention**: the ON/OFF hysteresis has thresholds and no time hold (ON at S̃ ≥ .6, OFF below .4, DEC-224); the
+  median keeps spikes of 1 or 2 s out.
+- **Regression test**: `perfy-analyze` `pipeline::tests::on_follows_the_smoothed_score_and_its_thresholds` (property
+  test; failed before), `a_score_between_the_thresholds_does_not_flap` (failed before),
+  `a_spike_of_one_or_two_seconds_turns_nothing_on` (passed before too: the median alone keeps spikes out),
+  `hysteresis_switches_at_its_thresholds_without_time_holds`.
+- **Instances**:
+  - 2026-11-18 (item 322): `pipeline::Track::push` (`ON_SAMPLES`, `OFF_SAMPLES`; removed).
+
+### BC-3023 A reader of the newest label that assumes it is written within its second
+
+- **Class**: a consumer of the labels assumes that the label of second t exists once the raw second t does: an age
+  limit, a read range that ends at t + 1, a replay that stops at the block's end, while the label of t is settled
+  with the two seconds after it (DEC-224).
+- **Seen in**: 2026-11-18, item 322: the window's live label would have read "label stale" at every second (limit
+  3 s, labels about 3 s old when they arrive); `query explain` read up to t + 1 s; the relabel stopped at the
+  block's end with its last two seconds unsettled.
+- **Search**: the label's age and the ranges read around a labelled second (`rg -n "LABEL_STALE_US|age_us"
+  crates/perfy/src`, `rg -n "\.explain\(|at\.micros\(\) \+ 1_000_000|input\.t >= b" crates/perfy-collector/src`),
+  and the live readers (Now's limiter line and AI card, the top bar, `waiting_for_data`): all read
+  `LABEL_STALE_US`.
+- **Prevention**: `LABEL_STALE_US` and the Explain read range are derived from `pipeline::LOOKAHEAD`; the relabel
+  waits while an older second of its block waits for its look-ahead (`Replay::waiting_in_block`).
+- **Regression test**: `perfy` `tests/ui_now.rs` `an_old_label_reads_as_stale`, `tests/ui_shell.rs` (live label
+  line), `tests/ui_reconnect.rs` `a_stall_after_the_replay_caught_up_still_reads_stale` (updated to 6 s);
+  `perfy-collector` `timeline::tests::explain_recomputes_the_stored_label_of_a_second`, the relabel tests
+  (`relabel::tests::a_session_that_began_after_the_upgrade_does_not_hold_the_block`).
+- **Instances**:
+  - 2026-11-18 (item 322): `app::LABEL_STALE_US`, `timeline::render_explain`, `recompute::Stored::explain`,
+    `relabel::Replay` (fixed).
+
+### BC-3024 Seconds waiting in a look-ahead dropped at the end of the input
+
+- **Class**: a stage that holds the last inputs until later ones arrive drops them when the input ends (a stop, a
+  restart of the stage, a gap), so the last seconds get no output or one computed from another run.
+- **Seen in**: 2026-11-18, item 322 (design): the classifier settles a second when the input 2 s later arrives.
+- **Search**: every end of a classifier (`rg -n "finish\(|set_config|rebind|Msg::Stop|apply_facts"
+  crates/perfy-analyze/src crates/perfy-collector/src`): the collector's stop, a new layout, a new configuration, a
+  change of facts, a gap, an unjudged second that ends the run, the relabel's stop at a restart by another build,
+  the end of `classify` and of Explain's recompute. Each settles the waiting seconds with the samples that exist
+  (`Classifier::flush`, `LabelEngine::finish`).
+- **Prevention**: `Classifier::finish` settles before it closes the runs; `LabelEngine::finish`, `set_config` and a
+  change of facts hand the settled labels to the caller.
+- **Regression test**: `perfy-analyze`
+  `pipeline::tests::the_end_of_the_input_settles_the_last_seconds_with_the_samples_that_exist`,
+  `engine::tests::a_snapshot_applies_from_the_second_after_it_was_taken_and_only_when_facts_change`;
+  `perfy-collector` `analytics::tests::the_online_path_stores_a_record_per_second_and_the_keep_hint_of_the_idle_gate`
+  (a record for every second, the last two included).
+- **Instances**: none shipped (found in design).
+
+### BC-3025 A text that still describes a rule that changed
+
+- **Class**: a hover text, a lesson or a design document states the parameters of a rule that the code no longer
+  applies.
+- **Seen in**: 2026-11-18, item 322: the Saturation heading's hover ("on after 3 s at 0.6 or more, and not saturated
+  again after 5 s below 0.4"), the lesson "How the score becomes a verdict" and Explain's "(up n, down n)" counters
+  described the removed holds.
+- **Search**: `rg -n "after 3 s|after 5 s|in a row|consecutive samples|up \{\}, down" crates docs` and the texts
+  that name the smoothing (`rg -n "smoothed over|median of the last" crates docs`).
+- **Prevention**: a change of a rule's parameters searches the window's texts, the lessons and the design documents
+  for them in the same commit.
+- **Regression test**: `perfy` `tests/ui_learn.rs` (golden `learn-machines.txt`), `perfy-analyze` `tests/explain.rs`
+  (golden `explain-f3.txt`).
+- **Instances**:
+  - 2026-11-18 (item 322): `scores::HEADING_HOVER`, `learn/lessons/m0/l0_2.md`, `explain::Explanation::render`,
+    ui.md and analytics.md §8 c, §12 (fixed).
+
+### BC-3026 A test fixture that meets its expectation through an artefact of the rule under test
+
+- **Class**: a fixture sits on a threshold of another rule and stays on the expected side only through a delay or
+  a loss of the rule it feeds, so correcting that rule flips an unrelated expectation.
+- **Seen in**: 2026-11-18, item 322: the replayed week's two builds a day (2 × 300 s of compiling) stayed under the
+  10 min of a recurring day only because each build lost its first 4 s to the classifier's onset delay;
+  without it BUILD.cpu became Advised.
+- **Search**: the tests that failed with the centred median and no holds (the gate's full run): the timeline and
+  wire rows of the 4 s onset (`UNCONSTRAINED 4 s`), the Compare and Advice goldens (98.7 % limited) and the week
+  fixture. Only the week fixture sat on a threshold; the others recorded the onset itself and now show 100 %.
+- **Prevention**: a fixture meant to stay under a threshold stays under it by a margin of its own (each build cut to
+  295 s of compiling).
+- **Regression test**: `perfy-collector`
+  `workload_cmd::tests::a_replayed_week_gives_build_advice_ai_early_signals_and_cross_workload_items`.
+- **Instances**:
+  - 2026-11-18 (item 322): `workload_cmd_tests::week` (fixed).
 ### BC-3044 A value that means "not filled" dropped in a field the device reports
 
 - **Class**: a judgement of a vendor record treats one value as "not filled" (the 0 a caller's zeroing leaves) and

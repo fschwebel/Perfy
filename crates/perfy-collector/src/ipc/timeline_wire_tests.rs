@@ -39,8 +39,8 @@ fn ask(h: &Harness, req: &TimelineRequest) -> Result<TimelineReply, Refusal> {
     )
 }
 
-/// The runs per second are the rows of `timeline-seconds.txt`: idle 60 s, unconstrained 4 s, CPU_ALL limited
-/// 116 s (BUILD), idle 60 s; and the reply passes the wire's checks (runs in order, without overlap).
+/// The runs per second are the rows of `timeline-seconds.txt`: idle 60 s, CPU_ALL limited 120 s (BUILD; the centred S~
+/// of DEC-224 has no onset delay), idle 60 s; and the reply passes the wire's checks (runs in order, without overlap).
 #[test]
 fn runs_per_second_are_the_console_rows() {
     let h = scenario("timeline-wire-seconds");
@@ -63,13 +63,12 @@ fn runs_per_second_are_the_console_rows() {
         rows,
         [
             (0, 60, LabelState::Idle, None, None),
-            (60, 4, LabelState::Unconstrained, None, Some(3)),
-            (64, 116, LabelState::Limited, Some("CPU_ALL"), Some(3)),
+            (60, 120, LabelState::Limited, Some("CPU_ALL"), Some(3)),
             (180, 60, LabelState::Idle, None, None),
         ]
     );
     assert_eq!(
-        reply.runs[2].reason.as_ref().map(Name::as_str),
+        reply.runs[1].reason.as_ref().map(Name::as_str),
         Some("DOMINANT_MAX")
     );
     assert_eq!(reply.episodes.len(), 1);
@@ -112,7 +111,7 @@ fn runs_per_minute_merge_minutes_with_the_same_main_label() {
 fn a_workload_keeps_only_its_runs_episodes_and_sessions() {
     let h = scenario("timeline-wire-workload");
     let build = ask(&h, &request(0, SECONDS, TimelinePer::Second, Some(3))).expect("timeline");
-    assert_eq!(build.runs.len(), 2);
+    assert_eq!(build.runs.len(), 1);
     assert!(build.runs.iter().all(|r| r.workload == Some(3)));
     let game = ask(&h, &request(0, SECONDS, TimelinePer::Second, Some(2))).expect("timeline");
     assert!(game.runs.is_empty() && game.episodes.is_empty() && game.sessions.is_empty());

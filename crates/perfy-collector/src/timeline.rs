@@ -602,7 +602,9 @@ pub fn render_explain(
 ) -> Result<String, String> {
     let at = Timestamp::from_micros(at.micros().div_euclid(1_000_000) * 1_000_000);
     let from = Timestamp::from_micros(at.micros() - recompute::WARM_UP_SECONDS * 1_000_000);
-    let to = Timestamp::from_micros(at.micros() + 1_000_000);
+    // The seconds after `at` that its centred S̃ reads (DEC-224): the stored label was settled with them.
+    let ahead = i64::try_from(perfy_analyze::pipeline::LOOKAHEAD).unwrap_or(0);
+    let to = Timestamp::from_micros(at.micros() + (ahead + 1) * 1_000_000);
     let data = recompute::read(view, from, to)?.with_config(cfg.clone());
     let Some(explanation) = data.explain(at) else {
         return Err(format!(

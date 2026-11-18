@@ -15,7 +15,6 @@
 
 use crate::inventory::{GpuKind, Inventory};
 use crate::label::{Tag, Tags};
-use crate::score::MemBwRules;
 use crate::signals::{ProcessKey, ProcessSample, SecondInput, ratio};
 use crate::workload::{Workload, WorkloadDecision};
 use perfy_model::time::Timestamp;
@@ -180,6 +179,23 @@ pub struct AiSecond {
     pub notes: Vec<String>,
 }
 
+impl AiSecond {
+    /// The limiter (§4.3) from the second's other tags (GPU `power`, `thermal`, `vram_bw`), known once the second's
+    /// S̃ is (`vram_bw` needs the GPU ON), with its Explain lines; `cpu_inference` whether rule (ii) holds.
+    pub fn settle(&mut self, tags: Tags, mem_bw_on: bool, cpu_inference: bool) {
+        self.limiter = limiter_of(tags.union(self.tags), mem_bw_on);
+        self.notes.push(format!(
+            "limiter: {} (rule {} of ai-inference.md §4.3)",
+            self.limiter.text(),
+            self.limiter.rule()
+        ));
+        if cpu_inference && self.limiter != Limiter::CpuInference {
+            self.notes
+                .push("the CPU inference rule also holds".to_owned());
+        }
+    }
+}
+
 /// State across seconds: P, its non-local baseline and the KV reference.
 #[derive(Debug, Clone, Default)]
 pub struct AiState {
@@ -228,16 +244,14 @@ impl AiState {
     }
 
     /// The AI second of an ACTIVE second of the AI workload; `None` for another workload or when no member of
-    /// the workload is in the second's process list. `tags` are the second's other tags (GPU `power`,
-    /// `thermal`, `vram_bw`); `mem_bw_on` whether MEM_BW is on.
+    /// the workload is in the second's process list. `mem_bw_on` whether MEM_BW is on. The limiter is the one of the
+    /// AI tags alone until [`AiSecond::settle`] gives it the second's other tags.
     pub fn evaluate(
         &mut self,
         input: &SecondInput,
         inv: &Inventory,
         decision: &WorkloadDecision,
-        rules: &MemBwRules,
         mem_bw_on: bool,
-        tags: Tags,
     ) -> Option<AiSecond> {
         if decision.workload != Workload::Ai {
             return None;
@@ -491,7 +505,7 @@ impl AiState {
             ),
         );
 
-        let limiter = limiter_of(tags.union(out), mem_bw_on);
+        let limiter = limiter_of(out, mem_bw_on);
         let where_text = match adapter {
             Some(a) => format!(
                 "GPU {a}: in VRAM {:.1} GB, in system memory {:.1} GB ({:.1} GB as read)",
@@ -501,7 +515,7 @@ impl AiState {
             ),
             None => "the CPU (no GPU memory)".to_owned(),
         };
-        let mut notes = vec![
+        let notes = vec![
             format!(
                 "model in {} on {where_text}; {} threads at full load; VRAM of other programs {}",
                 p.image,
@@ -514,15 +528,7 @@ impl AiState {
                 compute.map_or_else(|| "-".to_owned(), |c| format!("{c:.2}")),
                 mem_act.map_or_else(|| "-".to_owned(), |m| format!("{m:.2}"))
             ),
-            format!(
-                "limiter: {} (rule {} of ai-inference.md §4.3)",
-                limiter.text(),
-                limiter.rule()
-            ),
         ];
-        if rules.cpu_inference && limiter != Limiter::CpuInference {
-            notes.push("the CPU inference rule also holds".to_owned());
-        }
         Some(AiSecond {
             placement,
             phase,

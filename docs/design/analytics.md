@@ -6,7 +6,8 @@ IDLE, UNCONSTRAINED or CAPPED), a confidence and the top processes. This documen
 F1-F15 fixtures. Advice built on these labels: [advisor.md](advisor.md); pages that show them: [ui.md](ui.md).
 
 Status: v1 design, 2026-10-03 (from the planning phase); M6b online classifier, stored labels, Timeline and Explain
-implemented 2026-10-04 (§3.1, §8, §11, §12, §14)
+implemented 2026-10-04 (§3.1, §8, §11, §12, §14); centred S̃ and hysteresis without time holds 2026-11-18
+(DEC-224, §8 c)
 
 Sources: approved plan §4.6; detailed plan §3.5; design review PA-1 to PA-13 (`wf_e72bb429-52a`); analytics research
 track "spec v0" and critic (`wf_79bd1fb9-077`). Where they differ, the approved plan wins; the resolutions are listed
@@ -35,7 +36,7 @@ in §14. Milestones: M6a (offline classifier, fixtures), M6b (online classifier,
 | `ramp(x, a, b)` | `clamp((x - a) / (b - a), 0, 1)` |
 | `[cond]` | 1 if the condition holds, else 0 |
 | S | raw saturation score of a resource in one second, 0-1 |
-| S̃ | median of the last 5 raw S of that resource |
+| S̃ | median of the raw S of that resource over the second and the two before and after it (§8 c) |
 | ON | hysteresis state of a resource (§8 c) |
 | T | display refresh period, `1 / refresh` (16.67 ms at 60 Hz) |
 | F, C, G | median frame time, median CPU busy and median GPU busy minus the HAGS bias, per second (§7.2) |
@@ -526,11 +527,25 @@ a) **Idle gate.** The second is ACTIVE if any holds: busy ≥ .10; `t ≥ .5` co
 
 b) **Workload** (§4).
 
-c) **Smoothing and hysteresis.** S̃ = median of the last 5 raw S. OFF → ON when S̃ ≥ .6 for 3 consecutive samples;
-   ON → OFF when S̃ < .4 for 5 consecutive samples. M6a: missing raw S are left out of the median (an even count
-   uses the mean of the two middle values); five missing samples in a row turn the resource OFF. IDLE seconds count
+c) **Smoothing and hysteresis** (DEC-224, item 322). S̃(t) = median of the raw S of t − 2 … t + 2, centred on its
+   second, so that a label lines up with the raw curves (a trailing median of the last 5 described the load of
+   about 2 s earlier). OFF → ON when S̃ ≥ .6; ON → OFF when S̃ < .4; between the two the state is kept (the
+   hysteresis band), with no time hold: a resource is never ON below .4 and always ON from .6. The median alone
+   keeps a spike of 1 or 2 s from turning a resource ON. Missing raw S are left out of the median (an even count
+   uses the mean of the two middle values); a resource without any raw S in its window is OFF. IDLE seconds count
    as raw S = 0. A tick that does not follow the previous one by exactly 1 s restarts smoothing, hysteresis, run
    counters and open episode runs.
+   The label of second t is settled when the input of t + 2 arrives (`pipeline::LOOKAHEAD`): on arrival a second
+   advances every state its raw scores read (workload, VRAM baseline, commit window, MEM_BW rules, spin run, the
+   AI placement and phase), and its S̃, ON-mask, causes that read the ON-mask, dominant, confidence, tags,
+   attribution and episode runs are computed once its look-ahead is there, in input order
+   (`Classifier::push`). The end of a run settles the seconds still waiting with the samples that exist (the
+   median of t − 2 … the last second): a gap, an unjudged second that is not a short stall, a restart of the
+   classifier (new facts, a new configuration or layout) and the collector's stop (`Classifier::flush`,
+   `LabelEngine::finish`). The online classifier therefore writes each label about 2 s after its second, which
+   shows the same moment as the trailing median did; the window's live label is stale only after 5 s
+   (`LABEL_STALE_US`), and a replay served after its end keeps its last two seconds unlabelled until the host
+   stops.
 
 d) **Episodes.** Bounds = the surrounding run of raw S ≥ .4. Shorter than 10 s → counted as a transient, not an
    episode. Same resource with a gap ≤ 15 s → merged. ≥ 60 s → sustained [MS]. Only runs during which the resource
@@ -614,7 +629,7 @@ Stored form (M6b, `perfy_analyze::record`): the record is a set of series of the
 1 s), source `analytics`, catalogued as the `label.*` rows of [metrics.md](metrics.md), written for every second,
 IDLE included: `label.state`, `label.workload` (missing while IDLE), `label.reason` (missing without a reason),
 `label.confidence`, `label.headroom`, `label.tags` (the bitset as an integer, bit = tag code) and
-`label.version` (`perfy_analyze::record::CLASSIFIER_VERSION`, 14 since 308 (a drive whose inventory model holds a whitespace run its entity key collapses gets its class and the tags that need one, so its DISK score, state and dominant resource can change; labels of machines without such a drive unchanged; BC-2952); 13 since 249 (tags only: the `smr_cliff` write run continues through busy seconds that still write at 1 MB/s or more, and a hit needs reads below 5 MB/s; AR-08); 12 since #202 (VR by a compositor's dGPU 3D or Compute share for wired headsets, and the `vr` mapping counted on it; DEC-196); 11 since #200 (VR by SteamVR's server and Virtual Desktop's streamer as well as Meta's runtime, AI by `lms`, `msty-local`, `sd-cli`, `whisper-cli` and `whisper-server`; workload-coverage.md §6-§7); 10 since DEC-172 (the BUILD list of §4, the RENDER workload and its tags, RENDER runs of `perfy run --workload render`, rendering programs out of the GAME fallback) and LV-03 (a second the idle gate cannot judge is unlabelled, LV-SR-01, LV-SR-03 and RND-SR-01 included; §8 a); 9 since TCTL (FPS-F01, tags only: the Tctl of a second is the Ryzen Master SDK's when it has one, else PawnIO's, and a source without a value does not erase the other's reading, BC-2740); 8 since PG-06 (with two or more discrete GPUs the frame-related rules read the card the frames are drawn on, `Inventory::render_gpu`, and the AI rules the card the model is on; and PG-05, tags only: no V-Cache CCD among groups whose kind is not `ccd`, so no `x3d_misplaced` on AMD parts with two core types; labels with one discrete GPU and one core type unchanged); 7 since AI-GPU-IDLE (#83: `g` includes the overall GPU utilisation), AI-OFFLOAD-SPILL (#84: host buffers of a CPU/GPU split are not a spill below full VRAM) and GPU-POWER-CAP (#79: the GPU `power` and `thermal` tags from the agent's measured limits, else the per-model priors); 6 since CPU-SUPPORT A6 and A7, COOLING-REF and the classifier review's fixes N3C-F04 to N3C-F08, tags only; 5 since SPIN-CAP; 4 since X3D-PLACEMENT; 3 since GAME-FOCUS and GAME-LOWFPS; 2 since the AI rules and D24; 1 before) on `sys`; per resource, on its entity (CPU_ALL and CPU_1T on the CPU
+`label.version` (`perfy_analyze::record::CLASSIFIER_VERSION`, 15 since 322 (DEC-224: S̃ centred on its second and the hysteresis without time holds, so the state, roles, dominant resource and tags of seconds of every workload can change; the same raise covers 309, DEC-223: a written-once 1 s reading held across its gap, so that a contended second keeps its `ppt_limit`, `tdc_limit` or `edc_limit` tag and its thermal run); 14 since 308 (a drive whose inventory model holds a whitespace run its entity key collapses gets its class and the tags that need one, so its DISK score, state and dominant resource can change; labels of machines without such a drive unchanged; BC-2952); 13 since 249 (tags only: the `smr_cliff` write run continues through busy seconds that still write at 1 MB/s or more, and a hit needs reads below 5 MB/s; AR-08); 12 since #202 (VR by a compositor's dGPU 3D or Compute share for wired headsets, and the `vr` mapping counted on it; DEC-196); 11 since #200 (VR by SteamVR's server and Virtual Desktop's streamer as well as Meta's runtime, AI by `lms`, `msty-local`, `sd-cli`, `whisper-cli` and `whisper-server`; workload-coverage.md §6-§7); 10 since DEC-172 (the BUILD list of §4, the RENDER workload and its tags, RENDER runs of `perfy run --workload render`, rendering programs out of the GAME fallback) and LV-03 (a second the idle gate cannot judge is unlabelled, LV-SR-01, LV-SR-03 and RND-SR-01 included; §8 a); 9 since TCTL (FPS-F01, tags only: the Tctl of a second is the Ryzen Master SDK's when it has one, else PawnIO's, and a source without a value does not erase the other's reading, BC-2740); 8 since PG-06 (with two or more discrete GPUs the frame-related rules read the card the frames are drawn on, `Inventory::render_gpu`, and the AI rules the card the model is on; and PG-05, tags only: no V-Cache CCD among groups whose kind is not `ccd`, so no `x3d_misplaced` on AMD parts with two core types; labels with one discrete GPU and one core type unchanged); 7 since AI-GPU-IDLE (#83: `g` includes the overall GPU utilisation), AI-OFFLOAD-SPILL (#84: host buffers of a CPU/GPU split are not a spill below full VRAM) and GPU-POWER-CAP (#79: the GPU `power` and `thermal` tags from the agent's measured limits, else the per-model priors); 6 since CPU-SUPPORT A6 and A7, COOLING-REF and the classifier review's fixes N3C-F04 to N3C-F08, tags only; 5 since SPIN-CAP; 4 since X3D-PLACEMENT; 3 since GAME-FOCUS and GAME-LOWFPS; 2 since the AI rules and D24; 1 before) on `sys`; per resource, on its entity (CPU_ALL and CPU_1T on the CPU
 package, MEM, COMMIT and MEM_BW on `mem`, GPU and VRAM on the GPU, DISK on the disk, NET on the interface),
 `label.score.<kind>` (S̃ at 0.1 %, the ratio resolution, instead of a u8) and `label.role.<kind>` (0 OFF, 1 ON,
 2 ON but suppressed or `caused_by` another ON resource, 3 dominant; the dominant resource and the ON-mask are
@@ -720,7 +735,9 @@ before it runs as a service (AGENTS.md §6).
   seal marks moved; a block merged into its day block meanwhile is no longer waited for, so the pass ends,
   N3R-F10); older blocks go first meanwhile.
 - **Determinism.** A relabelled second equals what the online classifier of this build writes when it runs over the
-  same stored inputs from W on. Every state behind a per-second label is at most 300 s deep (smoothing, hysteresis,
+  same stored inputs from W on (each second settled with the two after it, as online; the replay reads on past a
+  block until its older seconds are settled). Every state behind a per-second label is at most 300 s deep
+  (smoothing, hysteresis,
   the 60 s windows, the AI absence of 300 s), except two tied to a run that began before W and still lasts at the
   block start: the CPU_ALL reference clock (`clock_deficit`, the plateau rule) and the spin-limiter run (DEC-150),
   which the replay rebuilds from W. Episodes and sessions belong to the block of their start; the tail gives their
@@ -864,7 +881,8 @@ before it runs as a service (AGENTS.md §6).
   `classify()` with tracing over the raw data around that time; raw data is kept 30 days. After that the answer is
   "raw expired, episode summary only".
 - Content:
-  - per-resource raw S and S̃, ON/OFF and hysteresis counters;
+  - per-resource raw S and S̃ and ON/OFF (the recompute reads the two seconds after the explained one, as the
+    online label did);
   - every contributing signal with its value, threshold, provenance tag ([PAL]/[MS]/[G]/[P]) and source status;
   - the rule path: idle gate, workload rule, causality marks, suppressions, tie-break, CAPPED tests (F, T, n, G, C, H);
   - the confidence breakdown: coverage, margin, independent signals, caps;

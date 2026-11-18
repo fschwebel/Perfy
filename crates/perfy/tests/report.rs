@@ -450,7 +450,23 @@ fn week_trace(path: &Path) {
         groups: vec![TraceGroup::new(group, 1_000_000).expect("group")],
         series,
     };
+    // Each build cut to 295 s of compiling: two a day stay under the 10 min of a recurring day, with the labels of
+    // DEC-224 that follow the load from its first second.
     let f2 = fixture_common::traces::f2();
+    let idle = f2.first().expect("F2").clone();
+    let f2: Vec<perfy_analyze::SecondInput> = f2
+        .iter()
+        .map(|i| {
+            let t = i.t.micros() / 1_000_000;
+            let mut out = if (325..330).contains(&t) {
+                idle.clone()
+            } else {
+                i.clone()
+            };
+            out.t = i.t;
+            out
+        })
+        .collect();
     let f14 = fixture_common::traces::f14();
     let shift = |i: &perfy_analyze::SecondInput, at: i64| {
         let mut i = i.clone();

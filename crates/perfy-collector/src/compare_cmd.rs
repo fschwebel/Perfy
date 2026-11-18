@@ -64,9 +64,12 @@ fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
 /// `smr_cliff` write run and its concurrent-read test) changes a tag only, and v14 (308, BC-2952: a drive's class
 /// found when its inventory model holds a whitespace run its key collapses) can change the DISK score, so the state
 /// and the dominant resource, in any workload; the workload rules read no disk fact, and only machines with such a
-/// drive see a change, so its row counts only where [`Reached::disk_model_run`] says so ([`DISK_MODEL_RUN_RAISES`]).
+/// drive see a change, so its row counts only where [`Reached::disk_model_run`] says so ([`DISK_MODEL_RUN_RAISES`]),
+/// and v15 (322, DEC-224: S̃ centred on its second and the hysteresis without time holds; 309, DEC-223: a written-once 1 s
+/// reading held across its gap, for the CPU limit tags and the thermal run) changes the state and the dominant
+/// resource of seconds in every workload.
 /// A raise needs its row here (`every_classifier_version_has_its_row`).
-const LABEL_CHANGES: [(u32, &[Workload]); 13] = [
+const LABEL_CHANGES: [(u32, &[Workload]); 14] = [
     (2, &[Workload::Ai, Workload::Other]),
     (3, &[Workload::Game, Workload::Other]),
     (4, &[]),
@@ -138,6 +141,19 @@ const LABEL_CHANGES: [(u32, &[Workload]); 13] = [
     (13, &[]),
     (
         14,
+        &[
+            Workload::Vr,
+            Workload::Game,
+            Workload::Build,
+            Workload::Render,
+            Workload::Ai,
+            Workload::Vm,
+            Workload::Media,
+            Workload::Other,
+        ],
+    ),
+    (
+        15,
         &[
             Workload::Vr,
             Workload::Game,

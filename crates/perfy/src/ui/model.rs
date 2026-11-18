@@ -1544,7 +1544,7 @@ impl Model {
         else {
             return false;
         };
-        // Behind the connection by more than the fastest series' staleness (2.5 periods, at least the label's 3 s):
+        // Behind the connection by more than the fastest series' staleness (2.5 periods, at least the label's 5 s):
         // the newest frame would read as old whatever its series. A catalogue of slow groups only is never behind.
         let behind = self
             .fastest_period_us

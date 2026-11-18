@@ -1185,7 +1185,7 @@ pub fn label_line_with(label: &LiveLabel, devices: &DeviceNames, fps: Option<f64
         .join(FIELD_GAP)
 }
 
-/// The text of a live label older than [`crate::ui::app::LABEL_STALE_US`], "label stale (5 s)", with a no-break
+/// The text of a live label older than [`crate::ui::app::LABEL_STALE_US`], "label stale (6 s)", with a no-break
 /// space before the unit (BC-225); `None` while the label is current. The one stale-label rule of the top bar and
 /// Now's limiter line (LA-26): the label's age alone.
 pub fn stale_label(label: &LiveLabel) -> Option<String> {

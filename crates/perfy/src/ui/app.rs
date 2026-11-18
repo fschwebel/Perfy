@@ -294,8 +294,10 @@ const BANNER_DETAILS: &str = "banner_details";
 /// The hover text of a side-bar entry whose page is not built yet.
 pub const NOT_AVAILABLE: &str = "Not available yet";
 
-/// Age beyond which the live label reads "label stale" (the classifier writes one label per second).
-pub const LABEL_STALE_US: i64 = 3_000_000;
+/// Age beyond which the live label reads "label stale": 3 s past the time a label is written, which is
+/// [`perfy_analyze::pipeline::LOOKAHEAD`] seconds after its own second (the classifier writes one label per second,
+/// each settled with the two seconds after it, DEC-224).
+pub const LABEL_STALE_US: i64 = 3_000_000 + perfy_analyze::pipeline::LOOKAHEAD as i64 * 1_000_000;
 
 /// The longest time between two frames of the window while nothing else asks for one and no live data arrives
 /// (UIR-07): ages, staleness and the reconnect countdown move with the clock.
