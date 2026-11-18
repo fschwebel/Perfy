@@ -11956,7 +11956,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `d11_without_inventory_disks_judges_every_drive`, `d11_finds_a_drive_whose_inventory_model_holds_a_double_space`;
   (item 308) `mapper::tests::a_drives_facts_are_found_whatever_the_whitespace_runs_of_its_model`,
   `a_flash_drive_whose_model_holds_a_double_space_is_scored_as_flash`;
-  `perfy` (item 302) `ui::pages::timeline::scores::tests::devices_no_longer_connected_are_not_listed`,
+  `perfy` (item 308) `ui::pages::now::strip::tests::a_drive_heading_takes_its_medium_whatever_the_whitespace_runs_of_its_model`,
+  (item 302) `ui::pages::timeline::scores::tests::devices_no_longer_connected_are_not_listed`,
   `ui::device_names::tests::a_device_is_listed_by_the_inventory_or_left_in_without_one`,
   `a_drive_is_found_whatever_the_whitespace_runs_of_its_model`,
   `ui::pages::timeline::score_lanes::tests::lanes_name_drives_by_their_device_and_skip_drives_no_longer_connected`;
@@ -12001,6 +12002,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     collected); `relabel_worker::store_disk_model` and the window's component, support and learn texts read the
     inventory alone; D-rule SMR matches compare the key's model with the facts table (`SmrDrive::matches`), not with
     the inventory.
+  - 2026-11-18 (item 308): fixed: Now's drive blocks and the Storage tile take a drive's medium from
+    `strip::disk_item`, which joined the catalogue label on `disk.N.model` whole. A drive named by its inventory
+    name ("C: <model> (NVMe)") carries its medium in the label and is not affected; twin drives of one model keep
+    the catalogue label, their key's model, so a twin whose model holds a whitespace run lost its medium ("Twin HDD"
+    instead of "Twin HDD (HDD)"). It compares word by word now. Searched with BC-2999's drive part (a drive named
+    by its key's model where the inventory has its name): `model::entity_label`, `cli::export` and the collector's
+    classifier trace name drives by the key's model by design; every join of a key's model with the inventory in
+    `perfy` goes through `DeviceNames::disk_of_model` (item 302) or `strip::disk_item`.
 
 ### BC-2953 A test's lower time bound started after the instant the product counts from
 

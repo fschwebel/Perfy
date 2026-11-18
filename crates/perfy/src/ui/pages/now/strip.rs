@@ -382,13 +382,16 @@ pub fn dedicated_vram(model: &Model, pci: &str) -> Option<f64> {
 }
 
 /// The inventory field `disk.N.<field>` of the drive whose model is `model_text` (joined on `disk.N.model`, the
-/// model part of the disk's entity key).
+/// model part of the disk's entity key). The two are compared word by word
+/// (`perfy_analyze::mapper::same_disk_model`): the key collapses the whitespace runs that `disk.N.model` keeps
+/// (BC-2952).
 pub fn disk_item<'a>(model: &'a Model, model_text: &str, field: &str) -> Option<&'a str> {
     let snapshot = model.inventory.as_ref()?.as_ref()?;
     let index = snapshot.items.iter().find_map(|i| {
         let rest = i.key.as_str().strip_prefix("disk.")?;
         let (n, name) = rest.split_once('.')?;
-        (name == "model" && i.value == model_text).then_some(n)
+        (name == "model" && perfy_analyze::mapper::same_disk_model(&i.value, model_text))
+            .then_some(n)
     })?;
     let key = format!("disk.{index}.{field}");
     snapshot
@@ -1079,6 +1082,35 @@ mod tests {
         }
         assert_eq!(StorageValue::ActiveTime.name(), "Active time");
         assert_eq!(StorageValue::Throughput.name(), "Read and write");
+    }
+
+    /// BC-2952 (item 308): twin drives keep the catalogue label, the model their keys hold ("Twin HDD", each
+    /// whitespace run collapsed), and the heading of each one's block takes its medium from the inventory, whose
+    /// model keeps a double space ("Twin  HDD"). Compared whole, the heading had no medium.
+    #[test]
+    fn a_drive_heading_takes_its_medium_whatever_the_whitespace_runs_of_its_model() {
+        let mut m = Model::default();
+        m.apply(crate::ui::source::Event::Inventory(Some(
+            perfy_wire::ui::InventorySnapshot {
+                taken_at: Timestamp::from_micros(0),
+                items: [
+                    ("disk.0.model", "Twin  HDD"),
+                    ("disk.0.class", "hdd"),
+                    ("disk.1.model", "Twin  HDD"),
+                    ("disk.1.class", "hdd"),
+                ]
+                .iter()
+                .map(|(k, v)| perfy_wire::ui::InventoryItem {
+                    key: perfy_wire::ui::InventoryKey::new(k).expect("key"),
+                    value: (*v).to_owned(),
+                })
+                .collect(),
+            },
+        )));
+        let entity = perfy_model::identity::EntityKey::disk("Twin  HDD", "0002").expect("key");
+        let heading =
+            super::super::cards::entity_heading(&m, Domain::Disk, "Twin HDD", entity.as_str());
+        assert_eq!(heading.name(), "Twin HDD (HDD)");
     }
 
     /// DEC-182: a drive's rate is its read plus write rate; absurd values (NaN, infinities, negatives) are left
