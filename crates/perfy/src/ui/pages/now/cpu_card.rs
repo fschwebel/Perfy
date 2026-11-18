@@ -656,11 +656,15 @@ fn current(
     }
 }
 
-/// The hover text of a value without one of its own when an input is estimated (R19-F02): why it is drawn weak.
+/// The hover text of a value without one of its own when an input is estimated (R19-F02): why it is drawn weak, in
+/// the words of the first estimated input's source (`model::estimated_text`).
 fn estimated_hover(model: &Model, ids: &[SeriesId]) -> Option<&'static str> {
-    ids.iter()
-        .any(|id| model.freshness(*id) == Some(Freshness::Estimated))
-        .then_some(crate::ui::model::ESTIMATED_TEXT)
+    ids.iter().find_map(|id| match model.freshness(*id) {
+        Some(Freshness::Estimated { processors }) => {
+            Some(crate::ui::model::estimated_text(processors))
+        }
+        _ => None,
+    })
 }
 
 /// Draws a value named `name`, weak when demoted, with an optional hover text, in a live-value cell of `width`

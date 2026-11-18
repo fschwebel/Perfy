@@ -2439,7 +2439,8 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   between two samples, so that a 2 s Super I/O series written once per reading, one reading of which came a tick
   late, stays a 2 s series, `Live::note_gap`, BC-3048; a value flagged ESTIMATED, which only the CPU provider's
   means and maxima over part of their logical processors are, is weak with "estimated: from the logical processors
-  that had a reading" in its hover text) and its source's status (accessible as
+  that had a reading" in its hover text, and a value of another source flagged so with "estimated: from part of its
+  inputs") and its source's status (accessible as
   `<caption> status`); a value undefined without activity (a disk latency without operations, the frame values
   without frames) reads as a dash with the reason in its hover text and no warning (BC-302). A card whose source
   delivers no fresh value names the reason (`broker not running`, `PawnIO not configured`, `no agent in this

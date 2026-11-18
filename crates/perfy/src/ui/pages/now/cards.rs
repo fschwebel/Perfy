@@ -2399,9 +2399,9 @@ fn entity_block(
     taken
 }
 
-/// A value that is not current (UIR-07): a stale value gets its age ("61.1 °C, 12 s old"); an estimated one
-/// (from part of its logical processors, R19-F02) is demoted and its hover text says why; every value is demoted while the
-/// collector is not connected. Returns the text and whether it is demoted (drawn weak).
+/// A value that is not current (UIR-07): a stale value gets its age ("61.1 °C, 12 s old"); an estimated one (from
+/// part of its inputs, R19-F02) is demoted and its hover text says why; every value is demoted while the collector is
+/// not connected. Returns the text and whether it is demoted (drawn weak).
 pub(super) fn demote(
     model: &Model,
     profile: &FormatProfile,
@@ -2417,7 +2417,7 @@ pub(super) fn demote(
             format!("{value}, {} old", profile.duration(age_us as f64 / 1e6)),
             true,
         ),
-        Some(Freshness::Estimated) => (value, true),
+        Some(Freshness::Estimated { .. }) => (value, true),
         _ => (value, !model.is_connected()),
     }
 }
@@ -2625,7 +2625,7 @@ pub fn is_fine(model: &Model, info: &SeriesInfo) -> bool {
     }
     (model
         .freshness(info.id)
-        .is_some_and(|f| matches!(f, Freshness::Fresh | Freshness::Estimated))
+        .is_some_and(|f| matches!(f, Freshness::Fresh | Freshness::Estimated { .. }))
         || idle_reason(model, info).is_some())
         && model
             .source_status(info.desc.key.source.as_str())

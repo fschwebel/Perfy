@@ -575,11 +575,12 @@ pub enum Freshness {
     NoValue(SampleFlags),
     /// No sample for more than two and a half periods before the clock's reading.
     Old { age_us: i64 },
-    /// A value flagged ESTIMATED (R19-F02): derived from part of its inputs, the CPU provider's mean or maximum of a
-    /// CCD, package or core over the logical processors that had a reading when one had none (sensors.md §3.1).
-    /// Shown weak, as an old value. No source carries a reading through a busy bus any more (item 309, DEC-223: a
-    /// held reading is not written again, so it is never flagged).
-    Estimated,
+    /// A value flagged ESTIMATED (R19-F02): derived from part of its inputs, shown weak, as an old value. The CPU
+    /// provider's (`pdh-cpu`, `processors`) is the mean or maximum of a CCD, package or core over the logical
+    /// processors that had a reading when one had none (sensors.md §3.1), the flag's only writer since item 309
+    /// (DEC-223: no source carries a reading through a busy bus any more; a held reading is not written again). A
+    /// value of another source flagged so is said in general words ([`estimated_text`]).
+    Estimated { processors: bool },
     /// The latest sample is flagged IMPLAUSIBLE (DEC-125): kept as read (or without a value) and shown tagged,
     /// never as a normal reading and never in statistics.
     Implausible,
@@ -601,7 +602,7 @@ impl Freshness {
                 "stale: no reading".to_owned()
             }
             Freshness::NoValue(_) => "no value".to_owned(),
-            Freshness::Estimated => ESTIMATED_TEXT.to_owned(),
+            Freshness::Estimated { processors } => estimated_text(processors).to_owned(),
             Freshness::Implausible => IMPLAUSIBLE_TAG.to_owned(),
             Freshness::Old { age_us } => {
                 // BC-225: no line break between the number and its unit.
@@ -614,8 +615,25 @@ impl Freshness {
 /// The tag shown with a value flagged IMPLAUSIBLE (DEC-125).
 pub const IMPLAUSIBLE_TAG: &str = "implausible";
 
-/// The freshness text of a value flagged ESTIMATED ([`Freshness::Estimated`]).
+/// The freshness text of a value of the CPU provider flagged ESTIMATED ([`Freshness::Estimated`]).
 pub const ESTIMATED_TEXT: &str = "estimated: from the logical processors that had a reading";
+
+/// The freshness text of a value of another source flagged ESTIMATED: no other source writes the flag now, so the
+/// window says no more than what the flag means (review of item 309, minor 4).
+pub const ESTIMATED_PART_TEXT: &str = "estimated: from part of its inputs";
+
+/// The source whose ESTIMATED values [`ESTIMATED_TEXT`] describes.
+pub const ESTIMATED_PROCESSORS_SOURCE: &str = "pdh-cpu";
+
+/// The freshness text of an ESTIMATED value: [`ESTIMATED_TEXT`] for the CPU provider's (`processors`), else
+/// [`ESTIMATED_PART_TEXT`].
+pub const fn estimated_text(processors: bool) -> &'static str {
+    if processors {
+        ESTIMATED_TEXT
+    } else {
+        ESTIMATED_PART_TEXT
+    }
+}
 
 /// The role metrics of the live label (`label.role.<kind>`, analytics.md §11.1) and their resource kinds, in
 /// catalogue order.
@@ -1400,7 +1418,11 @@ impl Model {
         if age.saturating_mul(2) > self.judged_period(id).saturating_mul(5) {
             Some(Freshness::Old { age_us: age })
         } else if flags.contains(SampleFlags::ESTIMATED) {
-            Some(Freshness::Estimated)
+            let processors = self
+                .series
+                .get(&id)
+                .is_some_and(|s| s.desc.key.source.as_str() == ESTIMATED_PROCESSORS_SOURCE);
+            Some(Freshness::Estimated { processors })
         } else {
             Some(Freshness::Fresh)
         }
@@ -2546,7 +2568,10 @@ mod tests {
     /// not flag it.
     #[test]
     fn the_estimated_text_says_what_the_flag_means_now() {
-        assert_eq!(Freshness::Estimated.text(), ESTIMATED_TEXT);
+        assert_eq!(
+            Freshness::Estimated { processors: true }.text(),
+            ESTIMATED_TEXT
+        );
         assert!(
             ESTIMATED_TEXT.contains("logical processors") && !ESTIMATED_TEXT.contains("bus"),
             "{ESTIMATED_TEXT}"
@@ -2569,6 +2594,36 @@ mod tests {
         ] {
             assert!(!source.contains(flag), "{name}");
         }
+    }
+
+    /// Review of item 309 (minor 4): the CPU provider's ESTIMATED value says it comes from the logical processors
+    /// that had a reading; another source's (none writes the flag now) says no more than the flag means. Both read
+    /// the CPU provider's text before.
+    #[test]
+    fn an_estimated_value_of_another_source_has_the_general_text() {
+        let mut m = model_with(
+            &[
+                ("cpu.busy", "cpu/pkg0", "pdh-cpu"),
+                ("mem.dimm.temp", "chip/spd5118-51", "pawnio"),
+            ],
+            &[(100, &[Some(0.5), Some(40.0)])],
+        );
+        let estimated = |v: f64| perfy_model::frame::Sample {
+            value: Some(v),
+            flags: SampleFlags::ESTIMATED,
+        };
+        m.apply(Event::Frame(perfy_model::frame::GroupFrame {
+            group: perfy_model::frame::GroupId(0),
+            tick: Timestamp::from_micros(101_000_000),
+            samples: vec![
+                (SeriesId(1), estimated(0.5)),
+                (SeriesId(2), estimated(40.0)),
+            ],
+        }));
+        m.set_now(Timestamp::from_micros(101_000_000));
+        let text = |id: u32| m.freshness(SeriesId(id)).map(Freshness::text);
+        assert_eq!(text(1).as_deref(), Some(ESTIMATED_TEXT));
+        assert_eq!(text(2).as_deref(), Some(ESTIMATED_PART_TEXT));
     }
 
     /// A model with one series (metric, entity key, source) sampled at the ticks `at`, in seconds.

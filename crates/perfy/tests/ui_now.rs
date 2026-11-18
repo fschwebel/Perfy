@@ -1868,9 +1868,11 @@ fn dimm_state(h: &egui_kittest::Harness<'static, perfy::ui::app::App>) -> String
         .expect("a DIMM state node")
 }
 
-/// Bug class BC-480 (Y-03): a value flagged ESTIMATED is weak with its reason in
-/// the hover text, on every card: its row shows no state; it had a state in the warning colour on the Memory,
-/// Board and GPU cards and none on the CPU card. In both themes.
+/// Bug class BC-480 (Y-03): a value flagged ESTIMATED is weak with its reason in the hover text, on every card: its
+/// row shows no state; it had a state in the warning colour on the Memory, Board and GPU cards and none on the CPU
+/// card. Item 309 (review minor 4): no source but the CPU provider flags a value so now, and the CPU card has no row
+/// states; the window still shows a DIMM value flagged so (it draws whatever it gets), in general words. In both
+/// themes.
 #[test]
 fn an_estimated_value_has_no_warning_state() {
     use perfy_model::frame::SampleFlags;
@@ -1887,7 +1889,7 @@ fn an_estimated_value_has_no_warning_state() {
         let h = source_harness(source, look);
         let state = dimm_state(&h);
         assert_eq!(h.get_by_label(&state).rect().width(), 0.0, "{state}");
-        assert!(value_of(&h, &state).contains(perfy::ui::model::ESTIMATED_TEXT));
+        assert!(value_of(&h, &state).contains(perfy::ui::model::ESTIMATED_PART_TEXT));
     }
 }
 
@@ -2703,6 +2705,8 @@ fn a_busy_bus_reads_as_busy() {
 
 /// PawnIO's CCD temperature over 100 s, its last `estimated` samples flagged ESTIMATED (the collector carried the
 /// last reading through a contended bus), with PawnIO listed as Ok.
+/// A core's effective clock from the CPU provider over 100 s (the mean or maximum the flag ESTIMATED marks when a
+/// logical processor had no reading), its last `estimated` samples flagged so.
 fn estimated_ccd_source(estimated: usize) -> TraceSource {
     use perfy_model::frame::SampleFlags;
     use perfy_model::identity::EntityKey;
@@ -2710,10 +2714,10 @@ fn estimated_ccd_source(estimated: usize) -> TraceSource {
     let mut trace = scenario_trace(
         1,
         vec![(
-            "cpu.temp.ccd",
-            EntityKey::cpu_ccd(0, 0),
-            "pawnio",
-            Signal::constant(66.0),
+            "cpu.freq.effective",
+            EntityKey::cpu_core(0, 0, 0),
+            "pdh-cpu",
+            Signal::constant(4.8e9),
         )],
     );
     let from = trace.frames.len() - estimated;
@@ -2726,12 +2730,14 @@ fn estimated_ccd_source(estimated: usize) -> TraceSource {
         state: ServiceState::Running,
         config_error: false,
         no_agent_in_session: false,
-        sources: vec![entry("pawnio", SourceStatus::Ok)],
+        sources: vec![entry("pdh-cpu", SourceStatus::Ok)],
     })
 }
 
-/// R19-F02, R20-F02: a value flagged ESTIMATED (from part of its inputs) is not shown as fresh: its hover text
-/// says it is estimated, as a stale value's says its age, in both themes; a measured value's does not.
+/// R19-F02, R20-F02: a value flagged ESTIMATED is not shown as fresh: its hover text says it is estimated, as a stale
+/// value's says its age, in both themes; a measured value's does not. Item 309 (review minor 4): the CPU provider,
+/// the flag's only writer, flags a core's effective clock when a logical processor had no reading; the text says
+/// so (the fixture was a PawnIO temperature, which no source flags any more).
 #[test]
 fn an_estimated_value_says_so() {
     use perfy::ui::model::ESTIMATED_TEXT;
@@ -2740,9 +2746,14 @@ fn an_estimated_value_says_so() {
             let mut h = source_harness(estimated_ccd_source(estimated), look);
             let row = h
                 .query_all_by_label_contains("CCD 0")
-                .find(|n| n.value().is_some_and(|v| v.contains("°C")))
+                .find(|n| {
+                    n.accesskit_node()
+                        .label()
+                        .is_some_and(|l| l.ends_with("Effective clock"))
+                        && n.value().is_some_and(|v| v.contains("GHz"))
+                })
                 .map(|n| n.accesskit_node().label().unwrap_or_default())
-                .expect("a CCD temperature row");
+                .expect("a CCD effective clock cell");
             h.get_by_label(&row).hover();
             h.run_steps(60);
             let said = h.query_all_by_label_contains(ESTIMATED_TEXT).count() > 0;

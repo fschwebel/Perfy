@@ -9861,7 +9861,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     through a busy bus" (`model::ESTIMATED_TEXT`, Now's rows and the CPU card's hover texts); item 309 removed that
     carry (DEC-223), and the flag's only writer, the CPU provider's means and maxima over part of their logical
     processors, never had that cause. It reads "estimated: from the logical processors that had a reading" (test
-    `ui::model::tests::the_estimated_text_says_what_the_flag_means_now`, which reads the providers).
+    `ui::model::tests::the_estimated_text_says_what_the_flag_means_now`, which reads the providers). Review the
+    same day (minor 4): that text was given to any source's ESTIMATED value; another source's now reads "estimated:
+    from part of its inputs" (`Freshness::Estimated { processors }`, `model::estimated_text`; tests
+    `an_estimated_value_of_another_source_has_the_general_text`, `ui_now` `an_estimated_value_has_no_warning_state`,
+    both failing before), and `ui_now` `an_estimated_value_says_so` reads a core's clock of the CPU provider.
 
 ### BC-2752 A vendor's own word for a part used for another vendor's part
 
