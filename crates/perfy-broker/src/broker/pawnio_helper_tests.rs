@@ -835,19 +835,37 @@ fn a_busy_ec_skips_the_rest_of_the_cycle() {
     );
 }
 
-/// SG5-F05: a monitor whose registers all read 0xFF (its I/O range stopped answering) sends no value: the cycle
-/// fails (Unavailable, Transient) and the next one detects the chip again; values come back once it answers.
+/// Whether every value of `sample` is absent and it is not contended: a refused image's group.
+fn refused(sample: &BoardSample) -> bool {
+    !sample.contended && sample.values.iter().all(Option::is_none)
+}
+
+/// The board records of `group` sent.
+fn sent_boards(sent: &[(Duration, Record)], group: BoardGroup) -> Vec<BoardSample> {
+    sent.iter()
+        .filter_map(|(_, r)| match &r.body {
+            Body::Board(b) if b.group == group => Some((**b).clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The FindBars calls made so far: one per Super I/O detection that found the chip.
+fn scans(hw: &Hardware<Board, FakeLocks>) -> usize {
+    hw.exec
+        .calls
+        .iter()
+        .filter(|(c, _)| matches!(c, Call::FindBars))
+        .count()
+}
+
+/// SG5-F05: a monitor whose registers all read 0xFF (its I/O range stopped answering) sends no value: the cycle is
+/// refused (no error of the helper, item 309 security review M1) and the next one detects the chip again; values
+/// come back once it answers.
 #[test]
-fn an_all_ones_register_image_is_an_error_and_the_chip_is_detected_again() {
+fn an_all_ones_register_image_is_refused_and_the_chip_is_detected_again() {
     let mut hw = hardware();
     run_for(&mut hw, 0.5);
-    let scans = |hw: &Hardware<Board, FakeLocks>| {
-        hw.exec
-            .calls
-            .iter()
-            .filter(|(c, _)| matches!(c, Call::FindBars))
-            .count()
-    };
     let saved = std::mem::take(&mut hw.exec.image);
     for r in nct6687::MSI.registers() {
         hw.exec.image.insert(r, 0xFF);
@@ -858,8 +876,8 @@ fn an_all_ones_register_image_is_an_error_and_the_chip_is_detected_again() {
     let at = |k: u32| now + SUPERIO_PERIOD * k;
     let before = scans(&hw);
     for round in 1..=2 {
-        let e = hw.cycle(Bus::Isa, at(round)).unwrap_err();
-        assert!(!e.fatal && e.detail.contains("0xFF"), "{e:?}");
+        let c = hw.cycle(Bus::Isa, at(round));
+        assert!(matches!(c, Ok(Cycle::Refused)), "{c:?}");
         assert_eq!(hw.devices.superio, Device::Unknown, "round {round}");
     }
     assert_eq!(
@@ -873,24 +891,21 @@ fn an_all_ones_register_image_is_an_error_and_the_chip_is_detected_again() {
         other => panic!("{other:?}"),
     }
     assert_eq!(scans(&hw), before + 2, "detected again once it answers");
+    assert_eq!(
+        hw.devices.superio_refusals, 0,
+        "a reading ends the run of refusals"
+    );
 }
 
 /// Item 309, ING-05: an image whose ATX rails all read 0 V (here every monitor register reads 0x00, as an EC that
-/// answers the page handshake while its monitor restarts) sends no value: the cycle fails (Unavailable,
-/// Transient) and the next one detects the chip again; values come back once the rails read. The same with only
-/// the rails at 0 V. Failed before: the image was decoded and sent (0 °C, 0 V, 0 rpm).
+/// answers the page handshake while its monitor restarts) sends no value: the cycle is refused and the next one
+/// detects the chip again; values come back once the rails read. The same with only the rails at 0 V. Failed
+/// before ING-05: the image was decoded and sent (0 °C, 0 V, 0 rpm).
 #[test]
-fn an_image_whose_rails_read_0_v_is_an_error_and_the_chip_is_detected_again() {
+fn an_image_whose_rails_read_0_v_is_refused_and_the_chip_is_detected_again() {
     for rails_only in [false, true] {
         let mut hw = hardware();
         run_for(&mut hw, 0.5);
-        let scans = |hw: &Hardware<Board, FakeLocks>| {
-            hw.exec
-                .calls
-                .iter()
-                .filter(|(c, _)| matches!(c, Call::FindBars))
-                .count()
-        };
         let saved = hw.exec.image.clone();
         if rails_only {
             // The simulated board reads 0 at +5 V and +3.3 V already; +12 V goes to 0 V too.
@@ -902,8 +917,8 @@ fn an_image_whose_rails_read_0_v_is_an_error_and_the_chip_is_detected_again() {
         let at = |k: u32| now + SUPERIO_PERIOD * k;
         let before = scans(&hw);
         for round in 1..=2 {
-            let e = hw.cycle(Bus::Isa, at(round)).unwrap_err();
-            assert!(!e.fatal && e.detail.contains("0 V"), "{e:?}");
+            let c = hw.cycle(Bus::Isa, at(round));
+            assert!(matches!(c, Ok(Cycle::Refused)), "{c:?}");
             assert_eq!(hw.devices.superio, Device::Unknown, "round {round}");
         }
         assert_eq!(
@@ -919,40 +934,133 @@ fn an_image_whose_rails_read_0_v_is_an_error_and_the_chip_is_detected_again() {
     }
 }
 
-/// Item 309, ING-05 and AGENTS.md section 15: while the Super I/O image is refused cycle after cycle, the CPU and
-/// DIMM buses keep sampling at their periods and the helper keeps running (each good cycle reports Running again).
+/// Item 309 security review M1 and AGENTS.md section 15: while the Super I/O image is refused cycle after cycle, the
+/// helper sends its four groups without values (not contended) at each Super I/O cycle and no status, so the CPU and
+/// DIMM groups keep their state, sampling at their periods. Failed before: each refusal sent Unavailable{Transient}
+/// (the collector clears every PawnIO group on it) and Running again at the next CPU cycle.
 #[test]
 fn a_refused_super_io_image_leaves_the_other_buses_sampling() {
-    // At the start: the detection's first image is refused and the start fails, as for an all-ones image.
+    // The start reads the real image, then every monitor register reads 0x00.
+    let mut hw = hardware();
+    hw.exec.zero_after_reads = Some(u32::try_from(nct6687::MSI.reads().len()).unwrap());
+    let (code, sent) = run_for(&mut hw, 10.5);
+    assert_eq!(code, exit::OK);
+    let temps = sent_boards(&sent, BoardGroup::SuperIoTemperature);
+    assert_eq!(temps.len(), 5, "one per Super I/O cycle");
+    assert!(temps.iter().all(refused), "{temps:?}");
+    for g in [
+        BoardGroup::SuperIoVoltage,
+        BoardGroup::SuperIoFanSpeed,
+        BoardGroup::SuperIoFanDuty,
+    ] {
+        assert!(sent_boards(&sent, g).iter().all(refused), "{g:?}");
+    }
+    assert_eq!(sent_boards(&sent, BoardGroup::CpuTemperature).len(), 10);
+    assert_eq!(sent_boards(&sent, BoardGroup::DimmTemperature).len(), 2);
+    let states: Vec<State> = sent
+        .iter()
+        .filter_map(|(_, r)| match &r.body {
+            Body::Status(st) => Some(st.state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [State::Starting, State::Starting, State::Running],
+        "no status after Running"
+    );
+}
+
+/// Item 309 security review M1: a refused image at the start (here every monitor register reads 0x00 from the
+/// first read) is not an error of the start: the devices line shows the Super I/O as unknown, Running follows, the
+/// CPU and DIMMs sample and the loop's Super I/O cycles try the chip again. Failed before: the start ended with
+/// Unavailable{NotSupported} and exit code FAILED, and no CPU or DIMM value was sent.
+#[test]
+fn a_refused_image_at_the_start_still_reaches_running() {
     let mut hw = hardware();
     hw.exec.image.clear();
     let (code, sent) = run_for(&mut hw, 10.5);
-    assert_eq!(code, exit::FAILED);
-    assert!(!sent.iter().any(
-        |(_, r)| matches!(&r.body, Body::Board(b) if b.group == BoardGroup::SuperIoTemperature)
-    ));
-    // Once running: the start reads the real image, then every monitor register reads 0x00.
+    assert_eq!(code, exit::OK);
+    assert_eq!(devices_line(&sent), "devices io=? ccd=2 dimm=51,53");
+    assert!(
+        !sent
+            .iter()
+            .any(|(_, r)| matches!(&r.body, Body::Status(s) if s.state == State::Unavailable))
+    );
+    assert_eq!(sent_boards(&sent, BoardGroup::CpuTemperature).len(), 10);
+    assert_eq!(sent_boards(&sent, BoardGroup::DimmTemperature).len(), 2);
+    let temps = sent_boards(&sent, BoardGroup::SuperIoTemperature);
+    assert!(!temps.is_empty() && temps.iter().all(refused), "{temps:?}");
+    assert_eq!(
+        scans(&hw),
+        1 + 5,
+        "the start's detection, then one per Super I/O cycle"
+    );
+}
+
+/// Item 309 security review M1: on a CPU whose other buses are not used (an Intel CPU without the IntelMSR lane),
+/// a Super I/O refused cycle after cycle does not count as a failed cycle, so the helper is not ended after
+/// `MAX_FAILED_CYCLES` (10 s) and cannot reach the supervisor's CrashLoop. Failed before: exit code FAILED.
+#[test]
+fn a_super_io_refused_alone_does_not_end_the_helper() {
+    let held = Rc::new(Cell::new(None));
+    let mut hw = Hardware::new(
+        Board::new(Rc::clone(&held)),
+        FakeLocks::new(held),
+        Devices::new("GenuineIntel", (6, 0xB7), &nct6687::MSI),
+    );
+    hw.exec.zero_after_reads = Some(u32::try_from(nct6687::MSI.reads().len()).unwrap());
+    let (code, sent) = run_for(&mut hw, 20.5);
+    assert_eq!(code, exit::OK);
+    assert_eq!(sent_boards(&sent, BoardGroup::SuperIoTemperature).len(), 10);
+    assert!(
+        !sent
+            .iter()
+            .any(|(_, r)| matches!(&r.body, Body::Status(s) if s.state == State::Unavailable))
+    );
+}
+
+/// Item 309 security review L1: a refusal that lasts detects the chip again at each of `SUPERIO_REFUSAL_LIMIT`
+/// cycles (30 s), then leaves the Super I/O absent, with no further detection or read, until the next `Resume`,
+/// which detects it again. Failed before: the chip was detected again every 2 s without end (29 detections in a
+/// minute).
+#[test]
+fn a_refusal_that_lasts_leaves_the_super_io_absent_until_the_next_resume() {
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock)
+        .at(61.0, Command::Resume)
+        .at(62.0, Command::Stop);
     let mut hw = hardware();
     hw.exec.zero_after_reads = Some(u32::try_from(nct6687::MSI.reads().len()).unwrap());
-    let clock = FakeClock::new();
-    let mut channel = FakeChannel::new(&clock).at(10.5, Command::Stop);
     let mut audit = CountAudit::default();
+    assert_eq!(run(&mut hw, &mut audit, &mut channel, &clock, 0), exit::OK);
+    let limit = usize::try_from(SUPERIO_REFUSAL_LIMIT).unwrap();
+    let refusals = sent_boards(&channel.sent, BoardGroup::SuperIoTemperature);
     assert_eq!(
-        run(&mut hw, &mut audit, &mut channel, &clock, 0),
-        exit::OK,
-        "{:?}",
-        channel.states()
+        refusals.len(),
+        limit,
+        "one refused group per cycle up to the limit"
     );
-    assert!(channel.boards(BoardGroup::SuperIoTemperature).is_empty());
-    assert_eq!(channel.boards(BoardGroup::CpuTemperature).len(), 10);
-    assert_eq!(channel.boards(BoardGroup::DimmTemperature).len(), 2);
-    let refusals = channel
-        .states()
+    // The start's detection, then one per refusal but the last (the cycle after it does not detect).
+    let resumed = 1;
+    assert_eq!(
+        scans(&hw),
+        1 + (limit - 1) + resumed,
+        "no detection between 30 s and the Resume"
+    );
+    let line = channel
+        .sent
         .iter()
-        .filter(|(s, r)| *s == State::Unavailable && *r == Some(ReasonCode::Transient))
-        .count();
-    assert_eq!(refusals, 5, "one per Super I/O cycle");
-    assert_eq!(channel.states().last(), Some(&(State::Running, None)));
+        .filter_map(|(_, r)| match &r.body {
+            Body::Status(s) if s.detail.starts_with("devices ") => Some(s.detail.clone()),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(
+        line, "devices io=? ccd=2 dimm=51,53",
+        "the Resume detected the chip again"
+    );
 }
 
 /// SG5-F17: a controller busy only after some registers sends the values it read (not contended).

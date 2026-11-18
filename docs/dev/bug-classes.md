@@ -1809,6 +1809,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     (`Session::panics`). Checked: the session's backoff after a lost pipe resets on an open, which shows the pipe
     back; a page that panics (`guard::PageFaults`) is forgiven after a draw without a panic, and its retry costs a
     frame, no request.
+  - 2026-11-18 (item 309 security review L1): a lasting Super I/O refusal detected the chip again (configuration mode
+    and the BAR scan) every 2 s without end. Fixed: after `SUPERIO_REFUSAL_LIMIT` (15) refusals in a row the Super
+    I/O is absent until the next start or `Resume`. Test: `pawnio_helper::tests`
+    `a_refusal_that_lasts_leaves_the_super_io_absent_until_the_next_resume`.
 
 ### BC-96 Staleness check over files the artefact is not built from
 
@@ -8731,6 +8735,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     rows its steps had found, so they were not quarantined; `jobs::run_daily_into` fills the caller's
     report. Regression test: `perfy-store`
     `a_failed_daily_job_quarantines_the_corrupt_rows_its_steps_found`.
+  - 2026-11-18 (item 309 security review M1): a refused Super I/O image (all 0xFF or the ATX rails at 0 V) was an
+    error of the PawnIO helper's cycle: it sent `Unavailable{Transient}`, which clears every PawnIO group in the
+    collector (the CPU and DIMMs too), counted toward `MAX_FAILED_CYCLES` (an Intel helper without the IntelMSR lane
+    ended after 10 s) and failed the start. Fixed: `Cycle::Refused` sends the Super I/O groups without values and no
+    status. Tests: `pawnio_helper::tests` `a_refused_super_io_image_leaves_the_other_buses_sampling`,
+    `a_refused_image_at_the_start_still_reaches_running`, `a_super_io_refused_alone_does_not_end_the_helper`.
 
 ### BC-2507 A bounded read ranked by one sum of weights that serve different purposes
 

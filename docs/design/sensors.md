@@ -1394,9 +1394,15 @@ Rules:
   `mem.dimm.temp` on `chip/spd5118-5X`; a series exists only once its input reported a value. Values that are not
   readings are not sent (item 309): a temperature or voltage input without a name whose two bytes read 0x00 0x00
   (nothing connected) is absent, not 0 °C or 0 V (ING-01; a named input and a fan header keep a 0); a register image
-  in which every ATX rail of the profile (+12 V, +5 V, +3.3 V: vin0, vin1, vin8) was read and reads 0 V is an
-  error of the cycle and the chip is detected again, as for an all-0xFF image (ING-05,
-  `nct6687::rails_at_zero`; one rail at 0 V beside rails that read is kept); a Tctl register whose bits 31-21 are
+  in which every ATX rail of the profile (+12 V, +5 V, +3.3 V: vin0, vin1, vin8) was read and reads 0 V is refused
+  as an all-0xFF image is (ING-05, `nct6687::rails_at_zero`; one rail at 0 V beside rails that read is kept). A
+  refused image is the Super I/O's alone (security review of item 309, M1): its four groups are sent without values
+  (not contended; the collector writes SOURCE_ERROR for the Super I/O inputs), with no status and without counting
+  as a failed cycle, so the CPU and DIMM groups keep their state and the helper keeps running; at the start the
+  devices line shows `io=?` and Running follows. The chip is detected again at the next cycle, and after 15 refusals
+  in a row (30 s, `SUPERIO_REFUSAL_LIMIT`, review L1) it is absent until the next start or `Resume`, so that a
+  monitor that gives no readings is not detected again (configuration mode and the BAR scan) every 2 s. A Tctl
+  register whose bits 31-21 are
   all 0 and an SPD5118 temperature word of 0x0000 are absent (ING-06). Each two-byte input's high byte is read
   again after its low byte, and an input whose two high-byte reads differ, or whose second read was not made, is
   absent for the cycle (ING-10, `nct6687::untorn`: the EC updates a value between two of the helper's reads, so the

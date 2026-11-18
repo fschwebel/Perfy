@@ -104,6 +104,12 @@ pub const EC_WAIT_POLLS: u32 = 16;
 /// and 18), the IntelMSR lane (37) and one more EC read (20). With up to 12 busy polls before every read, the 104
 /// reads stay under it.
 pub const SUPERIO_CYCLE_CALLS: u32 = 1800;
+/// Super I/O images refused in a row (all 0xFF or the ATX rails at 0 V) after which the Super I/O is absent until the
+/// next start or `Resume` (item 309 security review L1): 30 s of 2 s cycles. Each refusal detects the chip again
+/// (the configuration mode and the BAR scan's device selections), which a monitor that stops answering for a moment
+/// (a reset or a resume, after which `Resume` detects again anyway) needs once or twice; a refusal that lasts 30 s is
+/// a monitor that does not give readings, and detecting it every 2 s would make those selections without end.
+pub const SUPERIO_REFUSAL_LIMIT: u32 = 15;
 /// Consecutive failed cycles (call errors, not contention) after which the helper exits.
 pub const MAX_FAILED_CYCLES: u32 = 5;
 /// Module audit while sampling (SG3A-F06).
@@ -380,6 +386,9 @@ pub struct Devices {
     /// The Super I/O layout of the board (`nct6687::profile_for` of its SMBIOS product, [`board_product`]; item 309,
     /// ING-04): MSI 800-series boards read their checked layout, any other board the inputs the chip defines.
     pub profile: &'static nct6687::Profile,
+    /// Super I/O images refused in a row ([`Cycle::Refused`]); at [`SUPERIO_REFUSAL_LIMIT`] the Super I/O is absent
+    /// until the next start or `Resume`.
+    pub superio_refusals: u32,
     /// Test builds only: read the CCD registers of an unchecked layout too (cpu-support.md §3.2, CS-B5), so that
     /// the code path of the Zen 2 to Zen 4 rows is tested with the simulated board. Production reads checked
     /// layouts only, and the allow-list still refuses every offset but 0x308.
@@ -396,9 +405,26 @@ impl Devices {
             vendor: vendor.to_owned(),
             cpu_id,
             profile,
+            superio_refusals: 0,
             #[cfg(test)]
             unchecked_ccd_layouts: false,
         }
+    }
+
+    /// A refused Super I/O image (item 309 security review M1, L1): the chip is detected again at the next cycle,
+    /// and after [`SUPERIO_REFUSAL_LIMIT`] refusals in a row it is absent, with `why`, until the next start or
+    /// `Resume`.
+    fn refuse_superio(&mut self, why: &str) -> Cycle {
+        self.superio_refusals = self.superio_refusals.saturating_add(1);
+        self.superio = if self.superio_refusals >= SUPERIO_REFUSAL_LIMIT {
+            Device::Absent(format!(
+                "the Super I/O image was refused {} times in a row: {why}",
+                self.superio_refusals
+            ))
+        } else {
+            Device::Unknown
+        };
+        Cycle::Refused
     }
 
     /// The CCD register offset of this CPU: a checked layout only (test builds may ask for an unchecked one).
@@ -413,7 +439,10 @@ impl Devices {
 
     fn forget(&mut self, bus: Bus) {
         match bus {
-            Bus::Isa => self.superio = Device::Unknown,
+            Bus::Isa => {
+                self.superio = Device::Unknown;
+                self.superio_refusals = 0;
+            }
             Bus::Pci => self.cpu = Device::Unknown,
             Bus::Smbus => self.dimms = Device::Unknown,
         }
@@ -806,6 +835,10 @@ enum Cycle {
     Contended,
     /// The bus mutex stayed held for the whole wait: nothing was called; the cycle may be retried.
     TimedOut,
+    /// The Super I/O image was not a reading (all 0xFF, SG5-F05, or the ATX rails at 0 V, ING-05): its groups are
+    /// sent without values, and the chip is detected again at the next cycle (item 309 security review M1: a
+    /// refusal is the Super I/O's alone, not an error of the helper).
+    Refused,
 }
 
 impl<E: Exec, L: Locks> Hardware<E, L> {
@@ -886,28 +919,15 @@ impl<E: Exec, L: Locks> Hardware<E, L> {
                     }
                     match devices.superio {
                         Device::Present(io) => match read_superio(&mut s, io, devices.profile)? {
-                            SuperioRead::Samples(samples) => Ok(Cycle::Samples(samples)),
-                            SuperioRead::Busy => Ok(Cycle::Contended),
-                            SuperioRead::Floating => {
-                                // Not a reading: an error of the cycle, and the chip is detected again.
-                                devices.superio = Device::Unknown;
-                                Err(CallError {
-                                    code: 0,
-                                    detail:
-                                        "the Super I/O monitor registers all read 0xFF (no answer)"
-                                            .to_owned(),
-                                    fatal: false,
-                                })
+                            SuperioRead::Samples(samples) => {
+                                devices.superio_refusals = 0;
+                                Ok(Cycle::Samples(samples))
                             }
+                            SuperioRead::Busy => Ok(Cycle::Contended),
+                            SuperioRead::Floating => Ok(devices
+                                .refuse_superio("its monitor registers all read 0xFF (no answer)")),
                             SuperioRead::RailsAtZero => {
-                                // Not a reading either (ING-05): the same treatment as a floating image.
-                                devices.superio = Device::Unknown;
-                                Err(CallError {
-                                    code: 0,
-                                    detail: "the Super I/O ATX rails all read 0 V (not a reading)"
-                                        .to_owned(),
-                                    fatal: false,
-                                })
+                                Ok(devices.refuse_superio("its ATX rails all read 0 V"))
                             }
                         },
                         _ => Ok(Cycle::Nothing),
@@ -1055,6 +1075,8 @@ fn start<E: Exec, L: Locks, C: Channel, K: Clock>(
             out.clock.sleep(CONTENDED_RETRY);
             detected = hw.cycle(bus, out.clock.now());
         }
+        // A refused Super I/O image (`Cycle::Refused`, item 309 security review M1) is not an error of the start: the
+        // device stays unknown (`io=?` on the devices line) and the loop's first Super I/O cycle detects it again.
         if let Err(e) = detected {
             out.status(
                 State::Unavailable,
@@ -1197,6 +1219,10 @@ fn sample_loop<E: Exec, L: Locks, C: Channel, K: Clock>(
                     }
                 }
                 Ok(Cycle::Nothing) => {}
+                // M1: a refused image is the Super I/O's alone: its groups without values (the collector writes
+                // SOURCE_ERROR for its inputs only), no status, and the count of failed cycles unchanged, so the
+                // CPU and DIMM groups keep their state and the helper is not ended by a board's monitor.
+                Ok(Cycle::Refused) => send_refused(out, *bus)?,
                 Ok(Cycle::TimedOut) if regular => match retry_time(out.clock.now(), *at) {
                     Some(r) => *pending = Some(r),
                     None => send_contended(out, *bus)?,
@@ -1232,7 +1258,7 @@ fn sample_loop<E: Exec, L: Locks, C: Channel, K: Clock>(
                     }
                 }
                 // No mutex: an MSR cycle is never contended or timed out.
-                Ok(Cycle::Nothing | Cycle::Contended | Cycle::TimedOut) => {}
+                Ok(Cycle::Nothing | Cycle::Contended | Cycle::TimedOut | Cycle::Refused) => {}
                 // A fatal error ends the helper. The cycle has no other error (N3B-F02: a failed affinity restore
                 // keeps the samples and is counted in the lane); the status for one is kept as a defence.
                 Err(e) => {
@@ -1298,6 +1324,16 @@ pub fn with_bus_retried<L: Locks, K: Clock, R>(
 fn send_contended<C: Channel, K: Clock>(out: &mut Out<'_, C, K>, bus: Bus) -> Result<(), String> {
     for &g in groups(bus) {
         out.record(Body::Board(Box::new(BoardSample::contended(g))))?;
+    }
+    Ok(())
+}
+
+/// Sends a sample without values for each group of `bus`: its image was refused ([`Cycle::Refused`]), so its period
+/// has no reading, and the collector writes SOURCE_ERROR for its inputs (not contended: no other tool held the
+/// bus). The wire is unchanged.
+fn send_refused<C: Channel, K: Clock>(out: &mut Out<'_, C, K>, bus: Bus) -> Result<(), String> {
+    for &g in groups(bus) {
+        out.record(Body::Board(Box::new(BoardSample::new(g, &[]))))?;
     }
     Ok(())
 }
