@@ -199,6 +199,11 @@ struct Shared {
     /// Turns of the connected read loop so far (item 255, a test seam): a record, the stop, a change of the
     /// recording switch or the HelloAck deadline, never a timer.
     turns: u64,
+    /// Connections and PawnIO helper runs begun so far (security review of item 309, N3): each `HelloAck` and each
+    /// `Starting` status of the PawnIO source (every helper run sends one first, the supervisor checks the order)
+    /// counts one, whether or not a tick saw the state between them. The `pawnio` provider starts its fan checks
+    /// again when it changes; an `Unavailable` status of a run that goes on (a failed cycle) does not count.
+    pawnio_runs: u64,
 }
 
 /// A group's latest measured (not contended) sample, its QPC time and the contended cycles that followed it.
@@ -219,6 +224,37 @@ impl Shared {
             boards: Vec::new(),
             measured: Vec::new(),
             turns: 0,
+            pawnio_runs: 0,
+        }
+    }
+
+    /// Takes one record of the connection, in its order.
+    fn take(&mut self, event: Event) {
+        match event {
+            Event::Acked => {
+                self.link = Link::Up;
+                self.pawnio_runs = self.pawnio_runs.wrapping_add(1);
+            }
+            Event::Status(st) => {
+                // A skipped sample (the PCI mutex was held) keeps the latest one: the helper runs and retries 250 ms
+                // later (BC-351).
+                if st.state != State::Running && !is_contended(&st) {
+                    self.sample = None;
+                }
+                self.status = Some(st);
+            }
+            Event::Sample(qpc, sample) => self.sample = Some((qpc, sample)),
+            Event::PawnioStatus(st) => {
+                if st.state != State::Running {
+                    self.boards.clear();
+                    self.measured.clear();
+                }
+                if st.state == State::Starting {
+                    self.pawnio_runs = self.pawnio_runs.wrapping_add(1);
+                }
+                self.pawnio_status = Some(st);
+            }
+            Event::Board(qpc, board) => self.board(qpc, *board),
         }
     }
 
@@ -385,24 +421,7 @@ fn pump_stream(
             buf.drain(..RECORD_LEN);
             let mut s = lock(shared);
             match event {
-                Ok(Event::Acked) => s.link = Link::Up,
-                Ok(Event::Status(st)) => {
-                    // A skipped sample (the PCI mutex was held) keeps the latest one: the helper runs and
-                    // retries 250 ms later (BC-351).
-                    if st.state != State::Running && !is_contended(&st) {
-                        s.sample = None;
-                    }
-                    s.status = Some(st);
-                }
-                Ok(Event::Sample(qpc, sample)) => s.sample = Some((qpc, sample)),
-                Ok(Event::PawnioStatus(st)) => {
-                    if st.state != State::Running {
-                        s.boards.clear();
-                        s.measured.clear();
-                    }
-                    s.pawnio_status = Some(st);
-                }
-                Ok(Event::Board(qpc, board)) => s.board(qpc, *board),
+                Ok(event) => s.take(event),
                 Err(why) => return why,
             }
         }
@@ -871,6 +890,8 @@ pub struct PawnioProvider {
     written: Vec<Option<u64>>,
     /// The step check of each fan header's speed readings, by input (item 309, ING-02).
     fans: [FanSteps; perfy_model::board::nct6687::MAX_INPUTS],
+    /// [`Shared::pawnio_runs`] when the fan checks last started from nothing.
+    fan_runs: u64,
 }
 
 /// A fan speed reading more than this fraction above the last reading written is a step that waits for the next
@@ -902,8 +923,10 @@ pub const FAN_PENDING_LIMIT: u32 = 3;
 /// is compared again; at every [`FAN_PENDING_LIMIT`]th pending cycle in a row the header is SOURCE_ERROR (the
 /// third, the sixth, ...), so a header that never settles keeps showing a fault and writes something every 6 s
 /// (security review of item 309, L2: it wrote nothing after its first fault). The check starts again from nothing
-/// when the group goes STALE (the helper stopped sending it) and when the helper or the connection restarts, so an
-/// old reading never holds a header's next readings pending. A confirmed step costs one cycle (one 2 s cycle of a real change,
+/// when the group goes STALE (the helper stopped sending it) and at a new connection or a new run of the helper
+/// ([`Shared::pawnio_runs`]), so an old reading never holds a header's next readings pending; an `Unavailable` status
+/// of a run that goes on (a failed cycle of any bus, a DIMM's SMBus included) keeps it (review N3: a tach glitch just
+/// after such a status was written). A confirmed step costs one cycle (one 2 s cycle of a real change,
 /// measured on the development board: 13 to 22 a day on the pump, 2 in two days on the four system fans). Two
 /// miscounts in a row confirm each other and are written, as is a 6/7 miscount after a low reading (48 to 147 a day on
 /// the pump together); a comparison with the cooler's own report of the pump would refuse them, and is not made (fans
@@ -978,6 +1001,7 @@ impl PawnioProvider {
             cores,
             written: Vec::new(),
             fans: [FanSteps::default(); perfy_model::board::nct6687::MAX_INPUTS],
+            fan_runs: 0,
         }
     }
 
@@ -1026,9 +1050,13 @@ impl Provider for PawnioProvider {
 
     fn sample(&mut self, ctx: &TickCtx, out: &mut FrameWriter) -> Result<(), ProviderError> {
         let s = lock(&self.shared);
-        if let Link::Down(why) = &s.link {
-            // Security review of item 309 (L2): the fan checks start again with the next connection.
+        // Security review of item 309 (L2, N3): the fan checks start again with a new connection or a new run of
+        // the helper, not after a status of a run that goes on (a failed cycle of another bus is Transient).
+        if s.pawnio_runs != self.fan_runs {
             self.fans = [FanSteps::default(); perfy_model::board::nct6687::MAX_INPUTS];
+            self.fan_runs = s.pawnio_runs;
+        }
+        if let Link::Down(why) = &s.link {
             return Err(ProviderError::Absent {
                 reason: ReasonCode::BrokerNotRunning,
                 detail: why.clone(),
@@ -1037,8 +1065,6 @@ impl Provider for PawnioProvider {
         match &s.pawnio_status {
             Some(st) if st.state == State::Running => {}
             Some(st) => {
-                // L2: the fan checks start again when the helper runs again.
-                self.fans = [FanSteps::default(); perfy_model::board::nct6687::MAX_INPUTS];
                 return Err(ProviderError::Absent {
                     reason: absent_reason(st),
                     detail: perfy_model::sanitize::text(

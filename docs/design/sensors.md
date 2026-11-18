@@ -1053,7 +1053,11 @@ definition; a threshold needs load measurements)*.
     replaced (a firmware update, a drive swapped under the same disk number): the third refused log's count becomes
     the drive's count from then on, the source is Degraded `Transient` for that tick with the old and new counts,
     and the next log is read (security review of item 309, L3; before, the drive was refused until the collector
-    restarted). One log back is a misread; three in a row are the drive's count. At the factory a drive that
+    restarted). One log back is a misread; three in a row are the drive's count. They count only when they follow
+    each other and agree, each the same count as the one before or one hour more (`HOURS_BACK_SLACK`, the count's
+    step at the 30 s cadence): any other read between them (a reading, a failed or late read, a log of zeros) and
+    a log that disagrees start the run again (security review of item 309, N5: three back logs with failed reads
+    between them, or with unrelated counts, became the drive's count). At the factory a drive that
     answers only logs of zeros does not count as answering;
   - a factory without a disk of its protocol gives `Unavailable{NotPresent}`, one whose disks all fail the query
     gives the error's reason. Measured here (hw test, 2026-10-04): NVMe read 0.53 ms, ATA read 122 ms.
@@ -1409,7 +1413,10 @@ Rules:
   last confirmed reading stays carried, and the next cycle is compared again; at every third pending cycle in a
   row (the third, the sixth, ...) the header is SOURCE_ERROR (item 309, ING-02, DEC-223; `broker_client::FanSteps`,
   `FAN_PENDING_LIMIT`). The check starts again from nothing when the group goes STALE (the helper stopped sending
-  it) and when the PawnIO helper or its connection restarts. At first an unconfirmed step was SOURCE_ERROR for its
+  it), at a new connection and at a new run of the PawnIO helper (its `Starting` status, counted by the read loop
+  even between two ticks: `Shared::pawnio_runs`); an `Unavailable{Transient}` status of a run that goes on, which a
+  failed cycle of any bus causes (a DIMM's SMBus read included), keeps it (security review of item 309, N3: a tach
+  glitch just after such a status was written). At first an unconfirmed step was SOURCE_ERROR for its
   cycle, which the window showed as "source error" for 2 s about 2,700 times a day on PUMP_SYS1; then the header
   was SOURCE_ERROR once and wrote nothing more until a reading was written, and a reading from before a gap held
   the next ones pending (security review of item 309, L2). The third pending cycle is the first at which the last

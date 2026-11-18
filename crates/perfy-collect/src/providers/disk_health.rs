@@ -364,8 +364,9 @@ struct Slot {
     /// The power-on hours of the drive's latest NVMe health log that was a reading (item 309, ING-11): a later log
     /// with fewer is not one ([`judged`]). Kept across a resume; a drive that arrives (again) starts without one.
     hours: Option<u64>,
-    /// Logs in a row refused because their power-on hours went below `hours` ([`HOURS_BACK_READS`]).
-    back: u32,
+    /// The run of logs in a row refused because their power-on hours went below `hours` and that agree with each
+    /// other ([`HOURS_BACK_READS`], [`hours_agree`]): the last one's hours and the run's length.
+    back: Option<(u64, u32)>,
     /// Positions in the protocol's metric list that this drive offers and that are therefore described
     /// (LV-01, BC-2870): a series is described per device capability, not per protocol.
     offered: Vec<usize>,
@@ -568,6 +569,18 @@ fn judged(reading: Reading, hours: Option<u64>) -> Reading {
 /// which the host logs), and the next log is judged against the new count.
 pub const HOURS_BACK_READS: u32 = 3;
 
+/// The hours a refused log may be above the one before it in a run of [`HOURS_BACK_READS`] (security review of item
+/// 309, N5): the count advances once an hour and the logs are read 30 s apart, so two logs of one drive whose count
+/// started again read the same count or one more; logs that disagree beyond that are garbage, not a new count, and
+/// start the run again.
+pub const HOURS_BACK_SLACK: u64 = 1;
+
+/// Whether a log whose hours went back to `new` agrees with the run's last one, `last` ([`HOURS_BACK_SLACK`]).
+fn hours_agree(last: u64, new: u64) -> bool {
+    new.checked_sub(last)
+        .is_some_and(|more| more <= HOURS_BACK_SLACK)
+}
+
 /// The power-on hours of a log whose hours went below `hours`, before [`judged`] refuses it (not a log of zeros,
 /// which is refused as such).
 fn hours_back(reading: &Reading, hours: Option<u64>) -> Option<u64> {
@@ -693,7 +706,7 @@ impl DiskHealth {
                 entity: f.entity,
                 prev: None,
                 hours: hours_of(Some(&reading)),
-                back: 0,
+                back: None,
                 offered,
                 pending,
             });
@@ -755,7 +768,7 @@ impl DiskHealth {
                 entity: f.entity,
                 prev: None,
                 hours: hours_of(Some(&reading)),
-                back: 0,
+                back: None,
                 offered,
                 pending,
             });
@@ -850,40 +863,48 @@ impl Provider for DiskHealth {
                 .iter()
                 .find(|f| f.entity == slot.entity && f.protocol == self.protocol)
                 .map(|f| f.number);
+            // Item 309 (ING-11): a log of zeros, or one whose hours went back, is a failed read ([`judged`]); the
+            // disk number and the lower count of a log whose hours went back.
+            let mut back = None;
             let reading = match number {
                 Some(_) if still_out || outstanding >= MAX_OUTSTANDING => Some(Err(LATE)),
                 Some(number) => {
                     let (reading, pending) = access.read_within(self.protocol, number, started);
                     outstanding = outstanding.saturating_add(usize::from(pending.is_some()));
                     slot.pending = pending;
-                    // Item 309 (ING-11): a log of zeros, or one whose hours went back, is a failed read. L3 of
-                    // its security review: after HOURS_BACK_READS such logs in a row the lower count is the
-                    // drive's count from then on, reported once.
-                    let back = reading
+                    back = reading
                         .as_ref()
                         .ok()
-                        .and_then(|r| hours_back(r, slot.hours));
-                    let reading = reading.map(|r| judged(r, slot.hours));
-                    match back {
-                        Some(new) => {
-                            slot.back = slot.back.saturating_add(1);
-                            if slot.back >= HOURS_BACK_READS {
-                                out.degraded(
-                                    ReasonCode::Transient,
-                                    format!(
-                                        "the power-on hours of disk {number} went back from {} to {new} in \
-                                         {HOURS_BACK_READS} health logs in a row; {new} is its count from now on",
-                                        slot.hours.unwrap_or(0)
-                                    ),
-                                );
-                                slot.hours = Some(new);
-                                slot.back = 0;
-                            }
-                        }
-                        None if hours_of(Some(&reading)).is_some() => slot.back = 0,
-                        None => {}
+                        .and_then(|r| hours_back(r, slot.hours))
+                        .map(|new| (number, new));
+                    Some(reading.map(|r| judged(r, slot.hours)))
+                }
+                None => None,
+            };
+            // L3 and N5 of the security review of item 309: after HOURS_BACK_READS logs in a row whose hours went
+            // back and agree with each other, the lower count is the drive's count from then on, reported once; any
+            // other outcome of a read (a reading, a failed or late read, a log of zeros, a drive not found) ends
+            // the run.
+            slot.back = match back {
+                Some((number, new)) => {
+                    let run = match slot.back {
+                        Some((last, run)) if hours_agree(last, new) => run.saturating_add(1),
+                        _ => 1,
+                    };
+                    if run >= HOURS_BACK_READS {
+                        out.degraded(
+                            ReasonCode::Transient,
+                            format!(
+                                "the power-on hours of disk {number} went back from {} to {new} in \
+                                 {HOURS_BACK_READS} health logs in a row; {new} is its count from now on",
+                                slot.hours.unwrap_or(0)
+                            ),
+                        );
+                        slot.hours = Some(new);
+                        None
+                    } else {
+                        Some((new, run))
                     }
-                    Some(reading)
                 }
                 None => None,
             };

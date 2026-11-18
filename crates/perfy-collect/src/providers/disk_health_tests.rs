@@ -205,7 +205,7 @@ fn slot(model: &str, offered: Vec<usize>) -> Slot {
         entity: key(model),
         prev: None,
         hours: None,
-        back: 0,
+        back: None,
         offered,
         pending: None,
     }
@@ -444,6 +444,11 @@ enum Disk {
     HoursBackOnce,
     /// Answers a log whose power-on hours are one below the first read's on every read after the first.
     HoursBackStays,
+    /// After the first read, answers a log whose power-on hours are one below the first read's on the even reads and
+    /// fails the odd ones.
+    HoursBackBetweenFailures,
+    /// After the first read, answers logs whose power-on hours went back and disagree: 999, 500, 999, 500, ...
+    HoursBackDisagree,
 }
 
 /// An NVMe health log of zeros: what a driver that answers the query with success and a zeroed page returns.
@@ -528,6 +533,23 @@ impl Script {
                     ..health()
                 }))),
                 Disk::HoursBackStays => answer(),
+                Disk::HoursBackBetweenFailures if n >= 2 && n % 2 == 0 => {
+                    Ok(Reading::Nvme(Ok(NvmeHealth {
+                        power_on_hours: health().power_on_hours - 1,
+                        data_units_written: n as u64 * 1_000,
+                        ..health()
+                    })))
+                }
+                Disk::HoursBackBetweenFailures if n >= 2 => Err(perfy_win::Error::Timeout {
+                    api: "disk health query",
+                }),
+                Disk::HoursBackBetweenFailures => answer(),
+                Disk::HoursBackDisagree if n >= 2 => Ok(Reading::Nvme(Ok(NvmeHealth {
+                    power_on_hours: if n % 2 == 0 { 999 } else { 500 },
+                    data_units_written: n as u64 * 1_000,
+                    ..health()
+                }))),
+                Disk::HoursBackDisagree => answer(),
             }
         };
         let present = Arc::new(std::sync::Mutex::new(vec![true; found.len()]));
@@ -791,7 +813,7 @@ fn a_powered_down_tick_keeps_the_counters_of_the_read_before_it() {
                 thermal_seconds: [10, 20],
             }),
             hours: None,
-            back: 0,
+            back: None,
             offered: (0..NVME_METRICS.len()).collect(),
             pending: None,
         }],
@@ -966,6 +988,37 @@ fn a_drive_whose_hours_stay_back_is_read_again_after_three_refused_logs() {
     let (after, note) = tick_noted(&mut provider);
     assert_eq!(after[0][0], (Some(316.0 - 273.0), SampleFlags::NONE));
     assert_eq!(note, None, "the reason is given once");
+}
+
+/// Six ticks of a drive scripted as `disk` beside one that answers: whether any of them read the drive, and the
+/// degraded notes they left.
+fn six_ticks(disk: Disk) -> (bool, Vec<(ReasonCode, String)>) {
+    let script = Script::new(&[disk, Disk::Answers], LONG, LONG);
+    let mut provider = script.provider();
+    let mut read = false;
+    let mut notes = Vec::new();
+    for _ in 0..6 {
+        let (got, note) = tick_noted(&mut provider);
+        read |= !all_source_errors(&got[0]);
+        notes.extend(note);
+    }
+    (read, notes)
+}
+
+/// Security review of item 309 (N5): logs whose hours went back count towards a new count only in a row; a failed
+/// read between them ends the run, so back, failed, back, ... never takes the lower count. Before, three such logs
+/// with failures between them reset the drive's count.
+#[test]
+fn refused_logs_with_failed_reads_between_them_do_not_take_the_lower_count() {
+    assert_eq!(six_ticks(Disk::HoursBackBetweenFailures), (false, vec![]));
+}
+
+/// Security review of item 309 (N5): logs whose hours went back count towards a new count only when they agree
+/// (the same count, or one hour more, [`HOURS_BACK_SLACK`]); 999, 500, 999, ... is garbage, not a new count, and
+/// never becomes the drive's count. Before, any three such logs in a row did.
+#[test]
+fn refused_logs_that_disagree_do_not_take_a_lower_count() {
+    assert_eq!(six_ticks(Disk::HoursBackDisagree), (false, vec![]));
 }
 
 /// Item 309 (ING-11): a drive that answers only logs of zeros does not count as answering: alone, the provider

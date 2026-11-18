@@ -48,6 +48,16 @@ impl Fixture {
         lock(&self.shared).board(qpc(ms), BoardSample::new(group, values));
     }
 
+    /// A record of the connection, taken as the read loop takes it.
+    fn event(&self, event: Event) {
+        lock(&self.shared).take(event);
+    }
+
+    /// A PawnIO status record.
+    fn pawnio(&self, state: State, reason: Option<ReasonCode>, detail: &str) {
+        self.event(Event::PawnioStatus(Status::new(state, reason, 0, detail)));
+    }
+
     /// A cycle of `group` the helper skipped at `ms` (another tool held the bus mutex for the whole wait).
     fn busy(&self, ms: u64, group: BoardGroup) {
         lock(&self.shared).board(qpc(ms), BoardSample::contended(group));
@@ -622,12 +632,13 @@ fn a_pending_step_is_carried_and_a_stop_after_it_is_stale() {
     );
 }
 
-/// Security review of item 309 (L2): the fan check starts again from nothing when its group goes STALE (the helper
-/// stopped sending it) and when the helper runs again after a stop, so a reading from before never holds the next
-/// readings pending: 1829 after 1377 and a STALE group is written at once, as is 2400 after 1829 and a helper
-/// restart. Before, both waited for a confirmation against a reading from before the gap.
+/// Security review of item 309 (L2, N3): the fan check starts again from nothing when its group goes STALE (the
+/// helper stopped sending it), when a new run of the helper starts (its `Starting` status, here between two ticks)
+/// and with a new connection, so a reading from before never holds the next readings pending: 1829 after 1377 and a
+/// STALE group, 2400 after 1829 and a helper restart, 1377 after 2400 and a new connection are each written at once.
+/// Before, each waited for a confirmation against a reading from before the gap.
 #[test]
-fn the_fan_check_starts_again_after_a_stale_group_or_a_helper_restart() {
+fn the_fan_check_starts_again_after_a_stale_group_a_helper_restart_or_a_new_connection() {
     let mut f = Fixture::new();
     let mut ticks = Vec::new();
     f.read(0, BoardGroup::SuperIoFanSpeed, &[None, Some(1377.0)]);
@@ -635,27 +646,63 @@ fn the_fan_check_starts_again_after_a_stale_group_or_a_helper_restart() {
     ticks.push(f.tick(3100));
     f.read(4000, BoardGroup::SuperIoFanSpeed, &[None, Some(1829.0)]);
     ticks.push(f.tick(4100));
-    lock(&f.shared).pawnio_status = Some(Status::new(
+    f.pawnio(
         State::Unavailable,
         Some(ReasonCode::Transient),
-        0,
-        "restarting",
-    ));
-    assert!(
-        f.provider
-            .sample(&ctx(5100), &mut FrameWriter::new())
-            .is_err()
+        "the helper exited with code 0x1",
     );
-    lock(&f.shared).pawnio_status = Some(Status::new(State::Running, None, 0, ""));
+    f.pawnio(State::Starting, None, "detecting the devices");
+    f.pawnio(State::Running, None, "");
     f.read(6000, BoardGroup::SuperIoFanSpeed, &[None, Some(2400.0)]);
     ticks.push(f.tick(6100));
+    lock(&f.shared).clear("the broker pipe closed".to_owned());
+    f.event(Event::Acked);
+    f.pawnio(State::Running, None, "");
+    f.read(8000, BoardGroup::SuperIoFanSpeed, &[None, Some(1377.0)]);
+    ticks.push(f.tick(8100));
     assert_eq!(
         per_tick(&ticks, PUMP),
         [
             vec![(Some(1377.0), SampleFlags::NONE)],
             vec![(None, SampleFlags::STALE)],
             vec![(Some(1829.0), SampleFlags::NONE)],
-            vec![(Some(2400.0), SampleFlags::NONE)]
+            vec![(Some(2400.0), SampleFlags::NONE)],
+            vec![(Some(1377.0), SampleFlags::NONE)]
+        ]
+    );
+}
+
+/// Security review of item 309 (N3): a failed cycle of any bus (a DIMM's SMBus read included) makes the helper's
+/// status `Unavailable{Transient}` while its run goes on; it no longer starts the fan check again, so a tach glitch
+/// (1829 between two 1377) just after it waits for a confirmation and is never written. Before, every non-Running
+/// status reset the check and the glitch was stored.
+#[test]
+fn a_failed_cycle_of_another_bus_keeps_the_fan_check() {
+    let mut f = Fixture::new();
+    let mut ticks = Vec::new();
+    f.read(0, BoardGroup::SuperIoFanSpeed, &[None, Some(1377.0)]);
+    ticks.push(f.tick(100));
+    f.pawnio(
+        State::Unavailable,
+        Some(ReasonCode::Transient),
+        "SMBus read of the module at 0x51 failed",
+    );
+    assert!(
+        f.provider
+            .sample(&ctx(1100), &mut FrameWriter::new())
+            .is_err()
+    );
+    f.pawnio(State::Running, None, "");
+    f.read(2000, BoardGroup::SuperIoFanSpeed, &[None, Some(1829.0)]);
+    ticks.push(f.tick(2100));
+    f.read(4000, BoardGroup::SuperIoFanSpeed, &[None, Some(1377.0)]);
+    ticks.push(f.tick(4100));
+    assert_eq!(
+        per_tick(&ticks, PUMP),
+        [
+            vec![(Some(1377.0), SampleFlags::NONE)],
+            vec![],
+            vec![(Some(1377.0), SampleFlags::NONE)]
         ]
     );
 }

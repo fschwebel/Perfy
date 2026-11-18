@@ -10730,9 +10730,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     Security review of item 309, L2: after its one fault a header that never settled wrote nothing for good, and the
     check kept its last reading across a STALE group and a helper restart, so a reading from before the gap held
     the next ones pending; now every third pending cycle is SOURCE_ERROR and the check starts again after a STALE
-    group, a stop of the helper or a lost connection
-    (`a_header_that_keeps_disagreeing_is_a_source_error_at_every_third_pending_cycle`, `the_fan_check_starts_again_after_a_stale_group_or_a_helper_restart`; both fail without the change, the
-    second also with only the restart reset removed).
+    group, a new run of the helper or a new connection
+    (`a_header_that_keeps_disagreeing_is_a_source_error_at_every_third_pending_cycle`,
+    `the_fan_check_starts_again_after_a_stale_group_a_helper_restart_or_a_new_connection`). Its re-review, N3: the
+    reset came at any status other than Running, and the helper reports a failed cycle of any bus (a DIMM's SMBus
+    read included) as `Unavailable{Transient}` while its run goes on, so a tach glitch just after it was stored;
+    the reset now follows `Shared::pawnio_runs`, counted at each `HelloAck` and each `Starting` status of the
+    PawnIO source, which a restart sends even between two ticks (`a_failed_cycle_of_another_bus_keeps_the_fan_check`;
+    both tests fail with the former reset rule). Searched: the other state the `pawnio` provider keeps across ticks
+    (`written`, keyed on each sample's QPC time, so a new run's samples are new) and the rmsdk provider (no check
+    across ticks).
   - 2026-11-18 (item 309, ING-07): ADLX samples: the sample's timestamp (`IADLXGPUMetrics::TimeStamp`) was read
     and dropped, and the agent stamps each read with its own QPC, so a sample ADLX gave again would have been
     stored as new readings. Fixed: `perfy_gpu_amd::monitor::GpuRead::stamp`; the agent leaves out the values of a
@@ -10779,7 +10786,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     309, L3: a drive whose count went back for good (a reset count, a drive swapped under the same number) was
     refused until the collector restarted; after `disk_health::HOURS_BACK_READS` (3) refused logs in a row the new
     count is the drive's, with one Degraded note giving the old and new counts
-    (`a_drive_whose_hours_stay_back_is_read_again_after_three_refused_logs`, fails without the change).
+    (`a_drive_whose_hours_stay_back_is_read_again_after_three_refused_logs`, fails without the change). Its
+    re-review, N5: the run counted refused logs across failed reads and whatever their counts, so back, failed,
+    back, failed, back, or 999, 500, 999, became the drive's count; the run now holds only logs that follow each
+    other and agree (the same count or one hour more, `HOURS_BACK_SLACK`), and any other read ends it
+    (`refused_logs_with_failed_reads_between_them_do_not_take_the_lower_count`,
+    `refused_logs_that_disagree_do_not_take_a_lower_count`; both fail without the change). Searched: the other
+    judges of item 309 that change state after a count of reads. The fan step check counts pending cycles in a row,
+    and a written reading ends the run. The ADLX timestamp (`gpu::advanced`) leaves its counts as they are at a
+    failed read, which has no values: the reads around it are still compared with each other, so a failure adds no
+    evidence and the counts stay as they are.
 
 ### BC-2912 A layout whose shape depends on what an earlier pass measured
 
