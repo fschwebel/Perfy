@@ -899,8 +899,11 @@ pub const FAN_PENDING_LIMIT: u32 = 3;
 /// [`FAN_STEP_UP`] above or [`FAN_STEP_DOWN`] below the last reading written is written only when the next reading
 /// confirms it (within [`FAN_CONFIRM`] of it). A step that is not confirmed is pending: nothing is written for its
 /// cycle (no SOURCE_ERROR, no STALE), the group's sample keeps the last confirmed reading carried, and the next cycle
-/// is compared again; at [`FAN_PENDING_LIMIT`] pending cycles in a row the header is SOURCE_ERROR once, and writes
-/// nothing more until a reading is written. A confirmed step costs one cycle (one 2 s cycle of a real change,
+/// is compared again; at every [`FAN_PENDING_LIMIT`]th pending cycle in a row the header is SOURCE_ERROR (the
+/// third, the sixth, ...), so a header that never settles keeps showing a fault and writes something every 6 s
+/// (security review of item 309, L2: it wrote nothing after its first fault). The check starts again from nothing
+/// when the group goes STALE (the helper stopped sending it) and when the helper or the connection restarts, so an
+/// old reading never holds a header's next readings pending. A confirmed step costs one cycle (one 2 s cycle of a real change,
 /// measured on the development board: 13 to 22 a day on the pump, 2 in two days on the four system fans). Two
 /// miscounts in a row confirm each other and are written, as is a 6/7 miscount after a low reading (48 to 147 a day on
 /// the pump together); a comparison with the cooler's own report of the pump would refuse them, and is not made (fans
@@ -923,7 +926,7 @@ enum FanStep {
     Write,
     /// Pending: nothing is written for its cycle.
     Wait,
-    /// The [`FAN_PENDING_LIMIT`]th pending cycle in a row: SOURCE_ERROR, once.
+    /// Every [`FAN_PENDING_LIMIT`]th pending cycle in a row: SOURCE_ERROR.
     Fault,
 }
 
@@ -944,7 +947,7 @@ impl FanSteps {
         }
         self.pending = Some(rpm);
         self.run = self.run.saturating_add(1);
-        if self.run == FAN_PENDING_LIMIT {
+        if self.run.is_multiple_of(FAN_PENDING_LIMIT) {
             FanStep::Fault
         } else {
             FanStep::Wait
@@ -1024,6 +1027,8 @@ impl Provider for PawnioProvider {
     fn sample(&mut self, ctx: &TickCtx, out: &mut FrameWriter) -> Result<(), ProviderError> {
         let s = lock(&self.shared);
         if let Link::Down(why) = &s.link {
+            // Security review of item 309 (L2): the fan checks start again with the next connection.
+            self.fans = [FanSteps::default(); perfy_model::board::nct6687::MAX_INPUTS];
             return Err(ProviderError::Absent {
                 reason: ReasonCode::BrokerNotRunning,
                 detail: why.clone(),
@@ -1032,6 +1037,8 @@ impl Provider for PawnioProvider {
         match &s.pawnio_status {
             Some(st) if st.state == State::Running => {}
             Some(st) => {
+                // L2: the fan checks start again when the helper runs again.
+                self.fans = [FanSteps::default(); perfy_model::board::nct6687::MAX_INPUTS];
                 return Err(ProviderError::Absent {
                     reason: absent_reason(st),
                     detail: perfy_model::sanitize::text(
@@ -1054,7 +1061,7 @@ impl Provider for PawnioProvider {
             let wrote = match board_entry(latest, measured, input, ctx, written) {
                 BoardEntry::Reading { qpc, value } => {
                     // ING-02: a fan speed step waits for the next cycle to confirm it; nothing is written while it
-                    // is pending (the last confirmed reading stays carried), SOURCE_ERROR once at the limit.
+                    // is pending (the last confirmed reading stays carried), SOURCE_ERROR at every third pending cycle.
                     let step = match (group, self.fans.get_mut(input)) {
                         (BoardGroup::SuperIoFanSpeed, Some(f)) => f.admit(value),
                         _ => FanStep::Write,
@@ -1072,6 +1079,12 @@ impl Provider for PawnioProvider {
                 }
                 BoardEntry::Stale => {
                     out.invalid(index, SampleFlags::STALE);
+                    // L2: the helper stopped sending the group: its fan checks start again.
+                    if group == BoardGroup::SuperIoFanSpeed
+                        && let Some(f) = self.fans.get_mut(input)
+                    {
+                        *f = FanSteps::default();
+                    }
                     continue;
                 }
                 BoardEntry::Written => continue,

@@ -10714,11 +10714,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     development board's PUMP_SYS1 header (1,929 to 2,511 a day, at about 4/3, 1.82, 5/6 and 6/7 of the speed the
     Kraken reported for the same pump) lay inside DEC-125's 0 to 30,000 rpm and were stored as readings. Fixed in
     the collector's `pawnio` provider: a fan speed more than 25 % above or 13 % below the last one written waits
-    for the next reading to confirm it (within 10 %); while it is pending nothing is written for its cycle, and the
-    third pending cycle in a row is SOURCE_ERROR once (it was SOURCE_ERROR at each unconfirmed cycle at first, a
+    for the next reading to confirm it (within 10 %); while it is pending nothing is written for its cycle, and
+    every third pending cycle in a row is SOURCE_ERROR (it was SOURCE_ERROR at each unconfirmed cycle at first, a
     fault shown for a reading only waiting for its confirmation) (`broker_client::FanSteps`, DEC-223;
     `broker_client::ingest_tests` `a_tach_glitch_between_two_steady_readings_is_never_written`,
-    `a_header_that_keeps_disagreeing_is_a_source_error_once_at_its_third_pending_cycle`,
+    `a_header_that_keeps_disagreeing_is_a_source_error_at_every_third_pending_cycle`,
     `a_pending_step_is_carried_and_a_stop_after_it_is_stale`,
     `the_tach_miscounts_of_the_audit_are_refused_up_and_down`,
     `real_speed_changes_are_written_at_once_or_one_cycle_late`,
@@ -10727,6 +10727,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     (`perfy export`, a reading that leaves both neighbours by these bounds while they agree): the Kraken's pump and
     fan and ADLX's GPU fan had none, the board's PUMP_SYS1 2,720 and its four system fans none. The PawnIO
     temperature and voltage inputs: their torn two-byte reads (ING-10) belong to the broker part of item 309.
+    Security review of item 309, L2: after its one fault a header that never settled wrote nothing for good, and the
+    check kept its last reading across a STALE group and a helper restart, so a reading from before the gap held
+    the next ones pending; now every third pending cycle is SOURCE_ERROR and the check starts again after a STALE
+    group, a stop of the helper or a lost connection
+    (`a_header_that_keeps_disagreeing_is_a_source_error_at_every_third_pending_cycle`, `the_fan_check_starts_again_after_a_stale_group_or_a_helper_restart`; both fail without the change, the
+    second also with only the restart reset removed).
   - 2026-11-18 (item 309, ING-07): ADLX samples: the sample's timestamp (`IADLXGPUMetrics::TimeStamp`) was read
     and dropped, and the agent stamps each read with its own QPC, so a sample ADLX gave again would have been
     stored as new readings. Fixed: `perfy_gpu_amd::monitor::GpuRead::stamp`; the agent leaves out the values of a
@@ -10756,7 +10762,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `power_on_hours_that_went_back_make_the_read_a_source_error`,
     `a_drive_that_answers_only_logs_of_zeros_is_not_answering`, `only_a_log_of_zeros_or_with_fewer_hours_is_refused`).
     Searched: the ATA statistics (supported and valid bits per entry; a zeroed page fails its header check) and the
-    SMART attributes (empty slots skipped): a zeroed answer gives absent series, not zeros.
+    SMART attributes (empty slots skipped): a zeroed answer gives absent series, not zeros. Security review of item
+    309, L3: a drive whose count went back for good (a reset count, a drive swapped under the same number) was
+    refused until the collector restarted; after `disk_health::HOURS_BACK_READS` (3) refused logs in a row the new
+    count is the drive's, with one Degraded note giving the old and new counts
+    (`a_drive_whose_hours_stay_back_is_read_again_after_three_refused_logs`, fails without the change).
 
 ### BC-2912 A layout whose shape depends on what an earlier pass measured
 

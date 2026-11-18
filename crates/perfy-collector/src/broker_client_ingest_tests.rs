@@ -517,14 +517,14 @@ fn real_speed_changes_are_written_at_once_or_one_cycle_late() {
     );
 }
 
-/// ING-02 (DEC-223): a header whose readings keep disagreeing with each other is SOURCE_ERROR once, at its third
-/// pending cycle in a row (6 s without a confirmed reading, past the 5 s the window shows a 2 s series as current),
-/// then writes nothing until a reading is written again. The second sequence is the PUMP_SYS1 header at
-/// 2026-11-12T01:30:20Z: a pair of miscounts (1829, 1832) confirmed each other, the true speed then waited three
-/// cycles behind a 5/6 and a 22/23 miscount. On 2026-11-12 and 2026-11-16 the header had 5 such runs of three and
-/// none longer.
+/// ING-02 (DEC-223): a header whose readings keep disagreeing with each other is SOURCE_ERROR at its third pending
+/// cycle in a row (6 s without a confirmed reading, past the 5 s the window shows a 2 s series as current), and
+/// again at every third one after it (security review of item 309, L2: it wrote nothing more after its first fault),
+/// until a reading is written. The second sequence is the PUMP_SYS1 header at 2026-11-12T01:30:20Z: a pair of
+/// miscounts (1829, 1832) confirmed each other, the true speed then waited three cycles behind a 5/6 and a 22/23
+/// miscount. On 2026-11-12 and 2026-11-16 the header had 5 such runs of three and none longer.
 #[test]
-fn a_header_that_keeps_disagreeing_is_a_source_error_once_at_its_third_pending_cycle() {
+fn a_header_that_keeps_disagreeing_is_a_source_error_at_every_third_pending_cycle() {
     let (pump, tctl) = pump_cycles(&[
         Some(1377.0),
         Some(1829.0),
@@ -532,6 +532,7 @@ fn a_header_that_keeps_disagreeing_is_a_source_error_once_at_its_third_pending_c
         Some(2259.0),
         Some(1000.0),
         Some(2500.0),
+        Some(900.0),
         Some(1380.0),
         Some(2259.0),
         Some(1380.0),
@@ -545,13 +546,14 @@ fn a_header_that_keeps_disagreeing_is_a_source_error_once_at_its_third_pending_c
             FAULT,
             PENDING,
             PENDING,
+            FAULT,
             rpm(1380.0),
             PENDING,
             rpm(1380.0)
         ],
         "the count starts again after a written reading"
     );
-    assert_eq!(tctl, [Some(48.0); 18], "the CPU group kept every reading");
+    assert_eq!(tctl, [Some(48.0); 20], "the CPU group kept every reading");
     let (pump, _) = pump_cycles(&[
         Some(1377.0),
         Some(1829.0),
@@ -616,6 +618,44 @@ fn a_pending_step_is_carried_and_a_stop_after_it_is_stale() {
             vec![],
             vec![],
             vec![(None, SampleFlags::STALE)]
+        ]
+    );
+}
+
+/// Security review of item 309 (L2): the fan check starts again from nothing when its group goes STALE (the helper
+/// stopped sending it) and when the helper runs again after a stop, so a reading from before never holds the next
+/// readings pending: 1829 after 1377 and a STALE group is written at once, as is 2400 after 1829 and a helper
+/// restart. Before, both waited for a confirmation against a reading from before the gap.
+#[test]
+fn the_fan_check_starts_again_after_a_stale_group_or_a_helper_restart() {
+    let mut f = Fixture::new();
+    let mut ticks = Vec::new();
+    f.read(0, BoardGroup::SuperIoFanSpeed, &[None, Some(1377.0)]);
+    ticks.push(f.tick(100));
+    ticks.push(f.tick(3100));
+    f.read(4000, BoardGroup::SuperIoFanSpeed, &[None, Some(1829.0)]);
+    ticks.push(f.tick(4100));
+    lock(&f.shared).pawnio_status = Some(Status::new(
+        State::Unavailable,
+        Some(ReasonCode::Transient),
+        0,
+        "restarting",
+    ));
+    assert!(
+        f.provider
+            .sample(&ctx(5100), &mut FrameWriter::new())
+            .is_err()
+    );
+    lock(&f.shared).pawnio_status = Some(Status::new(State::Running, None, 0, ""));
+    f.read(6000, BoardGroup::SuperIoFanSpeed, &[None, Some(2400.0)]);
+    ticks.push(f.tick(6100));
+    assert_eq!(
+        per_tick(&ticks, PUMP),
+        [
+            vec![(Some(1377.0), SampleFlags::NONE)],
+            vec![(None, SampleFlags::STALE)],
+            vec![(Some(1829.0), SampleFlags::NONE)],
+            vec![(Some(2400.0), SampleFlags::NONE)]
         ]
     );
 }

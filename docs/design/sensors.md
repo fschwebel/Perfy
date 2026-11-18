@@ -1042,8 +1042,13 @@ definition; a threshold needs load measurements)*.
     powered on at least once), or whose power-on hours are below those of the drive's latest accepted log (the
     count never goes back; an equal count is a reading), is not a reading: a failed read, SOURCE_ERROR for that
     read, the deltas starting again with RESET (item 309, ING-11, `disk_health::judged`; before, a zeroed page would
-    have stored 0 % spare, 0 wear and no errors with flag NONE). At the factory a drive that answers only logs of
-    zeros does not count as answering;
+    have stored 0 % spare, 0 wear and no errors with flag NONE). A drive whose power-on hours stay below that log
+    for 3 logs in a row (`disk_health::HOURS_BACK_READS`; 90 s at the 30 s cadence) has had its count reset or
+    replaced (a firmware update, a drive swapped under the same disk number): the third refused log's count becomes
+    the drive's count from then on, the source is Degraded `Transient` for that tick with the old and new counts,
+    and the next log is read (security review of item 309, L3; before, the drive was refused until the collector
+    restarted). One log back is a misread; three in a row are the drive's count. At the factory a drive that
+    answers only logs of zeros does not count as answering;
   - a factory without a disk of its protocol gives `Unavailable{NotPresent}`, one whose disks all fail the query
     gives the error's reason. Measured here (hw test, 2026-10-04): NVMe read 0.53 ms, ATA read 122 ms.
 
@@ -1395,13 +1400,17 @@ Rules:
   group 10). Before item 309 that cycle wrote the measurement again flagged ESTIMATED. A fan speed reading more
   than 25 % above or 13 % below the last one written is written only once the next reading confirms it (within
   10 %); a step that is not confirmed is pending: nothing is written for its cycle (no SOURCE_ERROR, no STALE), the
-  last confirmed reading stays carried, and the next cycle is compared again; at the third pending cycle in a row
-  the header is SOURCE_ERROR once, then nothing until a reading is written (item 309, ING-02, DEC-223;
-  `broker_client::FanSteps`, `FAN_PENDING_LIMIT`). At first an unconfirmed step was SOURCE_ERROR for its cycle,
-  which the window showed as "source error" for 2 s about 2,700 times a day on PUMP_SYS1. The third pending cycle
-  is the first at which the last confirmed reading is 6 s old, past the 5 s for which the window shows a 2 s series'
-  last value as current; on 2026-11-12 and 2026-11-16 PUMP_SYS1 had runs of 1 pending cycle (2,899 and 2,743 a
-  day), 2 (2 and 3) and 3 (4 and 1, each after a pair of miscounts had confirmed each other), never more. The EC of the development board miscounts the PUMP_SYS1 tach pulses: 1,929 to 2,511
+  last confirmed reading stays carried, and the next cycle is compared again; at every third pending cycle in a
+  row (the third, the sixth, ...) the header is SOURCE_ERROR (item 309, ING-02, DEC-223; `broker_client::FanSteps`,
+  `FAN_PENDING_LIMIT`). The check starts again from nothing when the group goes STALE (the helper stopped sending
+  it) and when the PawnIO helper or its connection restarts. At first an unconfirmed step was SOURCE_ERROR for its
+  cycle, which the window showed as "source error" for 2 s about 2,700 times a day on PUMP_SYS1; then the header
+  was SOURCE_ERROR once and wrote nothing more until a reading was written, and a reading from before a gap held
+  the next ones pending (security review of item 309, L2). The third pending cycle is the first at which the last
+  confirmed reading is 6 s old, past the 5 s for which the window shows a 2 s series' last value as current; on
+  2026-11-12 and 2026-11-16 PUMP_SYS1 had runs of 1 pending cycle (2,899 and 2,743 a day), 2 (2 and 3) and 3 (4
+  and 1, each after a pair of miscounts had confirmed each other), never more. The EC of the development board
+  miscounts the PUMP_SYS1 tach pulses: 1,929 to 2,511
   single-cycle jumps a day from 2026-11-08 to 2026-11-16, at about 4/3 and 1.82 times the speed the Kraken
   reported for the same pump (at least 1.29 times) and at about 5/6 and 6/7 of it, while the pump's real steps on
   its curve were +13 % (1,380 to 1,560 rpm) and -11.5 %. Simulated on the stored readings of 2026-11-12 and

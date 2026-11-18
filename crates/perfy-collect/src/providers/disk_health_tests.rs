@@ -205,6 +205,7 @@ fn slot(model: &str, offered: Vec<usize>) -> Slot {
         entity: key(model),
         prev: None,
         hours: None,
+        back: 0,
         offered,
         pending: None,
     }
@@ -441,6 +442,8 @@ enum Disk {
     Zeroed,
     /// Answers a log whose power-on hours are one below the others' on its second read.
     HoursBackOnce,
+    /// Answers a log whose power-on hours are one below the first read's on every read after the first.
+    HoursBackStays,
 }
 
 /// An NVMe health log of zeros: what a driver that answers the query with success and a zeroed page returns.
@@ -519,6 +522,12 @@ impl Script {
                     ..health()
                 }))),
                 Disk::HoursBackOnce => answer(),
+                Disk::HoursBackStays if n >= 2 => Ok(Reading::Nvme(Ok(NvmeHealth {
+                    power_on_hours: health().power_on_hours - 1,
+                    data_units_written: n as u64 * 1_000,
+                    ..health()
+                }))),
+                Disk::HoursBackStays => answer(),
             }
         };
         let present = Arc::new(std::sync::Mutex::new(vec![true; found.len()]));
@@ -575,8 +584,18 @@ impl Drop for Script {
 
 /// One tick of `provider`: per disk, the entries of its series as (value, flags), in series order.
 fn tick(provider: &mut DiskHealth) -> Vec<Vec<(Option<f64>, SampleFlags)>> {
+    tick_noted(provider).0
+}
+
+/// [tick], and the degraded note the tick left on its writer.
+type Noted = (
+    Vec<Vec<(Option<f64>, SampleFlags)>>,
+    Option<(ReasonCode, String)>,
+);
+fn tick_noted(provider: &mut DiskHealth) -> Noted {
     let mut out = FrameWriter::new();
     provider.sample(&ctx(), &mut out).unwrap();
+    let note = out.take_degraded();
     let mut entries: Vec<_> = out.entries().to_vec();
     entries.sort_by_key(|e| e.0);
     let mut per_disk = Vec::new();
@@ -586,7 +605,7 @@ fn tick(provider: &mut DiskHealth) -> Vec<Vec<(Option<f64>, SampleFlags)>> {
         per_disk.push(mine.iter().map(|&(_, v, f)| (v, f)).collect());
         rest = others;
     }
-    per_disk
+    (per_disk, note)
 }
 
 const SHORT: Duration = Duration::from_millis(100);
@@ -772,6 +791,7 @@ fn a_powered_down_tick_keeps_the_counters_of_the_read_before_it() {
                 thermal_seconds: [10, 20],
             }),
             hours: None,
+            back: 0,
             offered: (0..NVME_METRICS.len()).collect(),
             pending: None,
         }],
@@ -922,6 +942,30 @@ fn power_on_hours_that_went_back_make_the_read_a_source_error() {
     assert_eq!(back[1][0], (Some(316.0 - 273.0), SampleFlags::NONE));
     let same = tick(&mut provider);
     assert_eq!(same[0][0], (Some(316.0 - 273.0), SampleFlags::NONE));
+}
+
+/// Item 309 (ING-11, security review L3): a drive whose power-on hours stay below the count kept is refused
+/// [HOURS_BACK_READS] logs in a row; the last of them takes the new count as the drive's own, with a note saying
+/// why, and the next log is read. The other disk is read on every tick.
+#[test]
+fn a_drive_whose_hours_stay_back_is_read_again_after_three_refused_logs() {
+    let script = Script::new(&[Disk::HoursBackStays, Disk::Answers], LONG, LONG);
+    let mut provider = script.provider();
+    for read in 1..=HOURS_BACK_READS {
+        let (got, note) = tick_noted(&mut provider);
+        assert!(all_source_errors(&got[0]), "log {read}: {:?}", got[0]);
+        assert_eq!(got[1][0], (Some(316.0 - 273.0), SampleFlags::NONE));
+        if read < HOURS_BACK_READS {
+            assert_eq!(note, None, "log {read}");
+        } else {
+            let (reason, detail) = note.expect("a note at the last refused log");
+            assert_eq!(reason, ReasonCode::Transient);
+            assert!(detail.contains("went back from 1000 to 999"), "{detail}");
+        }
+    }
+    let (after, note) = tick_noted(&mut provider);
+    assert_eq!(after[0][0], (Some(316.0 - 273.0), SampleFlags::NONE));
+    assert_eq!(note, None, "the reason is given once");
 }
 
 /// Item 309 (ING-11): a drive that answers only logs of zeros does not count as answering: alone, the provider
