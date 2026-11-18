@@ -1404,7 +1404,12 @@ Rules:
   in a row (30 s, `SUPERIO_REFUSAL_LIMIT`, review L1) it is held until the next start or `Resume`, so that a
   monitor that gives no readings is not detected again (configuration mode and the BAR scan) every 2 s: no call and no
   mutex wait, and its groups are still sent without values each period, so its series stay SOURCE_ERROR rather than
-  turn STALE (N1). A Tctl
+  turn STALE (N1). The collector writes that SOURCE_ERROR once per sample without values, and such a sample is not a
+  measurement: a contended cycle after it is SOURCE_ERROR, not one more tick without a sample. While the latest
+  samples of the four Super I/O groups are without values (not contended, within their carry), the collector reports
+  the `pawnio` source Degraded (`Transient`, "Super I/O image refused; board sensors not read",
+  `broker_client::superio_refused`), its CPU and DIMM values still written, until a Super I/O sample with values
+  comes (re-review of item 309, N1, the collector's half). A Tctl
   register whose bits 31-21 are
   all 0 and an SPD5118 temperature word of 0x0000 are absent (ING-06); at the CPU's detection such a Tctl leaves the
   CPU unknown (`ccd=?`), detected again at the next cycles, and after 30 such detections in a row (30 s,

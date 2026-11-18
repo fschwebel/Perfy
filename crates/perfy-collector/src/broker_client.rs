@@ -21,9 +21,11 @@
 //! [`described_after_nonzero`]), writes each sample of a group once, at the first tick that finds it, and nothing at
 //! the next ticks while the sample is within its carry of one period and 0.8 s ([`board_carry`]; item 309, ING-12,
 //! DEC-223), STALE after it, and SOURCE_ERROR for a contended cycle, except that the first contended cycle after a
-//! measurement is one more tick without a sample (LUI-04). The Intel groups (cpu-support.md §4.3) map to the package
-//! series `cpu.temp.package`, `cpu.temp.limit`, `cpu.throttle`, `cpu.pl1.limit`, `cpu.pl2.limit` and `cpu.pl1.time`,
-//! and per core rank to `cpu.temp.core` and `cpu.voltage.core` on the collector's core entity of that rank
+//! measurement is one more tick without a sample (LUI-04). A sample without values (a Super I/O image the helper
+//! refused) is SOURCE_ERROR for its inputs and no measurement; while the latest samples of the four Super I/O groups
+//! are such, the source is Degraded ([`SUPERIO_REFUSED`]; re-review of item 309, N1). The Intel groups
+//! (cpu-support.md §4.3) map to the package series `cpu.temp.package`, `cpu.temp.limit`, `cpu.throttle`,
+//! `cpu.pl1.limit`, `cpu.pl2.limit` and `cpu.pl1.time`, and per core rank to `cpu.temp.core` and `cpu.voltage.core` on the collector's core entity of that rank
 //! ([`CoreEntities`]); a rank the collector's layout does not hold is not a series.
 //!
 //! The provider (source `rmsdk`, the package entity, fast lane) reads what the thread holds: while there is no
@@ -259,7 +261,9 @@ impl Shared {
     }
 
     /// Takes a board sample read at `qpc`: the latest sample of its group, and the latest measured one with the
-    /// contended cycles since (LUI-04).
+    /// contended cycles since (LUI-04). A sample without values (a Super I/O image the helper refused, or a Super I/O
+    /// it holds after its refusals) is not a measurement: it ends the group's measurement, so a contended cycle after
+    /// it has nothing to carry and is SOURCE_ERROR (re-review of item 309, N1).
     fn board(&mut self, qpc: u64, board: BoardSample) {
         if board.contended {
             if let Some(m) = self
@@ -269,6 +273,8 @@ impl Shared {
             {
                 m.contended_after = m.contended_after.saturating_add(1);
             }
+        } else if board.values.iter().all(Option::is_none) {
+            self.measured.retain(|m| m.sample.group != board.group);
         } else {
             self.measured.retain(|m| m.sample.group != board.group);
             self.measured.push(Measured {
@@ -748,9 +754,42 @@ pub fn absent_reason(st: &Status) -> ReasonCode {
 
 /// The source name of the PawnIO series.
 pub const PAWNIO_SOURCE: &str = "pawnio";
-/// The chip name of the Super I/O inputs (`chip/nct6687d-r.<input>`), the one profile of
-/// `perfy_model::board::nct6687`.
+/// The chip name of the Super I/O inputs (`chip/nct6687d-r.<input>`) for every layout of
+/// `perfy_model::board::nct6687` the helper reads: it chooses the MSI 800-series, generic or common layout by the
+/// board (`nct6687::profile_for`, item 309, ING-04), and each layout reads its inputs under their numbers in the MSI
+/// table, so a series keeps its entity whatever the layout.
 pub const SUPERIO_CHIP: &str = "nct6687d-r";
+/// The detail of the `pawnio` source's Degraded status while the helper refuses the Super I/O images
+/// ([`superio_refused`]; re-review of item 309, N1).
+pub const SUPERIO_REFUSED: &str = "Super I/O image refused; board sensors not read";
+/// The groups of a Super I/O cycle: the helper sends the four at each cycle, a refused one included.
+const SUPERIO_GROUPS: [BoardGroup; 4] = [
+    BoardGroup::SuperIoTemperature,
+    BoardGroup::SuperIoVoltage,
+    BoardGroup::SuperIoFanSpeed,
+    BoardGroup::SuperIoFanDuty,
+];
+
+/// Whether the latest sample of each Super I/O group carries no value, is not contended and is within its carry
+/// ([`board_carry`]): the helper refused the image of its latest Super I/O cycle (all 0xFF, SG5-F05, or its ATX rails
+/// at 0 V, ING-05), or holds the Super I/O after `SUPERIO_REFUSAL_LIMIT` refusals in a row and sends its groups
+/// without values each period (re-review of item 309, N1). The `pawnio` source is then Degraded with
+/// [`SUPERIO_REFUSED`]: its Super I/O inputs are SOURCE_ERROR, its CPU and DIMM groups keep their values, and the next
+/// Super I/O sample with values ends it. A contended cycle is not a refusal, and a group the helper stopped sending is
+/// STALE.
+fn superio_refused(boards: &[(u64, BoardSample)], ctx: &TickCtx) -> bool {
+    SUPERIO_GROUPS.iter().all(|&group| {
+        boards
+            .iter()
+            .find(|(_, b)| b.group == group)
+            .is_some_and(|(qpc, b)| {
+                let carry = i64::try_from(board_carry(group).as_micros()).unwrap_or(i64::MAX);
+                !b.contended
+                    && b.values.iter().all(Option::is_none)
+                    && qpc_micros_between(QpcInstant(*qpc), ctx.qpc, ctx.qpc_frequency) <= carry
+            })
+    })
+}
 
 /// The period of the helper's cycle of `group` (sensors.md §10): Super I/O 2 s, DIMMs 5 s, CPU and IntelMSR 1 s.
 pub fn board_period(group: BoardGroup) -> Duration {
@@ -1087,6 +1126,10 @@ impl Provider for PawnioProvider {
                     detail: "no PawnIO status from the broker yet".to_owned(),
                 });
             }
+        }
+        // Re-review of item 309, N1: while the helper refuses the Super I/O images the source works in part.
+        if superio_refused(&s.boards, ctx) {
+            out.degraded(ReasonCode::Transient, SUPERIO_REFUSED.to_owned());
         }
         for (index, &(group, input)) in self.seen.iter().enumerate() {
             let latest = s.boards.iter().find(|(_, b)| b.group == group);

@@ -1821,7 +1821,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-18 (item 309 re-review N1): once the Super I/O was absent after its refusals, the helper sent nothing
     for it, so its series turned STALE as for a stopped helper. Fixed: the held Super I/O sends its groups without
     values each period, with no call. Test: `pawnio_helper::tests`
-    `a_refusal_that_lasts_holds_the_super_io_until_the_next_resume`.
+    `a_refusal_that_lasts_holds_the_super_io_until_the_next_resume`. The collector's half: the `pawnio` source stayed
+    Ok while every Super I/O sample was refused, the refusal shown only as SOURCE_ERROR on each series; it is now
+    Degraded ("Super I/O image refused; board sensors not read") until a Super I/O sample with values comes
+    (`broker_client::ingest_tests::the_pawnio_source_is_degraded_while_its_super_io_images_are_refused`, fails
+    without the change).
 
 ### BC-96 Staleness check over files the artefact is not built from
 
@@ -14262,6 +14266,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     values: a contended second (about one tick in nine on the development PC, BC-351) lost the PPT, TDC and
     EDC tags and reset the thermal run. Fixed: the mapper holds such a series for `CARRY_US`, and the online
     path and the recompute both leave the seconds without a sample out.
+  - 2026-11-18 (item 309 re-review N1, the collector's half): the contended carry (LUI-04) took a group sample
+    without values (a refused Super I/O image, a held Super I/O) as the group's measurement, so a contended cycle
+    after a refused one wrote nothing: a tick without a sample, which stands for a reading still current, after a
+    sample that had none. Fixed: `Shared::board` keeps only a sample with a value as the measurement, and such a
+    contended cycle is SOURCE_ERROR, written once
+    (`broker_client::ingest_tests::a_super_io_sample_without_values_is_a_source_error_once_and_never_carried`, fails
+    without the change). Searched: the other carries of the collector. The `rmsdk` provider carries, under a
+    Contended status, only a sample the helper's judge kept, which holds a reading (a record of zeros is refused and
+    never sent); the `adlx`, `adl`, `nvml` and `kraken` providers carry a message over the ticks of its own period
+    only, with no carry over a skipped cycle.
 
 ### BC-3060 A value of several bytes read in separate transactions and joined without a check
 

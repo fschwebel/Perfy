@@ -75,14 +75,22 @@ impl Fixture {
     /// One tick at `ms`, as the runtime runs it: the description is taken again when it changed, then the
     /// provider samples; the entries it wrote.
     fn tick(&mut self, ms: u64) -> Vec<Entry> {
+        self.tick_status(ms).0
+    }
+
+    /// [`Fixture::tick`], with the reason and detail of a Degraded status the provider reported at that tick
+    /// (`None`: Ok).
+    fn tick_status(&mut self, ms: u64) -> (Vec<Entry>, Option<(ReasonCode, String)>) {
         self.provider.description_changed();
         let mut out = FrameWriter::new();
         self.provider.sample(&ctx(ms), &mut out).unwrap();
         let names = self.series();
-        out.entries()
+        let entries = out
+            .entries()
             .iter()
             .map(|&(i, v, f)| (names[i].clone(), v, f))
-            .collect()
+            .collect();
+        (entries, out.take_degraded())
     }
 }
 
@@ -705,4 +713,167 @@ fn a_failed_cycle_of_another_bus_keeps_the_fan_check() {
             vec![(Some(1377.0), SampleFlags::NONE)]
         ]
     );
+}
+
+/// The four Super I/O groups of a cycle at `ms`: temp0 at `celsius`, +12 V, PUMP_SYS1 at 1 377 rpm and two duties.
+fn super_io(f: &Fixture, ms: u64, celsius: f32) {
+    f.read(ms, BoardGroup::SuperIoTemperature, &[Some(celsius)]);
+    f.read(ms, BoardGroup::SuperIoVoltage, &[Some(12.096)]);
+    f.read(ms, BoardGroup::SuperIoFanSpeed, &[None, Some(1377.0)]);
+    f.read(ms, BoardGroup::SuperIoFanDuty, &[Some(0.34), Some(0.35)]);
+}
+
+/// The four Super I/O groups of a cycle at `ms` whose image the helper refused (all 0xFF, SG5-F05, or its ATX rails
+/// at 0 V, ING-05), or of a Super I/O it holds after `SUPERIO_REFUSAL_LIMIT` refusals: each sent without values and
+/// not contended (re-review of item 309, N1).
+fn super_io_refused(f: &Fixture, ms: u64) {
+    for group in SUPERIO_GROUPS {
+        f.read(ms, group, &[]);
+    }
+}
+
+/// The four Super I/O groups of a cycle at `ms` that the helper skipped on a busy bus.
+fn super_io_busy(f: &Fixture, ms: u64) {
+    for group in SUPERIO_GROUPS {
+        f.busy(ms, group);
+    }
+}
+
+const VIN0: &str = "board.voltage chip/nct6687d-r.vin0";
+const DUTY0: &str = "board.fan.duty chip/nct6687d-r.fan0";
+
+/// Re-review of item 309, N1 (the empty-sample contract): a Super I/O sample without values (a refused image, or a
+/// Super I/O the helper holds after its refusals) is SOURCE_ERROR for each Super I/O input, written once per sample
+/// (DEC-223). That flagged sample ends the classifier's hold of the reading before it (`perfy_analyze::mapper`: a
+/// sample without a value but with a flag ends it; a tick without a sample would continue it). It is not a
+/// measurement: a contended cycle after it has nothing to carry (LUI-04) and is SOURCE_ERROR, neither a tick without a
+/// sample nor the reading from before the refusal. The CPU and DIMM groups of the same stream keep every reading, and
+/// the next Super I/O reading is written. Before, the contended cycle after a refused one wrote nothing, one more tick
+/// of a reading still current.
+#[test]
+fn a_super_io_sample_without_values_is_a_source_error_once_and_never_carried() {
+    let mut f = Fixture::new();
+    let mut ticks = Vec::new();
+    for second in 0..12u64 {
+        let at = second * 1000;
+        match second {
+            0 => super_io(&f, at, 40.0),
+            2 | 6 => super_io_refused(&f, at),
+            4 | 8 => super_io_busy(&f, at),
+            10 => super_io(&f, at, 41.0),
+            _ => {}
+        }
+        if second % 5 == 0 {
+            let celsius = 36.0 + f32::from(u8::try_from(second).unwrap()) / 10.0;
+            f.read(at, BoardGroup::DimmTemperature, &[None, Some(celsius)]);
+        }
+        let tctl = 48.0 + f32::from(u8::try_from(second).unwrap());
+        f.read(at, BoardGroup::CpuTemperature, &[Some(tctl)]);
+        ticks.push(f.tick(at + 100));
+    }
+    let error = flagged(SampleFlags::SOURCE_ERROR);
+    // The first ten ticks of a Super I/O series whose first reading wrote `reading`: refused at 2 s and 6 s,
+    // contended at 4 s and 8 s.
+    let refused_and_busy = |reading: Vec<(Option<f64>, SampleFlags)>| {
+        vec![
+            reading,
+            vec![],
+            error.clone(),
+            vec![],
+            error.clone(),
+            vec![],
+            error.clone(),
+            vec![],
+            error.clone(),
+            vec![],
+        ]
+    };
+    let mut temp0 = refused_and_busy(value(40.0));
+    temp0.extend([value(41.0), vec![]]);
+    assert_eq!(
+        per_tick(&ticks, TEMP0),
+        temp0,
+        "SOURCE_ERROR once for each refused sample (2 s, 6 s) and for each contended cycle after one (4 s, 8 s)"
+    );
+    for series in [VIN0, PUMP, DUTY0] {
+        let first = per_tick(&ticks[..1], series).remove(0);
+        assert_eq!(first.len(), 1, "{series}: {first:?}");
+        assert_eq!(
+            per_tick(&ticks[..10], series),
+            refused_and_busy(first),
+            "{series}"
+        );
+    }
+    assert_eq!(
+        per_tick(&ticks, TCTL),
+        (0..12u32)
+            .map(|s| value(f64::from(48 + s)))
+            .collect::<Vec<_>>(),
+        "the CPU group keeps every reading"
+    );
+    assert_eq!(
+        per_tick(&ticks, DIMM),
+        [
+            value(36.0),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            value(36.5),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            value(37.0),
+            vec![]
+        ],
+        "the DIMM group keeps every reading"
+    );
+}
+
+/// Re-review of item 309, N1 (the collector's half): while the latest sample of each of the four Super I/O groups is
+/// one without values and not contended (the helper refuses the image, or holds the Super I/O after its refusals),
+/// the `pawnio` source is Degraded with a fixed detail, and its CPU values are still written; the next Super I/O
+/// sample with values makes it Ok again. One group without values beside three with values, a contended cycle, and a
+/// refused sample past its carry (the helper stopped sending the Super I/O: STALE) are not that state. Before, the
+/// source stayed Ok throughout and the refusal showed only as SOURCE_ERROR on each series.
+#[test]
+fn the_pawnio_source_is_degraded_while_its_super_io_images_are_refused() {
+    let mut f = Fixture::new();
+    let mut statuses = Vec::new();
+    let mut tctl = Vec::new();
+    for second in 0..16u64 {
+        let at = second * 1000;
+        match second {
+            0 | 8 => super_io(&f, at, 40.0),
+            2 | 4 | 12 => super_io_refused(&f, at),
+            6 => super_io_busy(&f, at),
+            10 => {
+                super_io(&f, at, 40.5);
+                f.read(at, BoardGroup::SuperIoTemperature, &[]);
+            }
+            _ => {}
+        }
+        f.read(at, BoardGroup::CpuTemperature, &[Some(48.5)]);
+        let (entries, status) = f.tick_status(at + 100);
+        tctl.push(of(&entries, TCTL).len());
+        statuses.push(status.is_some());
+        if let Some(status) = status {
+            assert_eq!(
+                status,
+                (ReasonCode::Transient, SUPERIO_REFUSED.to_owned()),
+                "{second} s"
+            );
+        }
+    }
+    assert_eq!(
+        statuses,
+        [
+            false, false, true, true, true, true, false, false, false, false, false, false, true,
+            true, true, false
+        ],
+        "Degraded from the first refused cycle (2 s) to the contended one (6 s), Ok with one group refused alone \
+         (10 s), Degraded again from 12 s while the refused samples are within their carry of 2.8 s, Ok at 15 s"
+    );
+    assert_eq!(tctl, [1; 16], "the CPU group keeps every reading");
 }
