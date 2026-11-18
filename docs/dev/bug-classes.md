@@ -13539,9 +13539,28 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   evaluation (`workload_cmd::Names::new`, `advice_cmd`) fails on a store read error and the Advice worker reports
   it; the online classifier and the relabel read the inventory at start or per plan with their own fallbacks.
 - **Prevention**: an optional input's read falls back (no facts, the conservative verdict), and its error is logged
-  once per run of failed reads (`compare_cmd::inventory_read`).
+  once per run of failed reads (`compare_cmd::inventory_read`; a run ends at a request without a failure, BC-3020).
 - **Regression test**: `perfy-collector`
   `compare_cmd::tests::an_inventory_that_cannot_be_read_counts_raise_14_and_is_logged_once`,
   `a_damaged_inventory_does_not_fail_compare_and_keeps_raise_14`.
 - **Instances**:
   - 2026-11-18 (item 308): Compare's three inventory reads (fixed before they reached main).
+
+### BC-3020 A log-once flag that any read that succeeds clears
+
+- **Class**: a warning logged once per run of failures is re-armed by every read that succeeds, while one request
+  makes several reads of the same source; when one of them keeps failing and another keeps succeeding (a source
+  damaged in part), every request logs again.
+- **Seen in**: 2026-11-18, security review of b7880b66 (item 308, L1): `compare_cmd::inventory_read` cleared
+  `INVENTORY_UNREAD_LOGGED` on success; with a damaged page holding only older inventory rows, `latest_inventory`
+  succeeded and the history read failed in each `Compare` request (bounded by the logger's rate limit).
+- **Search**: the log-once flags and their resets (`rg -n "swap\(true, Ordering|LOGGED" crates`); the other
+  `swap(true)` sites are one-shot latches, not log-once flags (perfy-collect `inventory.rs` queue, perfy-win
+  `console.rs`, `helper.rs`, `service.rs`). No other instance.
+- **Prevention**: a run of failures ends when a whole request reads its source without a failure, not at a single
+  read that succeeds.
+- **Regression test**: `perfy-collector`
+  `compare_cmd::tests::a_read_that_succeeds_alone_does_not_end_a_run_of_failed_reads` (fails before),
+  `a_comparison_whose_inventory_reads_succeed_ends_a_run_of_failed_reads`.
+- **Instances**:
+  - 2026-11-18 (item 308): `compare_cmd::inventory_read` (fixed).

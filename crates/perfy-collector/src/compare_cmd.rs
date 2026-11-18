@@ -160,7 +160,7 @@ const DISK_MODEL_RUN_RAISES: [u32; 1] = [14];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Reached {
     /// Whether the raises of [`DISK_MODEL_RUN_RAISES`] count: an inventory snapshot in effect over a unit lists a disk
-    /// model with a whitespace run, or Compare cannot tell ([`reached`]).
+    /// model with a whitespace run, or Compare cannot tell ([`reached_read`]).
     pub disk_model_run: bool,
 }
 
@@ -196,18 +196,17 @@ pub(crate) fn rules_version(version: u32, workload: Option<Workload>, reached: R
 const FACTS_LOOKBACK_US: i64 = 300 * SECOND_US;
 
 /// Whether the current run of failed inventory reads of Compare was logged (once per run of failures in the process;
-/// a read that succeeds ends the run).
+/// a comparison whose inventory reads all succeed ends the run, [`compare`]). A read that succeeds does not end it on
+/// its own: with part of the table damaged, the latest snapshot reads while the history does not, and each
+/// comparison would log again.
 static INVENTORY_UNREAD_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// An inventory read of Compare: its value, or `None` when it failed, logged once per run of failed reads. The
 /// inventory is an optional input of a comparison (BC-3043, AGENTS.md section 15): without it Compare names no
-/// discrete GPU's temperature and no disk's medium, and counts raise 14 for every unit ([`reached`]).
+/// discrete GPU's temperature and no disk's medium, and counts raise 14 for every unit ([`reached_read`]).
 fn inventory_read<T, E: std::fmt::Display>(read: Result<T, E>, log: &Logger) -> Option<T> {
     match read {
-        Ok(v) => {
-            INVENTORY_UNREAD_LOGGED.store(false, Ordering::Relaxed);
-            Some(v)
-        }
+        Ok(v) => Some(v),
         Err(e) => {
             if !INVENTORY_UNREAD_LOGGED.swap(true, Ordering::Relaxed) {
                 log.warn(
@@ -230,15 +229,17 @@ fn inventory_read<T, E: std::fmt::Display>(read: Result<T, E>, log: &Logger) -> 
 /// at a time. [`Reached::ALL`] when one of them lists a disk model with a whitespace run, and when Compare cannot
 /// tell: a unit with no snapshot in effect at that start, a row of the range that does not decode, more rows within
 /// the range than one read returns (`perfy_store::inventory::MAX_HISTORY`), or an inventory that cannot be read,
-/// which is logged once per run of failed reads and does not fail Compare (AGENTS.md section 15).
-fn reached(view: &StoreView, units: &[&Unit], log: &Logger) -> Reached {
+/// which is logged once per run of failed reads and does not fail Compare (AGENTS.md section 15). With the verdict,
+/// whether the inventory read did not fail (true when nothing was read): [`compare`] ends a run of failed reads only
+/// when all of its reads succeed (BC-3020).
+fn reached_read(view: &StoreView, units: &[&Unit], log: &Logger) -> (Reached, bool) {
     let start =
         |u: &Unit| Timestamp::from_micros(u.start.micros().saturating_sub(FACTS_LOOKBACK_US));
     let (Some(from), Some(to)) = (
         units.iter().map(|u| start(u)).min(),
         units.iter().map(|u| u.end).max(),
     ) else {
-        return Reached::ALL;
+        return (Reached::ALL, true);
     };
     let read = view.inventory_history_with(from, to, |s| {
         (
@@ -247,10 +248,10 @@ fn reached(view: &StoreView, units: &[&Unit], log: &Logger) -> Reached {
         )
     });
     let Some(read) = inventory_read(read, log) else {
-        return Reached::ALL;
+        return (Reached::ALL, false);
     };
     if read.truncated || read.skipped > 0 {
-        return Reached::ALL;
+        return (Reached::ALL, true);
     }
     // By time: the snapshot before the range, then those within it.
     let snapshots: Vec<(Timestamp, bool)> = read.before.into_iter().chain(read.within).collect();
@@ -266,7 +267,7 @@ fn reached(view: &StoreView, units: &[&Unit], log: &Logger) -> Reached {
             .take_while(|(t, _)| *t < u.end)
             .any(|(_, run)| *run)
     });
-    Reached { disk_model_run }
+    (Reached { disk_model_run }, true)
 }
 
 /// How the units are chosen.
@@ -557,7 +558,7 @@ fn side(
 }
 
 /// Compares the windows `a` and `b` of the store; `log` takes what is read with a fallback instead of failing the
-/// comparison ([`reached`]).
+/// comparison ([`reached_read`]).
 pub fn compare(
     view: &StoreView,
     a: (Timestamp, Timestamp),
@@ -572,7 +573,9 @@ pub fn compare(
         }
     }
     let entries = view.series().map_err(ctx("catalogue"))?;
-    let facts = inventory_read(view.latest_inventory(), log)
+    let latest = view.latest_inventory();
+    let latest_read = latest.is_ok();
+    let facts = inventory_read(latest, log)
         .flatten()
         .map(|s| MachineFacts::from_items(s.items()))
         .unwrap_or_default();
@@ -580,7 +583,12 @@ pub fn compare(
     let sources = Sources::new(&entries, &facts);
     let (ua, ub) = (units(view, a, filter)?, units(view, b, filter)?);
     // Item 308: one verdict for both sides, so that two units labelled by one version keep one rules version.
-    let reached = reached(view, &ua.iter().chain(&ub).collect::<Vec<_>>(), log);
+    let (reached, history_read) =
+        reached_read(view, &ua.iter().chain(&ub).collect::<Vec<_>>(), log);
+    if latest_read && history_read {
+        // Every inventory read of this comparison succeeded: a later failure starts a new run and is logged.
+        INVENTORY_UNREAD_LOGGED.store(false, Ordering::Relaxed);
+    }
     let labels = (&label_names, &sources);
     let sa = side(view, labels, reached, (names.0, a), ua)?;
     let sb = side(view, labels, reached, (names.1, b), ub)?;

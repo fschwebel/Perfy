@@ -478,6 +478,11 @@ fn unit_over(start: i64, end: i64) -> Unit {
 }
 
 /// Whether raise 14 counts for `units` on the store `view`.
+/// The verdict of [`reached_read`] alone.
+fn reached(view: &StoreView, units: &[&Unit], log: &Logger) -> Reached {
+    reached_read(view, units, log).0
+}
+
 fn reached_by(view: &StoreView, units: &[Unit]) -> bool {
     reached(
         view,
@@ -589,6 +594,68 @@ fn an_inventory_that_cannot_be_read_counts_raise_14_and_is_logged_once() {
         .filter(|l| l.contains("the inventory was not read"))
         .count();
     assert_eq!((verdicts, logged), ([Reached::ALL, Reached::ALL], 1));
+}
+
+/// A logger whose warnings are kept in memory.
+fn warn_log() -> (std::sync::Arc<Logger>, perfy_model::log::Memory) {
+    let memory = perfy_model::log::Memory::default();
+    let log = crate::logging::null();
+    log.set_level(perfy_model::log::Level::Warn);
+    log.add_target(
+        Box::new(memory.clone()),
+        perfy_model::log::Level::Warn,
+        false,
+    );
+    (log, memory)
+}
+
+/// The count of "inventory was not read" lines in `memory`.
+fn unread_lines(memory: &perfy_model::log::Memory) -> usize {
+    memory
+        .lines()
+        .iter()
+        .filter(|l| l.contains("the inventory was not read"))
+        .count()
+}
+
+/// Item 308, review of b7880b66 (L1): with part of the table damaged, the latest snapshot reads while the history
+/// does not; a read that succeeds on its own does not end the run of failed reads, so each comparison does not log
+/// again.
+#[test]
+fn a_read_that_succeeds_alone_does_not_end_a_run_of_failed_reads() {
+    let (log, memory) = warn_log();
+    let reads: [Option<()>; 3] = [
+        inventory_read(Err::<(), _>("damaged page"), &log),
+        inventory_read(Ok::<(), &str>(()), &log),
+        inventory_read(Err::<(), _>("damaged page"), &log),
+    ];
+    assert_eq!((reads, unread_lines(&memory)), ([None, Some(()), None], 1));
+}
+
+/// Item 308: a comparison whose inventory reads all succeed ends the run, so a later failure is logged again.
+#[test]
+fn a_comparison_whose_inventory_reads_succeed_ends_a_run_of_failed_reads() {
+    let (log, memory) = warn_log();
+    let damaged = TestDir::new("compare-reached-run-damaged");
+    drop(inventory_store(&damaged, &[(0, PLAIN)]));
+    damage_the_inventory_table(&damaged);
+    let damaged = StoreView::open(&damaged.join("perfy.db")).expect("damaged view");
+    let unit = unit_over(1000, 1600);
+    let first = reached(&damaged, &[&unit], &log);
+    let good = TestDir::new("compare-reached-run-good");
+    let view = StoreView::open(&store(&good)).expect("view");
+    let now = Timestamp::from_secs(T0 + 4 * DAY);
+    let [a, b] = around(Timestamp::from_secs(T0 + 2 * DAY), 2, now);
+    let filter = Filter {
+        workload: None,
+        label: Some("build".to_owned()),
+    };
+    let compared = compare(&view, a, b, &filter, ("x", "y"), &log).is_ok();
+    let second = reached(&damaged, &[&unit], &log);
+    assert_eq!(
+        (first, compared, second, unread_lines(&memory)),
+        (Reached::ALL, true, Reached::ALL, 2)
+    );
 }
 
 /// Item 308: the snapshot limit itself: a read of exactly `MAX_HISTORY` rows within the range is whole and counts as
