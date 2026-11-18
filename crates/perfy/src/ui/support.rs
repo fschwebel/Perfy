@@ -531,33 +531,33 @@ fn got(input: &Input, source: &str, wants: &dyn Fn(&str) -> bool) -> Got {
             stop: crate::ui::tone::safety_stop(status),
         };
     }
-    // Item 309: the agent's GPU sources share the agent's merged status; each is judged by its own vendor's part, so
-    // an AMD GPU's frozen sample does not make the NVIDIA readings partly read.
+    // Item 309: the agent's GPU sources share the agent's merged status; each is judged by its own state
+    // (`source_names::own_status`, decided 2026-11-18), so an AMD GPU's frozen sample does not make the NVIDIA
+    // readings, or ADL's memory controller load, partly read (review M1). A timestamp the driver does not keep is Ok
+    // with a note.
+    let shown = crate::ui::pages::sensors::shown_status(source, status);
     let detail = crate::ui::off::detail(status);
-    let share = source_names::gpu_share(source, &detail);
-    let (own_reason, sample) = match share {
-        source_names::GpuShare::Own(part) => (part.reason, part.gpu_sample().map(|(s, _)| s)),
-        _ => (None, None),
+    let sample = match source_names::gpu_share(source, &detail) {
+        source_names::GpuShare::Own(part) => part.gpu_sample().map(|(s, _)| s),
+        _ => None,
     };
-    match status {
-        SourceStatus::Ok if has => Got::Delivers,
-        SourceStatus::Ok => Got::Silent,
-        SourceStatus::Degraded { .. }
-            if matches!(share, source_names::GpuShare::OtherVendor(_)) =>
-        {
-            if has {
-                Got::Delivers
-            } else {
-                Got::Silent
-            }
-        }
-        SourceStatus::Degraded { reason, .. } if has => Got::Degraded {
-            reason: own_reason.unwrap_or(*reason),
+    match (&*shown, sample) {
+        (SourceStatus::Ok, Some(source_names::GpuSample::Undated)) if has => Got::Degraded {
+            reason: ReasonCode::NotSupported,
             sample,
         },
-        SourceStatus::Degraded { reason, .. }
-        | SourceStatus::Unavailable { reason, .. }
-        | SourceStatus::Disabled { reason } => classify(source, own_reason.unwrap_or(*reason)),
+        (SourceStatus::Ok, _) if has => Got::Delivers,
+        (SourceStatus::Ok, _) => Got::Silent,
+        (SourceStatus::Degraded { reason, .. }, _) if has => Got::Degraded {
+            reason: *reason,
+            sample,
+        },
+        (
+            SourceStatus::Degraded { reason, .. }
+            | SourceStatus::Unavailable { reason, .. }
+            | SourceStatus::Disabled { reason },
+            _,
+        ) => classify(source, *reason),
     }
 }
 
@@ -645,8 +645,19 @@ impl<'a> Builder<'a> {
                 ..
             } => {
                 self.delivered = true;
-                let why = source_names::gpu_sample_sentence(*state, None);
+                // Review M2: the GPU rule lists the discrete GPUs only, and the agent names a GPU by its place in
+                // ADLX's list; with several AMD GPUs, the frozen one may be another than the one this line names.
+                let several = gpu_list(self.input)
+                    .iter()
+                    .filter(|g| g.vendor == Some(AMD))
+                    .count()
+                    > 1;
+                let gpu = several.then_some(crate::ui::model::ONE_GPU);
+                let why = source_names::gpu_sample_sentence(*state, gpu);
                 let (kind, text) = match state {
+                    source_names::GpuSample::Frozen if several => {
+                        (LineKind::NotNow, format!("{what}: partly read now. {why}"))
+                    }
                     source_names::GpuSample::Frozen => {
                         (LineKind::NotNow, format!("{what}: not read now. {why}"))
                     }
@@ -2526,9 +2537,10 @@ mod tests {
         assert_eq!(keys(&s, Component::Gpu), ["gpu.nvml"]);
     }
 
-    /// Item 309: the collector gives the agent's merged GPU status to every GPU source. An AMD GPU's frozen sample
-    /// (the ADLX part) leaves the NVIDIA readings read; the NVIDIA part of a merged status is the NVIDIA line's
-    /// reason.
+    /// Item 309: the collector gives the agent's merged GPU status to every GPU source; each is judged by its own
+    /// state (decided 2026-11-18). An AMD GPU's frozen sample (the ADLX part) leaves the NVIDIA readings read; NVML
+    /// refused beside a running ADLX is not read, with its own reason; ADL's memory controller load, which the agent
+    /// still sends while an ADLX sample is frozen, is read (review M1).
     #[test]
     fn each_gpu_vendor_is_judged_by_its_own_part_of_the_merged_status() {
         const FROZEN: &str = "adlx: Hung: the ADLX sample of GPU 0 is frozen: neither its timestamp nor its values \
@@ -2555,10 +2567,23 @@ mod tests {
         assert_eq!(
             text_of(&s, "gpu.nvml"),
             format!(
-                "Load, temperature, clocks, power, fan, VRAM and PCIe traffic: partly read. {}",
+                "Load, temperature, clocks, power, fan, VRAM and PCIe traffic: not read. {}",
                 source_names::reason_sentence(ReasonCode::SignatureInvalid)
             )
         );
+        let mut input = this_machine();
+        let frozen = SourceStatus::Degraded {
+            reason: ReasonCode::Hung,
+            detail: FROZEN.to_owned(),
+        };
+        if let Some(statuses) = input.statuses.as_mut() {
+            statuses.insert("adlx".to_owned(), frozen.clone());
+            statuses.insert("adl".to_owned(), frozen);
+        }
+        let s = assess(&input);
+        let gpu = keys(&s, Component::Gpu);
+        assert!(gpu.contains(&"gpu.adlx".to_owned()), "{gpu:?}");
+        assert!(!gpu.contains(&"gpu.adl".to_owned()), "{gpu:?}");
     }
 
     #[test]

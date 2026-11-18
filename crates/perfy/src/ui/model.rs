@@ -28,6 +28,9 @@ pub const RING_FULL_SLACK_US: i64 = 5_000_000;
 /// that a fan that just stopped still reads "0 rpm".
 pub const EMPTY_FAN_SPAN_US: i64 = 60 * 1_000_000;
 
+/// The words that name one of several AMD GPUs in a sentence of the agent's GPU status ([`Model::adlx_gpu_words`]).
+pub const ONE_GPU: &str = "one GPU";
+
 /// The sampling period of a source not listed as slow, in µs: one second (BC-2901, [`Model::judged_period`]).
 pub const PER_SECOND_US: i64 = 1_000_000;
 
@@ -713,6 +716,10 @@ pub struct Model {
     /// window knows (LD-02, LD-03).
     first_tick: Option<Timestamp>,
     pub status: Tracked<Option<StatusReply>>,
+    /// The state of each of the agent's GPU sources whose own state differs from the agent's merged status it is
+    /// listed with (`source_names::own_status`, decided 2026-11-18), taken with each new status; read through
+    /// [`Model::source_status`].
+    own_status: BTreeMap<String, perfy_model::status::SourceStatus>,
     pub diagnostics: Option<DiagnosticsReply>,
     /// The service's uptime and the collector's CPU time (µs) of the `Diagnostics` answer from which the collector's
     /// CPU share is measured: the first of the current stretch of awake time on this connection (LE-21).
@@ -800,6 +807,7 @@ impl Default for Model {
             latest_tick: None,
             first_tick: None,
             status: Tracked::default(),
+            own_status: BTreeMap::new(),
             diagnostics: None,
             cpu_since: None,
             inventory: Tracked::default(),
@@ -943,6 +951,15 @@ impl Model {
                 self.note_safety_stops(&s);
                 // An answer equal to the one before leaves the status and its revision (every refresh sends one).
                 if self.status.as_ref() != Some(&s) {
+                    self.own_status = s
+                        .sources
+                        .iter()
+                        .filter_map(|e| {
+                            let id = e.source.as_str();
+                            crate::ui::source_names::own_status(id, &e.status)
+                                .map(|o| (id.to_owned(), o))
+                        })
+                        .collect();
                     *self.status = Some(s);
                 }
             }
@@ -1230,26 +1247,27 @@ impl Model {
         })
     }
 
-    /// The window's name of the GPU at `position` in ADLX's list, by which the agent's AMD source names a GPU in its
-    /// status (item 309, `source_names::VendorPart::gpu_sample`): the label of the one GPU the catalogue's ADLX series
-    /// are of, when the inventory lists it and no other AMD GPU (or lists no GPU ids) and `position` is 0. `None` when
-    /// it cannot be told: ADLX's order of several AMD GPUs is not one the window knows (BC-3041).
-    pub fn adlx_gpu_name(&self, position: u32) -> Option<String> {
-        if position != 0 {
-            return None;
-        }
+    /// The words that name the GPU at `position` in ADLX's list in a sentence, the position by which the agent's AMD
+    /// source names a GPU in its status (item 309, `source_names::VendorPart::gpu_sample`): the window's label of the
+    /// one GPU the catalogue's ADLX series are of, when the inventory lists it and no other AMD GPU (or lists no GPU
+    /// ids) and `position` is 0; "one GPU" when the inventory lists several AMD GPUs, or the ADLX series are of
+    /// several: ADLX's order of them is not one the window knows (BC-3041). `None` when nothing is known.
+    pub fn adlx_gpu_words(&self, position: u32) -> Option<String> {
         let names = self.device_names();
-        if names.gpu_count_of_vendor("1002").is_some_and(|n| n != 1) {
-            return None;
-        }
-        let mut gpus = self
+        let listed: std::collections::BTreeSet<(&str, &String)> = self
             .series
             .values()
             .filter(|s| s.desc.key.source.as_str() == "adlx")
             .map(|s| (s.desc.key.entity.as_str(), &s.entity_label))
-            .filter(|(key, _)| key.starts_with("gpu/") && names.lists_device(key));
-        let (key, label) = gpus.next()?;
-        gpus.all(|(k, _)| k == key).then(|| label.clone())
+            .filter(|(key, _)| key.starts_with("gpu/") && names.lists_device(key))
+            .collect();
+        let entities: std::collections::BTreeSet<&str> = listed.iter().map(|(k, _)| *k).collect();
+        match (names.gpu_count_of_vendor("1002"), entities.len()) {
+            (Some(n), _) if n > 1 => Some(ONE_GPU.to_owned()),
+            (None, n) if n > 1 => Some(ONE_GPU.to_owned()),
+            (_, 1) if position == 0 => listed.iter().next().map(|(_, label)| (*label).clone()),
+            _ => None,
+        }
     }
 
     /// The key [`Model::device_names`] are kept under, the revisions of the inventory and of the catalogue, the
@@ -1533,13 +1551,19 @@ impl Model {
             .collect()
     }
 
+    /// The status of `source` as its word and dot show it: the collector's, except for the agent's GPU sources, each
+    /// of which shows its own state rather than the agent's merged status (`source_names::own_status`: a timestamp
+    /// the driver does not keep is Ok, another vendor's state leaves it Ok; decided 2026-11-18). `None` when the
+    /// status does not list it or none arrived yet.
     pub fn source_status(&self, source: &str) -> Option<&perfy_model::status::SourceStatus> {
-        self.status
-            .as_ref()?
-            .sources
-            .iter()
-            .find(|e| e.source.as_str() == source)
-            .map(|e| &e.status)
+        let status = self.status.as_ref()?;
+        self.own_status.get(source).or_else(|| {
+            status
+                .sources
+                .iter()
+                .find(|e| e.source.as_str() == source)
+                .map(|e| &e.status)
+        })
     }
 
     /// The latest valid value of a series; `None` while disconnected ([`Model::live_values_shown`]).

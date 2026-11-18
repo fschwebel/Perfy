@@ -3,7 +3,7 @@
 //!
 //! Owner: Phase 1 track N2 (docs/design/ui-review-2026-10-06.md §6).
 
-use perfy_model::status::ReasonCode;
+use perfy_model::status::{ReasonCode, SourceStatus};
 
 /// A source of the catalogue: its id, the name users recognise, and what is lost when it is not Ok.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,10 +292,13 @@ pub fn vendor_parts(detail: &str) -> Option<Vec<VendorPart<'_>>> {
             None => (body, None),
         };
         let (code, text) = own.split_once(": ").unwrap_or((own, ""));
+        // As the collector takes a peer's reason (security review of #120, L-1): no agent text makes the window say
+        // that a safety stop is not recorded or that recording is stopped.
         let reason = ReasonCode::all()
             .iter()
             .copied()
-            .find(|r| reason_name(*r) == code);
+            .find(|r| reason_name(*r) == code)
+            .map(ReasonCode::received);
         parts.push(VendorPart {
             vendor,
             reason,
@@ -342,28 +345,72 @@ impl VendorPart<'_> {
     }
 }
 
-/// What the agent's merged GPU status says of the vendor of the source `id` ([`gpu_vendor`]).
+/// What the agent's merged GPU status says of the source `id` ([`gpu_vendor`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuShare<'a> {
     /// Not one of the agent's GPU sources, or a detail that is not the agent's merged one.
     NotMerged,
-    /// The status is another vendor's: the detail has no part of `id`'s vendor.
+    /// The status is another's: the detail has no part of `id` ([`is_own_part`]).
     OtherVendor(VendorPart<'a>),
-    /// The part of `id`'s vendor.
+    /// The part of `id`.
     Own(VendorPart<'a>),
+}
+
+/// Whether `part` of the agent's merged GPU status concerns the source `id`: a part of its vendor, except that the AMD
+/// source's [`GpuSample`] states concern ADLX's values only. The agent still sends ADL's values while an ADLX sample is
+/// frozen (`perfy_agent::gpu`, the ADL values are added after the ADLX check), and ADL's values have no timestamp to
+/// keep (review of item 309, M1).
+pub fn is_own_part(id: &str, part: &VendorPart<'_>) -> bool {
+    gpu_vendor(id) == Some(part.vendor) && !(id == "adl" && part.gpu_sample().is_some())
 }
 
 /// The share of the source `id` in the agent's merged GPU status `detail`: the collector gives the agent's one GPU
 /// status to each of its GPU sources (`adlx`, `adl`, `nvml`), so an AMD GPU's frozen sample also makes the NVIDIA
 /// source Degraded.
 pub fn gpu_share<'a>(id: &str, detail: &'a str) -> GpuShare<'a> {
-    let (Some(own), Some(parts)) = (gpu_vendor(id), vendor_parts(detail)) else {
+    let (Some(_), Some(parts)) = (gpu_vendor(id), vendor_parts(detail)) else {
         return GpuShare::NotMerged;
     };
-    match (parts.iter().find(|p| p.vendor == own), parts.first()) {
+    match (parts.iter().find(|p| is_own_part(id, p)), parts.first()) {
         (Some(p), _) => GpuShare::Own(*p),
         (None, Some(p)) => GpuShare::OtherVendor(*p),
         (None, None) => GpuShare::NotMerged,
+    }
+}
+
+/// The state of the agent's GPU source `id` itself, from its own part of the agent's merged GPU `status`
+/// ([`gpu_share`]; decided 2026-11-18): what its status word and dot show. `None` keeps `status`: another source, a
+/// detail that is not the merged one or a part whose reason is not known (no guess).
+/// - A timestamp the driver does not keep ([`GpuSample::Undated`], the values still sent) is Ok; its reason line
+///   says it.
+/// - A frozen sample ([`GpuSample::Frozen`], the values withheld) is Degraded `Hung`, on `adlx` only.
+/// - Any other part is a vendor that does not run (the agent lists a running vendor only with a sample state):
+///   Unavailable with that part's reason.
+/// - No part of `id` in a Degraded status (another vendor's state): Ok.
+///
+/// The detail stays the merged one, so that the texts still find each part.
+pub fn own_status(id: &str, status: &SourceStatus) -> Option<SourceStatus> {
+    let (SourceStatus::Degraded { detail, .. } | SourceStatus::Unavailable { detail, .. }) = status
+    else {
+        return None;
+    };
+    match gpu_share(id, detail) {
+        GpuShare::NotMerged => None,
+        GpuShare::OtherVendor(_) => {
+            matches!(status, SourceStatus::Degraded { .. }).then_some(SourceStatus::Ok)
+        }
+        GpuShare::Own(part) => match (part.gpu_sample(), part.reason) {
+            (Some((GpuSample::Undated, _)), _) => Some(SourceStatus::Ok),
+            (Some((GpuSample::Frozen, _)), _) => Some(SourceStatus::Degraded {
+                reason: ReasonCode::Hung,
+                detail: detail.clone(),
+            }),
+            (None, Some(reason)) => Some(SourceStatus::Unavailable {
+                reason,
+                detail: detail.clone(),
+            }),
+            (None, None) => None,
+        },
     }
 }
 
@@ -396,44 +443,49 @@ pub fn gpu_sample_phrase(state: GpuSample, gpu: Option<&str>) -> String {
     }
 }
 
+/// The sentence of one part of the agent's merged GPU status: a [`GpuSample`] state in its own words, with the GPU
+/// named by `gpu_words` from its position in ADLX's list (the agent's "GPU 0" is a position no page shows), else the
+/// reason's sentence with the vendor's detail in brackets, never the reason's code name; `None` for a part whose
+/// reason is not known.
+fn part_sentence(
+    part: &VendorPart<'_>,
+    gpu_words: &dyn Fn(u32) -> Option<String>,
+) -> Option<String> {
+    Some(match (part.gpu_sample(), part.reason?) {
+        (Some((state, at)), _) => gpu_sample_sentence(state, at.and_then(gpu_words).as_deref()),
+        (None, r) if part.text.is_empty() => source_reason_sentence(part.vendor, r).to_owned(),
+        (None, r) => format!(
+            "{} ({}).",
+            source_reason_sentence(part.vendor, r).trim_end_matches('.'),
+            part.text
+        ),
+    })
+}
+
 /// The reason line of the agent's GPU source `id` whose status detail is the agent's merged one ([`vendor_parts`]);
-/// `None` otherwise. Each vendor's part is a sentence: a [`GpuSample`] state in its own words, with the GPU named by
-/// `gpu_name` from its position in ADLX's list (the agent's "GPU 0" is a position no page shows), else the reason's
-/// sentence and the vendor's detail in brackets, never the reason's code name. A part is headed by its vendor
-/// ("adlx: ... nvml: ...") when the detail has several, or when it is not the vendor of `id`.
+/// `None` otherwise, and when a part's reason is not known (the caller then keeps the merged reason and detail). The
+/// parts of `id` ([`is_own_part`]) come first, each a sentence ([`part_sentence`]); the others follow, each headed
+/// by the name of the source it concerns ("AMD GPU (ADLX): The driver repeats the same sample of ..."), so that a
+/// row says what is its own and what is another's.
 pub fn gpu_reason_line(
     id: &str,
     detail: &str,
-    gpu_name: &dyn Fn(u32) -> Option<String>,
+    gpu_words: &dyn Fn(u32) -> Option<String>,
 ) -> Option<String> {
-    let own = gpu_vendor(id)?;
+    gpu_vendor(id)?;
     let parts = vendor_parts(detail)?;
-    let several = parts.len() > 1;
-    let sentences: Vec<String> = parts
-        .iter()
-        .map(|p| {
-            let sentence = match (p.gpu_sample(), p.reason) {
-                (Some((state, at)), _) => {
-                    gpu_sample_sentence(state, at.and_then(gpu_name).as_deref())
-                }
-                (None, Some(r)) if p.text.is_empty() => {
-                    source_reason_sentence(p.vendor, r).to_owned()
-                }
-                (None, Some(r)) => format!(
-                    "{} ({}).",
-                    source_reason_sentence(p.vendor, r).trim_end_matches('.'),
-                    p.text
-                ),
-                (None, None) => format!("Detail: {}", p.text),
-            };
-            if several || p.vendor != own {
-                format!("{}: {sentence}", p.vendor)
-            } else {
-                sentence
-            }
-        })
-        .collect();
-    Some(sentences.join(" "))
+    let mut own = Vec::new();
+    let mut others = Vec::new();
+    for part in &parts {
+        let sentence = part_sentence(part, gpu_words)?;
+        if is_own_part(id, part) {
+            own.push(sentence);
+        } else {
+            others.push(format!("{}: {sentence}", display_name(part.vendor)));
+        }
+    }
+    own.extend(others);
+    Some(own.join(" "))
 }
 
 /// One sentence for a reason code, with what to do when there is something to do; never the Rust variant name.
@@ -606,16 +658,31 @@ mod tests {
     const UNDATED: &str = "adlx: NotSupported: the driver does not advance the ADLX timestamp of GPU 1 while its \
                            values change; its values are sent without that check until the session reopens";
 
+    /// The code lines of a Rust source, without its comment lines.
+    fn code_lines(source: &str) -> String {
+        source
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// Item 309: the window reads the vendors, the reasons and the GPU sample states from the agent's texts; this
-    /// fails when the agent words them otherwise.
+    /// fails when the agent words them otherwise (its code, not its comments), joins the parts otherwise or has
+    /// another number of vendors.
     #[test]
     fn the_agent_still_writes_the_gpu_sample_details() {
-        let gpu = include_str!("../../../perfy-agent/src/gpu.rs");
+        let gpu = code_lines(include_str!("../../../perfy-agent/src/gpu.rs"));
         assert!(gpu.contains(&format!("\"{FROZEN_DETAIL}{{gpu}} is frozen")));
         assert!(gpu.contains(&format!("\"{UNDATED_DETAIL}{{gpu}} while")));
-        let gpus = include_str!("../../../perfy-agent/src/gpus.rs");
+        let gpus = code_lines(include_str!("../../../perfy-agent/src/gpus.rs"));
         assert!(gpus.contains("format!(\"{n}: {r:?}: {d}\")"));
-        let main = include_str!("../../../perfy-agent/src/main.rs");
+        assert!(gpus.contains(".join(\"; \")"));
+        let main = code_lines(include_str!("../../../perfy-agent/src/main.rs"));
+        assert_eq!(
+            main.matches("gpus::Vendor::new(").count(),
+            GPU_VENDORS.len()
+        );
         for vendor in GPU_VENDORS {
             assert!(
                 main.contains(&format!("gpus::Vendor::new(\"{vendor}\"")),
@@ -670,28 +737,31 @@ mod tests {
 
     /// Item 309 (BC-2751, BC-390, BC-3041): a frozen sample and a timestamp the driver does not keep are said in
     /// their own words, never "Perfy retries it" (nothing restarts) or "does not support this measurement" (the
-    /// values still come), never with the reason's code name, and the GPU by the window's name instead of its
-    /// position in ADLX's list; another vendor's part, or several parts, are headed by their vendor.
+    /// values still come), never with the reason's code name, and the GPU by the window's words instead of its
+    /// position in ADLX's list. A row's own parts come first; another's part is headed by that source's name (review
+    /// minor 3): the ADLX sample states on `adl`'s row too (review M1).
     #[test]
     fn the_gpu_reason_lines_say_what_happens() {
         let named = |n: u32| (n == 0).then(|| "AMD Radeon RX 9070".to_owned());
         let line = |id: &str, detail: &str| gpu_reason_line(id, detail, &named).expect("a line");
+        const NAMED: &str =
+            "The driver repeats the same sample of AMD Radeon RX 9070; Perfy waits for new values.";
+        assert_eq!(line("adlx", FROZEN), NAMED);
         assert_eq!(
-            line("adlx", FROZEN),
-            "The driver repeats the same sample of AMD Radeon RX 9070; Perfy waits for new values."
-        );
-        assert_eq!(
-            line("adl", UNDATED),
+            line("adlx", UNDATED),
             "The driver gives no sample time; Perfy shows the GPU's values without checking their age."
         );
-        assert_eq!(
-            line("nvml", FROZEN),
-            "adlx: The driver repeats the same sample of AMD Radeon RX 9070; Perfy waits for new values."
-        );
+        assert_eq!(line("adl", FROZEN), format!("AMD GPU (ADLX): {NAMED}"));
+        assert_eq!(line("nvml", FROZEN), format!("AMD GPU (ADLX): {NAMED}"));
+        let refused =
+            "The vendor component's signature is invalid or not the expected signer's (signer).";
         assert_eq!(
             line("nvml", &format!("{FROZEN}; nvml: SignatureInvalid: signer")),
-            "adlx: The driver repeats the same sample of AMD Radeon RX 9070; Perfy waits for new values. nvml: The \
-             vendor component's signature is invalid or not the expected signer's (signer)."
+            format!("{refused} AMD GPU (ADLX): {NAMED}")
+        );
+        assert_eq!(
+            line("adlx", &format!("{FROZEN}; nvml: SignatureInvalid: signer")),
+            format!("{NAMED} NVIDIA GPU (NVML): {refused}")
         );
         for text in [line("adlx", FROZEN), line("adlx", UNDATED)] {
             for wrong in [
@@ -710,19 +780,73 @@ mod tests {
             gpu_reason_line("adlx", "no agent in the console session", &named),
             None
         );
+        // A part whose reason is not known: no line of parts, the caller keeps the merged reason and detail.
+        assert_eq!(gpu_reason_line("adlx", "adlx: Odd: text", &named), None);
     }
 
     /// Item 309: the collector gives the agent's one GPU status to `adlx`, `adl` and `nvml`; each source's share is
-    /// its own vendor's part, else another vendor's.
+    /// its own vendor's part, else another's; the ADLX sample states are not `adl`'s (review M1).
     #[test]
     fn each_gpu_source_takes_its_own_vendors_part() {
         let both = format!("{FROZEN}; nvml: SignatureInvalid: signer");
-        assert!(matches!(gpu_share("adl", &both), GpuShare::Own(p) if p.vendor == "adlx"));
+        assert!(matches!(gpu_share("adlx", &both), GpuShare::Own(p) if p.vendor == "adlx"));
+        assert!(matches!(gpu_share("adl", &both), GpuShare::OtherVendor(p) if p.vendor == "adlx"));
+        let refused = "adlx: VendorRuntimeMissing: amdadlx64.dll not found";
+        assert!(matches!(gpu_share("adl", refused), GpuShare::Own(p) if p.vendor == "adlx"));
         assert!(matches!(gpu_share("nvml", &both), GpuShare::Own(p) if p.vendor == "nvml"));
         assert!(
             matches!(gpu_share("nvml", FROZEN), GpuShare::OtherVendor(p) if p.vendor == "adlx")
         );
         assert_eq!(gpu_share("pawnio", FROZEN), GpuShare::NotMerged);
         assert_eq!(gpu_share("adlx", "signer"), GpuShare::NotMerged);
+    }
+
+    /// Decision of 2026-11-18 (item 309): each GPU source shows its own state. An unkept timestamp is Ok, a frozen
+    /// sample Degraded on `adlx` only, another vendor's part Ok, a refused vendor Unavailable with its own reason; a
+    /// detail that cannot be split, or a part whose reason is unknown, keeps the merged status.
+    #[test]
+    fn each_gpu_source_shows_its_own_state() {
+        let degraded = |reason, detail: &str| SourceStatus::Degraded {
+            reason,
+            detail: detail.to_owned(),
+        };
+        let undated = degraded(ReasonCode::NotSupported, UNDATED);
+        assert_eq!(own_status("adlx", &undated), Some(SourceStatus::Ok));
+        assert_eq!(own_status("adl", &undated), Some(SourceStatus::Ok));
+        assert_eq!(own_status("nvml", &undated), Some(SourceStatus::Ok));
+        let frozen = degraded(ReasonCode::Hung, FROZEN);
+        assert_eq!(own_status("adlx", &frozen), Some(frozen.clone()));
+        assert_eq!(own_status("adl", &frozen), Some(SourceStatus::Ok));
+        let both = format!("{FROZEN}; nvml: SignatureInvalid: signer");
+        let refused = degraded(ReasonCode::SignatureInvalid, &both);
+        assert_eq!(
+            own_status("nvml", &refused),
+            Some(SourceStatus::Unavailable {
+                reason: ReasonCode::SignatureInvalid,
+                detail: both.clone()
+            })
+        );
+        assert!(matches!(
+            own_status("adlx", &refused),
+            Some(SourceStatus::Degraded {
+                reason: ReasonCode::Hung,
+                ..
+            })
+        ));
+        let odd = degraded(ReasonCode::Hung, "the agent's detail of another form");
+        assert_eq!(own_status("adlx", &odd), None);
+        let unknown = degraded(ReasonCode::Hung, "adlx: Odd: text");
+        assert_eq!(own_status("adlx", &unknown), None);
+        assert_eq!(own_status("pawnio", &frozen), None);
+        assert_eq!(own_status("adlx", &SourceStatus::Ok), None);
+        // A peer's text cannot make a GPU source read as a safety stop not recorded (security review of #120, L-1).
+        let stop = degraded(ReasonCode::Transient, "nvml: StopNotRecorded: x");
+        assert!(matches!(
+            own_status("nvml", &stop),
+            Some(SourceStatus::Unavailable {
+                reason: ReasonCode::Transient,
+                ..
+            })
+        ));
     }
 }

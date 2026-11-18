@@ -412,10 +412,10 @@ impl DeviceNames {
         u8::from(!discrete)
     }
 
-    /// How many GPUs the snapshot lists with the PCI vendor id `vendor` (`1002`); `None` when it lists no GPU with
-    /// its ids (no snapshot, or one without GPU ids).
+    /// How many GPUs the snapshot lists with the PCI vendor id `vendor` (`1002`); `None` when that cannot be counted:
+    /// no GPU listed, or a GPU listed without its ids (it may be one of that vendor; review of item 309, minor 7).
     pub fn gpu_count_of_vendor(&self, vendor: &str) -> Option<usize> {
-        if !self.gpus.iter().any(|g| g.device.is_some()) {
+        if self.gpus.is_empty() || self.gpus.iter().any(|g| g.device.is_none()) {
             return None;
         }
         let vendor = vendor.trim().to_ascii_uppercase();
@@ -1014,6 +1014,18 @@ mod tests {
             None
         );
         assert_eq!(n.gone("cpu/pkg0"), None);
+    }
+
+    /// Item 309 (review minor 7): the AMD GPUs are counted only when every listed GPU has its ids; a GPU without
+    /// them may be one, so the count is unknown, as without a snapshot.
+    #[test]
+    fn gpus_of_a_vendor_are_counted_only_when_every_gpu_has_its_ids() {
+        let n =
+            DeviceNames::from_items([("gpu.0.device", "1002:7550"), ("gpu.1.device", "10de:2684")]);
+        assert_eq!(n.gpu_count_of_vendor("1002"), Some(1));
+        let n = DeviceNames::from_items([("gpu.0.device", "1002:7550"), ("gpu.1.name", "Radeon")]);
+        assert_eq!(n.gpu_count_of_vendor("1002"), None);
+        assert_eq!(DeviceNames::default().gpu_count_of_vendor("1002"), None);
     }
 
     /// LE-11 (DEC-173): with the last-known names the service sends (`gone.*`), a gone GPU is named by its model and

@@ -1581,34 +1581,43 @@ fn a_gpu_of_unknown_kind_does_not_hide_the_others() {
 }
 
 /// NVML-UI (CP.1, R26-F03): the agent's merged GPU status is Degraded when the NVIDIA source is refused while the AMD
-/// one runs; About lists the NVIDIA source with that status, its reason and the agent's detail (item 309: without the
-/// reason's code name), in the warning tone, and an AMD-only machine's NVIDIA source (Ok, no series) is not flagged as a silent source. In both
-/// themes.
+/// one runs, and the collector gives it to every GPU source. Item 309 (decided 2026-11-18): each shows its own state;
+/// About lists the NVIDIA source as refused (Failed, in the failure tone) with its reason and the agent's detail
+/// without the reason's code name, and the AMD source Ok with the NVIDIA part headed by its name. An AMD-only
+/// machine's NVIDIA source (Ok, no series) is not flagged as a silent source. In both themes.
 #[test]
-fn a_degraded_nvidia_source_is_listed_with_its_reason_and_an_amd_only_machine_is_not_flagged() {
+fn a_refused_nvidia_source_shows_its_own_state_and_an_amd_only_machine_is_not_flagged() {
     use perfy::ui::pages::sensors::OK_WITHOUT_SERIES;
     use perfy::ui::tone::Tone;
     for look in [DARK, LIGHT] {
-        // The fixture machine has ADLX series; the agent reports NVML refused (Degraded) next to ADLX Ok.
+        // The fixture machine has ADLX series; the agent reports NVML refused next to ADLX Ok: Degraded, given to
+        // each of its GPU sources.
         let mut source = fixture_source();
         source.connect().expect("connects");
         let mut status = source.status().expect("a status");
-        status.sources.retain(|e| e.source.as_str() != "nvml");
-        status.sources.push(SourceEntry {
-            source: SourceName::new("nvml").expect("name"),
-            status: SourceStatus::Degraded {
-                reason: ReasonCode::SignatureInvalid,
-                detail: "nvml: SignatureInvalid: signer".to_owned(),
-            },
-        });
+        status
+            .sources
+            .retain(|e| !["adlx", "adl", "nvml"].contains(&e.source.as_str()));
+        for id in ["adlx", "adl", "nvml"] {
+            status.sources.push(SourceEntry {
+                source: SourceName::new(id).expect("name"),
+                status: SourceStatus::Degraded {
+                    reason: ReasonCode::SignatureInvalid,
+                    detail: "nvml: SignatureInvalid: signer".to_owned(),
+                },
+            });
+        }
         let mut h = sensors(source.with_status(status), look, FixedLocal::default());
         tall(&mut h);
-        assert_eq!(value_of(&h, "nvml status"), "Degraded");
+        assert_eq!(value_of(&h, "nvml status"), "Failed");
         // Item 309 (BC-390): the agent's detail without the reason's code name.
-        let reason = value_of(&h, "nvml reason");
+        let refused =
+            "The vendor component's signature is invalid or not the expected signer's (signer).";
+        assert_eq!(value_of(&h, "nvml reason"), refused);
+        assert_eq!(value_of(&h, "adlx status"), "Ok");
         assert_eq!(
-            reason,
-            "The vendor component's signature is invalid or not the expected signer's (signer)."
+            value_of(&h, "adlx reason"),
+            format!("NVIDIA GPU (NVML): {refused}")
         );
         assert_eq!(
             value_of(&h, "nvml source"),
@@ -1617,7 +1626,11 @@ fn a_degraded_nvidia_source_is_listed_with_its_reason_and_an_amd_only_machine_is
         let v = visuals(&h);
         assert_eq!(
             dot_before(&h, "nvml status"),
-            Some(Tone::Attention.colour_in(&v))
+            Some(Tone::Failure.colour_in(&v))
+        );
+        assert_eq!(
+            dot_before(&h, "adlx status"),
+            Some(Tone::Good.colour_in(&v))
         );
         // The same machine with NVML listed as Ok and no NVIDIA series: ADLX delivers, nothing is silent.
         let mut source = fixture_source();

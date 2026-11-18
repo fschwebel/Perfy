@@ -9837,10 +9837,26 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     (Degraded `NotSupported`: the values still sent) read "does not support this measurement" and was a limitation.
     Each is said in its own words (`source_names::gpu_reason_line`, `gpu_sample_phrase`, `support::got`), and each
     GPU source is judged by its own vendor's part of the agent's merged status: an AMD GPU's frozen sample made the
-    NVIDIA readings "partly read". Tests: `ui_support` `a_frozen_gpu_sample_says_the_driver_repeats_it_in_both_themes`,
-    `a_gpu_without_a_sample_time_says_its_values_are_shown_unchecked_in_both_themes`, `ui_now`
+    NVIDIA readings "partly read". Tests: `ui_support`
+    `a_frozen_gpu_sample_marks_the_adlx_source_alone_in_both_themes`,
+    `a_gpu_without_a_sample_time_is_ok_with_a_note_in_both_themes` (renamed since), `ui_now`
     `a_frozen_gpu_sample_names_the_gpu_on_now_in_both_themes`, `support::tests`
     `each_gpu_vendor_is_judged_by_its_own_part_of_the_merged_status` (each failed before).
+  - 2026-11-18 (item 309, decided the same day, and review M1, minor 2 and minor 3): fixed: every GPU source's word
+    and dot showed the agent's merged status, so a timestamp the driver does not keep (the values flowing) read
+    Degraded in the warning colour, an AMD GPU's frozen sample marked the NVIDIA and ADL rows, a refused NVML beside a
+    running ADLX read Degraded, and ADL (whose values the agent still sends while an ADLX sample is frozen, and which
+    has no timestamp check) read "not read now" and carried the ADLX note. Each GPU source now shows its own state
+    (`source_names::own_status`, through `Model::source_status` on Now and `sensors::shown_status` on About and
+    Components, also About's summary and the support card); another's part is headed by that source's display name,
+    not its id; Now's line never gives another vendor's reason. Tests: `ui_support`
+    `a_frozen_gpu_sample_marks_the_adlx_source_alone_in_both_themes`,
+    `a_gpu_without_a_sample_time_is_ok_with_a_note_in_both_themes`,
+    `a_gpu_status_of_another_form_is_shown_as_received_in_both_themes`, `ui_sensors`
+    `a_refused_nvidia_source_shows_its_own_state_and_an_amd_only_machine_is_not_flagged`, `ui_now`
+    `a_gpu_without_a_sample_time_reads_ok_on_now_in_both_themes`, `source_names`
+    `each_gpu_source_shows_its_own_state`, `support::tests`
+    `each_gpu_vendor_is_judged_by_its_own_part_of_the_merged_status`.
   - 2026-11-18 (item 309): fixed: the freshness text of an ESTIMATED value read "estimated: last reading carried
     through a busy bus" (`model::ESTIMATED_TEXT`, Now's rows and the CPU card's hover texts); item 309 removed that
     carry (DEC-223), and the flag's only writer, the CPU provider's means and maxima over part of their logical
@@ -13949,8 +13965,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-18 (item 309): fixed: the agent's GPU status names a GPU by its position in ADLX's list ("the ADLX
     sample of GPU 0 is frozen"), which the window showed as the detail of About's and Components' reason lines; no
     page numbers GPUs that way. The window names it by its label when the catalogue's ADLX series are of one GPU and
-    the inventory lists one AMD GPU (`Model::adlx_gpu_name`), else says "the GPU" (tests `source_names`
-    `the_gpu_reason_lines_say_what_happens`, `ui_support` `a_frozen_gpu_sample_says_the_driver_repeats_it_in_both_themes`).
+    the inventory lists one AMD GPU (`Model::adlx_gpu_words`), else says "the GPU" (tests `source_names`
+    `the_gpu_reason_lines_say_what_happens`, `ui_support`
+    `a_frozen_gpu_sample_marks_the_adlx_source_alone_in_both_themes`).
+  - 2026-11-18 (item 309, review M2 and minor 7): fixed: with two AMD GPUs the window said "the same GPU sample", and
+    the Hardware support card, which lists the discrete GPU only, said that GPU's readings were "not read now" for a
+    frozen sample of the integrated one. With several AMD GPUs in the inventory (or ADLX series of several), the
+    texts say "one GPU" and the card "partly read now"; the AMD GPUs are counted only when every listed GPU has its
+    ids (`DeviceNames::gpu_count_of_vendor`; tests `ui_support`
+    `a_frozen_gpu_sample_marks_the_adlx_source_alone_in_both_themes`,
+    `device_names::tests::gpus_of_a_vendor_are_counted_only_when_every_gpu_has_its_ids`).
 
 ### BC-3021 A per-second state computed from a trailing window, so that it describes earlier seconds
 

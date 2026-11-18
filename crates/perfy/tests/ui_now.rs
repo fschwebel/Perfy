@@ -1623,8 +1623,8 @@ fn a_pc_without_a_kraken_has_no_cooling_section_on_now() {
 
 /// Item 309 (BC-2751, BC-3041): an ADLX GPU whose sample is frozen (the agent withholds its values; the merged GPU
 /// status is Degraded `Hung`) makes the GPU card say that the driver repeats the same sample, with the GPU's name
-/// when the inventory lists one AMD GPU, else "the same GPU sample" (two AMD GPUs); it read "AMD GPU (ADLX): the
-/// source stopped responding". In both themes.
+/// when the inventory lists one AMD GPU, else "one GPU" (two AMD GPUs: which one cannot be told); it read "AMD GPU
+/// (ADLX): the source stopped responding". In both themes.
 #[test]
 fn a_frozen_gpu_sample_names_the_gpu_on_now_in_both_themes() {
     use perfy_model::identity::EntityKey;
@@ -1678,7 +1678,7 @@ fn a_frozen_gpu_sample_names_the_gpu_on_now_in_both_themes() {
         tall(&mut h);
         assert_eq!(
             value_of(&h, line),
-            "AMD GPU (ADLX): the driver repeats the same GPU sample"
+            "AMD GPU (ADLX): the driver repeats the same sample of one GPU"
         );
         // One AMD GPU in the inventory: the integrated GPU's items left out.
         let mut one = two_gpus_inventory();
@@ -1689,6 +1689,51 @@ fn a_frozen_gpu_sample_names_the_gpu_on_now_in_both_themes() {
             value_of(&h, line),
             "AMD GPU (ADLX): the driver repeats the same sample of AMD Radeon RX 9070"
         );
+    }
+}
+
+/// Item 309 (decided 2026-11-18; review minor 2): with a timestamp the driver does not keep (Degraded
+/// `NotSupported` in the agent's merged status, the values still sent), each GPU row's state names its source Ok and
+/// shows no state colour; it named the source Degraded in the warning colour. In both themes.
+#[test]
+fn a_gpu_without_a_sample_time_reads_ok_on_now_in_both_themes() {
+    use perfy_model::identity::EntityKey;
+    use perfy_replay::scenario::Signal;
+    const UNDATED: &str = "adlx: NotSupported: the driver does not advance the ADLX timestamp of GPU 0 while its \
+                           values change; its values are sent without that check until the session reopens";
+    let key = EntityKey::gpu(DGPU).expect("gpu key");
+    let undated = SourceStatus::Degraded {
+        reason: ReasonCode::NotSupported,
+        detail: UNDATED.to_owned(),
+    };
+    let source = || {
+        scenario_source(vec![
+            ("gpu.temp", key.clone(), "adlx", Signal::constant(48.0)),
+            ("gpu.util", key.clone(), "adlx", Signal::constant(0.3)),
+        ])
+        .with_status(StatusReply {
+            state: ServiceState::Running,
+            config_error: false,
+            no_agent_in_session: false,
+            sources: vec![
+                entry("adlx", undated.clone()),
+                entry("adl", undated.clone()),
+            ],
+        })
+    };
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(source(), look);
+        tall(&mut h);
+        let states: Vec<(String, f32)> = h
+            .query_all_by_label_contains(" status")
+            .filter(|n| n.value().is_some_and(|v| v.contains("AMD GPU (ADLX)")))
+            .map(|n| (n.value().unwrap_or_default(), n.rect().width()))
+            .collect();
+        assert!(!states.is_empty());
+        for (value, width) in &states {
+            assert!(value.ends_with("source AMD GPU (ADLX) Ok"), "{value}");
+            assert_eq!(*width, 0.0, "{value}: no state drawn");
+        }
     }
 }
 

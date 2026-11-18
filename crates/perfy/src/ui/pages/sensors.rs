@@ -17,6 +17,13 @@ use perfy_win::exposure::Exposure;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, mpsc};
 
+/// The status a source's word and dot show ([`status_word`], [`source_colour`]): the received one, except that each
+/// of the agent's GPU sources shows its own state rather than the agent's merged status (`source_names::own_status`,
+/// decided 2026-11-18; [`crate::ui::model::Model::source_status`] gives the same for Now).
+pub fn shown_status<'a>(id: &str, s: &'a SourceStatus) -> std::borrow::Cow<'a, SourceStatus> {
+    source_names::own_status(id, s).map_or(std::borrow::Cow::Borrowed(s), std::borrow::Cow::Owned)
+}
+
 /// The status word of a source, by its standing (DEC-166, [`crate::ui::tone::standing`]): "Ok", "Off" (switched
 /// off by Perfy's safety check or in the configuration), "Degraded", "Retrying" (a passing state), "Failed" (a
 /// fault) and "Unavailable" (not installed, not present or not in this session).
@@ -999,12 +1006,14 @@ pub(crate) fn runtime_rows(ui: &mut egui::Ui, facts: &LocalFacts, which: Runtime
 
 /// The sentence of the source `id` when it is not Ok: the reason's sentence for that source
 /// (`source_names::source_reason_sentence`) and the collector's detail; `None` when Ok. For the agent's GPU sources,
-/// whose detail is the agent's merged one, each vendor's part in words (`source_names::gpu_reason_line`, item 309),
-/// the GPU named by `gpu_name` from its position in ADLX's list ([`crate::ui::model::Model::adlx_gpu_name`]).
+/// whose detail is the agent's merged one, each part in words, the source's own first and the others headed by
+/// their source's name (`source_names::gpu_reason_line`, item 309), also under a source whose own state is Ok
+/// ([`shown_status`]); the GPU named by `gpu_words` from its position in ADLX's list
+/// ([`crate::ui::model::Model::adlx_gpu_words`]). `s` is the status as received.
 pub fn reason_line(
     id: &str,
     s: &SourceStatus,
-    gpu_name: &dyn Fn(u32) -> Option<String>,
+    gpu_words: &dyn Fn(u32) -> Option<String>,
 ) -> Option<String> {
     let reason = s.reason()?;
     let detail = match s {
@@ -1013,7 +1022,7 @@ pub fn reason_line(
         }
         _ => String::new(),
     };
-    if let Some(line) = source_names::gpu_reason_line(id, &detail, gpu_name) {
+    if let Some(line) = source_names::gpu_reason_line(id, &detail, gpu_words) {
         return Some(line);
     }
     // LA-13: the runtime's detail for a hung source names an internal function; the wait is said in words.
@@ -1113,7 +1122,13 @@ pub fn part_notices(entries: &[perfy_wire::ui::SourceEntry]) -> Vec<PartNotice> 
 /// source whose device this computer does not have ([`crate::ui::support::no_device`], DEC-167) is counted apart,
 /// not in the "of 16".
 pub fn sources_summary(status: &perfy_wire::ui::StatusReply) -> String {
-    let sources = merged_sources(&status.sources);
+    let sources: Vec<perfy_wire::ui::SourceEntry> = merged_sources(&status.sources)
+        .into_iter()
+        .map(|mut e| {
+            e.status = shown_status(e.source.as_str(), &e.status).into_owned();
+            e
+        })
+        .collect();
     let absent = sources
         .iter()
         .filter(|e| crate::ui::support::no_device(e.source.as_str(), &e.status))
@@ -1307,6 +1322,7 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
             .data_mut(|d| d.remove_temp::<String>(row_scroll_id()));
         for entry in &merged_sources(&status.sources) {
             let id = entry.source.as_str();
+            let shown = shown_status(id, &entry.status);
             let known = source_names::lookup(id);
             let row_top = ui.cursor().top();
             ui.horizontal_top(|ui| {
@@ -1338,12 +1354,12 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
                 cell(ui, col(1), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         // An Ok source without any series delivers nothing: something to look at.
-                        let colour = source_colour(ui, live, id, &entry.status, &fed);
+                        let colour = source_colour(ui, live, id, &shown, &fed);
                         widgets::dot(ui, colour);
                         widgets::named_value(
                             ui,
                             &format!("{id} status"),
-                            status_word(&entry.status),
+                            status_word(&shown),
                             false,
                         );
                     });
@@ -1361,12 +1377,12 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
                     cell(ui, width - 16.0 - gap, |ui| feeds_value(ui, id, &known));
                 });
             }
-            let reason = reason_line(id, &entry.status, &|n| app.model.adlx_gpu_name(n))
-                .or_else(|| silent(id, &entry.status).then(|| OK_WITHOUT_SERIES.to_owned()));
-            if crate::ui::tone::safety_stop(&entry.status) {
+            let reason = reason_line(id, &entry.status, &|n| app.model.adlx_gpu_words(n))
+                .or_else(|| silent(id, &shown).then(|| OK_WITHOUT_SERIES.to_owned()));
+            if crate::ui::tone::safety_stop(&shown) {
                 ui.horizontal_top(|ui| {
                     ui.add_space(16.0);
-                    ui.vertical(|ui| off_lines(ui, id, id, &entry.status));
+                    ui.vertical(|ui| off_lines(ui, id, id, &shown));
                 });
             } else if let Some(reason) = reason {
                 ui.horizontal_wrapped(|ui| {

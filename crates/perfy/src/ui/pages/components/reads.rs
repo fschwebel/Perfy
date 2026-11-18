@@ -180,7 +180,11 @@ fn sources(ui: &mut egui::Ui, app: &App, row: &Row, live: bool, asked: &mut Aske
     }
     ui.add_space(4.0);
     ui.label(RichText::new("Sources").weak());
-    for (id, status) in listed {
+    for (id, received) in listed {
+        // Decided 2026-11-18: each of the agent's GPU sources shows its own state; the reason line reads the
+        // received status, whose detail holds every vendor's part.
+        let shown = sensors::shown_status(id, received);
+        let status: &perfy_model::status::SourceStatus = &shown;
         ui.horizontal_wrapped(|ui| {
             widgets::dot(ui, sensors::source_colour(ui, live, id, status, &fed));
             ui.label(source_names::display_name(id));
@@ -202,7 +206,7 @@ fn sources(ui: &mut egui::Ui, app: &App, row: &Row, live: bool, asked: &mut Aske
                 ui.vertical(|ui| sensors::off_lines(ui, &off_prefix(c, id), id, status));
             });
         } else if let Some(reason) =
-            sensors::reason_line(id, status, &|n| app.model.adlx_gpu_name(n)).or_else(|| {
+            sensors::reason_line(id, received, &|n| app.model.adlx_gpu_words(n)).or_else(|| {
                 sensors::silent(id, status, &fed).then(|| sensors::OK_WITHOUT_SERIES.to_owned())
             })
         {

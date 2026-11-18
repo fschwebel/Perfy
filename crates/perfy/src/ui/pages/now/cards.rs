@@ -196,27 +196,31 @@ pub fn reason_phrase(source: &str, reason: Option<ReasonCode>) -> String {
     text.to_owned()
 }
 
-/// "<source>: <reason phrase>" of `source`, which is not Ok ([`reason_phrase`]). The agent's GPU sources share the
-/// agent's merged status (item 309): each says its own vendor's part, else the other vendor's under that vendor's
-/// name, and a GPU sample state in its own words ("AMD GPU (ADLX): the driver repeats the same sample of AMD Radeon
-/// RX 9070"), never the reason's sentence for another state ("the source stopped responding").
+/// "<source>: <reason phrase>" of `source`, whose shown status `st` ([`Model::source_status`]) is not Ok
+/// ([`reason_phrase`]). The agent's GPU sources share the agent's merged status (item 309): each says its own part
+/// only, a GPU sample state in its own words ("AMD GPU (ADLX): the driver repeats the same sample of AMD Radeon RX
+/// 9070"), never the reason's sentence for another state ("the source stopped responding"), and never another
+/// vendor's reason (review minor 2): with no part of its own, it is off or not reported by the agent.
 pub fn source_reason(model: &Model, source: &str, st: &SourceStatus) -> String {
-    use crate::ui::source_names::{self, GpuShare, VendorPart};
+    use crate::ui::source_names::{self, GpuShare};
     let detail = crate::ui::off::detail(st);
-    let phrase = |id: &str, part: &VendorPart<'_>| match part.gpu_sample() {
-        Some((state, at)) => source_names::gpu_sample_phrase(
-            state,
-            at.and_then(|n| model.adlx_gpu_name(n)).as_deref(),
-        ),
-        None => reason_phrase(id, part.reason.or(st.reason())),
+    let text = match source_names::gpu_share(source, &detail) {
+        GpuShare::Own(part) => match part.gpu_sample() {
+            Some((state, at)) => source_names::gpu_sample_phrase(
+                state,
+                at.and_then(|n| model.adlx_gpu_words(n)).as_deref(),
+            ),
+            None => reason_phrase(source, part.reason.or(st.reason())),
+        },
+        GpuShare::OtherVendor(_) => NOT_IN_AGENT_STATUS.to_owned(),
+        GpuShare::NotMerged => reason_phrase(source, st.reason()),
     };
-    let (id, text) = match source_names::gpu_share(source, &detail) {
-        GpuShare::Own(part) => (source, phrase(source, &part)),
-        GpuShare::OtherVendor(part) => (part.vendor, phrase(part.vendor, &part)),
-        GpuShare::NotMerged => (source, reason_phrase(source, st.reason())),
-    };
-    format!("{}: {text}", source_names::display_name(id))
+    format!("{}: {text}", source_names::display_name(source))
 }
+
+/// The phrase of an agent's GPU source that the agent's merged status, which no vendor runs in, gives no part of: its
+/// vendor is off in the agent's configuration or has not reported yet ([`source_reason`]).
+pub const NOT_IN_AGENT_STATUS: &str = "off or not reported by the agent";
 
 /// What a value or a source of a shared hardware bus reads while another tool holds the bus.
 pub const BUS_BUSY: &str = "bus busy (another monitoring tool)";
