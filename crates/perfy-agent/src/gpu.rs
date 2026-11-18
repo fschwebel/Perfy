@@ -16,7 +16,9 @@
 //!   ([`to_si`]: % to ratio, MHz to Hz, MiB to bytes since ADLX "MB" is MiB (M0b.6), mV to V) and sent with the
 //!   QPC time of the read. A value the GPU failed to read is left out (the collector marks it STALE), and so are
 //!   all the ADLX values of a GPU whose sample's ADLX timestamp did not advance since its previous read: the same
-//!   sample again, which the agent's QPC stamp would make a new reading (item 309, ING-07, [`advanced`]).
+//!   sample again, which the agent's QPC stamp would make a new reading (item 309, ING-07, [`advanced`]). A timestamp
+//!   the driver does not keep is ignored for that GPU after [`STAMP_READS`] reads whose values change, and a frozen
+//!   sample stops its values; either makes the source Degraded with a reason ([`stamp_status`], review M2).
 //! - Limits (#79): the board power cap (the ADLX manual power tuning getters, a percentage converted with the
 //!   board-power sensor range) and the hotspot limit (the hotspot sensor range maximum), sent with every read. The
 //!   tuning is read at open and again every [`CAPS_EVERY`] with a read; a cap first known at a re-read is declared
@@ -24,6 +26,7 @@
 //!   (the collector marks it STALE). The hotspot limit needs no tuning read (N4-GPUCAP-02).
 
 use crate::link::{Backoff, Source};
+use perfy_gpu_amd::adlx::MetricValue;
 use perfy_gpu_amd::dump::Options;
 use perfy_gpu_amd::monitor::{
     self, AdlGpu, AdlMonitor, GpuFacts, GpuPowerLimit, GpuRead, Monitor, PMLOG_ACTIVITY_MEM,
@@ -383,44 +386,123 @@ struct Open {
     ranges: Vec<(Option<f64>, Option<f64>)>,
     /// Per declaration, the power cap (W) and hotspot limit (°C) last read (#79).
     caps: Vec<(Option<f64>, Option<f64>)>,
-    /// Per ADLX GPU, the timestamp of its last read sample and whether that read had not advanced (item 309,
-    /// ING-07, [`advanced`]).
+    /// Per ADLX GPU, the timestamp of its last read sample and what it tells (item 309, ING-07, [`advanced`]).
     stamps: Vec<Stamp>,
 }
 
-/// The ADLX timestamp of a GPU's last read sample, and whether a read of it did not advance since the open
-/// ([`advanced`]).
+/// Reads in a row that decide what a GPU's ADLX timestamp tells (security review of item 309, M2; [`advanced`]):
+/// three reads, 3 s at the default interval. A sample ADLX gives again repeats its values exactly, so values that
+/// change three reads in a row while the timestamp stays are new samples with a timestamp the driver does not keep;
+/// values and timestamp that stay three reads in a row are a frozen sample. One read that lands within ADLX's own
+/// refresh does not decide (it repeats once), and a GPU loses at most 3 s of values before its state is known. On
+/// the development PC the timestamp advances about 1 000 ms between reads a second apart, so neither happens in
+/// normal operation (hw test `hw_adlx_timestamps_advance_between_reads_a_second_apart`).
+pub const STAMP_READS: u32 = 3;
+
+/// What a GPU's ADLX timestamp tells ([`advanced`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StampState {
+    /// The timestamp advances with each new sample: a read whose timestamp did not advance is not sent.
+    #[default]
+    Kept,
+    /// The timestamp stayed for [`STAMP_READS`] reads in a row while the values changed: the driver does not keep
+    /// it, and the GPU's values are sent without that check, except a read whose values repeat the previous read's.
+    Unkept,
+    /// Neither the timestamp nor the values changed for [`STAMP_READS`] reads in a row: the sample is frozen and
+    /// nothing is sent.
+    Frozen,
+}
+
+/// The ADLX timestamp of a GPU's last read sample, the values of that read, and what the timestamp tells.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Stamp {
     pub last: Option<i64>,
-    pub seen_stuck: bool,
+    /// The values of the GPU's previous read, which tell a sample given again from a timestamp the driver does not
+    /// keep.
+    pub values: Option<Vec<MetricValue>>,
+    /// Reads in a row whose timestamp did not advance while the values changed.
+    pub moving: u32,
+    /// Reads in a row whose timestamp did not advance and whose values repeated the previous read's.
+    pub repeated: u32,
+    pub state: StampState,
 }
 
 /// Item 309 (ING-07, BC-3047): which GPUs of a read (in the order of ADLX's GPU list, checked with [`same_gpus`])
 /// carry a new sample: those whose ADLX timestamp advanced since the GPU's previous read, or that have none before.
 /// A sample whose timestamp did not advance is the one ADLX gave before (or its clock went back, which starts the
 /// comparison again from it): its values are not sent, since the agent stamps each read with its own QPC time and
-/// the collector would take them as a new reading. A failed read has no values. `stamps` keeps each GPU's latest
-/// timestamp; the GPUs whose read did not advance for the first time since the open are returned too, for the
-/// log (once per open, so a timestamp that stalls now and then does not fill it).
-pub fn advanced(sample: &[GpuRead], stamps: &mut Vec<Stamp>) -> (Vec<bool>, Vec<usize>) {
+/// the collector would take them as a new reading. A failed read has no values. Security review M2: a driver that
+/// does not keep the timestamp would silence the GPU for good, so after [`STAMP_READS`] reads in a row whose values
+/// change while the timestamp stays the GPU's values are sent without the check ([`StampState::Unkept`]), and after
+/// as many reads that repeat the timestamp and the values the sample is frozen ([`StampState::Frozen`]); an advance
+/// ends either. `stamps` keeps each GPU's state; the GPUs whose state changed are returned with it, for the log.
+pub fn advanced(
+    sample: &[GpuRead],
+    stamps: &mut Vec<Stamp>,
+) -> (Vec<bool>, Vec<(usize, StampState)>) {
     stamps.resize(sample.len(), Stamp::default());
     let mut fresh = Vec::with_capacity(sample.len());
-    let mut first_stuck = Vec::new();
+    let mut changed = Vec::new();
     for (i, (read, stamp)) in sample.iter().zip(stamps.iter_mut()).enumerate() {
-        let Some(now) = read.stamp else {
+        let (Some(now), Ok(values)) = (read.stamp, &read.values) else {
             fresh.push(false);
             continue;
         };
+        let before = stamp.state;
         let new = stamp.last.is_none_or(|last| now > last);
+        let repeats = stamp.values.as_ref() == Some(values);
         stamp.last = Some(now);
-        if !new && !stamp.seen_stuck {
-            stamp.seen_stuck = true;
-            first_stuck.push(i);
+        stamp.values = Some(values.clone());
+        let send = if new {
+            stamp.moving = 0;
+            stamp.repeated = 0;
+            stamp.state = StampState::Kept;
+            true
+        } else if repeats {
+            stamp.moving = 0;
+            stamp.repeated = stamp.repeated.saturating_add(1);
+            if stamp.repeated >= STAMP_READS {
+                stamp.state = StampState::Frozen;
+            }
+            false
+        } else {
+            stamp.repeated = 0;
+            stamp.moving = stamp.moving.saturating_add(1);
+            if stamp.moving >= STAMP_READS {
+                stamp.state = StampState::Unkept;
+            } else if stamp.state == StampState::Frozen {
+                stamp.state = StampState::Kept;
+            }
+            stamp.state == StampState::Unkept
+        };
+        if stamp.state != before {
+            changed.push((i, stamp.state));
         }
-        fresh.push(new);
+        fresh.push(send);
     }
-    (fresh, first_stuck)
+    (fresh, changed)
+}
+
+/// The GPU source's status from its GPUs' timestamps ([`advanced`]): Degraded `Hung` naming a GPU whose sample is
+/// frozen, else Degraded `NotSupported` naming a GPU whose timestamp the driver does not keep, else none (Ok).
+pub fn stamp_status(stamps: &[Stamp]) -> Option<SourceStatus> {
+    let first = |state: StampState| stamps.iter().position(|s| s.state == state);
+    if let Some(gpu) = first(StampState::Frozen) {
+        return Some(SourceStatus::Degraded {
+            reason: ReasonCode::Hung,
+            detail: format!(
+                "the ADLX sample of GPU {gpu} is frozen: neither its timestamp nor its values changed for \
+                 {STAMP_READS} reads in a row; its values are not sent"
+            ),
+        });
+    }
+    first(StampState::Unkept).map(|gpu| SourceStatus::Degraded {
+        reason: ReasonCode::NotSupported,
+        detail: format!(
+            "the driver does not advance the ADLX timestamp of GPU {gpu} while its values change; its values are \
+             sent without that check"
+        ),
+    })
 }
 
 /// The GPU source.
@@ -672,16 +754,31 @@ impl Source for GpuSource {
                         out.push(AgentMessage::Gpus(open.decls.clone()));
                     }
                 }
-                // Item 309 (ING-07): a GPU whose ADLX sample did not advance sends no values for this read.
-                let (fresh, first_stuck) = advanced(&sample, &mut open.stamps);
-                for gpu in first_stuck {
-                    self.log.warn(
-                        "adlx",
-                        &format!(
-                            "the ADLX sample of GPU {gpu} did not advance since the previous read: the values of \
-                             such a read are left out (logged once per open)"
-                        ),
-                    );
+                // Item 309 (ING-07): a GPU whose ADLX sample did not advance sends no values for this read; a
+                // timestamp the driver does not keep, or a frozen sample, makes the source Degraded (review M2).
+                let (fresh, changed) = advanced(&sample, &mut open.stamps);
+                for (gpu, state) in changed {
+                    let what = match state {
+                        StampState::Kept => "advances again: values are sent per sample",
+                        StampState::Unkept => {
+                            "does not advance while the values change: values are sent without that check"
+                        }
+                        StampState::Frozen => {
+                            "and the values have not changed for three reads: the sample is frozen, nothing is sent"
+                        }
+                    };
+                    self.log
+                        .warn("adlx", &format!("the ADLX timestamp of GPU {gpu} {what}"));
+                }
+                if matches!(
+                    self.status,
+                    SourceStatus::Ok | SourceStatus::Degraded { .. }
+                ) {
+                    self.status = stamp_status(&open.stamps).unwrap_or(SourceStatus::Ok);
+                    if self.sent_status.as_ref() != Some(&self.status) {
+                        out.push(AgentMessage::GpuStatus(self.status.clone()));
+                        self.sent_status = Some(self.status.clone());
+                    }
                 }
                 let mut values = values(&sample, &fresh, &open.slots, &open.decls);
                 values.extend(cap_values(&open.caps, &open.decls));
@@ -1229,7 +1326,7 @@ mod tests {
 
     /// Item 309 (ING-07, BC-3047): a GPU's read whose ADLX timestamp did not advance since its previous read is not
     /// a new reading and sends no values, while the other GPU's read that advanced does; a timestamp that went back
-    /// starts the comparison again from it; a failed read has none; the first stall of a GPU is reported once.
+    /// starts the comparison again from it; a failed read has none.
     #[test]
     fn a_read_whose_adlx_timestamp_did_not_advance_is_not_a_new_reading() {
         let mut stamps = Vec::new();
@@ -1237,11 +1334,11 @@ mod tests {
         assert_eq!(run([Some(1000), Some(5000)]), (vec![true, true], vec![]));
         assert_eq!(
             run([Some(2000), Some(5000)]),
-            (vec![true, false], vec![1]),
+            (vec![true, false], vec![]),
             "GPU 1 gave the same sample again"
         );
         assert_eq!(run([Some(3000), Some(5000)]), (vec![true, false], vec![]));
-        assert_eq!(run([Some(3000), Some(6000)]), (vec![false, true], vec![0]));
+        assert_eq!(run([Some(3000), Some(6000)]), (vec![false, true], vec![]));
         assert_eq!(
             run([Some(500), Some(7000)]),
             (vec![false, true], vec![]),
@@ -1254,6 +1351,83 @@ mod tests {
             "a failed read keeps the GPU's last timestamp"
         );
         assert_eq!(run([Some(3500), Some(7500)]), (vec![true, true], vec![]));
+    }
+
+    /// One read of one GPU with the ADLX timestamp `stamp` and the usage `usage`, through [`advanced`].
+    fn step(
+        stamps: &mut Vec<Stamp>,
+        stamp: i64,
+        usage: f64,
+    ) -> (Vec<bool>, Vec<(usize, StampState)>) {
+        let read = vec![GpuRead {
+            pnp: Some("GPU0".to_owned()),
+            stamp: Some(stamp),
+            values: Ok(vec![MetricValue {
+                metric: "GPUUsage",
+                value: Ok(usage),
+            }]),
+        }];
+        advanced(&read, stamps)
+    }
+
+    /// Security review of item 309 (M2): a timestamp the driver does not keep (it stays while the values change)
+    /// silenced the GPU for good, with no status. After three reads in a row whose values change while the timestamp
+    /// stays, the values are sent without the check (a read that repeats the previous values is still not sent) and
+    /// the source is Degraded `NotSupported` naming the GPU; an advance restores the check and the Ok status.
+    #[test]
+    fn a_timestamp_the_driver_does_not_keep_is_ignored_after_three_reads_and_reported() {
+        let mut stamps = Vec::new();
+        assert_eq!(step(&mut stamps, 1000, 0.10).0, [true]);
+        assert_eq!(step(&mut stamps, 1000, 0.20).0, [false]);
+        assert_eq!(step(&mut stamps, 1000, 0.30).0, [false]);
+        assert_eq!(
+            step(&mut stamps, 1000, 0.40),
+            (vec![true], vec![(0, StampState::Unkept)])
+        );
+        assert_eq!(step(&mut stamps, 1000, 0.50).0, [true]);
+        assert_eq!(
+            step(&mut stamps, 1000, 0.50).0,
+            [false],
+            "the same values again: the same sample"
+        );
+        match stamp_status(&stamps) {
+            Some(SourceStatus::Degraded {
+                reason: ReasonCode::NotSupported,
+                detail,
+            }) => assert!(detail.contains("GPU 0"), "{detail}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            step(&mut stamps, 2000, 0.60),
+            (vec![true], vec![(0, StampState::Kept)])
+        );
+        assert_eq!(stamp_status(&stamps), None);
+    }
+
+    /// Security review of item 309 (M2): a sample whose timestamp and values both stay for three reads in a row is
+    /// frozen: nothing is sent and the source is Degraded `Hung` naming the GPU; values that change again end it.
+    #[test]
+    fn a_frozen_sample_is_not_sent_and_reported_after_three_reads() {
+        let mut stamps = Vec::new();
+        assert_eq!(step(&mut stamps, 1000, 0.10).0, [true]);
+        assert_eq!(step(&mut stamps, 1000, 0.10).0, [false]);
+        assert_eq!(step(&mut stamps, 1000, 0.10).0, [false]);
+        assert_eq!(
+            step(&mut stamps, 1000, 0.10),
+            (vec![false], vec![(0, StampState::Frozen)])
+        );
+        match stamp_status(&stamps) {
+            Some(SourceStatus::Degraded {
+                reason: ReasonCode::Hung,
+                detail,
+            }) => assert!(detail.contains("GPU 0 is frozen"), "{detail}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            step(&mut stamps, 1000, 0.20),
+            (vec![false], vec![(0, StampState::Kept)])
+        );
+        assert_eq!(stamp_status(&stamps), None);
     }
 
     /// Item 309 (ING-07): the values of a read are those of the GPUs whose sample advanced.
@@ -1477,7 +1651,9 @@ mod hw_tests {
 
     /// Item 309 (ING-07): on this machine, reads a second apart (the agent's interval) carry samples whose ADLX
     /// timestamp advanced on every GPU, so the rule that leaves out a sample that did not advance drops nothing in
-    /// normal operation; the timestamp counts milliseconds.
+    /// normal operation; the timestamp counts milliseconds: a second's sleep advances it by 500 to 10 000, a bound
+    /// that a loaded PC's longer sleeps cannot break (security review of item 309, I2: 800 to 1 500 could) and that
+    /// microseconds (about 1 000 000) or seconds (1) would fail.
     #[test]
     fn hw_adlx_timestamps_advance_between_reads_a_second_apart() {
         let m = Monitor::open(&Options::for_this_process().unwrap()).unwrap();
@@ -1493,7 +1669,7 @@ mod hw_tests {
             let now: Vec<i64> = sample.iter().filter_map(|r| r.stamp).collect();
             if read > 0 {
                 for (a, b) in last.iter().zip(&now) {
-                    assert!((800..=1500).contains(&(b - a)), "{a} -> {b}");
+                    assert!((500..=10_000).contains(&(b - a)), "{a} -> {b}");
                 }
             }
             last = now;

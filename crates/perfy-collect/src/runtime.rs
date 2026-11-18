@@ -950,7 +950,14 @@ fn run_lane(
                 return;
             }
             let outcome = match result {
-                Ok(Ok(())) => Outcome::Values(out.entries().to_vec()),
+                Ok(Ok(())) => match out.take_degraded() {
+                    Some((reason, detail)) => Outcome::Degraded {
+                        entries: out.entries().to_vec(),
+                        reason,
+                        detail,
+                    },
+                    None => Outcome::Values(out.entries().to_vec()),
+                },
                 Ok(Err(ProviderError::Transient(detail))) => Outcome::Transient(detail),
                 Ok(Err(ProviderError::Absent { reason, detail })) => {
                     Outcome::Absent { reason, detail }

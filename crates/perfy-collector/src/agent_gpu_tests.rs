@@ -335,21 +335,24 @@ fn an_excluded_gpu_stays_excluded_while_its_reference_cannot_be_read() {
 
 /// The count of disagreeing ticks is kept across ticks without a reference: nine disagreeing ticks, a settle time,
 /// and one more disagreeing tick exclude the GPU (the count started again at zero after every tick without one).
+/// Security review of item 309 (L1): while there is no reference, a count below the exclusion is not held as
+/// Suspect, so the values are written (with nothing compared they were STALE for the whole settle time).
 #[test]
 fn ticks_without_a_reference_do_not_reset_the_disagreement_count() {
     let f = fixture();
     let mut p = f.provider();
     let id = f.agent();
     p.description_changed();
-    let _ = flags_over(&f, &mut p, id, Some(30.0), 60.0, DISAGREE_TICKS - 1);
+    let before = flags_over(&f, &mut p, id, Some(30.0), 60.0, DISAGREE_TICKS - 1);
     let during = flags_over(&f, &mut p, id, None, 60.0, 20);
     let after = flags_over(&f, &mut p, id, Some(30.0), 60.0, 1);
     assert_eq!(
         (
-            during.iter().all(|flags| *flags == SampleFlags::STALE),
+            before.iter().all(|flags| *flags == SampleFlags::STALE),
+            during.iter().all(|flags| *flags == SampleFlags::NONE),
             after
         ),
-        (true, vec![SampleFlags::SOURCE_ERROR])
+        (true, true, vec![SampleFlags::SOURCE_ERROR])
     );
 }
 
@@ -740,6 +743,72 @@ fn tick_of(f: &Fixture, p: &mut GpuProvider) -> Vec<(usize, Option<f64>, SampleF
     let mut out = FrameWriter::new();
     p.sample(&f.ctx(), &mut out).unwrap();
     out.entries().to_vec()
+}
+
+/// Security review of item 309 (M2): the agent's GPU source Degraded (a GPU whose ADLX timestamp the driver does not
+/// keep, its values sent without that check) keeps the values written and reports the source Degraded with the
+/// agent's reason and detail, through the frame writer, where the status was dropped; a reason only the collector
+/// derives is Transient as received (L-1).
+#[test]
+fn a_degraded_agent_gpu_source_keeps_its_values_and_reports_its_reason() {
+    let f = fixture();
+    let mut p = f.provider();
+    let id = f.agent();
+    p.description_changed();
+    for (reason, received) in [
+        (ReasonCode::NotSupported, ReasonCode::NotSupported),
+        (ReasonCode::StopNotRecorded, ReasonCode::Transient),
+    ] {
+        let detail = "the driver does not advance the ADLX timestamp of GPU 0".to_owned();
+        f.hub
+            .apply(
+                id,
+                AgentMessage::GpuStatus(SourceStatus::Degraded {
+                    reason,
+                    detail: detail.clone(),
+                }),
+            )
+            .unwrap();
+        f.read(id, 0.25, 40.0);
+        let mut out = FrameWriter::new();
+        p.sample(&f.ctx(), &mut out).unwrap();
+        assert_eq!(out.entries()[0], (0, Some(0.25), SampleFlags::NONE));
+        assert_eq!(out.take_degraded(), Some((received, detail)));
+        f.advance(1);
+    }
+    f.hub
+        .apply(id, AgentMessage::GpuStatus(SourceStatus::Ok))
+        .unwrap();
+    f.read(id, 0.3, 41.0);
+    let mut out = FrameWriter::new();
+    p.sample(&f.ctx(), &mut out).unwrap();
+    assert_eq!(out.take_degraded(), None);
+}
+
+/// Security review of item 309 (L1): a GPU suspect (fewer than DISAGREE_TICKS disagreeing seconds) whose D3DKMT
+/// reference then cannot be read agrees while there is none, so its values are written; before, the Suspect verdict
+/// was held up to HOLD_TICKS and the values were STALE for nothing compared. When the reference comes back and still
+/// disagrees, the kept count goes on (Suspect again, then excluded at the tenth disagreeing second).
+#[test]
+fn a_suspect_gpu_agrees_while_its_reference_cannot_be_read() {
+    let f = fixture();
+    let mut p = f.provider();
+    let id = f.agent();
+    p.description_changed();
+    let suspect = flags_over(&f, &mut p, id, Some(30.0), 60.0, 3);
+    let without = flags_over(&f, &mut p, id, None, 60.0, 30);
+    let back = flags_over(&f, &mut p, id, Some(30.0), 60.0, DISAGREE_TICKS - 3);
+    assert_eq!(suspect, [SampleFlags::STALE; 3]);
+    assert!(
+        without.iter().all(|flags| *flags == SampleFlags::NONE),
+        "{without:?}"
+    );
+    assert_eq!(back.last(), Some(&SampleFlags::SOURCE_ERROR), "{back:?}");
+    assert!(
+        back[..back.len() - 1]
+            .iter()
+            .all(|flags| *flags == SampleFlags::STALE)
+    );
 }
 
 /// Item 309 (ING-12, DEC-223): a reading is written once; a tick without a newer reading writes nothing for the

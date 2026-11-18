@@ -14,7 +14,8 @@
 //! - Absent (the component behind the provider is down, M4b) gives the same samples and an Unavailable status
 //!   with its reason, while the provider stays live and is called again next tick.
 //! - Transient errors give invalid samples flagged SOURCE_ERROR and a Degraded status; out-of-range and duplicate
-//!   local indexes are dropped (first wins).
+//!   local indexes are dropped (first wins). A provider that works in part (`FrameWriter::degraded`) keeps its values
+//!   and gets a Degraded status with its reason (security review of item 309, M2).
 //! - Plausibility (DEC-125): every value a provider writes passes the shared check of its metric's physical range
 //!   ([`perfy_model::metrics::plausibility`]): a finite value outside the range is kept and flagged IMPLAUSIBLE,
 //!   a NaN or an infinity becomes an invalid sample flagged IMPLAUSIBLE. A failed read stays SOURCE_ERROR.
@@ -53,6 +54,13 @@ const NOTE_INTERVAL_US: i64 = 60_000_000;
 pub enum Outcome {
     /// The entries of the provider's `FrameWriter`: local index, value, flags.
     Values(Vec<(usize, Option<f64>, SampleFlags)>),
+    /// The entries, as `Values`, of a source that works in part (`FrameWriter::degraded`): the values are kept and
+    /// the source is reported Degraded with `reason` (security review of item 309, M2).
+    Degraded {
+        entries: Vec<(usize, Option<f64>, SampleFlags)>,
+        reason: ReasonCode,
+        detail: String,
+    },
     Transient(String),
     /// Returned `Absent`: like `Transient`, with the source reported Unavailable for `reason`; the provider
     /// stays live.
@@ -337,8 +345,12 @@ impl Assembler {
         let late = report.late_us > self.grace_us || report.start_us > self.off_tick_us;
         let mut samples = Vec::new();
         let mut processes = None;
+        let degraded = match &report.outcome {
+            Outcome::Degraded { reason, detail, .. } => Some((*reason, detail.clone())),
+            _ => None,
+        };
         let new_status = match report.outcome {
-            Outcome::Values(entries) => {
+            Outcome::Values(entries) | Outcome::Degraded { entries, .. } => {
                 if let Some(mut rows) = report.processes {
                     self.stats.truncated_process_rows += rows.bound() as u64;
                     processes = Some(rows);
@@ -370,7 +382,10 @@ impl Assembler {
                     }
                     samples.push((id, value, flags));
                 }
-                SourceStatus::Ok
+                match degraded {
+                    Some((reason, detail)) => SourceStatus::Degraded { reason, detail },
+                    None => SourceStatus::Ok,
+                }
             }
             Outcome::Transient(detail) => {
                 p.status.transient_errors += 1;
@@ -869,6 +884,33 @@ mod tests {
         // A backward clock step: ticks before the last emitted one are dropped.
         assert!(a.on_report(values(0, -5 * S, &[(0, 1.0)])).is_empty());
         assert_eq!(a.stats().dropped_reports, 2);
+    }
+
+    /// Security review of item 309 (M2): a provider that works in part keeps its values and its source is Degraded
+    /// with the provider's reason and detail, Ok again at its next plain report.
+    #[test]
+    fn a_degraded_report_keeps_its_values_and_reports_its_reason() {
+        let mut a = assembler();
+        a.on_report(values(1, S, &[(0, 7.0)]));
+        let frames = a.on_report(Report {
+            outcome: Outcome::Degraded {
+                entries: vec![(0, Some(1.0), SampleFlags::NONE)],
+                reason: ReasonCode::NotSupported,
+                detail: "the driver does not advance its timestamp".into(),
+            },
+            ..values(0, S, &[])
+        });
+        assert_eq!(frames[0].samples[0].1, sample(Some(1.0), SampleFlags::NONE));
+        assert_eq!(
+            a.statuses()[0].status,
+            SourceStatus::Degraded {
+                reason: ReasonCode::NotSupported,
+                detail: "the driver does not advance its timestamp".into()
+            }
+        );
+        assert_eq!(a.statuses()[0].ok_calls, 1);
+        a.on_report(values(0, 2 * S, &[(0, 1.0)]));
+        assert!(a.statuses()[0].status.is_ok());
     }
 
     #[test]

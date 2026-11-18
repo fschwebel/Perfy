@@ -266,10 +266,12 @@ impl GpuProvider {
     /// after [`DISAGREE_TICKS`] disagreeing ticks in a row, suspect while fewer disagreed in a row (item 309,
     /// ING-07: its values are not used from the first disagreeing tick on, where they were used for 9 s), agreeing
     /// otherwise. With a reference, a missing or stale edge temperature (`edge` `None`) disagrees. Without one there
-    /// is nothing to compare: a GPU that was never compared agrees, and a GPU that was keeps its count and its
-    /// verdict for [`HOLD_TICKS`] ticks (the reference is not read during a settle time of the D3DKMT calls or
-    /// before stale adapters are opened again, and an exclusion must not end for that), then counts as a GPU
-    /// without a D3DKMT temperature.
+    /// is nothing to compare: a GPU that was never compared agrees, and a GPU that was keeps its count and, when it is
+    /// excluded, its exclusion for [`HOLD_TICKS`] ticks (the reference is not read during a settle time of the D3DKMT
+    /// calls or before stale adapters are opened again, and an exclusion must not end for that), then counts as a GPU
+    /// without a D3DKMT temperature. A count below [`DISAGREE_TICKS`] is not held as Suspect without a reference: a
+    /// settle time of up to a minute would keep the GPU's values STALE for nothing compared (security review of item
+    /// 309, L1); it agrees until the reference is read again, which then goes on from the kept count.
     fn judge(&mut self, entity: &EntityKey, reference: Option<f64>, edge: Option<f64>) -> Verdict {
         let of = |count: u32| match count {
             0 => Verdict::Agrees,
@@ -285,7 +287,11 @@ impl GpuProvider {
                 self.disagree.remove(entity);
                 return Verdict::Agrees;
             }
-            return of(compared.count);
+            return if compared.count >= DISAGREE_TICKS {
+                Verdict::Excluded
+            } else {
+                Verdict::Agrees
+            };
         };
         let compared = self.disagree.entry(entity.clone()).or_default();
         compared.without = 0;
@@ -376,7 +382,14 @@ impl Provider for GpuProvider {
                     detail: "the agent's GPU source is off".to_owned(),
                 });
             }
-            Some(SourceStatus::Ok | SourceStatus::Degraded { .. }) | None => {}
+            // Security review of item 309 (M2): the agent sends values but works in part (a GPU whose ADLX timestamp
+            // the driver does not advance, or whose sample is frozen): the values are written and the source is
+            // Degraded with the agent's reason as received.
+            Some(SourceStatus::Degraded { reason, detail }) => out.degraded(
+                reason.received(),
+                perfy_model::sanitize::text(&detail, perfy_model::sanitize::MAX_DETAIL),
+            ),
+            Some(SourceStatus::Ok) | None => {}
         }
         let max_age = i64::try_from(self.max_age().as_micros()).unwrap_or(i64::MAX);
         let fresh = |hub: &AgentHub, entity: &EntityKey, metric| {

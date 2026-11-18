@@ -53,6 +53,8 @@ pub struct TickCtx {
 pub struct FrameWriter {
     entries: Vec<(usize, Option<f64>, SampleFlags)>,
     processes: Option<ProcessTick>,
+    /// The reason the source works in part this tick ([`FrameWriter::degraded`]).
+    degraded: Option<(ReasonCode, String)>,
 }
 
 impl FrameWriter {
@@ -96,9 +98,22 @@ impl FrameWriter {
         self.processes.take()
     }
 
+    /// The source works in part this tick: its values are written, and its status is Degraded with this reason and
+    /// detail instead of Ok (security review of item 309, M2: the agent's GPU source that sends values without its
+    /// ADLX timestamp check, or no values of a GPU whose sample is frozen). A second call replaces the first.
+    pub fn degraded(&mut self, reason: ReasonCode, detail: String) {
+        self.degraded = Some((reason, detail));
+    }
+
+    /// Takes the reason written by [`FrameWriter::degraded`] this tick, if any.
+    pub fn take_degraded(&mut self) -> Option<(ReasonCode, String)> {
+        self.degraded.take()
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.processes = None;
+        self.degraded = None;
     }
 }
 

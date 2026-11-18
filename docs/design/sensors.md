@@ -784,9 +784,17 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   interval plus 0.8 s, and it is STALE after that (item 309, ING-12, DEC-223; before, values were written again
   until two intervals plus 0.5 s). The agent keeps each GPU's ADLX timestamp (`IADLXGPUMetrics::TimeStamp`, ms)
   and sends no ADLX values of a GPU whose sample's timestamp did not advance since its previous read (item 309,
-  ING-07, `gpu::advanced`; its first such read per open is logged): the agent stamps each read with its own QPC,
-  so the same sample would reach the collector as a new reading. On the development PC reads a second apart advance
-  the timestamp by about 1,000 ms (hw test `hw_adlx_timestamps_advance_between_reads_a_second_apart`). Live here (2026-10-04, idle): 17 series (11 on the RX 9070, 6 on
+  ING-07, `gpu::advanced`): the agent stamps each read with its own QPC, so the same sample would reach the
+  collector as a new reading. On the development PC reads a second apart advance the timestamp by about 1,000 ms
+  (hw test `hw_adlx_timestamps_advance_between_reads_a_second_apart`). A driver that does not keep the
+  timestamp would silence the GPU for good (security review of item 309, M2): after three reads in a row whose
+  values change while the timestamp stays (`gpu::STAMP_READS`), the GPU's values are sent without the check,
+  except a read that repeats the previous read's values, and the source is Degraded `NotSupported` naming the GPU;
+  after three reads in a row that repeat both the timestamp and the values, the sample is frozen: nothing is sent
+  and the source is Degraded `Hung`. An advance ends either, each change is logged. Three reads: a sample ADLX
+  gives again repeats its values exactly, so one read within ADLX's own refresh does not decide, and a GPU loses
+  at most 3 s of values. The collector writes the values of a Degraded agent source and reports the source
+  Degraded with the agent's reason (`FrameWriter::degraded`; it was dropped). Live here (2026-10-04, idle): 17 series (11 on the RX 9070, 6 on
   the iGPU); edge temperatures equal to D3DKMT's (31 and 53 °C), used VRAM equal to PDH dedicated usage (2.25 GiB,
   3.0 MiB).
 
@@ -828,7 +836,9 @@ GPU is written invalid with SOURCE_ERROR (analytics and advice never use invalid
 and from the first second apart until then (or until they agree) invalid with STALE (item 309, ING-07: those 9 s
 were written as readings; `agent_hub::Verdict::Suspect`). The judge compares the edge temperature of the last
 reading for two intervals plus 0.5 s, so one read the agent leaves out (ADLX timestamp not advanced) is no
-disagreement.
+disagreement. While the reference cannot be read, only an exclusion is held (for 120 ticks, DEC-240): a count
+below the exclusion agrees until the reference is read again, which goes on from the kept count (security
+review of item 309, L1: a Suspect verdict held through a settle time of up to a minute kept the values STALE).
 When D3DKMT has a temperature for the GPU, a missing or stale agent edge temperature counts as a disagreement, so an
 agent cannot pass by leaving it out; the verdict is kept in the agent hub and the `adl` provider (memory activity)
 follows it (SG3A-F02). The `adlx` provider judges every GPU of the declaration, also one declared with the ADL

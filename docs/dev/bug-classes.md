@@ -10737,7 +10737,17 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     STALE from its first disagreeing second (`agent_hub::Verdict`; `agent_gpu::tests`
     `a_suspect_gpu_is_stale_from_its_first_disagreeing_second_and_the_other_gpu_keeps_its_values`,
     `one_read_the_agent_left_out_does_not_make_the_gpu_suspect`). Searched: NVML and ADL PMLog give no sample
-    timestamp (the getters read the current value); left to the write-once rule (BC-3047).
+    timestamp (the getters read the current value); left to the write-once rule (BC-3047). Security review of item
+    309: M2, a judge that can silence a source for good needs a way out and a status: a timestamp the driver does
+    not keep (it stays while the values change three reads in a row) is ignored for that GPU and the source is
+    Degraded `NotSupported`, a frozen sample (timestamp and values stay three reads in a row) is Degraded `Hung`
+    (`gpu::STAMP_READS`, `stamp_status`; tests
+    `a_timestamp_the_driver_does_not_keep_is_ignored_after_three_reads_and_reported`,
+    `a_frozen_sample_is_not_sent_and_reported_after_three_reads`), and the collector now reports an agent's
+    Degraded GPU source instead of dropping it (`perfy_collect::provider::FrameWriter::degraded`; `agent_gpu::tests`
+    `a_degraded_agent_gpu_source_keeps_its_values_and_reports_its_reason`, `assembler::tests`
+    `a_degraded_report_keeps_its_values_and_reports_its_reason`); L1, without a reference only an exclusion is held,
+    a Suspect count agrees (`a_suspect_gpu_agrees_while_its_reference_cannot_be_read`).
   - 2026-11-18 (item 309, ING-11): the NVMe SMART / Health log: `parse_nvme_health` checks only the page's length,
     so a driver that answered with success and a zeroed page would have stored 0 % spare, 0 wear and no errors.
     Fixed in `perfy-collect` `disk_health::judged`: a log whose power-on hours and power cycles are both 0, or
