@@ -854,6 +854,58 @@ pub struct PawnioProvider {
     /// Per series (the index of `seen`): the QPC time of the group sample whose entry the series had written last
     /// (item 309, ING-12): a later tick that finds the same sample writes nothing.
     written: Vec<Option<u64>>,
+    /// The step check of each fan header's speed readings, by input (item 309, ING-02).
+    fans: [FanSteps; perfy_model::board::nct6687::MAX_INPUTS],
+}
+
+/// A fan speed reading more than this fraction above the last reading written is a step that waits for the next
+/// reading (item 309, ING-02, DEC-223). The embedded controller of the development board miscounts the tach pulses of
+/// its PUMP_SYS1 header: 1 929 to 2 511 single-cycle jumps a day (2026-11-08 to 2026-11-16), at about 4/3 and
+/// 1.82 times the speed the Kraken reported for the same pump at the same second (at least 1.29 times), and at
+/// about 5/6 and 6/7 of it. The real speed steps of the pump on its curve were at most +13 % (1 380 to 1 560 rpm).
+pub const FAN_STEP_UP: f64 = 0.25;
+/// A fan speed reading more than this fraction below the last reading written is a step that waits for the next
+/// reading ([`FAN_STEP_UP`]): below the miscounts at 5/6 and 6/7 of the speed (-17 % and -14 %), which a 25 % bound
+/// let through (about 450 to 610 a day), and above the real decreases of the pump (at most -11.5 %, 1 560 to
+/// 1 380 rpm). Checked on the stored readings of 2026-11-12 and 2026-11-16 (sensors.md §10).
+pub const FAN_STEP_DOWN: f64 = 0.13;
+/// A step is written when the next reading is within this fraction of it ([`FanSteps`]).
+pub const FAN_CONFIRM: f64 = 0.10;
+
+/// The step check of one fan header's speed readings (item 309, ING-02, BC-2909): a reading more than
+/// [`FAN_STEP_UP`] above or [`FAN_STEP_DOWN`] below the last reading written is written only when the next reading
+/// confirms it (within [`FAN_CONFIRM`] of it); a step that is not confirmed is SOURCE_ERROR for its cycle, and a
+/// confirmed one costs that cycle (one 2 s cycle of a real change, measured on the development board: 13 to 22 a day
+/// on the pump, 2 in two days on the four system fans). Two miscounts in a row confirm each other and are written,
+/// as is a 6/7 miscount after a low reading (48 to 147 a day on the pump together); a comparison with the cooler's own report of the pump would refuse them, and is not
+/// made (fans are outside DEC-127's comparison). The first reading, and every reading of a header with nothing
+/// written yet, is written. A fan that stops reads 0 rpm twice and is written at the second.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct FanSteps {
+    /// The last reading written.
+    written: Option<f64>,
+    /// A step waiting for the next reading.
+    pending: Option<f64>,
+}
+
+impl FanSteps {
+    /// Whether the header's next reading `rpm` is written.
+    fn admit(&mut self, rpm: f64) -> bool {
+        let steady = self
+            .written
+            .is_none_or(|w| rpm <= w * (1.0 + FAN_STEP_UP) && rpm >= w * (1.0 - FAN_STEP_DOWN));
+        let confirms = self
+            .pending
+            .is_some_and(|p| (rpm - p).abs() <= FAN_CONFIRM * p);
+        if steady || confirms {
+            self.written = Some(rpm);
+            self.pending = None;
+            true
+        } else {
+            self.pending = Some(rpm);
+            false
+        }
+    }
 }
 
 impl BrokerClient {
@@ -878,6 +930,7 @@ impl PawnioProvider {
             changed: false,
             cores,
             written: Vec::new(),
+            fans: [FanSteps::default(); perfy_model::board::nct6687::MAX_INPUTS],
         }
     }
 
@@ -956,7 +1009,14 @@ impl Provider for PawnioProvider {
             let written = self.written.get(index).copied().flatten();
             let wrote = match board_entry(latest, measured, input, ctx, written) {
                 BoardEntry::Reading { qpc, value } => {
-                    out.put(index, value);
+                    // ING-02: a fan speed step waits for the next cycle to confirm it.
+                    let admitted = group != BoardGroup::SuperIoFanSpeed
+                        || self.fans.get_mut(input).is_none_or(|f| f.admit(value));
+                    if admitted {
+                        out.put(index, value);
+                    } else {
+                        out.invalid(index, SampleFlags::SOURCE_ERROR);
+                    }
                     qpc
                 }
                 BoardEntry::Failed { qpc } => {

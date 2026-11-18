@@ -10708,6 +10708,20 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     treatments of a Super I/O cycle, a failed cycle for an all-0xFF image (SG5-F05) and a contended one, cannot
     meet: a held bus mutex reads nothing, and a busy controller is one whose page register does not read 0xFF
     (`PAGE_FREE`), which a floating range does.
+  - 2026-11-18 (item 309, ING-02): PawnIO chip reads, judged now for fan speeds: the EC's tach miscounts on the
+    development board's PUMP_SYS1 header (1,929 to 2,511 a day, at about 4/3, 1.82, 5/6 and 6/7 of the speed the
+    Kraken reported for the same pump) lay inside DEC-125's 0 to 30,000 rpm and were stored as readings. Fixed in
+    the collector's `pawnio` provider: a fan speed more than 25 % above or 13 % below the last one written waits
+    for the next reading to confirm it (within 10 %), and is SOURCE_ERROR for its cycle otherwise
+    (`broker_client::FanSteps`, DEC-223; `broker_client::ingest_tests`
+    `a_tach_glitch_between_two_steady_readings_is_never_written`,
+    `the_tach_miscounts_of_the_audit_are_refused_up_and_down`,
+    `real_speed_changes_are_written_at_once_or_one_cycle_late`,
+    `an_absent_or_garbage_fan_speed_does_not_open_the_check`; the first two fail without the check, the second
+    also with a 25 % bound downwards). Searched: the other speeds Perfy stores, in the readings of 2026-11-16
+    (`perfy export`, a reading that leaves both neighbours by these bounds while they agree): the Kraken's pump and
+    fan and ADLX's GPU fan had none, the board's PUMP_SYS1 2,720 and its four system fans none. The PawnIO
+    temperature and voltage inputs: their torn two-byte reads (ING-10) belong to the broker part of item 309.
 
 ### BC-2912 A layout whose shape depends on what an earlier pass measured
 

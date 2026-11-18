@@ -409,3 +409,129 @@ fn an_absent_input_is_a_source_error_once_and_a_garbage_value_is_written_once() 
         [value(40.0), vec![], value(40.5), vec![]]
     );
 }
+
+const PUMP: &str = "board.fan.speed chip/nct6687d-r.fan1";
+
+/// What a series had written at a tick: the value and the flags.
+type Written = (Option<f64>, SampleFlags);
+
+/// The PUMP_SYS1 header (fan1) read every 2 s with `rpm` (one cycle each, `None`: the input is absent in that
+/// cycle), and the CPU group every second; what the pump's series had written at each cycle's first tick, and the
+/// Tctl values of every tick.
+fn pump_cycles(rpm: &[Option<f32>]) -> (Vec<Written>, Vec<Option<f64>>) {
+    let mut f = Fixture::new();
+    let (mut pump, mut tctl) = (Vec::new(), Vec::new());
+    for (cycle, &speed) in rpm.iter().enumerate() {
+        let at = u64::try_from(cycle).unwrap() * 2000;
+        f.read(at, BoardGroup::SuperIoFanSpeed, &[None, speed]);
+        for (half, second) in [at, at + 1000].into_iter().enumerate() {
+            f.read(second, BoardGroup::CpuTemperature, &[Some(48.0)]);
+            let entries = f.tick(second + 100);
+            let written: Vec<Written> = of(&entries, PUMP).iter().map(|e| (e.1, e.2)).collect();
+            if half == 0 {
+                pump.push(
+                    written
+                        .first()
+                        .copied()
+                        .unwrap_or((None, SampleFlags::NONE)),
+                );
+            } else {
+                assert!(
+                    written.is_empty(),
+                    "cycle {cycle}: written twice {written:?}"
+                );
+            }
+            tctl.extend(of(&entries, TCTL).iter().map(|e| e.1));
+        }
+    }
+    (pump, tctl)
+}
+
+fn rpm(v: f64) -> Written {
+    (Some(v), SampleFlags::NONE)
+}
+
+const REFUSED: Written = (None, SampleFlags::SOURCE_ERROR);
+
+/// ING-02 (BC-2909): the EC's tach glitch on PUMP_SYS1 between two steady readings, 1377, 1829, 1377 rpm
+/// (2026-11-08T00:00:14Z, while the Kraken reported 1350 to 1380 rpm for the same pump), is never written: it is
+/// SOURCE_ERROR for its cycle, and the reading after it is written. The CPU group keeps its readings meanwhile.
+#[test]
+fn a_tach_glitch_between_two_steady_readings_is_never_written() {
+    let (pump, tctl) = pump_cycles(&[Some(1377.0), Some(1829.0), Some(1377.0)]);
+    assert_eq!(pump, [rpm(1377.0), REFUSED, rpm(1377.0)]);
+    assert_eq!(tctl, [Some(48.0); 6], "the CPU group kept every reading");
+}
+
+/// ING-02: the miscounts of the audit's evidence at about 4/3 and 1.82 times the true speed (up) and 5/6 and 6/7
+/// of it (down) are refused; a 25 % bound alone let the downward ones through.
+#[test]
+fn the_tach_miscounts_of_the_audit_are_refused_up_and_down() {
+    for (steady, glitch) in [
+        (1377.0, 1846.0),
+        (1560.0, 2259.0),
+        (1560.0, 2843.0),
+        (1377.0, 1141.0),
+        (1379.0, 1185.0),
+    ] {
+        let (pump, _) = pump_cycles(&[Some(steady), Some(glitch), Some(steady)]);
+        assert_eq!(
+            pump,
+            [rpm(f64::from(steady)), REFUSED, rpm(f64::from(steady))],
+            "{steady} {glitch}"
+        );
+    }
+}
+
+/// ING-02: the real steps of the pump's curve on the development board (+13 % and -11.5 %) are written at once;
+/// a larger real step is written one cycle late, once the next reading confirms it (within 10 %), and a ramp
+/// continues from there; a fan that stops is written at its second reading of 0 rpm and one that starts again
+/// at its confirmation.
+#[test]
+fn real_speed_changes_are_written_at_once_or_one_cycle_late() {
+    let (pump, _) = pump_cycles(&[Some(1380.0), Some(1560.0), Some(1380.0)]);
+    assert_eq!(pump, [rpm(1380.0), rpm(1560.0), rpm(1380.0)]);
+    let (pump, _) = pump_cycles(&[
+        Some(800.0),
+        Some(1200.0),
+        Some(1210.0),
+        Some(1300.0),
+        Some(0.0),
+        Some(0.0),
+        Some(650.0),
+        Some(660.0),
+    ]);
+    assert_eq!(
+        pump,
+        [
+            rpm(800.0),
+            REFUSED,
+            rpm(1210.0),
+            rpm(1300.0),
+            REFUSED,
+            rpm(0.0),
+            REFUSED,
+            rpm(660.0)
+        ]
+    );
+}
+
+/// ING-02 fault cases: an absent input is SOURCE_ERROR without moving the check (a step after it still waits); a
+/// garbage speed (65 535 rpm, all ones) alone is refused, and the same value twice in a row is written as decoded
+/// (the assembler flags it IMPLAUSIBLE, DEC-125).
+#[test]
+fn an_absent_or_garbage_fan_speed_does_not_open_the_check() {
+    let (pump, _) = pump_cycles(&[Some(1377.0), None, Some(1829.0), Some(1377.0)]);
+    assert_eq!(pump, [rpm(1377.0), REFUSED, REFUSED, rpm(1377.0)]);
+    let (pump, _) = pump_cycles(&[
+        Some(1377.0),
+        Some(65_535.0),
+        Some(1377.0),
+        Some(65_535.0),
+        Some(65_535.0),
+    ]);
+    assert_eq!(
+        pump,
+        [rpm(1377.0), REFUSED, rpm(1377.0), REFUSED, rpm(65_535.0)]
+    );
+}

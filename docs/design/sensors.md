@@ -1359,7 +1359,18 @@ Rules:
   after a measurement within two periods and 0.5 s, which is one more tick without a sample: the window keeps
   showing the measurement (LUI-04: on a development PC with other hardware monitors and vendor services running,
   212 of 1,081 seconds of the CPU group were contended on 2026-10-09, mostly single seconds every 3 s; the Super I/O
-  group 10). Before item 309 that cycle wrote the measurement again flagged ESTIMATED. The names and
+  group 10). Before item 309 that cycle wrote the measurement again flagged ESTIMATED. A fan speed reading more
+  than 25 % above or 13 % below the last one written is written only once the next reading confirms it (within
+  10 %); a step that is not confirmed is SOURCE_ERROR for its cycle (item 309, ING-02, DEC-223;
+  `broker_client::FanSteps`). The EC of the development board miscounts the PUMP_SYS1 tach pulses: 1,929 to 2,511
+  single-cycle jumps a day from 2026-11-08 to 2026-11-16, at about 4/3 and 1.82 times the speed the Kraken
+  reported for the same pump (at least 1.29 times) and at about 5/6 and 6/7 of it, while the pump's real steps on
+  its curve were +13 % (1,380 to 1,560 rpm) and -11.5 %. Simulated on the stored readings of 2026-11-12 and
+  2026-11-16 (`perfy export`), the rule refuses 2,893 and 2,739 of the 2,941 and 2,886 readings more than 10 % from
+  the Kraken's, keeps 48 and 147 (pairs of miscounts in a row, which confirm each other, and 6/7 miscounts after a
+  low reading), and refuses 22 and 13 real changes for one cycle; a symmetric 25 % bound refused 2,474 and 2,259
+  and kept 467 and 627, nearly all below the true speed. The four system fans had 2 refusals over both days. The
+  names and
   dividers of the MSI profile were checked against HWiNFO at the staged batch of 2026-10-06 (§10.1); the DR
   variant's system-fan registers and the inputs added then are checked at the next batch
   (security-architecture.md §6.2). The SPD/EXPO data read (page register writes) is not implemented and not part of v1 (DEC-105 Q3).
