@@ -1823,7 +1823,7 @@ fn dimm_state(h: &egui_kittest::Harness<'static, perfy::ui::app::App>) -> String
         .expect("a DIMM state node")
 }
 
-/// Bug class BC-480 (Y-03): a value the source carried as estimated through a busy bus is weak with its reason in
+/// Bug class BC-480 (Y-03): a value flagged ESTIMATED is weak with its reason in
 /// the hover text, on every card: its row shows no state; it had a state in the warning colour on the Memory,
 /// Board and GPU cards and none on the CPU card. In both themes.
 #[test]
@@ -2685,7 +2685,7 @@ fn estimated_ccd_source(estimated: usize) -> TraceSource {
     })
 }
 
-/// R19-F02, R20-F02: a value flagged ESTIMATED (carried through a busy bus) is not shown as fresh: its hover text
+/// R19-F02, R20-F02: a value flagged ESTIMATED (from part of its inputs) is not shown as fresh: its hover text
 /// says it is estimated, as a stale value's says its age, in both themes; a measured value's does not.
 #[test]
 fn an_estimated_value_says_so() {

@@ -570,8 +570,10 @@ pub enum Freshness {
     NoValue(SampleFlags),
     /// No sample for more than two and a half periods before the clock's reading.
     Old { age_us: i64 },
-    /// A value flagged ESTIMATED (R19-F02, R20-F02): the source carried its last reading through a tick on which
-    /// the bus was busy (PawnIO, the Ryzen Master SDK). Shown weak, as an old value.
+    /// A value flagged ESTIMATED (R19-F02): derived from part of its inputs, the CPU provider's mean or maximum of a
+    /// CCD, package or core over the logical processors that had a reading when one had none (sensors.md §3.1).
+    /// Shown weak, as an old value. No source carries a reading through a busy bus any more (item 309, DEC-223: a
+    /// held reading is not written again, so it is never flagged).
     Estimated,
     /// The latest sample is flagged IMPLAUSIBLE (DEC-125): kept as read (or without a value) and shown tagged,
     /// never as a normal reading and never in statistics.
@@ -607,8 +609,8 @@ impl Freshness {
 /// The tag shown with a value flagged IMPLAUSIBLE (DEC-125).
 pub const IMPLAUSIBLE_TAG: &str = "implausible";
 
-/// The freshness text of a value flagged ESTIMATED.
-pub const ESTIMATED_TEXT: &str = "estimated: last reading carried through a busy bus";
+/// The freshness text of a value flagged ESTIMATED ([`Freshness::Estimated`]).
+pub const ESTIMATED_TEXT: &str = "estimated: from the logical processors that had a reading";
 
 /// The role metrics of the live label (`label.role.<kind>`, analytics.md §11.1) and their resource kinds, in
 /// catalogue order.
@@ -2509,6 +2511,38 @@ mod tests {
             Some(Freshness::Old { .. })
         ));
         assert!(!m.recently_valid(SeriesId(1)));
+    }
+
+    /// Bug class BC-2751 (item 309): an ESTIMATED value read "estimated: last reading carried through a busy bus",
+    /// which no source does since item 309 (DEC-223: a held reading is not written again). The only writer of the
+    /// flag is the CPU provider (a mean or maximum over the logical processors that had a reading); the text says
+    /// that, and the providers that hold a received reading (the broker's helpers, the agent's GPU and cooler) do
+    /// not flag it.
+    #[test]
+    fn the_estimated_text_says_what_the_flag_means_now() {
+        assert_eq!(Freshness::Estimated.text(), ESTIMATED_TEXT);
+        assert!(
+            ESTIMATED_TEXT.contains("logical processors") && !ESTIMATED_TEXT.contains("bus"),
+            "{ESTIMATED_TEXT}"
+        );
+        let flag = "SampleFlags::ESTIMATED";
+        assert!(include_str!("../../../perfy-collect/src/providers/cpu.rs").contains(flag));
+        for (name, source) in [
+            (
+                "broker_client",
+                include_str!("../../../perfy-collector/src/broker_client.rs"),
+            ),
+            (
+                "agent_gpu",
+                include_str!("../../../perfy-collector/src/agent_gpu.rs"),
+            ),
+            (
+                "agent_cooler",
+                include_str!("../../../perfy-collector/src/agent_cooler.rs"),
+            ),
+        ] {
+            assert!(!source.contains(flag), "{name}");
+        }
     }
 
     /// A model with one series (metric, entity key, source) sampled at the ticks `at`, in seconds.

@@ -9841,6 +9841,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `a_gpu_without_a_sample_time_says_its_values_are_shown_unchecked_in_both_themes`, `ui_now`
     `a_frozen_gpu_sample_names_the_gpu_on_now_in_both_themes`, `support::tests`
     `each_gpu_vendor_is_judged_by_its_own_part_of_the_merged_status` (each failed before).
+  - 2026-11-18 (item 309): fixed: the freshness text of an ESTIMATED value read "estimated: last reading carried
+    through a busy bus" (`model::ESTIMATED_TEXT`, Now's rows and the CPU card's hover texts); item 309 removed that
+    carry (DEC-223), and the flag's only writer, the CPU provider's means and maxima over part of their logical
+    processors, never had that cause. It reads "estimated: from the logical processors that had a reading" (test
+    `ui::model::tests::the_estimated_text_says_what_the_flag_means_now`, which reads the providers).
 
 ### BC-2752 A vendor's own word for a part used for another vendor's part
 

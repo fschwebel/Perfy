@@ -376,7 +376,7 @@ pub fn expected_absence(model: &Model, source: &str) -> bool {
 /// Whether the row of `info` is left to its card's absence line (PA-02, generalised by DEC-166, BC-2750): it has
 /// no recent value and its source is absent for an expected reason, or is off or faulty while its card has a line
 /// for that source ([`EXPECTED`]), which says why once instead of a "source error" on every row. A source in a
-/// passing state keeps its rows (values carried as estimated).
+/// passing state keeps its rows (its last values shown while they are current).
 pub fn left_to_line(model: &Model, info: &SeriesInfo) -> bool {
     use crate::ui::tone::Standing;
     // DEC-202: an ACPI thermal zone is left out while a CPU temperature is read (which sensor a zone reads is the
@@ -2396,7 +2396,7 @@ fn entity_block(
 }
 
 /// A value that is not current (UIR-07): a stale value gets its age ("61.1 °C, 12 s old"); an estimated one
-/// (carried through a busy bus, R19-F02) is demoted and its hover text says why; every value is demoted while the
+/// (from part of its logical processors, R19-F02) is demoted and its hover text says why; every value is demoted while the
 /// collector is not connected. Returns the text and whether it is demoted (drawn weak).
 pub(super) fn demote(
     model: &Model,
@@ -2608,7 +2608,7 @@ fn state_cell(ui: &mut egui::Ui, model: &Model, info: &SeriesInfo, row_name: &st
     node(&ui.label(RichText::new(short).color(colour)));
 }
 
-/// Whether a value needs no state on its row: fresh, carried as estimated through a busy bus (BC-480: weak, its
+/// Whether a value needs no state on its row: fresh, estimated from part of its logical processors (BC-480: weak, its
 /// hover text says so), or undefined without activity ([`idle_reason`]), from a source the status lists as Ok or
 /// does not list.
 pub fn is_fine(model: &Model, info: &SeriesInfo) -> bool {

@@ -2432,7 +2432,9 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   pipe has no process message yet), Game Mode and input. Each row shows its unit, its freshness (the latest sample
   without a value, or no sample for more than 2.5 periods; a series' period is the median of its latest 9 intervals
   between two samples, so that a 2 s Super I/O series written once per reading, one reading of which came a tick
-  late, stays a 2 s series, `Live::note_gap`, BC-3048) and its source's status (accessible as
+  late, stays a 2 s series, `Live::note_gap`, BC-3048; a value flagged ESTIMATED, which only the CPU provider's
+  means and maxima over part of their logical processors are, is weak with "estimated: from the logical processors
+  that had a reading" in its hover text) and its source's status (accessible as
   `<caption> status`); a value undefined without activity (a disk latency without operations, the frame values
   without frames) reads as a dash with the reason in its hover text and no warning (BC-302). A card whose source
   delivers no fresh value names the reason (`broker not running`, `PawnIO not configured`, `no agent in this
