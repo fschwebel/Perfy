@@ -1720,13 +1720,13 @@ mod tests {
         );
         assert_eq!(
             e("net.0.alias: Wi-Fi 3 -> Wi-Fi"),
-            "Network adapter 1 alias: Wi-Fi 3 -> Wi-Fi"
+            "Network adapter in inventory slot 1 alias: Wi-Fi 3 -> Wi-Fi"
         );
         // BC-2999 (item 302): an adapter's identifier is no name; it read "Network adapter 2 entity: net/{90d4b67a…} ->
         // not recorded".
         assert_eq!(
             e("net.1.entity: net/{90d4b67a-7e60-48e3-81de-72c9b142a576} -> (absent)"),
-            "Network adapter 2: identifier changed"
+            "Network adapter in inventory slot 2: identifier changed"
         );
         assert_eq!(
             // Built at run time: no literal of the window names a milestone (BC-156).
@@ -1756,7 +1756,8 @@ mod tests {
     /// at one index are another interface there, which a rename alone is not. They read "Network adapter 3: alias
     /// Wi-Fi -> Wi-Fi 4; entity net/{90d4b67a…} -> net/{6ac814cb…}", and the first fix left the identifier's change
     /// out of a row with another change ("Network adapter 3: alias Wi-Fi -> Wi-Fi 4", as a rename). The row keeps the
-    /// key, which Compare leaves out (LC-05).
+    /// key, which Compare leaves out (LC-05). BC-3041 (review m2): the row names the inventory slot ("Network adapter in
+    /// inventory slot 3"), not "Network adapter 3", which every other page gives the catalogue's third adapter.
     #[test]
     fn adapter_rows_never_show_an_interface_guid() {
         let c = EventKind::Change;
@@ -1790,11 +1791,11 @@ mod tests {
         assert_eq!(
             texts,
             [
-                "Network adapter 3: alias Wi-Fi -> Wi-Fi 4; identifier changed",
-                "Network adapter 5 added: Ethernet",
-                "Network adapter 6: identifier changed",
-                "Network adapter 7 removed",
-                "Network adapter 8: alias Ethernet -> Ethernet 2"
+                "Network adapter in inventory slot 3: alias Wi-Fi -> Wi-Fi 4; identifier changed",
+                "Network adapter in inventory slot 5 added: Ethernet",
+                "Network adapter in inventory slot 6: identifier changed",
+                "Network adapter in inventory slot 7 removed",
+                "Network adapter in inventory slot 8: alias Ethernet -> Ethernet 2"
             ]
         );
         assert!(list[0].keys.iter().any(|k| k == "net.2.entity"));

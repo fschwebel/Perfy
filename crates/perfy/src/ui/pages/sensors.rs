@@ -2116,13 +2116,26 @@ fn key_label(key: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The name of instance `n` (from 0) of family `f` in a change event: "Disk 2", "Memory module 1"; a network adapter
+/// by its inventory slot, "Network adapter in inventory slot 2" (BC-3041, review m2): a change event names the
+/// adapter at that index of the snapshot then, which is not the adapter every other page numbers by the catalogue
+/// ("Network adapter 2"; a slot holds another adapter when the interface at that index changed).
+fn change_subject(f: &Family, n: u32) -> String {
+    let number = n.saturating_add(1);
+    if f.prefix == "net" {
+        format!("{} in inventory slot {number}", f.label)
+    } else {
+        format!("{} {number}", f.label)
+    }
+}
+
 /// The subject of a change event's key, the field it changes and the field's rank in its row (LUI-09): an instance
-/// key names its instance ("Disk 2", "model", 0), another key its component group and its own name ("OS",
-/// "Game Mode", 0). `true` for an instance.
+/// key names its instance ("Disk 2", "model", 0; [`change_subject`]), another key its component group and its own
+/// name ("OS", "Game Mode", 0). `true` for an instance.
 pub fn key_subject(key: &str) -> (String, String, usize, bool) {
     match instance(key) {
         Some((f, n, field)) => (
-            format!("{} {}", f.label, n + 1),
+            change_subject(f, n),
             field.replace(['.', '_'], " "),
             f.fields
                 .iter()
@@ -2159,10 +2172,15 @@ pub fn key_fact_name(key: &str) -> (String, Option<String>) {
 }
 
 /// The name of an inventory key in words: "Memory module 1 configured speed" for `memory.0.configured_speed` (an
-/// instance is numbered from 1, as its row), "BIOS version" for `bios.version`.
+/// instance is numbered from 1, as its row; an adapter by its inventory slot, [`change_subject`]), "BIOS version" for
+/// `bios.version`.
 pub fn inventory_key_name(key: &str) -> String {
     match instance(key) {
-        Some((f, n, field)) => format!("{} {} {}", f.label, n + 1, field.replace(['.', '_'], " ")),
+        Some((f, n, field)) => format!(
+            "{} {}",
+            change_subject(f, n),
+            field.replace(['.', '_'], " ")
+        ),
         None => key_label(key),
     }
 }
@@ -2267,25 +2285,36 @@ pub fn inventory_groups(
 /// the catalogue's adapters (`adapters`, `Model::adapter_order`), the number Measurements, the lanes and the live
 /// values give it, so that "Network adapter 2" is one adapter on every page (the inventory's own order, by GUID, gave
 /// that number to another adapter beside its live values); the others after them, in the inventory's order. Without
-/// a catalogue, the inventory's order.
+/// a catalogue, the inventory's order. A catalogue place goes to the first slot that claims it, in the inventory's
+/// order: two slots with one entity value (in any case) are two rows, the second after the catalogue's adapters
+/// (review m4: they had one place, so their rows merged into one).
 fn net_positions(
     items: &[(String, String)],
     adapters: &[String],
 ) -> std::collections::BTreeMap<u32, u32> {
-    let mut nets: Vec<(u32, Option<usize>)> = Vec::new();
+    let mut slots: Vec<u32> = Vec::new();
     for (key, _) in items {
-        let Some((family, n, _)) = instance(key) else {
-            continue;
-        };
-        if family.prefix != "net" || nets.iter().any(|(m, _)| *m == n) {
-            continue;
+        if let Some((family, n, _)) = instance(key)
+            && family.prefix == "net"
+            && !slots.contains(&n)
+        {
+            slots.push(n);
         }
+    }
+    slots.sort_unstable();
+    let mut claimed: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut nets: Vec<(u32, Option<usize>)> = Vec::new();
+    for n in slots {
         let entity = format!("net.{n}.entity");
-        let place = items.iter().find(|(k, _)| *k == entity).and_then(|(_, v)| {
-            adapters
-                .iter()
-                .position(|a| a.eq_ignore_ascii_case(v.trim()))
-        });
+        let place = items
+            .iter()
+            .find(|(k, _)| *k == entity)
+            .and_then(|(_, v)| {
+                adapters
+                    .iter()
+                    .position(|a| a.eq_ignore_ascii_case(v.trim()))
+            })
+            .filter(|p| claimed.insert(*p));
         nets.push((n, place));
     }
     nets.sort_by_key(|(n, place)| (place.is_none(), *place, *n));
@@ -2753,7 +2782,11 @@ mod tests {
             );
             assert_ne!(group_of(key), "Other", "{key}");
         }
-        assert_eq!(inventory_key_name("net.0.alias"), "Network adapter 1 alias");
+        // BC-3041 (review m2): an adapter of a change is its inventory slot, not the catalogue's adapter 1.
+        assert_eq!(
+            inventory_key_name("net.0.alias"),
+            "Network adapter in inventory slot 1 alias"
+        );
         assert_eq!(inventory_key_name("bitlocker.d"), "BitLocker D:");
         assert_eq!(inventory_key_name("gpu.error"), "GPU error");
     }
@@ -3113,6 +3146,32 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// BC-3041 (review m4): two inventory slots with one entity value, in any case, are two rows: the first slot takes
+    /// the adapter's catalogue place, the second comes after the catalogue's adapters; they shared one place, so their
+    /// rows merged into one row with both slots' facts.
+    #[test]
+    fn two_slots_of_one_adapter_keep_two_rows() {
+        let wifi = "net/{65616a6e-0000-0000-0000-000000000000}";
+        let list = [
+            ("net.0.entity", wifi),
+            ("net.0.alias", "Wi-Fi"),
+            ("net.1.entity", "NET/{65616A6E-0000-0000-0000-000000000000}"),
+            ("net.1.alias", "Wi-Fi again"),
+        ];
+        let rows = adapter_rows(&[wifi.to_owned()], &list);
+        let shown: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|(l, t, _)| (l.as_str(), t.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Network adapter 1", "Wi-Fi"),
+                ("Network adapter 2", "Wi-Fi again")
+            ]
+        );
     }
 
     /// DEC-218 (BC-3040): an adapter's row keeps its keys in the hover text and writes its identifier in words, never

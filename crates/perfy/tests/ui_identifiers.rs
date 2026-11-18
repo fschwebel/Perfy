@@ -553,6 +553,22 @@ fn devices_told_apart_by_identifiers_only_read_apart_in_both_themes() {
                     && t.contains("Network Wi-Fi")),
             "{look:?}: {sessions:#?}"
         );
+        // Review m2: a change names the inventory slot of its key (net.1), not the catalogue's "Network adapter 2"
+        // (the Wi-Fi adapter here); it read "Network adapter 2: alias Wi-Fi -> not recorded; identifier changed".
+        assert!(
+            sessions.iter().any(|t| t.contains(
+                "Change: Network adapter in inventory slot 2: alias Wi-Fi -> not recorded; identifier changed"
+            )),
+            "{look:?}: {sessions:#?}"
+        );
+        for (where_, texts) in &pages {
+            for t in texts {
+                assert!(
+                    !t.contains("Change: Network adapter 2"),
+                    "{look:?}, {where_}: {t}"
+                );
+            }
+        }
         let mut h = fixture_harness(look);
         open(&mut h, "Components");
         tall(&mut h);

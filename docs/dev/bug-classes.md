@@ -13597,7 +13597,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   identifiers.
 - **Prevention**: an inventory key's value goes through `glossary::identifier_value` (an identifier key reads
   "(interface identifier)") and `glossary::inventory_value` (a braced GUID reads "(identifier)"); a classifier code in a
-  hover text through `glossary::shown_code` ("NET" for an identifier-shaped instance, `device_names::net_code_identifier`);
+  hover text through `glossary::shown_code` ("NET" for an identifier-shaped instance,
+  `device_names::net_code_identifier`);
   the classifier's trace through `timeline::adapter_names` ("(unknown adapter)" for an adapter the window does not
   name); a device's name through `DeviceNames` and `model::entity_label` (BC-2999).
 - **Regression test**: `ui_identifiers` `no_page_shows_a_part_of_a_machine_identifier_in_both_themes` (AccessKit, every
@@ -13663,9 +13664,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-18 (item 307): fixed: the instances above. Checked, not affected: the score lanes and the Explain rows
     (`scores::resource_names`, by the catalogue's adapter order and each drive's own name), the resource lanes'
-    numbering without a catalogue (`timeline::lane_names_with`, their order in the list). Left: a change row names an
-    inventory slot ("Network adapter 2: alias Wi-Fi -> not recorded; identifier changed"), the adapter at that index
-    then, whose number is the inventory's index at that time and may differ from the catalogue's; two GPUs of one
+    numbering without a catalogue (`timeline::lane_names_with`, their order in the list). Left: two GPUs of one
     model read alike (same name and PCI ids); the collector's classifier codes name a drive by its model alone
     (`DISK <model>`), so the lane of two drives of one model is one lane for both, which the window cannot split
     (`perfy_collector::timeline::entity_label`, a service change); `perfy report` names drives through the same
@@ -13685,3 +13684,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-18 (item 307, review m5): fixed: `drive_number` scanned the catalogue for each series and each name
     (16 384 drives of one model: the labels took over 120 s in a debug build); `set_catalog` also counted shared
     captions and the adapters' ordinals per series, and `name_devices` shared names per series. Each is counted once.
+  - 2026-11-18 (item 307, review m2): fixed: a change row named an adapter "Network adapter 2" by the inventory's
+    index at that time, while the same words name the catalogue's second adapter on every other page; it names the
+    slot now, "Network adapter in inventory slot 2: alias Wi-Fi -> not recorded; identifier changed"
+    (`sensors::key_subject` and `inventory_key_name`, also Advice's facts). Not mapped through the catalogue: a slot
+    is the adapter at that index then, and a change of its GUID makes it another adapter in the same row. Tests:
+    `glossary` `adapter_rows_never_show_an_interface_guid`, `sensors`
+    `every_inventory_key_the_collector_writes_is_named_and_grouped` (updated),
+    `ui_identifiers` `devices_told_apart_by_identifiers_only_read_apart_in_both_themes`.
+  - 2026-11-18 (item 307, review m4): fixed: `sensors::net_positions` gave one catalogue place to two inventory slots
+    with one entity value (in any case), whose rows then merged; the first slot takes the place, the others come after
+    the catalogue's adapters (test `sensors` `two_slots_of_one_adapter_keep_two_rows`).
