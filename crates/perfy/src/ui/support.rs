@@ -1393,11 +1393,10 @@ pub const BOARD_NAMES_UNCHECKED: &str =
     "Input names: they follow the MSI board layout and are not checked on this board yet.";
 
 /// Whether the SMBIOS board `product` is an MSI board (an MS code, `(MS-7E47)`) of the 800-series family whose input
-/// names were checked against HWiNFO on one of its boards (`nct6687::msi_800_series`, BC-287).
+/// names were checked against HWiNFO on one of its boards (`nct6687::msi_800_board`, BC-287): the rule by which the
+/// broker's PawnIO helper reads the board with that layout (item 309, ING-04), so the window and the helper agree.
 pub fn checked_board_family(product: Option<&str>) -> bool {
-    product.is_some_and(|p| {
-        perfy_analyze::advice::boards::ms_code(p).is_some() && nct6687::msi_800_series(p)
-    })
+    product.is_some_and(nct6687::msi_800_board)
 }
 
 /// The cooler Perfy reads, while it delivers (the status names the model only when it does not).

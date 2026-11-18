@@ -72,8 +72,8 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::time::{Duration, Instant};
 
-/// Super I/O cycle (temperatures, voltages, fans: 70 EC registers on the MSI profile since item 309, about 420
-/// port calls when the EC is idle).
+/// Super I/O cycle (temperatures, voltages, fans; on the MSI profile 70 EC registers and, since item 309 ING-10, the
+/// high bytes of its 34 two-byte inputs read again: 104 EC reads, about 624 port calls when the EC is idle).
 pub const SUPERIO_PERIOD: Duration = Duration::from_secs(2);
 /// CPU temperature cycle (Tctl and the CCDs: up to 9 SMN reads).
 pub const CPU_PERIOD: Duration = Duration::from_secs(1);
@@ -95,6 +95,15 @@ pub const RETRY_LATE: Duration = Duration::from_millis(500);
 pub const MAX_CALLS_PER_SECOND: u32 = 2000;
 /// Polls of the EC page register for "free" before one register read is given up.
 pub const EC_WAIT_POLLS: u32 = 16;
+/// Most budgeted calls of one Super I/O cycle's reads (item 309, ING-10): a controller busy enough that the next
+/// register read could take the cycle past it ends the cycle's reads there, as a controller that stays busy does,
+/// and the values read are sent. It keeps the fuse from tripping on a busy controller: with every register read
+/// free only at its last poll ([`EC_READ_CALLS`] each), the MSI profile's 104 reads would take 2 080 calls, over
+/// [`MAX_CALLS_PER_SECOND`]. The cap leaves 200 calls of the second to what can share it, 100 at most: the Super
+/// I/O detection that precedes the cycle at a start (16 for both slots), the CPU and DIMM detections or cycles (9
+/// and 18), the IntelMSR lane (37) and one more EC read (20). With up to 12 busy polls before every read, the 104
+/// reads stay under it.
+pub const SUPERIO_CYCLE_CALLS: u32 = 1800;
 /// Consecutive failed cycles (call errors, not contention) after which the helper exits.
 pub const MAX_FAILED_CYCLES: u32 = 5;
 /// Module audit while sampling (SG3A-F06).
@@ -219,6 +228,8 @@ pub struct Session<'a, E: Exec> {
     now: Instant,
     /// Calls left in the running sequence ([`Session::sequence`]); 0 outside a sequence.
     reserved: u32,
+    /// Budgeted calls made through this session (restoring calls excluded).
+    made: u32,
 }
 
 impl<'a, E: Exec> Session<'a, E> {
@@ -236,6 +247,7 @@ impl<'a, E: Exec> Session<'a, E> {
             budget,
             now,
             reserved: 0,
+            made: 0,
         }
     }
 
@@ -301,6 +313,7 @@ impl<E: Exec> Session<'_, E> {
             });
         }
         self.reserved -= 1;
+        self.made = self.made.saturating_add(1);
         self.exec.call(call)
     }
 
@@ -364,6 +377,8 @@ pub struct Devices {
     pub vendor: String,
     /// CPU family and model (`perfy_win::cpu::identity`), which choose the CCD registers.
     pub cpu_id: (u32, u32),
+    /// The Super I/O layout of the board (`nct6687::profile_for` of its SMBIOS product, [`board_product`]; item 309,
+    /// ING-04): MSI 800-series boards read their checked layout, any other board the inputs the chip defines.
     pub profile: &'static nct6687::Profile,
     /// Test builds only: read the CCD registers of an unchecked layout too (cpu-support.md §3.2, CS-B5), so that
     /// the code path of the Zen 2 to Zen 4 rows is tested with the simulated board. Production reads checked
@@ -373,14 +388,14 @@ pub struct Devices {
 }
 
 impl Devices {
-    pub fn new(vendor: &str, cpu_id: (u32, u32)) -> Devices {
+    pub fn new(vendor: &str, cpu_id: (u32, u32), profile: &'static nct6687::Profile) -> Devices {
         Devices {
             superio: Device::Unknown,
             cpu: Device::Unknown,
             dimms: Device::Unknown,
             vendor: vendor.to_owned(),
             cpu_id,
-            profile: &nct6687::MSI,
+            profile,
             #[cfg(test)]
             unchecked_ccd_layouts: false,
         }
@@ -564,21 +579,31 @@ pub enum SuperioRead {
     Busy,
 }
 
-/// One Super I/O cycle: every register of the profile, decoded into the four Super I/O groups; a floating image
-/// (all bytes 0xFF) and an image whose ATX rails all read 0 V are not decoded.
+/// One Super I/O cycle: the profile's EC reads (`Profile::reads`: each two-byte input's high byte read again after
+/// its low byte, item 309, ING-10), within [`SUPERIO_CYCLE_CALLS`], decoded into the four Super I/O groups; a
+/// floating image (all bytes 0xFF) and an image whose ATX rails all read 0 V are not decoded, and an input whose
+/// high byte read differently the second time is absent for the cycle (`nct6687::untorn`).
 pub fn read_superio<E: Exec>(
     s: &mut Session<'_, E>,
     superio: SuperIo,
     profile: &nct6687::Profile,
 ) -> Result<SuperioRead, CallError> {
     let mut image = BTreeMap::new();
-    for r in profile.registers() {
-        let Some(register) = MonitorRegister::new(r) else {
+    let mut again = BTreeMap::new();
+    let start = s.made;
+    for read in profile.reads() {
+        if s.made.saturating_sub(start).saturating_add(EC_READ_CALLS) > SUPERIO_CYCLE_CALLS {
+            break;
+        }
+        let Some(register) = MonitorRegister::new(read.register) else {
             continue;
         };
         match ec_read(s, superio.base, register)? {
+            Some(v) if read.again => {
+                again.insert(read.register, v);
+            }
             Some(v) => {
-                image.insert(r, v);
+                image.insert(read.register, v);
             }
             // The controller is busy: the rest of the cycle waits for the next one; with nothing read at all,
             // the cycle is contended rather than a sample without values (SG5-F17).
@@ -589,6 +614,7 @@ pub fn read_superio<E: Exec>(
     if nct6687::is_floating(profile, |a| image.get(&a).copied()) {
         return Ok(SuperioRead::Floating);
     }
+    let image = nct6687::untorn(profile, &image, &again);
     if nct6687::rails_at_zero(profile, |a| image.get(&a).copied()) {
         return Ok(SuperioRead::RailsAtZero);
     }
@@ -1007,7 +1033,15 @@ fn start<E: Exec, L: Locks, C: Channel, K: Clock>(
         .and_then(|at| at.checked_add(RESUME_QUIET))
         .map_or(Duration::ZERO, |end| end.saturating_duration_since(now));
     out.clock.sleep(hw.budget.left(now).max(quiet));
-    out.status(State::Starting, None, 0, "detecting the devices")?;
+    out.status(
+        State::Starting,
+        None,
+        0,
+        &format!(
+            "detecting the devices; Super I/O layout {}",
+            hw.devices.profile.layout
+        ),
+    )?;
     for bus in Bus::ALL {
         hw.devices.forget(bus);
         // A first read under the mutex detects the device; its values are not sent before Running.
@@ -1575,6 +1609,23 @@ pub fn intel_lane(cpu: &perfy_win::cpu::CpuIdentity, loaded: bool) -> Option<Int
     })
 }
 
+/// The SMBIOS structure type of the baseboard, and the offset of its product string number (DSP0134 type 2).
+const SMBIOS_BASEBOARD: u8 = 2;
+const SMBIOS_BOARD_PRODUCT: usize = 0x05;
+
+/// The board product of an SMBIOS table (the first type 2 structure's product string, trimmed, `None` when empty or
+/// absent), which chooses the Super I/O layout (item 309, ING-04). Only that string is read: the serial numbers of
+/// the same structures are not, and the product is neither sent nor logged.
+pub fn board_product(table: &perfy_win::smbios::Table) -> Option<String> {
+    table
+        .of_kind(SMBIOS_BASEBOARD)
+        .next()?
+        .string(SMBIOS_BOARD_PRODUCT)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+}
+
 /// The pinned modules the helper reads and loads on the CPU of `devices`: a module with a bus where the helper uses
 /// that bus ([`Devices::served`], the predicate of the bus cycles: LpcIO on any vendor, AMDFamily17 on `AuthenticAMD`
 /// families 17h-1Ah, SmbusPIIX4 on `AuthenticAMD`, so `[LpcIo]` on an Intel CPU; N3B-F03, N4-BRK-02), a module without
@@ -1647,8 +1698,16 @@ pub fn main(args: &[String]) -> u8 {
         return exit::FAILED;
     };
     let cpu = perfy_win::cpu::identity();
+    // ING-04: the Super I/O layout follows the board; a table that cannot be read gives the generic layout.
+    let board = perfy_win::smbios::table()
+        .ok()
+        .and_then(|t| board_product(&t));
     // One `Devices` chooses the modules to load and, in the loop, the buses to use (N4-BRK-02).
-    let devices = Devices::new(&cpu.vendor, (cpu.family, cpu.model));
+    let devices = Devices::new(
+        &cpu.vendor,
+        (cpu.family, cpu.model),
+        nct6687::profile_for(board.as_deref()),
+    );
     let (exec, locks, mut audit) =
         match load(&lib_dir, &modules_dir, &install_dir, &devices, &mut out) {
             Ok(parts) => parts,

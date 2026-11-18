@@ -135,6 +135,8 @@ struct Board {
     busy_left: Option<u32>,
     /// After this many data reads, every monitor register reads 0x00 (an EC whose monitor restarts).
     zero_after_reads: Option<u32>,
+    /// After the first data read of this register, these bytes change (the EC updates a value between two reads).
+    change_after: Option<(u16, Vec<(u16, u8)>)>,
     // SMN.
     smn: BTreeMap<u32, u32>,
     // SMBus.
@@ -187,6 +189,7 @@ impl Board {
             busy_each: 0,
             busy_left: None,
             zero_after_reads: None,
+            change_after: None,
             smn,
             port: 0,
             spd,
@@ -312,14 +315,20 @@ impl Exec for Board {
                 }
                 self.busy_left = None;
                 let addr = (u16::from(self.page) << 8) | u16::from(self.index);
-                match self.zero_after_reads.as_mut() {
+                let value = match self.zero_after_reads.as_mut() {
                     Some(0) => 0,
                     Some(n) => {
                         *n -= 1;
                         u64::from(self.image.get(&addr).copied().unwrap_or(0))
                     }
                     None => u64::from(self.image.get(&addr).copied().unwrap_or(0)),
+                };
+                if self.change_after.as_ref().is_some_and(|(r, _)| *r == addr)
+                    && let Some((_, changes)) = self.change_after.take()
+                {
+                    self.image.extend(changes);
                 }
+                value
             }
             Call::ReadSmn(r) => u64::from(self.smn.get(&r.address()).copied().unwrap_or(0)),
             Call::SmbusIdentity => return Ok([0, 0x0B00, 0x790B_1022]),
@@ -422,11 +431,16 @@ impl Audit for CountAudit {
 }
 
 fn hardware() -> Hardware<Board, FakeLocks> {
+    hardware_with(&nct6687::MSI)
+}
+
+/// The simulated AMD board read with the Super I/O layout `profile`.
+fn hardware_with(profile: &'static nct6687::Profile) -> Hardware<Board, FakeLocks> {
     let held = Rc::new(Cell::new(None));
     Hardware::new(
         Board::new(Rc::clone(&held)),
         FakeLocks::new(held),
-        Devices::new("AuthenticAMD", (0x1A, 0x44)),
+        Devices::new("AuthenticAMD", (0x1A, 0x44), profile),
     )
 }
 
@@ -436,6 +450,160 @@ fn run_for(hw: &mut Hardware<Board, FakeLocks>, stop_at: f64) -> (u8, Vec<(Durat
     let mut audit = CountAudit::default();
     let code = run(hw, &mut audit, &mut channel, &clock, 0);
     (code, channel.sent)
+}
+
+/// The EC registers a run selected with `EcIndex`.
+fn indexed(board: &Board) -> std::collections::BTreeSet<u16> {
+    board
+        .calls
+        .iter()
+        .filter_map(|(c, _)| match c {
+            Call::EcIndex(_, r) => Some(r.get()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Item 309, ING-04, one test per layout: the MSI 800-series layout reads SYS_FAN1 at 0x15E and the board's
+/// voltage channels; the generic NCT6687D layout reads SYS_FAN1 at 0x144 and, of the voltages, only +12 V and
+/// +5 V (the chip's factors), never the 800-series registers. Both give the fan under the same input number (2),
+/// so its series keeps its entity. Failed before: every board was read with the 800-series table, so a generic
+/// board's SYS_FAN1 read 0x15E (here 0 rpm) while the fan at 0x144 turned.
+#[test]
+fn each_super_io_layout_reads_its_own_registers() {
+    for (profile, fan_at, other) in [
+        (&nct6687::MSI, 0x15Eu16, 0x144u16),
+        (&nct6687::GENERIC, 0x144, 0x15E),
+    ] {
+        let mut hw = hardware_with(profile);
+        // 1500 rpm at the layout's SYS_FAN1 register, 900 rpm at the other layout's.
+        hw.exec.image.extend([
+            (fan_at, 0x05),
+            (fan_at + 1, 0xDC),
+            (other, 0x03),
+            (other + 1, 0x84),
+        ]);
+        let (code, sent) = run_for(&mut hw, 2.5);
+        assert_eq!(code, exit::OK, "{}", profile.layout);
+        let fans = sent
+            .iter()
+            .rev()
+            .find_map(|(_, r)| match &r.body {
+                Body::Board(b) if b.group == BoardGroup::SuperIoFanSpeed => Some((**b).clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(fans.get(2), Some(1500.0), "{}", profile.layout);
+        let read = indexed(&hw.exec);
+        assert!(read.contains(&fan_at), "{}", profile.layout);
+        assert!(!read.contains(&other), "{}", profile.layout);
+        let board_voltages = (0x124u16..=0x13F).filter(|r| read.contains(r)).count();
+        if profile == &nct6687::GENERIC {
+            assert_eq!(
+                board_voltages, 0,
+                "generic: the board's voltage channels are not read"
+            );
+            assert!((0x120u16..=0x123).all(|r| read.contains(&r)));
+        } else {
+            assert!(board_voltages > 0);
+        }
+    }
+}
+
+/// Item 309, ING-04: the start says which Super I/O layout the helper reads (the first `Starting` status after
+/// load's), within the wire's 64 characters.
+#[test]
+fn the_start_names_the_super_io_layout() {
+    for (profile, want) in [
+        (
+            &nct6687::MSI,
+            "detecting the devices; Super I/O layout MSI 800-series",
+        ),
+        (
+            &nct6687::GENERIC,
+            "detecting the devices; Super I/O layout generic NCT6687D",
+        ),
+    ] {
+        let (_, sent) = run_for(&mut hardware_with(profile), 0.5);
+        let first = sent
+            .iter()
+            .find_map(|(_, r)| match &r.body {
+                Body::Status(s) => Some(s.detail.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(first, want);
+        assert!(want.len() <= 64);
+    }
+}
+
+/// A raw SMBIOS table (`RawSMBIOSData`) of the given structures: type, formatted bytes after the header, strings.
+fn smbios(structs: &[(u8, Vec<u8>, &[&str])]) -> Vec<u8> {
+    let mut data = Vec::new();
+    for (kind, extra, strings) in structs {
+        data.push(*kind);
+        data.push(u8::try_from(4 + extra.len()).unwrap());
+        data.extend([0x10, 0x00]);
+        data.extend(extra);
+        if strings.is_empty() {
+            data.extend([0, 0]);
+        } else {
+            for s in *strings {
+                data.extend(s.as_bytes());
+                data.push(0);
+            }
+            data.push(0);
+        }
+    }
+    let mut out = vec![0, 3, 8, 0];
+    out.extend(u32::try_from(data.len()).unwrap().to_le_bytes());
+    out.extend(data);
+    out
+}
+
+/// Item 309, ING-04: the board product is the type 2 structure's product string (offset 5), trimmed; an empty or
+/// missing string, or no type 2 structure, gives none, which reads the generic layout. An MSI 800-series product
+/// chooses the MSI layout, any other the generic one.
+#[test]
+fn the_board_product_chooses_the_super_io_layout() {
+    let product = |structs: &[(u8, Vec<u8>, &[&str])]| {
+        board_product(&perfy_win::smbios::parse(&smbios(structs)).unwrap())
+    };
+    // Type 2: manufacturer string 1, product string 2, version 3, serial 4.
+    let msi = product(&[
+        (0, vec![1, 2, 0, 0, 3], &["Vendor", "1.A50", "05/01/2026"]),
+        (
+            2,
+            vec![1, 2, 3, 4],
+            &[
+                "Micro-Star International Co., Ltd.",
+                " PRO B850M-A WIFI (MS-7E70) ",
+                "1.0",
+                "serial",
+            ],
+        ),
+        (127, vec![], &[]),
+    ]);
+    assert_eq!(msi.as_deref(), Some("PRO B850M-A WIFI (MS-7E70)"));
+    assert!(nct6687::profile_for(msi.as_deref()) == &nct6687::MSI);
+    let other = product(&[(
+        2,
+        vec![1, 2],
+        &["Micro-Star", "MAG B650 TOMAHAWK WIFI (MS-7D75)"],
+    )]);
+    assert!(nct6687::profile_for(other.as_deref()) == &nct6687::GENERIC);
+    assert_eq!(
+        product(&[(2, vec![1, 0], &["Micro-Star"])]),
+        None,
+        "no product string"
+    );
+    assert_eq!(
+        product(&[(2, vec![1, 2], &["Micro-Star", "  "])]),
+        None,
+        "blank"
+    );
+    assert_eq!(product(&[(0, vec![1], &["Vendor"])]), None, "no type 2");
+    assert!(nct6687::profile_for(None) == &nct6687::GENERIC);
 }
 
 /// The helper detects the three devices, reports Running with their evidence, then sends each group with the
@@ -558,7 +726,8 @@ fn run_busy(
 #[test]
 fn start_and_resume_read_the_super_io_once_per_budget_second() {
     assert_eq!(nct6687::MSI.registers().len(), 70, "the MS-7E49 read list");
-    let first = MonitorRegister::new(nct6687::MSI.registers()[0]).unwrap();
+    // The first input's low byte: read once a cycle (its high byte is read twice, ING-10).
+    let first = MonitorRegister::new(nct6687::MSI.registers()[1]).unwrap();
     for resume in [2.05, 2.5, 3.5, 4.0] {
         let (code, _, seconds) = run_busy(0, resume, 8.5);
         assert_eq!(code, exit::OK, "Resume at {resume}");
@@ -764,7 +933,7 @@ fn a_refused_super_io_image_leaves_the_other_buses_sampling() {
     ));
     // Once running: the start reads the real image, then every monitor register reads 0x00.
     let mut hw = hardware();
-    hw.exec.zero_after_reads = Some(u32::try_from(nct6687::MSI.registers().len()).unwrap());
+    hw.exec.zero_after_reads = Some(u32::try_from(nct6687::MSI.reads().len()).unwrap());
     let clock = FakeClock::new();
     let mut channel = FakeChannel::new(&clock).at(10.5, Command::Stop);
     let mut audit = CountAudit::default();
@@ -952,7 +1121,8 @@ fn a_retry_overtaken_by_the_next_cycle_is_dropped_as_contended() {
 /// time; the next Super I/O cycle is due at 4.0 s.
 #[test]
 fn a_retry_reached_more_than_its_lateness_limit_after_its_time_is_dropped_as_contended() {
-    let first = MonitorRegister::new(nct6687::MSI.registers()[0]).unwrap();
+    // The first input's low byte: read once a cycle (its high byte is read twice, ING-10).
+    let first = MonitorRegister::new(nct6687::MSI.registers()[1]).unwrap();
     for stall_ms in [1000u64, 1400, 1800] {
         let waits = [
             (Bus::Isa, 2, LOCK_WAIT),
@@ -995,7 +1165,8 @@ fn a_retry_reached_just_before_the_next_cycle_is_dropped_as_contended() {
         records(&sent, BoardGroup::SuperIoTemperature),
         [(3950, true), (4000, false)]
     );
-    let first = MonitorRegister::new(nct6687::MSI.registers()[0]).unwrap();
+    // The first input's low byte: read once a cycle (its high byte is read twice, ING-10).
+    let first = MonitorRegister::new(nct6687::MSI.registers()[1]).unwrap();
     for (n, second) in budget_seconds(&hw.exec).iter().enumerate() {
         let cycles = second
             .iter()
@@ -1088,7 +1259,8 @@ fn a_detection_contended_through_its_retry_reports_unknown() {
 /// more EC read, and the helper keeps running.
 #[test]
 fn detection_retries_keep_one_super_io_cycle_per_budget_second_and_the_fuse_margin() {
-    let first = MonitorRegister::new(nct6687::MSI.registers()[0]).unwrap();
+    // The first input's low byte: read once a cycle (its high byte is read twice, ING-10).
+    let first = MonitorRegister::new(nct6687::MSI.registers()[1]).unwrap();
     let odd: Vec<(Bus, usize, Duration)> = Bus::ALL
         .into_iter()
         .flat_map(|b| (0..40).map(move |n| (b, 2 * n + 1, LOCK_WAIT)))
@@ -1131,7 +1303,8 @@ fn detection_retries_keep_one_super_io_cycle_per_budget_second_and_the_fuse_marg
 /// room for one more EC read, and the helper keeps running.
 #[test]
 fn retries_keep_one_super_io_cycle_per_budget_second_and_the_fuse_margin() {
-    let first = MonitorRegister::new(nct6687::MSI.registers()[0]).unwrap();
+    // The first input's low byte: read once a cycle (its high byte is read twice, ING-10).
+    let first = MonitorRegister::new(nct6687::MSI.registers()[1]).unwrap();
     let even: Vec<(Bus, usize, Duration)> = Bus::ALL
         .into_iter()
         .flat_map(|b| (1..40).map(move |n| (b, 2 * n, LOCK_WAIT)))
@@ -1321,6 +1494,69 @@ fn a_tctl_or_dimm_register_of_zeros_is_sent_as_absent() {
         devices_line(&sent),
         "devices io=D592@0A20 ccd=none dimm=51,53"
     );
+}
+
+/// Item 309, ING-10: a value that the EC updates between the helper's reads of its two bytes (here +12 V from
+/// 1 007 mV to 1 008 mV just after its high byte was read) is left out for that cycle, not sent as 11.904 V; the
+/// other inputs of the cycle are sent, and the next cycle reads the new value. Failed before: 11.904 V was sent.
+#[test]
+fn a_torn_two_byte_read_is_left_out_for_its_cycle() {
+    let mut hw = hardware();
+    run_for(&mut hw, 0.5);
+    hw.exec.image.extend([(0x120, 0x3E), (0x121, 0xF0)]);
+    hw.exec.change_after = Some((0x120, vec![(0x120, 0x3F), (0x121, 0x00)]));
+    let now = Instant::now();
+    let samples = match hw.cycle(Bus::Isa, now + SUPERIO_PERIOD) {
+        Ok(Cycle::Samples(s)) => s,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(samples[1].group, BoardGroup::SuperIoVoltage);
+    assert_eq!(samples[1].get(0), None, "torn: left out");
+    assert_eq!(samples[0].get(0), Some(45.5), "the other inputs are sent");
+    assert_eq!(samples[2].get(0), Some(1200.0));
+    let samples = match hw.cycle(Bus::Isa, now + SUPERIO_PERIOD * 2) {
+        Ok(Cycle::Samples(s)) => s,
+        other => panic!("{other:?}"),
+    };
+    let v = samples[1].get(0).unwrap();
+    assert!((v - 12.096).abs() < 1e-3, "{v}");
+}
+
+/// Item 309, ING-10, the cost: an idle EC cycle on the MSI profile makes 104 EC reads (34 more than the 70
+/// registers), 624 calls of which 520 count against the budget; a controller busy before every read (15 polls,
+/// the most the loop allows) stops the cycle's reads at `SUPERIO_CYCLE_CALLS` and sends what it read, and the
+/// helper keeps running.
+#[test]
+fn the_second_reads_cost_one_ec_read_per_two_byte_input_within_the_cycle_cap() {
+    let mut hw = hardware();
+    run_for(&mut hw, 0.5);
+    let before = hw.exec.calls.len();
+    assert!(matches!(
+        hw.cycle(Bus::Isa, Instant::now() + SUPERIO_PERIOD),
+        Ok(Cycle::Samples(_))
+    ));
+    let cycle = &hw.exec.calls[before..];
+    let data = cycle
+        .iter()
+        .filter(|(c, _)| matches!(c, Call::EcReadData(_)))
+        .count();
+    assert_eq!((data, cycle.len()), (104, 624));
+    let mut hw = hardware();
+    run_for(&mut hw, 0.5);
+    hw.exec.busy_each = EC_WAIT_POLLS - 1;
+    let before = hw.exec.calls.len();
+    match hw.cycle(Bus::Isa, Instant::now() + SUPERIO_PERIOD) {
+        Ok(Cycle::Samples(s)) => assert_eq!(s[0].get(0), Some(45.5)),
+        other => panic!("{other:?}"),
+    }
+    let cycle = &hw.exec.calls[before..];
+    let data = cycle
+        .iter()
+        .filter(|(c, _)| matches!(c, Call::EcReadData(_)))
+        .count();
+    let budgeted = cycle.len() - data;
+    assert_eq!(data, 90, "1 800 calls of 20 each");
+    assert!(budgeted <= SUPERIO_CYCLE_CALLS as usize, "{budgeted}");
 }
 
 /// Module errors in five cycles in a row end the helper; a good cycle in between resets the count.
@@ -1536,7 +1772,7 @@ fn os_a_held_real_mutex_makes_the_cycle_contended() {
     let mut hw = Hardware::new(
         Board::new(Rc::clone(&held)),
         BusLocks::injected(names.clone()),
-        Devices::new("AuthenticAMD", (0x1A, 0x44)),
+        Devices::new("AuthenticAMD", (0x1A, 0x44), &nct6687::MSI),
     );
     // The board checks its held-bus cell; the real locks do not set it, so mark every bus as held.
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1567,7 +1803,9 @@ fn os_a_held_real_mutex_makes_the_cycle_contended() {
 /// (`tests/fixtures/pawnio-amd-run.txt`): the count of each call kind, and the SHA-256 of the whole transcript
 /// (every call with the mutex held at that time, every record with its virtual time). `PERFY_BLESS=1` rewrites it.
 /// Re-recorded at item 309 for the AMD path's own changes: ING-01 (70 EC registers a cycle instead of 82: 36
-/// fewer of each EC call kind over the run's three Super I/O reads; the same 17 records).
+/// fewer of each EC call kind over the run's three Super I/O reads; the same 17 records), ING-04 (the start's
+/// first status names the Super I/O layout: the same calls and records, another transcript hash) and ING-10 (the
+/// 34 high bytes read again: 104 EC reads a cycle, 312 over the run, 612 more calls; the same 17 records).
 #[test]
 fn the_amd_run_matches_the_golden_recorded_before_the_intel_work() {
     let clock = FakeClock::new();
@@ -1774,7 +2012,7 @@ fn intel_hardware(msr: fn(IntelMsr) -> Result<u64, CallError>) -> Hardware<Intel
             without_amd_modules: false,
         },
         FakeLocks::new(held),
-        Devices::new("GenuineIntel", (6, 0xB7)),
+        Devices::new("GenuineIntel", (6, 0xB7), &nct6687::MSI),
     )
     .with_intel(lane)
 }
@@ -2077,7 +2315,7 @@ fn the_longest_intel_devices_line_fits_a_status_detail() {
     }
     cpu.restore_failures = 1;
     let held = Rc::new(Cell::new(None));
-    let mut devices = Devices::new("GenuineIntel", (6, 0xB7));
+    let mut devices = Devices::new("GenuineIntel", (6, 0xB7), &nct6687::MSI);
     devices.superio = Device::Present(SuperIo {
         slot: Slot::First,
         base: MonitorBase::new(0x0A20).unwrap(),
@@ -2295,7 +2533,7 @@ fn os_the_real_cpu_identity_chooses_the_lane_and_the_modules() {
 
 /// The modules [`modules_to_load`] chooses for a CPU of `vendor` and `family`.
 fn modules_for(vendor: &str, family: u32) -> Vec<Module> {
-    modules_to_load(&Devices::new(vendor, (family, 0x01)))
+    modules_to_load(&Devices::new(vendor, (family, 0x01), &nct6687::MSI))
         .iter()
         .map(|p| p.module)
         .collect()
@@ -2322,7 +2560,7 @@ fn amd_family17_loads_only_where_the_helper_reads_smn() {
     }
     for vendor in ["AuthenticAMD", "GenuineIntel", "HygonGenuine", ""] {
         for family in [0x06, 0x0F, 0x10, 0x15, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0xFF] {
-            let devices = Devices::new(vendor, (family, 0x01));
+            let devices = Devices::new(vendor, (family, 0x01), &nct6687::MSI);
             let loaded: Vec<Bus> = modules_to_load(&devices)
                 .iter()
                 .filter_map(|p| p.module.bus())
@@ -2345,7 +2583,7 @@ fn the_cpu_bus_reads_smn_on_amd_only() {
         let mut hw = Hardware::new(
             Board::new(Rc::clone(&held)),
             FakeLocks::new(held),
-            Devices::new(vendor, (0x18, 0x01)),
+            Devices::new(vendor, (0x18, 0x01), &nct6687::MSI),
         );
         let now = Instant::now();
         assert!(matches!(hw.cycle(Bus::Pci, now), Ok(Cycle::Nothing)));
@@ -2364,7 +2602,7 @@ fn buses_whose_module_does_not_serve_the_cpu_are_never_waited_for() {
         let mut hw = Hardware::new(
             Board::new(Rc::clone(&held)),
             FakeLocks::new(held),
-            Devices::new(vendor, (family, 0x01)),
+            Devices::new(vendor, (family, 0x01), &nct6687::MSI),
         );
         let now = Instant::now();
         for bus in Bus::ALL {
@@ -2438,7 +2676,7 @@ fn an_intel_board_without_the_amd_modules_never_calls_them() {
 fn unchecked_ccd_layouts_are_not_read() {
     let cycle = |cpu_id: (u32, u32), unchecked: bool| {
         let held = Rc::new(Cell::new(None));
-        let mut devices = Devices::new("AuthenticAMD", cpu_id);
+        let mut devices = Devices::new("AuthenticAMD", cpu_id, &nct6687::MSI);
         devices.unchecked_ccd_layouts = unchecked;
         let mut hw = Hardware::new(Board::new(Rc::clone(&held)), FakeLocks::new(held), devices);
         let sampled = matches!(hw.cycle(Bus::Pci, Instant::now()), Ok(Cycle::Samples(_)));

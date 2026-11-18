@@ -190,6 +190,7 @@ mod nct {
         );
         let no_rails = Profile {
             name: "test",
+            layout: "test",
             temperatures: &[],
             voltages: &[],
             fans: &[],
@@ -483,6 +484,176 @@ mod nct {
         ];
         let outside: Vec<&str> = family.into_iter().filter(|p| !msi_800_series(p)).collect();
         assert_eq!(outside, Vec::<&str>::new());
+    }
+
+    /// Item 309, ING-04: the profile follows the SMBIOS board product: MSI 800-series boards (an MS code and an
+    /// 800-series chipset) read [`MSI`]; another MSI board, a board without an MS code, and an unknown product read
+    /// [`GENERIC`]. Failed before: every NCT6687D board was read with the 800-series table.
+    #[test]
+    fn the_profile_follows_the_board() {
+        let msi = |p: Option<&str>| profile_for(p) == &MSI;
+        assert!(msi(Some("MPG X870E CARBON WIFI (MS-7E49)")));
+        assert!(msi(Some("pro b850m-a wifi ( ms-7e70 )")), "case and spaces");
+        for other in [
+            Some("MAG B650 TOMAHAWK WIFI (MS-7D75)"),
+            Some("PRO Z790-A WIFI (MS-7E07)"),
+            Some("X870 AORUS ELITE WIFI7"),
+            Some("MPG X870E CARBON WIFI (MS-7E4)"),
+            Some("MPG X870E CARBON WIFI MS-7E49"),
+            Some(""),
+            None,
+        ] {
+            assert!(profile_for(other) == &GENERIC, "{other:?}");
+        }
+        assert!(has_ms_code("MPG X870E CARBON WIFI (MS-7E49)"));
+        assert!(!has_ms_code("MPG X870E CARBON WIFI (MS-7E49"));
+        assert!(!has_ms_code("(MS-7E4!)"));
+    }
+
+    /// Item 309, ING-04: the generic layout reads only what the chip defines, under the numbers and names of
+    /// [`MSI`] (so a series keeps its entity whatever the layout): the eleven temperatures, +12 V and +5 V with the
+    /// chip's factors, and the fans with SYS_FAN1-6 at 0x144-0x14E; none of the 800-series board registers
+    /// (0x124-0x13F, 0x154-0x15F).
+    #[test]
+    fn the_generic_profile_reads_the_chip_inputs_under_the_msi_numbers() {
+        assert!(GENERIC.is_valid());
+        let regs = GENERIC.registers();
+        assert!(
+            regs.iter()
+                .all(|r| !(0x124..=0x13F).contains(r) && !(0x150..=0x15F).contains(r))
+        );
+        assert_eq!(
+            regs.len(),
+            44,
+            "11 temperatures, 2 voltages, 8 fans, 2 duties"
+        );
+        assert_eq!(GENERIC.temperatures, MSI.temperatures);
+        for (i, v) in GENERIC.voltages.iter().enumerate() {
+            assert_eq!(*v, MSI.voltages[i], "vin{i}");
+        }
+        for (i, (g, m)) in GENERIC.fans.iter().zip(MSI.fans).enumerate() {
+            let (g, m) = (g.unwrap(), m.unwrap());
+            assert_eq!((g.label, g.duty), (m.label, m.duty), "fan{i}");
+        }
+        let sys: Vec<u16> = GENERIC.fans[2..]
+            .iter()
+            .map(|f| f.unwrap().register)
+            .collect();
+        assert_eq!(sys, [0x144, 0x146, 0x148, 0x14A, 0x14C, 0x14E]);
+        // An image of the generic layout: SYS_FAN1 at 0x144 turns, +12 V and +5 V read.
+        let image = |a: u16| {
+            Some(match a {
+                0x120 => 0x3F,
+                0x122 => 0x3F,
+                0x123 => 0x60,
+                0x144 => 0x05,
+                0x145 => 0xDC,
+                _ => 0,
+            })
+        };
+        let r = decode(&GENERIC, image);
+        assert_eq!(r.fan_speeds[2], Some(1500.0));
+        assert_eq!(r.voltages.len(), 2);
+        assert!((r.voltages[1].unwrap() - 5.070).abs() < 1e-3);
+        assert!(!rails_at_zero(&GENERIC, image));
+        assert!(
+            rails_at_zero(&GENERIC, |_| Some(0)),
+            "+12 V and +5 V at 0 V"
+        );
+        assert_eq!(
+            decode(&MSI, image).fan_speeds[2],
+            Some(0.0),
+            "the MSI layout misses it"
+        );
+    }
+
+    /// Item 309, ING-10: a cycle reads each two-byte input's high byte, its low byte and its high byte again, in
+    /// ascending register order, then the duties: 104 reads on the MSI profile (70 registers and 34 second reads),
+    /// 65 on the generic one.
+    #[test]
+    fn each_high_byte_is_read_again_after_its_low_byte() {
+        let reads = MSI.reads();
+        assert_eq!(reads.len(), 104);
+        assert_eq!(GENERIC.reads().len(), 65);
+        let first: Vec<(u16, bool)> = reads
+            .iter()
+            .take(4)
+            .map(|r| (r.register, r.again))
+            .collect();
+        assert_eq!(
+            first,
+            [
+                (0x100, false),
+                (0x101, false),
+                (0x100, true),
+                (0x102, false)
+            ]
+        );
+        let once: Vec<u16> = reads
+            .iter()
+            .filter(|r| !r.again)
+            .map(|r| r.register)
+            .collect();
+        assert_eq!(once, MSI.registers(), "every register once, in order");
+        let again: Vec<u16> = reads
+            .iter()
+            .filter(|r| r.again)
+            .map(|r| r.register)
+            .collect();
+        let mut pairs: Vec<u16> = MSI.pairs().collect();
+        pairs.sort_unstable();
+        assert_eq!(again, pairs);
+    }
+
+    /// Item 309, ING-10: the torn reads of the audit. +12 V (x12) crossing 1 008 mV: the high byte of 1 007 mV
+    /// (0x3E) read before the EC updated, the low byte of 1 008 mV (0x00) after, decodes to 11.904 V; the second
+    /// read of the high byte (0x3F) leaves the input out. Going down (1 008 to 1 006 mV) the torn value is 12.264 V.
+    /// A fan crossing 256 rpm tears the same way. An input whose high byte read the same twice is kept, and so are
+    /// the inputs read whole beside a torn one. Failed before: no second read, 11.904 V and 12.264 V decoded.
+    #[test]
+    fn a_torn_two_byte_read_is_left_out() {
+        use std::collections::BTreeMap;
+        let base: BTreeMap<u16, u8> =
+            [(0x100, 0x2D), (0x101, 0x80), (0x122, 0x3F), (0x123, 0x60)].into();
+        for (hi, lo, hi_again, torn) in [(0x3E, 0x00, 0x3F, 11.904), (0x3F, 0xE0, 0x3E, 12.264)] {
+            let mut first = base.clone();
+            first.extend([(0x120, hi), (0x121, lo)]);
+            let again: BTreeMap<u16, u8> = [(0x100, 0x2D), (0x122, 0x3F), (0x120, hi_again)].into();
+            let as_read = decode(&MSI, |a| first.get(&a).copied());
+            assert!(
+                (as_read.voltages[0].unwrap() - torn).abs() < 1e-3,
+                "the torn value"
+            );
+            let kept = untorn(&MSI, &first, &again);
+            let r = decode(&MSI, |a| kept.get(&a).copied());
+            assert_eq!(r.voltages[0], None, "{torn} V left out");
+            assert_eq!(r.temperatures[0], Some(45.5));
+            assert!((r.voltages[1].unwrap() - 5.070).abs() < 1e-3);
+        }
+        // SYS_FAN1 at 0x15E: 255 rpm (0x00 0xFF) to 256 rpm (0x01 0x00) gives 0 rpm torn.
+        let first: BTreeMap<u16, u8> = [(0x15E, 0x00), (0x15F, 0x00)].into();
+        let torn: BTreeMap<u16, u8> = [(0x15E, 0x01)].into();
+        assert_eq!(
+            decode(&MSI, |a| untorn(&MSI, &first, &torn).get(&a).copied()).fan_speeds[2],
+            None
+        );
+        let same: BTreeMap<u16, u8> = [(0x15E, 0x00)].into();
+        assert_eq!(
+            decode(&MSI, |a| untorn(&MSI, &first, &same).get(&a).copied()).fan_speeds[2],
+            Some(0.0)
+        );
+        let not_again = BTreeMap::new();
+        assert_eq!(
+            decode(&MSI, |a| untorn(&MSI, &first, &not_again).get(&a).copied()).fan_speeds[2],
+            None,
+            "a high byte not read again is not confirmed"
+        );
+        let duty: BTreeMap<u16, u8> = [(0x160, 0x80)].into();
+        assert_eq!(
+            untorn(&MSI, &duty, &BTreeMap::new()).get(&0x160),
+            Some(&0x80),
+            "duties are one byte"
+        );
     }
 
     /// BC-287: other chipsets, and a chipset token inside a longer word, are not the checked family.

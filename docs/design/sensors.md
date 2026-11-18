@@ -1380,7 +1380,8 @@ Rules:
   (chip ID word 0xD5xx, monitor device 0x0B, a stable base address) and reads the registers of the MSI profile
   (`perfy_model::board::nct6687::MSI`, §10.1: 11 temperatures at 0x100-0x114, 15 voltages with the board
   dividers (number 13 is not read), 8 fan speeds at 0x140, 0x142 and 0x154-0x15E, 2 duties at 0x160-0x161; 70
-  registers) every 2 s; Tctl from SMN 0x59800 and, on family 1Ah models
+  registers) on an MSI 800-series board, and the generic layout's 44 registers on any other board (`nct6687::GENERIC`,
+  chosen from the SMBIOS board product, item 309, ING-04, §10.1) every 2 s; Tctl from SMN 0x59800 and, on family 1Ah models
   40h-4Fh, the CCD registers at 0x59800 + 0x308 + 4n whose valid bit is set, every second (the Zen 2 and Zen 3
   desktop layout at 0x154 and the Zen 4 desktop layout at 0x308 are listed in `zen_thermal::CCD_LAYOUTS` but not
   checked, so those CPUs read Tctl only until a tester report checks them, cpu-support.md §3.2, T8); the SPD5118 hubs at
@@ -1393,7 +1394,16 @@ Rules:
   in which every ATX rail of the profile (+12 V, +5 V, +3.3 V: vin0, vin1, vin8) was read and reads 0 V is an
   error of the cycle and the chip is detected again, as for an all-0xFF image (ING-05,
   `nct6687::rails_at_zero`; one rail at 0 V beside rails that read is kept); a Tctl register whose bits 31-21 are
-  all 0 and an SPD5118 temperature word of 0x0000 are absent (ING-06). A Super I/O
+  all 0 and an SPD5118 temperature word of 0x0000 are absent (ING-06). Each two-byte input's high byte is read
+  again after its low byte, and an input whose two high-byte reads differ, or whose second read was not made, is
+  absent for the cycle (ING-10, `nct6687::untorn`: the EC updates a value between two of the helper's reads, so the
+  bytes can come from two values; +12 V read 11.904 V and 12.264 V between readings of 12.096 V and 12.072 V on
+  2026-11-14 and 2026-11-15, one high-byte step of 16 mV x12, and a fan speed can tear by 256 rpm). Cost: one EC
+  read per two-byte input, 104 reads a cycle on the MSI layout instead of 70 (about 624 port calls instead of 420
+  when the EC is idle; at the 10.2 µs per call measured for P-F04, about 1.0 ms/s more of the helper's kernel time,
+  and the ISA mutex held about 6.4 ms a cycle instead of 4.3 ms, 5.0 ms before item 309), 65 on the generic layout. A cycle's
+  reads stop at 1 800 budgeted calls (`SUPERIO_CYCLE_CALLS`), which only a controller busy for more than 12 polls
+  before every read reaches; the values read are sent, as when the controller stays busy. A Super I/O
   temperature or voltage input without a name in §10.1, and a fan header's speed, become a series only once they
   read a value other than 0 (item 309, ING-01 and ING-03): the register pair of an unconnected input reads 0x00 0x00
   (0 °C, 0 V) and an empty header 0 rpm, and on the development board temp4 to temp15, vin13 and the headers fan0,
@@ -1461,9 +1471,14 @@ Status: checked against HWiNFO 2026-10-06 on one board of the MSI 800-series fam
 The layout is that of the family, not of one board: the window says that the input names follow the layout of
 MSI's 800-series boards, checked against HWiNFO on one of them, on every MSI board (an SMBIOS board product with an
 MS code) whose product names one of the chipsets X870E, X870, B850, B840, Z890, B860 or H810 as a whole word, alone
-or with the form-factor letter M or I (`perfy_model::board::nct6687::msi_800_series`; Now's board note, the
-"Input names" line of Components' Hardware support as a note). On any other board read with this table (an MSI 600-series
-board, for example) the names stay marked unverified, and Components' Hardware support counts that as a limitation (BC-287).
+or with the form-factor letter M or I (`perfy_model::board::nct6687::msi_800_board`; Now's board note, the
+"Input names" line of Components' Hardware support as a note). Since item 309 (ING-04) the broker's PawnIO helper
+reads this table only on those boards: it reads the SMBIOS board product (`GetSystemFirmwareTable('RSMB')`, the
+type 2 product string only, before it removes its privileges; neither sent nor logged) and chooses
+`nct6687::profile_for`; its first `Starting` status names the layout (`detecting the devices; Super I/O layout
+MSI 800-series`). Every other NCT6687D board, and a board whose product cannot be read, is read with the generic
+layout (`nct6687::GENERIC`, below). On any board outside the family (an MSI 600-series board, for example) the names
+stay marked unverified, and Components' Hardware support counts that as a limitation (BC-287).
 
 Sources (facts only, no code taken): LibreHardwareMonitor `Nct677X.cs`, `SuperIOHardware.cs` and `LpcIO.cs` at
 commit 65a16ef5 (MPL-2.0): chip ID 0xD592 on an MSI B840/B850/B860/X870/Z890 board is "NCT6687DR", the chip-level
@@ -1519,7 +1534,12 @@ reported, "after" the same register image decoded by the corrected table (golden
   and maximum 0); temperatures 11-15 were the last inputs and are simply gone.
 - The inputs without a name that read 0 (temp4 to temp15 and vin13 on this board) and the headers without a fan
   get no series (item 309, §10): `broker_client::described_after_nonzero`.
-- Generic NCT6687D (non-DR boards; Perfy has no board selection and uses the table above): LibreHardwareMonitor
+- Generic NCT6687D (non-DR boards; read with `nct6687::GENERIC` since item 309, ING-04: the eleven temperatures,
+  +12 V x12 and +5 V x5, and the fans CPU_FAN1 and PUMP_SYS1 with their duties and SYS_FAN1-6 at 0x144-0x14E without
+  duties, each under its number and name of the table above, 44 registers; the other voltage channels carry
+  board-specific sources and dividers and are not read *(unverified: no such board in Perfy's data)*). Before
+  item 309 every NCT6687D board was read with the table above, so such a board's system fans read 0x154-0x15E and
+  its voltages took the 800-series dividers and names. LibreHardwareMonitor
   reads the same temperature and voltage registers with the factors x12, x5 and x2 (0x128, "DIMM") and names them
   +12V, +5V, Vcore, Voltage #1, DIMM, CPU I/O, CPU System Agent, Voltage #2, AVCC3, CPU Termination (0x13A), VRef
   (0x13E), VSB (0x136), AVSB (0x138), CMOS Battery (0x13C); fans CPU, Pump, System 1-6 at 0x140-0x14E with duties

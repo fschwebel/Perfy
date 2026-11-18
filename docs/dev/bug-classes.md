@@ -3346,6 +3346,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - BC-276 2026-10-06: `board.rs` `nct6687::MSI`, the `ui/model.rs` name copy, `PerfyAdmin.psm1` labels and
     `Get-PerfyPawnioPlausibilityProblem`, the UI fixture (fixed).
+  - Item 309 (ING-04) 2026-11-18: the 800-series table was applied to every NCT6687D board (`Devices::new` set
+    `nct6687::MSI` without a condition, and the chip ID accepts any 0xD5xx), so another board's system fans would
+    read 0x154-0x15E and its voltages take the 800-series dividers and names. Fixed: the PawnIO helper chooses the
+    profile from the SMBIOS board product (`nct6687::profile_for`: `MSI` on `msi_800_board`, `GENERIC` with only the
+    chip's own inputs elsewhere), and the window's names note uses the same rule (`checked_board_family` calls
+    `nct6687::msi_800_board`). Searched: the other decoder tables (`zen_thermal::CCD_LAYOUTS` per CPU model and
+    checked, `spd5118` JEDEC, `kraken` per product ID). Tests: `perfy-model` `board::tests::nct`
+    `the_profile_follows_the_board`, `the_generic_profile_reads_the_chip_inputs_under_the_msi_numbers`;
+    `pawnio_helper::tests` `each_super_io_layout_reads_its_own_registers`, `the_start_names_the_super_io_layout`,
+    `the_board_product_chooses_the_super_io_layout`.
 
 ### BC-280 A second system-wide snapshot in the same tick
 
@@ -14225,3 +14235,31 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     values: a contended second (about one tick in nine on the development PC, BC-351) lost the PPT, TDC and
     EDC tags and reset the thermal run. Fixed: the mapper holds such a series for `CARRY_US`, and the online
     path and the recompute both leave the seconds without a sample out.
+
+### BC-3060 A value of several bytes read in separate transactions and joined without a check
+
+- **Class**: a reading wider than one transfer (a two-byte register pair behind an index port, a 64-bit counter read
+  as two halves) is read one part at a time while the device keeps updating it; a joined value whose parts come from
+  two different values is a value the device never held, within its range and stored as a reading.
+- **Seen in**: item 309, ING-10 (audit of 2026-11-18): the NCT6687D's +12 V read 11.904 V at 2026-11-14T18:19:50Z
+  and 12.264 V at 2026-11-15T10:30:13Z between readings of 12.096 V and 12.072 V, each one high-byte step (16 mV
+  x12) away while the value crossed 1 008 mV, stored for 2 s with flag NONE; fan speeds (big endian) can tear by
+  256 rpm the same way.
+- **Search**: readers that join bytes or words read by separate calls: `rg -n "from_be_bytes|from_le_bytes|<< 8|<< 32"
+  crates/perfy-broker/src/broker crates/perfy-model/src/board.rs crates/perfy-win/src crates/perfy-gpu-amd/src
+  crates/perfy-gpu-nvidia/src`, then for each: are the parts read by one call (one transfer, one IOCTL, one record)
+  or by several while the source runs?
+- **Prevention**: read the most significant part again after the others and keep the value only when both reads of
+  it agree (absent for that cycle otherwise), or read the whole value in one transfer; the cost of the extra read is
+  stated and kept within the call budget (`nct6687::untorn`, `SUPERIO_CYCLE_CALLS`).
+- **Regression test**: `perfy-model` `board::tests::nct::a_torn_two_byte_read_is_left_out` (the audit's two +12 V
+  values and a fan; fails when `untorn` keeps a torn pair), `each_high_byte_is_read_again_after_its_low_byte`;
+  `perfy-broker` `pawnio_helper::tests::a_torn_two_byte_read_is_left_out_for_its_cycle` (the EC updates +12 V
+  between its two bytes; 11.904 V was sent before),
+  `the_second_reads_cost_one_ec_read_per_two_byte_input_within_the_cycle_cap`.
+- **Instances**:
+  - 2026-11-18 (item 309, ING-10): the Super I/O two-byte inputs (fixed: `Profile::reads` reads each high byte again,
+    `nct6687::untorn` leaves a torn input out). Checked, not affected: the SPD5118 temperature (one SMBus word
+    transfer), the SMN and MSR registers (one 32- or 64-bit read each), the Kraken report (one HID report), the EMI
+    measurement (one IOCTL per channel set), the config words of the Super I/O detection (`ioctl_superio_inw`, one
+    module call; the base address is read twice and must agree).

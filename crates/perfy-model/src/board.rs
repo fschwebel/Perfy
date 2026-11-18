@@ -40,6 +40,8 @@ pub fn plausible(value: f32, (lo, hi): (f32, f32)) -> bool {
 
 /// Nuvoton NCT6687D(-R) (sensors.md §10, LpcIO module).
 pub mod nct6687 {
+    use std::collections::BTreeMap;
+
     /// The configuration ports of the two Super I/O slots (index port; data at +1).
     pub const CONFIG_PORTS: [u16; 2] = [0x2E, 0x4E];
     /// The key that enters the Nuvoton configuration mode, written twice to the index port.
@@ -107,6 +109,8 @@ pub mod nct6687 {
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct Profile {
         pub name: &'static str,
+        /// The boards whose register layout the profile follows, for the helper's status (`MSI 800-series`).
+        pub layout: &'static str,
         pub temperatures: &'static [Option<Temperature>],
         pub voltages: &'static [Option<VoltageInput>],
         pub fans: &'static [Option<Fan>],
@@ -191,6 +195,7 @@ pub mod nct6687 {
     /// that voltages 14 and 15 keep their numbers.
     pub const MSI: Profile = Profile {
         name: "nct6687d-r",
+        layout: "MSI 800-series",
         temperatures: &[
             t(0x100, "CPU"),
             t(0x102, "System"),
@@ -234,6 +239,96 @@ pub mod nct6687 {
         ],
     };
 
+    /// Any other NCT6687D board (item 309, ING-04): only the inputs whose register meaning is the chip's, not the
+    /// board's, under the numbers and names they have in [`MSI`], so that a series keeps its entity whatever the
+    /// layout. Temperatures: the eleven channels of [`MSI`] (the chip gives each register's encoding; no divider).
+    /// Voltages: +12 V at 0x120 (x12) and +5 V at 0x122 (x5), the chip-level factors LibreHardwareMonitor applies to
+    /// every NCT6687D; the other channels carry the sources and dividers each board's firmware selects (its per-board
+    /// corrections change their names and factors, sensors.md §10.1), so they are not read until a board's layout
+    /// is checked. Fans: CPU_FAN1 and PUMP_SYS1 with their duties at 0x160 and 0x161, as on [`MSI`], and the system
+    /// fans at 0x144-0x14E, LibreHardwareMonitor's generic NCT6687D mapping (the 800-series boards moved them to
+    /// 0x154-0x15E); their duties are not read *(unverified: no such board in Perfy's data)*.
+    pub const GENERIC: Profile = Profile {
+        name: "nct6687d",
+        layout: "generic NCT6687D",
+        temperatures: MSI.temperatures,
+        voltages: &[v(0x120, 12.0, "+12 V"), v(0x122, 5.0, "+5 V")],
+        fans: &[
+            f(0x140, Some(0x160), "CPU_FAN1"),
+            f(0x142, Some(0x161), "PUMP_SYS1"),
+            f(0x144, None, "SYS_FAN1"),
+            f(0x146, None, "SYS_FAN2"),
+            f(0x148, None, "SYS_FAN3"),
+            f(0x14A, None, "SYS_FAN4"),
+            f(0x14C, None, "SYS_FAN5"),
+            f(0x14E, None, "SYS_FAN6"),
+        ],
+    };
+
+    /// Whether an SMBIOS board product carries MSI's MS code, `(MS-7E49)` (upper case, white space ignored; the
+    /// test of `perfy_analyze::advice::boards::ms_code`): the mark of an MSI board.
+    pub fn has_ms_code(product: &str) -> bool {
+        let key: String = product
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        key.split_once("(MS-").is_some_and(|(_, rest)| {
+            let code = rest.get(..4);
+            rest.get(4..5) == Some(")")
+                && code.is_some_and(|c| c.bytes().all(|b| b.is_ascii_alphanumeric()))
+        })
+    }
+
+    /// Whether the SMBIOS board product is an MSI board ([`has_ms_code`]) of the 800-series family
+    /// ([`msi_800_series`]): the boards read with [`MSI`], and whose input names the window gives as checked
+    /// (BC-287).
+    pub fn msi_800_board(product: &str) -> bool {
+        has_ms_code(product) && msi_800_series(product)
+    }
+
+    /// The profile of a board from its SMBIOS board product (item 309, ING-04): [`MSI`] on an MSI 800-series board
+    /// ([`msi_800_board`]), [`GENERIC`] on any other board and when the product cannot be read.
+    pub fn profile_for(product: Option<&str>) -> &'static Profile {
+        if product.is_some_and(msi_800_board) {
+            &MSI
+        } else {
+            &GENERIC
+        }
+    }
+
+    /// One EC read of a Super I/O cycle ([`Profile::reads`]).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct EcRead {
+        pub register: u16,
+        /// The second read of a two-byte input's high byte, after its low byte.
+        pub again: bool,
+    }
+
+    /// The bytes of one cycle (`first`: each register's first read; `again`: the high bytes read again after
+    /// their low byte) with every two-byte input left out whose high byte read differently the second time, or was
+    /// not read again (item 309, ING-10): its two bytes may come from two different values, and the input is
+    /// absent for the cycle. An input whose high byte read the same both times holds one value: a value that
+    /// changed between the first two reads changed only in its low byte, and one that changed after them is the
+    /// earlier value whole. Duty bytes (one byte each) are kept as read.
+    pub fn untorn(
+        profile: &Profile,
+        first: &BTreeMap<u16, u8>,
+        again: &BTreeMap<u16, u8>,
+    ) -> BTreeMap<u16, u8> {
+        let mut out = first.clone();
+        for r in profile.pairs() {
+            let agree = first.get(&r).is_some_and(|hi| again.get(&r) == Some(hi));
+            if !agree {
+                out.remove(&r);
+                if let Some(lo) = r.checked_add(1) {
+                    out.remove(&lo);
+                }
+            }
+        }
+        out
+    }
+
     /// Most inputs of one kind a profile may name (the broker record carries at most 16 values per group).
     pub const MAX_INPUTS: usize = 16;
 
@@ -250,6 +345,33 @@ pub mod nct6687 {
             out.sort_unstable();
             out.dedup();
             out
+        }
+
+        /// The EC reads of one cycle, in order (item 309, ING-10): each two-byte input's high byte, its low byte
+        /// and its high byte again, the inputs in ascending register order, then the duty registers. The EC
+        /// updates a value between two reads of the helper, so the two bytes of one input can come from two
+        /// different values (a torn read: +12 V read 11.904 V between readings of 12.096 V on 2026-11-14, the high
+        /// byte of 1 007 mV joined to the low byte of 1 008 mV); the second read of the high byte tells it
+        /// ([`untorn`]).
+        pub fn reads(&self) -> Vec<EcRead> {
+            let mut pairs: Vec<u16> = self.pairs().collect();
+            pairs.sort_unstable();
+            pairs.dedup();
+            let mut duties: Vec<u16> = self.fans.iter().flatten().filter_map(|f| f.duty).collect();
+            duties.sort_unstable();
+            duties.dedup();
+            let read = |register, again| EcRead { register, again };
+            pairs
+                .into_iter()
+                .flat_map(|r| {
+                    [
+                        read(r, false),
+                        read(r.saturating_add(1), false),
+                        read(r, true),
+                    ]
+                })
+                .chain(duties.into_iter().map(|r| read(r, false)))
+                .collect()
         }
 
         /// The first register of every two-byte input the profile reads (temperatures, voltages, fan speeds), in

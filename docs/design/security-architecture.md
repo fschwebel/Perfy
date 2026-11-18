@@ -563,7 +563,11 @@ and the embedded signer `namazso.eu`; the modules `LpcIO.bin`, `AMDFamily17.bin`
 checks them outside the repository.
 
 Helper (M9.5, `perfy-broker --helper pawnio --modules-dir <install folder>\pawnio --pawnio-dir <PawnioDir>`,
-`broker/pawnio_helper.rs`), in this order: channel and arguments (plain local folders); every privilege removed but
+`broker/pawnio_helper.rs`), in this order: channel and arguments (plain local folders); the CPU identity and the
+SMBIOS board product (`GetSystemFirmwareTable('RSMB')`: no privilege and no hardware access, the type 2 product
+string only, neither sent nor logged), which chooses the Super I/O layout (item 309, ING-04: the MSI 800-series
+table on those boards, the chip's own inputs elsewhere, sensors.md §10.1; the same register page and the same
+calls, so the allow-list is unchanged); every privilege removed but
 SeChangeNotifyPrivilege; `PawnIOLib.dll` through the vendor loader (§3, steps 1 to 7; it imports `ntdll` and
 `kernel32` only, so no VC runtime is preloaded) and a module audit; the three module files read through held
 handles (admin-only file and folders, one link, size and SHA-256); the three production bus mutexes opened for
@@ -613,7 +617,10 @@ call of another bus (fatal); its constructor is private to `pawnio_helper.rs`, a
 `locks.with_bus` and, without a bus, by the IntelMSR cycle (N3B-F05). Each call's module is named by its own arm
 (`Call::module`). A fuse of 2000 calls per second ends a looping helper. The fuse is checked for a whole sequence (one slot's detection, one EC
 register read, a CPU or DIMM cycle) before its first call, so it never trips between a selection and its release
-(SG5-F04, BC-120). Never called: AMDFamily17 `ioctl_read_msr` and `ioctl_write_msr`, IntelMSR `ioctl_write_msr`
+(SG5-F04, BC-120). A Super I/O cycle reads each two-byte input's high byte again after its low byte and leaves out an
+input whose two reads differ (item 309, ING-10: a read, the same calls as any register read), and stops its reads at
+1 800 budgeted calls (`SUPERIO_CYCLE_CALLS`), so that a busy controller cannot take the cycle's 104 reads to the fuse
+(2 080 calls at 16 polls each); the values read are sent. Never called: AMDFamily17 `ioctl_read_msr` and `ioctl_write_msr`, IntelMSR `ioctl_write_msr`
 and its other functions,
 `ioctl_superio_outb` other than the device select, `ioctl_pio_outb` to a data register or another port,
 `ioctl_piix4_port_sel` with a port, `ioctl_clock_freq`, `ioctl_set_sleep_mode`, any SMBus write, RyzenSMU and every
