@@ -1581,8 +1581,8 @@ fn a_gpu_of_unknown_kind_does_not_hide_the_others() {
 }
 
 /// NVML-UI (CP.1, R26-F03): the agent's merged GPU status is Degraded when the NVIDIA source is refused while the AMD
-/// one runs; About lists the NVIDIA source with that status, its reason and the agent's detail, in the
-/// warning tone, and an AMD-only machine's NVIDIA source (Ok, no series) is not flagged as a silent source. In both
+/// one runs; About lists the NVIDIA source with that status, its reason and the agent's detail (item 309: without the
+/// reason's code name), in the warning tone, and an AMD-only machine's NVIDIA source (Ok, no series) is not flagged as a silent source. In both
 /// themes.
 #[test]
 fn a_degraded_nvidia_source_is_listed_with_its_reason_and_an_amd_only_machine_is_not_flagged() {
@@ -1604,10 +1604,11 @@ fn a_degraded_nvidia_source_is_listed_with_its_reason_and_an_amd_only_machine_is
         let mut h = sensors(source.with_status(status), look, FixedLocal::default());
         tall(&mut h);
         assert_eq!(value_of(&h, "nvml status"), "Degraded");
+        // Item 309 (BC-390): the agent's detail without the reason's code name.
         let reason = value_of(&h, "nvml reason");
-        assert!(
-            reason.contains("Detail: nvml: SignatureInvalid: signer"),
-            "{reason}"
+        assert_eq!(
+            reason,
+            "The vendor component's signature is invalid or not the expected signer's (signer)."
         );
         assert_eq!(
             value_of(&h, "nvml source"),

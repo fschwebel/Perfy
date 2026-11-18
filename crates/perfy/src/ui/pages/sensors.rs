@@ -998,8 +998,14 @@ pub(crate) fn runtime_rows(ui: &mut egui::Ui, facts: &LocalFacts, which: Runtime
 }
 
 /// The sentence of the source `id` when it is not Ok: the reason's sentence for that source
-/// (`source_names::source_reason_sentence`) and the collector's detail; `None` when Ok.
-pub fn reason_line(id: &str, s: &SourceStatus) -> Option<String> {
+/// (`source_names::source_reason_sentence`) and the collector's detail; `None` when Ok. For the agent's GPU sources,
+/// whose detail is the agent's merged one, each vendor's part in words (`source_names::gpu_reason_line`, item 309),
+/// the GPU named by `gpu_name` from its position in ADLX's list ([`crate::ui::model::Model::adlx_gpu_name`]).
+pub fn reason_line(
+    id: &str,
+    s: &SourceStatus,
+    gpu_name: &dyn Fn(u32) -> Option<String>,
+) -> Option<String> {
     let reason = s.reason()?;
     let detail = match s {
         SourceStatus::Degraded { detail, .. } | SourceStatus::Unavailable { detail, .. } => {
@@ -1007,6 +1013,9 @@ pub fn reason_line(id: &str, s: &SourceStatus) -> Option<String> {
         }
         _ => String::new(),
     };
+    if let Some(line) = source_names::gpu_reason_line(id, &detail, gpu_name) {
+        return Some(line);
+    }
     // LA-13: the runtime's detail for a hung source names an internal function; the wait is said in words.
     if reason == ReasonCode::Hung
         && let Some(wait) = hung_wait(&detail)
@@ -1091,7 +1100,7 @@ pub fn part_notices(entries: &[perfy_wire::ui::SourceEntry]) -> Vec<PartNotice> 
         })
         .map(|e| {
             let known = source_names::lookup(e.source.as_str());
-            let reason = reason_line(e.source.as_str(), &e.status).unwrap_or_default();
+            let reason = reason_line(e.source.as_str(), &e.status, &|_| None).unwrap_or_default();
             PartNotice {
                 id: e.source.as_str().to_owned(),
                 text: format!("{}: {reason} Lost meanwhile: {}.", known.name, known.feeds),
@@ -1352,7 +1361,7 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
                     cell(ui, width - 16.0 - gap, |ui| feeds_value(ui, id, &known));
                 });
             }
-            let reason = reason_line(id, &entry.status)
+            let reason = reason_line(id, &entry.status, &|n| app.model.adlx_gpu_name(n))
                 .or_else(|| silent(id, &entry.status).then(|| OK_WITHOUT_SERIES.to_owned()));
             if crate::ui::tone::safety_stop(&entry.status) {
                 ui.horizontal_top(|ui| {

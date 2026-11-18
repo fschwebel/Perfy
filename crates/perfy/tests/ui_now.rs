@@ -1621,6 +1621,77 @@ fn a_pc_without_a_kraken_has_no_cooling_section_on_now() {
     }
 }
 
+/// Item 309 (BC-2751, BC-3041): an ADLX GPU whose sample is frozen (the agent withholds its values; the merged GPU
+/// status is Degraded `Hung`) makes the GPU card say that the driver repeats the same sample, with the GPU's name
+/// when the inventory lists one AMD GPU, else "the same GPU sample" (two AMD GPUs); it read "AMD GPU (ADLX): the
+/// source stopped responding". In both themes.
+#[test]
+fn a_frozen_gpu_sample_names_the_gpu_on_now_in_both_themes() {
+    use perfy_model::identity::EntityKey;
+    use perfy_replay::scenario::Signal;
+    const FROZEN: &str = "adlx: Hung: the ADLX sample of GPU 0 is frozen: neither its timestamp nor its values \
+                          changed for 3 reads in a row; its values are not sent";
+    let source = |gpus: &[&str]| {
+        let mut series = vec![(
+            "mem.used",
+            EntityKey::memory(),
+            "pdh-mem",
+            Signal::constant(8.0e9),
+        )];
+        for pnp in gpus {
+            let key = EntityKey::gpu(pnp).expect("gpu key");
+            series.push(("gpu.temp", key.clone(), "adlx", Signal::constant(48.0)));
+            series.push(("gpu.util", key, "adlx", Signal::constant(0.3)));
+        }
+        let mut trace = scenario_trace(1, series);
+        // The values stopped 20 s before the end: the agent withholds a frozen sample's values.
+        let from = trace.frames.len() - 20;
+        for frame in &mut trace.frames[from..] {
+            frame.samples.retain(|(id, _)| {
+                trace
+                    .header
+                    .series
+                    .iter()
+                    .any(|s| s.id == *id && s.desc.key.source.as_str() != "adlx")
+            });
+        }
+        let frozen = SourceStatus::Degraded {
+            reason: ReasonCode::Hung,
+            detail: FROZEN.to_owned(),
+        };
+        TraceSource::new(trace)
+            .with_status(StatusReply {
+                state: ServiceState::Running,
+                config_error: false,
+                no_agent_in_session: false,
+                sources: vec![
+                    entry("pdh-mem", SourceStatus::Ok),
+                    entry("adlx", frozen.clone()),
+                    entry("adl", frozen),
+                ],
+            })
+            .with_inventory(two_gpus_inventory())
+    };
+    let line = "GPU temperatures, power, clocks, fan and VRAM";
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(source(&[DGPU]), look);
+        tall(&mut h);
+        assert_eq!(
+            value_of(&h, line),
+            "AMD GPU (ADLX): the driver repeats the same GPU sample"
+        );
+        // One AMD GPU in the inventory: the integrated GPU's items left out.
+        let mut one = two_gpus_inventory();
+        one.items.retain(|i| !i.key.as_str().starts_with("gpu.0."));
+        let mut h = source_harness(source(&[DGPU]).with_inventory(one), look);
+        tall(&mut h);
+        assert_eq!(
+            value_of(&h, line),
+            "AMD GPU (ADLX): the driver repeats the same sample of AMD Radeon RX 9070"
+        );
+    }
+}
+
 /// Bug class BC-374 (PA-06): without the agent, the GPU line lists only what no other source gives: the OS's GPU
 /// temperature and VRAM use are on the card, so the line names power, clocks and fan, in both themes.
 #[test]

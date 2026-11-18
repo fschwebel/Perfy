@@ -619,6 +619,114 @@ fn an_absent_device_is_not_a_limitation_in_both_themes() {
     }
 }
 
+/// The agent's merged GPU status of a frozen ADLX sample and of a timestamp the driver does not keep, as the agent
+/// writes them (`perfy_agent::gpus::merge_status`, `perfy_agent::gpu::stamp_status`; item 309).
+const FROZEN: &str = "adlx: Hung: the ADLX sample of GPU 0 is frozen: neither its timestamp nor its values changed \
+                      for 3 reads in a row; its values are not sent";
+const UNDATED: &str = "adlx: NotSupported: the driver does not advance the ADLX timestamp of GPU 0 while its values \
+                       change; its values are sent without that check until the session reopens";
+
+/// This machine with the agent's GPU status Degraded `reason` with `detail`, which the collector gives to each of
+/// the agent's GPU sources; with `one_amd_gpu`, its inventory without the integrated GPU.
+fn degraded_gpu(reason: ReasonCode, detail: &str, one_amd_gpu: bool) -> TraceSource {
+    let mut source = fixture_source();
+    let st = SourceStatus::Degraded {
+        reason,
+        detail: detail.to_owned(),
+    };
+    let status = status_with(
+        &mut source,
+        &[
+            ("battery", unavailable(ReasonCode::NotPresent)),
+            ("adlx", st.clone()),
+            ("adl", st.clone()),
+            ("nvml", st),
+        ],
+    );
+    let items: Vec<(&str, &str)> = THIS_MACHINE
+        .iter()
+        .copied()
+        .filter(|(k, _)| !one_amd_gpu || !k.starts_with("gpu.1."))
+        .collect();
+    source.with_status(status).with_inventory(inventory(&items))
+}
+
+/// Item 309 (BC-2751, BC-390, BC-3041): a frozen ADLX sample (Degraded `Hung`) reads what happens on Components'
+/// GPU row, its support line and About's Sources table: the driver repeats the sample and Perfy waits for new
+/// values; never "It stopped responding; Perfy retries it." (nothing restarts), the reason's code name or the
+/// agent's "GPU 0" (a position in ADLX's list). The GPU is named when the inventory lists one AMD GPU; with two,
+/// which one is meant cannot be told. In both themes.
+#[test]
+fn a_frozen_gpu_sample_says_the_driver_repeats_it_in_both_themes() {
+    const NAMED: &str =
+        "The driver repeats the same sample of AMD Radeon RX 9070; Perfy waits for new values.";
+    for look in [DARK, LIGHT] {
+        let h = on_components(degraded_gpu(ReasonCode::Hung, FROZEN, true), look);
+        assert_eq!(value_of(&h, "GPU: adlx reason"), NAMED);
+        assert_eq!(value_of(&h, "GPU: adl reason"), NAMED);
+        let lines = lines(&h, Component::Gpu);
+        assert!(
+            lines.contains(
+                &"Temperatures, clocks, power, fan and VRAM: not read now. The driver repeats the same GPU \
+                  sample; Perfy waits for new values."
+                    .to_owned()
+            ),
+            "{lines:?}"
+        );
+        for text in lines.iter().chain([&value_of(&h, "GPU: adlx reason")]) {
+            for wrong in ["retries", "Hung", "GPU 0"] {
+                assert!(!text.contains(wrong), "{text}");
+            }
+        }
+        let h = on_about(degraded_gpu(ReasonCode::Hung, FROZEN, true), look);
+        assert_eq!(value_of(&h, "adlx reason"), NAMED);
+        // The NVIDIA source carries the same merged status: its line names the AMD part as ADLX's.
+        assert_eq!(value_of(&h, "nvml reason"), format!("adlx: {NAMED}"));
+        let h = on_components(degraded_gpu(ReasonCode::Hung, FROZEN, false), look);
+        assert_eq!(
+            value_of(&h, "GPU: adlx reason"),
+            "The driver repeats the same GPU sample; Perfy waits for new values."
+        );
+    }
+}
+
+/// Item 309 (BC-2751, BC-390): a timestamp the driver does not keep (Degraded `NotSupported`, the values still sent)
+/// reads that the driver gives no sample time and that Perfy shows the values without checking their age, never
+/// "does not support this measurement"; the GPU stays Supported, its line is a note. In both themes.
+#[test]
+fn a_gpu_without_a_sample_time_says_its_values_are_shown_unchecked_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let h = on_components(degraded_gpu(ReasonCode::NotSupported, UNDATED, true), look);
+        assert_eq!(
+            value_of(&h, "GPU: adlx reason"),
+            "The driver gives no sample time for AMD Radeon RX 9070; Perfy shows its values without checking \
+             their age."
+        );
+        assert_eq!(value_of(&h, &state_name(Component::Gpu)), "Supported");
+        let lines = lines(&h, Component::Gpu);
+        assert!(
+            lines.contains(
+                &"Temperatures, clocks, power, fan and VRAM: read. The driver gives no sample time; Perfy shows \
+                  the GPU's values without checking their age."
+                    .to_owned()
+            ),
+            "{lines:?}"
+        );
+        for text in lines.iter().chain([&value_of(&h, "GPU: adl reason")]) {
+            for wrong in ["does not support", "NotSupported", "GPU 0"] {
+                assert!(!text.contains(wrong), "{text}");
+            }
+        }
+        let h = on_about(degraded_gpu(ReasonCode::NotSupported, UNDATED, true), look);
+        assert!(
+            value_of(&h, "adlx reason")
+                .starts_with("The driver gives no sample time for AMD Radeon RX 9070"),
+            "{}",
+            value_of(&h, "adlx reason")
+        );
+    }
+}
+
 #[test]
 fn the_now_line_names_the_limits_and_opens_the_card_in_both_themes() {
     for look in [DARK, LIGHT] {

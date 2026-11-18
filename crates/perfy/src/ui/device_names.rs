@@ -412,6 +412,25 @@ impl DeviceNames {
         u8::from(!discrete)
     }
 
+    /// How many GPUs the snapshot lists with the PCI vendor id `vendor` (`1002`); `None` when it lists no GPU with
+    /// its ids (no snapshot, or one without GPU ids).
+    pub fn gpu_count_of_vendor(&self, vendor: &str) -> Option<usize> {
+        if !self.gpus.iter().any(|g| g.device.is_some()) {
+            return None;
+        }
+        let vendor = vendor.trim().to_ascii_uppercase();
+        Some(
+            self.gpus
+                .iter()
+                .filter(|g| {
+                    g.device
+                        .as_deref()
+                        .is_some_and(|d| d.split(':').next() == Some(vendor.as_str()))
+                })
+                .count(),
+        )
+    }
+
     /// Whether the inventory lists the GPU of these PCI ids (`1002:13C0`) as integrated.
     pub fn is_integrated_gpu(&self, pci: &str) -> bool {
         let pci = pci.trim().to_ascii_uppercase();

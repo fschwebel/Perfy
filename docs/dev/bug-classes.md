@@ -4311,6 +4311,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-10-14 (H1-16): day-0 advice items with rule ids, plan ids, tag names and key templates (fixed by N4-adv).
   - 2026-11-01 N4-DSR-G-01: no test passed the GAME VRAM history text through `words::problems` (fixed: the test
     builds a GAME peak too).
+  - 2026-11-18 (item 309): fixed in the window: the agent's merged GPU status detail (`perfy_agent::gpus::merge_status`,
+    "adlx: Hung: ...; nvml: SignatureInvalid: signer", a `{:?}` of the reason per vendor) was shown as written after
+    "Detail:" on About and Components; each vendor's part is now a sentence with the vendor's detail in brackets
+    (`source_names::vendor_parts`, `gpu_reason_line`; test `ui_sensors`
+    `a_degraded_nvidia_source_is_listed_with_its_reason_and_an_amd_only_machine_is_not_flagged`). The agent still
+    writes the code names (its log and the hardware report keep them for support).
 
 ### BC-370 A UI text with a character the bundled fonts lack
 
@@ -9813,12 +9819,28 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: the window's sentences about what Perfy does next (`rg -ni "gave up|gives up|stopped (re)?trying|stopped
   restarting|no longer retr|not retried|never retried|retries it" crates/perfy/src crates/perfy-model/src
   crates/perfy-analyze/src`) against their supervisors. True as worded: Hung, Panicked, Contended, Transient,
-  PartRestarting ("about every 20 minutes", `exits`).
-- **Prevention**: the sentence names the retry and its pace; a test reads the supervisors' backoff constants.
-- **Regression test**: `perfy` `ui::source_names::tests::the_crash_loop_sentence_says_perfy_keeps_restarting`.
+  PartRestarting ("about every 20 minutes", `exits`), except where a source reports another state with one of
+  these codes: the agent's AMD source's frozen sample (Degraded `Hung`, item 309; `source_names::GpuSample`). Also
+  every reason code a source uses for a state its generic sentence does not describe
+  (`rg -n "ReasonCode::" crates/perfy-agent/src crates/perfy-collector/src` against `reason_sentence`).
+- **Prevention**: the sentence names the retry and its pace; a test reads the supervisors' backoff constants. A
+  state reported under a code that says something else is recognised from its detail and said in its own words; a
+  test reads the reporting source's text (`the_agent_still_writes_the_gpu_sample_details`).
+- **Regression test**: `perfy` `ui::source_names::tests::the_crash_loop_sentence_says_perfy_keeps_restarting`,
+  `the_gpu_reason_lines_say_what_happens`.
 - **Instances**:
   - 2026-11-02: `reason_sentence(CrashLoop)` (fixed: "Perfy restarts it about once a minute").
   - 2026-11-06 (#150): decided: 10 minutes between starts (`crash_loop_retry` in both supervisors; test reads it).
+  - 2026-11-18 (item 309): fixed: a frozen ADLX sample (Degraded `Hung`: the agent withholds the values until they
+    change, nothing restarts) read "It stopped responding; Perfy retries it." on About and Components, "the source
+    stopped responding" on Now and "partly read now" in the support lines; a timestamp the driver does not keep
+    (Degraded `NotSupported`: the values still sent) read "does not support this measurement" and was a limitation.
+    Each is said in its own words (`source_names::gpu_reason_line`, `gpu_sample_phrase`, `support::got`), and each
+    GPU source is judged by its own vendor's part of the agent's merged status: an AMD GPU's frozen sample made the
+    NVIDIA readings "partly read". Tests: `ui_support` `a_frozen_gpu_sample_says_the_driver_repeats_it_in_both_themes`,
+    `a_gpu_without_a_sample_time_says_its_values_are_shown_unchecked_in_both_themes`, `ui_now`
+    `a_frozen_gpu_sample_names_the_gpu_on_now_in_both_themes`, `support::tests`
+    `each_gpu_vendor_is_judged_by_its_own_part_of_the_merged_status` (each failed before).
 
 ### BC-2752 A vendor's own word for a part used for another vendor's part
 
@@ -13916,6 +13938,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-18 (item 307, review m4): fixed: `sensors::net_positions` gave one catalogue place to two inventory slots
     with one entity value (in any case), whose rows then merged; the first slot takes the place, the others come after
     the catalogue's adapters (test `sensors` `two_slots_of_one_adapter_keep_two_rows`).
+  - 2026-11-18 (item 309): fixed: the agent's GPU status names a GPU by its position in ADLX's list ("the ADLX
+    sample of GPU 0 is frozen"), which the window showed as the detail of About's and Components' reason lines; no
+    page numbers GPUs that way. The window names it by its label when the catalogue's ADLX series are of one GPU and
+    the inventory lists one AMD GPU (`Model::adlx_gpu_name`), else says "the GPU" (tests `source_names`
+    `the_gpu_reason_lines_say_what_happens`, `ui_support` `a_frozen_gpu_sample_says_the_driver_repeats_it_in_both_themes`).
 
 ### BC-3021 A per-second state computed from a trailing window, so that it describes earlier seconds
 

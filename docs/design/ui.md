@@ -1695,6 +1695,20 @@ Source classes, from the merged status:
 | not listed | the status has no entry for the source; the cause is said from what is known (`source_names::unlisted`, T4-UI): an agent source (`adlx`, `adl`, `nvml`, `kraken`, `agent`) while the status says no agent runs in the session is passing ("not read now. The Perfy agent is not running in this session."); `pawnio` and `rmsdk`, which the service lists whenever the broker service is installed (SIDE-01), are optional, not installed ("Perfy's hardware sensors service is not installed; Modify for Perfy in Settings > Apps adds it."); any other source is one an older service does not have | the agent and broker cases as their classes; otherwise a weak "This version of the service does not report ..." line, no limitation |
 | off | the Off standing (§4): `Disabled`, or Unavailable with `UnexpectedSideEffect` (Perfy's safety stop) or `DisabledByConfig` | one weak line, the cause once under the component the source mainly reads ("Temperatures, voltages and fans: off. Perfy switched PawnIO off after a safety check (see Sources).", or "...: off. It is turned off in the service's configuration."), elsewhere in short ("CCD temperatures: not read while PawnIO is off.", "... while the Ryzen Master SDK is off."); no limitation. A component whose only source is off is Off, one with other sources delivering stays Supported. The hardware report and "Copy these lines" print the same, and the report's Sources table says "off: ..." with the detail |
 
+The agent's GPU sources (`adlx`, `adl`, `nvml`) carry the agent's one merged GPU status, whose detail has a part per
+vendor ("adlx: Hung: ...; nvml: SignatureInvalid: ...", item 309). Each source is judged by its own vendor's part
+(`source_names::gpu_share`; `adl` is the AMD vendor's): another vendor's part leaves it delivering, and the part's
+reason replaces the merged one. Two AMD states are said in their own words, not by their reason codes: a frozen
+ADLX sample (`Hung`; its values withheld until they change, nothing restarted) is a passing line, "...: not read
+now. The driver repeats the same GPU sample; Perfy waits for new values.", and a timestamp the driver does not keep
+(`NotSupported`; the values still sent) a note, "...: read. The driver gives no sample time; Perfy shows the GPU's
+values without checking their age.", no limitation. About's Sources table and Components' sources say each part as
+a sentence (`source_names::gpu_reason_line`), headed by its vendor when there are several or it is another
+vendor's, never the reason's code name, and with the GPU's name when the catalogue's ADLX series are of one GPU and
+the inventory lists one AMD GPU (`Model::adlx_gpu_name`; the agent's "GPU 0" is a position in ADLX's list); Now's
+lines say the same in short ("AMD GPU (ADLX): the driver repeats the same sample of AMD Radeon RX 9070",
+`cards::source_reason`).
+
 A component with a limitation line is Partial (Not supported where its rule says so); otherwise it is Not checked
 when a passing line stands or when nothing of its rule delivers and no device is absent, None when its device is
 absent, and Supported.

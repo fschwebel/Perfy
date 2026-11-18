@@ -380,8 +380,12 @@ impl Input {
 enum Got {
     /// Ok, with the rule's series.
     Delivers,
-    /// Degraded, with the rule's series: the reason.
-    Degraded(ReasonCode),
+    /// Degraded, with the rule's series: the reason, and the GPU sample state the agent's GPU source reports with it
+    /// (item 309, `source_names::GpuSample`).
+    Degraded {
+        reason: ReasonCode,
+        sample: Option<source_names::GpuSample>,
+    },
     /// Ok without the rule's series.
     Silent,
     /// Not read: why, as a sentence.
@@ -527,13 +531,33 @@ fn got(input: &Input, source: &str, wants: &dyn Fn(&str) -> bool) -> Got {
             stop: crate::ui::tone::safety_stop(status),
         };
     }
+    // Item 309: the agent's GPU sources share the agent's merged status; each is judged by its own vendor's part, so
+    // an AMD GPU's frozen sample does not make the NVIDIA readings partly read.
+    let detail = crate::ui::off::detail(status);
+    let share = source_names::gpu_share(source, &detail);
+    let (own_reason, sample) = match share {
+        source_names::GpuShare::Own(part) => (part.reason, part.gpu_sample().map(|(s, _)| s)),
+        _ => (None, None),
+    };
     match status {
         SourceStatus::Ok if has => Got::Delivers,
         SourceStatus::Ok => Got::Silent,
-        SourceStatus::Degraded { reason, .. } if has => Got::Degraded(*reason),
+        SourceStatus::Degraded { .. }
+            if matches!(share, source_names::GpuShare::OtherVendor(_)) =>
+        {
+            if has {
+                Got::Delivers
+            } else {
+                Got::Silent
+            }
+        }
+        SourceStatus::Degraded { reason, .. } if has => Got::Degraded {
+            reason: own_reason.unwrap_or(*reason),
+            sample,
+        },
         SourceStatus::Degraded { reason, .. }
         | SourceStatus::Unavailable { reason, .. }
-        | SourceStatus::Disabled { reason } => classify(source, *reason),
+        | SourceStatus::Disabled { reason } => classify(source, own_reason.unwrap_or(*reason)),
     }
 }
 
@@ -614,7 +638,28 @@ impl<'a> Builder<'a> {
         let what = item.what;
         match got {
             Got::Delivers => self.delivered = true,
-            Got::Degraded(reason) => {
+            // Item 309: a frozen GPU sample is a passing state whose values are withheld until they change; a
+            // timestamp the driver does not keep leaves every value read, which is no limitation.
+            Got::Degraded {
+                sample: Some(state),
+                ..
+            } => {
+                self.delivered = true;
+                let why = source_names::gpu_sample_sentence(*state, None);
+                let (kind, text) = match state {
+                    source_names::GpuSample::Frozen => {
+                        (LineKind::NotNow, format!("{what}: not read now. {why}"))
+                    }
+                    source_names::GpuSample::Undated => {
+                        (LineKind::Note, format!("{what}: read. {why}"))
+                    }
+                };
+                self.line(item.key, kind, text);
+            }
+            Got::Degraded {
+                reason,
+                sample: None,
+            } => {
                 self.delivered = true;
                 let why = source_names::reason_sentence(*reason);
                 if PASSING.contains(reason) {
@@ -918,7 +963,7 @@ fn zen(input: &Input, family: Option<u32>) -> bool {
 fn amd_cpu(b: &mut Builder<'_>, family: Option<u32>, model: Option<u32>) {
     let input = b.input;
     let rmsdk = b.need("rmsdk", &|m| m == "cpu.ppt", item("rmsdk", RMSDK_READS));
-    let rmsdk_tctl = matches!(rmsdk, Got::Delivers | Got::Degraded(_))
+    let rmsdk_tctl = matches!(rmsdk, Got::Delivers | Got::Degraded { .. })
         && input.has("rmsdk", &|m| m == "cpu.tctl");
     if !zen(input, family) {
         let tctl = rmsdk_tctl || input.has("pawnio", &|m| m == "cpu.tctl");
@@ -946,7 +991,9 @@ fn amd_cpu(b: &mut Builder<'_>, family: Option<u32>, model: Option<u32>) {
     };
     match layout {
         Some(l) if l.checked => match pawnio {
-            Got::Delivers | Got::Degraded(_) if !input.has("pawnio", &|m| m == "cpu.temp.ccd") => {
+            Got::Delivers | Got::Degraded { .. }
+                if !input.has("pawnio", &|m| m == "cpu.temp.ccd") =>
+            {
                 b.report(&pawnio, "pawnio", item("ccd", "CCD temperatures"));
                 b.line(
                     "ccd",
@@ -1047,7 +1094,7 @@ fn intel_cpu(b: &mut Builder<'_>, family: Option<u32>, model: Option<u32>) {
             LineKind::Missing,
             intel_msr_silent(intel_msr::MODULE_PINNED),
         ),
-        Got::Delivers | Got::Degraded(_) => {
+        Got::Delivers | Got::Degraded { .. } => {
             b.report(&pawnio, "pawnio", item("intel-msr", what));
             match (family, model) {
                 (Some(f), Some(m)) if !intel_msr::model_listed(f, m) => b.line(
@@ -1230,7 +1277,7 @@ fn gpu(b: &mut Builder<'_>) {
                         ),
                     ),
                 );
-                if !NVIDIA_READINGS_CHECKED && matches!(g, Got::Delivers | Got::Degraded(_)) {
+                if !NVIDIA_READINGS_CHECKED && matches!(g, Got::Delivers | Got::Degraded { .. }) {
                     b.line(
                         "nvml-unchecked",
                         LineKind::Unchecked,
@@ -1335,7 +1382,7 @@ fn board(b: &mut Builder<'_>) {
     let got = b.probe("pawnio", &|m| {
         m.starts_with("board.") && m != crate::ui::model::THERMAL_ZONE
     });
-    if is_laptop(input) && !matches!(got, Got::Delivers | Got::Degraded(_)) {
+    if is_laptop(input) && !matches!(got, Got::Delivers | Got::Degraded { .. }) {
         b.not_supported = true;
         b.line("chip", LineKind::Missing, LAPTOP_BOARD.to_owned());
         return;
@@ -1352,7 +1399,7 @@ fn board(b: &mut Builder<'_>) {
                 ),
             );
         }
-        g @ (Got::Delivers | Got::Degraded(_)) => {
+        g @ (Got::Delivers | Got::Degraded { .. }) => {
             b.report(&g, "pawnio", item("chip", what));
             if checked_board_family(input.fact("board.product")) {
                 b.line("names", LineKind::Note, BOARD_FAMILY_NAMES.to_owned());
@@ -1375,7 +1422,7 @@ fn thermal_zones(b: &mut Builder<'_>) {
     let zone = |m: &str| m == crate::ui::model::THERMAL_ZONE;
     match b.probe("pdh-tz", &zone) {
         Got::Delivers => b.line("zones", LineKind::Note, THERMAL_ZONES_READ.to_owned()),
-        g @ Got::Degraded(_) => b.report(&g, "pdh-tz", item("zones", "ACPI thermal zones")),
+        g @ Got::Degraded { .. } => b.report(&g, "pdh-tz", item("zones", "ACPI thermal zones")),
         _ => {}
     }
 }
@@ -1418,7 +1465,7 @@ fn cooler(b: &mut Builder<'_>) {
         item("kraken", "Coolant temperature, pump and fan"),
     );
     match g {
-        Got::Delivers | Got::Degraded(_) => b.device = KRAKEN.to_owned(),
+        Got::Delivers | Got::Degraded { .. } => b.device = KRAKEN.to_owned(),
         Got::Absent => b.line("none", LineKind::Note, NO_KRAKEN.to_owned()),
         Got::NotNow(why) if why == KRAKEN_SILENT => {
             // The agent's detail names the model it found (`perfy_agent::cooler`).
@@ -1507,7 +1554,7 @@ fn battery(b: &mut Builder<'_>) {
     );
     match charge {
         Got::Absent => b.line("none", LineKind::Note, NO_BATTERY.to_owned()),
-        Got::Delivers | Got::Degraded(_) => {
+        Got::Delivers | Got::Degraded { .. } => {
             b.need(
                 "battery",
                 &|m| m.starts_with("battery.capacity."),
@@ -2477,6 +2524,41 @@ mod tests {
         let s = assess(&input);
         assert!(text_of(&s, "gpu.nvml").ends_with(NVIDIA_DRIVER_MISSING));
         assert_eq!(keys(&s, Component::Gpu), ["gpu.nvml"]);
+    }
+
+    /// Item 309: the collector gives the agent's merged GPU status to every GPU source. An AMD GPU's frozen sample
+    /// (the ADLX part) leaves the NVIDIA readings read; the NVIDIA part of a merged status is the NVIDIA line's
+    /// reason.
+    #[test]
+    fn each_gpu_vendor_is_judged_by_its_own_part_of_the_merged_status() {
+        const FROZEN: &str = "adlx: Hung: the ADLX sample of GPU 0 is frozen: neither its timestamp nor its values \
+                              changed for 3 reads in a row; its values are not sent";
+        let mut input = intel_without_broker();
+        let mut set = |status: SourceStatus| {
+            input
+                .statuses
+                .as_mut()
+                .expect("statuses")
+                .insert("nvml".to_owned(), status);
+            assess(&input)
+        };
+        let s = set(SourceStatus::Degraded {
+            reason: ReasonCode::Hung,
+            detail: FROZEN.to_owned(),
+        });
+        let gpu = keys(&s, Component::Gpu);
+        assert!(!gpu.contains(&"gpu.nvml".to_owned()), "{gpu:?}");
+        let s = set(SourceStatus::Degraded {
+            reason: ReasonCode::SignatureInvalid,
+            detail: format!("{FROZEN}; nvml: SignatureInvalid: signer"),
+        });
+        assert_eq!(
+            text_of(&s, "gpu.nvml"),
+            format!(
+                "Load, temperature, clocks, power, fan, VRAM and PCIe traffic: partly read. {}",
+                source_names::reason_sentence(ReasonCode::SignatureInvalid)
+            )
+        );
     }
 
     #[test]

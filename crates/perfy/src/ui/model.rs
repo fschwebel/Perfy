@@ -1226,6 +1226,28 @@ impl Model {
         })
     }
 
+    /// The window's name of the GPU at `position` in ADLX's list, by which the agent's AMD source names a GPU in its
+    /// status (item 309, `source_names::VendorPart::gpu_sample`): the label of the one GPU the catalogue's ADLX series
+    /// are of, when the inventory lists it and no other AMD GPU (or lists no GPU ids) and `position` is 0. `None` when
+    /// it cannot be told: ADLX's order of several AMD GPUs is not one the window knows (BC-3041).
+    pub fn adlx_gpu_name(&self, position: u32) -> Option<String> {
+        if position != 0 {
+            return None;
+        }
+        let names = self.device_names();
+        if names.gpu_count_of_vendor("1002").is_some_and(|n| n != 1) {
+            return None;
+        }
+        let mut gpus = self
+            .series
+            .values()
+            .filter(|s| s.desc.key.source.as_str() == "adlx")
+            .map(|s| (s.desc.key.entity.as_str(), &s.entity_label))
+            .filter(|(key, _)| key.starts_with("gpu/") && names.lists_device(key));
+        let (key, label) = gpus.next()?;
+        gpus.all(|(k, _)| k == key).then(|| label.clone())
+    }
+
     /// The key [`Model::device_names`] are kept under, the revisions of the inventory and of the catalogue, the
     /// latter folded with that of the drives' numbers (revisions only grow, so the larger of two changes when either
     /// does): a page that keeps what it built from the device names keys it on this too (item 298, Measurements'

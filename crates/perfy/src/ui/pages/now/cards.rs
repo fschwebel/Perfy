@@ -196,6 +196,28 @@ pub fn reason_phrase(source: &str, reason: Option<ReasonCode>) -> String {
     text.to_owned()
 }
 
+/// "<source>: <reason phrase>" of `source`, which is not Ok ([`reason_phrase`]). The agent's GPU sources share the
+/// agent's merged status (item 309): each says its own vendor's part, else the other vendor's under that vendor's
+/// name, and a GPU sample state in its own words ("AMD GPU (ADLX): the driver repeats the same sample of AMD Radeon
+/// RX 9070"), never the reason's sentence for another state ("the source stopped responding").
+pub fn source_reason(model: &Model, source: &str, st: &SourceStatus) -> String {
+    use crate::ui::source_names::{self, GpuShare, VendorPart};
+    let detail = crate::ui::off::detail(st);
+    let phrase = |id: &str, part: &VendorPart<'_>| match part.gpu_sample() {
+        Some((state, at)) => source_names::gpu_sample_phrase(
+            state,
+            at.and_then(|n| model.adlx_gpu_name(n)).as_deref(),
+        ),
+        None => reason_phrase(id, part.reason.or(st.reason())),
+    };
+    let (id, text) = match source_names::gpu_share(source, &detail) {
+        GpuShare::Own(part) => (source, phrase(source, &part)),
+        GpuShare::OtherVendor(part) => (part.vendor, phrase(part.vendor, &part)),
+        GpuShare::NotMerged => (source, reason_phrase(source, st.reason())),
+    };
+    format!("{}: {text}", source_names::display_name(id))
+}
+
 /// What a value or a source of a shared hardware bus reads while another tool holds the bus.
 pub const BUS_BUSY: &str = "bus busy (another monitoring tool)";
 
@@ -236,10 +258,7 @@ pub fn no_sample_text(model: &Model, info: &SeriesInfo) -> String {
     let name = crate::ui::source_names::display_name(source);
     match model.source_status(source) {
         Some(st) if !st.is_ok() => {
-            format!(
-                "no reading \u{b7} {name}: {}",
-                reason_phrase(source, st.reason())
-            )
+            format!("no reading \u{b7} {}", source_reason(model, source, st))
         }
         _ if crate::ui::tone::starting(model) => "no sample yet".to_owned(),
         _ if !model.first_sample_late(info) => match model.period_of(info.id) {
@@ -343,11 +362,7 @@ pub fn absence_reason(model: &Model, source: &str) -> String {
         // DEC-166: a safety stop is one weak "off" line; Now's off notice says why and how to turn it back on.
         Some(st) if crate::ui::tone::safety_stop(st) => crate::ui::off::short_state(source),
         // PA-07: the source by its display name, as in the Ok case.
-        Some(st) => format!(
-            "{}: {}",
-            crate::ui::source_names::display_name(source),
-            reason_phrase(source, st.reason())
-        ),
+        Some(st) => source_reason(model, source, st),
     }
 }
 
