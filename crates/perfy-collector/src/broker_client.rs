@@ -883,26 +883,50 @@ pub const FAN_STEP_UP: f64 = 0.25;
 pub const FAN_STEP_DOWN: f64 = 0.13;
 /// A step is written when the next reading is within this fraction of it ([`FanSteps`]).
 pub const FAN_CONFIRM: f64 = 0.10;
+/// The pending cycle in a row at which a header is SOURCE_ERROR, once ([`FanSteps`]; DEC-223). The third pending
+/// cycle is the first at which the last confirmed reading is 6 s old, past the 5 s (2.5 periods of 2 s) for which the
+/// window shows a series' last value as current: up to the second, the carried reading is still a current one; from
+/// the third, the header has given no reading the check could confirm for longer than the window waits, and says so.
+/// On the development board (2026-11-12 and 2026-11-16), runs of pending cycles on PUMP_SYS1 had a length of 1 (2,899
+/// and 2,743 a day), 2 (2 and 3) and 3 (4 and 1, each after a pair of miscounts that confirmed each other kept the
+/// true speed waiting), never more; the four system fans had 2 runs of 1 in the two days.
+pub const FAN_PENDING_LIMIT: u32 = 3;
 
-/// The step check of one fan header's speed readings (item 309, ING-02, BC-2909): a reading more than [`FAN_STEP_UP`]
-/// above or [`FAN_STEP_DOWN`] below the last reading written is written only when the next reading confirms it (within
-/// [`FAN_CONFIRM`] of it); a step that is not confirmed is SOURCE_ERROR for its cycle, and a confirmed one costs that
-/// cycle (one 2 s cycle of a real change, measured on the development board: 13 to 22 a day on the pump, 2 in two days
-/// on the four system fans). Two miscounts in a row confirm each other and are written, as is a 6/7 miscount after a
-/// low reading (48 to 147 a day on the pump together); a comparison with the cooler's own report of the pump would
-/// refuse them, and is not made (fans are outside DEC-127's comparison). The first reading, and every reading of a
-/// header with nothing written yet, is written. A fan that stops reads 0 rpm twice and is written at the second.
+/// The step check of one fan header's speed readings (item 309, ING-02, BC-2909, DEC-223): a reading more than
+/// [`FAN_STEP_UP`] above or [`FAN_STEP_DOWN`] below the last reading written is written only when the next reading
+/// confirms it (within [`FAN_CONFIRM`] of it). A step that is not confirmed is pending: nothing is written for its
+/// cycle (no SOURCE_ERROR, no STALE), the group's sample keeps the last confirmed reading carried, and the next cycle
+/// is compared again; at [`FAN_PENDING_LIMIT`] pending cycles in a row the header is SOURCE_ERROR once, and writes
+/// nothing more until a reading is written. A confirmed step costs one cycle (one 2 s cycle of a real change,
+/// measured on the development board: 13 to 22 a day on the pump, 2 in two days on the four system fans). Two
+/// miscounts in a row confirm each other and are written, as is a 6/7 miscount after a low reading (48 to 147 a day on
+/// the pump together); a comparison with the cooler's own report of the pump would refuse them, and is not made (fans
+/// are outside DEC-127's comparison). The first reading, and every reading of a header with nothing written yet, is
+/// written. A fan that stops reads 0 rpm twice and is written at the second.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct FanSteps {
     /// The last reading written.
     written: Option<f64>,
     /// A step waiting for the next reading.
     pending: Option<f64>,
+    /// Pending cycles in a row since the last reading written.
+    run: u32,
+}
+
+/// What the step check does with a fan speed reading ([`FanSteps::admit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FanStep {
+    /// Written.
+    Write,
+    /// Pending: nothing is written for its cycle.
+    Wait,
+    /// The [`FAN_PENDING_LIMIT`]th pending cycle in a row: SOURCE_ERROR, once.
+    Fault,
 }
 
 impl FanSteps {
-    /// Whether the header's next reading `rpm` is written.
-    fn admit(&mut self, rpm: f64) -> bool {
+    /// What happens to the header's next reading `rpm`.
+    fn admit(&mut self, rpm: f64) -> FanStep {
         let steady = self
             .written
             .is_none_or(|w| rpm <= w * (1.0 + FAN_STEP_UP) && rpm >= w * (1.0 - FAN_STEP_DOWN));
@@ -912,10 +936,15 @@ impl FanSteps {
         if steady || confirms {
             self.written = Some(rpm);
             self.pending = None;
-            true
+            self.run = 0;
+            return FanStep::Write;
+        }
+        self.pending = Some(rpm);
+        self.run = self.run.saturating_add(1);
+        if self.run == FAN_PENDING_LIMIT {
+            FanStep::Fault
         } else {
-            self.pending = Some(rpm);
-            false
+            FanStep::Wait
         }
     }
 }
@@ -1021,13 +1050,16 @@ impl Provider for PawnioProvider {
             let written = self.written.get(index).copied().flatten();
             let wrote = match board_entry(latest, measured, input, ctx, written) {
                 BoardEntry::Reading { qpc, value } => {
-                    // ING-02: a fan speed step waits for the next cycle to confirm it.
-                    let admitted = group != BoardGroup::SuperIoFanSpeed
-                        || self.fans.get_mut(input).is_none_or(|f| f.admit(value));
-                    if admitted {
-                        out.put(index, value);
-                    } else {
-                        out.invalid(index, SampleFlags::SOURCE_ERROR);
+                    // ING-02: a fan speed step waits for the next cycle to confirm it; nothing is written while it
+                    // is pending (the last confirmed reading stays carried), SOURCE_ERROR once at the limit.
+                    let step = match (group, self.fans.get_mut(input)) {
+                        (BoardGroup::SuperIoFanSpeed, Some(f)) => f.admit(value),
+                        _ => FanStep::Write,
+                    };
+                    match step {
+                        FanStep::Write => out.put(index, value),
+                        FanStep::Wait => {}
+                        FanStep::Fault => out.invalid(index, SampleFlags::SOURCE_ERROR),
                     }
                     qpc
                 }

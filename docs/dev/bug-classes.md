@@ -10714,9 +10714,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     development board's PUMP_SYS1 header (1,929 to 2,511 a day, at about 4/3, 1.82, 5/6 and 6/7 of the speed the
     Kraken reported for the same pump) lay inside DEC-125's 0 to 30,000 rpm and were stored as readings. Fixed in
     the collector's `pawnio` provider: a fan speed more than 25 % above or 13 % below the last one written waits
-    for the next reading to confirm it (within 10 %), and is SOURCE_ERROR for its cycle otherwise
-    (`broker_client::FanSteps`, DEC-223; `broker_client::ingest_tests`
-    `a_tach_glitch_between_two_steady_readings_is_never_written`,
+    for the next reading to confirm it (within 10 %); while it is pending nothing is written for its cycle, and the
+    third pending cycle in a row is SOURCE_ERROR once (it was SOURCE_ERROR at each unconfirmed cycle at first, a
+    fault shown for a reading only waiting for its confirmation) (`broker_client::FanSteps`, DEC-223;
+    `broker_client::ingest_tests` `a_tach_glitch_between_two_steady_readings_is_never_written`,
+    `a_header_that_keeps_disagreeing_is_a_source_error_once_at_its_third_pending_cycle`,
+    `a_pending_step_is_carried_and_a_stop_after_it_is_stale`,
     `the_tach_miscounts_of_the_audit_are_refused_up_and_down`,
     `real_speed_changes_are_written_at_once_or_one_cycle_late`,
     `an_absent_or_garbage_fan_speed_does_not_open_the_check`; the first two fail without the check, the second

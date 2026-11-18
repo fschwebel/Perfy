@@ -1380,8 +1380,14 @@ Rules:
   212 of 1,081 seconds of the CPU group were contended on 2026-10-09, mostly single seconds every 3 s; the Super I/O
   group 10). Before item 309 that cycle wrote the measurement again flagged ESTIMATED. A fan speed reading more
   than 25 % above or 13 % below the last one written is written only once the next reading confirms it (within
-  10 %); a step that is not confirmed is SOURCE_ERROR for its cycle (item 309, ING-02, DEC-223;
-  `broker_client::FanSteps`). The EC of the development board miscounts the PUMP_SYS1 tach pulses: 1,929 to 2,511
+  10 %); a step that is not confirmed is pending: nothing is written for its cycle (no SOURCE_ERROR, no STALE), the
+  last confirmed reading stays carried, and the next cycle is compared again; at the third pending cycle in a row
+  the header is SOURCE_ERROR once, then nothing until a reading is written (item 309, ING-02, DEC-223;
+  `broker_client::FanSteps`, `FAN_PENDING_LIMIT`). At first an unconfirmed step was SOURCE_ERROR for its cycle,
+  which the window showed as "source error" for 2 s about 2,700 times a day on PUMP_SYS1. The third pending cycle
+  is the first at which the last confirmed reading is 6 s old, past the 5 s for which the window shows a 2 s series'
+  last value as current; on 2026-11-12 and 2026-11-16 PUMP_SYS1 had runs of 1 pending cycle (2,899 and 2,743 a
+  day), 2 (2 and 3) and 3 (4 and 1, each after a pair of miscounts had confirmed each other), never more. The EC of the development board miscounts the PUMP_SYS1 tach pulses: 1,929 to 2,511
   single-cycle jumps a day from 2026-11-08 to 2026-11-16, at about 4/3 and 1.82 times the speed the Kraken
   reported for the same pump (at least 1.29 times) and at about 5/6 and 6/7 of it, while the pump's real steps on
   its curve were +13 % (1,380 to 1,560 rpm) and -11.5 %. Simulated on the stored readings of 2026-11-12 and
