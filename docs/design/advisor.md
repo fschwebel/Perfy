@@ -1691,7 +1691,9 @@ A period without recording (#88) therefore shortens the evidence but changes no 
   shares are over the units' labelled seconds. "Not comparable" when the mean unit coverage differs by more than
   10 points [P], the classifier rules that labelled the units differ (H4-03: per stored label, the newest
   `CLASSIFIER_VERSION` raise that can change its workload, `compare_cmd::LABEL_CHANGES`; a BUILD unit before and
-  after the GAME change of version 3 is comparable), a workload's share of the units' labelled time, or of the
+  after the GAME change of version 3 is comparable; raise 14 counts only on a machine whose inventory snapshots in
+  effect over the units list a disk model with a whitespace run, or when they cannot tell, analytics.md §11.3), a
+  workload's share of the units' labelled time, or of the
   compared units themselves (sessions; a run has no workload of its own), differs by more than 20 points [P]
   (N4-COL-02: the means and intervals weigh units, so 2 long games and 10 short builds against 12 short games and the
   same builds have the same mix by time and still differ in the units averaged), or the mean coolant

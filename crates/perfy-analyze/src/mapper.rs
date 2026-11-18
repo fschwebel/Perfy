@@ -823,6 +823,16 @@ impl MachineFacts {
         self.disks.iter().find(|d| same_disk_model(&d.model, model))
     }
 
+    /// Whether a disk fact's model differs from its whitespace-collapsed form, the form the models of entity keys
+    /// take (`perfy_model::identity::escape_part`, canonical keys only): the only facts that [`MachineFacts::disk`]
+    /// finds and the whole comparison of classifier versions before 14 did not. Without one, both find the same
+    /// facts for every drive, so raise 14 changed none of the machine's labels (Compare, item 308).
+    pub fn has_disk_model_with_whitespace_run(&self) -> bool {
+        self.disks
+            .iter()
+            .any(|d| !d.model.split(' ').eq(d.model.split_whitespace()))
+    }
+
     /// Reads the facts from snapshot items: `gpu.N.device` (`VVVV:DDDD`), `gpu.N.kind` (`discrete`,
     /// `integrated`), `gpu.N.dedicated_bytes` (decimal), `gpu.N.hags` (`on`, `off`), `disk.N.model`,
     /// `disk.N.class` (`nvme`, `ssd`, `hdd`), `display.0.mode` (`<w>x<h> <rate> Hz`), `display.0.vrr`,

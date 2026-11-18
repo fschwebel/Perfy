@@ -1146,6 +1146,29 @@ fn a_drives_facts_are_found_whatever_the_whitespace_runs_of_its_model() {
     );
 }
 
+/// Item 308: a disk model differs from its collapsed form (the form a key holds) for a run of spaces, an end space
+/// and a non-breaking space (an inventory value holds no control character, so no tab); a model in collapsed form, a
+/// disk without a class (no fact) and an inventory without disks do not count.
+#[test]
+fn a_disk_model_with_a_whitespace_run_is_told_from_the_collapsed_form() {
+    let has_run = |model: &str, class: Option<&str>| {
+        let mut items = vec![Item::new("disk.0.model", model).expect("item")];
+        items.extend(class.map(|c| Item::new("disk.0.class", c).expect("item")));
+        MachineFacts::from_items(&items).has_disk_model_with_whitespace_run()
+    };
+    assert_eq!(
+        [
+            has_run("Generic  Flash Disk", Some("ssd")),
+            has_run("Generic Flash Disk ", Some("hdd")),
+            has_run("Generic\u{a0}Flash Disk", Some("nvme")),
+            has_run("Generic Flash Disk", Some("ssd")),
+            has_run("Generic  Flash Disk", None),
+            MachineFacts::default().has_disk_model_with_whitespace_run(),
+        ],
+        [true, true, true, false, false, false]
+    );
+}
+
 /// BC-2952 (item 308): the seconds of such a flash drive are scored with the flash formula: active time alone, at
 /// 100 % with a queue and 1 ms of latency, does not saturate it. Without its facts it was scored with the hard-disk
 /// formula, which reads that second as saturated.

@@ -62,7 +62,8 @@ fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
 /// `smr_cliff` write run and its concurrent-read test) changes a tag only, and v14 (308, BC-2952: a drive's class
 /// found when its inventory model holds a whitespace run its key collapses) can change the DISK score, so the state
 /// and the dominant resource, in any workload; the workload rules read no disk fact, and only machines with such a
-/// drive see a change. A raise needs its row here (`every_classifier_version_has_its_row`).
+/// drive see a change, so its row counts only where [`Reached::disk_model_run`] says so ([`DISK_MODEL_RUN_RAISES`]).
+/// A raise needs its row here (`every_classifier_version_has_its_row`).
 const LABEL_CHANGES: [(u32, &[Workload]); 13] = [
     (2, &[Workload::Ai, Workload::Other]),
     (3, &[Workload::Game, Workload::Other]),
@@ -148,19 +149,85 @@ const LABEL_CHANGES: [(u32, &[Workload]); 13] = [
     ),
 ];
 
+/// The raises of [`LABEL_CHANGES`] that change labels only on a machine whose inventory lists a disk model with a
+/// whitespace run (v14, item 308, BC-2952): elsewhere the classifier finds the same disk facts before and after them
+/// (`MachineFacts::has_disk_model_with_whitespace_run`). Every other raise reaches every machine.
+const DISK_MODEL_RUN_RAISES: [u32; 1] = [14];
+
+/// What Compare knows of the machine over the units it compares, for the raises whose label changes depend on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Reached {
+    /// Whether the raises of [`DISK_MODEL_RUN_RAISES`] count: an inventory snapshot in effect over a unit lists a disk
+    /// model with a whitespace run, or Compare cannot tell ([`reached`]).
+    pub disk_model_run: bool,
+}
+
+impl Reached {
+    /// Every raise counts: the verdict when Compare cannot tell.
+    pub(crate) const ALL: Reached = Reached {
+        disk_model_run: true,
+    };
+
+    fn counts(self, raise: u32) -> bool {
+        self.disk_model_run || !DISK_MODEL_RUN_RAISES.contains(&raise)
+    }
+}
+
 /// The classifier version that wrote the rules a stored label of `version` and `workload` was labelled by, for
-/// Compare: the newest raise at or below `version` that can change such a label, 1 when none can. Two labels
-/// with the same value were labelled by the same rules, so a raise that changed only other workloads (a BUILD
-/// session before and after the GAME change) does not make the two sides "not comparable". A second without a
-/// workload counts as OTHER.
-pub(crate) fn rules_version(version: u32, workload: Option<Workload>) -> u32 {
+/// Compare: the newest raise at or below `version` that can change such a label on the machine (`reached`), 1 when
+/// none can. Two labels with the same value were labelled by the same rules, so a raise that changed only other
+/// workloads (a BUILD session before and after the GAME change), or only other machines (v14 where no disk model
+/// holds a whitespace run), does not make the two sides "not comparable". A second without a workload counts as
+/// OTHER.
+pub(crate) fn rules_version(version: u32, workload: Option<Workload>, reached: Reached) -> u32 {
     let w = workload.unwrap_or(Workload::Other);
     LABEL_CHANGES
         .iter()
-        .filter(|(v, changed)| *v <= version && changed.contains(&w))
+        .filter(|(v, changed)| *v <= version && changed.contains(&w) && reached.counts(*v))
         .map(|(v, _)| *v)
         .max()
         .unwrap_or(1)
+}
+
+/// What the inventory snapshots in effect over `units` tell of the machine (item 308): for each unit, the snapshot
+/// in effect at its start and those taken within it, read as the classifier reads them
+/// (`StoreView::inventory_history`, `MachineFacts::from_items`; a row that does not decode is skipped by both).
+/// [`Reached::ALL`] when one of them lists a disk model with a whitespace run, and when Compare cannot tell: a unit
+/// with no snapshot taken at or before its start, or more snapshots over the units' range than one read returns.
+fn reached(view: &StoreView, units: &[&Unit]) -> Result<Reached, String> {
+    let (Some(from), Some(to)) = (
+        units.iter().map(|u| u.start).min(),
+        units.iter().map(|u| u.end).max(),
+    ) else {
+        return Ok(Reached::ALL);
+    };
+    let (before, within) = view.inventory_history(from, to).map_err(ctx("inventory"))?;
+    if within.len() >= perfy_store::inventory::MAX_HISTORY {
+        return Ok(Reached::ALL);
+    }
+    // By time: the snapshot before the range, then those within it.
+    let snapshots: Vec<(Timestamp, bool)> = before
+        .iter()
+        .chain(&within)
+        .map(|s| {
+            (
+                s.taken_at,
+                MachineFacts::from_items(s.items()).has_disk_model_with_whitespace_run(),
+            )
+        })
+        .collect();
+    let disk_model_run = units.iter().any(|u| {
+        let Some(first) = snapshots.iter().rposition(|(t, _)| *t <= u.start) else {
+            return true;
+        };
+        // The snapshot in effect at the start (taken at or before it), then those taken before the end.
+        snapshots
+            .iter()
+            .skip(first)
+            .take_while(|(t, _)| *t <= u.start || *t < u.end)
+            .any(|(_, run)| *run)
+    });
+    Ok(Reached { disk_model_run })
 }
 
 /// How the units are chosen.
@@ -255,12 +322,12 @@ fn mean_of(
     Ok((n > 0).then(|| sum / n as f64))
 }
 
-/// Fills the means, limiters, coverage and versions of `u` from the store, and adds the unit's ACTIVE labelled
-/// seconds per workload (code) to `mix`.
+/// Fills the means, limiters, coverage and versions of `u` from the store (the versions of the rules that labelled
+/// its seconds on the machine `reached`), and adds the unit's ACTIVE labelled seconds per workload (code) to `mix`.
 fn complete(
     view: &StoreView,
-    names: &Names,
-    sources: &Sources<'_>,
+    (names, sources): (&Names, &Sources<'_>),
+    reached: Reached,
     u: &mut Unit,
     mix: &mut BTreeMap<u8, u64>,
 ) -> Result<(), String> {
@@ -281,7 +348,7 @@ fn complete(
     let mut active = 0u64;
     for l in &labels {
         // H4-03: the version of the rules that labelled this second's workload, not the build's raise count.
-        versions.extend(l.version.map(|v| rules_version(v, l.workload)));
+        versions.extend(l.version.map(|v| rules_version(v, l.workload, reached)));
         if l.state.is_none_or(|s| s == State::Idle) {
             continue;
         }
@@ -401,20 +468,20 @@ fn sessions(
                 limiters: Vec::new(),
                 seconds: u64::from(s.seconds),
                 coverage: None,
-                versions: vec![rules_version(s.version, Some(workload))],
+                // From the unit's stored labels, as for a run (`complete`).
+                versions: Vec::new(),
             })
         })
         .collect())
 }
 
-fn side(
+/// The units of the window `(from, to)`: the runs of the filter's label, else its workload's sessions; the most
+/// recent [`MAX_UNITS`].
+fn units(
     view: &StoreView,
-    names: &Names,
-    sources: &Sources<'_>,
-    name: &str,
     (from, to): (Timestamp, Timestamp),
     filter: &Filter,
-) -> Result<Side, String> {
+) -> Result<Vec<Unit>, String> {
     let mut units = match &filter.label {
         Some(l) => runs(view, l, from, to)?,
         None => sessions(view, filter.workload, from, to)?,
@@ -422,10 +489,20 @@ fn side(
     if units.len() > MAX_UNITS {
         units.drain(..units.len() - MAX_UNITS);
     }
+    Ok(units)
+}
+
+fn side(
+    view: &StoreView,
+    labels: (&Names, &Sources<'_>),
+    reached: Reached,
+    (name, (from, to)): (&str, (Timestamp, Timestamp)),
+    mut units: Vec<Unit>,
+) -> Result<Side, String> {
     // LE-05: the mix of the units compared, not of every labelled second of the window.
     let mut mix: BTreeMap<u8, u64> = BTreeMap::new();
     for u in &mut units {
-        complete(view, names, sources, u, &mut mix)?;
+        complete(view, labels, reached, u, &mut mix)?;
     }
     Ok(Side {
         name: name.to_owned(),
@@ -461,8 +538,12 @@ pub fn compare(
         .unwrap_or_default();
     let label_names = Names::new(view, &entries)?;
     let sources = Sources::new(&entries, &facts);
-    let sa = side(view, &label_names, &sources, names.0, a, filter)?;
-    let sb = side(view, &label_names, &sources, names.1, b, filter)?;
+    let (ua, ub) = (units(view, a, filter)?, units(view, b, filter)?);
+    // Item 308: one verdict for both sides, so that two units labelled by one version keep one rules version.
+    let reached = reached(view, &ua.iter().chain(&ub).collect::<Vec<_>>())?;
+    let labels = (&label_names, &sources);
+    let sa = side(view, labels, reached, (names.0, a), ua)?;
+    let sb = side(view, labels, reached, (names.1, b), ub)?;
     Ok(compare::compare(&sa, &sb, &filter.text()))
 }
 

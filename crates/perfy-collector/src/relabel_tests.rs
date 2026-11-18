@@ -141,7 +141,7 @@ fn age_until(path: &Path, until: Timestamp) {
 /// Rewrites the label blocks as classifier `version` stored them, for the seconds before `until` and the rows that
 /// start before it: `version` on every labelled second, episode and session; with `v4`, also the CAPPED seconds as
 /// version 4 labelled them ([`age`]). Without it the labels stay this build's (a raise that changes none of them).
-fn stamp(path: &Path, until: Timestamp, version: u32, v4: bool) {
+pub(crate) fn stamp(path: &Path, until: Timestamp, version: u32, v4: bool) {
     let mut w = writer(path);
     let view = sealed(path).expect("view");
     let labels = view.label_series().expect("labels").expect("some");
@@ -488,7 +488,7 @@ fn the_seconds_of_the_previous_version_are_relabelled_to_this_one() {
 
 /// The reference machine's inventory with its second drive (`B Fixture HDD` in its entity key, no NVMe health
 /// series) listed as `(model, class)`, or not listed.
-fn facts_with_second_drive(listed: Option<(&str, &str)>) -> Vec<Item> {
+pub(crate) fn facts_with_second_drive(listed: Option<(&str, &str)>) -> Vec<Item> {
     let mut items: Vec<Item> = synth::Machine::reference()
         .facts()
         .into_iter()

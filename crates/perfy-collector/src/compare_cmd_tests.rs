@@ -5,6 +5,7 @@
 use super::*;
 use crate::analytics::tests::{T0, replay, write_trace};
 use perfy_analyze::SecondInput;
+use perfy_model::inventory::Item;
 use perfy_store::db::{Access, open};
 use perfy_store::event::RunRecord;
 use perfy_store::writer::{StagePolicy, Writer};
@@ -276,15 +277,36 @@ fn every_classifier_version_has_its_row() {
 #[test]
 fn the_rules_version_follows_only_the_raises_that_change_the_workload() {
     let build: Vec<u32> = (1..=4)
-        .map(|v| rules_version(v, Some(Workload::Build)))
+        .map(|v| rules_version(v, Some(Workload::Build), Reached::ALL))
         .collect();
     assert_eq!(build, [1, 1, 1, 1]);
     let game: Vec<u32> = (1..=4)
-        .map(|v| rules_version(v, Some(Workload::Game)))
+        .map(|v| rules_version(v, Some(Workload::Game), Reached::ALL))
         .collect();
     assert_eq!(game, [1, 1, 3, 3]);
-    let other: Vec<u32> = (1..=4).map(|v| rules_version(v, None)).collect();
+    let other: Vec<u32> = (1..=4)
+        .map(|v| rules_version(v, None, Reached::ALL))
+        .collect();
     assert_eq!(other, [1, 2, 3, 3]);
+}
+
+/// Item 308: raise 14 counts only on a machine it reaches. Elsewhere a BUILD label of version 14 was labelled by the
+/// rules of version 12, the last raise that changed BUILD labels, as one of version 13.
+#[test]
+fn raise_14_counts_only_where_a_disk_model_holds_a_whitespace_run() {
+    let plain = Reached {
+        disk_model_run: false,
+    };
+    let v = |version, reached| rules_version(version, Some(Workload::Build), reached);
+    assert_eq!(
+        [
+            v(13, plain),
+            v(14, plain),
+            v(13, Reached::ALL),
+            v(14, Reached::ALL)
+        ],
+        [12, 12, 12, 14]
+    );
 }
 
 /// H4-03: two sides of BUILD units stored by classifier versions 2 and 4 are not marked "Classifier versions
@@ -300,7 +322,7 @@ fn builds_across_a_classifier_raise_stay_comparable() {
         limiters: Vec::new(),
         seconds: 600,
         coverage: Some(1.0),
-        versions: vec![rules_version(version, Some(workload))],
+        versions: vec![rules_version(version, Some(workload), Reached::ALL)],
     };
     let side = |name: &str, units: Vec<Unit>| Side {
         name: name.to_owned(),
@@ -324,6 +346,77 @@ fn builds_across_a_classifier_raise_stay_comparable() {
         (warned(Workload::Build), warned(Workload::Game)),
         (false, true)
     );
+}
+
+/// Item 308 (BC-2952): a BUILD session labelled by classifier version 13 at 00:10 and one labelled by version 14 at
+/// 04:10 (the next 4 h block), on a store whose inventory snapshot before them holds `facts` (`None`: no snapshot);
+/// whether Compare says that the classifier versions differ.
+fn versions_differ_across_raise_14(name: &str, facts: Option<Vec<Item>>) -> bool {
+    let f2 = fixture_common::traces::f2();
+    let second_block = 4 * 3600;
+    let inputs: Vec<SecondInput> = [600, second_block + 600]
+        .iter()
+        .flat_map(|s| at(&f2, *s))
+        .collect();
+    let h = crate::relabel::tests::live_with_facts(&format!("{name}-live"), &inputs, facts);
+    let dir = TestDir::new(name);
+    let db = crate::relabel::tests::copy(&h.dir.join("perfy.db"), &dir);
+    let block = Timestamp::from_secs(T0 + second_block);
+    crate::relabel::tests::stamp(&db, Timestamp::from_micros(i64::MAX), 14, false);
+    crate::relabel::tests::stamp(&db, block, 13, false);
+    let view = StoreView::open(&db).expect("view");
+    let c = compare(
+        &view,
+        (Timestamp::from_secs(T0), block),
+        (block, Timestamp::from_secs(T0 + 2 * second_block)),
+        &Filter {
+            workload: Some(Workload::Build),
+            label: None,
+        },
+        ("version 13", "version 14"),
+    )
+    .expect("compare");
+    assert_eq!((c.a.units, c.b.units), (1, 1), "one build a side");
+    c.warnings
+        .iter()
+        .any(|w| w.starts_with("Classifier versions differ"))
+}
+
+/// The reference machine's inventory with its second drive listed under `model` (its key holds `B Fixture HDD`).
+fn facts_listing_the_second_drive_as(model: &str) -> Option<Vec<Item>> {
+    Some(crate::relabel::tests::facts_with_second_drive(Some((
+        model, "hdd",
+    ))))
+}
+
+/// Item 308: raise 14 changes labels only where a disk's inventory model holds a whitespace run. On a machine
+/// without one, a build labelled by version 13 and one labelled by version 14 were labelled by the same rules.
+#[test]
+fn builds_of_versions_13_and_14_compare_on_a_machine_without_a_double_space_drive() {
+    assert!(!versions_differ_across_raise_14(
+        "compare-raise-14-plain",
+        facts_listing_the_second_drive_as("B Fixture HDD"),
+    ));
+}
+
+/// Item 308: on a machine whose inventory lists a drive with a double space in its model, raise 14 can change the
+/// labels, so a build of version 13 and one of version 14 are not comparable.
+#[test]
+fn builds_of_versions_13_and_14_do_not_compare_on_a_machine_with_a_double_space_drive() {
+    assert!(versions_differ_across_raise_14(
+        "compare-raise-14-double-space",
+        facts_listing_the_second_drive_as("B  Fixture  HDD"),
+    ));
+}
+
+/// Item 308: without an inventory snapshot in effect, Compare cannot tell whether raise 14 changed the labels, and
+/// keeps the two builds not comparable.
+#[test]
+fn builds_of_versions_13_and_14_do_not_compare_without_an_inventory_snapshot() {
+    assert!(versions_differ_across_raise_14(
+        "compare-raise-14-no-snapshot",
+        None
+    ));
 }
 
 /// BC-2882 (#130): the filter's text, shown on the Compare page, names the workload as the window does.
