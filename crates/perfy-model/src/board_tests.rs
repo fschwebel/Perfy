@@ -501,10 +501,13 @@ mod nct {
             Some("MPG X870E CARBON WIFI (MS-7E4)"),
             Some("MPG X870E CARBON WIFI MS-7E49"),
             Some(""),
-            None,
         ] {
             assert!(profile_for(other) == &GENERIC, "{other:?}");
         }
+        assert!(
+            profile_for(None) == &COMMON,
+            "an unknown board: the common inputs (L2)"
+        );
         assert!(has_ms_code("MPG X870E CARBON WIFI (MS-7E49)"));
         assert!(!has_ms_code("MPG X870E CARBON WIFI (MS-7E49"));
         assert!(!has_ms_code("(MS-7E4!)"));
@@ -565,6 +568,39 @@ mod nct {
             Some(0.0),
             "the MSI layout misses it"
         );
+    }
+
+    /// Security review of item 309, L2: a board whose product cannot be read is read with the inputs both layouts
+    /// read alike: no system fan (0x144-0x14E read 0 on an 800-series board while its fans turn), no board voltage
+    /// channel; each input under its number and name in [`MSI`] and [`GENERIC`]. Failed before: an unknown board was
+    /// read with [`GENERIC`], system fans included.
+    #[test]
+    fn an_unknown_board_reads_only_the_inputs_both_layouts_share() {
+        assert!(COMMON.is_valid());
+        let regs = COMMON.registers();
+        assert_eq!(
+            regs.len(),
+            32,
+            "11 temperatures, 2 voltages, 2 fans, 2 duties"
+        );
+        assert!(
+            regs.iter()
+                .all(|r| !(0x124..=0x13F).contains(r) && !(0x144..=0x15F).contains(r))
+        );
+        for other in [&MSI, &GENERIC] {
+            assert_eq!(COMMON.temperatures, other.temperatures);
+            for (i, v) in COMMON.voltages.iter().enumerate() {
+                assert_eq!(*v, other.voltages[i], "vin{i}");
+            }
+            for (i, f) in COMMON.fans.iter().enumerate() {
+                assert_eq!(*f, other.fans[i], "fan{i}");
+            }
+        }
+        // An 800-series board read without its product: its system fans (0x15E) are not read as 0 rpm at 0x144.
+        let dr_board = |a: u16| Some(if a == 0x15E { 0x05 } else { 0x10 });
+        let r = decode(&COMMON, dr_board);
+        assert_eq!(r.fan_speeds.len(), 2, "no SYS_FAN series");
+        assert!(r.fan_speeds.iter().all(Option::is_some));
     }
 
     /// Item 309, ING-10: a cycle reads each two-byte input's high byte, its low byte and its high byte again, in

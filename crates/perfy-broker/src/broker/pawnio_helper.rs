@@ -99,10 +99,10 @@ pub const EC_WAIT_POLLS: u32 = 16;
 /// register read could take the cycle past it ends the cycle's reads there, as a controller that stays busy does,
 /// and the values read are sent. It keeps the fuse from tripping on a busy controller: with every register read
 /// free only at its last poll ([`EC_READ_CALLS`] each), the MSI profile's 104 reads would take 2 080 calls, over
-/// [`MAX_CALLS_PER_SECOND`]. The cap leaves 200 calls of the second to what can share it, 100 at most: the Super
+/// [`MAX_CALLS_PER_SECOND`]. The cap leaves 200 calls of the second to what can share it, 116 at most: the Super
 /// I/O detection that precedes the cycle at a start (16 for both slots), the CPU and DIMM detections or cycles (9
-/// and 18), the IntelMSR lane (37) and one more EC read (20). With up to 12 busy polls before every read, the 104
-/// reads stay under it.
+/// and 18), the IntelMSR lane (2n + 5 for n cores, 53 with the 24 cores a record carries) and one more EC read (20).
+/// With up to 12 busy polls before every read, the 104 reads stay under it.
 pub const SUPERIO_CYCLE_CALLS: u32 = 1800;
 /// Super I/O images refused in a row (all 0xFF or the ATX rails at 0 V) after which the Super I/O is absent until the
 /// next start or `Resume` (item 309 security review L1): 30 s of 2 s cycles. Each refusal detects the chip again
@@ -110,6 +110,11 @@ pub const SUPERIO_CYCLE_CALLS: u32 = 1800;
 /// (a reset or a resume, after which `Resume` detects again anyway) needs once or twice; a refusal that lasts 30 s is
 /// a monitor that does not give readings, and detecting it every 2 s would make those selections without end.
 pub const SUPERIO_REFUSAL_LIMIT: u32 = 15;
+/// Detections in a row whose Tctl register reads 0 (not filled yet) after which the CPU is absent until the next start
+/// or `Resume` (security review of item 309, L3): 30 s of 1 s cycles. A register of zeros is not the wrong register
+/// (an implausible Tctl is, and leaves the CPU absent at once), so it is read again at the next cycles, one SMN read
+/// each, as long as a monitor that is still starting needs, and no longer.
+pub const TCTL_UNFILLED_LIMIT: u32 = 30;
 /// Consecutive failed cycles (call errors, not contention) after which the helper exits.
 pub const MAX_FAILED_CYCLES: u32 = 5;
 /// Module audit while sampling (SG3A-F06).
@@ -389,6 +394,9 @@ pub struct Devices {
     /// Super I/O images refused in a row ([`Cycle::Refused`]); at [`SUPERIO_REFUSAL_LIMIT`] the Super I/O is absent
     /// until the next start or `Resume`.
     pub superio_refusals: u32,
+    /// CPU detections in a row whose Tctl register read 0; at [`TCTL_UNFILLED_LIMIT`] the CPU is absent until the
+    /// next start or `Resume`.
+    pub tctl_unfilled: u32,
     /// Test builds only: read the CCD registers of an unchecked layout too (cpu-support.md §3.2, CS-B5), so that
     /// the code path of the Zen 2 to Zen 4 rows is tested with the simulated board. Production reads checked
     /// layouts only, and the allow-list still refuses every offset but 0x308.
@@ -406,8 +414,25 @@ impl Devices {
             cpu_id,
             profile,
             superio_refusals: 0,
+            tctl_unfilled: 0,
             #[cfg(test)]
             unchecked_ccd_layouts: false,
+        }
+    }
+
+    /// After a CPU detection: a Tctl register of zeros left the CPU unknown (security review of item 309, L3), and after
+    /// [`TCTL_UNFILLED_LIMIT`] such detections in a row it is absent until the next start or `Resume`.
+    fn note_tctl_detection(&mut self) {
+        if self.cpu != Device::Unknown {
+            self.tctl_unfilled = 0;
+            return;
+        }
+        self.tctl_unfilled = self.tctl_unfilled.saturating_add(1);
+        if self.tctl_unfilled >= TCTL_UNFILLED_LIMIT {
+            self.cpu = Device::Absent(format!(
+                "the Tctl register read 0 at {} detections in a row",
+                self.tctl_unfilled
+            ));
         }
     }
 
@@ -443,7 +468,10 @@ impl Devices {
                 self.superio = Device::Unknown;
                 self.superio_refusals = 0;
             }
-            Bus::Pci => self.cpu = Device::Unknown,
+            Bus::Pci => {
+                self.cpu = Device::Unknown;
+                self.tctl_unfilled = 0;
+            }
             Bus::Smbus => self.dimms = Device::Unknown,
         }
     }
@@ -663,8 +691,9 @@ fn smn_family(family: u32) -> bool {
 
 /// CPU detection: an `AuthenticAMD` CPU of families 17h-1Ah only (not Hygon family 18h, cpu-support.md §4.2), with
 /// no call otherwise (a second barrier: [`Hardware::cycle`] does not even wait for the bus of another CPU,
-/// [`Devices::served`]); Tctl must decode to a plausible temperature (`board::plausible`); the CCD registers of a
-/// known layout (`ccd_offset`: a checked one, [`Devices::ccd_offset`]) whose valid bit is set and whose
+/// [`Devices::served`]); Tctl must decode to a plausible temperature (`board::plausible`), and a Tctl register whose
+/// temperature bits are 0 (not filled yet) leaves the CPU unknown, to detect again ([`TCTL_UNFILLED_LIMIT`]); the CCD
+/// registers of a known layout (`ccd_offset`: a checked one, [`Devices::ccd_offset`]) whose valid bit is set and whose
 /// temperature is plausible. Once detected, readings are sent as decoded, inside the range or not (DEC-125).
 pub fn detect_cpu<E: Exec>(
     s: &mut Session<'_, E>,
@@ -684,9 +713,12 @@ pub fn detect_cpu<E: Exec>(
     s.sequence(calls(1 + zen_thermal::MAX_CCDS), |s| {
         let tctl = s.call(Call::ReadSmn(SmnRegister::Tctl))?[0];
         let plausible = |t: Option<f32>| t.is_some_and(|t| board::plausible(t, range::TEMPERATURE));
-        if !plausible(zen_thermal::tctl(
-            u32::try_from(tctl & 0xFFFF_FFFF).unwrap_or(0),
-        )) {
+        let reg = u32::try_from(tctl & 0xFFFF_FFFF).unwrap_or(0);
+        // L3: a register whose temperature bits are 0 is not filled yet (ING-06): not known, detected again.
+        if reg != u32::MAX && reg >> 21 == 0 {
+            return Ok(Device::Unknown);
+        }
+        if !plausible(zen_thermal::tctl(reg)) {
             return Ok(Device::Absent(format!("Tctl register {tctl:#x}")));
         }
         let mut ccds = Vec::new();
@@ -938,6 +970,7 @@ impl<E: Exec, L: Locks> Hardware<E, L> {
                         let offset = devices.ccd_offset();
                         devices.cpu =
                             detect_cpu(&mut s, &devices.vendor, devices.cpu_id.0, offset)?;
+                        devices.note_tctl_detection();
                     }
                     match &devices.cpu {
                         Device::Present(ccds) => Ok(Cycle::Samples(vec![read_cpu(&mut s, ccds)?])),
@@ -1734,16 +1767,9 @@ pub fn main(args: &[String]) -> u8 {
         return exit::FAILED;
     };
     let cpu = perfy_win::cpu::identity();
-    // ING-04: the Super I/O layout follows the board; a table that cannot be read gives the generic layout.
-    let board = perfy_win::smbios::table()
-        .ok()
-        .and_then(|t| board_product(&t));
-    // One `Devices` chooses the modules to load and, in the loop, the buses to use (N4-BRK-02).
-    let devices = Devices::new(
-        &cpu.vendor,
-        (cpu.family, cpu.model),
-        nct6687::profile_for(board.as_deref()),
-    );
+    // One `Devices` chooses the modules to load and, in the loop, the buses to use (N4-BRK-02); its Super I/O layout
+    // is set once the privileges are removed.
+    let mut devices = Devices::new(&cpu.vendor, (cpu.family, cpu.model), &nct6687::COMMON);
     let (exec, locks, mut audit) =
         match load(&lib_dir, &modules_dir, &install_dir, &devices, &mut out) {
             Ok(parts) => parts,
@@ -1752,6 +1778,13 @@ pub fn main(args: &[String]) -> u8 {
                 return exit::FAILED;
             }
         };
+    // ING-04: the Super I/O layout follows the board. Read after `load` removed every privilege but
+    // SeChangeNotifyPrivilege (security review of item 309), so the SMBIOS parser never runs with SYSTEM's; a table
+    // that cannot be read gives the common inputs (L2).
+    let board = perfy_win::smbios::table()
+        .ok()
+        .and_then(|t| board_product(&t));
+    devices.profile = nct6687::profile_for(board.as_deref());
     let seq = out.seq;
     let loaded = exec.executors.iter().any(|(m, _)| *m == Module::IntelMsr);
     let mut hw = Hardware::new(exec, locks, devices);

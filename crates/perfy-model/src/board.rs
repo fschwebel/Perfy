@@ -250,7 +250,7 @@ pub mod nct6687 {
     /// 0x154-0x15E); their duties are not read *(unverified: no such board in Perfy's data)*.
     pub const GENERIC: Profile = Profile {
         name: "nct6687d",
-        layout: "generic NCT6687D",
+        layout: "generic",
         temperatures: MSI.temperatures,
         voltages: &[v(0x120, 12.0, "+12 V"), v(0x122, 5.0, "+5 V")],
         fans: &[
@@ -262,6 +262,22 @@ pub mod nct6687 {
             f(0x14A, None, "SYS_FAN4"),
             f(0x14C, None, "SYS_FAN5"),
             f(0x14E, None, "SYS_FAN6"),
+        ],
+    };
+
+    /// The inputs both layouts read alike, for a board whose SMBIOS product cannot be read (security review of item
+    /// 309, L2): [`GENERIC`]'s system fans at 0x144-0x14E read 0 on an 800-series board while its fans turn (they
+    /// sit at 0x154-0x15E there), and [`MSI`]'s read whatever the other boards hold there, so without the product
+    /// neither is read. The eleven temperatures, +12 V and +5 V, CPU_FAN1 and PUMP_SYS1 with their duties, under
+    /// their numbers and names in [`MSI`] (32 registers).
+    pub const COMMON: Profile = Profile {
+        name: "nct6687d",
+        layout: "common",
+        temperatures: MSI.temperatures,
+        voltages: GENERIC.voltages,
+        fans: &[
+            f(0x140, Some(0x160), "CPU_FAN1"),
+            f(0x142, Some(0x161), "PUMP_SYS1"),
         ],
     };
 
@@ -288,12 +304,13 @@ pub mod nct6687 {
     }
 
     /// The profile of a board from its SMBIOS board product (item 309, ING-04): [`MSI`] on an MSI 800-series board
-    /// ([`msi_800_board`]), [`GENERIC`] on any other board and when the product cannot be read.
+    /// ([`msi_800_board`]), [`GENERIC`] on any other board, and [`COMMON`] when the product cannot be read (security
+    /// review of item 309, L2).
     pub fn profile_for(product: Option<&str>) -> &'static Profile {
-        if product.is_some_and(msi_800_board) {
-            &MSI
-        } else {
-            &GENERIC
+        match product {
+            Some(p) if msi_800_board(p) => &MSI,
+            Some(_) => &GENERIC,
+            None => &COMMON,
         }
     }
 

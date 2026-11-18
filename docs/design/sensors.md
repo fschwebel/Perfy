@@ -1383,8 +1383,9 @@ Rules:
   (chip ID word 0xD5xx, monitor device 0x0B, a stable base address) and reads the registers of the MSI profile
   (`perfy_model::board::nct6687::MSI`, §10.1: 11 temperatures at 0x100-0x114, 15 voltages with the board
   dividers (number 13 is not read), 8 fan speeds at 0x140, 0x142 and 0x154-0x15E, 2 duties at 0x160-0x161; 70
-  registers) on an MSI 800-series board, and the generic layout's 44 registers on any other board (`nct6687::GENERIC`,
-  chosen from the SMBIOS board product, item 309, ING-04, §10.1) every 2 s; Tctl from SMN 0x59800 and, on family 1Ah models
+  registers) on an MSI 800-series board, the generic layout's 44 registers on any other board (`nct6687::GENERIC`,
+  chosen from the SMBIOS board product, item 309, ING-04, §10.1) and the 32 registers both share when the product
+  cannot be read (`nct6687::COMMON`) every 2 s; Tctl from SMN 0x59800 and, on family 1Ah models
   40h-4Fh, the CCD registers at 0x59800 + 0x308 + 4n whose valid bit is set, every second (the Zen 2 and Zen 3
   desktop layout at 0x154 and the Zen 4 desktop layout at 0x308 are listed in `zen_thermal::CCD_LAYOUTS` but not
   checked, so those CPUs read Tctl only until a tester report checks them, cpu-support.md §3.2, T8); the SPD5118 hubs at
@@ -1403,7 +1404,9 @@ Rules:
   in a row (30 s, `SUPERIO_REFUSAL_LIMIT`, review L1) it is absent until the next start or `Resume`, so that a
   monitor that gives no readings is not detected again (configuration mode and the BAR scan) every 2 s. A Tctl
   register whose bits 31-21 are
-  all 0 and an SPD5118 temperature word of 0x0000 are absent (ING-06). Each two-byte input's high byte is read
+  all 0 and an SPD5118 temperature word of 0x0000 are absent (ING-06); at the CPU's detection such a Tctl leaves the
+  CPU unknown (`ccd=?`), detected again at the next cycles, and after 30 such detections in a row (30 s,
+  `TCTL_UNFILLED_LIMIT`) absent until the next start or `Resume` (security review of item 309, L3). Each two-byte input's high byte is read
   again after its low byte, and an input whose two high-byte reads differ, or whose second read was not made, is
   absent for the cycle (ING-10, `nct6687::untorn`: the EC updates a value between two of the helper's reads, so the
   bytes can come from two values; +12 V read 11.904 V and 12.264 V between readings of 12.096 V and 12.072 V on
@@ -1483,10 +1486,12 @@ MS code) whose product names one of the chipsets X870E, X870, B850, B840, Z890, 
 or with the form-factor letter M or I (`perfy_model::board::nct6687::msi_800_board`; Now's board note, the
 "Input names" line of Components' Hardware support as a note). Since item 309 (ING-04) the broker's PawnIO helper
 reads this table only on those boards: it reads the SMBIOS board product (`GetSystemFirmwareTable('RSMB')`, the
-type 2 product string only, before it removes its privileges; neither sent nor logged) and chooses
+type 2 product string only, after it removed its privileges; neither sent nor logged) and chooses
 `nct6687::profile_for`; its first `Starting` status names the layout (`detecting the devices; Super I/O layout
-MSI 800-series`). Every other NCT6687D board, and a board whose product cannot be read, is read with the generic
-layout (`nct6687::GENERIC`, below). On any board outside the family (an MSI 600-series board, for example) the names
+MSI 800-series`, `generic` or `common`). Every other NCT6687D board is read with the generic layout
+(`nct6687::GENERIC`, below); a board whose product cannot be read is read with the inputs both layouts share
+(`nct6687::COMMON`: the temperatures, +12 V, +5 V, CPU_FAN1 and PUMP_SYS1, no system fan; security review of
+item 309, L2), since the generic system-fan registers read 0 on an 800-series board while its fans turn. On any board outside the family (an MSI 600-series board, for example) the names
 stay marked unverified, and Components' Hardware support counts that as a limitation (BC-287).
 
 Sources (facts only, no code taken): LibreHardwareMonitor `Nct677X.cs`, `SuperIOHardware.cs` and `LpcIO.cs` at

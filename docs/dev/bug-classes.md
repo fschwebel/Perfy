@@ -1813,6 +1813,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     and the BAR scan) every 2 s without end. Fixed: after `SUPERIO_REFUSAL_LIMIT` (15) refusals in a row the Super
     I/O is absent until the next start or `Resume`. Test: `pawnio_helper::tests`
     `a_refusal_that_lasts_leaves_the_super_io_absent_until_the_next_resume`.
+  - 2026-11-18 (item 309 security review L3): a Tctl register of zeros at the CPU's detection (not filled yet)
+    left the CPU absent for the whole run. Fixed: the CPU stays unknown and is detected again, at most
+    `TCTL_UNFILLED_LIMIT` (30) times in a row. Tests: `pawnio_helper::tests`
+    `a_tctl_of_zeros_at_the_detection_is_detected_again`,
+    `a_tctl_that_keeps_reading_0_is_detected_a_bounded_number_of_times`.
 
 ### BC-96 Staleness check over files the artefact is not built from
 
@@ -3360,6 +3365,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `the_profile_follows_the_board`, `the_generic_profile_reads_the_chip_inputs_under_the_msi_numbers`;
     `pawnio_helper::tests` `each_super_io_layout_reads_its_own_registers`, `the_start_names_the_super_io_layout`,
     `the_board_product_chooses_the_super_io_layout`.
+  - 2026-11-18 (item 309 security review L2): a board whose SMBIOS product could not be read was read with
+    `nct6687::GENERIC`, whose system-fan registers read 0 on an 800-series board while its fans turn. Fixed:
+    `profile_for(None)` is `nct6687::COMMON`, the inputs both layouts share. Tests: `board::tests::nct`
+    `an_unknown_board_reads_only_the_inputs_both_layouts_share`, `the_profile_follows_the_board`;
+    `pawnio_helper::tests::the_board_product_chooses_the_super_io_layout`.
 
 ### BC-280 A second system-wide snapshot in the same tick
 

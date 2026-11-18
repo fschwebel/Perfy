@@ -563,11 +563,8 @@ and the embedded signer `namazso.eu`; the modules `LpcIO.bin`, `AMDFamily17.bin`
 checks them outside the repository.
 
 Helper (M9.5, `perfy-broker --helper pawnio --modules-dir <install folder>\pawnio --pawnio-dir <PawnioDir>`,
-`broker/pawnio_helper.rs`), in this order: channel and arguments (plain local folders); the CPU identity and the
-SMBIOS board product (`GetSystemFirmwareTable('RSMB')`: no privilege and no hardware access, the type 2 product
-string only, neither sent nor logged), which chooses the Super I/O layout (item 309, ING-04: the MSI 800-series
-table on those boards, the chip's own inputs elsewhere, sensors.md §10.1; the same register page and the same
-calls, so the allow-list is unchanged); every privilege removed but
+`broker/pawnio_helper.rs`), in this order: channel and arguments (plain local folders); the CPU identity; every
+privilege removed but
 SeChangeNotifyPrivilege; `PawnIOLib.dll` through the vendor loader (§3, steps 1 to 7; it imports `ntdll` and
 `kernel32` only, so no VC runtime is preloaded) and a module audit; the three module files read through held
 handles (admin-only file and folders, one link, size and SHA-256); the three production bus mutexes opened for
@@ -575,7 +572,12 @@ handles (admin-only file and folders, one link, size and SHA-256); the three pro
 module, each module loaded while its bus mutex is held (the SMBus module's initialisation reads the controller; a
 wait that timed out is tried once more 250 ms later, DEC-118);
 device detection under each mutex (a detection whose mutex wait timed out is tried once more 250 ms later,
-DEC-118; still contended, its device shows `?`); on `GenuineIntel` one IntelMSR cycle without a mutex, whose values
+DEC-118; still contended, its device shows `?`; the Super I/O layout is chosen before it from the SMBIOS board
+product, read once the privileges are removed (`GetSystemFirmwareTable('RSMB')`: no privilege and no hardware access,
+the type 2 product string only, neither sent nor logged; item 309, ING-04 and security review: the MSI 800-series
+table on those boards, the chip's own inputs elsewhere, the inputs both share when the product cannot be read,
+sensors.md §10.1; the same register page and the same calls, so the allow-list is unchanged; a Tctl register of
+zeros leaves the CPU unknown and detected again, at most 30 times in a row, L3); on `GenuineIntel` one IntelMSR cycle without a mutex, whose values
 are not sent (N3B-F06); a second module audit; `Starting` with the devices
 (`devices io=D592@<base> ccd=<n> dimm=<addresses>`, then ` msr=<cores>` on `GenuineIntel`, with `!<mask>` when an
 MSR read failed, sensors.md §10; the supervisor publishes a helper's non-empty `Starting` detail, so the console

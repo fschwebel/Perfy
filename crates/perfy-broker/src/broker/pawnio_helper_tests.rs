@@ -521,7 +521,11 @@ fn the_start_names_the_super_io_layout() {
         ),
         (
             &nct6687::GENERIC,
-            "detecting the devices; Super I/O layout generic NCT6687D",
+            "detecting the devices; Super I/O layout generic",
+        ),
+        (
+            &nct6687::COMMON,
+            "detecting the devices; Super I/O layout common",
         ),
     ] {
         let (_, sent) = run_for(&mut hardware_with(profile), 0.5);
@@ -603,7 +607,10 @@ fn the_board_product_chooses_the_super_io_layout() {
         "blank"
     );
     assert_eq!(product(&[(0, vec![1], &["Vendor"])]), None, "no type 2");
-    assert!(nct6687::profile_for(None) == &nct6687::GENERIC);
+    assert!(
+        nct6687::profile_for(None) == &nct6687::COMMON,
+        "L2: no product, no system fans"
+    );
 }
 
 /// The helper detects the three devices, reports Running with their evidence, then sends each group with the
@@ -1598,10 +1605,8 @@ fn a_tctl_or_dimm_register_of_zeros_is_sent_as_absent() {
     let mut hw = hardware();
     hw.exec.smn.insert(zen_thermal::TCTL_REGISTER, 0);
     let (_, sent) = run_for(&mut hw, 0.5);
-    assert_eq!(
-        devices_line(&sent),
-        "devices io=D592@0A20 ccd=none dimm=51,53"
-    );
+    // Not absent: detected again at the next cycles (security review of item 309, L3).
+    assert_eq!(devices_line(&sent), "devices io=D592@0A20 ccd=? dimm=51,53");
 }
 
 /// Item 309, ING-10: a value that the EC updates between the helper's reads of its two bytes (here +12 V from
@@ -1665,6 +1670,62 @@ fn the_second_reads_cost_one_ec_read_per_two_byte_input_within_the_cycle_cap() {
     let budgeted = cycle.len() - data;
     assert_eq!(data, 90, "1 800 calls of 20 each");
     assert!(budgeted <= SUPERIO_CYCLE_CALLS as usize, "{budgeted}");
+}
+
+/// Security review of item 309, L3: a Tctl register of zeros at the detection (not filled yet, ING-06) leaves the CPU
+/// unknown, not absent: the devices line shows `ccd=?`, the next cycles detect it again, and once Tctl reads the CPU
+/// and its CCDs are sampled. Failed before: the CPU was absent for the whole run (`ccd=none`).
+#[test]
+fn a_tctl_of_zeros_at_the_detection_is_detected_again() {
+    let mut hw = hardware();
+    hw.exec.smn.insert(zen_thermal::TCTL_REGISTER, 0);
+    let (_, sent) = run_for(&mut hw, 0.5);
+    assert_eq!(devices_line(&sent), "devices io=D592@0A20 ccd=? dimm=51,53");
+    let now = Instant::now();
+    assert!(matches!(
+        hw.cycle(Bus::Pci, now + CPU_PERIOD),
+        Ok(Cycle::Nothing)
+    ));
+    assert_eq!(hw.devices.cpu, Device::Unknown);
+    hw.exec.smn.insert(zen_thermal::TCTL_REGISTER, 360 << 21);
+    match hw.cycle(Bus::Pci, now + CPU_PERIOD * 2) {
+        Ok(Cycle::Samples(s)) => assert_eq!((s[0].get(0), s[0].get(1)), (Some(45.0), Some(40.0))),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(hw.devices.tctl_unfilled, 0);
+}
+
+/// Security review of item 309, L3: a Tctl register that keeps reading 0 is detected again at most
+/// `TCTL_UNFILLED_LIMIT` times in a row (30 s), then the CPU is absent until the next start or `Resume`; an
+/// implausible Tctl (the wrong register) is still absent at once.
+#[test]
+fn a_tctl_that_keeps_reading_0_is_detected_a_bounded_number_of_times() {
+    let mut hw = hardware();
+    hw.exec.smn.insert(zen_thermal::TCTL_REGISTER, 0);
+    run_for(&mut hw, 0.5);
+    let now = Instant::now();
+    for k in 1..60 {
+        let _ = hw.cycle(Bus::Pci, now + CPU_PERIOD * k);
+    }
+    let tctl_reads = hw
+        .exec
+        .calls
+        .iter()
+        .filter(|(c, _)| matches!(c, Call::ReadSmn(SmnRegister::Tctl)))
+        .count();
+    assert_eq!(tctl_reads, usize::try_from(TCTL_UNFILLED_LIMIT).unwrap());
+    assert!(
+        matches!(hw.devices.cpu, Device::Absent(_)),
+        "{:?}",
+        hw.devices.cpu
+    );
+    let mut hw = hardware();
+    hw.exec.smn.insert(zen_thermal::TCTL_REGISTER, 0xFFE0_0000);
+    let (_, sent) = run_for(&mut hw, 0.5);
+    assert_eq!(
+        devices_line(&sent),
+        "devices io=D592@0A20 ccd=none dimm=51,53"
+    );
 }
 
 /// Module errors in five cycles in a row end the helper; a good cycle in between resets the count.
