@@ -706,6 +706,24 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `facts.rs`, `hardening.rs`, `hwinfo.rs`, `msi.rs`, `msirecord.rs`, `pawnio.rs`, `presentmon.rs`, `replay.rs`,
     `screenshots.rs`, `snapshot.rs`, `stage.rs`, `tools.rs`, `toolset.rs`, `leak::expand_cabinet`. The PC's gate lock
     is still waited for without limit, by design; it is now held for at most the sum of one lane's step limits.
+  - 2026-11-18 (item 341): the per-commit gate scope (`gatescope::scope_of`) selected a package from a changed file
+    only through the file's owner or, for a file outside every package, through its name in a package's sources, so
+    a commit that changed only `crates/perfy-collector/src/agent_gpu.rs` did not rerun the `perfy` guards that
+    `include_str!` it (`ui/model.rs`, `local.rs`, `off.rs`, `source_names.rs`, `tone.rs`, `pages/about.rs`): a
+    gate that passes without running the check that reads the change. Fixed: the scope reads every `include_str!`,
+    `include_bytes!`, `include!` and `#[path]` literal of every package's Rust sources, resolves it from the
+    including file and selects the including package for a change to that file (per file); a string literal that
+    names a sibling package's file (`"perfy-analyze/src/..."`, a test reading it at run time) does the same.
+    Regression tests: `gatescope::tests` `a_file_another_package_includes_tests_that_package_too` and
+    `the_workspace_includes_across_packages_are_found` (both fail without the include mapping),
+    `includes_are_found_and_resolved_from_the_including_file`, `a_path_named_in_a_literal_makes_its_package_a_reader`.
+    Searched: `rg -n "include_(str|bytes)!|include!\(|#\[path"` over `crates` and `xtask`, resolved with a script
+    (319 literal includes, 68 of which leave their own package, for another package's file or a file outside the
+    packages, in `perfy`, `perfy-agent`, `perfy-analyze`, `perfy-broker`, `perfy-collect`, `perfy-collector`,
+    `perfy-elevated-tests` and `xtask`), and the scope computed for every tracked file of `crates` and `xtask` (23 files select a package
+    besides their owner, each a real reader). Not covered: a test that reads another package's folder at run time
+    without naming a file (`lessons_tests.rs` lists `perfy-analyze/tests/golden`), and `env!("CARGO_MANIFEST_DIR")`
+    joins that build a name.
 
 ### BC-22 Counter semantics assumed across device classes
 

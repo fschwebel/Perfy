@@ -12,6 +12,11 @@
 //!   manifest changes; the PowerShell checks when a script changes. A change to the gate itself (`xtask`) runs
 //!   every step.
 //!
+//! - the packages whose sources compile in a file of another package (`include_str!`, `include_bytes!`,
+//!   `include!` and `#[path]` with a literal relative path, resolved from the including file, item 341), or name
+//!   its path in a string literal (a test that reads another package's source at run time): a change to that file
+//!   tests them too. The mapping is per file: another file of the same package does not.
+//!
 //! A change to the workspace's configuration ([`WHOLE_WORKSPACE`]) checks everything, as `--full` does.
 //! `cargo xtask check --full` checks everything and also runs the full-tier tests ([`FULL_TIER_FILE`]): at the
 //! integration of parallel work (DEC-191), at the end of each series and before a release package is built.
@@ -174,9 +179,15 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// The scope of the changed paths `changed`, given the workspace packages and each package's Rust sources
-/// (`sources`: package name, source text).
-pub fn scope_of(changed: &[String], packages: &[Package], sources: &[(String, String)]) -> Scope {
+/// The scope of the changed paths `changed`, given the workspace packages, each package's Rust sources
+/// (`sources`: package name, source text) and the files they compile in (`includes`: package name, repository
+/// path, see [`includes_of`]).
+pub fn scope_of(
+    changed: &[String],
+    packages: &[Package],
+    sources: &[(String, String)],
+    includes: &[(String, String)],
+) -> Scope {
     let mut s = Scope {
         changed: changed.to_vec(),
         ..Scope::default()
@@ -185,6 +196,18 @@ pub fn scope_of(changed: &[String], packages: &[Package], sources: &[(String, St
         if whole_workspace(path) {
             s.whole = true;
             continue;
+        }
+        // Item 341: a package that includes this very file, or names its path, is a reader whatever package owns it.
+        for (package, included) in includes {
+            if included == path {
+                s.packages.insert(package.clone());
+            }
+        }
+        // Not xtask: its tests name many paths (this module's among them) and the gate runs whole when it changes.
+        for (package, text) in sources {
+            if package != "xtask" && names_path(text, path) {
+                s.packages.insert(package.clone());
+            }
         }
         if path.ends_with(".ps1") || path.ends_with(".psm1") || path.ends_with(".psd1") {
             s.powershell = true;
@@ -216,6 +239,64 @@ pub fn scope_of(changed: &[String], packages: &[Package], sources: &[(String, St
         }
     }
     s
+}
+
+/// Whether `text` holds the path `path` (repository-relative, forward slashes) as a whole string literal, in full
+/// or without its leading `crates/` (how a test names a sibling package's file next to `CARGO_MANIFEST_DIR/..`).
+fn names_path(text: &str, path: &str) -> bool {
+    let quoted = |p: &str| text.contains(&format!("\"{p}\""));
+    quoted(path) || path.strip_prefix("crates/").is_some_and(quoted)
+}
+
+/// Resolves the relative path `target` as seen from the file `file` (both repository-relative, forward slashes):
+/// `None` when it leaves the repository, is absolute, or is empty.
+fn resolve_from(file: &str, target: &str) -> Option<String> {
+    if target.is_empty() || target.starts_with('/') || target.contains(':') || target.contains('\\')
+    {
+        return None;
+    }
+    let mut parts: Vec<&str> = file.split('/').collect();
+    parts.pop();
+    for segment in target.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// The repository paths that the Rust source `text` of the file `file` compiles in: the literal argument of
+/// `include_str!`, `include_bytes!` and `include!`, and of `#[path = "..."]`, resolved from the file's folder. A
+/// path that is not a plain literal (`concat!`, `env!`) or that leaves the repository is left out.
+pub fn includes_of(file: &str, text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for marker in ["include_str!", "include_bytes!", "include!", "#[path"] {
+        for (at, _) in text.match_indices(marker) {
+            let rest = text.get(at + marker.len()..).unwrap_or_default();
+            let rest = rest.trim_start();
+            let rest = if marker == "#[path" {
+                rest.strip_prefix('=')
+            } else {
+                rest.strip_prefix('(')
+            };
+            let Some(rest) = rest.map(str::trim_start).and_then(|r| r.strip_prefix('"')) else {
+                continue;
+            };
+            let Some((target, _)) = rest.split_once('"') else {
+                continue;
+            };
+            if let Some(resolved) = resolve_from(file, target) {
+                out.push(resolved);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The workspace packages: `xtask` and every `crates/<dir>/Cargo.toml`, named by its first `name =` line.
@@ -261,9 +342,13 @@ fn code_lines(text: &str) -> String {
         )
 }
 
-/// The Rust sources of every package (`target` folders skipped), comment lines left out, as (package, text).
-pub fn sources(repo: &Path, packages: &[Package]) -> Vec<(String, String)> {
-    fn walk(dir: &Path, out: &mut Vec<String>) {
+/// Pairs of a package name and a text or a repository path.
+type Pairs = Vec<(String, String)>;
+
+/// The Rust sources of every package (`target` folders skipped), comment lines left out, as (package, text), and
+/// the files they compile in, as (package, repository path) ([`includes_of`]).
+pub fn sources(repo: &Path, packages: &[Package]) -> (Pairs, Pairs) {
+    fn walk(repo: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -272,22 +357,33 @@ pub fn sources(repo: &Path, packages: &[Package]) -> Vec<(String, String)> {
             let Ok(kind) = e.file_type() else { continue };
             if kind.is_dir() {
                 if e.file_name() != "target" {
-                    walk(&path, out);
+                    walk(repo, &path, out);
                 }
             } else if path.extension().is_some_and(|x| x == "rs")
                 && let Ok(text) = std::fs::read_to_string(&path)
+                && let Ok(relative) = path.strip_prefix(repo)
             {
-                out.push(code_lines(&text));
+                out.push((
+                    relative.to_string_lossy().replace('\\', "/"),
+                    code_lines(&text),
+                ));
             }
         }
     }
     let mut out = Vec::new();
+    let mut includes = Vec::new();
     for p in packages {
-        let mut texts = Vec::new();
-        walk(&repo.join(&p.dir), &mut texts);
+        let mut files = Vec::new();
+        walk(repo, &repo.join(&p.dir), &mut files);
+        for (file, text) in &files {
+            for target in includes_of(file, text) {
+                includes.push((p.name.clone(), target));
+            }
+        }
+        let texts: Vec<&str> = files.iter().map(|(_, t)| t.as_str()).collect();
         out.push((p.name.clone(), texts.join("\n")));
     }
-    out
+    (out, includes)
 }
 
 /// The paths the next commit changes: those that differ from `HEAD` (staged, unstaged or deleted) and the new
@@ -329,8 +425,8 @@ pub fn current(repo: &Path, full: bool) -> Result<Scope, String> {
     }
     let changed = changed_paths(repo)?;
     let packages = packages(repo)?;
-    let sources = sources(repo, &packages);
-    Ok(scope_of(&changed, &packages, &sources))
+    let (sources, includes) = sources(repo, &packages);
+    Ok(scope_of(&changed, &packages, &sources, &includes))
 }
 
 #[cfg(test)]
@@ -378,9 +474,22 @@ mod tests {
         ]
     }
 
+    /// The files the test packages compile in: `perfy-broker` includes a file of `perfy-model` and one of its own
+    /// folder, `perfy-analyze` includes a file of `perfy-broker` through `#[path]`.
+    fn incs() -> Vec<(String, String)> {
+        [
+            ("perfy-broker", "crates/perfy-model/src/wire.rs"),
+            ("perfy-broker", "crates/perfy-broker/src/own.rs"),
+            ("perfy-analyze", "crates/perfy-broker/tests/support/scan.rs"),
+        ]
+        .iter()
+        .map(|(p, f)| ((*p).to_owned(), (*f).to_owned()))
+        .collect()
+    }
+
     fn scope(paths: &[&str]) -> Scope {
         let changed: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();
-        scope_of(&changed, &pkgs(), &srcs())
+        scope_of(&changed, &pkgs(), &srcs(), &incs())
     }
 
     fn names(s: &Scope) -> Vec<&str> {
@@ -479,6 +588,91 @@ mod tests {
         assert!(parse_full_tier("one-field\n").is_err());
         assert!(parse_full_tier("perfy a | b\n").is_err());
         assert!(parse_full_tier("perfy a(b)\n").is_err());
+    }
+
+    /// Item 341: a change to a file that another package includes tests that package too; another file of the
+    /// including package's neighbour does not (the mapping is per file).
+    #[test]
+    fn a_file_another_package_includes_tests_that_package_too() {
+        let s = scope(&["crates/perfy-model/src/wire.rs"]);
+        assert_eq!(names(&s), ["perfy-broker", "perfy-model"]);
+        assert_eq!(
+            s.test_filter(&[]).as_deref(),
+            Some("rdeps(=perfy-broker) | rdeps(=perfy-model)")
+        );
+        let s = scope(&["crates/perfy-broker/tests/support/scan.rs"]);
+        assert_eq!(names(&s), ["perfy-analyze", "perfy-broker"]);
+        let s = scope(&["crates/perfy-model/src/power.rs"]);
+        assert_eq!(names(&s), ["perfy-model"]);
+        assert!(!s.gate && !s.whole);
+    }
+
+    /// Item 341: a test that names a sibling package's file in a string literal reads it at run time, whole or
+    /// without `crates/`; a longer path or the xtask package's own literals do not count.
+    #[test]
+    fn a_path_named_in_a_literal_makes_its_package_a_reader() {
+        let sources = vec![
+            (
+                "perfy".to_owned(),
+                "let t = arms(\"perfy-analyze/src/advice/rules.rs\");".to_owned(),
+            ),
+            (
+                "xtask".to_owned(),
+                "const A: &str = \"crates/perfy-model/src/power.rs\";".to_owned(),
+            ),
+        ];
+        let scope = |path: &str| scope_of(&[path.to_owned()], &pkgs(), &sources, &[]);
+        assert_eq!(
+            names(&scope("crates/perfy-analyze/src/advice/rules.rs")),
+            ["perfy", "perfy-analyze"]
+        );
+        assert_eq!(
+            names(&scope("crates/perfy-analyze/src/advice/rules_more.rs")),
+            ["perfy-analyze"]
+        );
+        assert_eq!(
+            names(&scope("crates/perfy-model/src/power.rs")),
+            ["perfy-model"]
+        );
+    }
+
+    /// Item 341: the include forms and how their paths resolve.
+    #[test]
+    fn includes_are_found_and_resolved_from_the_including_file() {
+        let text = [
+            "let a = include_str!(\"../../../perfy-collector/src/layout.rs\");",
+            "let b = include_bytes!(\n    \"../../../../tests/fixtures/t.ptrace\"\n);",
+            "#[path = \"../../../perfy-collector/tests/support/scan.rs\"]",
+            "include!(\"gen.rs\");",
+            "let c = include_str!(concat!(env!(\"OUT_DIR\"), \"/x\"));",
+            "let d = include_str!(\"../../../../../../../outside.md\");",
+            "let e = \"include_str!(\\\"quoted.md\\\")\";",
+        ]
+        .join("\n");
+        assert_eq!(
+            includes_of("crates/perfy/src/ui/model.rs", &text),
+            [
+                "crates/perfy-collector/src/layout.rs",
+                "crates/perfy-collector/tests/support/scan.rs",
+                "crates/perfy/src/ui/gen.rs",
+                "tests/fixtures/t.ptrace",
+            ]
+        );
+    }
+
+    /// Item 341, on the workspace itself: `perfy` reads files of `perfy-collector` and `perfy-agent` reads one
+    /// of `perfy-win`, so a change to such a file tests the reader, and a neighbouring file does not.
+    #[test]
+    fn the_workspace_includes_across_packages_are_found() {
+        let repo = crate::repo_root();
+        let packages = packages(&repo).expect("packages");
+        let (sources, includes) = sources(&repo, &packages);
+        let scope = |path: &str| scope_of(&[path.to_owned()], &packages, &sources, &includes);
+        let s = scope("crates/perfy-collector/src/agent_gpu.rs");
+        assert!(s.packages.contains("perfy") && s.packages.contains("perfy-collector"));
+        let s = scope("crates/perfy-win/src/hid.rs");
+        assert!(s.packages.contains("perfy-agent") && s.packages.contains("perfy-win"));
+        assert!(!s.packages.contains("perfy"), "{:?}", s.packages);
     }
 
     /// A file named only in a comment line does not make a package its reader.

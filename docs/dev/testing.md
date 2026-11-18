@@ -37,7 +37,10 @@ tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
   files that are not ignored). The tests are those of each changed package and of every package depending on it
   (nextest `rdeps`); a changed file outside the packages selects the packages whose Rust sources name it (a
   compiled-in document such as `CHANGELOG.md` or `docs/design/storage.md`, a fixture, a document a test reads) and
-  `EXTRA_READERS` (folder walkers). Clippy, doctests, graph, manifests and the elevated-test names run when a package
+  `EXTRA_READERS` (folder walkers). Item 341: a changed file inside a package also selects every other package
+  whose sources compile it in (`include_str!`, `include_bytes!`, `include!` or `#[path]` with a literal relative
+  path, resolved from the including file) or name its path in a string literal (a test reading a sibling
+  package's source at run time); the mapping is per file, so a neighbouring file selects nothing more. Clippy, doctests, graph, manifests and the elevated-test names run when a package
   is affected; cargo deny, cargo vet and the dependency count when a manifest changes; the PowerShell checks when a
   script changes. A docs-only change therefore runs the quick steps and the tests of its readers only. A change to
   the workspace configuration (`Cargo.toml`, `Cargo.lock`, `.cargo/`, `.config/`, `rust-toolchain.toml`,
