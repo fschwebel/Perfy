@@ -10753,7 +10753,20 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     Degraded GPU source instead of dropping it (`perfy_collect::provider::FrameWriter::degraded`; `agent_gpu::tests`
     `a_degraded_agent_gpu_source_keeps_its_values_and_reports_its_reason`, `assembler::tests`
     `a_degraded_report_keeps_its_values_and_reports_its_reason`); L1, without a reference only an exclusion is held,
-    a Suspect count agrees (`a_suspect_gpu_agrees_while_its_reference_cannot_be_read`).
+    a Suspect count agrees (`a_suspect_gpu_agrees_while_its_reference_cannot_be_read`). Its re-review: N1, the
+    agent's merge (`gpus::merge_status`) returned Ok as soon as a vendor was Ok, so beside a running NVML the AMD
+    source's Degraded never reached the collector, and a frozen iGPU went STALE under an Ok status; a Degraded
+    vendor now runs and stays named in a Degraded merged status, with a refusal's reason first
+    (`an_amd_degraded_status_stays_visible_beside_an_nvidia_ok`,
+    `a_refusal_beside_a_degraded_vendor_keeps_both_and_the_refusal_reason`). N2, without a kept timestamp an idle
+    GPU that repeated its values three reads was judged frozen and flipped back at its next change, the status
+    following its load, and `==` on the values never counted a NaN as repeated; the unkept state now lasts the
+    session, a freeze then needs `gpu::UNKEPT_FROZEN_READS` (60) repeats, and values compare bit for bit
+    (`an_idle_gpu_whose_timestamp_is_not_kept_keeps_its_state_and_values`,
+    `a_sample_without_a_kept_timestamp_is_frozen_after_sixty_repeats`, `a_nan_that_repeats_is_a_repeat`). All fail
+    without the change. Searched: the other comparisons of readings that judge a repeat or a step in
+    `perfy-agent`, `perfy-collector` and `perfy-collect`: only the fan step check (`broker_client::FanSteps::admit`),
+    whose values the broker wire admits only when finite (`perfy_wire::broker`), so no NaN reaches it.
   - 2026-11-18 (item 309, ING-11): the NVMe SMART / Health log: `parse_nvme_health` checks only the page's length,
     so a driver that answered with success and a zeroed page would have stored 0 % spare, 0 wear and no errors.
     Fixed in `perfy-collect` `disk_health::judged`: a log whose power-on hours and power cycles are both 0, or

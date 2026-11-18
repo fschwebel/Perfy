@@ -7,10 +7,11 @@
 //!   series.
 //! - Values: each vendor's GPU positions are shifted to the merged declaration; values of a dropped GPU are left out.
 //!   The vendors' `Samples` keep their own read times, in poll order (AMD, then NVIDIA), so times never go back.
-//! - Status ([`merge_status`]): `Ok` when a vendor runs and no other is refused; `Degraded` with the refused
-//!   vendors' reasons and details when one runs and another is unavailable for a reason other than `NotPresent`
-//!   (R26-F03: a refusal of vendor code stays visible); `Disabled` when all are off; else `Unavailable` with the
-//!   most telling reason (a refusal before `NotPresent`) and every vendor's detail.
+//! - Status ([`merge_status`]): `Ok` when a vendor runs (`Ok` or `Degraded`) and none is refused or `Degraded`;
+//!   `Degraded` when one runs and another is unavailable for a reason other than `NotPresent` (R26-F03: a refusal
+//!   of vendor code stays visible) or a vendor is `Degraded` (security review of item 309, N1), with a refusal's
+//!   reason first and each such vendor's name, reason and detail; `Disabled` when all are off; else `Unavailable`
+//!   with the most telling reason (a refusal before `NotPresent`) and every vendor's detail.
 //! - Nothing merged is sent before every vendor reported its status, at start and after a new connection.
 //! - A resume (`resumed`) is passed to each vendor source.
 
@@ -89,34 +90,40 @@ pub fn merge_status(statuses: &[(&str, Option<&SourceStatus>)]) -> Option<Source
     if known.is_empty() {
         return None;
     }
-    let refusals: Vec<(&str, ReasonCode, &str)> = known
+    // A vendor that runs, Degraded included, makes the merged source run; each other vendor's refusal and each
+    // vendor's own Degraded stay visible with the vendor's name (R26-F03; security review of item 309, N1: an Ok
+    // NVIDIA source hid the AMD source's Degraded timestamp or frozen sample).
+    if known
         .iter()
-        .filter_map(|(n, s)| match s {
-            SourceStatus::Unavailable { reason, detail } if *reason != ReasonCode::NotPresent => {
-                Some((*n, *reason, detail.as_str()))
-            }
-            _ => None,
-        })
-        .collect();
-    if known.iter().any(|(_, s)| matches!(s, SourceStatus::Ok)) {
-        let Some(first) = refusals.first() else {
+        .any(|(_, s)| matches!(s, SourceStatus::Ok | SourceStatus::Degraded { .. }))
+    {
+        let problems: Vec<(&str, ReasonCode, &str, bool)> = known
+            .iter()
+            .filter_map(|(n, s)| match s {
+                SourceStatus::Unavailable { reason, detail }
+                    if *reason != ReasonCode::NotPresent =>
+                {
+                    Some((*n, *reason, detail.as_str(), true))
+                }
+                SourceStatus::Degraded { reason, detail } => {
+                    Some((*n, *reason, detail.as_str(), false))
+                }
+                _ => None,
+            })
+            .collect();
+        // A refusal's reason first: it is the one that says vendor code was refused.
+        let Some(first) = problems.iter().find(|p| p.3).or_else(|| problems.first()) else {
             return Some(SourceStatus::Ok);
         };
-        let detail = refusals
+        let detail = problems
             .iter()
-            .map(|(n, r, d)| format!("{n}: {r:?}: {d}"))
+            .map(|(n, r, d, _)| format!("{n}: {r:?}: {d}"))
             .collect::<Vec<_>>()
             .join("; ");
         return Some(SourceStatus::Degraded {
             reason: first.1,
             detail,
         });
-    }
-    if let Some((_, s)) = known
-        .iter()
-        .find(|(_, s)| matches!(s, SourceStatus::Degraded { .. }))
-    {
-        return Some((*s).clone());
     }
     let unavailable: Vec<(&str, ReasonCode, &str)> = known
         .iter()
@@ -371,6 +378,45 @@ mod tests {
         assert_eq!(
             detail,
             "adlx: NotPresent: amdadlx64.dll not found; nvml: SignatureInvalid: signer"
+        );
+    }
+
+    /// Security review of item 309 (N1): on a PC with an AMD GPU and an NVIDIA one, the AMD source's Degraded status
+    /// (a timestamp the driver does not keep, a frozen sample) was replaced by Ok as soon as NVML ran. It stays
+    /// Degraded with its reason and the vendor's name in the detail.
+    #[test]
+    fn an_amd_degraded_status_stays_visible_beside_an_nvidia_ok() {
+        let frozen = SourceStatus::Degraded {
+            reason: ReasonCode::Hung,
+            detail: "the ADLX sample of GPU 1 is frozen".to_owned(),
+        };
+        assert_eq!(
+            merge_status(&[("adlx", Some(&frozen)), ("nvml", Some(&SourceStatus::Ok))]),
+            Some(SourceStatus::Degraded {
+                reason: ReasonCode::Hung,
+                detail: "adlx: Hung: the ADLX sample of GPU 1 is frozen".to_owned()
+            })
+        );
+    }
+
+    /// Security review of item 309 (N1): a Degraded vendor runs, so a refusal of the other vendor stays visible
+    /// beside it, with the refusal's reason first.
+    #[test]
+    fn a_refusal_beside_a_degraded_vendor_keeps_both_and_the_refusal_reason() {
+        let unkept = SourceStatus::Degraded {
+            reason: ReasonCode::NotSupported,
+            detail: "timestamp".to_owned(),
+        };
+        let refused = SourceStatus::Unavailable {
+            reason: ReasonCode::SignatureInvalid,
+            detail: "signer".to_owned(),
+        };
+        assert_eq!(
+            merge_status(&[("adlx", Some(&unkept)), ("nvml", Some(&refused))]),
+            Some(SourceStatus::Degraded {
+                reason: ReasonCode::SignatureInvalid,
+                detail: "adlx: NotSupported: timestamp; nvml: SignatureInvalid: signer".to_owned()
+            })
         );
     }
 

@@ -17,8 +17,9 @@
 //!   QPC time of the read. A value the GPU failed to read is left out (the collector marks it STALE), and so are
 //!   all the ADLX values of a GPU whose sample's ADLX timestamp did not advance since its previous read: the same
 //!   sample again, which the agent's QPC stamp would make a new reading (item 309, ING-07, [`advanced`]). A timestamp
-//!   the driver does not keep is ignored for that GPU after [`STAMP_READS`] reads whose values change, and a frozen
-//!   sample stops its values; either makes the source Degraded with a reason ([`stamp_status`], review M2).
+//!   the driver does not keep is ignored for that GPU after [`STAMP_READS`] reads whose values change, until the
+//!   session reopens, and a frozen sample stops its values ([`UNKEPT_FROZEN_READS`] repeats without a kept
+//!   timestamp); either makes the source Degraded with a reason ([`stamp_status`], reviews M2 and N2).
 //! - Limits (#79): the board power cap (the ADLX manual power tuning getters, a percentage converted with the
 //!   board-power sensor range) and the hotspot limit (the hotspot sensor range maximum), sent with every read. The
 //!   tuning is read at open and again every [`CAPS_EVERY`] with a read; a cap first known at a re-read is declared
@@ -399,6 +400,14 @@ struct Open {
 /// normal operation (hw test `hw_adlx_timestamps_advance_between_reads_a_second_apart`).
 pub const STAMP_READS: u32 = 3;
 
+/// Reads in a row that repeat the previous read's values, bit for bit, after which the sample of a GPU whose
+/// timestamp the driver does not keep is frozen (security review of item 309, N2; [`advanced`]): 60 reads, 1 min at
+/// the default interval. Without a timestamp, a frozen sample and an idle GPU differ only by how long the values
+/// stay: on the development PC on 2026-11-16 the RX 9070's 13 stored ADLX values stayed the same, while its
+/// timestamp advanced, for up to 14 reads in a row at idle (13 repeats; 5 runs of 10 repeats or more in 86,371 s).
+/// 60 is more than four times that run; a frozen sample is then reported a minute late, its values sent meanwhile.
+pub const UNKEPT_FROZEN_READS: u32 = 60;
+
 /// What a GPU's ADLX timestamp tells ([`advanced`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum StampState {
@@ -406,10 +415,10 @@ pub enum StampState {
     #[default]
     Kept,
     /// The timestamp stayed for [`STAMP_READS`] reads in a row while the values changed: the driver does not keep
-    /// it, and the GPU's values are sent without that check, except a read whose values repeat the previous read's.
+    /// it, and every read of the GPU is sent (a repeat cannot be told from an idle GPU's reading).
     Unkept,
-    /// Neither the timestamp nor the values changed for [`STAMP_READS`] reads in a row: the sample is frozen and
-    /// nothing is sent.
+    /// Neither the timestamp nor the values changed for [`STAMP_READS`] reads in a row ([`UNKEPT_FROZEN_READS`]
+    /// when the driver does not keep the timestamp): the sample is frozen and nothing is sent.
     Frozen,
 }
 
@@ -424,7 +433,35 @@ pub struct Stamp {
     pub moving: u32,
     /// Reads in a row whose timestamp did not advance and whose values repeated the previous read's.
     pub repeated: u32,
+    /// The driver does not keep the GPU's timestamp: set at [`STAMP_READS`] moving reads, and kept while the session
+    /// is open, through a freeze, an idle stretch or a later advance, so the state does not flip with the GPU's load
+    /// (security review of item 309, N2).
+    pub unkept: bool,
     pub state: StampState,
+}
+
+impl Stamp {
+    /// The repeated reads after which this GPU's sample is frozen.
+    pub fn frozen_reads(&self) -> u32 {
+        if self.unkept {
+            UNKEPT_FROZEN_READS
+        } else {
+            STAMP_READS
+        }
+    }
+}
+
+/// Whether two reads of a GPU have the same values, bit for bit (a NaN repeats as itself; security review N2).
+fn same_values(a: &[MetricValue], b: &[MetricValue]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.metric == y.metric
+                && match (&x.value, &y.value) {
+                    (Ok(p), Ok(q)) => p.to_bits() == q.to_bits(),
+                    (Err(p), Err(q)) => p == q,
+                    _ => false,
+                }
+        })
 }
 
 /// Item 309 (ING-07, BC-3047): which GPUs of a read (in the order of ADLX's GPU list, checked with [`same_gpus`])
@@ -433,9 +470,12 @@ pub struct Stamp {
 /// comparison again from it): its values are not sent, since the agent stamps each read with its own QPC time and
 /// the collector would take them as a new reading. A failed read has no values. Security review M2: a driver that
 /// does not keep the timestamp would silence the GPU for good, so after [`STAMP_READS`] reads in a row whose values
-/// change while the timestamp stays the GPU's values are sent without the check ([`StampState::Unkept`]), and after
-/// as many reads that repeat the timestamp and the values the sample is frozen ([`StampState::Frozen`]); an advance
-/// ends either. `stamps` keeps each GPU's state; the GPUs whose state changed are returned with it, for the log.
+/// change while the timestamp stays the driver is taken not to keep it ([`StampState::Unkept`]) for as long as the
+/// session is open: every read of the GPU is sent, and only [`UNKEPT_FROZEN_READS`] reads in a row that repeat the
+/// values without an advance are a frozen sample (review N2: an idle GPU repeats its values for seconds). With a
+/// timestamp that is kept, [`STAMP_READS`] reads that repeat the timestamp and the values are a frozen sample
+/// ([`StampState::Frozen`]), which an advance or new values end. Values compare bit for bit. `stamps` keeps each
+/// GPU's state; the GPUs whose state changed are returned with it, for the log.
 pub fn advanced(
     sample: &[GpuRead],
     stamps: &mut Vec<Stamp>,
@@ -450,10 +490,25 @@ pub fn advanced(
         };
         let before = stamp.state;
         let new = stamp.last.is_none_or(|last| now > last);
-        let repeats = stamp.values.as_ref() == Some(values);
+        let repeats = stamp
+            .values
+            .as_deref()
+            .is_some_and(|v| same_values(v, values));
         stamp.last = Some(now);
         stamp.values = Some(values.clone());
-        let send = if new {
+        let send = if stamp.unkept {
+            stamp.repeated = if repeats && !new {
+                stamp.repeated.saturating_add(1)
+            } else {
+                0
+            };
+            stamp.state = if stamp.repeated >= UNKEPT_FROZEN_READS {
+                StampState::Frozen
+            } else {
+                StampState::Unkept
+            };
+            stamp.state == StampState::Unkept
+        } else if new {
             stamp.moving = 0;
             stamp.repeated = 0;
             stamp.state = StampState::Kept;
@@ -469,6 +524,7 @@ pub fn advanced(
             stamp.repeated = 0;
             stamp.moving = stamp.moving.saturating_add(1);
             if stamp.moving >= STAMP_READS {
+                stamp.unkept = true;
                 stamp.state = StampState::Unkept;
             } else if stamp.state == StampState::Frozen {
                 stamp.state = StampState::Kept;
@@ -488,11 +544,12 @@ pub fn advanced(
 pub fn stamp_status(stamps: &[Stamp]) -> Option<SourceStatus> {
     let first = |state: StampState| stamps.iter().position(|s| s.state == state);
     if let Some(gpu) = first(StampState::Frozen) {
+        let reads = stamps.get(gpu).map_or(STAMP_READS, Stamp::frozen_reads);
         return Some(SourceStatus::Degraded {
             reason: ReasonCode::Hung,
             detail: format!(
                 "the ADLX sample of GPU {gpu} is frozen: neither its timestamp nor its values changed for \
-                 {STAMP_READS} reads in a row; its values are not sent"
+                 {reads} reads in a row; its values are not sent"
             ),
         });
     }
@@ -500,7 +557,7 @@ pub fn stamp_status(stamps: &[Stamp]) -> Option<SourceStatus> {
         reason: ReasonCode::NotSupported,
         detail: format!(
             "the driver does not advance the ADLX timestamp of GPU {gpu} while its values change; its values are \
-             sent without that check"
+             sent without that check until the session reopens"
         ),
     })
 }
@@ -759,12 +816,18 @@ impl Source for GpuSource {
                 let (fresh, changed) = advanced(&sample, &mut open.stamps);
                 for (gpu, state) in changed {
                     let what = match state {
-                        StampState::Kept => "advances again: values are sent per sample",
+                        StampState::Kept => "tells a new sample again: values are sent per sample".to_owned(),
                         StampState::Unkept => {
-                            "does not advance while the values change: values are sent without that check"
+                            "does not advance while the values change: values are sent without that check until \
+                             the session reopens"
+                                .to_owned()
                         }
                         StampState::Frozen => {
-                            "and the values have not changed for three reads: the sample is frozen, nothing is sent"
+                            let reads = open.stamps.get(gpu).map_or(STAMP_READS, Stamp::frozen_reads);
+                            format!(
+                                "and the values have not changed for {reads} reads in a row: the sample is frozen, \
+                                 nothing is sent"
+                            )
                         }
                     };
                     self.log
@@ -1372,8 +1435,8 @@ mod tests {
 
     /// Security review of item 309 (M2): a timestamp the driver does not keep (it stays while the values change)
     /// silenced the GPU for good, with no status. After three reads in a row whose values change while the timestamp
-    /// stays, the values are sent without the check (a read that repeats the previous values is still not sent) and
-    /// the source is Degraded `NotSupported` naming the GPU; an advance restores the check and the Ok status.
+    /// stays, every read is sent without the check and the source is Degraded `NotSupported` naming the GPU, for as
+    /// long as the session is open (N2: a later advance does not make the state flip back).
     #[test]
     fn a_timestamp_the_driver_does_not_keep_is_ignored_after_three_reads_and_reported() {
         let mut stamps = Vec::new();
@@ -1387,9 +1450,10 @@ mod tests {
         assert_eq!(step(&mut stamps, 1000, 0.50).0, [true]);
         assert_eq!(
             step(&mut stamps, 1000, 0.50).0,
-            [false],
-            "the same values again: the same sample"
+            [true],
+            "a repeat cannot be told from an idle GPU's reading"
         );
+        assert_eq!(step(&mut stamps, 2000, 0.60), (vec![true], vec![]));
         match stamp_status(&stamps) {
             Some(SourceStatus::Degraded {
                 reason: ReasonCode::NotSupported,
@@ -1397,11 +1461,80 @@ mod tests {
             }) => assert!(detail.contains("GPU 0"), "{detail}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Reads of one GPU at the ADLX timestamp 1000 until the driver is taken not to keep it (the usage 0.10 to 0.40).
+    fn unkept() -> Vec<Stamp> {
+        let mut stamps = Vec::new();
+        for usage in [0.10, 0.20, 0.30, 0.40] {
+            step(&mut stamps, 1000, usage);
+        }
+        assert!(stamps[0].unkept);
+        stamps
+    }
+
+    /// Security review of item 309 (N2): without a kept timestamp an idle GPU repeated its values three reads in a
+    /// row, was judged frozen, then flipped back with its next change and needed three more reads, so the status
+    /// went from Hung to Ok to NotSupported with the load, a warning each time. An idle stretch shorter than
+    /// [`UNKEPT_FROZEN_READS`] now keeps the GPU's state and sends every read.
+    #[test]
+    fn an_idle_gpu_whose_timestamp_is_not_kept_keeps_its_state_and_values() {
+        let mut stamps = unkept();
+        let mut sent = 0;
+        let mut changes = Vec::new();
+        for _ in 1..UNKEPT_FROZEN_READS {
+            let (fresh, changed) = step(&mut stamps, 1000, 0.40);
+            sent += fresh.iter().filter(|&&f| f).count();
+            changes.extend(changed);
+        }
+        let (fresh, changed) = step(&mut stamps, 1000, 0.45);
+        sent += fresh.iter().filter(|&&f| f).count();
+        changes.extend(changed);
         assert_eq!(
-            step(&mut stamps, 2000, 0.60),
-            (vec![true], vec![(0, StampState::Kept)])
+            (sent, changes),
+            (usize::try_from(UNKEPT_FROZEN_READS).unwrap(), vec![])
         );
-        assert_eq!(stamp_status(&stamps), None);
+    }
+
+    /// Security review of item 309 (N2): without a kept timestamp, a sample is frozen only after
+    /// [`UNKEPT_FROZEN_READS`] reads in a row that repeat its values; Degraded `Hung` names the count, and the next
+    /// change goes back to the state of a timestamp that is not kept (not to a kept one).
+    #[test]
+    fn a_sample_without_a_kept_timestamp_is_frozen_after_sixty_repeats() {
+        let mut stamps = unkept();
+        for _ in 1..UNKEPT_FROZEN_READS {
+            step(&mut stamps, 1000, 0.40);
+        }
+        assert_eq!(
+            step(&mut stamps, 1000, 0.40),
+            (vec![false], vec![(0, StampState::Frozen)])
+        );
+        match stamp_status(&stamps) {
+            Some(SourceStatus::Degraded {
+                reason: ReasonCode::Hung,
+                detail,
+            }) => assert!(detail.contains("for 60 reads in a row"), "{detail}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            step(&mut stamps, 1000, 0.50),
+            (vec![true], vec![(0, StampState::Unkept)])
+        );
+    }
+
+    /// Security review of item 309 (N2): values compare bit for bit, so a NaN repeats as itself: three reads that
+    /// repeat the timestamp and a NaN are a frozen sample, not values that change under a timestamp the driver
+    /// does not keep.
+    #[test]
+    fn a_nan_that_repeats_is_a_repeat() {
+        let mut stamps = Vec::new();
+        assert_eq!(step(&mut stamps, 1000, f64::NAN).0, [true]);
+        step(&mut stamps, 1000, f64::NAN);
+        step(&mut stamps, 1000, f64::NAN);
+        assert_eq!(
+            step(&mut stamps, 1000, f64::NAN),
+            (vec![false], vec![(0, StampState::Frozen)])
+        );
     }
 
     /// Security review of item 309 (M2): a sample whose timestamp and values both stay for three reads in a row is

@@ -788,13 +788,18 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   collector as a new reading. On the development PC reads a second apart advance the timestamp by about 1,000 ms
   (hw test `hw_adlx_timestamps_advance_between_reads_a_second_apart`). A driver that does not keep the
   timestamp would silence the GPU for good (security review of item 309, M2): after three reads in a row whose
-  values change while the timestamp stays (`gpu::STAMP_READS`), the GPU's values are sent without the check,
-  except a read that repeats the previous read's values, and the source is Degraded `NotSupported` naming the GPU;
-  after three reads in a row that repeat both the timestamp and the values, the sample is frozen: nothing is sent
-  and the source is Degraded `Hung`. An advance ends either, each change is logged. Three reads: a sample ADLX
-  gives again repeats its values exactly, so one read within ADLX's own refresh does not decide, and a GPU loses
-  at most 3 s of values. The collector writes the values of a Degraded agent source and reports the source
-  Degraded with the agent's reason (`FrameWriter::degraded`; it was dropped). Live here (2026-10-04, idle): 17 series (11 on the RX 9070, 6 on
+  values change while the timestamp stays (`gpu::STAMP_READS`), the driver is taken not to keep it until the
+  session reopens: every read of the GPU is sent (a repeat cannot be told from an idle GPU's reading) and the
+  source is Degraded `NotSupported` naming the GPU. With a kept timestamp, three reads in a row that repeat both
+  the timestamp and the values are a frozen sample: nothing is sent and the source is Degraded `Hung`, which an
+  advance or new values end. Without one, a frozen sample takes 60 reads in a row that repeat the values
+  (`gpu::UNKEPT_FROZEN_READS`): on 2026-11-16 the RX 9070's 13 stored ADLX values stayed the same at idle, while
+  its timestamp advanced, for up to 14 reads in a row (security review of item 309, N2: at three, an idle GPU was
+  judged frozen and its state flipped with its load, a warning each time). Values compare bit for bit (a NaN
+  repeats as itself); each change of state is logged. Three reads: a sample ADLX gives again repeats its values
+  exactly, so one read within ADLX's own refresh does not decide, and a GPU loses at most 3 s of values. The
+  collector writes the values of a Degraded agent source and reports the source Degraded with the agent's reason
+  (`FrameWriter::degraded`; it was dropped). Live here (2026-10-04, idle): 17 series (11 on the RX 9070, 6 on
   the iGPU); edge temperatures equal to D3DKMT's (31 and 53 °C), used VRAM equal to PDH dedicated usage (2.25 GiB,
   3.0 MiB).
 
@@ -904,9 +909,10 @@ definition; a threshold needs load measurements)*.
   source re-checks every 10 minutes (R26-F02, R26b-F02). Reads ask only for the
   declared, supported fields of the declared GPUs; PCIe throughput every 5 s when its call takes more than 10 ms
   (R26-F07). The agent's `gpus` merge puts the AMD GPUs first, then the NVIDIA ones, in the one `Gpus` declaration,
-  and sends one `GpuStatus`: `Ok` when a vendor runs and no other is refused, `Degraded` with the refused vendor's
-  reason and detail when one runs and another is refused (R26-F03), otherwise the most telling reason with each
-  vendor's detail. The module audits are process-wide: every vendor's audit accepts the files any vendor verified
+  and sends one `GpuStatus`: `Ok` when a vendor runs and no other is refused or Degraded, `Degraded` when one runs
+  (Ok or Degraded) and another is refused (R26-F03) or a vendor is Degraded (security review of item 309, N1: an
+  Ok NVML source hid the AMD source's Degraded timestamp or frozen sample), with a refusal's reason first and each
+  such vendor's name, reason and detail, otherwise the most telling reason with each vendor's detail. The module audits are process-wide: every vendor's audit accepts the files any vendor verified
   and loaded, and modules directly in the driver-store folder of such a file (§9 step 7, R26-F01, R26-F02). `[vendors] adlx` (`Configure.gpu`) switches both vendors until
   `Configure` gains a switch of its own. The collector's `nvml` provider writes the series and follows the `adlx`
   provider's verdicts; the judge uses the NVML die temperature of an NVIDIA GPU (§5.6). Tests: a first-party fake
