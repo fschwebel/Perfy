@@ -551,11 +551,16 @@ impl Harness {
     pub fn hearing(name: &str, ended: EndedListener) -> Harness {
         Harness::build(
             name,
-            true,
+            Some(synth::Machine::reference().facts()),
             synth::Machine::reference(),
             |_| false,
             Some(ended),
         )
+    }
+
+    /// [`Harness::new`] with `facts` as the inventory snapshot stored before the start (`None`: no snapshot).
+    pub fn with_facts(name: &str, facts: Option<Vec<perfy_model::inventory::Item>>) -> Harness {
+        Harness::build(name, facts, synth::Machine::reference(), |_| false, None)
     }
 
     fn with_late(
@@ -564,12 +569,13 @@ impl Harness {
         machine: synth::Machine,
         is_late: impl Fn(&SeriesDesc) -> bool,
     ) -> Harness {
+        let facts = facts.then(|| machine.facts());
         Harness::build(name, facts, machine, is_late, None)
     }
 
     fn build(
         name: &str,
-        facts: bool,
+        facts: Option<Vec<perfy_model::inventory::Item>>,
         machine: synth::Machine,
         is_late: impl Fn(&SeriesDesc) -> bool,
         ended: Option<EndedListener>,
@@ -579,9 +585,8 @@ impl Harness {
         let mut writer = Writer::resume(conn, StagePolicy::default()).expect("writer");
         let now = Timestamp::from_secs(T0);
         writer.register_group(G1, "1s", 1_000_000).expect("group");
-        if facts {
-            let snapshot =
-                Snapshot::new(Timestamp::from_secs(T0 - 1), machine.facts()).expect("snapshot");
+        if let Some(facts) = facts {
+            let snapshot = Snapshot::new(Timestamp::from_secs(T0 - 1), facts).expect("snapshot");
             writer.record_inventory(&snapshot).expect("inventory");
         }
         let mut ids = HashMap::new();

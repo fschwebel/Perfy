@@ -11965,7 +11965,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `score_lanes_name_drives_by_their_device_and_leave_out_unplugged_ones_in_both_themes`; `perfy-collector`
   `advice_drive::tests::a_hard_disk_is_known_whatever_the_whitespace_runs_of_its_model`,
   `workload_cmd::tests::a_limiter_disk_takes_its_medium_whatever_the_whitespace_runs_of_its_model`,
-  `relabel_worker::tests::the_stores_disk_is_known_whatever_the_whitespace_runs_of_its_model`.
+  `relabel_worker::tests::the_stores_disk_is_known_whatever_the_whitespace_runs_of_its_model`, (item 308)
+  `relabel::tests::the_relabel_scores_a_flash_drive_whose_model_holds_a_double_space_as_flash`.
 - **Instances**:
   - 2026-11-15: D11's removable and virtual disk filter (fixed, item 273). Checked, not affected: the collector's
     `advice_drive::hard_disk` (it only decides whether a drive's writes are read; D11 then leaves the drive out),

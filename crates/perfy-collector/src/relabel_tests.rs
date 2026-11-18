@@ -10,8 +10,10 @@ use perfy_analyze::label::{LabelReason, State};
 use perfy_analyze::record::{Role, StoredLabel};
 use perfy_analyze::score::ResourceKind;
 use perfy_analyze::signals::SecondInput;
+use perfy_analyze::synth;
 use perfy_collect::groups::LABEL_GROUP;
 use perfy_model::frame::{GroupFrame, Sample};
+use perfy_model::inventory::{Item, Snapshot};
 use perfy_store::db::{Access, open};
 use perfy_store::labels::{EpisodeRow, SessionRow};
 use perfy_store::relabel::Applied;
@@ -74,7 +76,25 @@ fn live_with(
     daily: bool,
     more: impl FnOnce(&mut Writer, &Path),
 ) -> Harness {
-    let mut h = Harness::new(name, true);
+    sealed_live(Harness::new(name, true), inputs, daily, more)
+}
+
+/// [`live`] with `facts` as the inventory snapshot stored before the start (`None`: no snapshot).
+pub(crate) fn live_with_facts(
+    name: &str,
+    inputs: &[SecondInput],
+    facts: Option<Vec<Item>>,
+) -> Harness {
+    sealed_live(Harness::with_facts(name, facts), inputs, false, |_, _| {})
+}
+
+/// Feeds `inputs` to `h`, then seals every block (with `daily`, also the next day's daily job).
+fn sealed_live(
+    mut h: Harness,
+    inputs: &[SecondInput],
+    daily: bool,
+    more: impl FnOnce(&mut Writer, &Path),
+) -> Harness {
     for i in inputs {
         h.feed(i);
     }
@@ -436,9 +456,10 @@ fn an_aged_f10d_store_is_relabelled_to_the_live_labels() {
     assert!(pending_starts(&db).is_empty());
 }
 
-/// A raise of `CLASSIFIER_VERSION` (item 308: 13 to 14) makes every block the previous build labelled pending, and
-/// the relabel gives each of its seconds this build's version; where the new rules agree with the old ones (here no
-/// drive whose model holds a whitespace run) the labels, episodes and sessions are the live store's.
+/// The listing and the stamp of a raise by one, whatever the raise changes: every block the previous build labelled
+/// is pending, and the relabel gives each of its seconds this build's version, with the labels, episodes and sessions
+/// of the live store where the two builds' rules agree (F10d's machine). What raise 14 changes is tested by
+/// [`the_relabel_scores_a_flash_drive_whose_model_holds_a_double_space_as_flash`].
 #[test]
 fn the_seconds_of_the_previous_version_are_relabelled_to_this_one() {
     let inputs = f10d(4 * 3600 - 1500);
@@ -462,6 +483,118 @@ fn the_seconds_of_the_previous_version_are_relabelled_to_this_one() {
         (labels(&db, from, to), rows(&db), pending_starts(&db)),
         (reference, rows(&live_db), Vec::new()),
         "every second, episode and session of this version"
+    );
+}
+
+/// The reference machine's inventory with its second drive (`B Fixture HDD` in its entity key, no NVMe health
+/// series) listed as `(model, class)`, or not listed.
+fn facts_with_second_drive(listed: Option<(&str, &str)>) -> Vec<Item> {
+    let mut items: Vec<Item> = synth::Machine::reference()
+        .facts()
+        .into_iter()
+        .filter(|i| !i.key.starts_with("disk.1."))
+        .collect();
+    if let Some((model, class)) = listed {
+        items.push(Item::new("disk.1.model", model).expect("item"));
+        items.push(Item::new("disk.1.class", class).expect("item"));
+    }
+    items
+}
+
+/// Seconds of the copy of [`copy_to_the_second_drive`].
+const COPY_S: i64 = 120;
+
+/// Five minutes of an idle desktop, then [`COPY_S`] seconds of a copy to the reference machine's second drive at
+/// full active time, with a queue and 1 ms of latency, from `start` seconds after T0: seconds that saturate a hard
+/// disk (active time) and not a flash drive (latency below 2 ms).
+fn copy_to_the_second_drive(start: i64) -> Vec<SecondInput> {
+    let mut out: Vec<SecondInput> = traces::f1()
+        .into_iter()
+        .take(300)
+        .enumerate()
+        .map(|(n, mut i)| {
+            i.t = at(start + n as i64);
+            i
+        })
+        .collect();
+    out.extend(fixture_common::trace(COPY_S, |t| {
+        let mut i = fixture_common::base(t);
+        i.t = at(start + 300 + t);
+        i.cpu.busy = Some(0.05);
+        if let Some(d) = i.disks.get_mut(1) {
+            d.busy = Some(1.0);
+            d.queue = Some(1.5);
+            d.latency_ms = Some(1.0);
+            d.write_latency_ms = Some(1.0);
+            d.write_bytes_per_s = Some(400e6);
+            d.avg_transfer_bytes = Some(1_048_576.0);
+        }
+        let mut copy = fixture_common::process(800, "explorer.exe", 0.3);
+        copy.io_bytes_per_s = 400e6;
+        fixture_common::add(&mut i, [copy]);
+        i
+    }));
+    out
+}
+
+/// The stored DISK score of the reference machine's second drive in each of `labels`.
+fn second_drive_scores(labels: &[StoredLabel]) -> Vec<Option<f64>> {
+    let drive = synth::reference_series()
+        .into_iter()
+        .map(|d| d.key.entity)
+        .filter(|e| e.as_str().starts_with("disk/"))
+        .max()
+        .expect("two drives");
+    labels
+        .iter()
+        .map(|l| {
+            l.resources
+                .iter()
+                .find(|r| r.kind == ResourceKind::Disk && r.entity == drive)
+                .and_then(|r| r.score)
+        })
+        .collect()
+}
+
+/// BC-2952 (item 308): a store labelled by version 13 on a machine whose inventory lists a flash drive with a double
+/// space in its model (`B  Fixture  HDD`, class `ssd`; its key holds `B Fixture HDD`). Version 13 compared the models
+/// whole, found no facts for the drive and scored its seconds with the hard-disk formula, so a copy at full active
+/// time with 1 ms of latency read as saturated; the relabel scores them with the flash formula. The aged store is
+/// built as version 13 wrote it: the online classifier of this build over an inventory that does not list the drive
+/// (the facts version 13 found for it), the labels stamped version 13, then the snapshot with the double space,
+/// stored after it, which the relabel reads.
+#[test]
+fn the_relabel_scores_a_flash_drive_whose_model_holds_a_double_space_as_flash() {
+    let start = 3600;
+    let inputs = copy_to_the_second_drive(start);
+    let h = live_with_facts(
+        "relabel-double-space-live",
+        &inputs,
+        Some(facts_with_second_drive(None)),
+    );
+    let dir = TestDir::new("relabel-double-space");
+    let db = copy(&h.dir.join("perfy.db"), &dir);
+    let previous = NOW.checked_sub(1).expect("a raise");
+    stamp(&db, Timestamp::from_micros(i64::MAX), previous, false);
+    let listed = Snapshot::new(
+        Timestamp::from_micros(T0 * SECOND_US - SECOND_US / 2),
+        facts_with_second_drive(Some(("B  Fixture  HDD", "ssd"))),
+    )
+    .expect("snapshot");
+    writer(&db).record_inventory(&listed).expect("inventory");
+    let copy_seconds = (at(start + 300), at(start + 300 + COPY_S));
+    let saturated = |path: &Path| {
+        second_drive_scores(&labels(path, copy_seconds.0, copy_seconds.1))
+            .into_iter()
+            .filter(|s| s.is_some_and(|s| s >= 0.9))
+            .count()
+    };
+    let aged = saturated(&db);
+    relabel_all(&db);
+    assert_eq!(
+        (aged >= 100, saturated(&db)),
+        (true, 0),
+        "{aged} of {COPY_S} copy seconds saturated as version 13 scored them"
     );
 }
 
