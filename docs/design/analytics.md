@@ -822,12 +822,16 @@ before it runs as a service (AGENTS.md §6).
 - **Readers meanwhile.** Every commit leaves a block's labels, its day's rollups, its episodes and sessions
   consistent with each other. Advice evaluated during the relabel reads relabelled recent days and older days not
   yet done; its Inputs line gives the share. Compare: `LABEL_CHANGES` is unchanged; a window that mixes versions is
-  "not comparable" for the workloads a raise changed until its seconds are relabelled, and for good when they are
-  older than raw retention. A raise whose changes reach only some machines counts only on those: 14 (item 308) only
-  where an inventory snapshot in effect over a compared unit lists a disk model with a whitespace run, or where
-  Compare cannot tell (a unit without a snapshot at or before its start, or more snapshots than one read returns;
-  `compare_cmd::reached`, one verdict for both sides), so on other machines a unit of version 13 and one of 14 stay
-  comparable. Timeline and Explain show the
+  "not comparable" for the workloads a raise changed until its seconds are relabelled. A unit's versions come from
+  its per-second labels only (Compare skips the check when a side has none, as for units older than raw
+  retention), so what lasts is a unit holding seconds the relabel keeps because their measurements are gone: they
+  keep the older version until raw retention removes them. A raise whose changes reach only some machines counts
+  only on those: 14 (item 308) only where an inventory snapshot in effect over a compared unit or the 300 s before
+  it (the state depth; a snapshot applies from the second after it was taken) lists a disk model with a whitespace
+  run, or where Compare cannot tell: no snapshot in effect 300 s before a unit, a row of the range that does not
+  decode, more rows than one read returns, or an inventory that cannot be read (logged once per run of failed
+  reads, the comparison goes on; `compare_cmd::reached`, one verdict for both sides). On other machines a unit of
+  version 13 and one of 14 stay comparable. Timeline and Explain show the
   new labels; Explain's "labelled by an older version" note remains for kept seconds.
 - **Failure isolation (AGENTS.md §15).** A block that cannot be relabelled (its own label rows do not decode or do
   not fit its ticks, or the classifier panics, caught per block) is logged once and recorded as kept for the version,

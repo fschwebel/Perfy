@@ -85,7 +85,15 @@ fn runs_before_and_after_a_change_compare_with_intervals_and_limiter_shares() {
         workload: None,
         label: Some("build".to_owned()),
     };
-    let c = compare(&view, a, b, &filter, ("before", "after")).expect("compare");
+    let c = compare(
+        &view,
+        a,
+        b,
+        &filter,
+        ("before", "after"),
+        &crate::logging::null(),
+    )
+    .expect("compare");
     assert_eq!((c.a.units, c.b.units), (4, 4));
     let wall = c
         .metrics
@@ -111,14 +119,25 @@ fn runs_before_and_after_a_change_compare_with_intervals_and_limiter_shares() {
             label: None,
         },
         ("before", "after"),
+        &crate::logging::null(),
     )
     .expect("compare sessions");
     assert_eq!((sessions.a.units, sessions.b.units), (4, 4));
     assert!(
-        compare(&view, b, a, &filter, ("x", "y")).is_ok(),
+        compare(&view, b, a, &filter, ("x", "y"), &crate::logging::null()).is_ok(),
         "swapped windows are still windows"
     );
-    assert!(compare(&view, (b.1, b.0), a, &filter, ("x", "y")).is_err());
+    assert!(
+        compare(
+            &view,
+            (b.1, b.0),
+            a,
+            &filter,
+            ("x", "y"),
+            &crate::logging::null()
+        )
+        .is_err()
+    );
 }
 
 /// The store of LE-05: day 0 holds 15 min of general use, the F3 game (2 min) and 15 min of general use; day 1 the
@@ -159,6 +178,7 @@ fn units_of_different_workloads_are_not_comparable_whatever_the_window_mix() {
         ),
         &Filter::default(),
         ("A", "B"),
+        &crate::logging::null(),
     )
     .expect("compare");
     assert_eq!((c.a.units, c.b.units), (1, 1), "one session a side");
@@ -195,7 +215,15 @@ fn the_mix_of_one_workload_units_is_comparable() {
         workload: Some(Workload::Build),
         label: None,
     };
-    let c = compare(&view, day(1), day(1), &builds, ("A", "B")).expect("compare");
+    let c = compare(
+        &view,
+        day(1),
+        day(1),
+        &builds,
+        ("A", "B"),
+        &crate::logging::null(),
+    )
+    .expect("compare");
     assert!(
         !c.warnings
             .iter()
@@ -203,7 +231,15 @@ fn the_mix_of_one_workload_units_is_comparable() {
         "{:?}",
         c.warnings
     );
-    let c = compare(&view, day(0), day(1), &builds, ("A", "B")).expect("compare");
+    let c = compare(
+        &view,
+        day(0),
+        day(1),
+        &builds,
+        ("A", "B"),
+        &crate::logging::null(),
+    )
+    .expect("compare");
     assert_eq!((c.a.units, c.b.units), (0, 1));
     assert!(
         c.not_checked.iter().any(|n| n.starts_with("workload mix")),
@@ -349,9 +385,9 @@ fn builds_across_a_classifier_raise_stay_comparable() {
 }
 
 /// Item 308 (BC-2952): a BUILD session labelled by classifier version 13 at 00:10 and one labelled by version 14 at
-/// 04:10 (the next 4 h block), on a store whose inventory snapshot before them holds `facts` (`None`: no snapshot);
-/// whether Compare says that the classifier versions differ.
-fn versions_differ_across_raise_14(name: &str, facts: Option<Vec<Item>>) -> bool {
+/// 04:10 (the next 4 h block), on a store whose inventory snapshot before them holds `facts` (`None`: no snapshot),
+/// its inventory table `damaged` or not; whether Compare says that the classifier versions differ.
+fn versions_differ_across_raise_14(name: &str, facts: Option<Vec<Item>>, damaged: bool) -> bool {
     let f2 = fixture_common::traces::f2();
     let second_block = 4 * 3600;
     let inputs: Vec<SecondInput> = [600, second_block + 600]
@@ -364,6 +400,9 @@ fn versions_differ_across_raise_14(name: &str, facts: Option<Vec<Item>>) -> bool
     let block = Timestamp::from_secs(T0 + second_block);
     crate::relabel::tests::stamp(&db, Timestamp::from_micros(i64::MAX), 14, false);
     crate::relabel::tests::stamp(&db, block, 13, false);
+    if damaged {
+        damage_the_inventory_table(&dir);
+    }
     let view = StoreView::open(&db).expect("view");
     let c = compare(
         &view,
@@ -374,6 +413,7 @@ fn versions_differ_across_raise_14(name: &str, facts: Option<Vec<Item>>) -> bool
             label: None,
         },
         ("version 13", "version 14"),
+        &crate::logging::null(),
     )
     .expect("compare");
     assert_eq!((c.a.units, c.b.units), (1, 1), "one build a side");
@@ -389,6 +429,190 @@ fn facts_listing_the_second_drive_as(model: &str) -> Option<Vec<Item>> {
     ))))
 }
 
+/// The second drive as a machine without a whitespace run lists it, and as one with a run.
+const PLAIN: Option<&str> = Some("B Fixture HDD");
+const RUN: Option<&str> = Some("B  Fixture  HDD");
+
+/// A store whose inventory table holds `rows`: (seconds after T0, the model the second drive is listed under, or
+/// `None` for a row that does not decode).
+fn inventory_store(dir: &TestDir, rows: &[(i64, Option<&str>)]) -> StoreView {
+    let db = dir.join("perfy.db");
+    let conn = open(&db, Access::ReadWrite).expect("create");
+    conn.execute_batch("BEGIN").expect("begin");
+    for (s, model) in rows {
+        let at = Timestamp::from_secs(T0 + s);
+        let data = match model {
+            Some(m) => perfy_store::inventory::encode(
+                &perfy_model::inventory::Snapshot::new(
+                    at,
+                    crate::relabel::tests::facts_with_second_drive(Some((m, "hdd"))),
+                )
+                .expect("snapshot"),
+            ),
+            None => vec![0xFF, 0x01],
+        };
+        conn.execute(
+            "INSERT INTO inventory_snapshot (ts, data) VALUES (?1, ?2)",
+            (at.micros(), data.as_slice()),
+        )
+        .expect("row");
+    }
+    conn.execute_batch("COMMIT").expect("commit");
+    drop(conn);
+    StoreView::open(&db).expect("view")
+}
+
+/// A BUILD unit over `[start, end)`, seconds after T0.
+fn unit_over(start: i64, end: i64) -> Unit {
+    Unit {
+        start: Timestamp::from_secs(T0 + start),
+        end: Timestamp::from_secs(T0 + end),
+        workload: Some(Workload::Build),
+        label: None,
+        values: Vec::new(),
+        limiters: Vec::new(),
+        seconds: 0,
+        coverage: None,
+        versions: Vec::new(),
+    }
+}
+
+/// Whether raise 14 counts for `units` on the store `view`.
+fn reached_by(view: &StoreView, units: &[Unit]) -> bool {
+    reached(
+        view,
+        &units.iter().collect::<Vec<_>>(),
+        &crate::logging::null(),
+    )
+    .disk_model_run
+}
+
+/// Item 308: under snapshots without a whitespace run, raise 14 does not count.
+#[test]
+fn units_under_snapshots_without_a_whitespace_run_are_not_reached() {
+    let dir = TestDir::new("compare-reached-plain");
+    let view = inventory_store(&dir, &[(0, PLAIN), (1300, PLAIN)]);
+    assert!(!reached_by(&view, &[unit_over(1000, 1600)]));
+}
+
+/// Item 308: a snapshot taken inside a unit counts (the classifier applies it from the next second).
+#[test]
+fn a_snapshot_taken_inside_a_unit_counts() {
+    let dir = TestDir::new("compare-reached-inside");
+    let view = inventory_store(&dir, &[(0, PLAIN), (1300, RUN)]);
+    assert!(reached_by(&view, &[unit_over(1000, 1600)]));
+}
+
+/// Item 308: the classifier applies a snapshot from the second after it was taken (`LabelEngine::step`), so one
+/// taken exactly at a unit's start is not in effect at its first second; with no earlier one, Compare cannot tell.
+#[test]
+fn a_snapshot_taken_at_a_units_start_does_not_cover_it() {
+    let dir = TestDir::new("compare-reached-at-start");
+    let view = inventory_store(&dir, &[(1000, PLAIN)]);
+    assert!(reached_by(&view, &[unit_over(1000, 1600)]));
+}
+
+/// Item 308: a unit's first labels carry up to 300 s of the classifier's state, so the snapshot in effect 300 s
+/// before the unit counts: here it lists the drive with a run, and a snapshot without one follows 100 s before.
+#[test]
+fn the_snapshot_in_effect_five_minutes_before_a_unit_counts() {
+    let dir = TestDir::new("compare-reached-lookback");
+    let view = inventory_store(&dir, &[(1000, RUN), (1700, PLAIN)]);
+    assert!(reached_by(&view, &[unit_over(1800, 2400)]));
+}
+
+/// Item 308: a read that reaches the snapshot limit (`perfy_store::inventory::MAX_HISTORY` rows, one of which does
+/// not decode) may leave out a later snapshot with a run, so raise 14 counts.
+#[test]
+fn a_read_that_reaches_the_snapshot_limit_counts_raise_14() {
+    let dir = TestDir::new("compare-reached-full-read");
+    let limit = i64::try_from(perfy_store::inventory::MAX_HISTORY).expect("limit");
+    let mut rows: Vec<(i64, Option<&str>)> = vec![(0, PLAIN), (1001, None)];
+    rows.extend((2..=limit).map(|n| (1000 + n, PLAIN)));
+    rows.push((1000 + limit + 1, RUN));
+    let view = inventory_store(&dir, &rows);
+    assert!(reached_by(&view, &[unit_over(1000, 1000 + limit + 100)]));
+}
+
+/// Overwrites the root page of the inventory table of the store at `dir` (a damaged table: its reads fail).
+fn damage_the_inventory_table(dir: &TestDir) {
+    use std::io::{Seek, SeekFrom, Write};
+    let db = dir.join("perfy.db");
+    let conn = open(&db, Access::ReadWrite).expect("open");
+    let root = conn
+        .query_row(
+            "SELECT rootpage FROM sqlite_master WHERE name = 'inventory_snapshot'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .expect("root page");
+    let page = conn
+        .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+        .expect("page size");
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .expect("checkpoint");
+    drop(conn);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&db)
+        .expect("file");
+    let at = u64::try_from((root - 1) * page).expect("offset");
+    file.seek(SeekFrom::Start(at)).expect("seek");
+    file.write_all(&vec![0xA5; usize::try_from(page).expect("size")])
+        .expect("garbage");
+}
+
+/// Item 308, AGENTS.md section 15: an inventory that cannot be read does not fail Compare: raise 14 counts, and the
+/// error is logged once for the run of failed reads (two reads here).
+#[test]
+fn an_inventory_that_cannot_be_read_counts_raise_14_and_is_logged_once() {
+    let dir = TestDir::new("compare-reached-unreadable");
+    drop(inventory_store(&dir, &[(0, PLAIN)]));
+    damage_the_inventory_table(&dir);
+    let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+    let memory = perfy_model::log::Memory::default();
+    let log = crate::logging::null();
+    log.set_level(perfy_model::log::Level::Warn);
+    log.add_target(
+        Box::new(memory.clone()),
+        perfy_model::log::Level::Warn,
+        false,
+    );
+    let unit = unit_over(1000, 1600);
+    let verdicts = [
+        reached(&view, &[&unit], &log),
+        reached(&view, &[&unit], &log),
+    ];
+    let logged = memory
+        .lines()
+        .iter()
+        .filter(|l| l.contains("the inventory was not read"))
+        .count();
+    assert_eq!((verdicts, logged), ([Reached::ALL, Reached::ALL], 1));
+}
+
+/// Item 308: the snapshot limit itself: a read of exactly `MAX_HISTORY` rows within the range is whole and counts as
+/// read, one more row and raise 14 counts.
+#[test]
+fn the_snapshot_limit_falls_back_only_beyond_it() {
+    let limit = i64::try_from(perfy_store::inventory::MAX_HISTORY).expect("limit");
+    let plain = |n: i64| -> Vec<(i64, Option<&str>)> {
+        std::iter::once((0, PLAIN))
+            .chain((1..=n).map(|k| (1000 + k, PLAIN)))
+            .collect()
+    };
+    let full = TestDir::new("compare-reached-limit-full");
+    let over = TestDir::new("compare-reached-limit-over");
+    let unit = || unit_over(1000, 1000 + limit + 100);
+    assert_eq!(
+        (
+            reached_by(&inventory_store(&full, &plain(limit)), &[unit()]),
+            reached_by(&inventory_store(&over, &plain(limit + 1)), &[unit()]),
+        ),
+        (false, true)
+    );
+}
+
 /// Item 308: raise 14 changes labels only where a disk's inventory model holds a whitespace run. On a machine
 /// without one, a build labelled by version 13 and one labelled by version 14 were labelled by the same rules.
 #[test]
@@ -396,6 +620,7 @@ fn builds_of_versions_13_and_14_compare_on_a_machine_without_a_double_space_driv
     assert!(!versions_differ_across_raise_14(
         "compare-raise-14-plain",
         facts_listing_the_second_drive_as("B Fixture HDD"),
+        false,
     ));
 }
 
@@ -406,6 +631,7 @@ fn builds_of_versions_13_and_14_do_not_compare_on_a_machine_with_a_double_space_
     assert!(versions_differ_across_raise_14(
         "compare-raise-14-double-space",
         facts_listing_the_second_drive_as("B  Fixture  HDD"),
+        false,
     ));
 }
 
@@ -415,7 +641,19 @@ fn builds_of_versions_13_and_14_do_not_compare_on_a_machine_with_a_double_space_
 fn builds_of_versions_13_and_14_do_not_compare_without_an_inventory_snapshot() {
     assert!(versions_differ_across_raise_14(
         "compare-raise-14-no-snapshot",
-        None
+        None,
+        false,
+    ));
+}
+
+/// Item 308 (BC-3043): a damaged inventory table does not fail Compare (its three inventory reads fall back), and the
+/// two builds stay not comparable, since Compare cannot tell whether raise 14 changed their labels.
+#[test]
+fn a_damaged_inventory_does_not_fail_compare_and_keeps_raise_14() {
+    assert!(versions_differ_across_raise_14(
+        "compare-raise-14-damaged",
+        facts_listing_the_second_drive_as("B Fixture HDD"),
+        true,
     ));
 }
 

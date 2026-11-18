@@ -21,11 +21,13 @@ use perfy_analyze::label::State;
 use perfy_analyze::mapper::{MachineFacts, gpu_device};
 use perfy_analyze::workload::Workload;
 use perfy_model::identity::EntityKey;
+use perfy_model::log::Logger;
 use perfy_model::time::Timestamp;
 use perfy_store::catalogue::SeriesEntry;
 use perfy_store::event::Event;
 use perfy_store::view::StoreView;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const SECOND_US: i64 = 1_000_000;
 const DAY_US: i64 = 86_400 * SECOND_US;
@@ -189,45 +191,82 @@ pub(crate) fn rules_version(version: u32, workload: Option<Workload>, reached: R
         .unwrap_or(1)
 }
 
-/// What the inventory snapshots in effect over `units` tell of the machine (item 308): for each unit, the snapshot
-/// in effect at its start and those taken within it, read as the classifier reads them
-/// (`StoreView::inventory_history`, `MachineFacts::from_items`; a row that does not decode is skipped by both).
-/// [`Reached::ALL`] when one of them lists a disk model with a whitespace run, and when Compare cannot tell: a unit
-/// with no snapshot taken at or before its start, or more snapshots over the units' range than one read returns.
-fn reached(view: &StoreView, units: &[&Unit]) -> Result<Reached, String> {
+/// How long before a unit the facts in effect still shape its labels: every state behind a per-second label is at
+/// most 300 s deep (analytics.md §11.3, Determinism), so the facts of the 300 s before a unit count for it.
+const FACTS_LOOKBACK_US: i64 = 300 * SECOND_US;
+
+/// Whether the current run of failed inventory reads of Compare was logged (once per run of failures in the process;
+/// a read that succeeds ends the run).
+static INVENTORY_UNREAD_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// An inventory read of Compare: its value, or `None` when it failed, logged once per run of failed reads. The
+/// inventory is an optional input of a comparison (BC-3043, AGENTS.md section 15): without it Compare names no
+/// discrete GPU's temperature and no disk's medium, and counts raise 14 for every unit ([`reached`]).
+fn inventory_read<T, E: std::fmt::Display>(read: Result<T, E>, log: &Logger) -> Option<T> {
+    match read {
+        Ok(v) => {
+            INVENTORY_UNREAD_LOGGED.store(false, Ordering::Relaxed);
+            Some(v)
+        }
+        Err(e) => {
+            if !INVENTORY_UNREAD_LOGGED.swap(true, Ordering::Relaxed) {
+                log.warn(
+                    "compare",
+                    &format!(
+                        "the inventory was not read, so Compare goes on without its facts and counts classifier \
+                         version 14 as a change for every unit: {e}"
+                    ),
+                );
+            }
+            None
+        }
+    }
+}
+
+/// What the inventory snapshots in effect over `units` tell of the machine (item 308). For each unit, the facts of
+/// its seconds and of the [`FACTS_LOOKBACK_US`] before it: the snapshot in effect at that start (the last one taken
+/// before it: the classifier applies a snapshot from the second after it was taken, `LabelEngine::step`) and those
+/// taken until the unit's end, read as the classifier reads them (`MachineFacts::from_items`), one decoded snapshot
+/// at a time. [`Reached::ALL`] when one of them lists a disk model with a whitespace run, and when Compare cannot
+/// tell: a unit with no snapshot in effect at that start, a row of the range that does not decode, more rows within
+/// the range than one read returns (`perfy_store::inventory::MAX_HISTORY`), or an inventory that cannot be read,
+/// which is logged once per run of failed reads and does not fail Compare (AGENTS.md section 15).
+fn reached(view: &StoreView, units: &[&Unit], log: &Logger) -> Reached {
+    let start =
+        |u: &Unit| Timestamp::from_micros(u.start.micros().saturating_sub(FACTS_LOOKBACK_US));
     let (Some(from), Some(to)) = (
-        units.iter().map(|u| u.start).min(),
+        units.iter().map(|u| start(u)).min(),
         units.iter().map(|u| u.end).max(),
     ) else {
-        return Ok(Reached::ALL);
+        return Reached::ALL;
     };
-    let (before, within) = view.inventory_history(from, to).map_err(ctx("inventory"))?;
-    if within.len() >= perfy_store::inventory::MAX_HISTORY {
-        return Ok(Reached::ALL);
+    let read = view.inventory_history_with(from, to, |s| {
+        (
+            s.taken_at,
+            MachineFacts::from_items(s.items()).has_disk_model_with_whitespace_run(),
+        )
+    });
+    let Some(read) = inventory_read(read, log) else {
+        return Reached::ALL;
+    };
+    if read.truncated || read.skipped > 0 {
+        return Reached::ALL;
     }
     // By time: the snapshot before the range, then those within it.
-    let snapshots: Vec<(Timestamp, bool)> = before
-        .iter()
-        .chain(&within)
-        .map(|s| {
-            (
-                s.taken_at,
-                MachineFacts::from_items(s.items()).has_disk_model_with_whitespace_run(),
-            )
-        })
-        .collect();
+    let snapshots: Vec<(Timestamp, bool)> = read.before.into_iter().chain(read.within).collect();
     let disk_model_run = units.iter().any(|u| {
-        let Some(first) = snapshots.iter().rposition(|(t, _)| *t <= u.start) else {
+        let from = start(u);
+        let Some(first) = snapshots.iter().rposition(|(t, _)| *t < from) else {
             return true;
         };
-        // The snapshot in effect at the start (taken at or before it), then those taken before the end.
+        // The snapshot in effect at `from` (taken before it), then those taken before the unit's end.
         snapshots
             .iter()
             .skip(first)
-            .take_while(|(t, _)| *t <= u.start || *t < u.end)
+            .take_while(|(t, _)| *t < u.end)
             .any(|(_, run)| *run)
     });
-    Ok(Reached { disk_model_run })
+    Reached { disk_model_run }
 }
 
 /// How the units are chosen.
@@ -517,13 +556,15 @@ fn side(
     })
 }
 
-/// Compares the windows `a` and `b` of the store.
+/// Compares the windows `a` and `b` of the store; `log` takes what is read with a fallback instead of failing the
+/// comparison ([`reached`]).
 pub fn compare(
     view: &StoreView,
     a: (Timestamp, Timestamp),
     b: (Timestamp, Timestamp),
     filter: &Filter,
     names: (&str, &str),
+    log: &Logger,
 ) -> Result<Comparison, String> {
     for (x, y) in [a, b] {
         if x >= y {
@@ -531,16 +572,15 @@ pub fn compare(
         }
     }
     let entries = view.series().map_err(ctx("catalogue"))?;
-    let facts = view
-        .latest_inventory()
-        .map_err(ctx("inventory"))?
+    let facts = inventory_read(view.latest_inventory(), log)
+        .flatten()
         .map(|s| MachineFacts::from_items(s.items()))
         .unwrap_or_default();
-    let label_names = Names::new(view, &entries)?;
+    let label_names = Names::from_facts(facts.clone(), &entries);
     let sources = Sources::new(&entries, &facts);
     let (ua, ub) = (units(view, a, filter)?, units(view, b, filter)?);
     // Item 308: one verdict for both sides, so that two units labelled by one version keep one rules version.
-    let reached = reached(view, &ua.iter().chain(&ub).collect::<Vec<_>>())?;
+    let reached = reached(view, &ua.iter().chain(&ub).collect::<Vec<_>>(), log);
     let labels = (&label_names, &sources);
     let sa = side(view, labels, reached, (names.0, a), ua)?;
     let sb = side(view, labels, reached, (names.1, b), ub)?;

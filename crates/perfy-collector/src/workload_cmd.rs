@@ -78,6 +78,11 @@ impl Names {
             .as_ref()
             .map(|s| MachineFacts::from_items(s.items()))
             .unwrap_or_default();
+        Ok(Names::from_facts(disks, entries))
+    }
+
+    /// [`Names::new`] with the facts of an inventory snapshot already read (`MachineFacts::default()` without one).
+    pub(crate) fn from_facts(disks: MachineFacts, entries: &[SeriesEntry]) -> Names {
         let set = |pred: &dyn Fn(&SeriesEntry) -> bool| -> BTreeSet<String> {
             entries
                 .iter()
@@ -85,11 +90,11 @@ impl Names {
                 .map(|e| e.entity.clone())
                 .collect()
         };
-        Ok(Names {
+        Names {
             disks,
             nvme_entities: set(&|e| e.source == "nvme"),
             wifi_entities: set(&|e| e.metric == "net.wifi.rssi"),
-        })
+        }
     }
 
     pub(crate) fn resource(&self, kind: ResourceKind, entity: &str) -> ResourceRef {

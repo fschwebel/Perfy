@@ -81,34 +81,77 @@ pub fn history(
     from: Timestamp,
     to: Timestamp,
 ) -> rusqlite::Result<(Option<Snapshot>, Vec<Snapshot>)> {
-    // The lower bound of the first query is i64::MIN: the snapshots before `from`, newest first.
-    let decoded = |sql: &str, lo: i64, hi: i64, limit: i64| -> rusqlite::Result<Vec<Snapshot>> {
-        let mut st = conn.prepare(sql)?;
-        let rows = st
-            .query_map((lo, hi, limit), |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(ts, data)| decode(Timestamp::from_micros(ts), &data).ok())
-            .collect())
-    };
-    let before = decoded(
-        "SELECT ts, data FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 ORDER BY ts DESC, id DESC LIMIT ?3",
-        i64::MIN,
-        from.micros(),
-        16,
-    )?
-    .into_iter()
-    .next();
-    let within = decoded(
-        "SELECT ts, data FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 ORDER BY ts, id LIMIT ?3",
-        from.micros(),
-        to.micros(),
-        MAX_HISTORY as i64,
+    let read = history_with(conn, from, to, |s| s)?;
+    Ok((read.before, read.within))
+}
+
+/// What [`history_with`] read, each snapshot already mapped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRead<T> {
+    /// The last snapshot taken before the range that decodes (among the 16 newest rows before it).
+    pub before: Option<T>,
+    /// The snapshots taken within the range, by time.
+    pub within: Vec<T>,
+    /// More than [`MAX_HISTORY`] rows were stored within the range: the read ended at that many rows, counted
+    /// before decoding, so a row that does not decode counts.
+    pub truncated: bool,
+    /// Rows that did not decode: within the range, and before it up to the first one that decodes.
+    pub skipped: u32,
+}
+
+/// [`history`] with each snapshot mapped by `f` as soon as it is decoded, so that one decoded snapshot is held at a
+/// time, and with what the read left out ([`HistoryRead::truncated`], [`HistoryRead::skipped`]).
+pub fn history_with<T>(
+    conn: &Connection,
+    from: Timestamp,
+    to: Timestamp,
+    mut f: impl FnMut(Snapshot) -> T,
+) -> rusqlite::Result<HistoryRead<T>> {
+    let mut skipped = 0u32;
+    let mut before = None;
+    // The lower bound is i64::MIN: the snapshots before `from`, newest first.
+    let mut st = conn.prepare(
+        "SELECT ts, data FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 ORDER BY ts DESC, id DESC LIMIT 16",
     )?;
-    Ok((before, within))
+    let mut rows = st.query((i64::MIN, from.micros()))?;
+    while let Some(row) = rows.next()? {
+        let data: Vec<u8> = row.get(1)?;
+        match decode(Timestamp::from_micros(row.get(0)?), &data) {
+            Ok(s) => {
+                before = Some(f(s));
+                break;
+            }
+            Err(_) => skipped = skipped.saturating_add(1),
+        }
+    }
+    drop(rows);
+    let mut st = conn.prepare(
+        "SELECT ts, data FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 ORDER BY ts, id LIMIT ?3",
+    )?;
+    // One row more than the limit tells a full read from a read of exactly the limit.
+    let limit = i64::try_from(MAX_HISTORY.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut rows = st.query((from.micros(), to.micros(), limit))?;
+    let mut within = Vec::new();
+    let mut read = 0usize;
+    let mut truncated = false;
+    while let Some(row) = rows.next()? {
+        if read >= MAX_HISTORY {
+            truncated = true;
+            break;
+        }
+        read = read.saturating_add(1);
+        let data: Vec<u8> = row.get(1)?;
+        match decode(Timestamp::from_micros(row.get(0)?), &data) {
+            Ok(s) => within.push(f(s)),
+            Err(_) => skipped = skipped.saturating_add(1),
+        }
+    }
+    Ok(HistoryRead {
+        before,
+        within,
+        truncated,
+        skipped,
+    })
 }
 
 /// The number of stored snapshots and the time of the last one.
@@ -535,6 +578,84 @@ mod tests {
         let (before, within) =
             history(&conn, Timestamp::from_secs(0), Timestamp::from_secs(15)).expect("history");
         assert!(before.is_none() && within.len() == 1);
+    }
+
+    /// Stores raw rows of the inventory table: `(seconds, value)`, a snapshot of `wsl.config` = `value`, or a row
+    /// that does not decode for `None`.
+    fn raw_rows(conn: &Connection, rows: impl IntoIterator<Item = (i64, Option<String>)>) {
+        conn.execute_batch("BEGIN").expect("begin");
+        for (t, v) in rows {
+            let data = v.map_or_else(
+                || vec![0xFF, 0x01],
+                |v| encode(&snap(t, &[("wsl.config", &v)])),
+            );
+            conn.execute(
+                "INSERT INTO inventory_snapshot (ts, data) VALUES (?1, ?2)",
+                (Timestamp::from_secs(t).micros(), data.as_slice()),
+            )
+            .expect("row");
+        }
+        conn.execute_batch("COMMIT").expect("commit");
+    }
+
+    /// Item 308: a read of more than `MAX_HISTORY` rows within the range says it was cut, counted on the raw rows:
+    /// with a row that does not decode among them, `MAX_HISTORY - 1` snapshots are read and the read is still cut.
+    /// Exactly `MAX_HISTORY` rows are not cut.
+    #[test]
+    fn a_history_read_counts_its_limit_on_the_raw_rows() {
+        let dir = TestDir::new("store-inventory-history-limit");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let n = i64::try_from(MAX_HISTORY).expect("limit");
+        raw_rows(
+            &conn,
+            (1..=n + 1).map(|t| (t, (t != 2).then(|| t.to_string()))),
+        );
+        let read = |to: i64| {
+            let r = history_with(
+                &conn,
+                Timestamp::from_secs(1),
+                Timestamp::from_secs(to),
+                |s| s.taken_at,
+            )
+            .expect("history");
+            (r.within.len(), r.truncated, r.skipped)
+        };
+        assert_eq!(
+            (read(n + 2), read(n + 1)),
+            ((MAX_HISTORY - 1, true, 1), (MAX_HISTORY - 1, false, 1))
+        );
+    }
+
+    /// Item 308: before the range, the newest row that decodes is the one in effect, and the newer rows that do not
+    /// decode are counted as skipped.
+    #[test]
+    fn a_history_read_skips_the_rows_before_the_range_that_do_not_decode() {
+        let dir = TestDir::new("store-inventory-history-skipped");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        raw_rows(
+            &conn,
+            [
+                (10, Some("a".to_owned())),
+                (20, None),
+                (30, Some("c".to_owned())),
+            ],
+        );
+        let r = history_with(
+            &conn,
+            Timestamp::from_secs(25),
+            Timestamp::from_secs(40),
+            |s| s.taken_at.micros() / 1_000_000,
+        )
+        .expect("history");
+        assert_eq!(
+            r,
+            HistoryRead {
+                before: Some(10),
+                within: vec![30],
+                truncated: false,
+                skipped: 1,
+            }
+        );
     }
 
     /// The first snapshot is stored without events; an identical one is not stored again; a difference stores

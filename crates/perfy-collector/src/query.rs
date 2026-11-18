@@ -102,7 +102,9 @@ pub fn run(db_path: &Path, query: &Query, now: Timestamp) -> Result<String, Stri
                 workload: args.workload,
                 label: args.label.clone(),
             };
-            crate::compare_cmd::compare(&view, a, b, &filter, names)?.render()
+            // What Compare reads with a fallback is said on standard error, as by the console host.
+            let log = crate::logging::console(db_path.parent().unwrap_or(db_path));
+            crate::compare_cmd::compare(&view, a, b, &filter, names, &log)?.render()
         }
         Query::Timeline(args) => crate::timeline::render_timeline(
             &view,

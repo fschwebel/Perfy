@@ -466,8 +466,10 @@ fn handle(
         Request::HistorySpan => super::settings_wire::history_span(ctx, sid),
         Request::Compare(c) => {
             let (db, shared) = (ctx.db_path.clone(), Arc::clone(&ctx.open_block));
+            let log = Arc::clone(&ctx.log);
             on_pool_capped(ctx, sid, move || {
-                super::advice_wire::compare(&db, &shared, &c).map(|r| Reply::Compare(Box::new(r)))
+                super::advice_wire::compare(&db, &shared, &c, &log)
+                    .map(|r| Reply::Compare(Box::new(r)))
             })
         }
         Request::QuerySeries(q) => match handlers::check_query(&q) {

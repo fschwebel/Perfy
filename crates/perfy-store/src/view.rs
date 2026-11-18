@@ -356,6 +356,17 @@ impl StoreView {
         Ok(crate::inventory::history(&self.conn, from, to)?)
     }
 
+    /// [`StoreView::inventory_history`] with each snapshot mapped by `f` as it is decoded, and what the read left out
+    /// ([`crate::inventory::history_with`]).
+    pub fn inventory_history_with<T>(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+        f: impl FnMut(perfy_model::inventory::Snapshot) -> T,
+    ) -> Result<crate::inventory::HistoryRead<T>, ViewError> {
+        Ok(crate::inventory::history_with(&self.conn, from, to, f)?)
+    }
+
     /// The number of stored inventory snapshots and the time of the last one.
     pub fn inventory_summary(&self) -> Result<(u64, Option<Timestamp>), ViewError> {
         Ok(crate::inventory::summary(&self.conn)?)

@@ -13504,3 +13504,44 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `None`), which is how the cause was confirmed.
 - **Instances**:
   - 2026-11-18: `maintenance_at_start_seals_idle_groups_and_runs_the_daily_job` (fixed).
+
+### BC-3042 A capped read told complete by the count of the rows that decoded
+
+- **Class**: a read takes at most `N` rows (`LIMIT N`), drops the rows that do not decode, and its caller decides
+  whether the read was cut by comparing the number of decoded rows with `N`. A damaged row among `N` read rows
+  leaves `N - 1` and hides the cut, so rows after the limit are taken as absent.
+- **Seen in**: 2026-11-18, review of item 308: `compare_cmd::reached` took `within.len() >= MAX_HISTORY` as a full
+  read of `perfy_store::inventory::history`, whose limit applied to the raw rows; a later snapshot listing a disk
+  model with a whitespace run could be missed and raise 14 left uncounted.
+- **Search**: the capped reads of `perfy-store` (`rg -n "LIMIT \?" crates/perfy-store/src`) and every caller that
+  compares a read's length with its cap (`rg -n "len\(\) >= .*MAX|len\(\) == .*MAX" crates`). Checked, not
+  affected: `event::load_range_capped` counts the rows left out on the raw rows (`left_out`); `labels::episodes`
+  and `labels::sessions` report their damaged rows (`Read::corrupt`) and no caller infers a cut from their length;
+  `inventory::latest` and `last_names` take the newest row that decodes and infer nothing.
+- **Prevention**: the read itself says whether it was cut, counted on the raw rows (it reads `N + 1` rows), and
+  reports the rows it skipped (`inventory::HistoryRead::truncated`, `skipped`).
+- **Regression test**: `perfy-store` `inventory::tests::a_history_read_counts_its_limit_on_the_raw_rows`,
+  `a_history_read_skips_the_rows_before_the_range_that_do_not_decode`; `perfy-collector`
+  `compare_cmd::tests::a_read_that_reaches_the_snapshot_limit_counts_raise_14`,
+  `the_snapshot_limit_falls_back_only_beyond_it`.
+- **Instances**:
+  - 2026-11-18 (item 308): `compare_cmd::reached` (fixed before it reached main).
+
+### BC-3043 An optional input whose read error fails the whole reply
+
+- **Class**: a request reads an input it can do without (it names, refines or narrows the answer) and propagates
+  the input's read error with `?`, so one damaged table fails the whole answer instead of giving the answer without
+  that input and saying so.
+- **Seen in**: 2026-11-18, review of item 308: Compare read the inventory three times (`reached`, the facts of
+  `Sources`, `workload_cmd::Names::new`) and failed the `Compare` request on a damaged inventory table.
+- **Search**: the reads of the request handlers of `perfy-collector` that feed names, facts or refinements
+  (`rg -n "latest_inventory\(\)|inventory_history" crates/perfy-collector/src`). Left as designed: the Advice
+  evaluation (`workload_cmd::Names::new`, `advice_cmd`) fails on a store read error and the Advice worker reports
+  it; the online classifier and the relabel read the inventory at start or per plan with their own fallbacks.
+- **Prevention**: an optional input's read falls back (no facts, the conservative verdict), and its error is logged
+  once per run of failed reads (`compare_cmd::inventory_read`).
+- **Regression test**: `perfy-collector`
+  `compare_cmd::tests::an_inventory_that_cannot_be_read_counts_raise_14_and_is_logged_once`,
+  `a_damaged_inventory_does_not_fail_compare_and_keeps_raise_14`.
+- **Instances**:
+  - 2026-11-18 (item 308): Compare's three inventory reads (fixed before they reached main).

@@ -444,11 +444,12 @@ fn estimate(e: Option<Estimate>) -> Option<EstimateLine> {
 /// event of it into memory on a query thread.
 pub const MAX_COMPARE_WINDOW_US: i64 = 31 * 86_400_000_000;
 
-/// The `Compare` reply.
+/// The `Compare` reply; `log` is the service's ([`crate::compare_cmd::compare`]).
 pub fn compare(
     db: &Path,
     shared: &Arc<SharedOpenBlock>,
     r: &CompareRequest,
+    log: &perfy_model::log::Logger,
 ) -> Result<CompareReply, Refusal> {
     if ![r.a_from, r.a_to, r.b_from, r.b_to]
         .into_iter()
@@ -495,6 +496,7 @@ pub fn compare(
         (r.b_from, r.b_to),
         &filter,
         ("A", "B"),
+        log,
     )
     .map_err(internal)?;
     Ok(compare_reply(&c))
@@ -821,11 +823,11 @@ mod tests {
         let missing = Path::new("no-such-perfy.db");
         let shared = Arc::new(SharedOpenBlock::new());
         for (a, b) in [(32, 1), (1, 32), (365, 365)] {
-            let e = compare(missing, &shared, &request(a, b)).unwrap_err();
+            let e = compare(missing, &shared, &request(a, b), &crate::logging::null()).unwrap_err();
             assert_eq!(e.0, ErrorCode::BadRequest, "{a} {b}: {e:?}");
             assert!(e.1.contains("at most 31 days"), "{e:?}");
         }
-        let e = compare(missing, &shared, &request(31, 31)).unwrap_err();
+        let e = compare(missing, &shared, &request(31, 31), &crate::logging::null()).unwrap_err();
         assert!(!e.1.contains("31 days"), "31 days pass the cap: {e:?}");
     }
 
@@ -844,7 +846,13 @@ mod tests {
             label: None,
         };
         let shared = Arc::new(SharedOpenBlock::new());
-        let e = compare(Path::new("no-such-perfy.db"), &shared, &request(100)).unwrap_err();
+        let e = compare(
+            Path::new("no-such-perfy.db"),
+            &shared,
+            &request(100),
+            &crate::logging::null(),
+        )
+        .unwrap_err();
         assert_eq!(
             e,
             (
@@ -855,6 +863,6 @@ mod tests {
         let dir = perfy_testkit::TestDir::new("advice-wire-compare-empty");
         let db = dir.join("perfy.db");
         drop(perfy_store::db::open(&db, perfy_store::db::Access::ReadWrite).expect("create"));
-        compare(&db, &shared, &request(150)).expect("answered");
+        compare(&db, &shared, &request(150), &crate::logging::null()).expect("answered");
     }
 }
