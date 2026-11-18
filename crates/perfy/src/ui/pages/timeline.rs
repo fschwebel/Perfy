@@ -2819,32 +2819,30 @@ pub fn net_adapters(model: &crate::ui::model::Model) -> Vec<(String, String)> {
 /// The words of the classifier's trace for an adapter the window does not name ([`adapter_names`], DEC-218).
 pub const UNKNOWN_ADAPTER: &str = "(unknown adapter)";
 
-/// The length of an interface identifier at the start of `text`: the collector's shortened form `{90d4b67a...}` (13
-/// bytes) or a whole braced GUID (38 bytes); `None` otherwise.
+/// The length in bytes of an interface identifier at the start of `text`: a brace and 8 hex digits, then every hex
+/// digit, hyphen and dot that follows, and the closing brace if one does. It takes the collector's shortened form
+/// `{90d4b67a...}`, a whole braced GUID, the digits braced alone `{90d4b67a}` and a GUID cut before its end, so no
+/// group of it is left; it reads as the adapter's name, as a network code does whose instance starts with a brace
+/// (review nit: the digits braced alone stayed). `None` when `text` does not start with a brace and 8 hex digits.
 fn interface_id_len(text: &str) -> Option<usize> {
-    let hex8 = |t: &str| {
-        t.get(1..9)
-            .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
-    };
-    if text
-        .get(..13)
-        .is_some_and(|t| hex8(t) && t.ends_with("...}"))
-    {
-        return Some(13);
+    let b = text.as_bytes();
+    let hex8 = b
+        .get(1..9)
+        .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit));
+    if b.first() != Some(&b'{') || !hex8 {
+        return None;
     }
-    let whole = text.get(..38).is_some_and(|t| {
-        t.ends_with('}')
-            && t.get(1..37).is_some_and(|g| {
-                g.char_indices().all(|(i, c)| {
-                    if matches!(i, 8 | 13 | 18 | 23) {
-                        c == '-'
-                    } else {
-                        c.is_ascii_hexdigit()
-                    }
-                })
-            })
-    });
-    whole.then_some(38)
+    let mut end = 9usize;
+    while b
+        .get(end)
+        .is_some_and(|c| c.is_ascii_hexdigit() || *c == b'-' || *c == b'.')
+    {
+        end = end.saturating_add(1);
+    }
+    if b.get(end) == Some(&b'}') {
+        end = end.saturating_add(1);
+    }
+    Some(end)
 }
 
 /// `line` with each interface identifier of the collector's trace header ("Network 0 = {90d4b67a...}", or a whole
@@ -3586,14 +3584,7 @@ mod tests {
             ),
             "resources: GPU 0 = AMD Radeon RX 9070, Network 0 = Wi-Fi"
         );
-        for kept in [
-            "a { brace",
-            "{90d4b67a}",
-            "{90d4b67\u{e9}...}",
-            "\u{e9}{",
-            "{",
-            "",
-        ] {
+        for kept in ["a { brace", "{90d4b67\u{e9}...}", "\u{e9}{", "{", ""] {
             assert_eq!(adapter_names(kept, &adapters), kept);
         }
     }
@@ -3619,6 +3610,15 @@ mod tests {
         assert_eq!(
             adapter_names("{90d4b67a...}", &[]),
             UNKNOWN_ADAPTER.to_owned()
+        );
+        // Review nit: the digits braced alone, and a GUID cut before its end, are identifiers too; they stayed.
+        assert_eq!(
+            adapter_names("x {90D4B67A} y {0badc0de}", &adapters),
+            format!("x Wi-Fi y {UNKNOWN_ADAPTER}")
+        );
+        assert_eq!(
+            adapter_names("Network 2 = {0badc0de-1111-22", &adapters),
+            format!("Network 2 = {UNKNOWN_ADAPTER}")
         );
     }
 

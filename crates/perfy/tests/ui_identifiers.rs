@@ -38,8 +38,10 @@ const SERIALS: [&str; 2] = ["S3R1AL-AAAA-0001", "S3R1AL-BBBB-0002"];
 const GPU_ID: &str = r"PCI\VEN_1002&DEV_7550&SUBSYS_0E321002&REV_C0\6&2B7A1C9D&0&00000019";
 
 /// What no text of the window may hold, in lower case: every group of both GUIDs, the serials, the GPU's instance
-/// part and the forms of an entity key.
-const FORBIDDEN: [&str; 16] = [
+/// part, the digits of the adapters of the classifier's trace that no catalogue holds, and the forms of an entity key.
+const FORBIDDEN: [&str; 18] = [
+    "c0ffee00",
+    "deadbeef",
     "65616a6e",
     "1d2c",
     "4b3a",
@@ -120,6 +122,67 @@ fn identifiers_trace() -> perfy_replay::trace::Trace {
     for guid in [UNNAMED, WIFI] {
         series.push(("net.rx", adapter(guid), "iphlp", Signal::constant(2.0e6)));
         series.push(("net.tx", adapter(guid), "iphlp", Signal::constant(1.0e5)));
+    }
+    // Review m6: the classifier's record of every second, so that the live limiter line, the score lanes and the
+    // Explain panel name these devices: a gaming second limited by the adapter without an alias (LIMITED 2, GAME 2,
+    // DOMINANT_MAX 1); roles 0 off, 1 on, 3 limiter.
+    for (metric, value) in [
+        ("label.state", 2.0),
+        ("label.workload", 2.0),
+        ("label.reason", 1.0),
+        ("label.confidence", 0.8),
+        ("label.tags", 0.0),
+    ] {
+        series.push((
+            metric,
+            EntityKey::system(),
+            "analytics",
+            Signal::constant(value),
+        ));
+    }
+    let scored: [(&str, &str, EntityKey, f64, f64); 9] = [
+        (
+            "label.score.cpu_all",
+            "label.role.cpu_all",
+            EntityKey::cpu_package(0),
+            0.3,
+            0.0,
+        ),
+        (
+            "label.score.cpu_1t",
+            "label.role.cpu_1t",
+            EntityKey::cpu_package(0),
+            0.2,
+            0.0,
+        ),
+        (
+            "label.score.mem",
+            "label.role.mem",
+            EntityKey::memory(),
+            0.2,
+            0.0,
+        ),
+        ("label.score.gpu", "label.role.gpu", gpu(), 0.5, 1.0),
+        ("label.score.vram", "label.role.vram", gpu(), 0.4, 0.0),
+        ("label.score.disk", "label.role.disk", drive(0), 0.45, 1.0),
+        ("label.score.disk", "label.role.disk", drive(1), 0.42, 0.0),
+        (
+            "label.score.net",
+            "label.role.net",
+            adapter(UNNAMED),
+            0.97,
+            3.0,
+        ),
+        ("label.score.net", "label.role.net", adapter(WIFI), 0.6, 1.0),
+    ];
+    for (score_metric, role_metric, entity, score, role) in scored {
+        series.push((
+            score_metric,
+            entity.clone(),
+            "analytics",
+            Signal::constant(score),
+        ));
+        series.push((role_metric, entity, "analytics", Signal::constant(role)));
     }
     for (metric, entity, source, signal) in series {
         b.series(
@@ -309,8 +372,28 @@ fn sessions() -> SessionsReply {
     }
 }
 
-/// The fixture's source: the trace, the inventory, the Timeline, the sessions, and Advice and Compare with the
-/// adapter's change in their events.
+/// The classifier's trace of an explained second, as the collector writes it: its header names each adapter by the
+/// first 8 hex digits of its GUID, two of them adapters no catalogue holds (one braced without its "...").
+fn explain_lines() -> Vec<Line> {
+    let short = |guid: &str| format!("{}...}}", &guid[..9]);
+    [
+        "explain (recomputed from the stored data; 300 s of warm-up)".to_owned(),
+        format!(
+            "resources: GPU 0 = AMD Radeon RX 9070, Disk 0 = {DRIVE}, Disk 1 = {DRIVE}, Network 0 = {}, Network 1 = \
+             {}, Network 2 = {{c0ffee00...}}, Network 3 = {{deadbeef}}",
+            short(UNNAMED),
+            short(WIFI)
+        ),
+        "state LIMITED, dominant NET, reason DOMINANT_MAX, confidence 0.80 (High), workload GAME".to_owned(),
+        "  Network 0: raw 0.970, S~ 0.970, ON (up 89, down 0), coverage 0.92, onsets 1".to_owned(),
+    ]
+    .into_iter()
+    .map(Line)
+    .collect()
+}
+
+/// The fixture's source: the trace, the inventory, the Timeline, the sessions, the classifier's trace, and Advice and
+/// Compare with the adapter's change in their events.
 fn source() -> TraceSource {
     let mut advice = docs::advice();
     advice
@@ -320,6 +403,7 @@ fn source() -> TraceSource {
         .with_inventory(inventory())
         .with_timeline(timeline())
         .with_sessions(sessions())
+        .with_explain(explain_lines())
         .with_advice(advice)
         .with_comparison(docs::comparison())
 }
@@ -395,8 +479,40 @@ fn visit(h: &mut Harness<'static, App>, page: Page) -> Vec<(String, Vec<String>)
                 h.run_steps(40);
                 seen.push((format!("{title}, hovering lane {lane}"), window_texts(h)));
             }
+            // Review m6: a second explained, with its saturation rows, the fold of the resources not saturated and
+            // the classifier's trace open.
             h.get_by_label("Bottlenecks lanes").click();
             h.run();
+            h.run_steps(5);
+            let not_saturated = format!("{} (", perfy::ui::pages::timeline::scores::NOT_SATURATED);
+            for fold in [
+                not_saturated.as_str(),
+                perfy::ui::pages::timeline::TRACE_FOLD,
+            ] {
+                let header = |h: &Harness<'static, App>| {
+                    h.query_all_by(move |n| n.label().is_some_and(|l| l.starts_with(fold)))
+                        .next()
+                        .is_some()
+                };
+                if !header(h) {
+                    continue;
+                }
+                if let Some(node) = h
+                    .query_all_by(move |n| n.label().is_some_and(|l| l.starts_with(fold)))
+                    .next()
+                {
+                    node.scroll_to_me();
+                }
+                h.run();
+                if let Some(node) = h
+                    .query_all_by(move |n| n.label().is_some_and(|l| l.starts_with(fold)))
+                    .next()
+                {
+                    node.click();
+                }
+                h.run();
+            }
+            h.run_steps(3);
         }
         Page::Sessions => {
             let heading = h
@@ -544,6 +660,32 @@ fn devices_told_apart_by_identifiers_only_read_apart_in_both_themes() {
                 .iter()
                 .any(|t| t.contains("Limited by Network adapter 1")),
             "{look:?}: the visible period names the unnamed adapter"
+        );
+        // Review m6: the live limiter line, the Explain panel (its rows and the classifier's trace) and the score
+        // lanes name the adapters as every other place does.
+        assert!(
+            all.iter()
+                .any(|t| t.contains("Limited by: Network adapter 1 ")),
+            "{look:?}: the live limiter line"
+        );
+        assert!(
+            lanes.iter().any(|t| t.contains(
+                "Network 0 = Network adapter 1, Network 1 = Wi-Fi, Network 2 = (unknown adapter), Network 3 = \
+                 (unknown adapter)"
+            )),
+            "{look:?}: the classifier's trace: {lanes:#?}"
+        );
+        assert!(
+            lanes
+                .iter()
+                .any(|t| t.as_str() == "Explain score Network adapter 1"),
+            "{look:?}: the Explain rows"
+        );
+        assert!(
+            lanes
+                .iter()
+                .any(|t| t.starts_with("Network adapter 1: saturation score")),
+            "{look:?}: the score lanes"
         );
         let sessions = texts_of_page("Sessions");
         assert!(

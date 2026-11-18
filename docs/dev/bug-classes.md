@@ -13606,7 +13606,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   and "Network Wi-Fi (NET {65616a6e...})" on Bottlenecks); `perfy` `ui::glossary::tests`
   `shown_codes_hold_no_interface_identifier`, `inventory_identifiers_are_written_in_words`,
   `network_codes_name_the_adapter_never_its_guid`; `ui::pages::timeline::tests`
-  `the_trace_shows_no_digit_of_an_interface_guid`.
+  `the_trace_shows_no_digit_of_an_interface_guid`. The walk's fixture holds the classifier's record of every second
+  and the source answers Explain (`TraceSource::with_explain`), so that it reads the live limiter line, the score
+  lanes, the Explain rows and the classifier's trace too (review m6: they were not reached).
 - **Instances**:
   - 2026-11-18 (item 307): fixed: Components' raw inventory lines (`net.N.entity` and any braced GUID in a value);
     the code in the hover texts of the resource lanes, of Advice's state and limiter shares and of Compare's limiter
@@ -13621,6 +13623,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     source details of About (no identifier in the collector's texts found); the connection details (pipe name and
     build ids). Not machine identifiers, kept: PCI vendor and device ids, the monitor's EDID manufacturer and product
     code, the GUID of a power scheme Windows defines (`power.plan_guid`, written for Windows' own schemes only).
+  - 2026-11-18 (item 307, review nit and m6): fixed: the classifier's trace took the collector's `{90d4b67a...}` and a
+    whole braced GUID only, so the 8 hex digits braced alone (`{90d4b67a}`) or a GUID cut before its end stayed
+    (`timeline::interface_id_len`: a brace and 8 hex digits, then every hex digit, hyphen and dot, and the closing
+    brace, as a network code whose instance starts with a brace). Found by the walk once it reached the trace
+    ("Network 3 = {deadbeef}").
 
 ### BC-3041 Devices that only an identifier tells apart read alike, or by another number on another list
 
@@ -13667,7 +13674,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     numbering without a catalogue (`timeline::lane_names_with`, their order in the list). Left: two GPUs of one
     model read alike (same name and PCI ids); the collector's classifier codes name a drive by its model alone
     (`DISK <model>`), so the lane of two drives of one model is one lane for both, which the window cannot split
-    (`perfy_collector::timeline::entity_label`, a service change); `perfy report` names drives through the same
+    (`perfy_collector::timeline::entity_label`, a service change); Advice's items name a drive by its model alone
+    (`perfy-analyze` advice, D11 and the drive rules; review m7), so two drives of one model read alike there: the
+    engine runs in the service and holds no catalogue numbers, and its texts reach the window as written, a change
+    of service code left to its own item; `perfy report` names drives through the same
     `DeviceNames` without the catalogue, so it gives no letters to a model the inventory lists twice and numbers
     none.
   - 2026-11-18 (item 307, review M1): fixed: a drive the inventory lists once while the catalogue holds it under two

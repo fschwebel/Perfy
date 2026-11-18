@@ -1157,7 +1157,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     stored data before this second"), then the classifier's trace in local time (beside the lanes it scrolls in the
     height they leave; under them its box takes the page's view height, LE-17; a network adapter is named, "Network
     0 = Wi-Fi", not by its shortened interface GUID; one the window does not name, not in the catalogue or sharing
-    its 8 hex digits with another, reads "(unknown adapter)", DEC-218).
+    its 8 hex digits with another, reads "(unknown adapter)", DEC-218; any brace followed by 8 hex digits is taken
+    with the hex digits, hyphens and dots after it and its closing brace: `{90d4b67a...}`, `{90d4b67a}`, a whole or
+    cut GUID).
 
   Beside the lanes the panel's content is 338 points wide; under them at least about 540. Notes "N more runs,
   episodes or sessions are not shown" remain when the reply left some out. Tests: `ui_timeline`

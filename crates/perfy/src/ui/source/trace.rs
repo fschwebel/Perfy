@@ -52,6 +52,8 @@ pub struct TraceSource {
     settings: super::trace_settings::ServedSettings,
     /// The oldest data per retention tier (v8, item 219; without it: `Unsupported`).
     history_span: Option<perfy_wire::settings::HistorySpan>,
+    /// The lines of every `Explain` answer, if set (without them: `Unsupported`, as the trace has no classifier).
+    explain: Option<Vec<perfy_wire::advice::Line>>,
 }
 
 impl TraceSource {
@@ -88,6 +90,7 @@ impl TraceSource {
             protocol: perfy_wire::ui::PROTO_VERSION,
             settings: super::trace_settings::ServedSettings::default(),
             history_span: None,
+            explain: None,
         }
     }
 
@@ -112,6 +115,13 @@ impl TraceSource {
     /// Answers every `Timeline` request with `timeline`.
     pub fn with_timeline(mut self, timeline: perfy_wire::timeline::TimelineReply) -> TraceSource {
         self.timeline = Some(timeline);
+        self
+    }
+
+    /// Answers every `Explain` request with `lines`, the classifier's trace of the second (the second asked, recomputed
+    /// from 5 minutes before it).
+    pub fn with_explain(mut self, lines: Vec<perfy_wire::advice::Line>) -> TraceSource {
+        self.explain = Some(lines);
         self
     }
 
@@ -695,6 +705,24 @@ impl DataSource for TraceSource {
         self.require()?;
         self.sessions.clone().ok_or_else(|| {
             SourceError::new(ErrorKind::Unsupported, "a recorded trace has no sessions")
+        })
+    }
+
+    fn explain(
+        &mut self,
+        at: Timestamp,
+    ) -> Result<perfy_wire::timeline::ExplainReply, SourceError> {
+        self.require()?;
+        let lines = self.explain.clone().ok_or_else(|| {
+            SourceError::new(
+                ErrorKind::Unsupported,
+                "a recorded trace has no classifier trace",
+            )
+        })?;
+        Ok(perfy_wire::timeline::ExplainReply {
+            at,
+            from: at.checked_add_micros(-300_000_000).unwrap_or(at),
+            lines,
         })
     }
 
