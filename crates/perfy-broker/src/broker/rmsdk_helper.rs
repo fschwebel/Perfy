@@ -2116,7 +2116,10 @@ mod tests {
         assert!(
             pattern.contains(" limit ")
                 && pattern.contains(rmsdk::TOO_HIGH.trim_start())
-                && pattern.contains(rmsdk::BELOW_0.trim_start())
+                && pattern.contains(&format!(
+                    "(?:TDC|EDC|HTC) limit [^ ()]+ [A-Za-z]+{}",
+                    rmsdk::BELOW_0
+                ))
                 && pattern.contains(units),
             "{pattern}"
         );

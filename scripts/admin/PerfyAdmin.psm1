@@ -5841,8 +5841,9 @@ $script:PerfyNotReadingsState = 'rmsdk: Unavailable (Transient): GetCPUParameter
 # Item 301: what follows PerfyNotReadingsState in the state event of a record the helper skips for a value outside its
 # range: a reading or clock setting (a name without " limit ", its value, one of the judgement's units; item 304: a
 # reading of 0 in a field the CPU reports has this form, "Tctl 0 C"), or a limit
-# above its ceiling (its name, value and unit, then "too high") or a single limit below 0 (then "below 0", item
-# 305). A limit below 1 beside readings (#152), a name with " limit " and neither mark, is a failed read
+# above its ceiling (its name, value and unit, then "too high") or a single TDC, EDC or cHTC limit below 0 (then
+# "below 0", item 305; a PPT limit below 0 is a failed read). A limit below 1 beside readings (#152), a name with
+# " limit " and neither mark, is a failed read
 # (Test-PerfyEvidenceOutside). A test of the rmsdk helper checks the helper's texts against this form.
 # Item 306: the start of the state event of a source held after two runs ended on records refused for the same field
 # (DEC-222): "rmsdk: Unavailable (NotSupported): " and the refused record's detail without "GetCPUParameters: ",
@@ -5850,7 +5851,7 @@ $script:PerfyNotReadingsState = 'rmsdk: Unavailable (Transient): GetCPUParameter
 # supervisor compares these texts.
 $script:PerfyHoldState = 'rmsdk: Unavailable (NotSupported): not readings ('
 $script:PerfyHoldSuffix = '; retried in 24 h'
-$script:PerfyOutOfRangeRecord = '(?:(?![A-Za-z ]* limit )[A-Za-z][A-Za-z ]* [^ ()]+ (?:C|W|A|V|MHz)|[A-Za-z]+ limit [^ ()]+ [A-Za-z]+ (?:too high|below 0))\)'
+$script:PerfyOutOfRangeRecord = '(?:(?![A-Za-z ]* limit )[A-Za-z][A-Za-z ]* [^ ()]+ (?:C|W|A|V|MHz)|[A-Za-z]+ limit [^ ()]+ [A-Za-z]+ too high|(?:TDC|EDC|HTC) limit [^ ()]+ [A-Za-z]+ below 0)\)'
 
 function Test-PerfyEvidenceUnfilled {
     <#
