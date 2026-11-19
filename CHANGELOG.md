@@ -3,6 +3,15 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.2.938 - 2026-11-19
+
+- Frame timing: Perfy now bundles PresentMon 2.6.0 (2.5.1 before); its frame-time and dropped-frame values can
+  differ slightly from earlier recordings of the same game.
+- The history store uses SQLite 3.54.1 (3.53.2 before); stored data and settings are kept as they are.
+- The window uses egui 0.37: check boxes are drawn as rounded squares; every page keeps its layout and its texts.
+- Built with Rust 1.100, MSVC 14.52 and WiX 7.0.1, with the other third-party components updated to their newest
+  reviewed releases.
+
 ## 0.2.924 - 2026-11-18
 
 - Graphics: each GPU source (AMD ADLX, AMD ADL, NVIDIA NVML) shows its own state and reason on Now, About,
