@@ -45,7 +45,7 @@ perfy-wire = { path = "../perfy-wire" }
 
 [build-dependencies]
 # Only with feature `rmsdk`; the version already certified for libsqlite3-sys (trusted publisher cc-rs).
-cc = { version = "=1.4.7", optional = true }
+cc = { version = "=1.11.0", optional = true }
 
 [dev-dependencies]
 # First-party, std only: the seeded property runner of the tripwire that compares the Ryzen Master helper's verdicts

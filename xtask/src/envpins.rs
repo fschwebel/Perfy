@@ -47,6 +47,8 @@ pub const FORBIDDEN: &[&str] = &[
     "TARGET_ARFLAGS",
     "CRATE_CC_NO_DEFAULTS",
     "CC_FORCE_DISABLE",
+    // cc 1.8 and later: picks clang-cl instead of cl.exe when it is installed.
+    "CC_PREFER_CLANG_CL_OVER_MSVC",
     // Options that cl.exe and link.exe read from the environment (prepended and appended).
     "CL",
     "_CL_",
@@ -257,6 +259,7 @@ mod tests {
             "AR_x86_64_pc_windows_msvc",
             "CL",
             "_CL_",
+            "CC_PREFER_CLANG_CL_OVER_MSVC",
             "link",
             "_LINK_",
             "CARGO_UNSTABLE_BUILD_STD",

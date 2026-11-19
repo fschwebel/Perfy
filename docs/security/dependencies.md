@@ -454,12 +454,14 @@ flags, wrapper or toolchain. What the build reads, per the M1a.12 audit (bundled
 - `libsqlite3-sys` build script: `LIBSQLITE3_SYS_USE_PKG_CONFIG`, `LIBSQLITE3_FLAGS` (tokens starting with `-D`, `-U` or
   `SQLITE_`), `SQLITE_MAX_VARIABLE_NUMBER`, `SQLITE_MAX_EXPR_DEPTH`, `SQLITE_MAX_COLUMN` (passed unchecked as `-D`
   values; rejected by the check). `LIBSQLITE3_SYS_BUNDLING` is read only with `buildtime_bindgen`, which is off.
-- `cc` 1.4.7: `CC`, `CFLAGS`, `AR` and `ARFLAGS`, each as `<VAR>_x86_64-pc-windows-msvc`, `<VAR>_x86_64_pc_windows_msvc`,
+- `cc` (1.4.7 at M1a.12, 1.11.0 since item 350): `CC`, `CFLAGS`, `AR` and `ARFLAGS`, each as `<VAR>_x86_64-pc-windows-msvc`, `<VAR>_x86_64_pc_windows_msvc`,
   `HOST_<VAR>` and `<VAR>` (flags are joined and come after the build script's defines, so they could override them);
   `CRATE_CC_NO_DEFAULTS`, `CC_FORCE_DISABLE`, `CC_SHELL_ESCAPED_FLAGS`, `CC_KNOWN_WRAPPER_CUSTOM`,
   `CC_ENABLE_DEBUG_OUTPUT`; `RUSTC_WRAPPER` (as a C compiler wrapper for known cache tools); `CARGO_ENCODED_RUSTFLAGS`
-  (cc turns `-Ccontrol-flow-guard` into `/guard:cf`, so the `CFLAGS` pin is redundant but kept). cl.exe and link.exe
-  also read `CL`, `_CL_`, `LINK` and `_LINK_`.
+  (cc turns `-Ccontrol-flow-guard` into `/guard:cf`, so the `CFLAGS` pin is redundant but kept; since 1.5.0 it also
+  passes the x86 target features of `-C target-cpu` on). Since 1.8.0 `CC_PREFER_CLANG_CL_OVER_MSVC` picks clang-cl
+  instead of cl.exe (refused since item 350). cl.exe and link.exe also read `CL`, `_CL_`, `LINK` and `_LINK_`; since
+  1.9.0 cc re-runs when they, `INCLUDE`, `EXTERNAL_INCLUDE` or `LIBPATH` change.
 - `find-msvc-tools`: the Visual Studio variables (`VCINSTALLDIR`, `VSINSTALLDIR`, `WindowsSdkDir` and others) and `PATH`;
   in a developer prompt cl.exe comes from `PATH`. These are set by the Visual Studio environment and are not checked.
 
@@ -521,6 +523,7 @@ lists the crates of other platforms (348 entries at M5.0.2).
 | 2026-10-04 | M5.0.1 | 13 | `bitflags` 2.11.1 → 2.13.2 (published 2026-09-10; imported audits to 2.11.1 plus own delta audit), required by `egui` 0.36.2 |
 | 2026-10-04 | M4a.0 | 148 | `amd-adlx` 0.1.0 at git `6c16577f11aff8e8f9f349ee4dc725a8a681b51c` (own full audit; cargo vet: 99 fully audited, 1 partially, 48 exempted) |
 | 2026-11-16 | 288 | 148 | `clipboard-win` 5.4.1 → 5.4.3 (published 2026-10-23, past the 14-day cooldown): 5.4.1 was yanked, which `cargo deny`'s advisories check refuses; the exemption (§3.6) moved to 5.4.3 after the delta was read: the HTML fragment read from the clipboard is copied through a bounds-checked slice (5.4.1 checked its size, not its start, before `ptr::copy_nonoverlapping`), a 5 ms sleep between attempts to open the clipboard, documentation; no `unsafe`, build script or dependency added |
+| 2026-11-19 | 350 | 148 | `cc` 1.4.7 → 1.11.0 and `find-msvc-tools` 0.1.13 → 0.1.15 (published 2026-11-02 and 2026-10-19 through Trusted Publishing from `github:rust-lang/cc-rs`, crates.io API; the trusted entries cover them once `cargo vet` fetched their publisher); changelog 1.5.0 to 1.11.0 read for MSVC: `-Brepro` and the `/guard:cf` pin unchanged in the build output, the new `CC_PREFER_CLANG_CL_OVER_MSVC` refused by the environment check; `sqlite_build_is_pinned` unchanged |
 
 ### 10.2 Direct crates: identity
 
@@ -532,7 +535,7 @@ Facts verified on 2026-10-03 by the security review (DEP-6, DEP-7, DEP-10) unles
 | `windows-link` (through `windows-sys`) | 0.2.1 | not recorded | MIT OR Apache-2.0 (local manifest) | kennykerr *(unverified)* | every binary | with `windows-sys` |
 | `rusqlite` | 0.40.2, `default-features = false, features = ["bundled"]` | 2026-08-08 | MIT | thomcc, gwenn | collector (`perfy-store`) | M1a |
 | `libsqlite3-sys` (through `rusqlite`) | 0.38.2 | 2026-08-08 | MIT | not recorded | collector | M1a |
-| `cc` | 1.4.7, the newest version at least 14 days old at entry (1.5.0, 1.5.1 and 1.6.0 were too young) | 2026-09-18 | MIT OR Apache-2.0 | Trusted Publishing from `github:rust-lang/cc-rs` (all releases since 1.3.0) | build time: `libsqlite3-sys`, later the broker shim | M1a.12 |
+| `cc` | 1.11.0 since item 350 (2026-11-19; 1.11.1 and 1.11.2 were too young), 1.4.7 at entry (1.5.0, 1.5.1 and 1.6.0 were too young) | 2026-11-02 (1.4.7: 2026-09-18) | MIT OR Apache-2.0 | Trusted Publishing from `github:rust-lang/cc-rs` (all releases since 1.3.0) | build time: `libsqlite3-sys`, later the broker shim | M1a.12 |
 | `amd-adlx` | 0.1.0, git `GPUOpen-LibrariesAndSDKs/ADLX` path `Samples/rust/amd-adlx`, `rev = "6c16577f11aff8e8f9f349ee4dc725a8a681b51c"` ("ADLX SDK v2.0", committed 2026-09-10; on 2026-10-04 the only commit that touches the crate, so also the newest one past the 14-day cooldown; the 5 later commits of the repository change other folders) | not on crates.io (404); commit date 2026-09-10 | MIT (AMD, 2021-2025) | none (AMD repository) | agent (`perfy-gpu-amd`) | M0b.6 (ADLX capability dump); entered at M4a.0 |
 | `eframe` | =0.36.2, `default-features = false, features = ["accesskit", "default_fonts", "glow"]` | 2026-09-08 | MIT OR Apache-2.0 | owners emilk and rerunio; this version published by rerunio (197939) | `perfy.exe` | M5.0.2 |
 | `egui` | =0.36.2, `default-features = false, features = ["default_fonts"]`; requires `bitflags` ^2.13 | 2026-09-08 | MIT OR Apache-2.0 | owners emilk and rerunio; published by rerunio | `perfy.exe` | M5.0.2 |
@@ -569,8 +572,8 @@ Collector (13 crates):
 | `smallvec` | `rusqlite` | runtime | 1.15.2 (newest with an imported audit) | imported |
 | `fallible-iterator` | `rusqlite` | runtime | 0.3.0 (2023-05-22) | imported |
 | `fallible-streaming-iterator` | `rusqlite` | runtime | 0.1.9 (2018-05-02) | imported |
-| `cc` | `libsqlite3-sys` | build | 1.4.7 (2026-09-18) | trusted publisher |
-| `find-msvc-tools` | `cc` | build | 0.1.13 (2026-09-18; 0.1.14 was too young) | trusted publisher |
+| `cc` | `libsqlite3-sys` | build | 1.11.0 (2026-11-02; 1.4.7 until item 350) | trusted publisher |
+| `find-msvc-tools` | `cc` | build | 0.1.15 (2026-10-19; 0.1.13 until item 350) | trusted publisher |
 | `shlex` | `cc` | build | 2.0.1 (2026-05-17) | imported |
 | `pkg-config` | `libsqlite3-sys` | build | 0.3.32 (newest with an imported audit) | imported |
 | `vcpkg` | `libsqlite3-sys` | build | 0.2.15 (2021-06-19) | imported |
@@ -582,7 +585,7 @@ they would add `hashlink`, `hashbrown` and `foldhash` and put an 18-crate wasm s
 `wasm-bindgen`, `js-sys` and others) into `Cargo.lock` (DEP-3).
 
 Broker: `windows-sys`, `windows-link`; with feature `rmsdk` its build also runs `cc`, `find-msvc-tools` and `shlex`
-(optional build-dependency `cc = "=1.4.7"`, M0b.3). The graph check holds two broker policies: normal edges (what the
+(optional build-dependency `cc = "=1.11.0"` since item 350, M0b.3). The graph check holds two broker policies: normal edges (what the
 exe links, no `cc` crate) and normal plus build edges (the three `cc` crates allowed); both run with all features.
 Agent: `windows-sys`, `windows-link`, `amd-adlx` (M4a.0: no build script, no proc-macro, no dependency of its own; the
 graph test allows it in the agent only).
