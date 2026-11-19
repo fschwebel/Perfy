@@ -68,7 +68,7 @@ DEC-83).
   `perfy_setup` target of `perfy-broker`, as built at M3b); every block has `// SAFETY:`; the unsafe changes since the
   previous gate are listed in the report. *Verify:* `rg -n "unsafe" crates xtask -g "*.rs"`,
   `git diff <previous gate>..HEAD -G unsafe`, clippy `undocumented_unsafe_blocks`. *Source:* approved plan §4.8.
-- [ ] **G-07** Tool versions and exe SHA-256 (cargo-vet 0.10.2, cargo-deny 0.20.2, cargo-nextest, PSScriptAnalyzer;
+- [ ] **G-07** Tool versions and exe SHA-256 (cargo-vet, cargo-deny, cargo-nextest, PSScriptAnalyzer;
   WiX 7.0.0 if DD3 selects it) match [tools.md](tools.md). *Verify:* `Get-FileHash -Algorithm SHA256 <exe>`.
   *Source:* DEP checklist, MSI tooling.
 - [ ] **G-08** No `LIBSQLITE3_*`, `SQLITE_MAX_*`, `CFLAGS*`, `CXXFLAGS*`, `CC`, `CXX` (or their target forms),

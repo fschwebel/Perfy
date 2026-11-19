@@ -76,7 +76,7 @@ tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
 | 8 | elevated test names | the name check of `xtask/src/elevnames.rs` on the working tree of `crates/perfy-elevated-tests` (section 9, DEC-169), and the crate's debug test binary `--list` equal to the names it found |
 | 9 | powershell | every tracked `.ps1`/`.psm1`/`.psd1` is ASCII-only, parses with zero errors under `powershell.exe` and `pwsh`, and is clean under PSScriptAnalyzer (`PSScriptAnalyzerSettings.psd1`); every `*.Tests.ps1` behaviour test passes in both shells |
 | 10 | cargo deny | `cargo deny --frozen check` |
-| 11 | cargo vet | `cargo vet --locked --frozen --cargo-arg=--filter-platform=x86_64-pc-windows-msvc` (only the Windows graph is built; cargo-vet 0.10.2 ignores `[build] target`) |
+| 11 | cargo vet | `cargo vet --locked --frozen --cargo-arg=--filter-platform=x86_64-pc-windows-msvc` (only the Windows graph is built; cargo-vet 0.10.2 and 0.10.3 ignore `[build] target`) |
 | 12 | dependency count | the count of vetted third-party crates for the Windows target equals `vetted-crates: N` in [../security/dependencies.md](../security/dependencies.md) |
 | 13 | leakcheck | `cargo xtask leakcheck`: no machine or user identifier in a tracked or staged file, or in a changed or new file not staged yet (BC-2941) |
 | 14 | licence | `cargo xtask licence`: no vendor header, stray binary or missing licence text; no C0 control character other than tab, LF and CR in text files (BC-38); each binary under `assets/` is listed with its SHA-256, and the icon files `cargo xtask icon` generates equal a fresh build from the indexed PNGs |

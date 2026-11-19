@@ -242,7 +242,7 @@ fn run_step(name: &str, repo: &Path, options: &Options) -> Option<Result<(), Str
         "elevated test names" => from_problems(crate::elevnames::gate(repo)),
         "powershell" => from_problems(crate::powershell::step(repo, use_cache)),
         "cargo deny" => cargo(&["deny", "--frozen", "check"], limit),
-        // cargo-vet 0.10.2 does not apply `[build] target` to its `cargo metadata` call, so the platform filter is
+        // cargo-vet (0.10.2, 0.10.3) does not apply `[build] target` to its `cargo metadata` call, so the filter is
         // passed explicitly (docs/security/dependencies.md section 3.1).
         "cargo vet" => cargo(
             &[

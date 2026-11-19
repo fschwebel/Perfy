@@ -13,7 +13,7 @@ use std::process::Command;
 /// The only target Perfy builds for (`.cargo/config.toml`).
 pub const TARGET: &str = "x86_64-pc-windows-msvc";
 
-/// cargo-vet 0.10.2 does not apply `[build] target` to its `cargo metadata` call: this argument restricts
+/// cargo-vet (0.10.2, 0.10.3) does not apply `[build] target` to its `cargo metadata` call: this argument restricts
 /// its graph to the Windows target, like cargo-deny's `[graph] targets`.
 pub const VET_PLATFORM_FILTER: &str = "--cargo-arg=--filter-platform=x86_64-pc-windows-msvc";
 

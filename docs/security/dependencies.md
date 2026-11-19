@@ -213,7 +213,7 @@ vtables (for example `IPropertyStore`) or a non-COM alternative, decided in M0b.
 
 ### 3.1 Setup
 
-- Tool: cargo-vet 0.10.2 (2026-01-13), required for `trusted-publisher` entries (install and hash in
+- Tool: cargo-vet 0.10.3 (2026-10-22; 0.10.2 until 2026-11-19), required for `trusted-publisher` entries (install and hash in
   [tools.md](tools.md)).
 - Platform filter (DEC-08): `.cargo/config.toml` sets `[build] target = "x86_64-pc-windows-msvc"` (present since
   M0.2). Corrected at M5.0.2: `cargo metadata` does not apply `[build] target`, so cargo-vet 0.10.2 saw every
@@ -472,12 +472,12 @@ runtime). `AMDRMSDKPATH` is never read.
 ## 9. Tool provenance
 
 [tools.md](tools.md) records the version, source, install-time verification and installed-file SHA-256 of every
-developer tool (Rust toolchain, cargo-nextest, cargo-deny 0.20.2, cargo-vet 0.10.2, PSScriptAnalyzer, MSVC, Windows
+developer tool (Rust toolchain, cargo-nextest, cargo-deny 0.20.2, cargo-vet 0.10.3, PSScriptAnalyzer, MSVC, Windows
 SDK). Rules:
 
 - A prebuilt tool is installed only after its archive hash matches the published digest; a mismatch aborts.
 - cargo-vet has no prebuilt Windows binary after v0.10.0 (2024-10-03), and 0.10.0 cannot express trust in
-  Trusted-Publishing crates, so 0.10.2 is built from crates.io with `--locked` (residual risk in §12).
+  Trusted-Publishing crates, so 0.10.3 is built from crates.io with `--locked` (residual risk in §12).
 - Each gate re-checks the installed versions and hashes against tools.md.
 - Downloads use a generic User-Agent and carry no personal identifier.
 - `playwright-core` 1.63.0 (npm, Apache-2.0, no dependencies) is a dev-only tool of the assisted Gigabyte facts
