@@ -1162,7 +1162,7 @@ pub fn layout(p: &Package) -> Vec<String> {
             "PerfyExe Ui perfy.exe",
             "PerfyBrokerExe Broker perfy-broker.exe",
             // M8: the bundled PresentMon (pinned SHA-256, checked on the payload) and its MIT licence text.
-            "PresentMonExe PresentMon PresentMon-2.5.1-x64.exe",
+            "PresentMonExe PresentMon PresentMon-2.6.0-x64.exe",
             "PresentMonLicence PresentMonLicence PresentMon-LICENSE.txt",
             // M9.12: the pinned PawnIO modules (SHA-256 checked on the payload) and the release's LGPL text.
             "PawnioLpcIoBin PawnioLpcIo LpcIO.bin",

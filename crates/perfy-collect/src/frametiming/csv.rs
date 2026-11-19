@@ -4,9 +4,11 @@
 //! (commas included, so a crafted name shifts every later column), and a replaced or misbehaving executable
 //! could write anything. The parser therefore:
 //!
-//! - decodes the stream: PresentMon 2.5.1 writes UTF-16LE with a byte-order mark to a redirected standard
-//!   output (captured); a stream starting with `FF FE`, or whose second byte is 0, is read as UTF-16LE, any
-//!   other as single bytes (a UTF-8 byte-order mark is skipped). Every code unit outside ASCII becomes `?`, so
+//! - decodes the stream: PresentMon (2.5.1 and 2.6.0, the same `Console.cpp`) writes UTF-16LE with a byte-order
+//!   mark when its standard output is a file (captured) and single bytes when it is a pipe, as the collector's
+//!   is (measured with `--help`, whose standard error goes through the same code); a stream starting with
+//!   `FF FE`, or whose second byte is 0, is read as UTF-16LE, any other as single bytes (a UTF-8 byte-order mark
+//!   is skipped). Every code unit outside ASCII becomes `?`, so
 //!   only ASCII reaches the fields and a comma stays a comma;
 //! - splits the decoded stream into lines of at most [`MAX_LINE`] characters; a longer line is discarded up to
 //!   its end and counted ([`Counters::overlong`]);
@@ -20,19 +22,20 @@
 //!
 //! Fields: integers are ASCII digits (at most 20); times are `digits[.digits]` without sign or exponent, at
 //! most 32 bytes, from 0 to [`MAX_MS`]; `NA` is accepted where PresentMon writes it for a frame that was not
-//! displayed or a metric it could not measure. Format: PresentMon 2.5.1 default metrics with `--qpc_time`
-//! (captured output under `tests/fixtures/`).
+//! displayed or a metric it could not measure. Format: PresentMon default metrics with `--qpc_time` (captured
+//! 2.5.1 output under `tests/fixtures/`; 2.6.0 writes the same 28 columns for the collector's arguments and adds
+//! three only with `--write_display_metadata`, which the collector does not pass).
 
-/// Longest line accepted, in bytes (a 2.5.1 row is about 300 bytes).
+/// Longest line accepted, in bytes (a 2.5.1 or 2.6.0 row is about 300 bytes).
 pub const MAX_LINE: usize = 4096;
-/// Most columns accepted in the header (2.5.1 writes 28).
+/// Most columns accepted in the header (2.5.1 and 2.6.0 write 28; 31 with 2.6.0's `--write_display_metadata`).
 pub const MAX_COLUMNS: usize = 64;
 /// Largest time value accepted, in milliseconds (one minute).
 pub const MAX_MS: f64 = 60_000.0;
 /// Longest numeric field, in bytes.
 const MAX_NUMBER: usize = 32;
 
-/// The columns the parser uses, by their PresentMon 2.5.1 names.
+/// The columns the parser uses, by their PresentMon names (the same in 2.5.1 and 2.6.0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Column {
     ProcessId,
@@ -377,7 +380,7 @@ impl Counters {
 /// How the stream is encoded, decided from its first bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoding {
-    /// UTF-16 little endian (PresentMon's redirected output).
+    /// UTF-16 little endian (PresentMon's output to a file).
     Utf16Le,
     /// Single bytes (ASCII or UTF-8).
     Bytes,

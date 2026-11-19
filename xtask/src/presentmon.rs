@@ -4,7 +4,7 @@
 //! `cargo xtask msi` takes it from there only after [`verified_presentmon`] passed.
 //!
 //! The pin (docs/security/dependencies.md section 11.1, docs/security/tools.md): the GitHub release asset of
-//! `GameTechDev/PresentMon` tag `v2.5.1` (commit [`TAG_COMMIT`]), its size and SHA-256 (equal to the digest
+//! `GameTechDev/PresentMon` tag `v2.6.0` (commit [`TAG_COMMIT`]), its size and SHA-256 (equal to the digest
 //! GitHub publishes for the asset), its Authenticode signature (status Valid, leaf signer [`SIGNER`], certificate
 //! thumbprint [`SIGNER_THUMBPRINT`]). The file carries no version resource (no `VS_VERSIONINFO`): the release
 //! is bound to the file by the SHA-256, and the collector's verifier requires the resource to stay absent.
@@ -15,24 +15,26 @@ use crate::sha256::{hex, sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The release (git tag `v2.5.1`).
-pub const RELEASE: &str = "2.5.1";
+/// The release (git tag `v2.6.0`).
+pub const RELEASE: &str = "2.6.0";
 /// The commit the tag points to.
-pub const TAG_COMMIT: &str = "3e06c7dcb922e411bae38503b51ab501be61c37f";
+pub const TAG_COMMIT: &str = "e13fce6acdb55a808fd8318175a56863e532d95f";
 /// The asset name, which is also the installed file name (`C:\Program Files\Perfy\<FILE_NAME>`).
-pub const FILE_NAME: &str = "PresentMon-2.5.1-x64.exe";
+pub const FILE_NAME: &str = "PresentMon-2.6.0-x64.exe";
 pub const URL: &str =
-    "https://github.com/GameTechDev/PresentMon/releases/download/v2.5.1/PresentMon-2.5.1-x64.exe";
-pub const SIZE: u64 = 956_768;
+    "https://github.com/GameTechDev/PresentMon/releases/download/v2.6.0/PresentMon-2.6.0-x64.exe";
+pub const SIZE: u64 = 980_320;
 /// SHA-256 of the executable, lower-case hex (the GitHub asset digest).
-pub const SHA256: &str = "9bec3083069f58f911e6a512f4806db51a27bd096103087bc1d05ef54c80a191";
+pub const SHA256: &str = "b2a706bc6ad475749e3b7e3409263aa1e6906d45bdcf993f6dbc0f660188f1af";
 /// The leaf signer's simple display name, as `WinVerifyTrust` provider data and `Get-AuthenticodeSignature`
 /// report it.
 pub const SIGNER: &str = "Intel Corporation";
 /// SHA-1 thumbprint of the leaf signing certificate (`CN=Intel Corporation, O=Intel Corporation,
-/// S=California, C=US`, issued by Sectigo Public Code Signing CA R36, valid 2025-08-10 to 2026-08-10; the
-/// signature carries a Sectigo timestamp, so it stays valid after the certificate expired).
-pub const SIGNER_THUMBPRINT: &str = "4B923D748E9EBE27252FDBA244342C1888A2D23E";
+/// S=California, C=US`, issued by Sectigo Public Code Signing CA R36, valid 2026-08-01 to 2027-08-01; the
+/// signature carries a Sectigo timestamp, so it stays valid after the certificate expires). 2.5.1 was signed
+/// with the previous certificate, `4B923D748E9EBE27252FDBA244342C1888A2D23E` (valid 2025-08-10 to 2026-08-10);
+/// the renewal was accepted on 2026-11-19 (docs/security/dependencies.md section 11.1).
+pub const SIGNER_THUMBPRINT: &str = "BF07AF4995EFFDB3CAA3466D6AB616136A1762CC";
 /// The MIT licence text of the release (`LICENSE.txt` at [`TAG_COMMIT`]), committed and installed next to the
 /// executable.
 pub const LICENCE_PATH: &str = "installer/third-party/PresentMon-LICENSE.txt";
@@ -276,5 +278,91 @@ mod tests {
         ] {
             assert!(!signature_problems(&report).is_empty(), "{report:?}");
         }
+    }
+
+    #[test]
+    fn the_certificate_of_the_previous_release_is_refused() {
+        // 2.5.1's leaf certificate (expired 2026-08-10): the build accepts only the pinned one.
+        let report = "status=Valid\nthumbprint=4B923D748E9EBE27252FDBA244342C1888A2D23E\n\
+                      subject=CN=Intel Corporation, O=Intel Corporation, S=California, C=US";
+        assert!(!signature_problems(report).is_empty());
+    }
+
+    /// Every `PresentMon-<version>-x64.exe` named in `text` (any case; a regular expression's `\.` read as `.`).
+    fn named_executables(text: &str) -> Vec<String> {
+        let text = text.to_ascii_lowercase().replace("\\.", ".");
+        let mut out = Vec::new();
+        for (at, _) in text.match_indices("presentmon-") {
+            let rest = &text[at + "presentmon-".len()..];
+            let version = rest
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .unwrap_or(rest.len());
+            if version > 0 && rest[version..].starts_with("-x64.exe") {
+                out.push(
+                    text[at..at + "presentmon-".len() + version + "-x64.exe".len()].to_owned(),
+                );
+            }
+        }
+        out
+    }
+
+    fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("readable folder") {
+            let path = entry.expect("folder entry").path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if path.is_dir() {
+                if name != "target" && !name.starts_with('.') {
+                    collect_files(&path, out);
+                }
+            } else if ["rs", "ps1", "psm1", "wxs", "txt", "toml"]
+                .iter()
+                .any(|e| path.extension().is_some_and(|x| x == *e))
+            {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Regression (item 357): the code, installer, lint and admin scripts name only the pinned executable. Copies
+    /// of the name outside the two pins (the admin module's expected files and child command line, the MSI lint,
+    /// the installer source, tests) are otherwise found late: a stale one in `PerfyAdmin.psm1` fails only in a
+    /// staged elevated run. Documents keep older names as history and are not scanned.
+    #[test]
+    fn code_and_scripts_name_only_the_pinned_executable() {
+        // Built at run time, so that this file names only the pinned executable itself.
+        let (escaped, plain) = (r"3\.4\.5", "1.2");
+        let sample = format!(
+            r#"x "PresentMon-{escaped}-x64\.exe" PRESENTMON-{plain}-X64.EXE presentmon-x64.exe"#
+        );
+        assert_eq!(
+            named_executables(&sample),
+            [
+                format!("presentmon-{}-x64.exe", "3.4.5"),
+                format!("presentmon-{plain}-x64.exe")
+            ]
+        );
+        let root = crate::repo_root();
+        let mut files = Vec::new();
+        for dir in ["crates", "installer", "scripts", "xtask"] {
+            collect_files(&root.join(dir), &mut files);
+        }
+        assert!(files.len() > 100, "{} files", files.len());
+        let pinned = FILE_NAME.to_ascii_lowercase();
+        let stale: Vec<String> = files
+            .iter()
+            .filter_map(|f| {
+                let text = std::fs::read_to_string(f).ok()?;
+                let names: Vec<String> = named_executables(&text)
+                    .into_iter()
+                    .filter(|n| *n != pinned)
+                    .collect();
+                (!names.is_empty()).then(|| format!("{}: {}", f.display(), names.join(", ")))
+            })
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "names other than {FILE_NAME}:\n{}",
+            stale.join("\n")
+        );
     }
 }

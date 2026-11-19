@@ -145,7 +145,7 @@ every series.
 | NZXT Kraken HID (`kraken`) | A | read access to the HID interface | coolant, pump and fan speed and duty | measured 2026-10-05 (§8.1); live 2026-10-10 |
 | Ryzen Master SDK 3.1.1.5478 (`rmsdk`) | B, `--helper rmsdk` | SYSTEM; SDK driver V32 running; Broker feature | Tctl, PPT, VDD TDC and EDC, cHTC, voltages, with limits | batch 3 2026-10-04 (§5); in the package since 0.1.113 (MSI-T4) |
 | PawnIO 2.2.0, modules 0.2.11 (`pawnio`) | B, `--helper pawnio` | SYSTEM; PawnIO installed; Broker feature with `PawnioDir` | NCT6687D-R board values, Tctl, 2 CCD and 2 DIMM temperatures | batches 2026-10-06 to 2026-10-10 (§8.3); in the package since 0.1.143 |
-| PresentMon 2.5.1 (`presentmon`) | C, child process | 559 (FrameTiming feature) | frame metrics of the foreground game | measured non-elevated (M8.4, M8.9, sensors.md §8); checks as a service (SG4 C4) passed at 0.1.220 (DEC-118) |
+| PresentMon 2.6.0 (`presentmon`; 2.5.1 until 2026-11-19, item 357) | C, child process | 559 (FrameTiming feature) | frame metrics of the foreground game | measured non-elevated (M8.4, M8.9, sensors.md §8); checks as a service (SG4 C4) passed at 0.1.220 (DEC-118) with 2.5.1; 2.6.0 awaits the staged `frame-timing-evidence` step |
 
 The HWiNFO shared-memory bridge is deferred to M10 (DEC-105 (7)) and is not built. The Hardware support card of
 Hardware support on Components (DEC-151, DEC-212, `crates/perfy/src/ui/support.rs`) reads these sources' statuses and reason codes and

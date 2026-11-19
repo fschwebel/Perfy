@@ -77,7 +77,7 @@ Values measured on this machine during planning are marked "measured"; anything 
 | Power state (§18) | effective-power-mode registration (version 2, kept for the provider's life); `GetSystemPowerStatus` | effective power mode, Energy saver | none | 1 Hz | C (slow lane of its own) | LAP-03 |
 | Battery (§18) | `GetSystemPowerStatus`, `CallNtPowerInformation(SystemBatteryState)`; battery class `QUERY_TAG` and `QUERY_INFORMATION` on `GUID_DEVICE_BATTERY` | AC line, charge, remaining energy, charge or discharge rate; design and full-charge capacity, cycles | none (read access to the battery device *(not measured as the service)*) | 5 s; static information every 10 min | C (slow lane of its own) | LAP-04 |
 | Inventory, changes | SMBIOS, PCIe link, BAR size, EDID, power scheme and mode, microcode, pagefile, `.wslconfig` hash, versions, HAGS, VBS/HVCI, PATH ACL hygiene, batteries, chassis, lid, Modern Standby, Windows build; BitLocker shell property | snapshots and change events | none | start, resume, hourly, device change | C (+A) | M2b / M7a |
-| Frame timing | PresentMon 2.5.1 console child | frame time, GPU busy, CPU busy / wait, display latency | Performance Log Users (FrameTiming feature) | per frame, reduced per second | C | M8 |
+| Frame timing | PresentMon 2.6.0 console child | frame time, GPU busy, CPU busy / wait, display latency | Performance Log Users (FrameTiming feature) | per frame, reduced per second | C | M8 |
 | Board, fans, DIMMs | PawnIO: LpcIO, AMDFamily17, SmbusPIIX4 | VRM / chipset / system temperatures, 14 voltages, 8 fans, Tctl and per-CCD temperatures, DIMM temperatures (SPD / EXPO data: not in v1, DEC-105 Q3) | admin (PawnIO device), installed PawnIO | 1 Hz *(unverified)*; SPD5118 temperatures 2-5 s | B | M9 |
 | Cooler | NZXT Kraken HID, passive read only (DEC-105 Q6) | coolant °C, pump and fan rpm and duty | HID access in the user session | 1-2 s | A *(unverified)* | M9 |
 
@@ -1128,10 +1128,13 @@ definition; a threshold needs load measurements)*.
 
 ## 8. Frame timing: PresentMon (collector, M8)
 
-- PresentMon 2.5.1 console application (MIT), bundled in the FrameTiming feature (DEC-95); SHA-256 pinned and
+- PresentMon 2.6.0 console application (MIT), bundled in the FrameTiming feature (DEC-95); SHA-256 pinned and
   verified through §9 (signer: Intel Corporation; the file has no version resource, so the release is bound by the
-  hash). The plan named 2.6.0, which was 13 days old at M8.1; the 14-day cooldown chose 2.5.1
-  ([../security/dependencies.md](../security/dependencies.md) §11.1). The collector needs Performance Log Users (559), which only
+  hash). The plan named 2.6.0, which was 13 days old at M8.1; the 14-day cooldown chose 2.5.1, pinned until item
+  357 (2026-11-19) moved the pin to 2.6.0 ([../security/dependencies.md](../security/dependencies.md) §11.1). For
+  Perfy's arguments 2.6.0 writes the same columns in the same encoding; its consumer and metrics code changed (OS
+  flip events, per-display attribution), so its values are checked by a real capture (the staged
+  `frame-timing-evidence` step). The collector needs Performance Log Users (559), which only
   the FrameTiming feature grants.
 - Started with `CreateProcessW` and `lpApplicationName` = the full path, environment
   `PATH=%SystemRoot%\System32;%SystemRoot%`, the install folder as working folder, a handle list, a job object and
@@ -1156,8 +1159,10 @@ definition; a threshold needs load measurements)*.
   docs/dev/overhead.md §5); rows read before a snapshot that no longer holds the key are dropped and counted
   (`frame.capture.rejected`), the child is stopped, and the key is never started again. The sink drops the debounced target at once when the second's
   rows show its PID with another CreateTime.
-- Parser (M8.3, `perfy_collect::frametiming::csv`): PresentMon 2.5.1 writes its redirected standard output as UTF-16LE
-  with a byte-order mark (captured); the parser decodes it (or single bytes), maps every non-ASCII character to `?`,
+- Parser (M8.3, `perfy_collect::frametiming::csv`): PresentMon (2.5.1 and 2.6.0, the same `Console.cpp`) writes its
+  standard output as UTF-16LE with a byte-order mark when it is a file (captured) and as single bytes when it is a
+  pipe, as the collector's is (measured 2026-11-19 with `--help`, whose standard error goes through the same code);
+  the parser decodes either, maps every non-ASCII character to `?`,
   bounds lines to 4 096 characters and the header to 64 columns, finds its 12 columns by name (default metrics with
   `--qpc_time`: `ProcessID`, `SyncInterval`, `AllowsTearing`, `PresentMode`, `TimeInQPC`, `MsBetweenPresents`,
   `MsBetweenDisplayChange`, `MsUntilDisplayed`, `MsCPUBusy`, `MsCPUWait`, `MsGPUBusy`, `MsAllInputToPhotonLatency`;
@@ -1175,7 +1180,7 @@ definition; a threshold needs load measurements)*.
   Performance Log Users can stop `Perfy_PM` (denial of service only); DD2 (M8) decides whether the reader may be one.
 - VR: PresentMon sees DXGI presents, not compositor or headset submission; VR frame data is the M8 spike (B6).
 - Supervisor (M8.4, `perfy_collect::frametiming`): `child` starts the verified executable (`PinnedLauncher`: `<install
-  folder>\PresentMon-2.5.1-x64.exe` through `vendor::verify_pinned` and `VerifiedFile::while_held`; `HeldFile::while_held` is private, so only a file
+  folder>\PresentMon-2.6.0-x64.exe` (`pin::FILE_NAME`) through `vendor::verify_pinned` and `VerifiedFile::while_held`; `HeldFile::while_held` is private, so only a file
   that passed steps 1 to 5 can be started, R26c-F01; `child::spawn` takes a `VerifiedFile`, not a path, and the
   tests' unverified start `child::spawn_unverified_for_tests` is refused in release builds and called only from test
   files, R2-F04) with the fixed
@@ -1202,7 +1207,7 @@ definition; a threshold needs load measurements)*.
   (`START_HOLD_TICKS`, PresentMon's start) have no value, flagged STALE; later empty seconds read 0. A game that
   exits reads no value, then 0.
 - Collector (M8.5, `perfy-collector` `frametiming.rs`): the service starts the capture (session `Perfy_PM`, pipes owned
-  by its account) when `C:\Program Files\Perfy\PresentMon-2.5.1-x64.exe` is installed (FrameTiming feature), and
+  by its account) when `C:\Program Files\Perfy\PresentMon-2.6.0-x64.exe` is installed (FrameTiming feature), and
   its online classifier names the target every second (`presentmon_target`, analytics.md §4), debounced: a candidate
   starts the capture after 2 s in a row (`frametiming::targeting`). A running capture is held while the same (PID,
   CreateTime) stays the agent's foreground and passes the session check, whatever its 3D use (a loading screen or a

@@ -64,7 +64,7 @@ row: PawnioAmdFamily17 | {B785C048-A97A-57C5-84D9-57C05832540D} | PAWNIOFOLDER |
 row: PawnioCopying | {51B6749D-4C01-5E16-98BA-F50829A6471F} | PAWNIOFOLDER | 256 |  | PawnioCopying
 row: PawnioLpcIo | {820118BF-E273-53ED-92B9-97D42E02E883} | PAWNIOFOLDER | 256 |  | PawnioLpcIoBin
 row: PawnioSmbusPiix4 | {E45B0055-7DE2-5F9B-BE34-F5BF29407E7E} | PAWNIOFOLDER | 256 |  | PawnioSmbusPiix4Bin
-row: PresentMon | {BF01E350-45D9-53C7-8631-B80F00D6CA6F} | INSTALLFOLDER | 256 |  | PresentMonExe
+row: PresentMon | {3F7B216C-7E91-5A51-9B3B-B4ADA4978E54} | INSTALLFOLDER | 256 |  | PresentMonExe
 row: PresentMonLicence | {8D9946B7-DEB2-526B-ABB8-9626DE5C576F} | INSTALLFOLDER | 256 |  | PresentMonLicence
 row: StartMenu | {889069BA-5ECB-5FE2-8B4C-5C0C090A41FA} | ProgramMenuFolder | 260 |  | regzkCk0n2TDBIKOb1uY0YvgNfCuU0
 row: Ui | {F8459EF9-2B8E-5B75-ADE6-5ED3A7507FB1} | INSTALLFOLDER | 256 |  | PerfyExe
@@ -371,7 +371,7 @@ row: PerfyAgentExe | Agent | 95vtrciq.exe\|perfy-agent.exe | <size> |  |  | 512 
 row: PerfyBrokerExe | Broker | -fvvg7zp.exe\|perfy-broker.exe | <size> |  |  | 512 | 4
 row: PerfyCollectorExe | Collector | dp3dpqlq.exe\|perfy-collector.exe | <size> |  |  | 512 | 5
 row: PerfyExe | Ui | perfy.exe | <size> |  |  | 512 | 6
-row: PresentMonExe | PresentMon | 5hbiahni.exe\|PresentMon-2.5.1-x64.exe | <size> |  |  | 512 | 1
+row: PresentMonExe | PresentMon | hsanwpz5.exe\|PresentMon-2.6.0-x64.exe | <size> |  |  | 512 | 1
 row: PresentMonLicence | PresentMonLicence | _ltdvu6w.txt\|PresentMon-LICENSE.txt | <size> |  |  | 512 | 2
 
 [Icon]

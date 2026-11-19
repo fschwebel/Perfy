@@ -1,7 +1,7 @@
 //! The frame-timing supervisor with a fake PresentMon (M8): the child runs in its job with the production
 //! mitigation words and environment, its output reaches the provider, the limits hold, and every way of
 //! stopping it leaves no process behind. Non-elevated, no ETW session: `perfy-fake-presentmon` (this package's
-//! test binary) writes PresentMon 2.5.1's format. The production launcher's file checks are tested in
+//! test binary) writes PresentMon's format (2.5.1 and 2.6.0). The production launcher's file checks are tested in
 //! `frametiming::child` (missing file, user-writable folder) and with the pinned executable in the `hw_` tests
 //! of `presentmon_hw.rs`; this file replaces only the launcher's verification step, through
 //! `child::spawn_unverified_for_tests`, which starts the child as the production `child::spawn` does.

@@ -3,7 +3,7 @@
 //!
 //! | | service | console host |
 //! |---|---|---|
-//! | executable | `C:\Program Files\Perfy\PresentMon-2.5.1-x64.exe` (FrameTiming feature), verified before every start | the same installed file, only with `--frame-target` |
+//! | executable | `C:\Program Files\Perfy\PresentMon-2.6.0-x64.exe` (FrameTiming feature), verified before every start | the same installed file, only with `--frame-target` |
 //! | ETW session | `Perfy_PM` | `Perfy_PM_<pid>` |
 //! | target | the classifier's rule (foreground game, analytics.md §4), debounced | the fixed `--frame-target <pid>` |
 //! | output pipes | owner and only ACE: the service's account | the current user |

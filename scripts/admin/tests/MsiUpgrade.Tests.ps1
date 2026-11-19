@@ -933,7 +933,7 @@ try {
             collectorId         = 4000
             collectorStart      = '2026-10-06T09:58:00.000Z'
             waitedSeconds       = 12
-            child               = [ordered]@{ id = 4100; parentId = 4000; commandLine = '"C:\Program Files\Perfy\PresentMon-2.5.1-x64.exe" --process_id 7777 --output_stdout --session_name Perfy_PM --stop_existing_session --qpc_time' }
+            child               = [ordered]@{ id = 4100; parentId = 4000; commandLine = '"C:\Program Files\Perfy\PresentMon-2.6.0-x64.exe" --process_id 7777 --output_stdout --session_name Perfy_PM --stop_existing_session --qpc_time' }
             etwDuring           = [ordered]@{ perfyPm = $true; rsxTraceSession = $true }
             mitigations         = $mitigationsOk
             cpu                 = [ordered]@{ seconds = 75.2; collectorPercent = 1.0; presentmonPercent = 0.16; presentmonId = 4100 }

@@ -1,6 +1,6 @@
 //! A stand-in for the PresentMon console executable in non-elevated tests (M8): it takes PresentMon's
-//! arguments and writes rows in PresentMon 2.5.1's format (byte-order mark, UTF-16LE, CRLF, the captured
-//! header) to its standard output, so the supervisor's job, limits and kill can be tested without ETW or the
+//! arguments and writes rows in PresentMon's format (2.5.1 and 2.6.0; byte-order mark, UTF-16LE, CRLF, the
+//! captured header) to its standard output, so the supervisor's job, limits and kill can be tested without ETW or the
 //! pinned executable. Never shipped (not in any MSI or release list); the standard library only.
 //!
 //! `--fake <mode>` selects the behaviour:

@@ -112,7 +112,7 @@ function Initialize-StagingFixture([string]$Name, [string]$Lint = 'ok', [string]
         'payload perfy.exe'             = ('C' * 64)
         'payload perfy-broker.exe'      = ('D' * 64)
         'payload perfy_setup.dll'       = ('E' * 64)
-        'payload PresentMon-2.5.1-x64.exe' = ('F' * 64)
+        'payload PresentMon-2.6.0-x64.exe' = ('F' * 64)
         'payload PresentMon-LICENSE.txt' = ('0' * 64)
     }
     $modules = & (Get-Module PerfyAdmin) { $script:PerfyPawnioModules }
@@ -241,7 +241,7 @@ try {
 
     # --- installed files against the audited hashes ---------------------------------------------------------------
     $expected = Get-PerfyExpectedFile -Record $staged.record -Features @('FrameTiming')
-    Assert-That ((@($expected.Keys) -join ',') -ceq 'perfy-collector.exe,perfy-agent.exe,perfy.exe,PresentMon-2.5.1-x64.exe,PresentMon-LICENSE.txt') 'Core files and PresentMon with FrameTiming, without the broker and never the setup DLL'
+    Assert-That ((@($expected.Keys) -join ',') -ceq 'perfy-collector.exe,perfy-agent.exe,perfy.exe,PresentMon-2.6.0-x64.exe,PresentMon-LICENSE.txt') 'Core files and PresentMon with FrameTiming, without the broker and never the setup DLL'
     Assert-That ((@((Get-PerfyExpectedFile -Record $staged.record -Features @()).Keys) -join ',') -ceq 'perfy-collector.exe,perfy-agent.exe,perfy.exe') 'no PresentMon without FrameTiming'
     Assert-That (@((Get-PerfyExpectedFile -Record $staged.record -Features @('Broker')).Keys) -ccontains 'perfy-broker.exe') 'the broker only with Broker'
     $broker = Get-PerfyExpectedFile -Record $staged.record -Features @('Broker')

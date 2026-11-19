@@ -11,6 +11,13 @@
 //!
 //! They hold no machine or user identifier (process IDs, QPC values and swap-chain addresses only).
 //!
+//! PresentMon 2.6.0 (pinned since item 357) writes the same format for the collector's arguments: its header
+//! writer adds columns only behind the new `--write_display_metadata`, which Perfy does not pass, and its
+//! `Console.cpp` (output encoding) is unchanged. `InitConsole` there writes a byte-order mark and UTF-16LE to a file
+//! and single bytes to a pipe (the collector's case); measured on 2026-11-19 with `--help` of 2.5.1 and 2.6.0,
+//! whose standard error goes through the same function. The 2.6.0 tests below use the captured rows in both
+//! encodings, with and without the display metadata columns.
+//!
 //! Campaigns: random bytes, captured rows with mutations (bit flips, byte changes, insertions, deletions,
 //! commas, digits and `NA` spliced in) in both encodings and random read splits. Properties: the parser never
 //! panics; every row it accepts has the values the parser promises (positive PID, times within 0-60 000 ms,
@@ -66,6 +73,74 @@ fn the_captured_output_of_another_accounts_process_parses_too() {
     assert_eq!(rows.len(), 17, "{c:?}");
     assert_eq!(c.dropped(), 0);
     assert!(rows.iter().all(|r| r.sync_interval == -1));
+}
+
+/// PresentMon 2.6.0's header for the collector's arguments (`--process_id`, `--output_stdout`,
+/// `--session_name`, `--stop_existing_session`, `--qpc_time`: default metrics, QPC times), as
+/// `WriteCsvHeader<FrameMetrics>` in `PresentMon/CsvOutput.cpp` at tag `v2.6.0` writes it.
+const HEADER_2_6_0: &str = "Application,ProcessID,SwapChainAddress,PresentRuntime,SyncInterval,PresentFlags,\
+AllowsTearing,PresentMode,TimeInQPC,MsBetweenSimulationStart,MsBetweenPresents,MsBetweenDisplayChange,\
+MsInPresentAPI,MsRenderPresentLatency,MsUntilDisplayed,CPUStartQPC,MsBetweenAppStart,MsCPUBusy,MsCPUWait,\
+MsGPULatency,MsGPUTime,MsGPUBusy,MsGPUWait,MsAnimationError,AnimationTime,MsFlipDelay,MsAllInputToPhotonLatency,\
+MsClickToPhotonLatency";
+
+#[test]
+fn the_2_6_0_header_for_the_collectors_arguments_is_the_captured_2_5_1_header() {
+    assert_eq!(captured_lines()[0], HEADER_2_6_0);
+    assert_eq!(DWM.lines().next(), Some(HEADER_2_6_0));
+}
+
+/// `line` with the columns of `--write_display_metadata` (new in 2.6.0): `VidPnSourceId` and `LayerIndex` after
+/// `PresentFlags` (the sixth column), `PresentId` last, where `WriteCsvHeader` and `WriteCsvRow` of tag `v2.6.0`
+/// put them (`%u,%u` and `%llu`).
+fn with_display_metadata(line: &str, source: &str, layer: &str, present: &str) -> String {
+    let mut fields: Vec<&str> = line.split(',').collect();
+    fields.insert(6, layer);
+    fields.insert(6, source);
+    fields.push(present);
+    fields.join(",")
+}
+
+/// `text` as PresentMon writes it to a file (byte-order mark, UTF-16LE) or to a pipe (single bytes).
+fn encode(text: &str, utf16: bool) -> Vec<u8> {
+    if utf16 {
+        let mut out = vec![0xFF, 0xFE];
+        out.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        out
+    } else {
+        text.as_bytes().to_vec()
+    }
+}
+
+#[test]
+fn rows_with_the_2_6_0_display_metadata_columns_give_the_same_frames() {
+    let lines = captured_lines();
+    let (expected, ..) = parse(WPF);
+    let mut text = with_display_metadata(&lines[0], "VidPnSourceId", "LayerIndex", "PresentId");
+    text.push_str("\r\n");
+    for (i, row) in lines[1..].iter().enumerate() {
+        let present = (u64::from(u32::MAX) + i as u64).to_string();
+        text.push_str(&with_display_metadata(row, "65535", "3", &present));
+        text.push_str("\r\n");
+    }
+    for (utf16, encoding) in [(true, Encoding::Utf16Le), (false, Encoding::Bytes)] {
+        let (rows, c, enc) = parse(&encode(&text, utf16));
+        assert_eq!(enc, Some(encoding));
+        assert_eq!(c.dropped() + c.overlong + c.headers_refused, 0, "{c:?}");
+        assert_eq!(rows, expected, "{encoding:?}");
+    }
+}
+
+#[test]
+fn the_captured_rows_through_a_pipe_give_the_same_frames() {
+    // The collector reads PresentMon through a pipe, where it writes single bytes, not the file's UTF-16LE.
+    let lines = captured_lines();
+    let (expected, ..) = parse(WPF);
+    let text: String = lines.iter().map(|l| format!("{l}\r\n")).collect();
+    let (rows, c, enc) = parse(&encode(&text, false));
+    assert_eq!(enc, Some(Encoding::Bytes));
+    assert_eq!(c.dropped() + c.overlong + c.headers_refused, 0, "{c:?}");
+    assert_eq!(rows, expected);
 }
 
 /// The captured lines, decoded (header first).

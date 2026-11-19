@@ -302,15 +302,15 @@ mod tests {
 
     #[test]
     fn a_pin_is_a_file_name_and_a_sha256() {
-        let upper = format!("PresentMon-2.5.1-x64.exe={}", HASH.to_ascii_uppercase());
+        let upper = format!("PresentMon-2.6.0-x64.exe={}", HASH.to_ascii_uppercase());
         let a = args(&["--pinned", &upper]).expect("valid");
         assert_eq!(
             a.pinned,
-            [("PresentMon-2.5.1-x64.exe".to_owned(), HASH.to_owned())],
+            [("PresentMon-2.6.0-x64.exe".to_owned(), HASH.to_owned())],
             "the hash is kept in lower case"
         );
         for bad in [
-            "PresentMon-2.5.1-x64.exe".to_owned(),
+            "PresentMon-2.6.0-x64.exe".to_owned(),
             format!("={HASH}"),
             format!("x.exe={}", &HASH[1..]),
             format!("x.exe={}g", &HASH[1..]),
@@ -322,11 +322,11 @@ mod tests {
 
     #[test]
     fn a_packed_file_must_match_its_pin() {
-        let pins = [("PresentMon-2.5.1-x64.exe".to_owned(), HASH.to_owned())];
-        assert_eq!(pin_problem(&pins, "presentmon-2.5.1-x64.exe", HASH), None);
+        let pins = [("PresentMon-2.6.0-x64.exe".to_owned(), HASH.to_owned())];
+        assert_eq!(pin_problem(&pins, "presentmon-2.6.0-x64.exe", HASH), None);
         let other = "0".repeat(64);
         assert!(
-            pin_problem(&pins, "PresentMon-2.5.1-x64.exe", &other)
+            pin_problem(&pins, "PresentMon-2.6.0-x64.exe", &other)
                 .is_some_and(|p| p.contains("differs from its pin")),
         );
         assert_eq!(pin_problem(&pins, "perfy.exe", &other), None, "not pinned");
@@ -334,16 +334,16 @@ mod tests {
 
     #[test]
     fn a_pin_absent_from_the_file_table_is_a_problem() {
-        let pins = [("PresentMon-2.5.1-x64.exe".to_owned(), HASH.to_owned())];
+        let pins = [("PresentMon-2.6.0-x64.exe".to_owned(), HASH.to_owned())];
         let packed = [
             "perfy.exe".to_owned(),
-            "PRESENTMON-2.5.1-X64.EXE".to_owned(),
+            "PRESENTMON-2.6.0-X64.EXE".to_owned(),
         ];
         assert!(unpacked_pins(&pins, &packed).is_empty());
         let problems = unpacked_pins(&pins, &packed[..1]);
         assert_eq!(
             problems,
-            ["the pinned payload PresentMon-2.5.1-x64.exe is not in the File table"]
+            ["the pinned payload PresentMon-2.6.0-x64.exe is not in the File table"]
         );
     }
 }

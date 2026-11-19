@@ -166,7 +166,7 @@ sequence.
 | NVML `nvml.dll` (CP.1; untested on NVIDIA hardware) | System32 (DCH driver), else `NVIDIA Corporation\NVSMI` under the Program Files folder named by HKLM | embedded | NVIDIA Corporation |
 | Ryzen Master SDK `Device.dll`, `Platform.dll` | SDK folder from admin-only configuration | embedded | Advanced Micro Devices |
 | `PawnIOLib.dll` | PawnIO folder from admin-only configuration | embedded | namazso |
-| PresentMon console exe (2.5.1, hash-pinned, no version resource) | install folder | embedded | Intel |
+| PresentMon console exe (2.6.0 since item 357, 2.5.1 before; hash-pinned, no version resource) | install folder | embedded | Intel |
 
 Rules:
 

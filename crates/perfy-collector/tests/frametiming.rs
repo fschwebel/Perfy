@@ -9,8 +9,11 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn a_frame_target_without_the_installed_presentmon_is_reported_and_the_host_runs_on() {
-    let installed =
-        std::path::Path::new(r"C:\Program Files\Perfy\PresentMon-2.5.1-x64.exe").is_file();
+    // The pinned file name, not a copy of it: an installed older release is not the pinned file, and the host
+    // refuses it like a missing one.
+    let installed = std::path::Path::new(r"C:\Program Files\Perfy")
+        .join(perfy_collect::frametiming::pin::FILE_NAME)
+        .is_file();
     let dir = TestDir::new("collector-frame-target");
     let out = Command::new(env!("CARGO_BIN_EXE_perfy-collector"))
         .arg("--console")

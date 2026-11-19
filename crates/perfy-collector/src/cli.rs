@@ -66,7 +66,7 @@ Console host (non-elevated development host):
                      below it (1-100000)
   --frame-target <pid>
                      capture the frames of this process with the installed PresentMon (FrameTiming feature:
-                     C:\\Program Files\\Perfy\\PresentMon-2.5.1-x64.exe, verified before every start; ETW
+                     C:\\Program Files\\Perfy\\PresentMon-2.6.0-x64.exe, verified before every start; ETW
                      session Perfy_PM_<own pid>); needs Performance Log Users and --source native
   --interval-s <n>   seconds between two status lines (1-3600, default 5)
   --duration-s <n>   stop after this many seconds (default: run until stopped)

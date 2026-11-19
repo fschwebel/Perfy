@@ -7,12 +7,12 @@
 //! [`SIGNER`]. `cargo xtask msi` refuses to package any other file, and xtask's own copy of the pin
 //! (`xtask/src/presentmon.rs`) is checked against this one by a test.
 
-/// The PresentMon release (GitHub `GameTechDev/PresentMon`, tag `v2.5.1`).
-pub const RELEASE: &str = "2.5.1";
+/// The PresentMon release (GitHub `GameTechDev/PresentMon`, tag `v2.6.0`).
+pub const RELEASE: &str = "2.6.0";
 /// File name of the executable in the install folder (the release asset's name).
-pub const FILE_NAME: &str = "PresentMon-2.5.1-x64.exe";
+pub const FILE_NAME: &str = "PresentMon-2.6.0-x64.exe";
 /// SHA-256 of the executable, lower-case hex.
-pub const SHA256_HEX: &str = "9bec3083069f58f911e6a512f4806db51a27bd096103087bc1d05ef54c80a191";
+pub const SHA256_HEX: &str = "b2a706bc6ad475749e3b7e3409263aa1e6906d45bdcf993f6dbc0f660188f1af";
 /// [`SHA256_HEX`] as bytes.
 pub const SHA256: [u8; 32] = decode(SHA256_HEX);
 /// The leaf signer's simple display name.

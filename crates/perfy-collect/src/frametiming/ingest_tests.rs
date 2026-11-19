@@ -1,8 +1,8 @@
 //! Frame ingestion through the collector's real path, without PresentMon: a deterministic synthetic PresentMon
-//! 2.5.1 stream (byte-order mark, UTF-16LE, CRLF, one row per read as a child writing at its frame rate gives)
-//! goes through the reader loop ([`read_rows`]: decoder, parser, the per-second collection under the lock), and
-//! once per simulated second the provider takes the rows ([`FrameTiming::take`], with its target check) and
-//! reduces them ([`FrameProvider::sample`]).
+//! stream in the captured file format of 2.5.1 and 2.6.0 (byte-order mark, UTF-16LE, CRLF, one row per read as a
+//! child writing at its frame rate gives) goes through the reader loop ([`read_rows`]: decoder, parser, the
+//! per-second collection under the lock), and once per simulated second the provider takes the rows
+//! ([`FrameTiming::take`], with its target check) and reduces them ([`FrameProvider::sample`]).
 //!
 //! - `the_reduced_seconds_match_the_golden_records`: the provider's values of every simulated second at 60, 240
 //!   and 500 fps, as f64 bits, against `tests/golden/frame-ingest.txt` (any change of parsing or reduction shows).
@@ -60,8 +60,8 @@ fn utf16(text: &str) -> Vec<u8> {
     text.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
 
-/// One frame of PresentMon 2.5.1's default metrics with `--qpc_time`: jittered intervals around the rate, 1 %
-/// stutters, 2 % dropped frames, 10 % with an input latency, 5 % composed frames, 1 % of another process.
+/// One frame of PresentMon's default metrics (2.5.1 and 2.6.0) with `--qpc_time`: jittered intervals around the
+/// rate, 1 % stutters, 2 % dropped frames, 10 % with an input latency, 5 % composed frames, 1 % of another process.
 fn row(rng: &mut Rng, pid: u32, qpc: &mut u64, fps: u32) -> String {
     let base = 1000.0 / f64::from(fps);
     let mut interval = base * (0.8 + 0.4 * rng.unit());

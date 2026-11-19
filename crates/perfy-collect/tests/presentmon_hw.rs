@@ -1,7 +1,7 @@
-//! The pinned PresentMon 2.5.1 on this machine (M8, tier `hw`, non-elevated; `cargo nextest run --profile hw`).
+//! The pinned PresentMon 2.6.0 on this machine (M8, tier `hw`, non-elevated; `cargo nextest run --profile hw`).
 //!
 //! Needs the executable fetched by `cargo xtask tools presentmon-fetch` into
-//! `%LOCALAPPDATA%\Perfy-tools\presentmon-2.5.1\`, and, for the capture tests, the current user's token in
+//! `%LOCALAPPDATA%\Perfy-tools\presentmon-2.6.0\`, and, for the capture tests, the current user's token in
 //! Performance Log Users (S-1-5-32-559; the ETW session needs it), and an unlocked session with the display on: the
 //! WPF test window (topmost) renders at the display rate only then (about 9 fps was measured otherwise). Without the membership (after the DD2 step,
 //! DEC-96) the capture tests print why and pass without capturing: frame timing then runs only in the service.

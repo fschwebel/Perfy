@@ -247,7 +247,7 @@
       <!-- One file per component: the executable has no version resource, so neither file can share a component
            with an automatically generated GUID (WIX0367). -->
       <Component Id="PresentMon" Directory="INSTALLFOLDER">
-        <File Id="PresentMonExe" Name="PresentMon-2.5.1-x64.exe" Source="!(bindpath.bin)PresentMon-2.5.1-x64.exe" KeyPath="yes" />
+        <File Id="PresentMonExe" Name="PresentMon-2.6.0-x64.exe" Source="!(bindpath.bin)PresentMon-2.6.0-x64.exe" KeyPath="yes" />
       </Component>
       <Component Id="PresentMonLicence" Directory="INSTALLFOLDER">
         <File Id="PresentMonLicence" Name="PresentMon-LICENSE.txt" Source="!(bindpath.bin)PresentMon-LICENSE.txt" KeyPath="yes" />

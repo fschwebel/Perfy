@@ -189,7 +189,20 @@ mod tests {
     const SHA: &str = "6F54A50E870498AEDE2AECF373A6D79FD18F6E46F6B381E5A32879B80C0D8B43";
     const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 
+    /// The record's key of the pinned PresentMon payload.
+    fn payload_key() -> String {
+        format!("payload {}", crate::presentmon::FILE_NAME)
+    }
+
+    /// A record of a package carrying the pinned PresentMon (taken from the pin, so a pin change needs no edit here).
     fn record(changes: &[(&str, &str)]) -> String {
+        let presentmon = format!(
+            "{} {}",
+            crate::presentmon::RELEASE,
+            crate::presentmon::SHA256
+        );
+        let payload = crate::presentmon::SHA256.to_ascii_uppercase();
+        let payload_key = payload_key();
         let mut pairs: Vec<(String, String)> = [
             ("package", "perfy-0.1.84-x64.msi"),
             ("sha256", SHA),
@@ -197,14 +210,8 @@ mod tests {
             ("tree", "clean"),
             ("lint", "ok"),
             ("broker_features", "rmsdk"),
-            (
-                "presentmon",
-                "2.5.1 9bec3083069f58f911e6a512f4806db51a27bd096103087bc1d05ef54c80a191",
-            ),
-            (
-                "payload PresentMon-2.5.1-x64.exe",
-                "9BEC3083069F58F911E6A512F4806DB51A27BD096103087BC1D05EF54C80A191",
-            ),
+            ("presentmon", presentmon.as_str()),
+            (payload_key.as_str(), payload.as_str()),
         ]
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
@@ -268,8 +275,17 @@ mod tests {
             (
                 "another PresentMon",
                 Some(record(&[(
-                    "payload PresentMon-2.5.1-x64.exe",
+                    payload_key().as_str(),
                     "0000000000000000000000000000000000000000000000000000000000000000",
+                )])),
+                SHA,
+                HEAD,
+            ),
+            (
+                "the previous PresentMon 2.5.1 (item 357)",
+                Some(record(&[(
+                    "presentmon",
+                    "2.5.1 9bec3083069f58f911e6a512f4806db51a27bd096103087bc1d05ef54c80a191",
                 )])),
                 SHA,
                 HEAD,

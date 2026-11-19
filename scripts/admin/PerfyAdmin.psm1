@@ -4036,7 +4036,7 @@ function Get-PerfyExpectedFile {
     <#
     .SYNOPSIS
     The files the install folder must hold, with their SHA-256 from the lint record: perfy-collector.exe,
-    perfy-agent.exe and perfy.exe (Core), the bundled PresentMon-2.5.1-x64.exe and PresentMon-LICENSE.txt only
+    perfy-agent.exe and perfy.exe (Core), the bundled PresentMon-2.6.0-x64.exe and PresentMon-LICENSE.txt only
     with the FrameTiming feature (M8), perfy-broker.exe and pawnio\<module> (the pinned PawnIO modules and COPYING,
     M9.14) only with the Broker feature. perfy_setup.dll is never installed (it runs from the Binary table). A
     record whose module hash differs from the pin is refused, whatever the lint said.
@@ -4048,7 +4048,7 @@ function Get-PerfyExpectedFile {
         [string[]]$Features = @()
     )
     $names = @('perfy-collector.exe', 'perfy-agent.exe', 'perfy.exe')
-    if ($Features -ccontains 'FrameTiming') { $names += @('PresentMon-2.5.1-x64.exe', 'PresentMon-LICENSE.txt') }
+    if ($Features -ccontains 'FrameTiming') { $names += @('PresentMon-2.6.0-x64.exe', 'PresentMon-LICENSE.txt') }
     if ($Features -ccontains 'Broker') { $names += 'perfy-broker.exe' }
     $out = [ordered]@{}
     foreach ($n in $names) {
@@ -4415,7 +4415,7 @@ function Get-PerfyMachineState {
 
 # SG6D-F06: the image names whose Exploit-protection settings (Image File Execution Options) an uninstall must not
 # leave; Perfy writes none (it applies its mitigations itself, security-architecture.md section 5).
-$script:PerfyImageNames = @('perfy-collector.exe', 'perfy-broker.exe', 'perfy-agent.exe', 'perfy.exe', 'PresentMon-2.5.1-x64.exe')
+$script:PerfyImageNames = @('perfy-collector.exe', 'perfy-broker.exe', 'perfy-agent.exe', 'perfy.exe', 'PresentMon-2.6.0-x64.exe')
 $script:PerfyIfeoKey = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
 $script:PerfyUninstallKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
 
@@ -6515,8 +6515,8 @@ function Get-PerfyCpuVendor {
 # service stop, the child's command line, parent and mitigations, its job limits and the frame rates the service
 # wrote (both from the collector's own log, SG4 C4 notes), the CPU of the collector and of PresentMon over at least
 # 60 s, no PresentMon process after the stop, and the members of Performance Log Users by SID.
-$script:PresentMonImage = 'PresentMon-2.5.1-x64.exe'
-$script:PresentMonCommandPattern = '\A"C:\\Program Files\\Perfy\\PresentMon-2\.5\.1-x64\.exe" --process_id [0-9]{1,10} --output_stdout --session_name Perfy_PM --stop_existing_session --qpc_time\z'
+$script:PresentMonImage = 'PresentMon-2.6.0-x64.exe'
+$script:PresentMonCommandPattern = '\A"C:\\Program Files\\Perfy\\PresentMon-2\.6\.0-x64\.exe" --process_id [0-9]{1,10} --output_stdout --session_name Perfy_PM --stop_existing_session --qpc_time\z'
 $script:PresentMonMitigationsOn = @('BinarySignature.MicrosoftSignedOnly', 'DynamicCode.BlockDynamicCode',
     'ExtensionPoint.DisableExtensionPoints', 'ImageLoad.BlockRemoteImageLoads', 'ImageLoad.BlockLowLabelImageLoads',
     'ImageLoad.PreferSystem32', 'StrictHandle.Enable', 'FontDisable.DisableNonSystemFonts',

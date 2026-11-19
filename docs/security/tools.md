@@ -5,7 +5,7 @@ developer, never elevated. Update this file whenever a tool is installed or upgr
 every security gate.
 
 Status: recorded 2026-10-03 (M0.5); WiX Toolset 7.0.0 added 2026-10-04 (M3b.10, DEC-83), 7.0.1 since 2026-11-19 (item 356); PresentMon 2.5.1 (bundled
-executable, not a tool) added 2026-10-04 (M8.1, DEC-95); PawnIO modules 0.2.11 (pinned vendor modules, not a tool)
+executable, not a tool) added 2026-10-04 (M8.1, DEC-95), 2.6.0 since 2026-11-19 (item 357); PawnIO modules 0.2.11 (pinned vendor modules, not a tool)
 added 2026-10-05 (M9.1); Node.js 24.16.0 and playwright-core 1.63.0 (assisted Gigabyte session, a developer-only
 facts tool) added 2026-10-06 (DEC-113).
 
@@ -20,7 +20,7 @@ facts tool) added 2026-10-06 (DEC-113).
 | MSVC toolset | 14.52.37025 (Visual Studio Community 2026, 18.12.12412.261, used since 2026-11-19; `cc` and `rustc` pick the newest instance; 14.51.36231 of Build Tools 2026 before); cl.exe 19.52.37029 (it compiles the bundled SQLite: `COMPILER=msvc-1952` in the `sqlite_build_is_pinned` golden) | Visual Studio installer | Microsoft-signed (cl.exe Authenticode Valid, checked 2026-11-19) | n/a |
 | Windows SDK | 10.0.26100 | Visual Studio installer | Microsoft-signed | n/a |
 | WiX Toolset | 7.0.1 (`wix --version`: `7.0.1+642f1a0`, tag `v7.0.1` = commit `642f1a0f7c857ffa4fc9fa3f9d1433aab895dd29`; 7.0.0 until 2026-11-19) | NuGet .NET tool package `wix` 7.0.1, `https://api.nuget.org/v3-flatcontainer/wix/7.0.1/wix.7.0.1.nupkg`, fetched 2026-11-19 by `cargo xtask tools wix-fetch` (System32 `curl.exe`, User-Agent `perfy-dev`); build time only, kept in `%LOCALAPPDATA%\Perfy-tools\wix-7.0.1\` (never committed, never shipped) | see "WiX Toolset 7.0.1" below | `wix.7.0.1.nupkg` `25209a1f73b20106621f11abe5e1a4e87c1d9f5c596795d246de7bb64446df17`; every extracted file: `installer/wix-7.0.1.sha256` |
-| PresentMon console exe (bundled in the MSI, never run by the build) | 2.5.1 (tag `v2.5.1`, commit `3e06c7dc`) | GitHub release `GameTechDev/PresentMon` asset `PresentMon-2.5.1-x64.exe`, fetched 2026-10-04 with System32 `curl.exe` and User-Agent `perfy-dev`; kept in `%LOCALAPPDATA%\Perfy-tools\presentmon-2.5.1\` (never committed) | size, SHA-256 equal to the GitHub asset digest, Authenticode Valid with the pinned signer thumbprint: see "PresentMon 2.5.1" below | `9bec3083069f58f911e6a512f4806db51a27bd096103087bc1d05ef54c80a191` |
+| PresentMon console exe (bundled in the MSI, never run by the build) | 2.6.0 (tag `v2.6.0`, commit `e13fce6a`; 2.5.1 until 2026-11-19) | GitHub release `GameTechDev/PresentMon` asset `PresentMon-2.6.0-x64.exe`, fetched 2026-11-19 by `cargo xtask tools presentmon-fetch` (System32 `curl.exe`, User-Agent `perfy-dev`); kept in `%LOCALAPPDATA%\Perfy-tools\presentmon-2.6.0\` (never committed) | size, SHA-256 equal to the GitHub asset digest, Authenticode Valid with the pinned signer thumbprint: see "PresentMon 2.6.0" below | `b2a706bc6ad475749e3b7e3409263aa1e6906d45bdcf993f6dbc0f660188f1af` |
 | Node.js (developer facts tools only) | 24.16.0, npm 11.13.0 | already installed in `C:\Program Files\nodejs\` | Authenticode Valid, `CN=OpenJS Foundation` (checked 2026-10-06) | `node.exe` `b3094d0b49f9ad602262a9921551737bb97637c05dd357a06ae98188d7290aa3` |
 | playwright-core (assisted Gigabyte session only, never shipped) | 1.63.0 (published 2026-09-04); no dependencies, no install script | npm registry, `npm ci --ignore-scripts` from the committed `scripts/dev/facts/gigabyte-assisted/package-lock.json` into the gitignored `node_modules\` of that folder | lockfile integrity `sha512-rYCsBF/M5HjUch52bbtVONEFjv6Xu8sm8h72dNlR5bzIE1fvC/bxgspzkjSfU+MweEMmPM8KJebG6nnyxo5mCg==` equals the registry's `dist.integrity`; `npm audit signatures`: verified attestation; `npm audit`: 0 vulnerabilities (2026-10-06) | `package-lock.json` `e3b8e407ac24ca5b040b112a49f2db8890ce6220342d4f80b005a13d16e69ab7`; installed `package.json` `f061c58427e47e843e26d201f0a57076c734e57c734ecbbd87d4a23b7a20db9b` (114 files) |
 | fontTools (font cutting only, never shipped; DEC-174) | 4.67.0 (published 2026-10-14, the newest version at least 14 days old on 2026-11-05), on the Python 3.13.14 already installed (Microsoft Store package `PythonSoftwareFoundation.Python.3.13`) | PyPI, pure-Python wheel `fonttools-4.67.0-py3-none-any.whl` (1,213,142 bytes), `pip install --only-binary=:all: --no-deps --require-hashes` into a throwaway virtual environment outside the repository; no dependency is needed for subsetting TrueType files | wheel SHA-256 `4304f03ed7f4ba000a8dcc941ad854bfa52e2f3b6112b8f099b6f431cf98e701`, equal to the digest PyPI publishes (checked 2026-11-05) | n/a (the wheel's hash is the pin; the steps and outputs are in `assets/fonts/README.md`) |
@@ -85,24 +85,30 @@ Newtonsoft and `mergemod.dll` files are byte-identical.
   certificate `D95336DD2022934D80E3F3A4F938DD66EC7076BBBA680F76C11F2B54B346D61D`; its manifest
   `installer/wix-7.0.0.sha256` is in the history (git).
 
-## PresentMon 2.5.1
+## PresentMon 2.6.0
 
-Decision: DEC-95 (bundling approved). Not a build tool: `cargo xtask msi` packages it into the FrameTiming feature;
-the build never runs it. Release choice, signature and licence: [dependencies.md](dependencies.md) §11.1.
+Decision: DEC-95 (bundling approved); 2.6.0 replaces 2.5.1 on 2026-11-19 (item 357, DEC-102 note). Not a build
+tool: `cargo xtask msi` packages it into the FrameTiming feature; the build never runs it. Release choice,
+signature, the renewed signing certificate and licence: [dependencies.md](dependencies.md) §11.1.
 
 - Acquisition: `cargo xtask tools presentmon-fetch` (refuses if the folder exists): System32 `curl.exe` (`--proto
-  =https --tlsv1.2`, User-Agent `perfy-dev`) into a `.part` file; size 956,768 bytes and SHA-256
-  `9bec3083069f58f911e6a512f4806db51a27bd096103087bc1d05ef54c80a191` checked before the rename; then the
-  signature check below. A mismatch deletes the download.
+  =https --tlsv1.2`, User-Agent `perfy-dev`) into a `.part` file; size 980,320 bytes and SHA-256
+  `b2a706bc6ad475749e3b7e3409263aa1e6906d45bdcf993f6dbc0f660188f1af` checked before the rename; then the
+  signature check below. A mismatch deletes the download. Run on 2026-11-19: fetched and verified.
 - Per-use check (`cargo xtask tools presentmon-verify`, and `cargo xtask msi` before packaging): the same size and
   SHA-256, then `Get-AuthenticodeSignature` through System32 Windows PowerShell 5.1 (`-NoProfile -NonInteractive
   -ExecutionPolicy Restricted`, the path passed in the environment): status `Valid`, leaf thumbprint
-  `4B923D748E9EBE27252FDBA244342C1888A2D23E`, subject `CN=Intel Corporation, ...`.
-- Checked 2026-10-04: `Get-AuthenticodeSignature` Valid ("Signature verified."), signature type Authenticode,
+  `BF07AF4995EFFDB3CAA3466D6AB616136A1762CC`, subject `CN=Intel Corporation, ...`.
+- Checked 2026-11-19: `Get-AuthenticodeSignature` Valid ("Signature verified."), signature type Authenticode,
   timestamp certificate `CN=Sectigo Public Time Stamping Signer R37` (thumbprint
-  `E97818A928DA150A9FE1BF9CCC7AABB9A00EEEAC`). The file has no version resource.
+  `E97818A928DA150A9FE1BF9CCC7AABB9A00EEEAC`, the same as 2.5.1's). The file has no version resource.
+  `--help` (run non-elevated from the tools folder) prints `PresentMon 2.6.0`.
 - Pins: `xtask/src/presentmon.rs` (build side) and `crates/perfy-collect/src/frametiming/pin.rs` (run time); a test
-  keeps them equal.
+  keeps them equal. The run-time check pins the leaf signer name (`Intel Corporation`), not the thumbprint.
+- Before 2.6.0: 2.5.1 from 2026-10-04 (M8.1) to 2026-11-19, 956,768 bytes, SHA-256
+  `9bec3083069f58f911e6a512f4806db51a27bd096103087bc1d05ef54c80a191`, leaf thumbprint
+  `4B923D748E9EBE27252FDBA244342C1888A2D23E` (checked 2026-10-04 with the same commands; same timestamp
+  certificate); its tools folder `%LOCALAPPDATA%\Perfy-tools\presentmon-2.5.1\` is no longer used.
 
 ## PawnIO modules 0.2.11
 

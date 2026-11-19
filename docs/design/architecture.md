@@ -720,7 +720,7 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
 | Feature | Contents | Default |
 |---|---|---|
 | Core | collector service `Perfy`, agent and Run value, UI, Start-menu shortcut, event source, 558 membership | always; cannot be absent or advertised |
-| FrameTiming | PresentMon console exe 2.5.1 and its MIT licence text (M8.7), 559 membership | on; removing the feature is the PresentMon opt-out; DD2 decided (DEC-96): the user's own 559 membership is removed by a staged step once PresentMon works in the service |
+| FrameTiming | PresentMon console exe 2.6.0 (2.5.1 until item 357, 2026-11-19) and its MIT licence text (M8.7), 559 membership | on; removing the feature is the PresentMon opt-out; DD2 decided (DEC-96): the user's own 559 membership is removed by a staged step once PresentMon works in the service |
 | Broker ("Hardware sensors service") | `PerfyBroker` service and helpers, the pinned PawnIO modules | off unless selected: the setup's check box (shown and checked by default when the SDK on an AMD CPU or PawnIO is found, DEC-194), Modify's Change, or an administrator's `ADDLOCAL=...,Broker` (the staged `msi-upgrade` steps, [docs/install.md](../install.md) §4). Since item 211 (D-03) it installs without the SDK: `RMSDK_DIR` is optional like `PAWNIO_DIR`, and without a command-line value the package passes the pinned SDK folder on an AMD CPU and the pinned PawnIO folder when PawnIO is installed (`SetPerfyRmsdkDefault`, `SetPerfyPawnioDefault`); `PerfyBrokerOn` accepts only the pinned folders. A component that is missing is reported by the broker (Sensors & coverage) |
 
 - Feature changes are Modify's Change (DEC-194) or admin runs with `ADDLOCAL=` / `REMOVE=` and
@@ -1080,7 +1080,7 @@ Package as built (the reviewed golden is `installer/expected/tables.txt`):
 
 | Item | As built |
 |---|---|
-| Features | Core (Level 1, attributes 24: no advertising, cannot be absent): components Collector, Agent, Ui, StartMenu. FrameTiming (Level 1; components `PresentMon` (`PresentMon-2.5.1-x64.exe`, unversioned, the pinned SHA-256 checked by `cargo xtask msi` before packaging, by the lint on the packed bytes and by `cargo xtask stage` in the lint record, M8.7) and `PresentMonLicence` (`PresentMon-LICENSE.txt`), one file each (WIX0367); before M8 its one component `FrameTimingMarker` was the fixed value `HKLM\SOFTWARE\Perfy` `FrameTiming` = 1, kept, so that `!FrameTiming` reflects the feature: the installed state of a feature without components is not documented and `PerfyFrameTimingOff` depends on it, C1-F04). Broker (Level 1000, off unless `ADDLOCAL=Broker`): component Broker (`perfy-broker.exe`, the `PerfyBroker` service and its event source) |
+| Features | Core (Level 1, attributes 24: no advertising, cannot be absent): components Collector, Agent, Ui, StartMenu. FrameTiming (Level 1; components `PresentMon` (`PresentMon-2.6.0-x64.exe` since item 357, `PresentMon-2.5.1-x64.exe` before; unversioned, the pinned SHA-256 checked by `cargo xtask msi` before packaging, by the lint on the packed bytes and by `cargo xtask stage` in the lint record, M8.7) and `PresentMonLicence` (`PresentMon-LICENSE.txt`), one file each (WIX0367); before M8 its one component `FrameTimingMarker` was the fixed value `HKLM\SOFTWARE\Perfy` `FrameTiming` = 1, kept, so that `!FrameTiming` reflects the feature: the installed state of a feature without components is not documented and `PerfyFrameTimingOff` depends on it, C1-F04). Broker (Level 1000, off unless `ADDLOCAL=Broker`): component Broker (`perfy-broker.exe`, the `PerfyBroker` service and its event source) |
 | Services | `Perfy`: own process, auto start, error control normal + Vital, `NT SERVICE\Perfy`, no password, Arguments `--service`, KeyPath `perfy-collector.exe`. `PerfyBroker`: LocalSystem, automatic start (since M4b.6; demand start before), `--service`, Broker feature only |
 | ServiceControl | `Perfy` and `PerfyBroker` 0xA3 (start on install, stop on install and uninstall, delete on uninstall), Wait; the broker was 0xA2 (no start) until M4b.6 |
 | MsiServiceConfig | both services, events install + reinstall: SID type unrestricted, `SeChangeNotifyPrivilege` only, preshutdown 10 000 ms, failure-actions flag |
@@ -1253,7 +1253,8 @@ Staged install steps (M3b.7; SG2-39, SG2-40; written after the SG2 review, not y
   every other code fails the step. `-WhatIf` records the exact command line and runs nothing.
 - After an install (results in the JSON, each as a named step): the service state 20 s later (B2-F06: RUNNING is
   reported before the start checks); the install folder holds exactly perfy-collector.exe, perfy-agent.exe and
-  perfy.exe (plus PresentMon-2.5.1-x64.exe and PresentMon-LICENSE.txt with FrameTiming since M8.7, and
+  perfy.exe (plus PresentMon-2.6.0-x64.exe, 2.5.1 before item 357, and PresentMon-LICENSE.txt with FrameTiming since
+  M8.7, and
   perfy-broker.exe with Broker) with the SHA-256 of the lint record; the service's registry configuration (type, start, error control,
   quoted image path with `--service`, `NT SERVICE\Perfy`, SID type 1, SeChangeNotifyPrivilege only, preshutdown
   10 s, RESTART 5/30/60 s with a one-day reset, non-crash flag, no command, no reboot message, no delayed start);
