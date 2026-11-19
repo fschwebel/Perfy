@@ -30,7 +30,7 @@ version or a new schema step (§10).
 
 ## 2. Database file
 
-- One SQLite file (bundled SQLite 3.53.2, [../design/storage.md](../design/storage.md) §2-§3) plus `-wal` and
+- One SQLite file (bundled SQLite 3.54.1, [../design/storage.md](../design/storage.md) §2-§3) plus `-wal` and
   `-shm`. `page_size` 4096 (the SQLite default), `auto_vacuum=INCREMENTAL` (set before the first table),
   `journal_mode=WAL`, `synchronous=FULL`. Every connection also sets `cell_size_check` on, `temp_store=MEMORY`,
   `mmap_size=0` and `trusted_schema` off (`db.rs`); the page cache is 2,000 KiB for the writer and 512 KiB for a

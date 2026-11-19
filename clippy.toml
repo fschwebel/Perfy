@@ -1,7 +1,10 @@
-# Methods banned after the SQLite dependency audit (docs/security/dependencies.md section 3.5, M1a.12).
+# Methods banned after the SQLite dependency audits (docs/security/dependencies.md section 3.5, M1a.12; item 351).
 disallowed-methods = [
     { path = "rusqlite::Connection::column_metadata", reason = "returns pointers that SQLite frees on a schema change: use-after-free from safe code" },
-    { path = "rusqlite::Connection::busy_handler", reason = "a busy handler must not use the connection; use busy_timeout" },
+    { path = "rusqlite::Connection::busy_handler", reason = "a busy handler must not use the connection, and when SQLite fails to allocate its client-data entry it frees the handler that stays installed; use busy_timeout" },
+    { path = "rusqlite::Connection::set_clientdata", reason = "returns a pointer to data that SQLite frees when the entry is replaced or the connection closes" },
+    { path = "rusqlite::Connection::get_clientdata", reason = "returns a reference to data that SQLite frees when the entry is replaced (rusqlite keeps its busy handler there) or the connection closes" },
+    { path = "rusqlite::Connection::file_control", reason = "VFS-level control that bypasses the store's settings: MMapSize turns memory-mapped I/O back on (mmap_size=0 in perfy-store db.rs), PersistWal and ChunkSize change the files on disk" },
     { path = "rusqlite::Statement::expanded_sql", reason = "contains bound values, which must not reach logs" },
     { path = "rusqlite::auto_extension::reset_auto_extension", reason = "changes process-wide SQLite state" },
     { path = "rusqlite::auto_extension::cancel_auto_extension", reason = "changes process-wide SQLite state" },

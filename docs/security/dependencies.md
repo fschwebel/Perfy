@@ -60,7 +60,7 @@ Adding or updating a crate (one commit per crate change):
 
 | Binary | Runs as | Third-party crates linked | Third-party build-time code | Tree for the Windows target |
 |---|---|---|---|---|
-| `perfy-collector.exe` | service `Perfy`, `NT SERVICE\Perfy`, no admin | `windows-sys` 0.61.2 + `windows-link` 0.2.1; `rusqlite` 0.40.2 (`default-features = false, features = ["bundled"]`) | `libsqlite3-sys` build script, with `cc`, `find-msvc-tools`, `shlex`, `pkg-config`, `vcpkg` | 13 crates, no proc-macro (§10.4) |
+| `perfy-collector.exe` | service `Perfy`, `NT SERVICE\Perfy`, no admin | `windows-sys` 0.61.2 + `windows-link` 0.2.1; `rusqlite` 0.41.1 (`default-features = false, features = ["bundled"]`) | `libsqlite3-sys` build script, with `cc`, `find-msvc-tools`, `shlex`, `pkg-config`, `vcpkg` | 13 crates, no proc-macro (§10.4) |
 | `perfy-broker.exe` and its `--helper rmsdk` / `--helper pawnio` children | optional service `PerfyBroker`, LocalSystem | `windows-sys` + `windows-link` only | with feature `rmsdk` only: `cc` (+ `find-msvc-tools`, `shlex`), called by the first-party build script that compiles the C++ shim against the user's SDK headers | 2 crates linked |
 | `perfy-agent.exe` | the reader account; autostart through an HKLM Run value with a supervisor | `windows-sys` + `windows-link`, `amd-adlx` (types and vtables only); NVML through the first-party `perfy-gpu-nvidia` (no third-party crate, CP.1) | none | 3 crates |
 | `perfy.exe` (UI and CLI clients) | the reader account | `eframe` =0.36.2 (glow), `egui` =0.36.2, `egui_plot` =0.37.0, `windows-sys` (through `perfy-win`) | UI-tree build scripts and proc-macros (§10.5) | 110 third-party packages linked or expanded (normal edges), 116 with build-dependencies, 126 with the dev-dependencies (M5.0.2); the first-party dev-dependency `perfy-store` (POWER-COVERAGE regression test) adds the collector's certified `rusqlite` set to the test tree only |
@@ -273,6 +273,8 @@ All entries end on 2027-09-30. cargo-vet 0.10.2 accepted the entries in the comm
 | `bitflags` | 2.11.1 → 2.13.2 | delta | safe-to-deploy | done 2026-10-04 (M5.0.1): `egui` 0.36.2 requires `^2.13` (crates.io dependency list), and the collector links the same version through `rusqlite`. No registry audits a 2.12 or 2.13 release (`cargo vet suggest`, imports refreshed 2026-10-04). Every changed file read (641 lines added, 92 removed, 12 files): new declarative macros for the `#[bitflags(flag_name = ...)]` attribute, `Flags::all_named()`, `iter_equal_names()`, lint allow-lists moved; no `unsafe`, build script, proc-macro, dependency or I/O added. A change to the collector's tree: `security-review` of the diff before the collector next runs elevated or as a service, listed in the next gate report | any version change |
 | `rusqlite` | 0.40.2 | full | safe-to-deploy | done 2026-10-03 (M1a.12): the 7.6k non-test lines compiled with `default-features = false, features = ["bundled"]` (70 unsafe blocks, 22 unsafe fns, 4 Send/Sync impls, 1 callback; 263 `unsafe {` in the whole crate, tests included). Condition: `Connection::column_metadata` (use-after-free from safe code: it returns pointers SQLite frees on a schema change) and four other methods are banned in `clippy.toml` | any version change, any added feature |
 | `libsqlite3-sys` | 0.38.2 | full | safe-to-deploy | done 2026-10-03 (M1a.12): Rust code, build script (writes only `OUT_DIR`, starts only cl.exe and lib.exe through `cc`, no network) and bindings (the 64 functions rusqlite uses and 494 constants match `sqlite3.h`); `sqlite3.c` and `sqlite3.h` by provenance (§7). Conditions: `LIBSQLITE3_SYS_USE_PKG_CONFIG` and `LIBSQLITE3_FLAGS` pinned (§8) | any version change, with §7 |
+| `rusqlite` | 0.40.2 → 0.41.1 | delta | safe-to-deploy | done 2026-11-19 (item 351): every changed non-test line of the 22 changed files compiled with `default-features = false, features = ["bundled"]` (+840/-498 lines with tests) and `Cargo.toml`. Mostly the move to edition 2024 (unsafe blocks inside unsafe fns: 79 to 115 in those files, cfg-gated items included; `&raw mut` out-pointers) and `modern_sqlite` gates dropped for the new minimum SQLite 3.45.3. New: column and value text or blob reads return an empty slice for a length ≤ 0; owned values bound without a copy, empty blobs through `sqlite3_bind_zeroblob64`; `column_names` returns an iterator; `RowIndex`, `BindIndex` and `Name` require `Copy`; `pragma_query_one`; `file_control` (safe, typed opcodes, argument types match `sqlite3.h`); unsafe `set_clientdata` and `get_clientdata`. `busy_handler` now stores a boxed closure as client data after installing it, so an allocation failure in `sqlite3_set_clientdata` frees a handler that stays installed (use-after-free on OOM). No build script, proc-macro, dependency or I/O added; Send/Sync impls unchanged. Conditions: `clippy.toml` adds `file_control` (can re-enable memory-mapped I/O, which the store pins off), `set_clientdata` and `get_clientdata` to the bans; `busy_handler` stays banned (Perfy uses `busy_timeout`) | any version change, any added feature |
+| `libsqlite3-sys` | 0.38.2 → 0.39.1 | delta | safe-to-deploy | done 2026-11-19 (item 351): whole build script read again (bundled path unchanged except that `SQLITE_ENABLE_MEMORY_MANAGEMENT` left the fixed defines, 18 remain; `LIBSQLITE3_FLAGS` still comes after them; SQLCipher moved to the optional `sqlcipher-src`, off), `src/lib.rs` unchanged, `src/error.rs` import order. Bundled SQLite 3.54.1 byte-identical to sqlite.org (§7). Bindings: the 85 `sqlite3_*` functions named in the compiled rusqlite files match `sqlite3.h` 3.54.1 in argument count and types, and 509 of 512 integer constants equal the header (the other 3 are aliases), checked mechanically. Conditions unchanged (§8) | any version change, with §7 |
 | `amd-adlx` | `0.1.0@git:6c16577f11aff8e8f9f349ee4dc725a8a681b51c` | full | safe-to-deploy | done 2026-10-04 (M4a.0): all 4,425 Rust lines (16 files), manifest, licence and README of `Samples/rust/amd-adlx`. No build script, proc-macro, dependency or feature. 96 `repr(C)` vtable and interface structs, checked mechanically against the C vtables of the SDK headers of the same commit (scratch copy, not committed): 94 match in method order and argument count, 2 display interfaces are absent from the public headers and unused. 921 `unsafe` tokens: 918 fn-pointer types, 2 unsafe blocks and 1 unsafe fn, all in the helper loader (bare-name `LoadLibraryW`, `GetProcAddress`, `FreeLibrary`; no other powerful import). Conditions: `AdlxHelper` never referenced (licence step); interfaces past `IADLXGPUMetrics`/`IADLXGPUMetricsSupport` used only after `QueryInterface` returned them; agent only (graph test). cargo-vet treats a git package as first-party unless `[policy.amd-adlx] audit-as-crates-io = true` (set), which makes this audit required | every SHA change |
 | UI-tree build-time crates not covered by an import or a trusted entry (M5.0.2, 2026-10-04; scope and findings in each `notes` field of `supply-chain/audits.toml`, working notes not committed) | see below | full or delta | safe-to-deploy | build scripts, proc-macros and build-dependencies reviewed completely; the runtime code compiled for `x86_64-pc-windows-msvc` with the resolved features reviewed for unsafe code and powerful imports (the `rusqlite` precedent); code for other platforms out of scope and named as such | any version change |
 | `winit` | 0.30.13 | full (Windows code) | safe-to-deploy with conditions | about 440 unsafe lines of Win32 FFI. Findings: the OLE drop target uses the storage medium a drag source returns without checking its type and frees it with `DragFinish` (memory corruption from a malicious drag source on the same desktop at the same or a higher integrity level), `QueryInterface` aborts; the registered message `Winit::ExecMsg` calls a pointer taken from `WPARAM` (same-desktop senders at the same or a higher integrity level); `uxtheme.dll` loaded by bare name; `Icon::from_rgba` size check can overflow in u32. Conditions applied by Perfy: drag and drop off (`crates/perfy/src/ui.rs`, tested), no icon from a path, no `msg_hook`, no `DeviceEvents::Always`, DLL search restricted to System32 before the window, install under Program Files. Not fixed upstream yet: report to winit is a follow-up | any version change |
@@ -288,7 +290,8 @@ All entries end on 2027-09-30. cargo-vet 0.10.2 accepted the entries in the comm
 
 Imports do not suffice for SQLite: Mozilla's `rusqlite` and `libsqlite3-sys` audits are delta-only chains whose
 baselines (0.27.0 and 0.25.2) are not imported and which end at 0.37.0 and 0.35.0; Google's audits of both are
-`ub-risk` only (DEP-2).
+`ub-risk` only (DEP-2). Still so on 2026-11-19 (item 351, the six registries' `audits.toml` read): the 0.41.1 and
+0.39.1 updates are certified by own delta audits on top of the M1a.12 full audits.
 
 ### 3.6 Exemptions
 
@@ -409,22 +412,29 @@ The golden lists of the graph test are derived from §2 and §10; a change to ei
 
 ## 7. SQLite provenance
 
-- `libsqlite3-sys` 0.38.2 bundles SQLite 3.53.2. The crate's `sqlite3.h` in the local cargo cache reads
-  `SQLITE_SOURCE_ID "2026-06-03 19:12:13 d6e03d8c777cfa2d35e3b60d8ec3e0187f3e9f99d8e2ee9cac695fd6fcdf1a24"` (read
-  2026-10-03).
+- `libsqlite3-sys` 0.39.1 (since item 351) bundles SQLite 3.54.1. The crate's `sqlite3.h` in the local cargo cache
+  reads `SQLITE_SOURCE_ID "2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76"`
+  (read 2026-11-19). Before: 0.38.2 with SQLite 3.53.2, `SQLITE_SOURCE_ID "2026-06-03 19:12:13
+  d6e03d8c777cfa2d35e3b60d8ec3e0187f3e9f99d8e2ee9cac695fd6fcdf1a24"` (read 2026-10-03).
 - At every `libsqlite3-sys` update and every gate: download sqlite.org's amalgamation zip of the same version (generic
   User-Agent), verify its SHA3-256 against sqlite.org, compare `sqlite3.c` and `sqlite3.h` byte for byte with the
   crate's `sqlite3/` copies, record the result below and in the gate report, and record the gap to the newest SQLite
   release and why it matters or not. Perfy opens no foreign database and runs no foreign SQL.
 - Build pinning: `sqlite_build_is_pinned` (`crates/perfy-store/tests/sqlite_build.rs`) checks `sqlite_version()`, the
   default `trusted_schema` and the full `PRAGMA compile_options` list against a golden file. The crate's build script
-  sets 19 fixed defines, among them FTS3, FTS5, RTREE, DBSTAT, STAT4, SOUNDEX, COLUMN_METADATA, USE_URI and
-  `ENABLE_LOAD_EXTENSION=1` (which enables the C function `sqlite3_load_extension` on every connection by default; the
-  SQL function stays off). `LIBSQLITE3_FLAGS` (§8) removes extension loading, URI filenames, double-quoted string
+  sets 18 fixed defines (19 up to 0.38.2, which also set `ENABLE_MEMORY_MANAGEMENT`), among them FTS3, FTS5, RTREE,
+  DBSTAT, STAT4, SOUNDEX, COLUMN_METADATA, USE_URI and `ENABLE_LOAD_EXTENSION=1` (which enables the C function
+  `sqlite3_load_extension` on every connection by default; the SQL function stays off). `LIBSQLITE3_FLAGS` (§8) removes extension loading, URI filenames, double-quoted string
   literals, shared cache and the features Perfy does not use, and sets the `trusted_schema` default to off; cl.exe
   applies the last `/D` or `/U`, and the flags come after the fixed defines. Confirmed on 2026-10-03: the golden lists
   `OMIT_LOAD_EXTENSION`, `OMIT_SHARED_CACHE`, `DQS=0`, no FTS, RTREE, DBSTAT, SOUNDEX, COLUMN_METADATA or URI option,
-  and `default trusted_schema 0`; `ENABLE_API_ARMOR` and `THREADSAFE=1`, which rusqlite relies on, stay.
+  and `default trusted_schema 0`; `ENABLE_API_ARMOR` and `THREADSAFE=1`, which rusqlite relies on, stay. Confirmed
+  again on 2026-11-19 with 0.39.1 (item 351); the golden changed in three lines: `sqlite_version` 3.53.2 → 3.54.1;
+  `ENABLE_MEMORY_MANAGEMENT` gone (the build script no longer sets it: `sqlite3_release_memory()` becomes a no-op,
+  each connection keeps its own page cache instead of one shared LRU group, and a failed allocation under a soft
+  heap limit is no longer retried after freeing cache; Perfy never calls `sqlite3_release_memory()` and sets no heap
+  limit, and each connection's cache stays bounded by its `cache_size`); `MAX_SCHEMA=10000000` added (SQLite
+  3.54.0's new default limit on the number of schema objects, listed because 3.54 defines it).
 - The C objects are compiled with `/guard:cf` through the `CFLAGS_x86_64_pc_windows_msvc` pin (§8). Without it, the
   GUARD_CF bit of the exe would not show that SQLite's indirect calls are guarded (DEP-3).
 - Connection settings that limit what SQL can do (storage design): `trusted_schema=OFF`, `cell_size_check=ON`,
@@ -434,6 +444,7 @@ The golden lists of the graph test are derived from §2 and §10; a change to ei
 |---|---|---|---|---|---|---|
 | 2026-10-03 (seed) | 0.38.2 (2026-08-08) | 3.53.2 (2026-06-03) | not yet checked | pending (M1a) | 3.53.3 (2026-06-26) and 3.53.4 (2026-07-24) shipped further fixes (DEP-3) | pending (M1a) |
 | 2026-10-03 (M1a.12) | 0.38.2 (2026-08-08), the newest release | 3.53.2 (2026-06-03) | `sqlite3.c` 44fd61b9f93b4155105cb2d80c957ae6c64a8b5bd6ed51a4992f0dbd438e4e11, equal to the value in sqlite.org's 3.53.2 release log; amalgamation zip 81142986038e18f96c4a54e1a72562ae17e502a916f2a7701eff43388cbf1a40 (downloaded from sqlite.org over HTTPS) | `sqlite3.c`, `sqlite3.h`, `sqlite3ext.h` identical to the zip's copies | 3.53.3 (2026-06-26) and 3.53.4 (2026-07-24): "fixes for problems in 3.53.0 [to 3.53.3] mostly coming from AIs", no detail in the release notes; no `libsqlite3-sys` release bundles them yet | Perfy opens only its own database under `C:\ProgramData\Perfy`, runs only its own SQL and sets `trusted_schema=OFF`, `cell_size_check=ON` and `DBCONFIG_DEFENSIVE`; move to a `libsqlite3-sys` release bundling 3.53.4 or later once it passes the cooldown |
+| 2026-11-19 (item 351) | 0.39.1 (2026-10-25); 0.40.0 (2026-11-11) is inside the 14-day cooldown | 3.54.1 (2026-10-16) | amalgamation zip `sqlite-amalgamation-3540100.zip` (2,990,966 bytes, downloaded from sqlite.org over HTTPS) 92281c86e2957f9b9305890f9ac04204caa7b677cc868dc326d942689df28e30, equal to the value on sqlite.org's download page; `sqlite3.c` (9,582,521 bytes) e2b869d3003b33c942b7dd7063604fbc53553e1b66609570df39b9b7b558ee81, equal to the value in the 3.54.1 release log; `sqlite3.h` (695,729 bytes) 15ef3f5dbc4a7a980f828fa0d1e473cee5a124e7bb77e9bc70fc0bfa3f9a2af8 | `sqlite3.c`, `sqlite3.h`, `sqlite3ext.h` (39,547 bytes) identical to the zip's copies | none: 3.54.1 is the newest release on sqlite.org's download page; it fixes a heap-buffer overflow on 32-bit builds (64-bit builds unaffected) and other 3.54.0 problems; 3.54.0 brought SRW locks for SQLite's non-recursive mutexes on Windows, the `SQLITE_LIMIT_SCHEMA` and `SQLITE_LIMIT_TRIGGER_STEPS` limits and authorizer calls for functions in `DEFAULT` clauses | the gap of M1a.12 (3.53.3 and 3.53.4) is closed; the same exposure as before: Perfy opens only its own database and runs only its own SQL |
 
 ## 8. Environment-variable pinning
 
@@ -454,6 +465,7 @@ flags, wrapper or toolchain. What the build reads, per the M1a.12 audit (bundled
 - `libsqlite3-sys` build script: `LIBSQLITE3_SYS_USE_PKG_CONFIG`, `LIBSQLITE3_FLAGS` (tokens starting with `-D`, `-U` or
   `SQLITE_`), `SQLITE_MAX_VARIABLE_NUMBER`, `SQLITE_MAX_EXPR_DEPTH`, `SQLITE_MAX_COLUMN` (passed unchecked as `-D`
   values; rejected by the check). `LIBSQLITE3_SYS_BUNDLING` is read only with `buildtime_bindgen`, which is off.
+  Unchanged in 0.39.1 (item 351); its new `rerun-if-env-changed` lines cover only SQLCipher's OpenSSL variables.
 - `cc` (1.4.7 at M1a.12, 1.11.0 since item 350): `CC`, `CFLAGS`, `AR` and `ARFLAGS`, each as `<VAR>_x86_64-pc-windows-msvc`, `<VAR>_x86_64_pc_windows_msvc`,
   `HOST_<VAR>` and `<VAR>` (flags are joined and come after the build script's defines, so they could override them);
   `CRATE_CC_NO_DEFAULTS`, `CC_FORCE_DISABLE`, `CC_SHELL_ESCAPED_FLAGS`, `CC_KNOWN_WRAPPER_CUSTOM`,
@@ -524,6 +536,7 @@ lists the crates of other platforms (348 entries at M5.0.2).
 | 2026-10-04 | M4a.0 | 148 | `amd-adlx` 0.1.0 at git `6c16577f11aff8e8f9f349ee4dc725a8a681b51c` (own full audit; cargo vet: 99 fully audited, 1 partially, 48 exempted) |
 | 2026-11-16 | 288 | 148 | `clipboard-win` 5.4.1 → 5.4.3 (published 2026-10-23, past the 14-day cooldown): 5.4.1 was yanked, which `cargo deny`'s advisories check refuses; the exemption (§3.6) moved to 5.4.3 after the delta was read: the HTML fragment read from the clipboard is copied through a bounds-checked slice (5.4.1 checked its size, not its start, before `ptr::copy_nonoverlapping`), a 5 ms sleep between attempts to open the clipboard, documentation; no `unsafe`, build script or dependency added |
 | 2026-11-19 | 350 | 148 | `cc` 1.4.7 → 1.11.0 and `find-msvc-tools` 0.1.13 → 0.1.15 (published 2026-11-02 and 2026-10-19 through Trusted Publishing from `github:rust-lang/cc-rs`, crates.io API; the trusted entries cover them once `cargo vet` fetched their publisher); changelog 1.5.0 to 1.11.0 read for MSVC: `-Brepro` and the `/guard:cf` pin unchanged in the build output, the new `CC_PREFER_CLANG_CL_OVER_MSVC` refused by the environment check; `sqlite_build_is_pinned` unchanged |
+| 2026-11-19 | 351 | 148 | `rusqlite` 0.40.2 → 0.41.1 and `libsqlite3-sys` 0.38.2 → 0.39.1 (published 2026-10-28 and 2026-10-25 by gwenn, crates.io API; 0.42.0, 0.43.0 and `libsqlite3-sys` 0.40.0 were too young), bundled SQLite 3.53.2 → 3.54.1; own delta audits (§3.5), provenance (§7); no crate added to or removed from any tree; three new `clippy.toml` bans; `sqlite_build_is_pinned` golden changed in three lines (§7) |
 
 ### 10.2 Direct crates: identity
 
@@ -533,8 +546,8 @@ Facts verified on 2026-10-03 by the security review (DEP-6, DEP-7, DEP-10) unles
 |---|---|---|---|---|---|---|
 | `windows-sys` | 0.61.2 | 2025-10-06 | MIT OR Apache-2.0 | kennykerr | every binary, through `perfy-win` | first FFI code (M0.3 to M0b.2) |
 | `windows-link` (through `windows-sys`) | 0.2.1 | not recorded | MIT OR Apache-2.0 (local manifest) | kennykerr *(unverified)* | every binary | with `windows-sys` |
-| `rusqlite` | 0.40.2, `default-features = false, features = ["bundled"]` | 2026-08-08 | MIT | thomcc, gwenn | collector (`perfy-store`) | M1a |
-| `libsqlite3-sys` (through `rusqlite`) | 0.38.2 | 2026-08-08 | MIT | not recorded | collector | M1a |
+| `rusqlite` | 0.41.1 since item 351 (2026-11-19; 0.42.0 and 0.43.0 were too young), `default-features = false, features = ["bundled"]`; 0.40.2 at entry | 2026-10-28 (0.40.2: 2026-08-08) | MIT | owners thomcc, gwenn; 0.41.1 published by gwenn | collector (`perfy-store`) | M1a |
+| `libsqlite3-sys` (through `rusqlite`) | 0.39.1 since item 351 (0.40.0 was too young); 0.38.2 at entry | 2026-10-25 (0.38.2: 2026-08-08) | MIT | owners thomcc, gwenn; 0.39.1 published by gwenn (crates.io API, 2026-11-19) | collector | M1a |
 | `cc` | 1.11.0 since item 350 (2026-11-19; 1.11.1 and 1.11.2 were too young), 1.4.7 at entry (1.5.0, 1.5.1 and 1.6.0 were too young) | 2026-11-02 (1.4.7: 2026-09-18) | MIT OR Apache-2.0 | Trusted Publishing from `github:rust-lang/cc-rs` (all releases since 1.3.0) | build time: `libsqlite3-sys`, later the broker shim | M1a.12 |
 | `amd-adlx` | 0.1.0, git `GPUOpen-LibrariesAndSDKs/ADLX` path `Samples/rust/amd-adlx`, `rev = "6c16577f11aff8e8f9f349ee4dc725a8a681b51c"` ("ADLX SDK v2.0", committed 2026-09-10; on 2026-10-04 the only commit that touches the crate, so also the newest one past the 14-day cooldown; the 5 later commits of the repository change other folders) | not on crates.io (404); commit date 2026-09-10 | MIT (AMD, 2021-2025) | none (AMD repository) | agent (`perfy-gpu-amd`) | M0b.6 (ADLX capability dump); entered at M4a.0 |
 | `eframe` | =0.36.2, `default-features = false, features = ["accesskit", "default_fonts", "glow"]` | 2026-09-08 | MIT OR Apache-2.0 | owners emilk and rerunio; this version published by rerunio (197939) | `perfy.exe` | M5.0.2 |
@@ -550,7 +563,9 @@ Facts verified on 2026-10-03 by the security review (DEP-6, DEP-7, DEP-10) unles
 | `windows-sys` 0.61.2 | 334k generated lines | not recorded | none | `windows-link` 0.2.1 only | none | trusted: kennykerr (64539) |
 | `windows-link` 0.2.1 | 33 lines | not recorded (a macro emitting `raw-dylib` extern blocks) | none | none | none | trusted: kennykerr (64539) |
 | `rusqlite` 0.40.2 | 15.6k code lines; 7.6k compiled for Perfy | 70 unsafe blocks in the compiled non-test code (263 `unsafe {` in the crate, tests included) | none | `bitflags`, `fallible-iterator`, `fallible-streaming-iterator`, `libsqlite3-sys`, `smallvec` (local manifest) | none (RustSec not queried offline; checked at gates) | own full audit (done, M1a.12) |
+| `rusqlite` 0.41.1 (item 351) | 11,156 → 11,498 lines in the files compiled for Perfy (tests and comments included) | 366 `unsafe {` in the crate, tests included (edition 2024 wraps the bodies of unsafe fns) | none | unchanged | none in the local advisory database (`cargo deny --frozen check`, 2026-11-19) | own full audit 0.40.2 plus own delta audit |
 | `libsqlite3-sys` 0.38.2 | SQLite 3.53.2 C amalgamation plus bindings | FFI bindings | build script (uses `cc`) | build-dependencies `cc`, `pkg-config`, `vcpkg` | none in RustSec; SQLite gap in §7 | own full audit + §7 |
+| `libsqlite3-sys` 0.39.1 (item 351) | SQLite 3.54.1 C amalgamation plus bindings | FFI bindings | build script (uses `cc`) | unchanged (`sqlcipher-src` optional, off) | none in the local advisory database (`cargo deny --frozen check`, 2026-11-19); no newer SQLite (§7) | own full audit 0.38.2 plus own delta audit + §7 |
 | `cc` | not recorded | not recorded | no build script of its own (1.4.6 checked locally) | `find-msvc-tools`, `shlex` | none | trusted publisher `github:rust-lang/cc-rs` |
 | `amd-adlx` at `6c16577f11af` | 4,425 Rust lines in 16 files (system, gpu, perfmon, display, desktop, gputuning, powertuning, i2c, settings3d, multimedia, vgm, helper) | 921 unsafe tokens: 918 fn-pointer types, 2 unsafe blocks and 1 unsafe fn in the helper loader | none (checked M4a.0) | none | none | own full audit (done M4a.0) |
 | `eframe`, `egui` 0.36.2 | part of the UI tree (§10.5) | not recorded | none of their own (UI tree: 18 build scripts, 5 proc-macros) | 110 packages on normal edges (§2) | none (2026-10-04) | trusted: rerunio (197939) |
@@ -566,8 +581,8 @@ Collector (13 crates):
 |---|---|---|---|---|
 | `windows-sys` | `perfy-win` | runtime | 0.61.2 | trusted kennykerr |
 | `windows-link` | `windows-sys` | runtime | 0.2.1 | trusted kennykerr |
-| `rusqlite` | `perfy-store` | runtime | 0.40.2 | own audit |
-| `libsqlite3-sys` | `rusqlite` | runtime and build script | 0.38.2 | own audit |
+| `rusqlite` | `perfy-store` | runtime | 0.41.1 (2026-10-28; 0.40.2 until item 351) | own audits |
+| `libsqlite3-sys` | `rusqlite` | runtime and build script | 0.39.1 (2026-10-25; 0.38.2 until item 351) | own audits |
 | `bitflags` | `rusqlite` (and `egui` in the UI tree) | runtime | 2.13.2 (2026-09-10) since M5.0.1; 2.11.1 (newest with an imported audit) before | imported audits to 2.11.1, own delta audit 2.11.1 → 2.13.2 |
 | `smallvec` | `rusqlite` | runtime | 1.15.2 (newest with an imported audit) | imported |
 | `fallible-iterator` | `rusqlite` | runtime | 0.3.0 (2023-05-22) | imported |
@@ -578,9 +593,10 @@ Collector (13 crates):
 | `pkg-config` | `libsqlite3-sys` | build | 0.3.32 (newest with an imported audit) | imported |
 | `vcpkg` | `libsqlite3-sys` | build | 0.2.15 (2021-06-19) | imported |
 
-`pkg-config` and `vcpkg` are present although the build uses the bundled SQLite: `rusqlite` 0.40.2 declares
-`libsqlite3-sys` without `default-features = false`, and the default feature `min_sqlite_version_3_34_1` enables both;
-`bundled` enables `cc` (local manifests, 2026-10-03). `rusqlite`'s own defaults (`cache`, `ffi-sqlite-wasm-rs`) stay off:
+`pkg-config` and `vcpkg` are present although the build uses the bundled SQLite: `rusqlite` 0.41.1 (as 0.40.2) declares
+`libsqlite3-sys` without `default-features = false`, and the default feature `min_sqlite_version_3_45_3`
+(`min_sqlite_version_3_34_1` up to 0.38.2) enables both; `bundled` enables `cc` (local manifests, 2026-10-03 and
+2026-11-19). `rusqlite`'s own defaults (`cache`, `ffi-sqlite-wasm-rs`) stay off:
 they would add `hashlink`, `hashbrown` and `foldhash` and put an 18-crate wasm subtree (`sqlite-wasm-rs`,
 `wasm-bindgen`, `js-sys` and others) into `Cargo.lock` (DEP-3).
 

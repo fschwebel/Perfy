@@ -38,11 +38,11 @@ over the UI pipe), [analytics.md](analytics.md) (per-second records, label rollu
 
 ## 2. SQLite build and connection settings
 
-- `rusqlite` 0.40.2 with `default-features = false, features = ["bundled"]` → `libsqlite3-sys` 0.38.2, bundled SQLite
-  3.53.2. No statement cache: the 1 Hz writer prepares its statements per use. Not used: the default features
-  (`cache`, `ffi-sqlite-wasm-rs`, which add hashlink, hashbrown, foldhash and an 18-crate wasm subtree to Cargo.lock)
-  and the `session` / `preupdate_hook` features (they need build-time bindgen and libclang). The collector's shipped
-  tree is 13 crates with no proc-macro.
+- `rusqlite` 0.41.1 with `default-features = false, features = ["bundled"]` → `libsqlite3-sys` 0.39.1, bundled SQLite
+  3.54.1 (since item 351, 2026-11-19; 0.40.2, 0.38.2 and 3.53.2 before). No statement cache: the 1 Hz writer
+  prepares its statements per use. Not used: the default features (`cache`, `ffi-sqlite-wasm-rs`, which add
+  hashlink, hashbrown, foldhash and an 18-crate wasm subtree to Cargo.lock) and the `session` / `preupdate_hook`
+  features (they need build-time bindgen and libclang). The collector's shipped tree is 13 crates with no proc-macro.
 - Settings on every connection: `journal_mode=WAL`, `synchronous=FULL`, `trusted_schema=OFF`, `cell_size_check=ON`,
   `SQLITE_DBCONFIG_DEFENSIVE`. The writer asserts `journal_mode=wal` and `synchronous=2` when it opens the database
   (tested).
@@ -72,14 +72,16 @@ over the UI pipe), [analytics.md](analytics.md) (per-second records, label rollu
 - The environment check fails on any other value of these and on every other compiler, flag, wrapper or toolchain
   variable (`xtask/src/envpins.rs`).
 - `clippy.toml` bans `rusqlite::Connection::column_metadata` (use-after-free from safe code, found by the M1a.12 audit),
-  `busy_handler`, `expanded_sql` and the process-wide auto-extension functions.
+  `busy_handler`, `expanded_sql` and the process-wide auto-extension functions; since item 351 also `file_control`
+  (it could turn memory-mapped I/O back on below the `mmap_size=0` setting), `set_clientdata` and `get_clientdata`.
 - Provenance: at every dependency update and at every gate, the bundled `sqlite3.c` and `sqlite3.h` are compared byte
   for byte with sqlite.org's amalgamation of the same version (SHA3-256 published by sqlite.org). The gap to the newest
   SQLite release is recorded with the reason it matters or not: Perfy opens no foreign database and runs no foreign
-  SQL. At research time 3.53.3 (2026-06-26) and 3.53.4 (2026-07-24) were newer than the bundled 3.53.2.
+  SQL. At research time 3.53.3 (2026-06-26) and 3.53.4 (2026-07-24) were newer than the bundled 3.53.2. Item 351
+  (2026-11-19): the bundled 3.54.1 is byte-identical to sqlite.org's amalgamation and is the newest release.
 - Audits: full safe-to-deploy cargo-vet audits of `rusqlite` 0.40.2 and `libsqlite3-sys` 0.38.2 (Rust code, build
-  script, bindings; `sqlite3.c` by provenance), recorded in [../security/dependencies.md](../security/dependencies.md).
-  SG6 repeats the provenance check.
+  script, bindings; `sqlite3.c` by provenance), and delta audits to 0.41.1 and 0.39.1 (item 351), recorded in
+  [../security/dependencies.md](../security/dependencies.md). SG6 repeats the provenance check.
 
 ## 4. Schema (v0 sketch)
 

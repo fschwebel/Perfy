@@ -68,8 +68,8 @@ allow = [
     { name = "xtask", reason = "first-party workspace member" },
     # Third-party crates, each at its exact version (docs/security/dependencies.md section 10; the UI stack of
     # M5.0.2 in section 10.8). Reason: where the crate is compiled, its build-time role, its certification.
-    { crate = "rusqlite@=0.40.2", reason = "SQLite access for the collector store; own audit (M1a.12)" },
-    { crate = "libsqlite3-sys@=0.38.2", reason = "bundled SQLite 3.53.2, byte-identical to sqlite.org; own audit of the Rust code and build script" },
+    { crate = "rusqlite@=0.41.1", reason = "SQLite access for the collector store; own audit (M1a.12) plus own delta audit 0.40.2 -> 0.41.1 (item 351)" },
+    { crate = "libsqlite3-sys@=0.39.1", reason = "bundled SQLite 3.54.1, byte-identical to sqlite.org; own audit of the Rust code and build script, delta 0.38.2 -> 0.39.1 (item 351)" },
     { crate = "bitflags@=2.13.2", reason = "rusqlite and egui dependency; imported audits to 2.11.1 plus own delta audit 2.11.1 -> 2.13.2 (M5.0.1)" },
     { crate = "smallvec@=1.15.2", reason = "rusqlite dependency; imported audits" },
     { crate = "fallible-iterator@=0.3.0", reason = "rusqlite dependency; imported audits" },
@@ -246,7 +246,7 @@ allow-build-scripts = [
     { name = "perfy" },
     { name = "perfy-probe" },
     # Compiles the bundled SQLite with cc (own audit of the build script).
-    { crate = "libsqlite3-sys@=0.38.2" },
+    { crate = "libsqlite3-sys@=0.39.1" },
     # UI tree (perfy.exe only, M5.0.2; docs/security/dependencies.md section 10.5). Each one is certified
     # safe-to-deploy (imported audit, trusted publisher or own audit); none is exempted.
     { crate = "ahash@=0.8.12" },
