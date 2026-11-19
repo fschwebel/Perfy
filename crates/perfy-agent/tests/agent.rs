@@ -38,15 +38,25 @@ enum Seen {
     Closed,
 }
 
+/// Each client process with its parent process, read when its Hello arrived.
+type Parents = Mutex<Vec<(u32, Option<u32>)>>;
+
 struct Fake {
     _listener: Listener,
     name: String,
     seen: Receiver<Seen>,
     /// The next connection's collector is told this after its Configure.
     tell: Arc<Mutex<Option<ShutdownReason>>>,
+    /// Each client's parent process, read when its Hello arrives.
+    parents: Arc<Parents>,
 }
 
-fn serve(mut c: Connection, seen: &Sender<Seen>, tell: &Mutex<Option<ShutdownReason>>) {
+fn serve(
+    mut c: Connection,
+    seen: &Sender<Seen>,
+    tell: &Mutex<Option<ShutdownReason>>,
+    parents: &Parents,
+) {
     let deadline = Instant::now() + WAIT;
     let Ok(Incoming::Frame(first)) = c.conn.read_frame(deadline) else {
         return;
@@ -57,6 +67,9 @@ fn serve(mut c: Connection, seen: &Sender<Seen>, tell: &Mutex<Option<ShutdownRea
     assert_eq!(hello.client_kind, ClientKind::Agent);
     assert_eq!(hello.proto_version, PROTO_VERSION);
     let pid = c.conn.pipe().client_process_id().unwrap_or(0);
+    // BC-3064: the parent is read while the worker waits for its HelloAck. After the reply below it may be told a
+    // shutdown and exit before the test reads the process snapshot.
+    parents.lock().unwrap().push((pid, parent_of(pid)));
     let _ = seen.send(Seen::Hello(pid));
     let write = |c: &mut Connection, m: CollectorMessage| {
         c.conn
@@ -105,11 +118,12 @@ fn fake_named(
     let me = perfy_win::token::process_user_sid().unwrap();
     let (tx, rx) = mpsc::channel();
     let tell = Arc::new(Mutex::new(None));
+    let parents = Arc::new(Mutex::new(Vec::new()));
     let handler: Handler = {
-        let (tx, tell) = (Mutex::new(tx), Arc::clone(&tell));
+        let (tx, tell, parents) = (Mutex::new(tx), Arc::clone(&tell), Arc::clone(&parents));
         Arc::new(move |c: Connection| {
             let tx = tx.lock().unwrap().clone();
-            serve(c, &tx, &tell);
+            serve(c, &tx, &tell, &parents);
         })
     };
     let listener = Listener::start(ListenerConfig::new(name, sddl(&me)), handler)?;
@@ -118,6 +132,7 @@ fn fake_named(
         name: name.to_owned(),
         seen: rx,
         tell,
+        parents,
     })
 }
 
@@ -129,6 +144,16 @@ impl Fake {
     /// The next event, waiting at most `wait`.
     fn next(&self, wait: Duration) -> Option<Seen> {
         self.seen.recv_timeout(wait).ok()
+    }
+
+    /// The parent process of client `pid`, as read when its Hello arrived.
+    fn parent_at_hello(&self, pid: u32) -> Option<u32> {
+        self.parents
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _)| *p == pid)
+            .and_then(|(_, parent)| *parent)
     }
 
     /// Waits for an event matching `f`, skipping others.
@@ -259,15 +284,20 @@ fn os_the_worker_says_hello_reports_the_session_and_closes_on_request() {
                         .is_none_or(|f| !f.image.as_str().contains(['\\', '/', ':'])),
                     "{fg:?}"
                 );
-                // M8.18: the PID and CreateTime are an instance of this machine's process snapshot.
+                // M8.18: the PID and CreateTime are an instance of this machine's process snapshot. BC-3064: the
+                // foreground program may have ended since the message; a process that still has the PID must have
+                // the same CreateTime.
                 if let Some(f) = &fg {
-                    let listed = perfy_win::nt::processes()
+                    let with_pid: Vec<i64> = perfy_win::nt::processes()
                         .expect("snapshot")
                         .into_iter()
-                        .any(|p| {
-                            p.info.pid == u64::from(f.pid) && p.info.create_time == f.create_time
-                        });
-                    assert!(listed, "{fg:?}");
+                        .filter(|p| p.info.pid == u64::from(f.pid))
+                        .map(|p| p.info.create_time)
+                        .collect();
+                    assert!(
+                        with_pid.is_empty() || with_pid.contains(&f.create_time),
+                        "{fg:?} against {with_pid:?}"
+                    );
                 }
                 kinds.insert("foreground")
             }
@@ -542,7 +572,7 @@ fn os_restart_manager_starts_the_supervisor_again_after_closing_it() {
     ) else {
         unreachable!()
     };
-    let restarted = parent_of(second).map(PidGuard);
+    let restarted = f.parent_at_hello(second).map(PidGuard);
     let _second = PidGuard(second);
     assert!(
         restarted.as_ref().is_some_and(|r| r.0 != sup.id()),

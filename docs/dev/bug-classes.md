@@ -14616,3 +14616,31 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-19 (item 348): `perfy-gpu-nvidia` `fake::built`; `perfy` tests `cli_marks`, `export`, `hwreport`,
     `report` and `ui_console_host` (`collector_exe`). All fixed.
+
+### BC-3064 A test reads a process after the step that lets it exit
+
+- **Class**: a test observes an event from a process (a pipe Hello, a message naming a PID) and then reads that
+  process from the system (its parent, its CreateTime) in a later step, while the process may already have exited:
+  the test or a fake answered it with a stop, or it is a program the test does not control. Under load the read comes
+  too late and finds nothing.
+- **Seen in**: 2026-11-18 and 2026-11-19, three gate runs (item 324): `perfy-agent`
+  `os_restart_manager_starts_the_supervisor_again_after_closing_it` failed with "a new supervisor started the
+  worker". The fake collector answers the restarted worker's Hello with the maintenance notice, the worker exits, and
+  the test read the worker's parent from the process snapshot afterwards. Reproduced on 2026-11-19 with a 500 ms pause
+  before that read: the same message every time.
+- **Search**: the test reads of the live process snapshot (`rg -n "nt::processes\(\)" crates --glob "*test*"`,
+  `crates/*/tests/`): `perfy-agent` `tests/agent.rs` (the parent read, and the foreground PID check of
+  `os_the_worker_says_hello_reports_the_session_and_closes_on_request`), `perfy-collect` `tests/frametiming_child.rs` (`alive` and `gone_within` poll for an end on
+  purpose; `this_process` reads the test process itself) and `tests/presentmon_hw.rs` (the hw tier's own children,
+  polled). No other instance.
+- **Prevention**: read what a test needs about a process while that process is known to be alive (here inside the
+  fake, before it answers the Hello); a check on a process the test does not control accepts that it has ended and
+  still refuses a wrong value for a process that runs.
+- **Regression test**: `perfy-agent` `os_restart_manager_starts_the_supervisor_again_after_closing_it` (the fake
+  records each client's parent at its Hello, `Fake::parent_at_hello`); 12 concurrent runs passed.
+- **Instances**:
+  - 2026-11-19 (item 324): the restart test's parent read (fixed).
+  - 2026-11-19 (item 324): the foreground check in `tests/agent.rs` asserted that the foreground PID and CreateTime
+    are in a snapshot taken after the message; the foreground program may close in between (fixed: a process that
+    still has the PID must have the same CreateTime).
+
