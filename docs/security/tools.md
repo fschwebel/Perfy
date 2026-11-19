@@ -41,10 +41,12 @@ toolset or SDK, then changing these two rows, is the deliberate step that accept
 Decision: DD3 option A (DEC-83 in [../decisions.md](../decisions.md)). Used only by `cargo xtask msi`, as the
 developer, never elevated. 7.0.1 (item 356, 2026-11-19) replaces 7.0.0: FireGiant released it "in response to a
 security release in a .NET assembly that WiX includes" (release notes, docs.firegiant.com), with two bundle-build
-fixes Perfy does not use. Against 7.0.0 the package holds the same 47 paths; the changed files are the WixToolset
-assemblies, `wix.dll`, `wix.exe`, `wixnative.exe`, the `burn.exe` stubs and `wix.deps.json` (SourceLink build
+fixes Perfy does not use. Against 7.0.0 the package holds 47 files at the same paths except the randomly named
+`.psmdcp` package metadata file; the changed files are the WixToolset assemblies, `wix.dll`, `wix.exe`, `wixnative.exe`, the `burn.exe` stubs and `wix.deps.json` (SourceLink build
 components 8.0.0 to 10.0.401, adding `System.IO.Hashing` 10.0.12 to the build metadata); the NuGet, cryptography,
-Newtonsoft and `mergemod.dll` files are byte-identical.
+Newtonsoft and `mergemod.dll` files are byte-identical. The assembly the release notes name is therefore not among
+the files of the package (a build-time component of WiX itself, as far as the package shows), so the security fix
+does not change what `cargo xtask msi` runs; the update keeps the pinned tool current (review of item 356, F03).
 
 - Package: `wix.7.0.1.nupkg`, 4,586,487 bytes, published 2026-10-26T22:44:44Z. SHA-512 (base64)
   `nHKhfUNeDGQvK6bXhCSklSb810PMLQS9HgU9Hsri3RLWP6piAceVd0kON3Vmd/Wo199/VJjmS/mWAY6+F7N9cA==`, equal to the nuget.org

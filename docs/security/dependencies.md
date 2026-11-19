@@ -470,9 +470,12 @@ flags, wrapper or toolchain. What the build reads, per the M1a.12 audit (bundled
   `HOST_<VAR>` and `<VAR>` (flags are joined and come after the build script's defines, so they could override them);
   `CRATE_CC_NO_DEFAULTS`, `CC_FORCE_DISABLE`, `CC_SHELL_ESCAPED_FLAGS`, `CC_KNOWN_WRAPPER_CUSTOM`,
   `CC_ENABLE_DEBUG_OUTPUT`; `RUSTC_WRAPPER` (as a C compiler wrapper for known cache tools); `CARGO_ENCODED_RUSTFLAGS`
-  (cc turns `-Ccontrol-flow-guard` into `/guard:cf`, so the `CFLAGS` pin is redundant but kept; since 1.5.0 it also
-  passes the x86 target features of `-C target-cpu` on). Since 1.8.0 `CC_PREFER_CLANG_CL_OVER_MSVC` picks clang-cl
-  instead of cl.exe (refused since item 350). cl.exe and link.exe also read `CL`, `_CL_`, `LINK` and `_LINK_`; since
+  (cc turns `-Ccontrol-flow-guard` into `/guard:cf`, so the `CFLAGS` pin is redundant but kept; since 1.5.0 it
+  forwards `-C target-feature` entries to GCC and Clang only, so nothing changes for cl.exe: the SQLite compile of
+  item 350's review read `-MT -O2 -Z7 -Brepro -W0 /guard:cf` and no `/arch`). Since 1.8.0
+  `CC_PREFER_CLANG_CL_OVER_MSVC` picks clang-cl instead of cl.exe (refused, item 350). `CXXSTDLIB` (all prefix and
+  target forms) names a C++ standard library that a C++ build (the broker shim) adds to its link, and since 1.6.0
+  `CXXSTDLIB_STATIC` links it statically (refused since item 359, security review of item 350, F01). cl.exe and link.exe also read `CL`, `_CL_`, `LINK` and `_LINK_`; since
   1.9.0 cc re-runs when they, `INCLUDE`, `EXTERNAL_INCLUDE` or `LIBPATH` change.
 - `find-msvc-tools`: the Visual Studio variables (`VCINSTALLDIR`, `VSINSTALLDIR`, `WindowsSdkDir` and others) and `PATH`;
   in a developer prompt cl.exe comes from `PATH`. These are set by the Visual Studio environment and are not checked.

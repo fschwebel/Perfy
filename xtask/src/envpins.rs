@@ -81,6 +81,11 @@ pub const FORBIDDEN_PREFIXES: &[&str] = &[
     "CXXFLAGS",
     "CC_",
     "CXX_",
+    // cc: the C++ standard library to link (CXXSTDLIB, its _STATIC switch and target forms), which adds a
+    // library to a C++ build's link (the broker shim, feature rmsdk).
+    "CXXSTDLIB",
+    "HOST_CXXSTDLIB",
+    "TARGET_CXXSTDLIB",
     "AR_",
     "ARFLAGS_",
     "CARGO_PROFILE_",
@@ -267,6 +272,23 @@ mod tests {
         let found = problems(names.iter().map(|n| (*n, "x")));
         assert_eq!(found.len(), names.len(), "{found:?}");
         assert!(problems([("CARGO_TARGET_DIR", "x"), ("CARGO_BUILD_JOBS", "8")]).is_empty());
+    }
+
+    /// Security review of item 350, F01: cc adds the library named by CXXSTDLIB to a C++ build's link, and
+    /// CXXSTDLIB_STATIC (cc 1.6 and later) links it statically.
+    #[test]
+    fn the_cxx_standard_library_switches_are_rejected() {
+        let names = [
+            "CXXSTDLIB",
+            "cxxstdlib",
+            "CXXSTDLIB_STATIC",
+            "CXXSTDLIB_x86_64_pc_windows_msvc",
+            "CXXSTDLIB_STATIC_x86_64-pc-windows-msvc",
+            "HOST_CXXSTDLIB",
+            "TARGET_CXXSTDLIB_STATIC",
+        ];
+        let found = problems(names.iter().map(|n| (*n, "x")));
+        assert_eq!(found.len(), names.len(), "{found:?}");
     }
 
     #[test]
