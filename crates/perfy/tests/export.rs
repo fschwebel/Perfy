@@ -19,18 +19,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn collector_exe() -> PathBuf {
-    let exe = std::env::current_exe().expect("test executable");
-    let dir = exe
-        .parent()
-        .and_then(|deps| deps.parent())
-        .expect("target profile folder");
-    let collector = dir.join("perfy-collector.exe");
-    assert!(
-        collector.is_file(),
-        "{} is missing: build the workspace first (cargo build -p perfy-collector)",
-        collector.display()
-    );
-    collector
+    perfy_testkit::built_artifact(
+        "perfy-collector.exe",
+        "build the workspace first (cargo build -p perfy-collector)",
+    )
 }
 
 /// The F2 fixture as a trace of the reference machine starting at `t0` (whole seconds, UTC).

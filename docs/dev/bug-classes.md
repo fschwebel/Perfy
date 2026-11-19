@@ -14585,3 +14585,27 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - Kept: a vendor not present (`NotPresent`) beside a running one has no part by design (R26-F03: no problem), and its
     sources read Ok (`ui_sensors`
     `a_refused_nvidia_source_shows_its_own_state_and_an_amd_only_machine_is_not_flagged`).
+
+### BC-3063 A test finds the built artefacts at a fixed depth above its executable
+
+- **Class**: a test takes a fixed ancestor of its own executable (`current_exe().parent().parent()`) as Cargo's
+  profile folder to reach another package's binary or an example; when Cargo changes where it puts test executables,
+  the path points into a build folder and every such test fails with "is missing".
+- **Seen in**: 2026-11-19, the gate of item 348 (Rust 1.100): Cargo 1.100 builds test executables in
+  `debug\build\<package>\<hash>\out\` (before: `debug\deps\`) while binaries and examples stay in `debug\`; 17 tests
+  failed (10 `perfy-gpu-nvidia` tests that load the fake NVML DLLs, 7 `perfy` console-host tests that start
+  `perfy-collector.exe`).
+- **Search**: `rg -n "current_exe\(\)" crates xtask` and, among them, the ones that walk to a parent folder to find
+  another file (`rg -n "\|deps\| deps.parent\(\)" crates xtask`): the six helpers below. The other `current_exe()`
+  uses run or read the test executable itself. xtask takes executables from Cargo's JSON messages
+  (`xtask/src/artifacts.rs`) and does not depend on the layout; scripts name only the uplifted binaries
+  (`debug\perfy.exe`).
+- **Prevention**: tests find a built artefact with `perfy_testkit::built_artifact`, which searches the folders above
+  the test executable (at most 6 levels) for the file itself.
+- **Regression test**: `perfy-testkit` `built::tests::the_profile_folder_is_found_from_the_deps_layout`,
+  `built::tests::the_profile_folder_is_found_from_the_build_dir_layout`,
+  `built::tests::a_file_that_was_not_built_is_not_found`, `built::tests::the_search_stops_after_its_depth`; the
+  17 tests themselves under Cargo 1.100.
+- **Instances**:
+  - 2026-11-19 (item 348): `perfy-gpu-nvidia` `fake::built`; `perfy` tests `cli_marks`, `export`, `hwreport`,
+    `report` and `ui_console_host` (`collector_exe`). All fixed.

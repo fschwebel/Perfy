@@ -11,8 +11,8 @@ facts tool) added 2026-10-06 (DEC-113).
 
 | Tool | Version | Source | Verification at install | SHA-256 of installed file |
 |---|---|---|---|---|
-| Rust toolchain | 1.99.0 (b940084d7 2026-09-28), pinned in `rust-toolchain.toml` | rustup from static.rust-lang.org | rustup component checksums | n/a |
-| rustup | 1.29.1 (d95a37b6a 2026-08-13) | self-update | rustup signature/checksum handling | n/a |
+| Rust toolchain | 1.100.0 (0ef1bc386 2026-11-09, released 2026-11-12), pinned in `rust-toolchain.toml` since 2026-11-19 (DEC-244; 1.99.0 before) | rustup from static.rust-lang.org | rustup component checksums | n/a |
+| rustup | 1.29.3 (edbc831ce 2026-11-02) | self-update | rustup signature/checksum handling | n/a |
 | cargo-nextest | 0.9.146 (8af696ddc 2026-09-21) | GitHub release `nextest-rs/nextest` tag `cargo-nextest-0.9.146`, asset `cargo-nextest-0.9.146-x86_64-pc-windows-msvc.tar.gz` | archive SHA-256 `809b01f2c94d031ab6cf5f4d4a4f477c8f51b69c96ab3cb2fe4db7ecb222d0d3` equals the GitHub asset digest and the published `.sha256` file | `%USERPROFILE%\.cargo\bin\cargo-nextest.exe` `124cf1963c7c4c43cfc698e17daf441eb8ab8e160c053d83ebe2d40e82834f4c` |
 | cargo-deny | 0.20.2 | GitHub release `EmbarkStudios/cargo-deny` tag `0.20.2`, asset `cargo-deny-0.20.2-x86_64-pc-windows-msvc.tar.gz` | archive SHA-256 `975a22143262fd27476d19ee00c7af67978426e40e1dee94eed6bbade1cf87dc` equals the GitHub asset digest and the published `.sha256` file | `%USERPROFILE%\.cargo\bin\cargo-deny.exe` `f7292fab58c706638c999e64c4ba82e5128ae628130ba55e3266a768ee431fbf` |
 | cargo-vet | 0.10.2 | `cargo install --locked cargo-vet@0.10.2` (crates.io source; no prebuilt Windows binary exists after 0.10.0, and 0.10.0 cannot express trust in Trusted-Publishing crates) | built from source with its own lock file | `%USERPROFILE%\.cargo\bin\cargo-vet.exe` `60be18970d7aa45189140e36ad91ff5d71613342c77ec42f8b7611f1f4efd302` |

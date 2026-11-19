@@ -747,18 +747,10 @@ fn without_the_series_list_no_component_is_called_partial() {
 // --- End to end: a console host's pipe and no service ------------------------------------------------------
 
 fn collector_exe() -> PathBuf {
-    let exe = std::env::current_exe().expect("test executable");
-    let dir = exe
-        .parent()
-        .and_then(|deps| deps.parent())
-        .expect("target profile folder");
-    let collector = dir.join("perfy-collector.exe");
-    assert!(
-        collector.is_file(),
-        "{} is missing: build the workspace first (cargo build -p perfy-collector)",
-        collector.display()
-    );
-    collector
+    perfy_testkit::built_artifact(
+        "perfy-collector.exe",
+        "build the workspace first (cargo build -p perfy-collector)",
+    )
 }
 
 /// Waits for a stdout line of `child` containing `text`.

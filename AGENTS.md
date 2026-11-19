@@ -19,7 +19,7 @@ Status: v1 design, 2026-10-03 (from the planning phase)
 
 ## 2. Build and check
 
-- The toolchain is pinned in `rust-toolchain.toml` (Rust 1.99.0, rustfmt, clippy). Change it only as a deliberate,
+- The toolchain is pinned in `rust-toolchain.toml` (Rust 1.100.0, rustfmt, clippy). Change it only as a deliberate,
   separate commit.
 - `.cargo/config.toml` sets the build target `x86_64-pc-windows-msvc` and the hardening flags (Control Flow Guard,
   `/CETCOMPAT`, `x86-64-v2` (DEC-195), `/guard:cf` for C/C++). Build output is therefore under `target\x86_64-pc-windows-msvc\`.
@@ -207,8 +207,8 @@ Policy details: `docs/security/dependencies.md`. Summary:
   crates that link solely into `perfy.exe` or are dev-only, and that run no code at build time. Every build script,
   proc-macro and build-dependency needs `safe-to-deploy`; dev-dependencies at least `safe-to-run`.
 - Cooldown: no crate version younger than 14 days enters `Cargo.lock`, unless it fixes a RustSec advisory. It is
-  checked at audits; once Cargo stabilises `[registry] global-min-publish-age` (expected in Rust 1.100
-  *(unverified)*), it is set to `"14 days"` as well.
+  checked at audits, and Cargo's resolver applies it through `[registry] global-min-publish-age = "14 days"` in
+  `.cargo/config.toml` (DEC-244).
 - No networking crates, and no network DLL imports (`ws2_32`, `winhttp`, `wininet`, `urlmon`) in the collector,
   broker or agent. Perfy has no network access by design.
 - The graph test keeps the collector, broker and agent free of proc-macros, UI-only and exempted crates, and of build

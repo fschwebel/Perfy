@@ -25,5 +25,11 @@ CXXFLAGS_x86_64_pc_windows_msvc = { value = "/guard:cf", force = true }
 LIBSQLITE3_SYS_USE_PKG_CONFIG = { value = "0", force = true }
 LIBSQLITE3_FLAGS = { value = "-DSQLITE_OMIT_LOAD_EXTENSION -USQLITE_ENABLE_LOAD_EXTENSION -USQLITE_USE_URI -DSQLITE_DQS=0 -DSQLITE_TRUSTED_SCHEMA=0 -USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_SOUNDEX -USQLITE_ENABLE_COLUMN_METADATA -DSQLITE_OMIT_SHARED_CACHE", force = true }
 
+[registry]
+# DEC-61, DEC-244: no crate version younger than 14 days enters Cargo.lock through resolution (cargo update, a new
+# dependency; --precise included). Stable since Cargo 1.100. A version that fixes a RustSec advisory is let in for one
+# command with CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow; a --locked build does not check the age again.
+global-min-publish-age = "14 days"
+
 [alias]
 xtask = "run --quiet --package xtask --"

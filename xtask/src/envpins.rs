@@ -315,6 +315,27 @@ mod tests {
         assert_eq!(levels, ["target-cpu=x86-64-v2"]);
     }
 
+    /// DEC-61, DEC-244: Cargo's resolver itself keeps crate versions younger than 14 days out of Cargo.lock.
+    #[test]
+    fn resolution_keeps_the_14_day_cooldown() {
+        let config = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join(".cargo")
+                .join("config.toml"),
+        )
+        .expect("read .cargo/config.toml");
+        let registry = config
+            .split("\n[")
+            .find(|table| table.starts_with("registry]"))
+            .expect("a [registry] table");
+        let ages: Vec<&str> = registry
+            .lines()
+            .filter(|l| l.starts_with("global-min-publish-age"))
+            .collect();
+        assert_eq!(ages, ["global-min-publish-age = \"14 days\""]);
+    }
+
     #[test]
     fn the_toolchain_must_report_the_pinned_channel() {
         let file = "[toolchain]\nchannel = \"1.99.0\"\ncomponents = [\"rustfmt\"]\n";

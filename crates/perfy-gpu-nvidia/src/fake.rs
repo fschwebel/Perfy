@@ -21,21 +21,13 @@ pub struct Fake {
     _dir: TestDir,
 }
 
-/// The built fake `name`: `examples\<name>.dll` next to the `deps` folder of this test executable.
+/// The built fake `name`: `examples\<name>.dll` of the profile folder above this test executable.
 fn built(name: &str) -> std::path::PathBuf {
-    let exe = std::env::current_exe().expect("test executable path");
-    let profile = exe
-        .parent()
-        .and_then(|deps| deps.parent())
-        .expect("target profile folder");
-    let dll = profile.join("examples").join(format!("{name}.dll"));
-    assert!(
-        dll.is_file(),
-        "{} is missing: the fakes are built with the examples (cargo nextest run builds them; else run \
+    perfy_testkit::built_artifact(
+        &format!(r"examples\{name}.dll"),
+        "the fakes are built with the examples (cargo nextest run builds them; else run \
          cargo build -p perfy-gpu-nvidia --examples)",
-        dll.display()
-    );
-    dll
+    )
 }
 
 impl Fake {

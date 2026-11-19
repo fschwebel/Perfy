@@ -367,9 +367,11 @@ To check when the file is written *(unverified against cargo-deny 0.20.2)*:
 - The age is the crates.io publication date (`created_at` from the crates.io API, queried with a generic User-Agent,
   V8), checked during the audit and recorded in §10 (Published column).
 - Each gate checks that no `Cargo.lock` version is younger than 14 days unless it fixes an advisory.
-- From Rust 1.100, `.cargo/config.toml` also sets `[registry] global-min-publish-age = "14 days"` (RFC 3923; unstable on
-  1.99, expected stable in 1.100 on 2026-11-12 *(unverified)*). Moving to 1.100 is a deliberate toolchain update;
-  `rust-toolchain.toml` pins 1.99.0.
+- Since Rust 1.100 (DEC-244, 2026-11-19), `.cargo/config.toml` also sets `[registry] global-min-publish-age = "14 days"`
+  (RFC 3923, stable in Cargo 1.100): `cargo update`, `--precise` included, resolves no version younger than 14 days.
+  A version that fixes a RustSec advisory is let in with `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow` for that one
+  command. A `--locked` build does not check ages again, so the gate-time check above stays. The xtask test
+  `resolution_keeps_the_14_day_cooldown` fails if the setting is removed.
 - Example: `cc` 1.6.0 and `insta` 1.49.0 were published on 2026-10-03; `cc` 1.6.0 cannot enter before 2026-10-17.
 - M5.0.2 (UI onboarding, checked 2026-10-04 against the crates.io API for all 348 third-party `Cargo.lock` entries,
   every platform; cut-off 2026-09-20): pinned below the newest release for the cooldown: `font-types` 0.12.5 (0.12.6

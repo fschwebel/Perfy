@@ -5,7 +5,7 @@ members = ["crates/*", "xtask"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 publish = false
 # GNU General Public License, version 3 or (at your option) any later version; text in LICENSE (DEC-155).
 license = "GPL-3.0-or-later"
