@@ -2644,6 +2644,8 @@ pub(crate) mod tests {
             frame_target: None,
         };
         let (send, commands) = mpsc::channel();
+        let shared = SharedOut::default();
+        let host_out = shared.clone();
         let script = std::thread::spawn(move || {
             let steps: [(&str, HostCommand); 4] = [
                 ("config_version = 1\n", HostCommand::Reload),
@@ -2657,15 +2659,26 @@ pub(crate) mod tests {
                 ),
                 ("", HostCommand::Stop),
             ];
-            for (text, command) in steps {
-                std::thread::sleep(Duration::from_millis(700));
+            // Each file is written only after the host answered the reload before it (BC-2511: with a fixed pause,
+            // a host slowed by a loaded PC read the third file for the second reload).
+            assert!(
+                shared.wait_for("loaded; log level", 1, Duration::from_secs(20)),
+                "the host did not load its configuration: {}",
+                shared.text()
+            );
+            for (answered, (text, command)) in steps.into_iter().enumerate() {
+                assert!(
+                    shared.wait_for("reload: ", answered, Duration::from_secs(20)),
+                    "no answer to reload {answered}: {}",
+                    shared.text()
+                );
                 if !text.is_empty() {
                     std::fs::write(&file, text).expect("config");
                 }
                 send.send(command).expect("send");
             }
         });
-        let mut out = Vec::new();
+        let mut out = host_out.clone();
         run(
             &args,
             vec![Box::new(Recorder(Arc::clone(&seen)))],
@@ -2676,7 +2689,7 @@ pub(crate) mod tests {
         )
         .expect("host runs");
         script.join().expect("script");
-        let out = String::from_utf8(out).expect("UTF-8");
+        let out = host_out.text();
         assert!(out.contains("config.toml: loaded; log level info"), "{out}");
         assert!(out.contains("reload: configuration unchanged"), "{out}");
         assert!(out.contains("reload: changed; configuration "), "{out}");
@@ -2946,6 +2959,39 @@ pub(crate) mod tests {
     }
 
     struct Recorder(Arc<std::sync::Mutex<Vec<Seen>>>);
+
+    /// The host's output, readable by a test script while the host runs.
+    #[derive(Clone, Default)]
+    struct SharedOut(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl SharedOut {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("lock")).into_owned()
+        }
+
+        /// Waits until the output holds `count` occurrences of `marker`, at most `limit`.
+        fn wait_for(&self, marker: &str, count: usize, limit: Duration) -> bool {
+            let start = std::time::Instant::now();
+            while self.text().matches(marker).count() < count {
+                if start.elapsed() > limit {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            true
+        }
+    }
+
+    impl Write for SharedOut {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     impl Provider for Recorder {
         fn source(&self) -> &str {

@@ -8776,6 +8776,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `perfy-store` `view::tests::an_interrupt_stops_the_running_statement_of_a_scoped_view`.
 - **Instances**:
   - 2026-10-16: the view interrupt test.
+  - 2026-11-19 (item 355): `perfy-collector`
+    `host::tests::reload_forwards_a_changed_configuration_and_keeps_it_when_rejected` wrote each next
+    `config.toml` 700 ms after sending a reload; in the gate of item 348 the host answered the second reload after
+    the third file was written and rejected both (fixed: the script waits for the host's answer to each reload in
+    its output, `SharedOut::wait_for`). The other host scripts already follow what the provider saw (BC-87); the
+    remaining sleeps in spawned test threads are observation windows (2.5 s suspended) or a slow reader by design
+    (`host_stop_tests`).
 
 ### BC-2512 A foreign service change attributed to the vendor component under observation
 
