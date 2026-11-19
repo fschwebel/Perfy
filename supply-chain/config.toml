@@ -47,9 +47,9 @@ criteria = "safe-to-deploy"
 notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through egui-winit. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Moved from 0.32.2 to 0.34.2 on 2026-11-19 (item 352, egui 0.37): required by egui-winit 0.37.0; an iOS adapter (not compiled on Windows), formatting; the Windows adapter unchanged apart from an import order. The delta was scanned, not audited line by line: no unsafe code added outside tests, no file, process, network, environment, registry or library-loading call added, no build script or proc-macro added."
 
 [[exemptions.arboard]]
-version = "3.6.1"
+version = "3.7.0"
 criteria = "safe-to-deploy"
-notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through egui-winit. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through egui-winit. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Moved from 3.6.1 to 3.7.0 on 2026-11-19 (item 349): the Windows backend (src/platform/windows.rs) is unchanged; the windows-sys requirement widens to below 0.62, so arboard uses windows-sys 0.61.2 (kennykerr) and windows-sys 0.60.2 leaves the graph; Linux wait_once support (an X11 condition variable, Wayland serve_requests), macOS image errors returned instead of unwrapped and CRLF in Linux URI lists, none compiled on Windows; a new example. The delta was read in full (196 lines): no unsafe code added in code compiled for Windows, no file, process, network, environment, registry or library-loading call added, no build script or proc-macro added."
 
 [[exemptions.bytemuck]]
 version = "1.25.2"
@@ -99,7 +99,7 @@ notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026
 [[exemptions.font-types]]
 version = "0.12.5"
 criteria = "safe-to-deploy"
-notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through epaint, read-fonts. Imported audits stop at 0.12.1. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through epaint, read-fonts. Imported audits stop at 0.12.1. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Since item 349 (2026-11-19) font-types 0.12.5 is no longer in the graph; the exemption stays as the root of the own delta audit 0.12.5 -> 0.12.7 (supply-chain/audits.toml), which certifies font-types 0.12.7: that delta adds an unsafe block, so it was audited rather than covered by moving this exemption."
 
 [[exemptions.glifo]]
 version = "0.3.0"
@@ -217,14 +217,14 @@ criteria = "safe-to-deploy"
 notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; not compiled for x86_64-pc-windows-msvc (in the cargo-vet graph through feature unification only); reached through image. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
 
 [[exemptions.toml]]
-version = "1.1.6+spec-1.1.0"
+version = "1.2.0+spec-1.1.0"
 criteria = "safe-to-run"
-notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). Dev-only (egui_kittest UI tests of perfy), no build script, not a proc-macro, not a build-dependency; reached through egui_kittest. Imported audits stop at 0.8.20. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). Dev-only (egui_kittest UI tests of perfy), no build script, not a proc-macro, not a build-dependency; reached through egui_kittest. Imported audits stop at 0.8.20. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Moved from 1.1.6 to 1.2.0 on 2026-11-19 (item 349): serializer buffer and table and array-of-tables formatting reworked, Table and Value helpers added; requires serde_spanned 1.1.2, toml_datetime 1.1.2 and toml_parser 1.1.5. The delta was scanned (604 lines): no unsafe code added (4 occurrences in src before and after), no file, process, network, environment, registry or library-loading call added, no build script or proc-macro added."
 
 [[exemptions.toml_parser]]
-version = "1.1.3+spec-1.1.0"
+version = "1.1.5+spec-1.1.0"
 criteria = "safe-to-run"
-notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). Dev-only (egui_kittest UI tests of perfy), no build script, not a proc-macro, not a build-dependency; reached through toml. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). Dev-only (egui_kittest UI tests of perfy), no build script, not a proc-macro, not a build-dependency; reached through toml. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Moved from 1.1.3 to 1.1.5 on 2026-11-19 (item 349): the unsafe get_unchecked span reads of the unsafe feature are removed (checked reads only; the no-op whitespace decode is skipped), the lexer's Vec capacity estimate is bounded by isize::MAX / size_of::<Token>(); manifest and lint list. The delta was read in full (42 lines): no unsafe code added, no file, process, network, environment, registry or library-loading call added, no build script or proc-macro added."
 
 [[exemptions.unicode-properties]]
 version = "0.1.5"
@@ -232,9 +232,9 @@ criteria = "safe-to-deploy"
 notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through epaint. No imported audit covers this version (Mozilla trusts its publisher Manishearth, a trusted entry that cargo-vet does not import). Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Added on 2026-11-19 (item 352, egui 0.37): Unicode property tables (general category, emoji) with lookup functions, 3,511 lines, no unsafe code, no dependency, no I/O; licence (MIT OR Apache-2.0) AND Unicode-3.0."
 
 [[exemptions.uuid]]
-version = "1.26.1"
+version = "1.29.0"
 criteria = "safe-to-deploy"
-notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through accesskit. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through accesskit. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Moved from 1.26.1 to 1.29.0 on 2026-11-19 (item 349); accesskit uses uuid with default-features = false and no feature. Compiled change: the urn:uuid: prefix is matched case-insensitively in parsing and in error reporting (lengths checked before slicing). Not compiled for Perfy: NonNilUuid::new_v1 to new_v8 (each an unsafe new_unchecked on a value whose version bits are set, behind the v1 to v8 features), serde support (serde feature) and a v7 timestamp-context ordering fix (v7 feature). The delta was scanned (637 lines): no unsafe code added in the compiled feature set, no file, process, network, environment, registry or library-loading call added, no build script or proc-macro added."
 
 [[exemptions.vello_common]]
 version = "0.2.0"
@@ -246,20 +246,15 @@ version = "0.2.0"
 criteria = "safe-to-deploy"
 notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through epaint. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Moved from 0.1.0 to 0.2.0 on 2026-11-19 (item 352, egui 0.37): required by epaint 0.37.0; lazy initialisation of the render dispatcher, SIMD casts through fearless_simd bitcast, an image sampler extend-mode fix (1 unsafe token, unchanged). The delta was scanned, not audited line by line: no unsafe code added outside tests, no file, process, network, environment, registry or library-loading call added, no build script or proc-macro added."
 
-[[exemptions.web-time]]
-version = "1.1.0"
-criteria = "safe-to-deploy"
-notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through eframe, egui-winit. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
-
 [[exemptions.weezl]]
 version = "0.1.12"
 criteria = "safe-to-deploy"
 notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; not compiled for x86_64-pc-windows-msvc (in the cargo-vet graph through feature unification only); reached through tiff. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
 
 [[exemptions.winnow]]
-version = "1.0.4"
+version = "1.0.5"
 criteria = "safe-to-run"
-notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). Dev-only (egui_kittest UI tests of perfy), no build script, not a proc-macro, not a build-dependency; reached through toml, toml_parser. Imported audits stop at 0.6.18. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). Dev-only (egui_kittest UI tests of perfy), no build script, not a proc-macro, not a build-dependency; reached through toml, toml_parser. Imported audits stop at 0.6.18. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Moved from 1.0.4 to 1.0.5 on 2026-11-19 (item 349): mostly mechanical (Self in impls, elided lifetimes, examples and tests), ABNF syntax documentation for the number parsers, HexUint for usize. The delta was scanned (633 lines): no unsafe code added (47 occurrences in src before and after), no file, process, network, environment, registry or library-loading call added, no build script or proc-macro added."
 
 [[exemptions.zune-core]]
 version = "0.5.3"

@@ -260,7 +260,7 @@ rationale and an end date no more than 12 months after its creation, and is re-a
 
 | Publisher | Identity | Crates | Scope | Criterion | Rationale |
 |---|---|---|---|---|---|
-| kennykerr | `user-id = 64539` | `windows-sys`, `windows-link` (all binaries); since M5.0.2 for the UI tree only: `windows`, `windows-core`, `windows-collections`, `windows-future`, `windows-numerics`, `windows-result`, `windows-strings`, `windows-threading`, `windows-implement`, `windows-interface`, `windows-targets`, `windows_x86_64_msvc` (also covering `windows-sys` 0.52.0 and 0.60.2) | all binaries (windows-sys, windows-link); UI only (the rest) | safe-to-deploy | Microsoft's generated Windows bindings; the UI reaches the `windows` crate through `accesskit_windows` (UI Automation). Every version in the lockfile was published by kennykerr (crates.io API, 2026-10-04) |
+| kennykerr | `user-id = 64539` | `windows-sys`, `windows-link` (all binaries); since M5.0.2 for the UI tree only: `windows`, `windows-core`, `windows-collections`, `windows-future`, `windows-numerics`, `windows-result`, `windows-strings`, `windows-threading`, `windows-implement`, `windows-interface`, `windows-targets`, `windows_x86_64_msvc` (also covering `windows-sys` 0.52.0, and 0.60.2 until item 349) | all binaries (windows-sys, windows-link); UI only (the rest) | safe-to-deploy | Microsoft's generated Windows bindings; the UI reaches the `windows` crate through `accesskit_windows` (UI Automation). Every version in the lockfile was published by kennykerr (crates.io API, 2026-10-04) |
 | rust-lang/cc-rs | `trusted-publisher = "github:rust-lang/cc-rs"` | `cc`, `find-msvc-tools` | build time (`libsqlite3-sys`, broker shim) | safe-to-deploy | releases since `cc` 1.3.0 (2026-07-18) are published only through crates.io Trusted Publishing from that repository, so no user publisher exists |
 | dtolnay | `user-id = 3618` | `proc-macro2` 1.0.106, `quote` 1.0.47, `syn` 2.0.119 and 3.0.6, `unicode-ident` 1.0.18, `thiserror` and `thiserror-impl` 2.0.20 (entries written M5.0.2; `proc-macro2`, `unicode-ident` and the `serde` crates are also covered by imported audits at the pinned versions) | UI and dev only | safe-to-deploy | proc-macro stack of the UI tree |
 | rerunio | `user-id = 197939` (login `rerunio`, name Rerun; co-owner with emilk of every egui crate, sole owner of `kittest`; crates.io owners API, 2026-10-04) | `eframe`, `egui`, `egui-winit`, `egui_glow`, `egui_plot`, `egui_kittest`, `emath`, `ecolor`, `epaint`, `epaint_default_fonts`, `kittest` (entries written M5.0.2; every locked version was published by rerunio; item 352: the egui crates 0.37.0 of 2026-10-15, `egui_plot` 0.38.0 of 2026-10-19 and `kittest` 0.5.0 of 2026-10-05 too, crates.io API 2026-11-19) | UI and dev only | safe-to-deploy | egui release account; no registry audits any egui crate |
@@ -290,6 +290,20 @@ All entries end on 2027-09-30. cargo-vet 0.10.2 accepted the entries in the comm
 | GL build chain: `glutin` 0.32.3, `glutin-winit` 0.5.0, `glutin_egl_sys` 0.7.1, `glutin_wgl_sys` 0.6.1, `khronos_api` 3.1.0, `gl_generator` 0.14.0, `xml-rs` 0.8.29 | see entries | full | safe-to-deploy | `glutin` (with conditions): about 160 unsafe blocks of WGL/EGL FFI; `opengl32.dll` loaded by bare name with `LoadLibraryW` (System32 only after Perfy's `SetDefaultDllDirectories`) or from the path in `GLUTIN_WGL_OPENGL_DLL`; the EGL fallback loads `libEGL.dll`, then `atioglxx.dll`, with `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` (application directory included); driver-trust gaps (unclamped `set_len` after `wglChoosePixelFormatARB`, no NULL check on extension strings). Conditions applied: `perfy ui` refuses to start while `GLUTIN_WGL_OPENGL_DLL` is set (tested), System32-only DLL search, `/DEPENDENTLOADFLAG:0x800`, admin-only install directory (re-verified with eframe 0.37.0, item 352: a third context attempt, a compatibility profile, through the same display; no other library loaded). The `_sys` crates generate bindings into `OUT_DIR` from the bundled Khronos XML (`khronos_api`: 64 XML and 2 IDL text files, no binaries) with `gl_generator` and `xml-rs` (`forbid(unsafe_code)`, no external entities); `glutin_wgl_sys` adds the static `opengl32` import. `libloading` 0.8.9 (runtime, UI) was audited in the same pass instead of exempted | any version change |
 | `log` | 0.4.33 → 0.4.34 | delta | safe-to-deploy | done 2026-11-19 (item 352): the egui 0.37 crates require `^0.4.34`, the lowest version taken (0.4.35 is published through Trusted Publishing from `github:rust-lang/log`, not a Perfy trusted publisher); a new `alloc` feature (enabled by `std`) now gates `set_boxed_logger` and `impl Log for Box<T>`, bodies unchanged; no unsafe change, dependency, build script or I/O | any version change |
 | `smallvec` | 1.15.2 → 1.16.0 | delta | safe-to-deploy | done 2026-11-19 (item 352): `egui` and `epaint` 0.37 require `^1.16`, and the collector links the same version through `rusqlite`. 1.16.0 (2026-09-01, published by jdm) is the lowest accepted version; no registry audits a 1.16 release. Both versions formatted with the same rustfmt and compared: only the nightly-only `debugger_visualizer` feature removed (crate attribute, natvis reference, two dev-dependencies) and `use` declarations grouped; no code, `unsafe`, dependency or build change. Later 1.16.x add unsafe code in `push` and `retain`, and 1.16.4 and 1.16.5 come from a new owner (`alejandro-vaz`, the repository moved to `github.com/smallvec/smallvec`): not taken. A change to the collector's tree: `security-review` of the diff before the collector next runs elevated or as a service, listed in the next gate report | any version change |
+| Item 349 delta audits (2026-11-19; findings in each `notes` field of `supply-chain/audits.toml`) | see below | delta | safe-to-deploy; safe-to-run for the dev-only `memchr`, `serde_spanned`, `toml_datetime` | every changed file read; each delta at most 331 changed lines (`.cargo_vcs_info.json`, `Cargo.toml.orig` and bundled `Cargo.lock` files not counted). No import covers any release between the audited ones (the six registries' `audits.toml` fetched and indexed on 2026-11-19) | any version change |
+| `arrayvec` | 0.7.6 → 0.7.8 | delta | safe-to-deploy | UI runtime (`kurbo`, `polycool`): a safe `spare_capacity_mut` (bounds-checked slice); `extend` forgets a counted zero-sized element instead of dropping it (double-drop fix); 16-bit length type on 16-bit targets; no other unsafe change | any version change |
+| `autocfg` | 1.5.0 → 1.5.1 | delta | safe-to-deploy | build time: test refactor only (the shell-script wrapper replaced by the test binary) | any version change |
+| `bytemuck_derive` | 1.10.2 → 1.12.1 | delta | safe-to-deploy | proc-macro: `syn` 3 (trusted dtolnay); `derive(NoUninit)` follows the `Pod` rules for generic `repr(transparent)` and `repr(packed(1))` types, fields still asserted; `where` clauses forwarded; token generation only | any version change |
+| `cfg-if` | 1.0.4 → 1.0.5 | delta | safe-to-deploy | deprecation note in the documentation only | any version change |
+| `font-types` | 0.12.5 → 0.12.7 | delta on the exempted 0.12.5 | safe-to-deploy | UI runtime: shortest-decimal `Display` of the fixed-point types (safe code); a new `TableDataRef` behind the `bytemuck` feature, which `read-fonts` enables, with one unsafe block (header cast after a length check in the only constructor, alignment 1 asserted at compile time, `AnyBitPattern` header): sound, and not called by `read-fonts` 0.41.0. Audited rather than covered by moving the exemption because of that block; 0.12.6 and 0.12.7 are published by dfrg (fontations), 0.12.5 by cmyr | any version change |
+| `jobserver` | 0.1.34 → 0.1.35 | delta | safe-to-deploy | cargo-vet graph only (§3.1): library unchanged; the Windows dependency moves from `getrandom` 0.3 to 0.4 (0.4.3 certified by imported deltas from the own 0.3.4 audit: isrg 0.3.4 → 0.4.0 → 0.4.1, Bytecode Alliance → 0.4.2, Mozilla → 0.4.3; on Windows no dependency besides `cfg-if`, a build script that reads only `CARGO_CFG_SANITIZE`) | any version change |
+| `litrs` | 1.0.0 → 1.0.1 | delta | safe-to-deploy | build time (`document-features`): literal-parsing fixes (a panic on a multi-byte suffix, an overflowing cast at 256 raw-string hashes, empty unicode escapes); no unsafe in the crate | any version change |
+| `log` | 0.4.34 → 0.4.35 | delta | safe-to-deploy | no source change apart from a documentation attribute; the first release through Trusted Publishing from `github:rust-lang/log` | any version change |
+| `memchr` | 2.7.5 → 2.8.3 | delta | safe-to-run | dev only: an out-of-bounds pointer computation in the packed-pair finder fixed (upstream issue 225); the raw x86-64 helpers become `unsafe fn`; an `unreachable_unchecked` length hint backed by `find_raw`'s contract; owned finder builders | any version change |
+| `pin-project-lite` | 0.2.16 → 0.2.17 | delta | safe-to-deploy | UI runtime (`tracing`): macro bodies unchanged (documentation, lint settings, expected compiler output) | any version change |
+| `serde_spanned`, `toml_datetime` | 1.1.1 → 1.1.2 | delta | safe-to-run | dev only: no source change (manifest include patterns, lint list, licence boilerplate) | any version change |
+| `tracing-attributes` | 0.1.30 → 0.1.31 | delta | safe-to-deploy | proc-macro, cargo-vet graph only: constant-expression field names in `#[instrument]`; token generation only | any version change |
+| `version_check` | 0.9.4 → 0.9.5 | delta | safe-to-deploy | build time (`ahash`): documentation and manifest normalisation; the `rustc --version` probe unchanged | any version change |
 
 Imports do not suffice for SQLite: Mozilla's `rusqlite` and `libsqlite3-sys` audits are delta-only chains whose
 baselines (0.27.0 and 0.25.2) are not imported and which end at 0.37.0 and 0.35.0; Google's audits of both are
@@ -314,6 +328,16 @@ baselines (0.27.0 and 0.25.2) are not imported and which end at 0.37.0 and 0.35.
   unsafe code, no dependency) is exempted; `hashbrown` 0.16.1 left the graph, its exemption kept as the root of
   Mozilla's imported delta audits to 0.17.1, which certify `hashbrown` 0.17.1. Still 48 exemptions, none with a
   build script, proc-macro or build-dependency role.
+- Item 349 (2026-11-19, semver-compatible updates): the exemptions of `arboard` (3.7.0), `uuid` (1.29.0), `toml`
+  (1.2.0), `toml_parser` (1.1.5) and `winnow` (1.0.5) moved after a scan of each delta (`arboard` and `toml_parser`
+  read in full): no unsafe code added in the compiled feature set, no file, process, network, environment, registry
+  or library-loading call, no build script or proc-macro; `uuid`'s new unsafe `NonNilUuid` constructors are behind
+  its `v1` to `v8` features, which are off. `font-types` 0.12.7 adds an unsafe block under a feature Perfy enables,
+  so its exemption stays at 0.12.5 as the root of an own delta audit (§3.5) instead of moving. The `web-time` 1.1.0
+  exemption is removed: Mozilla's registry now holds a full safe-to-deploy audit of that version (§3.3 step 1;
+  `cargo vet` without `--locked` reported the exemption as unnecessary). 48 exemption entries remain; two of them
+  (`hashbrown` 0.16.1, `font-types` 0.12.5) are only roots of delta chains, so 46 crates of the graph rely on an
+  exemption alone; none has a build script, proc-macro or build-dependency role.
 
 ### 3.7 Coverage
 
@@ -338,6 +362,14 @@ baselines (0.27.0 and 0.25.2) are not imported and which end at 0.37.0 and 0.35.
 - Item 352 (2026-11-19), egui 0.37: still 148 crates and `Vetting Succeeded (99 fully audited, 1 partially audited,
   48 exempted)`; the egui crates by the rerunio entries (publishers recorded in `imports.lock`), `log` and
   `smallvec` by imported audits plus own delta audits, the rest of the changed crates by exemptions (§3.6).
+- Item 349 (2026-11-19), semver-compatible updates: 146 crates, `Vetting Succeeded (98 fully audited, 2 partially
+  audited, 46 exempted)`. `windows-sys` 0.60.2, `windows-targets` 0.53.5 and `windows_x86_64_msvc` 0.53.1 left the
+  graph (`arboard` 3.7.0 accepts `windows-sys` 0.61.2); `getrandom` 0.4.3 entered it through `jobserver` 0.1.35
+  (cargo-vet graph only). Certified by imported audits: `pkg-config` 0.3.34, `tracing-core` 0.1.36, `getrandom`
+  0.4.3 (deltas from the own 0.3.4 audit) and `web-time` 1.1.0 (instead of its exemption); by the dtolnay entries:
+  `proc-macro2` 1.0.107, `syn` 3.0.9, `thiserror` and `thiserror-impl` 2.0.21, `unicode-ident` 1.0.27 (publisher
+  recorded in `imports.lock`); 14 crates by own delta audits (§3.5); 5 by moved exemptions (§3.6). `imports.lock`
+  keeps the publisher records of the three crates that left the graph (`cargo vet prune` not run).
 
 ## 4. cargo-deny configuration (`deny.toml`)
 
@@ -353,11 +385,11 @@ sub-milestone end and before each gate.
 | `[licenses.private]` | `ignore` | `true` | the first-party members (`publish = false`) are Perfy itself, GPL-3.0-or-later (DEC-155, `LICENSE`); the allow-list above stays a list of third-party licences, so a GPL dependency still fails |
 | `[bans]` | `allow` | exactly the crates of §10 | true allow-list: any other crate fails |
 | `[bans]` | `deny` | networking crates (`reqwest`, `hyper`, `ureq`, `isahc`, `curl`, `native-tls`, `rustls`), `duckdb`, `bincode`, each with its reason (§10.7) | explicit, although the allow-list already excludes them |
-| `[bans]` | `multiple-versions` | `warn` | the UI tree carries `windows-sys` 0.52, 0.60 and 0.61 |
+| `[bans]` | `multiple-versions` | `warn` | the UI tree carries `windows-sys` 0.52 and 0.61 (and 0.60 until item 349) |
 | `[bans]` | `wildcards` | `deny` | no `*` requirements |
-| `[bans.build]` | `allow-build-scripts` | `libsqlite3-sys` and, since M5.0.2, the 18 UI-tree build scripts: `ahash`, `glutin`, `glutin-winit`, `glutin_egl_sys`, `glutin_wgl_sys`, `khronos_api`, `num-traits`, `parking_lot_core`, `proc-macro2`, `quote`, `serde`, `serde_core`, `thiserror`, `unicode-general-category`, `windows_x86_64_msvc` 0.52.6 and 0.53.1, `winit`, `zerocopy` (each at its exact version) | build-time code allow-list |
+| `[bans.build]` | `allow-build-scripts` | `libsqlite3-sys` and, since M5.0.2, the 18 UI-tree build scripts: `ahash`, `glutin`, `glutin-winit`, `glutin_egl_sys`, `glutin_wgl_sys`, `khronos_api`, `num-traits`, `parking_lot_core`, `proc-macro2`, `quote`, `serde`, `serde_core`, `thiserror`, `unicode-general-category`, `windows_x86_64_msvc` 0.52.6 and 0.53.1, `winit`, `zerocopy` (each at its exact version); 17 since item 349, when `windows_x86_64_msvc` 0.53.1 left the graph | build-time code allow-list |
 | `[bans.build]` | `executables` | `deny` | no binary blobs |
-| `[bans.build]` | `include-archives` | `true`, with checksum bypasses only for the `windows_x86_64_msvc` import libraries (UI only): `lib/windows.0.52.0.lib` (SHA-256 24d8cbc4...efde0) and `lib/windows.0.53.0.lib` (34b8a864...bb285), checked at M5.0.2 to hold only x86-64 short import members and import-descriptor objects (sections `.idata$2`-`$6` and `.debug$S`, no code section) | prebuilt `.lib` files are accepted only there |
+| `[bans.build]` | `include-archives` | `true`, with checksum bypasses only for the `windows_x86_64_msvc` import libraries (UI only): `lib/windows.0.52.0.lib` (SHA-256 24d8cbc4...efde0), and `lib/windows.0.53.0.lib` (34b8a864...bb285) until item 349, checked at M5.0.2 to hold only x86-64 short import members and import-descriptor objects (sections `.idata$2`-`$6` and `.debug$S`, no code section) | prebuilt `.lib` files are accepted only there |
 | `[advisories]` | `yanked` | `deny` | |
 | `[advisories]` | `unmaintained` | `all` | |
 | `[sources]` | `unknown-registry` | `deny` | crates.io only |
@@ -410,6 +442,25 @@ To check when the file is written *(unverified against cargo-deny 0.20.2)*:
   `unicode-properties` 0.1.5 (2026-10-31), `vello_common` and `vello_cpu` 0.2.0 and `glifo` 0.3.0 (2026-08-07;
   newer releases exist, `epaint` 0.37 requires `vello_cpu` ^0.2.0). Pinned to the lowest version the dependents
   accept, to keep own delta audits small: `smallvec` 1.16.0 (1.16.6 of 2026-11-18 is too young) and `log` 0.4.34.
+- Item 349 (2026-11-19, the remaining semver-compatible updates; cut-off 2026-11-05, applied by the resolver,
+  DEC-244; dates in §10.4 and §10.8). Updated to the newest release past the cooldown: `arboard` 3.7.0, `arrayvec`
+  0.7.8, `autocfg` 1.5.1, `bytemuck_derive` 1.12.1, `cfg-if` 1.0.5, `font-types` 0.12.7, `jobserver` 0.1.35, `litrs`
+  1.0.1, `log` 0.4.35, `memchr` 2.8.3, `pkg-config` 0.3.34, `proc-macro2` 1.0.107, `serde_spanned` 1.1.2, `syn`
+  3.0.9, `thiserror` and `thiserror-impl` 2.0.21, `toml` 1.2.0, `toml_datetime` 1.1.2, `toml_parser` 1.1.5,
+  `tracing-attributes` 0.1.31, `tracing-core` 0.1.36, `unicode-ident` 1.0.27, `uuid` 1.29.0, `version_check` 0.9.5,
+  `winnow` 1.0.5; `getrandom` 0.4.3 added. Newer releases the resolver kept out as too young: `pin-project-lite`
+  0.2.18, `serde_spanned` 1.1.3, `syn` 3.0.10, `toml` 1.2.1, `toml_datetime` 1.1.3, `uuid` 1.29.1 to 1.29.3.
+  Pinned to the newest version an imported audit covers (§3.3 step 1), because no import covers a later release and
+  the delta to the newest compatible one exceeds what an own delta audit reads (about 400 changed lines; sizes from
+  `cargo vet suggest`): `serde`, `serde_core` and `serde_derive` 1.0.228 (they move as a set through exact
+  requirements; `serde_derive` 1.0.229: 555 lines), `either` 1.16.0 (1.19.0: 564), `simd-adler32` 0.3.7 (0.3.10:
+  500), `half` 2.5.0 (2.7.1: 590; not compiled for Windows), `crc32fast` 1.4.2 (1.5.4: 1,648), `flate2` 1.1.5
+  (1.1.10: 2,207; it would also add `miniz_oxide` 0.9.1 and `zlib-rs` 0.6.8, which no import covers at those
+  versions), `zerocopy` and `zerocopy-derive` 0.8.27 (0.8.63: about 39,000 and 57,000), `tracing` 0.1.41 (0.1.44:
+  about 62,000, mostly generated macro tests). Also kept: `smallvec` 1.16.0 (§3.5), and outside the Windows graph
+  `wasm-bindgen` 0.2.128 with its macro crates, `js-sys` and `web-sys` 0.3.105 and `wasm-bindgen-futures` 0.4.78,
+  which move as a set: `wasm-bindgen-futures` 0.4.80 would add `tokio`, banned in `deny.toml`, to `Cargo.lock`.
+  The other crates outside the Windows graph moved to the newest compatible release past the cooldown.
 
 ## 6. Automated checks
 
@@ -548,7 +599,7 @@ target. Since M5.0.2 it counts the distinct registry and git packages of `cargo 
 --filter-platform x86_64-pc-windows-msvc` (`xtask/src/inventory.rs`), the graph cargo-vet checks; `Cargo.lock` also
 lists the crates of other platforms (348 entries at M5.0.2).
 
-`vetted-crates: 148`
+`vetted-crates: 146`
 
 | Date | Milestone | Count | Change |
 |---|---|---|---|
@@ -561,6 +612,7 @@ lists the crates of other platforms (348 entries at M5.0.2).
 | 2026-11-19 | 350 | 148 | `cc` 1.4.7 → 1.11.0 and `find-msvc-tools` 0.1.13 → 0.1.15 (published 2026-11-02 and 2026-10-19 through Trusted Publishing from `github:rust-lang/cc-rs`, crates.io API; the trusted entries cover them once `cargo vet` fetched their publisher); changelog 1.5.0 to 1.11.0 read for MSVC: `-Brepro` and the `/guard:cf` pin unchanged in the build output, the new `CC_PREFER_CLANG_CL_OVER_MSVC` refused by the environment check; `sqlite_build_is_pinned` unchanged |
 | 2026-11-19 | 351 | 148 | `rusqlite` 0.40.2 → 0.41.1 and `libsqlite3-sys` 0.38.2 → 0.39.1 (published 2026-10-28 and 2026-10-25 by gwenn, crates.io API; 0.42.0, 0.43.0 and `libsqlite3-sys` 0.40.0 were too young), bundled SQLite 3.53.2 → 3.54.1; own delta audits (§3.5), provenance (§7); no crate added to or removed from any tree; three new `clippy.toml` bans; `sqlite_build_is_pinned` golden changed in three lines (§7) |
 | 2026-11-19 | 352 | 148 | egui 0.37: `eframe`, `egui`, `egui_kittest` 0.36.2 → 0.37.0 and `egui_plot` 0.37.0 → 0.38.0 with their crates (§10.8); `hashbrown` 0.16.1 out, `unicode-properties` 0.1.5 in; `smallvec` 1.15.2 → 1.16.0 (collector tree too) and `log` 0.4.33 → 0.4.34 by own delta audits (§3.5) |
+| 2026-11-19 | 349 | 146 | remaining semver-compatible updates (§5): 14 crates by own delta audits (§3.5), 5 exemptions moved and the `web-time` exemption replaced by Mozilla's imported audit (§3.6), `pkg-config` 0.3.32 → 0.3.34 (collector tree, build time) and `tracing-core` 0.1.34 → 0.1.36 by imported audits, the dtolnay crates by their trusted entries; `windows-sys` 0.60.2, `windows-targets` 0.53.5 and `windows_x86_64_msvc` 0.53.1 out (`arboard` 3.7.0), `getrandom` 0.4.3 in (cargo-vet graph only, through `jobserver` 0.1.35; imported deltas from the own 0.3.4 audit) |
 
 ### 10.2 Direct crates: identity
 
@@ -614,7 +666,7 @@ Collector (13 crates):
 | `cc` | `libsqlite3-sys` | build | 1.11.0 (2026-11-02; 1.4.7 until item 350) | trusted publisher |
 | `find-msvc-tools` | `cc` | build | 0.1.15 (2026-10-19; 0.1.13 until item 350) | trusted publisher |
 | `shlex` | `cc` | build | 2.0.1 (2026-05-17) | imported |
-| `pkg-config` | `libsqlite3-sys` | build | 0.3.32 (newest with an imported audit) | imported |
+| `pkg-config` | `libsqlite3-sys` | build | 0.3.34 (2026-08-14, published by sdroege) since item 349, newest with an imported audit (Mozilla delta 0.3.32 → 0.3.34); 0.3.32 before | imported |
 | `vcpkg` | `libsqlite3-sys` | build | 0.2.15 (2021-06-19) | imported |
 
 `pkg-config` and `vcpkg` are present although the build uses the bundled SQLite: `rusqlite` 0.41.1 (as 0.40.2) declares
@@ -640,7 +692,8 @@ graph test allows it in the agent only).
   tests). 5 proc-macros on normal edges: `bytemuck_derive`, `document-features`, `thiserror-impl`,
   `windows-implement`, `windows-interface`; `serde_derive` in the dev tree.
 - Three `windows-sys` versions (0.52, 0.60, 0.61) and two `windows_x86_64_msvc` crates that ship prebuilt import
-  libraries (the only `include-archives` bypass, §4).
+  libraries (the only `include-archives` bypass, §4). Since item 349, two `windows-sys` versions (0.52, 0.61) and
+  one `windows_x86_64_msvc` crate (0.52.6): `arboard` 3.7.0 accepts `windows-sys` 0.61.
 - The minimal eframe feature set forced egui-winit's `clipboard` feature (`arboard`, `clipboard-win`, `error-code`)
   until 0.36; since eframe 0.37 (item 352) `clipboard` is a feature of its own, enabled because the window copies
   text (Support, Sensors & coverage), so the same three crates stay. eframe pulls a non-optional `image`/png
@@ -649,6 +702,11 @@ graph test allows it in the agent only).
 - Item 352 (egui 0.37, 2026-11-19): 110 packages on normal edges and 116 with build-dependencies, as before
   (`hashbrown` 0.16.1 out, `unicode-properties` 0.1.5 in); the same 18 build scripts and 5 proc-macros; `winit`
   0.30.13 and the GL build chain unchanged, their conditions re-verified (§3.5).
+- Item 349 (semver-compatible updates, 2026-11-19): 107 packages on normal edges and 113 with build-dependencies
+  (`cargo tree -p perfy --target x86_64-pc-windows-msvc`, distinct registry packages; the same count gives 110 and
+  116 at item 352): `windows-sys` 0.60.2, `windows-targets` 0.53.5 and `windows_x86_64_msvc` 0.53.1 out; 17 build
+  scripts, the same 5 proc-macros on normal edges. `winit` and the GL build chain unchanged; the Windows clipboard
+  code of `arboard` is unchanged in 3.7.0.
 - Licences outside the allow-list: `clipboard-win` 5.4.3 and `error-code` 3.4.0 are BSL-1.0; `epaint_default_fonts`
   0.37.0 is `(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0` (crate-scoped exceptions, §4).
 - glow uses `ApiPreference::FallbackEgl`, whose EGL path loads `libEGL.dll` and `atioglxx.dll` by name with
@@ -697,7 +755,8 @@ graph test allows it in the agent only).
 The 134 crates the UI onboarding added to the Windows cargo-vet graph (the 13 earlier ones are in §10.4). Published
 dates from the crates.io API (generic User-Agent), 2026-10-04; all on or before the cooldown cut-off 2026-09-20.
 Rows changed at item 352 (egui 0.37, 2026-11-19) give the new versions, their dates from the crates.io API on
-2026-11-19, all on or before that day's cut-off 2026-11-05.
+2026-11-19, all on or before that day's cut-off 2026-11-05. So do the rows changed at item 349 (semver-compatible
+updates, same day and cut-off; §5).
 "Compiled into" follows `cargo tree` (per-target feature resolution); "none" marks crates that only cargo-vet's
 `cargo metadata` view contains (§3.1). Own audits and exemptions carry their rationale in `supply-chain/`.
 
@@ -709,13 +768,13 @@ Rows changed at item 352 (egui 0.37, 2026-11-19) give the new versions, their da
 | `accesskit_winit` | 0.34.2 | 2026-10-25 | Apache-2.0 | DataTriny | - | UI | exemption (safe-to-deploy) |
 | `adler2` | 2.0.1 | 2025-06-09 | 0BSD OR MIT OR Apache-2.0 | oyvindln | - | UI | imported (bytecode-alliance, mozilla) |
 | `ahash` | 0.8.12 | 2025-05-08 | MIT OR Apache-2.0 | tkaitchuck | build script | UI | own full audit |
-| `arboard` | 3.6.1 | 2025-08-23 | MIT OR Apache-2.0 | 1PasswordCratePublisher | - | UI | exemption (safe-to-deploy) |
-| `arrayvec` | 0.7.6 | 2024-08-17 | MIT OR Apache-2.0 | bluss | - | UI | imported (google) |
-| `autocfg` | 1.5.0 | 2025-06-17 | Apache-2.0 OR MIT | cuviper | build time | UI | imported (google, zcash) |
+| `arboard` | 3.7.0 | 2026-10-15 | MIT OR Apache-2.0 | 1PasswordCratePublisher | - | UI | exemption (safe-to-deploy) |
+| `arrayvec` | 0.7.8 | 2026-07-02 | MIT OR Apache-2.0 | bluss | - | UI | imported to 0.7.6 (google) + own delta 0.7.6 -> 0.7.8 |
+| `autocfg` | 1.5.1 | 2026-05-22 | Apache-2.0 OR MIT | cuviper | build time | UI | imported to 1.5.0 (google, zcash) + own delta 1.5.0 -> 1.5.1 |
 | `bytemuck` | 1.25.2 | 2026-07-19 | Zlib OR Apache-2.0 OR MIT | Lokathor | - | UI | exemption (safe-to-deploy) |
-| `bytemuck_derive` | 1.10.2 | 2025-10-03 | Zlib OR Apache-2.0 OR MIT | Lokathor | proc-macro | UI | imported to 1.9.3 (google, mozilla) + own delta 1.9.3 -> 1.10.2 |
+| `bytemuck_derive` | 1.12.1 | 2026-09-11 | Zlib OR Apache-2.0 OR MIT | Lokathor | proc-macro | UI | imported to 1.9.3 (google, mozilla) + own deltas 1.9.3 -> 1.10.2 -> 1.12.1 |
 | `byteorder-lite` | 0.1.0 | 2024-04-07 | Unlicense OR MIT | fintelia | - | UI | exemption (safe-to-deploy) |
-| `cfg-if` | 1.0.4 | 2025-10-15 | MIT OR Apache-2.0 | rust-lang-owner | build time | UI | imported (bytecode-alliance, isrg) |
+| `cfg-if` | 1.0.5 | 2026-09-16 | MIT OR Apache-2.0 | rust-lang-owner | build time | UI | imported to 1.0.4 (bytecode-alliance, isrg) + own delta 1.0.4 -> 1.0.5 |
 | `cfg_aliases` | 0.2.2 | 2026-07-16 | MIT | zicklag | build time | UI | imported (embark-studios, mozilla) |
 | `clipboard-win` | 5.4.3 | 2026-10-23 | BSL-1.0 | DoumanAsh | - | UI | exemption (safe-to-deploy) |
 | `color` | 0.3.3 | 2026-05-05 | Apache-2.0 OR MIT | tomcur | - | UI | exemption (safe-to-deploy) |
@@ -741,8 +800,9 @@ Rows changed at item 352 (egui 0.37, 2026-11-19) give the new versions, their da
 | `fearless_simd` | 0.4.1 | 2026-05-16 | Apache-2.0 OR MIT | LaurenzV | - | UI | exemption (safe-to-deploy) |
 | `flate2` | 1.1.5 | 2025-10-24 | MIT OR Apache-2.0 | Byron | - | UI | imported (bytecode-alliance, google, zcash) |
 | `foldhash` | 0.2.0 | 2025-08-23 | Zlib | orlp | - | UI | imported (bytecode-alliance, google, mozilla) |
-| `font-types` | 0.12.5 | 2026-09-08 | MIT OR Apache-2.0 | cmyr | - | UI | exemption (safe-to-deploy) |
+| `font-types` | 0.12.7 | 2026-10-15 | MIT OR Apache-2.0 | dfrg | - | UI | exemption (safe-to-deploy) at 0.12.5 + own delta 0.12.5 -> 0.12.7 |
 | `getrandom` | 0.3.4 | 2025-10-14 | MIT OR Apache-2.0 | josephlr | build script, build time | none (not compiled for Windows) | own full audit |
+| `getrandom` | 0.4.3 | 2026-06-17 | MIT OR Apache-2.0 | Trusted Publishing `github:rust-random/getrandom` | build script, build time | none (not compiled for Windows; through `jobserver` since item 349) | own full audit 0.3.4 + imported deltas to 0.4.3 (isrg, bytecode-alliance, mozilla) |
 | `gl_generator` | 0.14.0 | 2019-10-03 | Apache-2.0 | brendanzab | build time | UI | own full audit |
 | `glifo` | 0.3.0 | 2026-08-07 | Apache-2.0 OR MIT | LaurenzV | - | none (not compiled for Windows) | exemption (safe-to-deploy) |
 | `glow` | 0.17.0 | 2026-03-07 | MIT OR Apache-2.0 OR Zlib | grovesNL | - | UI | exemption (safe-to-deploy) |
@@ -757,16 +817,16 @@ Rows changed at item 352 (egui 0.37, 2026-11-19) give the new versions, their da
 | `hashbrown` | 0.17.1 | 2026-05-09 | MIT OR Apache-2.0 | rust-lang-owner | - | UI | imported deltas (mozilla) from the exempted 0.16.1 |
 | `image` | 0.25.10 | 2026-03-10 | MIT OR Apache-2.0 | 197g | - | UI | exemption (safe-to-deploy) |
 | `itertools` | 0.15.0 | 2026-06-16 | MIT OR Apache-2.0 | jswrenn | - | UI | exemption (safe-to-deploy) |
-| `jobserver` | 0.1.34 | 2025-08-23 | MIT OR Apache-2.0 | rust-lang-owner | build time | none (not compiled for Windows) | own full audit |
+| `jobserver` | 0.1.35 | 2026-07-06 | MIT OR Apache-2.0 | rust-lang-owner | build time | none (not compiled for Windows) | own full audit 0.1.34 + own delta 0.1.34 -> 0.1.35 |
 | `khronos_api` | 3.1.0 | 2019-04-01 | Apache-2.0 | brendanzab | build script, build time | UI | own full audit |
 | `kittest` | 0.5.0 | 2026-10-05 | MIT OR Apache-2.0 | rerunio | dev only | UI tests (dev) | trusted rerunio (197939) |
 | `kurbo` | 0.13.1 | 2026-05-13 | Apache-2.0 OR MIT | tomcur | - | UI | exemption (safe-to-deploy) |
 | `libloading` | 0.8.9 | 2025-09-21 | ISC | nagisa | - | UI | own full audit |
 | `linebender_resource_handle` | 0.1.1 | 2025-09-16 | Apache-2.0 OR MIT | DJMcNab | - | UI | exemption (safe-to-deploy) |
-| `litrs` | 1.0.0 | 2025-10-20 | MIT OR Apache-2.0 | LukasKalbertodt | build time | UI | imported to 0.4.1 (mozilla) + own delta 0.4.1 -> 1.0.0 |
+| `litrs` | 1.0.1 | 2026-10-12 | MIT OR Apache-2.0 | LukasKalbertodt | build time | UI | imported to 0.4.1 (mozilla) + own deltas 0.4.1 -> 1.0.0 -> 1.0.1 |
 | `lock_api` | 0.4.14 | 2025-10-03 | MIT OR Apache-2.0 | Amanieu | - | UI | exemption (safe-to-deploy) |
-| `log` | 0.4.34 | 2026-08-22 | MIT OR Apache-2.0 | KodrAus | build time | UI | imported to 0.4.29 (google, mozilla) + own deltas 0.4.29 -> 0.4.33 -> 0.4.34 |
-| `memchr` | 2.7.5 | 2025-06-11 | Unlicense OR MIT | BurntSushi | dev only | none (not compiled for Windows) | imported (google, zcash) |
+| `log` | 0.4.35 | 2026-10-30 | MIT OR Apache-2.0 | Trusted Publishing `github:rust-lang/log` | build time | UI | imported to 0.4.29 (google, mozilla) + own deltas 0.4.29 -> 0.4.33 -> 0.4.34 -> 0.4.35 |
+| `memchr` | 2.8.3 | 2026-07-08 | Unlicense OR MIT | BurntSushi | dev only | none (not compiled for Windows) | imported to 2.7.5 (google, zcash) + own delta 2.7.5 -> 2.8.3 (safe-to-run) |
 | `miniz_oxide` | 0.8.9 | 2025-06-09 | MIT OR Zlib OR Apache-2.0 | oyvindln | - | UI | imported (bytecode-alliance) |
 | `moxcms` | 0.8.1 | 2026-03-07 | BSD-3-Clause OR Apache-2.0 | awxkee | - | UI | exemption (safe-to-deploy) |
 | `nohash-hasher` | 0.2.0 | 2020-02-17 | Apache-2.0 OR MIT | twittner | - | UI | imported (embark-studios) |
@@ -775,10 +835,10 @@ Rows changed at item 352 (egui 0.37, 2026-11-19) give the new versions, their da
 | `parking_lot` | 0.12.5 | 2025-10-03 | MIT OR Apache-2.0 | Amanieu | - | UI | exemption (safe-to-deploy) |
 | `parking_lot_core` | 0.9.12 | 2025-10-03 | MIT OR Apache-2.0 | Amanieu | build script | UI | own full audit |
 | `peniko` | 0.6.1 | 2026-05-15 | Apache-2.0 OR MIT | waywardmonkeys | - | UI | exemption (safe-to-deploy) |
-| `pin-project-lite` | 0.2.16 | 2025-01-06 | Apache-2.0 OR MIT | taiki-e | - | UI | imported (bytecode-alliance, google, mozilla) |
+| `pin-project-lite` | 0.2.17 | 2026-02-27 | Apache-2.0 OR MIT | Trusted Publishing `github:taiki-e/pin-project-lite` | - | UI | imported to 0.2.16 (bytecode-alliance, google, mozilla) + own delta 0.2.16 -> 0.2.17 |
 | `png` | 0.18.1 | 2026-02-14 | MIT OR Apache-2.0 | 197g | - | UI | exemption (safe-to-deploy) |
 | `polycool` | 0.4.0 | 2025-10-23 | MIT OR Apache-2.0 | jneem | - | UI | exemption (safe-to-deploy) |
-| `proc-macro2` | 1.0.106 | 2026-01-21 | MIT OR Apache-2.0 | dtolnay | build script, build time | UI | trusted dtolnay (3618) |
+| `proc-macro2` | 1.0.107 | 2026-07-19 | MIT OR Apache-2.0 | dtolnay | build script, build time | UI | trusted dtolnay (3618) |
 | `profiling` | 1.0.18 | 2026-05-04 | MIT OR Apache-2.0 | aclysma | - | UI | exemption (safe-to-deploy) |
 | `pxfm` | 0.1.30 | 2026-07-06 | BSD-3-Clause OR Apache-2.0 | awxkee | - | UI | exemption (safe-to-deploy) |
 | `quick-error` | 2.0.1 | 2021-05-07 | MIT/Apache-2.0 | tailhook | - | none (not compiled for Windows) | exemption (safe-to-deploy) |
@@ -790,31 +850,31 @@ Rows changed at item 352 (egui 0.37, 2026-11-19) give the new versions, their da
 | `serde` | 1.0.228 | 2025-09-27 | MIT OR Apache-2.0 | dtolnay | build script | UI tests (dev) | imported (google, isrg, mozilla) |
 | `serde_core` | 1.0.228 | 2025-09-27 | MIT OR Apache-2.0 | dtolnay | build script | UI tests (dev) | imported (isrg, mozilla) |
 | `serde_derive` | 1.0.228 | 2025-09-27 | MIT OR Apache-2.0 | dtolnay | proc-macro | UI tests (dev) | imported (google, isrg, mozilla) |
-| `serde_spanned` | 1.1.1 | 2026-03-31 | MIT OR Apache-2.0 | epage | dev only | UI tests (dev) | imported (mozilla) |
+| `serde_spanned` | 1.1.2 | 2026-10-08 | MIT OR Apache-2.0 | epage | dev only | UI tests (dev) | imported to 1.1.1 (mozilla) + own delta 1.1.1 -> 1.1.2 (safe-to-run) |
 | `simd-adler32` | 0.3.7 | 2023-07-24 | MIT | mcountryman | - | UI | imported (google) |
 | `skrifa` | 0.44.0 | 2026-07-04 | MIT OR Apache-2.0 | cmyr | - | UI | imported (google, mozilla) |
 | `smol_str` | 0.2.2 | 2024-05-14 | MIT OR Apache-2.0 | Veykril | - | UI | exemption (safe-to-deploy) |
 | `static_assertions` | 1.1.0 | 2019-11-03 | MIT OR Apache-2.0 | nvzqz | - | UI | imported (bytecode-alliance) |
 | `syn` | 2.0.119 | 2026-07-15 | MIT OR Apache-2.0 | dtolnay | build time | UI | trusted dtolnay (3618) |
-| `syn` | 3.0.6 | 2026-09-16 | MIT OR Apache-2.0 | dtolnay | build time | UI | trusted dtolnay (3618) |
-| `thiserror` | 2.0.20 | 2026-08-08 | MIT OR Apache-2.0 | dtolnay | build script | UI | trusted dtolnay (3618) |
-| `thiserror-impl` | 2.0.20 | 2026-08-08 | MIT OR Apache-2.0 | dtolnay | proc-macro | UI | trusted dtolnay (3618) |
+| `syn` | 3.0.9 | 2026-10-12 | MIT OR Apache-2.0 | dtolnay | build time | UI | trusted dtolnay (3618) |
+| `thiserror` | 2.0.21 | 2026-09-23 | MIT OR Apache-2.0 | dtolnay | build script | UI | trusted dtolnay (3618) |
+| `thiserror-impl` | 2.0.21 | 2026-09-23 | MIT OR Apache-2.0 | dtolnay | proc-macro | UI | trusted dtolnay (3618) |
 | `tiff` | 0.11.3 | 2026-02-10 | MIT | 197g | - | none (not compiled for Windows) | exemption (safe-to-deploy) |
-| `toml` | 1.1.6+spec-1.1.0 | 2026-09-10 | MIT OR Apache-2.0 | epage | dev only | UI tests (dev) | exemption (safe-to-run) |
-| `toml_datetime` | 1.1.1+spec-1.1.0 | 2026-03-31 | MIT OR Apache-2.0 | epage | dev only | UI tests (dev) | imported (mozilla) |
-| `toml_parser` | 1.1.3+spec-1.1.0 | 2026-07-27 | MIT OR Apache-2.0 | epage | dev only | UI tests (dev) | exemption (safe-to-run) |
+| `toml` | 1.2.0+spec-1.1.0 | 2026-11-04 | MIT OR Apache-2.0 | epage | dev only | UI tests (dev) | exemption (safe-to-run) |
+| `toml_datetime` | 1.1.2+spec-1.1.0 | 2026-10-08 | MIT OR Apache-2.0 | epage | dev only | UI tests (dev) | imported to 1.1.1 (mozilla) + own delta 1.1.1 -> 1.1.2 (safe-to-run) |
+| `toml_parser` | 1.1.5+spec-1.1.0 | 2026-10-09 | MIT OR Apache-2.0 | epage | dev only | UI tests (dev) | exemption (safe-to-run) |
 | `tracing` | 0.1.41 | 2024-11-27 | MIT | hds | - | UI | imported (mozilla) |
-| `tracing-attributes` | 0.1.30 | 2025-06-17 | MIT | hds | proc-macro | none (not compiled for Windows) | imported (bytecode-alliance, mozilla) |
-| `tracing-core` | 0.1.34 | 2025-06-06 | MIT | hds | - | UI | imported (bytecode-alliance, mozilla) |
+| `tracing-attributes` | 0.1.31 | 2025-11-26 | MIT | hds | proc-macro | none (not compiled for Windows) | imported to 0.1.30 (bytecode-alliance, mozilla) + own delta 0.1.30 -> 0.1.31 |
+| `tracing-core` | 0.1.36 | 2025-12-18 | MIT | hds | - | UI | imported (bytecode-alliance, mozilla; mozilla delta 0.1.34 -> 0.1.36) |
 | `unicode-general-category` | 1.1.0 | 2025-09-16 | Apache-2.0 | wezm | build script | UI | own full audit |
-| `unicode-ident` | 1.0.18 | 2025-03-04 | (MIT OR Apache-2.0) AND Unicode-3.0 | dtolnay | build time | UI | trusted dtolnay (3618) |
+| `unicode-ident` | 1.0.27 | 2026-10-12 | (MIT OR Apache-2.0) AND Unicode-3.0 | dtolnay | build time | UI | trusted dtolnay (3618) |
 | `unicode-properties` | 0.1.5 | 2026-10-31 | (MIT OR Apache-2.0) AND Unicode-3.0 | Manishearth | - | UI | exemption (safe-to-deploy), item 352 |
 | `unicode-segmentation` | 1.13.3 | 2026-06-01 | MIT OR Apache-2.0 | Manishearth | - | UI | imported (mozilla wildcard) |
-| `uuid` | 1.26.1 | 2026-09-10 | Apache-2.0 OR MIT | KodrAus | - | UI | exemption (safe-to-deploy) |
+| `uuid` | 1.29.0 | 2026-10-23 | Apache-2.0 OR MIT | KodrAus | - | UI | exemption (safe-to-deploy) |
 | `vello_common` | 0.2.0 | 2026-08-07 | Apache-2.0 OR MIT | LaurenzV | - | UI | exemption (safe-to-deploy) |
 | `vello_cpu` | 0.2.0 | 2026-08-07 | Apache-2.0 OR MIT | LaurenzV | - | UI | exemption (safe-to-deploy) |
-| `version_check` | 0.9.4 | 2021-12-29 | MIT/Apache-2.0 | SergioBenitez | build time | UI | imported (google) |
-| `web-time` | 1.1.0 | 2024-03-01 | MIT OR Apache-2.0 | daxpedda | - | UI | exemption (safe-to-deploy) |
+| `version_check` | 0.9.5 | 2024-07-25 | MIT/Apache-2.0 | SergioBenitez | build time | UI | imported to 0.9.4 (google) + own delta 0.9.4 -> 0.9.5 |
+| `web-time` | 1.1.0 | 2024-03-01 | MIT OR Apache-2.0 | daxpedda | - | UI | imported (mozilla) since item 349; exemption before |
 | `weezl` | 0.1.12 | 2025-11-11 | MIT OR Apache-2.0 | 197g | - | none (not compiled for Windows) | exemption (safe-to-deploy) |
 | `windows` | 0.62.2 | 2025-10-06 | MIT OR Apache-2.0 | kennykerr | - | UI | trusted kennykerr (64539) |
 | `windows-collections` | 0.3.2 | 2025-10-06 | MIT OR Apache-2.0 | kennykerr | - | UI | trusted kennykerr (64539) |
@@ -826,14 +886,14 @@ Rows changed at item 352 (egui 0.37, 2026-11-19) give the new versions, their da
 | `windows-result` | 0.4.1 | 2025-10-06 | MIT OR Apache-2.0 | kennykerr | - | UI | trusted kennykerr (64539) |
 | `windows-strings` | 0.5.1 | 2025-10-06 | MIT OR Apache-2.0 | kennykerr | - | UI | trusted kennykerr (64539) |
 | `windows-sys` | 0.52.0 | 2023-11-15 | MIT OR Apache-2.0 | kennykerr | - | UI | trusted kennykerr (64539) |
-| `windows-sys` | 0.60.2 | 2025-06-12 | MIT OR Apache-2.0 | kennykerr | - | UI | trusted kennykerr (64539) |
+| `windows-sys` | 0.60.2 | 2025-06-12 | MIT OR Apache-2.0 | kennykerr | - | none (not in the graph since item 349) | trusted kennykerr (64539) |
 | `windows-targets` | 0.52.6 | 2024-07-03 | MIT OR Apache-2.0 | kennykerr | - | UI | trusted kennykerr (64539) |
-| `windows-targets` | 0.53.5 | 2025-10-06 | MIT OR Apache-2.0 | kennykerr | - | UI | trusted kennykerr (64539) |
+| `windows-targets` | 0.53.5 | 2025-10-06 | MIT OR Apache-2.0 | kennykerr | - | none (not in the graph since item 349) | trusted kennykerr (64539) |
 | `windows-threading` | 0.2.1 | 2025-10-06 | MIT OR Apache-2.0 | kennykerr | - | UI | trusted kennykerr (64539) |
 | `windows_x86_64_msvc` | 0.52.6 | 2024-07-03 | MIT OR Apache-2.0 | kennykerr | build script | UI | trusted kennykerr (64539) |
-| `windows_x86_64_msvc` | 0.53.1 | 2025-10-06 | MIT OR Apache-2.0 | kennykerr | build script | UI | trusted kennykerr (64539) |
+| `windows_x86_64_msvc` | 0.53.1 | 2025-10-06 | MIT OR Apache-2.0 | kennykerr | build script | none (not in the graph since item 349) | trusted kennykerr (64539) |
 | `winit` | 0.30.13 | 2026-03-02 | Apache-2.0 | kchibisov | build script | UI | own full audit |
-| `winnow` | 1.0.4 | 2026-07-13 | MIT | epage | dev only | UI tests (dev) | exemption (safe-to-run) |
+| `winnow` | 1.0.5 | 2026-11-05 | MIT | epage | dev only | UI tests (dev) | exemption (safe-to-run) |
 | `xml-rs` | 0.8.29 | 2026-08-06 | MIT | kornelski | build time | UI | own full audit |
 | `zerocopy` | 0.8.27 | 2025-09-06 | BSD-2-Clause OR Apache-2.0 OR MIT | joshlf | build script | UI | imported (mozilla) |
 | `zune-core` | 0.5.3 | 2026-08-07 | MIT OR Apache-2.0 OR Zlib | etemesi254 | - | none (not compiled for Windows) | exemption (safe-to-deploy) |

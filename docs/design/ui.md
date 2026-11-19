@@ -2318,7 +2318,8 @@ Consequences, recorded in [../security/dependencies.md](../security/dependencies
 - The `clipboard` feature pulls `arboard`, `clipboard-win` and `error-code` (BSL-1.0, crate-scoped exception), and
   eframe a non-optional image/png stack; epaint pulls `vello_cpu`, `peniko`, `kurbo`, `skrifa`, `read-fonts`,
   `harfrust` and, since 0.37, `unicode-properties`. About 117 crates build for `x86_64-pc-windows-msvc`, with 5
-  proc-macros, three `windows-sys` versions and two `windows_x86_64_msvc` crates with prebuilt import libraries.
+  proc-macros, two `windows-sys` versions and one `windows_x86_64_msvc` crate with prebuilt import libraries (three
+  and two until item 349, when `arboard` 3.7.0 moved to `windows-sys` 0.61).
 - Certification: own publisher trust in the egui release account (rerunio, UI and dev only, end date ≤ 12 months) or
   exemptions with a written rationale, allowed only for crates that link solely into `perfy.exe` and run no code at
   build time; every build script and proc-macro needs a safe-to-deploy audit. The graph test fails if a UI-only crate
