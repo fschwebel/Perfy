@@ -14644,3 +14644,28 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     are in a snapshot taken after the message; the foreground program may close in between (fixed: a process that
     still has the PID must have the same CreateTime).
 
+### BC-3065 A check of a running program's arguments that knows only one of the ways it is started
+
+- **Class**: a check identifies a running program by its exact arguments and knows those of one launcher (the
+  installer's Run value) but not those of a launcher added later (the window's start); the program runs and the check
+  reports it absent.
+- **Seen in**: 2026-11-19, the staged frame-timing-evidence step on 0.2.938: the step asked the user to open Perfy to
+  start the agent; the window started `perfy-agent.exe --supervise --replace` (item 207), the step accepted only
+  `--supervise`, waited 300 s and failed `agent-connected` with "the agent is not running" while the agent ran and was
+  connected.
+- **Search**: every match on the command line or arguments of Perfy's own processes
+  (`rg -n "supervise|--worker|CommandLine|commandLine" scripts crates xtask`) and the launchers
+  (`rg -n "AGENT_ARGS|AGENT_START_ARGS|restart_arguments|register_restart_after_update" crates`): the admin module's
+  `Get-PerfyAgentSummary` (the instance) and `Read-PerfyAgentAfterUpgrade` (`byRestartManager`, which keeps only
+  `--supervise`, the arguments Restart Manager restarts). `scripts/dev/sandbox-cases.ps1` starts agents with both
+  forms and matches no command line; the Rust code identifies the agent by its pipe Hello, not by its arguments.
+- **Prevention**: the module names each launcher's arguments in one variable (`$script:PerfyRunValue`,
+  `$script:PerfyAgentStartArguments`); a `perfy` test checks the latter against `AGENT_START_ARGS`, so a changed
+  window start fails a test instead of the next staged run.
+- **Regression test**: `scripts/admin/tests/AgentRestart.Tests.ps1` (a supervisor the window started and its worker;
+  the upgrade read of such an agent; the frame-timing step's wait ended by an agent the window started after the
+  request); `perfy` `ui::local::tests::the_window_starts_the_run_value_s_command_with_replace`.
+- **Instances**:
+  - 2026-11-19 (item 360): `Get-PerfyAgentSummary` (fixed); `Read-PerfyAgentAfterUpgrade` printed "not restarted"
+    for an agent a window started (fixed: "running, started by the Perfy window").
+

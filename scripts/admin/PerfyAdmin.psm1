@@ -3551,6 +3551,9 @@ $script:InstallerPolicyNames = @('AlwaysInstallElevated', 'EnableUserControl', '
 $script:PerfyInstallFolder = 'C:\Program Files\Perfy'
 $script:PerfyDataRoot = 'C:\ProgramData\Perfy'
 $script:PerfyRunValue = '"C:\Program Files\Perfy\perfy-agent.exe" --supervise'
+# The arguments of the window's agent starts (Start Perfy agent, and the start when a window opens, DEC-180): the Run
+# value's and --replace (item 207); `crates/perfy/src/ui/local.rs` AGENT_START_ARGS, checked against this line by a test.
+$script:PerfyAgentStartArguments = '--supervise --replace'
 $script:PerfyEventSourceKey = 'SYSTEM\CurrentControlSet\Services\EventLog\Application\Perfy'
 $script:PerfyRunKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
 $script:PerfyKey = 'SOFTWARE\Perfy'
@@ -7153,7 +7156,8 @@ function Get-PerfyAgentSummary {
     <#
     .SYNOPSIS
     Sorts agent processes (Get-PerfyAgentProcess records) into the installed image's supervisors of the reader
-    (arguments exactly --supervise: the Run value, or Restart Manager's restart of it), their workers (arguments
+    (arguments exactly --supervise: the Run value, or Restart Manager's restart of it; or exactly --supervise --replace:
+    the window's start, item 360), their workers (arguments
     exactly --worker, parent one of those supervisors) and foreign ones (the installed image running as an account
     that is neither -ReaderSid nor one of -Readers, the installed reader list, or with an unreadable owner: an agent
     restarted as another account, MSI-T14). Another configured reader's agent is neither (R9-F03). Images outside
@@ -7171,7 +7175,7 @@ function Get-PerfyAgentSummary {
     $installed = @($Processes | Where-Object { ([string]$_['path']) -ieq $Path })
     $foreign = @($installed | Where-Object { (([string]$_['ownerSid']) -eq '') -or ($known -inotcontains ([string]$_['ownerSid'])) })
     $mine = @($installed | Where-Object { ([string]$_['ownerSid']) -ceq $ReaderSid })
-    $supervisors = @($mine | Where-Object { (Get-PerfyAgentArgument -CommandLine ([string]$_['commandLine']) -Path $Path) -ceq '--supervise' })
+    $supervisors = @($mine | Where-Object { @('--supervise', $script:PerfyAgentStartArguments) -ccontains (Get-PerfyAgentArgument -CommandLine ([string]$_['commandLine']) -Path $Path) })
     $ids = @($supervisors | ForEach-Object { [int]$_['id'] })
     $workers = @($mine | Where-Object { ((Get-PerfyAgentArgument -CommandLine ([string]$_['commandLine']) -Path $Path) -ceq '--worker') -and ($ids -contains [int]$_['parentId']) })
     return [ordered]@{ supervisors = $supervisors; workers = $workers; foreign = $foreign }
@@ -7270,34 +7274,37 @@ $script:AgentConnectSeconds = 60
 function Get-PerfyAgentRequest {
     <#
     .SYNOPSIS
-    The one request the frame-timing step prints when the reader's agent does not run (DEC-111). Pure.
+    The one request the frame-timing step prints when the reader's agent does not run (DEC-111): what to do in the
+    user's own session, and that the elevated window needs nothing (item 360). Pure.
     #>
     [CmdletBinding()]
     [OutputType([string])]
     param([Parameter(Mandatory)][int]$Seconds)
     $wait = if (($Seconds -ge 60) -and ($Seconds % 60 -eq 0)) { [string]($Seconds / 60) + ' minutes' } else { [string]$Seconds + ' s' }
-    return 'Start the Perfy agent in your normal session: open Perfy, which starts it (in a window left open: Sensors, Start Perfy agent), or sign out and in. Waiting up to ' + $wait + '.'
+    return 'The Perfy agent is not running. In your normal session (not this administrator window), open Perfy from the Start menu, which starts the agent; if Perfy is already open, click Start Perfy agent on its Now page. Nothing to do here: this step continues by itself once the agent runs (waiting up to ' + $wait + ').'
 }
 
 function Get-PerfyAgentUpgradeNote {
     <#
     .SYNOPSIS
-    The one line the routine upgrade prints about the reader's agent (DEC-121): restarted by Restart Manager, or
-    where the user starts it. Nothing waits for it. Pure.
+    The one line the routine upgrade prints about the reader's agent (DEC-121): restarted by Restart Manager, started
+    by the Perfy window (item 360), or where the user starts it. Nothing waits for it. Pure.
     #>
     [CmdletBinding()]
     [OutputType([string])]
-    param([Parameter(Mandatory)][bool]$Running)
-    if ($Running) { return 'Perfy agent: restarted by Restart Manager.' }
-    return 'Perfy agent: not restarted. Opening Perfy starts it; in a window left open, click Start Perfy agent on Now (or sign in again).'
+    param([Parameter(Mandatory)][bool]$Running, [Parameter(Mandatory)][bool]$ByRestartManager)
+    if ($Running -and $ByRestartManager) { return 'Perfy agent: restarted by Restart Manager.' }
+    if ($Running) { return 'Perfy agent: running, started by the Perfy window.' }
+    return 'Perfy agent: not restarted. Open Perfy from the Start menu, which starts it; if Perfy is already open, click Start Perfy agent on its Now page (or sign in again).'
 }
 
 function Read-PerfyAgentAfterUpgrade {
     <#
     .SYNOPSIS
     The reader's agent after the routine upgrade (DEC-121, BC-185, MSI-T14), read once and never waited for: records
-    $Result.agent {byRestartManager (a supervisor and its worker of the reader run from the install folder, which
-    after msiexec only Restart Manager's restart gives; a detail, not judged), parents (the supervisors' parent
+    $Result.agent {byRestartManager (a supervisor --supervise and its worker of the reader run from the install
+    folder, which after msiexec only Restart Manager's restart gives; one with --replace was started by a window, item
+    360; a detail, not judged), parents (the supervisors' parent
     images), readers (the installed reader list, Get-PerfyInstalledReaderSid, R9-F03), summary, detail}, prints one
     line (Get-PerfyAgentUpgradeNote) and adds 'agent-account', which fails only when an installed agent runs as an
     account outside the reader list or with an unreadable owner (MSI-T14: nothing restarted as the installer's
@@ -7317,11 +7324,15 @@ function Read-PerfyAgentAfterUpgrade {
     if ($null -eq $Read) { $Read = { Get-PerfyAgentProcess } }
     if (-not $PSBoundParameters.ContainsKey('Readers')) { $Readers = Get-PerfyInstalledReaderSid }
     $Readers = [string[]]@($Readers)
-    $summary = Get-PerfyAgentSummary -Processes @(& $Read) -ReaderSid $ReaderSid -Readers $Readers
+    $path = Join-Path $script:PerfyInstallFolder $script:PerfyAgentImage
+    $summary = Get-PerfyAgentSummary -Processes @(& $Read) -ReaderSid $ReaderSid -Readers $Readers -Path $path
     $problems = @(Get-PerfyAgentProblem -Summary $summary)
     $running = (@($summary['supervisors']).Count -gt 0) -and (@($summary['workers']).Count -gt 0)
+    # Item 360: Restart Manager restarts the Run value's command; a supervisor with --replace was started by a window.
+    $restarted = @(@($summary['supervisors']) | Where-Object { (Get-PerfyAgentArgument -CommandLine ([string]$_['commandLine']) -Path $path) -ceq '--supervise' } | ForEach-Object { [int]$_['id'] })
+    $byRestartManager = $running -and (@(@($summary['workers']) | Where-Object { $restarted -contains [int]$_['parentId'] }).Count -gt 0)
     $Result.agent = [ordered]@{
-        byRestartManager = $running
+        byRestartManager = $byRestartManager
         parents          = [string[]]@(@($summary['supervisors']) | ForEach-Object { [string]$_['parentName'] })
         readers          = $Readers
         summary          = $summary
@@ -7332,14 +7343,15 @@ function Read-PerfyAgentAfterUpgrade {
             'perfy-agent.exe PID ' + [string]$_['id'] + ' runs as ' + $who + ', not as the reader'
         })
     Add-PerfyStep -Result $Result -Name 'agent-account' -Ok ($foreign.Count -eq 0) -Detail ($foreign -join '; ')
-    Write-Output (Get-PerfyAgentUpgradeNote -Running $running)
+    Write-Output (Get-PerfyAgentUpgradeNote -Running $running -ByRestartManager $byRestartManager)
 }
 
 function Invoke-PerfyAgentConnectedStep {
     <#
     .SYNOPSIS
     The agent check of the frame-timing step (DEC-121, BC-185, DEC-111): the reader's agent must run (supervisor
-    --supervise and its worker from the install folder, owned by the reader SID) and the collector must have logged
+    --supervise, or --supervise --replace when a window started it (item 360), and its worker from the install folder,
+    owned by the reader SID) and the collector must have logged
     it connected since -Since (the collector process's start). When the agent runs, waits up to -ConnectSeconds (60)
     for that record; when it does not, prints one request (Get-PerfyAgentRequest) and waits up to -UserSeconds (300)
     for the agent and its record. Each wait returns as soon as the agent is connected. Nothing is started from the

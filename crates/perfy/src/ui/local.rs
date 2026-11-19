@@ -741,6 +741,13 @@ mod tests {
         assert_eq!(AGENT_START_ARGS.last(), Some(&"--replace"));
         let wxs = include_str!("../../../../installer/perfy.wxs");
         assert!(!wxs.contains("--replace"));
+        // Item 360: the admin module's agent checks count a supervisor the window started as the reader's agent.
+        let admin = include_str!("../../../../scripts/admin/PerfyAdmin.psm1");
+        let line = format!(
+            "$script:PerfyAgentStartArguments = '{}'",
+            AGENT_START_ARGS.join(" ")
+        );
+        assert!(admin.contains(&line), "{line}");
         let agent = include_str!("../../../perfy-agent/src/main.rs");
         assert!(agent.contains(&format!("pub const REFUSED: u8 = {AGENT_EXIT_REFUSED};")));
         assert!(agent.contains(&format!(

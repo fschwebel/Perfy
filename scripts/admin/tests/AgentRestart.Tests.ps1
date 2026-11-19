@@ -43,6 +43,16 @@ try {
     $found = @(Get-PerfyAgentProblem -Summary $summary -Lines $connected)
     Assert-That ($found.Count -eq 0) ('a running, connected agent passes: ' + ($found -join '; '))
     Assert-That (@(Get-PerfyAgentProblem -Summary $summary).Count -eq 0) 'without log lines only the processes are judged'
+    # Item 360: an agent the window started (--supervise --replace: Start Perfy agent, or opening Perfy, DEC-180) is
+    # the reader's agent too; the frame-timing step asks the user to open Perfy and must then see it.
+    $windowSupervisor = & $proc 110 60 ('"' + $exe + '" --supervise --replace') $reader
+    $windowSupervisor['parentName'] = 'perfy.exe'
+    $windowWorker = & $proc 111 110 ('"' + $exe + '" --worker') $reader
+    $summary = Get-PerfyAgentSummary -Processes @($windowSupervisor, $windowWorker) -ReaderSid $reader
+    Assert-That ((@($summary.supervisors).Count -eq 1) -and (@($summary.workers).Count -eq 1) -and (@($summary.foreign).Count -eq 0)) ('a supervisor the window started and its worker: ' + ($summary | ConvertTo-Json -Compress -Depth 4))
+    $windowConnected = [string[]]@($connected[0].Replace('PID 101', 'PID 111'))
+    $found = @(Get-PerfyAgentProblem -Summary $summary -Lines $windowConnected)
+    Assert-That ($found.Count -eq 0) ('a connected agent the window started passes: ' + ($found -join '; '))
     $dev = & $proc 200 50 '"C:\src\target\debug\perfy-agent.exe" --supervise' $admin 'C:\src\target\debug\perfy-agent.exe'
     $summary = Get-PerfyAgentSummary -Processes @($supervisor, $worker, $dev) -ReaderSid $reader
     Assert-That (@($summary.foreign).Count -eq 0) 'an agent outside the install folder is ignored'
@@ -64,6 +74,11 @@ try {
         @{ why = 'a supervisor without a worker'; list = @($supervisor); lines = $connected; want = 'the agent supervisor PID 100 runs without a worker' },
         @{ why = 'a worker of another parent'; list = @($supervisor, (& $proc 102 99 ('"' + $exe + '" --worker') $reader)); lines = $connected; want = 'runs without a worker' },
         @{ why = 'another argument'; list = @((& $proc 100 50 ('"' + $exe + '" --supervise --pipe x') $reader), $worker); lines = $connected; want = 'the agent is not running' },
+        @{ why = 'the window''s arguments with another one'; list = @((& $proc 100 50 ('"' + $exe + '" --supervise --replace --pipe x') $reader), $worker); lines = $connected; want = 'the agent is not running' },
+        @{ why = 'the window''s arguments in another order'; list = @((& $proc 100 50 ('"' + $exe + '" --replace --supervise') $reader), $worker); lines = $connected; want = 'the agent is not running' },
+        @{ why = 'the window''s arguments in another case'; list = @((& $proc 100 50 ('"' + $exe + '" --SUPERVISE --replace') $reader), $worker); lines = $connected; want = 'the agent is not running' },
+        @{ why = 'the window''s arguments with a doubled space'; list = @((& $proc 100 50 ('"' + $exe + '" --supervise  --replace') $reader), $worker); lines = $connected; want = 'the agent is not running' },
+        @{ why = 'the window''s arguments on a developer build'; list = @((& $proc 100 50 '"C:\src\target\debug\perfy-agent.exe" --supervise --replace' $reader 'C:\src\target\debug\perfy-agent.exe'), $worker); lines = $connected; want = 'the agent is not running' },
         @{ why = 'not connected'; list = @($supervisor, $worker); lines = [string[]]@(); want = 'the collector logged no connected agent for worker PID 101 since its start' },
         @{ why = 'connected, then gone'; list = @($supervisor, $worker); lines = [string[]]@($connected[0], $gone); want = 'no connected agent' },
         @{ why = 'another worker connected'; list = @($supervisor, $worker); lines = [string[]]@($connected[0].Replace('PID 101', 'PID 1010')); want = 'no connected agent' },
@@ -104,11 +119,13 @@ try {
     Assert-That (($mine[0]['parentName'] -ne '') -and ($mine[0]['parentName'] -ieq ($parent.ProcessName + '.exe'))) ('this shell''s parent is named: ' + ($mine | ConvertTo-Json -Compress))
 
     # --- the lines printed about the agent (DEC-111, DEC-121) -----------------------------------------------------------
-    Assert-That ((Get-PerfyAgentRequest -Seconds 300) -ceq 'Start the Perfy agent in your normal session: open Perfy, which starts it (in a window left open: Sensors, Start Perfy agent), or sign out and in. Waiting up to 5 minutes.') ('the request: ' + (Get-PerfyAgentRequest -Seconds 300))
-    Assert-That ((Get-PerfyAgentRequest -Seconds 7).EndsWith('Waiting up to 7 s.')) 'a test limit is written in seconds'
-    Assert-That ((Get-PerfyAgentUpgradeNote -Running $true) -ceq 'Perfy agent: restarted by Restart Manager.') 'the note of a restarted agent'
-    $note = Get-PerfyAgentUpgradeNote -Running $false
-    Assert-That ($note.Contains('Opening Perfy starts it') -and $note.Contains('Start Perfy agent on Now') -and $note.Contains('sign in again') -and -not $note.Contains('Waiting')) ('the note of an agent not restarted says that opening Perfy starts it (DEC-180) and waits for nothing: ' + $note)
+    # Item 360: the request says what to do in the user's own session and that the elevated window needs nothing.
+    Assert-That ((Get-PerfyAgentRequest -Seconds 300) -ceq 'The Perfy agent is not running. In your normal session (not this administrator window), open Perfy from the Start menu, which starts the agent; if Perfy is already open, click Start Perfy agent on its Now page. Nothing to do here: this step continues by itself once the agent runs (waiting up to 5 minutes).') ('the request: ' + (Get-PerfyAgentRequest -Seconds 300))
+    Assert-That ((Get-PerfyAgentRequest -Seconds 7).EndsWith('(waiting up to 7 s).')) 'a test limit is written in seconds'
+    Assert-That ((Get-PerfyAgentUpgradeNote -Running $true -ByRestartManager $true) -ceq 'Perfy agent: restarted by Restart Manager.') 'the note of a restarted agent'
+    Assert-That ((Get-PerfyAgentUpgradeNote -Running $true -ByRestartManager $false) -ceq 'Perfy agent: running, started by the Perfy window.') 'the note of an agent a window started'
+    $note = Get-PerfyAgentUpgradeNote -Running $false -ByRestartManager $false
+    Assert-That ($note.Contains('Open Perfy from the Start menu, which starts it') -and $note.Contains('click Start Perfy agent on its Now page') -and $note.Contains('sign in again') -and -not $note.Contains('waiting')) ('the note of an agent not restarted says that opening Perfy starts it (DEC-180) and waits for nothing: ' + $note)
 
     # --- the routine upgrade reads the agent once and never waits (DEC-121) ------------------------------------------------
     $logs = Join-Path $work 'logs'
@@ -135,6 +152,11 @@ try {
     $s = & $steps $result
     Assert-That ($result.agent.byRestartManager -and ((@($result.agent.parents) -join ',') -ceq 'msiexec.exe') -and ([string]$out[0]).Contains('restarted by Restart Manager')) ('a restart by Restart Manager is recorded with the parent: ' + ($result.agent | ConvertTo-Json -Compress -Depth 5))
     Assert-That ($s['agent-account'].ok) 'the reader''s own agent passes'
+    # Item 360: an agent a window started after msiexec runs, but Restart Manager did not restart it.
+    $windowed = { @($windowSupervisor, $windowWorker) }
+    $result = Initialize-PerfyResult -Name 'agent'
+    $out = @(Read-PerfyAgentAfterUpgrade -Result $result -ReaderSid $reader -Read $windowed -Readers @($reader))
+    Assert-That ((-not $result.agent.byRestartManager) -and ($result.agent.detail -ceq '') -and ((@($result.agent.parents) -join ',') -ceq 'perfy.exe') -and ($out.Count -eq 1) -and (([string]$out[0]) -ceq 'Perfy agent: running, started by the Perfy window.')) ('an agent the window started is running, not restarted: ' + ($out -join ' | ') + ' ' + ($result.agent | ConvertTo-Json -Compress -Depth 5))
     # MSI-T14: an installed agent of another account fails; another installed reader's agent does not (R9-F03).
     $foreign = { @($supervisor, $worker, (& $proc 300 50 ('"' + $exe + '" --supervise') $admin)) }
     $result = Initialize-PerfyResult -Name 'agent'
@@ -164,9 +186,18 @@ try {
     $result = Initialize-PerfyResult -Name 'agent'
     $out = @(Invoke-PerfyAgentConnectedStep -Result $result -ReaderSid $reader -Since $since -UserSeconds 30 -ConnectSeconds 0 -Read $later -LogFolder $logs -PollMilliseconds 10)
     $s = & $steps $result
-    Assert-That (($out.Count -eq 1) -and ([string]$out[0]).StartsWith('Start the Perfy agent in your normal session')) ('one request is printed: ' + ($out -join ' | '))
+    Assert-That (($out.Count -eq 1) -and ([string]$out[0]).StartsWith('The Perfy agent is not running.')) ('one request is printed: ' + ($out -join ' | '))
     Assert-That (($result.agent.how -ceq 'user') -and $result.agent.connected -and ($result.agent.waitedSeconds -lt 30)) ('the user started it: ' + ($result.agent | ConvertTo-Json -Compress -Depth 5))
     Assert-That ($s['agent-connected'].ok -and $s['agent-connected'].detail.Contains('started in the user''s session after')) ('the start by the user passes: ' + $s['agent-connected'].detail)
+    # Item 360 (seen 2026-11-19 on 0.2.938): the user follows the request and opens Perfy, whose window starts the agent
+    # with --replace; the check passes as soon as that agent is connected (before: it waited 300 s and failed).
+    [System.IO.File]::WriteAllText($log, ($stamp + ' INFO  agent: agent connected: session 1, PID 111, image \Device\HarddiskVolume3\Program Files\Perfy\perfy-agent.exe'), (New-Object System.Text.UTF8Encoding($false)))
+    $calls = @{ n = 0 }
+    $byWindow = { $calls.n++; if ($calls.n -lt 4) { @() } else { @($windowSupervisor, $windowWorker) } }
+    $result = Initialize-PerfyResult -Name 'agent'
+    $out = @(Invoke-PerfyAgentConnectedStep -Result $result -ReaderSid $reader -Since $since -UserSeconds 30 -ConnectSeconds 0 -Read $byWindow -LogFolder $logs -PollMilliseconds 10)
+    $s = & $steps $result
+    Assert-That (($out.Count -eq 1) -and ($result.agent.how -ceq 'user') -and $result.agent.connected -and ($result.agent.waitedSeconds -lt 30) -and $s['agent-connected'].ok) ('an agent the window started after the request passes: ' + ($result.agent | ConvertTo-Json -Compress -Depth 5))
     # Nobody starts it: how 'none', the check fails with the reason.
     $result = Initialize-PerfyResult -Name 'agent'
     $out = @(Invoke-PerfyAgentConnectedStep -Result $result -ReaderSid $reader -Since $since -UserSeconds 1 -ConnectSeconds 0 -Read $nothing -LogFolder $logs -PollMilliseconds 10)

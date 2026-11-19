@@ -1286,12 +1286,14 @@ READER_SID=<sid> ADDLOCAL=Core[,FrameTiming],Broker RMSDK_DIR="C:\Program Files\
 stops the step);
 then the reader's agent, read once and never waited for (DEC-121, BC-185, DEC-111, MSI-T14,
 `Read-PerfyAgentAfterUpgrade`): the record (`agent`) holds `byRestartManager` (a supervisor `--supervise` and its
-worker of the reader run from the install folder, which after msiexec only Restart Manager's restart gives; a detail,
-not judged), the supervisors' parent images (`parents`, R9-F04), the installed `ReaderSid` list and the problems;
+worker of the reader run from the install folder, which after msiexec only Restart Manager's restart gives; a
+supervisor `--supervise --replace` was started by a window, item 360; a detail, not judged), the supervisors' parent
+images (`parents`, R9-F04), the installed `ReaderSid` list and the problems;
 step `agent-account` fails only when an installed agent runs as an account outside that list or with an unreadable
 owner (another configured reader's agent is not foreign, R9-F03). Nothing is started from the elevated session: the
-step prints one line, "Perfy agent: restarted by Restart Manager." or "Perfy agent: not restarted. Opening Perfy starts
-it; in a window left open, click Start Perfy agent on Now (or sign in again)." (DEC-180). The routine upgrade records no
+step prints one line, "Perfy agent: restarted by Restart Manager.", "Perfy agent: running, started by the Perfy
+window." or "Perfy agent: not restarted. Open Perfy from the Start menu, which starts it; if Perfy is already open,
+click Start Perfy agent on its Now page (or sign in again)." (DEC-180). The routine upgrade records no
 frame-timing evidence: SG4 C4 is the separate optional step below;
 the module renders property values with a space in msiexec's documented `NAME="value"` form
 (`ConvertTo-PerfyMsiexecArgumentLine`, no double quote allowed in any value; not tested against msiexec itself, so the
@@ -1342,8 +1344,11 @@ those of every step, a canonical reader SID, exactly one installed Perfy product
 records whether `Perfy_PM` and `RSXTraceSession` run before the capture, the collector's state (`service-running`),
 then the reader's agent (`Invoke-PerfyAgentConnectedStep`, step `agent-connected`: when the agent runs, up to 60 s
 for the collector's `agent connected` record of its worker from the installed image, R9-F02; when it does not, one
-printed request, "Start the Perfy agent in your normal session: open Perfy, Sensors, Start Perfy agent (or sign out
-and in). Waiting up to 5 minutes.", and up to 300 s; an installed agent of another account fails, R9-F03), and with a
+printed request, "The Perfy agent is not running. In your normal session (not this administrator window), open Perfy
+from the Start menu, which starts the agent; if Perfy is already open, click Start Perfy agent on its Now page. Nothing
+to do here: this step continues by itself once the agent runs (waiting up to 5 minutes).", and up to 300 s; a
+supervisor counts with the Run value's `--supervise` or the window's `--supervise --replace`, item 360; an installed
+agent of another account fails, R9-F03), and with a
 connected agent the evidence (`Invoke-PerfyFrameTimingEvidence`, step `frame-timing`: the user brings a 3D app of the
 reader session to the front; whether `Perfy_PM` and `RSXTraceSession` run during the capture and after a service
 stop, and the session names added or removed between before and after, read from CIM `MSFT_EtwTraceSession` (never
