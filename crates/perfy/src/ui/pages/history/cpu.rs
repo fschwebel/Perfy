@@ -123,7 +123,7 @@ impl CpuChart {
         packages.sort_by_key(|(p, _)| *p);
         ccds.sort_by_key(|(k, _)| *k);
         logical.sort_by_key(|(lp, _)| *lp);
-        let key = egui::Id::new("history-cpu-chart")
+        let key = egui::Id::unique("history-cpu-chart")
             .with(infos.iter().map(|i| i.id.0).collect::<Vec<u32>>());
         let choices: Choices = ui.data(|d| d.get_temp(key)).unwrap_or_default();
         let neutral = cpu_view::role_colour(CpuRole::Package, ui.visuals());
@@ -406,8 +406,8 @@ impl CpuChart {
                     let response = egui_plot::Plot::new(("history-core", view.index, core.core))
                         .width(width)
                         .height(PER_CORE_HEIGHT)
-                        .link_axis("history-x", [true, false])
-                        .link_cursor("history-x", [true, false])
+                        .link_axis(egui::Id::unique("history-x"), [true, false])
+                        .link_cursor(egui::Id::unique("history-x"), [true, false])
                         .allow_zoom(false)
                         .allow_drag(false)
                         .allow_scroll(false)
@@ -435,7 +435,7 @@ impl CpuChart {
                         });
                     let r = &response.response;
                     r.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name.clone())
+                        egui::WidgetInfo::labeled(egui::Role::Unknown, true, name.clone())
                     });
                     // The core's number in the corner of its chart.
                     let frame = *response.transform.frame();
@@ -466,7 +466,7 @@ impl CpuChart {
             let r = ui.add(egui::Checkbox::without_text(&mut shown));
             r.widget_info(|| {
                 egui::WidgetInfo::selected(
-                    egui::WidgetType::Checkbox,
+                    egui::Role::CheckBox,
                     true,
                     !self.choices.band_hidden,
                     format!("Show {BAND}"),

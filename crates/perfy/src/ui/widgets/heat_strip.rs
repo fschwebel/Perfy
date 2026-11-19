@@ -17,8 +17,8 @@
 use crate::ui::cpu_view::{Logical, Topology, logical_label};
 use crate::ui::format::{FormatProfile, with_unit};
 use eframe::egui::{
-    self, Color32, FontId, Rangef, Rect, Response, Sense, Stroke, Ui, Vec2, WidgetInfo, WidgetType,
-    pos2, vec2,
+    self, Color32, FontId, Rangef, Rect, Response, Role, Sense, Stroke, Ui, Vec2, WidgetInfo, pos2,
+    vec2,
 };
 
 /// What one cell shows.
@@ -200,10 +200,10 @@ pub fn now(
         paint_cell(&painter, cell_rect, cell, ink);
         let name = format!("{}: load", logical_label(logical.lp));
         let value = cell.text(profile);
-        let id = ui.id().with(("heat-strip-now", logical.lp));
+        let id = ui.scope_id().with(("heat-strip-now", logical.lp));
         let r = ui.interact(cell_rect, id, Sense::hover());
         r.widget_info(|| {
-            let mut info = WidgetInfo::labeled(WidgetType::Other, true, &name);
+            let mut info = WidgetInfo::labeled(Role::Unknown, true, &name);
             info.current_text_value = Some(value.clone());
             info
         });
@@ -445,7 +445,7 @@ pub fn history(
         None
     };
     response.widget_info(|| {
-        let mut info = WidgetInfo::labeled(WidgetType::Other, true, name);
+        let mut info = WidgetInfo::labeled(Role::Unknown, true, name);
         info.current_text_value = Some(summary.to_owned());
         info
     });

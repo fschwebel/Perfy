@@ -239,7 +239,8 @@ impl Map {
         }
     }
 
-    /// The plot y of stored value `v`, within [`PLOT_LIMIT`] (a NaN stays one: egui_plot breaks the line there).
+    /// The plot y of stored value `v`, within [`PLOT_LIMIT`] (a NaN stays one: the line breaks there,
+    /// [`push_point`]).
     pub fn y(self, v: f64) -> f64 {
         let y = (v * self.factor - self.from) * self.scale + self.to;
         if y.is_nan() {
@@ -366,23 +367,20 @@ pub(super) fn envelope_lines(
     let mut segments: Segments = vec![Vec::new()];
     let mut bands: Vec<Band> = vec![(Vec::new(), Vec::new(), Vec::new())];
     let mut aggregated = false;
+    // The previous column's x: a gap lies between it and this column (a NaN value leaves no point to measure from).
+    let mut previous: Option<f64> = None;
     for c in &env.columns {
         let x = column_x(data, c.index);
         let in_gap = env.gaps.iter().any(|g| {
             let (a, b) = (x_of(g.from), x_of(g.to));
-            segments
-                .last()
-                .and_then(|s| s.last())
-                .is_some_and(|p| p.x < a)
-                && x >= b
+            previous.is_some_and(|p| p < a) && x >= b
         });
+        previous = Some(x);
         if in_gap {
             segments.push(Vec::new());
             bands.push((Vec::new(), Vec::new(), Vec::new()));
         }
-        if let Some(s) = segments.last_mut() {
-            s.push(PlotPoint::new(x, map.y(f64::from(c.last))));
-        }
+        push_point(&mut segments, x, map.y(f64::from(c.last)));
         aggregated |= c.min < c.max;
         if let Some(b) = bands.last_mut() {
             b.0.push(x);
@@ -396,6 +394,22 @@ pub(super) fn envelope_lines(
         bands.clear();
     }
     (segments, bands)
+}
+
+/// Adds the point (`x`, `y`) to the last of `segments`, or, when either is not finite, breaks the line there: the
+/// next point starts a new segment. egui_plot 0.38 compares the screen positions of a line's points, which a debug
+/// assertion of emath refuses for a NaN, and a NaN point drew nothing anyway (a NaN reading, or a value `Map::y`
+/// cannot map).
+fn push_point(segments: &mut Segments, x: f64, y: f64) {
+    if x.is_finite() && y.is_finite() {
+        if let Some(s) = segments.last_mut() {
+            s.push(PlotPoint::new(x, y));
+        } else {
+            segments.push(vec![PlotPoint::new(x, y)]);
+        }
+    } else if segments.last().is_none_or(|s| !s.is_empty()) {
+        segments.push(Vec::new());
+    }
 }
 
 /// The line segments and min-max band parts of every series of an answer, values times `factor`.
@@ -503,11 +517,10 @@ pub(super) fn live_tail(live: &Live, after: Timestamp, map: Map) -> Segments {
         if previous.is_none_or(|p| t - p > hole) {
             segments.push(Vec::new());
         }
-        if let Some(s) = segments.last_mut() {
-            s.push(PlotPoint::new(t as f64 / 1e6, map.y(v)));
-        }
+        push_point(&mut segments, t as f64 / 1e6, map.y(v));
         previous = Some(t);
     }
+    segments.retain(|s| !s.is_empty());
     segments
 }
 
@@ -527,7 +540,7 @@ pub(super) fn chart_scale(infos: &[&SeriesInfo], data: &HistoryData) -> DisplayS
 
 /// The id of History chart `index`'s plot, under which egui_plot keeps its memory (bounds, transform).
 pub fn plot_id(index: usize) -> egui::Id {
-    egui::Id::new(("history-chart", index))
+    egui::Id::unique(("history-chart", index))
 }
 
 /// Where the pointer names a series to emphasise on a chart (UIR-29): its line on the plot, or its row in the legend
@@ -571,9 +584,15 @@ pub(super) fn set_emphasis(ctx: &egui::Context, index: usize, from: Pointer, id:
     ctx.request_repaint();
 }
 
-/// The id of a series' line items on a plot, by which the plot reports the line under the pointer.
-fn line_id(id: SeriesId) -> egui::Id {
-    egui::Id::new(("history-line", id.0))
+/// The id source of a series' line items on a plot, by which the plot reports the line under the pointer:
+/// `Line::id` hashes it into the item's [`egui_plot::ItemId`], and [`line_item`] gives the same id.
+fn line_id(id: SeriesId) -> (&'static str, u32) {
+    ("history-line", id.0)
+}
+
+/// The [`egui_plot::ItemId`] of a series' line items (see [`line_id`]).
+fn line_item(id: SeriesId) -> egui_plot::ItemId {
+    egui_plot::ItemId::new(line_id(id))
 }
 
 /// The style of series `this` while `emphasis` is under the pointer (UIR-29): that series at
@@ -728,7 +747,7 @@ pub(super) struct AxisMark {
     pub spacing: f32,
 }
 
-/// The labelled marks of a value axis showing `lo` to `hi` on a plot `height` points high, as egui_plot 0.37.0 labels
+/// The labelled marks of a value axis showing `lo` to `hi` on a plot `height` points high, as egui_plot 0.38.0 labels
 /// them (`AxisWidget::add_tick_labels`): the marks `grid` gives for the bounds and the value span of 8 points, those
 /// standing more than 20 points apart, written by `format` (an empty text is no label). None without a finite span
 /// or a positive height.
@@ -827,7 +846,7 @@ fn finite_bound(v: f64) -> f64 {
     if v.is_nan() { 0.0 } else { v }
 }
 
-/// The value bounds egui_plot 0.37.0 shows for `bounds` around drawn values from `min` to `max` (lines, bands and
+/// The value bounds egui_plot 0.38.0 shows for `bounds` around drawn values from `min` to `max` (lines, bands and
 /// live samples) on a plot spanning `span` seconds: fixed bounds as set; automatic ones as `Plot::compute_bounds`
 /// makes them (the included values and the drawn ones, 5 % of their height added on each side, kept finite); then
 /// as `PlotTransform::new` takes them (not finite: -1 to 1; no height: as high as the time span is wide, around
@@ -1290,7 +1309,7 @@ fn draw_axis_keys(
             )
             .on_hover_text(format!("{} axis: {value}", capitalised(key.side)));
         response.widget_info(|| {
-            let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &name);
+            let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, &name);
             info.current_text_value = Some(value.clone());
             info
         });
@@ -1384,8 +1403,8 @@ pub(super) fn plot(
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 plot.width(width)
                     .height(view.height)
-                    .link_axis("history-x", [true, false])
-                    .link_cursor("history-x", [true, false])
+                    .link_axis(egui::Id::unique("history-x"), [true, false])
+                    .link_cursor(egui::Id::unique("history-x"), [true, false])
                     .allow_zoom([true, false])
                     .allow_drag(false)
                     .allow_boxed_zoom(false)
@@ -1438,7 +1457,7 @@ pub(super) fn plot(
     let hovered = response
         .hovered_plot_item
         .filter(|_| !view.held)
-        .and_then(|item| drawn.iter().copied().find(|id| line_id(*id) == item));
+        .and_then(|item| drawn.iter().copied().find(|id| line_item(*id) == item));
     set_emphasis(ui.ctx(), view.index, Pointer::Plot, hovered);
     // UIR-28: the intervals where all series lack data, by cause, over the plot.
     super::gaps::paint_all(ui, *transform.frame(), &gaps, |t| {
@@ -1459,7 +1478,7 @@ pub(super) fn plot(
         .or_else(|| pinned.map(|t| cursor_label(profile, t, view.range)));
     r.widget_info(|| {
         let mut info = egui::WidgetInfo::labeled(
-            egui::WidgetType::Other,
+            egui::Role::Unknown,
             true,
             format!("Measurements {} chart", view.title),
         );
@@ -2096,6 +2115,56 @@ mod tests {
             assert_eq!(part.0, xs);
             assert!(!spans(part, &gap), "{part:?}");
         }
+    }
+
+    /// Item 352: a NaN value breaks the line where it stands and never reaches egui_plot as a point (egui_plot 0.38
+    /// compares a line's point positions, which emath's debug assertion refuses for a NaN); the band still splits at
+    /// the gap, also when the column before the gap is the NaN one.
+    #[test]
+    fn a_nan_value_breaks_the_line_without_a_nan_point() {
+        let (data, mut env, gap) = gapped();
+        for c in &mut env.columns {
+            if c.index == 2 || c.index == 4 {
+                c.last = f32::NAN;
+            }
+        }
+        let (segments, bands) = envelope_lines(&env, &data, Map::factor(100.0));
+        let xs: Vec<Vec<f64>> = segments
+            .iter()
+            .map(|s| s.iter().map(|p| p.x).collect())
+            .collect();
+        let x = |c: u16| column_x(&data, c);
+        assert_eq!(
+            xs,
+            [
+                vec![x(0), x(1)],
+                vec![x(3)],
+                (15..20).map(x).collect::<Vec<_>>()
+            ]
+        );
+        assert!(segments.iter().flatten().all(|p| p.y.is_finite()));
+        assert_eq!(bands.len(), 2, "{bands:?}");
+        assert!(bands.iter().all(|part| !spans(part, &gap)), "{bands:?}");
+    }
+
+    /// Item 352: a NaN live sample breaks the live tail like a NaN column breaks the line.
+    #[test]
+    fn a_nan_live_sample_breaks_the_tail() {
+        let s = |s: i64| s * 1_000_000;
+        let live = Live {
+            last: None,
+            ring: [(s(0), 0.1), (s(1), f64::NAN), (s(2), 0.3), (s(3), 0.4)]
+                .into_iter()
+                .collect(),
+            period_us: Some(s(1)),
+            ..Default::default()
+        };
+        let tail = live_tail(&live, Timestamp::from_micros(s(0)), Map::factor(100.0));
+        let xs: Vec<Vec<f64>> = tail
+            .iter()
+            .map(|seg| seg.iter().map(|p| p.x).collect())
+            .collect();
+        assert_eq!(xs, [vec![0.0], vec![2.0, 3.0]]);
     }
 
     /// The x ranges of the meshes in `shapes` (the bands' filled areas), nested shapes included.
@@ -2752,7 +2821,7 @@ mod tests {
         assert!(absurd.len() <= 5, "{absurd:?}");
     }
 
-    /// Item 293: `shown_bounds` gives the value bounds egui_plot 0.37.0 shows. A plot drawn with the same line,
+    /// Item 293: `shown_bounds` gives the value bounds egui_plot 0.38.0 shows. A plot drawn with the same line,
     /// included values and fixed bounds has them in its memory: automatic bounds with their 5 % margin, a line of no
     /// height widened by the time span, a line of NaN only, nothing drawn, and fixed bounds.
     #[test]
@@ -2793,7 +2862,7 @@ mod tests {
                 .with_pixels_per_point(1.0)
                 .build_ui(move |ui| {
                     let mut plot = Plot::new("bounds")
-                        .id(egui::Id::new("bounds"))
+                        .id(egui::Id::unique("bounds"))
                         .height(170.0)
                         .show_axes([true, false]);
                     for v in bounds.include.into_iter().flatten() {
@@ -2813,7 +2882,7 @@ mod tests {
                 });
             h.step();
             h.step();
-            let t = egui_plot::PlotMemory::load(&h.ctx, egui::Id::new("bounds"))
+            let t = egui_plot::PlotMemory::load(&h.ctx, egui::Id::unique("bounds"))
                 .expect("plot memory")
                 .transform();
             let drawn = values

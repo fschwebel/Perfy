@@ -26,7 +26,7 @@ use crate::ui::format::display_scale;
 use crate::ui::model::{Domain, Model, SeriesInfo};
 use crate::ui::source::{Command, SourceError};
 use crate::ui::widgets;
-use eframe::egui::{self, RichText, WidgetInfo, WidgetType};
+use eframe::egui::{self, RichText, Role, WidgetInfo};
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
 use perfy_wire::ui::{MAX_QUERY_IDS, SeriesData, SeriesQuery};
@@ -310,7 +310,7 @@ fn check(ui: &mut egui::Ui, on: bool, text: &str, name: &str, weak: bool) -> boo
         RichText::new(text)
     };
     let r = ui.checkbox(&mut value, text);
-    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, on, name));
+    r.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, name));
     r.clicked()
 }
 
@@ -411,7 +411,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
     }
     // 284: a dialog, closed by its X; no collapse toggle (a collapsed picker left a bare title bar over the charts).
     egui::Window::new("Add series")
-        .id(egui::Id::new("history-picker"))
+        .id(egui::Id::unique("history-picker"))
         .collapsible(false)
         .open(&mut open)
         .default_width(520.0)
@@ -420,7 +420,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
             ui.horizontal(|ui| {
                 let label = ui.label("Search:");
                 ui.add(
-                    egui::TextEdit::singleline(&mut state.picker.search)
+                    crate::ui::widgets::text_field(&mut state.picker.search)
                         .hint_text("words in any order")
                         .desired_width(320.0),
                 )
@@ -582,7 +582,7 @@ fn wall_row(ui: &mut egui::Ui, picker: &mut Picker, shown: bool) {
     } else {
         r.on_hover_text(hover)
     };
-    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, !shown, on, &name));
+    r.widget_info(|| WidgetInfo::selected(Role::CheckBox, !shown, on, &name));
     if r.clicked() && !shown {
         picker.power = !picker.power;
     }
@@ -616,7 +616,7 @@ fn lanes_row(ui: &mut egui::Ui, picker: &mut Picker, shown: bool) {
     } else {
         r.on_hover_text(hover)
     };
-    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, !shown, on, &name));
+    r.widget_info(|| WidgetInfo::selected(Role::CheckBox, !shown, on, &name));
     if r.clicked() && !shown {
         picker.lanes = !picker.lanes;
     }

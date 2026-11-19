@@ -619,7 +619,7 @@ fn send(app: &mut App, change: SettingsChange) {
 fn line(ui: &mut egui::Ui, name: &str, text: RichText, value: &str) {
     let r = ui.add(egui::Label::new(text).wrap());
     r.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, name);
         info.current_text_value = Some(value.to_owned());
         info
     });
@@ -699,11 +699,8 @@ fn served(ui: &mut egui::Ui, app: &mut App, reply: &SettingsReply) {
             .join("\n");
         let r = ui.add(egui::Label::new(RichText::new(&text).weak()).wrap());
         r.widget_info(|| {
-            let mut info = egui::WidgetInfo::labeled(
-                egui::WidgetType::Other,
-                true,
-                warning_name(reply.choice),
-            );
+            let mut info =
+                egui::WidgetInfo::labeled(egui::Role::Unknown, true, warning_name(reply.choice));
             info.current_text_value = Some(text.clone());
             info
         });
@@ -873,11 +870,11 @@ pub fn banner(ui: &mut egui::Ui, app: &mut App, since: Timestamp) {
     });
     ui.interact(
         shown.response.rect,
-        ui.id().with("perfy-recording-banner"),
+        ui.scope_id().with("perfy-recording-banner"),
         egui::Sense::hover(),
     )
     .widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, BANNER_NAME);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, BANNER_NAME);
         info.current_text_value = Some(text.clone());
         info
     });

@@ -108,7 +108,7 @@ fn widths(ui: &egui::Ui, profile: &FormatProfile) -> [f32; 3] {
 /// A cell of the status line at `rect`: the named value `name` with `value` in the weak text colour, cut with an
 /// ellipsis to the cell's width; its hover text is `hint`, after the whole value when it was cut.
 fn cell(ui: &egui::Ui, rect: egui::Rect, name: &str, value: &str, hint: Option<&str>) {
-    let response = ui.interact(rect, ui.id().with(name), egui::Sense::hover());
+    let response = ui.interact(rect, ui.scope_id().with(name), egui::Sense::hover());
     let colour = ui.visuals().weak_text_color();
     let mut job = egui::text::LayoutJob::single_section(
         value.to_owned(),
@@ -125,7 +125,7 @@ fn cell(ui: &egui::Ui, rect: egui::Rect, name: &str, value: &str, hint: Option<&
         .with_clip_rect(rect)
         .galley(egui::pos2(rect.left(), top), galley, colour);
     response.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, name);
         info.current_text_value = Some(value.to_owned());
         info
     });

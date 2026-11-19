@@ -145,7 +145,7 @@ impl Default for Look {
 
 /// The id under which the context keeps the look.
 fn key() -> egui::Id {
-    egui::Id::new("perfy-look")
+    egui::Id::unique("perfy-look")
 }
 
 /// The look installed in `ctx`; [`SLATE`] before [`install`].

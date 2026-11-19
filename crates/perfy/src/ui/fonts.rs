@@ -148,14 +148,16 @@ fn with_fallback(bytes: Vec<u8>) -> FontDefinitions {
 }
 
 /// Whether egui can build its fonts from `fonts`: epaint panics on a font file it cannot parse, so the check runs
-/// the same construction under `catch_unwind` before the window installs them.
+/// the same construction under `catch_unwind` before the window installs them. Since epaint 0.37 a family's files
+/// are parsed when the family is first used, not by `Fonts::new`, so the check uses every family once.
 fn parses(fonts: &FontDefinitions) -> bool {
     let fonts = fonts.clone();
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        drop(eframe::egui::epaint::text::Fonts::new(
-            Default::default(),
-            fonts,
-        ));
+        let families: Vec<FontFamily> = fonts.families.keys().cloned().collect();
+        let mut built = eframe::egui::epaint::text::Fonts::new(Default::default(), fonts);
+        for family in families {
+            built.has_glyph(&eframe::egui::FontId::new(14.0, family), 'A');
+        }
     }))
     .is_ok()
 }
@@ -206,7 +208,7 @@ mod tests {
             .values()
             .next()
             .expect("egui bundles fonts");
-        data.font.to_vec()
+        data.bytes().to_vec()
     }
 
     #[test]

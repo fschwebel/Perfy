@@ -2,10 +2,10 @@
 //! of the page, so that one time stands at one x on every chart, in view or not, and the plots keep their place when
 //! the page is scrolled.
 //!
-//! Before, the charts shared the widest value axis egui_plot had measured (BC-601); egui_plot 0.37.0 measures an axis
-//! only while it is in the visible area (`AxisWidget::ui` reports 0 otherwise), so the column depended on what had
-//! been scrolled into view: at 7 days its left edge was at 287.5 pt at the top of the page and at 310.7 pt further
-//! down (review note E2). The column is now computed from the value marks every chart's axes will label: each
+//! Before, the charts shared the widest value axis egui_plot had measured (BC-601); egui_plot 0.37.0 (and 0.38.0)
+//! measures an axis only while it is in the visible area (`AxisWidget::ui` reports 0 otherwise), so the column
+//! depended on what had been scrolled into view: at 7 days its left edge was at 287.5 pt at the top of the page and
+//! at 310.7 pt further down (review note E2). The column is now computed from the value marks every chart's axes will label: each
 //! chart's value bounds (fixed, or egui_plot's automatic ones around its answer's values and live samples), its
 //! display scale and formatter, at each height egui_plot can give its plot, for both axes of a chart with two units
 //! (`chart::axis_marks`); the labels are measured with the body font, at least [`AXIS_MIN`] and at most
@@ -243,7 +243,7 @@ fn measure_with(
         names.hash(&mut hasher);
         hasher.finish()
     };
-    let id = egui::Id::new("history-time-column");
+    let id = egui::Id::unique("history-time-column");
     if let Some((kept, column)) = ctx.data(|d| d.get_temp::<(u64, TimeColumn)>(id))
         && kept == key
     {

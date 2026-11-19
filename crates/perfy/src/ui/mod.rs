@@ -487,6 +487,35 @@ mod tests {
         assert!(found.is_empty(), "small text in UI code: {found:?}");
     }
 
+    /// Item 352: every text field of the window keeps egui 0.36's padding, so no code of the window makes a
+    /// `TextEdit` other than `widgets::text_field` (egui 0.37 pads a bare one like a button, 3 points taller). Test
+    /// items are left out each up to its own end (BC-2402).
+    #[test]
+    fn every_text_field_is_made_by_text_field() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
+        let mut files = Vec::new();
+        rust_files(&root, &mut files);
+        let mut found = Vec::new();
+        for path in files {
+            if path.ends_with("widgets.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("source file");
+            let production = crate::source_scan_tests::without_test_items(&text);
+            for (n, line) in production.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or_default();
+                if code.contains("TextEdit::") {
+                    let rel = path.strip_prefix(&root).unwrap_or(&path);
+                    found.push(format!("{}:{}", rel.display(), n + 1));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "text edits outside widgets::text_field: {found:?}"
+        );
+    }
+
     /// UIR-19: weak and body text reach 4.5:1 on the panel, window and striped-row fills in both themes.
     #[test]
     fn weak_and_body_text_meet_the_contrast_floor() {

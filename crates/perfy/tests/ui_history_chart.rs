@@ -243,6 +243,7 @@ fn wheel(h: &mut Harness<'static, App>, lines: f32, modifiers: egui::Modifiers) 
             unit: egui::MouseWheelUnit::Line,
             delta: egui::vec2(0.0, lines),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers,
         },
         modifiers,

@@ -3,17 +3,20 @@
 //! value), so that a row's height never depends on its texts. The row is one button that opens and closes it; its
 //! texts are drawn after the button, so that their hover texts show over it.
 //!
-//! Accessible names: the button is named by the item's title (expanded or collapsed), the marker
-//! "<id> state", the finding "<id> finding", the cost and section "<id> cost", a third line "<id> <part>".
+//! Accessible names: the button is named by the item's title (expanded or collapsed; [`UNTITLED`] for a blank one),
+//! the marker "<id> state", the finding "<id> finding", the cost and section "<id> cost", a third line "<id> <part>".
 
 use crate::ui::glossary;
 use crate::ui::look;
 use crate::ui::widgets;
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontId, Layout, Rect, Response, RichText, Sense, Ui,
-    UiBuilder, WidgetInfo, WidgetType,
+    self, Align, Color32, CornerRadius, FontId, Layout, Rect, Response, RichText, Role, Sense, Ui,
+    UiBuilder, WidgetInfo,
 };
 use perfy_wire::advice::{ItemSeverity, ItemState};
+
+/// The accessible name of a row button whose item has a blank title.
+pub const UNTITLED: &str = "Advice item without a title";
 
 /// What a row shows.
 pub struct Row<'a> {
@@ -139,12 +142,12 @@ fn marker_in(ui: &mut Ui, rect: Rect, id: &str, state: ItemState, colour: Color3
     let name = format!("{id} state");
     let node = ui.interact(
         rect,
-        ui.id()
+        ui.scope_id()
             .with(("advice-marker", id, rect.min.x as i32, rect.min.y as i32)),
         Sense::hover(),
     );
     node.widget_info(|| {
-        let mut w = WidgetInfo::labeled(WidgetType::Other, true, &name);
+        let mut w = WidgetInfo::labeled(Role::Unknown, true, &name);
         w.current_text_value = Some(word.to_owned());
         w
     });
@@ -187,7 +190,7 @@ pub(crate) fn place(
     });
     if let Some(name) = name {
         r.widget_info(|| {
-            let mut info = WidgetInfo::labeled(WidgetType::Other, true, name);
+            let mut info = WidgetInfo::labeled(Role::Unknown, true, name);
             info.current_text_value = Some(value.clone());
             info
         });
@@ -231,10 +234,16 @@ pub fn row(
     let extra_h = if row.extra.is_some() { 2.0 + body } else { 0.0 };
     let height = 2.0 * pad.y + body + 2.0 + finding_h + extra_h;
     let (_, rect) = ui.allocate_space(egui::vec2(width, height));
-    let response = ui.interact(rect, ui.id().with(("advice-row", salt)), sense);
+    let response = ui.interact(rect, ui.scope_id().with(("advice-row", salt)), sense);
     if let Some(open) = open {
-        let title = row.title.to_owned();
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &title));
+        // A button is reached by its name: an item without a title (none comes from Perfy's own analysis) still
+        // gets one, which egui_kittest 0.37 checks for every input widget.
+        let title = if row.title.trim().is_empty() {
+            UNTITLED.to_owned()
+        } else {
+            row.title.to_owned()
+        };
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &title));
         ui.ctx()
             .accesskit_node_builder(response.id, |node| node.set_expanded(open));
     }

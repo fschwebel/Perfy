@@ -682,7 +682,7 @@ pub fn show(
                     let value = row_value(row, minute, p);
                     response.widget_info(|| {
                         let mut info = egui::WidgetInfo::labeled(
-                            egui::WidgetType::Other,
+                            egui::Role::Unknown,
                             true,
                             format!("Explain score {}", row.name),
                         );

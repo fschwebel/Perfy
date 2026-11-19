@@ -202,6 +202,8 @@ pub const POLICIES: &[Policy] = &[
             "tracing-core",
             "unicode-general-category",
             "unicode-ident",
+            // Through epaint since egui 0.37 (item 352).
+            "unicode-properties",
             "unicode-segmentation",
             "uuid",
             "vello_common",
@@ -553,7 +555,8 @@ mod tests {
             "windows-sys",
             "windows-link",
             // Dependencies of rusqlite in the collector and of egui in perfy: one version each, certified
-            // safe-to-deploy for the collector (bitflags: own delta audit M5.0.1; smallvec: imported audits).
+            // safe-to-deploy for the collector (bitflags: own delta audit M5.0.1; smallvec: imported audits to
+            // 1.15.2 and own delta audit to 1.16.0, item 352).
             "bitflags",
             "smallvec",
         ];

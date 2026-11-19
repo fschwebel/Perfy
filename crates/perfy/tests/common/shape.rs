@@ -23,8 +23,18 @@ pub struct Shape {
     pub rect: egui::Rect,
 }
 
+/// An AccessKit box in points. A labelled node without a box has no shape and is left out of the snapshots: egui 0.37
+/// also names a container by its hover text, with no box.
+fn points(r: egui::accesskit::Rect, ppp: f32) -> egui::Rect {
+    egui::Rect::from_min_max(
+        egui::pos2(r.x0 as f32 / ppp, r.y0 as f32 / ppp),
+        egui::pos2(r.x1 as f32 / ppp, r.y1 as f32 / ppp),
+    )
+}
+
 /// The labelled nodes of the current frame, in tree order, without the summary strip's tiles (they are not tables).
 pub fn snapshot(h: &Harness<'static, App>) -> Vec<Shape> {
+    let ppp = h.ctx.pixels_per_point();
     h.query_all_by_label_contains("")
         .filter_map(|n| {
             let label = n.accesskit_node().label()?;
@@ -34,7 +44,7 @@ pub fn snapshot(h: &Harness<'static, App>) -> Vec<Shape> {
             Some(Shape {
                 value: n.accesskit_node().value().is_some(),
                 label,
-                rect: n.rect(),
+                rect: points(n.accesskit_node().bounding_box()?, ppp),
             })
         })
         .collect()
@@ -42,13 +52,14 @@ pub fn snapshot(h: &Harness<'static, App>) -> Vec<Shape> {
 
 /// [`snapshot`] with the summary strip's tiles: the whole page, from its top, in window coordinates.
 pub fn snapshot_all(h: &Harness<'static, App>) -> Vec<Shape> {
+    let ppp = h.ctx.pixels_per_point();
     h.query_all_by_label_contains("")
         .filter_map(|n| {
             let label = n.accesskit_node().label()?;
             Some(Shape {
                 value: n.accesskit_node().value().is_some(),
                 label,
-                rect: n.rect(),
+                rect: points(n.accesskit_node().bounding_box()?, ppp),
             })
         })
         .collect()

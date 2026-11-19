@@ -197,7 +197,7 @@ pub enum Part {
 
 /// The key of a request to scroll to a row or its What Perfy reads section.
 fn scroll_id() -> egui::Id {
-    egui::Id::new("perfy-components-scroll")
+    egui::Id::unique("perfy-components-scroll")
 }
 
 /// Shows Components with the rows of `open` open, scrolled to `focus` at `part` (Now's Hardware support line, the
@@ -695,7 +695,7 @@ fn live_values(
         let name = format!("{title}: {id} off");
         let r = ui.add(egui::Label::new(RichText::new(&text).weak()).wrap());
         r.widget_info(|| {
-            let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &name);
+            let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, &name);
             info.current_text_value = Some(text.clone());
             info
         });
@@ -874,7 +874,7 @@ fn value_column_width(
             ["Value", now::RING_HEADINGS[0], now::RING_HEADINGS[1]],
         ))
         .max(widgets::live::texts_width(ui, texts.iter().flatten()).min(cap));
-    let id = egui::Id::new(("components-live-width", section));
+    let id = egui::Id::unique(("components-live-width", section));
     ui.data_mut(|d| {
         let width = d.get_temp::<f32>(id).unwrap_or(0.0).max(measured);
         d.insert_temp(id, width);
@@ -959,7 +959,7 @@ fn live_table(
                         let r = ui.label(RichText::new(value).color(tone.colour(ui)));
                         r.widget_info(|| {
                             let mut info =
-                                egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &caption);
+                                egui::WidgetInfo::labeled(egui::Role::Unknown, true, &caption);
                             info.current_text_value = Some(value.clone());
                             info
                         });

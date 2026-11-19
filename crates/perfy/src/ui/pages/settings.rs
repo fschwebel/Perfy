@@ -107,8 +107,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         let note = save_note(cause);
         let r = ui.label(RichText::new(note).weak());
         r.widget_info(|| {
-            let mut w =
-                egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Preferences saved");
+            let mut w = egui::WidgetInfo::labeled(egui::Role::Unknown, true, "Preferences saved");
             w.current_text_value = Some(note.to_owned());
             w
         });
@@ -202,7 +201,7 @@ pub fn curve_line(choice: PsuChoice) -> Option<String> {
 fn power_card(ui: &mut egui::Ui, app: &mut App) {
     use perfy_model::power::RATED_W_RANGE;
     let mut s = app.power_setting().clone();
-    let price_key = egui::Id::new("perfy-settings-price-text");
+    let price_key = egui::Id::unique("perfy-settings-price-text");
     widgets::card(ui, POWER_CARD, |ui| {
         ui.label(POWER_INTRO);
         let options = psu_options();
@@ -239,7 +238,7 @@ fn power_card(ui: &mut egui::Ui, app: &mut App) {
             let caption = ui.label("Price per kWh:");
             let edit = ui
                 .add(
-                    egui::TextEdit::singleline(&mut text)
+                    crate::ui::widgets::text_field(&mut text)
                         .hint_text("none")
                         .desired_width(90.0),
                 )
@@ -252,7 +251,7 @@ fn power_card(ui: &mut egui::Ui, app: &mut App) {
             }
             let caption = ui.label("Price unit:");
             ui.add(
-                egui::TextEdit::singleline(&mut s.price_unit)
+                crate::ui::widgets::text_field(&mut s.price_unit)
                     .hint_text(crate::ui::power::DEFAULT_PRICE_UNIT)
                     .char_limit(MAX_PRICE_UNIT)
                     .desired_width(60.0),

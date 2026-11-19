@@ -12,7 +12,7 @@ use crate::ui::kit;
 use crate::ui::look;
 use crate::ui::pages::advice::row::{Fit, place};
 use eframe::egui::{
-    self, CornerRadius, FontId, Rect, Response, RichText, Sense, Ui, WidgetInfo, WidgetType,
+    self, CornerRadius, FontId, Rect, Response, RichText, Role, Sense, Ui, WidgetInfo,
 };
 
 /// The accessible name of a row's button: `Component: CPU`.
@@ -64,11 +64,11 @@ pub fn row(ui: &mut Ui, row: &Row<'_>, open: bool) -> Response {
     let (_, rect) = ui.allocate_space(egui::vec2(width, height));
     let response = ui.interact(
         rect,
-        ui.id().with(("component-row", row.title)),
+        ui.scope_id().with(("component-row", row.title)),
         Sense::click(),
     );
     let name = button_name(row.title);
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &name));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &name));
     ui.ctx()
         .accesskit_node_builder(response.id, |node| node.set_expanded(open));
     if !ui.is_rect_visible(rect) {

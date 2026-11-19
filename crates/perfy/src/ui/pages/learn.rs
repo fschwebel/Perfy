@@ -390,7 +390,7 @@ fn module_block(ui: &mut egui::Ui, m: u8, list: &[(&Lesson, bool)]) -> Option<St
             );
             r.widget_info(|| {
                 let mut info =
-                    egui::WidgetInfo::labeled(egui::WidgetType::Other, true, summary_name(title));
+                    egui::WidgetInfo::labeled(egui::Role::Unknown, true, summary_name(title));
                 info.current_text_value = Some(summary.to_owned());
                 info
             });
@@ -433,7 +433,7 @@ fn icon_button(ui: &mut egui::Ui, glyph: char, text: &str) -> egui::Response {
         RichText::new(glyph.to_string()).size(look.scale.body),
         RichText::new(text),
     )));
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
     response
 }
 
@@ -464,7 +464,7 @@ fn lesson_column(ui: &mut egui::Ui, app: &mut App, lesson: &Lesson, machine: &Ma
             .color(s.text),
     );
     title.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, LESSON_NAME);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, LESSON_NAME);
         info.current_text_value = Some(lesson.title.clone());
         info
     });
@@ -507,7 +507,7 @@ fn lesson_column(ui: &mut egui::Ui, app: &mut App, lesson: &Lesson, machine: &Ma
                 .color(s.weak),
         );
         r.widget_info(|| {
-            let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, SOURCES_NAME);
+            let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, SOURCES_NAME);
             info.current_text_value = Some(sources_line(lesson, general));
             info
         });
@@ -558,9 +558,7 @@ fn neighbours(ui: &mut egui::Ui, app: &mut App, lesson: &Lesson, machine: &Machi
                     RichText::new(NEXT),
                     RichText::new(icons::CHEVRON_RIGHT.to_string()).size(look.scale.body),
                 )));
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, NEXT)
-                });
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, NEXT));
                 if response.on_hover_text(&n.title).clicked() {
                     open = Some(n.id.clone());
                 }
@@ -620,7 +618,7 @@ fn running_text(
     let r = ui.add(egui::Label::new(job).wrap());
     let text = line.text.clone();
     r.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, name);
         info.current_text_value = Some(text.clone());
         info
     });
@@ -696,7 +694,7 @@ fn pieces(ui: &mut egui::Ui, list: &[Shown], more: bool, glyph: char) {
                 let text = t.text.clone();
                 r.widget_info(|| {
                     let mut info =
-                        egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name.as_str());
+                        egui::WidgetInfo::labeled(egui::Role::Unknown, true, name.as_str());
                     info.current_text_value = Some(text.clone());
                     info
                 });

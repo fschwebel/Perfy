@@ -97,7 +97,7 @@ pub fn state_tone(state: State) -> Tone {
 fn named(ui: &mut egui::Ui, name: &str, text: RichText, value: &str) -> egui::Response {
     let r = ui.add(egui::Label::new(text).wrap());
     r.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, name);
         info.current_text_value = Some(value.to_owned());
         info
     });

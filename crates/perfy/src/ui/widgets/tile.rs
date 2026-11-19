@@ -19,7 +19,7 @@
 
 use crate::ui::widgets::{self, Level, Thresholds};
 use eframe::egui::{
-    self, Color32, Pos2, Rect, Response, RichText, Sense, Shape, Ui, WidgetInfo, WidgetType, vec2,
+    self, Color32, Pos2, Rect, Response, RichText, Role, Sense, Shape, Ui, WidgetInfo, vec2,
 };
 use perfy_model::units::Unit;
 
@@ -131,7 +131,7 @@ pub struct Drawn {
 }
 
 fn drawn_id(title: &str) -> egui::Id {
-    egui::Id::new(("perfy-tile-drawn", title))
+    egui::Id::unique(("perfy-tile-drawn", title))
 }
 
 /// Where the chart and the bar of the tile titled `title` were drawn in the last frame; `None` before it was drawn.
@@ -391,7 +391,7 @@ pub struct Headline {
 }
 
 fn headline_id(title: &str) -> egui::Id {
-    egui::Id::new(("perfy-tile-headline", title))
+    egui::Id::unique(("perfy-tile-headline", title))
 }
 
 /// How the headline of the tile titled `title` was drawn in the last frame; `None` before it was drawn.
@@ -454,7 +454,7 @@ fn headline(ui: &mut Ui, tile: &Tile, name: &str, width: f32) {
         )
         .inner;
     value.widget_info(|| {
-        let mut info = WidgetInfo::labeled(WidgetType::Other, true, name);
+        let mut info = WidgetInfo::labeled(Role::Unknown, true, name);
         info.current_text_value = Some(tile.value.clone());
         info
     });
@@ -529,9 +529,9 @@ impl Pending {
         ];
         for (name, value) in nodes {
             if let Some(value) = value {
-                ui.interact(area, egui::Id::new((&name, "node")), Sense::hover())
+                ui.interact(area, egui::Id::unique((&name, "node")), Sense::hover())
                     .widget_info(|| {
-                        let mut info = WidgetInfo::labeled(WidgetType::Other, true, &name);
+                        let mut info = WidgetInfo::labeled(Role::Unknown, true, &name);
                         info.current_text_value = Some(value.clone());
                         info
                     });
@@ -544,7 +544,7 @@ impl Pending {
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(self.hover);
         let open = self.open;
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &open));
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &open));
         response
     }
 

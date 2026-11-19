@@ -743,14 +743,14 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         ui.horizontal_wrapped(|ui| {
             let caption = ui.label("A starts:");
             ui.add(
-                egui::TextEdit::singleline(&mut state.a_start)
+                crate::ui::widgets::text_field(&mut state.a_start)
                     .desired_width(150.0)
                     .hint_text(START_FORMAT),
             )
             .labelled_by(caption.id);
             let caption = ui.label("B starts:");
             ui.add(
-                egui::TextEdit::singleline(&mut state.b_start)
+                crate::ui::widgets::text_field(&mut state.b_start)
                     .desired_width(150.0)
                     .hint_text(START_FORMAT),
             )
@@ -949,7 +949,7 @@ fn runs_row(ui: &mut egui::Ui, app: &mut App, labels: &[(String, usize)], events
         }
         let typed = ui.label("Or type a label:");
         ui.add(
-            egui::TextEdit::singleline(&mut state.label)
+            crate::ui::widgets::text_field(&mut state.label)
                 .desired_width(200.0)
                 .hint_text("perfy run label"),
         )
@@ -1046,7 +1046,7 @@ fn statistics(ui: &mut egui::Ui, app: &App, r: &CompareReply, notes: &[&'static 
             // LA-06: the dot carries the warning, the explanation is plain.
             let r = ui.label(RichText::new(*note));
             r.widget_info(|| {
-                let mut w = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Result note");
+                let mut w = egui::WidgetInfo::labeled(egui::Role::Unknown, true, "Result note");
                 w.current_text_value = Some((*note).to_owned());
                 w
             });

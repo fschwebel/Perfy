@@ -4,8 +4,8 @@
 //! `RadioButton` per option and its checked state.
 
 use eframe::egui::{
-    self, EventFilter, Id, Key, Modifiers, Response, Sense, StrokeKind, Ui, UiBuilder, WidgetInfo,
-    WidgetType,
+    self, EventFilter, Id, Key, Modifiers, Response, Role, Sense, StrokeKind, Ui, UiBuilder,
+    WidgetInfo,
 };
 
 /// The id of the option row captioned `caption` in `ui` (one row per caption in a parent).
@@ -70,7 +70,7 @@ pub fn option_row<S: AsRef<str>>(
     let shown = picked.or(selected);
     let row = ui.scope_builder(
         UiBuilder::new()
-            .id(id)
+            .scope_id(id)
             .sense(Sense::focusable_noninteractive()),
         |ui| {
             // The group's node exists before its options', so that AccessKit lists them as its children, also
@@ -81,7 +81,7 @@ pub fn option_row<S: AsRef<str>>(
                 let on = shown == Some(i);
                 // CLICK without FOCUSABLE: the options are no Tab stops of their own.
                 let r = ui.add(egui::Button::selectable(on, text).sense(Sense::CLICK));
-                r.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, enabled, on, text));
+                r.widget_info(|| WidgetInfo::selected(Role::RadioButton, enabled, on, text));
                 if r.clicked() {
                     picked = Some(i);
                 }
@@ -89,7 +89,7 @@ pub fn option_row<S: AsRef<str>>(
         },
     );
     let response = row.response.labelled_by(label.id);
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::RadioGroup, enabled, caption));
+    response.widget_info(|| WidgetInfo::labeled(Role::RadioGroup, enabled, caption));
     if focused {
         ui.painter().rect_stroke(
             response.rect.expand(2.0),

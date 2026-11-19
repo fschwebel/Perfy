@@ -86,7 +86,7 @@ pub fn heading(ui: &mut egui::Ui, title: &str, text: &str) -> egui::Response {
     let r = ui.label(RichText::new(text).strong());
     let name = format!("{title}: {text}");
     r.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &name);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, &name);
         info.current_text_value = Some(text.to_owned());
         info
     });
@@ -97,7 +97,7 @@ pub fn heading(ui: &mut egui::Ui, title: &str, text: &str) -> egui::Response {
 fn named(ui: &mut egui::Ui, name: &str, text: RichText, value: &str) -> egui::Response {
     let r = ui.add(egui::Label::new(text).wrap());
     r.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, name);
         info.current_text_value = Some(value.to_owned());
         info
     });
@@ -139,7 +139,7 @@ pub fn body(
                 "Opens the topic of Know your PC that explains what Perfy reads and why",
             );
         let name = card::why_name(c);
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
         if r.clicked() {
             asked.lesson = Some(lesson.to_owned());
         }
@@ -195,7 +195,7 @@ fn sources(ui: &mut egui::Ui, app: &App, row: &Row, live: bool, asked: &mut Aske
                 .small_button(SHOW_IN_SOURCES)
                 .on_hover_text("Opens About at this source's row of the Sources table");
             let name = link_name(c, id);
-            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
             if r.clicked() {
                 asked.source = Some(id.clone());
             }
@@ -241,7 +241,7 @@ fn vendor(ui: &mut egui::Ui, app: &App, c: Component, checking: bool, asked: &mu
     }
     let r = ui.add_enabled(!checking, egui::Button::new("Check again"));
     let name = check_again_name(c);
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
     if r.clicked() {
         asked.check_again = true;
     }

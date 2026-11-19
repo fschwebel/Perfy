@@ -1980,9 +1980,9 @@ fn locate(
     twin(scene, size, theme, data).map(|(_, inputs)| inputs)
 }
 
-/// Draws `app` over the whole window, as eframe 0.36.2 does (`Context::run_ui`: a root `Ui` over the viewport's
+/// Draws `app` over the whole window, as eframe 0.37.0 does (`Context::run_ui`: a root `Ui` over the viewport's
 /// rectangle). egui_kittest draws a `build_ui_state` app in a frame with an outer margin of 8 points (egui_kittest
-/// 0.36.2, `AppKind::run_ui`): a twin drawn there had 16 points less room each way than the window and stood 8 points
+/// 0.37.0, `AppKind::run_ui`): a twin drawn there had 16 points less room each way than the window and stood 8 points
 /// in, so that a row that wraps (the View row, which "Add series" ends since item 296) wrapped before another item,
 /// and a click located on the twin chose another option in the window (BC-2973).
 fn whole_window(ui: &mut egui::Ui, app: &mut App) {
@@ -2118,6 +2118,7 @@ fn input_frames(input: Input) -> Vec<Vec<Event>> {
                     unit: egui::MouseWheelUnit::Point,
                     delta: egui::vec2(0.0, dy),
                     phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
                     modifiers: egui::Modifiers::NONE,
                 },
             ],
@@ -2166,6 +2167,8 @@ struct Gallery {
     events: Vec<Event>,
     current_size: Option<usize>,
     previous: Option<Arc<egui::ColorImage>>,
+    /// The image the screenshot callback delivers (egui 0.37: `Context::request_screenshot`).
+    shot: Shot,
     out: PathBuf,
     written: Vec<(String, String)>,
     notes: Vec<String>,
@@ -2177,6 +2180,9 @@ struct Gallery {
 }
 
 type Outcome = Arc<std::sync::Mutex<Option<Result<(Vec<(String, String)>, Vec<String>), String>>>>;
+
+/// Where the screenshot callback leaves the image for the next frame.
+type Shot = Arc<std::sync::Mutex<Option<Arc<egui::ColorImage>>>>;
 
 impl Gallery {
     fn wait(&mut self, ctx: &egui::Context, seconds: f64, frames: u32, then: Step) {
@@ -2340,7 +2346,14 @@ impl Gallery {
                 }
             }
             Step::Shoot(part) => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                let slot = Arc::clone(&self.shot);
+                let repaint = ctx.clone();
+                ctx.request_screenshot(move |image| {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(image);
+                    }
+                    repaint.request_repaint();
+                });
                 self.step = Step::Awaiting(part);
             }
             Step::Awaiting(part) => {
@@ -2363,6 +2376,7 @@ impl Gallery {
                                 unit: egui::MouseWheelUnit::Point,
                                 delta: egui::vec2(0.0, -(points.y * 0.7)),
                                 phase: egui::TouchPhase::Move,
+                                source: egui::MouseWheelSource::Unknown,
                                 modifiers: egui::Modifiers::NONE,
                             });
                             self.wait(ctx, 0.9, 20, Step::ScrollDone(part + 1));
@@ -2417,12 +2431,7 @@ impl eframe::App for Gallery {
         if (ctx.zoom_factor() - scale / native).abs() > f32::EPSILON {
             ctx.set_zoom_factor(scale / native);
         }
-        let shot = ctx.input(|i| {
-            i.raw.events.iter().find_map(|e| match e {
-                Event::Screenshot { image, .. } => Some(Arc::clone(image)),
-                _ => None,
-            })
-        });
+        let shot = self.shot.lock().ok().and_then(|mut slot| slot.take());
         if let Err(e) = self.advance(&ctx, shot) {
             self.notes.push(format!("error: {e}"));
             self.step = Step::Done;
@@ -2577,6 +2586,7 @@ fn run(args: Args) -> Result<(), String> {
                 events: Vec::new(),
                 current_size: None,
                 previous: None,
+                shot: Shot::default(),
                 out,
                 written: Vec::new(),
                 notes,

@@ -2290,30 +2290,35 @@ local.
 ## 8. eframe pinned features and why
 
 ```toml
-eframe = { version = "=0.36.2", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
-egui_plot = { version = "=0.37.0", default-features = false }
+eframe = { version = "=0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow"] }
+egui = { version = "=0.37.0", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
+egui_plot = { version = "=0.38.0", default-features = false }
 # dev-only
-egui_kittest = { version = "=0.36.2", default-features = false }
+egui_kittest = { version = "=0.37.0", default-features = false }
 ```
 
 | Feature | State | Reason |
 |---|---|---|
 | `accesskit` | on | screen-reader support through UI Automation; kittest queries widgets through AccessKit |
+| `clipboard` | on | "Copy these lines" (Support) and the copied commands (Sensors & coverage) put text on the Windows clipboard, and text fields copy and paste; a separate feature since eframe 0.37 (item 352), forced on before |
 | `default_fonts` | on | rendering does not depend on the Windows build's fonts; needs the crate-scoped licence exceptions OFL-1.1 and Ubuntu-font-1.0 for `epaint_default_fonts` (texts in THIRD-PARTY-NOTICES and About). Loading Segoe UI at runtime was rejected because rendering would vary with the Windows build. PG-09: the bundled fonts have no Chinese, Japanese or Korean glyphs, so on a display language of those (`perfy_win::locale::ui_language`) the window appends one Windows font last to the proportional and monospace families (`ui::fonts`): `msyh.ttc` (else `simsun.ttc`), `msjh.ttc` (else `mingliub.ttc`), `YuGothM.ttc` (else `msgothic.ttc`), `malgun.ttf`, read by full path under the Windows folder (`GetSystemWindowsDirectoryW`), at most 64 MiB, and installed only when egui parses it; otherwise, and for every other language, the bundled fonts alone. The kittest harness keeps the bundled fonts |
+| `monochrome_emoji_fonts` (egui) | on | egui 0.37 moved Noto Emoji and the emoji icon font out of `default_fonts` (item 352); on, the symbols and emoji Inter lacks are drawn as before, from the same `epaint_default_fonts` crate (no other crate). A character no font has is drawn as a box (`MissingGlyphPolicy::Tofu`, set by the window) |
 | `glow` | on | OpenGL backend; keeps wgpu and its dx12/vulkan/gles/metal stack out of the tree |
 | `wgpu` | off | larger tree; GPU-driver-dependent images |
 | `x11`, `wayland` | off | not Windows |
 | `links` | off | pulls `webbrowser`, which launches programs; links go through the allow-list (§9) |
 | `persistence` | off | not needed; the theme preference is stored by Perfy (§4) |
 | `web_screen_reader` | off | web only |
-| `__screenshot` | never | environment-driven file writes; screenshots use `ViewportCommand::Screenshot` |
+| `system_fonts` | off | eframe 0.37: finds system fonts at runtime (`egui_system_font_provider`, `fontique`); rendering would vary with the installed fonts, and PG-09 loads its one CJK font itself |
+| `inspection` | off | eframe 0.37: a debugging plugin; nothing to inspect in a shipped window |
+| `__screenshot` | never | environment-driven file writes; screenshots use `Context::request_screenshot` (`ViewportCommand::Screenshot` with a callback since egui 0.37) |
 
 Consequences, recorded in [../security/dependencies.md](../security/dependencies.md) §10.5:
 
-- Even the minimal set pulls egui-winit's clipboard feature (`arboard`, `clipboard-win`, `error-code`, BSL-1.0,
-  crate-scoped exception) and a non-optional image/png stack; epaint pulls `vello_cpu`, `peniko`, `kurbo`, `skrifa`,
-  `read-fonts` and `harfrust`. About 117 crates build for `x86_64-pc-windows-msvc`, with 5 proc-macros, three
-  `windows-sys` versions and two `windows_x86_64_msvc` crates with prebuilt import libraries.
+- The `clipboard` feature pulls `arboard`, `clipboard-win` and `error-code` (BSL-1.0, crate-scoped exception), and
+  eframe a non-optional image/png stack; epaint pulls `vello_cpu`, `peniko`, `kurbo`, `skrifa`, `read-fonts`,
+  `harfrust` and, since 0.37, `unicode-properties`. About 117 crates build for `x86_64-pc-windows-msvc`, with 5
+  proc-macros, three `windows-sys` versions and two `windows_x86_64_msvc` crates with prebuilt import libraries.
 - Certification: own publisher trust in the egui release account (rerunio, UI and dev only, end date ≤ 12 months) or
   exemptions with a written rationale, allowed only for crates that link solely into `perfy.exe` and run no code at
   build time; every build script and proc-macro needs a safe-to-deploy audit. The graph test fails if a UI-only crate

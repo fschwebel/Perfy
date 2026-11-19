@@ -16,7 +16,7 @@
 
 use super::{HistoryState, MAX_CHARTS, chart, defaults};
 use crate::ui::model::{Model, SeriesInfo, metric_label};
-use eframe::egui::{self, RichText, WidgetInfo, WidgetType};
+use eframe::egui::{self, RichText, Role, WidgetInfo};
 use perfy_model::identity::SeriesId;
 
 /// The height of a chart's plot.
@@ -186,7 +186,7 @@ pub(super) enum HeaderAction {
 
 /// The memory key of chart `index`'s title while it is being renamed.
 fn rename_key(index: usize) -> egui::Id {
-    egui::Id::new(("history-rename", index))
+    egui::Id::unique(("history-rename", index))
 }
 
 /// The number the item at `index` of `charts` is named by ("Remove chart 2"): its place among the charts, the lanes
@@ -196,7 +196,7 @@ pub(super) fn number(charts: &[Chart], index: usize) -> usize {
 }
 
 /// Gives a widget the accessible name `name` instead of its visible text.
-fn named(response: &egui::Response, kind: WidgetType, name: &str) {
+fn named(response: &egui::Response, kind: Role, name: &str) {
     response.widget_info(|| WidgetInfo::labeled(kind, true, name));
 }
 
@@ -219,15 +219,11 @@ pub(super) fn header(
     ui.horizontal_wrapped(|ui| {
         if let Some(mut text) = renaming {
             let label = ui.label(format!("Title of chart {n}:"));
-            let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width(240.0));
+            let edit = ui.add(crate::ui::widgets::text_field(&mut text).desired_width(240.0));
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             edit.labelled_by(label.id);
             let done = ui.button("Done");
-            named(
-                &done,
-                WidgetType::Button,
-                &format!("Done renaming chart {n}"),
-            );
+            named(&done, Role::Button, &format!("Done renaming chart {n}"));
             if done.clicked() || enter {
                 action = Some(HeaderAction::Rename(text.trim().to_owned()));
                 ui.data_mut(|d| d.remove::<String>(key));
@@ -239,11 +235,7 @@ pub(super) fn header(
         }
         if series {
             let add = ui.button("+ Series");
-            named(
-                &add,
-                WidgetType::Button,
-                &format!("Add series to chart {n}"),
-            );
+            named(&add, Role::Button, &format!("Add series to chart {n}"));
             if add.clicked() {
                 action = Some(HeaderAction::AddSeries);
             }
@@ -252,7 +244,7 @@ pub(super) fn header(
             let r = ui.selectable_label(chart.per_core, "Per core");
             r.widget_info(|| {
                 WidgetInfo::selected(
-                    WidgetType::SelectableLabel,
+                    Role::Button,
                     true,
                     chart.per_core,
                     format!("Chart {n} per core"),
@@ -267,7 +259,7 @@ pub(super) fn header(
             let r = ui.selectable_label(selected, size.letter());
             r.widget_info(|| {
                 WidgetInfo::selected(
-                    WidgetType::SelectableLabel,
+                    Role::Button,
                     true,
                     selected,
                     format!("Chart {n} size {}", size.letter()),
@@ -325,11 +317,7 @@ pub(super) fn header(
                 HeaderAction::MoveDown,
             );
         });
-        named(
-            &menu.response,
-            WidgetType::Button,
-            &format!("Chart {n} menu"),
-        );
+        named(&menu.response, Role::Button, &format!("Chart {n} menu"));
         if ui.button(format!("Remove chart {n}")).clicked() {
             action = Some(HeaderAction::Remove);
         }

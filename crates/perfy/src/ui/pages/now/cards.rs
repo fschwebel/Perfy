@@ -1345,7 +1345,7 @@ fn group_rows(
                 continue;
             };
             let entity = first.desc.key.entity.as_str();
-            let id = egui::Id::new(("now", domain.title(), part, entity));
+            let id = egui::Id::unique(("now", domain.title(), part, entity));
             let offered = ui.available_width();
             let taken = entity_block(
                 ui,
@@ -1363,7 +1363,7 @@ fn group_rows(
     }
     let mut i = 0;
     while let Some(group) = groups.get(i) {
-        let id = egui::Id::new(("now", domain.title(), part, group.0.as_str(), i));
+        let id = egui::Id::unique(("now", domain.title(), part, group.0.as_str(), i));
         // A table names its entity in its heading row (UIR-26), the other grids above it; not when the name
         // repeats the card's title (LUI-50: "Memory" under "Memory").
         if !single(domain, group)
@@ -2057,7 +2057,7 @@ struct SharedColumns {
 }
 
 fn shared_columns_id(domain: Domain) -> egui::Id {
-    egui::Id::new(("now-shared-columns", domain.title()))
+    egui::Id::unique(("now-shared-columns", domain.title()))
 }
 
 /// The widths of the name and value columns of `domain`'s blocks in the last complete frame; 0 before one.
@@ -2318,7 +2318,7 @@ fn entity_block(
 ) -> f32 {
     let entity = group.1.first().map_or("", |s| s.desc.key.entity.as_str());
     let heading = entity_heading(model, domain, &group.0, entity);
-    let id = egui::Id::new(("now-block", domain.title(), part, entity));
+    let id = egui::Id::unique(("now-block", domain.title(), part, entity));
     // The grid's width with the frame's margins and its stroke (BC-2912: without the stroke, a block 2 points too
     // wide counted as fitting and its card overflowed its column).
     let mut taken = 0.0;
@@ -2326,7 +2326,7 @@ fn entity_block(
     let around = frame.total_margin().sum().x;
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let block = ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
+        let block = ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| {
             // The block's node exists before its rows', so that AccessKit lists them as its children.
             let name = heading.name();
             ui.ctx().accesskit_node_builder(id, |node| {
@@ -2554,7 +2554,7 @@ fn coloured_value(
 ) -> egui::Response {
     let response = ui.label(RichText::new(value).color(colour));
     response.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, name);
         info.current_text_value = Some(value.to_owned());
         info
     });
@@ -2565,7 +2565,7 @@ fn coloured_value(
 pub(super) fn weak_value(ui: &mut egui::Ui, name: &str, value: &str) -> egui::Response {
     let response = ui.label(RichText::new(value).weak());
     response.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, name);
         info.current_text_value = Some(value.to_owned());
         info
     });
@@ -2579,7 +2579,7 @@ fn state_cell(ui: &mut egui::Ui, model: &Model, info: &SeriesInfo, row_name: &st
     let full = source_text(model, info);
     let node = |response: &egui::Response| {
         response.widget_info(|| {
-            let mut w = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &name);
+            let mut w = egui::WidgetInfo::labeled(egui::Role::Unknown, true, &name);
             w.current_text_value = Some(full.clone());
             w
         });

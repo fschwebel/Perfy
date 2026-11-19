@@ -2635,7 +2635,7 @@ fn legend_entry(ui: &mut egui::Ui, fill: Fill, name: &str, colour: &str) {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 11.0), egui::Sense::hover());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
-            egui::WidgetType::Other,
+            egui::Role::Unknown,
             true,
             format!("Legend: {name}, {colour}"),
         )
@@ -3194,7 +3194,7 @@ fn span_row(ui: &mut egui::Ui, width: f32, name: &str, row: &SpanRow, under: &[U
 /// explains: "Measurements" for "Show in Measurements".
 fn short_button(ui: &mut egui::Ui, short: &str, name: &'static str, hover: &str) -> bool {
     let response = ui.small_button(short).on_hover_text(hover);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
     response.clicked()
 }
 
@@ -3442,7 +3442,7 @@ fn trace_fold(
                         let shown = ui.label(RichText::new(trace_line_text(&text)).monospace());
                         shown.widget_info(|| {
                             let mut info = egui::WidgetInfo::labeled(
-                                egui::WidgetType::Other,
+                                egui::Role::Unknown,
                                 true,
                                 format!("Explain line {}", i + 1),
                             );

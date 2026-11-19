@@ -733,12 +733,7 @@ fn table(
             let mut checked = shown;
             let r = ui.add(egui::Checkbox::without_text(&mut checked));
             r.widget_info(|| {
-                egui::WidgetInfo::selected(
-                    egui::WidgetType::Checkbox,
-                    true,
-                    shown,
-                    format!("Show {ROW}"),
-                )
+                egui::WidgetInfo::selected(egui::Role::CheckBox, true, shown, format!("Show {ROW}"))
             });
             clicked = r.clicked();
             let (rect, _) = ui.allocate_exact_size(legend::SWATCH, egui::Sense::hover());

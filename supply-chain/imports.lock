@@ -7,71 +7,71 @@ when = "2026-11-02"
 trusted-publisher = "github:rust-lang/cc-rs"
 
 [[publisher.ecolor]]
-version = "0.36.2"
-when = "2026-09-08"
+version = "0.37.0"
+when = "2026-10-15"
 user-id = 197939
 user-login = "rerunio"
 user-name = "Rerun"
 
 [[publisher.eframe]]
-version = "0.36.2"
-when = "2026-09-08"
+version = "0.37.0"
+when = "2026-10-15"
 user-id = 197939
 user-login = "rerunio"
 user-name = "Rerun"
 
 [[publisher.egui]]
-version = "0.36.2"
-when = "2026-09-08"
+version = "0.37.0"
+when = "2026-10-15"
 user-id = 197939
 user-login = "rerunio"
 user-name = "Rerun"
 
 [[publisher.egui-winit]]
-version = "0.36.2"
-when = "2026-09-08"
+version = "0.37.0"
+when = "2026-10-15"
 user-id = 197939
 user-login = "rerunio"
 user-name = "Rerun"
 
 [[publisher.egui_glow]]
-version = "0.36.2"
-when = "2026-09-08"
+version = "0.37.0"
+when = "2026-10-15"
 user-id = 197939
 user-login = "rerunio"
 user-name = "Rerun"
 
 [[publisher.egui_kittest]]
-version = "0.36.2"
-when = "2026-09-08"
+version = "0.37.0"
+when = "2026-10-15"
 user-id = 197939
 user-login = "rerunio"
 user-name = "Rerun"
 
 [[publisher.egui_plot]]
-version = "0.37.0"
-when = "2026-08-05"
+version = "0.38.0"
+when = "2026-10-19"
 user-id = 197939
 user-login = "rerunio"
 user-name = "Rerun"
 
 [[publisher.emath]]
-version = "0.36.2"
-when = "2026-09-08"
+version = "0.37.0"
+when = "2026-10-15"
 user-id = 197939
 user-login = "rerunio"
 user-name = "Rerun"
 
 [[publisher.epaint]]
-version = "0.36.2"
-when = "2026-09-08"
+version = "0.37.0"
+when = "2026-10-15"
 user-id = 197939
 user-login = "rerunio"
 user-name = "Rerun"
 
 [[publisher.epaint_default_fonts]]
-version = "0.36.2"
-when = "2026-09-08"
+version = "0.37.0"
+when = "2026-10-15"
 user-id = 197939
 user-login = "rerunio"
 user-name = "Rerun"
@@ -89,8 +89,8 @@ when = "2026-10-19"
 trusted-publisher = "github:rust-lang/cc-rs"
 
 [[publisher.kittest]]
-version = "0.4.0"
-when = "2026-03-24"
+version = "0.5.0"
+when = "2026-10-05"
 user-id = 197939
 user-login = "rerunio"
 user-name = "Rerun"

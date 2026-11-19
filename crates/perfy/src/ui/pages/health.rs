@@ -23,7 +23,7 @@ pub const ASK_EVERY_US: i64 = 5_000_000;
 pub const WHAT: &str = "The health section";
 
 fn asked_id() -> egui::Id {
-    egui::Id::new("sensors-health-asked")
+    egui::Id::unique("sensors-health-asked")
 }
 
 /// Asks for the counters when the last request is older than [`ASK_EVERY_US`] on the UI clock, or went over another

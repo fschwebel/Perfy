@@ -53,7 +53,7 @@ fn status_colour(ui: &egui::Ui, live: bool, s: &SourceStatus) -> egui::Color32 {
 
 /// The key of the request to scroll to a source's row (set by Now's off notice).
 fn row_scroll_id() -> egui::Id {
-    egui::Id::new("perfy-sensors-row-scroll")
+    egui::Id::unique("perfy-sensors-row-scroll")
 }
 
 /// Asks About to scroll to the row of `source` in its Sources table when it is next drawn.
@@ -63,7 +63,7 @@ pub fn request_row_scroll(ctx: &egui::Context, source: &str) {
 
 /// The key of the request to scroll to the Sources card (set by Now while no sample arrives).
 fn sources_scroll_id() -> egui::Id {
-    egui::Id::new("perfy-sensors-sources-scroll")
+    egui::Id::unique("perfy-sensors-sources-scroll")
 }
 
 /// Asks About to scroll to its Sources card when it is next drawn.
@@ -75,7 +75,7 @@ pub fn request_sources_scroll(ctx: &egui::Context) {
 fn named_label(ui: &mut egui::Ui, name: &str, text: RichText, value: &str) -> egui::Response {
     let r = ui.add(egui::Label::new(text).wrap());
     r.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, name);
         info.current_text_value = Some(value.to_owned());
         info
     });
@@ -113,7 +113,7 @@ pub(crate) fn off_lines(ui: &mut egui::Ui, prefix: &str, id: &str, status: &Sour
             RichText::new(&command).monospace(),
             &command,
         );
-        let copied_id = egui::Id::new(("perfy-off-copied", prefix));
+        let copied_id = egui::Id::unique(("perfy-off-copied", prefix));
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button(off::COPY_COMMAND)
@@ -699,7 +699,7 @@ pub const CHECKING: &str = "Checking";
 struct Check(Arc<Mutex<Option<mpsc::Receiver<LocalFacts>>>>);
 
 fn check_id() -> egui::Id {
-    egui::Id::new("sensors-local-check")
+    egui::Id::unique("sensors-local-check")
 }
 
 /// Starts the local checks: on a worker thread when they take time (`Local::facts_job`), else here.
@@ -799,7 +799,7 @@ pub fn page_card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::
     shown
         .response
         .interact(egui::Sense::hover())
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &name));
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, &name));
     shown.inner
 }
 
@@ -930,7 +930,7 @@ pub(crate) fn runtime_rows(ui: &mut egui::Ui, facts: &LocalFacts, which: Runtime
             cell(ui, (width - key_width - gap).max(0.0), |ui| {
                 let r = ui.label(RichText::new(text).color(colour));
                 r.widget_info(|| {
-                    let mut w = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name);
+                    let mut w = egui::WidgetInfo::labeled(egui::Role::Unknown, true, name);
                     w.current_text_value = Some(text.to_owned());
                     w
                 });
@@ -1397,8 +1397,7 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
                     let r = ui.label(RichText::new(&reason).weak());
                     let name = format!("{id} reason");
                     r.widget_info(|| {
-                        let mut info =
-                            egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &name);
+                        let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, &name);
                         info.current_text_value = Some(reason.clone());
                         info
                     });

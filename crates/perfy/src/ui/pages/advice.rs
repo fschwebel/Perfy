@@ -425,22 +425,22 @@ type HistoryLink = ((Timestamp, Timestamp), String, Option<u8>);
 
 /// The id of the egui temporary value that carries a click on "Show sessions" to [`show`] (ui.md §12).
 fn sessions_request_id() -> egui::Id {
-    egui::Id::new("advice-show-sessions")
+    egui::Id::unique("advice-show-sessions")
 }
 
 /// The key of a "Why?" click: the lesson to open on Know your PC.
 fn learn_request_id() -> egui::Id {
-    egui::Id::new("perfy-advice-learn-request")
+    egui::Id::unique("perfy-advice-learn-request")
 }
 
 /// The key of a "Decline" click: the item's [`decline::key`].
 fn decline_request_id() -> egui::Id {
-    egui::Id::new("perfy-advice-decline-request")
+    egui::Id::unique("perfy-advice-decline-request")
 }
 
 /// The key of an "Undo" click under Declined: the item's [`decline::key`].
 fn undo_request_id() -> egui::Id {
-    egui::Id::new("perfy-advice-undo-request")
+    egui::Id::unique("perfy-advice-undo-request")
 }
 
 /// The button of an open row that declines its item (DEC-208).
@@ -450,7 +450,7 @@ pub const UNDO: &str = "Undo";
 
 /// The id of the egui temporary value that carries a click on "Show in Measurements" to [`show`] (ADV-H).
 fn history_request_id() -> egui::Id {
-    egui::Id::new("advice-show-in-history")
+    egui::Id::unique("advice-show-in-history")
 }
 
 /// The data period line of an item: the evidence the analysis adds to every telemetry item (ADV-H).
@@ -564,7 +564,7 @@ fn link_of(app: &App, reply: &AdviceReply, section: Section) -> Option<HistoryLi
 
 /// The id of an item that an "After" link reveals: the target item's id, carried to [`show`].
 fn reveal_request_id() -> egui::Id {
-    egui::Id::new("perfy-advice-reveal-request")
+    egui::Id::unique("perfy-advice-reveal-request")
 }
 
 /// One value of the facts of an open row: plain text, or the titles of the items it follows, each a link when the
@@ -606,8 +606,7 @@ fn facts(ui: &mut egui::Ui, id: &str, lines: &[(&str, &str, Fact)]) {
                 Fact::Text(text) => {
                     let r = ui.add(egui::Label::new(text.as_str()).wrap());
                     r.widget_info(|| {
-                        let mut info =
-                            egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &name);
+                        let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, &name);
                         info.current_text_value = Some(text.clone());
                         info
                     });
@@ -641,7 +640,7 @@ fn facts(ui: &mut egui::Ui, id: &str, lines: &[(&str, &str, Fact)]) {
                         let r = ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover());
                         r.widget_info(|| {
                             let mut info =
-                                egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &name);
+                                egui::WidgetInfo::labeled(egui::Role::Unknown, true, &name);
                             info.current_text_value = Some(whole.clone());
                             info
                         });
@@ -811,7 +810,7 @@ fn row_content(
              brings it back",
         );
         r.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{id} decline"))
+            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{id} decline"))
         });
         if r.clicked() {
             ui.ctx()
@@ -822,7 +821,7 @@ fn row_content(
                 "Opens the topic of Know your PC that explains what this item checks",
             );
             r.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{id} why"))
+                egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{id} why"))
             });
             if r.clicked() {
                 ui.ctx()
@@ -982,7 +981,7 @@ fn declined_lines(ui: &mut egui::Ui, list: &[Entry<'_>], declines: &decline::Dec
                 .small_button(UNDO)
                 .on_hover_text("Brings this item back to the advice");
             r.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{id} undo"))
+                egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{id} undo"))
             });
             if r.clicked() {
                 ui.ctx()
@@ -1385,8 +1384,7 @@ fn header(ui: &mut egui::Ui, app: &mut App, reply: Option<&AdviceReply>) {
             ui.label(RichText::new("\u{b7}").weak());
             let r = ui.label(RichText::new(age).color(ui.visuals().text_color()));
             r.widget_info(|| {
-                let mut w =
-                    egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Advice as of");
+                let mut w = egui::WidgetInfo::labeled(egui::Role::Unknown, true, "Advice as of");
                 w.current_text_value = Some(age.clone());
                 w
             });
@@ -1399,7 +1397,7 @@ fn header(ui: &mut egui::Ui, app: &mut App, reply: Option<&AdviceReply>) {
                  enough evidence per workload",
             );
         refresh.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, !app.advice.is_pending(), REFRESH)
+            egui::WidgetInfo::labeled(egui::Role::Button, !app.advice.is_pending(), REFRESH)
         });
         if refresh.clicked() {
             crate::ui::pages::advice::refresh(app);

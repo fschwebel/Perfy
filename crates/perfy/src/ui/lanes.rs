@@ -371,7 +371,7 @@ fn lane_name(ui: &mut Ui, lane: &Lane, width: f32, font: &egui::FontId) {
         .ctx()
         .fonts_mut(|f| elide(f, &lane.name, width - NAME_GAP, font));
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, ROW), Sense::hover());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &shown));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &shown));
     if ui.is_rect_visible(rect) {
         ui.painter().text(
             Pos2::new(rect.left(), rect.center().y),
@@ -403,7 +403,7 @@ fn plot(
     let height = AXIS + ROW * lanes.len() as f32;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
     response.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, name);
         info.current_text_value = Some(value.to_owned());
         info
     });

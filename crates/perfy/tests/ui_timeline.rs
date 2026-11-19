@@ -3256,6 +3256,7 @@ fn a_placed_cursor_holds_until_the_pointer_moves_or_presses_on_a_chart_in_both_t
                         unit: egui::MouseWheelUnit::Point,
                         delta: egui::vec2(0.0, elsewhere.y - rest.y),
                         phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
                         modifiers: egui::Modifiers::NONE,
                     });
                     h.run_steps(60);

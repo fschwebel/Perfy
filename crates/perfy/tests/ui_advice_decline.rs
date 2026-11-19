@@ -51,10 +51,18 @@ fn window(reply: AdviceReply, path: &std::path::Path, look: Look) -> H {
 }
 
 fn click(h: &mut H, label: &str) {
-    let button = egui::accesskit::Role::Button;
-    h.get_by_role_and_label(button, label).scroll_to_me();
+    click_role(h, egui::accesskit::Role::Button, label);
+}
+
+/// Opens the collapsing header named `label` (egui 0.37 gives it the role `DisclosureTriangle`, a button before).
+fn open_section(h: &mut H, label: &str) {
+    click_role(h, egui::accesskit::Role::DisclosureTriangle, label);
+}
+
+fn click_role(h: &mut H, role: egui::accesskit::Role, label: &str) {
+    h.get_by_role_and_label(role, label).scroll_to_me();
     h.run();
-    h.get_by_role_and_label(button, label).click();
+    h.get_by_role_and_label(role, label).click();
     h.run();
 }
 
@@ -110,7 +118,7 @@ fn a_declined_item_leaves_the_list_and_the_badge_until_undone_in_both_themes() {
             h.query_by_label("Gaming (1)").is_some(),
             "the chip counts it out"
         );
-        click(&mut h, "Declined (1)");
+        open_section(&mut h, "Declined (1)");
         assert_eq!(
             value_of(&h, "GAME.vram declined"),
             format!("VRAM spill: declined on {}", today())

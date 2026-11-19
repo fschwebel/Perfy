@@ -8,8 +8,8 @@
 use crate::ui::fonts;
 use crate::ui::look::{self, Look};
 use eframe::egui::{
-    self, Color32, CornerRadius, FontId, Frame, Margin, Response, RichText, Sense, Stroke, Ui,
-    WidgetInfo, WidgetType,
+    self, Color32, CornerRadius, FontId, Frame, Margin, Response, RichText, Role, Sense, Stroke,
+    Ui, WidgetInfo,
 };
 
 /// The tone of a chip or a callout. `Accent` is the look's accent (a pointer, not a status); the others take the
@@ -55,7 +55,7 @@ pub fn page_header(ui: &mut Ui, glyph: char, title: &str, intro_name: &str, intr
     ui.add_space(look.space.xs);
     let r = ui.label(RichText::new(intro).size(look.scale.body).color(s.weak));
     r.widget_info(|| {
-        let mut info = WidgetInfo::labeled(WidgetType::Other, true, intro_name);
+        let mut info = WidgetInfo::labeled(Role::Unknown, true, intro_name);
         info.current_text_value = Some(intro.to_owned());
         info
     });
@@ -145,7 +145,7 @@ fn chip_layout(ui: &Ui, text: &str, tone: Tone) -> (std::sync::Arc<egui::Galley>
 /// reader finds the mark inside a painted row). Returns its rectangle.
 fn paint_chip(ui: &mut Ui, at: egui::Pos2, text: &str, tone: Tone) -> egui::Rect {
     let (rect, node) = paint_chip_node(ui, at, text, tone);
-    node.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, text));
+    node.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
     rect
 }
 
@@ -162,7 +162,7 @@ fn paint_chip_node(ui: &mut Ui, at: egui::Pos2, text: &str, tone: Tone) -> (egui
         fill,
     );
     painter.galley(rect.center() - galley.size() / 2.0, galley, fg);
-    let id = ui.id().with(("chip", text, at.x as i32, at.y as i32));
+    let id = ui.scope_id().with(("chip", text, at.x as i32, at.y as i32));
     (rect, ui.interact(rect, id, Sense::hover()))
 }
 
@@ -182,7 +182,7 @@ pub fn paint_named_chip(
 ) -> egui::Rect {
     let (rect, node) = paint_chip_node(ui, at, text, tone);
     node.widget_info(|| {
-        let mut info = WidgetInfo::labeled(WidgetType::Other, true, name);
+        let mut info = WidgetInfo::labeled(Role::Unknown, true, name);
         info.current_text_value = Some(text.to_owned());
         info
     });
@@ -279,7 +279,7 @@ pub fn list_row(ui: &mut Ui, entry: &Entry<'_>) -> Response {
     }
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, height + 2.0 * pad.y), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, entry.title));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, entry.title));
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -388,7 +388,7 @@ pub fn tile(ui: &mut Ui, entry: &Entry<'_>, width: f32, min_height: f32) -> Resp
     }
     let height = (height + 2.0 * pad).max(min_height);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, entry.title));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, entry.title));
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -514,7 +514,7 @@ pub fn nav_item(
     let height = look.scale.body + 2.0 * (look.space.s - 1.0);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
-    response.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, selected, title));
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, title));
     if !ui.is_rect_visible(rect) {
         return response;
     }

@@ -9,7 +9,7 @@ use crate::ui::format::{FormatProfile, display_scale, resolution_decimals, state
 use crate::ui::model::SeriesInfo;
 use crate::ui::palette::Dash;
 use crate::ui::widgets;
-use eframe::egui::{self, RichText, WidgetInfo, WidgetType};
+use eframe::egui::{self, RichText, Role, WidgetInfo};
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
 use perfy_wire::ui::{GapReason, SeriesEnvelope, Tier};
@@ -391,7 +391,7 @@ pub(super) fn form(index: usize) -> widgets::WideForm {
 pub(super) const BESIDE_BASIS: f32 = 560.0;
 
 fn kept_key() -> egui::Id {
-    egui::Id::new("history-legend-width")
+    egui::Id::unique("history-legend-width")
 }
 
 /// The width kept for the tables beside their charts: the widest any of them was measured at, at least `least`. One
@@ -548,7 +548,7 @@ pub(super) fn table(
                         let r = ui.add(egui::Checkbox::without_text(&mut checked));
                         r.widget_info(|| {
                             WidgetInfo::selected(
-                                WidgetType::Checkbox,
+                                Role::CheckBox,
                                 true,
                                 shown,
                                 format!("Show {caption}"),

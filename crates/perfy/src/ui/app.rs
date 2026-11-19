@@ -216,7 +216,7 @@ pub fn ctrl_digit(event: &egui::Event) -> Option<usize> {
 fn labelled(ui: &mut egui::Ui, name: &str, text: RichText, value: &str) -> egui::Response {
     let response = ui.label(text);
     response.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, name);
         info.current_text_value = Some(value.to_owned());
         info
     });
@@ -1307,6 +1307,11 @@ impl App {
             // DEC-174: the embedded Inter and Lucide fonts (a Windows CJK font last on a CJK display language,
             // PG-09). Here rather than in `ui::run`, so that the gallery and the UI tests draw as the window does.
             ui.ctx().set_fonts(crate::ui::fonts::for_display_language());
+            // Names and texts from the collector, devices and the store may hold characters no installed font has:
+            // they are drawn as a box, never a panic (egui 0.37's default for the window; egui_kittest 0.37 sets
+            // `Panic`, so the UI tests draw such text as the window does).
+            ui.ctx()
+                .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
             // Until the look is installed (next block), egui's visuals with weak text at the contrast floor.
             crate::ui::apply_visuals(ui.ctx());
             // The text size replaces egui's keyboard zoom, which is not saved (UIR-36, `App::shortcuts`).
@@ -1644,12 +1649,7 @@ impl App {
                         );
                         let name = badge.name();
                         response.widget_info(|| {
-                            egui::WidgetInfo::selected(
-                                egui::WidgetType::Button,
-                                true,
-                                selected,
-                                &name,
-                            )
+                            egui::WidgetInfo::selected(egui::Role::Button, true, selected, &name)
                         });
                         response
                     }
@@ -1674,12 +1674,7 @@ impl App {
                     RichText::new(title).color(weak),
                 ));
                 response.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::SelectableLabel,
-                        false,
-                        false,
-                        title,
-                    )
+                    egui::WidgetInfo::selected(egui::Role::Button, false, false, title)
                 });
                 ui.ctx().accesskit_node_builder(response.id, |node| {
                     node.set_description(NOT_AVAILABLE);
@@ -1724,11 +1719,11 @@ impl App {
         // One node for the whole notice.
         ui.interact(
             shown.response.rect,
-            ui.id().with("perfy-busy-notice"),
+            ui.scope_id().with("perfy-busy-notice"),
             egui::Sense::hover(),
         )
         .widget_info(|| {
-            let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, BUSY_NOTICE);
+            let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, BUSY_NOTICE);
             info.current_text_value = Some(text.clone());
             info
         });
@@ -1798,10 +1793,14 @@ impl App {
             });
         let rect = shown.response.rect;
         // One AccessKit node for the whole banner, so that its extent can be checked.
-        ui.interact(rect, ui.id().with("perfy-banner"), egui::Sense::hover())
-            .widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Disconnected banner")
-            });
+        ui.interact(
+            rect,
+            ui.scope_id().with("perfy-banner"),
+            egui::Sense::hover(),
+        )
+        .widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Unknown, true, "Disconnected banner")
+        });
         ui.add_space(8.0);
     }
 

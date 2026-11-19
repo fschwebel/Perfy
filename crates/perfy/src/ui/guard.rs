@@ -211,11 +211,11 @@ fn notice_of(
     // One node for the whole notice.
     ui.interact(
         shown.response.rect,
-        ui.id().with(("perfy-page-failure-notice", name)),
+        ui.scope_id().with(("perfy-page-failure-notice", name)),
         egui::Sense::hover(),
     )
     .widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, name);
         info.current_text_value = Some(summary.clone());
         info
     });

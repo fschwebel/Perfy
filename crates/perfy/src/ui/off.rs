@@ -326,7 +326,7 @@ pub fn is_off(model: &Model, id: &str) -> bool {
 fn weak_line(ui: &mut egui::Ui, name: &str, text: &str) {
     let r = ui.add(egui::Label::new(egui::RichText::new(text).weak()).wrap());
     r.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, name);
         info.current_text_value = Some(text.to_owned());
         info
     });

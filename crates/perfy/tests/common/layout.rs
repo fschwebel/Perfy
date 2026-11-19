@@ -218,7 +218,8 @@ pub fn row_lefts<S>(h: &Harness<'_, S>, left: f32, (top, bottom): (f32, f32)) ->
                 Vec::new()
             };
             if runs.is_empty() {
-                vec![n.rect()]
+                // egui 0.37 also names a container by its hover text, with no box: no item.
+                rect_of(&node, ppp).into_iter().collect()
             } else {
                 runs
             }

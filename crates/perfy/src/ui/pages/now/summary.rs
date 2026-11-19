@@ -42,7 +42,7 @@ fn age_and_limiter(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
         let shown = short_as_of(model, profile).unwrap_or_else(|| whole.clone());
         let r = ui.label(egui::RichText::new(shown).color(weak));
         r.widget_info(|| {
-            let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "As of");
+            let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, "As of");
             info.current_text_value = Some(whole.clone());
             info
         });

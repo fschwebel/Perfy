@@ -621,7 +621,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &App) -> Option<ViewChange> {
                 ui.visuals().weak_text_color(),
             );
             response.widget_info(|| {
-                let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, NAME);
+                let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, NAME);
                 info.current_text_value = Some(text.clone());
                 info
             });
@@ -706,7 +706,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &App) -> Option<ViewChange> {
     }
     let profile = &app.profile;
     response.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, NAME);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Unknown, true, NAME);
         let shown = format!("{} to {}", profile.date_time(lo), profile.date_time(hi));
         info.current_text_value = Some(match brush {
             Some((a, b)) => format!(

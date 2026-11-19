@@ -9,7 +9,7 @@ pub mod option_row;
 pub mod range_bar;
 pub mod tile;
 
-use eframe::egui::{self, Color32, Response, RichText, Sense, Ui, WidgetInfo, WidgetType};
+use eframe::egui::{self, Color32, Response, RichText, Role, Sense, Ui, WidgetInfo};
 
 /// Shows `value` and exposes it to AccessKit as a node named `name` whose value is `value`, so that screen readers
 /// and tests read "name: value" rather than a bare number.
@@ -21,7 +21,7 @@ pub fn named_value(ui: &mut Ui, name: &str, value: &str, strong: bool) -> Respon
     };
     let response = ui.label(text);
     response.widget_info(|| {
-        let mut info = WidgetInfo::labeled(WidgetType::Other, true, name);
+        let mut info = WidgetInfo::labeled(Role::Unknown, true, name);
         info.current_text_value = Some(value.to_owned());
         info
     });
@@ -38,7 +38,7 @@ pub fn named_value_truncated(ui: &mut Ui, name: &str, value: &str, strong: bool)
     };
     let response = ui.add(egui::Label::new(text).truncate());
     response.widget_info(|| {
-        let mut info = WidgetInfo::labeled(WidgetType::Other, true, name);
+        let mut info = WidgetInfo::labeled(Role::Unknown, true, name);
         info.current_text_value = Some(value.to_owned());
         info
     });
@@ -49,7 +49,7 @@ pub fn named_value_truncated(ui: &mut Ui, name: &str, value: &str, strong: bool)
 pub fn named_value_coloured(ui: &mut Ui, name: &str, value: &str, colour: Color32) -> Response {
     let response = ui.label(RichText::new(value).color(colour));
     response.widget_info(|| {
-        let mut info = WidgetInfo::labeled(WidgetType::Other, true, name);
+        let mut info = WidgetInfo::labeled(Role::Unknown, true, name);
         info.current_text_value = Some(value.to_owned());
         info
     });
@@ -123,7 +123,7 @@ pub fn limiter_fields(
         }
         let node = ui.allocate_response(egui::Vec2::ZERO, Sense::hover());
         node.widget_info(|| {
-            let mut info = WidgetInfo::labeled(WidgetType::Other, true, name);
+            let mut info = WidgetInfo::labeled(Role::Unknown, true, name);
             info.current_text_value = Some(full.to_owned());
             info
         });
@@ -173,7 +173,7 @@ pub fn header_text(ui: &Ui, text: &str) -> String {
 /// Gives a collapsing header drawn with a cut text ([`header_text`]) its whole text as accessible name and hover
 /// text.
 pub fn whole_header_name(header: &Response, whole: &str) {
-    header.widget_info(|| WidgetInfo::labeled(WidgetType::CollapsingHeader, true, whole));
+    header.widget_info(|| WidgetInfo::labeled(Role::DisclosureTriangle, true, whole));
     header.clone().on_hover_text(whole);
 }
 
@@ -286,7 +286,7 @@ pub struct WideForm(egui::Id);
 impl WideForm {
     /// The form kept under `key`.
     pub fn new(key: impl std::hash::Hash + std::fmt::Debug) -> WideForm {
-        WideForm(egui::Id::new(key))
+        WideForm(egui::Id::unique(key))
     }
 
     /// Whether the wide form is drawn at the width `ui` offers. A record due to be measured again is dropped: the
@@ -402,8 +402,19 @@ pub fn spaced_labels(wanted: &[(f32, f32)], (lo, hi): (f32, f32), space: f32) ->
         .collect()
 }
 
-/// The room a separator takes in a row of items, in points: egui 0.36.2's `SeparatorStyle` spacing.
+/// The room a separator takes in a row of items, in points: egui's default `SeparatorStyle` spacing (0.36.2, 0.37.0).
 const SEPARATOR_SPACING: f32 = 6.0;
+
+/// The padding around the text of a [`text_field`], points: egui 0.36's text-edit margin. egui 0.37 pads a text edit
+/// like a button (the look's `button_padding`), which made each field 3 points taller and wider inside and moved the
+/// rows under it; the window keeps the fields it had (item 352).
+pub const TEXT_FIELD_MARGIN: egui::Margin = egui::Margin::symmetric(4, 2);
+
+/// A one-line text field with the window's padding ([`TEXT_FIELD_MARGIN`]); every text field of the window is made
+/// here (test `every_text_field_is_made_by_text_field`).
+pub fn text_field(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text).margin(TEXT_FIELD_MARGIN)
+}
 
 /// The width of an item showing `text` in the body font (a label, or the text of a button or check box: the look
 /// gives the button text the body's font), with `extra` points of its own, in points ([`separate`]).
@@ -796,7 +807,7 @@ pub fn card_row<R>(
         prepared.content_ui.expand_to_include_y(top + height);
         let response = prepared.end(&mut col).interact(Sense::hover());
         let name = card_name(title);
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Other, true, &name));
+        response.widget_info(|| WidgetInfo::labeled(Role::Unknown, true, &name));
         bottom = bottom.max(response.rect.bottom());
         done.push((result, response));
     }
@@ -856,7 +867,7 @@ pub fn card_columns<R>(
         let result = add(i, content);
         let response = prepared.end(&mut col).interact(Sense::hover());
         let name = card_name(title);
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Other, true, &name));
+        response.widget_info(|| WidgetInfo::labeled(Role::Unknown, true, &name));
         if let Some(b) = bottoms.get_mut(c) {
             *b = response.rect.bottom() + ui.spacing().item_spacing.y.max(gap);
         }
@@ -873,6 +884,29 @@ pub fn card_columns<R>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 352: under the window's look a text field is as tall as a button row (`interact_size.y`), as egui 0.36
+    /// drew it; a bare egui 0.37 text edit, padded like a button, is taller.
+    #[test]
+    fn a_text_field_keeps_the_height_of_a_button_row() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(400.0, 200.0))
+            .build_ui_state(
+                |ui, heights: &mut (f32, f32, f32)| {
+                    crate::ui::look::install(ui.ctx(), crate::ui::look::Look::default());
+                    let (mut a, mut b) = (String::from("0.25"), String::from("0.25"));
+                    heights.0 = ui.add(text_field(&mut a).hint_text("field")).rect.height();
+                    let bare = egui::TextEdit::singleline(&mut b).hint_text("bare");
+                    heights.1 = ui.add(bare).rect.height();
+                    heights.2 = ui.spacing().interact_size.y;
+                },
+                (0.0, 0.0, 0.0),
+            );
+        harness.run();
+        let (field, bare, row) = *harness.state();
+        assert_eq!(field, row, "a text field {field} points high, a row {row}");
+        assert!(bare > field, "a bare text edit {bare} points high");
+    }
 
     /// DEC-119: the banner's and the badge's text, and the "Reconnect now" button (the fill as text on white),
     /// reach 4.5:1 on the alert fill in both themes, also where a widget is hovered.

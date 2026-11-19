@@ -27,24 +27,24 @@ audit-as-crates-io = true
 notes = "Git dependency (AMD's ADLX repository, pinned to a full commit SHA; not on crates.io). cargo-vet treats non-crates.io packages as first-party unless told otherwise, so this policy makes it require the own safe-to-deploy audit of that exact revision (M4a.0)."
 
 [[exemptions.accesskit]]
-version = "0.24.1"
+version = "0.25.2"
 criteria = "safe-to-deploy"
-notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through accesskit_consumer, accesskit_windows, accesskit_winit, egui, kittest. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through accesskit_consumer, accesskit_windows, accesskit_winit, egui, kittest. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Moved from 0.24.1 to 0.25.2 on 2026-11-19 (item 352, egui 0.37): required by egui 0.37.0; new properties of the platform-neutral tree schema (an HTML id, per-tree information; data types only). The delta was scanned, not audited line by line: no unsafe code added outside tests, no file, process, network, environment, registry or library-loading call added, no build script or proc-macro added."
 
 [[exemptions.accesskit_consumer]]
-version = "0.35.0"
+version = "0.39.2"
 criteria = "safe-to-deploy"
-notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through accesskit_windows, kittest. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through accesskit_windows, kittest. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Moved from 0.35.0 to 0.39.2 on 2026-11-19 (item 352, egui 0.37): required by accesskit_windows 0.35; tree traversal, text and filter changes, node ids qualified by tree (FullNodeId); hashbrown 0.16 replaced by 0.17 (imported audit); no unsafe code in the crate. The delta was scanned, not audited line by line: no unsafe code added outside tests, no file, process, network, environment, registry or library-loading call added, no build script or proc-macro added."
 
 [[exemptions.accesskit_windows]]
-version = "0.32.1"
+version = "0.35.2"
 criteria = "safe-to-deploy"
-notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through accesskit_winit. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through accesskit_winit. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Moved from 0.32.1 to 0.35.2 on 2026-11-19 (item 352, egui 0.37): required by accesskit_winit 0.34; UI Automation provider objects cached per node (ComObject map), a pooled UTF-16 scratch buffer, Rust 2024 edition fixes; 95 unsafe tokens against 94, the added one an unsafe block inside an existing unsafe fn of the tests; hashbrown 0.16 replaced by 0.17. The delta was scanned, not audited line by line: no unsafe code added outside tests, no file, process, network, environment, registry or library-loading call added, no build script or proc-macro added."
 
 [[exemptions.accesskit_winit]]
-version = "0.32.2"
+version = "0.34.2"
 criteria = "safe-to-deploy"
-notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through egui-winit. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through egui-winit. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Moved from 0.32.2 to 0.34.2 on 2026-11-19 (item 352, egui 0.37): required by egui-winit 0.37.0; an iOS adapter (not compiled on Windows), formatting; the Windows adapter unchanged apart from an import order. The delta was scanned, not audited line by line: no unsafe code added outside tests, no file, process, network, environment, registry or library-loading call added, no build script or proc-macro added."
 
 [[exemptions.arboard]]
 version = "3.6.1"
@@ -102,9 +102,9 @@ criteria = "safe-to-deploy"
 notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through epaint, read-fonts. Imported audits stop at 0.12.1. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
 
 [[exemptions.glifo]]
-version = "0.2.0"
+version = "0.3.0"
 criteria = "safe-to-deploy"
-notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; not compiled for x86_64-pc-windows-msvc (in the cargo-vet graph through feature unification only); reached through vello_cpu. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; not compiled for x86_64-pc-windows-msvc (in the cargo-vet graph through feature unification only); reached through vello_cpu. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Moved from 0.2.0 to 0.3.0 on 2026-11-19 (item 352, egui 0.37): required by vello_cpu 0.2.0; no source change, dependency on vello_common 0.2. The delta was scanned, not audited line by line: no unsafe code added outside tests, no file, process, network, environment, registry or library-loading call added, no build script or proc-macro added."
 
 [[exemptions.glow]]
 version = "0.17.0"
@@ -124,7 +124,7 @@ notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026
 [[exemptions.hashbrown]]
 version = "0.16.1"
 criteria = "safe-to-deploy"
-notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through accesskit_consumer, accesskit_windows. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through accesskit_consumer, accesskit_windows. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Since item 352 (2026-11-19, egui 0.37) hashbrown 0.16.1 is no longer in the graph; the exemption stays as the root of Mozilla's imported delta audits 0.16.1 -> 0.17.0 -> 0.17.1, which certify hashbrown 0.17.1 (reached through accesskit_consumer, accesskit_windows, glifo, vello_cpu; UI only, no build script)."
 
 [[exemptions.image]]
 version = "0.25.10"
@@ -226,20 +226,25 @@ version = "1.1.3+spec-1.1.0"
 criteria = "safe-to-run"
 notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). Dev-only (egui_kittest UI tests of perfy), no build script, not a proc-macro, not a build-dependency; reached through toml. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
 
+[[exemptions.unicode-properties]]
+version = "0.1.5"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through epaint. No imported audit covers this version (Mozilla trusts its publisher Manishearth, a trusted entry that cargo-vet does not import). Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Added on 2026-11-19 (item 352, egui 0.37): Unicode property tables (general category, emoji) with lookup functions, 3,511 lines, no unsafe code, no dependency, no I/O; licence (MIT OR Apache-2.0) AND Unicode-3.0."
+
 [[exemptions.uuid]]
 version = "1.26.1"
 criteria = "safe-to-deploy"
 notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through accesskit. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
 
 [[exemptions.vello_common]]
-version = "0.1.0"
+version = "0.2.0"
 criteria = "safe-to-deploy"
-notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through glifo, vello_cpu. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through glifo, vello_cpu. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Moved from 0.1.0 to 0.2.0 on 2026-11-19 (item 352, egui 0.37): required by vello_cpu 0.2.0; SIMD path flattening, atlas allocation errors with diagnostics, renderer probe features in safe code (1 unsafe token, unchanged). The delta was scanned, not audited line by line: no unsafe code added outside tests, no file, process, network, environment, registry or library-loading call added, no build script or proc-macro added."
 
 [[exemptions.vello_cpu]]
-version = "0.1.0"
+version = "0.2.0"
 criteria = "safe-to-deploy"
-notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through epaint. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through epaint. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe. Moved from 0.1.0 to 0.2.0 on 2026-11-19 (item 352, egui 0.37): required by epaint 0.37.0; lazy initialisation of the render dispatcher, SIMD casts through fearless_simd bitcast, an image sampler extend-mode fix (1 unsafe token, unchanged). The delta was scanned, not audited line by line: no unsafe code added outside tests, no file, process, network, environment, registry or library-loading call added, no build script or proc-macro added."
 
 [[exemptions.web-time]]
 version = "1.1.0"

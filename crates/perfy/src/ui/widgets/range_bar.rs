@@ -229,7 +229,7 @@ pub fn custom_row(
         for (name, text) in [("From", from), ("To", to)] {
             let label = ui.label(name);
             let r = ui.add(
-                egui::TextEdit::singleline(text)
+                widgets::text_field(text)
                     .desired_width(130.0)
                     .hint_text(pattern),
             );

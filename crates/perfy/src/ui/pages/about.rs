@@ -153,7 +153,7 @@ pub const FONT_LICENCES: &str = "Font licences";
 /// window (DEC-174: the OFL and the ISC licence ask that their texts accompany the fonts). One named value per
 /// paragraph, `Font licence paragraph <n>`.
 fn font_licences(ui: &mut egui::Ui) {
-    let key = egui::Id::new("perfy-settings-font-licences-open");
+    let key = egui::Id::unique("perfy-settings-font-licences-open");
     let open = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
     let button = ui
         .button(if open {
@@ -198,7 +198,7 @@ pub fn font_licence_paragraphs() -> Vec<String> {
 /// the GNU General Public License, version 3. Open or closed is kept in egui's memory for the session, as for the
 /// changelog.
 fn licence(ui: &mut egui::Ui) {
-    let key = egui::Id::new("perfy-settings-licence-open");
+    let key = egui::Id::unique("perfy-settings-licence-open");
     let open = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
     let button = ui
         .button(if open { "Hide licence" } else { "Licence" })
@@ -234,7 +234,7 @@ pub fn licence_text(ui: &mut egui::Ui, paragraphs: &[crate::ui::licence::Paragra
 /// The Changelog button of About and, once opened, the changelog compiled into the window (item 27): the main
 /// changes per release, newest first, in plain words. Open or closed is kept in egui's memory for the session.
 fn changelog(ui: &mut egui::Ui) {
-    let key = egui::Id::new("perfy-settings-changelog-open");
+    let key = egui::Id::unique("perfy-settings-changelog-open");
     let open = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
     let button = ui
         .button(if open { "Hide changelog" } else { "Changelog" })
@@ -310,7 +310,7 @@ fn connection(ui: &mut egui::Ui, app: &mut App) {
             ui.horizontal(|ui| {
                 ui.label("Console-host pipe:");
                 ui.add(
-                    egui::TextEdit::singleline(&mut app.dev_pipe)
+                    crate::ui::widgets::text_field(&mut app.dev_pipe)
                         .hint_text("perfy-dev-<pid>-<hex> or perfy-test-<uuid>")
                         .desired_width(320.0),
                 );

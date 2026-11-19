@@ -43,7 +43,7 @@ use crate::ui::lanes::{self, Fill, Lane};
 use crate::ui::model::Model;
 use crate::ui::pages::timeline;
 use crate::ui::widgets;
-use eframe::egui::{self, RichText, WidgetInfo, WidgetType};
+use eframe::egui::{self, RichText, Role, WidgetInfo};
 use perfy_analyze::label::State;
 use perfy_model::time::Timestamp;
 use perfy_wire::timeline::{SessionLine, TimelineReply};
@@ -644,7 +644,7 @@ impl Hold {
 }
 
 /// Gives a widget the accessible name `name` instead of its visible text.
-fn named(response: &egui::Response, kind: WidgetType, name: &str) {
+fn named(response: &egui::Response, kind: Role, name: &str) {
     response.widget_info(|| WidgetInfo::labeled(kind, true, name));
 }
 
@@ -680,7 +680,7 @@ pub(super) fn header(
                 HeaderAction::MoveDown,
             );
         });
-        named(&menu.response, WidgetType::Button, "Lanes menu");
+        named(&menu.response, Role::Button, "Lanes menu");
         if ui.button("Remove lanes").clicked() {
             action = Some(HeaderAction::Remove);
         }
@@ -1070,8 +1070,7 @@ const SWATCH: egui::Vec2 = egui::vec2(16.0, 11.0);
 /// A swatch of `fill`, named "Legend: <name>" for AccessKit.
 fn swatch(ui: &mut egui::Ui, fill: Fill, name: &str) {
     let (rect, response) = ui.allocate_exact_size(SWATCH, egui::Sense::hover());
-    response
-        .widget_info(|| WidgetInfo::labeled(WidgetType::Other, true, format!("Legend: {name}")));
+    response.widget_info(|| WidgetInfo::labeled(Role::Unknown, true, format!("Legend: {name}")));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         painter.rect_filled(rect, 1.0, ui.visuals().extreme_bg_color);

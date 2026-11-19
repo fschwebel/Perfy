@@ -29,7 +29,7 @@ const TILE_HEIGHT: f32 = 128.0;
 
 /// The memory key of the card a tile click asks Now to scroll to.
 pub(super) fn scroll_target() -> egui::Id {
-    egui::Id::new("perfy-now-scroll-to")
+    egui::Id::unique("perfy-now-scroll-to")
 }
 
 /// The six tiles and the card each one leads to.

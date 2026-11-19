@@ -1087,6 +1087,7 @@ fn each_page_keeps_its_own_scroll_offset() {
                 unit: egui::MouseWheelUnit::Line,
                 delta: egui::vec2(0.0, -10.0),
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
                 modifiers: egui::Modifiers::NONE,
             });
             h.run_steps(2);
@@ -2793,8 +2794,8 @@ fn repaint_delays(ctx: &egui::Context) -> Arc<std::sync::Mutex<Vec<std::time::Du
     delays
 }
 
-/// P-F05: live data alone asks for one repaint after a delay (egui takes its predicted frame time off the delay),
-/// so that the frames of one second are drawn together.
+/// P-F05: live data alone asks for one repaint after a delay (egui 0.36 took its predicted frame time off the delay,
+/// egui 0.37 passes it as asked), so that the frames of one second are drawn together.
 #[test]
 fn live_data_asks_for_a_repaint_after_a_delay() {
     let ctx = egui::Context::default();
@@ -2993,12 +2994,12 @@ fn live_data_every_second_is_drawn_once_a_second() {
     let batches: Vec<f64> = (0..10).map(|k| 0.5 + f64::from(k)).collect();
     let passes = pass_times(&batches, 10.0);
     assert_eq!(passes.len(), batches.len(), "{passes:?}");
+    // Since egui 0.37 the pass comes the whole delay after its batch (0.36 came its predicted frame time earlier): a
+    // wait of the delay itself, up to the rounding of the times in seconds, is within it.
+    let delay = perfy::ui::LIVE_REPAINT_DELAY.as_secs_f64() + 1e-9;
     for (pass, batch) in passes.iter().zip(&batches) {
         let wait = pass - batch;
-        assert!(
-            wait > 0.0 && wait <= perfy::ui::LIVE_REPAINT_DELAY.as_secs_f64(),
-            "{passes:?}"
-        );
+        assert!(wait > 0.0 && wait <= delay, "{passes:?}");
     }
 }
 

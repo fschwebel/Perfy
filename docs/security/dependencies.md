@@ -30,7 +30,7 @@ PresentMon, PawnIO) follow the vendor-loading rules of the threat model; §11 on
    RustSec advisory, licence allowed by `deny.toml` (§4), certified by cargo-vet (§3), listed in §10 and in `deny.toml`
    `[bans] allow` in the same commit.
 3. **Minimal features**: `default-features = false` and an explicit feature list wherever a crate has default features;
-   the UI crates are pinned exactly (`=0.36.2`, `=0.37.0`). `Cargo.lock` is committed; checks use `--locked`, release
+   the UI crates are pinned exactly (`=0.37.0`, `=0.38.0`). `Cargo.lock` is committed; checks use `--locked`, release
    builds `--locked --offline` with a fresh target directory. `--all-features` is never used to build.
 4. **Build-time code is privileged** (ADV-07). Build scripts and proc-macros run as the developer, in the same `target\`
    as `perfy-collector` and `perfy-broker`, and could alter them before they are hashed. Every build script, proc-macro
@@ -63,7 +63,7 @@ Adding or updating a crate (one commit per crate change):
 | `perfy-collector.exe` | service `Perfy`, `NT SERVICE\Perfy`, no admin | `windows-sys` 0.61.2 + `windows-link` 0.2.1; `rusqlite` 0.41.1 (`default-features = false, features = ["bundled"]`) | `libsqlite3-sys` build script, with `cc`, `find-msvc-tools`, `shlex`, `pkg-config`, `vcpkg` | 13 crates, no proc-macro (§10.4) |
 | `perfy-broker.exe` and its `--helper rmsdk` / `--helper pawnio` children | optional service `PerfyBroker`, LocalSystem | `windows-sys` + `windows-link` only | with feature `rmsdk` only: `cc` (+ `find-msvc-tools`, `shlex`), called by the first-party build script that compiles the C++ shim against the user's SDK headers | 2 crates linked |
 | `perfy-agent.exe` | the reader account; autostart through an HKLM Run value with a supervisor | `windows-sys` + `windows-link`, `amd-adlx` (types and vtables only); NVML through the first-party `perfy-gpu-nvidia` (no third-party crate, CP.1) | none | 3 crates |
-| `perfy.exe` (UI and CLI clients) | the reader account | `eframe` =0.36.2 (glow), `egui` =0.36.2, `egui_plot` =0.37.0, `windows-sys` (through `perfy-win`) | UI-tree build scripts and proc-macros (§10.5) | 110 third-party packages linked or expanded (normal edges), 116 with build-dependencies, 126 with the dev-dependencies (M5.0.2); the first-party dev-dependency `perfy-store` (POWER-COVERAGE regression test) adds the collector's certified `rusqlite` set to the test tree only |
+| `perfy.exe` (UI and CLI clients) | the reader account | `eframe` =0.37.0 (glow, clipboard), `egui` =0.37.0, `egui_plot` =0.38.0, `windows-sys` (through `perfy-win`) | UI-tree build scripts and proc-macros (§10.5) | 110 third-party packages linked or expanded (normal edges), 116 with build-dependencies, 126 with the dev-dependencies (M5.0.2); the first-party dev-dependency `perfy-store` (POWER-COVERAGE regression test) adds the collector's certified `rusqlite` set to the test tree only (135 with the dev-dependencies since); item 352 (egui 0.37): still 110 and 116 |
 | `perfy_setup.dll` (M3b.13: the `perfy_setup` cdylib target of the `perfy-broker` package, so no new crate and the broker's graph policy applies) | msiexec custom-action server (SYSTEM), streamed from the Binary table | `windows-sys` + `windows-link` only; static C runtime (`build.rs` link arguments for the cdylib only); imports kernel32, advapi32, ntdll, msi, netapi32, bcryptprimitives and api-ms-win-core only (measured on the release build) | none | 2 crates |
 | `xtask` | the developer | none (std only) | none | 0 |
 
@@ -110,12 +110,13 @@ administrator (ADV-07).
 
 | Crate | Features | Tree effect | Purpose |
 |---|---|---|---|
-| `egui_kittest` =0.36.2 | `default-features = false` (no `wgpu`, `snapshot` or `eframe` feature) | +10 crates (M5.0.2): `egui_kittest`, `kittest` 0.4.0, `serde`, `serde_core`, `serde_derive` 1.0.228, `serde_spanned` 1.1.1, `toml` 1.1.6, `toml_datetime` 1.1.1, `toml_parser` 1.1.3, `winnow` 1.0.4 | UI behaviour tests through AccessKit queries only (M5); first test in `crates/perfy/src/ui.rs` |
+| `egui_kittest` =0.37.0 | `default-features = false` (no `wgpu`, `snapshot` or `eframe` feature) | +10 crates (M5.0.2): `egui_kittest`, `kittest` 0.5.0 (0.4.0 until item 352), `serde`, `serde_core`, `serde_derive` 1.0.228, `serde_spanned` 1.1.1, `toml` 1.1.6, `toml_datetime` 1.1.1, `toml_parser` 1.1.3, `winnow` 1.0.4 | UI behaviour tests through AccessKit queries only (M5); first test in `crates/perfy/src/ui.rs` |
 | `toml` 1.1 | chosen at entry | the `toml` 1.1 stack | differential tests of the in-house TOML-subset parser (DEP-8; timing in §12) |
 | `perfy-testkit` (first-party) | std only | none | replaces `proptest` (`check`: seeded, reproducible property runner), `insta` (`golden::assert_text`, `golden::assert_bytes`, `PERFY_BLESS=1` rewrites), `tempfile` (`TestDir`, removed on drop) and `criterion` (in-house timing, M1b) (DEC-77) |
 
 `proptest`, `insta`, `tempfile`, `criterion` and `wgpu` are not used (§10.7). README screenshots come from `xtask screenshots`
-(`examples/gallery --readme`: eframe glow, synthetic data, `ViewportCommand::Screenshot`, PNG written with the `image`
+(`examples/gallery --readme`: eframe glow, synthetic data, `Context::request_screenshot` (`ViewportCommand::Screenshot`
+with a callback since egui 0.37), PNG written with the `image`
 crate already in the UI tree); eframe's `__screenshot` feature is never enabled.
 
 ### 2.3 `windows-sys` features
@@ -262,7 +263,7 @@ rationale and an end date no more than 12 months after its creation, and is re-a
 | kennykerr | `user-id = 64539` | `windows-sys`, `windows-link` (all binaries); since M5.0.2 for the UI tree only: `windows`, `windows-core`, `windows-collections`, `windows-future`, `windows-numerics`, `windows-result`, `windows-strings`, `windows-threading`, `windows-implement`, `windows-interface`, `windows-targets`, `windows_x86_64_msvc` (also covering `windows-sys` 0.52.0 and 0.60.2) | all binaries (windows-sys, windows-link); UI only (the rest) | safe-to-deploy | Microsoft's generated Windows bindings; the UI reaches the `windows` crate through `accesskit_windows` (UI Automation). Every version in the lockfile was published by kennykerr (crates.io API, 2026-10-04) |
 | rust-lang/cc-rs | `trusted-publisher = "github:rust-lang/cc-rs"` | `cc`, `find-msvc-tools` | build time (`libsqlite3-sys`, broker shim) | safe-to-deploy | releases since `cc` 1.3.0 (2026-07-18) are published only through crates.io Trusted Publishing from that repository, so no user publisher exists |
 | dtolnay | `user-id = 3618` | `proc-macro2` 1.0.106, `quote` 1.0.47, `syn` 2.0.119 and 3.0.6, `unicode-ident` 1.0.18, `thiserror` and `thiserror-impl` 2.0.20 (entries written M5.0.2; `proc-macro2`, `unicode-ident` and the `serde` crates are also covered by imported audits at the pinned versions) | UI and dev only | safe-to-deploy | proc-macro stack of the UI tree |
-| rerunio | `user-id = 197939` (login `rerunio`, name Rerun; co-owner with emilk of every egui crate, sole owner of `kittest`; crates.io owners API, 2026-10-04) | `eframe`, `egui`, `egui-winit`, `egui_glow`, `egui_plot`, `egui_kittest`, `emath`, `ecolor`, `epaint`, `epaint_default_fonts`, `kittest` (entries written M5.0.2; every locked version was published by rerunio) | UI and dev only | safe-to-deploy | egui release account; no registry audits any egui crate |
+| rerunio | `user-id = 197939` (login `rerunio`, name Rerun; co-owner with emilk of every egui crate, sole owner of `kittest`; crates.io owners API, 2026-10-04) | `eframe`, `egui`, `egui-winit`, `egui_glow`, `egui_plot`, `egui_kittest`, `emath`, `ecolor`, `epaint`, `epaint_default_fonts`, `kittest` (entries written M5.0.2; every locked version was published by rerunio; item 352: the egui crates 0.37.0 of 2026-10-15, `egui_plot` 0.38.0 of 2026-10-19 and `kittest` 0.5.0 of 2026-10-05 too, crates.io API 2026-11-19) | UI and dev only | safe-to-deploy | egui release account; no registry audits any egui crate |
 
 All entries end on 2027-09-30. cargo-vet 0.10.2 accepted the entries in the commit that brings their crates in.
 
@@ -277,7 +278,7 @@ All entries end on 2027-09-30. cargo-vet 0.10.2 accepted the entries in the comm
 | `libsqlite3-sys` | 0.38.2 → 0.39.1 | delta | safe-to-deploy | done 2026-11-19 (item 351): whole build script read again (bundled path unchanged except that `SQLITE_ENABLE_MEMORY_MANAGEMENT` left the fixed defines, 18 remain; `LIBSQLITE3_FLAGS` still comes after them; SQLCipher moved to the optional `sqlcipher-src`, off), `src/lib.rs` unchanged, `src/error.rs` import order. Bundled SQLite 3.54.1 byte-identical to sqlite.org (§7). Bindings: the 85 `sqlite3_*` functions named in the compiled rusqlite files match `sqlite3.h` 3.54.1 in argument count and types, and 509 of 512 integer constants equal the header (the other 3 are aliases), checked mechanically. Conditions unchanged (§8) | any version change, with §7 |
 | `amd-adlx` | `0.1.0@git:6c16577f11aff8e8f9f349ee4dc725a8a681b51c` | full | safe-to-deploy | done 2026-10-04 (M4a.0): all 4,425 Rust lines (16 files), manifest, licence and README of `Samples/rust/amd-adlx`. No build script, proc-macro, dependency or feature. 96 `repr(C)` vtable and interface structs, checked mechanically against the C vtables of the SDK headers of the same commit (scratch copy, not committed): 94 match in method order and argument count, 2 display interfaces are absent from the public headers and unused. 921 `unsafe` tokens: 918 fn-pointer types, 2 unsafe blocks and 1 unsafe fn, all in the helper loader (bare-name `LoadLibraryW`, `GetProcAddress`, `FreeLibrary`; no other powerful import). Conditions: `AdlxHelper` never referenced (licence step); interfaces past `IADLXGPUMetrics`/`IADLXGPUMetricsSupport` used only after `QueryInterface` returned them; agent only (graph test). cargo-vet treats a git package as first-party unless `[policy.amd-adlx] audit-as-crates-io = true` (set), which makes this audit required | every SHA change |
 | UI-tree build-time crates not covered by an import or a trusted entry (M5.0.2, 2026-10-04; scope and findings in each `notes` field of `supply-chain/audits.toml`, working notes not committed) | see below | full or delta | safe-to-deploy | build scripts, proc-macros and build-dependencies reviewed completely; the runtime code compiled for `x86_64-pc-windows-msvc` with the resolved features reviewed for unsafe code and powerful imports (the `rusqlite` precedent); code for other platforms out of scope and named as such | any version change |
-| `winit` | 0.30.13 | full (Windows code) | safe-to-deploy with conditions | about 440 unsafe lines of Win32 FFI. Findings: the OLE drop target uses the storage medium a drag source returns without checking its type and frees it with `DragFinish` (memory corruption from a malicious drag source on the same desktop at the same or a higher integrity level), `QueryInterface` aborts; the registered message `Winit::ExecMsg` calls a pointer taken from `WPARAM` (same-desktop senders at the same or a higher integrity level); `uxtheme.dll` loaded by bare name; `Icon::from_rgba` size check can overflow in u32. Conditions applied by Perfy: drag and drop off (`crates/perfy/src/ui.rs`, tested), no icon from a path, no `msg_hook`, no `DeviceEvents::Always`, DLL search restricted to System32 before the window, install under Program Files. Not fixed upstream yet: report to winit is a follow-up | any version change |
+| `winit` | 0.30.13 | full (Windows code) | safe-to-deploy with conditions | about 440 unsafe lines of Win32 FFI. Findings: the OLE drop target uses the storage medium a drag source returns without checking its type and frees it with `DragFinish` (memory corruption from a malicious drag source on the same desktop at the same or a higher integrity level), `QueryInterface` aborts; the registered message `Winit::ExecMsg` calls a pointer taken from `WPARAM` (same-desktop senders at the same or a higher integrity level); `uxtheme.dll` loaded by bare name; `Icon::from_rgba` size check can overflow in u32. Conditions applied by Perfy: drag and drop off (`crates/perfy/src/ui.rs`, tested), no icon from a path, no `msg_hook`, no `DeviceEvents::Always`, DLL search restricted to System32 before the window, install under Program Files (re-verified with eframe 0.37.0 and egui-winit 0.37.0, item 352). Not fixed upstream yet: report to winit is a follow-up | any version change |
 | `ahash` | 0.8.12 | full | safe-to-deploy | features `no-rng`, `std`; build script reads `CARGO_CFG_TARGET_ARCH` and runs `rustc --version` through `version_check`; 3 SIMD unsafe blocks compiled (AES-NI paths are not, x86-64-v3 has no `aes`); fixed hash keys, weak HashDoS resistance, acceptable for UI-internal maps | any version change |
 | `parking_lot_core` | 0.9.12 | full (Windows backend) | safe-to-deploy | keyed events and WaitOnAddress resolved with `GetModuleHandleA` and `GetProcAddress` (no library loading); about 85 unsafe uses reviewed | any version change |
 | `unicode-general-category` | 1.1.0 | full | safe-to-deploy | build script writes only `OUT_DIR/category.rs` from bundled data tables; no unsafe | any version change |
@@ -286,7 +287,9 @@ All entries end on 2027-09-30. cargo-vet 0.10.2 accepted the entries in the comm
 | `bytemuck_derive` | 1.9.3 → 1.10.2 | delta | safe-to-deploy | proc-macro; enum support for `NoUninit` with a const padding assertion; token generation only | any version change |
 | `litrs` | 0.4.1 → 1.0.0 | delta | safe-to-deploy | build-time (through `document-features`); literal parsing, no unsafe, no I/O | any version change |
 | `log` | 0.4.29 → 0.4.33 | delta | safe-to-deploy | build-time (through `gl_generator`) and UI runtime; key type change, no unsafe change | any version change |
-| GL build chain: `glutin` 0.32.3, `glutin-winit` 0.5.0, `glutin_egl_sys` 0.7.1, `glutin_wgl_sys` 0.6.1, `khronos_api` 3.1.0, `gl_generator` 0.14.0, `xml-rs` 0.8.29 | see entries | full | safe-to-deploy | `glutin` (with conditions): about 160 unsafe blocks of WGL/EGL FFI; `opengl32.dll` loaded by bare name with `LoadLibraryW` (System32 only after Perfy's `SetDefaultDllDirectories`) or from the path in `GLUTIN_WGL_OPENGL_DLL`; the EGL fallback loads `libEGL.dll`, then `atioglxx.dll`, with `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` (application directory included); driver-trust gaps (unclamped `set_len` after `wglChoosePixelFormatARB`, no NULL check on extension strings). Conditions applied: `perfy ui` refuses to start while `GLUTIN_WGL_OPENGL_DLL` is set (tested), System32-only DLL search, `/DEPENDENTLOADFLAG:0x800`, admin-only install directory. The `_sys` crates generate bindings into `OUT_DIR` from the bundled Khronos XML (`khronos_api`: 64 XML and 2 IDL text files, no binaries) with `gl_generator` and `xml-rs` (`forbid(unsafe_code)`, no external entities); `glutin_wgl_sys` adds the static `opengl32` import. `libloading` 0.8.9 (runtime, UI) was audited in the same pass instead of exempted | any version change |
+| GL build chain: `glutin` 0.32.3, `glutin-winit` 0.5.0, `glutin_egl_sys` 0.7.1, `glutin_wgl_sys` 0.6.1, `khronos_api` 3.1.0, `gl_generator` 0.14.0, `xml-rs` 0.8.29 | see entries | full | safe-to-deploy | `glutin` (with conditions): about 160 unsafe blocks of WGL/EGL FFI; `opengl32.dll` loaded by bare name with `LoadLibraryW` (System32 only after Perfy's `SetDefaultDllDirectories`) or from the path in `GLUTIN_WGL_OPENGL_DLL`; the EGL fallback loads `libEGL.dll`, then `atioglxx.dll`, with `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` (application directory included); driver-trust gaps (unclamped `set_len` after `wglChoosePixelFormatARB`, no NULL check on extension strings). Conditions applied: `perfy ui` refuses to start while `GLUTIN_WGL_OPENGL_DLL` is set (tested), System32-only DLL search, `/DEPENDENTLOADFLAG:0x800`, admin-only install directory (re-verified with eframe 0.37.0, item 352: a third context attempt, a compatibility profile, through the same display; no other library loaded). The `_sys` crates generate bindings into `OUT_DIR` from the bundled Khronos XML (`khronos_api`: 64 XML and 2 IDL text files, no binaries) with `gl_generator` and `xml-rs` (`forbid(unsafe_code)`, no external entities); `glutin_wgl_sys` adds the static `opengl32` import. `libloading` 0.8.9 (runtime, UI) was audited in the same pass instead of exempted | any version change |
+| `log` | 0.4.33 → 0.4.34 | delta | safe-to-deploy | done 2026-11-19 (item 352): the egui 0.37 crates require `^0.4.34`, the lowest version taken (0.4.35 is published through Trusted Publishing from `github:rust-lang/log`, not a Perfy trusted publisher); a new `alloc` feature (enabled by `std`) now gates `set_boxed_logger` and `impl Log for Box<T>`, bodies unchanged; no unsafe change, dependency, build script or I/O | any version change |
+| `smallvec` | 1.15.2 → 1.16.0 | delta | safe-to-deploy | done 2026-11-19 (item 352): `egui` and `epaint` 0.37 require `^1.16`, and the collector links the same version through `rusqlite`. 1.16.0 (2026-09-01, published by jdm) is the lowest accepted version; no registry audits a 1.16 release. Both versions formatted with the same rustfmt and compared: only the nightly-only `debugger_visualizer` feature removed (crate attribute, natvis reference, two dev-dependencies) and `use` declarations grouped; no code, `unsafe`, dependency or build change. Later 1.16.x add unsafe code in `push` and `retain`, and 1.16.4 and 1.16.5 come from a new owner (`alejandro-vaz`, the repository moved to `github.com/smallvec/smallvec`): not taken. A change to the collector's tree: `security-review` of the diff before the collector next runs elevated or as a service, listed in the next gate report | any version change |
 
 Imports do not suffice for SQLite: Mozilla's `rusqlite` and `libsqlite3-sys` audits are delta-only chains whose
 baselines (0.27.0 and 0.25.2) are not imported and which end at 0.37.0 and 0.35.0; Google's audits of both are
@@ -304,6 +307,13 @@ baselines (0.27.0 and 0.25.2) are not imported and which end at 0.37.0 and 0.35.
   (`toml`, `toml_parser`, `winnow`, through `egui_kittest`) at safe-to-run, none with a build script, proc-macro or
   build-dependency role (checked against `cargo metadata` targets and the build edges); 7 of them (`fax`, `glifo`,
   `quick-error`, `tiff`, `weezl`, `zune-core`, `zune-jpeg`) are not compiled for Windows. The list is §10.8.
+- Item 352 (2026-11-19, egui 0.37): the exemptions of `accesskit`, `accesskit_consumer`, `accesskit_windows`,
+  `accesskit_winit`, `glifo`, `vello_common` and `vello_cpu` moved to the versions egui 0.37 requires after a scan
+  of each delta (no unsafe code added outside tests, no file, process, network, environment, registry or
+  library-loading call, no build script or proc-macro); `unicode-properties` 0.1.5 (through `epaint` 0.37; no
+  unsafe code, no dependency) is exempted; `hashbrown` 0.16.1 left the graph, its exemption kept as the root of
+  Mozilla's imported delta audits to 0.17.1, which certify `hashbrown` 0.17.1. Still 48 exemptions, none with a
+  build script, proc-macro or build-dependency role.
 
 ### 3.7 Coverage
 
@@ -325,6 +335,9 @@ baselines (0.27.0 and 0.25.2) are not imported and which end at 0.37.0 and 0.35.
 - M4a.0 (2026-10-04), 148 crates (`Vetting Succeeded (99 fully audited, 1 partially audited, 48 exempted)`): the
   git package `amd-adlx` by its own full audit; checked to fail (`missing ["safe-to-deploy"]`) when the audit names
   another revision.
+- Item 352 (2026-11-19), egui 0.37: still 148 crates and `Vetting Succeeded (99 fully audited, 1 partially audited,
+  48 exempted)`; the egui crates by the rerunio entries (publishers recorded in `imports.lock`), `log` and
+  `smallvec` by imported audits plus own delta audits, the rest of the changed crates by exemptions (§3.6).
 
 ## 4. cargo-deny configuration (`deny.toml`)
 
@@ -336,7 +349,7 @@ sub-milestone end and before each gate.
 | `[graph]` | `targets` | `["x86_64-pc-windows-msvc"]` | same platform filter as cargo-vet |
 | `[graph]` | `all-features` | `true` | feature-gated code (`rmsdk`, `failpoints`) is checked too; builds never use `--all-features` |
 | `[licenses]` | `allow` | `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `MPL-2.0` | permissive only; anything else fails, the GPL, AGPL and LGPL families included |
-| `[licenses]` | `exceptions` | `clipboard-win` 5.4.3 and `error-code` 3.4.0: `BSL-1.0`; `epaint_default_fonts` 0.36.2: `OFL-1.1` and `Ubuntu-font-1.0` (written M5.0.2, exact versions) | crate-scoped (decision DEC-59); the font licence texts go into `THIRD-PARTY-NOTICES` and Settings / About |
+| `[licenses]` | `exceptions` | `clipboard-win` 5.4.3 and `error-code` 3.4.0: `BSL-1.0`; `epaint_default_fonts` 0.37.0 (0.36.2 until item 352): `OFL-1.1` and `Ubuntu-font-1.0` (written M5.0.2, exact versions) | crate-scoped (decision DEC-59); the font licence texts go into `THIRD-PARTY-NOTICES` and Settings / About |
 | `[licenses.private]` | `ignore` | `true` | the first-party members (`publish = false`) are Perfy itself, GPL-3.0-or-later (DEC-155, `LICENSE`); the allow-list above stays a list of third-party licences, so a GPL dependency still fails |
 | `[bans]` | `allow` | exactly the crates of §10 | true allow-list: any other crate fails |
 | `[bans]` | `deny` | networking crates (`reqwest`, `hyper`, `ureq`, `isahc`, `curl`, `native-tls`, `rustls`), `duckdb`, `bincode`, each with its reason (§10.7) | explicit, although the allow-list already excludes them |
@@ -390,6 +403,13 @@ To check when the file is written *(unverified against cargo-deny 0.20.2)*:
   `tracing-core` 0.1.34, `tracing-attributes` 0.1.30, `memchr` 2.7.5. Pinned to the lowest version the dependents
   accept, to keep own delta audits small: `bytemuck_derive` 1.10.2, `log` 0.4.33, `jobserver` 0.1.34 (0.1.35 would
   add `getrandom` 0.4).
+- Item 352 (2026-11-19, egui 0.37; cut-off 2026-11-05, every version checked against the crates.io API): `eframe`,
+  `egui`, `egui-winit`, `egui_glow`, `egui_kittest`, `emath`, `ecolor`, `epaint`, `epaint_default_fonts` 0.37.0
+  (2026-10-15), `egui_plot` 0.38.0 (2026-10-19), `kittest` 0.5.0 (2026-10-05), `accesskit` 0.25.2,
+  `accesskit_consumer` 0.39.2, `accesskit_windows` 0.35.2, `accesskit_winit` 0.34.2 (2026-10-25),
+  `unicode-properties` 0.1.5 (2026-10-31), `vello_common` and `vello_cpu` 0.2.0 and `glifo` 0.3.0 (2026-08-07;
+  newer releases exist, `epaint` 0.37 requires `vello_cpu` ^0.2.0). Pinned to the lowest version the dependents
+  accept, to keep own delta audits small: `smallvec` 1.16.0 (1.16.6 of 2026-11-18 is too young) and `log` 0.4.34.
 
 ## 6. Automated checks
 
@@ -540,6 +560,7 @@ lists the crates of other platforms (348 entries at M5.0.2).
 | 2026-11-16 | 288 | 148 | `clipboard-win` 5.4.1 → 5.4.3 (published 2026-10-23, past the 14-day cooldown): 5.4.1 was yanked, which `cargo deny`'s advisories check refuses; the exemption (§3.6) moved to 5.4.3 after the delta was read: the HTML fragment read from the clipboard is copied through a bounds-checked slice (5.4.1 checked its size, not its start, before `ptr::copy_nonoverlapping`), a 5 ms sleep between attempts to open the clipboard, documentation; no `unsafe`, build script or dependency added |
 | 2026-11-19 | 350 | 148 | `cc` 1.4.7 → 1.11.0 and `find-msvc-tools` 0.1.13 → 0.1.15 (published 2026-11-02 and 2026-10-19 through Trusted Publishing from `github:rust-lang/cc-rs`, crates.io API; the trusted entries cover them once `cargo vet` fetched their publisher); changelog 1.5.0 to 1.11.0 read for MSVC: `-Brepro` and the `/guard:cf` pin unchanged in the build output, the new `CC_PREFER_CLANG_CL_OVER_MSVC` refused by the environment check; `sqlite_build_is_pinned` unchanged |
 | 2026-11-19 | 351 | 148 | `rusqlite` 0.40.2 → 0.41.1 and `libsqlite3-sys` 0.38.2 → 0.39.1 (published 2026-10-28 and 2026-10-25 by gwenn, crates.io API; 0.42.0, 0.43.0 and `libsqlite3-sys` 0.40.0 were too young), bundled SQLite 3.53.2 → 3.54.1; own delta audits (§3.5), provenance (§7); no crate added to or removed from any tree; three new `clippy.toml` bans; `sqlite_build_is_pinned` golden changed in three lines (§7) |
+| 2026-11-19 | 352 | 148 | egui 0.37: `eframe`, `egui`, `egui_kittest` 0.36.2 → 0.37.0 and `egui_plot` 0.37.0 → 0.38.0 with their crates (§10.8); `hashbrown` 0.16.1 out, `unicode-properties` 0.1.5 in; `smallvec` 1.15.2 → 1.16.0 (collector tree too) and `log` 0.4.33 → 0.4.34 by own delta audits (§3.5) |
 
 ### 10.2 Direct crates: identity
 
@@ -553,10 +574,10 @@ Facts verified on 2026-10-03 by the security review (DEP-6, DEP-7, DEP-10) unles
 | `libsqlite3-sys` (through `rusqlite`) | 0.39.1 since item 351 (0.40.0 was too young); 0.38.2 at entry | 2026-10-25 (0.38.2: 2026-08-08) | MIT | owners thomcc, gwenn; 0.39.1 published by gwenn (crates.io API, 2026-11-19) | collector | M1a |
 | `cc` | 1.11.0 since item 350 (2026-11-19; 1.11.1 and 1.11.2 were too young), 1.4.7 at entry (1.5.0, 1.5.1 and 1.6.0 were too young) | 2026-11-02 (1.4.7: 2026-09-18) | MIT OR Apache-2.0 | Trusted Publishing from `github:rust-lang/cc-rs` (all releases since 1.3.0) | build time: `libsqlite3-sys`, later the broker shim | M1a.12 |
 | `amd-adlx` | 0.1.0, git `GPUOpen-LibrariesAndSDKs/ADLX` path `Samples/rust/amd-adlx`, `rev = "6c16577f11aff8e8f9f349ee4dc725a8a681b51c"` ("ADLX SDK v2.0", committed 2026-09-10; on 2026-10-04 the only commit that touches the crate, so also the newest one past the 14-day cooldown; the 5 later commits of the repository change other folders) | not on crates.io (404); commit date 2026-09-10 | MIT (AMD, 2021-2025) | none (AMD repository) | agent (`perfy-gpu-amd`) | M0b.6 (ADLX capability dump); entered at M4a.0 |
-| `eframe` | =0.36.2, `default-features = false, features = ["accesskit", "default_fonts", "glow"]` | 2026-09-08 | MIT OR Apache-2.0 | owners emilk and rerunio; this version published by rerunio (197939) | `perfy.exe` | M5.0.2 |
-| `egui` | =0.36.2, `default-features = false, features = ["default_fonts"]`; requires `bitflags` ^2.13 | 2026-09-08 | MIT OR Apache-2.0 | owners emilk and rerunio; published by rerunio | `perfy.exe` | M5.0.2 |
-| `egui_plot` | =0.37.0, `default-features = false` (no default features exist; `serde` off) | 2026-08-05 | MIT OR Apache-2.0 (verified) | owners emilk and rerunio; published by rerunio | `perfy.exe` | M5.0.2 |
-| `egui_kittest` (dev) | =0.36.2, `default-features = false` | 2026-09-08 | MIT OR Apache-2.0 | owners emilk and rerunio; published by rerunio | UI tests | M5.0.2 |
+| `eframe` | =0.37.0 since item 352 (=0.36.2 at M5.0.2), `default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow"]` (`clipboard`, forced before, is a feature of its own since 0.37: the copy buttons need it) | 2026-10-15 | MIT OR Apache-2.0 | owners emilk and rerunio; this version published by rerunio (197939) | `perfy.exe` | M5.0.2 |
+| `egui` | =0.37.0 since item 352 (=0.36.2 at M5.0.2), `default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"]` (0.37 moved the Noto Emoji and emoji icon fonts of `epaint_default_fonts` behind the second feature; on, the window keeps its glyphs); requires `bitflags` ^2.13, `smallvec` ^1.16, `log` ^0.4.34 | 2026-10-15 | MIT OR Apache-2.0 | owners emilk and rerunio; published by rerunio | `perfy.exe` | M5.0.2 |
+| `egui_plot` | =0.38.0 since item 352 (=0.37.0 at M5.0.2), `default-features = false` (no default features exist; `serde` off) | 2026-10-19 | MIT OR Apache-2.0 (verified) | owners emilk and rerunio; published by rerunio | `perfy.exe` | M5.0.2 |
+| `egui_kittest` (dev) | =0.37.0 since item 352 (=0.36.2 at M5.0.2), `default-features = false` | 2026-10-15 | MIT OR Apache-2.0 | owners emilk and rerunio; published by rerunio | UI tests | M5.0.2 |
 | `toml` (dev) | 1.1 (patch chosen at entry) | not recorded | not recorded | not recorded | `perfy-model` differential tests | M1a (§12) |
 
 ### 10.3 Direct crates: risk facts
@@ -571,9 +592,9 @@ Facts verified on 2026-10-03 by the security review (DEP-6, DEP-7, DEP-10) unles
 | `libsqlite3-sys` 0.39.1 (item 351) | SQLite 3.54.1 C amalgamation plus bindings | FFI bindings | build script (uses `cc`) | unchanged (`sqlcipher-src` optional, off) | none in the local advisory database (`cargo deny --frozen check`, 2026-11-19); no newer SQLite (§7) | own full audit 0.38.2 plus own delta audit + §7 |
 | `cc` | not recorded | not recorded | no build script of its own (1.4.6 checked locally) | `find-msvc-tools`, `shlex` | none | trusted publisher `github:rust-lang/cc-rs` |
 | `amd-adlx` at `6c16577f11af` | 4,425 Rust lines in 16 files (system, gpu, perfmon, display, desktop, gputuning, powertuning, i2c, settings3d, multimedia, vgm, helper) | 921 unsafe tokens: 918 fn-pointer types, 2 unsafe blocks and 1 unsafe fn in the helper loader | none (checked M4a.0) | none | none | own full audit (done M4a.0) |
-| `eframe`, `egui` 0.36.2 | part of the UI tree (§10.5) | not recorded | none of their own (UI tree: 18 build scripts, 5 proc-macros) | 110 packages on normal edges (§2) | none (2026-10-04) | trusted: rerunio (197939) |
-| `egui_plot` 0.37.0 | not recorded | not recorded | none | `egui`, `emath`, `ahash` | none | trusted: rerunio (197939) |
-| `egui_kittest` 0.36.2 | not recorded | not recorded | none | +10 crates, including `serde_derive` (proc-macro) | none | trusted: rerunio (197939); `serde_derive` 1.0.228 by imported audits (Google, ISRG, Mozilla) |
+| `eframe`, `egui` 0.37.0 | part of the UI tree (§10.5) | not recorded | none of their own (UI tree: 18 build scripts, 5 proc-macros) | 110 packages on normal edges (§2) | none (2026-10-04) | trusted: rerunio (197939) |
+| `egui_plot` 0.38.0 | not recorded | not recorded | none | `egui`, `emath`, `ahash`, `nohash-hasher` | none | trusted: rerunio (197939) |
+| `egui_kittest` 0.37.0 | not recorded | not recorded | none | +10 crates, including `serde_derive` (proc-macro) | none | trusted: rerunio (197939); `serde_derive` 1.0.228 by imported audits (Google, ISRG, Mozilla) |
 | `toml` 1.1 | not recorded | not recorded | not recorded | the `toml` 1.1 stack | none | at M1a (§12) |
 
 ### 10.4 Privileged trees
@@ -587,7 +608,7 @@ Collector (13 crates):
 | `rusqlite` | `perfy-store` | runtime | 0.41.1 (2026-10-28; 0.40.2 until item 351) | own audits |
 | `libsqlite3-sys` | `rusqlite` | runtime and build script | 0.39.1 (2026-10-25; 0.38.2 until item 351) | own audits |
 | `bitflags` | `rusqlite` (and `egui` in the UI tree) | runtime | 2.13.2 (2026-09-10) since M5.0.1; 2.11.1 (newest with an imported audit) before | imported audits to 2.11.1, own delta audit 2.11.1 → 2.13.2 |
-| `smallvec` | `rusqlite` | runtime | 1.15.2 (newest with an imported audit) | imported |
+| `smallvec` | `rusqlite` (and `egui` in the UI tree) | runtime | 1.16.0 (2026-09-01) since item 352, the lowest version `egui` 0.37 accepts; 1.15.2 (newest with an imported audit) before | imported audits to 1.15.2, own delta audit 1.15.2 → 1.16.0 |
 | `fallible-iterator` | `rusqlite` | runtime | 0.3.0 (2023-05-22) | imported |
 | `fallible-streaming-iterator` | `rusqlite` | runtime | 0.1.9 (2018-05-02) | imported |
 | `cc` | `libsqlite3-sys` | build | 1.11.0 (2026-11-02; 1.4.7 until item 350) | trusted publisher |
@@ -620,11 +641,16 @@ graph test allows it in the agent only).
   `windows-implement`, `windows-interface`; `serde_derive` in the dev tree.
 - Three `windows-sys` versions (0.52, 0.60, 0.61) and two `windows_x86_64_msvc` crates that ship prebuilt import
   libraries (the only `include-archives` bypass, §4).
-- The minimal eframe feature set still forces egui-winit's `clipboard` feature (`arboard`, `clipboard-win`,
-  `error-code`) and a non-optional `image`/png stack. `epaint` 0.36.2 always pulls `vello_cpu`, `peniko`, `kurbo`,
-  `skrifa`, `read-fonts` and `harfrust`.
+- The minimal eframe feature set forced egui-winit's `clipboard` feature (`arboard`, `clipboard-win`, `error-code`)
+  until 0.36; since eframe 0.37 (item 352) `clipboard` is a feature of its own, enabled because the window copies
+  text (Support, Sensors & coverage), so the same three crates stay. eframe pulls a non-optional `image`/png
+  stack. `epaint` 0.37.0 always pulls `vello_cpu`, `peniko`, `kurbo`, `skrifa`, `read-fonts`, `harfrust` and
+  `unicode-properties`.
+- Item 352 (egui 0.37, 2026-11-19): 110 packages on normal edges and 116 with build-dependencies, as before
+  (`hashbrown` 0.16.1 out, `unicode-properties` 0.1.5 in); the same 18 build scripts and 5 proc-macros; `winit`
+  0.30.13 and the GL build chain unchanged, their conditions re-verified (§3.5).
 - Licences outside the allow-list: `clipboard-win` 5.4.3 and `error-code` 3.4.0 are BSL-1.0; `epaint_default_fonts`
-  0.36.2 is `(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0` (crate-scoped exceptions, §4).
+  0.37.0 is `(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0` (crate-scoped exceptions, §4).
 - glow uses `ApiPreference::FallbackEgl`, whose EGL path loads `libEGL.dll` and `atioglxx.dll` by name with
   `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` (§2: admin-only install directory).
 - `perfy.exe` imports (release build, M5.0.2): `user32`, `imm32`, `gdi32`, `opengl32`, `dwmapi`, `uxtheme`,
@@ -670,15 +696,17 @@ graph test allows it in the agent only).
 
 The 134 crates the UI onboarding added to the Windows cargo-vet graph (the 13 earlier ones are in §10.4). Published
 dates from the crates.io API (generic User-Agent), 2026-10-04; all on or before the cooldown cut-off 2026-09-20.
+Rows changed at item 352 (egui 0.37, 2026-11-19) give the new versions, their dates from the crates.io API on
+2026-11-19, all on or before that day's cut-off 2026-11-05.
 "Compiled into" follows `cargo tree` (per-target feature resolution); "none" marks crates that only cargo-vet's
 `cargo metadata` view contains (§3.1). Own audits and exemptions carry their rationale in `supply-chain/`.
 
 | Crate | Version | Published | Licence | crates.io publisher | Build-time role | Compiled into | Certification |
 |---|---|---|---|---|---|---|---|
-| `accesskit` | 0.24.1 | 2026-06-12 | MIT OR Apache-2.0 | DataTriny | - | UI | exemption (safe-to-deploy) |
-| `accesskit_consumer` | 0.35.0 | 2026-03-04 | MIT OR Apache-2.0 | mwcampbell | - | UI | exemption (safe-to-deploy) |
-| `accesskit_windows` | 0.32.1 | 2026-03-04 | MIT OR Apache-2.0 | mwcampbell | - | UI | exemption (safe-to-deploy) |
-| `accesskit_winit` | 0.32.2 | 2026-03-04 | Apache-2.0 | mwcampbell | - | UI | exemption (safe-to-deploy) |
+| `accesskit` | 0.25.2 | 2026-10-25 | MIT OR Apache-2.0 | DataTriny | - | UI | exemption (safe-to-deploy) |
+| `accesskit_consumer` | 0.39.2 | 2026-10-25 | MIT OR Apache-2.0 | DataTriny | - | UI | exemption (safe-to-deploy) |
+| `accesskit_windows` | 0.35.2 | 2026-10-25 | MIT OR Apache-2.0 | DataTriny | - | UI | exemption (safe-to-deploy) |
+| `accesskit_winit` | 0.34.2 | 2026-10-25 | Apache-2.0 | DataTriny | - | UI | exemption (safe-to-deploy) |
 | `adler2` | 2.0.1 | 2025-06-09 | 0BSD OR MIT OR Apache-2.0 | oyvindln | - | UI | imported (bytecode-alliance, mozilla) |
 | `ahash` | 0.8.12 | 2025-05-08 | MIT OR Apache-2.0 | tkaitchuck | build script | UI | own full audit |
 | `arboard` | 3.6.1 | 2025-08-23 | MIT OR Apache-2.0 | 1PasswordCratePublisher | - | UI | exemption (safe-to-deploy) |
@@ -695,17 +723,17 @@ dates from the crates.io API (generic User-Agent), 2026-10-04; all on or before 
 | `cursor-icon` | 1.2.0 | 2025-05-25 | MIT OR Apache-2.0 OR Zlib | kchibisov | - | UI | exemption (safe-to-deploy) |
 | `document-features` | 0.2.12 | 2025-10-24 | MIT OR Apache-2.0 | ogoffart | proc-macro | UI | imported (mozilla, zcash) |
 | `dpi` | 0.1.2 | 2025-05-02 | Apache-2.0 AND MIT | kchibisov | - | UI | exemption (safe-to-deploy) |
-| `ecolor` | 0.36.2 | 2026-09-08 | MIT OR Apache-2.0 | rerunio | - | UI | trusted rerunio (197939) |
-| `eframe` | 0.36.2 | 2026-09-08 | MIT OR Apache-2.0 | rerunio | - | UI | trusted rerunio (197939) |
-| `egui` | 0.36.2 | 2026-09-08 | MIT OR Apache-2.0 | rerunio | - | UI | trusted rerunio (197939) |
-| `egui-winit` | 0.36.2 | 2026-09-08 | MIT OR Apache-2.0 | rerunio | - | UI | trusted rerunio (197939) |
-| `egui_glow` | 0.36.2 | 2026-09-08 | MIT OR Apache-2.0 | rerunio | - | UI | trusted rerunio (197939) |
-| `egui_kittest` | 0.36.2 | 2026-09-08 | MIT OR Apache-2.0 | rerunio | dev only | UI tests (dev) | trusted rerunio (197939) |
-| `egui_plot` | 0.37.0 | 2026-08-05 | MIT OR Apache-2.0 | rerunio | - | UI | trusted rerunio (197939) |
+| `ecolor` | 0.37.0 | 2026-10-15 | MIT OR Apache-2.0 | rerunio | - | UI | trusted rerunio (197939) |
+| `eframe` | 0.37.0 | 2026-10-15 | MIT OR Apache-2.0 | rerunio | - | UI | trusted rerunio (197939) |
+| `egui` | 0.37.0 | 2026-10-15 | MIT OR Apache-2.0 | rerunio | - | UI | trusted rerunio (197939) |
+| `egui-winit` | 0.37.0 | 2026-10-15 | MIT OR Apache-2.0 | rerunio | - | UI | trusted rerunio (197939) |
+| `egui_glow` | 0.37.0 | 2026-10-15 | MIT OR Apache-2.0 | rerunio | - | UI | trusted rerunio (197939) |
+| `egui_kittest` | 0.37.0 | 2026-10-15 | MIT OR Apache-2.0 | rerunio | dev only | UI tests (dev) | trusted rerunio (197939) |
+| `egui_plot` | 0.38.0 | 2026-10-19 | MIT OR Apache-2.0 | rerunio | - | UI | trusted rerunio (197939) |
 | `either` | 1.16.0 | 2026-05-20 | MIT OR Apache-2.0 | cuviper | - | UI | imported (google, mozilla) |
-| `emath` | 0.36.2 | 2026-09-08 | MIT OR Apache-2.0 | rerunio | - | UI | trusted rerunio (197939) |
-| `epaint` | 0.36.2 | 2026-09-08 | MIT OR Apache-2.0 | rerunio | - | UI | trusted rerunio (197939) |
-| `epaint_default_fonts` | 0.36.2 | 2026-09-08 | (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 | rerunio | - | UI | trusted rerunio (197939) |
+| `emath` | 0.37.0 | 2026-10-15 | MIT OR Apache-2.0 | rerunio | - | UI | trusted rerunio (197939) |
+| `epaint` | 0.37.0 | 2026-10-15 | MIT OR Apache-2.0 | rerunio | - | UI | trusted rerunio (197939) |
+| `epaint_default_fonts` | 0.37.0 | 2026-10-15 | (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 | rerunio | - | UI | trusted rerunio (197939) |
 | `error-code` | 3.4.0 | 2026-08-15 | BSL-1.0 | DoumanAsh | - | UI | exemption (safe-to-deploy) |
 | `euclid` | 0.22.14 | 2026-03-18 | MIT OR Apache-2.0 | nical | - | UI | imported (mozilla wildcard) |
 | `fax` | 0.2.7 | 2026-04-27 | MIT | s3bk | - | none (not compiled for Windows) | exemption (safe-to-deploy) |
@@ -716,7 +744,7 @@ dates from the crates.io API (generic User-Agent), 2026-10-04; all on or before 
 | `font-types` | 0.12.5 | 2026-09-08 | MIT OR Apache-2.0 | cmyr | - | UI | exemption (safe-to-deploy) |
 | `getrandom` | 0.3.4 | 2025-10-14 | MIT OR Apache-2.0 | josephlr | build script, build time | none (not compiled for Windows) | own full audit |
 | `gl_generator` | 0.14.0 | 2019-10-03 | Apache-2.0 | brendanzab | build time | UI | own full audit |
-| `glifo` | 0.2.0 | 2026-07-29 | Apache-2.0 OR MIT | LaurenzV | - | none (not compiled for Windows) | exemption (safe-to-deploy) |
+| `glifo` | 0.3.0 | 2026-08-07 | Apache-2.0 OR MIT | LaurenzV | - | none (not compiled for Windows) | exemption (safe-to-deploy) |
 | `glow` | 0.17.0 | 2026-03-07 | MIT OR Apache-2.0 OR Zlib | grovesNL | - | UI | exemption (safe-to-deploy) |
 | `glutin` | 0.32.3 | 2025-04-30 | Apache-2.0 | kchibisov | build script | UI | own full audit |
 | `glutin-winit` | 0.5.0 | 2024-06-08 | MIT | kchibisov | build script | UI | own full audit |
@@ -725,19 +753,19 @@ dates from the crates.io API (generic User-Agent), 2026-10-04; all on or before 
 | `guillotiere` | 0.7.0 | 2026-03-18 | MIT/Apache-2.0 | nical | - | UI | exemption (safe-to-deploy) |
 | `half` | 2.5.0 | 2025-03-14 | MIT OR Apache-2.0 | VoidStarKat | - | none (not compiled for Windows) | imported (mozilla) |
 | `harfrust` | 0.12.0 | 2026-07-03 | MIT | behdad | - | UI | exemption (safe-to-deploy) |
-| `hashbrown` | 0.16.1 | 2025-11-20 | MIT OR Apache-2.0 | rust-lang-owner | - | UI | exemption (safe-to-deploy) |
-| `hashbrown` | 0.17.1 | 2026-05-09 | MIT OR Apache-2.0 | rust-lang-owner | - | UI | imported (mozilla) |
+| `hashbrown` | 0.16.1 | 2025-11-20 | MIT OR Apache-2.0 | rust-lang-owner | - | none (not in the graph since item 352) | exemption (safe-to-deploy), kept as the root of the imported deltas to 0.17.1 |
+| `hashbrown` | 0.17.1 | 2026-05-09 | MIT OR Apache-2.0 | rust-lang-owner | - | UI | imported deltas (mozilla) from the exempted 0.16.1 |
 | `image` | 0.25.10 | 2026-03-10 | MIT OR Apache-2.0 | 197g | - | UI | exemption (safe-to-deploy) |
 | `itertools` | 0.15.0 | 2026-06-16 | MIT OR Apache-2.0 | jswrenn | - | UI | exemption (safe-to-deploy) |
 | `jobserver` | 0.1.34 | 2025-08-23 | MIT OR Apache-2.0 | rust-lang-owner | build time | none (not compiled for Windows) | own full audit |
 | `khronos_api` | 3.1.0 | 2019-04-01 | Apache-2.0 | brendanzab | build script, build time | UI | own full audit |
-| `kittest` | 0.4.0 | 2026-03-24 | MIT OR Apache-2.0 | rerunio | dev only | UI tests (dev) | trusted rerunio (197939) |
+| `kittest` | 0.5.0 | 2026-10-05 | MIT OR Apache-2.0 | rerunio | dev only | UI tests (dev) | trusted rerunio (197939) |
 | `kurbo` | 0.13.1 | 2026-05-13 | Apache-2.0 OR MIT | tomcur | - | UI | exemption (safe-to-deploy) |
 | `libloading` | 0.8.9 | 2025-09-21 | ISC | nagisa | - | UI | own full audit |
 | `linebender_resource_handle` | 0.1.1 | 2025-09-16 | Apache-2.0 OR MIT | DJMcNab | - | UI | exemption (safe-to-deploy) |
 | `litrs` | 1.0.0 | 2025-10-20 | MIT OR Apache-2.0 | LukasKalbertodt | build time | UI | imported to 0.4.1 (mozilla) + own delta 0.4.1 -> 1.0.0 |
 | `lock_api` | 0.4.14 | 2025-10-03 | MIT OR Apache-2.0 | Amanieu | - | UI | exemption (safe-to-deploy) |
-| `log` | 0.4.33 | 2026-06-20 | MIT OR Apache-2.0 | KodrAus | build time | UI | imported to 0.4.29 (google, mozilla) + own delta 0.4.29 -> 0.4.33 |
+| `log` | 0.4.34 | 2026-08-22 | MIT OR Apache-2.0 | KodrAus | build time | UI | imported to 0.4.29 (google, mozilla) + own deltas 0.4.29 -> 0.4.33 -> 0.4.34 |
 | `memchr` | 2.7.5 | 2025-06-11 | Unlicense OR MIT | BurntSushi | dev only | none (not compiled for Windows) | imported (google, zcash) |
 | `miniz_oxide` | 0.8.9 | 2025-06-09 | MIT OR Zlib OR Apache-2.0 | oyvindln | - | UI | imported (bytecode-alliance) |
 | `moxcms` | 0.8.1 | 2026-03-07 | BSD-3-Clause OR Apache-2.0 | awxkee | - | UI | exemption (safe-to-deploy) |
@@ -780,10 +808,11 @@ dates from the crates.io API (generic User-Agent), 2026-10-04; all on or before 
 | `tracing-core` | 0.1.34 | 2025-06-06 | MIT | hds | - | UI | imported (bytecode-alliance, mozilla) |
 | `unicode-general-category` | 1.1.0 | 2025-09-16 | Apache-2.0 | wezm | build script | UI | own full audit |
 | `unicode-ident` | 1.0.18 | 2025-03-04 | (MIT OR Apache-2.0) AND Unicode-3.0 | dtolnay | build time | UI | trusted dtolnay (3618) |
+| `unicode-properties` | 0.1.5 | 2026-10-31 | (MIT OR Apache-2.0) AND Unicode-3.0 | Manishearth | - | UI | exemption (safe-to-deploy), item 352 |
 | `unicode-segmentation` | 1.13.3 | 2026-06-01 | MIT OR Apache-2.0 | Manishearth | - | UI | imported (mozilla wildcard) |
 | `uuid` | 1.26.1 | 2026-09-10 | Apache-2.0 OR MIT | KodrAus | - | UI | exemption (safe-to-deploy) |
-| `vello_common` | 0.1.0 | 2026-07-29 | Apache-2.0 OR MIT | LaurenzV | - | UI | exemption (safe-to-deploy) |
-| `vello_cpu` | 0.1.0 | 2026-07-29 | Apache-2.0 OR MIT | LaurenzV | - | UI | exemption (safe-to-deploy) |
+| `vello_common` | 0.2.0 | 2026-08-07 | Apache-2.0 OR MIT | LaurenzV | - | UI | exemption (safe-to-deploy) |
+| `vello_cpu` | 0.2.0 | 2026-08-07 | Apache-2.0 OR MIT | LaurenzV | - | UI | exemption (safe-to-deploy) |
 | `version_check` | 0.9.4 | 2021-12-29 | MIT/Apache-2.0 | SergioBenitez | build time | UI | imported (google) |
 | `web-time` | 1.1.0 | 2024-03-01 | MIT OR Apache-2.0 | daxpedda | - | UI | exemption (safe-to-deploy) |
 | `weezl` | 0.1.12 | 2025-11-11 | MIT OR Apache-2.0 | 197g | - | none (not compiled for Windows) | exemption (safe-to-deploy) |

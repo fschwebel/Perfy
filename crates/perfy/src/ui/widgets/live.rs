@@ -10,8 +10,8 @@
 
 use crate::ui::format::{FormatProfile, state_text};
 use eframe::egui::{
-    Align, Label, Layout, Response, RichText, Sense, TextFormat, TextStyle, TextWrapMode, Ui,
-    UiBuilder, Vec2, WidgetInfo, WidgetType, text::LayoutJob,
+    Align, Label, Layout, Response, RichText, Role, Sense, TextFormat, TextStyle, TextWrapMode, Ui,
+    UiBuilder, Vec2, WidgetInfo, text::LayoutJob,
 };
 use perfy_model::units::Unit;
 
@@ -124,8 +124,8 @@ fn kept_size(
 ) -> f32 {
     let ctx = ui.ctx();
     let font = TextStyle::Body.resolve(ui.style());
-    let id = eframe::egui::Id::new(("perfy-kept-size", font.size.to_bits(), &font.family, key));
-    let store = eframe::egui::Id::new("perfy-kept-sizes");
+    let id = eframe::egui::Id::unique(("perfy-kept-size", font.size.to_bits(), &font.family, key));
+    let store = eframe::egui::Id::unique("perfy-kept-sizes");
     let pass = ctx.cumulative_pass_nr();
     // `Err`: the stamp was not compared in this pass yet.
     let found = ctx.data_mut(|d| {
@@ -271,7 +271,7 @@ pub fn block(ui: &mut Ui, name: &str, text: &str, lines: usize) -> Response {
     let galley = ui.painter().layout_job(job);
     ui.painter().galley(rect.min, galley, colour);
     response.widget_info(|| {
-        let mut info = WidgetInfo::labeled(WidgetType::Other, true, name);
+        let mut info = WidgetInfo::labeled(Role::Unknown, true, name);
         info.current_text_value = Some(text.to_owned());
         info
     });
@@ -279,7 +279,7 @@ pub fn block(ui: &mut Ui, name: &str, text: &str, lines: usize) -> Response {
 }
 
 fn elided_id(name: &str) -> eframe::egui::Id {
-    eframe::egui::Id::new(("perfy-live-block-elided", name))
+    eframe::egui::Id::unique(("perfy-live-block-elided", name))
 }
 
 /// Whether the text of the block named `name` was cut with an ellipsis when it was last drawn (more rows than
@@ -366,7 +366,7 @@ pub fn block_growing(
         .data_mut(|d| d.insert_temp(elided_id(name), elided));
     ui.painter().galley(rect.min, galley, colour);
     response.widget_info(|| {
-        let mut info = WidgetInfo::labeled(WidgetType::Other, true, name);
+        let mut info = WidgetInfo::labeled(Role::Unknown, true, name);
         info.current_text_value = Some(text.to_owned());
         info
     });
@@ -391,7 +391,7 @@ pub fn sentence(ui: &mut Ui, name: &str, text: &str, width: f32, strong: bool) -
     let label = Label::new(rich).truncate().halign(Align::Min);
     let response = ui.add_sized(Vec2::new(width, line_height(ui)), label);
     response.widget_info(|| {
-        let mut info = WidgetInfo::labeled(WidgetType::Other, true, name);
+        let mut info = WidgetInfo::labeled(Role::Unknown, true, name);
         info.current_text_value = Some(text.to_owned());
         info
     });
