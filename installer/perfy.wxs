@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   Perfy per-machine package (M3b, docs/design/architecture.md section 7). Built only by `cargo xtask msi`
-  with WiX Toolset 7.0.0, core schema only (no extension, no WixUI, no Burn, no DTF): DD3 / DEC-83.
+  with WiX Toolset 7.0.1, core schema only (no extension, no WixUI, no Burn, no DTF): DD3 / DEC-83.
 
   Variables: Version (x.y.z, set by xtask). Bind path `bin`: the fresh release folder of the build; bind path
   `icon`: the repository's assets\icon folder (the generated perfy.ico, M5.9).

@@ -1,9 +1,9 @@
-//! Build-time tools kept outside the repository (DD3, DEC-83): WiX Toolset 7.0.0, the NuGet `wix` .NET
+//! Build-time tools kept outside the repository (DD3, DEC-83): WiX Toolset 7.0.1, the NuGet `wix` .NET
 //! tool package, used only by `cargo xtask msi`.
 //!
-//! The package lives in `%LOCALAPPDATA%\Perfy-tools\wix-7.0.0\` (the `.nupkg` and its extraction in
+//! The package lives in `%LOCALAPPDATA%\Perfy-tools\wix-7.0.1\` (the `.nupkg` and its extraction in
 //! `pkg\`), never in the repository. [`verified_wix`] re-hashes every file of `pkg\` against the committed
-//! list `installer/wix-7.0.0.sha256` before each use and refuses a missing, changed or additional file and
+//! list `installer/wix-7.0.1.sha256` before each use and refuses a missing, changed or additional file and
 //! any reparse point, so a planted assembly next to `wix.dll` cannot be probed by the .NET host.
 //! [`Wix::command`] starts `wix.dll` through the absolute `C:\Program Files\dotnet\dotnet.exe` with a
 //! cleared environment (no `DOTNET_*` hook, no profiler, telemetry off), and always passes
@@ -18,21 +18,22 @@ use crate::sha256::{hex, sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const WIX_VERSION: &str = "7.0.0";
-pub const WIX_NUPKG_URL: &str = "https://api.nuget.org/v3-flatcontainer/wix/7.0.0/wix.7.0.0.nupkg";
-pub const WIX_NUPKG_NAME: &str = "wix.7.0.0.nupkg";
-pub const WIX_NUPKG_SIZE: u64 = 4_584_451;
+pub const WIX_VERSION: &str = "7.0.1";
+pub const WIX_NUPKG_URL: &str = "https://api.nuget.org/v3-flatcontainer/wix/7.0.1/wix.7.0.1.nupkg";
+pub const WIX_NUPKG_NAME: &str = "wix.7.0.1.nupkg";
+pub const WIX_NUPKG_SIZE: u64 = 4_586_487;
 /// SHA-256 of the `.nupkg` (its SHA-512, base64, equals the nuget.org catalog `packageHash`; tools.md).
 pub const WIX_NUPKG_SHA256: &str =
-    "7f992e57c356dcbda2ea961bf3b348e1bd7d31d96795be4ac391e04cf140536d";
-/// Author signature certificate (CN=FireGiant), SHA-256 fingerprint as printed by `dotnet nuget verify`.
+    "25209a1f73b20106621f11abe5e1a4e87c1d9f5c596795d246de7bb64446df17";
+/// Author signature certificate (CN=FireGiant, issued 2026-10-09), SHA-256 fingerprint as printed by
+/// `dotnet nuget verify`.
 pub const WIX_AUTHOR_CERT_SHA256: &str =
-    "D95336DD2022934D80E3F3A4F938DD66EC7076BBBA680F76C11F2B54B346D61D";
+    "3B1DB2FB5F2AA8D88962B1ADDBEFE9A740A571C3353B6F195F66B98ADBB603E2";
 /// Repository countersignature certificate (CN=NuGet.org Repository by Microsoft).
 pub const NUGET_REPOSITORY_CERT_SHA256: &str =
     "1F4B311D9ACC115C8DC8018B5A49E00FCE6DA8E2855F9F014CA6F34570BC482D";
 /// Every file of the extracted package with its SHA-256 (`sha256sum` format, paths relative to `pkg\`).
-pub const WIX_FILES: &str = include_str!("../../installer/wix-7.0.0.sha256");
+pub const WIX_FILES: &str = include_str!("../../installer/wix-7.0.1.sha256");
 /// The entry assembly, relative to `pkg\`.
 pub const WIX_DLL: &str = r"tools\net8.0\any\wix.dll";
 
@@ -180,7 +181,7 @@ pub fn tree_problems(root: &Path, expected: &[(String, String)]) -> Vec<String> 
     problems
 }
 
-/// `%LOCALAPPDATA%\Perfy-tools\wix-7.0.0`.
+/// `%LOCALAPPDATA%\Perfy-tools\wix-7.0.1`.
 pub fn wix_home() -> Result<PathBuf, String> {
     let local = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?;
     let local = PathBuf::from(local);
@@ -217,8 +218,8 @@ impl Wix {
     }
 }
 
-/// The version the tool reports, which must name the release commit (`7.0.0+b8977d6`).
-pub const WIX_REPORTED_VERSION: &str = "7.0.0+b8977d6";
+/// The version the tool reports, which must name the release commit (`7.0.1+642f1a0`).
+pub const WIX_REPORTED_VERSION: &str = "7.0.1+642f1a0";
 
 impl Wix {
     /// Runs `wix --version` and checks it against [`WIX_REPORTED_VERSION`].
@@ -486,7 +487,7 @@ mod tests {
     #[test]
     fn signature_output_needs_both_fingerprints_and_success() {
         let ok = format!(
-            "SHA256 hash: {WIX_AUTHOR_CERT_SHA256}\nSHA256 hash: {NUGET_REPOSITORY_CERT_SHA256}\nSuccessfully verified package 'wix.7.0.0'.\n"
+            "SHA256 hash: {WIX_AUTHOR_CERT_SHA256}\nSHA256 hash: {NUGET_REPOSITORY_CERT_SHA256}\nSuccessfully verified package 'wix.7.0.1'.\n"
         );
         assert!(signature_problems(&ok).is_empty());
         assert_eq!(

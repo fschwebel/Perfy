@@ -4,7 +4,7 @@ Versions, sources and verification of the tools used to build, test and vet Perf
 developer, never elevated. Update this file whenever a tool is installed or upgraded, and re-verify it at
 every security gate.
 
-Status: recorded 2026-10-03 (M0.5); WiX Toolset 7.0.0 added 2026-10-04 (M3b.10, DEC-83); PresentMon 2.5.1 (bundled
+Status: recorded 2026-10-03 (M0.5); WiX Toolset 7.0.0 added 2026-10-04 (M3b.10, DEC-83), 7.0.1 since 2026-11-19 (item 356); PresentMon 2.5.1 (bundled
 executable, not a tool) added 2026-10-04 (M8.1, DEC-95); PawnIO modules 0.2.11 (pinned vendor modules, not a tool)
 added 2026-10-05 (M9.1); Node.js 24.16.0 and playwright-core 1.63.0 (assisted Gigabyte session, a developer-only
 facts tool) added 2026-10-06 (DEC-113).
@@ -19,7 +19,7 @@ facts tool) added 2026-10-06 (DEC-113).
 | PSScriptAnalyzer | 1.25.0 (published 2026-03-20) | PSGallery, `Install-PSResource -Scope CurrentUser` | Authenticode signature of `Microsoft.Windows.PowerShell.ScriptAnalyzer.dll` and the `.psd1`: Valid, Microsoft Corporation | DLL loaded by Windows PowerShell 5.1 `145ba1459672da808757b2bc6c6494926a13d92353ccd6a0354a0d5d8fe14a5f`; DLL loaded by PowerShell 7 (`PSv7\Microsoft.Windows.PowerShell.ScriptAnalyzer.dll`) `c377532a1d8d8975e598891602b5c3ed39ab719f589d054eb889d11eb6ccaea3`, Authenticode Valid, Microsoft Corporation (checked 2026-10-04, C1-F10) |
 | MSVC toolset | 14.52.37025 (Visual Studio Community 2026, 18.12.12412.261, used since 2026-11-19; `cc` and `rustc` pick the newest instance; 14.51.36231 of Build Tools 2026 before); cl.exe 19.52.37029 (it compiles the bundled SQLite: `COMPILER=msvc-1952` in the `sqlite_build_is_pinned` golden) | Visual Studio installer | Microsoft-signed (cl.exe Authenticode Valid, checked 2026-11-19) | n/a |
 | Windows SDK | 10.0.26100 | Visual Studio installer | Microsoft-signed | n/a |
-| WiX Toolset | 7.0.0 (`wix --version`: `7.0.0+b8977d6`, tag `v7.0.0` = commit `b8977d6f88e7b68e000bac226a2814f236770570`) | NuGet .NET tool package `wix` 7.0.0, `https://api.nuget.org/v3-flatcontainer/wix/7.0.0/wix.7.0.0.nupkg`, fetched 2026-10-04 with System32 `curl.exe` and User-Agent `perfy-dev`; build time only, kept in `%LOCALAPPDATA%\Perfy-tools\wix-7.0.0\` (never committed, never shipped) | see "WiX Toolset 7.0.0" below | `wix.7.0.0.nupkg` `7f992e57c356dcbda2ea961bf3b348e1bd7d31d96795be4ac391e04cf140536d`; every extracted file: `installer/wix-7.0.0.sha256` |
+| WiX Toolset | 7.0.1 (`wix --version`: `7.0.1+642f1a0`, tag `v7.0.1` = commit `642f1a0f7c857ffa4fc9fa3f9d1433aab895dd29`; 7.0.0 until 2026-11-19) | NuGet .NET tool package `wix` 7.0.1, `https://api.nuget.org/v3-flatcontainer/wix/7.0.1/wix.7.0.1.nupkg`, fetched 2026-11-19 by `cargo xtask tools wix-fetch` (System32 `curl.exe`, User-Agent `perfy-dev`); build time only, kept in `%LOCALAPPDATA%\Perfy-tools\wix-7.0.1\` (never committed, never shipped) | see "WiX Toolset 7.0.1" below | `wix.7.0.1.nupkg` `25209a1f73b20106621f11abe5e1a4e87c1d9f5c596795d246de7bb64446df17`; every extracted file: `installer/wix-7.0.1.sha256` |
 | PresentMon console exe (bundled in the MSI, never run by the build) | 2.5.1 (tag `v2.5.1`, commit `3e06c7dc`) | GitHub release `GameTechDev/PresentMon` asset `PresentMon-2.5.1-x64.exe`, fetched 2026-10-04 with System32 `curl.exe` and User-Agent `perfy-dev`; kept in `%LOCALAPPDATA%\Perfy-tools\presentmon-2.5.1\` (never committed) | size, SHA-256 equal to the GitHub asset digest, Authenticode Valid with the pinned signer thumbprint: see "PresentMon 2.5.1" below | `9bec3083069f58f911e6a512f4806db51a27bd096103087bc1d05ef54c80a191` |
 | Node.js (developer facts tools only) | 24.16.0, npm 11.13.0 | already installed in `C:\Program Files\nodejs\` | Authenticode Valid, `CN=OpenJS Foundation` (checked 2026-10-06) | `node.exe` `b3094d0b49f9ad602262a9921551737bb97637c05dd357a06ae98188d7290aa3` |
 | playwright-core (assisted Gigabyte session only, never shipped) | 1.63.0 (published 2026-09-04); no dependencies, no install script | npm registry, `npm ci --ignore-scripts` from the committed `scripts/dev/facts/gigabyte-assisted/package-lock.json` into the gitignored `node_modules\` of that folder | lockfile integrity `sha512-rYCsBF/M5HjUch52bbtVONEFjv6Xu8sm8h72dNlR5bzIE1fvC/bxgspzkjSfU+MweEMmPM8KJebG6nnyxo5mCg==` equals the registry's `dist.integrity`; `npm audit signatures`: verified attestation; `npm audit`: 0 vulnerabilities (2026-10-06) | `package-lock.json` `e3b8e407ac24ca5b040b112a49f2db8890ce6220342d4f80b005a13d16e69ab7`; installed `package.json` `f061c58427e47e843e26d201f0a57076c734e57c734ecbbd87d4a23b7a20db9b` (114 files) |
@@ -36,46 +36,54 @@ differs from the first word of its row, naming both versions. Several installed 
 `rustc` picks is the one checked); paths that name two toolsets or no toolset are refused too. Installing a newer
 toolset or SDK, then changing these two rows, is the deliberate step that accepts it.
 
-## WiX Toolset 7.0.0
+## WiX Toolset 7.0.1
 
 Decision: DD3 option A (DEC-83 in [../decisions.md](../decisions.md)). Used only by `cargo xtask msi`, as the
-developer, never elevated.
+developer, never elevated. 7.0.1 (item 356, 2026-11-19) replaces 7.0.0: FireGiant released it "in response to a
+security release in a .NET assembly that WiX includes" (release notes, docs.firegiant.com), with two bundle-build
+fixes Perfy does not use. Against 7.0.0 the package holds the same 47 paths; the changed files are the WixToolset
+assemblies, `wix.dll`, `wix.exe`, `wixnative.exe`, the `burn.exe` stubs and `wix.deps.json` (SourceLink build
+components 8.0.0 to 10.0.401, adding `System.IO.Hashing` 10.0.12 to the build metadata); the NuGet, cryptography,
+Newtonsoft and `mergemod.dll` files are byte-identical.
 
-- Package: `wix.7.0.0.nupkg`, 4,584,451 bytes. SHA-512 (base64)
-  `4GbdoDWjm0QmBLyJ8PPiknXomjI5vHat4H27AB6NNGzFpbEhN9Xw0kiPQokZ3zH8F1RcjvDSn8yGDXwKxlW8Tg==`, equal to the nuget.org
-  catalog `packageHash` recorded by the MSI research ([../design/architecture.md](../design/architecture.md) §8.1);
-  SHA-256 `7f992e57c356dcbda2ea961bf3b348e1bd7d31d96795be4ac391e04cf140536d`. NuGet content hash (signed content)
-  `1m0CYRgh7u96F8f5HqfpgZeWuM2Wr7muMFWD2joOG8v6GgKmBUDBcuMAODjui13n6waBvPxtoATKUiIjlAHNZg==`.
-- Signatures, `dotnet nuget verify --all -v normal` (.NET SDK 10.0.204), result "Successfully verified package":
-  - author: `CN=FireGiant, O=FireGiant, L=San Diego, S=California, C=US`, SHA-256
-    `D95336DD2022934D80E3F3A4F938DD66EC7076BBBA680F76C11F2B54B346D61D`, issued by DigiCert Trusted G4 Code Signing
-    RSA4096 SHA384 2021 CA1, valid 2023-10-04 to 2026-10-05, timestamped 2026-04-03 19:28:34 by the Microsoft Public
-    RSA Time Stamping Authority (so the signature stays valid after the certificate expires);
+- Package: `wix.7.0.1.nupkg`, 4,586,487 bytes, published 2026-10-26T22:44:44Z. SHA-512 (base64)
+  `nHKhfUNeDGQvK6bXhCSklSb810PMLQS9HgU9Hsri3RLWP6piAceVd0kON3Vmd/Wo199/VJjmS/mWAY6+F7N9cA==`, equal to the nuget.org
+  catalog `packageHash` (catalog entry 2026.10.26.22.50.24); SHA-256
+  `25209a1f73b20106621f11abe5e1a4e87c1d9f5c596795d246de7bb64446df17`.
+- Signatures, `dotnet nuget verify --all -v normal`, result "Successfully verified package":
+  - author: `CN=FireGiant, O=FireGiant, L=West Lake Hills, S=Texas, C=US`, SHA-256
+    `3B1DB2FB5F2AA8D88962B1ADDBEFE9A740A571C3353B6F195F66B98ADBB603E2`, issued by DigiCert Trusted G4 Code Signing
+    RSA4096 SHA384 2021 CA1, valid 2026-10-09 to 2027-10-10, timestamped 2026-10-26 22:28:51 by the Microsoft Public
+    RSA Time Stamping Authority. A new certificate: the one of 7.0.0 (`D95336DD...`, `L=San Diego, S=California`)
+    expired on 2026-10-05; same organisation, common name and issuing CA, a new address;
   - repository: `CN=NuGet.org Repository by Microsoft`, SHA-256
-    `1F4B311D9ACC115C8DC8018B5A49E00FCE6DA8E2855F9F014CA6F34570BC482D` (valid to 2027-05-19), timestamped
-    2026-04-07 01:15:34; owners `firegiant, robmen, wixtoolset`.
-- Authenticode of the 32 extracted `.dll` and `.exe` files (`Get-AuthenticodeSignature`): 27 valid (FireGiant
-  thumbprint `62CD9E84A4162A9AFEAC623D00292D39C188388F` for the WixToolset assemblies and `wixnative.exe`; Microsoft
-  Corporation, .NET, Microsoft Windows Kits Publisher and Json.NET (.NET Foundation) for the NuGet, cryptography,
-  `mergemod.dll` and Newtonsoft assemblies). Not signed: `wix.dll` (the entry assembly), `wix.exe` (apphost, not
-  used) and the three `burn.exe` bundle stubs (not used: Perfy builds no bundle). The design's rule "every extracted
-  `.dll` and `.exe` shows one valid signer" therefore does not hold for `wix.dll`; its integrity rests on the two
-  NuGet signatures, which cover every file of the package, and on the per-file SHA-256 list. SG2 item.
-- Extraction: System32 `tar.exe -xf` into `%LOCALAPPDATA%\Perfy-tools\wix-7.0.0\pkg\` (47 files). The
-  per-file SHA-256 list is committed as `installer/wix-7.0.0.sha256`. The folder differs from the research's
-  `%LOCALAPPDATA%\Perfy\tools\`, which would mix a build tool with the per-user folder of the agent and UI.
+    `1F4B311D9ACC115C8DC8018B5A49E00FCE6DA8E2855F9F014CA6F34570BC482D` (unchanged, valid to 2027-05-19),
+    timestamped 2026-10-26 23:46:29.
+- Authenticode of the 33 extracted `.dll` and `.exe` files (`Get-AuthenticodeSignature`): 28 valid (FireGiant
+  thumbprint `AD691B49828EDAB02E90CCD4CFE31F70CF383A0C` for the 13 WixToolset assemblies and `wixnative.exe` files;
+  Microsoft Corporation, .NET, Microsoft Windows Kits Publisher and Json.NET (.NET Foundation) for the others). Not
+  signed, as in 7.0.0: `wix.dll` (the entry assembly), `wix.exe` (apphost, not used) and the three `burn.exe` bundle
+  stubs (not used: Perfy builds no bundle). The integrity of `wix.dll` rests on the two NuGet signatures, which
+  cover every file of the package, and on the per-file SHA-256 list. (The 7.0.0 entry counted 32 files and 27 valid:
+  its manifest holds 33 binaries, the same set.)
+- Extraction: System32 `tar.exe -xf` into `%LOCALAPPDATA%\Perfy-tools\wix-7.0.1\pkg\` (47 files). The per-file
+  SHA-256 list is committed as `installer/wix-7.0.1.sha256`.
 - Per-use check (`cargo xtask tools wix-verify`, and the first step of `cargo xtask msi`): the `pkg\` tree must
   equal the committed list exactly (no missing, changed or additional file, no reparse point), `dotnet.exe` is the
   absolute `C:\Program Files\dotnet\dotnet.exe`, none of the .NET hook variables (`DOTNET_STARTUP_HOOKS`,
   `DOTNET_ADDITIONAL_DEPS`, `DOTNET_SHARED_STORE`, `DOTNET_ROOT*`, `DOTNET_HOST_PATH`, `DOTNET_ROLL_FORWARD`,
-  `CORECLR_*` and `COR_*` profiler variables) is set, and `wix --version` reports `7.0.0+b8977d6`. WiX runs with a
+  `CORECLR_*` and `COR_*` profiler variables) is set, and `wix --version` reports `7.0.1+642f1a0`. WiX runs with a
   cleared environment (System32 only on PATH, a private TEMP, `DOTNET_CLI_TELEMETRY_OPTOUT=1`, `DOTNET_NOLOGO=1`)
   and `-acceptEula wix7` on every call; `wix eula accept` is never run, so nothing is written to the profile.
 - Re-acquisition: `cargo xtask tools wix-fetch` (refuses if the folder exists) repeats the download, the package
   SHA-256, the signature check with both fingerprints, the extraction and the per-file check.
-- Runtime: the tool targets net8.0 with RollForward=Major and runs on the installed Microsoft.NETCore.App 8.0.31.
-  .NET 8 support ends 2026-11-10 (open point: update .NET 10 and accept the roll-forward, or keep 8.0.31; open
-  decision, architecture.md §8.1).
+- Runtime: the tool targets net8.0 with RollForward=Major and runs on the installed Microsoft.NETCore.App 8.0.34
+  (2026-11-19). .NET 8 support ended 2026-11-10 (open point: update .NET 10 and accept the roll-forward, or keep
+  8.0; open decision, architecture.md §8.1).
+- Before 7.0.1: 7.0.0 from 2026-10-04 (M3b.10) to 2026-11-19, package SHA-256
+  `7f992e57c356dcbda2ea961bf3b348e1bd7d31d96795be4ac391e04cf140536d`, `wix --version` `7.0.0+b8977d6`, author
+  certificate `D95336DD2022934D80E3F3A4F938DD66EC7076BBBA680F76C11F2B54B346D61D`; its manifest
+  `installer/wix-7.0.0.sha256` is in the history (git).
 
 ## PresentMon 2.5.1
 

@@ -491,8 +491,8 @@ DD3 (M3b) chooses the MSI build tool. Inputs from the MSI tooling research, reco
 
 | Item | Value |
 |---|---|
-| Tool | WiX Toolset 7.0.0 (released 2026-04-06; v6 gets security fixes only until 2027-02-05; v3-v5 unsupported): NuGet `wix` .NET tool package, command-line form, core schema only (no extensions, WixUI, Burn or managed custom actions) |
-| Package | `wix.7.0.0.nupkg`, 4,584,451 bytes, net8.0 only, published 2026-04-06T23:15:03Z |
+| Tool | WiX Toolset 7.0.1 since item 356 (released 2026-10-26, a security release; 7.0.0 of 2026-04-06 before; v6 gets security fixes only until 2027-02-05; v3-v5 unsupported): NuGet `wix` .NET tool package, command-line form, core schema only (no extensions, WixUI, Burn or managed custom actions) |
+| Package | `wix.7.0.1.nupkg`, 4,586,487 bytes, net8.0 only, published 2026-10-26T22:44:44Z (7.0.0: 4,584,451 bytes, 2026-04-06T23:15:03Z) |
 | Package SHA-512 (base64) | `4GbdoDWjm0QmBLyJ8PPiknXomjI5vHat4H27AB6NNGzFpbEhN9Xw0kiPQokZ3zH8F1RcjvDSn8yGDXwKxlW8Tg==` |
 | Source | commit `b8977d6f88e7b68e000bac226a2814f236770570` (tag `v7.0.0`, unsigned) |
 | Signatures | nuget.org repository signature, certificate SHA-256 `1F4B311D9ACC115C8DC8018B5A49E00FCE6DA8E2855F9F014CA6F34570BC482D` (valid until 2027-05-18); author signature subject and fingerprint recorded at download |
