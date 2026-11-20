@@ -891,6 +891,7 @@ fn d4_names_wsl_only_when_it_ran() {
         vm_seconds: 600,
         vm_at_cap_seconds: 0,
         game_seconds: 0,
+        labelled_days: 7,
     }));
     assert!(
         ran.actions
@@ -909,6 +910,7 @@ fn d4_names_wsl_only_when_it_ran() {
         vm_seconds: 600,
         vm_at_cap_seconds: 120,
         game_seconds: 0,
+        labelled_days: 7,
     }));
     assert!(
         at_cap.actions.iter().all(|a| !a.contains(".wslconfig")),

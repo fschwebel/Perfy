@@ -531,6 +531,9 @@ pub struct WorkloadUse {
     pub vm_at_cap_seconds: u64,
     /// 249 (AR-06): seconds labelled with the GAME workload; D13 advises a power setting for games only when games ran.
     pub game_seconds: u64,
+    /// 367: the UTC days of the window that hold labelled seconds, so that a text names the span the labels cover
+    /// (a store one day old does not say "the last 30 days").
+    pub labelled_days: u32,
 }
 
 /// The integrated GPU's 3D use over the telemetry window (D12, cpu-support.md §7.2): the `gpu.util.3d` samples of

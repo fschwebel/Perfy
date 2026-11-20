@@ -466,14 +466,28 @@ pub fn d13(inv: Inv<'_>, telemetry: &Telemetry, ac: Option<&AcPower>) -> Item {
     // 249 (AR-06): these settings matter for games; with labels that show no game in the window, information.
     let games = telemetry.workload_use.map(|u| u.game_seconds);
     if !found.is_empty() && games == Some(0) {
+        // 367 (BC-2301): the span the labels cover, not the window's nominal one, when they cover less.
+        let labelled = telemetry.workload_use.map_or(0, |u| u.labelled_days);
+        let span = if i64::from(labelled) < WORKLOAD_DAYS {
+            format!(
+                "the {} recorded so far",
+                words::count(
+                    usize::try_from(labelled).unwrap_or(usize::MAX),
+                    "day",
+                    "days"
+                )
+            )
+        } else {
+            format!("the last {WORKLOAD_DAYS} days")
+        };
         item.state = State::Ok;
         item.confidence = Some(class);
         item.why = Some(format!(
-            "{reason}; the workload labels of the last {WORKLOAD_DAYS} days show no game"
+            "{reason}; the workload labels of {span} show no game"
         ));
         item.summary = format!(
-            "{} on a processor with {cores}, but no game ran in the last {WORKLOAD_DAYS} days: these settings \
-             matter for games, so nothing to change now.",
+            "{} on a processor with {cores}, but no game ran in {span}: these settings matter for games, so \
+             nothing to change now.",
             capitalise(&join_and(&found))
         );
         item.notes.push(format!(

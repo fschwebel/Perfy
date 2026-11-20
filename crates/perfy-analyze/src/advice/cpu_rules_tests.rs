@@ -350,13 +350,45 @@ fn d13_inv(inv: Inv<'_>) -> Item {
 }
 
 fn with_games(game_seconds: u64) -> Telemetry {
+    with_games_over(game_seconds, 30)
+}
+
+/// Labels on `labelled_days` UTC days with `game_seconds` of games.
+fn with_games_over(game_seconds: u64, labelled_days: u32) -> Telemetry {
     Telemetry {
         workload_use: Some(crate::advice::inputs::WorkloadUse {
             game_seconds,
+            labelled_days,
             ..Default::default()
         }),
         ..Telemetry::default()
     }
+}
+
+/// 367 (BC-2301): "no game ran" names the span the labels cover: the days recorded so far while they are fewer than
+/// the 30-day window, the last 30 days once they cover it.
+#[test]
+fn d13_names_the_days_its_labels_cover() {
+    let saver = with(
+        HYBRID,
+        &[("power.plan", "Power saver"), ("game_mode", "off")],
+    );
+    let young = d13(Inv(Some(&saver)), &with_games_over(0, 1), None);
+    assert!(
+        young
+            .summary
+            .contains("no game ran in the 1 day recorded so far:"),
+        "{}",
+        young.summary
+    );
+    assert!(!full(&young).contains("30 days"), "{}", full(&young));
+    no_problems(&young);
+    let month = d13(Inv(Some(&saver)), &with_games_over(0, 30), None);
+    assert!(
+        month.summary.contains("no game ran in the last 30 days:"),
+        "{}",
+        month.summary
+    );
 }
 
 /// 249 (AR-06): the settings matter for games: with labels that show no game they are information, with a note of

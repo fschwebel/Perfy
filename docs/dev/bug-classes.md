@@ -8618,6 +8618,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - LD-03 2026-10-16: Now's tile statistics, cards' hover texts, GPU and storage Min/Max hovers, CPU card headings,
     lifetime counters' growth, Power tile note, Components headings, Sensors & coverage cost headings. Kept: History
     and Measurements (the page's range), Compare's "15 min" side, Bottlenecks span buttons, accessible names.
+  - 2026-11-20 (item 367, found by the audit of item 366): the advisor's D13 said "no game ran in the last 30 days"
+    from labels of a store one day old. Search: the advice texts that name a fixed window
+    (`rg -n "last \{[A-Z_]*DAYS\}|\{[A-Z_]*DAYS\} days" crates/perfy-analyze/src/advice`): the others name a rule's
+    window or a duration (D4's page file sizing "assuming the peaks of the last 7 days recur", X.commit's note on D4,
+    D2's watch, D1's fact age), not what the data showed. Fixed: `WorkloadUse::labelled_days`, and D13 names "the N
+    days recorded so far" while the labels cover fewer than 30 days; regression tests `perfy-analyze`
+    `advice::cpu_rules::tests::d13_names_the_days_its_labels_cover`, `perfy-collector`
+    `advice_cmd::tests::the_workload_use_counts_each_labelled_day_once`.
 
 ### BC-2302 Parts rounded on their own shown beside their rounded total
 

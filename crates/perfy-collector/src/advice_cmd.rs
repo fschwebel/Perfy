@@ -35,7 +35,8 @@ use perfy_analyze::advice::workload_history::{
     GameListedSeconds, StoredHistory, VramPeak, X3dPlacement,
 };
 use perfy_analyze::advice::workload_rules::{
-    self, EpisodeSummary, SessionSummary, WorkloadAdvice, WorkloadInputs, WorkloadTelemetry,
+    self, DayAggregate, EpisodeSummary, SessionSummary, WorkloadAdvice, WorkloadInputs,
+    WorkloadTelemetry,
 };
 use perfy_analyze::advice::{
     self, Advice, ChangeEvent, CpuTelemetry, Inputs, PlatformFacts, Telemetry,
@@ -1587,12 +1588,15 @@ pub struct Evaluation {
 
 /// H1-22: the labelled AI and VM seconds and the `vm_at_cap` seconds of the telemetry window, for the day-0 steps that
 /// name WSL or local language models; `None` when the window has no labels (no labels is not "never ran").
-fn workload_use(t: &WorkloadTelemetry) -> Option<WorkloadUse> {
-    if t.days.is_empty() {
+fn workload_use(days: &[DayAggregate]) -> Option<WorkloadUse> {
+    if days.is_empty() {
         return None;
     }
     let mut u = WorkloadUse::default();
-    for d in &t.days {
+    // 367: the days the labels cover, for texts that name their span.
+    let covered: std::collections::BTreeSet<_> = days.iter().map(|d| d.day).collect();
+    u.labelled_days = u32::try_from(covered.len()).unwrap_or(u32::MAX);
+    for d in days {
         match d.workload {
             Workload::Ai => u.ai_seconds = u.ai_seconds.saturating_add(d.seconds),
             Workload::Vm => u.vm_seconds = u.vm_seconds.saturating_add(d.seconds),
@@ -1806,7 +1810,7 @@ pub(crate) fn evaluate_bounded(
         drive_writes,
         network,
         system_log: None,
-        workload_use: workload_use(&labels),
+        workload_use: workload_use(&labels.days),
     };
     mark("SoC voltage and disks");
     // D12 and D14 (CPU-TELEMETRY) are optional: a read that fails passes nothing and is named below.
@@ -2035,6 +2039,31 @@ pub(crate) fn evaluate_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 367: the labelled days are the distinct UTC days of the window's label rows (several workloads on one day
+    /// count once); no row gives no use at all.
+    #[test]
+    fn the_workload_use_counts_each_labelled_day_once() {
+        let row = |workload: Workload, n: u8, seconds: u64| DayAggregate {
+            workload,
+            day: Date::new(2026, 11, n).expect("valid date"),
+            seconds,
+            confidence_sum: 0.0,
+            confidence_n: 0,
+            states: Vec::new(),
+            dominant: Vec::new(),
+            on: Vec::new(),
+            tags: Vec::new(),
+        };
+        let u = workload_use(&[
+            row(Workload::Game, 18, 600),
+            row(Workload::Ai, 18, 60),
+            row(Workload::Game, 19, 300),
+        ])
+        .expect("labels");
+        assert_eq!((u.labelled_days, u.game_seconds), (2, 900));
+        assert_eq!(workload_use(&[]), None);
+    }
 
     /// 248 (DEC-205): one rise of a lifetime counter is one event; a reset is no rise; values that are not finite are
     /// skipped.
