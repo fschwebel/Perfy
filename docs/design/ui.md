@@ -2301,7 +2301,11 @@ repeated local hour visible.
    `the_readme_measurements_scene_chooses_its_view_in_the_window`, which draws the scene as eframe does and injects
    the click found on the twin. A hover whose node lies below the fold of the window (`Action::HoverInView`, item
    340) is preceded by wheel scrolls over the page, found and injected the same way, until the node is in view; a
-   hover off the window shows no tooltip.
+   hover off the window shows no tooltip. After a scene's actions the example releases the keyboard focus a click
+   gave a widget, and waits 6 frames, before its first capture (item 347, `release_focus`; the twin does the same): a
+   click on Bottlenecks' lanes focuses them, and whether a later frame took the focus away depended on timing, so
+   that their focus outline showed in two of six renders of `timeline-full`, the README's Bottlenecks image. Test:
+   `the_capture_shows_no_focus_outline_after_a_click`.
 5. Review the images by eye. The README embeds the dark versions right after its intro paragraph (dark theme, English).
    Keep each file under 400 KB: when one is larger, recompress it losslessly (RGB instead of the screenshot's opaque
    RGBA, zlib level 9, for example Pillow's `optimize=True`) and check that the pixels are unchanged.

@@ -2217,7 +2217,28 @@ fn twin(
         h.run_steps(20);
         inputs.push(input);
     }
+    // As the capture (`Step::Act`): no keyboard focus.
+    if release_focus(&h.ctx) {
+        h.run_steps(FOCUS_RELEASE_FRAMES as usize);
+    }
     Ok((h, inputs))
+}
+
+/// The frames the gallery waits after it released the keyboard focus, before a capture.
+const FOCUS_RELEASE_FRAMES: u32 = 6;
+
+/// Releases the keyboard focus a scene's clicks gave a widget; returns whether one had it. Item 347: a click on
+/// Bottlenecks' lanes gives them the focus, drawn as an outline around them, and whether a later frame takes it away
+/// depends on timing, so that two of six renders of `timeline-full` showed the outline. The captures show no
+/// keyboard focus.
+fn release_focus(ctx: &egui::Context) -> bool {
+    ctx.memory_mut(|m| match m.focused() {
+        Some(id) => {
+            m.surrender_focus(id);
+            true
+        }
+        None => false,
+    })
 }
 
 /// The events of an input, frame by frame.
@@ -2452,6 +2473,10 @@ impl Gallery {
             Step::Act(i, k) => {
                 let inputs = &self.jobs[self.job].inputs;
                 match inputs.get(i).copied() {
+                    // Item 347: the capture shows no keyboard focus, whatever the timing of the frames after a click.
+                    None if release_focus(ctx) => {
+                        self.wait(ctx, 0.3, FOCUS_RELEASE_FRAMES, Step::Shoot(1));
+                    }
                     None => self.step = Step::Shoot(1),
                     Some(input) => {
                         if let (Input::Open(id), 0, Some(app)) = (input, k, self.app.as_mut()) {
@@ -3561,5 +3586,46 @@ mod tests {
                 size.token
             );
         }
+    }
+
+    /// Whether the focus outline (the selection stroke, `lanes::show`) is drawn around `lanes`.
+    fn outlined(h: &Harness<'static, App>, lanes: egui::Rect) -> bool {
+        let stroke = h.ctx.global_style().visuals.selection.stroke;
+        h.output().shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Rect(r) => {
+                r.stroke == stroke
+                    && (r.rect.min - lanes.min).length() < 1.0
+                    && (r.rect.max - lanes.max).length() < 1.0
+            }
+            _ => false,
+        })
+    }
+
+    /// Item 347: the capture of Bottlenecks' `timeline-full` scene, after its click on the lanes, shows no keyboard
+    /// focus: a click on the lanes gives them the focus and its outline, and the gallery releases the focus before a
+    /// capture, whatever the timing of the frames after the click (two of six renders showed the outline).
+    #[test]
+    fn the_capture_shows_no_focus_outline_after_a_click() {
+        let data = data();
+        let mut h = twin_of("timeline", "full", &data);
+        let lanes = h.get_by_label("Bottlenecks lanes").rect();
+        assert!(
+            h.ctx.memory(|m| m.focused()).is_none(),
+            "the twin as captured"
+        );
+        assert!(!outlined(&h, lanes), "the twin as captured");
+        // The scene's click again: it gives the lanes the focus and its outline, and the release takes both away.
+        for events in input_frames(Input::Click(lanes.center())) {
+            for e in events {
+                h.event(e);
+            }
+            h.run_steps(1);
+        }
+        h.run_steps(5);
+        assert!(h.ctx.memory(|m| m.focused()).is_some(), "the click's focus");
+        assert!(outlined(&h, lanes), "the click's outline");
+        assert!(release_focus(&h.ctx));
+        h.run_steps(FOCUS_RELEASE_FRAMES as usize);
+        assert!(!outlined(&h, lanes), "after the release");
     }
 }
