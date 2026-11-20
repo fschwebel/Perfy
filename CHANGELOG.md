@@ -3,6 +3,14 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.2.970 - 2026-11-20
+
+- Advice: an SSD's fill level is judged by its latest reading of the last 24 hours, not by the day's highest: a
+  drive that has been emptied since is no longer advised as full, and the advice names the level the drive is at
+  now.
+- Now: a reading that an older version recorded and the service no longer collects (the Wear row of a hard disk)
+  no longer shows as waiting for its first reading during the first 25 minutes after the window opens.
+
 ## 0.2.963 - 2026-11-20
 
 - Bottlenecks: a game or a local AI model that already kept part of its graphics memory in system memory when Perfy
