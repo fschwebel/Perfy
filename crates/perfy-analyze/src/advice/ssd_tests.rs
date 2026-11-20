@@ -60,6 +60,7 @@ fn telemetry(days: Vec<DriveDay>) -> Telemetry {
         drive_writes: vec![DriveWrites {
             model: MODEL.to_owned(),
             days,
+            latest_fill: None,
         }],
         ..Telemetry::default()
     }
@@ -236,6 +237,63 @@ fn a_drive_full_since_its_first_recorded_day_is_advised_with_low_confidence() {
     assert_plain(&item);
 }
 
+/// The `disk.fill` evidence line of D11.
+fn fill_evidence(item: &Item) -> String {
+    item.evidence
+        .iter()
+        .find(|e| matches!(&e.source, crate::advice::Source::Telemetry(k) if k.starts_with("disk.fill")))
+        .map(|e| e.value.clone())
+        .unwrap_or_default()
+}
+
+/// 370 (BC-3076): a drive freed below the threshold during its newest day is judged by its latest reading; before,
+/// that day's highest kept it "95 % full" and advised until the next UTC day.
+#[test]
+fn a_drive_freed_below_the_threshold_today_is_not_advised() {
+    let mut t = telemetry((0..14).map(|n| d(n, 0.95, 4, 120.0)).collect());
+    t.drive_writes[0].latest_fill = Some(0.687);
+    let item = run(&ssd(), &t);
+    assert_eq!(item.state, State::Ok, "{}", item.summary);
+    assert!(
+        item.summary.contains("(D:) is 69 % full"),
+        "{}",
+        item.summary
+    );
+}
+
+/// 370: a drive partly freed today and still above the threshold is named with the level it is at.
+#[test]
+fn a_drive_partly_freed_today_is_named_with_its_latest_level() {
+    let mut t = telemetry((0..14).map(|n| d(n, 0.95, 4, 120.0)).collect());
+    t.drive_writes[0].latest_fill = Some(0.80);
+    let item = run(&ssd(), &t);
+    assert!(
+        item.summary
+            .contains("(D:) is 80 % full, and its long writes"),
+        "{}",
+        item.summary
+    );
+}
+
+/// 370: the evidence says where the level comes from: the latest reading, or the newest day's highest with its date
+/// when no reading of the last 24 h was passed.
+#[test]
+fn the_fill_evidence_names_the_reading_it_states() {
+    let days: Vec<DriveDay> = (0..14).map(|n| d(n, 0.95, 4, 120.0)).collect();
+    let mut t = telemetry(days.clone());
+    t.drive_writes[0].latest_fill = Some(0.90);
+    assert_eq!(
+        [
+            fill_evidence(&run(&ssd(), &t)),
+            fill_evidence(&run(&ssd(), &telemetry(days)))
+        ],
+        [
+            "90 % at the latest reading; at least 75 % on 14 days of 14 days",
+            "95 % on 2026-10-14; at least 75 % on 14 days of 14 days",
+        ]
+    );
+}
+
 /// 364: a drive that was full, then freed, then filled again is compared with its emptier period, which came after
 /// its first full days (before, only the days before the first full day counted and the drive got the
 /// low-confidence advice).
@@ -356,10 +414,12 @@ fn a_measured_slowdown_keeps_its_confidence_and_names_an_uncompared_drive_in_a_n
             DriveWrites {
                 model: MODEL.to_owned(),
                 days: filling(480.0, 120.0),
+                latest_fill: None,
             },
             DriveWrites {
                 model: OTHER.to_owned(),
                 days: (0..14).map(|n| d(n, 0.90, 4, 300.0)).collect(),
+                latest_fill: None,
             },
         ],
         ..Telemetry::default()

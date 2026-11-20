@@ -15019,3 +15019,26 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   Busiest CPU, both themes).
 - **Instances**:
   - 2026-11-20 (item 346): the three maxima above (fixed).
+
+### BC-3076 A current level stated from the highest of the newest period
+
+- **Class**: a rule or a text says what a device is at now ("is 95 % full") from an aggregate of the newest
+  period (a UTC day's highest), so a change made during that period (space freed) is not seen until the next one
+  starts, and an advice whose cause is gone keeps being given.
+- **Seen in**: item 370 (2026-11-20): D11 advised freeing space on an SSD at 69 % full because the highest
+  `disk.fill` of the current UTC day was 95 %, read before the space was freed.
+- **Search**: every advice and report text that states a present level (`rg -n "is \{\} (full|used)|is now"
+  crates/perfy-analyze/src/advice`), and where its value comes from; every per-day envelope column taken as a
+  value (`rg -n "c\.max\b|\.max\.is_finite" crates/perfy-collector/src`). Fixed: D11. Fine: the `query`
+  command's per-column maxima and sparkline (labelled as maxima), the workload command's minute maxima (peaks by
+  design), the IPC envelope columns (drawn as envelopes).
+- **Prevention**: a present level is the newest reading up to the evaluation time
+  (`DriveWrites::latest_fill`, read by `advice_drive::latest_fill` over the 24 h before it, raw samples, the open
+  block included); the period aggregates only decide which periods qualify. The evidence names which reading the
+  text states.
+- **Regression tests**: `advice::ssd::tests::a_drive_freed_below_the_threshold_today_is_not_advised`,
+  `a_drive_partly_freed_today_is_named_with_its_latest_level`, `the_fill_evidence_names_the_reading_it_states`;
+  `advice_drive::tests::a_drive_freed_before_the_evaluation_is_judged_by_its_latest_reading`,
+  `the_latest_fill_is_read_up_to_the_evaluation_time` (each fails without the fix).
+- **Instances**:
+  - 2026-11-20 (item 370): D11's level and its texts (fixed).

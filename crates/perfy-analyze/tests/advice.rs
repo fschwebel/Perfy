@@ -414,10 +414,12 @@ fn a_filled_ssd_that_writes_slower_gets_the_fill_level_advice_and_the_hard_disk_
             DriveWrites {
                 model: "WDC WD60EZAZ-00SF3B0".to_owned(),
                 days: hdd,
+                latest_fill: None,
             },
             DriveWrites {
                 model: "WD_BLACK SN850X 2000GB".to_owned(),
                 days: ssd,
+                latest_fill: Some(0.85),
             },
         ],
         ..Telemetry::default()
@@ -1442,6 +1444,7 @@ fn random_case(rng: &mut Rng) -> Case {
         vec![DriveWrites {
             model: nvme().model,
             days,
+            latest_fill: None,
         }]
     } else {
         Vec::new()

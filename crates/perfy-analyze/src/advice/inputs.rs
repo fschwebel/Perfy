@@ -502,6 +502,10 @@ pub const LONG_WRITE_RUN_MINUTES: u32 = 2;
 pub struct DriveWrites {
     pub model: String,
     pub days: Vec<DriveDay>,
+    /// The newest `disk.fill` reading of the 24 h before the evaluation time (0 to 1): the level the drive is at,
+    /// where a day's `fill` is its highest. `None` when none was recorded then; the rule then takes the newest day's
+    /// highest (item 370).
+    pub latest_fill: Option<f64>,
 }
 
 /// Summary telemetry; `None` (or empty) where the store has no data or the source does not exist yet.

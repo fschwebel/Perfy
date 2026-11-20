@@ -422,6 +422,7 @@ fn d11_leaves_out_removable_disks() {
                     fill: Some(0.5),
                     long_write_rates: Vec::new(),
                 }],
+                latest_fill: None,
             })
             .collect(),
         ..Telemetry::default()
@@ -451,6 +452,7 @@ fn d11_leaves_out_a_drive_no_longer_connected() {
                     fill: Some(0.5),
                     long_write_rates: Vec::new(),
                 }],
+                latest_fill: None,
             })
             .collect(),
         ..Telemetry::default()
@@ -480,6 +482,7 @@ fn d11_finds_a_drive_whose_inventory_model_holds_a_double_space() {
                 fill: Some(0.5),
                 long_write_rates: Vec::new(),
             }],
+            latest_fill: None,
         }],
         ..Telemetry::default()
     };
@@ -504,6 +507,7 @@ fn d11_without_inventory_disks_judges_every_drive() {
                 fill: Some(0.5),
                 long_write_rates: Vec::new(),
             }],
+            latest_fill: None,
         }],
         ..Telemetry::default()
     };

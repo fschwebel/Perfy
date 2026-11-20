@@ -1800,6 +1800,7 @@ pub(crate) fn evaluate_bounded(
             .map(|(model, _)| DriveWrites {
                 model,
                 days: Vec::new(),
+                latest_fill: None,
             })
             .collect(),
     };

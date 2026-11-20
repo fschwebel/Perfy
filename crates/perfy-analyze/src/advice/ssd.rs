@@ -6,9 +6,11 @@
 //! installed on a drive that was already full) is advised with low confidence, from how most TLC and QLC drives work.
 //!
 //! Inputs: per drive with a stored write rate, per UTC day, the highest fill level and the minute rates of its long
-//! writes ([`DriveWrites`]); the inventory's `disk.<i>.{model,class,volumes,nand}` for the medium (HDDs are left
-//! out), the drive letters and the NAND type. A fill reached on fewer than [`FULL_DAYS_MIN`] days is a one-off and
-//! is not judged.
+//! writes, and its latest fill level ([`DriveWrites`]); the inventory's `disk.<i>.{model,class,volumes,nand}` for the
+//! medium (HDDs are left out), the drive letters and the NAND type. A fill reached on fewer than [`FULL_DAYS_MIN`]
+//! days is a one-off and is not judged. 370: the level the drive is at, which decides whether it is judged and
+//! which the texts name, is its latest reading, not the highest of its newest day (a drive freed today read as
+//! still full until the next UTC day).
 
 use super::inputs::{DiskProtocol, DriveDay, DriveWrites, Telemetry};
 use super::rules::Inv;
@@ -243,7 +245,7 @@ impl Side {
 
 fn judge(name: &str, w: &DriveWrites, threshold: f64, item: &mut Item) -> Verdict {
     let days = filled_days(&w.days);
-    let Some(&(last, now_fill)) = days.last() else {
+    let Some(&(last, last_high)) = days.last() else {
         return Verdict::Unknown(format!("the fill level of {name} is not recorded"));
     };
     let full: Vec<(&DriveDay, f64)> = days
@@ -251,12 +253,20 @@ fn judge(name: &str, w: &DriveWrites, threshold: f64, item: &mut Item) -> Verdic
         .copied()
         .filter(|(_, f)| *f >= threshold)
         .collect();
+    // 370 (BC-3076): the level now is the latest reading; a day's fill is its highest, so the newest day's would
+    // keep a drive freed during the day "full" until the next UTC day. Without a reading in the last 24 h, the
+    // newest day's highest, with its date.
+    let latest = usable_fill(w.latest_fill);
+    let now_fill = latest.unwrap_or(last_high);
+    let at = match latest {
+        Some(_) => "at the latest reading".to_owned(),
+        None => format!("on {}", Date::of(last.day)),
+    };
     item.evidence.push(Evidence::telemetry(
         &format!("disk.fill of {}", w.model),
         format!(
-            "{} on {}; at least {} on {} of {}",
+            "{} {at}; at least {} on {} of {}",
             words::pct(now_fill),
-            Date::of(last.day),
             words::pct(threshold),
             words::count(full.len(), "day", "days"),
             words::count(days.len(), "day", "days")

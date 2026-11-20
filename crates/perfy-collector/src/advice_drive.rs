@@ -3,7 +3,8 @@
 //! last [`DRIVE_DAYS`] days, the day's highest `disk.fill` and the per-minute rates of its long writes.
 //!
 //! - The fill level is one envelope of the disk's `disk.fill` series over the window in one column per UTC day (the
-//!   column's maximum).
+//!   column's maximum). The level the drive is at is the newest reading of the 24 h before the evaluation time
+//!   ([`DriveWrites::latest_fill`], item 370).
 //! - The long writes of a day with a usable fill level are read as per-minute envelopes of `disk.write.bytes` (1 440
 //!   columns on the 1-min rollups): a minute counts when it holds a sample for every second ([`Column::count`]) and
 //!   its minimum is at least [`LONG_WRITE_MIN_BPS`], in a run of at least [`LONG_WRITE_RUN_MINUTES`] such minutes;
@@ -156,6 +157,22 @@ fn day_fills(
         .collect())
 }
 
+/// 370 (BC-3076): the newest `disk.fill` reading of the 24 h before `now`, the level the drive is at (a day's fill is
+/// its highest). One column per minute keeps the query on raw samples (raw retention is 30 days), the open block
+/// included, and the window ends at `now`, so an evaluation as of a past time takes no later reading. `None` when
+/// the window holds no reading.
+fn latest_fill(view: &StoreView, e: &SeriesEntry, now: Timestamp) -> Result<Option<f64>, String> {
+    let from = Timestamp::from_micros(now.micros().saturating_sub(DAY_US));
+    let r = view
+        .query_series(e.id, from, now, DAY_MINUTES)
+        .map_err(|e| format!("disk.fill: {e}"))?;
+    Ok(r.columns
+        .iter()
+        .filter(|c| c.last.is_finite())
+        .max_by_key(|c| c.index)
+        .map(|c| c.last))
+}
+
 /// The long-write minute rates of the UTC day starting at `day` (µs).
 fn day_rates(view: &StoreView, e: &SeriesEntry, day: i64) -> Result<Vec<f64>, String> {
     let r = view
@@ -226,7 +243,7 @@ fn read_drives(
             write_days: 0,
             error: None,
         };
-        let mut fills = Vec::new();
+        let (mut fills, mut latest) = (Vec::new(), None);
         if drives.len() >= max_drives {
             read.drives_not_read = read.drives_not_read.saturating_add(1);
         } else {
@@ -241,6 +258,13 @@ fn read_drives(
                     Ok(f) => fills = f,
                     Err(e) => drive.error = Some(e),
                 }
+                if drive.error.is_none() {
+                    checkpoint()?;
+                    match crate::advice_cmd::optional(latest_fill(view, f, now))? {
+                        Ok(l) => latest = l,
+                        Err(e) => drive.error = Some(e),
+                    }
+                }
             }
         }
         drives.push(drive);
@@ -254,6 +278,7 @@ fn read_drives(
                     long_write_rates: Vec::new(),
                 })
                 .collect(),
+            latest_fill: latest,
         });
     }
     // BOUND: the newest drive-days with a usable fill level first, as (day start µs, drive, day).
@@ -292,6 +317,7 @@ fn read_drives(
         match &d.error {
             Some(e) => {
                 w.days.clear();
+                w.latest_fill = None;
                 read.errors.push(format!("{}: {e}", w.model));
             }
             None => {

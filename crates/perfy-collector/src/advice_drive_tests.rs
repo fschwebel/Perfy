@@ -114,22 +114,27 @@ impl Fixture {
         Fixture { w, fill, writes }
     }
 
+    /// One `disk.fill` reading at `secs` (UTC seconds).
+    fn fill_at(&mut self, secs: i64, fill: f64) {
+        self.w
+            .accept(&GroupFrame {
+                group: MINUTE,
+                tick: Timestamp::from_secs(secs),
+                samples: vec![(
+                    self.fill,
+                    Sample {
+                        value: Some(fill),
+                        flags: SampleFlags::NONE,
+                    },
+                )],
+            })
+            .expect("fill");
+    }
+
     fn day(&mut self, n: i64, fill: Option<f64>, minutes: i64, mb_s: f64) {
         let day = DAY0 + n * DAY_S;
         if let Some(f) = fill {
-            self.w
-                .accept(&GroupFrame {
-                    group: MINUTE,
-                    tick: Timestamp::from_secs(day + 12 * 3600),
-                    samples: vec![(
-                        self.fill,
-                        Sample {
-                            value: Some(f),
-                            flags: SampleFlags::NONE,
-                        },
-                    )],
-                })
-                .expect("fill");
+            self.fill_at(day + 12 * 3600, f);
         }
         for s in 0..minutes * 60 {
             self.w
@@ -199,6 +204,44 @@ fn a_full_drive_without_a_drop_is_ok() {
         .d11(&dir);
     assert_eq!(item.state, State::Ok, "{}", item.summary);
     assert!(item.summary.contains("85 % full"), "{}", item.summary);
+}
+
+/// 370 (BC-3076): a drive freed on the evaluation's day is judged by its latest reading; before, the day's highest
+/// (95 % at 00:30) kept it full and advised until the next UTC day.
+#[test]
+fn a_drive_freed_before_the_evaluation_is_judged_by_its_latest_reading() {
+    let dir = TestDir::new("advice-drive-freed");
+    let mut f = Fixture::new(&dir, "nvme", true).filling(480.0, 120.0);
+    f.fill_at(DAY0 + 14 * DAY_S + 1800, 0.95);
+    f.fill_at(DAY0 + 14 * DAY_S + 6 * 3600, 0.62);
+    let item = f.d11(&dir);
+    assert_eq!(item.state, State::Ok, "{}", item.summary);
+}
+
+/// 370: the latest reading is the newest one before the evaluation time; a later one (an evaluation as of a past
+/// time) is not taken.
+#[test]
+fn the_latest_fill_is_read_up_to_the_evaluation_time() {
+    let dir = TestDir::new("advice-drive-latest");
+    let mut f = Fixture::new(&dir, "nvme", true);
+    f.fill_at(DAY0 + 6 * 3600, 0.62);
+    f.fill_at(DAY0 + 18 * 3600, 0.95);
+    let Fixture { mut w, .. } = f;
+    w.stage().expect("stage");
+    drop(w);
+    let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+    let entries = view.series().expect("catalogue");
+    let read = drive_writes(
+        &view,
+        &entries,
+        None,
+        Timestamp::from_secs(DAY0 + 12 * 3600),
+    )
+    .expect("read");
+    let latest = read.drives[0]
+        .latest_fill
+        .expect("a reading in the last 24 h");
+    assert!((latest - 0.62).abs() < 1e-3, "{latest}");
 }
 
 /// BC-2952 (item 302): a hard disk whose inventory model keeps a double space of its ids is known as one by the model
