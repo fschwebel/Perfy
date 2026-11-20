@@ -73,8 +73,9 @@ use perfy_model::time::Timestamp;
 /// can change. The same raise covers the 1 s readings the collector holds across a written-once gap (309, DEC-223), so that
 /// a contended second keeps its `ppt_limit`, `tdc_limit` or `edc_limit` tag and its thermal run. The relabel of
 /// DEC-153 recomputes the stored seconds. 16 (368, BC-3067): the VRAM `s` baseline and the `offload` tag's `shared_p`
-/// baseline are the process's lowest non-local memory over its whole run, not over its first 30 s, so a game or a
-/// runtime that already spilled when the collector started is judged once its non-local memory drops: the VRAM
+/// baseline are lowered over the process's whole run by every level it holds for 30 s, not set over its first 30 s
+/// only (`score::NonLocalBaseline`; the AI state restarts at a gap in the input), so a game or a runtime that
+/// already spilled when the collector started is judged once its non-local memory drops for good: the VRAM
 /// score, so the state and dominant resource, and the `spill`, `offload` and dependent tags of GAME, RENDER and AI
 /// seconds can change. The relabel of DEC-153 recomputes the stored seconds.
 pub const CLASSIFIER_VERSION: u32 = 16;

@@ -14786,11 +14786,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     when the collector starts (install, upgrade, service restart) takes the spill as its baseline, and GAME.vram,
     RENDER.vram or the offload trigger stay silent while that process runs. The `wifi_degraded`
     link-speed median: latent while its input is not filled.
-  - 2026-11-20 (item 368): the spill and offload baselines are the process's lowest non-local memory over its
-    whole run (`pipeline.rs`, `ai.rs`), so such a process is judged once its non-local memory drops (a level
-    change, a model unloaded); one that never drops stays unjudged, a documented limit (fixed; tests
-    `fixtures` `f9_a_spill_under_way_at_the_collectors_start_is_seen_after_it_drops`, `ai_inference`
-    `an_offload_under_way_at_the_collectors_start_is_seen_after_the_memory_drops`).
+  - 2026-11-20 (item 368): the spill and offload baselines are lowered over the process's whole run by every level
+    it holds for 30 s (`score::NonLocalBaseline`, used by `pipeline.rs` and `ai.rs`), so such a process is judged
+    once its non-local memory drops for good (a level change, a model unloaded); one that never drops stays
+    unjudged, a documented limit. A plain running minimum, the first form, let one low reading (a counter
+    missing for a sample, a second out of the stored rows) lower the baseline for the rest of the run (review of
+    the diff before packaging). Fixed; tests `fixtures`
+    `f9_a_spill_under_way_at_the_collectors_start_is_seen_after_it_drops`,
+    `f9_one_missing_non_local_reading_is_no_spill_afterwards`, `ai_inference`
+    `an_offload_under_way_at_the_collectors_start_is_seen_after_the_memory_drops`,
+    `a_second_without_the_runtimes_memory_row_is_no_offload_afterwards`, `score` tests of `NonLocalBaseline`.
 
 ### BC-3068 A measurement over a window that follows only the first instance of a process its supervisor restarts
 

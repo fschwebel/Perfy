@@ -213,14 +213,14 @@ fn cpu_split_needs_offload_with_every_physical_core_busy() {
 }
 
 /// Item 368 (BC-3067): the runtime already holds 2 GB of the model in system memory when the collector starts, frees
-/// it (0.1 GB from 40 s to 54 s) and holds 2 GB again from 55 s. The baseline is the runtime's lowest non-local
-/// memory since it was first seen, so `offload` holds once the memory is back up; with a baseline over its first
-/// 30 s (2 GB) the offload stayed unseen while the runtime ran.
+/// it (0.1 GB from 35 s to 69 s, a level held for 30 s or more) and holds 2 GB again from 70 s. The baseline is the
+/// lowest level held since the runtime was first seen, so `offload` holds once the memory is back up; with a
+/// baseline over its first 30 s (2 GB) the offload stayed unseen while the runtime ran.
 #[test]
 fn an_offload_under_way_at_the_collectors_start_is_seen_after_the_memory_drops() {
     let mut inputs = ai::in_vram_generating();
     for (t, i) in inputs.iter_mut().enumerate() {
-        let shared = if (40..55).contains(&t) {
+        let shared = if (35..70).contains(&t) {
             GB / 10
         } else {
             2 * GB
@@ -235,8 +235,34 @@ fn an_offload_under_way_at_the_collectors_start_is_seen_after_the_memory_drops()
         }
     }
     let (labels, _) = run(&inputs);
-    let l = at(&labels, 80);
+    let l = at(&labels, 85);
     assert!(ai_tags(l).contains(&Tag::Offload), "{:?}", ai_tags(l));
+}
+
+/// Item 368, review of the diff (BC-3067): the runtime keeps 0.6 GB of host buffers in system memory, and for one
+/// second at 60 s it has no GPU memory row (out of the stored rows) while it is still listed. That second reads 0 and
+/// does not lower the baseline, so the steady buffers are no offload afterwards.
+#[test]
+fn a_second_without_the_runtimes_memory_row_is_no_offload_afterwards() {
+    let mut inputs = ai::in_vram_generating();
+    for (t, i) in inputs.iter_mut().enumerate() {
+        if let Some(g) = i
+            .processes
+            .as_mut()
+            .and_then(|l| l.iter_mut().find(|p| p.key.pid == OLLAMA))
+            .and_then(|p| p.gpu.first_mut())
+        {
+            if t == 60 {
+                g.local_bytes = 0;
+                g.nonlocal_bytes = 0;
+            } else {
+                g.nonlocal_bytes = 6 * GB / 10;
+            }
+        }
+    }
+    let (labels, _) = run(&inputs);
+    let l = at(&labels, 80);
+    assert!(!ai_tags(l).contains(&Tag::Offload), "{:?}", ai_tags(l));
 }
 
 /// R24-F02 (BC-471): an idle runtime between replies may have no stored row; the inference process and its

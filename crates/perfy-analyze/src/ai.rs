@@ -6,8 +6,9 @@
 //!   from the stored `gpu.proc.*` series, AI.1), else the member using the most CPU (CPU inference).
 //! - `adapter_p` is the adapter on which P holds the most GPU memory; the stored engine use is not per adapter
 //!   (analytics.md §3.1), so without GPU memory a process with GPU engine use is placed on the dGPU.
-//! - `vram_p` is P's local memory on `adapter_p`, `shared_p` its non-local memory above its lowest value since P
-//!   was first seen (item 368), `vram_others` the adapter's local memory in use minus `vram_p`.
+//! - `vram_p` is P's local memory on `adapter_p`, `shared_p` its non-local memory above its baseline since P was
+//!   first seen ([`crate::score::NonLocalBaseline`], item 368), `vram_others` the adapter's local memory in use minus
+//!   `vram_p`.
 //! - The tags and the limiter are a function of the stored data: the limiter of a stored second is
 //!   [`limiter_of`] its tags and MEM_BW role, so the offline recompute gives what the collector stored.
 //!
@@ -15,6 +16,7 @@
 
 use crate::inventory::{GpuKind, Inventory};
 use crate::label::{Tag, Tags};
+use crate::score::NonLocalBaseline;
 use crate::signals::{ProcessKey, ProcessSample, SecondInput, ratio};
 use crate::workload::{Workload, WorkloadDecision};
 use perfy_model::time::Timestamp;
@@ -198,8 +200,9 @@ impl AiSecond {
 #[derive(Debug, Clone, Default)]
 pub struct AiState {
     process: Option<ProcessKey>,
-    /// P's lowest non-local memory since it was first seen (`u64::MAX` before its first second).
-    shared_baseline: u64,
+    /// P's non-local memory baseline since it was first seen after the last gap in the input (a gap resets the
+    /// state).
+    shared_baseline: NonLocalBaseline,
     /// `vram_p` at the session's first generation second, and whether `offload` held then.
     kv_reference: Option<(u64, bool)>,
     /// P held GPU memory in its last second with a row, and that second.
@@ -300,7 +303,7 @@ impl AiState {
         if self.process != Some(p.key) {
             *self = AiState {
                 process: Some(p.key),
-                shared_baseline: u64::MAX,
+                shared_baseline: NonLocalBaseline::default(),
                 kv_reference: None,
                 held_memory: false,
                 last_seen: None,
@@ -313,11 +316,13 @@ impl AiState {
         let on = adapter.map(|a| p.gpu_on(a));
         let vram = on.map_or(0, |g| g.local_bytes);
         let shared_raw = on.map_or(0, |g| g.nonlocal_bytes);
-        // Item 368 (BC-3067): the baseline is P's lowest non-local memory since it was first seen, not over its
-        // first 30 s only: a runtime that already held a model in system memory when the collector started takes
-        // the offload as its baseline until the memory drops once (a model unloaded), and is judged from then on.
-        self.shared_baseline = self.shared_baseline.min(shared_raw);
-        let shared = shared_raw.saturating_sub(self.shared_baseline);
+        // Item 368 (BC-3067): the baseline over P's whole run, lowered by a level held for 30 s: a runtime that
+        // already held a model in system memory when the collector started is judged once that memory drops for
+        // good (a model unloaded). Only a second in which P holds memory on its adapter may lower it: without a row
+        // (P out of the stored rows) the reading is 0, which is no level.
+        let holds = adapter.is_some_and(|a| held(p, a) > 0);
+        let baseline = self.shared_baseline.push(shared_raw, holds);
+        let shared = shared_raw.saturating_sub(baseline);
         let others = adapter
             .and_then(|a| input.gpu(a))
             .and_then(|g| g.local_bytes)
@@ -403,7 +408,7 @@ impl AiState {
             offload,
             if by_shared {
                 format!(
-                    "{:.1} GB of the model's GPU memory is in system memory, >= {:.1} GB above its lowest since the runtime was first seen [P]",
+                    "{:.1} GB of the model's GPU memory is in system memory, >= {:.1} GB above its lowest level since the runtime was first seen [P]",
                     gb(shared),
                     gb(OFFLOAD_SHARED_BYTES)
                 )

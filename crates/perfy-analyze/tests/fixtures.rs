@@ -308,8 +308,8 @@ fn f9_spill_survives_seconds_without_the_games_row() {
 }
 
 /// Item 368 (BC-3067): the game already spills when the collector starts (2.6 GiB of non-local memory from its first
-/// second), frees it at a level change (0.4 GiB from 60 s to 89 s) and spills again from 90 s. The baseline is the
-/// game's lowest non-local usage since it became the top GPU process, so the spill holds once its usage is back up;
+/// second), frees it at a level change (0.4 GiB from 60 s to 89 s, 30 s) and spills again from 90 s. The baseline is
+/// the lowest level held since the game became the top GPU process, so the spill holds once its usage is back up;
 /// with a baseline over its first 30 s (2.6 GiB) the spill stayed unseen while the game ran.
 #[test]
 fn f9_a_spill_under_way_at_the_collectors_start_is_seen_after_it_drops() {
@@ -330,6 +330,29 @@ fn f9_a_spill_under_way_at_the_collectors_start_is_seen_after_it_drops() {
     let l = at(&labels, 150);
     assert!(l.tags.contains(Tag::Spill), "{}", l.tags);
     assert_eq!(l.dominant, Some(ResourceId::vram(0)));
+}
+
+/// Item 368, review of the diff (BC-3067): the game keeps a steady 0.6 GiB of non-local memory, and its non-local
+/// counter is missing for one sample at 100 s (read as 0). One low reading does not lower the baseline, so the
+/// steady memory is no spill afterwards; a baseline at the lowest single reading made it one for the rest of the run.
+#[test]
+fn f9_one_missing_non_local_reading_is_no_spill_afterwards() {
+    let inputs = trace(180, |t| {
+        let mut i = traces::spill_second(t);
+        let gib = if t == 100 { 0.0 } else { 0.6 };
+        if let Some(g) = i
+            .processes
+            .as_mut()
+            .and_then(|p| p.iter_mut().find(|p| p.key == key(traces::GAME)))
+            .and_then(|p| p.gpu.first_mut())
+        {
+            g.nonlocal_bytes = (gib * GIB as f64) as u64;
+        }
+        i
+    });
+    let (labels, _) = run(&inputs);
+    let l = at(&labels, 150);
+    assert!(!l.tags.contains(Tag::Spill), "{}", l.tags);
 }
 
 // F9b — VRAM full by design without spill; recorded when a session produces it, synthetic until then.

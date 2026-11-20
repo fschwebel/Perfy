@@ -327,11 +327,55 @@ impl FrameView {
 /// `stutter` threshold, p99 / p50 [P].
 pub const STUTTER_RATIO: f64 = 2.0;
 
+/// The readings of a process's non-local GPU memory that set its baseline from its first second, and the length of
+/// a later run of readings whose highest value lowers it (§5.3, item 368) [P].
+pub const NONLOCAL_BASELINE_SECONDS: usize = 30;
+
+/// The non-local memory baseline of a process (§5.3: the VRAM `s` of the top GPU process; ai-inference.md §4.1: the
+/// `offload` tag's `shared_p`), item 368 (BC-3067): the lowest reading of its first [`NONLOCAL_BASELINE_SECONDS`]
+/// seconds, then lowered by every later level held that long (the highest reading of a run of that many readings in
+/// a row), so that a process that already spilled when the collector started is judged once its memory drops for
+/// good (a level change, a model unloaded), and one low reading (a counter missing for a sample, a second out of the
+/// stored rows) does not lower it for the rest of the run.
+#[derive(Debug, Clone, Default)]
+pub struct NonLocalBaseline {
+    low: Option<u64>,
+    /// Readings taken so far, up to [`NONLOCAL_BASELINE_SECONDS`].
+    first: usize,
+    /// The last readings that may lower the baseline, oldest first; at most [`NONLOCAL_BASELINE_SECONDS`].
+    run: std::collections::VecDeque<u64>,
+}
+
+impl NonLocalBaseline {
+    /// Takes the reading `bytes` of a second and gives the baseline. `holds` tells whether the reading may lower the
+    /// baseline after the first seconds (the process holds memory on the adapter read); a second that does not ends
+    /// the run.
+    pub fn push(&mut self, bytes: u64, holds: bool) -> u64 {
+        if self.first < NONLOCAL_BASELINE_SECONDS {
+            self.first += 1;
+            self.low = Some(self.low.map_or(bytes, |l| l.min(bytes)));
+        }
+        if holds {
+            if self.run.len() == NONLOCAL_BASELINE_SECONDS {
+                self.run.pop_front();
+            }
+            self.run.push_back(bytes);
+        } else {
+            self.run.clear();
+        }
+        if self.run.len() == NONLOCAL_BASELINE_SECONDS
+            && let Some(held) = self.run.iter().copied().max()
+        {
+            self.low = Some(self.low.map_or(held, |l| l.min(held)));
+        }
+        self.low.unwrap_or(bytes)
+    }
+}
+
 /// VRAM growth evidence of one adapter, maintained across seconds by the pipeline (§5.3).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct VramEvidence {
-    /// `s`: growth of the top GPU process's non-local usage over its lowest since it became the top one /
-    /// capacity.
+    /// `s`: growth of the top GPU process's non-local usage over its [`NonLocalBaseline`] / capacity.
     pub s: Option<f64>,
     /// Adapter `TotalBytesEvicted` rose since the previous second; `None` when unknown.
     pub evictions_rising: Option<bool>,
@@ -994,6 +1038,57 @@ mod tests {
     use super::*;
     use crate::signals::{ProcessSample, ThreadSample};
     use perfy_model::time::Timestamp;
+
+    /// The baselines a [`NonLocalBaseline`] gives for `readings` (bytes, whether the process holds memory).
+    fn baselines(readings: impl IntoIterator<Item = (u64, bool)>) -> Vec<u64> {
+        let mut b = NonLocalBaseline::default();
+        readings.into_iter().map(|(v, h)| b.push(v, h)).collect()
+    }
+
+    /// Item 368: every reading of the first 30 seconds counts, as the start baseline did before.
+    #[test]
+    fn the_first_readings_each_set_the_baseline() {
+        let got = baselines((0..40u64).map(|t| (if t == 10 { 100 } else { 500 }, true)));
+        assert_eq!(got[9], 500);
+        assert_eq!(got[39], 100);
+    }
+
+    /// Item 368: after the first 30 seconds, one low reading (a counter missing for a sample) leaves the baseline,
+    /// and a level held for 30 readings in a row lowers it to the highest reading of that run.
+    #[test]
+    fn only_a_level_held_for_30_seconds_lowers_the_baseline_later() {
+        let got = baselines((0..200u64).map(|t| {
+            let v = match t {
+                60 => 0,
+                100..=129 => 200 + (t % 3),
+                _ => 900,
+            };
+            (v, true)
+        }));
+        assert_eq!(got[99], 900, "one low reading at 60 s");
+        assert_eq!(got[128], 900, "29 readings of the lower level");
+        assert_eq!(got[129], 202, "30 readings: the highest of the run");
+        assert_eq!(got[199], 202, "kept once the level rises again");
+    }
+
+    /// Item 368: a second in which the process holds no memory on the adapter ends the run and never lowers the
+    /// baseline after the first seconds.
+    #[test]
+    fn a_second_without_memory_ends_the_run() {
+        let got = baselines((0..150u64).map(|t| match t {
+            40..=69 => (0, false),
+            70..=89 => (100, true),
+            90 => (100, false),
+            91..=119 => (100, true),
+            _ => (900, true),
+        }));
+        assert_eq!(got[119], 900, "two runs of 20 and 29 readings");
+        let got = baselines((0..150u64).map(|t| match t {
+            91..=120 => (100, true),
+            _ => (900, true),
+        }));
+        assert_eq!(got[149], 100);
+    }
 
     fn ctx(inv: &Inventory) -> ScoreContext<'_> {
         ScoreContext {

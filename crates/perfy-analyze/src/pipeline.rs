@@ -23,8 +23,8 @@ use crate::label::{
     capped_test, choose_dominant, confidence, frame_excluded, frame_verdict, spin_headroom,
 };
 use crate::score::{
-    self, FrameView, ONSET, PAGING_PAGES_PER_S, ResourceId, ResourceKind, SPILL_S, Score,
-    ScoreContext, TopThread, VramEvidence,
+    self, FrameView, NonLocalBaseline, ONSET, PAGING_PAGES_PER_S, ResourceId, ResourceKind,
+    SPILL_S, Score, ScoreContext, TopThread, VramEvidence,
 };
 use crate::signals::{
     DiskSignals, GpuSignals, NetSignals, ProcessKey, ProcessSample, SecondInput, finite, ratio,
@@ -300,8 +300,8 @@ struct VramTrack {
     process: ProcessKey,
     /// The last second in which the process had a stored row.
     last_seen: Timestamp,
-    /// VRAM `s` baseline (§5.3): the process's lowest non-local usage since it became the top GPU process.
-    baseline: u64,
+    /// VRAM `s` baseline (§5.3) since the process became the top GPU process.
+    baseline: NonLocalBaseline,
     last_nonlocal: u64,
 }
 
@@ -1247,7 +1247,7 @@ impl Classifier {
                         *t = VramTrack {
                             process: top.key,
                             last_seen: input.t,
-                            baseline: nonlocal,
+                            baseline: NonLocalBaseline::default(),
                             last_nonlocal: nonlocal,
                         };
                     }
@@ -1255,18 +1255,17 @@ impl Classifier {
                 .or_insert(VramTrack {
                     process: top.key,
                     last_seen: input.t,
-                    baseline: nonlocal,
+                    baseline: NonLocalBaseline::default(),
                     last_nonlocal: nonlocal,
                 });
             track.last_seen = input.t;
-            // Item 368 (BC-3067): the lowest non-local usage since the process became the top one, not over its
-            // first 30 s only: a game that already spilled when the collector started takes the spill as its
-            // baseline until its non-local usage drops once (a level change, a lower setting), and is judged from
-            // then on.
-            track.baseline = track.baseline.min(nonlocal);
+            // Item 368 (BC-3067): the baseline over the process's whole run as the top one, lowered by a level held
+            // for 30 s: a game that already spilled when the collector started is judged once its non-local usage
+            // drops for good (a level change, a lower setting). The top process holds memory on the adapter.
+            let baseline = track.baseline.push(nonlocal, true);
             slot.nonlocal_growing = nonlocal > track.last_nonlocal;
             track.last_nonlocal = nonlocal;
-            slot.s = (cap > 0).then(|| nonlocal.saturating_sub(track.baseline) as f64 / cap as f64);
+            slot.s = (cap > 0).then(|| nonlocal.saturating_sub(baseline) as f64 / cap as f64);
         }
         out
     }
