@@ -41,7 +41,7 @@ const THREADS_PER_CORE: u16 = 2;
 /// The integrated GPU's placeholder instance id (the discrete one is `scenarios::GPU_ID`).
 const IGPU_ID: &str = r"PCI\VEN_1002&DEV_13C0&SUBSYS_00000000&REV_C9\0&0&0&00000000";
 /// Disks: (placeholder model, serial run of zeros), with read/write rates in B/s while gaming.
-const DISKS: [(&str, &str, f64, f64); 3] = [
+pub const DISKS: [(&str, &str, f64, f64); 3] = [
     ("NVMe SSD 2TB (system)", "0000000000000001", 2.4e6, 0.9e6),
     ("NVMe SSD 4TB (data)", "0000000000000002", 38.0e6, 0.2e6),
     ("SATA HDD 8TB (archive)", "0000000000000003", 0.0, 0.0),

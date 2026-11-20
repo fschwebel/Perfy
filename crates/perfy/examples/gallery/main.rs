@@ -236,6 +236,9 @@ enum State {
     /// Full data, with the effective clocks of the second CCD's cores flagged ESTIMATED for the last seconds (the CPU
     /// provider's means over part of their logical processors, item 309).
     Estimated,
+    /// Full data, with the SATA hard disk busy writing and its SMART wear not read yet (the first reading is due
+    /// within 10 minutes), and removable and virtual drives the service lists but reads nothing from (item 369).
+    Drives,
 }
 
 /// A user action, located on the kittest twin.
@@ -853,6 +856,13 @@ fn scenes() -> Vec<Scene> {
                 "Components with an ADLX timestamp the driver does not keep, the GPU row open: Supported, the note line",
             )
         },
+        scene(
+            Now,
+            "now",
+            Drives,
+            "drives",
+            "Now with the hard disk busy, its SMART wear not read yet, and drives that are not connected: the Disks card's state and gone-devices line stay inside the card",
+        ),
         Scene {
             actions: &[Action::HoverInView(ESTIMATED_CELL)],
             scroll: false,
@@ -1710,6 +1720,95 @@ fn estimated(mut trace: Trace) -> Trace {
     trace
 }
 
+/// The drives the service lists in [`State::Drives`] but reads nothing from (removable media, virtual disks; generic
+/// names and serials).
+const GONE_DRIVES: [(&str, &str); 6] = [
+    ("USB Flash Drive 32GB", "0000000000000011"),
+    ("USB Flash Drive 64GB", "0000000000000012"),
+    ("SD Card Reader", "0000000000000013"),
+    ("Virtual Disk 1", "0000000000000014"),
+    ("Virtual Disk 2", "0000000000000015"),
+    ("Portable SSD 1TB", "0000000000000016"),
+];
+
+/// The SATA hard disk's rates in [`State::Drives`]: busy, writing, in B/s, and its write latency in s.
+const HDD_BUSY: [(&str, f64); 3] = [
+    ("disk.busy", 0.583),
+    ("disk.write.bytes", 113.8e6),
+    ("disk.write.latency", 0.0041),
+];
+
+/// The span of the live ring the window received in [`State::Drives`], in seconds: a window opened a few minutes
+/// ago (the service replays about 10 minutes, LD-03), within which a SMART series read every 10 minutes is not late.
+const DRIVES_RING_S: i64 = 600;
+
+/// [`State::Drives`] (item 369): the last [`DRIVES_RING_S`] of `trace` with the SATA hard disk busy writing, a SMART
+/// wear series on it without a sample (the source reads it every 10 minutes, so its first reading is not due yet),
+/// and the drives of [`GONE_DRIVES`] catalogued with the hard disk's series but no sample (not connected).
+fn drives(mut trace: Trace) -> Trace {
+    let from = end()
+        .checked_add_micros(-DRIVES_RING_S * 1_000_000)
+        .unwrap_or(end());
+    trace.frames.retain(|f| f.tick >= from);
+    let (model, serial, _, _) = machine::DISKS[2];
+    let hdd =
+        EntityKey::disk(model, serial).unwrap_or_else(|e| panic!("the hard disk's key: {e:?}"));
+    let of_hdd: Vec<perfy_replay::trace::TraceSeries> = trace
+        .header
+        .series
+        .iter()
+        .filter(|s| s.desc.key.entity == hdd)
+        .cloned()
+        .collect();
+    assert!(!of_hdd.is_empty(), "the hard disk's series");
+    for frame in &mut trace.frames {
+        for (id, sample) in &mut frame.samples {
+            let metric = of_hdd
+                .iter()
+                .find(|s| s.id == *id)
+                .map(|s| s.desc.key.metric.as_str());
+            if let Some((_, v)) = HDD_BUSY.iter().find(|(m, _)| Some(*m) == metric) {
+                sample.value = Some(*v);
+            }
+        }
+    }
+    let mut next = trace
+        .header
+        .series
+        .iter()
+        .map(|s| s.id.0)
+        .max()
+        .unwrap_or(0);
+    let mut added = Vec::new();
+    let mut add = |series: perfy_replay::trace::TraceSeries| {
+        next += 1;
+        added.push(perfy_replay::trace::TraceSeries {
+            id: perfy_model::identity::SeriesId(next),
+            ..series
+        });
+    };
+    let group = of_hdd[0].group;
+    add(perfy_replay::trace::TraceSeries {
+        id: perfy_model::identity::SeriesId(0),
+        group,
+        desc: perfy_model::metrics::desc("disk.wear", hdd.clone(), "ata")
+            .unwrap_or_else(|e| panic!("the hard disk's wear: {e:?}")),
+    });
+    for (model, serial) in GONE_DRIVES {
+        let key = EntityKey::disk(model, serial).unwrap_or_else(|e| panic!("{model}: {e:?}"));
+        for s in of_hdd
+            .iter()
+            .filter(|s| s.desc.key.source.as_str() != "ata")
+        {
+            let mut copy = s.clone();
+            copy.desc.key.entity = key.clone();
+            add(copy);
+        }
+    }
+    trace.header.series.extend(added);
+    trace
+}
+
 /// A source over `trace` with [`full_status`], this machine's inventory, the advice, a comparison and the history
 /// settings.
 fn full_source(trace: Trace) -> TraceSource {
@@ -1880,6 +1979,9 @@ fn feed(state: State, data: &Data) -> Box<dyn Feed> {
         State::Estimated => Box::new(InlineFeed::new(Served::new(full_source(estimated(
             data.live.clone(),
         ))))),
+        State::Drives => Box::new(InlineFeed::new(Served::new(full_source(drives(
+            data.live.clone(),
+        ))))),
         State::Week => {
             let mut source = TraceSource::new(data.week.clone())
                 .with_inventory(machine::inventory())
@@ -1913,15 +2015,36 @@ fn local() -> perfy::ui::local::FixedLocal {
     })
 }
 
-fn build_app(scene: &Scene, theme: egui::ThemePreference, data: &Data) -> App {
+/// How long before the last frame the window connected in [`State::Drives`], in µs: past the first seconds of a
+/// connection ([`perfy::ui::tone::FIRST_READING_US`]), so that a drive without a reading is not connected rather than
+/// awaited, and a SMART series says when it is read.
+const DRIVES_CONNECTED_FOR_US: i64 = 15_000_000;
+
+/// Once the window connected (the live ring replayed): in [`State::Drives`] the clock moves to the last frame, the
+/// connection [`DRIVES_CONNECTED_FOR_US`] old.
+fn after_connection(state: State, clock: &ManualClock) {
+    if state == State::Drives {
+        clock.advance_micros(DRIVES_CONNECTED_FOR_US);
+    }
+}
+
+/// The app of `scene` over the gallery's data, and its clock, which [`after_connection`] moves.
+fn build_app_with_clock(
+    scene: &Scene,
+    theme: egui::ThemePreference,
+    data: &Data,
+) -> (App, Arc<ManualClock>) {
+    // The stale state: the clock is 30 s past the last frame. The drives state connects before the last frame.
+    let clock = Arc::new(ManualClock::new(match scene.state {
+        State::Stale => end().checked_add_micros(STALE_FOR_US).unwrap_or(end()),
+        State::Drives => end()
+            .checked_add_micros(-DRIVES_CONNECTED_FOR_US)
+            .unwrap_or(end()),
+        _ => end(),
+    }));
     let mut app = App::new(AppConfig {
         feed: feed(scene.state, data),
-        // The stale state: the clock is 30 s past the last frame.
-        clock: Arc::new(ManualClock::new(if scene.state == State::Stale {
-            end().checked_add_micros(STALE_FOR_US).unwrap_or(end())
-        } else {
-            end()
-        })),
+        clock: clock.clone(),
         // A fixed zone (see `run`); never read from this machine.
         zone: data.zone.clone(),
         prefs_store: None,
@@ -1957,7 +2080,7 @@ fn build_app(scene: &Scene, theme: egui::ThemePreference, data: &Data) -> App {
     // The window opens on Now and replays the live ring; the page is opened once that is done (as a user would),
     // so that History's first query ends at the latest sample.
     app.page = Page::Now;
-    app
+    (app, clock)
 }
 
 /// Finds the positions of the scene's actions on a kittest twin of the same size and scale.
@@ -1999,13 +2122,15 @@ fn twin(
     data: &Data,
 ) -> Result<(Harness<'static, App>, Vec<Input>), String> {
     let points = size.points();
+    let (app, clock) = build_app_with_clock(scene, theme, data);
     let mut h = Harness::builder()
         .with_size(points)
         .with_pixels_per_point(size.scale)
         .with_os(egui::os::OperatingSystem::Windows)
         .with_step_dt(1.0 / 60.0)
-        .build_ui_state(whole_window, build_app(scene, theme, data));
+        .build_ui_state(whole_window, app);
     h.run_steps(20);
+    after_connection(scene.state, &clock);
     if scene.readme {
         h.state_mut().dismiss_support_for_screenshots();
     }
@@ -2162,6 +2287,8 @@ struct Gallery {
     jobs: Vec<Job>,
     job: usize,
     app: Option<App>,
+    /// The clock of `app`, which [`after_connection`] moves.
+    clock: Option<Arc<ManualClock>>,
     step: Step,
     next_after_wait: Step,
     events: Vec<Event>,
@@ -2285,7 +2412,10 @@ impl Gallery {
                     self.wait(ctx, 1.2, 20, Step::Start);
                     return Ok(());
                 }
-                self.app = Some(build_app(&self.scenes[scene], THEMES[theme].0, &self.data));
+                let (app, clock) =
+                    build_app_with_clock(&self.scenes[scene], THEMES[theme].0, &self.data);
+                self.app = Some(app);
+                self.clock = Some(clock);
                 self.previous = None;
                 // A fresh window state: no scroll offset, plot bounds or open popup of the previous image.
                 ctx.memory_mut(|m| {
@@ -2299,6 +2429,9 @@ impl Gallery {
             }
             Step::Page => {
                 let page = self.scenes[self.jobs[self.job].scene].page;
+                if let Some(clock) = &self.clock {
+                    after_connection(self.scenes[self.jobs[self.job].scene].state, clock);
+                }
                 let readme = self.readme;
                 if let Some(app) = self.app.as_mut() {
                     if readme {
@@ -2581,6 +2714,7 @@ fn run(args: Args) -> Result<(), String> {
                 jobs,
                 job: 0,
                 app: None,
+                clock: None,
                 step: Step::Start,
                 next_after_wait: Step::Start,
                 events: Vec::new(),
@@ -2860,7 +2994,7 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.set_os(egui::os::OperatingSystem::Windows);
         ctx.enable_accesskit();
-        let mut app = build_app(scene, egui::ThemePreference::Dark, data);
+        let mut app = build_app_with_clock(scene, egui::ThemePreference::Dark, data).0;
         let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size.points())),
             ..Default::default()
@@ -3351,5 +3485,81 @@ mod tests {
             !texts_with(&h, perfy::ui::model::ESTIMATED_TEXT).is_empty(),
             "the hover text"
         );
+    }
+
+    /// Item 369 (BC-305): in the drives scene, the hard disk's SMART wear state ("no reading yet: SATA health
+    /// (SMART) reads every 10 min") and the line of drives that are not connected stay inside the Disks card at the
+    /// window's minimum size (960 x 1 000 pixels at 150 %), at 1 280 x 800 and with two columns of cards (1 920 x
+    /// 1 080); the state ran past the card and the line wrapped wider than the card.
+    #[test]
+    fn the_drives_scene_keeps_its_texts_inside_the_disks_card() {
+        let data = data();
+        let scene = scenes()
+            .into_iter()
+            .find(|s| s.page_token == "now" && s.state_token == "drives")
+            .expect("the drives scene");
+        let gone = perfy::ui::pages::now::gone_summary_name(perfy::ui::model::Domain::Disk);
+        for size in [&SIZES[4], &SIZES[0], &SIZES[1]] {
+            let (h, _) = twin(&scene, size, egui::ThemePreference::Dark, &data)
+                .unwrap_or_else(|e| panic!("{}: {e}", size.token));
+            // The column's edge: the Memory card's, above the Disks card in the same column at every size (a card's
+            // own frame grows with a child that runs past it).
+            let card = h
+                .get_by_label(&perfy::ui::widgets::card_name("Memory"))
+                .rect();
+            let disks = h
+                .get_by_label(&perfy::ui::widgets::card_name("Disks"))
+                .rect();
+            assert!(
+                disks.right() <= card.right() + 0.5,
+                "{}: the Disks card {disks:?} passes its column {card:?}",
+                size.token
+            );
+            let wear = h.get_by_label_contains("Wear status");
+            assert!(
+                wear.accesskit_node().value().is_some_and(
+                    |v| v.starts_with("no reading yet: SATA health (SMART) reads every")
+                ),
+                "{}: {:?}",
+                size.token,
+                wear.accesskit_node().value()
+            );
+            for (what, rect) in [
+                ("wear state", wear.rect()),
+                ("gone line", h.get_by_label(&gone).rect()),
+            ] {
+                assert!(
+                    rect.right() <= card.right() + 0.5,
+                    "{}: the {what} at {rect:?} passes the card {card:?}",
+                    size.token
+                );
+            }
+        }
+    }
+
+    /// Item 369 (BC-305): with the broker stopped 10 minutes ago, the CPU card keeps to its column at the window's
+    /// minimum size: its compact form keeps no room for the ages of the Ryzen Master SDK and PawnIO values (the CCD
+    /// table's "66.6 °C, 10 min 01 s old" ran past the card), and the wide form at 1 280 x 800 keeps it.
+    #[test]
+    fn the_no_broker_cpu_card_keeps_to_its_column() {
+        let data = data();
+        let scene = scenes()
+            .into_iter()
+            .find(|s| s.page_token == "now" && s.state_token == "no-broker")
+            .expect("the no-broker scene");
+        for size in [&SIZES[4], &SIZES[0]] {
+            let (h, _) = twin(&scene, size, egui::ThemePreference::Dark, &data)
+                .unwrap_or_else(|e| panic!("{}: {e}", size.token));
+            // The column's edge: the Memory card's, under the CPU card in the same column.
+            let column = h
+                .get_by_label(&perfy::ui::widgets::card_name("Memory"))
+                .rect();
+            let cpu = h.get_by_label(&perfy::ui::widgets::card_name("CPU")).rect();
+            assert!(
+                cpu.right() <= column.right() + 0.5,
+                "{}: the CPU card {cpu:?} passes its column {column:?}",
+                size.token
+            );
+        }
     }
 }

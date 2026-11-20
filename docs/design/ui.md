@@ -202,7 +202,14 @@ unit); while a value of a column is not current, the column's value cells keep r
 that "68.9 %, 21 s old" is never cut and the column widens only when a value goes stale and when its age passes a
 minute or an hour, not with each second; the range and limit cells keep the ordinary width (on Now's cards, the CPU
 card, Components' Live values, whose cap of 16 characters grows by the same room, and About's collector rows). A
-wider value column can make a GPU or storage table take its narrow form (BC-305). A sentence that changes with the
+wider value column can make a GPU or storage table take its narrow form (BC-305); the CPU card keeps the room in its
+wide form only, its compact form cutting a value with its age as before (full text on hover and in the node; item
+369, so that the compact form fits the narrowest column). Nothing of a Now card runs past its column (item 369,
+BC-305): the state, the last column of a card's table, keeps one line in a table with the 15-minute columns (a table
+it makes too wide takes its narrow form) and wraps at the card's edge, at least 160 points wide, in a table without
+them; the lines under a card's tables (the absence lines, the devices not connected, the board note) wrap at the
+card's width, also where a child ran past it (egui widens a `Ui` to include such a child; review gallery scene
+`now-drives`). A sentence that changes with the
 data sits in a cell as wide as the longest sentence it can say
 (`live::sentence`: the frame state, "n other processes"); the summary tiles' texts are never cut
 (LC-09): the title and every line wrap to the rows they need, up to 4 (`live::block_growing`, `tile::MAX_LINE_ROWS`), the

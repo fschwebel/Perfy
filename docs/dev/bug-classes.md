@@ -3719,6 +3719,23 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - LE-07, LE-13 2026-11-01: Now's two process tables touched at a 1000-point layout (fixed: width check).
   - PG-08 2026-11-01: Now's heat strip laid its core groups side by side whatever the width (fixed: wraps).
   - PG-08 2026-11-01: the minimum window was set once at the first frame's zoom (fixed: sent again).
+  - Item 369 2026-11-20 (observed in use on a two-column Now): a hard disk's state "no reading yet: SATA health
+    (SMART) reads every 10 min" ran past its Disks card (the narrow form's last column, a label that does not wrap,
+    has no narrower form to fall back to), and the line of drives not connected, drawn after it, wrapped at the
+    card's grown width and was cut at its edge: egui widens a `Ui` to include a child that ran past it, so every
+    later wrapped text takes the wider width. Fixed: `cards::state_cell` wraps at the card's edge (at least 160
+    points) in a table without the 15-minute columns, and keeps one line with them so that a too-wide table takes its
+    narrow form; the absence lines, the gone-devices line and the board note wrap at the width the card had before
+    its tables (`cards::within`). Item 344's room for ages ran the CPU card's compact CCD table past the minimum
+    window (no-broker scene: "66.6 °C, 10 min 01 s old"); fixed: the room in the wide form only
+    (`CpuSeries::room`). Search: the grids of `crates/perfy/src/ui` (`rg -n "Grid::new"`) for a last column holding a
+    sentence and the wrapped lines drawn after a grid in the same `Ui`. Fine: the Compare grids (`fit_columns`),
+    Components' Live values (names and values cut in their cells), About's grids (BC-406), History's legend and
+    lanes legend (fixed columns, short values), the process table (fixed widths). Open: the Board card's fan table,
+    whose speed and duty states are its last two columns (the card spans the page width), not checked with stale
+    fans at the narrowest width. Regression tests: gallery `the_drives_scene_keeps_its_texts_inside_the_disks_card` (960 x 1 000 at
+    150 %, 1 280 x 800 and 1 920 x 1 080) and `the_no_broker_cpu_card_keeps_to_its_column` (each failed without the
+    fix); scene `now`/`drives` (State::Drives).
 
 ### BC-300 A cross-source comparison finer than the sources' granularity, or across entities
 

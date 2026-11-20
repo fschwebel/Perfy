@@ -481,6 +481,8 @@ pub(super) fn delivers(model: &Model, domain: Domain, source: &str) -> bool {
 
 /// The body of the card of `domain`.
 pub(super) fn show(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile, domain: Domain) {
+    // The card's width before its tables: the lines after them wrap there (`within`).
+    let width = ui.available_width();
     if domain == Domain::Frames {
         match capture_ended(model) {
             Some(ended) => last_capture(ui, model, profile, &ended),
@@ -494,13 +496,27 @@ pub(super) fn show(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile, do
     } else {
         domain_rows(ui, model, profile, domain);
     }
-    absences(ui, model, domain);
+    // An empty scope would still take the item spacing.
+    if !absent_sources(model, domain).is_empty() {
+        within(ui, width, |ui| absences(ui, model, domain));
+    }
     if domain == Domain::Board {
-        board_note(ui, model);
+        within(ui, width, |ui| board_note(ui, model));
     }
     if domain == Domain::Process {
         processes(ui, model, profile);
     }
+}
+
+/// Draws `add` at most `width` points wide (the card's width before its tables): a line that wraps after a table (the
+/// absence lines, the gone devices, the board note) wraps at the card's edge, also where a child that ran past the
+/// card widened the card's `Ui` (egui grows a `Ui` to include such a child; item 369, BC-305).
+fn within<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.set_max_width(width);
+        add(ui)
+    })
+    .inner
 }
 
 /// The heading of the Frames card's collapsed capture values (UIR-21).
@@ -860,7 +876,7 @@ fn fan_table(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
                     }
                 }
                 for info in [speed, duty].into_iter().flatten() {
-                    state_cell(ui, model, info, &info.caption());
+                    state_cell(ui, model, info, &info.caption(), false);
                 }
                 ui.end_row();
             }
@@ -1201,6 +1217,8 @@ pub(super) fn domain_rows_where(
     part: &str,
     keep: impl Fn(&SeriesInfo) -> bool,
 ) {
+    // The width before the tables: the line of gone devices wraps there (`within`).
+    let width = ui.available_width();
     let groups: Vec<Group<'_>> = model
         .by_domain(domain)
         .into_iter()
@@ -1275,7 +1293,12 @@ pub(super) fn domain_rows_where(
         .into_iter()
         .filter_map(|block| gone(model, &block.1).map(|g| (block, g)))
         .collect();
-    gone_summary(ui, model, domain, &gone_blocks);
+    // An empty scope would still take the item spacing.
+    if !gone_blocks.is_empty() {
+        within(ui, width, |ui| {
+            gone_summary(ui, model, domain, &gone_blocks)
+        });
+    }
     if let Some(heading) = idle_heading(domain, idle.len()) {
         egui::CollapsingHeader::new(heading)
             .id_salt(("now-idle", domain.title(), part))
@@ -1856,7 +1879,8 @@ fn row(
             ring_cells(ui, model, profile, (info, place.width), name);
         }
     }
-    state_cell(ui, model, info, name);
+    // The state is the last column; a table with the 15-minute columns falls back to its narrow form instead.
+    state_cell(ui, model, info, name, !place.ranges);
 }
 
 /// The period of Now's 15-minute statistics, with a no-break space (BC-225), as the tiles and the cards write it.
@@ -2677,9 +2701,16 @@ pub(super) fn weak_value(ui: &mut egui::Ui, name: &str, value: &str) -> egui::Re
     response
 }
 
+/// The least width a state wraps in ([`state_cell`]): below it, the state takes this width and the table measures
+/// wider than its card, so that a GPU or storage table takes its narrow form (BC-305).
+const STATE_WRAP_MIN: f32 = 160.0;
+
 /// Freshness and the source's status of one row: a weak source name when both are fine, else the problem in
-/// the warning or error colour. The accessible value always names both.
-fn state_cell(ui: &mut egui::Ui, model: &Model, info: &SeriesInfo, row_name: &str) {
+/// the warning or error colour. The accessible value always names both. With `wrap` (the last column of a table
+/// with no narrower form to fall back to), a state longer than the room left to the card's edge wraps there, at
+/// least [`STATE_WRAP_MIN`] points wide, instead of running past the card (item 369, BC-305); otherwise it keeps
+/// one line, so that a table too wide with its 15-minute columns takes its narrow form.
+fn state_cell(ui: &mut egui::Ui, model: &Model, info: &SeriesInfo, row_name: &str, wrap: bool) {
     let name = format!("{row_name} status");
     let full = source_text(model, info);
     let node = |response: &egui::Response| {
@@ -2714,7 +2745,20 @@ fn state_cell(ui: &mut egui::Ui, model: &Model, info: &SeriesInfo, row_name: &st
             crate::ui::source_names::display_name(source)
         ),
     };
-    node(&ui.label(RichText::new(short).color(colour)));
+    let text = RichText::new(short).color(colour);
+    if wrap {
+        // The last column of a grid has the room left to the grid's right edge, the card's.
+        let width = ui.available_width().max(STATE_WRAP_MIN);
+        let response = ui
+            .scope(|ui| {
+                ui.set_max_width(width);
+                ui.add(egui::Label::new(text).wrap())
+            })
+            .inner;
+        node(&response);
+    } else {
+        node(&ui.label(text));
+    }
 }
 
 /// Whether a value needs no state on its row: fresh, estimated from part of its logical processors (BC-480: weak, its
