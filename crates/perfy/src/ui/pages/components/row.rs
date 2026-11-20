@@ -44,8 +44,9 @@ pub struct Row<'a> {
     pub glyph: char,
     /// The device and its accessible name; an empty device draws nothing.
     pub device: (&'a str, String),
-    /// The key live values; `None` for a component without live values (no line).
-    pub values: Option<&'a str>,
+    /// The key live values, each with whether it is drawn weak (not current, UIR-07); `None` for a component without
+    /// live values (no line).
+    pub values: Option<&'a [super::values::KeyValue]>,
     pub chip: Option<Chip<'a>>,
     /// The one-line reason under the row and whether it is a limitation (in the text colour; an off line is weak).
     pub reason: Option<(&'a str, bool)>,
@@ -180,14 +181,30 @@ pub fn row(ui: &mut Ui, row: &Row<'_>, open: bool) -> Response {
     if let Some(values) = row.values {
         let l = line(next);
         next += 1;
+        // UIR-07: a value that is not current in the weak colour, the others and the separators in the text colour.
+        let mut job = egui::text::LayoutJob::default();
+        for (i, (text, weak)) in values.iter().enumerate() {
+            let append = |job: &mut egui::text::LayoutJob, text: &str, colour| {
+                RichText::new(text).color(colour).append_to(
+                    job,
+                    ui.style(),
+                    egui::FontSelection::Default,
+                    egui::Align::Center,
+                );
+            };
+            if i > 0 {
+                append(&mut job, super::values::SEP, s.text);
+            }
+            append(&mut job, text, if *weak { s.weak } else { s.text });
+        }
         place(
             ui,
             Rect::from_min_max(egui::pos2(text_left, l.top()), l.right_bottom()),
-            RichText::new(values).color(s.text),
+            job,
             Some(&values_name(row.title)),
             Fit::Cut,
         )
-        .on_hover_text(values);
+        .on_hover_text(super::values::joined(values));
     }
     if let Some((reason, limit)) = row.reason {
         let l = line(next);

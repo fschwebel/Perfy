@@ -36,6 +36,9 @@ pub struct Secondary {
     /// The rows reserved for a text that is not a sentence: one, or more for a line that can be long (a drive's name,
     /// both directions of a network rate). The box has these rows whether the text takes one or all.
     pub lines: usize,
+    /// The value is not current (an input is stale or estimated, UIR-07): drawn in the weak colour, its age in the
+    /// text.
+    pub weak: bool,
 }
 
 impl Secondary {
@@ -46,6 +49,16 @@ impl Secondary {
             text: text.into(),
             wrap: false,
             lines: 1,
+            weak: false,
+        }
+    }
+
+    /// A value on one line as [`crate::ui::pages::now::aged`] gives it: its text, with the age of a stale input, and
+    /// whether it is drawn weak.
+    pub fn aged(name: &str, (text, weak): (String, bool)) -> Secondary {
+        Secondary {
+            weak,
+            ..Secondary::new(name, text)
         }
     }
 
@@ -69,6 +82,9 @@ impl Secondary {
 pub struct Tile {
     pub title: String,
     pub value: String,
+    /// The headline value is not current (an input is stale or estimated, UIR-07): drawn in the weak colour, its age
+    /// in the text ("68.9 %, 21 s old").
+    pub value_weak: bool,
     pub secondary: Vec<Secondary>,
     /// `(tick µs, value)` points of the chart, oldest first: every usable sample of the window.
     pub sparkline: Vec<(i64, f64)>,
@@ -437,7 +453,11 @@ fn headline(ui: &mut Ui, tile: &Tile, name: &str, width: f32) {
         .size()
         .y;
     let text = RichText::new(&tile.value).size(step.size).family(family);
-    let label = egui::Label::new(if tile.stale { text.weak() } else { text });
+    let label = egui::Label::new(if tile.stale || tile.value_weak {
+        text.weak()
+    } else {
+        text
+    });
     let label = if step.cut {
         label.truncate()
     } else {
@@ -623,6 +643,8 @@ pub fn begin(ui: &mut Ui, tile: &Tile, width: f32) -> Pending {
     headline(content, tile, &name, width);
     for s in &tile.secondary {
         let named = format!("{name}: {}", s.name);
+        // UIR-07: a value that is not current is drawn in the tile's weak colour.
+        content.style_mut().visuals.override_text_color = Some(if s.weak { weak } else { body });
         if s.wrap {
             crate::ui::widgets::named_value(content, &named, &s.text, false);
         } else {
@@ -635,6 +657,7 @@ pub fn begin(ui: &mut Ui, tile: &Tile, width: f32) -> Pending {
             );
         }
     }
+    content.style_mut().visuals.override_text_color = Some(body);
     let bar = tile.bar.map(|share| {
         // UIR-22: neutral below 80 % of the limit, then the warning and error colours.
         widgets::bar(content, f64::from(share), width).rect
@@ -743,6 +766,7 @@ mod tests {
         let t = Tile {
             title: "CPU".to_owned(),
             value: "37.5 %".to_owned(),
+            value_weak: false,
             secondary: vec![Secondary::new("CCD load", "CCD 0 41.0 %, CCD 1 34.0 %")],
             sparkline: vec![(0, 0.1), (1_000_000, 0.2)],
             window: Some((0, 1_000_000)),

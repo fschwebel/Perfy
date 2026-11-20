@@ -2408,17 +2408,50 @@ pub(super) fn demote(
     info: &SeriesInfo,
     value: String,
 ) -> (String, bool) {
-    match model.freshness(info.id) {
-        Some(Freshness::Implausible) => (
+    if model.freshness(info.id) == Some(Freshness::Implausible) {
+        return (
             implausible_text(model, profile, info).unwrap_or(value),
             true,
-        ),
-        Some(Freshness::Old { age_us }) => (
-            format!("{value}, {} old", profile.duration(age_us as f64 / 1e6)),
-            true,
-        ),
-        Some(Freshness::Estimated { .. }) => (value, true),
-        _ => (value, !model.is_connected()),
+        );
+    }
+    let (text, weak) = aged(model, profile, &[info.id], value);
+    (text, weak || !model.is_connected())
+}
+
+/// The age of the oldest stale input among `ids` (UIR-07: no sample for more than 2.5 periods), µs; `None` when every
+/// input is current or has no sample.
+pub fn stale_age(model: &Model, ids: &[SeriesId]) -> Option<i64> {
+    ids.iter()
+        .filter_map(|id| match model.freshness(*id) {
+            Some(Freshness::Old { age_us }) => Some(age_us),
+            _ => None,
+        })
+        .max()
+}
+
+/// The words after a value whose inputs are `age_us` old: ", 12 s old" (UIR-07).
+pub fn age_suffix(profile: &FormatProfile, age_us: i64) -> String {
+    format!(", {} old", profile.duration(age_us as f64 / 1e6))
+}
+
+/// `text`, a value computed from the series `ids`, as every view shows a value that is not current (UIR-07): with the
+/// age of its oldest stale input ("61.1 °C, 12 s old"), and drawn weak when an input is stale or estimated (R19-F02).
+/// Returns the text and whether it is drawn weak. A text without a value (a dash) takes no age.
+pub fn aged(
+    model: &Model,
+    profile: &FormatProfile,
+    ids: &[SeriesId],
+    text: String,
+) -> (String, bool) {
+    match stale_age(model, ids) {
+        Some(_) if text == DASH => (text, true),
+        Some(age_us) => (format!("{text}{}", age_suffix(profile, age_us)), true),
+        None => {
+            let estimated = ids
+                .iter()
+                .any(|id| matches!(model.freshness(*id), Some(Freshness::Estimated { .. })));
+            (text, estimated)
+        }
     }
 }
 

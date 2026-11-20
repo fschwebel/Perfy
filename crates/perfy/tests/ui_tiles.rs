@@ -642,3 +642,149 @@ fn no_text_of_a_tile_reaches_its_chart() {
         }
     }
 }
+
+/// The values of the GPU tile, the headline and its lines.
+const GPU_VALUES: [&str; 4] = [
+    "Summary: GPU",
+    "Summary: GPU: Hotspot",
+    "Summary: GPU: Board power",
+    "Summary: GPU: VRAM",
+];
+
+/// The fixture with the ADLX sample frozen for its last 20 seconds: the agent withholds the values of a sample the
+/// driver repeats (item 309), so that ADLX's latest values are 20 s old at the last tick.
+fn frozen_adlx() -> Trace {
+    silenced_source(fixture_trace(), "adlx", 20)
+}
+
+/// UIR-07 (item 343, BC-3073): the GPU tile shows a frozen ADLX sample's values with their age, the hotspot's before
+/// its 15-minute maximum.
+#[test]
+fn the_gpu_tile_gives_the_age_of_a_frozen_sample() {
+    let h = now(frozen_adlx(), DARK, 1280.0);
+    for name in GPU_VALUES {
+        let value = value_of(&h, name);
+        assert!(value.contains(", 20\u{a0}s old"), "{name}: {value}");
+    }
+    let hotspot = value_of(&h, "Summary: GPU: Hotspot");
+    assert!(hotspot.contains("s old (max "), "{hotspot}");
+}
+
+/// UIR-07 (item 343): the values of the frozen sample are drawn in the tile's weak colour, in both themes; the other
+/// tiles' current values keep the strong colour.
+#[test]
+fn the_gpu_tile_draws_a_frozen_sample_weak() {
+    for look in [DARK, LIGHT] {
+        let h = now(frozen_adlx(), look, 1280.0);
+        let (strong, weak) = tile::tile_text_colours(&visuals(&h));
+        for name in GPU_VALUES {
+            assert_eq!(text_colour(&h, name), weak, "{name}");
+        }
+        assert_eq!(text_colour(&h, "Summary: Memory"), strong);
+    }
+}
+
+/// UIR-07: over current data, no value of a tile carries an age.
+#[test]
+fn current_tile_values_carry_no_age() {
+    let h = now(fixture_trace(), DARK, 1280.0);
+    for title in TITLES {
+        for node in h.query_all_by_label_contains(&tile::accessible_name(title)) {
+            let value = node.accesskit_node().value().unwrap_or_default();
+            assert!(!value.contains(" old"), "{value}");
+        }
+    }
+}
+
+/// UIR-07 (BC-3073): with the broker's sources stopped for 30 s, the CPU tile's Tctl gives its age.
+#[test]
+fn the_cpu_tile_gives_the_age_of_a_stale_tctl() {
+    let trace = silenced(
+        fixture_trace(),
+        |s| matches!(s.desc.key.source.as_str(), "rmsdk" | "pawnio"),
+        30,
+    );
+    let h = now(trace, DARK, 1280.0);
+    let tctl = value_of(&h, "Summary: CPU: Tctl");
+    assert!(tctl.ends_with(", 30\u{a0}s old"), "{tctl}");
+}
+
+/// UIR-07 (BC-3073): with no adapter read for 30 s, the Network tile shows the last sum with its age.
+#[test]
+fn the_network_tile_gives_the_age_of_a_stopped_source() {
+    let trace = silenced(
+        fixture_trace(),
+        |s| s.desc.key.metric.as_str().starts_with("net."),
+        30,
+    );
+    let h = now(trace, DARK, 1280.0);
+    let value = value_of(&h, "Summary: Network");
+    assert!(value.ends_with(", 30\u{a0}s old"), "{value}");
+}
+
+/// `trace` with a second network adapter `entity`: a copy of every `net.*` series of the first, with its samples.
+fn with_second_adapter(mut trace: Trace, entity: &perfy_model::identity::EntityKey) -> Trace {
+    let mut next = trace
+        .header
+        .series
+        .iter()
+        .map(|s| s.id.0)
+        .max()
+        .unwrap_or(0);
+    let mut copies = Vec::new();
+    for s in trace
+        .header
+        .series
+        .iter()
+        .filter(|s| s.desc.key.metric.as_str().starts_with("net."))
+    {
+        next += 1;
+        let mut copy = s.clone();
+        copy.id = perfy_model::identity::SeriesId(next);
+        copy.desc.key.entity = entity.clone();
+        copies.push((s.id, copy));
+    }
+    for frame in &mut trace.frames {
+        let added: Vec<_> = frame
+            .samples
+            .iter()
+            .filter_map(|(id, sample)| {
+                copies
+                    .iter()
+                    .find(|(from, _)| from == id)
+                    .map(|(_, copy)| (copy.id, *sample))
+            })
+            .collect();
+        frame.samples.extend(added);
+    }
+    trace
+        .header
+        .series
+        .extend(copies.into_iter().map(|(_, copy)| copy));
+    trace
+}
+
+/// UIR-07 (BC-3073): an adapter that stopped reading while another reads is left out of the Network tile's sum,
+/// which stays current.
+#[test]
+fn the_network_tile_leaves_a_stopped_adapter_out() {
+    let second = perfy_model::identity::EntityKey::net("{00000000-0000-0000-0000-0000000000a2}")
+        .expect("an adapter key");
+    let trace = silenced(
+        with_second_adapter(fixture_trace(), &second),
+        |s| s.desc.key.entity == second,
+        30,
+    );
+    // The received rate of the adapter that reads, alone.
+    let last = last_values(&trace);
+    let first = trace
+        .header
+        .series
+        .iter()
+        .find(|s| s.desc.key.metric.as_str() == "net.rx" && s.desc.key.entity != second)
+        .expect("the fixture's adapter");
+    let rx = last.get(&first.id).copied().expect("a received rate");
+    let h = now(trace, DARK, 1280.0);
+    let expected = profile(DARK).quantity(perfy_model::units::Unit::BytePerSecond, "net.rx", rx);
+    assert_eq!(value_of(&h, "Summary: Network"), expected);
+}

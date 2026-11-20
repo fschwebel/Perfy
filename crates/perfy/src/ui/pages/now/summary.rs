@@ -179,8 +179,18 @@ fn session_line(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
                     let next = widgets::item_width(ui, "Process count", 0.0);
                     widgets::separate(ui, next);
                     ui.label(RichText::new("Process count").color(ui.visuals().weak_text_color()));
-                    let shown = profile.quantity(info.desc.unit, info.metric(), v);
-                    widgets::named_value(ui, &info.caption(), &shown, false);
+                    // UIR-07: a count that is not current has its age and is drawn weak.
+                    let (shown, weak) = super::cards::aged(
+                        model,
+                        profile,
+                        &[info.id],
+                        profile.quantity(info.desc.unit, info.metric(), v),
+                    );
+                    if weak {
+                        super::cards::weak_value(ui, &info.caption(), &shown);
+                    } else {
+                        widgets::named_value(ui, &info.caption(), &shown, false);
+                    }
                 }
             }
         }

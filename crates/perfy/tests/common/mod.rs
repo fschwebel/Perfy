@@ -56,6 +56,35 @@ pub fn fixture_source() -> TraceSource {
     TraceSource::new(fixture_trace())
 }
 
+/// `trace` without the samples of the series `pick` accepts in its last `seconds` seconds: their source stopped
+/// delivering them (a frozen ADLX sample the agent withholds, a stopped broker), so that at the last tick their
+/// values are `seconds` old.
+pub fn silenced(
+    mut trace: Trace,
+    pick: impl Fn(&perfy_replay::trace::TraceSeries) -> bool,
+    seconds: i64,
+) -> Trace {
+    let ids: Vec<SeriesId> = trace
+        .header
+        .series
+        .iter()
+        .filter(|s| pick(s))
+        .map(|s| s.id)
+        .collect();
+    let from = last_tick(&trace)
+        .checked_add_micros(-seconds * 1_000_000)
+        .expect("in range");
+    for f in trace.frames.iter_mut().filter(|f| f.tick > from) {
+        f.samples.retain(|(id, _)| !ids.contains(id));
+    }
+    trace
+}
+
+/// [`silenced`] for every series of `source`.
+pub fn silenced_source(trace: Trace, source: &str, seconds: i64) -> Trace {
+    silenced(trace, |s| s.desc.key.source.as_str() == source, seconds)
+}
+
 /// `source` with `gap` in every series of `trace`: a gap of the collector's own (a sleep, a stop of recording), which
 /// the store reports for every series it records (`perfy_store::event::gap_cause` names each series' gap). A gap
 /// added to one series stands for a hole of that series alone.

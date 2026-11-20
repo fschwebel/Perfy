@@ -165,12 +165,12 @@ pub(crate) enum Fit {
     Wrap,
 }
 
-/// Adds `text` in a child of `ui` over `rect`, fitted by `fit`, as a node named `name` (an unnamed label with
-/// `None`).
+/// Adds `text` (a rich text, or a layout job of several colours) in a child of `ui` over `rect`, fitted by `fit`, as
+/// a node named `name` (an unnamed label with `None`).
 pub(crate) fn place(
     ui: &mut Ui,
     rect: Rect,
-    text: RichText,
+    text: impl Into<egui::WidgetText>,
     name: Option<&str>,
     fit: Fit,
 ) -> Response {
@@ -181,6 +181,7 @@ pub(crate) fn place(
     };
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(layout));
     child.style_mut().interaction.selectable_labels = false;
+    let text: egui::WidgetText = text.into();
     let value = text.text().to_owned();
     let label = egui::Label::new(text);
     let r = child.add(if fit == Fit::Wrap {

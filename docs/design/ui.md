@@ -303,7 +303,13 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   RAM used, available and commit; per-drive throughput, active time and latency (SN850X, WD80EAAZ); network; fans
   and coolant. A tile's usage bar (4 points; Memory, GPU VRAM) spans the tile's inner width (the frame's width minus
   its padding), at every tile width including the wrapped layout, and keeps that width and height while values change
-  (TILE-SPARK-WIDTH). Tests: `ui_tiles`.
+  (TILE-SPARK-WIDTH). A value of a tile that is not current (an input with no sample for more than 2.5 periods, or
+  estimated) is drawn in the tile's weak grey with the age of its oldest stale input, as on the cards (UIR-07, item
+  343, `now::aged`): the headline ("68.9 %, 21 s old", a smaller step where it does not fit) and each line, the
+  hotspot's age before its maximum ("Hotspot 80.9 °C, 21 s old (max 81.8 °C)"). A sum over devices (all drives'
+  rates, the network's) counts the devices that read now and leaves out one that stopped (its card says so); with
+  none reading it shows the last sum with its age. Frames' p99 is a dash while the game presents no frame (BC-302).
+  Tests: `ui_tiles`.
   The chart (TILE-AREA, UIR-25; decided 2026-10-15, its place and line DEC-177 (2)): one filled area
   through every sample of the last 5 minutes at its own time (x is the sample's place in the window, y its place in
   the range; no column, mean or maximum is computed, so a drawn value never changes and only moves to the left as
@@ -1341,7 +1347,10 @@ differ from Sensors & coverage, which is no longer a page (its technical cards a
   Now's tile ("Active time 3 %" or "Read and write 38.5 MB/s", DEC-182) and its latency, Network "Received ... · sent
   ...", BIOS and board "Hottest sensor 61.1 °C" (named inputs only), Cooling "Coolant 34.8 °C · Fastest fan 1 566 rpm",
   Battery "Charge 85 %". CPU, GPU, Memory, Frame timing, Storage and Network take them from Now's tiles
-  (`now::tiles`), so both pages show the same figures. Display, OS and Other have no values line.
+  (`now::tiles`), so both pages show the same figures, a value that is not current with its age and in the weak
+  colour as on the tile ("Load 68.9 %, 21 s old · Hotspot 80.9 °C, 21 s old", item 343; the separators keep the text
+  colour); the board, cooling and battery values are the highest current reading. Display, OS and Other have no
+  values line.
 - **Open row**: a click opens the row in place, indented under its name, with three sections in this order, each
   headed in bold (`<name>: Details`, `<name>: Live values`, `<name>: What Perfy reads`), and a line under it:
   - Details: the inventory facts of its group (`sensors::inventory_rows`), or "The inventory lists nothing for this
@@ -1358,7 +1367,8 @@ differ from Sensors & coverage, which is no longer a page (its technical cards a
     cannot be matched to the numbers the live values and every other page give).
   - Live values: the name, latest value and the 15-minute minimum and maximum, in fixed-width cells under
     right-aligned headings (a dash for a state code or a process id, which have no range, as on Now and in
-    Measurements' legend, LV-09). LV-05 (option B): a table keeps its Min and Max columns while its names (up to 280
+    Measurements' legend, LV-09); a latest value that is not current reads with its age in the weak colour, as on
+    Now ("196.6 W, 21 s old", UIR-07, item 343). LV-05 (option B): a table keeps its Min and Max columns while its names (up to 280
     points of them) fit beside them; below that width it shows the name and the value only, the range in the name's
     hover text, and a name that still does not fit ends with an ellipsis. CPU shows the package and CCD series (cores
     and logical processors stay with the CPU card and the heat strip), GPU all but the two largest memory holders

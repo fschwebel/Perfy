@@ -113,6 +113,12 @@ fn value_text(model: &Model, profile: &FormatProfile, info: Option<&SeriesInfo>)
     .unwrap_or_else(|| DASH.to_owned())
 }
 
+/// `text`, a value computed from the series `ids`, as a tile shows it (UIR-07, [`super::cards::aged`]): with the age
+/// of a stale input ("68.9 %, 21 s old"), and whether it is drawn weak (stale or estimated).
+fn aged((model, profile): Context, ids: &[SeriesId], text: String) -> (String, bool) {
+    super::cards::aged(model, profile, ids, text)
+}
+
 fn ring(model: &Model, id: SeriesId) -> Vec<(i64, f64)> {
     model
         .live
@@ -224,15 +230,15 @@ fn cpu(model: &Model, profile: &FormatProfile) -> Tile {
     let series = super::cpu_card::CpuSeries::of(model);
     let machine = series.several().then(|| series.machine_load());
     let mut secondary = Vec::new();
-    let mut ccds: Vec<((u16, u16), String)> =
-        cpu_level(model, "cpu.busy", |e| matches!(e, CpuEntity::Ccd { .. }))
-            .filter_map(|(e, s)| match e {
-                CpuEntity::Ccd { package, ccd } => model
-                    .last_value(s.id)
-                    .map(|v| ((package, ccd), profile.quantity(s.desc.unit, s.metric(), v))),
-                _ => None,
-            })
-            .collect();
+    let mut ccds: Vec<((u16, u16), String)> = Vec::new();
+    // The series the group loads are read from (UIR-07: their age on the line).
+    let mut ccd_ids: Vec<SeriesId> = Vec::new();
+    for (e, s) in cpu_level(model, "cpu.busy", |e| matches!(e, CpuEntity::Ccd { .. })) {
+        if let (CpuEntity::Ccd { package, ccd }, Some(v)) = (e, model.last_value(s.id)) {
+            ccds.push(((package, ccd), profile.quantity(s.desc.unit, s.metric(), v)));
+            ccd_ids.push(s.id);
+        }
+    }
     ccds.sort_by_key(|(c, _)| *c);
     let topology = &series.topology;
     // One group of all cores (on each processor) is no level to list: the tile's headline is its load, and on
@@ -257,7 +263,8 @@ fn cpu(model: &Model, profile: &FormatProfile) -> Tile {
                     .replace(' ', "\u{a0}")
             })
             .collect();
-        secondary.push(Secondary::new("Processor load", text.join(", ")).lines(2));
+        let shown = aged((model, profile), &m.ids, text.join(", "));
+        secondary.push(Secondary::aged("Processor load", shown).lines(2));
     } else if !ccds.is_empty() && !all_cores {
         let text: Vec<String> = ccds
             .iter()
@@ -270,16 +277,21 @@ fn cpu(model: &Model, profile: &FormatProfile) -> Tile {
             .any(|((p, c), _)| topology.kind(*p, *c) == GroupKind::Ccd);
         let name = if has_ccd { "CCD load" } else { "Group load" };
         // LC-09: two rows reserved, the load of each group does not fit one row in a tile.
-        secondary.push(Secondary::new(name, text.join(", ")).lines(2));
+        let shown = aged((model, profile), &ccd_ids, text.join(", "));
+        secondary.push(Secondary::aged(name, shown).lines(2));
     }
-    let max_clock = cpu_level(model, "cpu.freq.effective", |_| true)
-        .filter_map(|(_, s)| model.last_value(s.id))
+    let clocks: Vec<(SeriesId, f64)> = cpu_level(model, "cpu.freq.effective", |_| true)
+        .filter_map(|(_, s)| model.last_value(s.id).map(|v| (s.id, v)))
+        .collect();
+    let max_clock = clocks
+        .iter()
+        .map(|(_, v)| *v)
         .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))));
     if let Some(hz) = max_clock {
-        secondary.push(Secondary::new(
-            "Max effective clock",
-            format!("{} max", ghz(profile, hz)),
-        ));
+        // As on the CPU card: a stale or estimated input makes the maximum not current.
+        let ids: Vec<SeriesId> = clocks.iter().map(|(id, _)| *id).collect();
+        let shown = aged((model, profile), &ids, format!("{} max", ghz(profile, hz)));
+        secondary.push(Secondary::aged("Max effective clock", shown));
     }
     // BC-330: the source the CPU card shows (the preferred fresh one), not the first in catalogue order.
     let tctls: Vec<&SeriesInfo> = model.series_of("cpu.tctl").collect();
@@ -291,27 +303,37 @@ fn cpu(model: &Model, profile: &FormatProfile) -> Tile {
         .chain(tctls.iter().copied())
         .find_map(|s| model.last_value(s.id).map(|v| (s, v)))
     {
-        secondary.push(Secondary::new(
+        let text = format!("Tctl {}", profile.quantity(s.desc.unit, s.metric(), v));
+        secondary.push(Secondary::aged(
             "Tctl",
-            format!("Tctl {}", profile.quantity(s.desc.unit, s.metric(), v)),
+            aged((model, profile), &[s.id], text),
         ));
     }
-    let (value, points) = match &machine {
+    let ((value, value_weak), points) = match &machine {
         Some(m) => (
-            m.load.map_or_else(
-                || DASH.to_owned(),
-                |v| profile.quantity(Unit::Ratio, "cpu.busy", v),
+            aged(
+                (model, profile),
+                &m.ids,
+                m.load.map_or_else(
+                    || DASH.to_owned(),
+                    |v| profile.quantity(Unit::Ratio, "cpu.busy", v),
+                ),
             ),
             machine_ring(model, m),
         ),
         None => (
-            value_text(model, profile, package),
+            aged(
+                (model, profile),
+                &package.map(|s| vec![s.id]).unwrap_or_default(),
+                value_text(model, profile, package),
+            ),
             package.map(|s| ring(model, s.id)).unwrap_or_default(),
         ),
     };
     let t = Tile {
         title: "CPU".to_owned(),
         value,
+        value_weak,
         secondary,
         ..Tile::default()
     };
@@ -519,7 +541,13 @@ fn gpu(model: &Model, profile: &FormatProfile) -> Tile {
         ("gpu.power.board", "Board power", ""),
     ] {
         if let Some(s) = on(&entity, metric).filter(|s| model.last_value(s.id).is_some()) {
-            let mut text = format!("{prefix}{}", value_text(model, profile, Some(s)));
+            // UIR-07: the age of a stale value follows the value, before the maximum ("Hotspot 80.9 °C, 21 s old
+            // (max 81.8 °C)"), so that Components' GPU row, which leaves the maximum out, keeps it.
+            let (mut text, weak) = aged(
+                (model, profile),
+                &[s.id],
+                format!("{prefix}{}", value_text(model, profile, Some(s))),
+            );
             // UIR-22 (UIR-D12): the hotspot has no documented limit, so no bar; its 15-minute maximum instead.
             if metric == "gpu.temp.hotspot"
                 && let Some(r) = model.ring_stats(s.id)
@@ -530,7 +558,7 @@ fn gpu(model: &Model, profile: &FormatProfile) -> Tile {
                 ));
             }
             // LC-09: the hotspot line, with its maximum, wraps to a second row in a narrow tile.
-            secondary.push(Secondary::new(name, text));
+            secondary.push(Secondary::aged(name, (text, weak)));
         }
     }
     let used = on(&entity, "gpu.vram.used").and_then(|s| model.last_value(s.id).map(|v| (s, v)));
@@ -545,11 +573,20 @@ fn gpu(model: &Model, profile: &FormatProfile) -> Tile {
             }
             _ => format!("VRAM {}", q(v)),
         };
-        secondary.push(Secondary::new("VRAM", text));
+        secondary.push(Secondary::aged(
+            "VRAM",
+            aged((model, profile), &[s.id], text),
+        ));
     }
+    let (value, value_weak) = aged(
+        (model, profile),
+        &load.map(|s| vec![s.id]).unwrap_or_default(),
+        value_text(model, profile, load),
+    );
     let t = Tile {
         title: "GPU".to_owned(),
-        value: value_text(model, profile, load),
+        value,
+        value_weak,
         secondary,
         bar,
         ..Tile::default()
@@ -565,9 +602,11 @@ fn memory(model: &Model, profile: &FormatProfile) -> Tile {
             .find_map(|s| model.last_value(s.id).map(|v| (s, v)))
     };
     let used = last("mem.used");
-    let total = last("mem.total").map(|(_, v)| v).or_else(|| {
+    let installed = last("mem.total");
+    let available = installed.is_none().then(|| last("mem.available")).flatten();
+    let total = installed.map(|(_, v)| v).or_else(|| {
         let (_, u) = used?;
-        last("mem.available").map(|(_, a)| u + a)
+        available.map(|(_, a)| u + a)
     });
     let mut t = Tile {
         title: "Memory".to_owned(),
@@ -576,23 +615,30 @@ fn memory(model: &Model, profile: &FormatProfile) -> Tile {
     };
     if let Some((s, u)) = used {
         let q = |x: f64| profile.quantity(s.desc.unit, s.metric(), x);
-        t.value = match total {
+        let text = match total {
             Some(total) if total > 0.0 => {
                 t.bar = Some((u / total) as f32);
                 used_of_total(&q(u), &q(total))
             }
             _ => q(u),
         };
+        let ids: Vec<SeriesId> = [used, installed, available]
+            .into_iter()
+            .flatten()
+            .map(|(s, _)| s.id)
+            .collect();
+        (t.value, t.value_weak) = aged((model, profile), &ids, text);
     }
-    if let (Some((_, c)), Some((_, l))) = (last("mem.commit"), last("mem.commit.limit"))
+    if let (Some((cs, c)), Some((ls, l))) = (last("mem.commit"), last("mem.commit.limit"))
         && l > 0.0
     {
-        t.secondary.push(Secondary::new(
+        let text = format!(
+            "Commit {}",
+            with_unit(&profile.number(c / l * 100.0, 0), "%")
+        );
+        t.secondary.push(Secondary::aged(
             "Commit",
-            format!(
-                "Commit {}",
-                with_unit(&profile.number(c / l * 100.0, 0), "%")
-            ),
+            aged((model, profile), &[cs.id, ls.id], text),
         ));
     }
     // LUI-56: the installed capacity, from the inventory's modules, and what Windows cannot use of it.
@@ -741,17 +787,31 @@ fn frames(model: &Model, profile: &FormatProfile) -> Tile {
     if let Some(s) = model.series_of("frame.time.p99").next()
         && model.last_value(s.id).is_some()
     {
-        secondary.push(Secondary::new(
-            "p99 frame time",
-            format!("p99 {}", value_text(model, profile, Some(s))),
-        ));
+        // BC-302, as on the card: a frame time is undefined while the game presents no frame (a dash, not an old
+        // value).
+        let shown = if super::cards::idle_reason(model, s).is_some() {
+            (format!("p99 {DASH}"), false)
+        } else {
+            aged(
+                (model, profile),
+                &[s.id],
+                format!("p99 {}", value_text(model, profile, Some(s))),
+            )
+        };
+        secondary.push(Secondary::aged("p99 frame time", shown));
     }
     if let Some(state) = frame_state_text(model) {
         secondary.push(Secondary::new("State", state));
     }
+    let (value, value_weak) = aged(
+        (model, profile),
+        &fps.map(|s| vec![s.id]).unwrap_or_default(),
+        value_text(model, profile, fps),
+    );
     let t = Tile {
         title: "Frames".to_owned(),
-        value: value_text(model, profile, fps),
+        value,
+        value_weak,
         secondary,
         ..Tile::default()
     };
@@ -766,12 +826,24 @@ fn frames(model: &Model, profile: &FormatProfile) -> Tile {
     )
 }
 
-/// The sum of the latest values of `metric` over its entities, and the series summed.
+/// The sum of the latest values of `metric` over its entities, and the series summed: the current values only while
+/// one device has one (UIR-07: a device that stopped reading, a drive or adapter removed, is left out; its card
+/// says so), else the last values, which the tile shows with their age.
 fn total(model: &Model, metric: &str) -> Option<(f64, Vec<SeriesId>)> {
-    let series: Vec<&SeriesInfo> = model
+    let with_value: Vec<&SeriesInfo> = model
         .series_of(metric)
         .filter(|s| model.last_value(s.id).is_some())
         .collect();
+    let current: Vec<&SeriesInfo> = with_value
+        .iter()
+        .copied()
+        .filter(|s| super::cards::stale_age(model, &[s.id]).is_none())
+        .collect();
+    let series = if current.is_empty() {
+        with_value
+    } else {
+        current
+    };
     if series.is_empty() {
         return None;
     }
@@ -847,16 +919,16 @@ pub fn transfer_latency(pairs: &[(Option<f64>, Option<f64>)]) -> Option<f64> {
         .filter(|v: &f64| v.is_finite())
 }
 
-/// The latest value of `metric` on the entity `entity`.
-fn entity_value(
-    model: &Model,
-    metric: &str,
+/// The series of `metric` on the entity `entity`, with its latest value.
+fn entity_value<'a>(
+    model: &'a Model,
+    metric: &'a str,
     entity: &perfy_model::identity::EntityKey,
-) -> Option<f64> {
+) -> Option<(&'a SeriesInfo, f64)> {
     model
         .series_of(metric)
         .find(|s| s.desc.key.entity == *entity)
-        .and_then(|s| model.last_value(s.id))
+        .and_then(|s| model.last_value(s.id).map(|v| (s, v)))
 }
 
 fn storage(model: &Model, profile: &FormatProfile) -> Tile {
@@ -880,11 +952,26 @@ fn storage(model: &Model, profile: &FormatProfile) -> Tile {
             None => heading.title,
         };
         match shown {
-            StorageValue::ActiveTime => t.value = profile.quantity(s.desc.unit, s.metric(), v),
+            StorageValue::ActiveTime => {
+                (t.value, t.value_weak) = aged(
+                    (model, profile),
+                    &[s.id],
+                    profile.quantity(s.desc.unit, s.metric(), v),
+                );
+            }
             StorageValue::Throughput => {
                 let ids = model.disk_rate_series(entity);
                 if let Some(rate) = drive_rate(ids.iter().map(|id| model.last_value(*id))) {
-                    t.value = profile.quantity(Unit::BytePerSecond, DRIVE_RATE_METRIC, rate);
+                    let read: Vec<SeriesId> = ids
+                        .iter()
+                        .copied()
+                        .filter(|id| model.last_value(*id).is_some())
+                        .collect();
+                    (t.value, t.value_weak) = aged(
+                        (model, profile),
+                        &read,
+                        profile.quantity(Unit::BytePerSecond, DRIVE_RATE_METRIC, rate),
+                    );
                 }
                 rate_ids = Some(ids);
             }
@@ -892,28 +979,45 @@ fn storage(model: &Model, profile: &FormatProfile) -> Tile {
         t.secondary
             .push(Secondary::new("Drive", format!("{} \u{b7} {drive}", shown.name())).lines(2));
         if shown == StorageValue::Throughput {
-            let pair = |latency: &str, ops: &str| {
+            let pairs = [
+                ("disk.read.latency", "disk.read.ops"),
+                ("disk.write.latency", "disk.write.ops"),
+            ]
+            .map(|(latency, ops)| {
                 (
                     entity_value(model, latency, entity),
                     entity_value(model, ops, entity),
                 )
-            };
-            let latency = transfer_latency(&[
-                pair("disk.read.latency", "disk.read.ops"),
-                pair("disk.write.latency", "disk.write.ops"),
-            ])
-            .map_or_else(
-                || DASH.to_owned(),
-                |l| profile.quantity(Unit::Second, "disk.read.latency", l),
+            });
+            let values = pairs.map(|(l, o)| (l.map(|(_, v)| v), o.map(|(_, v)| v)));
+            // The series of the directions the latency weighs (those with operations), for its age.
+            let ids: Vec<SeriesId> = pairs
+                .iter()
+                .filter_map(|(l, o)| match (l, o) {
+                    (Some((l, _)), Some((o, ops))) if *ops > 0.0 => Some([l.id, o.id]),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            let shown = transfer_latency(&values).map_or_else(
+                || (format!("Latency {DASH}"), false),
+                |l| {
+                    let text = format!(
+                        "Latency {}",
+                        profile.quantity(Unit::Second, "disk.read.latency", l)
+                    );
+                    aged((model, profile), &ids, text)
+                },
             );
-            t.secondary
-                .push(Secondary::new("Latency", format!("Latency {latency}")));
+            t.secondary.push(Secondary::aged("Latency", shown));
         }
     }
+    let mut rate_inputs: Vec<SeriesId> = Vec::new();
     let rates: Vec<String> = [("disk.read.bytes", "read"), ("disk.write.bytes", "write")]
         .into_iter()
         .filter_map(|(metric, name)| {
-            total(model, metric).map(|(sum, _)| {
+            total(model, metric).map(|(sum, ids)| {
+                rate_inputs.extend(ids);
                 format!(
                     "{name} {}",
                     profile.quantity(Unit::BytePerSecond, metric, sum)
@@ -922,8 +1026,9 @@ fn storage(model: &Model, profile: &FormatProfile) -> Tile {
         })
         .collect();
     if !rates.is_empty() {
+        let text = format!("All drives: {}", rates.join(", "));
         t.secondary.push(
-            Secondary::new("All drives", format!("All drives: {}", rates.join(", "))).lines(2),
+            Secondary::aged("All drives", aged((model, profile), &rate_inputs, text)).lines(2),
         );
     }
     // The chart is that of the value: the SSD's rate (no limit, as Network), else the active time.
@@ -951,15 +1056,25 @@ fn network(model: &Model, profile: &FormatProfile) -> Tile {
     let mut points = Vec::new();
     let received = total(model, "net.rx");
     if let Some((rx, ids)) = &received {
-        t.value = profile.quantity(Unit::BytePerSecond, "net.rx", *rx);
+        (t.value, t.value_weak) = aged(
+            (model, profile),
+            ids,
+            profile.quantity(Unit::BytePerSecond, "net.rx", *rx),
+        );
         points = summed_ring(model, ids);
     }
     // One line under the value (UIR-12, LUI-55): both directions, so the value is named too.
-    let rate = |metric: &str| {
-        total(model, metric).map(|(v, _)| profile.quantity(Unit::BytePerSecond, metric, v))
+    let mut inputs: Vec<SeriesId> = Vec::new();
+    let mut rate = |metric: &str| {
+        total(model, metric).map(|(v, ids)| {
+            inputs.extend(ids);
+            profile.quantity(Unit::BytePerSecond, metric, v)
+        })
     };
-    if let Some(line) = network_line(rate("net.rx").as_deref(), rate("net.tx").as_deref()) {
-        t.secondary.push(Secondary::new("Direction", line).lines(2));
+    let (rx, tx) = (rate("net.rx"), rate("net.tx"));
+    if let Some(line) = network_line(rx.as_deref(), tx.as_deref()) {
+        t.secondary
+            .push(Secondary::aged("Direction", aged((model, profile), &inputs, line)).lines(2));
     }
     // LA-17: a dash says why, as the card's absence lines (DEC-119: not while disconnected, the banner says why).
     if received.is_none() && model.live_values_shown() {

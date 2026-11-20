@@ -899,7 +899,8 @@ fn live_table(
     section: &str,
     series: &[&SeriesInfo],
 ) {
-    // The latest value, the minimum and the maximum of each row, as shown.
+    // The latest value, the minimum and the maximum of each row, as shown, and whether the value is drawn weak.
+    let mut weak: Vec<bool> = Vec::with_capacity(series.len());
     let texts: Vec<[String; 3]> = series
         .iter()
         .map(|s| {
@@ -913,8 +914,12 @@ fn live_table(
             let ranged =
                 |v: Option<f64>| v.filter(|v| crate::ui::format::has_range(s.metric(), *v));
             let stats = model.ring_stats(s.id);
+            // UIR-07, as on Now: a value that is not current has its age and is drawn weak.
+            let (value, not_current) =
+                now::aged(model, profile, &[s.id], text(model.last_value(s.id)));
+            weak.push(not_current);
             [
-                text(model.last_value(s.id)),
+                value,
                 text(ranged(stats.map(|r| r.min))),
                 text(ranged(stats.map(|r| r.max))),
             ]
@@ -943,7 +948,7 @@ fn live_table(
                     .on_hover_text(hover.replace("value", "reading"));
             }
             ui.end_row();
-            for (s, [value, min, max]) in series.iter().zip(&texts) {
+            for ((s, [value, min, max]), weak) in series.iter().zip(&texts).zip(&weak) {
                 let caption = s.caption();
                 let hover = match now::ring_text(model, profile, s).filter(|_| !ranges) {
                     Some(range) => format!("{caption}\n{range}"),
@@ -954,7 +959,9 @@ fn live_table(
                     ui.add(egui::Label::new(&caption).truncate())
                         .on_hover_text(&hover);
                 });
-                widgets::live::cell(ui, width, |ui| match now::health_tone(model, s) {
+                // As on Now's rows: a value that is not current is weak before any health colour.
+                let tone = now::health_tone(model, s).filter(|_| !*weak);
+                widgets::live::cell(ui, width, |ui| match tone {
                     Some(tone) => {
                         let r = ui.label(RichText::new(value).color(tone.colour(ui)));
                         r.widget_info(|| {
@@ -963,6 +970,10 @@ fn live_table(
                             info.current_text_value = Some(value.clone());
                             info
                         });
+                    }
+                    None if *weak => {
+                        let colour = ui.visuals().weak_text_color();
+                        widgets::named_value_coloured(ui, &caption, value, colour);
                     }
                     None => {
                         widgets::named_value(ui, &caption, value, false);

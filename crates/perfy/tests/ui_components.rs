@@ -90,6 +90,27 @@ fn components_has_a_row_per_component_with_its_facts_and_live_values() {
     }
 }
 
+/// UIR-07 (item 343, BC-3073): with the ADLX sample frozen for 20 s, the GPU row's key values and the GPU's live
+/// values give their age, as on Now, and are drawn weak.
+#[test]
+fn components_gives_the_age_of_a_frozen_gpu_sample() {
+    for look in [DARK, LIGHT] {
+        let h = components(silenced_source(fixture_trace(), "adlx", 20), look);
+        let values = value_of(&h, &perfy::ui::pages::components::values_name("GPU"));
+        assert!(values.starts_with("Load "), "{values}");
+        assert_eq!(values.matches(", 20\u{a0}s old").count(), 3, "{values}");
+        let model = &h.state().model;
+        let power = model
+            .series_of("gpu.power.board")
+            .find(|s| s.desc.key.source.as_str() == "adlx")
+            .expect("ADLX board power");
+        let name = power.caption();
+        assert!(value_of(&h, &name).ends_with(", 20\u{a0}s old"), "{name}");
+        let weak = perfy::ui::tone::Tone::Weak.colour_in(&visuals(&h));
+        assert_eq!(text_colour(&h, &name), weak, "{name}");
+    }
+}
+
 /// The inventory moved to Components (D15): About, which replaced Sensors & coverage, has no Inventory card.
 #[test]
 fn sensors_no_longer_lists_the_inventory() {

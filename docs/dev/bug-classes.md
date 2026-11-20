@@ -14873,3 +14873,35 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   summary read, are reported on their own.
 - **Instances**:
   - 2026-11-20 (item 361 review L2): `ConvertFrom-PerfyPresentMonRecord` and `Get-PerfyFrameTimingProblem` (fixed).
+
+### BC-3073 A live value shown from its latest sample without its age
+
+- **Class**: a view reads a series' latest valid value (`Model::last_value`) and draws it as current, although that
+  sample is older than 2.5 periods (a source that stopped, a frozen vendor sample the agent withholds, a stopped
+  broker); the other views of the same value give its age in the weak colour (UIR-07), so the pages disagree and the
+  old figure reads as a measurement of now.
+- **Seen in**: item 343 (2026-11-18, gallery scene `gpu-frozen` of item 340): with ADLX's sample frozen for 21 s,
+  Now's GPU card read "68.9 %, 21 s old" (weak), while Now's GPU tile (load, hotspot, board power, VRAM), Components'
+  GPU row ("Load 68.9 % · Hotspot 80.9 °C · VRAM ...") and its Live values table showed the same values as current,
+  in the normal weight. The scene `no-broker` showed the CPU tile's Tctl 10 min old as current.
+- **Search**: every reader of a latest value that draws it (`rg -n "last_value\(" crates/perfy/src/ui`), checked for
+  `Model::freshness` (directly or through `now::cards::demote`, `cpu_card::current`). Fixed: every tile of Now's
+  strip (`now::strip`: CPU, GPU, Memory, Frames, Storage, Network), Components' key values (taken from the tiles) and
+  Live values table, Now's "Process count" of the session line, About's "Collector process" rows. Fine: Now's card
+  rows (`demote`), board inputs and fans (`value_only`), the CPU card (`current`), the Power tile (`ui::power` gives
+  a stale input no value: "No estimate"), the hover texts of the other sources (`sources::hover_text`). Kept: the
+  limiter, label and role readers of `model.rs` and the AI card (`now::ai`, read only while the label is fresh;
+  `glossary::stale_label` is their staleness rule); Components' drive health lines (a warning or a grown error count
+  stays true until a newer reading); the "Perfy's own cost" figures of About (the collector's own series stop only
+  with the collector, and the page's "As of" line then gives the age of everything).
+- **Prevention**: one function gives a value its age and weight from the series it is computed from
+  (`now::cards::aged`, `stale_age`, `age_suffix`; `demote` and the CPU card's `current` call it), and a tile line
+  carries its weak flag (`tile::Secondary::aged`, `Tile::value_weak`). A sum over devices counts the current values
+  only while one device reads (`strip::total`), so that a device that stopped neither ages the sum nor stays in it.
+- **Regression test**: `ui_tiles` `the_gpu_tile_gives_the_age_of_a_frozen_sample`,
+  `the_gpu_tile_draws_a_frozen_sample_weak`, `current_tile_values_carry_no_age`,
+  `the_cpu_tile_gives_the_age_of_a_stale_tctl`, `the_network_tile_gives_the_age_of_a_stopped_source`,
+  `the_network_tile_leaves_a_stopped_adapter_out`; `ui_components` `components_gives_the_age_of_a_frozen_gpu_sample`.
+- **Instances**:
+  - 2026-11-20 (item 343): Now's six data tiles, Components' key values and Live values, Now's process count, About's
+    collector rows (fixed).

@@ -631,14 +631,6 @@ fn current(
     ids: &[SeriesId],
     text: String,
 ) -> (String, bool) {
-    let age = ids
-        .iter()
-        .filter_map(|id| match model.freshness(*id) {
-            Some(Freshness::Old { age_us }) => Some(age_us),
-            _ => None,
-        })
-        .max();
-    let estimated = estimated_hover(model, ids).is_some();
     // DEC-125: a value flagged IMPLAUSIBLE is shown as read, tagged, and weak.
     if let Some(tagged) = ids
         .iter()
@@ -647,13 +639,8 @@ fn current(
     {
         return (tagged, true);
     }
-    match age {
-        Some(age_us) => (
-            format!("{text}, {} old", profile.duration(age_us as f64 / 1e6)),
-            true,
-        ),
-        None => (text, estimated || !model.is_connected()),
-    }
+    let (text, weak) = cards::aged(model, profile, ids, text);
+    (text, weak || !model.is_connected())
 }
 
 /// The hover text of a value without one of its own when an input is estimated (R19-F02): why it is drawn weak, in

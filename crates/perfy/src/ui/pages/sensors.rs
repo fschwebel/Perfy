@@ -596,11 +596,20 @@ fn collector_cost(ui: &mut egui::Ui, app: &App) {
                         || "\u{2013}".to_owned(),
                         |v| app.profile.quantity(info.desc.unit, info.metric(), v),
                     );
+                    // UIR-07, as on Now: a value that is not current has its age and is drawn weak.
+                    let (value, weak) =
+                        crate::ui::pages::now::aged(model, &app.profile, &[info.id], value);
                     // BC-600: a value that changes every second keeps its cell.
                     let width =
                         widgets::live::unit_width(ui, &app.profile, info.desc.unit, info.metric());
+                    let name = format!("Collector: {label}");
                     widgets::live::cell(ui, width, |ui| {
-                        widgets::named_value(ui, &format!("Collector: {label}"), &value, false)
+                        if weak {
+                            let colour = ui.visuals().weak_text_color();
+                            widgets::named_value_coloured(ui, &name, &value, colour)
+                        } else {
+                            widgets::named_value(ui, &name, &value, false)
+                        }
                     });
                     ui.end_row();
                 }
