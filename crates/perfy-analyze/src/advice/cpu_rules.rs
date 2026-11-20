@@ -466,19 +466,22 @@ pub fn d13(inv: Inv<'_>, telemetry: &Telemetry, ac: Option<&AcPower>) -> Item {
     // 249 (AR-06): these settings matter for games; with labels that show no game in the window, information.
     let games = telemetry.workload_use.map(|u| u.game_seconds);
     if !found.is_empty() && games == Some(0) {
-        // 367 (BC-2301): the span the labels cover, not the window's nominal one, when they cover less.
+        // 367 (BC-2301): the span the labels cover, not the window's nominal one, when they cover less. They are the
+        // days with recorded use of the window, which is no age of the store: a PC used on 8 days of the 30 has
+        // labels on 8 days (review of 367).
         let labelled = telemetry.workload_use.map_or(0, |u| u.labelled_days);
-        let span = if i64::from(labelled) < WORKLOAD_DAYS {
-            format!(
-                "the {} recorded so far",
-                words::count(
-                    usize::try_from(labelled).unwrap_or(usize::MAX),
-                    "day",
-                    "days"
-                )
+        let (on, span) = if i64::from(labelled) < WORKLOAD_DAYS {
+            let days = words::count(
+                usize::try_from(labelled).unwrap_or(usize::MAX),
+                "day",
+                "days",
+            );
+            (
+                "on",
+                format!("the {days} with recorded use in the last {WORKLOAD_DAYS} days"),
             )
         } else {
-            format!("the last {WORKLOAD_DAYS} days")
+            ("in", format!("the last {WORKLOAD_DAYS} days"))
         };
         item.state = State::Ok;
         item.confidence = Some(class);
@@ -486,7 +489,7 @@ pub fn d13(inv: Inv<'_>, telemetry: &Telemetry, ac: Option<&AcPower>) -> Item {
             "{reason}; the workload labels of {span} show no game"
         ));
         item.summary = format!(
-            "{} on a processor with {cores}, but no game ran in {span}: these settings matter for games, so \
+            "{} on a processor with {cores}, but no game ran {on} {span}: these settings matter for games, so \
              nothing to change now.",
             capitalise(&join_and(&found))
         );

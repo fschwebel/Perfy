@@ -365,8 +365,9 @@ fn with_games_over(game_seconds: u64, labelled_days: u32) -> Telemetry {
     }
 }
 
-/// 367 (BC-2301): "no game ran" names the span the labels cover: the days recorded so far while they are fewer than
-/// the 30-day window, the last 30 days once they cover it.
+/// 367 (BC-2301): "no game ran" names the span the labels cover: the days with recorded use while they are fewer
+/// than the 30-day window, the last 30 days once they cover it. Review of 367: those days are no age of the store (a
+/// PC used on 8 days of the 30 has labels on 8 days), so the text does not say "recorded so far".
 #[test]
 fn d13_names_the_days_its_labels_cover() {
     let saver = with(
@@ -377,11 +378,16 @@ fn d13_names_the_days_its_labels_cover() {
     assert!(
         young
             .summary
-            .contains("no game ran in the 1 day recorded so far:"),
+            .contains("no game ran on the 1 day with recorded use in the last 30 days:"),
         "{}",
         young.summary
     );
-    assert!(!full(&young).contains("30 days"), "{}", full(&young));
+    assert!(
+        !full(&young).contains("no game ran in the last 30 days"),
+        "{}",
+        full(&young)
+    );
+    assert!(!full(&young).contains("so far"), "{}", full(&young));
     no_problems(&young);
     let month = d13(Inv(Some(&saver)), &with_games_over(0, 30), None);
     assert!(

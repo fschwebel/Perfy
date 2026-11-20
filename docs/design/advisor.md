@@ -500,8 +500,8 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 - Game use and AC power (249, AR-06): the settings matter for games, so with workload labels that show no GAME second in
   the 30-day window (`WorkloadUse::game_seconds` 0) the findings are information ("... but no game ran in the last 30
   days ... nothing to change now") with the steps as a note "If you play games on this PC: ..."; item 367: while the
-  labels cover fewer days (`WorkloadUse::labelled_days`), the text names them ("in the 3 days recorded so far",
-  BC-2301); without labels the
+  labels cover fewer days (`WorkloadUse::labelled_days`), the text names them ("on the 3 days with recorded use in
+  the last 30 days", BC-2301: days with use, which say nothing of how long Perfy has recorded); without labels the
   item stays advised with a note that Perfy cannot tell yet. On a laptop (`rules::is_laptop`) that ran on battery more
   than on AC power over the last 7 days (`CpuTelemetry::ac`, from `power.ac`), the Power saver plan and the Best power
   efficiency mode save the battery as designed: they are a note (plug in and choose another mode for a game), not

@@ -8682,6 +8682,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     days recorded so far" while the labels cover fewer than 30 days; regression tests `perfy-analyze`
     `advice::cpu_rules::tests::d13_names_the_days_its_labels_cover`, `perfy-collector`
     `advice_cmd::tests::the_workload_use_counts_each_labelled_day_once`.
+  - 2026-11-20 (item 367, review of the diff before packaging): the fix itself named the days with labels "the N
+    days recorded so far", which reads as the age of the store; a PC used on 8 days of the 30 has labels on 8 days
+    while Perfy recorded for months (fixed: "on the N days with recorded use in the last 30 days"). Searched: the
+    other readers of `labelled_days` (none). Test: `d13_names_the_days_its_labels_cover`.
 
 ### BC-2302 Parts rounded on their own shown beside their rounded total
 
