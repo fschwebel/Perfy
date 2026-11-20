@@ -67,9 +67,11 @@ fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
 /// drive see a change, so its row counts only where [`Reached::disk_model_run`] says so ([`DISK_MODEL_RUN_RAISES`]),
 /// and v15 (322, DEC-224: S̃ centred on its second and the hysteresis without time holds; 309, DEC-223: a written-once 1 s
 /// reading held across its gap, for the CPU limit tags and the thermal run) changes the state and the dominant
-/// resource of seconds in every workload.
+/// resource of seconds in every workload, and v16 (368, BC-3067: the VRAM `s` and `offload` baselines over the
+/// process's whole run) can change the VRAM score, so the state and the dominant resource, of seconds in every
+/// workload with a top GPU process.
 /// A raise needs its row here (`every_classifier_version_has_its_row`).
-const LABEL_CHANGES: [(u32, &[Workload]); 14] = [
+const LABEL_CHANGES: [(u32, &[Workload]); 15] = [
     (2, &[Workload::Ai, Workload::Other]),
     (3, &[Workload::Game, Workload::Other]),
     (4, &[]),
@@ -154,6 +156,19 @@ const LABEL_CHANGES: [(u32, &[Workload]); 14] = [
     ),
     (
         15,
+        &[
+            Workload::Vr,
+            Workload::Game,
+            Workload::Build,
+            Workload::Render,
+            Workload::Ai,
+            Workload::Vm,
+            Workload::Media,
+            Workload::Other,
+        ],
+    ),
+    (
+        16,
         &[
             Workload::Vr,
             Workload::Game,

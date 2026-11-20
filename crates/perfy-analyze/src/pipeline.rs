@@ -64,8 +64,6 @@ pub const EPISODE_SHARE_MIN: f64 = 0.05;
 pub const COMMIT_CAUSE_SHARE: f64 = 0.5;
 /// Provisional default (§14 item 9): commit growth is measured over the last 60 s.
 pub const COMMIT_GROWTH_WINDOW_SECONDS: usize = 60;
-/// VRAM `s` baseline: the top GPU process's lowest non-local usage over its first 30 s (§5.3).
-pub const VRAM_BASELINE_SECONDS: i64 = 30;
 /// The top GPU process keeps its `s` baseline while it has no stored row for at most this long (BC-471) [P].
 pub const VRAM_ABSENT_KEEP_SECONDS: i64 = 60;
 
@@ -300,9 +298,9 @@ pub fn median(mut v: Vec<f64>) -> Option<f64> {
 #[derive(Debug, Clone)]
 struct VramTrack {
     process: ProcessKey,
-    first_seen: Timestamp,
     /// The last second in which the process had a stored row.
     last_seen: Timestamp,
+    /// VRAM `s` baseline (§5.3): the process's lowest non-local usage since it became the top GPU process.
     baseline: u64,
     last_nonlocal: u64,
 }
@@ -1248,7 +1246,6 @@ impl Classifier {
                     if t.process != top.key {
                         *t = VramTrack {
                             process: top.key,
-                            first_seen: input.t,
                             last_seen: input.t,
                             baseline: nonlocal,
                             last_nonlocal: nonlocal,
@@ -1257,15 +1254,16 @@ impl Classifier {
                 })
                 .or_insert(VramTrack {
                     process: top.key,
-                    first_seen: input.t,
                     last_seen: input.t,
                     baseline: nonlocal,
                     last_nonlocal: nonlocal,
                 });
             track.last_seen = input.t;
-            if input.t.micros_since(track.first_seen) < VRAM_BASELINE_SECONDS * SECOND_US {
-                track.baseline = track.baseline.min(nonlocal);
-            }
+            // Item 368 (BC-3067): the lowest non-local usage since the process became the top one, not over its
+            // first 30 s only: a game that already spilled when the collector started takes the spill as its
+            // baseline until its non-local usage drops once (a level change, a lower setting), and is judged from
+            // then on.
+            track.baseline = track.baseline.min(nonlocal);
             slot.nonlocal_growing = nonlocal > track.last_nonlocal;
             track.last_nonlocal = nonlocal;
             slot.s = (cap > 0).then(|| nonlocal.saturating_sub(track.baseline) as f64 / cap as f64);

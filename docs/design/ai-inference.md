@@ -41,7 +41,7 @@ All per second, for the inference process P (the AI workload's process) and the 
 | Signal | Source | Meaning |
 |---|---|---|
 | `vram_p` | PDH `GPU Process Memory` `Local Usage` of P (`gpu.proc.*.local`, AI.1) | model weights and KV cache in VRAM |
-| `shared_p` | PDH `GPU Process Memory` `Non Local Usage` of P (`gpu.proc.*.non_local`, AI.1), above its 30 s baseline | GPU allocations of P that live in system RAM |
+| `shared_p` | PDH `GPU Process Memory` `Non Local Usage` of P (`gpu.proc.*.non_local`, AI.1), above its lowest value since P was first seen (item 368) | GPU allocations of P that live in system RAM |
 | `cpu_threads_p` | process snapshot: threads of P at ≥ 0.9 busy | layers run on the CPU |
 | `compute` | PDH GPU engine use of P on the dGPU (Compute or 3D, whichever the runtime uses; M10 records which one, analytics.md §14) | GPU arithmetic |
 | `mem_act` | ADL PMLog memory-controller activity of the dGPU | VRAM bandwidth in use |

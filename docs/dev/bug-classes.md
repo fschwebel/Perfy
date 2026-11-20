@@ -14784,8 +14784,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-20 (items 363, 364): D11 (fixed).
   - 2026-11-20 (item 366): the spill and offload baselines: a game or an inference server that already spills
     when the collector starts (install, upgrade, service restart) takes the spill as its baseline, and GAME.vram,
-    RENDER.vram or the offload trigger stay silent while that process runs (open, item 368). The `wifi_degraded`
+    RENDER.vram or the offload trigger stay silent while that process runs. The `wifi_degraded`
     link-speed median: latent while its input is not filled.
+  - 2026-11-20 (item 368): the spill and offload baselines are the process's lowest non-local memory over its
+    whole run (`pipeline.rs`, `ai.rs`), so such a process is judged once its non-local memory drops (a level
+    change, a model unloaded); one that never drops stays unjudged, a documented limit (fixed; tests
+    `fixtures` `f9_a_spill_under_way_at_the_collectors_start_is_seen_after_it_drops`, `ai_inference`
+    `an_offload_under_way_at_the_collectors_start_is_seen_after_the_memory_drops`).
 
 ### BC-3068 A measurement over a window that follows only the first instance of a process its supervisor restarts
 

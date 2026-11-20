@@ -330,7 +330,8 @@ pub const STUTTER_RATIO: f64 = 2.0;
 /// VRAM growth evidence of one adapter, maintained across seconds by the pipeline (§5.3).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct VramEvidence {
-    /// `s`: growth of the top GPU process's non-local usage over its first-30 s baseline / capacity.
+    /// `s`: growth of the top GPU process's non-local usage over its lowest since it became the top one /
+    /// capacity.
     pub s: Option<f64>,
     /// Adapter `TotalBytesEvicted` rose since the previous second; `None` when unknown.
     pub evictions_rising: Option<bool>,

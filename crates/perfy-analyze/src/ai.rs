@@ -6,8 +6,8 @@
 //!   from the stored `gpu.proc.*` series, AI.1), else the member using the most CPU (CPU inference).
 //! - `adapter_p` is the adapter on which P holds the most GPU memory; the stored engine use is not per adapter
 //!   (analytics.md §3.1), so without GPU memory a process with GPU engine use is placed on the dGPU.
-//! - `vram_p` is P's local memory on `adapter_p`, `shared_p` its non-local memory above its lowest value over
-//!   P's first 30 s, `vram_others` the adapter's local memory in use minus `vram_p`.
+//! - `vram_p` is P's local memory on `adapter_p`, `shared_p` its non-local memory above its lowest value since P
+//!   was first seen (item 368), `vram_others` the adapter's local memory in use minus `vram_p`.
 //! - The tags and the limiter are a function of the stored data: the limiter of a stored second is
 //!   [`limiter_of`] its tags and MEM_BW role, so the offline recompute gives what the collector stored.
 //!
@@ -24,8 +24,6 @@ pub const OFFLOAD_SHARED_BYTES: u64 = 500_000_000;
 /// `offload`: P has ≥ 4 saturated threads while it holds ≥ 85 % of the VRAM left to it [P].
 pub const OFFLOAD_CPU_THREADS: u32 = 4;
 pub const OFFLOAD_VRAM_SHARE: f64 = 0.85;
-/// `shared_p` baseline: its lowest value over P's first 30 s [P].
-pub const SHARED_BASELINE_SECONDS: i64 = 30;
 /// `prefill`: compute ≥ .7 with memory activity < .6 [P].
 pub const PREFILL_COMPUTE: f64 = 0.7;
 pub const PREFILL_MAX_MEM_ACTIVITY: f64 = 0.6;
@@ -200,7 +198,7 @@ impl AiSecond {
 #[derive(Debug, Clone, Default)]
 pub struct AiState {
     process: Option<ProcessKey>,
-    first_seen: Option<Timestamp>,
+    /// P's lowest non-local memory since it was first seen (`u64::MAX` before its first second).
     shared_baseline: u64,
     /// `vram_p` at the session's first generation second, and whether `offload` held then.
     kv_reference: Option<(u64, bool)>,
@@ -302,7 +300,6 @@ impl AiState {
         if self.process != Some(p.key) {
             *self = AiState {
                 process: Some(p.key),
-                first_seen: Some(input.t),
                 shared_baseline: u64::MAX,
                 kv_reference: None,
                 held_memory: false,
@@ -316,18 +313,11 @@ impl AiState {
         let on = adapter.map(|a| p.gpu_on(a));
         let vram = on.map_or(0, |g| g.local_bytes);
         let shared_raw = on.map_or(0, |g| g.nonlocal_bytes);
-        let in_baseline = self.first_seen.is_some_and(|f| {
-            input.t.micros_since(f) < SHARED_BASELINE_SECONDS.saturating_mul(1_000_000)
-        });
-        if in_baseline {
-            self.shared_baseline = self.shared_baseline.min(shared_raw);
-        }
-        let baseline = if self.shared_baseline == u64::MAX {
-            shared_raw
-        } else {
-            self.shared_baseline
-        };
-        let shared = shared_raw.saturating_sub(baseline);
+        // Item 368 (BC-3067): the baseline is P's lowest non-local memory since it was first seen, not over its
+        // first 30 s only: a runtime that already held a model in system memory when the collector started takes
+        // the offload as its baseline until the memory drops once (a model unloaded), and is judged from then on.
+        self.shared_baseline = self.shared_baseline.min(shared_raw);
+        let shared = shared_raw.saturating_sub(self.shared_baseline);
         let others = adapter
             .and_then(|a| input.gpu(a))
             .and_then(|g| g.local_bytes)
@@ -413,7 +403,7 @@ impl AiState {
             offload,
             if by_shared {
                 format!(
-                    "{:.1} GB of the model's GPU memory is in system memory, >= {:.1} GB above its first {SHARED_BASELINE_SECONDS} s [P]",
+                    "{:.1} GB of the model's GPU memory is in system memory, >= {:.1} GB above its lowest since the runtime was first seen [P]",
                     gb(shared),
                     gb(OFFLOAD_SHARED_BYTES)
                 )

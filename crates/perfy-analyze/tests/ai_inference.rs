@@ -212,6 +212,33 @@ fn cpu_split_needs_offload_with_every_physical_core_busy() {
     );
 }
 
+/// Item 368 (BC-3067): the runtime already holds 2 GB of the model in system memory when the collector starts, frees
+/// it (0.1 GB from 40 s to 54 s) and holds 2 GB again from 55 s. The baseline is the runtime's lowest non-local
+/// memory since it was first seen, so `offload` holds once the memory is back up; with a baseline over its first
+/// 30 s (2 GB) the offload stayed unseen while the runtime ran.
+#[test]
+fn an_offload_under_way_at_the_collectors_start_is_seen_after_the_memory_drops() {
+    let mut inputs = ai::in_vram_generating();
+    for (t, i) in inputs.iter_mut().enumerate() {
+        let shared = if (40..55).contains(&t) {
+            GB / 10
+        } else {
+            2 * GB
+        };
+        if let Some(g) = i
+            .processes
+            .as_mut()
+            .and_then(|l| l.iter_mut().find(|p| p.key.pid == OLLAMA))
+            .and_then(|p| p.gpu.first_mut())
+        {
+            g.nonlocal_bytes = shared;
+        }
+    }
+    let (labels, _) = run(&inputs);
+    let l = at(&labels, 80);
+    assert!(ai_tags(l).contains(&Tag::Offload), "{:?}", ai_tags(l));
+}
+
 /// R24-F02 (BC-471): an idle runtime between replies may have no stored row; the inference process and its
 /// non-local baseline are kept, so `offload` holds again when it returns.
 #[test]

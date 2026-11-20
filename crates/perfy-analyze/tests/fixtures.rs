@@ -307,6 +307,31 @@ fn f9_spill_survives_seconds_without_the_games_row() {
     assert_eq!(l.dominant, Some(ResourceId::vram(0)));
 }
 
+/// Item 368 (BC-3067): the game already spills when the collector starts (2.6 GiB of non-local memory from its first
+/// second), frees it at a level change (0.4 GiB from 60 s to 89 s) and spills again from 90 s. The baseline is the
+/// game's lowest non-local usage since it became the top GPU process, so the spill holds once its usage is back up;
+/// with a baseline over its first 30 s (2.6 GiB) the spill stayed unseen while the game ran.
+#[test]
+fn f9_a_spill_under_way_at_the_collectors_start_is_seen_after_it_drops() {
+    let inputs = trace(180, |t| {
+        let mut i = traces::spill_second(t);
+        let gib = if (60..90).contains(&t) { 0.4 } else { 2.6 };
+        if let Some(g) = i
+            .processes
+            .as_mut()
+            .and_then(|p| p.iter_mut().find(|p| p.key == key(traces::GAME)))
+            .and_then(|p| p.gpu.first_mut())
+        {
+            g.nonlocal_bytes = (gib * GIB as f64) as u64;
+        }
+        i
+    });
+    let (labels, _) = run(&inputs);
+    let l = at(&labels, 150);
+    assert!(l.tags.contains(Tag::Spill), "{}", l.tags);
+    assert_eq!(l.dominant, Some(ResourceId::vram(0)));
+}
+
 // F9b — VRAM full by design without spill; recorded when a session produces it, synthetic until then.
 #[test]
 fn f9b_vram_full_without_spill() {
