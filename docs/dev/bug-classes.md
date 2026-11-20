@@ -15042,3 +15042,25 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `the_latest_fill_is_read_up_to_the_evaluation_time` (each fails without the fix).
 - **Instances**:
   - 2026-11-20 (item 370): D11's level and its texts (fixed).
+
+### BC-3077 A Windows PowerShell 5.1 child that inherits PowerShell 7's module path
+
+- **Class**: a program started from a PowerShell 7 session (a Rust `Command`, .NET `Process.Start`) starts
+  `powershell.exe` with the inherited `PSModulePath`, which lists PowerShell 7's module folders first; 5.1 then
+  autoloads PowerShell 7's copy of a module (`Microsoft.PowerShell.Security`) and the command fails with
+  `CouldNotAutoloadMatchingModule`. pwsh cleans the variable only for the `powershell.exe` it starts itself.
+- **Seen in**: item 371 (2026-11-20): `cargo xtask msi` for 0.2.963, run from a PowerShell 7 window, stopped at
+  the PresentMon signature check (`Get-AuthenticodeSignature`); the package was built from another shell.
+- **Search**: every launch of Windows PowerShell from code (`rg -n "Command::new\((shell|POWERSHELL)"
+  xtask/src`, `rg -n -i "powershell\.exe" --glob "*.rs" --glob "*.ps1" --glob "*.psm1"`). Fixed: the four
+  xtask launches (`presentmon::signature_report`, `pscache::shell_output`, `powershell::run_shell` and
+  `behaviour_test` in 5.1). Fine: the scheduled tasks of `capture-task.ps1` and the `runas` command of
+  `PerfyAdmin.psm1` (a new environment), `sandbox-cases.ps1` (runs in 5.1, starts 5.1 with `-Credential`), a
+  direct `& powershell.exe` from pwsh (cleaned by pwsh).
+- **Prevention**: `xtask::powershell::shell_command` starts every PowerShell child and removes `PSModulePath`
+  for `powershell.exe`, so 5.1 builds its own default.
+- **Regression tests**: `powershell::tests::windows_powershell_starts_without_the_inherited_module_path`,
+  `powershell_7_keeps_the_module_path`. Checked by hand: `cargo xtask tools presentmon-verify` from PowerShell
+  7 exits 1 before the fix and 0 after.
+- **Instances**:
+  - 2026-11-20 (item 371): the four xtask launches (fixed).

@@ -15,6 +15,29 @@ use std::time::Duration;
 /// limit.
 const PROCESS_LIMIT: Duration = Duration::from_secs(600);
 
+/// Item 371 (BC-3077): a command that runs `shell`. Windows PowerShell 5.1 (`powershell.exe`, by name or by path)
+/// starts without the inherited `PSModulePath`: in a PowerShell 7 session that variable lists PowerShell 7's
+/// module folders first, so 5.1 autoloaded PowerShell 7's `Microsoft.PowerShell.Security` and failed
+/// (`CouldNotAutoloadMatchingModule` for `Get-AuthenticodeSignature`, which stopped `cargo xtask msi`); without the
+/// variable, 5.1 builds its own default (its user, Program Files and System32 module folders). PowerShell 7 keeps
+/// the variable, which it adjusts itself. pwsh cleans the variable when it starts `powershell.exe` itself, but not
+/// for a child of a child such as xtask.
+pub fn shell_command(shell: &str) -> Command {
+    let mut command = Command::new(shell);
+    if windows_powershell(shell) {
+        command.env_remove("PSModulePath");
+    }
+    command
+}
+
+/// Whether `shell` names Windows PowerShell 5.1: `powershell.exe`, with or without a folder, in any case.
+fn windows_powershell(shell: &str) -> bool {
+    Path::new(shell)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("powershell.exe"))
+}
+
 /// The message of a PowerShell process that did not run to its end: "cannot run <shell>: <cause>", or, for a
 /// process that ran past its limit, "<shell> timed out after N s; its process tree was killed".
 fn run_error(shell: &str, e: &std::io::Error) -> String {
@@ -264,7 +287,7 @@ fn tracked_scripts(repo: &Path) -> Result<Vec<PathBuf>, String> {
 /// Runs a script in a shell; returns its standard output on success.
 fn run_shell(shell: &str, script: &str, files: &str, settings: &Path) -> Result<String, String> {
     let out = crate::gaterun::output_within(
-        Command::new(shell)
+        shell_command(shell)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -438,7 +461,7 @@ pub fn problems(repo: &Path) -> Vec<String> {
 /// One behaviour test in one shell: the problem, if it failed.
 fn behaviour_test(test: &Path, shell: &str) -> Option<String> {
     let result = crate::gaterun::output_within(
-        Command::new(shell)
+        shell_command(shell)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -529,6 +552,32 @@ mod tests {
     fn encoded_command_is_utf16le_base64() {
         // "a" in UTF-16LE is 61 00.
         assert_eq!(encoded_command("a"), "YQA=");
+    }
+
+    /// Whether `command` removes `PSModulePath` from the environment its child inherits.
+    fn drops_module_path(command: &Command) -> bool {
+        command
+            .get_envs()
+            .any(|(k, v)| k.eq_ignore_ascii_case("PSModulePath") && v.is_none())
+    }
+
+    /// Item 371 (BC-3077): Windows PowerShell 5.1, by name, by path or in another case, never inherits a
+    /// PowerShell 7 session's module path.
+    #[test]
+    fn windows_powershell_starts_without_the_inherited_module_path() {
+        for shell in [
+            "powershell.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "PowerShell.EXE",
+        ] {
+            assert!(drops_module_path(&shell_command(shell)), "{shell}");
+        }
+    }
+
+    /// Item 371: PowerShell 7 keeps the module path, which it adjusts itself.
+    #[test]
+    fn powershell_7_keeps_the_module_path() {
+        assert!(!drops_module_path(&shell_command("pwsh.exe")));
     }
 
     #[test]

@@ -11,7 +11,6 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// The source of the step and of this module: a change to either changes the key.
 const CODE: [&str; 2] = [include_str!("powershell.rs"), include_str!("pscache.rs")];
@@ -203,7 +202,7 @@ pub fn input_files(repo: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
 /// The standard output of `script` in `shell`, which must exit 0.
 fn shell_output(shell: &str, script: &str) -> Result<String, String> {
     let out = crate::gaterun::output_within(
-        Command::new(shell)
+        crate::powershell::shell_command(shell)
             .args([
                 "-NoProfile",
                 "-NonInteractive",

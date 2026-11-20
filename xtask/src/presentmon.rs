@@ -112,7 +112,7 @@ $s = Get-AuthenticodeSignature -LiteralPath $env:PERFY_PM_FILE; \
 
 /// The Authenticode check through Windows PowerShell 5.1 (System32), offline as far as the cached chain allows.
 fn signature_report(file: &Path) -> Result<String, String> {
-    let out = Command::new(POWERSHELL)
+    let out = crate::powershell::shell_command(POWERSHELL)
         .env("PERFY_PM_FILE", file)
         .args([
             "-NoLogo",
