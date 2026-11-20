@@ -294,6 +294,29 @@ fn the_fill_evidence_names_the_reading_it_states() {
     );
 }
 
+/// 370 (review F01, AGENTS.md section 15): an absurd latest reading (NaN, an infinity, a negative level, one above
+/// 100 %) is not a level: the drive is judged by its newest day's highest, dated in the evidence, as without a
+/// reading.
+#[test]
+fn an_absurd_latest_reading_falls_back_to_the_newest_days_highest() {
+    let days: Vec<DriveDay> = (0..14).map(|n| d(n, 0.95, 4, 120.0)).collect();
+    let without = run(&ssd(), &telemetry(days.clone()));
+    for absurd in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 2.0] {
+        let mut t = telemetry(days.clone());
+        t.drive_writes[0].latest_fill = Some(absurd);
+        let item = run(&ssd(), &t);
+        assert_eq!(
+            (item.state, fill_evidence(&item)),
+            (without.state, fill_evidence(&without)),
+            "{absurd}"
+        );
+    }
+    assert_eq!(
+        fill_evidence(&without),
+        "95 % on 2026-10-14; at least 75 % on 14 days of 14 days"
+    );
+}
+
 /// 364: a drive that was full, then freed, then filled again is compared with its emptier period, which came after
 /// its first full days (before, only the days before the first full day counted and the drive got the
 /// low-confidence advice).

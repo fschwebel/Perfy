@@ -1426,8 +1426,20 @@ fn random_case(rng: &mut Rng) -> Case {
             })
             .collect()
     });
-    // D11: an NVMe drive (an SSD by its health series when it is among the disks) with random fills and rates.
-    let fills = [0.3, 0.6, 0.7, 0.8, 0.9, f64::NAN, -1.0, 2.0];
+    // D11: an NVMe drive (an SSD by its health series when it is among the disks) with random fills and rates, and a
+    // random latest reading (370, review F01: absurd ones included).
+    let fills = [
+        0.3,
+        0.6,
+        0.7,
+        0.8,
+        0.9,
+        f64::NAN,
+        -1.0,
+        2.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
     let rates = [100e6, 400e6, f64::NAN, -1.0, 0.0];
     let drive_writes = if rng.chance(0.5) {
         let days = (0..rng.below(20))
@@ -1435,7 +1447,7 @@ fn random_case(rng: &mut Rng) -> Case {
                 day: Timestamp::from_secs(NOW - (n as i64 + 1) * DAY),
                 fill: rng
                     .chance(0.8)
-                    .then(|| fills[usize::try_from(rng.below(8)).unwrap_or(0)]),
+                    .then(|| fills[usize::try_from(rng.below(10)).unwrap_or(0)]),
                 long_write_rates: (0..rng.below(8))
                     .map(|_| rates[usize::try_from(rng.below(5)).unwrap_or(0)])
                     .collect(),
@@ -1444,7 +1456,9 @@ fn random_case(rng: &mut Rng) -> Case {
         vec![DriveWrites {
             model: nvme().model,
             days,
-            latest_fill: None,
+            latest_fill: rng
+                .chance(0.5)
+                .then(|| fills[usize::try_from(rng.below(10)).unwrap_or(0)]),
         }]
     } else {
         Vec::new()
