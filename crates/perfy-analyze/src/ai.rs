@@ -316,10 +316,14 @@ impl AiState {
         let on = adapter.map(|a| p.gpu_on(a));
         let vram = on.map_or(0, |g| g.local_bytes);
         let shared_raw = on.map_or(0, |g| g.nonlocal_bytes);
-        // Item 368 (BC-3067): the baseline over P's whole run, lowered by a level held for 30 s: a runtime that
-        // already held a model in system memory when the collector started is judged once that memory drops for
-        // good (a model unloaded). Only a second in which P holds memory on its adapter may lower it: without a row
-        // (P out of the stored rows) the reading is 0, which is no level.
+        // Item 368 (BC-3067): every reading of P's first 30 s sets the baseline (as before), then a level held for
+        // 30 s while P holds memory on its adapter lowers it: a runtime that already held part of a model in system
+        // memory when the collector started is judged once that part shrinks for good while the runtime keeps GPU
+        // memory (a smaller model, fewer layers in system memory). A second without P's row reads 0 and is no level:
+        // the store keeps the two processes with the most GPU memory per card, so a missing row cannot tell "holds
+        // nothing" from "holds less than those two". A runtime that frees all its GPU memory and keeps running is
+        // therefore not seen at 0 (a documented limit); one whose process ends at an unload (Ollama's runner,
+        // llama-server) starts a new baseline with its next process.
         let holds = adapter.is_some_and(|a| held(p, a) > 0);
         let baseline = self.shared_baseline.push(shared_raw, holds);
         let shared = shared_raw.saturating_sub(baseline);

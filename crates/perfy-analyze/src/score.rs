@@ -335,7 +335,8 @@ pub const NONLOCAL_BASELINE_SECONDS: usize = 30;
 /// `offload` tag's `shared_p`), item 368 (BC-3067): the lowest reading of its first [`NONLOCAL_BASELINE_SECONDS`]
 /// seconds, then lowered by every later level held that long (the highest reading of a run of that many readings in
 /// a row), so that a process that already spilled when the collector started is judged once its memory drops for
-/// good (a level change, a model unloaded), and one low reading (a counter missing for a sample, a second out of the
+/// good (a level change, a smaller part of a model in system memory), and one low reading (a counter missing for a
+/// sample, a second out of the
 /// stored rows) does not lower it for the rest of the run.
 #[derive(Debug, Clone, Default)]
 pub struct NonLocalBaseline {

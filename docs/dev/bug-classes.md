@@ -14798,8 +14798,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     link-speed median: latent while its input is not filled.
   - 2026-11-20 (item 368): the spill and offload baselines are lowered over the process's whole run by every level
     it holds for 30 s (`score::NonLocalBaseline`, used by `pipeline.rs` and `ai.rs`), so such a process is judged
-    once its non-local memory drops for good (a level change, a model unloaded); one that never drops stays
-    unjudged, a documented limit. A plain running minimum, the first form, let one low reading (a counter
+    once its non-local memory drops for good (a level change; for a runtime, a smaller part of the model in system
+    memory while it keeps GPU memory); one that never drops stays unjudged, and so does a runtime that frees all
+    its GPU memory and keeps running (a missing row is not a 0: the store keeps two processes per card), both
+    documented limits; a runtime whose process ends at an unload starts a new baseline. A plain running minimum, the first form, let one low reading (a counter
     missing for a sample, a second out of the stored rows) lower the baseline for the rest of the run (review of
     the diff before packaging). Fixed; tests `fixtures`
     `f9_a_spill_under_way_at_the_collectors_start_is_seen_after_it_drops`,
