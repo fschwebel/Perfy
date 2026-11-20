@@ -6580,8 +6580,11 @@ function Compare-PerfyEtwSessionName {
 function Get-PerfyPresentMonProcess {
     <#
     .SYNOPSIS
-    The running PresentMon children (the pinned image name), each with its process id, parent process id and
-    command line, from CIM filtered by that name. -Name is the test seam.
+    The running PresentMon children (the pinned image name), each with its process id, parent process id, command
+    line, creation time (createdTicks, UTC ticks; 0 when not read) and CPU time so far (cpuTicks, user plus kernel
+    time in 100 ns ticks; -1 when not read), from one CIM query filtered by that name. Item 361 (BC-3068, review M3): the
+    identity and the CPU time come from the same row, so a CPU time is never read from another process that took
+    the ID since. -Name is the test seam.
     #>
     [CmdletBinding()]
     [OutputType([object[]])]
@@ -6590,7 +6593,13 @@ function Get-PerfyPresentMonProcess {
     Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Name'
     Import-Module ($PSHOME + '\Modules\CimCmdlets')
     $found = foreach ($p in @(Get-CimInstance -ClassName Win32_Process -Filter ("Name = '" + $Name + "'") -ErrorAction Stop)) {
-        [ordered]@{ id = [int]$p.ProcessId; parentId = [int]$p.ParentProcessId; commandLine = ([string]$p.CommandLine).Trim() }
+        $created = [long]0
+        try { if ($null -ne $p.CreationDate) { $created = ([datetime]$p.CreationDate).ToUniversalTime().Ticks } }
+        catch { $created = [long]0 }
+        $cpuTicks = [long]-1
+        try { if (($null -ne $p.KernelModeTime) -and ($null -ne $p.UserModeTime)) { $cpuTicks = [long]([decimal]$p.KernelModeTime + [decimal]$p.UserModeTime) } }
+        catch { $cpuTicks = [long]-1 }
+        [ordered]@{ id = [int]$p.ProcessId; parentId = [int]$p.ParentProcessId; commandLine = ([string]$p.CommandLine).Trim(); createdTicks = $created; cpuTicks = $cpuTicks }
     }
     return @($found)
 }
@@ -6722,18 +6731,32 @@ function Get-PerfyCollectorLogLine {
 function Get-PerfyProcessCpuTime {
     <#
     .SYNOPSIS
-    The user plus kernel time of a process so far, in 100 ns ticks, or -1 when it cannot be read (it ended).
+    The user plus kernel time of a process so far, in 100 ns ticks, or -1 when it cannot be read (it ended). Item 361
+    (BC-3068, review M3): with -CreatedTicks (UTC ticks of the creation of the process meant), -1 also when the process that
+    has the ID now was created at another time (1 ms apart or more), so a reused ID is never read as that process.
     #>
     [CmdletBinding()]
     [OutputType([long])]
-    param([Parameter(Mandatory)][int]$Id)
-    try { return [long](Get-Process -Id $Id -ErrorAction Stop).TotalProcessorTime.Ticks }
+    param(
+        [Parameter(Mandatory)][int]$Id,
+        [long]$CreatedTicks = 0
+    )
+    try {
+        $p = Get-Process -Id $Id -ErrorAction Stop
+        if ($CreatedTicks -gt 0) {
+            $started = $p.StartTime.ToUniversalTime().Ticks
+            if ([Math]::Abs($started - $CreatedTicks) -ge [TimeSpan]::TicksPerMillisecond) { return [long]-1 }
+        }
+        return [long]$p.TotalProcessorTime.Ticks
+    }
     catch { return [long]-1 }
 }
 
 # Item 361 (BC-3068): the collector stops its PresentMon child when the target leaves the foreground for a few seconds
 # and starts a new one when it comes back, so the step follows every child of its window, not the first one only.
 $script:PresentMonPollMilliseconds = 1000
+# DEC-95: the capture's CPU is judged over at least this many seconds of PresentMon running.
+$script:PresentMonCoveredSeconds = 60
 
 function Get-PerfyLogTimeText {
     <#
@@ -6751,25 +6774,34 @@ function Get-PerfyLogTimeText {
 function Measure-PerfyPresentMonChild {
     <#
     .SYNOPSIS
-    Item 361 (BC-3068): the CPU of the collector and of every PresentMon child it runs during -Seconds. Lists the
-    collector's children (-List: Get-PerfyPresentMonProcess) every -PollMilliseconds (1000) and reads the CPU time of
-    each child that listing names (-CpuTime: Get-PerfyProcessCpuTime), so a child the collector stops (its target
-    left the foreground) is followed to its end and the next one from its start. -First (the child the step found)
-    and the children of the first listing count from their first reading; a child listed later started in the window
-    and counts from its start (fromStart). The CPU a child uses after its last reading (at most one interval) is not
-    counted, and a child that starts and ends between two listings is not seen: the judgement finds it in the
-    collector's log (Get-PerfyFrameTimingProblem). Only children of the current listing are read, so a reused process
-    ID is never read as a child. A poll that fails is counted (pollErrors, pollError) and the next one is taken.
-    Returns {cpu = {seconds, collectorPercent, presentmonPercent (every child read; -1 when none was), presentmonId
-    (-First), startUtc, endUtc, polls, pollErrors[, pollError]}, children = [{id, parentId, commandLine, cpuSeconds
-    (-1 when never read), fromStart, firstSecond, lastSecond}]}. Read-only. -List, -CpuTime and -PollMilliseconds
-    are the test seams; -Seconds below 60 is refused in an elevated session.
+    Item 361 (BC-3068): the CPU of the collector and of every PresentMon child it runs during -Seconds. Every
+    -PollMilliseconds (1000) one CIM query lists the collector's children with their creation time and CPU time
+    (-List: Get-PerfyPresentMonProcess), so a child the collector stops (its target left the foreground) is followed
+    to its last reading and the next one from its creation. Review M3: a child is its process ID and creation time, so a
+    reused ID is a new child, and a reading lower than the last one of the same child is ignored; without a
+    creation time, a lower reading is a new child. Review M1: when a listing fails, the children read at the previous poll
+    are read by ID and creation time (-CpuTime: Get-PerfyProcessCpuTime -CreatedTicks), and the failure is counted
+    (pollErrors, pollError), which the judgement reports. Review L4: a child created before the window counts from its
+    first reading, a child created in the window from its creation, whichever listing saw it first. The time a
+    child is counted runs from that point (startSecond) to its last reading (lastSecond); CPU after the last reading
+    is counted neither as CPU nor as time. Review M2: the CPU of the children is judged over the union of those times
+    (coveredSeconds, Get-PerfyPresentMonCoverage), not over the window. A child that starts and ends between two
+    listings is not seen; the judgement finds it in the collector's log (Get-PerfyFrameTimingProblem). The
+    collector's own CPU is read at both ends by its ID and -CollectorCreatedTicks.
+    Returns {cpu = {seconds (the window), collectorPercent, coveredSeconds, presentmonPercent (the children's CPU over
+    coveredSeconds, in % of one core; -1 when nothing was read), windowPercent (the same CPU over the window),
+    presentmonId (-First), startUtc, endUtc, polls, pollErrors[, pollError]}, children = [{id, parentId, commandLine,
+    startUtc (its creation; '' when not read), cpuSeconds (-1 when never read), fromStart, firstSecond (first
+    listed), startSecond, lastSecond, running (read at the last poll)}]}, with the seconds counted from the window's
+    start. Read-only. -List, -CpuTime and -PollMilliseconds are the test seams; -Seconds below 60 is refused in an
+    elevated session.
     #>
     [CmdletBinding()]
     [OutputType([System.Collections.Specialized.OrderedDictionary])]
     param(
         [Parameter(Mandatory)][int]$CollectorId,
         [Parameter(Mandatory)][System.Collections.IDictionary]$First,
+        [long]$CollectorCreatedTicks = 0,
         [ValidateRange(1, 600)][int]$Seconds = 75,
         [scriptblock]$List = $null,
         [scriptblock]$CpuTime = $null,
@@ -6779,80 +6811,168 @@ function Measure-PerfyPresentMonChild {
     Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'List', 'CpuTime', 'PollMilliseconds'
     if ((Test-PerfyElevated) -and ($Seconds -lt 60)) { throw 'Seconds below 60 is for non-elevated tests only' }
     if ($null -eq $List) { $List = { Get-PerfyPresentMonProcess } }
-    if ($null -eq $CpuTime) { $CpuTime = { param($Id) Get-PerfyProcessCpuTime -Id $Id } }
-    $ticksOf = { param($Value) try { [long]$Value } catch { [long]-1 } }
-    # Per child: its listing record, the reading it counts from (-1 until read), its last reading, and when it was seen.
+    if ($null -eq $CpuTime) { $CpuTime = { param($Id, $CreatedTicks) Get-PerfyProcessCpuTime -Id $Id -CreatedTicks $CreatedTicks } }
+    # A CPU time that is missing or not a number is no reading (-1); a creation time that is missing is unknown (0).
+    $cpuOf = { param($Value) if ($null -eq $Value) { [long]-1 } else { try { [long]$Value } catch { [long]-1 } } }
+    $createdOf = { param($Value) $v = [long]0; if ($null -ne $Value) { try { $v = [long]$Value } catch { $v = [long]0 } }; [Math]::Max([long]0, $v) }
+    $round = { param([double]$Value) [Math]::Round($Value, 3) }
+    $windowStart = [DateTime]::UtcNow
+    $windowTicks = $windowStart.Ticks
+    # Per child (key: ID, creation time, order): its listing record, the reading it counts from (-1 until read; 0 for
+    # a child created in the window), its last reading, when it was first listed, counted from and last read, and
+    # whether it was read at the last poll.
     $state = @{}
     $order = New-Object System.Collections.ArrayList
-    $firstId = [long]$First['id']
-    $state[$firstId] = @{ record = $First; base = [long]-1; last = [long]-1; fromStart = $false; firstSecond = 0; lastSecond = 0 }
-    $null = $order.Add($firstId)
+    $byIdentity = @{}
+    $byIdOnly = @{}
     $listed = $false
+    $newChild = {
+        param($Record, [long]$ChildId, [long]$Created, [double]$At, [bool]$Seeded)
+        $fromStart = if ($Created -gt 0) { $Created -ge $windowTicks } else { (-not $Seeded) -and $listed }
+        $startSecond = if ($fromStart -and ($Created -gt 0)) { & $round ([Math]::Max(0.0, ($Created - $windowTicks) / 1e7)) } else { $At }
+        $key = [string]$ChildId + '/' + [string]$Created + '/' + [string]$order.Count
+        $state[$key] = @{ id = $ChildId; created = $Created; record = $Record; base = $(if ($fromStart) { [long]0 } else { [long]-1 }); last = [long]-1; fromStart = $fromStart; firstSecond = $At; startSecond = $startSecond; lastSecond = -1.0; running = $Seeded }
+        $null = $order.Add($key)
+        if ($Created -gt 0) { $byIdentity[[string]$ChildId + '/' + [string]$Created] = $key } else { $byIdOnly[$ChildId] = $key }
+        $key
+    }
+    $apply = {
+        param($S, [long]$Ticks, [double]$At)
+        if ($Ticks -lt 0) { return $false }
+        if ($S.base -lt 0) { $S.base = $Ticks; $S.startSecond = $At }
+        if ($Ticks -ge $S.last) {
+            $S.last = $Ticks
+            $S.lastSecond = $At
+        }
+        $true
+    }
+    $null = & $newChild $First ([long]$First['id']) (& $createdOf $First['createdTicks']) 0.0 $true
     $polls = 0
     $pollErrors = 0
     $pollError = ''
-    $startUtc = Get-PerfyLogTimeText
-    $c0 = & $ticksOf (& $CpuTime $CollectorId)
+    $c0 = & $cpuOf (& $CpuTime $CollectorId $CollectorCreatedTicks)
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     while ($true) {
-        $at = [int]$clock.Elapsed.TotalSeconds
+        $at = & $round $clock.Elapsed.TotalSeconds
         $polls++
-        try {
-            $now = @(& $List | Where-Object { ($_ -is [System.Collections.IDictionary]) -and ([long]$_['parentId'] -eq $CollectorId) })
-            foreach ($p in $now) {
-                $childId = [long]$p['id']
-                if (-not $state.ContainsKey($childId)) {
-                    # Not in the first listing: it started in the window, so all of its CPU counts.
-                    $state[$childId] = @{ record = $p; base = $(if ($listed) { [long]0 } else { [long]-1 }); last = [long]-1; fromStart = $listed; firstSecond = $at; lastSecond = $at }
-                    $null = $order.Add($childId)
-                }
-                $s = $state[$childId]
-                $ticks = & $ticksOf (& $CpuTime $childId)
-                if ($ticks -ge 0) {
-                    if ($s.base -lt 0) { $s.base = $ticks }
-                    $s.last = $ticks
-                    $s.lastSecond = $at
-                }
-            }
-            $listed = $true
-        }
+        $read = @{}
+        $listing = $null
+        try { $listing = @(& $List | Where-Object { ($_ -is [System.Collections.IDictionary]) -and ([long]$_['parentId'] -eq $CollectorId) }) }
         catch {
             $pollErrors++
             $pollError = $_.Exception.Message
         }
+        if ($null -ne $listing) {
+            foreach ($p in $listing) {
+                $childId = [long]$p['id']
+                $created = & $createdOf $p['createdTicks']
+                $ticks = & $cpuOf $p['cpuTicks']
+                if ($ticks -lt 0) { $ticks = & $cpuOf (& $CpuTime $childId $created) }
+                $key = $null
+                if ($created -gt 0) {
+                    $key = $byIdentity[[string]$childId + '/' + [string]$created]
+                    $unknown = $byIdOnly[$childId]
+                    if (($null -eq $key) -and ($null -ne $unknown) -and ($state[$unknown].last -lt 0) -and ($state[$unknown].created -eq 0)) {
+                        # A child known by its ID only and not read yet (-First without a creation time) gets its creation time.
+                        $key = $unknown
+                        $state[$key].created = $created
+                        $byIdentity[[string]$childId + '/' + [string]$created] = $key
+                        $byIdOnly.Remove($childId)
+                    }
+                }
+                else {
+                    $key = $byIdOnly[$childId]
+                    # Without a creation time, a CPU time below the last reading is another process with the same ID.
+                    if (($null -ne $key) -and ($ticks -ge 0) -and ($ticks -lt $state[$key].last)) { $key = $null }
+                }
+                if ($null -eq $key) { $key = & $newChild $p $childId $created $at $false }
+                if (& $apply $state[$key] $ticks $at) { $read[$key] = $true }
+            }
+            $listed = $true
+        }
+        else {
+            # Review M1: the listing failed; the children read at the previous poll are read by ID and creation time.
+            foreach ($key in @($order)) {
+                $s = $state[$key]
+                if (-not $s.running) { continue }
+                if (& $apply $s (& $cpuOf (& $CpuTime $s.id $s.created)) $at) { $read[$key] = $true }
+            }
+        }
+        foreach ($key in $order) { $state[$key].running = $read.ContainsKey($key) }
         $elapsed = $clock.Elapsed.TotalSeconds
         if ($elapsed -ge $Seconds) { break }
         $left = [int][Math]::Ceiling(($Seconds - $elapsed) * 1000.0)
         Start-Sleep -Milliseconds ([Math]::Max(1, [Math]::Min($PollMilliseconds, $left)))
     }
-    $c1 = & $ticksOf (& $CpuTime $CollectorId)
-    $seconds = $clock.Elapsed.TotalSeconds
-    $percent = { param([long]$A, [long]$B) if (($A -lt 0) -or ($B -lt $A) -or ($seconds -le 0)) { -1.0 } else { [double]($B - $A) / 1e7 / $seconds * 100.0 } }
+    $c1 = & $cpuOf (& $CpuTime $CollectorId $CollectorCreatedTicks)
+    # Review L1 (BC-2863): not $seconds, which is the parameter $Seconds under another case.
+    $elapsedSeconds = $clock.Elapsed.TotalSeconds
     $children = New-Object System.Collections.ArrayList
-    $total = [long]0
-    $read = 0
-    foreach ($childId in $order) {
-        $s = $state[$childId]
+    $total = 0.0
+    $measured = 0
+    foreach ($key in $order) {
+        $s = $state[$key]
         $cpuSeconds = -1.0
         if (($s.base -ge 0) -and ($s.last -ge $s.base)) {
             $cpuSeconds = [double]($s.last - $s.base) / 1e7
-            $total += $s.last - $s.base
-            $read++
+            $total += $cpuSeconds
+            $measured++
         }
-        $null = $children.Add([ordered]@{ id = $childId; parentId = [long]$s.record['parentId']; commandLine = [string]$s.record['commandLine']; cpuSeconds = $cpuSeconds; fromStart = [bool]$s.fromStart; firstSecond = $s.firstSecond; lastSecond = $s.lastSecond })
+        $startUtc = if ($s.created -gt 0) { Get-PerfyLogTimeText -At (New-Object DateTime($s.created, ([System.DateTimeKind]::Utc))) } else { '' }
+        $null = $children.Add([ordered]@{ id = $s.id; parentId = [long]$s.record['parentId']; commandLine = [string]$s.record['commandLine']; startUtc = $startUtc; cpuSeconds = $cpuSeconds; fromStart = [bool]$s.fromStart; firstSecond = $s.firstSecond; startSecond = $s.startSecond; lastSecond = $s.lastSecond; running = [bool]$s.running })
     }
+    $coverage = Get-PerfyPresentMonCoverage -Children ([object[]]@($children))
     $cpu = [ordered]@{
-        seconds           = $seconds
-        collectorPercent  = (& $percent $c0 $c1)
-        presentmonPercent = $(if ($read -eq 0) { -1.0 } else { & $percent 0 $total })
-        presentmonId      = $firstId
-        startUtc          = $startUtc
+        seconds           = $elapsedSeconds
+        collectorPercent  = $(if (($c0 -lt 0) -or ($c1 -lt $c0) -or ($elapsedSeconds -le 0)) { -1.0 } else { [double]($c1 - $c0) / 1e7 / $elapsedSeconds * 100.0 })
+        coveredSeconds    = $coverage.coveredSeconds
+        presentmonPercent = $coverage.percent
+        windowPercent     = $(if (($measured -eq 0) -or ($elapsedSeconds -le 0)) { -1.0 } else { $total / $elapsedSeconds * 100.0 })
+        presentmonId      = [long]$First['id']
+        startUtc          = (Get-PerfyLogTimeText -At $windowStart)
         endUtc            = (Get-PerfyLogTimeText)
         polls             = $polls
         pollErrors        = $pollErrors
     }
     if ($pollError -ne '') { $cpu.pollError = $pollError }
     return [ordered]@{ cpu = $cpu; children = [object[]]@($children) }
+}
+
+function Get-PerfyPresentMonCoverage {
+    <#
+    .SYNOPSIS
+    Item 361 (review M2): the time the PresentMon children of a measurement were counted, and their CPU over it: the union
+    of the counted times (startSecond, or firstSecond in a record without it, to lastSecond) of every child whose CPU
+    was read (cpuSeconds at least 0), their CPU in total, and that CPU in % of one core over the union (-1 when
+    nothing was read or the union is empty). DEC-95 budgets the capture while it runs, so a child that ran for part
+    of the window is judged over its own time, not over the window. Returns {coveredSeconds, cpuSeconds, percent}.
+    Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([System.Collections.Specialized.OrderedDictionary])]
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Children = @())
+    $intervals = New-Object System.Collections.ArrayList
+    $total = 0.0
+    $measured = 0
+    foreach ($c in @(@($Children) | Where-Object { $_ -is [System.Collections.IDictionary] })) {
+        $cpuSeconds = [double]$c['cpuSeconds']
+        if ($cpuSeconds -lt 0) { continue }
+        $total += $cpuSeconds
+        $measured++
+        $from = if ($c.Contains('startSecond')) { [double]$c['startSecond'] } else { [double]$c['firstSecond'] }
+        $to = [double]$c['lastSecond']
+        if ($to -gt $from) { $null = $intervals.Add([pscustomobject]@{ from = [Math]::Max(0.0, $from); to = $to }) }
+    }
+    $covered = 0.0
+    $end = -1.0
+    foreach ($i in @($intervals | Sort-Object -Property from)) {
+        if ($i.to -le $end) { continue }
+        $covered += $i.to - [Math]::Max($i.from, $end)
+        $end = $i.to
+    }
+    $covered = [Math]::Round($covered, 3)
+    $percent = if (($measured -gt 0) -and ($covered -gt 0)) { $total / $covered * 100.0 } else { -1.0 }
+    return [ordered]@{ coveredSeconds = $covered; cpuSeconds = $total; percent = $percent }
 }
 
 function Select-PerfyFpsSummary {
@@ -6925,6 +7045,32 @@ function Wait-PerfyFpsSummary {
     return [ordered]@{ lines = $lines; waitedSeconds = [int]$clock.Elapsed.TotalSeconds; readError = $readError }
 }
 
+function Get-PerfyPresentMonStopCause {
+    <#
+    .SYNOPSIS
+    Item 361 (review L2): the cause of a PresentMon child's stop from the collector's reason (supervisor.rs stop_child):
+    'no target is named[: <why>]' or 'the target changed to PID <p>[: <why>]', where <why> is the reason the collector
+    gave for dropping the target (analytics.rs). 'foreground' when it left the foreground for a few seconds or the
+    rule named another app ('the classifier rule named PID <p>', or a target change without a reason); 'gone' when
+    the target check found it gone or its PID belongs to another process (the app ended); 'other' for any other
+    reason (the session check, a PresentMon failure, the capture stopping). Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowEmptyString()][AllowNull()][string]$Why)
+    $text = [string]$Why
+    $changed = $false
+    if ($text -cmatch '\Ano target is named(?:: (.*))?\z') { $text = [string]$Matches[1] }
+    elseif ($text -cmatch '\Athe target changed to PID [0-9]{1,10}(?:: (.*))?\z') {
+        $changed = $true
+        $text = [string]$Matches[1]
+    }
+    if ($text -cmatch '\A(it left the foreground for [0-9]+ s|the classifier rule named PID [0-9]{1,10})') { return 'foreground' }
+    if ($text -cmatch '\A(the target check found it gone|its PID belongs to another process)') { return 'gone' }
+    if ($changed -and ($text -ceq '')) { return 'foreground' }
+    return 'other'
+}
+
 function ConvertFrom-PerfyPresentMonRecord {
     <#
     .SYNOPSIS
@@ -6934,8 +7080,8 @@ function ConvertFrom-PerfyPresentMonRecord {
     the job limits are the designed ones)}; a start whose limits were not read ('WARN  presentmon: PresentMon child PID
     <c> started; ...') has target '' and limits $false. A stop ('PresentMon child PID <c> for PID <t> of session <n>
     stopped after <s> s: <why>', INFO or WARN, supervisor.rs stop_child, BC-295) is {at, kind = 'stop', child,
-    target, ran, why, cause}: cause 'foreground' when the target left the foreground or the rule named another
-    target, 'gone' when the target ended, else 'other'. A line without a time or of another record is skipped. Pure.
+    target, ran, why, cause} (cause: Get-PerfyPresentMonStopCause). A line without a time or of another record is
+    skipped. Pure.
     #>
     [CmdletBinding()]
     [OutputType([object[]])]
@@ -6960,26 +7106,88 @@ function ConvertFrom-PerfyPresentMonRecord {
             $target = [string]$Matches[3]
             $ran = [long]$Matches[4]
             $why = [string]$Matches[5]
-            # analytics.rs: 'it left the foreground for 5 s: ...' (not held in front) and 'the target changed to PID
-            # <p>' (the rule named another app) are foreground changes; the check finding the target gone, or its PID
-            # used by another process, is its end.
-            $cause = if (($why -cmatch '\Ano target is named: it left the foreground for [0-9]+ s') -or ($why -cmatch '\Athe target changed to PID [0-9]+')) { 'foreground' }
-            elseif ($why -cmatch '\Ano target is named: (the target check found it gone|its PID belongs to another process)') { 'gone' }
-            else { 'other' }
-            $null = $out.Add([ordered]@{ at = $at; kind = 'stop'; child = $child; target = $target; ran = $ran; why = $why; cause = $cause })
+            $null = $out.Add([ordered]@{ at = $at; kind = 'stop'; child = $child; target = $target; ran = $ran; why = $why; cause = (Get-PerfyPresentMonStopCause -Why $why) })
         }
     }
     return [object[]]@($out)
+}
+
+# The collector writes at most this many records per key and minute (perfy-model log.rs RateLimit::burst); the
+# PresentMon records share the key presentmon.
+$script:PerfyLogBurstPerMinute = 20
+
+function Select-PerfyPresentMonKeyLine {
+    <#
+    .SYNOPSIS
+    Item 361 (review L3): the collector's records of the key presentmon among -Lines (matched from the record's start,
+    BC-73) written from -From to -To, oldest first; without -To, to the end. Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [AllowNull()][AllowEmptyCollection()][string[]]$Lines = @(),
+        [Parameter(Mandatory)][DateTime]$From,
+        [AllowNull()]$To = $null
+    )
+    $out = New-Object System.Collections.ArrayList
+    foreach ($line in @($Lines)) {
+        $at = Get-PerfyLogLineTime -Line $line
+        if (($null -eq $at) -or ($at -lt $From) -or (($null -ne $To) -and ($at -gt [DateTime]$To))) { continue }
+        if ((Get-PerfyLogRecordBody -Line $line) -cmatch '\A (INFO |WARN |ERROR) presentmon: ') { $null = $out.Add($line) }
+    }
+    return [string[]]@($out)
+}
+
+function Get-PerfyPresentMonLogGap {
+    <#
+    .SYNOPSIS
+    Item 361 (review L3): why the collector's log may lack PresentMon records written from -From to -To, '' when nothing
+    says so. The collector writes at most 20 records per key and minute and counts the others, so the next record
+    of the key carries 'suppressed=<n>'; a start or stop record left out hides a child that lived between two
+    listings. -Lines are the records of the key presentmon (Select-PerfyPresentMonKeyLine), from a minute before
+    -From to -To: a record from -From on with a 'suppressed=' field, or 20 records within one minute that reaches
+    into -From to -To, is a reason. Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [AllowNull()][AllowEmptyCollection()][string[]]$Lines = @(),
+        [Parameter(Mandatory)][DateTime]$From,
+        [AllowNull()]$To = $null
+    )
+    $times = New-Object System.Collections.ArrayList
+    foreach ($line in @($Lines)) {
+        $at = Get-PerfyLogLineTime -Line $line
+        if ($null -eq $at) { continue }
+        $body = Get-PerfyLogRecordBody -Line $line
+        if ($body -cnotmatch '\A (INFO |WARN |ERROR) presentmon: ') { continue }
+        $inside = ($at -ge $From) -and (($null -eq $To) -or ($at -le [DateTime]$To))
+        if ($inside -and ($body -cmatch ' suppressed=([1-9][0-9]*)(\z| )')) {
+            return 'a record of the capture says that the collector left ' + $Matches[1] + ' PresentMon record(s) out of its log'
+        }
+        $null = $times.Add($at)
+    }
+    $sorted = @($times | Sort-Object)
+    for ($i = 0; $i -lt $sorted.Count; $i++) {
+        $j = $i + $script:PerfyLogBurstPerMinute - 1
+        if ($j -ge $sorted.Count) { break }
+        $last = [DateTime]$sorted[$j]
+        if ((($last - [DateTime]$sorted[$i]).TotalSeconds -lt 60) -and ($last -ge $From) -and (($null -eq $To) -or ([DateTime]$sorted[$i] -le [DateTime]$To))) {
+            return 'the collector wrote ' + $script:PerfyLogBurstPerMinute + ' PresentMon records within one minute of the capture, its limit per minute, so it may have left others out of its log'
+        }
+    }
+    return ''
 }
 
 function Get-PerfyFrameTimingGapProblem {
     <#
     .SYNOPSIS
     Item 361: the one problem that names why the evidence is incomplete when the PresentMon children of the window
-    stopped (-Stops, ConvertFrom-PerfyPresentMonRecord stops) and parts of the evidence are missing (-Gaps): the 3D
-    app left the foreground (the collector stopped PresentMon and started a new child when the app came back), the
-    app ended, or a child stopped for another reason (the collector's own text). The foreground texts of the records
-    (other windows' image names) are not repeated. -Children is the number of children in the window. Pure.
+    stopped (-Stops, ConvertFrom-PerfyPresentMonRecord stops) and parts of the evidence that those stops explain are
+    missing (-Gaps): the 3D app left the foreground (the collector stopped PresentMon and started a new child when the
+    app came back), the app ended, or a child stopped for another reason (the collector's own text). The foreground
+    texts of the records (other windows' image names) are not repeated. -Children is the number of children in the
+    window. Pure.
     #>
     [CmdletBinding()]
     [OutputType([string])]
@@ -7011,17 +7219,20 @@ function Get-PerfyFrameTimingProblem {
     problem names the missing agent if the evidence's agent record says it was not connected, BC-185); the first
     child's mitigations are those of security-architecture 5 (never the Win32k disable). Item 361 (BC-3068): the
     children of the window are every child the step listed (children; the first one, child, in a record without
-    that list) and every child whose start the collector logged between captureStart and captureEnd. Each listed
-    child has the fixed command line and the collector as parent; for each child of the window the collector logged
-    its start with the designed job limits (its PID and its --process_id target); the collector logged the frame-rate
-    summary of one of their targets; each child that ran during the CPU window (to cpu.endUtc) had its CPU read,
-    and together they used at most 1.5 % of one core (DEC-95) over at least 60 s. Log lines count only after the
-    start of the new collector process (R4-F05: lines the old build logged before its stop never count). When a
-    summary or a CPU reading is missing and children of the window stopped (the 3D app left the foreground, ended,
-    or PresentMon stopped), one problem names those stops as the reason (Get-PerfyFrameTimingGapProblem) instead of
-    a missing summary. Perfy_PM ran during the capture and was gone after the stop, and a running RSXTraceSession
-    stayed (presence records, R4-F06); no PresentMon process after the stop; the service runs again; NT
-    SERVICE\Perfy is listed in Performance Log Users. Pure: it reads the record only.
+    that list), every child whose start the collector logged between captureStart and captureEnd that is not a
+    listed one (the same ID and a start within 10 s of its creation, review M3), and every child whose stop it logged there
+    without a known start (review L3). Each listed child has the fixed command line and the collector as parent; for each
+    child of the window the collector logged its start with the designed job limits (its PID and its --process_id
+    target); the collector logged the frame-rate summary of one of their targets; each child that ran during the
+    CPU window had its CPU read; and PresentMon ran for at least 60 s of the CPU window, over which the children's
+    CPU together is at most 1.5 % of one core (DEC-95; review M2: Get-PerfyPresentMonCoverage, over the time PresentMon ran,
+    not over the window). Log lines count only after the start of the new collector process (R4-F05). Review L2: the gaps
+    that the stops of the window explain (no summary, too little time covered, the CPU of a child that stopped) are
+    named in one problem with the stops as the reason (Get-PerfyFrameTimingGapProblem); a child that was not read
+    and did not stop, a failed listing (cpu.pollErrors), a failed log read and a log that may lack records (review L3,
+    Get-PerfyPresentMonLogGap) are problems of their own. Perfy_PM ran during the capture and was gone after the
+    stop, and a running RSXTraceSession stayed (presence records, R4-F06); no PresentMon process after the stop; the
+    service runs again; NT SERVICE\Perfy is listed in Performance Log Users. Pure: it reads the record only.
     #>
     [CmdletBinding()]
     [OutputType([string[]])]
@@ -7060,61 +7271,94 @@ function Get-PerfyFrameTimingProblem {
     else {
         foreach ($p in @(Get-PerfyMitigationProblem -Mitigation $e['mitigations'] -Role PresentMon)) { $null = $out.Add($p) }
     }
+    # Review L2: the reads that failed are named as such, never put down to the app's switches.
+    $cpu = $e['cpu']
+    $hasCpu = $cpu -is [System.Collections.IDictionary]
+    if ($hasCpu -and ([int]$cpu['pollErrors'] -gt 0)) {
+        $null = $out.Add('the PresentMon children were not listed ' + [string][int]$cpu['pollErrors'] + ' time(s) during the CPU window (' + [string]$cpu['pollError'] + '), so a child that started meanwhile may be missing from the measurement')
+    }
     if ($e.Contains('logError')) { $null = $out.Add('the collector log was not read: ' + [string]$e['logError']) }
+    if ($e.Contains('fpsReadError')) { $null = $out.Add('the collector log was not read while waiting for the frame-rate summary: ' + [string]$e['fpsReadError']) }
     # R4-F05: only lines written after the new collector process started. R25-F02 (BC-73): each record is matched from
     # its start (level, key, message), never as text inside another (ConvertFrom-PerfyPresentMonRecord).
     $start = Get-PerfyLogLineTime -Line ([string]$e['collectorStart'])
     if ($null -eq $start) { $null = $out.Add('the start time of the collector process was not read, so its log lines cannot be told from the old build''s') }
     $records = @(if ($null -ne $start) { ConvertFrom-PerfyPresentMonRecord -Lines ([string[]]@($e['jobLines'] | Where-Object { $null -ne $_ })) | Where-Object { $_['at'] -ge $start } })
-    $cpu = $e['cpu']
     $from = Get-PerfyLogLineTime -Line ([string]$e['captureStart'])
     $to = Get-PerfyLogLineTime -Line ([string]$e['captureEnd'])
-    $cpuEnd = if ($cpu -is [System.Collections.IDictionary]) { Get-PerfyLogLineTime -Line ([string]$cpu['endUtc']) } else { $null }
+    $cpuEnd = if ($hasCpu) { Get-PerfyLogLineTime -Line ([string]$cpu['endUtc']) } else { $null }
     $inWindow = { param($At) ($null -ne $from) -and ($At -ge $from) -and (($null -eq $to) -or ($At -le $to)) }
-    # The children of the window: the listed ones, then those whose start the collector logged in the window.
+    # Review M3: a start record is a listed child's when the ID is the same and the record follows its creation by at most
+    # 10 s (the collector logs the start once the job and the readers are set up); without a creation time, the ID
+    # alone decides.
+    $sameStart = { param($Child, $At) ($null -eq $Child.startAt) -or (($At -ge $Child.startAt.AddSeconds(-1)) -and ($At -le $Child.startAt.AddSeconds(10))) }
+    # The children of the window: the listed ones, those whose start the collector logged in the window, and those
+    # whose stop it logged there without a known start.
     $window = New-Object System.Collections.ArrayList
-    $ids = New-Object System.Collections.ArrayList
     foreach ($c in $listedChildren) {
-        $measured = if ($hasList) { [double]$c['cpuSeconds'] -ge 0 } else { ($cpu -is [System.Collections.IDictionary]) -and ([double]$cpu['presentmonPercent'] -ge 0) }
-        $null = $window.Add([ordered]@{ id = [long]$c['id']; target = (& $targetOf $c['commandLine']); measured = $measured; needsCpu = $true })
-        $null = $ids.Add([long]$c['id'])
+        $measured = if ($hasList) { [double]$c['cpuSeconds'] -ge 0 } else { $hasCpu -and ([double]$cpu['presentmonPercent'] -ge 0) }
+        $null = $window.Add([ordered]@{ id = [long]$c['id']; target = (& $targetOf $c['commandLine']); startAt = (Get-PerfyLogLineTime -Line ([string]$c['startUtc'])); listed = $true; measured = $measured; needsCpu = $true; stop = $null })
     }
     foreach ($r in @($records | Where-Object { ([string]$_['kind'] -ceq 'start') -and (& $inWindow $_['at']) })) {
-        if ($ids -contains [long]$r['child']) { continue }
+        $rid = [long]$r['child']
+        $at = $r['at']
+        if (@($window | Where-Object { ($_.id -eq $rid) -and (& $sameStart $_ $at) }).Count -gt 0) { continue }
         # A child that started after the CPU window needs no reading.
-        $null = $window.Add([ordered]@{ id = [long]$r['child']; target = [string]$r['target']; measured = $false; needsCpu = (($null -eq $cpuEnd) -or ($r['at'] -le $cpuEnd)) })
-        $null = $ids.Add([long]$r['child'])
+        $null = $window.Add([ordered]@{ id = $rid; target = [string]$r['target']; startAt = $at; listed = $false; measured = $false; needsCpu = (($null -eq $cpuEnd) -or ($at -le $cpuEnd)); stop = $null })
+    }
+    # Each stop belongs to the child of the window with its ID that started last before it. Review L3: a stop in the window of
+    # a child the step neither listed nor saw start is a child whose start record is missing; it ran unmeasured.
+    $stops = New-Object System.Collections.ArrayList
+    foreach ($r in @($records | Where-Object { [string]$_['kind'] -ceq 'stop' })) {
+        $rid = [long]$r['child']
+        $at = $r['at']
+        if (($null -ne $from) -and -not (& $inWindow $at)) { continue }
+        $owners = @($window | Where-Object { ($_.id -eq $rid) -and ($null -eq $_.stop) -and (($null -eq $_.startAt) -or ($_.startAt -le $at)) } | Sort-Object -Property { if ($null -eq $_.startAt) { [DateTime]::MinValue } else { $_.startAt } } -Descending)
+        if ($owners.Count -gt 0) { $owners[0].stop = $r }
+        elseif ($null -ne $from) { $null = $window.Add([ordered]@{ id = $rid; target = [string]$r['target']; startAt = $null; listed = $false; measured = $false; needsCpu = $true; stop = $r }) }
+        else { continue }
+        $null = $stops.Add($r)
     }
     # BC-295, R25b-F02: the limits end the start record, or are followed by a field or by '; restarted for the same
     # target: <why>'.
     foreach ($w in $window) {
-        $starts = @($records | Where-Object { ([string]$_['kind'] -ceq 'start') -and ([long]$_['child'] -eq $w.id) -and ([string]$_['target'] -ceq $w.target) -and [bool]$_['limits'] })
+        $starts = @($records | Where-Object { ([string]$_['kind'] -ceq 'start') -and ([long]$_['child'] -eq $w.id) -and ([string]$_['target'] -ceq $w.target) -and [bool]$_['limits'] -and (& $sameStart $w $_['at']) })
         if (($w.target -eq '') -or ($starts.Count -eq 0)) { $null = $out.Add('the new collector logged no start of child PID ' + $w.id.ToString($invariant) + ' for PID ' + $w.target + ' with the designed job limits') }
     }
-    # The stops of the children of the window, up to the end of the capture (the service stop comes later).
-    $stops = @($records | Where-Object { ([string]$_['kind'] -ceq 'stop') -and ($ids -contains [long]$_['child']) -and (($null -eq $from) -or ($_['at'] -ge $from)) -and (($null -eq $to) -or ($_['at'] -le $to)) })
+    # Review L2: the gaps the stops of the window explain go into one problem with them; the others stand alone.
+    $explained = New-Object System.Collections.ArrayList
     $targets = [string[]]@($window | ForEach-Object { $_.target } | Where-Object { $_ -ne '' } | Select-Object -Unique)
-    $gaps = New-Object System.Collections.ArrayList
     if (@(Select-PerfyFpsSummary -Lines ([string[]]@($e['fpsLines'] | Where-Object { $null -ne $_ })) -Targets $targets -Since $start).Count -eq 0) {
-        $readError = if ($e.Contains('fpsReadError')) { '; the log read failed: ' + [string]$e['fpsReadError'] } else { '' }
-        $null = $gaps.Add('no frame.fps summary for PID ' + ($targets -join ' or ') + ' (60 s of frames above 0' + $readError + ')')
+        $gap = 'no frame.fps summary for PID ' + ($targets -join ' or ') + ' (60 s of frames above 0)'
+        if ($stops.Count -gt 0) { $null = $explained.Add($gap) } else { $null = $out.Add('the new collector logged ' + $gap) }
     }
-    $unmeasured = @($window | Where-Object { (-not $_.measured) -and $_.needsCpu } | ForEach-Object { $_.id.ToString($invariant) })
-    if ($unmeasured.Count -gt 0) { $null = $gaps.Add('the CPU of PresentMon child PID ' + ($unmeasured -join ', ') + ' was not measured') }
-    if (($gaps.Count -gt 0) -and ($stops.Count -gt 0)) {
-        $null = $out.Add((Get-PerfyFrameTimingGapProblem -Stops $stops -Gaps ([string[]]@($gaps)) -Children $window.Count))
+    $windowSeconds = if ($hasCpu) { [double]$cpu['seconds'] } else { 0.0 }
+    $covered = $windowSeconds
+    $rate = if ($hasCpu) { [double]$cpu['presentmonPercent'] } else { -1.0 }
+    if ($hasList) {
+        $coverage = Get-PerfyPresentMonCoverage -Children ([object[]]$listedChildren)
+        $covered = [double]$coverage.coveredSeconds
+        $rate = [double]$coverage.percent
     }
-    else {
-        foreach ($g in $gaps) { $null = $out.Add($(if ($g.StartsWith('no frame.fps', [System.StringComparison]::Ordinal)) { 'the new collector logged ' + $g } else { $g })) }
-    }
-    if ($null -eq $cpu -or [double]$cpu['seconds'] -lt 60) {
+    if ((-not $hasCpu) -or ($windowSeconds -lt 60)) {
         $null = $out.Add('no CPU measurement over at least 60 s')
     }
-    elseif ([double]$cpu['presentmonPercent'] -gt $script:PresentMonCpuBudget) {
-        $null = $out.Add('PresentMon used ' + ([double]$cpu['presentmonPercent']).ToString('0.000', $invariant) + ' % of one core, budget ' + $script:PresentMonCpuBudget)
+    elseif ($covered -lt $script:PresentMonCoveredSeconds) {
+        $gap = 'PresentMon ran for ' + $covered.ToString('0.0', $invariant) + ' s of the ' + $windowSeconds.ToString('0.0', $invariant) + ' s CPU window (at least ' + $script:PresentMonCoveredSeconds + ' s are needed)'
+        if ($stops.Count -gt 0) { $null = $explained.Add($gap) } else { $null = $out.Add('the CPU of PresentMon was measured for ' + $covered.ToString('0.0', $invariant) + ' s of the ' + $windowSeconds.ToString('0.0', $invariant) + ' s CPU window; at least ' + $script:PresentMonCoveredSeconds + ' s are needed') }
     }
-    elseif (([double]$cpu['presentmonPercent'] -lt 0) -and ($unmeasured.Count -eq 0)) {
-        $null = $out.Add('the CPU of PresentMon was not measured')
+    elseif ($rate -gt $script:PresentMonCpuBudget) {
+        $null = $out.Add('PresentMon used ' + $rate.ToString('0.000', $invariant) + ' % of one core over the ' + $covered.ToString('0.0', $invariant) + ' s it ran, budget ' + $script:PresentMonCpuBudget)
+    }
+    $stoppedUnread = @($window | Where-Object { (-not $_.measured) -and $_.needsCpu -and ($null -ne $_.stop) } | ForEach-Object { $_.id.ToString($invariant) })
+    $unread = @($window | Where-Object { (-not $_.measured) -and $_.needsCpu -and ($null -eq $_.stop) } | ForEach-Object { $_.id.ToString($invariant) })
+    if ($stoppedUnread.Count -gt 0) { $null = $explained.Add('the CPU of PresentMon child PID ' + ($stoppedUnread -join ', ') + ' was not measured') }
+    if ($unread.Count -gt 0) { $null = $out.Add('the CPU of PresentMon child PID ' + ($unread -join ', ') + ' was not read, and it did not stop during the capture') }
+    if ($explained.Count -gt 0) { $null = $out.Add((Get-PerfyFrameTimingGapProblem -Stops ([object[]]@($stops)) -Gaps ([string[]]@($explained)) -Children $window.Count)) }
+    # Review L3: records the collector may have left out of its log hide children that lived between two listings.
+    if ($e.Contains('presentmonLines') -and ($null -ne $from)) {
+        $logGap = Get-PerfyPresentMonLogGap -Lines ([string[]]@($e['presentmonLines'] | Where-Object { $null -ne $_ })) -From $from -To $to
+        if ($logGap -ne '') { $null = $out.Add($logGap + ', so a child that started and stopped between two listings may be missing from the measurement') }
     }
     # R4-F06: presence records ({perfyPm, rsxTraceSession}), never the session lists; a missing record fails.
     $runs = { param($record, [string]$key) ($record -is [System.Collections.IDictionary]) -and [bool]$record[$key] }
@@ -7122,7 +7366,8 @@ function Get-PerfyFrameTimingProblem {
     $during = $e['etwDuring']
     $after = $e['etwAfter']
     if (-not ($after -is [System.Collections.IDictionary])) { $null = $out.Add('the ETW sessions after the stop were not read') }
-    if (-not (& $runs $during 'perfyPm')) { $null = $out.Add('no Perfy_PM session during the capture') }
+    if ($e.Contains('etwDuringError')) { $null = $out.Add('the ETW sessions during the capture were not read: ' + [string]$e['etwDuringError']) }
+    elseif (-not (& $runs $during 'perfyPm')) { $null = $out.Add('no Perfy_PM session during the capture') }
     if (& $runs $after 'perfyPm') { $null = $out.Add('Perfy_PM still runs after the service stop') }
     if ((& $runs $before 'rsxTraceSession') -and (-not (& $runs $during 'rsxTraceSession') -or -not (& $runs $after 'rsxTraceSession'))) {
         $null = $out.Add('RSXTraceSession ran before the upgrade and stopped during the capture or the stop')
@@ -7295,7 +7540,8 @@ function Get-PerfyFrameTimingRequest {
     front and keep it there, without switching to another window, until the step says the capture is done, with the
     step's own limits: up to -WaitSeconds for the capture to start, -CpuSeconds of capture, up to -SummarySeconds
     more for the collector's frame-rate summary. A switch of a few seconds makes the collector stop PresentMon
-    (analytics.rs: the target is dropped 5 s after it leaves the foreground). Pure.
+    (analytics.rs: the target is dropped 5 s after it leaves the foreground), and PresentMon must run for at least
+    60 s of the capture ($script:PresentMonCoveredSeconds). Pure.
     #>
     [CmdletBinding()]
     [OutputType([string])]
@@ -7306,7 +7552,7 @@ function Get-PerfyFrameTimingRequest {
     )
     $capture = $CpuSeconds + $SummarySeconds
     $minutes = [int][Math]::Ceiling($capture / 60.0)
-    return 'Frame timing (SG4 C4): bring a 3D app of your session to the front now (a game, or any window that uses the 3D engine at least 30 %) and keep it in front, without switching to another window, until this window says the capture is done. The step waits up to ' + $WaitSeconds + ' s for the capture to start; the capture then takes ' + $CpuSeconds + ' s, and up to ' + $SummarySeconds + ' s more for the collector''s frame-rate summary (at most ' + $capture + ' s, about ' + $minutes + ' minutes). Switching away for a few seconds makes the collector stop PresentMon, which can leave the evidence incomplete. The step then stops and restarts the Perfy service.'
+    return 'Frame timing (SG4 C4): bring a 3D app of your session to the front now (a game, or any window that uses the 3D engine at least 30 %) and keep it in front, without switching to another window, until this window says the capture is done. The step waits up to ' + $WaitSeconds + ' s for the capture to start; the capture then takes ' + $CpuSeconds + ' s, and up to ' + $SummarySeconds + ' s more for the collector''s frame-rate summary (at most ' + $capture + ' s, about ' + $minutes + ' minutes). Switching away for a few seconds makes the collector stop PresentMon, which can leave the evidence incomplete: PresentMon must run for at least ' + $script:PresentMonCoveredSeconds + ' s of the ' + $CpuSeconds + ' s. The step then stops and restarts the Perfy service.'
 }
 
 function Invoke-PerfyFrameTimingEvidence {
@@ -7324,8 +7570,10 @@ function Invoke-PerfyFrameTimingEvidence {
     in memory only, R4-F06), the PresentMon processes and the service SID's membership of Performance Log Users
     after the stop, and starts the service again whatever those reads did (Invoke-PerfyServiceStopWindow, R4-F02).
     The record is in -Result from the start, so an exception leaves what was read and the restart state. Adds the
-    'frame-timing' step (Get-PerfyFrameTimingProblem). -Agent is the agent step's record ($Result.agent, BC-185).
-    -WhatIf records nothing and changes nothing.
+    'frame-timing' step (Get-PerfyFrameTimingProblem). Item 361 (review L5): a service that cannot be read fails the step
+    before the request and stops nothing; the listings, the ETW and mitigation reads during the capture and the log
+    reads record their failures and the step goes on to the service stop. -Agent is the agent step's record
+    ($Result.agent, BC-185). -WhatIf records nothing and changes nothing.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
@@ -7346,18 +7594,25 @@ function Invoke-PerfyFrameTimingEvidence {
     # R4-F02: the record is in the result from here on, so an exception still leaves what was read and the
     # restart state.
     $Result.frameTiming = $e
-    Write-Output (Get-PerfyFrameTimingRequest -WaitSeconds $WaitSeconds -CpuSeconds $CpuSeconds -SummarySeconds $SummarySeconds)
-    $service = Get-PerfyServiceRuntime -SettleSeconds 0
+    # Item 361 (review L5): a service that cannot be read ends the step here, before the request and before anything is
+    # stopped; every read after it is recorded when it fails, and the step goes on to the service stop.
+    try { $service = Get-PerfyServiceRuntime -SettleSeconds 0 }
+    catch {
+        $e.serviceError = $_.Exception.Message
+        Add-PerfyStep -Result $Result -Name 'frame-timing' -Ok $false -Detail ('the Perfy service was not read, so no capture was asked for and the service was not stopped: ' + $e.serviceError)
+        return
+    }
     $e.collectorId = [int]$service['processId']
     # R4-F05: the log lines read below start at the new collector process's start, not at the step's start, so
     # nothing the old build logged before its stop counts; the judgement checks it again.
     $e.collectorStart = Get-PerfyProcessStartUtc -Id $e.collectorId
-    $logSince = Get-PerfyLogLineTime -Line $e.collectorStart
-    if ($null -eq $logSince) { $logSince = $Since }
+    $collectorStartAt = Get-PerfyLogLineTime -Line $e.collectorStart
+    $logSince = if ($null -ne $collectorStartAt) { $collectorStartAt } else { $Since }
+    Write-Output (Get-PerfyFrameTimingRequest -WaitSeconds $WaitSeconds -CpuSeconds $CpuSeconds -SummarySeconds $SummarySeconds)
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $child = $null
     while ($clock.Elapsed.TotalSeconds -lt $WaitSeconds) {
-        # A listing that fails is recorded and taken again (AGENTS.md 15): the step goes on to the service stop.
+        # A listing that fails is recorded and taken again (AGENTS.md 15).
         try { $child = @(Get-PerfyPresentMonProcess | Where-Object { [int]$_['parentId'] -eq $e.collectorId }) | Select-Object -First 1 }
         catch { $child = $null; $e.listError = $_.Exception.Message }
         if ($null -ne $child) { break }
@@ -7369,11 +7624,14 @@ function Invoke-PerfyFrameTimingEvidence {
         # Item 361: the window starts when the first child is seen; the children and stops the collector logs from
         # here to captureEnd are judged with it.
         $e.captureStart = Get-PerfyLogTimeText
-        $e.etwDuring = Get-PerfyEtwSessionPresence -Names (Get-PerfyEtwSessionName)
+        try { $e.etwDuring = Get-PerfyEtwSessionPresence -Names (Get-PerfyEtwSessionName) }
+        catch { $e.etwDuring = $null; $e.etwDuringError = $_.Exception.Message }
         try { $e.mitigations = Get-PerfyProcessMitigation -Id ([int]$child['id']) }
         catch { $e.mitigations = $null; $e.mitigationError = $_.Exception.Message }
-        # Item 361 (BC-3068): every child of the collector during the window, not only the first one.
-        $measured = Measure-PerfyPresentMonChild -CollectorId $e.collectorId -First $child -Seconds $CpuSeconds
+        # Item 361 (BC-3068): every child of the collector during the window, not only the first one; the
+        # collector's own CPU is read by its ID and start time (review M3).
+        $collectorCreated = if ($null -ne $collectorStartAt) { $collectorStartAt.Ticks } else { [long]0 }
+        $measured = Measure-PerfyPresentMonChild -CollectorId $e.collectorId -CollectorCreatedTicks $collectorCreated -First $child -Seconds $CpuSeconds
         $e.cpu = $measured.cpu
         $e.children = $measured.children
         # The summary of a PID the children capture (their --process_id), not of any other target.
@@ -7388,6 +7646,12 @@ function Invoke-PerfyFrameTimingEvidence {
     try {
         $e.jobLines = [string[]]@(Get-PerfyCollectorLogLine -Since $logSince -Text 'PresentMon child PID')
         $e.problemLines = [string[]]@(Get-PerfyCollectorLogLine -Since $logSince -Text 'could not be stopped')
+        # Review L3: the records of the key presentmon from a minute before the window to its end, for the log's rate limit.
+        $windowStart = Get-PerfyLogLineTime -Line ([string]$e['captureStart'])
+        if ($null -ne $windowStart) {
+            $keyLines = [string[]]@(Get-PerfyCollectorLogLine -Since $logSince -Text ' presentmon: ')
+            $e.presentmonLines = [string[]]@(Select-PerfyPresentMonKeyLine -Lines $keyLines -From $windowStart.AddMinutes(-1) -To (Get-PerfyLogLineTime -Line ([string]$e['captureEnd'])))
+        }
     }
     catch { $e.logError = $_.Exception.Message }
     Invoke-PerfyServiceStopWindow -Evidence $e -EtwBefore $EtwBefore
@@ -8170,7 +8434,7 @@ function Get-PerfyReaderSid {
 
 Export-ModuleMember -Function Test-PerfyReaderSidShape, Get-PerfyReaderSid, Get-PerfyInstallerPolicyLocation, Get-PerfyInstallerPolicy,
     Get-PerfyMsiexecArgument, Get-PerfyMsiexecOutcome, ConvertTo-PerfyPackedGuid, ConvertFrom-PerfyPackedGuid,
-    Get-PerfyRelatedProduct, Read-PerfyApplicationEvent, Get-PerfyInstalledFeature, Get-PerfyFeatureDropProblem, Test-PerfyPackageRemovesFrameTiming, Get-PerfyFeatureReadProblem, Get-PerfyBrokerStartProblem, Resolve-PerfyFrameTimingFeature, Get-PerfyEtwSessionName, Get-PerfyEtwSessionPresence, Compare-PerfyEtwSessionName, Get-PerfyPresentMonProcess, Read-PerfySharedText, Get-PerfyLogLineTime, Get-PerfyLogRecordBody, Get-PerfyProcessStartUtc, Get-PerfyCollectorLogLine, Get-PerfyProcessCpuTime, Get-PerfyLogTimeText, Measure-PerfyPresentMonChild, Select-PerfyFpsSummary, Wait-PerfyFpsSummary, ConvertFrom-PerfyPresentMonRecord, Get-PerfyFrameTimingGapProblem, Get-PerfyFrameTimingProblem, Invoke-PerfyServiceStopWindow, Get-PerfyFrameTimingRequest, Invoke-PerfyFrameTimingEvidence, Get-PerfySddlDacl, Get-PerfyMsiProperty, Get-PerfyInstallerPlatform, Read-PerfyLintRecord, Get-PerfyStagedPackage,
+    Get-PerfyRelatedProduct, Read-PerfyApplicationEvent, Get-PerfyInstalledFeature, Get-PerfyFeatureDropProblem, Test-PerfyPackageRemovesFrameTiming, Get-PerfyFeatureReadProblem, Get-PerfyBrokerStartProblem, Resolve-PerfyFrameTimingFeature, Get-PerfyEtwSessionName, Get-PerfyEtwSessionPresence, Compare-PerfyEtwSessionName, Get-PerfyPresentMonProcess, Read-PerfySharedText, Get-PerfyLogLineTime, Get-PerfyLogRecordBody, Get-PerfyProcessStartUtc, Get-PerfyCollectorLogLine, Get-PerfyProcessCpuTime, Get-PerfyLogTimeText, Measure-PerfyPresentMonChild, Get-PerfyPresentMonCoverage, Select-PerfyFpsSummary, Wait-PerfyFpsSummary, Get-PerfyPresentMonStopCause, ConvertFrom-PerfyPresentMonRecord, Select-PerfyPresentMonKeyLine, Get-PerfyPresentMonLogGap, Get-PerfyFrameTimingGapProblem, Get-PerfyFrameTimingProblem, Invoke-PerfyServiceStopWindow, Get-PerfyFrameTimingRequest, Invoke-PerfyFrameTimingEvidence, Get-PerfySddlDacl, Get-PerfyMsiProperty, Get-PerfyInstallerPlatform, Read-PerfyLintRecord, Get-PerfyStagedPackage,
     Get-PerfyExpectedFile, Get-PerfyFileProblem, Get-PerfyHelperCopyProblem, Get-PerfyInstallFolderProblem, ConvertTo-PerfyCanonicalDacl, Get-PerfyDataTreeDacl, Get-PerfyDataTreeProblem,
     ConvertFrom-PerfyFailureActionList, Read-PerfyServiceRegistry, Get-PerfyServiceRegistryProblem, Get-PerfyMachineState,
     Get-PerfyInstalledStateProblem, Get-PerfyRemovedStateProblem, Get-PerfyExploitProtectionEntry, Get-PerfyPipeName, Get-PerfyEtwPerfyPmState,

@@ -1356,14 +1356,21 @@ frame-rate summary; `Get-PerfyFrameTimingRequest`); whether `Perfy_PM` and `RSXT
 and after a service stop, and the session names added or removed between before and after, read from CIM
 `MSFT_EtwTraceSession` (never the session lists, R4-F06); the first child's mitigations; item 361: the collector
 stops its PresentMon child when the app leaves the foreground for 5 s and starts a new one when it comes back, so the
-step lists the collector's children every second for 75 s (`Measure-PerfyPresentMonChild`, record `children`: each
-child's command line, parent and CPU), checks the command line and parent of every listed child and the job limits of
-every child whose start the collector logged in the window, waits for the frame-rate summary of any of their targets
-(`Wait-PerfyFpsSummary`), and judges the CPU of all children together against the 1.5 % budget over at least 60 s;
-when the summary or a child's CPU reading is missing and children stopped in the window, the result names the
-foreground changes (or the app's end, or the collector's other reason) as why the evidence is incomplete; no
-PresentMon process after the stop; the service SID's membership of S-1-5-32-559 (not the member list); the service
-started again; a capture that never starts names a missing or unconnected agent instead of the user's 3D app).
+step lists the collector's children every second for 75 s, each with its creation and CPU time from one CIM row
+(`Measure-PerfyPresentMonChild`, record `children`: each child's command line, parent, creation, CPU and the time it
+was counted; a child is its process ID and creation time, and when a listing fails the children read before are
+read on by ID and creation time and the failure is reported), checks the command line and parent of every listed
+child and the job limits of every child whose start or stop the collector logged in the window, waits for the
+frame-rate summary of any of their targets (`Wait-PerfyFpsSummary`), and judges the CPU of all children over the
+time PresentMon ran, which must reach 60 s of the window, against the 1.5 % budget (`Get-PerfyPresentMonCoverage`);
+when the summary, enough running time or a stopped child's CPU reading is missing and children stopped in the
+window, the result names the foreground changes (or the app's end, or the collector's other reason, read after a
+"the target changed" prefix) as why the evidence is incomplete, while a failed listing or log read, a child that
+was not read without stopping, and a log that may have left PresentMon records out (its limit of 20 records per key
+and minute) are problems of their own; no PresentMon process after the stop; the service SID's membership of
+S-1-5-32-559 (not the member list); the service started again; a capture that never starts names a missing or
+unconnected agent instead of the user's 3D app; a service that cannot be read fails the step before the request,
+and nothing is stopped).
 Without a connected agent `frame-timing` fails with "the agent is not running" instead of waiting for a 3D app the
 collector cannot see. `-WhatIf` records the reads before the capture and waits for, stops and starts nothing. Tests:
 `scripts/admin/tests/FrameTiming.Tests.ps1` (both shells, non-elevated).

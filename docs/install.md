@@ -158,9 +158,10 @@ The frame-timing evidence of the security gate (SG4 C4) is a separate, optional 
 it only when the capture or PresentMon code changes; the current evidence dates from 2026-10-10. Before you paste its
 bootstrap, install Perfy with FrameTiming, make sure the agent runs, and have a 3D app (a game) ready to bring to the
 front when the step asks. Keep the app in front, without switching to another window, until the step prints that
-the capture is done: a switch of a few seconds makes the collector stop PresentMon, which can leave the evidence
-incomplete (the step then names the switches as the reason). Expected duration: about 3 minutes (a capture of 75 s, up to 60 s for the frame-rate
-summary, then a stop and restart of the Perfy service).
+the capture is done: a switch of a few seconds makes the collector stop PresentMon, and PresentMon must run for at
+least 60 s of the 75 s capture, otherwise the step reports the evidence as incomplete and names the switches as
+the reason. Expected duration: about 3 minutes (a capture of 75 s, up to 60 s for the frame-rate summary, then a
+stop and restart of the Perfy service).
 
 ### 5.2 Double-click upgrade
 

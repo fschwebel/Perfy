@@ -153,6 +153,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - N4-AFX-05 2026-11-01: first-pass index pairing of modules without a locator compared two different kits.
   - #85b 2026-11-01: Advice and Compare change rows grouped by index; `glossary::identity_rows` pairs by identity.
   - N4-UI-01 2026-11-01: a GPU renamed at an unchanged PCI id read as removed plus added; identity is the PCI id only.
+  - 2026-11-20 (item 361 review M3): the frame-timing step keyed PresentMon children by bare PID and read their CPU
+    through a second lookup by PID; now one CIM row gives ID, creation time and CPU time, children are keyed by
+    (PID, creation time), a known child is read by ID only with its creation time checked
+    (`Get-PerfyProcessCpuTime -CreatedTicks`), and a start record matches a listed child only within 10 s of its
+    creation (`FrameTiming.Tests.ps1`).
 - **Note**: standing exceptions left to the collector (not observed): `perfy-collect` `disk::entity_of` (serial read
   in a second query) and `disk::serial_part` (placeholder serials) could key two disks as one or one disk as two.
 
@@ -10485,12 +10490,19 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Seen in**: ADM-SR-01 (2026-11-03, before commit): `Get-PerfyUnwrittenHoldProblem`'s `-Source` and its loop
   variable (`$source + ': '` became an array, no event text matched).
 - **Search**: an AST scan of `scripts\**\*.ps1` and `*.psm1` for an assignment or `foreach` variable whose name equals
-  a typed or validated parameter of the same function under another case (78 files on 2026-11-03: no other).
-- **Prevention**: a loop variable never reuses a parameter's name in any case.
+  a typed or validated parameter of the same function under another case (78 files on 2026-11-03: no other). Run
+  again on 2026-11-20 over 87 files: 4 matches. Not bugs, as the value assigned is the parameter's own value in its
+  own type: `$since = $Since.ToUniversalTime()` in `Get-PerfyCollectorLogLine` (a `[DateTime]`) and
+  `$products = @($Products)` in `Invoke-PerfyMsiUpgradeStep` and `Invoke-PerfyMsiUninstallStep` (a `[string[]]`).
+- **Prevention**: a loop variable or a local never reuses a parameter's name in any case.
 - **Regression test**: `scripts/admin/tests/MsiUpgrade.Tests.ps1` "an unwritten hold is a problem" and the
-  `-Source rmsdk` case.
+  `-Source rmsdk` case; `scripts/admin/tests/FrameTiming.Tests.ps1` scans the item 361 functions for an assignment
+  or loop variable that is a parameter under another case, and checks that `cpu.seconds` is a double.
 - **Instances**:
   - 2026-11-03 (ADM-SR-01): `Get-PerfyUnwrittenHoldProblem` (fixed before commit).
+  - 2026-11-20 (item 361 review L1): `Measure-PerfyPresentMonChild`'s local `$seconds` took over
+    `[ValidateRange(1, 600)][int]$Seconds`, so `cpu.seconds` was a rounded Int32 and a window longer than 600.5 s
+    would have thrown "The variable cannot be validated" (fixed: `$elapsedSeconds`).
 
 ### BC-2870 A series described for every device of a protocol that only some devices can fill
 
@@ -14759,6 +14771,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-20 (item 361): `Invoke-PerfyFrameTimingEvidence` (fixed: every child of the window is measured and
     judged; the request asks for the app to stay in front for the whole capture).
+  - 2026-11-20 (item 361 review, the same measurement, all fixed): M1, a failed listing read no child, so the CPU
+    after it was lost while the window still counted (the children read at the previous poll are now read by ID
+    and creation time, and `cpu.pollErrors` is reported); M3, a child was its PID alone (BC-04); L3, a child that
+    lived between two listings and whose start record the log's limit of 20 records per key and minute left out
+    was not seen (a stop without a known start is now a child of the window, and a `suppressed=` field or 20
+    `presentmon` records within a minute is reported, `Get-PerfyPresentMonLogGap`); L4, when the first listing
+    failed, a child created in the window counted from its first reading (its creation time now decides).
 
 ### BC-3069 An empty function output stored in a record and counted with @()
 
@@ -14807,3 +14826,50 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   30 s wait after the serving host's start (it failed with that wait before the fix).
 - **Instances**:
   - 2026-11-20 (item 358): `perfy` `tests/report.rs` (fixed).
+
+### BC-3071 A rate over a window that the measured process ran for only part of
+
+- **Class**: a process's CPU (or any use) is divided by the length of the measurement window while the process ran
+  for only part of it, so a budget that applies while it runs is judged against a diluted rate and passes.
+- **Seen in**: 2026-11-20, review of item 361 (M2): the frame-timing step divided the CPU of every PresentMon child
+  by the 75 s window; a child that ran 30 s of it at 3.5 % of one core read 1.4 % and passed DEC-95's 1.5 %. Probes:
+  3 % while running over 40 % of the window gave 1.10 %; 30 s covered at 1.4 % passed.
+- **Search**: CPU rates computed over a span in `scripts` and `xtask`
+  (`rg -n "\* 100(\.0)?\b|/ *1e7|cpu_ms_per_s|TotalProcessorTime" scripts`; `rg -n -i "cpu.*/ *(elapsed|window)" xtask/src`):
+  `Measure-PerfyPresentMonChild` (the instance) and its collector reading (the collector runs for the whole window,
+  not an instance). Not instances: `scripts/dev/soak-monitor.ps1` divides each process's CPU by the time between
+  two samples of that process; the collector's `frame.capture.cpu` (`perfy-collect` `CaptureCpu`) is computed per
+  second and only written while a target has a child.
+- **Prevention**: a rate is the CPU over the time the measured processes were counted (the union of their counted
+  times, `Get-PerfyPresentMonCoverage`), and a judgement requires a minimum of that time (60 s) before it applies the
+  budget; the rate over the window is kept beside it only for information (`cpu.windowPercent`).
+- **Regression test**: `scripts/admin/tests/FrameTiming.Tests.ps1` (both shells): a child that ran 1.2 s of a 3 s
+  window at 3 % reads 3 %; 1.04 s of CPU over 67.1 s covered fails the budget although it is 1.39 % of the window;
+  45 s covered of 75 s is reported as too little; the union counts overlapping times once.
+- **Instances**:
+  - 2026-11-20 (item 361 review M2): `Measure-PerfyPresentMonChild` and `Get-PerfyFrameTimingProblem` (fixed).
+
+### BC-3072 A failure put down to a cause the evidence does not tie to it
+
+- **Class**: a judgement names a cause for a failure from the leading words of a reason that composes several (a
+  generic prefix in front of the real reason), or names one cause for every gap once that cause occurred, so a
+  failure that has another origin (an app that ended, a read that failed, a child that was never read) is put down
+  to the wrong one and the advice that follows is wrong.
+- **Seen in**: 2026-11-20, review of item 361 (L2): every collector reason starting with "the target changed to PID
+  N" was read as a foreground change, although `supervisor.rs` puts that prefix in front of the collector's own
+  reason, which can be "the target check found it gone"; and once a child stopped in the window, every missing
+  part of the evidence (a child that never stopped and was not read, a failed log read, a failed listing) was put
+  down to the stops with the advice to keep the app in front.
+- **Search**: the problem texts of `scripts/admin` that name a cause
+  (`rg -n "because|left the foreground|ended during|in front|is not running" scripts/admin/PerfyAdmin.psm1`) and the
+  parses of the collector's reasons (`rg -n "no target is named|the target changed" scripts`): the frame-timing
+  judgement only (both parts fixed). The capture that never starts names the agent, a failed listing (since item
+  361) or the 3D app, each from its own record.
+- **Prevention**: a composed reason is classified by the part after its prefix
+  (`Get-PerfyPresentMonStopCause`); a gap goes into the stops' problem only when the stops explain it (the summary,
+  the time covered, the CPU of a child that stopped), and read and listing failures are problems of their own.
+- **Regression test**: `scripts/admin/tests/FrameTiming.Tests.ps1`: the cause table of `Get-PerfyPresentMonStopCause`;
+  a target change after the app ended reads as its end; a child that was not read and did not stop, and a failed
+  summary read, are reported on their own.
+- **Instances**:
+  - 2026-11-20 (item 361 review L2): `ConvertFrom-PerfyPresentMonRecord` and `Get-PerfyFrameTimingProblem` (fixed).
