@@ -5365,3 +5365,41 @@ fn the_cpu_card_draws_old_values_whole_with_their_age() {
         assert!(drawn_whole(&h, &name), "{name}: {value}");
     }
 }
+
+/// Item 345: with the ADLX sample frozen for 20 s, every ADLX row of the GPU card draws its state, the fan's speed and
+/// duty as the others ("stale: no sample for 20 s · AMD GPU (ADLX) ..."), in the wide and the narrow form of the
+/// table and in both themes.
+#[test]
+fn every_frozen_gpu_row_draws_its_state() {
+    for width in [1280.0, 900.0] {
+        for look in [DARK, LIGHT] {
+            let mut h = source_harness(
+                TraceSource::new(silenced_source(fixture_trace(), "adlx", 20)),
+                look,
+            );
+            h.set_size(egui::vec2(width, 8000.0));
+            h.run();
+            let states: Vec<String> = h
+                .query_all_by_label_contains(" status")
+                .filter_map(|n| {
+                    let node = n.accesskit_node();
+                    let (label, value) = (node.label()?, node.value()?);
+                    value.contains("source AMD GPU (ADLX)").then_some(label)
+                })
+                .collect();
+            for fan in ["Fan status", "Fan duty status"] {
+                assert!(
+                    states.iter().any(|s| s.ends_with(&format!(": {fan}"))),
+                    "{width}: {fan} in {states:?}"
+                );
+            }
+            for name in states {
+                assert!(
+                    value_of(&h, &name).starts_with("stale: no sample for 20\u{a0}s"),
+                    "{width}: {name}"
+                );
+                assert!(drawn_whole(&h, &name), "{width}: {name} is not drawn whole");
+            }
+        }
+    }
+}
