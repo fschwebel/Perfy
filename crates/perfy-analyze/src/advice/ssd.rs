@@ -296,11 +296,14 @@ fn judge(name: &str, w: &DriveWrites, threshold: f64, item: &mut Item) -> Verdic
                 e_min
             ),
         ));
+        // BC-132 (review of 363): emptier days without any long write say so, not "they lasted 0 s".
         let without = if emptier.is_empty() {
             format!(
                 "no day at most {} full was recorded to compare them with",
                 words::pct(threshold - EMPTIER_MARGIN)
             )
+        } else if e_min == 0 {
+            "no long write was recorded on its emptier days to compare them with".to_owned()
         } else {
             format!(
                 "while it was emptier they lasted {}, fewer than the {} a comparison needs",
@@ -511,9 +514,10 @@ pub fn d11(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
              Freeing space may make long writes faster; short writes and reads are not affected.",
         );
         item.summary = s;
+        // BC-132 (review of 363): true for no emptier day, emptier days without a long write and too few minutes.
         item.why = Some(
-            "no slowdown was measured, because no long write was recorded while the drive was emptier, and some \
-             SSDs keep a cache of fixed size that free space does not change"
+            "no slowdown was measured, because there were not enough long writes while the drive was emptier to \
+             compare with, and some SSDs keep a cache of fixed size that free space does not change"
                 .to_owned(),
         );
         item.actions = actions;

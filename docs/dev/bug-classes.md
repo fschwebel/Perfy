@@ -2293,6 +2293,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     starts stored before 189 carry the service's own account `NT SERVICE\Perfy`, not SYSTEM, so they still named
     Settings (fixed: `recorded_by_collector` covers both SIDs, which `may_change` refuses as readers too, and such a
     stop reads "stopped by the collector").
+  - 2026-11-20 (363 D11-UNCOMPARED, review of the diff before packaging): D11's low-confidence reason said "no
+    long write was recorded while the drive was emptier" for every uncompared drive, also one with 1 to 9 min of
+    long writes on its emptier days, and emptier days without a long write read "they lasted 0 s" (fixed: one
+    reason true for the three cases, and a sentence for emptier days without a long write). Searched: the other
+    texts of `advice/ssd.rs` (the Unknown texts already name each side; the Fine and Slower texts read measured
+    values). Test: `advice::ssd::tests::emptier_days_without_a_long_write_say_so`.
 
 ### BC-133 Action button not disabled while its request is in flight
 

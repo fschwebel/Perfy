@@ -273,6 +273,38 @@ fn an_emptier_period_with_too_few_long_writes_is_advised_with_low_confidence() {
         "{}",
         item.summary
     );
+    // BC-132 (review of 363): the reason does not say that no long write was recorded while there were 9 min.
+    let why = item.why.clone().unwrap_or_default();
+    assert!(
+        why.contains("not enough long writes while the drive was emptier"),
+        "{why}"
+    );
+    assert!(
+        !full(&item).contains("no long write was recorded"),
+        "{}",
+        full(&item)
+    );
+    assert_plain(&item);
+}
+
+/// BC-132 (review of 363): emptier days without any long write are named as such, not as long writes that "lasted
+/// 0 s".
+#[test]
+fn emptier_days_without_a_long_write_say_so() {
+    let mut none: Vec<DriveDay> = (0..9).map(|n| d(n, 0.60, 0, 480.0)).collect();
+    for n in 10..14 {
+        none.push(d(n, 0.85, 4, 120.0));
+    }
+    let item = run(&ssd(), &telemetry(none));
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert_eq!(item.confidence, Some(ConfidenceClass::Low));
+    assert!(
+        item.summary
+            .contains("; no long write was recorded on its emptier days to compare them with"),
+        "{}",
+        item.summary
+    );
+    assert!(!full(&item).contains("lasted 0"), "{}", full(&item));
     assert_plain(&item);
 }
 
