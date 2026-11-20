@@ -3,6 +3,21 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.2.963 - 2026-11-20
+
+- Bottlenecks: a game or a local AI model that already kept part of its graphics memory in system memory when Perfy
+  started is judged once that memory stays lower for 30 seconds, instead of being taken as normal for as long as it
+  runs. Stored history is relabelled once.
+- Advice: an SSD that has been nearly full since Perfy was installed is advised with low confidence (no slowdown
+  could be measured), and emptier days recorded after the full ones are compared too.
+- Advice: low-confidence advice comes after the other advice of the same cost; the hybrid-processor check names the
+  days with recorded use when they are fewer than its 30 days.
+- Now: a value that is not current shows its age and is greyed out on the tiles and on Components, as on the cards,
+  and its cell keeps room for the age.
+- Now: the highest effective clock and Busiest CPU are greyed out only when their own reading is estimated; the
+  clock's hover text names the estimated cores.
+- Now: a drive card's state and the lines under its tables stay inside the card.
+
 ## 0.2.938 - 2026-11-19
 
 - Frame timing: Perfy now bundles PresentMon 2.6.0 (2.5.1 before); its frame-time and dropped-frame values can
