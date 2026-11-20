@@ -1,5 +1,5 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-14 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
+14 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
 
 D8 PATH folder permissions: advised (Warning, cost free, confidence High)
   1 machine PATH folder is writable by non-administrators, so any user can plant DLLs that a SYSTEM or service process may load. Confidence high: the folder permissions are read from Windows.

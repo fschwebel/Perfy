@@ -439,11 +439,15 @@ impl Item {
         })
     }
 
-    /// The presentation order: state, then cost (free first; no cost last), then rule and check, so that the
-    /// BIOS update (D1) comes before the rules that follow it.
-    fn order(&self) -> (u8, u8, RuleId, Check) {
+    /// The presentation order: state, then cost (free first; no cost last), then low confidence last (365), then
+    /// rule and check, so that the BIOS update (D1) comes before the rules that follow it. An item of a rule in
+    /// `awaited` (another item's [`Item::after`]) keeps its place whatever its confidence, so that the dependency
+    /// order holds.
+    fn order(&self, awaited: &[RuleId]) -> (u8, u8, bool, RuleId, Check) {
         let cost = self.cost.map_or(u8::MAX, |c| c as u8);
-        (self.state.rank(), cost, self.rule, self.check)
+        let low_last =
+            self.confidence == Some(ConfidenceClass::Low) && !awaited.contains(&self.rule);
+        (self.state.rank(), cost, low_last, self.rule, self.check)
     }
 }
 
@@ -508,7 +512,8 @@ impl Advice {
 
     /// The advice of `items`, ordered for presentation.
     pub fn new(as_of: Date, inventory_at: Option<Timestamp>, mut items: Vec<Item>) -> Advice {
-        items.sort_by_key(Item::order);
+        let awaited: Vec<RuleId> = items.iter().flat_map(|i| i.after.iter().copied()).collect();
+        items.sort_by_key(|i| i.order(&awaited));
         Advice {
             as_of,
             inventory_at,
@@ -541,8 +546,8 @@ impl Advice {
         let fired = self.items.iter().filter(|i| i.state.fires()).count();
         let _ = writeln!(
             out,
-            "{} items, {fired} to act on. Order: alerts, advice (free fixes first, in dependency order), \
-             watches, passed checks, not applicable, insufficient evidence.",
+            "{} items, {fired} to act on. Order: alerts, advice (free fixes first, in dependency order, low \
+             confidence last), watches, passed checks, not applicable, insufficient evidence.",
             self.items.len()
         );
         for item in &self.items {
@@ -849,6 +854,44 @@ mod tests {
         assert!(a.item(RuleId::D3, Check::PostBios).is_none());
     }
 
+    /// 365: within one state and cost, low-confidence advice comes after the other advice; cost still comes
+    /// first, and an item another item waits for keeps its place.
+    #[test]
+    fn low_confidence_advice_comes_after_the_other_advice_of_its_cost() {
+        let with = |rule: RuleId, cost: Cost, confidence: ConfidenceClass| {
+            let mut i = item(rule, Check::DayZero, State::Advised);
+            i.cost = Some(cost);
+            i.confidence = Some(confidence);
+            i
+        };
+        let names = |items: Vec<Item>| -> Vec<String> {
+            Advice::new(Date::new(2026, 11, 20).expect("valid"), None, items)
+                .items()
+                .iter()
+                .map(Item::name)
+                .collect()
+        };
+        assert_eq!(
+            names(vec![
+                with(RuleId::D11, Cost::Free, ConfidenceClass::Low),
+                with(RuleId::D13, Cost::Free, ConfidenceClass::Medium),
+                with(RuleId::D12, Cost::Free, ConfidenceClass::High),
+                with(RuleId::D6, Cost::Low, ConfidenceClass::High),
+            ]),
+            ["D12", "D13", "D11", "D6"]
+        );
+        let mut waiting = with(RuleId::D3, Cost::Free, ConfidenceClass::High);
+        waiting.after.push(RuleId::D1);
+        assert_eq!(
+            names(vec![
+                waiting,
+                with(RuleId::D2, Cost::Free, ConfidenceClass::Medium),
+                with(RuleId::D1, Cost::Free, ConfidenceClass::Low),
+            ]),
+            ["D1", "D2", "D3"]
+        );
+    }
+
     #[test]
     fn render_lists_every_part_and_sanitises_strings() {
         let mut i = item(RuleId::D8, Check::DayZero, State::Advised);
@@ -874,8 +917,8 @@ mod tests {
         assert_eq!(
             text,
             "Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z\n\
-             1 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, \
-             passed checks, not applicable, insufficient evidence.\n\
+             1 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence \
+             last), watches, passed checks, not applicable, insufficient evidence.\n\
              \n\
              D8 PATH folder permissions: advised (Warning, cost free, confidence High)\n\
              \x20 1 machine PATH folder is writable by non-administrators.\n\

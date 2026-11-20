@@ -1,5 +1,5 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-15 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
+15 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
 
 D1 BIOS update post-BIOS checks: alert (Warning, cost free, confidence Medium)
   1 setting regressed after the BIOS change on 2026-09-29. Compared: the microcode, VBS, HVCI, the Resizable BAR state, the memory speed. Confidence medium: the values before and after the change come from the inventory Perfy stored at each change; whether the integrated graphics were turned off on purpose is not known.

@@ -1,5 +1,5 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-7 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
+7 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
 
 D2 Memory profile (EXPO): advised (Info, cost free, confidence Medium)
   Memory runs at 4800 MT/s; the modules are rated 6000 MT/s (profile kind unknown). Confidence medium: the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers, which do not say which profile kind the kit has.

@@ -1,5 +1,5 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-14 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
+14 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
 
 D11 SSD fill level: advised (Info, cost free, confidence Medium)
   The WD_BLACK SN850X 2000GB drive (C:) is 85 % full, and its long writes ran at 120 MB/s over 16 min on 4 days at 80 % to 85 % full, against 480 MB/s over 30 min on 10 days at 60 % to 64 % full when it was emptier: an SSD writes fast into a cache it keeps in its free space, and that cache shrinks as the drive fills, so long writes fall to the slower speed of its flash. Freeing space should bring long writes back toward the speed it had when emptier; short writes are not affected. Confidence medium: the speed of a long write also depends on where the data came from, which is not recorded.

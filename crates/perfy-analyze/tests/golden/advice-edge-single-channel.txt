@@ -1,5 +1,5 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-14 items, 4 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
+14 items, 4 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
 
 D1 BIOS update: advised (Warning, cost free, confidence Medium)
   Update the BIOS: the BIOS is older than a release known in the facts file, and the running microcode is below the first fixed revision (the facts file's newest release for this board is 1.A80 dated 2026-01-08, a fact of 2026-10-06 (-2 days old)). Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).

@@ -15,7 +15,7 @@ Inputs (read-only):
   platform facts: built in, as of 2026-10-03
 
 Advice as of 2026-10-04; inventory taken 2026-10-04T11:00:00Z
-14 items, 2 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
+14 items, 2 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
 
 D4 Commit pressure: advised (Warning, cost free, confidence Medium)
   Commit reached 99.6 % of its limit (peak 76.3 GiB with 61.6 GiB of RAM) while at least 17.6 GiB stayed available: the commit limit, not the RAM, ran short. The page file is managed by Windows, but the limit stayed unchanged for 600 s while commit was at 98 % of it or more. Confidence medium: the commit charge, its limit and the available memory are measured every second, while what they mean for the page file is inferred from them.

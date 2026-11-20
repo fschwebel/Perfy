@@ -1308,8 +1308,9 @@ facts table is `advice::cpus` (§6.4, CS-C1).
   its state (alert, advised, watching, ok, not applicable, insufficient evidence), severity on the machine-check
   scale (Info, Warning, Critical), cost class, confidence, summary, evidence lines (source key and value), missing
   inputs, ordered actions, ceiling, notes and the rules that must come first. Items are ordered: alerts, advice
-  (free fixes first, D1 before D2 and D3), watches, passed checks, not applicable, insufficient evidence. The text
-  rendering passes every string through `sanitize`.
+  (free fixes first, D1 before D2 and D3), watches, passed checks, not applicable, insufficient evidence. Item 365:
+  within one state and cost, an item with confidence Low comes after the others, unless another item must come
+  after it (its rule is in that item's "after" list). The text rendering passes every string through `sanitize`.
 - Part-number decoder (M7a.2, `advice::part`): table-driven decoding of the rated speed, CAS latency, module size,
   kit size and profile kind (EXPO, XMP, both, JEDEC, or unknown when the number does not state it) for the series
   listed in the module documentation: Corsair (Vengeance, Vengeance RGB, Dominator), G.Skill DDR5 and DDR4,
