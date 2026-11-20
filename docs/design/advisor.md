@@ -58,7 +58,7 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 | D8 | PATH folder permissions | A folder in the machine PATH that Authenticated Users can modify; a board vendor utility's drivers with a CVE history | Fix the folder's permissions with icacls, with a backup and an undo; driver note for information | free |
 | D9 | memory slot population (DEC-87) | 2 modules in DIMMA2 (P0 CHANNEL A) and DIMMB2 (P0 CHANNEL B) of 4 slots: dual channel in the slots the board's manual prefers *(preference unverified)* | None (ok) | free |
 | D10 | OEM update tool missing, or older than the minimum of the vendor's security advisories (DEC-113) | not applicable here (MSI desktop board, no OEM system) | Install the vendor's tool, or update it | free |
-| D11 | an SSD above its fill threshold whose long writes became slower than when it was emptier (next step 47, SSD-FILL) | insufficient evidence until `disk.fill` (DEC-147) has recorded emptier and full days | Free space on the drive, or move large files to another drive | free |
+| D11 | an SSD above its fill threshold whose long writes became slower than when it was emptier (next step 47, SSD-FILL), or that does long writes with no emptier period to compare (confidence Low, item 363) | insufficient evidence until `disk.fill` (DEC-147) has recorded emptier and full days | Free space on the drive, or move large files to another drive | free |
 | D12 | integrated graphics that reserve at least 1 GiB of RAM and did no work next to a discrete card (CS-C3) | insufficient evidence: 2.0 GiB reserved by the Radeon graphics, their use not passed to the advisor yet | Set the UMA frame buffer to its minimum, or turn the integrated graphics off | free |
 | D13 | a processor with P-cores and E-cores with Game Mode off, the Power saver plan or the Best power efficiency mode (CS-C3) | not applicable (one core type) | Turn Game Mode on; Balanced plan; another power mode | free |
 | D14 | Intel PL1 or PL2 above Intel's figure for the model, or no effective limit (CS-C3) | not applicable (AMD) | Information: the limits are BIOS settings the user decides | - |
@@ -436,9 +436,16 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   writes ran at 120 MB/s over 16 min on 4 days at 80 % to 85 % full, against 480 MB/s over 30 min on 10 days at 60 %
   to 64 % full when it was emptier: ..."); the steps free space below the threshold or move large files, and the
   ceiling is the speed of the emptier side. Confidence Medium because the speed of a long write also depends on the
-  data's source, which is not recorded. Ok when no SSD is above the threshold, the fill was a one-off, or the speed
-  held. Insufficient evidence when a full SSD has no emptier earlier days or too few long-write minutes, or no fill
-  level is recorded. Not applicable when the only drives with write rates are hard disks.
+  data's source, which is not recorded. Item 363: advised with confidence Low when the full side has its 10 min of
+  long writes but the emptier side has fewer (no emptier earlier day at all when Perfy was installed on a drive that
+  was already full), with the full side's speed, minutes, days and fill range and what the emptier side lacks
+  ("...; no earlier day at most 65 % full was recorded to compare them with: most TLC and QLC SSDs write fast into a
+  cache ..."); the same steps, and the ceiling is long writes that keep the cache's speed for longer. Confidence Low
+  because no slowdown was measured and some SSDs keep a cache of fixed size. When another drive's slowdown was
+  measured, the advice keeps confidence Medium and names such a drive in a note. Ok when no SSD is above the
+  threshold, the fill was a one-off, or the speed held. Insufficient evidence when a full SSD has fewer than 10 min
+  of long writes on its full days, or no fill level is recorded. Not applicable when the only drives with write
+  rates are hard disks.
 - 250 (AR-11): "no slowdown" has the confidence of "slowdown" (Medium, the same readings); disks on a removable or
   virtual bus (`disk.<i>.bus` `usb`, `sd`, `mmc`, `virtual`, `file-backed`) are neither judged nor named in the notes.
   Not done: the fill in free GB (the drive's capacity is not passed to the rule) and leaving out the minutes the drive

@@ -211,25 +211,124 @@ fn the_threshold_is_lower_on_a_drive_the_inventory_names_qlc() {
     );
 }
 
+/// 363: Perfy installed on a drive that was already full never records an emptier period; its long writes are
+/// advised on with low confidence instead of an insufficient-evidence item that never ends.
 #[test]
-fn too_few_long_writes_or_no_emptier_period_give_no_conclusion() {
+fn a_drive_full_since_its_first_recorded_day_is_advised_with_low_confidence() {
+    let always_full: Vec<DriveDay> = (0..14).map(|n| d(n, 0.85, 4, 120.0)).collect();
+    let item = run(&ssd(), &telemetry(always_full));
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert_eq!(item.confidence, Some(ConfidenceClass::Low));
+    for part in [
+        "The Fixture QLC SSD 2TB drive (D:) is 85 % full, and its long writes ran at 120 MB/s over 56 min on 14 \
+         days at 85 % full; no earlier day at most 65 % full was recorded to compare them with",
+        "most TLC and QLC SSDs write fast into a cache",
+        "Confidence low: no slowdown was measured",
+    ] {
+        assert!(full(&item).contains(part), "{part:?} in {}", full(&item));
+    }
+    assert!(
+        item.actions[0].contains("below 75 % full"),
+        "{:?}",
+        item.actions
+    );
+    assert!(item.ceiling.is_some());
+    assert_plain(&item);
+}
+
+/// 363: an emptier period with too few long writes cannot be compared either: the same low-confidence advice.
+#[test]
+fn an_emptier_period_with_too_few_long_writes_is_advised_with_low_confidence() {
     let mut few: Vec<DriveDay> = (0..9).map(|n| d(n, 0.60, 1, 480.0)).collect();
     for n in 10..14 {
         few.push(d(n, 0.85, 4, 120.0));
     }
     let item = run(&ssd(), &telemetry(few));
-    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert_eq!(item.confidence, Some(ConfidenceClass::Low));
     assert!(
-        item.summary.contains("fewer than the 10 min"),
+        item.summary.contains(
+            "while it was emptier they lasted 9 min, fewer than the 10 min a comparison needs"
+        ),
         "{}",
         item.summary
     );
     assert_plain(&item);
+}
 
-    let always_full: Vec<DriveDay> = (0..14).map(|n| d(n, 0.85, 4, 120.0)).collect();
-    let item = run(&ssd(), &telemetry(always_full));
+/// Without enough long writes on the full days, the fill does not matter to the user yet: no advice.
+#[test]
+fn too_few_long_writes_on_the_full_days_give_no_conclusion() {
+    let short: Vec<DriveDay> = (0..4).map(|n| d(n, 0.85, 2, 120.0)).collect();
+    let item = run(&ssd(), &telemetry(short));
     assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
     assert!(item.summary.contains("no earlier day"), "{}", item.summary);
+    assert_plain(&item);
+
+    let mut compared: Vec<DriveDay> = (0..10).map(|n| d(n, 0.60, 3, 480.0)).collect();
+    for n in 10..14 {
+        compared.push(d(n, 0.85, 2, 120.0));
+    }
+    let item = run(&ssd(), &telemetry(compared));
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert!(
+        item.summary
+            .contains("fewer than the 10 min each side needs"),
+        "{}",
+        item.summary
+    );
+    assert_plain(&item);
+}
+
+/// 363: a measured slowdown on one drive keeps its medium confidence; a full drive with nothing to compare is
+/// named in a note.
+#[test]
+fn a_measured_slowdown_keeps_its_confidence_and_names_an_uncompared_drive_in_a_note() {
+    const OTHER: &str = "Fixture TLC SSD 1TB";
+    let pairs = [
+        ("disk.count", "2"),
+        ("disk.0.model", MODEL),
+        ("disk.0.class", "nvme"),
+        ("disk.0.volumes", "D:"),
+        ("disk.1.model", OTHER),
+        ("disk.1.class", "nvme"),
+        ("disk.1.volumes", "E:"),
+    ];
+    let items = pairs
+        .iter()
+        .map(|(k, v)| InvItem::new(k, v).expect("valid item"))
+        .collect();
+    let inv = Snapshot::new(day(20), items).expect("snapshot");
+    let t = Telemetry {
+        drive_writes: vec![
+            DriveWrites {
+                model: MODEL.to_owned(),
+                days: filling(480.0, 120.0),
+            },
+            DriveWrites {
+                model: OTHER.to_owned(),
+                days: (0..14).map(|n| d(n, 0.90, 4, 300.0)).collect(),
+            },
+        ],
+        ..Telemetry::default()
+    };
+    let item = run(&inv, &t);
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert_eq!(item.confidence, Some(ConfidenceClass::Medium));
+    assert!(
+        item.summary
+            .starts_with("The Fixture QLC SSD 2TB drive (D:) is 85 % full"),
+        "{}",
+        item.summary
+    );
+    assert_eq!(item.notes.len(), 1, "{:?}", item.notes);
+    assert!(
+        item.notes[0].starts_with("The Fixture TLC SSD 1TB drive (E:) is 90 % full")
+            && item.notes[0]
+                .ends_with("no slowdown could be measured on it, but the same advice may apply."),
+        "{:?}",
+        item.notes
+    );
     assert_plain(&item);
 }
 
