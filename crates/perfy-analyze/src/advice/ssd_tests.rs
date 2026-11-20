@@ -221,7 +221,7 @@ fn a_drive_full_since_its_first_recorded_day_is_advised_with_low_confidence() {
     assert_eq!(item.confidence, Some(ConfidenceClass::Low));
     for part in [
         "The Fixture QLC SSD 2TB drive (D:) is 85 % full, and its long writes ran at 120 MB/s over 56 min on 14 \
-         days at 85 % full; no earlier day at most 65 % full was recorded to compare them with",
+         days at 85 % full; no day at most 65 % full was recorded to compare them with",
         "most TLC and QLC SSDs write fast into a cache",
         "Confidence low: no slowdown was measured",
     ] {
@@ -233,6 +233,26 @@ fn a_drive_full_since_its_first_recorded_day_is_advised_with_low_confidence() {
         item.actions
     );
     assert!(item.ceiling.is_some());
+    assert_plain(&item);
+}
+
+/// 364: a drive that was full, then freed, then filled again is compared with its emptier period, which came after
+/// its first full days (before, only the days before the first full day counted and the drive got the
+/// low-confidence advice).
+#[test]
+fn an_emptier_period_after_full_days_is_compared() {
+    let mut days: Vec<DriveDay> = (0..5).map(|n| d(n, 0.85, 4, 120.0)).collect();
+    days.extend((5..15).map(|n| d(n, 0.60, 3, 480.0)));
+    days.extend((15..19).map(|n| d(n, 0.85, 4, 120.0)));
+    let item = run(&ssd(), &telemetry(days));
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert_eq!(item.confidence, Some(ConfidenceClass::Medium));
+    for part in [
+        "its long writes ran at 120 MB/s over 36 min on 9 days at 85 % full",
+        "against 480 MB/s over 30 min on 10 days at 60 % full when it was emptier",
+    ] {
+        assert!(item.summary.contains(part), "{part:?} in {}", item.summary);
+    }
     assert_plain(&item);
 }
 
@@ -262,7 +282,7 @@ fn too_few_long_writes_on_the_full_days_give_no_conclusion() {
     let short: Vec<DriveDay> = (0..4).map(|n| d(n, 0.85, 2, 120.0)).collect();
     let item = run(&ssd(), &telemetry(short));
     assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
-    assert!(item.summary.contains("no earlier day"), "{}", item.summary);
+    assert!(item.summary.contains("no day at most"), "{}", item.summary);
     assert_plain(&item);
 
     let mut compared: Vec<DriveDay> = (0..10).map(|n| d(n, 0.60, 3, 480.0)).collect();

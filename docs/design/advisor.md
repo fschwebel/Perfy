@@ -429,17 +429,19 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   one disk has the model.
 - Thresholds [P]: 75 % full (65 % on a QLC drive). A drive counts as full when its latest fill is at or above the
   threshold and it was on at least 3 days; fewer days is a one-off fill (a large copy moved away again) and is not
-  judged. The emptier side is the earlier days, before the first full day, at least 10 points below the threshold.
-  Each side needs 10 min of long writes; the typical speed of a side is the median of its minute rates.
+  judged. The emptier side is the days at least 10 points below the threshold, before or after the full days (item
+  364: a drive freed and filled again is compared with the period it was freed; before, only the days before the
+  first full day counted). Each side needs 10 min of long writes; the typical speed of a side is the median of its
+  minute rates.
 - Verdicts: advised (Info, confidence Medium) when the full side's speed is at least 30 % [P] below the emptier
   side's, with both speeds, their minutes, days and fill ranges ("The ... drive (C:) is 85 % full, and its long
   writes ran at 120 MB/s over 16 min on 4 days at 80 % to 85 % full, against 480 MB/s over 30 min on 10 days at 60 %
   to 64 % full when it was emptier: ..."); the steps free space below the threshold or move large files, and the
   ceiling is the speed of the emptier side. Confidence Medium because the speed of a long write also depends on the
   data's source, which is not recorded. Item 363: advised with confidence Low when the full side has its 10 min of
-  long writes but the emptier side has fewer (no emptier earlier day at all when Perfy was installed on a drive that
-  was already full), with the full side's speed, minutes, days and fill range and what the emptier side lacks
-  ("...; no earlier day at most 65 % full was recorded to compare them with: most TLC and QLC SSDs write fast into a
+  long writes but the emptier side has fewer (no emptier day at all when Perfy was installed on a drive that was
+  already full and it stayed full), with the full side's speed, minutes, days and fill range and what the emptier
+  side lacks ("...; no day at most 65 % full was recorded to compare them with: most TLC and QLC SSDs write fast into a
   cache ..."); the same steps, and the ceiling is long writes that keep the cache's speed for longer. Confidence Low
   because no slowdown was measured and some SSDs keep a cache of fixed size. When another drive's slowdown was
   measured, the advice keeps confidence Medium and names such a drive in a note. Ok when no SSD is above the

@@ -1,9 +1,9 @@
 //! D11 SSD fill level (next step 47, SSD-FILL; advisor.md §3 D11): an SSD writes fast into a cache of fast flash
 //! carved out of its free space, and that cache shrinks as the drive fills (most on TLC and QLC drives), so long
 //! writes on a nearly full drive fall to the slower native speed of its flash. The rule compares, on the same drive,
-//! the long writes of the days it was above the fill threshold with those of earlier days when it was emptier.
-//! 363: a full drive with long writes and no emptier period to compare them with (Perfy installed on a drive that
-//! was already full) is advised with low confidence, from how most TLC and QLC drives work.
+//! the long writes of the days it was above the fill threshold with those of the days when it was emptier, before
+//! or after them (364). 363: a full drive with long writes and no emptier period to compare them with (Perfy
+//! installed on a drive that was already full) is advised with low confidence, from how most TLC and QLC drives work.
 //!
 //! Inputs: per drive with a stored write rate, per UTC day, the highest fill level and the minute rates of its long
 //! writes ([`DriveWrites`]); the inventory's `disk.<i>.{model,class,volumes,nand}` for the medium (HDDs are left
@@ -165,7 +165,7 @@ fn removable_or_virtual(inv: Inv<'_>, model: &str) -> bool {
 enum Verdict {
     /// Slower long writes while full: the summary sentence.
     Slower(String),
-    /// 363: full, with long writes on the full days but none to compare them with (no emptier earlier period, or
+    /// 363: full, with long writes on the full days but none to compare them with (no emptier period, or
     /// too few long writes in it, as when Perfy was installed on a drive that was already full): the sentence.
     Uncompared(String),
     /// Full, but too few long writes on the full days to judge: what is missing.
@@ -273,11 +273,12 @@ fn judge(name: &str, w: &DriveWrites, threshold: f64, item: &mut Item) -> Verdic
             words::count(full.len(), "day", "days")
         ));
     }
-    let first_full = full.first().map_or(last.day, |(d, _)| d.day);
+    // 364: an emptier day counts before or after the full days, so a drive that was freed and filled again is
+    // compared with its emptier period (before: only the days before the first full day counted).
     let emptier: Vec<(&DriveDay, f64)> = days
         .iter()
         .copied()
-        .filter(|(d, f)| d.day < first_full && *f <= threshold - EMPTIER_MARGIN)
+        .filter(|(_, f)| *f <= threshold - EMPTIER_MARGIN)
         .collect();
     let (mut recent, mut earlier) = (Side::of(&full), Side::of(&emptier));
     let (r_min, e_min) = (recent.minutes(), earlier.minutes());
@@ -297,7 +298,7 @@ fn judge(name: &str, w: &DriveWrites, threshold: f64, item: &mut Item) -> Verdic
         ));
         let without = if emptier.is_empty() {
             format!(
-                "no earlier day at most {} full was recorded to compare them with",
+                "no day at most {} full was recorded to compare them with",
                 words::pct(threshold - EMPTIER_MARGIN)
             )
         } else {
@@ -320,7 +321,7 @@ fn judge(name: &str, w: &DriveWrites, threshold: f64, item: &mut Item) -> Verdic
     let (Some(r), Some(e)) = (median(&mut recent.rates), median(&mut earlier.rates)) else {
         return Verdict::Unknown(if emptier.is_empty() {
             format!(
-                "{name} is {} full, and no earlier day at most {} full was recorded to compare its write speed with",
+                "{name} is {} full, and no day at most {} full was recorded to compare its write speed with",
                 words::pct(now_fill),
                 words::pct(threshold - EMPTIER_MARGIN)
             )
