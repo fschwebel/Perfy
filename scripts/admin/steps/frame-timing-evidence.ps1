@@ -5,11 +5,14 @@
 # Perfy installed with FrameTiming, the agent running in the reader session, a 3D app ready to bring to the front.
 # The step records the ETW session presence, checks the collector, waits for the reader's agent (up to 60 s for its
 # connection record, or up to 5 minutes after one printed request when it does not run), then prints a request to
-# bring a 3D app of the reader session to the front, waits up to 3 minutes for the service's PresentMon child,
-# measures for about 75 s, waits up to 60 s for the collector's frame-rate summary (log lines after the collector's
-# start, of the observed child and its target PID only, R4-F05), stops and restarts the Perfy service, and records the
-# evidence in 'frameTiming' (step 'frame-timing'). Expected duration: about 3 minutes with the agent running and the
-# app in front. Without a connected agent or a 3D app in front the step reports 'frame-timing' failed.
+# bring a 3D app of the reader session to the front and keep it there, without switching to another window, until
+# the step prints that the capture is done; waits up to 3 minutes for the service's PresentMon child, measures for
+# about 75 s the CPU of every PresentMon child the collector runs (it starts a new one each time the app comes back
+# to the front, item 361), waits up to 60 s for the collector's frame-rate summary of one of their targets (log lines
+# after the collector's start, R4-F05), stops and restarts the Perfy service, and records the evidence in
+# 'frameTiming' (step 'frame-timing'). Expected duration: about 3 minutes with the agent running and the app in front.
+# Without a connected agent or a 3D app in front the step reports 'frame-timing' failed; when the app left the front
+# during the capture, it names that as why the evidence is incomplete.
 # Exit codes: 0 ok, 1 a check failed, 2 precondition. Runs only from <staging>\bundle (see PerfyAdmin.psm1);
 # -WhatIf records the reads before the capture and waits for, stops and starts nothing.
 [CmdletBinding(SupportsShouldProcess)]

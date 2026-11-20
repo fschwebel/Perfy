@@ -14729,3 +14729,58 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     when the collector starts (install, upgrade, service restart) takes the spill as its baseline, and GAME.vram,
     RENDER.vram or the offload trigger stay silent while that process runs (open, item 368). The `wifi_degraded`
     link-speed median: latent while its input is not filled.
+
+### BC-3068 A measurement over a window that follows only the first instance of a process its supervisor restarts
+
+- **Class**: a step measures or judges a supervised process over a time window through the process ID it saw first;
+  when the supervisor stops and restarts that process during the window, the reads of the first ID fail or stop,
+  the new instances are never measured, and the step reports a missing measurement instead of the restarts that
+  caused it.
+- **Seen in**: 2026-11-19, the staged frame-timing-evidence step on 0.2.938 (item 357 F04): the 3D app left the
+  foreground within 10 s of the capture's start, the collector stopped PresentMon and started a new child each time
+  the app came back (three restarts in the 75 s window), the step's CPU read of the first child gave -1, and the
+  result said "no frame.fps summary" and "-1.000 % of one core" without naming the foreground changes.
+- **Search**: the reads of a process over time in `scripts`
+  (`rg -n "Get-PerfyProcessCpuTime|TotalProcessorTime|GetProcessById|Get-Process -Id|Select-Object -First 1|ProcessId|processId" scripts`),
+  and for each one whether its supervisor can restart the process while it is read: the frame-timing step (the
+  instance). Not instances: the upgrade's reads of the collector and the broker compare the first and the last
+  process ID and name a change (`Get-PerfyServiceStartedProblem`, `Get-PerfyBrokerEndProblem`); the helper checks
+  (`Invoke-PerfyHelperMitigationCheck`, `Get-PerfyPawnioHelperObservation`) read each listed helper once; the agent
+  checks list every supervisor and worker (`Get-PerfyAgentSummary`); `scripts/dev/soak-monitor.ps1` samples by name
+  and records `start` and `gone` events; `scripts/dev/process-mitigations.ps1` reads each process once.
+- **Prevention**: a measurement over a window lists the supervised processes at every poll and follows each instance
+  (`Measure-PerfyPresentMonChild`), finds the instances that lived between two polls in the supervisor's own start
+  and stop records, and names the supervisor's stop reasons when a reading is missing
+  (`Get-PerfyFrameTimingGapProblem`).
+- **Regression test**: `scripts/admin/tests/FrameTiming.Tests.ps1` (both shells, non-elevated): the measurement with
+  children that stop, restart, appear after a failed listing or cannot be read; the judgement of the failed run's
+  shape (foreground stops, a child between two listings, no summary) names the foreground changes in one problem,
+  and the same capture with every reading and a summary passes.
+- **Instances**:
+  - 2026-11-20 (item 361): `Invoke-PerfyFrameTimingEvidence` (fixed: every child of the window is measured and
+    judged; the request asks for the app to stay in front for the whole capture).
+
+### BC-3069 An empty function output stored in a record and counted with @()
+
+- **Class**: in PowerShell, assigning a function's output to a dictionary entry or a property (`$e.lines = Get-X`)
+  stores `$null` when the function writes nothing (its empty array is unrolled), and `@($null).Count` is 1, so a
+  check "was anything read?" is true at once; a missing entry reads the same way.
+- **Seen in**: 2026-11-19, the same frame-timing-evidence run: the wait for the frame-rate summary
+  (`$e.fpsLines = Get-PerfyCollectorLogLine ...; if (@($e.fpsLines).Count -gt 0) { break }`) ended at its first read
+  without a line, so the step ended 14 s after the CPU window instead of waiting up to 60 s, and the result recorded
+  `fpsLines: null`. Reproduced in both shells (`$h.x = <function with no output>; @($h.x).Count` gives 1).
+- **Search**: `rg -n "@\(\$[A-Za-z]+(\.[A-Za-z]+|\['[A-Za-z]+'\])+\)\.Count" scripts` (16 matches outside the tests,
+  29 in them) and, for each counted entry, how it is assigned; and
+  `rg -n "\$[A-Za-z]+(\.[A-Za-z]+|\['[A-Za-z]+'\]) = (Get|Read|Find|Compare|Select)-" scripts` for entries assigned
+  from a function without `@()`. Every other counted entry is assigned through `@(...)`, `[string[]]@(...)`,
+  `.ToArray()` or an `ArrayList`, which keep an empty list; `jobLines` and `problemLines` of the frame-timing record
+  were stored as `$null` but only filtered.
+- **Prevention**: a list read into a record is assigned as `[string[]]@(Get-X)` or `@(Get-X)`; a wait counts a local
+  array; a judgement treats a missing entry as a read that did not happen.
+- **Regression test**: `scripts/admin/tests/FrameTiming.Tests.ps1`: `Wait-PerfyFpsSummary` waits to its limit on an
+  empty log and returns an empty list; a record without `presentmonAfterStop` is reported as not read, not as a
+  PresentMon process that remains.
+- **Instances**:
+  - 2026-11-20 (item 361): the summary wait of `Invoke-PerfyFrameTimingEvidence` (fixed, `Wait-PerfyFpsSummary`);
+    `presentmonAfterStop` in `Get-PerfyFrameTimingProblem` (fixed); `jobLines` and `problemLines` (now stored as
+    arrays).

@@ -214,7 +214,7 @@ function Get-Reach([string]$Name) {
     }
     return @($seen)
 }
-$slow = @('Invoke-PerfyFrameTimingEvidence', 'Invoke-PerfyServiceStopWindow', 'Wait-PerfyAgentReturn', 'Invoke-PerfyAgentConnectedStep', 'Get-PerfyFrameTimingSkip', 'Get-PerfyAgentRequest')
+$slow = @('Invoke-PerfyFrameTimingEvidence', 'Invoke-PerfyServiceStopWindow', 'Wait-PerfyAgentReturn', 'Invoke-PerfyAgentConnectedStep', 'Get-PerfyFrameTimingSkip', 'Get-PerfyAgentRequest', 'Measure-PerfyPresentMonChild', 'Wait-PerfyFpsSummary')
 $upgradeReach = @(Get-Reach 'Invoke-PerfyMsiUpgradeStep')
 foreach ($name in $slow) {
     Assert-That ($upgradeReach -notcontains $name) ('the routine upgrade does not call ' + $name)
@@ -260,7 +260,7 @@ foreach ($name in @($upgradeReach | Where-Object { $_ -cne 'Get-PerfyServiceRunt
 }
 Assert-That ($functions.ContainsKey('Invoke-PerfyFrameTimingStep')) 'the module defines the frame-timing step'
 $frameReach = @(Get-Reach 'Invoke-PerfyFrameTimingStep')
-foreach ($name in 'Invoke-PerfyFrameTimingEvidence', 'Invoke-PerfyAgentConnectedStep', 'Get-PerfyFrameTimingSkip') {
+foreach ($name in 'Invoke-PerfyFrameTimingEvidence', 'Invoke-PerfyAgentConnectedStep', 'Get-PerfyFrameTimingSkip', 'Measure-PerfyPresentMonChild', 'Wait-PerfyFpsSummary') {
     Assert-That ($frameReach -contains $name) ('the frame-timing step calls ' + $name)
 }
 foreach ($name in 'Invoke-PerfyMsiexec', 'Invoke-PerfyMsiUpgradeStep', 'Invoke-PerfyMsiInstallStep', 'Invoke-PerfyMsiUninstallStep') {

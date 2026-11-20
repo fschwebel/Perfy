@@ -1198,8 +1198,9 @@ definition; a threshold needs load measurements)*.
   (the target changed or is no longer named, with the reason its caller gave; the check found it gone; the child
   ended or flooded, as a warning; the capture stops), and a start for the target the previous child had repeats that
   reason (BC-295). The log also gets, per child, its job limits as the kernel holds them, and per
-  target, once 60 seconds of `frame.fps` above 0 were written, their median, minimum and maximum (SG4 C4: the evidence
-  the staged upgrade step reads). `provider` (source `presentmon`) writes the `frame.*` series
+  target, once 60 seconds of `frame.fps` above 0 were written over all of its children, their median, minimum and
+  maximum (SG4 C4: the evidence the staged `frame-timing-evidence` step reads, with the start and stop records of
+  every child of its window, item 361). `provider` (source `presentmon`) writes the `frame.*` series
   ([metrics.md](metrics.md)) once per second, nothing without a target, `Absent` with the supervisor's reason when a
   target has no child. A second without frames writes no frame value but `frame.pid`, the capture's CPU and the
   rejected rows; its `frame.fps` is 0 only once the capture is known to present nothing (FPS-GAP, BC-2733): the

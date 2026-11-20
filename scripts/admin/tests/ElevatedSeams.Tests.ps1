@@ -112,6 +112,14 @@ try {
     Assert-Refused 'Read' { Invoke-PerfyServiceStopWindow -Evidence ([ordered]@{}) -Read { param($ev) $ev.read = $true } -WhatIf }
     Assert-Refused 'Name' { Invoke-PerfyServiceStopWindow -Evidence ([ordered]@{}) -Name $absent -WhatIf }
     Assert-Refused 'StopSeconds' { Invoke-PerfyServiceStopWindow -Evidence ([ordered]@{}) -StopSeconds 2 -WhatIf }
+    # Item 361: the measurement of every PresentMon child and the wait for the frame-rate summary.
+    $firstChild = [ordered]@{ id = 0; parentId = 0; commandLine = '' }
+    Assert-Refused 'List' { Measure-PerfyPresentMonChild -CollectorId 0 -First $firstChild -Seconds 60 -List { @() } }
+    Assert-Refused 'CpuTime' { Measure-PerfyPresentMonChild -CollectorId 0 -First $firstChild -Seconds 60 -CpuTime { param($Id) $null = $Id; [long]-1 } }
+    Assert-Refused 'PollMilliseconds' { Measure-PerfyPresentMonChild -CollectorId 0 -First $firstChild -Seconds 60 -PollMilliseconds 10 }
+    Assert-Refused 'Seconds' { Measure-PerfyPresentMonChild -CollectorId 0 -First $firstChild -Seconds 1 }
+    Assert-Refused 'LogFolder' { Wait-PerfyFpsSummary -Since ([DateTime]::UtcNow) -Seconds 0 -LogFolder $work }
+    Assert-Refused 'PollMilliseconds' { Wait-PerfyFpsSummary -Since ([DateTime]::UtcNow) -Seconds 0 -PollMilliseconds 10 }
     # --- the agent after an upgrade (BC-185) ---------------------------------------------------------------------------
     $since = [DateTime]::UtcNow
     Assert-Refused 'Name' { Get-PerfyAgentProcess -Name ($absent + '.exe') }
@@ -180,6 +188,7 @@ try {
     Assert-NotRefused 'Invoke-PerfyServiceStopWindow' { Invoke-PerfyServiceStopWindow -Evidence ([ordered]@{}) -EtwBefore @('A') -WhatIf }
     Assert-NotRefused 'Get-PerfyMsiLogProblem' { Get-PerfyMsiLogProblem -Text '' }
     Assert-NotRefused 'Get-PerfyPresentMonProcess' { Get-PerfyPresentMonProcess }
+    Assert-NotRefused 'Wait-PerfyFpsSummary' { Wait-PerfyFpsSummary -Since ([DateTime]::UtcNow) -Targets @('1') -Seconds 0 }
     Assert-NotRefused 'Get-PerfyAgentProcess' { Get-PerfyAgentProcess }
     # The production limits named explicitly are not refused (the call then stops at the SID check, before any wait).
     Assert-NotRefused 'Invoke-PerfyAgentConnectedStep' { Invoke-PerfyAgentConnectedStep -Result $result -ReaderSid 'S-1-5-18' -Since ([DateTime]::UtcNow) -UserSeconds 300 -ConnectSeconds 60 }

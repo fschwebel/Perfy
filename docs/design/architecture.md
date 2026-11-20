@@ -1349,15 +1349,24 @@ from the Start menu, which starts the agent; if Perfy is already open, click Sta
 to do here: this step continues by itself once the agent runs (waiting up to 5 minutes).", and up to 300 s; a
 supervisor counts with the Run value's `--supervise` or the window's `--supervise --replace`, item 360; an installed
 agent of another account fails, R9-F03), and with a
-connected agent the evidence (`Invoke-PerfyFrameTimingEvidence`, step `frame-timing`: the user brings a 3D app of the
-reader session to the front; whether `Perfy_PM` and `RSXTraceSession` run during the capture and after a service
-stop, and the session names added or removed between before and after, read from CIM `MSFT_EtwTraceSession` (never
-the session lists, R4-F06); the child's command line, parent and mitigations; the job limits and the frame-rate
-summary from the collector's own log; collector and PresentMon CPU over at least 60 s against the 1.5 % budget; no
+connected agent the evidence (`Invoke-PerfyFrameTimingEvidence`, step `frame-timing`: the printed request asks the
+user to bring a 3D app of the reader session to the front and keep it there, without switching to another window,
+until the step says the capture is done (up to 180 s for the capture to start, 75 s of capture, up to 60 s for the
+frame-rate summary; `Get-PerfyFrameTimingRequest`); whether `Perfy_PM` and `RSXTraceSession` run during the capture
+and after a service stop, and the session names added or removed between before and after, read from CIM
+`MSFT_EtwTraceSession` (never the session lists, R4-F06); the first child's mitigations; item 361: the collector
+stops its PresentMon child when the app leaves the foreground for 5 s and starts a new one when it comes back, so the
+step lists the collector's children every second for 75 s (`Measure-PerfyPresentMonChild`, record `children`: each
+child's command line, parent and CPU), checks the command line and parent of every listed child and the job limits of
+every child whose start the collector logged in the window, waits for the frame-rate summary of any of their targets
+(`Wait-PerfyFpsSummary`), and judges the CPU of all children together against the 1.5 % budget over at least 60 s;
+when the summary or a child's CPU reading is missing and children stopped in the window, the result names the
+foreground changes (or the app's end, or the collector's other reason) as why the evidence is incomplete; no
 PresentMon process after the stop; the service SID's membership of S-1-5-32-559 (not the member list); the service
 started again; a capture that never starts names a missing or unconnected agent instead of the user's 3D app).
 Without a connected agent `frame-timing` fails with "the agent is not running" instead of waiting for a 3D app the
-collector cannot see. `-WhatIf` records the reads before the capture and waits for, stops and starts nothing.
+collector cannot see. `-WhatIf` records the reads before the capture and waits for, stops and starts nothing. Tests:
+`scripts/admin/tests/FrameTiming.Tests.ps1` (both shells, non-elevated).
 
 PawnIO in the upgrade (M9.14, DEC-105 Q1): from M9.13 the Broker feature installs the pinned PawnIO modules and
 `COPYING` into `C:\Program Files\Perfy\pawnio\`; the `files` check covers that folder (one subfolder level), with
