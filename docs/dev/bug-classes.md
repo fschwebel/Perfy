@@ -14691,3 +14691,33 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-20 (item 362): the checkout's build folder (fixed; the 350 GB deleted). `target\maingate`, which no
     gate bounded while none ran in it (deleted the same day).
 
+### BC-3067 Evidence that only a period before Perfy saw the problem can give
+
+- **Class**: a verdict needs a recorded period of the healthy or different state (earlier emptier days, a
+  baseline taken when Perfy first sees a process) or counts its evidence in one time order only. On a PC that
+  already has the problem when Perfy starts recording, that period never exists, and the rule stays silent or
+  without a conclusion for as long as the state lasts.
+- **Seen in**: 2026-11-20, D11 (SSD fill level): a drive already full when Perfy was installed had no emptier days
+  before its first full day, so the item stayed insufficient evidence while the drive stayed full; a drive freed
+  and filled again was not compared with its freed period while its first full days stayed in the 90-day window.
+- **Search**: every rule of advisor.md (day-0 D1 to D14, the watches, the workload and cross rules) and its code in
+  `crates/perfy-analyze/src/advice/`, for comparisons with an earlier period, baselines, "before the first"
+  conditions, change events and date arithmetic; the per-second inputs that keep a baseline
+  (`rg -n "baseline" crates/perfy-analyze/src`). Watches compare with a change recorded after the install, by
+  design; the workload and cross rules judge present telemetry (shares, episodes, recurrence, peaks, baselines
+  inside one run). Findings: D11; the VRAM spill baseline of GAME.vram and RENDER.vram (`pipeline.rs`, the minimum
+  non-local memory over the first 30 s after a process becomes the top GPU process) and the offload baseline of
+  AI.membw (`ai.rs`, the same over the first 30 s after the process is first seen); the link-speed half of
+  `wifi_degraded` (`tags.rs`, the link speed against its own 7-day median), whose input is never filled today.
+- **Prevention**: a rule that compares two periods takes each of them in any time order; a rule whose comparison
+  period cannot exist on such a PC advises on what it can measure, with a lower confidence and the reason stated
+  (D11, items 363 and 364).
+- **Regression test**: `perfy-analyze`
+  `advice::ssd::tests::a_drive_full_since_its_first_recorded_day_is_advised_with_low_confidence`,
+  `advice::ssd::tests::an_emptier_period_after_full_days_is_compared`.
+- **Instances**:
+  - 2026-11-20 (items 363, 364): D11 (fixed).
+  - 2026-11-20 (item 366): the spill and offload baselines: a game or an inference server that already spills
+    when the collector starts (install, upgrade, service restart) takes the spill as its baseline, and GAME.vram,
+    RENDER.vram or the offload trigger stay silent while that process runs (open, item 368). The `wifi_degraded`
+    link-speed median: latent while its input is not filled.

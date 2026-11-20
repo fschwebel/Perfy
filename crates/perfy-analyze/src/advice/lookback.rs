@@ -132,7 +132,7 @@ pub const LOOKBACKS: [Lookback; 12] = [
         reader: Reader::Day0(RuleId::D11),
         days: DRIVE_DAYS,
         kept: Kept::Minute,
-        checks: "long writes on a full SSD against earlier, emptier days",
+        checks: "long writes on a full SSD against its emptier days",
     },
     Lookback {
         reader: Reader::Day0(RuleId::D12),
