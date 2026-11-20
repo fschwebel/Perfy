@@ -14784,3 +14784,26 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-20 (item 361): the summary wait of `Invoke-PerfyFrameTimingEvidence` (fixed, `Wait-PerfyFpsSummary`);
     `presentmonAfterStop` in `Get-PerfyFrameTimingProblem` (fixed); `jobLines` and `problemLines` (now stored as
     arrays).
+
+### BC-3070 A test fixture with fixed dates that the program's retention ages out by today's date
+
+- **Class**: a test stores data at fixed past dates (a replayed trace, a fixture) and then starts a host whose
+  daily job applies retention measured from the wall clock. Once the dates are older than the retention, the job
+  deletes the fixture while the test reads it: the result depends on which comes first, and from that day on.
+- **Seen in**: 2026-11-19, the first `--full` gate of item 353: `perfy`
+  `report::os_a_replayed_week_gives_the_report_golden_through_the_pipe` (24 s instead of about 6 s) reported no
+  memory data, D4's "No memory telemetry is stored" and no cool-start run 15 degrees C below the limit: the serving
+  host's daily job had deleted the raw data of the replayed week (2026-10-04 to 2026-10-11, older than the default
+  30 days since about 2026-11-10) before the report read it. Reproduced on 2026-11-20 with a 30 s wait after the
+  host's start: the same report every time.
+- **Search**: the tests that start a console host (`rg -n '"--console"' crates/*/tests crates/*/src`) on a store
+  with fixed dates: `perfy` `tests/report.rs` (the instance); `tests/export.rs` dates its trace from the current
+  time; `tests/hwreport.rs` stores an inventory snapshot, which every retention choice keeps; `perfy-collector`
+  `tests/query_advice.rs` reads the store offline (`query`), without the daily job; a replay host runs its
+  maintenance once at start, on an empty store (BC-2890).
+- **Prevention**: a test that serves fixed-date data through a host gives its data folder the retention choice
+  Keep everything (`settings.toml` with `retention = 7`, DEC-193), or dates its data from the current time.
+- **Regression test**: `perfy` `report::os_a_replayed_week_gives_the_report_golden_through_the_pipe` passed with a
+  30 s wait after the serving host's start (it failed with that wait before the fix).
+- **Instances**:
+  - 2026-11-20 (item 358): `perfy` `tests/report.rs` (fixed).

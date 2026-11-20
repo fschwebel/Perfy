@@ -585,6 +585,19 @@ fn wait_for(child: &mut std::process::Child, text: &str, limit: Duration) {
     }
 }
 
+/// 358 (BC-3070): the data folder keeps everything (retention choice 7, DEC-193). The replayed week (2026-10-04 to
+/// 2026-10-11) is older than the default raw retention, 30 days before today's UTC day, so the serving host's
+/// daily job, which runs when it starts, would delete its raw data while the report reads it: the report lost the
+/// memory summary and the cool-start runs whenever the job came first (a loaded gate).
+fn keep_everything(data: &Path) {
+    std::fs::create_dir_all(data).expect("data folder");
+    std::fs::write(
+        data.join("settings.toml"),
+        "settings_version = 1\nretention = 7\nrecording = true\n",
+    )
+    .expect("settings file");
+}
+
 /// The replay runs without a pipe, so the host stops at the end of the trace and stores everything (the open
 /// session included); a second console host with no source then serves the stored data on a test pipe.
 #[test]
@@ -593,6 +606,7 @@ fn os_a_replayed_week_gives_the_report_golden_through_the_pipe() {
     let trace = dir.0.join("week.ptrace");
     week_trace(&trace);
     let data = dir.0.join("data");
+    keep_everything(&data);
     let replay = Command::new(collector_exe())
         .arg("--console")
         .arg("--data-dir")
