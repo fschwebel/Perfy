@@ -393,6 +393,13 @@ pub fn run(args: &[String]) -> bool {
         },
         None => None,
     };
+    // Item 362: Cargo keeps the old outputs of every unit; above the limit the gate empties the build folder (under
+    // both locks, so no other gate builds in it).
+    let _ = crate::targetcap::keep_bounded(
+        &crate::checklock::target_dir(&repo),
+        crate::targetcap::LIMIT_BYTES,
+        &mut std::io::stdout(),
+    );
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {

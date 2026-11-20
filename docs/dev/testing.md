@@ -91,6 +91,13 @@ tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
   gate left by a killed shell is therefore found (stop that process) instead of colliding with the next one (DLL
   initialisation failures 0xc0000142 in test processes; BC-2916). Gates in different worktrees do not block each
   other.
+- Build folder limit (item 362, BC-3066): Cargo removes no output it no longer uses, so at its start, under its
+  locks, the gate measures `<target>\x86_64-pc-windows-msvc\debug` and, above 80 GB, empties it and builds from
+  scratch. xtask's own outputs (every entry named `xtask`, `xtask-*` or `xtask.*`) stay, because `cargo xtask` runs
+  `xtask.exe` from that folder and Cargo must find it up to date; a file another program holds open is left and
+  counted. The gate prints `check: the build folder <path> holds <N> GB, above the 80 GB limit (item 362): emptying
+  it; this gate builds from scratch`, then what it removed. A `--full` gate from an empty folder leaves 15.8 GB and
+  takes 7 minutes (2026-11-20).
 - Lanes (#213 GATE-SPEED): the steps run in five lanes at the same time, the steps of a lane in the table's order:
   (1) env pins, clippy, tests, doctests, manifests, elevated test names (every step that builds into the target
   directory); (2) fmt, graph, cargo deny, cargo vet, dependency count; (3) powershell; (4) leakcheck; (5) licence.

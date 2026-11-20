@@ -47,6 +47,7 @@ mod screenshots;
 mod sha256;
 mod snapshot;
 mod stage;
+mod targetcap;
 mod textcheck;
 mod tools;
 mod toolset;

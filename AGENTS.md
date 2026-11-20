@@ -28,7 +28,8 @@ Status: v1 design, 2026-10-03 (from the planning phase)
   the changes need (the changed packages and their dependents; docs-only changes test only the packages that read
   them; [testing.md](docs/dev/testing.md#2-per-commit-gate-v1)). `cargo xtask check --full` runs everything plus the
   full-tier tests (`.config/full-tier.txt`): required at the integration of parallel work, at the end of each series
-  of commits and before a release package is built. One gate runs at a time on the PC (a second one waits). A
+  of commits and before a release package is built. One gate runs at a time on the PC (a second one waits). Above
+  80 GB, a gate first empties its build folder (xtask's own outputs kept) and builds from scratch (item 362). A
   passing gate records what it checked, and the pre-commit hook refuses a commit of anything else (item 235);
   `cargo xtask check --tree` gates a copy in `<checkout>-gate` so the checkout can be edited meanwhile. The
   steps: the environment-variable pin check, fmt `--check`, clippy

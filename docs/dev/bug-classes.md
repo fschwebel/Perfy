@@ -14669,3 +14669,25 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-19 (item 360): `Get-PerfyAgentSummary` (fixed); `Read-PerfyAgentAfterUpgrade` printed "not restarted"
     for an agent a window started (fixed: "running, started by the Perfy window").
 
+### BC-3066 A folder that every run adds to and nothing empties
+
+- **Class**: a tool writes new files on its runs under names that change (hashes, versions, timestamps) and nothing
+  removes the old ones; the folder grows until the disk is full.
+- **Seen in**: 2026-11-20: the checkout's Cargo build folder `target\x86_64-pc-windows-msvc\debug` held 350 GB
+  with 198 GB left free on the drive. Cargo gives a unit new file names when the toolchain, a dependency or a
+  feature set changes and never removes the old ones: 1 922 test-binary PDBs of 132 GB, 135 GB of incremental
+  state, 62 copies of the `console` test binary.
+- **Search**: the size of every folder under `target\` and of the gate worktree's `target` (measured 2026-11-20).
+  Only Cargo's build folders grow with use: `target\maingate` (54 GB), the target directory of an integration
+  worktree, has received no build since 2026-10-19; `target\x86_64-pc-windows-msvc\release` holds 3.2 GB; the
+  other folders under `target\` hold at most 1.9 GB each (`msi`, `sandbox`, `wt148`, `stage`). The staging
+  folders under `C:\ProgramData` are removed after 7 days by the next staged run (AGENTS.md section 6).
+- **Prevention**: the gate empties its build folder above 80 GB (item 362, `xtask/src/targetcap.rs`), so every
+  target directory a gate runs in (the checkout's, `<checkout>-gate`, an integration worktree's) stays bounded.
+- **Regression test**: `xtask` `targetcap::tests` (the size, the emptying that keeps only xtask's outputs, the
+  limit, a read-only file, a file in use); `cargo xtask check --full` with a 1-byte limit emptied the folder
+  under the running gate and passed from scratch (2026-11-20).
+- **Instances**:
+  - 2026-11-20 (item 362): the checkout's build folder (fixed; the 350 GB deleted). `target\maingate` is not
+    bounded while no gate runs in it.
+
