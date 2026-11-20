@@ -669,6 +669,100 @@ fn stale_inputs_age_only_the_values_they_feed() {
     }
 }
 
+/// `trace` with every sample of the series of `metric` on the entities `on` flagged ESTIMATED.
+fn flag_estimated(mut trace: Trace, metric: &str, on: &[EntityKey]) -> Trace {
+    let ids: Vec<SeriesId> = trace
+        .header
+        .series
+        .iter()
+        .filter(|s| s.desc.key.metric.as_str() == metric && on.contains(&s.desc.key.entity))
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(ids.len(), on.len(), "{metric}");
+    for f in &mut trace.frames {
+        for (id, sample) in &mut f.samples {
+            if ids.contains(id) {
+                sample.flags = SampleFlags::ESTIMATED;
+            }
+        }
+    }
+    trace
+}
+
+/// Item 346 (BC-3075): a maximum is drawn weak for an estimated input only when it is that input's reading. With
+/// CCD 1's cores estimated, the package's "5.55 GHz max" (Core 0, measured) on the card and on the CPU tile is
+/// drawn as current, and its hover text names the estimated cores; so is CCD 0's Busiest CPU (CPU 0, measured)
+/// while its other logical processors are estimated. With Core 0 and CPU 0 estimated, the three are weak. In both
+/// themes.
+#[test]
+fn a_maximum_is_weak_only_when_its_own_input_is_estimated() {
+    use perfy::ui::tone::Tone;
+    const CLOCK: &str = "CPU package 0: Max effective clock";
+    const BUSIEST: &str = "CPU CCD 0: Busiest CPU";
+    let gallery = || with_cpu(fixture_trace(), &Machine::gallery());
+    let ccd1_cores: Vec<EntityKey> = (8..16).map(|c| EntityKey::cpu_core(0, 1, c)).collect();
+    let ccd0_others: Vec<EntityKey> = (1..16)
+        .map(|lp| EntityKey::cpu_logical(0, 0, lp / 2, lp))
+        .collect();
+    let others = flag_estimated(
+        flag_estimated(gallery(), "cpu.freq.effective", &ccd1_cores),
+        "cpu.busy",
+        &ccd0_others,
+    );
+    let own = flag_estimated(
+        flag_estimated(
+            gallery(),
+            "cpu.freq.effective",
+            &[EntityKey::cpu_core(0, 0, 0)],
+        ),
+        "cpu.busy",
+        &[EntityKey::cpu_logical(0, 0, 0, 0)],
+    );
+    // The words of the clock's source, as the window says them after "estimated".
+    let source = perfy_model::metrics::rows("cpu.freq.effective")
+        .next()
+        .expect("catalogued")
+        .source;
+    let how =
+        perfy::ui::model::estimated_text(source == perfy::ui::model::ESTIMATED_PROCESSORS_SOURCE);
+    let how = how.strip_prefix("estimated: ").expect("the flag's words");
+    for look in [DARK, LIGHT] {
+        for (trace, weak) in [(&others, false), (&own, true)] {
+            let mut h = source_harness(TraceSource::new(trace.clone()), look);
+            let weak_colour = Tone::Weak.colour_in(&visuals(&h));
+            for name in [CLOCK, BUSIEST] {
+                assert_eq!(text_colour(&h, name) == weak_colour, weak, "{name}");
+            }
+            assert_eq!(
+                value_of(&h, CLOCK),
+                format!("{} max", perfy::ui::pages::now::ghz(&profile(look), 5.55e9))
+            );
+            let tiles = perfy::ui::pages::now::tiles(&h.state().model, &profile(look));
+            let tile_clock = tiles
+                .iter()
+                .flat_map(|(_, t)| &t.secondary)
+                .find(|s| s.name == "Max effective clock")
+                .expect("the CPU tile's clock");
+            assert_eq!(tile_clock.weak, weak, "{}", tile_clock.text);
+            h.get_by_label(CLOCK).hover();
+            h.run_steps(60);
+            let names: Vec<String> = if weak {
+                vec![cpu_view::core_label(0)]
+            } else {
+                (8..16).map(cpu_view::core_label).collect()
+            };
+            let line = format!(
+                "The maximum is Core 0's reading. Estimated {how}: {}.",
+                names.join(", ")
+            );
+            assert!(
+                h.query_by_label_contains(&line).is_some(),
+                "no hover text {line:?}"
+            );
+        }
+    }
+}
+
 /// §3.1 (BC-165): each CCD row's swatch has the role colour of its History line (`cpu_view::role_colour`: CCD 0
 /// role colour 1, CCD 1 role colour 2), in both themes.
 #[test]

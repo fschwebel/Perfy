@@ -14976,3 +14976,24 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (each failed with the room set to 0).
 - **Instances**:
   - 2026-11-20 (item 344): the instances above (fixed).
+
+### BC-3075 A maximum drawn as estimated because of an input it is not read from
+
+- **Class**: a maximum over several series is drawn weak when any input is flagged ESTIMATED (BC-371), although the
+  number shown is the reading of one input; when that input is measured, the window marks a measurement as an
+  estimate.
+- **Seen in**: item 346 (2026-11-18): the CPU card's "Effective clock 5.55 GHz max" was weak because CCD 1's cores
+  were estimated, while the maximum was Core 0's measured clock on CCD 0.
+- **Search**: every value the window computes as the maximum or minimum of several series and draws through
+  `now::cards::aged` or the CPU card's `current` with all their ids (`rg -n "aged\(|current\(" crates/perfy/src/ui`,
+  then each call whose ids hold more than one series). Fixed: the CPU card's highest effective clock, the Now strip
+  CPU tile's, the CCD table's Busiest CPU (logical processors are not flagged now; the window draws whatever it
+  gets). Fine: the CCD table's clock pair (its mean reads every core), a CCD's hottest core on Intel (already read
+  from that core only), sums and means (every input counts), the GPU hotspot's maximum (one series' ring).
+- **Prevention**: `now::cards::max_reading` gives the maximum with the series it is read from, a measured one before
+  an estimated one of equal value; `cards::aged_max` ages the value by every input and weakens it for an estimated
+  input only when it is that series; `cards::max_hover` names the estimated inputs.
+- **Regression test**: `ui_now_cpu` `a_maximum_is_weak_only_when_its_own_input_is_estimated` (card, tile and
+  Busiest CPU, both themes).
+- **Instances**:
+  - 2026-11-20 (item 346): the three maxima above (fixed).

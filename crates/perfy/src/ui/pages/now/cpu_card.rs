@@ -386,6 +386,7 @@ impl<'a> CpuSeries<'a> {
                 })
                 .max_by(|a, b| a.0.total_cmp(&b.0))
         });
+        let max_cpu = cpu_view::busiest(lp_loads());
         let (cores_power, power_from) = match cpu_view::sum(powers.iter().map(|x| x.0)) {
             Some(w) => (Some(w), ids(&powers)),
             None => match self.value("cpu.power.cores", at) {
@@ -398,13 +399,15 @@ impl<'a> CpuSeries<'a> {
             ccd,
             load,
             utility: self.value("cpu.utility", at).map(|(v, _)| v),
-            max_cpu: cpu_view::busiest(lp_loads()),
+            max_cpu,
             clock: cpu_view::mean_max(clocks.iter().map(|x| x.0)),
             temp: temp.map(|(v, _)| v),
             cores_power,
             parked: cpu_view::parked(parked.iter().map(|x| x.1)),
             inputs: CcdInputs {
                 load: load_from,
+                busiest: max_cpu
+                    .and_then(|(lp, _)| loads.iter().find(|(l, _, _)| *l == lp).map(|x| x.2)),
                 max_cpu: load_ids,
                 clock: ids(&clocks),
                 temp: temp.map(|x| x.1).into_iter().collect(),
@@ -511,6 +514,8 @@ pub struct CcdRow {
 pub struct CcdInputs {
     pub load: Vec<SeriesId>,
     pub max_cpu: Vec<SeriesId>,
+    /// The series of the busiest logical processor, which Busiest CPU is read from (item 346).
+    pub busiest: Option<SeriesId>,
     pub clock: Vec<SeriesId>,
     pub temp: Vec<SeriesId>,
     pub cores_power: Vec<SeriesId>,
@@ -648,7 +653,34 @@ fn current(
     ids: &[SeriesId],
     text: String,
 ) -> (String, bool) {
-    // DEC-125: a value flagged IMPLAUSIBLE is shown as read, tagged, and weak.
+    demoted(model, profile, ids, cards::aged(model, profile, ids, text))
+}
+
+/// [`current`] for the maximum of the series `ids` read from `own` ([`cards::max_reading`]): weak for an estimated
+/// input only when `own` is (item 346, [`cards::aged_max`]).
+fn current_max(
+    model: &Model,
+    profile: &FormatProfile,
+    ids: &[SeriesId],
+    own: SeriesId,
+    text: String,
+) -> (String, bool) {
+    demoted(
+        model,
+        profile,
+        ids,
+        cards::aged_max(model, profile, ids, own, text),
+    )
+}
+
+/// `aged`, a value of the series `ids` with its age, as the card shows it: the tagged reading of an input flagged
+/// IMPLAUSIBLE instead (DEC-125: shown as read, tagged, and weak), and weak while the collector is not connected.
+fn demoted(
+    model: &Model,
+    profile: &FormatProfile,
+    ids: &[SeriesId],
+    aged: (String, bool),
+) -> (String, bool) {
     if let Some(tagged) = ids
         .iter()
         .filter_map(|id| model.series.get(id))
@@ -656,7 +688,7 @@ fn current(
     {
         return (tagged, true);
     }
-    let (text, weak) = cards::aged(model, profile, ids, text);
+    let (text, weak) = aged;
     (text, weak || !model.is_connected())
 }
 
@@ -778,22 +810,43 @@ fn series_item(
     })
 }
 
-/// The highest effective clock of the package's cores (of every processor's on several, DEC-190), as an item.
+/// The highest effective clock of the package's cores (of every processor's on several, DEC-190), as an item: drawn
+/// weak for an estimated core only when the maximum is that core's reading, the estimated cores named in the hover
+/// text (item 346).
 fn clock_item(ui: &egui::Ui, cpu: &CpuSeries, profile: &FormatProfile) -> Option<Item> {
     let model = cpu.model;
     let several = cpu.several();
-    let values: Vec<(f64, SeriesId)> = cpu
+    let cores: Vec<(SeriesId, f64, String)> = cpu
         .series
         .iter()
-        .filter(|(e, s)| {
-            matches!(e, Some(CpuEntity::Core { package, .. }) if several || *package == cpu.package)
-                && s.metric() == "cpu.freq.effective"
+        .filter_map(|(e, s)| match e {
+            Some(CpuEntity::Core { package, ccd, core })
+                if (several || *package == cpu.package) && s.metric() == "cpu.freq.effective" =>
+            {
+                let name = cpu.topology.core_name(*package, *ccd, *core);
+                model.last_value(s.id).map(|v| (s.id, v, name))
+            }
+            _ => None,
         })
-        .filter_map(|(_, s)| model.last_value(s.id).map(|v| (v, s.id)))
-        .filter(|(v, _)| !v.is_nan())
+        .filter(|(_, v, _)| !v.is_nan())
         .collect();
-    let hz = values.iter().map(|(v, _)| *v).reduce(f64::max)?;
-    let ids: Vec<SeriesId> = values.iter().map(|(_, id)| *id).collect();
+    let values: Vec<(SeriesId, f64)> = cores.iter().map(|(id, v, _)| (*id, *v)).collect();
+    let (own, hz) = cards::max_reading(model, &values)?;
+    let ids: Vec<SeriesId> = values.iter().map(|(id, _)| *id).collect();
+    let mut hover = if several {
+        "The highest effective clock among the cores of every processor.".to_owned()
+    } else {
+        "The highest effective clock among the cores.".to_owned()
+    };
+    let core_name = |id: SeriesId| {
+        cores
+            .iter()
+            .find(|(c, _, _)| *c == id)
+            .map_or_else(String::new, |(_, _, name)| name.clone())
+    };
+    if let Some(line) = cards::max_hover(model, &ids, own, core_name) {
+        hover = format!("{hover}\n{line}");
+    }
     Some(Item {
         label: "Effective clock".to_owned(),
         name: if several {
@@ -801,18 +854,15 @@ fn clock_item(ui: &egui::Ui, cpu: &CpuSeries, profile: &FormatProfile) -> Option
         } else {
             format!("CPU package {}: Max effective clock", cpu.package)
         },
-        shown: current(
+        shown: current_max(
             model,
             profile,
             &ids,
+            own,
             format!("{} max", super::strip::ghz(profile, hz)),
         ),
         strong: false,
-        hover: if several {
-            "The highest effective clock among the cores of every processor.".to_owned()
-        } else {
-            "The highest effective clock among the cores.".to_owned()
-        },
+        hover,
         width: widgets::live::texts_width(
             ui,
             [format!("{} max", super::strip::ghz(profile, 9.99e9))],
@@ -1471,7 +1521,11 @@ fn ccd_table(
                     .and_then(|(lp, _)| cpu.topology.find(lp))
                     .map(|l| cpu.topology.tooltip(&l));
                 let name = format!("{entity}: {}", cpu_view::MAX_CPU);
-                let shown = now(&i.max_cpu, dash(row.max_cpu.map(|(_, v)| ratio(v))));
+                let text = dash(row.max_cpu.map(|(_, v)| ratio(v)));
+                let shown = match i.busiest {
+                    Some(own) => current_max(model, profile, &i.max_cpu, own, text),
+                    None => now(&i.max_cpu, text),
+                };
                 value_cell(ui, &name, shown, false, max_hover.as_deref(), widths.0[3]);
                 let shown = now(&i.clock, dash(row.clock.map(|c| clock_text(profile, c))));
                 value_cell(

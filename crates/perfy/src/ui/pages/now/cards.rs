@@ -2507,12 +2507,74 @@ pub fn aged(
         Some(_) if text == DASH => (text, true),
         Some(age_us) => (format!("{text}{}", age_suffix(profile, age_us)), true),
         None => {
-            let estimated = ids
-                .iter()
-                .any(|id| matches!(model.freshness(*id), Some(Freshness::Estimated { .. })));
+            let estimated = ids.iter().any(|id| is_estimated(model, *id));
             (text, estimated)
         }
     }
+}
+
+/// Whether the latest sample of `id` is current and flagged ESTIMATED ([`Freshness::Estimated`]).
+fn is_estimated(model: &Model, id: SeriesId) -> bool {
+    matches!(model.freshness(id), Some(Freshness::Estimated { .. }))
+}
+
+/// The highest of `values` and the series it is read from (item 346): NaN left out, and of equal readings a
+/// measured one before an estimated one, so that the maximum is drawn as measured whenever a measured input gives
+/// it.
+pub fn max_reading(model: &Model, values: &[(SeriesId, f64)]) -> Option<(SeriesId, f64)> {
+    values
+        .iter()
+        .copied()
+        .filter(|(_, v)| !v.is_nan())
+        .max_by(|a, b| {
+            a.1.total_cmp(&b.1)
+                .then_with(|| is_estimated(model, b.0).cmp(&is_estimated(model, a.0)))
+        })
+}
+
+/// `text`, the maximum of the series `ids` read from `own` ([`max_reading`]), as [`aged`] gives a value (item 346,
+/// BC-3075): with the age of a stale input, which may hide a higher reading; drawn weak for an estimated input only
+/// when `own` is estimated, since the number shown is `own`'s reading ([`max_hover`] names the others).
+pub fn aged_max(
+    model: &Model,
+    profile: &FormatProfile,
+    ids: &[SeriesId],
+    own: SeriesId,
+    text: String,
+) -> (String, bool) {
+    if stale_age(model, ids).is_some() {
+        aged(model, profile, ids, text)
+    } else {
+        aged(model, profile, &[own], text)
+    }
+}
+
+/// The hover line of a maximum read from `own` among the series `ids` while an input is estimated (item 346): the
+/// input the maximum is read from and every estimated one, each by `name`, in the words of the first estimated
+/// input's source ([`crate::ui::model::estimated_text`]); `None` while no input is estimated.
+pub fn max_hover(
+    model: &Model,
+    ids: &[SeriesId],
+    own: SeriesId,
+    name: impl Fn(SeriesId) -> String,
+) -> Option<String> {
+    let estimated: Vec<SeriesId> = ids
+        .iter()
+        .copied()
+        .filter(|id| is_estimated(model, *id))
+        .collect();
+    let processors = matches!(
+        model.freshness(*estimated.first()?),
+        Some(Freshness::Estimated { processors: true })
+    );
+    let how = crate::ui::model::estimated_text(processors);
+    let how = how.strip_prefix("estimated: ").unwrap_or(how);
+    let names: Vec<String> = estimated.into_iter().map(&name).collect();
+    Some(format!(
+        "The maximum is {}'s reading. Estimated {how}: {}.",
+        name(own),
+        names.join(", ")
+    ))
 }
 
 /// The widest age of the range of `age_us` as [`FormatProfile::duration`] writes it (µs): 59 s, 59 min 59 s, 23 h 59

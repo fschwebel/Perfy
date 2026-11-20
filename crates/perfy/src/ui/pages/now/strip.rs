@@ -283,14 +283,12 @@ fn cpu(model: &Model, profile: &FormatProfile) -> Tile {
     let clocks: Vec<(SeriesId, f64)> = cpu_level(model, "cpu.freq.effective", |_| true)
         .filter_map(|(_, s)| model.last_value(s.id).map(|v| (s.id, v)))
         .collect();
-    let max_clock = clocks
-        .iter()
-        .map(|(_, v)| *v)
-        .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))));
-    if let Some(hz) = max_clock {
-        // As on the CPU card: a stale or estimated input makes the maximum not current.
+    if let Some((own, hz)) = super::cards::max_reading(model, &clocks) {
+        // As on the CPU card: a stale input makes the maximum not current, an estimated one only when the maximum
+        // is its reading (item 346).
         let ids: Vec<SeriesId> = clocks.iter().map(|(id, _)| *id).collect();
-        let shown = aged((model, profile), &ids, format!("{} max", ghz(profile, hz)));
+        let text = format!("{} max", ghz(profile, hz));
+        let shown = super::cards::aged_max(model, profile, &ids, own, text);
         secondary.push(Secondary::aged("Max effective clock", shown));
     }
     // BC-330: the source the CPU card shows (the preferred fresh one), not the first in catalogue order.

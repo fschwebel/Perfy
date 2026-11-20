@@ -319,7 +319,11 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   (TILE-SPARK-WIDTH). A value of a tile that is not current (an input with no sample for more than 2.5 periods, or
   estimated) is drawn in the tile's weak grey with the age of its oldest stale input, as on the cards (UIR-07, item
   343, `now::aged`): the headline ("68.9 %, 21 s old", a smaller step where it does not fit) and each line, the
-  hotspot's age before its maximum ("Hotspot 80.9 °C, 21 s old (max 81.8 °C)"). A sum over devices (all drives'
+  hotspot's age before its maximum ("Hotspot 80.9 °C, 21 s old (max 81.8 °C)"). A maximum over several inputs (the
+  highest effective clock on the tile and the CPU card, the CCD table's Busiest CPU) is weak for an estimated input
+  only when it is that input's reading, since the number shown is a measurement otherwise; a stale input still ages
+  it, since it may hide a higher reading. The CPU card's hover text of the clock names the core it is read from and
+  the estimated cores (item 346, `now::cards::aged_max`). A sum over devices (all drives'
   rates, the network's) counts the devices that read now and leaves out one that stopped (its card says so); with
   none reading it shows the last sum with its age. Frames' p99 is a dash while the game presents no frame (BC-302).
   Tests: `ui_tiles`.
