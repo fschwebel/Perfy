@@ -1367,7 +1367,10 @@ when the summary, enough running time or a stopped child's CPU reading is missin
 window, the result names the foreground changes (or the app's end, or the collector's other reason, read after a
 "the target changed" prefix) as why the evidence is incomplete, while a failed listing or log read, a child that
 was not read without stopping, and a log that may have left PresentMon records out (its limit of 20 records per key
-and minute) are problems of their own; no PresentMon process after the stop; the service SID's membership of
+and minute) are problems of their own; the collector's PresentMon records are kept as their judged values only
+(`presentmonRecords`: time, kind, child and target PIDs, job-limit check, run time, stop cause with a fixed detail,
+suppressed count; never their text, whose stop reasons name the foreground program, BC-147); no PresentMon process
+after the stop (`presentmonAfterStop`: IDs only); the service SID's membership of
 S-1-5-32-559 (not the member list); the service started again; a capture that never starts names a missing or
 unconnected agent instead of the user's 3D app; a service that cannot be read fails the step before the request,
 and nothing is stopped).

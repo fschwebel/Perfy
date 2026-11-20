@@ -2525,20 +2525,48 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 
 - **Class**: an elevated step reads a machine-wide list (trace sessions, group members, services, processes) to
   judge one or two entries and writes the whole list into `results\*.json`, which the reader account reads and
-  which may hold other vendors' or users' identifiers, against AGENTS.md section 10.
+  which may hold other vendors' or users' identifiers, against AGENTS.md section 10. The same holds for text copied
+  whole from a system or collector source that names other programs (a foreground application's image, a command
+  line), which is personal activity under AGENTS.md section 8.
 - **Seen in**: combined review 2026-10-06 (R4-F06): the SG4 C4 evidence wrote every ETW session name three times
-  where it needs only `Perfy_PM` and `RSXTraceSession`.
+  where it needs only `Perfy_PM` and `RSXTraceSession`. Second review of item 361 (2026-11-20): the frame-timing
+  evidence wrote the collector's `presentmon` records whole (`jobLines`, `presentmonLines`, also `fpsLines` and
+  `problemLines`), and their stop reasons name the foreground program ("the foreground is <image> (PID n)"), so a
+  game's name reached the result file; `presentmonAfterStop` kept the command line of every process with
+  PresentMon's image name, also one the user started with `--process_name <game>`.
 - **Search**: in `scripts/admin`, every `$Result.<name> =` or evidence field filled from `Get-CimInstance`,
   `Get-WinEvent`, `Get-ChildItem`, `GetValueNames`, `Get-PerfyGroupMemberSid*` or `Get-PerfyEtwSessionName`
-  without a filter to Perfy's own objects; each recorded value is a presence, a count or a difference.
+  without a filter to Perfy's own objects; each recorded value is a presence, a count or a difference. Also every
+  field filled with text from the collector's log (`Get-PerfyCollectorLogLine`, `Read-PerfySharedText`) or a
+  process's command line or parent (`rg -n "Get-PerfyCollectorLogLine|Read-PerfySharedText|commandLine|parentName"
+  scripts/admin/PerfyAdmin.psm1`), checked on 2026-11-20: the frame-timing record (the instance); `child` and
+  `children` keep the command line of the collector's own children only (filtered by parent), which the collector
+  builds from fixed arguments and the target's PID; the agent checks match their log records and keep a boolean or a
+  problem text, which quotes the image of a connection that claimed the agent worker's PID when it is not the
+  installed agent (the collector's log redacts profile folders, `perfy-model` log.rs); the agent records (`agent.summary`, `agent.parents`) keep Perfy's own agent
+  processes and, by design for MSI-T14 (R9-F04), the image name of the program that started the agent supervisor;
+  `etwChanged` keeps the names of trace sessions started or stopped during the step (R4-F06); the msiexec and rm_probe
+  outputs are read for their verdicts.
 - **Prevention**: the full list stays in memory; the record holds presence (`Get-PerfyEtwSessionPresence`), a
   membership read by SID (`Test-PerfyGroupMember`) or the added and removed names (`Compare-PerfyEtwSessionName`,
-  `Compare-PerfyServiceDigest`).
+  `Compare-PerfyServiceDigest`). Text from the collector or the system is reduced to the values the judgement uses
+  (`ConvertFrom-PerfyPresentMonRecord`: time, kind, PIDs, job-limit check, run time, stop cause and a fixed detail,
+  suppressed count; `Get-PerfyPresentMonAfterStop`: process and parent IDs); a reason is named by a fixed text
+  (`Get-PerfyPresentMonStopDetail`), never copied.
 - **Regression test**: `scripts/admin/tests/MsiUpgrade.Tests.ps1` (both shells): the upgrade step's `-WhatIf`
   result holds the presence record and none of the machine's other session names.
+  `scripts/admin/tests/FrameTiming.Tests.ps1` (both shells): collector records and a foreign PresentMon process that
+  name a program never put that name into the serialized result or the problem texts; the evidence function
+  stores no log line; the stop details are fixed texts.
 - **Instances**:
   - R4-F06 2026-10-06: `etwBefore`, `etwDuring`, `etwAfter` (fixed: presence, plus `etwChanged`).
   - R4-F06 2026-10-06: `logUsers` listed every Performance Log Users member (fixed: `serviceInLogUsers`).
+  - 2026-11-20 (item 361, second review): `frameTiming.jobLines`, `presentmonLines`, `fpsLines`, `problemLines`
+    (fixed: `presentmonRecords`, the judged values only), `presentmonAfterStop` (fixed: IDs only), and the problem
+    text of a stop for another reason, which quoted the collector's reason (fixed: a fixed text).
+  - Left as designed, 2026-11-20: `agent.parents` and `agent.summary.*.parentName` (R9-F04, the program that
+    started Perfy's agent: `explorer.exe` for the Run value, `perfy.exe` for the window), and `etwChanged` (the trace
+    sessions that started or stopped during the step).
 
 ### BC-148 Outcome counted as this call's action without proof that this call caused it
 

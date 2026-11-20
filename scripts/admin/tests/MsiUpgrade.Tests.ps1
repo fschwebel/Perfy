@@ -948,7 +948,15 @@ try {
             restarted           = $true
         }
     }
-    Assert-That (@(Get-PerfyFrameTimingProblem -Evidence (& $good)).Count -eq 0) ('complete evidence passes: ' + (@(Get-PerfyFrameTimingProblem -Evidence (& $good)) -join '; '))
+    # Item 361 (BC-147): the step stores the collector's records as their judged values; the fixtures give the lines.
+    $judgeLines = {
+        param($E)
+        $copy = [ordered]@{}
+        foreach ($k in @($E.Keys)) { if (@('jobLines', 'fpsLines') -cnotcontains $k) { $copy[$k] = $E[$k] } }
+        $copy.presentmonRecords = [object[]]@(ConvertFrom-PerfyPresentMonRecord -Lines ([string[]]@(@($E['jobLines']) + @($E['fpsLines']) | Where-Object { $null -ne $_ })))
+        Get-PerfyFrameTimingProblem -Evidence $copy
+    }
+    Assert-That (@(& $judgeLines (& $good)).Count -eq 0) ('complete evidence passes: ' + (@(& $judgeLines (& $good)) -join '; '))
     $cases = @(
         @{ why = 'no capture'; edit = { param($e) $e.child = $null }; want = 'no PresentMon capture started' },
         @{ why = 'another argument'; edit = { param($e) $e.child.commandLine = $e.child.commandLine + ' --process_name x.exe' }; want = 'command line' },
@@ -988,17 +996,17 @@ try {
     foreach ($c in $cases) {
         $e = & $good
         $null = & $c.edit $e
-        $found = (@(Get-PerfyFrameTimingProblem -Evidence $e) -join '; ')
+        $found = (@(& $judgeLines $e) -join '; ')
         Assert-That ($found.Contains($c.want)) ($c.why + ' is reported: ' + $found)
     }
     # R25b-F02 (BC-295): the job record of a child restarted for the same target carries a suffix after the limits.
     $e = & $good
     $e.jobLines = [string[]]@($e.jobLines[0] + '; restarted for the same target: the target left the foreground for 5 s')
-    $found = @(Get-PerfyFrameTimingProblem -Evidence $e) -join '; '
+    $found = @(& $judgeLines $e) -join '; '
     Assert-That ($found -eq '') ('the job record of a restarted child passes: ' + $found)
     $e = & $good
     $e.jobLines = [string[]]@($e.jobLines[0] + '0')
-    Assert-That ((@(Get-PerfyFrameTimingProblem -Evidence $e) -join '; ').Contains('no start of child PID 4100')) 'other limits that only start like the designed ones fail'
+    Assert-That ((@(& $judgeLines $e) -join '; ').Contains('no start of child PID 4100')) 'other limits that only start like the designed ones fail'
     # The collector log: records at or after the start that contain the text; older records and other text are not.
     $logs = Join-Path $work 'logs'
     $null = New-Item -ItemType Directory -Path $logs

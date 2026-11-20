@@ -71,7 +71,6 @@ $record = {
         captureEnd          = (& $at '10:02:18.000')
         jobLines            = $JobLines
         problemLines        = [string[]]@()
-        presentmonLines     = [string[]]@($JobLines + $FpsLines)
         stopped             = $true
         stopState           = 'Stopped'
         etwAfter            = [ordered]@{ perfyPm = $false; rsxTraceSession = $false }
@@ -81,6 +80,15 @@ $record = {
         logUsersDetail      = 'cim listed, adsi listed'
         restarted           = $true
     }
+}
+# The step stores the collector's records as their judged values (ConvertFrom-PerfyPresentMonRecord, item 361,
+# BC-147); the fixtures give the lines (jobLines, fpsLines, extraLines), which this turns into that record.
+$judge = {
+    param($E)
+    $copy = [ordered]@{}
+    foreach ($k in @($E.Keys)) { if (@('jobLines', 'fpsLines', 'extraLines') -cnotcontains $k) { $copy[$k] = $E[$k] } }
+    $copy.presentmonRecords = [object[]]@(ConvertFrom-PerfyPresentMonRecord -Lines ([string[]]@(@($E['jobLines']) + @($E['fpsLines']) + @($E['extraLines']) | Where-Object { $null -ne $_ })))
+    Get-PerfyFrameTimingProblem -Evidence $copy
 }
 # The shape of a capture whose 3D app left the foreground (item 357 F04): the first child and two restarted ones were
 # listed and measured, one more started and stopped between two listings, PresentMon ran for 53.3 s of the 75 s CPU
@@ -120,7 +128,7 @@ $complete = {
 try {
     Invoke-Section 'judgement' {
     # --- the judgement over every child of the window ---------------------------------------------------------------
-    $found = @(Get-PerfyFrameTimingProblem -Evidence (& $restarts))
+    $found = @(& $judge (& $restarts))
     $text = $found -join '; '
     Assert-That ($found.Count -eq 1) ('one problem names why the evidence is incomplete: ' + $text)
     Assert-That ($text.Contains('the evidence is incomplete because the 3D app left the foreground 3 time(s) during the capture')) ('the foreground changes are the reason: ' + $text)
@@ -132,7 +140,7 @@ try {
     Assert-That (-not $text.Contains('the new collector logged no frame.fps summary')) ('no separate missing-summary problem: ' + $text)
     Assert-That (-not $text.Contains('explorer.exe') -and -not $text.Contains('3900') -and -not $text.Contains('6666')) ('no other window''s name and no child of an earlier target: ' + $text)
 
-    $found = @(Get-PerfyFrameTimingProblem -Evidence (& $complete))
+    $found = @(& $judge (& $complete))
     Assert-That ($found.Count -eq 0) ('a switch the evidence still covers passes: ' + ($found -join '; '))
 
     $cases = @(
@@ -156,88 +164,88 @@ try {
     foreach ($c in $cases) {
         $e = & $complete
         $null = & $c.edit $e
-        $found = (@(Get-PerfyFrameTimingProblem -Evidence $e) -join '; ')
+        $found = (@(& $judge $e) -join '; ')
         Assert-That ($found.Contains($c.want)) ($c.why + ' is reported: ' + $found)
     }
     # Review L2 (b): a child that was not read and did not stop is not put down to the switches.
     $e = & $complete
     $e.children[1].cpuSeconds = -1.0
-    $found = @(Get-PerfyFrameTimingProblem -Evidence $e)
+    $found = @(& $judge $e)
     $alone = @($found | Where-Object { $_.Contains('the CPU of PresentMon child PID 4101 was not read, and it did not stop during the capture') })
     $blamed = @($found | Where-Object { $_.Contains('incomplete because') -and $_.Contains('4101 was not') })
     Assert-That (($alone.Count -eq 1) -and ($blamed.Count -eq 0) -and -not $alone[0].Contains('incomplete because')) ('Review L2: a child that did not stop is reported on its own: ' + ($found -join '; '))
     $e = & $complete
     $e.fpsLines = [string[]]@()
     $e.fpsReadError = 'the file is locked'
-    $found = @(Get-PerfyFrameTimingProblem -Evidence $e)
+    $found = @(& $judge $e)
     Assert-That (@($found | Where-Object { $_.Contains('incomplete because') -and $_.Contains('locked') }).Count -eq 0) ('Review L2: a failed read is not put down to the switches: ' + ($found -join '; '))
     # A child that started after the CPU window needs no CPU reading, but its job record is checked.
     $e = & $complete
     $e.jobLines = [string[]]@($e.jobLines) + [string[]]@((& $stopped '10:01:30.000' 4101 '7777' 59 $left), (& $started '10:01:40.000' 4104 '7777' ('; restarted for the same target: child PID 4101 stopped: ' + $left)))
-    $found = @(Get-PerfyFrameTimingProblem -Evidence $e)
+    $found = @(& $judge $e)
     Assert-That ($found.Count -eq 0) ('a child started after the CPU window needs no reading: ' + ($found -join '; '))
     $e.jobLines = [string[]]@($e.jobLines | ForEach-Object { if ($_.Contains('child PID 4104 started')) { $_.Replace('rate 100', 'rate 1000') } else { $_ } })
-    $found = (@(Get-PerfyFrameTimingProblem -Evidence $e) -join '; ')
+    $found = (@(& $judge $e) -join '; ')
     Assert-That ($found.Contains('no start of child PID 4104 for PID 7777')) ('its job limits are checked: ' + $found)
     # A stop after the end of the capture (the service stop) is not a reason.
     $e = & $complete
     $e.fpsLines = [string[]]@()
     $e.jobLines = [string[]]@($e.jobLines | Where-Object { -not $_.Contains('stopped after') }) + [string[]]@(& $stopped '10:02:30.000' 4101 '7777' 119 'the capture stops')
-    $found = (@(Get-PerfyFrameTimingProblem -Evidence $e) -join '; ')
+    $found = (@(& $judge $e) -join '; ')
     Assert-That ($found.Contains('the new collector logged no frame.fps summary for PID 7777 (60 s of frames above 0)') -and -not $found.Contains('incomplete because')) ('without a stop in the window the missing summary is named as before: ' + $found)
     # The app that ended, another target in front, and a PresentMon failure are named with the collector's reason.
     $e = & $restarts
     $e.jobLines = [string[]]@($e.jobLines | ForEach-Object { if ($_.Contains('child PID 4101 for PID 7777')) { $_.Replace($left, 'no target is named: the target check found it gone') } elseif ($_.Contains('child PID 4102 for PID 7777')) { $_.Replace(' INFO  ', ' WARN  ').Replace($left, 'PresentMon ended (exit code 1)') } else { $_ } })
-    $found = (@(Get-PerfyFrameTimingProblem -Evidence $e) -join '; ')
+    $found = (@(& $judge $e) -join '; ')
     Assert-That ($found.Contains('the 3D app left the foreground 1 time(s)') -and $found.Contains('the 3D app ended during the capture (the collector stopped PresentMon child PID 4101 after 13 s)') -and $found.Contains('PresentMon child PID 4102 stopped after 0 s: PresentMon ended (exit code 1)')) ('each kind of stop is named: ' + $found)
     $e = & $restarts
     $e.jobLines = [string[]]@($e.jobLines | ForEach-Object { if ($_.Contains('stopped after')) { $_.Replace($left, 'no target is named: the target check found it gone') } else { $_ } })
-    $found = (@(Get-PerfyFrameTimingProblem -Evidence $e) -join '; ')
+    $found = (@(& $judge $e) -join '; ')
     Assert-That ($found.Contains('the 3D app ended during the capture') -and -not $found.Contains('Keep the 3D app in front')) ('an app that ended gets no advice to keep it in front: ' + $found)
     # Review L2 (a): a target change names the collector's reason for dropping the target, here the app's end.
     $e = & $restarts
     $e.jobLines = [string[]]@($e.jobLines | ForEach-Object { if ($_.Contains('child PID 4100 for PID 7777')) { $_.Replace($left, 'the target changed to PID 8888: the target check found it gone (its process exited, or its PID or session changed)') } else { $_ } })
-    $found = (@(Get-PerfyFrameTimingProblem -Evidence $e) -join '; ')
+    $found = (@(& $judge $e) -join '; ')
     Assert-That ($found.Contains('the 3D app left the foreground 2 time(s)') -and $found.Contains('the 3D app ended during the capture (the collector stopped PresentMon child PID 4100 after 10 s)')) ('Review L2: a target change after the app ended is its end: ' + $found)
     $e = & $complete
     $e.children[1].commandLine = & $command '8888'
     $e.jobLines = [string[]]@($e.jobLines | ForEach-Object { if ($_.Contains('child PID 4101 started')) { (& $started '10:00:31.000' 4101 '8888') } elseif ($_.Contains('child PID 4100 for PID 7777')) { $_.Replace($left, 'the target changed to PID 8888: the classifier rule named PID 8888 for 3 s') } else { $_ } })
     $e.fpsLines = [string[]]@(& $summaryOf '10:01:55.000' '8888')
-    $found = @(Get-PerfyFrameTimingProblem -Evidence $e)
+    $found = @(& $judge $e)
     Assert-That ($found.Count -eq 0) ('the summary of the new target counts: ' + ($found -join '; '))
     $e.fpsLines = [string[]]@()
-    $found = (@(Get-PerfyFrameTimingProblem -Evidence $e) -join '; ')
+    $found = (@(& $judge $e) -join '; ')
     Assert-That ($found.Contains('the 3D app left the foreground 1 time(s)') -and $found.Contains('no frame.fps summary for PID 7777 or 8888')) ('another app named by the rule is a foreground change: ' + $found)
     # Review M3: a start record with a listed child's PID long after that child's creation is another child (a reused PID).
     $e = & $complete
     $e.children[1].lastSecond = 42.0
     $e.children[1].running = $false
     $e.jobLines = [string[]]@($e.jobLines) + [string[]]@((& $stopped '10:00:45.500' 4101 '7777' 14 $left), (& $started '10:00:50.000' 4100 '7777' ('; restarted for the same target: child PID 4101 stopped: ' + $left)), (& $stopped '10:00:50.800' 4100 '7777' 0 $left))
-    $found = (@(Get-PerfyFrameTimingProblem -Evidence $e) -join '; ')
+    $found = (@(& $judge $e) -join '; ')
     Assert-That ($found.Contains('the CPU of PresentMon child PID 4100 was not measured') -and $found.Contains('the collector started 2 new child(ren) in the window')) ('Review M3: a reused PID in the log is another child: ' + $found)
     # Review L3: a stop of a child whose start the log lacks is an unmeasured child; a log that left records out says so.
     $e = & $complete
     $e.jobLines = [string[]]@($e.jobLines) + [string[]]@(& $stopped '10:00:27.000' 4150 '7777' 2 $left)
-    $found = (@(Get-PerfyFrameTimingProblem -Evidence $e) -join '; ')
+    $found = (@(& $judge $e) -join '; ')
     Assert-That ($found.Contains('the CPU of PresentMon child PID 4150 was not measured') -and $found.Contains('no start of child PID 4150')) ('Review L3: a stop without its start is a child: ' + $found)
     $e = & $complete
-    $e.presentmonLines = [string[]]@($e.presentmonLines) + [string[]]@((& $started '10:00:31.000' 4101 '7777') + ' suppressed=3')
-    $found = (@(Get-PerfyFrameTimingProblem -Evidence $e) -join '; ')
+    $e.extraLines = [string[]]@((& $started '10:00:31.000' 4101 '7777') + ' suppressed=3')
+    $found = (@(& $judge $e) -join '; ')
     Assert-That ($found.Contains('the collector left 3 PresentMon record(s) out of its log')) ('Review L3: a suppressed= field is reported: ' + $found)
     $burst = [string[]]@(for ($i = 0; $i -lt 20; $i++) { (& $at ('10:00:' + (10 + 2 * $i).ToString('00', [System.Globalization.CultureInfo]::InvariantCulture) + '.000')) + ' INFO  presentmon: frame target PID 1 of session 1 is gone' })
-    Assert-That ((Get-PerfyPresentMonLogGap -Lines $burst -From ([DateTime]'2026-10-06T10:00:01Z').ToUniversalTime() -To ([DateTime]'2026-10-06T10:02:18Z').ToUniversalTime()).Contains('20 PresentMon records within one minute')) 'Review L3: 20 records within one minute are a reason'
-    Assert-That ((Get-PerfyPresentMonLogGap -Lines ([string[]]@($burst | Select-Object -Skip 1)) -From ([DateTime]'2026-10-06T10:00:01Z').ToUniversalTime()) -ceq '') 'Review L3: 19 records within one minute are none'
+    Assert-That ((Get-PerfyPresentMonLogGap -Records (ConvertFrom-PerfyPresentMonRecord -Lines $burst) -From ([DateTime]'2026-10-06T10:00:01Z').ToUniversalTime() -To ([DateTime]'2026-10-06T10:02:18Z').ToUniversalTime()).Contains('20 PresentMon records within one minute')) 'Review L3: 20 records within one minute are a reason'
+    Assert-That ((Get-PerfyPresentMonLogGap -Records (ConvertFrom-PerfyPresentMonRecord -Lines ([string[]]@($burst | Select-Object -Skip 1))) -From ([DateTime]'2026-10-06T10:00:01Z').ToUniversalTime()) -ceq '') 'Review L3: 19 records within one minute are none'
     $spread = [string[]]@(for ($i = 0; $i -lt 20; $i++) { (& $at ('10:0' + [string][int][Math]::Floor($i / 10) + ':' + (5 * ($i % 10) + 5).ToString('00', [System.Globalization.CultureInfo]::InvariantCulture) + '.000')) + ' INFO  presentmon: frame target PID 1 of session 1 is gone' })
-    Assert-That ((Get-PerfyPresentMonLogGap -Lines $spread -From ([DateTime]'2026-10-06T10:00:01Z').ToUniversalTime()) -ceq '') 'Review L3: 20 records over more than a minute are none'
-    $keyed = @(Select-PerfyPresentMonKeyLine -Lines ([string[]]@(((& $at '09:58:00.000') + ' INFO  presentmon: x'), ((& $at '10:00:05.000') + ' INFO  presentmon: y'), ((& $at '10:00:06.000') + ' WARN  ipc: presentmon: z'), ((& $at '10:03:00.000') + ' INFO  presentmon: w'))) -From ([DateTime]'2026-10-06T09:59:01Z').ToUniversalTime() -To ([DateTime]'2026-10-06T10:02:18Z').ToUniversalTime())
-    Assert-That (($keyed.Count -eq 1) -and $keyed[0].EndsWith('presentmon: y')) ('Review L3: only the key presentmon within the span is kept: ' + ($keyed -join ' | '))
+    Assert-That ((Get-PerfyPresentMonLogGap -Records (ConvertFrom-PerfyPresentMonRecord -Lines $spread) -From ([DateTime]'2026-10-06T10:00:01Z').ToUniversalTime()) -ceq '') 'Review L3: 20 records over more than a minute are none'
+    $keyed = @(ConvertFrom-PerfyPresentMonRecord -Lines ([string[]]@(((& $at '10:00:05.000') + ' INFO  presentmon: frame target PID 1 of session 1 is gone'), ((& $at '10:00:06.000') + ' WARN  ipc: presentmon: z'), ((& $at '10:00:07.000') + ' INFO  presentmon: frame.fps written for PID 7777 of session 1: 60 s above 0, median 59.98, min 58.00, max 60.10'))))
+    Assert-That (($keyed.Count -eq 2) -and ($keyed[0]['kind'] -ceq 'other') -and ($keyed[1]['kind'] -ceq 'summary') -and ($keyed[1]['target'] -ceq '7777') -and ($keyed[1]['median'] -eq 59.98)) ('Review L3: every record of the key presentmon is kept, as its values: ' + ($keyed | ConvertTo-Json -Compress))
     # BC-3069: a missing record of the processes after the stop is a missing read, not one process.
     $e = & $complete
     $e.Remove('presentmonAfterStop')
-    $found = (@(Get-PerfyFrameTimingProblem -Evidence $e) -join '; ')
+    $found = (@(& $judge $e) -join '; ')
     Assert-That ($found.Contains('the PresentMon processes after the service stop were not read') -and -not $found.Contains('remains')) ('a missing record is not one process: ' + $found)
     # A capture whose processes could not be listed says so.
-    $found = (@(Get-PerfyFrameTimingProblem -Evidence ([ordered]@{ child = $null; waitedSeconds = 180; listError = 'the WMI service is busy' })) -join '; ')
+    $found = (@(& $judge ([ordered]@{ child = $null; waitedSeconds = 180; listError = 'the WMI service is busy' })) -join '; ')
     Assert-That ($found.Contains('the PresentMon processes were not listed (the WMI service is busy)')) ('a failed listing is named: ' + $found)
 
     }
@@ -443,7 +451,7 @@ try {
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($modulePath, [ref]$tokens, [ref]$errors)
     $functions = @{}
     foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) { $functions[$f.Name] = $f }
-    $item = @('Get-PerfyPresentMonProcess', 'Get-PerfyProcessCpuTime', 'Get-PerfyLogTimeText', 'Measure-PerfyPresentMonChild', 'Get-PerfyPresentMonCoverage', 'Select-PerfyFpsSummary', 'Wait-PerfyFpsSummary', 'Get-PerfyPresentMonStopCause', 'ConvertFrom-PerfyPresentMonRecord', 'Select-PerfyPresentMonKeyLine', 'Get-PerfyPresentMonLogGap', 'Get-PerfyFrameTimingGapProblem', 'Get-PerfyFrameTimingProblem', 'Get-PerfyFrameTimingRequest', 'Invoke-PerfyFrameTimingEvidence')
+    $item = @('Get-PerfyPresentMonProcess', 'Get-PerfyProcessCpuTime', 'Get-PerfyLogTimeText', 'Measure-PerfyPresentMonChild', 'Get-PerfyPresentMonCoverage', 'Select-PerfyFpsSummary', 'Wait-PerfyFpsSummary', 'Get-PerfyPresentMonStopCause', 'ConvertFrom-PerfyPresentMonRecord', 'Get-PerfyPresentMonStopDetail', 'Get-PerfyPresentMonAfterStop', 'Get-PerfyPresentMonLogGap', 'Get-PerfyFrameTimingGapProblem', 'Get-PerfyFrameTimingProblem', 'Get-PerfyFrameTimingRequest', 'Invoke-PerfyFrameTimingEvidence')
     foreach ($name in $item) {
         Assert-That ($functions.ContainsKey($name)) ('the module defines ' + $name)
         if (-not $functions.ContainsKey($name)) { continue }
@@ -452,6 +460,15 @@ try {
         $assigned = @($fn.Body.FindAll({ param($n) (($n -is [System.Management.Automation.Language.AssignmentStatementAst]) -and ($n.Left -is [System.Management.Automation.Language.VariableExpressionAst])) -or ($n -is [System.Management.Automation.Language.ForEachStatementAst]) }, $true) | ForEach-Object { if ($_ -is [System.Management.Automation.Language.ForEachStatementAst]) { $_.Variable.VariablePath.UserPath } else { $_.Left.VariablePath.UserPath } })
         $taken = @($assigned | Where-Object { $v = $_; @($typed | Where-Object { ($_ -ieq $v) -and ($_ -cne $v) }).Count -gt 0 })
         Assert-That ($taken.Count -eq 0) ('Review L1: ' + $name + ' assigns a parameter under another case: ' + ($taken -join ', '))
+    }
+    if ($functions.ContainsKey('Invoke-PerfyFrameTimingEvidence')) {
+        # BC-147: the evidence stores no line of the collector's log, only ConvertFrom-PerfyPresentMonRecord's values.
+        $stored = @($functions['Invoke-PerfyFrameTimingEvidence'].Body.FindAll({ param($n) ($n -is [System.Management.Automation.Language.AssignmentStatementAst]) -and ($n.Left -is [System.Management.Automation.Language.MemberExpressionAst]) }, $true) | ForEach-Object { [string]$_.Left.Member } | Where-Object { $_ -cmatch 'Lines\z' })
+        Assert-That ($stored.Count -eq 0) ('BC-147: the evidence stores no log lines: ' + ($stored -join ', '))
+    }
+    if ($functions.ContainsKey('Read-PerfyStoppedServiceEvidence')) {
+        $reads = @($functions['Read-PerfyStoppedServiceEvidence'].Body.FindAll({ param($n) ($n -is [System.Management.Automation.Language.CommandAst]) -and ($n.GetCommandName() -ceq 'Get-PerfyPresentMonAfterStop') }, $true))
+        Assert-That ($reads.Count -eq 1) 'BC-147: the processes after the stop are kept as IDs (Get-PerfyPresentMonAfterStop)'
     }
     if ($functions.ContainsKey('Invoke-PerfyFrameTimingEvidence')) {
         $evidence = $functions['Invoke-PerfyFrameTimingEvidence']
@@ -488,6 +505,49 @@ try {
     $w = Wait-PerfyFpsSummary -Since $since -Targets @('7777') -Seconds 0 -LogFolder (Join-Path $work 'absent')
     Assert-That ((@($w.lines).Count -eq 0) -and ($w.readError -ceq '')) ('a missing log folder is no summary: ' + ($w | ConvertTo-Json -Compress))
 
+    }
+    Invoke-Section 'privacy' {
+    # --- BC-147: the result keeps the judged values of the collector's records, never a program's name ---------------
+    $name = 'game.exe'
+    $leftFor = 'no target is named: it left the foreground for 5 s: the foreground is ' + $name + ' (PID 100) (5 s)'
+    $lines = [string[]]@(
+        (& $started '10:00:00.000' 4100 '7777'),
+        (& $stopped '10:00:23.500' 4100 '7777' 23 $leftFor),
+        (& $started '10:00:31.000' 4101 '7777' ('; restarted for the same target: child PID 4100 stopped: ' + $leftFor)),
+        (& $stopped '10:00:40.000' 4101 '7777' 9 ('no target is named: the app map names ' + $name + ' a launcher')),
+        (& $started '10:00:41.000' 4102 '7777'),
+        (& $stopped '10:00:42.000' 4102 '7777' 1 ('the target changed to PID 8888: the target check found it gone; ' + $name)),
+        ((& $at '10:00:43.000') + ' INFO  presentmon: frame target PID 7777 of session 1 is gone (' + $name + ')'),
+        (& $summaryOf '10:01:50.000' '7777')
+    )
+    $e = & $complete
+    $e.Remove('jobLines')
+    $e.Remove('fpsLines')
+    $e.presentmonRecords = [object[]]@(ConvertFrom-PerfyPresentMonRecord -Lines $lines)
+    $foreign = [ordered]@{ id = 5000; parentId = 6000; commandLine = ('"C:\Tools\PresentMon-2.6.0-x64.exe" --process_name ' + $name); createdTicks = [long]1; cpuTicks = [long]1 }
+    $e.presentmonAfterStop = @(Get-PerfyPresentMonAfterStop -Processes @($foreign))
+    $problems = @(Get-PerfyFrameTimingProblem -Evidence $e)
+    $result = [ordered]@{ frameTiming = $e; steps = @([ordered]@{ name = 'frame-timing'; ok = ($problems.Count -eq 0); detail = ($problems -join '; ') }) }
+    $json = $result | ConvertTo-Json -Depth 10
+    Assert-That (-not $json.ToLowerInvariant().Contains($name)) ('BC-147: no other program''s name in the serialized result: ' + $json)
+    Assert-That (($problems -join '; ').Contains('PresentMon child PID 4101 stopped after 9 s: another reason (see the collector log)')) ('a stop for another reason is named by a fixed text: ' + ($problems -join '; '))
+    Assert-That ((@($e.presentmonRecords | Where-Object { $_['kind'] -ceq 'stop' } | ForEach-Object { $_['cause'] }) -join ',') -ceq 'foreground,other,gone') ('the causes are kept: ' + ($e.presentmonRecords | ConvertTo-Json -Compress))
+    Assert-That ((@($e.presentmonRecords | ForEach-Object { $_['kind'] }) -join ',') -ceq 'start,stop,start,stop,start,stop,other,summary') ('every record of the key is kept, as its values: ' + ($e.presentmonRecords | ConvertTo-Json -Compress))
+    Assert-That ((@($e.presentmonAfterStop).Count -eq 1) -and ((@($e.presentmonAfterStop[0].Keys) -join ',') -ceq 'id,parentId')) ('the processes after the stop keep their IDs only: ' + ($e.presentmonAfterStop | ConvertTo-Json -Compress))
+    $details = [ordered]@{
+        'PresentMon ended (exit code 3221225781)'                                                                 = 'PresentMon ended (exit code 3221225781)'
+        'PresentMon ended (its output closed)'                                                                    = 'PresentMon ended (its output closed)'
+        'PresentMon output flood (over 1048576 B/s for 3 s)'                                                      = 'PresentMon output flood (over 1048576 B/s for 3 s)'
+        'no target is named: the session check failed (the agent''s session changed, or the process is outside it)' = 'the session check failed'
+        'the capture stops'                                                                                       = 'the capture stops'
+        'no target is named: the online classifier stops'                                                         = 'the online classifier stops'
+        ('no target is named: the app map names ' + $name + ' a launcher')                                        = 'another reason (see the collector log)'
+        ('PresentMon ended (exit code 1) ' + $name)                                                               = 'PresentMon ended (exit code 1)'
+    }
+    foreach ($why in @($details.Keys)) {
+        $detail = Get-PerfyPresentMonStopDetail -Why $why
+        Assert-That ($detail -ceq $details[$why]) ('the detail of [' + $why + '] is [' + $details[$why] + '], not [' + $detail + ']')
+    }
     }
     Invoke-Section 'request' {
     # --- the request printed before the capture ---------------------------------------------------------------------

@@ -7071,99 +7071,144 @@ function Get-PerfyPresentMonStopCause {
     return 'other'
 }
 
+function Get-PerfyPresentMonStopDetail {
+    <#
+    .SYNOPSIS
+    Item 361 (BC-147): the part of a PresentMon child's stop reason that the result may name, for a stop of cause
+    'other': one of the collector's fixed texts (PresentMon ended with an exit code or its output closed, an output
+    flood, a reader thread that did not start, the session check, the capture or the online classifier stopping),
+    else 'another reason (see the collector log)'. A reason can name other programs (the foreground's image, the app
+    map's), so it is never copied whole. Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowEmptyString()][AllowNull()][string]$Why)
+    $text = [string]$Why
+    if ($text -cmatch '\Ano target is named: (.*)\z') { $text = [string]$Matches[1] }
+    elseif ($text -cmatch '\Athe target changed to PID [0-9]{1,10}: (.*)\z') { $text = [string]$Matches[1] }
+    if ($text -cmatch '\A(PresentMon ended \((exit code -?[0-9]{1,10}|its output closed)\))') { return $Matches[1] }
+    if ($text -cmatch '\A(PresentMon output flood \(over [0-9]{1,20} B/s for [0-9]{1,10} s\))') { return $Matches[1] }
+    if ($text -cmatch '\Aa reader thread for the PresentMon child could not be started') { return 'a reader thread for the PresentMon child could not be started' }
+    if ($text -cmatch '\Athe session check (failed|withheld it)') { return 'the session check failed' }
+    if ($text -cmatch '\Athe capture stops') { return 'the capture stops' }
+    if ($text -cmatch '\Athe online classifier stops') { return 'the online classifier stops' }
+    return 'another reason (see the collector log)'
+}
+
 function ConvertFrom-PerfyPresentMonRecord {
     <#
     .SYNOPSIS
-    Item 361: the collector's records of its PresentMon children among -Lines, oldest first, each matched from the
-    record's start (R25-F02, BC-73). A start ('INFO  presentmon: PresentMon child PID <c> started for PID <t> of session
-    <n>: <job limits>[; restarted for the same target: <why>]') is {at, kind = 'start', child, target, limits (whether
-    the job limits are the designed ones)}; a start whose limits were not read ('WARN  presentmon: PresentMon child PID
-    <c> started; ...') has target '' and limits $false. A stop ('PresentMon child PID <c> for PID <t> of session <n>
-    stopped after <s> s: <why>', INFO or WARN, supervisor.rs stop_child, BC-295) is {at, kind = 'stop', child,
-    target, ran, why, cause} (cause: Get-PerfyPresentMonStopCause). A line without a time or of another record is
-    skipped. Pure.
+    Item 361: the collector's records of the key presentmon among -Lines, oldest first, each matched from the
+    record's start (R25-F02, BC-73), reduced to the values the frame-timing judgement uses (BC-147: a record's text
+    can name other programs, the foreground's image in a stop reason, so no text is kept). Every record has at (its
+    UTC time, as the log writes it), kind and, when the collector left records of the key out of its log before it
+    (its limit per key and minute), suppressed (their count). A start ('INFO  presentmon: PresentMon child PID <c>
+    started for PID <t> of session <n>: <job limits>[; restarted for the same target: <why>]') adds child, target and
+    limits (whether the job limits are the designed ones); a start whose limits were not read ('WARN  presentmon:
+    PresentMon child PID <c> started; ...') has target '' and limits $false. A stop ('PresentMon child PID <c> for PID
+    <t> of session <n> stopped after <s> s: <why>', INFO or WARN, supervisor.rs stop_child, BC-295) adds child,
+    target, ran, cause (Get-PerfyPresentMonStopCause) and detail (Get-PerfyPresentMonStopDetail). A frame-rate
+    summary ('frame.fps written for PID <t> of session <n>: <s> s above 0, median <m>[, min <a>, max <b>]') is kind
+    'summary' with target, seconds and median. Any other record of the key is kind 'other'. A line without a time or
+    of another key is skipped. Pure.
     #>
     [CmdletBinding()]
     [OutputType([object[]])]
     param([AllowNull()][AllowEmptyCollection()][string[]]$Lines = @())
     $out = New-Object System.Collections.ArrayList
+    $invariant = [System.Globalization.CultureInfo]::InvariantCulture
     $limitsPattern = '\A' + [regex]::Escape($script:PresentMonJobLimits) + '(\z| |;)'
     foreach ($line in @($Lines)) {
         $at = Get-PerfyLogLineTime -Line $line
         if ($null -eq $at) { continue }
         $body = Get-PerfyLogRecordBody -Line $line
+        if ($body -cnotmatch '\A (INFO |WARN |ERROR) presentmon: ') { continue }
+        $record = [ordered]@{ at = (Get-PerfyLogTimeText -At $at) }
         if ($body -cmatch '\A INFO  presentmon: PresentMon child PID ([1-9][0-9]{0,9}) started for PID ([0-9]{1,10}) of session [1-9][0-9]*: (.*)\z') {
             $child = [long]$Matches[1]
             $target = [string]$Matches[2]
             $rest = [string]$Matches[3]
-            $null = $out.Add([ordered]@{ at = $at; kind = 'start'; child = $child; target = $target; limits = ($rest -cmatch $limitsPattern) })
+            $record.kind = 'start'
+            $record.child = $child
+            $record.target = $target
+            $record.limits = ($rest -cmatch $limitsPattern)
         }
         elseif ($body -cmatch '\A WARN  presentmon: PresentMon child PID ([1-9][0-9]{0,9}) started; ') {
-            $null = $out.Add([ordered]@{ at = $at; kind = 'start'; child = [long]$Matches[1]; target = ''; limits = $false })
+            $record.kind = 'start'
+            $record.child = [long]$Matches[1]
+            $record.target = ''
+            $record.limits = $false
         }
         elseif ($body -cmatch '\A (INFO|WARN)  presentmon: PresentMon child PID ([1-9][0-9]{0,9}) for PID ([0-9]{1,10}) of session [1-9][0-9]* stopped after ([0-9]{1,10}) s: (.*)\z') {
             $child = [long]$Matches[2]
             $target = [string]$Matches[3]
             $ran = [long]$Matches[4]
             $why = [string]$Matches[5]
-            $null = $out.Add([ordered]@{ at = $at; kind = 'stop'; child = $child; target = $target; ran = $ran; why = $why; cause = (Get-PerfyPresentMonStopCause -Why $why) })
+            $record.kind = 'stop'
+            $record.child = $child
+            $record.target = $target
+            $record.ran = $ran
+            $record.cause = Get-PerfyPresentMonStopCause -Why $why
+            $record.detail = Get-PerfyPresentMonStopDetail -Why $why
         }
+        elseif ($body -cmatch '\A INFO  presentmon: frame\.fps written for PID ([0-9]{1,10}) of session [1-9][0-9]*: ([0-9]{1,10}) s above 0, median ([0-9]{1,10}\.[0-9]{1,10})') {
+            $target = [string]$Matches[1]
+            $seconds = [long]$Matches[2]
+            $median = [double]::Parse($Matches[3], $invariant)
+            $record.kind = 'summary'
+            $record.target = $target
+            $record.seconds = $seconds
+            $record.median = $median
+        }
+        else { $record.kind = 'other' }
+        # perfy-model log.rs: the count of the records left out is the last field of the next record of the key.
+        if ($body -cmatch ' suppressed=([1-9][0-9]{0,9})\z') { $record.suppressed = [long]$Matches[1] }
+        $null = $out.Add($record)
     }
     return [object[]]@($out)
+}
+
+function Get-PerfyPresentMonAfterStop {
+    <#
+    .SYNOPSIS
+    Item 361 (BC-147): what the result keeps of the PresentMon processes found after the service stop: their process
+    and parent IDs. The listing takes every process of the pinned image name, also one the user started with
+    arguments that name a game (--process_name), so command lines are not kept; the judgement counts the processes.
+    Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([object[]])]
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Processes = @())
+    return [object[]]@(@($Processes) | Where-Object { $_ -is [System.Collections.IDictionary] } | ForEach-Object { [ordered]@{ id = [long]$_['id']; parentId = [long]$_['parentId'] } })
 }
 
 # The collector writes at most this many records per key and minute (perfy-model log.rs RateLimit::burst); the
 # PresentMon records share the key presentmon.
 $script:PerfyLogBurstPerMinute = 20
 
-function Select-PerfyPresentMonKeyLine {
-    <#
-    .SYNOPSIS
-    Item 361 (review L3): the collector's records of the key presentmon among -Lines (matched from the record's start,
-    BC-73) written from -From to -To, oldest first; without -To, to the end. Pure.
-    #>
-    [CmdletBinding()]
-    [OutputType([string[]])]
-    param(
-        [AllowNull()][AllowEmptyCollection()][string[]]$Lines = @(),
-        [Parameter(Mandatory)][DateTime]$From,
-        [AllowNull()]$To = $null
-    )
-    $out = New-Object System.Collections.ArrayList
-    foreach ($line in @($Lines)) {
-        $at = Get-PerfyLogLineTime -Line $line
-        if (($null -eq $at) -or ($at -lt $From) -or (($null -ne $To) -and ($at -gt [DateTime]$To))) { continue }
-        if ((Get-PerfyLogRecordBody -Line $line) -cmatch '\A (INFO |WARN |ERROR) presentmon: ') { $null = $out.Add($line) }
-    }
-    return [string[]]@($out)
-}
-
 function Get-PerfyPresentMonLogGap {
     <#
     .SYNOPSIS
-    Item 361 (review L3): why the collector's log may lack PresentMon records written from -From to -To, '' when nothing
-    says so. The collector writes at most 20 records per key and minute and counts the others, so the next record
-    of the key carries 'suppressed=<n>'; a start or stop record left out hides a child that lived between two
-    listings. -Lines are the records of the key presentmon (Select-PerfyPresentMonKeyLine), from a minute before
-    -From to -To: a record from -From on with a 'suppressed=' field, or 20 records within one minute that reaches
-    into -From to -To, is a reason. Pure.
+    Item 361 (review L3): why the collector's log may lack PresentMon records written from -From to -To, '' when
+    nothing says so. The collector writes at most 20 records per key and minute and counts the others, so the next
+    record of the key carries 'suppressed=<n>'; a start or stop record left out hides a child that lived between two
+    listings. -Records are the records of the key presentmon (ConvertFrom-PerfyPresentMonRecord): one from -From on
+    with a suppressed count, or 20 records within one minute that reaches into -From to -To, is a reason. Pure.
     #>
     [CmdletBinding()]
     [OutputType([string])]
     param(
-        [AllowNull()][AllowEmptyCollection()][string[]]$Lines = @(),
+        [AllowNull()][AllowEmptyCollection()][object[]]$Records = @(),
         [Parameter(Mandatory)][DateTime]$From,
         [AllowNull()]$To = $null
     )
     $times = New-Object System.Collections.ArrayList
-    foreach ($line in @($Lines)) {
-        $at = Get-PerfyLogLineTime -Line $line
+    foreach ($r in @(@($Records) | Where-Object { $_ -is [System.Collections.IDictionary] })) {
+        $at = Get-PerfyLogLineTime -Line ([string]$r['at'])
         if ($null -eq $at) { continue }
-        $body = Get-PerfyLogRecordBody -Line $line
-        if ($body -cnotmatch '\A (INFO |WARN |ERROR) presentmon: ') { continue }
         $inside = ($at -ge $From) -and (($null -eq $To) -or ($at -le [DateTime]$To))
-        if ($inside -and ($body -cmatch ' suppressed=([1-9][0-9]*)(\z| )')) {
-            return 'a record of the capture says that the collector left ' + $Matches[1] + ' PresentMon record(s) out of its log'
+        if ($inside -and ([long]$r['suppressed'] -gt 0)) {
+            return 'a record of the capture says that the collector left ' + [string][long]$r['suppressed'] + ' PresentMon record(s) out of its log'
         }
         $null = $times.Add($at)
     }
@@ -7185,9 +7230,9 @@ function Get-PerfyFrameTimingGapProblem {
     Item 361: the one problem that names why the evidence is incomplete when the PresentMon children of the window
     stopped (-Stops, ConvertFrom-PerfyPresentMonRecord stops) and parts of the evidence that those stops explain are
     missing (-Gaps): the 3D app left the foreground (the collector stopped PresentMon and started a new child when the
-    app came back), the app ended, or a child stopped for another reason (the collector's own text). The foreground
-    texts of the records (other windows' image names) are not repeated. -Children is the number of children in the
-    window. Pure.
+    app came back), the app ended, or a child stopped for another reason (its detail, one of the collector's fixed
+    texts, Get-PerfyPresentMonStopDetail). No reason text of the collector is repeated: it can name other programs
+    (BC-147). -Children is the number of children in the window. Pure.
     #>
     [CmdletBinding()]
     [OutputType([string])]
@@ -7206,7 +7251,7 @@ function Get-PerfyFrameTimingGapProblem {
         $null = $causes.Add('the 3D app left the foreground ' + $foreground.Count + ' time(s) during the capture (the collector stopped PresentMon child ' + (& $ranText $foreground) + ')')
     }
     if ($gone.Count -gt 0) { $null = $causes.Add('the 3D app ended during the capture (the collector stopped PresentMon child ' + (& $ranText $gone) + ')') }
-    foreach ($s in $other) { $null = $causes.Add('PresentMon child PID ' + ([long]$s['child']).ToString($invariant) + ' stopped after ' + ([long]$s['ran']).ToString($invariant) + ' s: ' + [string]$s['why']) }
+    foreach ($s in $other) { $null = $causes.Add('PresentMon child PID ' + ([long]$s['child']).ToString($invariant) + ' stopped after ' + ([long]$s['ran']).ToString($invariant) + ' s: ' + [string]$s['detail']) }
     $restarts = if ($Children -gt 1) { '; the collector started ' + ($Children - 1) + ' new child(ren) in the window' } else { '' }
     $advice = if ($foreground.Count -gt 0) { '. Keep the 3D app in front, without switching to another window, for the whole capture, and run the step again' } else { '' }
     return 'the evidence is incomplete because ' + ($causes -join ', and ') + $restarts + ': ' + ($Gaps -join ', and ') + $advice
@@ -7226,7 +7271,9 @@ function Get-PerfyFrameTimingProblem {
     target); the collector logged the frame-rate summary of one of their targets; each child that ran during the
     CPU window had its CPU read; and PresentMon ran for at least 60 s of the CPU window, over which the children's
     CPU together is at most 1.5 % of one core (DEC-95; review M2: Get-PerfyPresentMonCoverage, over the time PresentMon ran,
-    not over the window). Log lines count only after the start of the new collector process (R4-F05). Review L2: the gaps
+    not over the window). The collector's records are presentmonRecords (ConvertFrom-PerfyPresentMonRecord: their
+    judged values, never their text, BC-147); they count only after the start of the new collector process
+    (R4-F05). Review L2: the gaps
     that the stops of the window explain (no summary, too little time covered, the CPU of a child that stopped) are
     named in one problem with the stops as the reason (Get-PerfyFrameTimingGapProblem); a child that was not read
     and did not stop, a failed listing (cpu.pollErrors), a failed log read and a log that may lack records (review L3,
@@ -7279,11 +7326,20 @@ function Get-PerfyFrameTimingProblem {
     }
     if ($e.Contains('logError')) { $null = $out.Add('the collector log was not read: ' + [string]$e['logError']) }
     if ($e.Contains('fpsReadError')) { $null = $out.Add('the collector log was not read while waiting for the frame-rate summary: ' + [string]$e['fpsReadError']) }
-    # R4-F05: only lines written after the new collector process started. R25-F02 (BC-73): each record is matched from
-    # its start (level, key, message), never as text inside another (ConvertFrom-PerfyPresentMonRecord).
+    # R4-F05: only records written after the new collector process started. R25-F02 (BC-73): each record was matched
+    # from its start (level, key, message), never as text inside another (ConvertFrom-PerfyPresentMonRecord).
     $start = Get-PerfyLogLineTime -Line ([string]$e['collectorStart'])
     if ($null -eq $start) { $null = $out.Add('the start time of the collector process was not read, so its log lines cannot be told from the old build''s') }
-    $records = @(if ($null -ne $start) { ConvertFrom-PerfyPresentMonRecord -Lines ([string[]]@($e['jobLines'] | Where-Object { $null -ne $_ })) | Where-Object { $_['at'] -ge $start } })
+    $records = @(if ($null -ne $start) {
+            foreach ($r in @($e['presentmonRecords'] | Where-Object { $_ -is [System.Collections.IDictionary] })) {
+                $recordAt = Get-PerfyLogLineTime -Line ([string]$r['at'])
+                if (($null -eq $recordAt) -or ($recordAt -lt $start)) { continue }
+                $copy = [ordered]@{}
+                foreach ($k in @($r.Keys)) { $copy[$k] = $r[$k] }
+                $copy['at'] = $recordAt
+                $copy
+            }
+        })
     $from = Get-PerfyLogLineTime -Line ([string]$e['captureStart'])
     $to = Get-PerfyLogLineTime -Line ([string]$e['captureEnd'])
     $cpuEnd = if ($hasCpu) { Get-PerfyLogLineTime -Line ([string]$cpu['endUtc']) } else { $null }
@@ -7328,7 +7384,7 @@ function Get-PerfyFrameTimingProblem {
     # Review L2: the gaps the stops of the window explain go into one problem with them; the others stand alone.
     $explained = New-Object System.Collections.ArrayList
     $targets = [string[]]@($window | ForEach-Object { $_.target } | Where-Object { $_ -ne '' } | Select-Object -Unique)
-    if (@(Select-PerfyFpsSummary -Lines ([string[]]@($e['fpsLines'] | Where-Object { $null -ne $_ })) -Targets $targets -Since $start).Count -eq 0) {
+    if (@($records | Where-Object { ([string]$_['kind'] -ceq 'summary') -and ($targets -ccontains [string]$_['target']) }).Count -eq 0) {
         $gap = 'no frame.fps summary for PID ' + ($targets -join ' or ') + ' (60 s of frames above 0)'
         if ($stops.Count -gt 0) { $null = $explained.Add($gap) } else { $null = $out.Add('the new collector logged ' + $gap) }
     }
@@ -7356,8 +7412,8 @@ function Get-PerfyFrameTimingProblem {
     if ($unread.Count -gt 0) { $null = $out.Add('the CPU of PresentMon child PID ' + ($unread -join ', ') + ' was not read, and it did not stop during the capture') }
     if ($explained.Count -gt 0) { $null = $out.Add((Get-PerfyFrameTimingGapProblem -Stops ([object[]]@($stops)) -Gaps ([string[]]@($explained)) -Children $window.Count)) }
     # Review L3: records the collector may have left out of its log hide children that lived between two listings.
-    if ($e.Contains('presentmonLines') -and ($null -ne $from)) {
-        $logGap = Get-PerfyPresentMonLogGap -Lines ([string[]]@($e['presentmonLines'] | Where-Object { $null -ne $_ })) -From $from -To $to
+    if ($e.Contains('presentmonRecords') -and ($null -ne $from)) {
+        $logGap = Get-PerfyPresentMonLogGap -Records ([object[]]@($e['presentmonRecords'] | Where-Object { $_ -is [System.Collections.IDictionary] })) -From $from -To $to
         if ($logGap -ne '') { $null = $out.Add($logGap + ', so a child that started and stopped between two listings may be missing from the measurement') }
     }
     # R4-F06: presence records ({perfyPm, rsxTraceSession}), never the session lists; a missing record fails.
@@ -7386,8 +7442,9 @@ function Read-PerfyStoppedServiceEvidence {
     .SYNOPSIS
     The SG4 C4 reads while the Perfy service is stopped (Invoke-PerfyServiceStopWindow): the presence of Perfy_PM
     and RSXTraceSession and the session names added or removed since -EtwBefore (the names before the upgrade,
-    kept in memory only, R4-F06), the PresentMon processes, and the service SID's membership of Performance Log
-    Users (CIM and ADSI reads by SID, not the group's member list). Read-only; writes into -Evidence.
+    kept in memory only, R4-F06), the PresentMon processes (their IDs only, Get-PerfyPresentMonAfterStop: item 361,
+    BC-147), and the service SID's membership of Performance Log Users (CIM and ADSI reads by SID, not the group's
+    member list). Read-only; writes into -Evidence.
     #>
     [CmdletBinding()]
     param(
@@ -7397,7 +7454,7 @@ function Read-PerfyStoppedServiceEvidence {
     $names = Get-PerfyEtwSessionName
     $Evidence.etwAfter = Get-PerfyEtwSessionPresence -Names $names
     $Evidence.etwChanged = Compare-PerfyEtwSessionName -Before $EtwBefore -After $names
-    $Evidence.presentmonAfterStop = @(Get-PerfyPresentMonProcess)
+    $Evidence.presentmonAfterStop = @(Get-PerfyPresentMonAfterStop -Processes @(Get-PerfyPresentMonProcess))
     $member = Test-PerfyGroupMember -GroupSid $script:PerformanceLogUsersSid -MemberSid $script:PerfyServiceSid
     $Evidence.serviceInLogUsers = [bool]$member.listed
     $Evidence.logUsersDetail = [string]$member.detail
@@ -7637,21 +7694,17 @@ function Invoke-PerfyFrameTimingEvidence {
         # The summary of a PID the children capture (their --process_id), not of any other target.
         $targets = [string[]]@($e.children | ForEach-Object { if ([string]$_['commandLine'] -cmatch ' --process_id ([0-9]{1,10}) ') { $Matches[1] } } | Select-Object -Unique)
         $summary = Wait-PerfyFpsSummary -Since $logSince -Targets $targets -Seconds $SummarySeconds
-        $e.fpsLines = [string[]]@($summary.lines)
         if ($summary.readError -ne '') { $e.fpsReadError = $summary.readError }
         $e.captureEnd = Get-PerfyLogTimeText
         Write-Output 'Frame timing (SG4 C4): the capture is done; the 3D app may leave the front. The step now stops and restarts the Perfy service.'
     }
-    # BC-3069: the reads are stored as arrays, so an empty read is an empty list, never $null.
+    # The collector's presentmon records since its start (children, stops, summaries, and for review L3 every record of
+    # the key against the log's rate limit), kept as their judged values only: a record's text can name other
+    # programs (the foreground's image in a stop reason), so no line is stored (item 361, BC-147). BC-3069: an empty
+    # read is an empty list, never $null.
     try {
-        $e.jobLines = [string[]]@(Get-PerfyCollectorLogLine -Since $logSince -Text 'PresentMon child PID')
-        $e.problemLines = [string[]]@(Get-PerfyCollectorLogLine -Since $logSince -Text 'could not be stopped')
-        # Review L3: the records of the key presentmon from a minute before the window to its end, for the log's rate limit.
-        $windowStart = Get-PerfyLogLineTime -Line ([string]$e['captureStart'])
-        if ($null -ne $windowStart) {
-            $keyLines = [string[]]@(Get-PerfyCollectorLogLine -Since $logSince -Text ' presentmon: ')
-            $e.presentmonLines = [string[]]@(Select-PerfyPresentMonKeyLine -Lines $keyLines -From $windowStart.AddMinutes(-1) -To (Get-PerfyLogLineTime -Line ([string]$e['captureEnd'])))
-        }
+        $keyLines = [string[]]@(Get-PerfyCollectorLogLine -Since $logSince -Text ' presentmon: ')
+        $e.presentmonRecords = [object[]]@(ConvertFrom-PerfyPresentMonRecord -Lines $keyLines)
     }
     catch { $e.logError = $_.Exception.Message }
     Invoke-PerfyServiceStopWindow -Evidence $e -EtwBefore $EtwBefore
@@ -8434,7 +8487,7 @@ function Get-PerfyReaderSid {
 
 Export-ModuleMember -Function Test-PerfyReaderSidShape, Get-PerfyReaderSid, Get-PerfyInstallerPolicyLocation, Get-PerfyInstallerPolicy,
     Get-PerfyMsiexecArgument, Get-PerfyMsiexecOutcome, ConvertTo-PerfyPackedGuid, ConvertFrom-PerfyPackedGuid,
-    Get-PerfyRelatedProduct, Read-PerfyApplicationEvent, Get-PerfyInstalledFeature, Get-PerfyFeatureDropProblem, Test-PerfyPackageRemovesFrameTiming, Get-PerfyFeatureReadProblem, Get-PerfyBrokerStartProblem, Resolve-PerfyFrameTimingFeature, Get-PerfyEtwSessionName, Get-PerfyEtwSessionPresence, Compare-PerfyEtwSessionName, Get-PerfyPresentMonProcess, Read-PerfySharedText, Get-PerfyLogLineTime, Get-PerfyLogRecordBody, Get-PerfyProcessStartUtc, Get-PerfyCollectorLogLine, Get-PerfyProcessCpuTime, Get-PerfyLogTimeText, Measure-PerfyPresentMonChild, Get-PerfyPresentMonCoverage, Select-PerfyFpsSummary, Wait-PerfyFpsSummary, Get-PerfyPresentMonStopCause, ConvertFrom-PerfyPresentMonRecord, Select-PerfyPresentMonKeyLine, Get-PerfyPresentMonLogGap, Get-PerfyFrameTimingGapProblem, Get-PerfyFrameTimingProblem, Invoke-PerfyServiceStopWindow, Get-PerfyFrameTimingRequest, Invoke-PerfyFrameTimingEvidence, Get-PerfySddlDacl, Get-PerfyMsiProperty, Get-PerfyInstallerPlatform, Read-PerfyLintRecord, Get-PerfyStagedPackage,
+    Get-PerfyRelatedProduct, Read-PerfyApplicationEvent, Get-PerfyInstalledFeature, Get-PerfyFeatureDropProblem, Test-PerfyPackageRemovesFrameTiming, Get-PerfyFeatureReadProblem, Get-PerfyBrokerStartProblem, Resolve-PerfyFrameTimingFeature, Get-PerfyEtwSessionName, Get-PerfyEtwSessionPresence, Compare-PerfyEtwSessionName, Get-PerfyPresentMonProcess, Read-PerfySharedText, Get-PerfyLogLineTime, Get-PerfyLogRecordBody, Get-PerfyProcessStartUtc, Get-PerfyCollectorLogLine, Get-PerfyProcessCpuTime, Get-PerfyLogTimeText, Measure-PerfyPresentMonChild, Get-PerfyPresentMonCoverage, Select-PerfyFpsSummary, Wait-PerfyFpsSummary, Get-PerfyPresentMonStopCause, Get-PerfyPresentMonStopDetail, ConvertFrom-PerfyPresentMonRecord, Get-PerfyPresentMonAfterStop, Get-PerfyPresentMonLogGap, Get-PerfyFrameTimingGapProblem, Get-PerfyFrameTimingProblem, Invoke-PerfyServiceStopWindow, Get-PerfyFrameTimingRequest, Invoke-PerfyFrameTimingEvidence, Get-PerfySddlDacl, Get-PerfyMsiProperty, Get-PerfyInstallerPlatform, Read-PerfyLintRecord, Get-PerfyStagedPackage,
     Get-PerfyExpectedFile, Get-PerfyFileProblem, Get-PerfyHelperCopyProblem, Get-PerfyInstallFolderProblem, ConvertTo-PerfyCanonicalDacl, Get-PerfyDataTreeDacl, Get-PerfyDataTreeProblem,
     ConvertFrom-PerfyFailureActionList, Read-PerfyServiceRegistry, Get-PerfyServiceRegistryProblem, Get-PerfyMachineState,
     Get-PerfyInstalledStateProblem, Get-PerfyRemovedStateProblem, Get-PerfyExploitProtectionEntry, Get-PerfyPipeName, Get-PerfyEtwPerfyPmState,
