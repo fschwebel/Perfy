@@ -744,6 +744,8 @@ fn board_inputs(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
             .spacing(ROW_SPACING)
             .show(ui, |ui| {
                 let width = table_width(ui, profile, series.iter().copied());
+                // BC-3074: room for the age of an input that is not current.
+                let room = table_age_room(ui, model, profile, series.iter().copied());
                 for info in series {
                     let label = board_label(info);
                     let name = info.caption();
@@ -753,6 +755,7 @@ fn board_inputs(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
                         ranges: false,
                         sources: None,
                         width,
+                        value: width + room,
                     };
                     row(ui, model, profile, info, &place, None);
                     ui.end_row();
@@ -814,7 +817,14 @@ fn fan_table(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
             .max(widgets::live::texts_width(
                 ui,
                 [FAN_COLUMNS[1], FAN_COLUMNS[2]],
-            ));
+            ))
+                // BC-3074: room for the age of a fan reading that is not current.
+                + table_age_room(
+                    ui,
+                    model,
+                    profile,
+                    fans.iter().flat_map(|(_, s, d)| [*s, *d]).flatten(),
+                );
             // CPU-UI-1: the Speed and Duty headings end at the edge of their values.
             for (i, c) in FAN_COLUMNS.into_iter().enumerate() {
                 if i == 0 {
@@ -1332,6 +1342,9 @@ fn group_rows(
     let columns = if ranges { 4 } else { 3 };
     // BC-600: one live-value width for all blocks of the card, so that their values end at one edge (LA-21).
     let shared = table_width(ui, profile, groups.iter().flat_map(|g| g.1.iter().copied()));
+    // UIR-07 (BC-3074): the value cells of the card keep room for the age of a value that is not current, so that
+    // "68.9 %, 21 s old" is not cut; the range cells keep the ordinary width.
+    let room = table_age_room(ui, model, profile, shown_rows(model, groups));
     let min_col = min_col_width(tables, ranges);
     let grid = |id: egui::Id| {
         egui::Grid::new(id)
@@ -1351,7 +1364,7 @@ fn group_rows(
                 ui,
                 model,
                 profile,
-                (domain, part, (ranges, shared)),
+                (domain, part, (ranges, shared, room)),
                 group,
                 grid(id),
             );
@@ -1387,7 +1400,7 @@ fn group_rows(
                 profile,
                 domain,
                 groups.get(i..).unwrap_or_default(),
-                (ranges, shared),
+                (ranges, shared, room),
             );
             // LUI-19: the single-series entities after an entity (the DIMM temperatures after the memory's rows)
             // share its grid, so that their values line up with its values.
@@ -1398,7 +1411,7 @@ fn group_rows(
                     profile,
                     domain,
                     groups.get(i + n..).unwrap_or_default(),
-                    (ranges, shared),
+                    (ranges, shared, room),
                 );
             }
         });
@@ -1481,7 +1494,7 @@ fn entity_rows(
     profile: &FormatProfile,
     domain: Domain,
     groups: &[(String, Vec<&SeriesInfo>)],
-    (ranges, shared): (bool, f32),
+    (ranges, shared, room): (bool, f32, f32),
 ) -> usize {
     let Some(head) = groups.first() else {
         return 0;
@@ -1502,6 +1515,7 @@ fn entity_rows(
                 ranges,
                 sources: None,
                 width,
+                value: width + room,
             };
             row(ui, model, profile, info, &place, None);
             ui.end_row();
@@ -1537,6 +1551,7 @@ fn entity_rows(
             ranges,
             sources: quantity,
             width,
+            value: width + room,
         };
         row(ui, model, profile, info, &place, limit);
         ui.end_row();
@@ -1659,6 +1674,25 @@ pub fn last_interval(period_us: i64) -> String {
     )
 }
 
+/// The series of `groups` that have a row of their own ([`entity_rows`]): not a limit shown with its value, not
+/// another source of a quantity a row shows (UIR-21).
+fn shown_rows<'a>(model: &Model, groups: &[Group<'a>]) -> Vec<&'a SeriesInfo> {
+    let mut out = Vec::new();
+    for (_, series) in groups {
+        let resolved = sources::resolve(model, series);
+        out.extend(series.iter().copied().filter(|info| {
+            let is_shown_limit = LIMITS
+                .iter()
+                .any(|(v, l)| *l == info.metric() && series.iter().any(|s| s.metric() == *v));
+            let other_source = resolved
+                .iter()
+                .any(|r| r.others.iter().any(|o| o.id == info.id));
+            !is_shown_limit && !other_source
+        }));
+    }
+    out
+}
+
 /// Where a row shows its series: its accessible name and label (a quantity's own when several sources measure
 /// it, UIR-21), whether its table has the 15-minute columns, and the other sources of its quantity.
 struct Place<'a> {
@@ -1667,8 +1701,11 @@ struct Place<'a> {
     ranges: bool,
     sources: Option<&'a sources::Resolved<'a>>,
     /// The live-value width of the table's value columns (BC-600): the widest of its rows, so that the values of
-    /// different units end at one edge.
+    /// different units end at one edge. The range and limit cells take it.
     width: f32,
+    /// The width of the value cells: [`Place::width`] and the room for the age of a value that is not current
+    /// (UIR-07, BC-3074, [`age_room`]).
+    value: f32,
 }
 
 /// The live-value width of the value columns of a table of `infos` (BC-600).
@@ -1741,8 +1778,7 @@ fn row(
         // LUI-26: a count whose growth means a fault is in the warning colour while it grows.
         let growing = lifetime_count(info).is_some_and(|fault| fault)
             && count_growth(model, info).is_some_and(|g| g > 0.0);
-        let width = place.width;
-        let response = widgets::live::cell(ui, width, |ui| {
+        let response = widgets::live::cell(ui, place.value, |ui| {
             if demoted {
                 weak_value(ui, name, &value)
             } else if growing {
@@ -2013,7 +2049,7 @@ fn ring_heading(
     cx: (&Model, &FormatProfile),
     ranges: bool,
     domain: Domain,
-    width: f32,
+    (width, value_width): (f32, f32),
 ) {
     // LA-21: the name and value columns as wide as the card's widest of the previous frame, so that the blocks of
     // one card line up.
@@ -2022,7 +2058,7 @@ fn ring_heading(
     ui.horizontal(|ui| {
         ui.set_min_width(value);
         // CPU-UI-1: "Value" ends at the edge of the first value cell of the rows, the min and max at theirs.
-        widgets::live::head(ui, VALUE_COLUMN, width);
+        widgets::live::head(ui, VALUE_COLUMN, value_width);
     });
     if ranges {
         let (model, profile) = cx;
@@ -2312,7 +2348,7 @@ fn entity_block(
     ui: &mut egui::Ui,
     model: &Model,
     profile: &FormatProfile,
-    (domain, part, (ranges, shared)): (Domain, &str, (bool, f32)),
+    (domain, part, (ranges, shared, room)): (Domain, &str, (bool, f32, f32)),
     group: &(String, Vec<&SeriesInfo>),
     grid: egui::Grid,
 ) -> f32 {
@@ -2348,14 +2384,14 @@ fn entity_block(
                 .show(ui, |ui| {
                     // The width the rows of this block take (`entity_rows`).
                     let width = rows_width(ui, profile, domain, main.1.iter().copied(), shared);
-                    ring_heading(ui, (model, profile), ranges, domain, width);
+                    ring_heading(ui, (model, profile), ranges, domain, (width, width + room));
                     entity_rows(
                         ui,
                         model,
                         profile,
                         domain,
                         std::slice::from_ref(&main),
-                        (ranges, shared),
+                        (ranges, shared, room),
                     );
                 })
                 .response
@@ -2377,7 +2413,7 @@ fn entity_block(
                                     profile,
                                     domain,
                                     std::slice::from_ref(&detail),
-                                    (ranges, shared),
+                                    (ranges, shared, room),
                                 );
                             });
                     });
@@ -2453,6 +2489,42 @@ pub fn aged(
             (text, estimated)
         }
     }
+}
+
+/// The widest age of the range of `age_us` as [`FormatProfile::duration`] writes it (µs): 59 s, 59 min 59 s, 23 h 59
+/// min; beyond a day the age itself.
+fn widest_age(age_us: i64) -> i64 {
+    const S: i64 = 1_000_000;
+    // `duration` rounds to the second.
+    match age_us.saturating_add(S / 2) / S {
+        ..60 => 59 * S,
+        60..3600 => 3599 * S,
+        3600..86_400 => 86_399 * S,
+        _ => age_us,
+    }
+}
+
+/// The room the age of the values of `ids` takes beside them in a live-value cell while one input is stale
+/// (UIR-07, BC-3074): the width of [`age_suffix`] at the widest age of its range, so that the cell grows when the
+/// value goes stale and when its age passes a minute or an hour, never with each second (BC-600); 0 while every
+/// input is current.
+pub fn age_room(ui: &egui::Ui, model: &Model, profile: &FormatProfile, ids: &[SeriesId]) -> f32 {
+    stale_age(model, ids).map_or(0.0, |age| {
+        widgets::live::texts_width(ui, [age_suffix(profile, widest_age(age))])
+    })
+}
+
+/// The widest [`age_room`] of the series `infos`, one value each: the room a table's value column keeps for them.
+pub fn table_age_room<'a>(
+    ui: &egui::Ui,
+    model: &Model,
+    profile: &FormatProfile,
+    infos: impl IntoIterator<Item = &'a SeriesInfo>,
+) -> f32 {
+    infos
+        .into_iter()
+        .map(|s| age_room(ui, model, profile, &[s.id]))
+        .fold(0.0, f32::max)
 }
 
 /// The text of a value flagged IMPLAUSIBLE (DEC-125): the value as read (or a dash when it has none) and the tag,

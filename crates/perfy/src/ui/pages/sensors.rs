@@ -590,6 +590,13 @@ fn collector_cost(ui: &mut egui::Ui, app: &App) {
             .num_columns(2)
             .spacing([14.0, 4.0])
             .show(ui, |ui| {
+                // BC-3074: the values keep room for the age of one that is not current.
+                let room = crate::ui::pages::now::table_age_room(
+                    ui,
+                    model,
+                    &app.profile,
+                    rows.iter().map(|(s, _)| *s),
+                );
                 for (info, label) in rows {
                     ui.label(label);
                     let value = model.last_value(info.id).map_or_else(
@@ -601,7 +608,8 @@ fn collector_cost(ui: &mut egui::Ui, app: &App) {
                         crate::ui::pages::now::aged(model, &app.profile, &[info.id], value);
                     // BC-600: a value that changes every second keeps its cell.
                     let width =
-                        widgets::live::unit_width(ui, &app.profile, info.desc.unit, info.metric());
+                        widgets::live::unit_width(ui, &app.profile, info.desc.unit, info.metric())
+                            + room;
                     let name = format!("Collector: {label}");
                     widgets::live::cell(ui, width, |ui| {
                         if weak {

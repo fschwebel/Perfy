@@ -324,6 +324,37 @@ pub fn dot_before(h: &Harness<'static, App>, name: &str) -> Option<egui::Color32
         .map(|(_, fill)| fill)
 }
 
+/// Whether the text of the named value `name` is drawn whole: the text shape under the centre of its node is not cut
+/// with an ellipsis.
+pub fn drawn_whole(h: &Harness<'static, App>, name: &str) -> bool {
+    let centre = h
+        .get_by_role_and_label(egui::accesskit::Role::Unknown, name)
+        .rect()
+        .center();
+    h.output()
+        .shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.visual_bounding_rect().contains(centre) => {
+                Some(!t.galley.elided)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no text shape under {name}"))
+}
+
+/// The labels of the named values of `h` whose text gives an age ("68.9 %, 21 s old", UIR-07), outside the summary
+/// tiles (whose lines wrap).
+pub fn aged_values(h: &Harness<'static, App>) -> Vec<String> {
+    h.query_all_by_role(egui::accesskit::Role::Unknown)
+        .filter_map(|n| {
+            let node = egui_kittest::kittest::NodeT::accesskit_node(&n);
+            let (label, value) = (node.label()?, node.value()?);
+            (value.ends_with(" old") && !label.starts_with("Summary:")).then_some(label)
+        })
+        .collect()
+}
+
 /// The colour of the text of the named value `name`: the text shape under the centre of its node, its override
 /// colour, else its first section's colour (the fallback colour for the default text colour).
 pub fn text_colour(h: &Harness<'static, App>, name: &str) -> egui::Color32 {

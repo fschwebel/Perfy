@@ -677,9 +677,11 @@ fn value_cell(
     });
 }
 
-/// The live-value width of the series `info`: the widest ordinary text of its unit.
-fn width_of(ui: &egui::Ui, profile: &FormatProfile, info: &SeriesInfo) -> f32 {
+/// The live-value width of the series `info`: the widest ordinary text of its unit, and room for its age while it
+/// is not current (UIR-07, BC-3074).
+fn width_of(ui: &egui::Ui, model: &Model, profile: &FormatProfile, info: &SeriesInfo) -> f32 {
     widgets::live::unit_width(ui, profile, info.desc.unit, info.metric())
+        + cards::age_room(ui, model, profile, &[info.id])
 }
 
 /// A minimum or maximum cell of the 15-minute columns (BC-600): a named value in a live-value cell of `width`.
@@ -755,7 +757,7 @@ fn series_item(
         shown: current(model, profile, &[info.id], text),
         strong: false,
         hover: source_hover(model, profile, info),
-        width: width_of(ui, profile, info),
+        width: width_of(ui, model, profile, info),
     })
 }
 
@@ -797,7 +799,7 @@ fn clock_item(ui: &egui::Ui, cpu: &CpuSeries, profile: &FormatProfile) -> Option
         width: widgets::live::texts_width(
             ui,
             [format!("{} max", super::strip::ghz(profile, 9.99e9))],
-        ),
+        ) + cards::age_room(ui, model, profile, &ids),
     })
 }
 
@@ -960,7 +962,7 @@ fn machine_items(
         shown,
         strong: true,
         hover: hover.join("\n"),
-        width,
+        width: width + cards::age_room(ui, model, profile, &m.ids),
     };
     let utility = m.utility.map(|u| Item {
         label: "Utility".to_owned(),
@@ -1005,7 +1007,8 @@ fn processor_item(
         ),
         strong: false,
         hover: hover.join("\n"),
-        width: widgets::live::unit_width(ui, profile, Unit::Ratio, "cpu.busy"),
+        width: widgets::live::unit_width(ui, profile, Unit::Ratio, "cpu.busy")
+            + cards::age_room(ui, model, profile, &p.ids),
     }
 }
 
@@ -1043,7 +1046,7 @@ fn limit_row(
             current(model, profile, &[info.id], text),
             false,
             Some(&hover),
-            width_of(ui, profile, info),
+            width_of(ui, model, profile, info),
         );
         if let Some((l, lv)) = limit_value {
             ui.label("/");
@@ -1054,7 +1057,7 @@ fn limit_row(
                 current(model, profile, &[l.id], text),
                 false,
                 None,
-                width_of(ui, profile, l),
+                width_of(ui, model, profile, l),
             );
         }
     });
@@ -1158,9 +1161,9 @@ fn tctl_rows(
             };
             let shown = current(model, profile, &ids, text);
             let width = if limit_value.is_some() {
-                tctl_width(ui, profile)
+                tctl_width(ui, profile) + cards::age_room(ui, model, profile, &ids)
             } else {
-                width_of(ui, profile, info)
+                width_of(ui, model, profile, info)
             };
             value_cell(ui, caption, shown, false, Some(&hover), width);
         });
@@ -1178,7 +1181,7 @@ fn tctl_rows(
         let text = profile.quantity(limit.desc.unit, limit.metric(), l);
         let shown = current(model, profile, &[limit.id], text);
         let hover = estimated_hover(model, &[limit.id]);
-        let width = width_of(ui, profile, limit);
+        let width = width_of(ui, model, profile, limit);
         value_cell(ui, &limit.caption(), shown, false, hover, width);
         ui.end_row();
     }
@@ -1226,9 +1229,9 @@ fn package_temperature_row(
         };
         let shown = current(model, profile, &ids, text);
         let width = if limit_value.is_some() {
-            tctl_width(ui, profile)
+            tctl_width(ui, profile) + cards::age_room(ui, model, profile, &ids)
         } else {
-            width_of(ui, profile, info)
+            width_of(ui, model, profile, info)
         };
         value_cell(ui, &caption, shown, false, Some(&hover), width);
     });
@@ -1315,11 +1318,30 @@ fn ccd_table(
         live(&[profile.quantity(Unit::Watt, "cpu.power.cores", 99.9)]),
         live(&[parked_text((99, 99))]),
     ];
+    // BC-3074: each value column keeps room for the age of a value of its rows that is not current (the 15-minute
+    // maximum has none).
+    let mut rooms = [0.0_f32; 8];
+    for &(package, ccd) in ccds {
+        let i = cpu.ccd_row(package, ccd).inputs;
+        for (c, ids) in [
+            (1, &i.load),
+            (3, &i.max_cpu),
+            (4, &i.clock),
+            (5, &i.temp),
+            (6, &i.cores_power),
+            (7, &i.parked),
+        ] {
+            if let Some(r) = rooms.get_mut(c) {
+                *r = r.max(cards::age_room(ui, model, profile, ids));
+            }
+        }
+    }
     let widths = CcdWidths(std::array::from_fn(|c| {
         let head = CCD_COLUMNS.get(c).map_or(0.0, |(h, _)| {
             live(&h.split('\n').map(str::to_owned).collect::<Vec<_>>())
         });
-        values.get(c).copied().unwrap_or(0.0).max(head)
+        let room = rooms.get(c).copied().unwrap_or(0.0);
+        (values.get(c).copied().unwrap_or(0.0) + room).max(head)
     }));
     egui::Grid::new("now-cpu-ccds")
         .num_columns((0..CCD_COLUMNS.len()).filter(|c| keep(*c)).count())
@@ -1545,9 +1567,27 @@ fn per_core(ui: &mut egui::Ui, cpu: &CpuSeries, profile: &FormatProfile) {
         .id_salt("now-cpu-per-core")
         .default_open(false)
         .show(ui, |ui| {
+            // BC-3074: room for the age of a value of the column that is not current.
+            let room = |metric: &str, logical: bool| {
+                let ids: Vec<SeriesId> = cpu
+                    .series
+                    .iter()
+                    .filter(|(e, s)| {
+                        s.metric() == metric
+                            && if logical {
+                                matches!(e, Some(CpuEntity::Logical { .. }))
+                            } else {
+                                matches!(e, Some(CpuEntity::Core { .. }))
+                            }
+                    })
+                    .map(|(_, s)| s.id)
+                    .collect();
+                cards::age_room(ui, cpu.model, profile, &ids)
+            };
             // BC-600: fixed widths from the widest ordinary text of each column.
             let widths = CoreWidths {
-                ratio: widgets::live::unit_width(ui, profile, Unit::Ratio, "cpu.busy"),
+                ratio: widgets::live::unit_width(ui, profile, Unit::Ratio, "cpu.busy")
+                    + room("cpu.busy", true),
                 // CPU-UI-1: the logical processor's name has the width of the widest, so that the values of a
                 // column end at one edge and their heading can end there too.
                 name: widgets::live::texts_width(
@@ -1568,8 +1608,10 @@ fn per_core(ui: &mut egui::Ui, cpu: &CpuSeries, profile: &FormatProfile) {
                         cards::RING_HEADINGS[1].to_owned(),
                     ],
                 ),
-                power: widgets::live::unit_width(ui, profile, Unit::Watt, "cpu.power.core")
-                    .max(widgets::live::texts_width(ui, ["Power"])),
+                clock_room: room("cpu.freq.effective", false),
+                power: (widgets::live::unit_width(ui, profile, Unit::Watt, "cpu.power.core")
+                    + room("cpu.power.core", false))
+                .max(widgets::live::texts_width(ui, ["Power"])),
             };
             egui::Grid::new("now-cpu-cores")
                 .num_columns(5 + usize::from(t.names_groups()) + siblings)
@@ -1588,7 +1630,7 @@ fn per_core(ui: &mut egui::Ui, cpu: &CpuSeries, profile: &FormatProfile) {
                         widgets::live::head(ui, &format!("CPU {letter}"), cell);
                     }
                     // CPU-UI-1: the headings of the value columns end at the edge of their values.
-                    widgets::live::head(ui, "Eff. clock", widths.clock);
+                    widgets::live::head(ui, "Eff. clock", widths.clock + widths.clock_room);
                     let cx = (cpu.model, profile);
                     cards::ring_heading_cell(ui, cx, 0, Some("effective clock"), widths.clock);
                     cards::ring_heading_cell(ui, cx, 1, Some("effective clock"), widths.clock);
@@ -1609,7 +1651,10 @@ struct CoreWidths {
     /// The widest logical processor name ("CPU 31").
     name: f32,
     ratio: f32,
+    /// The clock's value and range cells.
     clock: f32,
+    /// The room for the age of a clock that is not current, in its value cell only (BC-3074).
+    clock_room: f32,
     power: f32,
 }
 
@@ -1672,7 +1717,7 @@ fn core_row(
         let shown = current(model, profile, &ids, text);
         let name = format!("{core_name}: {label}");
         let width = if unit == Unit::Hertz {
-            widths.clock
+            widths.clock + widths.clock_room
         } else {
             widths.power
         };
@@ -1794,7 +1839,7 @@ fn counters(
             let values = rows
                 .iter()
                 .filter_map(|(_, cells)| cells.get(i).copied().flatten())
-                .map(|info| width_of(ui, profile, info))
+                .map(|info| width_of(ui, cpu.model, profile, info))
                 .fold(0.0, f32::max);
             values.max(widgets::live::texts_width(ui, [heading]))
         })
@@ -1857,7 +1902,7 @@ fn other_values(ui: &mut egui::Ui, cpu: &CpuSeries, profile: &FormatProfile, res
                     series_text(cpu, profile, info),
                     false,
                     Some(&hover),
-                    width_of(ui, profile, info),
+                    width_of(ui, cpu.model, profile, info),
                 );
                 ui.end_row();
             }

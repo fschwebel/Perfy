@@ -111,6 +111,21 @@ fn components_gives_the_age_of_a_frozen_gpu_sample() {
     }
 }
 
+/// UIR-07 (item 344, BC-3074): a live value 70 s old is drawn whole with its age ("196.6 W, 1 min 10 s old" is
+/// longer than the column's cap of ordinary values).
+#[test]
+fn components_draws_an_old_live_value_whole() {
+    let h = components(silenced_source(fixture_trace(), "adlx", 70), DARK);
+    let aged: Vec<String> = aged_values(&h)
+        .into_iter()
+        .filter(|n| !n.ends_with(" values"))
+        .collect();
+    assert!(aged.len() >= 8, "{aged:?}");
+    for name in aged {
+        assert!(drawn_whole(&h, &name), "{name}: {}", value_of(&h, &name));
+    }
+}
+
 /// The inventory moved to Components (D15): About, which replaced Sensors & coverage, has no Inventory card.
 #[test]
 fn sensors_no_longer_lists_the_inventory() {

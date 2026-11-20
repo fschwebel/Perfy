@@ -5314,3 +5314,54 @@ fn no_separator_starts_a_row_of_the_status_lines_at_any_width_in_both_themes() {
         );
     }
 }
+
+/// Now over `trace`, the window wide `width` points and tall enough for every card to be painted.
+fn now_tall(
+    trace: perfy_replay::trace::Trace,
+    width: f32,
+) -> egui_kittest::Harness<'static, perfy::ui::app::App> {
+    let mut h = source_harness(TraceSource::new(trace), DARK);
+    h.set_size(egui::vec2(width, 8000.0));
+    h.run();
+    h
+}
+
+/// UIR-07 (item 344, BC-3074): with the ADLX sample frozen for 20 s, every GPU value is drawn whole with its age
+/// ("68.9 %, 20 s old" was cut to "68.9 %, 2..."), in the wide form of the GPU table and the narrow one.
+#[test]
+fn a_frozen_gpu_value_is_drawn_whole_with_its_age() {
+    for width in [1280.0, 900.0] {
+        let h = now_tall(silenced_source(fixture_trace(), "adlx", 20), width);
+        let aged = aged_values(&h);
+        assert!(aged.len() >= 8, "{width}: {aged:?}");
+        for name in aged {
+            assert!(
+                drawn_whole(&h, &name),
+                "{width}: {name}: {}",
+                value_of(&h, &name)
+            );
+        }
+    }
+}
+
+/// UIR-07 (BC-3074): with the broker stopped 70 s ago, the CPU card's Ryzen Master SDK and PawnIO values are
+/// drawn whole with their age (the gallery's 10 minutes drew "102.5 ... / 200.0 ..." for PPT).
+#[test]
+fn the_cpu_card_draws_old_values_whole_with_their_age() {
+    let trace = silenced(
+        fixture_trace(),
+        |s| matches!(s.desc.key.source.as_str(), "rmsdk" | "pawnio"),
+        70,
+    );
+    let h = now_tall(trace, 1280.0);
+    let aged: Vec<String> = aged_values(&h)
+        .into_iter()
+        .filter(|n| n.starts_with("CPU "))
+        .collect();
+    assert!(aged.len() >= 4, "{aged:?}");
+    for name in aged {
+        let value = value_of(&h, &name);
+        assert!(value.contains("1\u{a0}min"), "{name}: {value}");
+        assert!(drawn_whole(&h, &name), "{name}: {value}");
+    }
+}

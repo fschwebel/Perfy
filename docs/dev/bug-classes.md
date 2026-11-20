@@ -14905,3 +14905,29 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-20 (item 343): Now's six data tiles, Components' key values and Live values, Now's process count, About's
     collector rows (fixed).
+
+
+
+### BC-3074 A fixed-width value cell sized for the ordinary value only, so the age of a stale value is cut
+
+- **Class**: a live-value cell has the width of the widest ordinary text of its unit (BC-600) and cuts a longer text
+  with an ellipsis; a value that is not current reads with its age ("68.9 %, 21 s old", UIR-07), which no ordinary
+  width holds, so the age is cut ("68.9 %, 2...") and the reader cannot tell how old the value is.
+- **Seen in**: item 344 (2026-11-18, gallery scene `gpu-frozen`): Now's GPU Value column; the scene `no-broker`
+  drew the CPU card's PPT as "102.5 ... / 200.0 ..." and the CCD temperatures as "66.6 °...".
+- **Search**: every live-value cell that can show a text from `now::cards::aged` (`demote`, the CPU card's
+  `current`), through the widths given to `widgets::live::cell` and `value_cell` (`rg -n "live::cell\(|value_cell\(|
+  width_of\(|unit_width\(" crates/perfy/src/ui`). Fixed: Now's card rows (`cards::row`, the GPU, storage, network,
+  memory and frame tables, the board inputs and the fan table), the CPU card (package block, limit and Tctl rows, CCD
+  table, per-core table, scheduler counters, other values), Components' Live values (its cap of 16 characters),
+  About's collector rows. Fine: the range and limit cells (never aged; the limit cells of the CPU card are, and take
+  the room). Kept: the cost card of About (no aged text, BC-3073).
+- **Prevention**: `now::cards::age_room` gives the room the age takes beside a value, at the widest age of its range,
+  and a table adds the widest room of its rows to its value cells and their heading (`table_age_room`,
+  `cards::Place::value`, `cpu_card::width_of`), so that the column widens when a value goes stale and when its age
+  passes a minute or an hour, never with each second.
+- **Regression test**: `ui_now` `a_frozen_gpu_value_is_drawn_whole_with_its_age`,
+  `the_cpu_card_draws_old_values_whole_with_their_age`; `ui_components` `components_draws_an_old_live_value_whole`
+  (each failed with the room set to 0).
+- **Instances**:
+  - 2026-11-20 (item 344): the instances above (fixed).

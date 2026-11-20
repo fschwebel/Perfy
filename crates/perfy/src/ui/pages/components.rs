@@ -855,16 +855,17 @@ const VALUE_CHARS: usize = 16;
 
 /// The width of the value columns of a live table (LC-10, BC-2001): the widest ordinary text of their units
 /// (BC-600), the headings, and the widest value, minimum and maximum the table shows, up to [`VALUE_CHARS`]
-/// characters; never narrower than in an earlier frame, so that the columns grow to a large reading once and do
-/// not move with every value.
+/// characters and the room for the age of a value that is not current (UIR-07, BC-3074); never narrower than in an
+/// earlier frame, so that the columns grow to a large reading once and do not move with every value.
 fn value_column_width(
     ui: &egui::Ui,
-    profile: &FormatProfile,
+    (model, profile): (&Model, &FormatProfile),
     section: &str,
     series: &[&SeriesInfo],
     texts: &[[String; 3]],
 ) -> f32 {
-    let cap = widgets::live::texts_width(ui, ["0".repeat(VALUE_CHARS)]);
+    let cap = widgets::live::texts_width(ui, ["0".repeat(VALUE_CHARS)])
+        + now::table_age_room(ui, model, profile, series.iter().copied());
     let measured = series
         .iter()
         .map(|s| widgets::live::unit_width(ui, profile, s.desc.unit, s.metric()))
@@ -925,7 +926,7 @@ fn live_table(
             ]
         })
         .collect();
-    let width = value_column_width(ui, profile, section, series, &texts);
+    let width = value_column_width(ui, (model, profile), section, series, &texts);
     // LV-05 (option B, BC-2851): the Min and Max columns are kept while the names fit beside them (up to
     // [`NAME_ROOM`] points of them); below that width they are dropped, the range moving to the name's hover text.
     // The name column takes what the value columns leave; a name that still does not fit is cut with an ellipsis
