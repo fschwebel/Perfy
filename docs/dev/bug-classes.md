@@ -14688,6 +14688,6 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   limit, a read-only file, a file in use); `cargo xtask check --full` with a 1-byte limit emptied the folder
   under the running gate and passed from scratch (2026-11-20).
 - **Instances**:
-  - 2026-11-20 (item 362): the checkout's build folder (fixed; the 350 GB deleted). `target\maingate` is not
-    bounded while no gate runs in it.
+  - 2026-11-20 (item 362): the checkout's build folder (fixed; the 350 GB deleted). `target\maingate`, which no
+    gate bounded while none ran in it (deleted the same day).
 
