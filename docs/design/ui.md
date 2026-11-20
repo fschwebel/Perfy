@@ -374,7 +374,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   every 60 s, SMART every 10 min; `perfy_model::metrics::SLOW_SOURCES`) waits for its own period (LD-02, BC-2300):
   "no reading yet: SATA health (SMART) reads every 10 min" (weak) until the window's data holds no reading of it
   over 2.5 periods (`Model::first_sample_late`, also for `Model::not_collected`); one sample of it goes stale after
-  2.5 periods as well.
+  2.5 periods as well. The wait ends as soon as another series of the same source and device has a sample, since a
+  provider writes all of a device's series at each reading (BC-3078): a series an earlier build described and the
+  service no longer writes (the `disk.wear` of a SATA hard disk, LV-01) has no row from the window's first seconds.
 - A device the service read once and collects nothing for now (LC-01, BC-2000; the catalogue is append-only: a USB
   stick or memory card removed since, a virtual disk no longer attached, an adapter or GPU taken out) is not a fault
   (`Model::not_collected`: no sample since the connection, past its first 10 s, while its source is Ok and delivers

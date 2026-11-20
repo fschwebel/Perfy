@@ -1481,10 +1481,10 @@ impl Model {
 
     /// Whether the first sample of `info`, which has none on this connection, is late (LD-02, BC-2300): the
     /// window's data (the replayed ring and what came after it, [`Model::first_tick`]) holds no sample of it over
-    /// more than 2.5 of its periods ([`Model::period_of`]); a series of a source that samples each second is late
-    /// once the first seconds of the connection are over ([`crate::ui::tone::starting`]). A SMART series, read
-    /// every 10 minutes, is not late in a window opened 8 minutes after its last reading. `false` once it has a
-    /// sample.
+    /// more than 2.5 of its periods ([`Model::period_of`]), or holds one of another series of its source and device
+    /// ([`Model::device_sampled`], BC-3078); a series of a source that samples each second is late once the first
+    /// seconds of the connection are over ([`crate::ui::tone::starting`]). A SMART series, read every 10 minutes, is
+    /// not late in a window opened 8 minutes after its last reading. `false` once it has a sample.
     pub fn first_sample_late(&self, info: &SeriesInfo) -> bool {
         if self.live.get(&info.id).is_some_and(|l| l.last.is_some())
             || crate::ui::tone::starting(self)
@@ -1494,6 +1494,9 @@ impl Model {
         let Some(period) = self.period_of(info.id) else {
             return true;
         };
+        if self.device_sampled(info) {
+            return true;
+        }
         let since = match (self.first_tick, self.connected_at) {
             (Some(f), Some(c)) => f.min(c),
             (Some(t), None) | (None, Some(t)) => t,
@@ -1501,6 +1504,22 @@ impl Model {
         };
         self.now()
             .is_some_and(|now| now.micros_since(since).saturating_mul(2) > period.saturating_mul(5))
+    }
+
+    /// Whether another series of `info`'s source and device has a sample on this connection (BC-3078). A provider
+    /// writes every series it describes for a device at each of its readings (SMART, NVMe health, a drive's fill),
+    /// so a series without a sample beside one that has is not written now: one an earlier build described, which the
+    /// append-only catalogue keeps (the `disk.wear` of a SATA hard disk, LV-01). Only a series of a slow source
+    /// ([`perfy_model::metrics::SLOW_SOURCES`]) asks: any other is late once the first seconds are over.
+    fn device_sampled(&self, info: &SeriesInfo) -> bool {
+        let key = &info.desc.key;
+        perfy_model::metrics::slow_period_us(key.source.as_str()).is_some()
+            && self.series.values().any(|s| {
+                s.id != info.id
+                    && s.desc.key.source == key.source
+                    && s.desc.key.entity == key.entity
+                    && self.live.get(&s.id).is_some_and(|l| l.last.is_some())
+            })
     }
 
     /// The oldest tick received on this connection (the start of the replayed live ring); `None` before a frame.

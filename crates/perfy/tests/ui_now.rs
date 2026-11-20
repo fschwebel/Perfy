@@ -2077,6 +2077,77 @@ fn smart_rows_wait_for_their_own_period_before_they_read_as_late() {
     }
 }
 
+/// Two SATA hard disks, both sources Ok. The SMART source wrote the first one's temperature and CRC count in the
+/// replayed minutes; the catalogue also holds that drive's `disk.wear`, which an earlier build described for every
+/// SATA drive (LV-01, BC-2870) and the service no longer writes, without a sample. The second drive's SMART readings
+/// have not come yet (a window opened between two readings).
+fn smart_wear_no_longer_written() -> TraceSource {
+    use perfy_model::identity::EntityKey;
+    use perfy_replay::scenario::Signal;
+    let hdd = EntityKey::disk("Test HDD 8TB", "0000000000000011").expect("disk key");
+    let other = EntityKey::disk("Other HDD 4TB", "0000000000000012").expect("disk key");
+    let mut trace = scenario_trace(
+        1,
+        vec![
+            ("disk.busy", hdd.clone(), "pdh", Signal::constant(0.05)),
+            ("disk.temp", hdd.clone(), "ata", Signal::constant(31.0)),
+            (
+                "disk.crc_errors",
+                hdd.clone(),
+                "ata",
+                Signal::constant(746.0),
+            ),
+            ("disk.wear", hdd, "ata", Signal::constant(0.0)),
+            ("disk.busy", other.clone(), "pdh", Signal::constant(0.05)),
+            ("disk.temp", other.clone(), "ata", Signal::constant(35.0)),
+        ],
+    );
+    let unwritten: Vec<_> = trace
+        .header
+        .series
+        .iter()
+        .filter(|s| {
+            s.desc.key.source.as_str() == "ata"
+                && (s.desc.key.metric.as_str() == "disk.wear" || s.desc.key.entity == other)
+        })
+        .map(|s| s.id)
+        .collect();
+    for f in &mut trace.frames {
+        f.samples.retain(|(id, _)| !unwritten.contains(id));
+    }
+    TraceSource::new(trace).with_status(StatusReply {
+        state: ServiceState::Running,
+        config_error: false,
+        no_agent_in_session: false,
+        sources: vec![
+            entry("pdh", SourceStatus::Ok),
+            entry("ata", SourceStatus::Ok),
+        ],
+    })
+}
+
+/// BC-3078 (live audit of 0.2.963, 2026-11-20): a SMART series the service no longer writes has no row once the
+/// drive's other SMART series have a sample in the window's data, since the service writes all of a drive's series at
+/// each reading. The SATA hard disk showed "Wear - no reading yet: SATA health (SMART) reads every 10 min" for the
+/// first 25 minutes of every window (2.5 of the source's periods, BC-2300), then nothing. A drive whose SMART
+/// readings have not come yet keeps waiting for them. In both themes.
+#[test]
+fn a_smart_series_its_drive_no_longer_writes_has_no_row_once_its_other_smart_series_came() {
+    for look in [DARK, LIGHT] {
+        let (mut h, clock) = clocked(smart_wear_no_longer_written(), look);
+        clock.advance_micros(12_000_000);
+        tall(&mut h);
+        let rows = rows_of(&h, "Test HDD 8TB");
+        assert!(rows.iter().any(|r| r.contains("Temperature")), "{rows:?}");
+        assert!(!rows.iter().any(|r| r.contains("Wear")), "{rows:?}");
+        let waiting = value_of(&h, "Other HDD 4TB: Temperature status");
+        assert!(
+            waiting.starts_with("no reading yet: SATA health (SMART) reads every 10\u{a0}min"),
+            "{waiting}"
+        );
+    }
+}
+
 /// `trace` with the catalogue rows of a drive the service read once and collects nothing for now (the catalogue is
 /// append-only): every PDH disk series of `disk/<model>/no-serial`, without samples.
 fn with_devices_read_once(

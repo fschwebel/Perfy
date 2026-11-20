@@ -15064,3 +15064,28 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   7 exits 1 before the fix and 0 after.
 - **Instances**:
   - 2026-11-20 (item 371): the four xtask launches (fixed).
+
+### BC-3078 A series' absence judged by elapsed time while its device's same-reading series came
+
+- **Class**: the window judges a series without a sample on its connection by time alone (2.5 of its source's
+  periods, BC-2300), though a provider writes all of a device's series at each reading: when another series of
+  the same source and device already has a sample, the missing one is not written now. A series an earlier build
+  described (the catalogue is append-only, BC-2000) then shows a row waiting for a reading that never comes, for
+  25 minutes of every window for SMART.
+- **Seen in**: item 372 (2026-11-20, live audit of 0.2.963): the SATA hard disk's block on Now's Disks card showed
+  "Wear - no reading yet: SATA health (SMART) reads every 10 min" beside its temperature and CRC count; its
+  `disk.wear` was described by builds before LV-01 (BC-2870) and has no sample since.
+- **Search**: every judgement of a series without a sample (`rg -n "first_sample_late|not_collected|
+  awaiting_first_reading|fn gone|fn pending|slow_period_us" crates/perfy/src`). Fixed at the one point they share
+  (`Model::first_sample_late`, read by `Model::not_collected`, `cards::no_sample_text` and `tone::row_tone`), so
+  Now's rows, the Components page's live values and History's default charts follow. Fine: `cards::gone` and
+  `cards::pending` judge whole devices (no series of a gone device has a sample); History's `slow_period_us` uses
+  place stored columns; the collector's slow providers write every described series of a device at each reading
+  (`DiskHealth::write`, `DiskFill::write`, one series per drive).
+- **Prevention**: `Model::device_sampled`: a series of a slow source without a sample is late as soon as another
+  series of its source and device has one on the connection.
+- **Regression test**: `perfy` `ui_now`
+  `a_smart_series_its_drive_no_longer_writes_has_no_row_once_its_other_smart_series_came` (fails before the fix
+  with a "Wear" row; a second drive whose SMART readings have not come keeps waiting).
+- **Instances**:
+  - 2026-11-20 (item 372): Now's Disks card, through `Model::first_sample_late` (fixed).

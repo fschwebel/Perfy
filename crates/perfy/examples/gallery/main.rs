@@ -861,7 +861,7 @@ fn scenes() -> Vec<Scene> {
             "now",
             Drives,
             "drives",
-            "Now with the hard disk busy, its SMART wear not read yet, and drives that are not connected: the Disks card's state and gone-devices line stay inside the card",
+            "Now with the hard disk busy, its SMART readings not in the replayed minutes, and drives that are not connected: the Disks card's state and gone-devices line stay inside the card",
         ),
         Scene {
             actions: &[Action::HoverInView(ESTIMATED_CELL)],
@@ -1742,9 +1742,11 @@ const HDD_BUSY: [(&str, f64); 3] = [
 /// ago (the service replays about 10 minutes, LD-03), within which a SMART series read every 10 minutes is not late.
 const DRIVES_RING_S: i64 = 600;
 
-/// [`State::Drives`] (item 369): the last [`DRIVES_RING_S`] of `trace` with the SATA hard disk busy writing, a SMART
-/// wear series on it without a sample (the source reads it every 10 minutes, so its first reading is not due yet),
-/// and the drives of [`GONE_DRIVES`] catalogued with the hard disk's series but no sample (not connected).
+/// [`State::Drives`] (item 369): the last [`DRIVES_RING_S`] of `trace` with the SATA hard disk busy writing, its SMART
+/// series without a sample (a window opened between two SMART readings: the source reads every 10 minutes and the
+/// replayed minutes hold none, LD-02), and the drives of [`GONE_DRIVES`] catalogued with the hard disk's series but no
+/// sample (not connected). Item 372 (BC-3078): it showed a `disk.wear` the hard disk does not offer beside SMART
+/// series with samples, which the window no longer draws.
 fn drives(mut trace: Trace) -> Trace {
     let from = end()
         .checked_add_micros(-DRIVES_RING_S * 1_000_000)
@@ -1761,7 +1763,14 @@ fn drives(mut trace: Trace) -> Trace {
         .cloned()
         .collect();
     assert!(!of_hdd.is_empty(), "the hard disk's series");
+    let smart: BTreeSet<_> = of_hdd
+        .iter()
+        .filter(|s| s.desc.key.source.as_str() == "ata")
+        .map(|s| s.id)
+        .collect();
+    assert!(!smart.is_empty(), "the hard disk's SMART series");
     for frame in &mut trace.frames {
+        frame.samples.retain(|(id, _)| !smart.contains(id));
         for (id, sample) in &mut frame.samples {
             let metric = of_hdd
                 .iter()
@@ -1787,13 +1796,6 @@ fn drives(mut trace: Trace) -> Trace {
             ..series
         });
     };
-    let group = of_hdd[0].group;
-    add(perfy_replay::trace::TraceSeries {
-        id: perfy_model::identity::SeriesId(0),
-        group,
-        desc: perfy_model::metrics::desc("disk.wear", hdd.clone(), "ata")
-            .unwrap_or_else(|e| panic!("the hard disk's wear: {e:?}")),
-    });
     for (model, serial) in GONE_DRIVES {
         let key = EntityKey::disk(model, serial).unwrap_or_else(|e| panic!("{model}: {e:?}"));
         for s in of_hdd
@@ -3512,8 +3514,8 @@ mod tests {
         );
     }
 
-    /// Item 369 (BC-305): in the drives scene, the hard disk's SMART wear state ("no reading yet: SATA health
-    /// (SMART) reads every 10 min") and the line of drives that are not connected stay inside the Disks card at the
+    /// Item 369 (BC-305): in the drives scene, the hard disk's SMART state ("no reading yet: SATA health (SMART)
+    /// reads every 10 min") and the line of drives that are not connected stay inside the Disks card at the
     /// window's minimum size (960 x 1 000 pixels at 150 %), at 1 280 x 800 and with two columns of cards (1 920 x
     /// 1 080); the state ran past the card and the line wrapped wider than the card.
     #[test]
@@ -3540,17 +3542,16 @@ mod tests {
                 "{}: the Disks card {disks:?} passes its column {card:?}",
                 size.token
             );
-            let wear = h.get_by_label_contains("Wear status");
-            assert!(
-                wear.accesskit_node().value().is_some_and(
-                    |v| v.starts_with("no reading yet: SATA health (SMART) reads every")
-                ),
-                "{}: {:?}",
-                size.token,
-                wear.accesskit_node().value()
-            );
+            let smart = h
+                .query_all_by_label_contains("Temperature status")
+                .find(|n| {
+                    n.accesskit_node().value().is_some_and(|v| {
+                        v.starts_with("no reading yet: SATA health (SMART) reads every")
+                    })
+                })
+                .unwrap_or_else(|| panic!("{}: the hard disk's SMART state", size.token));
             for (what, rect) in [
-                ("wear state", wear.rect()),
+                ("SMART state", smart.rect()),
                 ("gone line", h.get_by_label(&gone).rect()),
             ] {
                 assert!(
