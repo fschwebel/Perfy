@@ -266,7 +266,8 @@ fn one_odd_latest_reading_does_not_decide_the_level() {
         f.fill_at(base + m * 60, 0.80);
     }
     f.fill_at(base + 14 * 60, 0.30);
-    let latest = read_at(f, &dir, DAY0 + 12 * 3600).drives[0]
+    // Review F05 of 375: an evaluation time off the minute grid keeps the reading's minute.
+    let latest = read_at(f, &dir, DAY0 + 12 * 3600 + 37).drives[0]
         .latest_fill
         .expect("a level");
     assert_eq!(
@@ -315,6 +316,90 @@ fn the_newest_day_is_read_up_to_the_evaluation_time() {
             newest.long_write_rates.len()
         ),
         (Some(62.0), 0)
+    );
+}
+
+/// Review F03 of 375: within one hour too: an evaluation at 11:30 takes none of the 95 % read at 11:45 (one
+/// column over the part-day read the hour rollups, whose 11:00 bucket held it).
+#[test]
+fn the_newest_days_highest_stops_at_the_evaluation_time_within_an_hour() {
+    let dir = TestDir::new("advice-drive-newest-hour");
+    let mut f = Fixture::new(&dir, "nvme", true);
+    f.fill_at(DAY0 + 11 * 3600, 0.62);
+    f.fill_at(DAY0 + 11 * 3600 + 45 * 60, 0.95);
+    let read = read_at(f, &dir, DAY0 + 11 * 3600 + 30 * 60);
+    let newest = read.drives[0].days.last().expect("the day");
+    assert_eq!(newest.fill.map(|f| (f * 100.0).round()), Some(62.0));
+}
+
+/// Review F04 of 375: of two readings in the 15 minutes, the lower one is the level, so one high reading does not
+/// keep a freed drive judged full (the upper middle was taken).
+#[test]
+fn of_two_readings_the_lower_is_the_level() {
+    let dir = TestDir::new("advice-drive-two-readings");
+    let mut f = Fixture::new(&dir, "nvme", true);
+    f.fill_at(DAY0 + 6 * 3600, 0.62);
+    f.fill_at(DAY0 + 6 * 3600 + 60, 0.95);
+    let latest = read_at(f, &dir, DAY0 + 12 * 3600).drives[0]
+        .latest_fill
+        .expect("a level");
+    assert_eq!((latest.fill * 100.0).round(), 62.0);
+}
+
+/// Review F06 of 375: a drive whose history read failed after its latest-level read failed is named once, as left
+/// without days; the latest-level error is named only for a drive that keeps its days.
+#[test]
+fn a_drive_left_without_days_is_not_named_for_its_latest_level() {
+    let dir = TestDir::new("advice-drive-both-errors");
+    let mut f = Fixture::new(&dir, "nvme", true);
+    for n in 0..5 {
+        f.day(n, Some(0.5), 2, 300.0);
+    }
+    f.w.stage().expect("stage");
+    drop(f.w);
+    let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+    let mut entries = view.series().expect("catalogue");
+    // A second drive whose fill series is the fixture's and whose write series names no stored series.
+    let other = EntityKey::disk("Fixture QLC SSD 1TB", "SN-PLACEHOLDER")
+        .expect("key")
+        .to_string();
+    let copies: Vec<SeriesEntry> = entries
+        .iter()
+        .filter(|e| matches!(e.metric.as_str(), "disk.write.bytes" | "disk.fill"))
+        .map(|e| SeriesEntry {
+            id: if e.metric == "disk.write.bytes" {
+                SeriesId(u32::MAX - 2)
+            } else {
+                e.id
+            },
+            entity: other.clone(),
+            ..e.clone()
+        })
+        .collect();
+    entries.extend(copies);
+    let failing =
+        |_: &StoreView, _: &SeriesEntry, _: Timestamp| -> Result<Option<LatestFill>, String> {
+            Err("disk.fill (latest): no such series".to_owned())
+        };
+    let now = Timestamp::from_secs(DAY0 + 4 * DAY_S + 20 * 3600);
+    let read = read_drives_with(
+        &view,
+        &entries,
+        None,
+        now,
+        (DRIVES_MAX, DRIVE_WRITE_DAYS_MAX),
+        &failing,
+    )
+    .expect("read");
+    assert_eq!(
+        read.latest_errors,
+        [format!("{MODEL}: disk.fill (latest): no such series")]
+    );
+    assert!(
+        read.errors.len() == 1
+            && read.errors[0].starts_with("Fixture QLC SSD 1TB: disk.write.bytes: "),
+        "{:?}",
+        read.errors
     );
 }
 

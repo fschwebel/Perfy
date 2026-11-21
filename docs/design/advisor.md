@@ -188,7 +188,10 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   memory programs reserved)" and "the commit limit" (the RAM plus the page file); the advised summary opens with
   what happened and what it means ("Programs reserved almost all the memory Windows can promise them: ... At the
   limit, a program that asks for more memory is refused and may close or crash."), then the page file, then the
-  RAM. The page-file action gives the sizes in GiB, the dialog's path (Win+R, SystemPropertiesPerformance,
+  RAM; a page file Windows manages that was enlarged and then stayed flat at the charge reads "enlarged it N times,
+  but then the limit stayed the same", one never enlarged "did not enlarge it". The WSL step names the 30 days
+  of the workload labels its VM seconds come from. The page-file action gives the sizes in GiB, the dialog's path
+  (Win+R, SystemPropertiesPerformance,
   Advanced, Virtual memory, Change) and the MB numbers to type; the reason for the sizes is a note. Durations
   are written as durations ("longest episode 26 min"), and the RAM is named once in the summary and once in
   the closing "More RAM:" note.
@@ -428,7 +431,8 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   the serial), per UTC day of the last 90 days, the day's highest `disk.fill` (one envelope column per day) and the
   mean rate of each minute of its long writes: a minute every second of which wrote at least 50 MB/s [P] (its
   1-min envelope holds a sample per second and its minimum is at least that), in a run of at least 2 such minutes
-  [P]. The level the drive is at is the median of its raw `disk.fill` readings of the 15 minutes up to its newest
+  [P]. The level the drive is at is the median (the lower middle of an even count) of its raw `disk.fill` readings
+  of the 15 UTC minutes up to its newest
   reading of the 24 h before the evaluation (item 370: a day's highest kept a drive freed during the day full until
   the next UTC day; item 375: one odd reading, a volume briefly unmounted, does not decide, and past raw retention a
   rollup mean is not taken as a reading); it decides whether the drive is judged and is the level the texts name,

@@ -10,7 +10,7 @@ use super::inputs::{
     ChangeEvent, DiskProtocol, FLAT_AT_LIMIT_RATIO, LinkKind, MemorySummary, SOC_SUSTAINED_MINUTES,
     SOC_SUSTAINED_SECONDS, SocVoltageSummary, Telemetry,
 };
-use super::lookback::{ALERT_DAYS, MEMORY_DAYS, STABILITY_DAYS};
+use super::lookback::{ALERT_DAYS, MEMORY_DAYS, STABILITY_DAYS, WORKLOAD_DAYS};
 use super::oem::{self, OemMatch, OemSystem, Vendor};
 use super::part::{self, Profile};
 use super::value::{self, gib_text, grouped};
@@ -1702,12 +1702,14 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
              evaluation, or not readable)",
             m.commit_high_not_checked
         ));
+        // Review F07 of 373: exact seconds here, as minutes rounded down hid what was checked ("1 min, but 1 min").
         item.summary = format!(
-            "{} was at 90 % of the commit limit or more for {}, but {} of that time was not checked for a stress \
-             tool: whether it stayed there for {COMMIT_HIGH_MIN_SECONDS} s outside a stress test is not known.",
+            "{} was at 90 % of the commit limit or more for {} s, but {} s of that time were not checked for a \
+             stress tool: whether it stayed there for {COMMIT_HIGH_MIN_SECONDS} s outside a stress test is not \
+             known.",
             capitalise(D4_CHARGE),
-            duration(m.commit_high_seconds),
-            duration(m.commit_high_not_checked)
+            m.commit_high_seconds,
+            m.commit_high_not_checked
         );
         return g.finish(item);
     }
@@ -1910,9 +1912,18 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
          limit, a program that asks for more memory is refused and may close or crash."
     );
     if system_managed {
+        // Review F01 of 373: a limit that grew, then stayed flat at the charge, was enlarged; "did not enlarge it"
+        // holds only without a rise.
+        let enlarged = if d.limit_growths > 0 {
+            format!(
+                "Windows manages the page file and enlarged it {}, but then",
+                times(u64::from(d.limit_growths))
+            )
+        } else {
+            "Windows manages the page file but did not enlarge it:".to_owned()
+        };
         item.summary.push_str(&format!(
-            " Windows manages the page file but did not enlarge it: the limit stayed the same for {} while the charge \
-             was at {:.0} % of it or more.",
+            " {enlarged} the limit stayed the same for {} while the charge was at {:.0} % of it or more.",
             duration(d.flat_at_limit_seconds),
             FLAT_AT_LIMIT_RATIO * 100.0
         ));
@@ -2002,7 +2013,8 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
                 "{}: without a %USERPROFILE%\\.wslconfig file, WSL2 may take up to half of the RAM. Cap it there with \
                  a [wsl2] section holding a memory= line.",
                 if seen == Some(true) {
-                    format!("A WSL2 or Hyper-V virtual machine ran in the last {MEMORY_DAYS} days")
+                    // Review F02 of 373: the VM seconds are those of the workload labels' window, not D4's 7 days.
+                    format!("A WSL2 or Hyper-V virtual machine ran in the last {WORKLOAD_DAYS} days")
                 } else {
                     "If you use WSL2".to_owned()
                 }

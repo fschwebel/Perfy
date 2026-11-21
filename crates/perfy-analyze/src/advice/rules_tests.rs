@@ -899,7 +899,7 @@ fn d4_names_wsl_only_when_it_ran() {
     assert!(
         ran.actions
             .iter()
-            .any(|a| a.starts_with("A WSL2 or Hyper-V virtual machine ran in the last 7 days")),
+            .any(|a| a.starts_with("A WSL2 or Hyper-V virtual machine ran in the last 30 days")),
         "{:?}",
         ran.actions
     );
@@ -1132,9 +1132,9 @@ fn d4_needs_its_60_s_of_pressure_from_seconds_checked_for_a_stress_tool() {
         assert_eq!(item.state, state, "{not_checked}: {}", item.summary);
         if state == State::InsufficientEvidence {
             assert!(
-                item.summary
-                    .contains("of that time was not checked for a stress tool")
-                    && item.actions.is_empty(),
+                item.summary.contains(&format!(
+                    "{not_checked} s of that time were not checked for a stress tool"
+                )) && item.actions.is_empty(),
                 "{}",
                 item.summary
             );
@@ -1343,6 +1343,23 @@ fn d4_with_a_system_managed_page_file_flat_at_the_limit_is_advised() {
             == "Advised: the charge was at 90 % of the limit or more for 60 s or more on 3 days; longest episode 20 min."),
         "{:?}",
         item.notes
+    );
+}
+
+/// Review F01 of item 373: a page file Windows manages that was enlarged, then stayed flat at the charge, is
+/// advised without "did not enlarge it" (false there): the summary says it was enlarged, then stayed the same.
+#[test]
+fn d4_says_windows_enlarged_a_page_file_that_then_stayed_flat() {
+    let s = pagefile("system managed", "C:\\pagefile.sys 0 0");
+    let t = memory_with(|m| m.detail.limit_growths = 2);
+    let item = d4(Inv(Some(&s)), &t);
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert!(
+        item.summary.contains(
+            "Windows manages the page file and enlarged it 2 times, but then the limit stayed the same for 20 min"
+        ) && !item.summary.contains("did not enlarge"),
+        "{}",
+        item.summary
     );
 }
 
