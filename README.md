@@ -74,8 +74,13 @@ Perfy cannot read.
 
 ![Settings page](docs/screenshots/settings-dark.png)
 
-The other pages: Sessions & events lists the workload sessions and the events of a range; About shows Perfy's
-version, its own health and cost, the agent, every source with its status, and the installation.
+About shows Perfy's version and licence, its own health and cost (uptime, CPU and memory, writes, the workload
+analysis, the free space in its database), whether an agent serves the session, every source with its status, what
+it feeds and its number of reads, and further down the installation.
+
+![About page](docs/screenshots/about-dark.png)
+
+The other page, Sessions & events, lists the workload sessions and the events of a range.
 
 ## What Perfy does
 

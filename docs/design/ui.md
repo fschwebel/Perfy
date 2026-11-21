@@ -2290,8 +2290,8 @@ repeated local hour visible.
 2. `cargo xtask screenshots` builds and runs `examples/gallery --readme` (release) with the glow backend, in-memory
    sources, a fixed window of 1280 × 800 pixels (1280 × 1300 for Advice) at 1 pixel per point, an injected clock, UTC
    and the decimal point, in English.
-3. For each README page (Now, Advice, Measurements on its memory view over 1 h, Bottlenecks, Compare, Know your PC,
-   Settings; the scenes listed in `README_SCENES`, #205), in one theme (dark by default), the example sends `ViewportCommand::Screenshot`, receives the
+3. For each README page (Now, Advice, Measurements on its memory view over 1 h, Bottlenecks, Compare, Components,
+   Know your PC, Settings, About; the scenes listed in `README_SCENES`, #205), in one theme (dark by default), the example sends `ViewportCommand::Screenshot`, receives the
    image in the screenshot event, drops the empty rows under the content (it keeps 16 px under the last row that
    differs from the empty page, `crop_empty_bottom`: the row above the bottom edge, since the window draws the side
    panel's bottom border on the edge, a row within egui's dithering of one level being empty too; BC-139) and

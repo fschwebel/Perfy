@@ -3,7 +3,7 @@
 //! width), rendered by the real eframe glow window over synthetic data only (`machine.rs`, built from the metric catalogue, and the M5.10 vendor-source fixture):
 //! never this machine's data or the installed collector. Feeds are in memory; no pipe is opened.
 //!
-//! With `--readme` (`cargo xtask screenshots`), it renders the README images instead: eight pages
+//! With `--readme` (`cargo xtask screenshots`), it renders the README images instead: nine pages
 //! ([`README_SCENES`]), in a 1280 × 800 window (Advice 1280 × 1300, [`README_TALL`]) with the empty bottom cropped
 //! ([`crop_empty_bottom`]), in one theme
 //! (dark unless `--theme light`), times in UTC, written as `<out>/<page>-<theme>.png` without an index. eframe's `__screenshot` feature is never used: images come from
@@ -121,8 +121,9 @@ const README_SIZES: [Size; 2] = [
 ];
 
 /// The README pages drawn in the taller window ([`README_SIZES`]`[1]`): Advice, so that the image shows the free
-/// fixes and the start of the first workload's advice (#205).
-const README_TALL: [&str; 1] = ["advice"];
+/// fixes and the start of the first workload's advice (#205), and About, so that it shows the sources and their
+/// status under Perfy's health.
+const README_TALL: [&str; 2] = ["advice", "about"];
 
 /// Whether the README image of `page` is taken at the size of index `size_i` of [`README_SIZES`].
 fn readme_size_of(page: &str, size_i: usize) -> bool {
@@ -164,7 +165,7 @@ fn crop_empty_bottom(image: &egui::ColorImage) -> egui::ColorImage {
 
 /// The README images (`--readme`), in README order: (page token, state token) of a scene, one image per main page,
 /// written as `<page>-<theme>.png`.
-const README_SCENES: [(&str, &str); 8] = [
+const README_SCENES: [(&str, &str); 9] = [
     ("now", "full"),
     ("history", "full-1h-memory"),
     ("timeline", "full"),
@@ -173,6 +174,7 @@ const README_SCENES: [(&str, &str); 8] = [
     ("advice", "full"),
     ("learn", "full"),
     ("settings", "full"),
+    ("about", "full"),
 ];
 
 /// How long the frames have stopped in the stale state, in µs.
