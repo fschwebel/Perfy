@@ -338,8 +338,11 @@ mod tests {
         ];
         assert_eq!(finding(&i), "80 times on 6 days");
         i.evidence
-            .insert(0, ev(EVIDENCE_CAUSE, "game.exe 71 % of commit"));
-        assert_eq!(finding(&i), "game.exe 71 % of commit; 80 times on 6 days");
+            .insert(0, ev(EVIDENCE_CAUSE, "game.exe 71 % of the commit charge"));
+        assert_eq!(
+            finding(&i),
+            "game.exe 71 % of the commit charge; 80 times on 6 days"
+        );
         i.evidence = vec![ev(EVIDENCE_CAUSE, "  ")];
         assert_eq!(finding(&i), "Commit neared its limit.");
     }

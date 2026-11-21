@@ -3962,7 +3962,7 @@ mod tests {
         );
         assert_eq!(
             item.evidence[0].value,
-            "game.exe 94 % of commit, Discord.exe 6.2 %; Gaming 67 %, no workload 33 %"
+            "game.exe 94 % of the commit charge, Discord.exe 6.2 %; Gaming 67 %, no workload 33 %"
         );
         assert!(
             item.evidence[1].value.starts_with("3 times on 1 day"),

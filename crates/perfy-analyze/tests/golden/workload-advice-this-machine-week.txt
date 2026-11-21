@@ -211,7 +211,7 @@ Cross-workload:
   X.commit Commit pressure without physical pressure: ok (cost -, score 0.004, confidence Low)
     Windows' commit limit (RAM plus the page file) was nearly reached in 16 min of 22 h of use over 6 days from 2026-09-29 to 2026-10-04 (by workload: local AI use 100 %); during that time memory itself did not run short. When the limit is reached, programs can fail to get memory although the RAM is not full. Confidence low: 0 days with at least 10 min near the limit, fewer than the 3 needed.
     Evidence:
-      - cause: ollama.exe 62 % of commit, firefox.exe 11 %, other 27 %; Local AI 100 %
+      - cause: ollama.exe 62 % of the commit charge, firefox.exe 11 %, other 27 %; Local AI 100 %
       - when: 2 times on 2 days, 10 min in all; longest 5 min on 2026-10-03 10:00 UTC, 5 min on 2026-10-04 10:00
       - telemetry label.role.commit: commit near its limit 16 min of 22 h of use (1.2 %)
       - telemetry label.role.commit: commit near its limit 20 % of local AI use time

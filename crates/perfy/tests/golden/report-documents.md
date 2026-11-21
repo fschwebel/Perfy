@@ -42,7 +42,7 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 - Free fixes:
   1. Apply the pagefile fix of the Commit pressure check: it sizes the pagefile from the last 7 days.
 - Evidence:
-  - cause: model-runner.exe 64 % of commit, unattributed 9 %; Local AI 100 %
+  - cause: model-runner.exe 64 % of the commit charge, unattributed 9 %; Local AI 100 %
   - when: 12 times on 3 days; longest 41 s on 2026-10-02 21:12 UTC
   - telemetry label.role.commit: commit near its limit 20 % of local AI use time
   - telemetry label.role.mem: memory short 0 % of local AI use time

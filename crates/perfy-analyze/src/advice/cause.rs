@@ -3,7 +3,7 @@
 //! labelled with, and when the episodes happened.
 //!
 //! Two evidence lines, first among the item's evidence: the cause ([`Source::Cause`], wire source `cause`), for
-//! example `game.exe 71 % of commit, other 17 %, unattributed 12 %; Gaming 100 %`, and the episodes
+//! example `game.exe 71 % of the commit charge, other 17 %, unattributed 12 %; Gaming 100 %`, and the episodes
 //! ([`Source::When`], wire source `when`), for example `80 times on 6 days, 12 min in all; longest 77 s on
 //! 2026-11-09 20:35 UTC, 22 s on 2026-11-12 11:43, 21 s on 2026-11-08 16:23`. The cause is seconds-weighted: an image
 //! that held 80 % of the quantity during a 60 s episode weighs 48 s. Without attribution data the cause line says
@@ -69,10 +69,10 @@ impl Quantity {
         }
     }
 
-    /// The quantity in a cause line ("71 % of commit").
+    /// The quantity in a cause line ("71 % of the commit charge").
     pub fn text(self) -> &'static str {
         match self {
-            Quantity::Commit => "commit",
+            Quantity::Commit => "the commit charge",
             Quantity::Memory => "private memory",
             Quantity::CpuTime => "CPU time",
             Quantity::Thread => "the busiest thread",

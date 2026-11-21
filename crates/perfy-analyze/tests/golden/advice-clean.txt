@@ -26,7 +26,7 @@ D3 Smart Access Memory (Resizable BAR): ok (Info, cost free, confidence High)
     - inventory gpu.0.bar_max: 16 GiB
 
 D4 Commit pressure: ok (Info, cost free, confidence High)
-  Commit was at 90 % of its limit or more for 0 s; the rule needs 60 s. Confidence high: the commit charge and the available memory are read from Windows every second.
+  The commit charge (the memory programs reserved) was at 90 % of the commit limit or more for 0 s; advice needs 60 s. Confidence high: the commit charge and the available memory are read from Windows every second.
   Evidence:
     - telemetry mem.commit: peak 37.3 GiB of a 76.6 GiB limit (48.6 %); 0 s at 90 % or more, 2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z
     - telemetry mem.available: minimum 17.6 GiB of 61.6 GiB RAM; 0 s below 10 % of RAM

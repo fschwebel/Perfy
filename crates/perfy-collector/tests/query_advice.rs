@@ -467,11 +467,14 @@ fn a_stress_test_spike_advises_nothing_and_names_the_tool() {
     assert!(d4.contains("D4 Commit pressure: ok"), "{d4}");
     assert!(
         d4.contains(
-            "Commit reached 249.5 GiB while occt.exe held 190.0 GiB: a stress test; no pagefile change advised."
+            "The commit charge (the memory programs reserved) reached 249.5 GiB while occt.exe held 190.0 GiB: a stress test, so no page file change is advised."
         ),
         "{d4}"
     );
-    assert!(!d4.contains("custom page file size"), "{d4}");
+    assert!(
+        !d4.contains("Give the page file on C: a custom size"),
+        "{d4}"
+    );
 }
 
 /// The same spike made by a program the seed list does not know, on two days: the typical peak is the spike, the
@@ -492,11 +495,14 @@ fn a_recurring_unusual_peak_names_the_holder_and_advises_no_pagefile() {
     assert!(d4.contains("D4 Commit pressure: ok"), "{d4}");
     assert!(
         d4.contains(
-            "Commit reached 249.5 GiB while leakyapp.exe held 190.0 GiB: a stress test or a leak; no pagefile change advised."
+            "The commit charge (the memory programs reserved) reached 249.5 GiB while leakyapp.exe held 190.0 GiB: a stress test or a memory leak, so no page file change is advised."
         ),
         "{d4}"
     );
-    assert!(!d4.contains("custom page file size"), "{d4}");
+    assert!(
+        !d4.contains("Give the page file on C: a custom size"),
+        "{d4}"
+    );
 }
 
 /// Pressure on every normal day sizes the pagefile from the second-highest day (80 GB), not the highest
@@ -521,9 +527,12 @@ fn recurring_pressure_sizes_the_pagefile_from_the_second_highest_day() {
         "{d4}"
     );
     // 80 GB = 74.5 GiB with 61.6 GiB of RAM: 1.25 x 12.9 GiB = 16.2 GiB, rounded up to 17; maximum 2 x 17.
-    assert!(d4.contains("(peak 74.5 GiB with 61.6 GiB of RAM)"), "{d4}");
-    assert!(d4.contains("an initial size of at least 17 GiB"), "{d4}");
-    assert!(d4.contains("a maximum of at least 34 GiB"), "{d4}");
+    assert!(
+        d4.contains("(peak 74.5 GiB; the limit is the 61.6 GiB of RAM plus the page file)"),
+        "{d4}"
+    );
+    assert!(d4.contains("initial at least 17 GiB"), "{d4}");
+    assert!(d4.contains("maximum at least 34 GiB"), "{d4}");
 }
 
 /// One day of data: that day is the typical peak.
@@ -533,7 +542,10 @@ fn a_single_day_uses_that_day() {
     let text = advice_text(fill_days(&dir, &[day(0, 50.0, 76.3, None)], 80.0));
     let d4 = d4_text(&text);
     assert!(d4.contains("D4 Commit pressure: advised"), "{d4}");
-    assert!(d4.contains("(peak 76.3 GiB with 61.6 GiB of RAM)"), "{d4}");
+    assert!(
+        d4.contains("(peak 76.3 GiB; the limit is the 61.6 GiB of RAM plus the page file)"),
+        "{d4}"
+    );
 }
 
 /// An installer image is not a stress tool (BC-314): its seconds still count.

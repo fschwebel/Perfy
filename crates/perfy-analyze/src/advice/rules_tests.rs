@@ -813,13 +813,14 @@ fn d4_advises_a_fixed_pagefile_sized_from_the_commit_peak() {
     // value of the Windows dialog with grouped digits).
     assert!(
         item.actions.iter().any(|a| a
-            .contains("at least 19 GiB (19\u{202F}456 MiB) and a maximum of at least 38 GiB (38\u{202F}912 MiB)")),
+            .contains("initial at least 19 GiB, maximum at least 38 GiB")
+            && a.contains("enter 19456 as the initial size and 38912 as the maximum (the dialog counts in MB)")),
         "{:?}",
         item.actions
     );
     assert!(
         item.summary
-            .contains("(peak 76.3 GiB with 61.6 GiB of RAM)"),
+            .contains("(peak 76.3 GiB; the limit is the 61.6 GiB of RAM plus the page file)"),
         "{}",
         item.summary
     );
@@ -827,7 +828,7 @@ fn d4_advises_a_fixed_pagefile_sized_from_the_commit_peak() {
     assert!(
         item.notes
             .iter()
-            .any(|n| n == "No RAM purchase for commit pressure alone.")
+            .any(|n| n == "More RAM: not advised for this, since the RAM was not found short.")
     );
 }
 
@@ -852,7 +853,9 @@ fn d4_without_available_memory_does_not_claim_commit_only_pressure() {
         item.summary
     );
     assert!(
-        item.notes.iter().all(|n| !n.contains("No RAM purchase")),
+        item.notes
+            .iter()
+            .all(|n| !n.starts_with("More RAM: not advised")),
         "{:?}",
         item.notes
     );
@@ -882,7 +885,7 @@ fn d4_names_wsl_only_when_it_ran() {
         unknown
             .actions
             .iter()
-            .any(|a| a.starts_with("If you use WSL2, cap")),
+            .any(|a| a.starts_with("If you use WSL2: without a %USERPROFILE%\\.wslconfig file")),
         "{:?}",
         unknown.actions
     );
@@ -896,7 +899,7 @@ fn d4_names_wsl_only_when_it_ran() {
     assert!(
         ran.actions
             .iter()
-            .any(|a| a.starts_with("WSL2 ran in the window")),
+            .any(|a| a.starts_with("A WSL2 or Hyper-V virtual machine ran in the last 7 days")),
         "{:?}",
         ran.actions
     );
@@ -1029,7 +1032,7 @@ fn d4_advises_nothing_when_only_a_stress_tool_pressed_commit() {
         item.summary.contains("while occt.exe held 190.0 GiB")
             && item
                 .summary
-                .contains("a stress test; no pagefile change advised"),
+                .contains("a stress test, so no page file change is advised"),
         "{}",
         item.summary
     );
@@ -1130,7 +1133,7 @@ fn d4_needs_its_60_s_of_pressure_from_seconds_checked_for_a_stress_tool() {
         if state == State::InsufficientEvidence {
             assert!(
                 item.summary
-                    .contains("60 s of them were not checked for a stress tool")
+                    .contains("of that time was not checked for a stress tool")
                     && item.actions.is_empty(),
                 "{}",
                 item.summary
@@ -1153,7 +1156,8 @@ fn d4_sizes_recurring_pressure_from_the_typical_peak_and_stays_within_the_ram() 
     let action = item.actions.first().expect("the pagefile action");
     // The maximum is capped at the 61 whole GiB of RAM instead of 2 x 40 GiB.
     assert!(
-        action.contains("at least 40 GiB (40\u{202F}960 MiB) and a maximum of at least 61 GiB (62\u{202F}464 MiB)"),
+        action.contains("initial at least 40 GiB, maximum at least 61 GiB")
+            && action.contains("enter 40960 as the initial size and 62464 as the maximum"),
         "{action}"
     );
     assert!(
@@ -1185,7 +1189,7 @@ fn d4_names_the_holder_and_advises_no_pagefile_above_the_cap() {
     assert_eq!(item.state, State::Ok);
     assert!(item.actions.is_empty(), "{:?}", item.actions);
     assert!(
-        item.summary.starts_with("Commit reached 249.5 GiB while occt.exe held 190.0 GiB: a stress test or a leak; no pagefile change advised."),
+        item.summary.starts_with("The commit charge (the memory programs reserved) reached 249.5 GiB while occt.exe held 190.0 GiB: a stress test or a memory leak, so no page file change is advised."),
         "{}",
         item.summary
     );
@@ -1199,7 +1203,7 @@ fn d4_without_a_holder_still_advises_no_pagefile_above_the_cap() {
     assert_eq!(item.state, State::Ok);
     assert!(item.actions.is_empty());
     assert!(
-        item.summary.contains("no pagefile change advised"),
+        item.summary.contains("so no page file change is advised"),
         "{}",
         item.summary
     );
@@ -1276,8 +1280,8 @@ fn d4_with_a_system_managed_page_file_that_grew_is_information() {
     );
     assert!(
         item.summary.starts_with(
-            "Windows enlarged the page file 3 times when commit reached the limit (the limit rose to 92.0 GiB); \
-             nothing failed as far as Perfy can see."
+            "Windows enlarged the page file 3 times when the commit charge (the memory programs reserved) reached the \
+             commit limit (the limit rose to 92.0 GiB); nothing failed as far as Perfy can see."
         ),
         "{}",
         item.summary
@@ -1319,21 +1323,24 @@ fn d4_with_a_system_managed_page_file_flat_at_the_limit_is_advised() {
     );
     assert!(
         item.summary.contains(
-            "the limit stayed unchanged for 1200 s while commit was at 98 % of it or more"
+            "Windows manages the page file but did not enlarge it: the limit stayed the same for 20 min while the charge was at 98 % of it or more"
         ),
         "{}",
         item.summary
     );
     assert!(
-        item.actions[0].starts_with("Set a custom page file size on C:")
-            && item.actions[0].contains("assuming the peaks of the last 7 days recur"),
+        item.actions[0].starts_with("Give the page file on C: a custom size")
+            && item
+                .notes
+                .iter()
+                .any(|n| n.contains("assuming the peaks of the last 7 days recur")),
         "{}",
         item.actions[0]
     );
     assert!(!d4_texts(&item).contains("fixed"), "{}", d4_texts(&item));
     assert!(
         item.notes.iter().any(|n| n
-            == "Advised: 3 days with 60 s or more at 90 % of the limit, longest episode 1200 s."),
+            == "Advised: the charge was at 90 % of the limit or more for 60 s or more on 3 days; longest episode 20 min."),
         "{:?}",
         item.notes
     );
@@ -1372,7 +1379,7 @@ fn d4_is_not_advised_for_a_minute_of_bursts_and_a_one_second_spike() {
     );
     assert!(
         item.summary.contains(
-            "not often enough for advice: 1 day with 60 s or more at 90 % of the limit, longest episode 15 s"
+            "not often enough for advice: the charge was at 90 % of the limit or more for 60 s or more on 1 day; longest episode 15 s"
         ),
         "{}",
         item.summary
@@ -1380,7 +1387,7 @@ fn d4_is_not_advised_for_a_minute_of_bursts_and_a_one_second_spike() {
     assert!(item.actions.is_empty(), "{:?}", item.actions);
 }
 
-/// 245: "the RAM itself also ran short" needs 60 s below 10 % available on 2 days; 7 s gives a measured line only.
+/// 245: "the RAM was short too" needs 60 s below 10 % available on 2 days; 7 s gives a measured line only.
 #[test]
 fn d4_says_the_ram_ran_short_only_with_a_minute_on_two_days() {
     let s = pagefile("automatic", "?:\\pagefile.sys");
@@ -1394,20 +1401,20 @@ fn d4_says_the_ram_ran_short_only_with_a_minute_on_two_days() {
     let item = d4(Inv(Some(&s)), &t);
     assert_eq!(item.state, State::Advised);
     assert!(
-        !d4_texts(&item).contains("RAM itself also ran short"),
+        !d4_texts(&item).contains("The RAM was short too"),
         "{}",
         d4_texts(&item)
     );
     assert!(
         item.notes.iter().any(|n| n.starts_with(
-            "Available memory fell below 10 % of the RAM for 7 s, 3 times, longest 4 s"
+            "Available memory fell below 10 % of the RAM for 7 s in all, 3 times, longest 4 s"
         )),
         "{:?}",
         item.notes
     );
     let short = d4(Inv(Some(&s)), &memory(81_940_000_000, 3_600, 600));
     assert!(
-        short.summary.contains("the RAM itself also ran short")
+        short.summary.contains("The RAM was short too")
             && short
                 .notes
                 .iter()
@@ -1501,7 +1508,7 @@ fn d4_names_the_cause_and_the_episodes_of_the_review_week() {
         [
             (
                 "cause".to_owned(),
-                "game.exe 71 % of commit, Discord.exe 5.0 %, other 24 %; Gaming 100 %"
+                "game.exe 71 % of the commit charge, Discord.exe 5.0 %, other 24 %; Gaming 100 %"
             ),
             (
                 "when".to_owned(),
@@ -1539,7 +1546,7 @@ fn d4_falls_back_to_the_commit_episodes_then_says_not_attributed() {
     };
     assert_eq!(
         cause(vec![episode]),
-        "cl.exe 60 % of commit, other 40 %; Compiling 100 %"
+        "cl.exe 60 % of the commit charge, other 40 %; Compiling 100 %"
     );
     assert_eq!(
         cause(Vec::new()),
@@ -1574,7 +1581,7 @@ fn d4_names_unread_labels_and_cuts_fallback_episodes_to_its_window() {
     let item = d4(Inv(Some(&s)), &t);
     assert_eq!(
         item.evidence[0].value,
-        "early.exe 50 % of commit, late.exe 50 %; no workload 100 %"
+        "early.exe 50 % of the commit charge, late.exe 50 %; no workload 100 %"
     );
     assert!(
         item.missing

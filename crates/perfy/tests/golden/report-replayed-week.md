@@ -67,7 +67,7 @@ Nothing to act on.
 
 ## All good
 
-- D4 Commit pressure (Setup): Commit was at 90 % of its limit or more for 0 s; the rule needs 60 s.
+- D4 Commit pressure (Setup): The commit charge \(the memory programs reserved\) was at 90 % of the commit limit or more for 0 s; advice needs 60 s.
 - D6 SMR hard disk and SATA link (Setup): No known SMR hard disk and no SATA link CRC error.
 
 ## Not enough data

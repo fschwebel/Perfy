@@ -265,7 +265,7 @@ pub fn advice() -> AdviceReply {
     commit.evidence = vec![
         ev(
             perfy_wire::advice::EVIDENCE_CAUSE,
-            "model-runner.exe 64 % of commit, unattributed 9 %; Local AI 100 %",
+            "model-runner.exe 64 % of the commit charge, unattributed 9 %; Local AI 100 %",
         ),
         ev(
             perfy_wire::advice::EVIDENCE_WHEN,

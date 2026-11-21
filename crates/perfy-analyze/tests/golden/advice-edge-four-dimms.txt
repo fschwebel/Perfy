@@ -48,9 +48,9 @@ D3 Resizable BAR: ok (Info, cost free, confidence Medium)
     - The discrete GPU is inferred as the adapter with the most dedicated VRAM (at least 4 GiB): Windows did not say which adapter is the discrete one.
 
 D4 Commit pressure: ok (Info, cost free, confidence Medium)
-  Windows enlarged the page file 2 times when commit reached the limit (the limit rose to 92.0 GiB); nothing failed as far as Perfy can see. Confidence medium: the commit charge, its limit and the available memory are measured every second, while what they mean for the page file is inferred from them.
+  Windows enlarged the page file 2 times when the commit charge (the memory programs reserved) reached the commit limit (the limit rose to 92.0 GiB); nothing failed as far as Perfy can see. Confidence medium: the commit charge, the commit limit and the available memory are measured every second; what they mean for the page file is inferred.
   Evidence:
-    - cause: game.exe 71 % of commit, Discord.exe 5.0 %, other 24 %; Gaming 100 %
+    - cause: game.exe 71 % of the commit charge, Discord.exe 5.0 %, other 24 %; Gaming 100 %
     - when: 80 times on 6 days, 12 min in all; longest 77 s on 2026-10-01 20:35 UTC, 22 s on 2026-10-03 11:43, 21 s on 2026-09-30 16:23
     - telemetry mem.commit: peak 76.3 GiB of a 76.6 GiB limit (99.6 %); 5400 s at 90 % or more, 2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z
     - telemetry mem.available: minimum 17.6 GiB of 61.6 GiB RAM; 900 s below 10 % of RAM
@@ -64,7 +64,7 @@ D4 Commit pressure: ok (Info, cost free, confidence Medium)
   Actions:
     1. Optional: a custom page file size with an initial size of at least 19 GiB (19 456 MiB) may avoid the short waits while Windows enlarges it; keep the maximum at 38 GiB (38 912 MiB) or more, never below the largest page file Windows used here (the limit reached 92.0 GiB with 61.6 GiB of RAM), so that the limit can still grow as far as it did.
   Notes:
-    - The RAM itself ran short (available memory below 10 % for 60 s or more on 2 days or more): the Physical memory pressure item decides on more RAM.
+    - The RAM was short (available memory below 10 % for 60 s or more on at least 2 days): the Physical memory pressure item decides on more RAM.
 
 D7 Network link: ok (Info, cost free, confidence High)
   The PC uses Wi-Fi; its network slowdowns came from the Internet connection, not from the Wi-Fi link: no Ethernet advice. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.

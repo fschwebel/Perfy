@@ -246,13 +246,13 @@ fn the_cause_and_when_are_lifted_into_the_row_in_both_themes() {
         let mut h = advice_harness(look);
         assert_eq!(
             value_of(&h, "X.commit finding"),
-            "model-runner.exe 64 % of commit, unattributed 9 %; Local AI 100 %; 12 times on 3 days; longest 41 s on \
+            "model-runner.exe 64 % of the commit charge, unattributed 9 %; Local AI 100 %; 12 times on 3 days; longest 41 s on \
              2026-10-02 21:12 UTC"
         );
         click(&mut h, "Commit pressure without physical pressure");
         assert_eq!(
             value_of(&h, "X.commit cause"),
-            "model-runner.exe 64 % of commit, unattributed 9 %; Local AI 100 %"
+            "model-runner.exe 64 % of the commit charge, unattributed 9 %; Local AI 100 %"
         );
         assert_eq!(
             value_of(&h, "X.commit when"),

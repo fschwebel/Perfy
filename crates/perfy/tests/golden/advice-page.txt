@@ -15,7 +15,7 @@ D8 details: Cost free, confidence high
 X.commit state: Advised
 X.commit summary: Windows' commit limit (RAM plus the pagefile) was nearly reached in 20 % of 1.2 h of local AI use over 3 days while memory itself never ran short: programs can fail to get memory or close, although the RAM is not full. Perfy is confident: the readings behind this were clear.
 X.commit cost: All workloads · Free
-X.commit cause: model-runner.exe 64 % of commit, unattributed 9 %; Local AI 100 %
+X.commit cause: model-runner.exe 64 % of the commit charge, unattributed 9 %; Local AI 100 %
 X.commit when: 12 times on 3 days; longest 41 s on 2026-10-02 21:12 UTC
 X.commit after: Commit pressure
 X.commit action 1: 1. Apply the pagefile fix of the Commit pressure check: it sizes the pagefile from the last 7 days.

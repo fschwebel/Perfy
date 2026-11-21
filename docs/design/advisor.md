@@ -184,22 +184,31 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   is a bound from the measured peaks, with its assumption); maximum ≥ 2 × that (at most the RAM), and never below the
   largest page file Windows used in the window (the highest limit of the high seconds less the RAM, a lower bound of
   what Windows allows). Free and reversible.
+- Wording (item 373, 2026-11-21): each summary names its subject in plain words once, "the commit charge (the
+  memory programs reserved)" and "the commit limit" (the RAM plus the page file); the advised summary opens with
+  what happened and what it means ("Programs reserved almost all the memory Windows can promise them: ... At the
+  limit, a program that asks for more memory is refused and may close or crash."), then the page file, then the
+  RAM. The page-file action gives the sizes in GiB, the dialog's path (Win+R, SystemPropertiesPerformance,
+  Advanced, Virtual memory, Change) and the MB numbers to type; the reason for the sizes is a note. Durations
+  are written as durations ("longest episode 26 min"), and the RAM is named once in the summary and once in
+  the closing "More RAM:" note.
 - When it advises (245; DEC-204, DEC-205): the state needs (a) recurrence, at least 3 UTC days with 60 s or more at
   90 % of the limit, or one episode of 30 s or more (the high seconds merged when 15 s apart or less); and (b) a page
   file that is off, custom and smaller than the size above (or a mode not read), or managed by Windows
   (`pagefile.mode` `automatic` or `system managed`) with commit at 98 % or more of an unchanged limit for 10
   consecutive seconds (Windows did not, or could not, enlarge it). Otherwise D4 is information (state ok, severity
-  Info): with a page file Windows manages whose limit rose, "Windows enlarged the page file N times when commit
-  reached the limit (the limit rose to X GiB); nothing failed as far as Perfy can see", with one optional step (a
+  Info): with a page file Windows manages whose limit rose, "Windows enlarged the page file N times when the commit
+  charge (the memory programs reserved) reached the commit limit (the limit rose to X GiB); nothing failed as far
+  as Perfy can see", with one optional step (a
   custom initial size to avoid the waits while Windows enlarges it, its maximum never below the largest page file
   Windows used); without a rise, the same "nothing failed"; without recurrence, the days and the longest episode
   against the thresholds. A rise counts once per run of consecutive rising seconds after a second at 90 %. The
   Resource-Exhaustion-Detector events of the System log are not read, which the item names as a missing input.
 - Confidence (245): the readings are measured ("ok, the pressure does not recur" stays high), what they mean for the
   page file is inferred, so advice, the growth information and "a stress test or a leak" are at most medium.
-- The RAM (245): "the RAM itself also ran short" needs 60 s or more below 10 % available on 2 days or more; less is a
-  measured note ("Available memory fell below 10 % of the RAM for 7 s, 3 times, longest 4 s"), the low seconds in
-  runs of consecutive seconds (a missed sample does not split a run).
+- The RAM (245): "the RAM was short too" needs 60 s or more below 10 % available on 2 days or more; less is a
+  measured note ("Available memory fell below 10 % of the RAM for 7 s in all, 3 times, longest 4 s"), the low
+  seconds in runs of consecutive seconds (a missed sample does not split a run).
 - Cause and episodes (DEC-206, 245): the cause line of §7 from the process rows D4 already reads for its stress-tool
   check (`advice_cmd::StressHours`, no extra read): before its first read, D4 names its high seconds
   (`advice_cmd::SecondSet`, one bit per second of the window), and each block read keeps, per hour, for the wanted
@@ -230,8 +239,9 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   seconds are not peak candidates, the day's peak falls to the next second of a readable hour, and the Inputs
   paragraph names the error. One extreme day cannot size the advice (BC-950).
 - Above the cap: when 1.25 × (typical peak − RAM) exceeds the RAM, D4 advises no pagefile. It says the commit peak
-  is unusual and names the process with the most private bytes in that second ("Commit reached 249.5 GiB while
-  occt.exe held 190.0 GiB: a stress test or a leak; no pagefile change advised."): information, not a fix.
+  is unusual and names the process with the most private bytes in that second ("The commit charge (the memory
+  programs reserved) reached 249.5 GiB while occt.exe held 190.0 GiB: a stress test or a memory leak, so no page
+  file change is advised."): information, not a fix.
 - Only stress-tool seconds at 90 % of the limit (the typical peak and the other seconds are below): D4 is ok and
   says that a stress test pressed commit; nothing is advised. Pressure on one day only (typical peak below 90 %
   of the limit) is ok too: it does not recur.
@@ -1227,8 +1237,8 @@ D14, X.power, X.cooling, X.vrm, BUILD.cpu, D12 and D1's flash step use laptop te
   largest seconds-weighted share of the quantity the episodes' top lists hold (private bytes as "commit" or "private
   memory", CPU time, the busiest thread, disk I/O, GPU time, graphics memory; analytics.md §10), each with its share
   of the seconds, then "other" (the images below 5 % or past the third, and the "other" bucket) and "unattributed"
-  (seconds without a top list), then the workload labels of the same seconds: `ollama.exe 62 % of commit, firefox.exe
-  11 %, other 27 %; Local AI 100 %`. Names are merged without regard to case, sanitised and cut at 64 bytes; shares
+  (seconds without a top list), then the workload labels of the same seconds: `ollama.exe 62 % of the commit charge,
+  firefox.exe 11 %, other 27 %; Local AI 100 %`. Names are merged without regard to case, sanitised and cut at 64 bytes; shares
   outside 0-1 are left out and a list above 1 in all is scaled to 1; ties are ordered by name; an attribution keeps
   at most 4 096 images, D4's holders at most 64 per hour (the rest count as "other"). A name with a character other
   than letters, digits, `.`, `_` and `-`, or one of the line's words, is shown in double quotes with a quote or

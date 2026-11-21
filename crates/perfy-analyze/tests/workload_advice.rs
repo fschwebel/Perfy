@@ -2118,7 +2118,7 @@ fn x_commit_names_the_programs_and_the_workload_of_its_episodes() {
     assert_cause(
         &a,
         "X.commit",
-        "ollama.exe 62 % of commit, firefox.exe 11 %, other 27 %; Local AI 100 %",
+        "ollama.exe 62 % of the commit charge, firefox.exe 11 %, other 27 %; Local AI 100 %",
         "2 times on 2 days, 10 min in all; longest 5 min on 2026-10-03 10:00 UTC",
     );
 }

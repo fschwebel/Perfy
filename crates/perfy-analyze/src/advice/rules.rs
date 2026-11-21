@@ -10,11 +10,12 @@ use super::inputs::{
     ChangeEvent, DiskProtocol, FLAT_AT_LIMIT_RATIO, LinkKind, MemorySummary, SOC_SUSTAINED_MINUTES,
     SOC_SUSTAINED_SECONDS, SocVoltageSummary, Telemetry,
 };
-use super::lookback::{ALERT_DAYS, STABILITY_DAYS};
+use super::lookback::{ALERT_DAYS, MEMORY_DAYS, STABILITY_DAYS};
 use super::oem::{self, OemMatch, OemSystem, Vendor};
 use super::part::{self, Profile};
 use super::value::{self, gib_text, grouped};
 use super::watch;
+use super::words::duration;
 use super::workload_rules::VM_AT_CAP_SECONDS;
 use super::{Check, Evidence, Item, RuleId, Severity, Source, State, plural};
 use crate::label::ConfidenceClass;
@@ -177,8 +178,10 @@ const D4_READ: &str =
     "the commit charge and the available memory are read from Windows every second";
 /// D4's diagnosis, for its certainty reason (245): the readings are measured, what they mean is inferred, so the
 /// class is at most medium.
-const D4_DIAGNOSIS: &str = "the commit charge, its limit and the available memory are measured every second, while \
-     what they mean for the page file is inferred from them";
+const D4_DIAGNOSIS: &str = "the commit charge, the commit limit and the available memory are measured every second; \
+     what they mean for the page file is inferred";
+/// D4's subject, named in plain words at the start of each summary (item 373): "commit" alone read as jargon.
+const D4_CHARGE: &str = "the commit charge (the memory programs reserved)";
 /// D6's readings, for its certainty reason.
 const D6_READ: &str = "the link error counts are read from the drives, and the recording technology of each model \
      from the facts file";
@@ -1678,9 +1681,10 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             "process rows of the commit peaks of {days} (not read: the bound of process-row reads of one evaluation)"
         ));
         item.summary = format!(
-            "Commit was at 90 % of its limit or more for {} s, but the peaks of {days} were not checked for a stress \
-             tool: whether the pressure recurs is not known.",
-            m.commit_high_seconds
+            "{} was at 90 % of the commit limit or more for {}, but the peaks of {days} were not checked for a \
+             stress tool: whether this recurs is not known.",
+            capitalise(D4_CHARGE),
+            duration(m.commit_high_seconds)
         );
         return g.finish(item);
     }
@@ -1699,9 +1703,11 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             m.commit_high_not_checked
         ));
         item.summary = format!(
-            "Commit was at 90 % of its limit or more for {} s, but {} s of them were not checked for a stress tool: \
-             whether it stayed there for {COMMIT_HIGH_MIN_SECONDS} s outside a stress test is not known.",
-            m.commit_high_seconds, m.commit_high_not_checked
+            "{} was at 90 % of the commit limit or more for {}, but {} of that time was not checked for a stress \
+             tool: whether it stayed there for {COMMIT_HIGH_MIN_SECONDS} s outside a stress test is not known.",
+            capitalise(D4_CHARGE),
+            duration(m.commit_high_seconds),
+            duration(m.commit_high_not_checked)
         );
         return g.finish(item);
     }
@@ -1717,7 +1723,8 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             item.confidence = Some(ConfidenceClass::High);
             item.why = Some(D4_READ.to_owned());
             item.summary = format!(
-                "Commit reached {} while {} held {}: a stress test; no pagefile change advised.",
+                "{} reached {} while {} held {}: a stress test, so no page file change is advised.",
+                capitalise(D4_CHARGE),
                 gib_text(s.commit_bytes),
                 s.tool.image,
                 gib_text(s.tool.bytes)
@@ -1727,9 +1734,10 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             item.confidence = Some(ConfidenceClass::High);
             item.why = Some(D4_READ.to_owned());
             item.summary = format!(
-                "Commit was at 90 % of its limit or more for {} s, but the typical peak is {:.1} % of the limit \
-                 (second-highest of {} daily peaks): the pressure does not recur.",
-                m.commit_high_seconds,
+                "{} was at 90 % of the commit limit or more for {}, but its typical peak is {:.1} % of the limit \
+                 (the second-highest of {} daily peaks): this does not recur.",
+                capitalise(D4_CHARGE),
+                duration(m.commit_high_seconds),
                 ratio * 100.0,
                 m.peak_days
             );
@@ -1738,7 +1746,8 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             item.confidence = Some(ConfidenceClass::High);
             item.why = Some(D4_READ.to_owned());
             item.summary = format!(
-                "Commit was at 90 % of its limit or more for {} s; the rule needs {COMMIT_HIGH_MIN_SECONDS} s.",
+                "{} was at 90 % of the commit limit or more for {} s; advice needs {COMMIT_HIGH_MIN_SECONDS} s.",
+                capitalise(D4_CHARGE),
                 m.commit_high_seconds
             );
         } else {
@@ -1760,20 +1769,21 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         item.why = Some(D4_DIAGNOSIS.to_owned());
         item.summary = match &m.peak_holder {
             Some(h) => format!(
-                "Commit reached {} while {} held {}: a stress test or a leak; no pagefile change advised.",
+                "{} reached {} while {} held {}: a stress test or a memory leak, so no page file change is advised.",
+                capitalise(D4_CHARGE),
                 gib_text(m.commit_peak_bytes),
                 h.image,
                 gib_text(h.bytes)
             ),
             None => format!(
-                "Commit reached {} with {} of RAM: a stress test or a leak; no pagefile change advised.",
+                "{} reached {} with {} of RAM: a stress test or a memory leak, so no page file change is advised.",
+                capitalise(D4_CHARGE),
                 gib_text(m.commit_peak_bytes),
                 gib_text(m.ram_bytes)
             ),
         };
         item.notes.push(
-            "The commit peak is unusual: the size advised for it would exceed the RAM, so no pagefile size is \
-             advised."
+            "The peak is unusual: a page file sized for it would be larger than the RAM, so no size is advised."
                 .to_owned(),
         );
         return g.finish(item);
@@ -1824,23 +1834,27 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         >= RAM_SHORT_DAYS;
     let low_line = (!ram_short && d.low_available.count() > 0).then(|| {
         format!(
-            "Available memory fell below 10 % of the RAM for {} s, {}, longest {} s: too little to say that the RAM \
-             itself ran short.",
-            d.low_available.total(),
+            "Available memory fell below 10 % of the RAM for {} in all, {}, longest {}: too little to say that the \
+             RAM was short.",
+            duration(d.low_available.total()),
             times(d.low_available.count()),
-            d.low_available.longest().map_or(0, |e| e.1)
+            duration(d.low_available.longest().map_or(0, |e| e.1))
         )
     });
-    // LUI-61: the peak and the RAM in the summary, so the size below can be checked.
-    let peak = format!(
-        "{:.1} % of its limit (peak {} with {} of RAM)",
+    // LUI-61: the peak and the RAM in the summary, so the size below can be checked. Item 373: the charge and the
+    // limit in plain words, once.
+    let reached_limit = format!(
+        "reached {:.1} % of the commit limit (peak {}; the limit is the {} of RAM plus the page file)",
         ratio * 100.0,
         gib_text(m.commit_peak_bytes),
         gib_text(m.ram_bytes)
     );
+    let reached = format!("{} {reached_limit}", capitalise(D4_CHARGE));
     let recurrence = format!(
-        "{} with {COMMIT_HIGH_MIN_SECONDS} s or more at 90 % of the limit, longest episode {longest} s",
-        plural(days_high, "day", "days")
+        "the charge was at 90 % of the limit or more for {COMMIT_HIGH_MIN_SECONDS} s or more on {}; longest \
+         episode {}",
+        plural(days_high, "day", "days"),
+        duration(longest)
     );
     let size = |mib: u64| format!("{} GiB ({} MiB)", mib / 1024, grouped(mib));
     if !(advisable && recurs) {
@@ -1849,22 +1863,21 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         item.severity = Severity::Info;
         item.summary = if advisable {
             format!(
-                "Commit reached {peak}, but not often enough for advice: {recurrence}. Perfy advises a change when \
-                 it recurs on {D4_RECURRENCE_DAYS} days with {COMMIT_HIGH_MIN_SECONDS} s each or holds \
+                "{reached}, but not often enough for advice: {recurrence}. Perfy advises a change when this recurs \
+                 on {D4_RECURRENCE_DAYS} days with {COMMIT_HIGH_MIN_SECONDS} s each or lasts \
                  {D4_EPISODE_MIN_SECONDS} s in one episode."
             )
         } else if d.limit_growths > 0 {
             format!(
-                "Windows enlarged the page file {} when commit reached the limit (the limit rose to {}); nothing \
-                 failed as far as Perfy can see.",
+                "Windows enlarged the page file {} when {D4_CHARGE} reached the commit limit (the limit rose to {}); \
+                 nothing failed as far as Perfy can see.",
                 times(u64::from(d.limit_growths)),
                 gib_text(d.limit_high_max_bytes)
             )
         } else {
             format!(
-                "Commit reached {peak}; Windows manages the page file and can enlarge it, and commit never stayed at \
-                 {:.0} % of an unchanged limit for {FLAT_AT_LIMIT_SECONDS} s: nothing failed as far as Perfy can \
-                 see.",
+                "{reached}. Windows manages the page file and can enlarge it, and the charge never stayed at {:.0} % \
+                 of an unchanged limit for {FLAT_AT_LIMIT_SECONDS} s: nothing failed as far as Perfy can see.",
                 FLAT_AT_LIMIT_RATIO * 100.0
             )
         };
@@ -1883,42 +1896,43 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         item.notes.extend(low_line);
         if ram_short {
             item.notes.push(format!(
-                "The RAM itself ran short (available memory below 10 % for {RAM_SHORT_SECONDS} s or more on \
-                 {RAM_SHORT_DAYS} days or more): the Physical memory pressure item decides on more RAM."
+                "The RAM was short (available memory below 10 % for {RAM_SHORT_SECONDS} s or more on at least \
+                 {RAM_SHORT_DAYS} days): the Physical memory pressure item decides on more RAM."
             ));
         }
         return g.finish(item);
     }
     item.state = State::Advised;
     item.severity = Severity::Warning;
-    item.summary = match m.available_min_bytes {
-        _ if ram_short => format!(
-            "Commit reached {peak}, and the RAM itself also ran short: available memory stayed below 10 % for \
-             {RAM_SHORT_SECONDS} s or more on {RAM_SHORT_DAYS} days or more."
-        ),
-        Some(a) => format!(
-            "Commit reached {peak} while at least {} stayed available: the commit limit, not the RAM, ran short.",
-            gib_text(a)
-        ),
-        None => format!(
-            "Commit reached {peak}; available memory was not measured, so whether the RAM itself ran short is not \
-             known."
-        ),
-    };
+    // Item 373: what the charge reached and what that means, then the page file, then the RAM.
+    item.summary = format!(
+        "Programs reserved almost all the memory Windows can promise them: the commit charge {reached_limit}. At the \
+         limit, a program that asks for more memory is refused and may close or crash."
+    );
     if system_managed {
         item.summary.push_str(&format!(
-            " The page file is managed by Windows, but the limit stayed unchanged for {} s while commit was at {:.0} \
-             % of it or more.",
-            d.flat_at_limit_seconds,
+            " Windows manages the page file but did not enlarge it: the limit stayed the same for {} while the charge \
+             was at {:.0} % of it or more.",
+            duration(d.flat_at_limit_seconds),
             FLAT_AT_LIMIT_RATIO * 100.0
         ));
     }
+    item.summary.push_str(&match m.available_min_bytes {
+        _ if ram_short => format!(
+            " The RAM was short too: available memory stayed below 10 % of it for {RAM_SHORT_SECONDS} s or more on \
+             at least {RAM_SHORT_DAYS} days."
+        ),
+        Some(a) => format!(
+            " At least {} of RAM stayed available: the commit limit ran short, not the RAM.",
+            gib_text(a)
+        ),
+        None => " Available memory was not measured, so whether the RAM was short too is not known.".to_owned(),
+    });
     item.notes.push(format!("Advised: {recurrence}."));
     item.notes.extend(low_line);
     if m.peak_days > 1 {
         item.notes.push(format!(
-            "The size comes from the typical peak, the second-highest of {} daily peaks, not from the single \
-             highest second.",
+            "The typical peak is the second-highest of {} daily peaks, not the single highest second.",
             m.peak_days
         ));
     }
@@ -1931,7 +1945,7 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     }
     if let Some(s) = &m.stress {
         item.notes.push(format!(
-            "Seconds with a stress tool running were left out ({} reached {} of commit).",
+            "Seconds with a stress tool running were left out ({} reached {} of the commit charge).",
             s.tool.image,
             gib_text(s.commit_bytes)
         ));
@@ -1948,21 +1962,27 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             size(initial_mib)
         ));
     } else {
-        // LUI-61: GiB to read, with the MiB value the Windows dialog takes (it labels it MB). DEC-204: the size is a
-        // bound from the measured peaks, with its assumption.
+        // LUI-61: GiB to read, with the MiB value the Windows dialog takes (it labels it MB). Item 373: the dialog's
+        // path and the numbers to type in the action; DEC-204's bound and its assumption in a note.
         item.actions.push(format!(
-            "{} a custom page file size on C: with an initial size of at least {} and a maximum of at least {}; the \
-             Windows dialog takes the MiB values and labels them MB. The initial size covers the typical peak \
-             commit above the RAM plus 25 % (at least {} GiB, at most the size of the RAM), assuming the peaks of \
-             the last 7 days recur; the maximum is never below the largest page file Windows used here. Free and \
-             reversible.",
+            "{} a custom size: initial at least {} GiB, maximum at least {} GiB. Win+R, SystemPropertiesPerformance, \
+             Advanced, Virtual memory, Change: clear Automatically manage paging file size for all drives, select \
+             C:, Custom size, enter {} as the initial size and {} as the maximum (the dialog counts in MB), then \
+             Set, OK, and restart. Free, and reversible in the same dialog.",
             if mode == Some("none") {
-                "The page file is off: turn it on with"
+                "The page file is off: turn it on on C: with"
             } else {
-                "Set"
+                "Give the page file on C:"
             },
-            size(initial_mib),
-            size(maximum_mib),
+            initial_mib / 1024,
+            maximum_mib / 1024,
+            initial_mib,
+            maximum_mib
+        ));
+        item.notes.push(format!(
+            "The sizes: the initial size is how far the typical peak went above the RAM, plus 25 % (between {} GiB \
+             and the size of the RAM), assuming the peaks of the last {MEMORY_DAYS} days recur; the maximum is never \
+             below the largest page file Windows used here.",
             PAGEFILE_MIN / GIB
         ));
     }
@@ -1979,12 +1999,12 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         Some("absent") => match used.map(|u| u.vm_seconds > 0) {
             Some(false) => {}
             seen => item.actions.push(format!(
-                "{}cap its memory in %USERPROFILE%\\.wslconfig (a [wsl2] section with a memory line): without the \
-                 file, WSL2 may use up to half of the RAM.",
+                "{}: without a %USERPROFILE%\\.wslconfig file, WSL2 may take up to half of the RAM. Cap it there with \
+                 a [wsl2] section holding a memory= line.",
                 if seen == Some(true) {
-                    "WSL2 ran in the window: "
+                    format!("A WSL2 or Hyper-V virtual machine ran in the last {MEMORY_DAYS} days")
                 } else {
-                    "If you use WSL2, "
+                    "If you use WSL2".to_owned()
                 }
             )),
         },
@@ -2007,13 +2027,12 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         *first = capitalise(first);
     }
     item.notes.push(if ram_short {
-        "The RAM itself also ran short: the Physical memory pressure item decides on more RAM after these free \
-         fixes."
+        "More RAM: the Physical memory pressure item decides, once these free fixes are applied."
             .to_owned()
     } else if m.available_min_bytes.is_some() {
-        "No RAM purchase for commit pressure alone.".to_owned()
+        "More RAM: not advised for this, since the RAM was not found short.".to_owned()
     } else {
-        "No RAM advice: available memory was not measured.".to_owned()
+        "More RAM: no advice, since available memory was not measured.".to_owned()
     });
     g.finish(item)
 }

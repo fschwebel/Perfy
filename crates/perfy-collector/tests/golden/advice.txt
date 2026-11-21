@@ -18,7 +18,7 @@ Advice as of 2026-10-04; inventory taken 2026-10-04T11:00:00Z
 14 items, 2 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
 
 D4 Commit pressure: advised (Warning, cost free, confidence Medium)
-  Commit reached 99.6 % of its limit (peak 76.3 GiB with 61.6 GiB of RAM) while at least 17.6 GiB stayed available: the commit limit, not the RAM, ran short. The page file is managed by Windows, but the limit stayed unchanged for 600 s while commit was at 98 % of it or more. Confidence medium: the commit charge, its limit and the available memory are measured every second, while what they mean for the page file is inferred from them.
+  Programs reserved almost all the memory Windows can promise them: the commit charge reached 99.6 % of the commit limit (peak 76.3 GiB; the limit is the 61.6 GiB of RAM plus the page file). At the limit, a program that asks for more memory is refused and may close or crash. Windows manages the page file but did not enlarge it: the limit stayed the same for 10 min while the charge was at 98 % of it or more. At least 17.6 GiB of RAM stayed available: the commit limit ran short, not the RAM. Confidence medium: the commit charge, the commit limit and the available memory are measured every second; what they mean for the page file is inferred.
   Evidence:
     - cause: not attributed: the process rows of these seconds were not read, and no commit episode is stored
     - when: once: 10 min on 2026-10-04 11:48 UTC
@@ -32,11 +32,12 @@ D4 Commit pressure: advised (Warning, cost free, confidence Medium)
   Missing:
     - System log: Resource-Exhaustion-Detector events (a program refused memory) are not read, so whether anything failed is not known
   Actions:
-    1. Set a custom page file size on C: with an initial size of at least 19 GiB (19 456 MiB) and a maximum of at least 38 GiB (38 912 MiB); the Windows dialog takes the MiB values and labels them MB. The initial size covers the typical peak commit above the RAM plus 25 % (at least 4 GiB, at most the size of the RAM), assuming the peaks of the last 7 days recur; the maximum is never below the largest page file Windows used here. Free and reversible.
-    2. If you use WSL2, cap its memory in %USERPROFILE%\.wslconfig (a [wsl2] section with a memory line): without the file, WSL2 may use up to half of the RAM.
+    1. Give the page file on C: a custom size: initial at least 19 GiB, maximum at least 38 GiB. Win+R, SystemPropertiesPerformance, Advanced, Virtual memory, Change: clear Automatically manage paging file size for all drives, select C:, Custom size, enter 19456 as the initial size and 38912 as the maximum (the dialog counts in MB), then Set, OK, and restart. Free, and reversible in the same dialog.
+    2. If you use WSL2: without a %USERPROFILE%\.wslconfig file, WSL2 may take up to half of the RAM. Cap it there with a [wsl2] section holding a memory= line.
   Notes:
-    - Advised: 1 day with 60 s or more at 90 % of the limit, longest episode 600 s.
-    - No RAM purchase for commit pressure alone.
+    - Advised: the charge was at 90 % of the limit or more for 60 s or more on 1 day; longest episode 10 min.
+    - The sizes: the initial size is how far the typical peak went above the RAM, plus 25 % (between 4 GiB and the size of the RAM), assuming the peaks of the last 7 days recur; the maximum is never below the largest page file Windows used here.
+    - More RAM: not advised for this, since the RAM was not found short.
 
 D8 PATH folder permissions: advised (Warning, cost free, confidence High)
   1 machine PATH folder is writable by non-administrators, so any user can plant DLLs that a SYSTEM or service process may load. Confidence high: the folder permissions are read from Windows.

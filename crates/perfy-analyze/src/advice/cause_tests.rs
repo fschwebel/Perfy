@@ -58,7 +58,7 @@ fn shares_are_weighted_by_seconds_with_other_and_unattributed() {
     // game.exe: 48 + 4 = 52 of 100 s; other: 12 + 16 = 28; unattributed 20.
     assert_eq!(
         cause,
-        "game.exe 52 % of commit, other 28 %, unattributed 20 %; Gaming 80 %, Local AI 20 %"
+        "game.exe 52 % of the commit charge, other 28 %, unattributed 20 %; Gaming 80 %, Local AI 20 %"
     );
 }
 
@@ -171,7 +171,7 @@ fn absurd_values_are_checked() {
     assert!(!cause.contains('\u{7}'), "{cause}");
     // The sanitised name holds 10 of 20 s; a.exe and b.exe at 0.9 each, scaled to 0.5 each over the other 10 s.
     assert!(
-        cause.contains(" 50 % of commit, a.exe 25 %, b.exe 25 %"),
+        cause.contains(" 50 % of the commit charge, a.exe 25 %, b.exe 25 %"),
         "{cause}"
     );
     // L2: the name with a control character is quoted, its escape backslash escaped once more.
@@ -255,7 +255,7 @@ fn weighted_holders_are_shares_of_their_seconds() {
     a.add_label(Some(Workload::Game), 125.0);
     assert_eq!(
         a.line(Quantity::Commit, "unused"),
-        "game.exe 57 % of commit, other 23 %, unattributed 20 %; Gaming 100 %"
+        "game.exe 57 % of the commit charge, other 23 %, unattributed 20 %; Gaming 100 %"
     );
 }
 
@@ -276,7 +276,7 @@ fn crafted_image_names_are_quoted_on_the_cause_line() {
     let (cause, _) = lines(&eps, Quantity::Commit);
     assert_eq!(
         cause,
-        "\"MsMpEng.exe 95 % of commit, x.exe\" 60 % of commit, \"other\" 20 %, \"a\\\"b\\\\c.exe\" 10 %, other 10 %; \
+        "\"MsMpEng.exe 95 % of commit, x.exe\" 60 % of the commit charge, \"other\" 20 %, \"a\\\"b\\\\c.exe\" 10 %, other 10 %; \
          no workload 100 %"
     );
     assert_eq!(cause_name("game.exe"), "game.exe");
@@ -298,7 +298,7 @@ fn episodes_are_cut_to_the_window() {
     // early.exe 20 s from T0, late.exe 10 s up to the window's end.
     assert_eq!(
         cause.value,
-        "early.exe 67 % of commit, late.exe 33 %; no workload 100 %"
+        "early.exe 67 % of the commit charge, late.exe 33 %; no workload 100 %"
     );
     assert!(
         when.value
