@@ -1347,7 +1347,8 @@ fn d4_with_a_system_managed_page_file_flat_at_the_limit_is_advised() {
 }
 
 /// Review F01 of item 373: a page file Windows manages that was enlarged, then stayed flat at the charge, is
-/// advised without "did not enlarge it" (false there): the summary says it was enlarged, then stayed the same.
+/// advised without "did not enlarge it" (false there): the summary says it was enlarged and, at other times, stayed the
+/// same (the rises and the flat run are not ordered in time, review F01 of 376).
 #[test]
 fn d4_says_windows_enlarged_a_page_file_that_then_stayed_flat() {
     let s = pagefile("system managed", "C:\\pagefile.sys 0 0");
@@ -1356,7 +1357,7 @@ fn d4_says_windows_enlarged_a_page_file_that_then_stayed_flat() {
     assert_eq!(item.state, State::Advised, "{}", item.summary);
     assert!(
         item.summary.contains(
-            "Windows manages the page file and enlarged it 2 times, but then the limit stayed the same for 20 min"
+            "Windows manages the page file and enlarged it 2 times; at other times the limit stayed the same for 20 min"
         ) && !item.summary.contains("did not enlarge"),
         "{}",
         item.summary

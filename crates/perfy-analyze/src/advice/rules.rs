@@ -1704,12 +1704,17 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         ));
         // Review F07 of 373: exact seconds here, as minutes rounded down hid what was checked ("1 min, but 1 min").
         item.summary = format!(
-            "{} was at 90 % of the commit limit or more for {} s, but {} s of that time were not checked for a \
+            "{} was at 90 % of the commit limit or more for {} s, but {} s of that time {} not checked for a \
              stress tool: whether it stayed there for {COMMIT_HIGH_MIN_SECONDS} s outside a stress test is not \
              known.",
             capitalise(D4_CHARGE),
             m.commit_high_seconds,
-            m.commit_high_not_checked
+            m.commit_high_not_checked,
+            if m.commit_high_not_checked == 1 {
+                "was"
+            } else {
+                "were"
+            }
         );
         return g.finish(item);
     }
@@ -1912,11 +1917,11 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
          limit, a program that asks for more memory is refused and may close or crash."
     );
     if system_managed {
-        // Review F01 of 373: a limit that grew, then stayed flat at the charge, was enlarged; "did not enlarge it"
-        // holds only without a rise.
+        // Review F01 of 373: with a rise, "did not enlarge it" is false; review F01 of 376: the rises and the flat run
+        // are not ordered in time, so both are stated without one.
         let enlarged = if d.limit_growths > 0 {
             format!(
-                "Windows manages the page file and enlarged it {}, but then",
+                "Windows manages the page file and enlarged it {}; at other times",
                 times(u64::from(d.limit_growths))
             )
         } else {

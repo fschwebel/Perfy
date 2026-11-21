@@ -188,8 +188,9 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   memory programs reserved)" and "the commit limit" (the RAM plus the page file); the advised summary opens with
   what happened and what it means ("Programs reserved almost all the memory Windows can promise them: ... At the
   limit, a program that asks for more memory is refused and may close or crash."), then the page file, then the
-  RAM; a page file Windows manages that was enlarged and then stayed flat at the charge reads "enlarged it N times,
-  but then the limit stayed the same", one never enlarged "did not enlarge it". The WSL step names the 30 days
+  RAM; a page file Windows manages that was enlarged and also stayed flat at the charge reads "enlarged it N times;
+  at other times the limit stayed the same" (the rises and the flat run are not ordered in time), one never
+  enlarged "did not enlarge it". The WSL step names the 30 days
   of the workload labels its VM seconds come from. The page-file action gives the sizes in GiB, the dialog's path
   (Win+R, SystemPropertiesPerformance,
   Advanced, Virtual memory, Change) and the MB numbers to type; the reason for the sizes is a note. Durations
