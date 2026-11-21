@@ -1337,10 +1337,15 @@ fn details_group(ui: &mut egui::Ui, app: &App, reply: &AdviceReply) {
             let seen: Vec<&WorkloadBlock> =
                 reply.workloads.iter().filter(|w| has_data(w)).collect();
             if seen.is_empty() {
+                // Item 374: the dates of the Advice window row, not "the window".
                 widgets::named_value(
                     ui,
                     "Workloads",
-                    "No labelled workload data in the window",
+                    &format!(
+                        "No labelled workload data from {} to {}",
+                        p.date(reply.from),
+                        p.date(reply.to)
+                    ),
                     false,
                 );
             }

@@ -209,7 +209,12 @@ impl EpisodeDays {
             _ => String::new(),
         };
         let longest = self.longest.map_or(String::new(), |(t, s)| {
-            format!(", longest {s} s on {}", Date::of(t))
+            // Item 374: a long episode as a duration ("26 min"), as on the cause's when line.
+            format!(
+                ", longest {} on {}",
+                super::cause::span_text(s),
+                Date::of(t)
+            )
         });
         format!(
             "{} {} on {} {}{range}, {} {} with {EPISODE_DAY_SECONDS} s or more{longest}; advice needs \

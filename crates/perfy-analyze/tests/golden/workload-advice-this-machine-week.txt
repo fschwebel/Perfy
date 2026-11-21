@@ -183,7 +183,7 @@ Cross-workload:
     Notes:
       - Perfy does not read the drive's own temperature thresholds (WCTEMP and CCTEMP); it reports the composite temperature and the drive's thermal-management counters.
   X.hdd Hard disk write slowdown: early signal (cost free, score 0.002, confidence Low)
-    Long writes to the hard disk WDC WD60EZAZ-00SF3B0 slowed down sharply 2 times: it is an SMR (shingled) disk, which slows down sharply once its write cache is full. Confidence low: 2 episodes on 2 days, not enough for advice: 2 times on 2 days (2026-09-29 to 2026-10-01), 2 days with 60 s or more, longest 300 s on 2026-09-29; advice needs 3 days with 60 s or more each, or one episode of 10 min.
+    Long writes to the hard disk WDC WD60EZAZ-00SF3B0 slowed down sharply 2 times: it is an SMR (shingled) disk, which slows down sharply once its write cache is full. Confidence low: 2 episodes on 2 days, not enough for advice: 2 times on 2 days (2026-09-29 to 2026-10-01), 2 days with 60 s or more, longest 5 min on 2026-09-29; advice needs 3 days with 60 s or more each, or one episode of 10 min.
     Evidence:
       - cause: robocopy.exe 45 % of disk I/O, other 5.0 %, unattributed 50 %; General use 50 %, no workload 50 %
       - when: 2 times on 2 days, 10 min in all; longest 5 min on 2026-09-29 10:00 UTC, 5 min on 2026-10-01 10:00

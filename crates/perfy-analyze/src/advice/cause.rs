@@ -301,7 +301,7 @@ fn label_text(w: Option<Workload>) -> &'static str {
 }
 
 /// A duration in a when line: seconds below two minutes ("77 s"), else as [`words::duration`].
-fn span_text(seconds: u64) -> String {
+pub(super) fn span_text(seconds: u64) -> String {
     if seconds < SECONDS_TEXT_MAX {
         format!("{seconds} s")
     } else {

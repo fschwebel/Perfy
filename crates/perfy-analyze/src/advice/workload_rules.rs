@@ -6066,7 +6066,13 @@ impl WorkloadAdvice {
              met.\n",
         );
         if self.sections.is_empty() {
-            out.push_str("\nNo labelled workload data in the window.\n");
+            // Item 374: the dates, not "the window".
+            let _ = writeln!(
+                out,
+                "\nNo labelled workload data from {} to {}.",
+                utc_text(self.from),
+                utc_text(self.to)
+            );
         }
         for sec in &self.sections {
             out.push('\n');
