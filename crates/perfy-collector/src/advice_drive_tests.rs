@@ -241,7 +241,124 @@ fn the_latest_fill_is_read_up_to_the_evaluation_time() {
     let latest = read.drives[0]
         .latest_fill
         .expect("a reading in the last 24 h");
-    assert!((latest - 0.62).abs() < 1e-3, "{latest}");
+    assert!((latest.fill - 0.62).abs() < 1e-3, "{latest:?}");
+}
+
+/// The drive read of the fixture's store as of `now_secs` (UTC seconds).
+fn read_at(f: Fixture, dir: &TestDir, now_secs: i64) -> DriveRead {
+    let Fixture { mut w, .. } = f;
+    w.stage().expect("stage");
+    drop(w);
+    let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+    let entries = view.series().expect("catalogue");
+    drive_writes(&view, &entries, None, Timestamp::from_secs(now_secs)).expect("read")
+}
+
+/// 375 (review F06 of 370): the level is the median of the readings of the 15 minutes up to the newest one, so one
+/// odd reading (a volume briefly unmounted) does not decide; its time is the newest reading's minute (F04). Before,
+/// the newest reading alone, 30 %, was the level.
+#[test]
+fn one_odd_latest_reading_does_not_decide_the_level() {
+    let dir = TestDir::new("advice-drive-median");
+    let mut f = Fixture::new(&dir, "nvme", true);
+    let base = DAY0 + 6 * 3600;
+    for m in 0..14 {
+        f.fill_at(base + m * 60, 0.80);
+    }
+    f.fill_at(base + 14 * 60, 0.30);
+    let latest = read_at(f, &dir, DAY0 + 12 * 3600).drives[0]
+        .latest_fill
+        .expect("a level");
+    assert_eq!(
+        ((latest.fill * 100.0).round(), latest.at),
+        (80.0, Timestamp::from_secs(base + 14 * 60))
+    );
+}
+
+/// 375 (review F05 of 370): the level comes from raw samples only; past raw retention a column's last is a rollup
+/// bucket's mean, so the rule takes the newest day's highest, dated.
+#[test]
+fn the_level_is_taken_from_raw_samples_only() {
+    let dir = TestDir::new("advice-drive-raw-only");
+    let mut f = Fixture::new(&dir, "nvme", true);
+    f.fill_at(DAY0 + 6 * 3600, 0.62);
+    f.w.stage().expect("stage");
+    // The raw data before 11:00 was deleted: the 24 h before 12:00 come from the rollups.
+    f.w.connection()
+        .execute(
+            "INSERT OR REPLACE INTO job_state (name, done_until) VALUES (?1, ?2)",
+            (
+                perfy_store::jobs::RETENTION_RAW_KEY,
+                (DAY0 + 11 * 3600) * 1_000_000,
+            ),
+        )
+        .expect("mark");
+    let read = read_at(f, &dir, DAY0 + 12 * 3600);
+    assert_eq!(read.drives[0].latest_fill, None);
+    assert_eq!(read.drives[0].days.len(), 1, "the day's highest stays");
+}
+
+/// 375 (review F07 of 370): an evaluation as of a past time takes none of the newest day's later data: its highest
+/// and its write minutes stop at the evaluation time (before, the 95 % at 12:00 and the writes at 13:00 counted for
+/// an evaluation at 11:00).
+#[test]
+fn the_newest_day_is_read_up_to_the_evaluation_time() {
+    let dir = TestDir::new("advice-drive-newest-day");
+    let mut f = Fixture::new(&dir, "nvme", true);
+    f.fill_at(DAY0 + 6 * 3600, 0.62);
+    f.day(0, Some(0.95), 4, 300.0);
+    let read = read_at(f, &dir, DAY0 + 11 * 3600);
+    let newest = read.drives[0].days.last().expect("the day");
+    assert_eq!(
+        (
+            newest.fill.map(|f| (f * 100.0).round()),
+            newest.long_write_rates.len()
+        ),
+        (Some(62.0), 0)
+    );
+}
+
+/// 375 (review F02 and F03 of 370): a store error on the latest-level read leaves the drive its days and is named
+/// apart, as the latest read's; before, it dropped the drive's whole history like an error on its days.
+#[test]
+fn a_latest_level_error_keeps_the_drives_days_and_is_named() {
+    let dir = TestDir::new("advice-drive-latest-error");
+    let mut f = Fixture::new(&dir, "nvme", true);
+    for n in 0..5 {
+        f.day(n, Some(0.5), 2, 300.0);
+    }
+    f.w.stage().expect("stage");
+    drop(f.w);
+    let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+    let entries = view.series().expect("catalogue");
+    let failing =
+        |_: &StoreView, _: &SeriesEntry, _: Timestamp| -> Result<Option<LatestFill>, String> {
+            Err("disk.fill (latest): no such series".to_owned())
+        };
+    let now = Timestamp::from_secs(DAY0 + 4 * DAY_S + 20 * 3600);
+    let read = read_drives_with(
+        &view,
+        &entries,
+        None,
+        now,
+        (DRIVES_MAX, DRIVE_WRITE_DAYS_MAX),
+        &failing,
+    )
+    .expect("read");
+    assert_eq!(
+        (
+            read.drives[0].days.len(),
+            read.drives[0].latest_fill,
+            read.errors.len(),
+            read.latest_errors.clone()
+        ),
+        (
+            5,
+            None,
+            0,
+            vec![format!("{MODEL}: disk.fill (latest): no such series")]
+        )
+    );
 }
 
 /// BC-2952 (item 302): a hard disk whose inventory model keeps a double space of its ids is known as one by the model

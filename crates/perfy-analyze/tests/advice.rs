@@ -14,7 +14,7 @@ use perfy_analyze::advice::cause::EpisodeStats;
 use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::inputs::{
     CommitDetail, CounterSpan, DiskProtocol, DiskSummary, DriveDay, DriveWrites, EpisodeDays,
-    IgpuUse, LinkKind, LogProvider, MemorySummary, NetworkSummary, PowerLimitSummary,
+    IgpuUse, LatestFill, LinkKind, LogProvider, MemorySummary, NetworkSummary, PowerLimitSummary,
     SocVoltageSummary, SystemLogEvent,
 };
 use perfy_analyze::advice::{
@@ -419,7 +419,10 @@ fn a_filled_ssd_that_writes_slower_gets_the_fill_level_advice_and_the_hard_disk_
             DriveWrites {
                 model: "WD_BLACK SN850X 2000GB".to_owned(),
                 days: ssd,
-                latest_fill: Some(0.85),
+                latest_fill: Some(LatestFill {
+                    at: Timestamp::from_secs(NOW - 3600),
+                    fill: 0.85,
+                }),
             },
         ],
         ..Telemetry::default()
@@ -1456,9 +1459,10 @@ fn random_case(rng: &mut Rng) -> Case {
         vec![DriveWrites {
             model: nvme().model,
             days,
-            latest_fill: rng
-                .chance(0.5)
-                .then(|| fills[usize::try_from(rng.below(10)).unwrap_or(0)]),
+            latest_fill: rng.chance(0.5).then(|| LatestFill {
+                at: Timestamp::from_secs(NOW - rng.range_i64(0, DAY)),
+                fill: fills[usize::try_from(rng.below(10)).unwrap_or(0)],
+            }),
         }]
     } else {
         Vec::new()

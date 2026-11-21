@@ -8,7 +8,7 @@ D11 SSD fill level: advised (Info, cost free, confidence Medium)
     - inventory disk.1.volumes: D:
     - inventory disk.0.class: nvme
     - inventory disk.0.volumes: C:
-    - telemetry disk.fill of WD_BLACK SN850X 2000GB: 85 % at the latest reading; at least 75 % on 4 days of 14 days
+    - telemetry disk.fill of WD_BLACK SN850X 2000GB: 85 % at the latest readings (the median of the 15 min to 2026-10-04 11:00 UTC); at least 75 % on 4 days of 14 days
     - telemetry disk.write.bytes of WD_BLACK SN850X 2000GB: long writes: median 120 MB/s over 16 min on the full days, 480 MB/s over 30 min on the emptier days
   Actions:
     1. Free space on that drive until it is below 75 % full: delete what you no longer need, empty the Recycle Bin, or move large files (games, videos, archives) to another drive.

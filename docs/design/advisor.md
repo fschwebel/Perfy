@@ -428,10 +428,14 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   the serial), per UTC day of the last 90 days, the day's highest `disk.fill` (one envelope column per day) and the
   mean rate of each minute of its long writes: a minute every second of which wrote at least 50 MB/s [P] (its
   1-min envelope holds a sample per second and its minimum is at least that), in a run of at least 2 such minutes
-  [P]. The level the drive is at is its latest `disk.fill` reading of the 24 h before the evaluation (item 370; a
-  day's highest kept a drive freed during the day full until the next UTC day); it decides whether the drive is
-  judged and is the level the texts name; without a reading in those 24 h, the newest day's highest, dated in the
-  evidence. BOUND (BC-975): the history of at most 64 drives in (model, entity) order (FILL-HARDEN I2, the providers'
+  [P]. The level the drive is at is the median of its raw `disk.fill` readings of the 15 minutes up to its newest
+  reading of the 24 h before the evaluation (item 370: a day's highest kept a drive freed during the day full until
+  the next UTC day; item 375: one odd reading, a volume briefly unmounted, does not decide, and past raw retention a
+  rollup mean is not taken as a reading); it decides whether the drive is judged and is the level the texts name,
+  and the evidence states the minute of that newest reading; without a raw reading in those 24 h, or when that read
+  fails (named in the Inputs paragraph, the days kept), the newest day's highest, dated in the evidence. The newest
+  day's highest and its write minutes stop at the evaluation time (item 375), so an evaluation as of a past time
+  takes none of that day's later data. BOUND (BC-975): the history of at most 64 drives in (model, entity) order (FILL-HARDEN I2, the providers'
   disk-number bound; the others are passed without days and counted in the Inputs paragraph); at most 180 days of
   write minutes over all drives, newest first, with the job's interrupt
   checked before each read; the writes of a drive the inventory names a hard disk are not read; a day served only

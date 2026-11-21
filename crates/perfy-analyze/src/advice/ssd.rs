@@ -10,9 +10,10 @@
 //! medium (HDDs are left out), the drive letters and the NAND type. A fill reached on fewer than [`FULL_DAYS_MIN`]
 //! days is a one-off and is not judged. 370: the level the drive is at, which decides whether it is judged and
 //! which the texts name, is its latest reading, not the highest of its newest day (a drive freed today read as
-//! still full until the next UTC day).
+//! still full until the next UTC day); 375: the median of its readings of the [`FILL_LEVEL_MINUTES`] up to the
+//! newest one, whose minute the evidence states.
 
-use super::inputs::{DiskProtocol, DriveDay, DriveWrites, Telemetry};
+use super::inputs::{DiskProtocol, DriveDay, DriveWrites, FILL_LEVEL_MINUTES, Telemetry};
 use super::rules::Inv;
 use super::words;
 use super::{Check, Evidence, Item, RuleId, State, date::Date};
@@ -256,10 +257,16 @@ fn judge(name: &str, w: &DriveWrites, threshold: f64, item: &mut Item) -> Verdic
     // 370 (BC-3076): the level now is the latest reading; a day's fill is its highest, so the newest day's would
     // keep a drive freed during the day "full" until the next UTC day. Without a reading in the last 24 h, the
     // newest day's highest, with its date.
-    let latest = usable_fill(w.latest_fill);
-    let now_fill = latest.unwrap_or(last_high);
+    // Item 375 (review F04 of 370): the level's time is stated, as it can be up to 24 h old.
+    let latest = w
+        .latest_fill
+        .and_then(|l| usable_fill(Some(l.fill)).map(|f| (l.at, f)));
+    let now_fill = latest.map_or(last_high, |(_, f)| f);
     let at = match latest {
-        Some(_) => "at the latest reading".to_owned(),
+        Some((t, _)) => format!(
+            "at the latest readings (the median of the {FILL_LEVEL_MINUTES} min to {})",
+            super::date::utc_minute_text(t)
+        ),
         None => format!("on {}", Date::of(last.day)),
     };
     item.evidence.push(Evidence::telemetry(

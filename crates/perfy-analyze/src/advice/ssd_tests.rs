@@ -35,6 +35,14 @@ fn inventory(model: &str, class: &str, volumes: Option<&str>, nand: Option<&str>
 }
 
 /// A day at `fill` with `minutes` long-write minutes at `mb_s` MB/s.
+/// A latest level of `fill` whose newest reading is at 12:00 UTC on day 13 (the newest day of the fixtures).
+fn latest(fill: f64) -> Option<crate::advice::inputs::LatestFill> {
+    Some(crate::advice::inputs::LatestFill {
+        at: Timestamp::from_secs(DAY0 + 13 * 86_400 + 12 * 3600),
+        fill,
+    })
+}
+
 fn d(n: i64, fill: f64, minutes: usize, mb_s: f64) -> DriveDay {
     DriveDay {
         day: day(n),
@@ -251,7 +259,7 @@ fn fill_evidence(item: &Item) -> String {
 #[test]
 fn a_drive_freed_below_the_threshold_today_is_not_advised() {
     let mut t = telemetry((0..14).map(|n| d(n, 0.95, 4, 120.0)).collect());
-    t.drive_writes[0].latest_fill = Some(0.687);
+    t.drive_writes[0].latest_fill = latest(0.687);
     let item = run(&ssd(), &t);
     assert_eq!(item.state, State::Ok, "{}", item.summary);
     assert!(
@@ -265,7 +273,7 @@ fn a_drive_freed_below_the_threshold_today_is_not_advised() {
 #[test]
 fn a_drive_partly_freed_today_is_named_with_its_latest_level() {
     let mut t = telemetry((0..14).map(|n| d(n, 0.95, 4, 120.0)).collect());
-    t.drive_writes[0].latest_fill = Some(0.80);
+    t.drive_writes[0].latest_fill = latest(0.80);
     let item = run(&ssd(), &t);
     assert!(
         item.summary
@@ -281,14 +289,15 @@ fn a_drive_partly_freed_today_is_named_with_its_latest_level() {
 fn the_fill_evidence_names_the_reading_it_states() {
     let days: Vec<DriveDay> = (0..14).map(|n| d(n, 0.95, 4, 120.0)).collect();
     let mut t = telemetry(days.clone());
-    t.drive_writes[0].latest_fill = Some(0.90);
+    t.drive_writes[0].latest_fill = latest(0.90);
     assert_eq!(
         [
             fill_evidence(&run(&ssd(), &t)),
             fill_evidence(&run(&ssd(), &telemetry(days)))
         ],
         [
-            "90 % at the latest reading; at least 75 % on 14 days of 14 days",
+            "90 % at the latest readings (the median of the 15 min to 2026-10-14 12:00 UTC); at least 75 % on 14 days \
+             of 14 days",
             "95 % on 2026-10-14; at least 75 % on 14 days of 14 days",
         ]
     );
@@ -303,7 +312,7 @@ fn an_absurd_latest_reading_falls_back_to_the_newest_days_highest() {
     let without = run(&ssd(), &telemetry(days.clone()));
     for absurd in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 2.0] {
         let mut t = telemetry(days.clone());
-        t.drive_writes[0].latest_fill = Some(absurd);
+        t.drive_writes[0].latest_fill = latest(absurd);
         let item = run(&ssd(), &t);
         assert_eq!(
             (item.state, fill_evidence(&item)),

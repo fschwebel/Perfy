@@ -499,6 +499,19 @@ pub struct DriveDay {
 pub const LONG_WRITE_MIN_BPS: f64 = 50e6;
 /// D11: a long write lasts at least this many consecutive such minutes [P].
 pub const LONG_WRITE_RUN_MINUTES: u32 = 2;
+/// D11: the level a drive is at is the median of its `disk.fill` readings of this many minutes up to its newest
+/// reading (item 375, review F06 of item 370: one odd reading, a volume briefly unmounted, does not decide) [P].
+pub const FILL_LEVEL_MINUTES: u32 = 15;
+
+/// D11: the level a drive is at (item 370; item 375): the median of its readings of the [`FILL_LEVEL_MINUTES`] up to
+/// its newest reading of the 24 h before the evaluation time, and the minute of that newest reading.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LatestFill {
+    /// The start of the minute of the newest reading.
+    pub at: Timestamp,
+    /// The used share of the drive's volumes (0 to 1).
+    pub fill: f64,
+}
 
 /// The write history of one physical disk with a `disk.write.bytes` series: its model (from the entity key
 /// `disk/<model>/<serial>`; the serial is never passed) and its days, in any order. One per disk entity: two disks
@@ -507,10 +520,10 @@ pub const LONG_WRITE_RUN_MINUTES: u32 = 2;
 pub struct DriveWrites {
     pub model: String,
     pub days: Vec<DriveDay>,
-    /// The newest `disk.fill` reading of the 24 h before the evaluation time (0 to 1): the level the drive is at,
-    /// where a day's `fill` is its highest. `None` when none was recorded then; the rule then takes the newest day's
-    /// highest (item 370).
-    pub latest_fill: Option<f64>,
+    /// The level the drive is at ([`LatestFill`]), where a day's `fill` is its highest. `None` when no raw reading
+    /// was recorded in the 24 h before the evaluation time; the rule then takes the newest day's highest, dated
+    /// (item 370).
+    pub latest_fill: Option<LatestFill>,
 }
 
 /// Summary telemetry; `None` (or empty) where the store has no data or the source does not exist yet.

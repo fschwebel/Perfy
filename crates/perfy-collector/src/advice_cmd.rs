@@ -1904,7 +1904,7 @@ pub(crate) fn evaluate_bounded(
         match &drive_read {
             Err(e) => format!("fill level and long writes: read error ({e})"),
             Ok(r) => format!(
-                "fill level on {} drive-days of the last {} days, long writes read on {} of them (at most {}){}{}{}",
+                "fill level on {} drive-days of the last {} days, long writes read on {} of them (at most {}){}{}{}{}",
                 r.fill_days,
                 crate::advice_drive::DRIVE_DAYS,
                 r.write_days,
@@ -1930,6 +1930,18 @@ pub(crate) fn evaluate_bounded(
                     [one] => format!("; read error on one drive, left without days ({one})"),
                     [first, rest @ ..] => format!(
                         "; read error on {} drives, left without days ({first}; {} more)",
+                        rest.len().saturating_add(1),
+                        rest.len()
+                    ),
+                },
+                // Item 375 (review F02 of 370): a drive whose latest level a store error stopped keeps its days.
+                match r.latest_errors.as_slice() {
+                    [] => String::new(),
+                    [one] => format!(
+                        "; latest level not read on one drive, its newest day's highest used ({one})"
+                    ),
+                    [first, rest @ ..] => format!(
+                        "; latest level not read on {} drives, their newest day's highest used ({first}; {} more)",
                         rest.len().saturating_add(1),
                         rest.len()
                     ),
