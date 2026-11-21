@@ -3,6 +3,15 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.2.978 - 2026-11-21
+
+- Advice: the Commit pressure advice is written in plain words: it says what the commit charge and its limit are
+  and what happens at the limit, gives the Windows page-file dialog's path and the numbers to type, and names the
+  RAM once.
+- Advice: an SSD's fill level is the median of its readings of the last 15 minutes, so one odd reading does not
+  decide, and the advice says when it was read.
+- Advice: long episodes are given in minutes instead of seconds, and an empty workload report names its dates.
+
 ## 0.2.970 - 2026-11-20
 
 - Advice: an SSD's fill level is judged by its latest reading of the last 24 hours, not by the day's highest: a
