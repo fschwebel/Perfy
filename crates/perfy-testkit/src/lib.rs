@@ -17,4 +17,4 @@ pub mod tempdir;
 pub use built::built_artifact;
 pub use prop::check;
 pub use rng::Rng;
-pub use tempdir::TestDir;
+pub use tempdir::{TestDir, remove_test_dir};

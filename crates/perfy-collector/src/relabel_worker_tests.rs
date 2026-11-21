@@ -501,13 +501,14 @@ impl Committer for Refusing {
 
 /// An aged store behind a writer thread whose clock is an hour into the next day (its daily job compacts the day),
 /// for a worker.
+/// Fields drop in order: the writer thread's handle, then the directory (BC-3079).
 struct Rig {
-    _dir: TestDir,
     db: PathBuf,
     handle: Option<writer_thread::WriterHandle>,
     ended: Arc<AtomicBool>,
     /// The read turns the worker shares with an Advice evaluation (`None`: no Advice worker).
     turns: Option<Arc<crate::read_turns::ReadTurns>>,
+    _dir: TestDir,
 }
 
 impl Rig {

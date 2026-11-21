@@ -1185,10 +1185,10 @@ mod tests {
         );
     }
 
-    fn scratch(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("perfy-leak-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
+    /// A fresh scratch folder, removed when dropped (BC-3079).
+    fn scratch(name: &str) -> crate::scratch::Scratch {
+        let d = crate::scratch::Scratch::at("leak", name);
+        std::fs::create_dir_all(&*d).unwrap();
         d
     }
 
@@ -1207,7 +1207,7 @@ mod tests {
         std::fs::write(dir.join("sub").join("b.bin"), utf16le("host qz7k")).unwrap();
         std::fs::write(dir.join("c.txt"), b"nothing to see").unwrap();
         let (problems, checked) =
-            check_artefacts(std::slice::from_ref(&dir), &scratch("files-work"), &ids);
+            check_artefacts(std::slice::from_ref(&*dir), &scratch("files-work"), &ids);
         let root = dir.file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(
             problems,
@@ -1226,7 +1226,7 @@ mod tests {
         assert_eq!(missing.len(), 1, "{missing:?}");
         // Without identifiers nothing would be looked for: a problem, not a pass (BC-21).
         let (none, nothing) =
-            check_artefacts(std::slice::from_ref(&dir), &scratch("files-work3"), &[]);
+            check_artefacts(std::slice::from_ref(&*dir), &scratch("files-work3"), &[]);
         assert_eq!(
             none,
             ["no machine identifier to check the artefacts against"]
@@ -1342,11 +1342,13 @@ mod tests {
         )
     }
 
-    fn report_file(name: &str, text: &str) -> (PathBuf, String) {
-        let path = scratch(name).join("r.md");
+    /// The report `text` in a scratch folder of its own, which the caller keeps until it is done.
+    fn report_file(name: &str, text: &str) -> (crate::scratch::Scratch, PathBuf, String) {
+        let dir = scratch(name);
+        let path = dir.join("r.md");
         std::fs::write(&path, text).unwrap();
         let shown = path.to_string_lossy().into_owned();
-        (path, shown)
+        (dir, path, shown)
     }
 
     fn args(report: bool, check: bool, path: &str) -> ScrubArgs {
@@ -1361,7 +1363,7 @@ mod tests {
     /// leaves a report that `--report --check` passes.
     #[test]
     fn a_report_is_scrubbed_of_this_machines_and_the_testers_identifiers() {
-        let (path, p) = report_file("report", &mixed_report());
+        let (_dir, path, p) = report_file("report", &mixed_report());
         let (done, problems) = scrub_files(&args(true, false, &p), &ids());
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(
@@ -1398,7 +1400,7 @@ mod tests {
                 "not a Perfy hardware report",
             ),
         ] {
-            let (path, p) = report_file(name, text);
+            let (_dir, path, p) = report_file(name, text);
             for check in [false, true] {
                 let (done, problems) = scrub_files(&args(true, check, &p), &ids());
                 assert!(done.is_empty(), "{done:?}");
@@ -1409,7 +1411,7 @@ mod tests {
             }
         }
         // UTF-16 text of ASCII characters is UTF-8 with NUL characters, and has no title line.
-        let (_, p) = report_file("utf16", "");
+        let (_dir, _, p) = report_file("utf16", "");
         std::fs::write(&p, utf16le("# Perfy hardware report\n")).unwrap();
         let (_, problems) = scrub_files(&args(true, false, &p), &ids());
         assert_eq!(problems.len(), 1, "{problems:?}");
@@ -1430,7 +1432,7 @@ mod tests {
     #[test]
     fn a_utf16_report_is_refused_with_its_encoding_named() {
         for bom in [[0xFF, 0xFE], [0xFE, 0xFF]] {
-            let (path, p) = report_file(&format!("utf16bom{:02x}", bom[0]), "");
+            let (_dir, path, p) = report_file(&format!("utf16bom{:02x}", bom[0]), "");
             let mut bytes = bom.to_vec();
             bytes.extend(utf16le(&crate::reportscrub::tests::report("## Inventory")));
             std::fs::write(&path, &bytes).unwrap();
@@ -1471,7 +1473,7 @@ mod tests {
                 "line 15: a second report",
             ),
         ] {
-            let (path, p) = report_file(name, "");
+            let (_dir, path, p) = report_file(name, "");
             std::fs::write(&path, &bytes).unwrap();
             for check in [false, true] {
                 let (done, problems) = scrub_files(&args(true, check, &p), &ids());
@@ -1488,7 +1490,7 @@ mod tests {
     #[test]
     fn the_check_writes_nothing_and_names_lines_and_classes_never_values() {
         let text = mixed_report();
-        let (path, p) = report_file("check", &text);
+        let (_dir, path, p) = report_file("check", &text);
         let (done, problems) = scrub_files(&args(true, true, &p), &ids());
         assert!(done.is_empty(), "{done:?}");
         assert_eq!(
@@ -1513,7 +1515,7 @@ mod tests {
     /// Without `--report`, `scrub` replaces this machine's identifiers with same-length placeholders, as before.
     #[test]
     fn without_report_the_scrub_replaces_this_machines_identifiers_only() {
-        let (path, p) = report_file("plain", "user=AlicePerfy jdoe@example.org\n");
+        let (_dir, path, p) = report_file("plain", "user=AlicePerfy jdoe@example.org\n");
         let (done, problems) = scrub_files(&args(false, false, &p), &ids());
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(done, [format!("{p}: 1 replacement(s)")]);
@@ -1592,7 +1594,6 @@ mod tests {
             read_private_terms_at(&bad).err().as_deref(),
             Some("the private terms file is not UTF-8 text")
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Terms match case-insensitively in ASCII and UTF-16LE text, anywhere when long.

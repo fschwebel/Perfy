@@ -43,6 +43,8 @@ mod pscache;
 mod remap;
 mod replay;
 mod reportscrub;
+#[cfg(test)]
+mod scratch;
 mod screenshots;
 mod sha256;
 mod snapshot;

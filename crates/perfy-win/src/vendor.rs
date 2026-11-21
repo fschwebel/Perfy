@@ -2376,8 +2376,13 @@ mod tests {
                 name: "perfy-audit-plant.dll"
             })
         );
-        // SAFETY: `module` came from the successful LoadLibraryExW above and is freed once.
+        // SAFETY: `module` came from the successful LoadLibraryExW above and this frees that reference once.
         unsafe { FreeLibrary(module) };
+        // SAFETY: `preload_vc_runtime` was handed the same loaded module by name and took a second reference, which
+        // it keeps on a refusal; this frees it, so the planted file is unmapped and its test directory can be
+        // removed (BC-3079).
+        unsafe { FreeLibrary(module) };
+        assert!(!is_loaded("perfy-audit-plant.dll"));
     }
 
     /// `verify` runs every check on the held handle and loads nothing (SG1A-F02: the pin check of

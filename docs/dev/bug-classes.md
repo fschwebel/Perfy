@@ -15089,3 +15089,28 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   with a "Wear" row; a second drive whose SMART readings have not come keeps waiting).
 - **Instances**:
   - 2026-11-20 (item 372): Now's Disks card, through `Model::first_sample_late` (fixed).
+
+### BC-3079 A test directory removed while a file in it is still open, its failure ignored
+
+- **Class**: a test removes its temporary directory with `let _ = std::fs::remove_dir_all(..)` (or not at all)
+  while something still holds a file in it: a struct whose directory field is declared before the store or writer
+  thread using it (fields drop in declaration order), a `WriterHandle` dropped without `shutdown` (its thread
+  closes the database after the test), a module still loaded from it, a lock file still held. On Windows the
+  removal then fails, silently, and every run leaves one folder per test in `%TEMP%`.
+- **Seen in**: item 378 (2026-11-21): 30,036 `perfy*` folders (3.8 GB) in `%TEMP%`; a full workspace run left 40:
+  15 settings-control tests, 5 store and IPC tests, the module-audit test, 19 `xtask` leakcheck tests (their
+  scratch folders had no removal) and 2 `xtask` lock tests.
+- **Search**: run the whole workspace, then list `%TEMP%\perfy*`; `rg -n "TestDir|TempDir|fn scratch|
+  remove_dir_all" crates xtask`, and for each struct holding a test directory, its field order. Fixed at the shared
+  point: `perfy_testkit::TestDir` (and the window tests' `TempDir`, which calls `remove_test_dir`) retries the
+  removal for 5 s and fails the test with the path when the directory is still held; `xtask` tests use
+  `scratch::Scratch`, which does the same. Fine: the 73 other `let _ = remove_dir_all` are best-effort cleanups of
+  `xtask` work folders and of hw, elevated and console tests that left nothing behind in the default tier.
+- **Regression test**: `perfy-testkit` `tempdir` `a_directory_whose_file_is_closed_shortly_after_is_removed` and
+  `a_directory_still_held_after_the_wait_is_an_error_naming_it` (a file opened as SQLite opens its database:
+  not shared for deletion); every test using `TestDir` now fails when it leaves its directory behind.
+- **Instances**:
+  - 2026-11-21 (item 378): settings-control `Harness` and relabel `Rig` with the directory as first field;
+    writer threads closing after their handle was dropped (`ipc` catalog and render-root tests,
+    `thread-commit-fails`); the module audit test freeing one of the planted DLL's two references; `xtask`
+    `leak` scratch folders never removed; `checklock` tests removing the folder while a lock was held (fixed).

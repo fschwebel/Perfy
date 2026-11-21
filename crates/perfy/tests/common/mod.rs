@@ -461,8 +461,9 @@ impl TempDir {
 }
 
 impl Drop for TempDir {
+    /// Waits for the directory's files to be closed, and fails the test when one stays open (BC-3079).
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        perfy_testkit::remove_test_dir(&self.0);
     }
 }
 

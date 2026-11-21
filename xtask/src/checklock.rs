@@ -176,11 +176,10 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("perfy-xtask-lock-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
+    /// A scratch folder, removed when dropped: declared first, it is dropped after the locks taken in it
+    /// (BC-3079).
+    fn scratch(name: &str) -> crate::scratch::Scratch {
+        crate::scratch::Scratch::at("xtask-lock", name)
     }
 
     #[test]
@@ -198,7 +197,6 @@ mod tests {
         );
         assert!(error.contains(", started 20"), "{error}");
         assert!(error.ends_with("); wait for it or stop it"), "{error}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Item 234: the PC-wide lock waits for the holder (it says so once) and is taken when the holder lets go.
@@ -207,7 +205,7 @@ mod tests {
         let dir = scratch("machine");
         let first = acquire(&dir).expect("the first lock");
         let (tx, rx) = std::sync::mpsc::channel();
-        let waiter_dir = dir.clone();
+        let waiter_dir = dir.to_path_buf();
         let waiter = std::thread::spawn(move || {
             let mut told = Vec::new();
             let lock = acquire_machine(&waiter_dir, std::time::Duration::from_millis(20), |who| {
@@ -220,7 +218,6 @@ mod tests {
             .expect("the second gate says it waits");
         drop(first);
         let (taken, told) = waiter.join().expect("the waiter ends");
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(taken);
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].starts_with("pid "), "{told:?}");
@@ -233,7 +230,6 @@ mod tests {
         let second = acquire(&dir);
         assert!(second.is_ok(), "{second:?}");
         drop(second);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -243,8 +239,6 @@ mod tests {
         let second = acquire(&b);
         assert!(second.is_ok(), "{second:?}");
         drop((first, second));
-        let _ = std::fs::remove_dir_all(&a);
-        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[test]
@@ -270,7 +264,6 @@ mod tests {
         child.kill().expect("kill the holder");
         child.wait().expect("wait for the holder");
         let after = acquire(&dir);
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(
             refused
                 .as_ref()

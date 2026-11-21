@@ -22,13 +22,14 @@ const HOUR_US: i64 = 3_600_000_000;
 const DAY_US: i64 = 24 * HOUR_US;
 const READER: &str = "S-1-5-21-1-2-3-1001";
 
+/// Fields drop in order: the store and everything that holds its sender, then the directory (BC-3079).
 struct Harness {
-    dir: TestDir,
     store: Option<WriterHandle>,
     hub: Arc<AgentHub>,
     switch: RecordingSwitch,
     frames: Arc<AtomicBool>,
     control: Arc<Control>,
+    dir: TestDir,
 }
 
 impl Harness {
