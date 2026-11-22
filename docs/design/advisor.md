@@ -151,8 +151,10 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 
 ### D2 EXPO
 
-- Expected effect: +25 % theoretical bandwidth (DRAM bandwidth = 16 B × MT/s: 76.8 GB/s → 96 GB/s). Per workload:
-  CPU-side LLM tokens/s up to ≈ +25 %; small gain for X3D gaming; modest for builds.
+- Expected effect: +25 % theoretical bandwidth (DRAM bandwidth = 8 B × channels × MT/s: 76.8 GB/s → 96 GB/s on two
+  channels). Per workload: CPU-side LLM tokens/s up to ≈ +25 %; small gain for X3D gaming; modest for builds. T1-06
+  (BC-3110): the ceiling reads the channels the modules use as D9 does (`value::memory_channels`: bank locator, else
+  device locator; one module is one channel) and says "two channels assumed" only when the locators do not tell.
 - Two dual-rank DIMMs: AMD's official speed is DDR5-5600, so 6000 MT/s is an overclock.
 - Safety: the first boot may train memory for several minutes; do not power off. Run a dedicated memory stress test
   for several hours, then the 14-day stability watch (§5) runs automatically. While the System log is not read (no
@@ -936,28 +938,38 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
 - CPU_1T ≥ 20 % of BUILD time → BUILD.link. 249 (AR-06): the single-thread seconds are attributed to the busiest
   thread's program from the BUILD CPU_1T episodes' top lists; linking when linkers (`LINKERS`) hold half or more of
   the attributed time (`LINK_ATTRIBUTED_SHARE` [P]): then `lld-link` / `rust-lld` unless the sessions' top images
-  already show an lld linker (H1-17). Otherwise, or without top lists, the item is titled "Single-threaded build
-  steps" (`TelemetryItem::title`, carried on the wire as the item's title) without the lld step. 272: when `rustc.exe`
-  leads the attributed time, the steps are `cargo build --timings` (which crates the other cores wait for),
-  `debug = "line-tables-only"` in `[profile.dev]` with LTO off, and splitting the crate the others wait for (or moving
-  its large test modules into integration tests); otherwise the build tool's timing report and the same settings in
-  general words. LTO and codegen units are not the lever named first: a measured Rust workspace had neither as the
-  cause (PROGRESS row 270). `MsMpEng.exe` with `DEFENDER_THREAD_SHARE` [P] (5 %) or more of the attributed time adds a
-  note pointing at the Dev Drive step of BUILD.defender. Both give the single-thread time per build (the ceiling) and
-  are at most Medium. A deliberate choice
-  of linker (DEC-132) is recorded by declining the item in the window (DEC-208).
+  already show an lld linker (H1-17), with where each is set (T4-28: CMake 3.29's linker type LLD; `rust-lld.exe` as
+  the target's linker in Cargo's configuration file). Otherwise, or without top lists, the item is titled
+  "Single-threaded build steps" (`TelemetryItem::title`, carried on the wire as the item's title) without the lld
+  step. 272: when `rustc.exe` leads the attributed time, the steps are `cargo build --timings` (which crates the other
+  cores wait for), `debug` set to `"line-tables-only"` in the dev profile of Cargo.toml with LTO off (BC-3116: in
+  words, since the wording check reads " = " as a formula and `profile.dev` as a key), and splitting the crate the
+  others wait for (T4-29: for test builds, moving its large test modules into integration tests, which `cargo build`
+  does not compile); otherwise the build tool's timing report and the same settings in general words. LTO and
+  codegen units are not the lever named first: a measured Rust workspace had neither as the cause (PROGRESS row 270).
+  `MsMpEng.exe` with `DEFENDER_THREAD_SHARE` [P] (5 %) or more of the attributed time adds a note pointing at the Dev
+  Drive step of BUILD.defender. Both give the single-thread time per build (the ceiling: "A faster serial step saves
+  at most ...") and are at most Medium. A deliberate choice of linker (DEC-132) is recorded by declining the item in
+  the window (DEC-208). The Dev Drive step states its preconditions (T4-32: administrator rights, 50 GB free, no
+  conversion of an existing drive; Microsoft Learn).
 - `sccache`.
 - `vm_at_cap` → BUILD.vmcap. 249 (AR-06): the cap compared with is WSL's default, half of the RAM (the service keeps
   only the hash of `.wslconfig`, so the item says the cap was not read). `vmmemwsl` among the builds' busiest programs
   is WSL; `vmmem` alone is a Hyper-V virtual machine (Windows Sandbox, Docker, another, or WSL on Windows builds before
-  `vmmemwsl`): information, its memory set in its own settings. A native build (a compiler among the busiest programs
-  and the virtual machine under 10 % of their CPU time, `WSL_BUILD_SHARE` [P]) gets "shut WSL down when you are not
-  using it (wsl --shutdown)", never a higher cap. A build in WSL while Windows itself had MEM or COMMIT ON on ≥ 5 % of
-  the compiling time is information (a higher cap would take memory from Windows). Otherwise the step follows the
-  file's state: without the file, create it with a `memory` line of three quarters of the RAM (the default cap is
-  half); with the file, check its line and raise it if needed (H1-07); when `wsl.config` shows neither
-  (`not checked`, `no user profile`, `network path: not checked`, no value), create or edit the file with that line
-  (OEM-SR-02, BC-2880).
+  `vmmemwsl`): information, its memory set in its own settings. T4-09 (BC-3118): the tag adds up the working sets of
+  every virtual machine, which a note says; the title is "WSL memory cap reached" only when `vmmemwsl` is among the
+  busiest programs, else "Virtual machine memory at half of the RAM", and a machine that is not among them is not
+  named ("which one is not recorded"). T4-10: a build runs in the virtual machine only when the machine holds
+  `WSL_BUILD_SHARE` [P] (10 %) or more of the builds' CPU time; any other build is a Windows build, whose summary says
+  that the memory the machine holds is not available to it; it gets "shut WSL down when you are not using it (wsl
+  --shutdown)" (for an unidentified machine, shut down the virtual machines not in use), never a higher cap, and only
+  when Windows had MEM or COMMIT ON on ≥ 5 % of the compiling time; otherwise it is information ("Windows was not
+  short of memory while compiling"). A build in WSL while Windows itself had MEM or COMMIT ON on ≥ 5 % of the
+  compiling time is information (a higher cap would take memory from Windows). Otherwise the step follows the file's
+  state: without the file, create it with a `memory` line of three quarters of the RAM (the default cap is half);
+  with the file, check its line and raise it if needed (H1-07); when `wsl.config` shows neither (`not checked`, `no
+  user profile`, `network path: not checked`, no value), create or edit the file with that line (OEM-SR-02, BC-2880);
+  each ends with "Then run wsl --shutdown in a terminal: WSL reads the file when it starts again." (T4-33).
 - Then: the 9950X3D is already the top Zen 5 part; wait for the next AM5 generation (AM5 supported through 2029; the
   9950X3D2 is a sidegrade). RAM purchase only through the memory rule below. Without a CPU line-up fact (CS-F03,
   CS-C5, N3A-F04) the purchase names the family's category, never a model, and only when the CPU facts table lists
@@ -979,21 +991,35 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   249 (AR-09): AI.membw also fires on `offload` ≥ 20 % of AI time (a partial offload with free VRAM shows no MEM_BW
   but still runs layers from system memory). Its first step compares the model's need (1.15 × the AI process's
   typical session peak) with the installed VRAM: a model that fits is told to put every layer on the GPU with the
-  runtime's GPU layers setting (llama-server `--n-gpu-layers`/`-ngl`, Ollama `num_gpu`, LM Studio's GPU offload);
-  one that does not, to use a smaller quantisation or a shorter context so that it fits, naming both sizes; without
-  either size the step is a check. Its purchase refers to AI.vram's size only when AI.vram gives one. Title "Part
-  of the model runs from system memory".
+  runtime's GPU layers setting (T4-13: llama-server `-ngl all`, Ollama's model parameter for the layers on the GPU
+  (`num_gpu`), LM Studio's GPU Offload); one that does not, to use a smaller quantisation or a shorter context so that
+  it fits, naming both sizes; without either size the step is a check. T4-02 (BC-3112): the size is the AI process's
+  GPU memory, so layers kept on the processor are not in it; with MEM_BW on ≥ 5 % of AI time (`MEM_BW_FITS`: both
+  MEM_BW rules need the process's threads at full load) or an offload with less than the tag's 0.5 GB of non-local
+  memory, a part that fits concludes nothing (the step raises the GPU layers until the graphics memory is nearly
+  full), a part that does not fit is "more than about" its size, and AI.vram's class is "at least" that class. T4-01:
+  with graphics adapters in the inventory, none discrete, and no offload, the item is titled "Model runs on the
+  processor from system memory" and its step is a smaller quantisation. Its purchase refers to AI.vram's size only
+  when AI.vram gives one ("a graphics card with enough memory for the model, of the size given under Model larger
+  than VRAM"). Title "Part of the model runs from system memory". T4-04 (BC-3113): the placement's figures are
+  "estimated token-rate limits", "about" each, with the note that the process's whole memory counts as the model
+  (the real limits are somewhat higher) and that a mixture-of-experts model, which reads only part of its weights per
+  token, can run faster.
 - The AI tags of ai-inference.md §4.5, each on ≥ 5 % of AI seconds [P], give a free fix and no purchase:
-  `wrong_gpu` → select the discrete GPU in the runtime; `vram_taken` → close the programs holding VRAM (Explain names
-  them) or unload the other model; `kv_growth` → a shorter context or a smaller KV cache type; `cpu_split` (AI-D3, a
-  hint) → fewer CPU threads may help when the part in system memory dominates.
+  `wrong_gpu` → select the discrete GPU in the runtime (llama-server `--device`, `--list-devices`); `vram_taken` →
+  close the programs holding VRAM (the item's Cause line names them) or unload the other model (Ollama `ollama stop`
+  or `keep_alive` 0, LM Studio's Eject); `kv_growth` → a shorter context or a smaller KV cache type; `cpu_split`
+  (AI-D3, a hint) → fewer CPU threads may help when the part in system memory dominates (llama-server `-t`).
   249 (AR-09): AI.vramtaken only when the others' graphics memory (the installed VRAM less the model's part in it
-  while offloaded) is at least the model's part in system memory, so that the model would fit without them (a 27
-  GiB model on a 16 GiB card does not); otherwise, or when Perfy cannot compare, the holders of the tagged VRAM
-  episodes become a note under AI.vram. AI.kvgrowth (title "Model memory grows out of VRAM") states the AI
-  process's measured peak and its part in system memory, without claiming that the context grew (llama.cpp-based
-  runtimes allocate the KV cache at load *(unverified)*), and its step names flash attention as the prerequisite of
-  a q8_0 V cache (llama-server `--flash-attn` with `--cache-type-k q8_0 --cache-type-v q8_0`).
+  while offloaded) is at least the model's part in system memory, so that the model would likely fit without them (a
+  27 GiB model on a 16 GiB card does not); otherwise, or when Perfy cannot compare, the holders of the tagged VRAM
+  episodes become a note under AI.vram, which concludes "closing them alone does not make the model fit" only from
+  the comparison and otherwise says that Perfy could not compare (T4-07, BC-3115); AI.vram's notes point only to the
+  AI items that are shown. AI.kvgrowth (title "Model memory grows out of VRAM") states the AI process's measured peak
+  and, while offloaded, the median of its part in system memory, in GiB, without claiming that the context grew
+  (llama.cpp-based runtimes allocate the KV cache at load *(unverified)*), and its step names flash attention as the
+  prerequisite of a q8_0 V cache (T4-06, BC-3114: llama-server `--flash-attn on --cache-type-k q8_0 --cache-type-v
+  q8_0`; the flag takes a value).
 - 2×64 GB only for CPU-offloaded models, shown with the ceiling tokens/s ≤ DRAM bandwidth / CPU-resident bytes.
 - Software-stack support is the selection criterion, worded for any vendor ("choose one that the inference runtime
   you use supports", H1-19). No product names.
@@ -1032,14 +1058,23 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
 - Memory: COMMIT ON while MEM is OFF → free fixes only (D4). Recommend 2×64 GB only when MEM (physical pressure:
   available < 10 %, pages input, compression growth) is ON for ≥ 5 % of a workload's time (or of the whole use) and
   on ≥ 3 days, after the free fixes. Buy 2×64 GB dual-rank (128 GB, keeps two-DIMM speeds) rather than adding 2×32 GB
-  (four dual-rank DIMMs: official DDR5-3600); maximum 256 GB.
+  (four dual-rank DIMMs: official DDR5-3600); maximum 256 GB. X.memory's free steps are whole-PC ones (T4-35): close
+  or limit the programs that use the most memory (its Cause line names those Perfy recorded; Task Manager's Processes
+  page, sorted by Memory, shows them at any time), close unused browser tabs and background programs, and turn off
+  programs not needed at startup (Task Manager, Startup apps); while the Commit pressure check is advised, its fixes,
+  of which a WSL memory cap and unloading models free memory and a page file size does not (T4-36). Its summary says
+  that Windows pages memory to the disk or compresses it (T4-34), and its ceiling for local AI that enough free
+  memory stops the paging but gives no token rate above the memory's speed (T4-16). X.commit (title "Commit limit
+  nearly reached while RAM was free", T4-37) adds the step to close or restart the programs that hold the most commit
+  while it is advised (T4-39), names the page file dialog as D4 does, and its no-purchase note says that more RAM
+  would also raise the limit but a larger page file does it for free (T4-38).
 - Whole-PC memory and commit (278, DEC-213): X.memory and X.commit are whole-PC rules, as X.power is. Their share,
   sentence, recurrence, cause and data period all count the same seconds: every workload's labelled seconds of the
   window without the stress-tool seconds (H1-04), the unlabelled seconds excluded. The sentence states the condition's
   time, the whole use and the split by workload: "Windows' commit limit (RAM plus the page file) was nearly reached in
   1.3 h of 28 h of use over 7 days from 2026-09-28 to 2026-10-04 (by workload: compiling 46 %, gaming 31 %, general
-  use 23 %); during that time memory itself did not run short." and "Memory ran short in 45 min of 5.0 h of use over 5
-  days (by workload: local AI use 100 %): ...". Before, each took the one workload with the highest share and phrased
+  use 23 %); during that time the RAM itself did not run short." and "Memory ran short in 45 min of 5.0 h of use over
+  5 days (by workload: local AI use 100 %): ...". Before, each took the one workload with the highest share and phrased
   the finding over its time, while the cause lines described every workload's episodes: a stale 48-minute session
   could head an item whose cause showed 19 episodes over 10 days of compiling and gaming.
   - Thresholds: `MEM_SHARE` and `COMMIT_SHARE` (5 %) were set as shares of one workload's time; a share of the whole
@@ -1051,11 +1086,12 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
     Windows manages: information).
   - X.commit's "commit only" test (`MEM_OFF_SHARE`, 1 %) reads MEM over the time of the workloads in which commit
     neared its limit, not over the whole use: memory short in another workload says nothing of the seconds near the
-    limit. With MEM ON in that time the sentence says "memory itself ran short in only 0.4 % of the time of those
+    limit. With MEM ON in that time the sentence says "the RAM itself ran short in only 0.4 % of the time of those
     workloads".
   - N4-DSR-F-01 is unchanged in substance: the seconds not checked for a stress tool are left out of both sides of the
     whole share and of each workload's share and out of the days, over every workload.
-- CPU cooling: `thermal_limit` on ≥ 20 % of CPU-bound time on ≥ 3 days → check cooler mount, paste, fan curves and
+- CPU cooling: `thermal_limit` on ≥ 20 % of CPU-bound time on ≥ 3 days → clean dust from the cooler's fins, the fans
+  and the case filters (T4-42), check cooler mount, paste, fan curves (in the BIOS or the board maker's app) and
   airflow, then consider a better cooler. Family notes (CS-C5, `advice::workload_cpu::cooling_notes`; notes only, the
   summary is shared): a Zen 4 or Zen 5 part without V-Cache "boosts until 95 °C by design (AMD): ... the loss is clock
   speed, not a fault"; an Intel part "slows itself at its maximum temperature (TjMax 100 °C)", with the Thermal
@@ -1095,18 +1131,24 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   regulators' own thermal bit (`VR_THERMAL` of the throttle reasons) is not among the stored tags, so the summary
   never names heat as the cause: "the board's voltage regulators were too hot or the board reached its own current
   limit; Perfy cannot tell heat from a current limit"; the step is a check of the airflow "if heat caused the
-  signal". A note says that Perfy reads the signal on Intel processors only. The cause and when lines come from the
-  CPU_ALL episodes tagged `prochot`, when there are some.
-- NVMe: `nvme_thermal` on ≥ 3 DISK C: episodes → check the M.2 heatsink, thermal pad and airflow (free). Otherwise
+  signal" ("can remove it"), and the summary gives the busy time with the signal as "up to" (T4-46). A note says that
+  Perfy reads the signal on Intel processors only. The cause and when lines come from the CPU_ALL episodes tagged
+  `prochot`, when there are some.
+- NVMe: `nvme_thermal` on ≥ 3 DISK C: episodes → check that the drive sits under a heatsink (many boards ship one
+  per M.2 slot), its thermal pad and the airflow (free; T4-48: the step no longer assumes a heatsink). Otherwise
   advise on NVMe only for capacity (< 10 % free [PAL]). 249 (AR-08): the tag set is per second, not per device, so
   X.nvme reads only the episodes of an NVMe drive (`Media::Nvme`, the inventory's class or the NVMe health series)
   and X.hdd only those of a hard disk; X.nvme states the throttled time and the composite temperature peak of
   those episodes (`WorkloadTelemetry::nvme_temp_peaks`, `disk.temp` read by the collector over at most 32 episodes
-  of one hour) and that WCTEMP and CCTEMP are not read (the classifier's tag rests on the thermal-management
-  counters; its explanation names WCTEMP only when it is read).
+  of one hour) and that the drive's warning and critical temperatures (WCTEMP, CCTEMP) are not read (the
+  classifier's tag rests on the thermal-management counters; its explanation names WCTEMP only when it is read).
+  T4-47: the summary says that the drive (or drives) slowed itself to lower its temperature, as its
+  thermal-management counters show, in the singular or plural.
 - HDD: `smr_cliff` on ≥ 2 episodes, or HDD busy ≥ 50 % during Interactive use → move often-written data to an SSD;
-  the disk is a purchase (an SSD, or a CMR HDD when the facts file names the model SMR); compare yearly writes with
-  the 55 TB rating. The text says "SMR" only when the facts file does (H1-20). 249 (AR-08): without the SMR fact
+  the disk is a purchase (an SSD, or a CMR (conventional, not shingled) HDD when the facts file names the model SMR);
+  compare the data read and written per year with the 55 TB rating, which counts both (T4-11: the makers' workload
+  rate counts the data transferred to or from the disk). The confidence reason of X.nvme, X.hdd and X.network below
+  their recurrence is the recurrence's text alone (T4-50). The text says "SMR" only when the facts file does (H1-20). 249 (AR-08): without the SMR fact
   the item is information without a purchase (its step an option in a note). The classifier's write run (classifier
   version 13) continues through busy seconds that still write at 1 MB/s or more (`SMR_KEEP_BYTES_PER_S`), so a
   cliff below 20 MB/s is tagged, and a hit needs reads below 5 MB/s in the same second
@@ -1124,7 +1166,7 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   check of the pagefile settings and says why no size is given (H1-06, BC-1011). 245 (DEC-204): with a page file
   Windows manages (`pagefile.mode` `automatic` or `system managed`) and D4 not advised, X.commit is information with
   no step and never chains to D4's information; its sentence is scoped to its data and dates ("in 2.0 h of 4.0 h of
-  use over 4 days from 2026-09-30 to 2026-10-03 (by workload: local AI use 100 %); during that time memory itself did
+  use over 4 days from 2026-09-30 to 2026-10-03 (by workload: local AI use 100 %); during that time the RAM itself did
   not run short").
 
 **Recurrence before advice** (248, DEC-205, AR-04). Every remaining workload rule is advised only when its condition
@@ -1197,8 +1239,11 @@ that Perfy cannot estimate the gain.
 - BUILD.cpu: "as a parallel build is designed to"; information unless a compiler (`cl.exe`, `clang.exe`,
   `clang++.exe`, `clang-cl.exe`, `rustc.exe`, `gcc.exe`, `g++.exe`, `cc1.exe`, `cc1plus.exe`, `nvcc.exe`) is
   among the busiest programs of the builds and no compiler cache (`sccache.exe`, `ccache.exe`, `buildcache.exe`)
-  is: then the step "Use a compiler cache (sccache, ccache or buildcache) for repeated builds: rustc.exe ran without
-  one." and the item is advice; with a cache, the note "A compiler cache already runs during the builds". The CPU
+  is: then the step "Use a compiler cache for repeated builds (sccache for rustc.exe): none was among the programs
+  with 5 % or more of the builds' CPU time, so Perfy cannot tell whether one is in use; skip this step if it is." (T4-08,
+  BC-3117: a cache's own process rarely reaches the busiest programs' 5 %, so its absence there is not a reading; the
+  caches named follow the compilers: sccache, ccache or buildcache for C and C++, sccache for rustc, sccache or ccache
+  for nvcc) and the item is advice; with a cache, the note "A compiler cache already runs during the builds". The CPU
   purchase (also RENDER.cpu's) states its bound `1 / ((1 − x) + x / k)` with x the all-core share and k the ratio
   of hardware threads of the largest processor of the socket in the table to this one's (the work scales at most
   with the threads at the same clocks; the rest does not speed up); no purchase below 1.10 or without a larger
@@ -1212,17 +1257,23 @@ that Perfy cannot estimate the gain.
   no purchase.
 - AI.cpusplit: information. The summary says the threads kept at least half of the logical processors busy (the
   tag's test), never "every physical core"; the note "Compare the runtime's tokens per second with fewer threads
-  (its thread setting)"; the physical core and thread counts only from the CPU facts table.
+  (llama-server: -t; Ollama: the thread count parameter)"; the physical core and thread counts only from the CPU
+  facts table.
 - X.cooling: on a processor that boosts to its temperature limit by design (`workload_cpu::boosts_to_limit`: AMD
   Zen 4 and Zen 5, Intel processors of the table), information unless the measured loss, `1 − clock / max(first
   seconds, cool-start clock)`, is ≥ 15 % [P] (`COOLING_DEFICIT_ADVISED`); an unmeasured loss counts as below. The
   held clock against the base clock is not tested: the base clock is not among the inputs. The ceiling of a better
-  cooler is `1 / (1 − loss)`, the measured clock difference, an upper bound (the work speeds up less than the
-  clock); the cooler purchase only with it ("No cooler purchase: the clocks at the limit were not read" otherwise).
-  The summary names the workloads of the seconds at the limit ("by workload: compiling 70 %, gaming 30 %"); the cause
-  line names the programs (DEC-206).
+  cooler is `1 / (1 − loss)`, the measured clock difference, stated once as a bound against the clock the loss is
+  measured from ("the clock of the first seconds" or "the clock of the runs that started cool", T4-41; the work
+  speeds up less than the clock); the cooler purchase only with it ("No cooler purchase: the clocks at the limit
+  were not read" otherwise). The information summary names both thresholds, each against its clock (T4-40: the
+  counted seconds are at least 10 % below it, advice from 15 %). The summary names the workloads of the seconds at
+  the limit ("by workload: compiling 70 %, gaming 30 %"); the cause line names the programs (DEC-206).
 - X.power: information, with "This is how the processor is designed to run long all-core work: it holds its power
-  at the limit set for it." and the workloads of the seconds at a power limit.
+  at the limit set for it." (T4-43: "If it was the power limit, this is how ..." when a temperature limit may have
+  held the clock) and the workloads of the seconds at a power limit. The Precision Boost Overdrive note states that
+  AMD's warranty does not cover a processor run beyond its specifications and that a stability test follows the
+  change (T4-45, report-style.md §5).
 
 ### 6.3 Scoring and ceilings
 

@@ -53,6 +53,45 @@ fn a_share_that_grows_between_the_halves_is_rising_with_both_periods_named() {
     );
 }
 
+/// T4-50 (BC-3119): a share below 10 % was a whole percent ("2 %"); advisor.md §12.7 rule a gives it one decimal.
+/// Seen failing before the fix: "GPU limit 2 % of gaming time".
+#[test]
+fn a_share_below_ten_percent_has_one_decimal() {
+    let t = trend(&six_days(144, 180), Workload::Game, RuleKey::GameGpu).expect("a trend");
+    assert!(
+        t.starts_with("Trend: GPU limit 2.0 % of gaming time from ") && t.contains(", 2.5 % from "),
+        "{t}"
+    );
+}
+
+/// T4-50: AI.membw's trend counts what its share counts, the larger of MEM_BW ON and the offload tag per day, under
+/// the item's own name. Seen failing before the fix: "memory bandwidth limit 5 % of local AI use time" for both
+/// halves, steady, while the item's offload share doubled.
+#[test]
+fn the_ai_memory_trend_counts_the_offload_as_the_item_does() {
+    let ai = |n: i64, offload: u64| DayAggregate {
+        workload: Workload::Ai,
+        day: day(n),
+        seconds: 7_200,
+        confidence_sum: 0.0,
+        confidence_n: 0,
+        states: vec![(State::Limited, 7_200)],
+        dominant: Vec::new(),
+        on: vec![(ResourceRef::new(ResourceKind::MemBw, ""), 360)],
+        tags: vec![(Tag::Offload, offload)],
+    };
+    let days: Vec<DayAggregate> = (0..6)
+        .map(|i| ai(6 - i, if i < 3 { 1_440 } else { 3_600 }))
+        .collect();
+    let t = trend(&days, Workload::Ai, RuleKey::AiMemBw).expect("a trend");
+    assert!(
+        t.starts_with("Trend: part of the model in system memory 20 % of local AI use time from ")
+            && t.contains(", 50 % from ")
+            && t.ends_with("rising."),
+        "{t}"
+    );
+}
+
 #[test]
 fn a_share_that_shrinks_is_falling_and_a_small_change_is_steady() {
     let falling = trend(&six_days(3_600, 720), Workload::Game, RuleKey::GameGpu).expect("trend");

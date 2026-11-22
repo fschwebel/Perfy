@@ -68,11 +68,11 @@ BUILD: 4 sessions, 1.0 h on 2 days, mean confidence 0.82 (High)
     All CPU cores were busy and limited compiling in 70 % of 1.0 h of compiling over 2 days: the build used the whole processor, as a parallel build is designed to. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - telemetry label.role.cpu_all: all cores limited 70 % of compiling time
-      - telemetry workload_session.top: compilers among the busiest programs, without a compiler cache: cl.exe
+      - telemetry workload_session.top: compilers among the busiest programs, no compiler cache among them: cl.exe
       - telemetry recurrence: every core limited compiling for 10 min or more on 2 days (2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04
     Free fixes:
-      1. Use a compiler cache (sccache, ccache or buildcache) for repeated builds: cl.exe ran without one.
+      1. Use a compiler cache for repeated builds (sccache, ccache or buildcache): none was among the programs with 5 % or more of the builds' CPU time, so Perfy cannot tell whether one is in use; skip this step if it is.
     Sources:
       - fact cpu line-up: AMD product pages; AMD (Computex 2026); press, as of 2026-10-03, valid until 2027-01-01
     Notes:
@@ -89,7 +89,7 @@ BUILD: 4 sessions, 1.0 h on 2 days, mean confidence 0.82 (High)
     Free fixes:
       1. Find the step the other cores wait for in the build tool's timing report (for example cargo build --timings, or the build log of Ninja or MSBuild).
       2. For development builds, keep link-time optimisation off and the debug information minimal.
-    Ceiling: At most the single-thread time of each build, about 3 min on average: a faster step shortens only that part.
+    Ceiling: A faster serial step saves at most the single-thread time of each build, about 3 min on average; the rest of the build does not change.
     Notes:
       - Which program ran the single thread is not recorded for these builds: the step cannot be named as linking.
       - Early signal from 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04: shown as information until the evidence minimum (≥ 10 builds or ≥ 2 h) is met.
@@ -100,25 +100,22 @@ BUILD: 4 sessions, 1.0 h on 2 days, mean confidence 0.82 (High)
       - telemetry recurrence: builds ran with Defender at 10 % of their CPU time or more for 10 min or more on 2 days (2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04
     Free fixes:
-      1. Create a Dev Drive (Settings, System, Storage, Advanced storage settings, Disks & volumes, Create Dev Drive) and put the source trees, the build outputs and the package caches on it: the Cargo registry, the NuGet packages folder and the npm cache, each moved with its tool's cache setting. Defender scans a Dev Drive in performance mode, after a file is opened instead of before.
+      1. Create a Dev Drive (Settings, System, Storage, Advanced storage settings, Disks & volumes, Create Dev Drive; it needs administrator rights and at least 50 GB of free space, and an existing drive cannot be converted) and put the source trees, the build outputs and the package caches on it: the Cargo registry, the NuGet packages folder and the npm cache, each moved with its tool's cache setting. Defender scans a Dev Drive in performance mode, after a file is opened instead of before.
       2. Only if a Dev Drive is not possible: add Defender folder exclusions for the project folders only (Windows Security, Virus & threat protection, Manage settings, Exclusions), never a drive root, %TEMP%, Downloads or a process. Files in an excluded folder are not scanned at all, so exclude only folders whose content you trust; to undo, remove the exclusion from the same list.
     Notes:
       - Perfy never advises disabling Defender: it protects the PC.
       - Defender's time is likely the scans of the files the builds read and write; a scheduled scan that ran during a build counts too, and Perfy does not tell them apart.
       - Early signal from 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04: shown as information until the evidence minimum (≥ 10 builds or ≥ 2 h) is met.
-  BUILD.vmcap WSL memory cap reached: early signal (cost free, score 0.005, confidence Low)
-    A virtual machine used memory up to WSL's default cap, half of the RAM, for 1 min while compiling: at its cap a virtual machine frees memory or swaps, which slows what runs in it. Perfy is not sure yet: there is too little data for advice so far.
+  BUILD.vmcap Virtual machine memory at half of the RAM: ok (cost -, score 0.005, confidence Low)
+    Virtual machines held about half of the RAM together for 1 min while a Windows build ran (which one is not recorded): memory they hold is not available to the build. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
-      - telemetry label.tags: virtual machine at half of the RAM 1 min while compiling
+      - telemetry label.tags: virtual machines at half of the RAM 1 min while compiling
       - telemetry workload_session.top: vmmemwsl.exe 0 % and vmmem.exe 0 % of the builds' CPU time
       - inventory wsl.config: absent
-      - telemetry recurrence: the WSL virtual machine was at its memory cap for 1 min or more on 0 days; advice needs 3 days
       - telemetry data period: 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04
-    Free fixes:
-      1. Shut WSL down when you are not using it (wsl --shutdown in a terminal): its memory then returns to Windows for the build. Do not raise its cap: that would take memory from the build.
     Notes:
-      - Perfy does not read the memory line of .wslconfig (only the file's hash): the cap it compares with is WSL's default, half of the RAM.
-      - Early signal from 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04: shown as information until the evidence minimum (≥ 10 builds or ≥ 2 h) is met.
+      - Perfy adds up the memory of every virtual machine (vmmemwsl.exe and vmmem.exe) and compares the total with half of the RAM.
+      - Windows was not short of memory while compiling, so the virtual machine's memory did not slow the build.
 
 AI: 1 session, 0.3 h on 1 day, mean confidence 0.82 (High)
   Evidence minimum ≥ 3 sessions and ≥ 1 h: not met; early signals (Low, 1 session)
@@ -128,16 +125,16 @@ AI: 1 session, 0.3 h on 1 day, mean confidence 0.82 (High)
     Part of the local AI model ran from system memory in 50 % of 20 min of local AI use over 1 day: system memory is several times slower than graphics memory, so each token waits for it. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - telemetry label.role.mem_bw: memory speed limited 50 % of local AI time (inferred)
-      - inventory memory.0.configured_speed: 4800 MT/s: about 76.8 GB/s of dual-channel memory bandwidth
+      - inventory memory.0.configured_speed: 4800 MT/s, two channels: about 76.8 GB/s of memory bandwidth
       - telemetry recurrence: part of the model ran from system memory for 5 min or more on 1 day (2026-10-03); advice needs 3 days
       - telemetry data period: 20 min of local AI use in 1 session on 1 day, 2026-10-03
     Free fixes:
-      1. Raise the runtime's GPU layers setting (llama-server: --n-gpu-layers, or -ngl, at its maximum; Ollama and LM Studio: their GPU layers or GPU offload option at its maximum); if the model does not fit in VRAM, use a smaller quantisation or a shorter context (Perfy did not compare the model's size with the VRAM: one of them was not read).
+      1. Raise the runtime's GPU layers setting (llama-server: -ngl all; Ollama: the model parameter for the number of layers on the GPU; LM Studio: GPU Offload at its maximum); if the model does not fit in VRAM, use a smaller quantisation or a shorter context (Perfy did not compare the model's size with the VRAM: one of them was not read).
     Notes:
-      - The Memory profile check has no conclusion yet; check it first.
+      - The Memory profile check was not evaluated with this advice, so no gain from the memory profile is given.
       - Early signal from 20 min of local AI use in 1 session on 1 day, 2026-10-03: shown as information until the evidence minimum (≥ 3 sessions and ≥ 1 h) is met.
   AI.vram Model larger than VRAM: early signal (cost free, score 0.098, confidence Low)
-    Graphics memory (VRAM) was full in 33 % of 20 min of local AI use over 1 day: the model or its context does not fit, so part of it waits in the slower system memory. Perfy is not sure yet: there is too little data for advice so far.
+    Graphics memory (VRAM) was full in 33 % of 20 min of local AI use over 1 day: the model, its context or other programs used all of it, so part of the model likely waited in the slower system memory. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - telemetry label.role.vram: graphics memory full 33 % of local AI time
       - telemetry gpu.vram.dedicated: 14.7 GiB in a typical local AI session, highest 14.7 GiB (adapter level)
@@ -146,12 +143,12 @@ AI: 1 session, 0.3 h on 1 day, mean confidence 0.82 (High)
     Free fixes:
       1. Use a smaller quantisation or a shorter context.
     Notes:
-      - No GPU size: the adapter's dedicated memory cannot exceed the installed VRAM, so it is a lower bound of the model's need; the size needs the AI process's own GPU memory (per-process series), which these sessions do not have.
+      - No graphics card size is given: the card's memory in use cannot exceed its installed memory, so it shows only that the model needs at least that much; a size needs the AI process's own graphics memory, which Perfy did not read in these sessions.
       - Early signal from 20 min of local AI use in 1 session on 1 day, 2026-10-03: shown as information until the evidence minimum (≥ 3 sessions and ≥ 1 h) is met.
 
 Cross-workload:
   X.cooling CPU thermal limit: ok (cost -, score 0.185, confidence Low)
-    The CPU reached its temperature limit and ran below the clock of its first seconds in 54 % of the 43 min during which all its cores were busy (by workload: compiling 100 %). This processor boosts until that limit by design; Perfy advises on cooling only when the clock falls 15 % or more below that. Confidence low: 2 days with at least 10 min at the limit, fewer than the 3 needed.
+    The CPU reached its temperature limit and ran at least 10 % below the clock of the first seconds in 54 % of the 43 min during which all its cores were busy (by workload: compiling 100 %). This processor boosts until its temperature limit by design; Perfy advises on cooling only when the clock at the limit is 15 % or more below the clock of the first seconds. Confidence low: 2 days with at least 10 min at the limit, fewer than the 3 needed.
     Evidence:
       - cause: not attributed: no stored episode covers these seconds
       - when: no episode stored
@@ -160,8 +157,8 @@ Cross-workload:
     Notes:
       - Only seconds with a clock deficit count: a CPU at its temperature limit under all-core load is normal on CPUs that boost to it.
       - The lost clock speed is measured against the first 10 s of each all-core run: a run that starts with the CPU already hot shows a smaller loss.
-  X.commit Commit pressure without physical pressure: ok (cost -, score 0.002, confidence Low)
-    Windows' commit limit (RAM plus the page file) was nearly reached in 4 min of 9.3 h of use over 2 days from 2026-10-03 to 2026-10-04 (by workload: local AI use 100 %); during that time memory itself did not run short. When the limit is reached, programs can fail to get memory although the RAM is not full. Confidence low: 0 days with at least 10 min near the limit, fewer than the 3 needed.
+  X.commit Commit limit nearly reached while RAM was free: ok (cost -, score 0.002, confidence Low)
+    Windows' commit limit (RAM plus the page file) was nearly reached in 4 min of 9.3 h of use over 2 days from 2026-10-03 to 2026-10-04 (by workload: local AI use 100 %); during that time the RAM itself did not run short. When the limit is reached, programs can fail to get memory although the RAM is not full. Confidence low: 0 days with at least 10 min near the limit, fewer than the 3 needed.
     Evidence:
       - cause: not attributed: no stored episode covers these seconds
       - when: no episode stored
@@ -171,4 +168,4 @@ Cross-workload:
       - telemetry data period: 9.3 h of use on 2 days, 2026-10-03 to 2026-10-04
     Notes:
       - Windows manages the page file and enlarges it when commit nears the limit; the Commit pressure check advises a change only when the limit stayed unchanged with commit at it.
-      - No RAM purchase: a full commit limit with free RAM is fixed by the pagefile, not by more RAM.
+      - No RAM purchase: more RAM would also raise the commit limit, but a larger page file raises it for free while the RAM is not full.

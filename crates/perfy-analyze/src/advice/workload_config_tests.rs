@@ -393,13 +393,15 @@ fn builds(f: impl Fn(&mut DayAggregate, &mut SessionSummary)) -> WorkloadTelemet
 }
 
 /// AR-06: a native build (rustc on Windows) with WSL idle at half of the RAM got "raise the cap", which takes memory
-/// from the build; the step is now to shut WSL down. A build inside WSL keeps a cap step, phrased as a check when the
-/// file exists; a vmmem machine (Hyper-V, Sandbox, Docker) is information.
+/// from the build; the step is now to shut WSL down, and (T4-10) only when Windows was short of memory. A build inside
+/// WSL keeps a cap step, phrased as a check when the file exists, with the restart that applies it (T4-33); a vmmem
+/// machine (Hyper-V, Sandbox, Docker) is information.
 #[test]
 fn build_vmcap_follows_the_virtual_machine_and_the_build() {
     let inv = inventory(&[("wsl.config", "sha256:00")]);
     let native = builds(|a, s| {
         a.tags.push((Tag::VmAtCap, 120));
+        a.on.push((ResourceRef::new(ResourceKind::Mem, ""), 600));
         s.top.push(("vmmemwsl.exe".to_owned(), 0.02));
     });
     let advice = run_with(&native, Some(&inv));
@@ -408,20 +410,30 @@ fn build_vmcap_follows_the_virtual_machine_and_the_build() {
     assert!(steps.contains("wsl --shutdown"), "{steps}");
     assert!(!steps.contains("Check the memory line"), "{steps}");
     assert!(
-        item.notes
-            .iter()
-            .any(|n| n.contains("does not read the memory line"))
+        item.summary.contains("while a Windows build ran"),
+        "{}",
+        item.summary
     );
     let in_wsl = builds(|a, s| {
         a.tags.push((Tag::VmAtCap, 120));
         s.top = vec![("vmmemwsl.exe".to_owned(), 0.8)];
     });
     let advice = run_with(&in_wsl, Some(&inv));
-    let steps = find(&advice, RuleKey::BuildVmCap)
-        .expect("BUILD.vmcap")
-        .actions
-        .join(" ");
+    let item = find(&advice, RuleKey::BuildVmCap).expect("BUILD.vmcap");
+    let steps = item.actions.join(" ");
     assert!(steps.starts_with("Check the memory line"), "{steps}");
+    assert!(
+        steps.ends_with(
+            "Then run wsl --shutdown in a terminal: WSL reads the file when it starts again."
+        ),
+        "{steps}"
+    );
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.contains("does not read the memory line"))
+    );
+    assert_eq!(item.title(), RuleKey::BuildVmCap.title());
     let hyper_v = builds(|a, s| {
         a.tags.push((Tag::VmAtCap, 120));
         s.top = vec![("vmmem.exe".to_owned(), 0.8)];
@@ -430,6 +442,9 @@ fn build_vmcap_follows_the_virtual_machine_and_the_build() {
     let item = find(&advice, RuleKey::BuildVmCap).expect("BUILD.vmcap");
     assert_eq!(item.phase, Phase::Ok);
     assert!(item.actions.is_empty());
+    // T4-09: WSL's cap is not this machine's, so neither the title nor the summary names it.
+    assert_eq!(item.title(), VM_HALF_RAM_TITLE);
+    assert!(!item.summary.contains("WSL"), "{}", item.summary);
     // Windows itself short of memory: information, no higher cap.
     let pressed = builds(|a, s| {
         a.tags.push((Tag::VmAtCap, 120));
@@ -440,6 +455,72 @@ fn build_vmcap_follows_the_virtual_machine_and_the_build() {
     let item = find(&advice, RuleKey::BuildVmCap).expect("BUILD.vmcap");
     assert_eq!(item.phase, Phase::Ok);
     assert!(item.notes.iter().any(|n| n.contains("short of memory")));
+}
+
+/// T4-09, T4-10 (BC-3118): a Windows build beside a virtual machine at half of the RAM was told to shut WSL down even
+/// when Windows had memory to spare, and a build of programs outside the compiler list beside an idle WSL got "raise
+/// the cap", which takes memory from it. Now: without memory pressure, information that says so; a build that does
+/// not run in the virtual machine never gets a cap step; an unidentified machine is not called WSL's. Seen failing
+/// before the fix: the first case gave the "Shut WSL down" step, the second "Check the memory line".
+#[test]
+fn a_windows_build_beside_a_virtual_machine_gets_a_step_only_when_memory_ran_short() {
+    let inv = inventory(&[("wsl.config", "sha256:00")]);
+    let spare = builds(|a, s| {
+        a.tags.push((Tag::VmAtCap, 120));
+        s.top.push(("vmmemwsl.exe".to_owned(), 0.02));
+    });
+    let advice = run_with(&spare, Some(&inv));
+    let item = find(&advice, RuleKey::BuildVmCap).expect("BUILD.vmcap");
+    assert_eq!(item.phase, Phase::Ok);
+    assert!(item.actions.is_empty(), "{:?}", item.actions);
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.starts_with("Windows was not short of memory while compiling")),
+        "{:?}",
+        item.notes
+    );
+    let other_tools = builds(|a, s| {
+        a.tags.push((Tag::VmAtCap, 120));
+        a.on.push((ResourceRef::new(ResourceKind::Mem, ""), 600));
+        s.top = vec![
+            ("node.exe".to_owned(), 0.6),
+            ("vmmemwsl.exe".to_owned(), 0.05),
+        ];
+    });
+    let advice = run_with(&other_tools, Some(&inv));
+    let steps = find(&advice, RuleKey::BuildVmCap)
+        .expect("BUILD.vmcap")
+        .actions
+        .join(" ");
+    assert!(steps.starts_with("Shut WSL down"), "{steps}");
+    assert!(!steps.contains("memory line"), "{steps}");
+    let unknown = builds(|a, s| {
+        a.tags.push((Tag::VmAtCap, 120));
+        a.on.push((ResourceRef::new(ResourceKind::Mem, ""), 600));
+        s.top = vec![("cl.exe".to_owned(), 0.6)];
+    });
+    let advice = run_with(&unknown, Some(&inv));
+    let item = find(&advice, RuleKey::BuildVmCap).expect("BUILD.vmcap");
+    assert_eq!(item.title(), VM_HALF_RAM_TITLE);
+    assert!(
+        item.summary.contains("which one is not recorded"),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.actions[0].starts_with("Shut down the virtual machines you are not using"),
+        "{:?}",
+        item.actions
+    );
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.starts_with("Perfy adds up the memory of every virtual machine")),
+        "{:?}",
+        item.notes
+    );
+    assert_eq!(advice.wording_problems(), Vec::<String>::new());
 }
 
 /// AR-09: Defender exclusions came without scope, warning or undo. The Dev Drive comes first with the package caches;
@@ -501,11 +582,15 @@ fn build_link_names_the_single_thread_from_the_busiest_thread() {
     let advice = run_with(&with_thread("link.exe"), None);
     let item = find(&advice, RuleKey::BuildLink).expect("BUILD.link");
     assert_eq!(item.title(), RuleKey::BuildLink.title());
+    // T4-28: where each linker is set.
+    let steps = item.actions.join(" ");
     assert!(
-        item.actions.join(" ").contains("lld-link"),
-        "{:?}",
-        item.actions
+        steps.contains("lld-link (C/C++; CMake 3.29 or later: the linker type LLD)")
+            && steps
+                .contains("rust-lld.exe as the linker of the target in Cargo's configuration file"),
+        "{steps}"
     );
+    assert_eq!(advice.wording_problems(), Vec::<String>::new());
 }
 
 /// 272: "Review LTO and the number of codegen units" was the one fixed step, although a measured Rust workspace had
@@ -550,6 +635,9 @@ fn build_link_steps_follow_the_busiest_program_and_name_defender() {
         assert!(steps.contains(needed), "{needed} missing in {steps}");
     }
     assert!(!steps.contains("codegen units"), "{steps}");
+    // BC-3116: the rustc steps pass the writing rules; "debug = ..." in [profile.dev] read as a formula and a key, and
+    // no golden reaches this branch. Seen failing before the fix: marker " = " and key profile.dev.
+    assert_eq!(advice.wording_problems(), Vec::<String>::new());
     assert!(
         item.notes
             .iter()
@@ -631,6 +719,67 @@ fn ai_vramtaken_needs_the_others_memory_to_cover_the_spill() {
     assert!(find(&advice, RuleKey::AiVramTaken).is_some());
 }
 
+/// T4-07 (BC-3115): the note under AI.vram concluded "closing them alone does not make the model fit" also when Perfy
+/// had compared nothing (the card's memory not read), and its "see" list named items that were not shown. Now the
+/// note says that Perfy could not compare, and a "see" names only an item that is shown. Seen failing before the fix:
+/// the note held "or by an amount Perfy could not compare, so closing them alone does not make the model fit".
+#[test]
+fn the_vram_notes_conclude_only_from_a_comparison_and_point_to_shown_items() {
+    let vram = ResourceRef::new(ResourceKind::Vram, "1002:7550");
+    let mut t = ai_days(|a| {
+        a.tags.push((Tag::VramTaken, 900));
+        a.on.push((vram.clone(), 1800));
+    });
+    placed(&mut t, 27, 14, 13);
+    let unread = inventory(&[("gpu.0.kind", "discrete")]);
+    let advice = run_with(&t, Some(&unread));
+    let v = find(&advice, RuleKey::AiVram).expect("AI.vram");
+    let note = v
+        .notes
+        .iter()
+        .find(|n| n.starts_with("Other programs held graphics memory"))
+        .expect("the holders' note");
+    assert!(
+        note.contains("Perfy could not compare the amounts"),
+        "{note}"
+    );
+    assert!(!note.contains("does not make the model fit"), "{note}");
+    let advice = run_with(&t, Some(&card("16 GiB")));
+    let v = find(&advice, RuleKey::AiVram).expect("AI.vram");
+    assert!(
+        v.notes
+            .iter()
+            .any(|n| n.contains("but less than that part")),
+        "{:?}",
+        v.notes
+    );
+    // A model that fits the card: the note names the growth item only when it is shown.
+    let mut fits = ai_days(|a| a.on.push((vram.clone(), 1800)));
+    placed(&mut fits, 10, 9, 1);
+    let advice = run_with(&fits, Some(&card("16 GiB")));
+    let v = find(&advice, RuleKey::AiVram).expect("AI.vram");
+    let note = v
+        .notes
+        .iter()
+        .find(|n| n.starts_with("No GPU purchase"))
+        .expect("no purchase");
+    assert!(!note.contains("(see"), "{note}");
+    let mut growing = fits.clone();
+    for d in &mut growing.days {
+        d.tags.push((Tag::KvGrowth, 900));
+    }
+    let advice = run_with(&growing, Some(&card("16 GiB")));
+    let v = find(&advice, RuleKey::AiVram).expect("AI.vram");
+    assert!(
+        v.notes
+            .iter()
+            .any(|n| n.ends_with("instead (see Model memory grows out of VRAM).")),
+        "{:?}",
+        v.notes
+    );
+    assert_eq!(advice.wording_problems(), Vec::<String>::new());
+}
+
 /// AR-09: AI.membw missed a partial offload with free VRAM and advised a smaller quantisation without comparing the
 /// model with the VRAM. Offload alone now triggers it; a model that fits is told to put every layer on the GPU (with
 /// llama-server's setting), one that does not to shrink; no purchase that AI.vram does not size.
@@ -648,8 +797,10 @@ fn ai_membw_compares_the_model_with_the_vram() {
         "{:?}",
         item.actions
     );
+    // T4-13: llama-server's value for every layer, and Ollama's and LM Studio's settings by their own names.
     assert!(
-        item.actions[0].contains("--n-gpu-layers"),
+        item.actions[0].contains("llama-server: -ngl all;")
+            && item.actions[0].contains("LM Studio: GPU Offload at its maximum"),
         "{:?}",
         item.actions
     );
@@ -671,7 +822,10 @@ fn ai_membw_compares_the_model_with_the_vram() {
 }
 
 /// AR-09: AI.kvgrowth claimed context growth and named q8_0 without its prerequisite. The summary states the measured
-/// memory, and the step names flash attention for a q8_0 V cache.
+/// memory (T4-17, T4-21: in GiB, the peak and the median while offloaded told apart), and the step names flash
+/// attention for a q8_0 V cache. T4-06 (BC-3114): llama-server's --flash-attn takes a value; "--flash-attn
+/// --cache-type-k q8_0" read the next option as that value, and the server did not start. Seen failing before the fix:
+/// the step held "--flash-attn with --cache-type-k".
 #[test]
 fn ai_kvgrowth_states_the_growth_and_the_flash_attention_prerequisite() {
     let mut t = ai_days(|a| a.tags.push((Tag::KvGrowth, 900)));
@@ -680,15 +834,26 @@ fn ai_kvgrowth_states_the_growth_and_the_flash_attention_prerequisite() {
     let item = find(&advice, RuleKey::AiKvGrowth).expect("AI.kvgrowth");
     assert!(!item.summary.contains("context grows"), "{}", item.summary);
     assert!(
-        item.summary.contains("peaked at 19.3 GB"),
+        item.summary.contains(
+            "(the AI process peaked at 18.0 GiB; while offloaded, a median 3.0 GiB of it was in system memory)"
+        ),
         "{}",
         item.summary
     );
-    assert!(
-        item.actions[0].contains("--flash-attn"),
-        "{:?}",
-        item.actions
-    );
+    // Every llama-server flag that takes a value is followed by one.
+    let step = &item.actions[0];
+    for (flag, value) in [
+        ("--flash-attn ", "on"),
+        ("--cache-type-k ", "q8_0"),
+        ("--cache-type-v ", "q8_0"),
+    ] {
+        let after = step
+            .split(flag)
+            .nth(1)
+            .and_then(|rest| rest.split([' ', ';', ')']).next());
+        assert_eq!(after, Some(value), "{flag} in {step}");
+    }
+    assert_eq!(advice.wording_problems(), Vec::<String>::new());
 }
 
 // --- RENDER ---------------------------------------------------------------------------------------------------
@@ -819,7 +984,39 @@ fn x_hdd_and_x_nvme_read_their_own_devices_episodes() {
     let nvme = find(&advice, RuleKey::CrossNvme).expect("X.nvme");
     assert!(nvme.summary.contains("for 6 min"), "{}", nvme.summary);
     assert!(nvme.summary.contains("up to 81 °C"), "{}", nvme.summary);
-    assert!(nvme.notes.iter().any(|n| n.contains("WCTEMP")));
+    // T4-47: no undefined acronym.
+    assert!(
+        nvme.notes
+            .iter()
+            .any(|n| n.contains("warning and critical temperatures")),
+        "{:?}",
+        nvme.notes
+    );
+}
+
+/// T4-47, T4-48: two drives were named after the singular "The NVMe drive"; the step assumed a heatsink was fitted.
+#[test]
+fn x_nvme_names_one_drive_or_several_and_checks_for_a_heatsink() {
+    let other = ResourceRef::disk("Example NVMe 1000", Some(Media::Nvme));
+    let mut t = other_days();
+    t.episodes = episodes_of(&nvme_drive(), &[Tag::NvmeThermal], 3, 120);
+    t.episodes
+        .extend(episodes_of(&other, &[Tag::NvmeThermal], 3, 120));
+    let advice = run_with(&t, None);
+    let nvme = find(&advice, RuleKey::CrossNvme).expect("X.nvme");
+    assert!(
+        nvme.summary.starts_with(
+            "The NVMe drives Example NVMe 1000, WD_BLACK SN850X 2000GB slowed themselves to lower their temperature"
+        ),
+        "{}",
+        nvme.summary
+    );
+    assert!(
+        nvme.actions[0].starts_with("Check that the drive sits under a heatsink"),
+        "{:?}",
+        nvme.actions
+    );
+    assert_eq!(advice.wording_problems(), Vec::<String>::new());
 }
 
 /// AR-08: without the SMR fact, the slowdown's cause is not known: information, no purchase.

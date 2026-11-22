@@ -475,9 +475,12 @@ fn the_ai_placement_gives_the_ceiling_and_the_vram_size() {
     assert_eq!(
         membw.ceiling.as_deref(),
         Some(
-            "At most about 9 tokens per second as the model is placed now (15.1 GB in graphics memory, 6.3 GB in \
-             system memory at 76.8 GB/s; a cautious figure: its whole memory counts as the model); at most about 30 \
-             with the whole model in graphics memory; at most about 11 with the memory profile."
+            "Estimated token-rate limits, with 14.1 GiB of the model in graphics memory and 5.9 GiB in system \
+             memory at about 76.8 GB/s (4800 MT/s, two channels): about 9 tokens per second as the model is placed \
+             now; about 30 with the whole model in graphics memory; about 11 with the memory profile. Perfy counts \
+             the AI process's whole memory as the model, so the real limits are somewhat higher; their ratios still \
+             show what each change gains. A mixture-of-experts model reads only part of its weights per token and \
+             can run faster."
         )
     );
     // 249: the model's need (1.15 x 21.4 GB) against the installed VRAM, then EXPO.
@@ -485,7 +488,7 @@ fn the_ai_placement_gives_the_ceiling_and_the_vram_size() {
     assert!(
         membw.actions[0].starts_with(
             "Use a smaller quantisation or a shorter context so that the model fits in the 15.8 GiB of VRAM (it needs \
-             about 22.9 GiB)"
+             more than about 22.9 GiB)"
         ),
         "{:?}",
         membw.actions
@@ -502,7 +505,8 @@ fn the_ai_placement_gives_the_ceiling_and_the_vram_size() {
     assert!(
         purchase
             .text
-            .starts_with("a GPU of the 24 GB VRAM class: the model needs about 22.9 GiB, its typical session peak of 19.9 GiB plus 15 %; now "),
+            // T4-02: MEM_BW (layers on the processor) makes the GPU memory a lower bound of the model's need.
+            .starts_with("a GPU of at least the 24 GB VRAM class: the model needs more than about 22.9 GiB, its typical session peak in graphics memory of 19.9 GiB plus 15 %, as layers that ran on the processor are not counted; now "),
         "{}",
         purchase.text
     );
@@ -524,7 +528,10 @@ fn a_model_on_the_integrated_gpu_is_advised_to_select_the_discrete_gpu() {
         .expect("wrong_gpu");
     assert_eq!(
         item.actions,
-        ["Select the discrete GPU in the runtime's GPU or device setting, then reload the model."]
+        [
+            "Select the discrete GPU in the runtime's GPU or device setting (llama-server: --device, with \
+          --list-devices to show the names), then reload the model."
+        ]
     );
     assert!(item.purchase.is_none());
 }
@@ -1049,7 +1056,7 @@ fn an_intel_week_gives_the_power_limit_board_and_family_texts() {
     let vrm = item(&a, "X.vrm").expect("X.vrm");
     assert!(
         vrm.summary
-            .starts_with("On 2 days, for 1 min in all while the processor was busy,"),
+            .starts_with("On 2 days, for up to 1 min in all while the processor was busy,"),
         "{}",
         vrm.summary
     );
@@ -1196,7 +1203,7 @@ fn a_laptop_by_its_lid_gets_the_laptop_texts_whatever_its_processor_row() {
     assert_eq!(cooling.purchase, None);
     assert!(
         cooling.ceiling.as_deref().is_some_and(|c| c.starts_with(
-            "Cooling that removes more heat (clean vents and fans, a stronger fan mode) raises"
+            "Cooling that removes more heat (clean vents and fans, a stronger fan mode) can give back"
         )),
         "{:?}",
         cooling.ceiling

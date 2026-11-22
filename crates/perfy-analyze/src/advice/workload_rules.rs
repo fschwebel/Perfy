@@ -176,12 +176,23 @@ pub const DEFENDER_THREAD_SHARE: f64 = 0.05;
 pub const SERIAL_STEPS_TITLE: &str = "Single-threaded build steps";
 /// BUILD: seconds tagged `vm_at_cap` (§6 tag condition: ≥ 60 s).
 pub const VM_AT_CAP_SECONDS: u64 = 60;
+/// BUILD.vmcap (T4-09): the title when the virtual machine is not WSL's, or not identified.
+pub const VM_HALF_RAM_TITLE: &str = "Virtual machine memory at half of the RAM";
 /// AI: MEM_BW ON share [P].
 pub const MEM_BW_SHARE: f64 = 0.20;
 /// AI: MEM_BW share below which the model is taken to fit in VRAM [P].
 pub const MEM_BW_FITS: f64 = 0.05;
 /// AI: VRAM sizing margin (§6.2: 1.15 × peak).
 pub const VRAM_MARGIN: f64 = 1.15;
+/// AI.membw (T4-13): the runtimes' GPU layers settings, as their documentation names them (llama-server's `-ngl`
+/// takes `all`; LM Studio's load settings name it GPU Offload).
+const GPU_LAYERS: &str = "the runtime's GPU layers setting (llama-server: -ngl all; Ollama: the model parameter for \
+                          the number of layers on the GPU; LM Studio: GPU Offload at its maximum)";
+/// AI.membw (T4-01): the title when the model ran on the processor, without a discrete GPU.
+pub const MODEL_ON_PROCESSOR_TITLE: &str = "Model runs on the processor from system memory";
+/// AI token-rate limits (T4-04, T4-05, T4-16): "one token reads every weight once" holds for a dense model only.
+const MOE_NOTE: &str =
+    "A mixture-of-experts model reads only part of its weights per token and can run faster.";
 /// AI purchases: the selection criterion, whatever the GPU vendor (H1-19: CUDA, ROCm and Vulkan each fit some
 /// runtimes and some vendors).
 pub const AI_GPU_CRITERION: &str = "choose one that the inference runtime you use supports";
@@ -217,8 +228,6 @@ pub const EPISODE_DAYS: usize = 2;
 pub const HDD_CLIFF_EPISODES: usize = 2;
 /// The speed-up assumed to illustrate a GPU-tier ceiling [P].
 pub const GPU_TIER_SPEEDUP: f64 = 1.5;
-/// EXPO bandwidth ratio (DDR5-6000 over DDR5-4800, advisor.md §3 D2).
-pub const EXPO_SPEEDUP: f64 = 1.25;
 /// AI: share of AI seconds with `wrong_gpu`, `vram_taken`, `kv_growth` or `cpu_split` for its item
 /// (ai-inference.md §4.5) [P].
 pub const AI_TAG_SHARE: f64 = 0.05;
@@ -805,7 +814,7 @@ impl RuleKey {
             RuleKey::AiKvGrowth => "Model memory grows out of VRAM",
             RuleKey::AiCpuSplit => "CPU threads while part of the model is in system memory",
             RuleKey::CrossMemory => "Physical memory pressure",
-            RuleKey::CrossCommit => "Commit pressure without physical pressure",
+            RuleKey::CrossCommit => "Commit limit nearly reached while RAM was free",
             RuleKey::CrossCooling => "CPU thermal limit",
             RuleKey::CrossNvme => "NVMe thermal throttling",
             RuleKey::CrossHdd => "Hard disk write slowdown",
@@ -1602,6 +1611,89 @@ impl Ctx<'_> {
             let key = format!("memory.{i}.configured_speed");
             inv.get(&key).and_then(value::mts).map(|m| (key, m))
         })
+    }
+
+    /// T4-15 (BC-3110): system memory at its configured speed, with the channels its modules use.
+    fn dram(&self) -> Option<Dram> {
+        let (key, mts) = self.memory_speed()?;
+        Some(Dram {
+            key,
+            mts,
+            channels: value::memory_channels(self.inv()),
+        })
+    }
+
+    /// T4-03 (BC-3111): the speeds the Memory profile check compares, read as it reads them: the modules' lowest
+    /// configured speed, and the speed it advises, the modules' lowest rated speed, with more than two modules (two
+    /// per channel) at most the processor's official speed for that population. `None` when a module's speed or
+    /// rated profile is not read, or when the advised speed is not above the configured one.
+    fn profile_speeds(&self) -> Option<(u32, u32)> {
+        let inv = self.inv();
+        let modules: Vec<String> = inv
+            .indices("memory")
+            .into_iter()
+            .filter(|i| {
+                inv.get(&format!("memory.{i}.part_number")).is_some()
+                    || inv.get(&format!("memory.{i}.configured_speed")).is_some()
+            })
+            .collect();
+        let mut configured: Option<u32> = None;
+        let mut rated: Option<u32> = None;
+        for i in &modules {
+            let c = inv
+                .get(&format!("memory.{i}.configured_speed"))
+                .and_then(value::mts)?;
+            let r = inv
+                .get(&format!("memory.{i}.part_number"))
+                .and_then(super::part::decode)?
+                .rated_mts;
+            configured = Some(configured.map_or(c, |m| m.min(c)));
+            rated = Some(rated.map_or(r, |m| m.min(r)));
+        }
+        let (configured, rated) = (configured?, rated?);
+        let target = if modules.len() > 2 {
+            let name = inv.get("cpu.name")?;
+            let official = self
+                .inputs
+                .facts
+                .memory
+                .iter()
+                .find(|f| f.valid_on(self.today) && name.contains(&f.value.cpu))?;
+            rated.min(official.value.two_dimms_per_channel_mts)
+        } else {
+            rated
+        };
+        (target > configured).then_some((configured, target))
+    }
+}
+
+/// System memory as the AI and memory texts state it (T4-15): its configured speed (the first module's, `key`) and the
+/// channels its modules use (`None`: not told, two assumed and said).
+struct Dram {
+    key: String,
+    mts: u32,
+    channels: Option<u32>,
+}
+
+impl Dram {
+    /// The theoretical bandwidth, bytes/s.
+    fn bandwidth(&self) -> f64 {
+        value::dram_bandwidth_on(
+            self.mts,
+            self.channels.unwrap_or(value::DRAM_CHANNELS_ASSUMED),
+        )
+    }
+
+    /// "4800 MT/s, two channels", "4800 MT/s, two channels assumed".
+    fn text(&self) -> String {
+        match self.channels {
+            Some(n) => format!("{} MT/s, {}", self.mts, value::channels_text(n)),
+            None => format!(
+                "{} MT/s, {} assumed",
+                self.mts,
+                value::channels_text(value::DRAM_CHANNELS_ASSUMED)
+            ),
+        }
     }
 }
 
@@ -3491,8 +3583,9 @@ fn cpu_line_up(ctx: &Ctx<'_>, item: &mut TelemetryItem, x: f64, limited: bool) {
                 .push(format!("fact cpu line-up: {}", f.provenance()));
         }
         Some(f) => {
+            // T4-31: "fact" is Perfy's word for its data file, not the user's.
             item.notes.push(format!(
-                "The CPU line-up fact expired on {}; no CPU purchase is advised from this data.",
+                "Perfy's processor line-up data for this socket expired on {}, so no CPU purchase is advised from it.",
                 f.expires()
             ));
         }
@@ -3533,9 +3626,12 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         ));
         // 249 (AR-09): the Dev Drive first, with the package caches; exclusions only when a Dev Drive is not possible,
         // scoped, with what they cost and how to undo them.
+        // T4-32: the preconditions that decide whether a Dev Drive is possible (Microsoft Learn, "Set up a Dev Drive
+        // on Windows 11").
         item.actions.push(
             "Create a Dev Drive (Settings, System, Storage, Advanced storage settings, Disks & volumes, Create Dev \
-             Drive) and put the source trees, the build outputs and the package caches on it: the Cargo registry, \
+             Drive; it needs administrator rights and at least 50 GB of free space, and an existing drive cannot be \
+             converted) and put the source trees, the build outputs and the package caches on it: the Cargo registry, \
              the NuGet packages folder and the npm cache, each moved with its tool's cache setting. Defender scans a \
              Dev Drive in performance mode, after a file is opened instead of before."
                 .to_owned(),
@@ -3658,8 +3754,10 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     .to_owned(),
             );
         }
+        // T4-27: a sentence with its verb, so that the bound bounds something.
         item.ceiling = Some(format!(
-            "At most the single-thread time of each build, about {} on average: a faster step shortens only that part.",
+            "A faster serial step saves at most the single-thread time of each build, about {} on average; the rest \
+             of the build does not change.",
             words::duration(per_build)
         ));
         // H1-17 (BC-1014): lld is advised only when the builds do not use it already.
@@ -3678,8 +3776,13 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         }
         // 249: no linker step when the single thread is not shown to be the linker's.
         if link_phase && lld.is_empty() {
-            item.actions
-                .push("Link with lld-link (C/C++) or rust-lld (Rust).".to_owned());
+            // T4-28: where each linker is set. Names with an underscore and "=" in TOML are refused by the wording
+            // check (`words::problems`), so the settings are named in words.
+            item.actions.push(
+                "Link with lld-link (C/C++; CMake 3.29 or later: the linker type LLD) or rust-lld (Rust: rust-lld.exe \
+                 as the linker of the target in Cargo's configuration file)."
+                    .to_owned(),
+            );
         } else if link_phase {
             item.notes.push(format!(
                 "The builds already link with {}: the linker is already a fast one.",
@@ -3700,14 +3803,17 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             item.actions.push(
                 "Run cargo build --timings: its report shows which crates the other cores wait for.".to_owned(),
             );
+            // BC-3116: `words::problems` reads " = " as a formula and "profile.dev" as a key; the setting in words.
             item.actions.push(
-                "For development builds, set debug = \"line-tables-only\" in [profile.dev] and keep LTO off: each \
-                 serial step then generates and links less."
+                "For development builds, set debug to \"line-tables-only\" in the dev profile of Cargo.toml and keep \
+                 LTO off: each serial step then generates and links less."
                     .to_owned(),
             );
+            // T4-29: unit-test modules are compiled by cargo test only.
             item.actions.push(
-                "A crate compiles in one rustc process: splitting a crate the others wait for, or moving its large \
-                 test modules into integration tests, lets its parts compile in parallel."
+                "A crate compiles in one rustc process: splitting a crate the others wait for lets its parts compile \
+                 in parallel; for test builds (cargo test), moving its large test modules into integration tests \
+                 does the same."
                     .to_owned(),
             );
         } else {
@@ -3803,13 +3909,17 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             item.evidence.push(ev(
                 "workload_session.top",
                 format!(
-                    "compilers among the busiest programs, without a compiler cache: {}",
+                    "compilers among the busiest programs, no compiler cache among them: {}",
                     compilers.join(", ")
                 ),
             ));
+            // T4-08 (BC-3117): the busiest programs keep only those with 5 % or more of a session's CPU time, which a
+            // cache's own process rarely reaches, so its absence there is not a reading; and the caches named follow
+            // the compilers (only sccache wraps rustc).
             item.actions.push(format!(
-                "Use a compiler cache (sccache, ccache or buildcache) for repeated builds: {} ran without one.",
-                compilers.join(", ")
+                "Use a compiler cache for repeated builds ({}): none was among the programs with 5 % or more of the \
+                 builds' CPU time, so Perfy cannot tell whether one is in use; skip this step if it is.",
+                compiler_caches(&compilers)
             ));
         }
         // The processor's own limits in the build time reduce what more cores give.
@@ -3863,7 +3973,8 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     if vm_cap >= VM_AT_CAP_SECONDS {
         // 249 (AR-06): vmmemwsl is WSL's virtual machine; vmmem is a Hyper-V one (Windows Sandbox, Docker, another
         // VM, or WSL on Windows builds before vmmemwsl). The cap compared with is WSL's default, half of the RAM:
-        // the service reads the hash of .wslconfig, not its memory line.
+        // the service reads the hash of .wslconfig, not its memory line. T4-09 (BC-3118): the tag adds up the working
+        // sets of every virtual machine, so the texts name the one seen among the busiest programs, or none.
         let wsl = image_share(&sessions, "vmmemwsl.exe");
         let vmmem = image_share(&sessions, "vmmem.exe");
         let vm_kind = if wsl > 0.0 {
@@ -3873,41 +3984,49 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         } else {
             VmKind::Unknown
         };
-        let top: BTreeSet<String> = sessions
-            .iter()
-            .flat_map(|s| s.top.iter())
-            .map(|(i, _)| sanitize_image(&i.to_ascii_lowercase()))
-            .collect();
-        // A native build: compilers among the busiest programs, the virtual machine a small part of the CPU time.
-        let native = COMPILERS.iter().any(|c| top.contains(*c)) && wsl.max(vmmem) < WSL_BUILD_SHARE;
-        // The host itself short of memory: a higher cap would take more from it.
+        // T4-10 (BC-3118): the builds ran in a virtual machine only when it held at least WSL_BUILD_SHARE of their CPU
+        // time; otherwise they ran on Windows, and the machine's memory matters only as memory the build cannot use.
+        let native = wsl.max(vmmem) < WSL_BUILD_SHARE;
+        // The host itself short of memory: a higher cap would take more from it, and a native build waits for it.
         let host_pressure = a.share(
             a.on_seconds(kind(ResourceKind::Mem))
                 .max(a.on_seconds(kind(ResourceKind::Commit))),
         );
         let what = match vm_kind {
+            VmKind::Wsl if vmmem > 0.0 => {
+                "The WSL virtual machine and a Hyper-V one (vmmem) together"
+            }
             VmKind::Wsl => "The WSL virtual machine",
             VmKind::Other => {
                 "A Hyper-V virtual machine (vmmem: Windows Sandbox, Docker or another)"
             }
-            VmKind::Unknown => "A virtual machine",
+            VmKind::Unknown => "Virtual machines",
         };
-        let mut item = TelemetryItem::new(
-            RuleKey::BuildVmCap,
-            Some(w),
-            a.share(vm_cap),
-            format!(
-                "{what} used memory up to WSL's default cap, half of the RAM, for {} while compiling: at its cap a \
-                 virtual machine frees memory or swaps, which slows what runs in it.",
-                words::duration(vm_cap)
+        let dur = words::duration(vm_cap);
+        let summary = match vm_kind {
+            VmKind::Unknown if native => format!(
+                "{what} held about half of the RAM together for {dur} while a Windows build ran (which one is not \
+                 recorded): memory they hold is not available to the build."
             ),
-        );
+            VmKind::Wsl | VmKind::Unknown if native => format!(
+                "{what} held about half of the RAM for {dur} while a Windows build ran: memory it holds is not \
+                 available to the build."
+            ),
+            VmKind::Wsl | VmKind::Unknown => format!(
+                "{what} used about half of the RAM, WSL's default memory cap, for {dur} while compiling: at that cap \
+                 it frees memory or swaps, which slows what runs in it."
+            ),
+            VmKind::Other => {
+                format!("{what} used about half of the RAM for {dur} while compiling.")
+            }
+        };
+        let mut item = TelemetryItem::new(RuleKey::BuildVmCap, Some(w), a.share(vm_cap), summary);
+        if vm_kind != VmKind::Wsl {
+            item.title = Some(VM_HALF_RAM_TITLE);
+        }
         item.evidence.push(ev(
             "label.tags",
-            format!(
-                "virtual machine at half of the RAM {} while compiling",
-                words::duration(vm_cap)
-            ),
+            format!("virtual machines at half of the RAM {dur} while compiling"),
         ));
         item.evidence.push(ev(
             "workload_session.top",
@@ -3918,10 +4037,18 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             ),
         ));
         item.notes.push(
-            "Perfy does not read the memory line of .wslconfig (only the file's hash): the cap it compares with is \
-             WSL's default, half of the RAM."
+            "Perfy adds up the memory of every virtual machine (vmmemwsl.exe and vmmem.exe) and compares the total \
+             with half of the RAM."
                 .to_owned(),
         );
+        // The cap matters only to a build that runs in WSL; a Windows build is told to shut WSL down.
+        if vm_kind != VmKind::Other && !native {
+            item.notes.push(
+                "Perfy does not read the memory line of .wslconfig (only the file's hash): the cap it compares with \
+                 is WSL's default, half of the RAM."
+                    .to_owned(),
+            );
+        }
         let config = ctx.inv().get("wsl.config");
         if let Some(c) = config {
             item.evidence.push(Evidence::inventory("wsl.config", c));
@@ -3948,12 +4075,35 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             return;
         }
         if native {
+            // T4-10: memory the machine holds slows a Windows build only when Windows was short of memory.
+            if host_pressure < MEM_SHARE {
+                info(
+                    item,
+                    "Windows was not short of memory while compiling, so the virtual machine's memory did not slow \
+                     the build."
+                        .to_owned(),
+                    out,
+                );
+                return;
+            }
+            item.evidence.push(ev(
+                "label.role.mem",
+                format!(
+                    "Windows short of memory {} of the compiling time",
+                    words::pct(host_pressure)
+                ),
+            ));
             // A native build gains nothing from a higher cap: it takes memory from the build.
-            item.actions.push(
+            item.actions.push(if vm_kind == VmKind::Wsl {
                 "Shut WSL down when you are not using it (wsl --shutdown in a terminal): its memory then returns to \
                  Windows for the build. Do not raise its cap: that would take memory from the build."
-                    .to_owned(),
-            );
+                    .to_owned()
+            } else {
+                "Shut down the virtual machines you are not using while compiling (WSL: wsl --shutdown in a \
+                 terminal; Windows Sandbox or Docker Desktop: close them): their memory then returns to Windows for \
+                 the build."
+                    .to_owned()
+            });
         } else if host_pressure >= MEM_SHARE {
             info(
                 item,
@@ -3966,35 +4116,42 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             );
             return;
         }
-        // H1-07 (BC-1011): the step follows the file's state, and gives a size when the RAM is known.
+        // H1-07 (BC-1011): the step follows the file's state, and gives a size when the RAM is known. T4-33: WSL reads
+        // the file when its virtual machine starts.
+        const RESTART: &str =
+            " Then run wsl --shutdown in a terminal: WSL reads the file when it starts again.";
         let ram = installed_memory(ctx.inv()).map(|m| m.bytes / GIB);
-        item.actions.extend((!native).then(|| match (config, ram) {
-            (Some("absent"), Some(r)) if r >= 8 => format!(
-                "Create %USERPROFILE%\\.wslconfig with a [wsl2] section and the line memory={}GB: without the file \
-                 the cap is half of the RAM ({} GiB); this raises it and leaves a quarter of the RAM to Windows.",
-                r.saturating_mul(3) / 4,
-                r / 2
-            ),
-            (Some("absent"), _) => "Create %USERPROFILE%\\.wslconfig with a [wsl2] section and a memory line above \
-                                    half of the RAM: without the file the cap is half of the RAM."
-                .to_owned(),
-            // OEM-SR-02 (BC-2880): "Raise" only when the value shows a file; any other value (not checked, no user
-            // profile, a network profile, no value) shows neither, so the step covers both cases.
-            (Some(c), _) if wslconfig_shows_file(c) => "Check the memory line of the [wsl2] section in \
-                %USERPROFILE%\\.wslconfig (Perfy reads only the file's hash, not its value): if the builds in WSL \
-                need more, raise it, keeping a quarter of the RAM for Windows."
-                .to_owned(),
-            (_, Some(r)) if r >= 8 => format!(
-                "Create or edit %USERPROFILE%\\.wslconfig so that its [wsl2] section has the line memory={}GB \
-                 (Perfy did not check whether the file exists): without the file the cap is half of the RAM ({} GiB); \
-                 this raises it and leaves a quarter of the RAM to Windows.",
-                r.saturating_mul(3) / 4,
-                r / 2
-            ),
-            _ => "Create or edit %USERPROFILE%\\.wslconfig so that its [wsl2] section has a memory line above half of \
-                  the RAM (Perfy did not check whether the file exists): without the file the cap is half of the RAM; \
-                  keep a quarter of the RAM for Windows."
-                .to_owned(),
+        item.actions.extend((!native).then(|| {
+            let step = match (config, ram) {
+                (Some("absent"), Some(r)) if r >= 8 => format!(
+                    "Create %USERPROFILE%\\.wslconfig with a [wsl2] section and the line memory={}GB: without the \
+                     file the cap is half of the RAM ({} GiB); this raises it and leaves a quarter of the RAM to \
+                     Windows.",
+                    r.saturating_mul(3) / 4,
+                    r / 2
+                ),
+                (Some("absent"), _) => "Create %USERPROFILE%\\.wslconfig with a [wsl2] section and a memory line \
+                                        above half of the RAM: without the file the cap is half of the RAM."
+                    .to_owned(),
+                // OEM-SR-02 (BC-2880): "Raise" only when the value shows a file; any other value (not checked, no
+                // user profile, a network profile, no value) shows neither, so the step covers both cases.
+                (Some(c), _) if wslconfig_shows_file(c) => "Check the memory line of the [wsl2] section in \
+                    %USERPROFILE%\\.wslconfig (Perfy reads only the file's hash, not its value): if the builds in WSL \
+                    need more, raise it, keeping a quarter of the RAM for Windows."
+                    .to_owned(),
+                (_, Some(r)) if r >= 8 => format!(
+                    "Create or edit %USERPROFILE%\\.wslconfig so that its [wsl2] section has the line memory={}GB \
+                     (Perfy did not check whether the file exists): without the file the cap is half of the RAM ({} \
+                     GiB); this raises it and leaves a quarter of the RAM to Windows.",
+                    r.saturating_mul(3) / 4,
+                    r / 2
+                ),
+                _ => "Create or edit %USERPROFILE%\\.wslconfig so that its [wsl2] section has a memory line above \
+                      half of the RAM (Perfy did not check whether the file exists): without the file the cap is half \
+                      of the RAM; keep a quarter of the RAM for Windows."
+                    .to_owned(),
+            };
+            format!("{step}{RESTART}")
         }));
         // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
         let recurred = recur(
@@ -4002,7 +4159,7 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             &Recurrence::of(
                 &ctx.inputs.telemetry.days,
                 w,
-                "the WSL virtual machine was at its memory cap",
+                "the virtual machines held about half of the RAM",
                 (EVENT_DAY_SECONDS, RECURRENCE_DAYS),
                 |d| day_tag(d, Tag::VmAtCap),
             ),
@@ -4015,6 +4172,36 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             false,
             recurred,
         ));
+    }
+}
+
+// BUILD.cpu (T4-08): the compiler caches that wrap the compilers found ([`COMPILERS`]): sccache, ccache and buildcache
+/// for C and C++, sccache alone for rustc, sccache or ccache for nvcc (each tool's documentation): "sccache, ccache or
+/// buildcache", "sccache for rustc.exe", "sccache, ccache or buildcache for C and C++; sccache for rustc.exe".
+fn compiler_caches(compilers: &[&str]) -> String {
+    let c_like = compilers
+        .iter()
+        .any(|c| *c != "rustc.exe" && *c != "nvcc.exe");
+    let groups: Vec<(&str, &str)> = [
+        (c_like, "sccache, ccache or buildcache", "C and C++"),
+        (compilers.contains(&"rustc.exe"), "sccache", "rustc.exe"),
+        (
+            compilers.contains(&"nvcc.exe"),
+            "sccache or ccache",
+            "nvcc.exe",
+        ),
+    ]
+    .into_iter()
+    .filter(|(found, _, _)| *found)
+    .map(|(_, caches, what)| (caches, what))
+    .collect();
+    match groups.as_slice() {
+        [(caches, "C and C++")] => (*caches).to_owned(),
+        _ => groups
+            .iter()
+            .map(|(caches, what)| format!("{caches} for {what}"))
+            .collect::<Vec<_>>()
+            .join("; "),
     }
 }
 
@@ -4063,27 +4250,54 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     let vram_dom = a.share(a.dominant_seconds(kind(ResourceKind::Vram)));
     let gpu = a.share(a.dominant_seconds(kind(ResourceKind::Gpu)));
     let d2 = ctx.day0(RuleId::D2);
-    let speed = ctx.memory_speed();
+    let dram = ctx.dram();
     let placement = ctx.inputs.telemetry.ai_placement;
     let offload = a.share(a.tag_seconds(Tag::Offload));
     let bw_vram = ctx
         .gpu_fact()
         .map(|f| value::vram_bandwidth(f.value.vram_bandwidth_gbps));
+    // T4-02 (BC-3112): the AI process's GPU memory is the whole model only when no layer ran on the processor. MEM_BW
+    // needs the process's threads at full load (rule (i): layers on the processor beside a full VRAM; rule (ii):
+    // inference on the processor), and an offload with less than the offload tag's 0.5 GB of non-local memory is one
+    // of threads; in both cases the layers kept on the processor are in the process's own memory, which Perfy does
+    // not count as the model's.
+    let cpu_part = membw >= MEM_BW_FITS
+        || placement
+            .and_then(|p| p.offload)
+            .is_some_and(|(_, r)| r < crate::ai::OFFLOAD_SHARED_BYTES);
     // 249 (AR-09): a partial offload limits the tokens whether or not MEM_BW was labelled (free VRAM with layers left
     // on the processor), so the offload share triggers the item as well.
     if membw >= MEM_BW_SHARE || offload >= MEM_BW_SHARE {
         let share = membw.max(offload);
+        // T4-01 (BC-3112): an inventory that lists graphics adapters, none of them discrete, and no offload: MEM_BW is
+        // inference on the processor (rule (ii)), the whole model ran from system memory, and no graphics card
+        // setting applies. Without the adapters (no inventory, or none read) the general text stays.
+        let on_processor = !ctx.inv().indices("gpu").is_empty()
+            && ctx.discrete_gpu().is_none()
+            && offload < OFFLOAD_NONE_SHARE;
         let mut item = TelemetryItem::new(
             RuleKey::AiMemBw,
             Some(w),
             share,
-            format!(
-                "Part of the local AI model ran from system memory in {} of {}: system memory is several times \
-                 slower than graphics memory, so each token waits for it.",
-                words::pct(share),
-                words::time_of(w, a.seconds, a.days.len())
-            ),
+            if on_processor {
+                format!(
+                    "The local AI model ran on the processor from system memory in {} of {}: each token reads the \
+                     model's weights from system memory, so the memory's speed sets the token rate.",
+                    words::pct(share),
+                    words::time_of(w, a.seconds, a.days.len())
+                )
+            } else {
+                format!(
+                    "Part of the local AI model ran from system memory in {} of {}: system memory is several times \
+                     slower than graphics memory, so each token waits for it.",
+                    words::pct(share),
+                    words::time_of(w, a.seconds, a.days.len())
+                )
+            },
         );
+        if on_processor {
+            item.title = Some(MODEL_ON_PROCESSOR_TITLE);
+        }
         item.evidence.push(ev(
             "label.role.mem_bw",
             format!(
@@ -4104,18 +4318,19 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             item.evidence.push(ev(
                 "gpu.proc.first.local",
                 format!(
-                    "median {:.1} GB in VRAM and {:.1} GB in system memory while offloaded",
-                    v as f64 / 1e9,
-                    r as f64 / 1e9
+                    "median {} in VRAM and {} in system memory while offloaded",
+                    value::gib_text(v),
+                    value::gib_text(r)
                 ),
             ));
         }
-        if let Some((key, m)) = &speed {
+        if let Some(d) = &dram {
             item.evidence.push(Evidence::inventory(
-                key,
+                &d.key,
                 format!(
-                    "{m} MT/s: about {:.1} GB/s of dual-channel memory bandwidth",
-                    value::dram_bandwidth(*m) / 1e9
+                    "{}: about {:.1} GB/s of memory bandwidth",
+                    d.text(),
+                    d.bandwidth() / 1e9
                 ),
             ));
         }
@@ -4127,9 +4342,28 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             let typical = p.sessions.map_or(p.peak_bytes, |s| s.typical());
             VRAM_MARGIN * typical as f64
         });
-        const GPU_LAYERS: &str = "the runtime's GPU layers setting (llama-server: --n-gpu-layers, or -ngl, at its \
-                                  maximum; Ollama and LM Studio: their GPU layers or GPU offload option at its maximum)";
         match (need, installed) {
+            _ if on_processor => item
+                .actions
+                .push("Use a smaller quantisation: each token then reads less memory.".to_owned()),
+            // T4-02: with layers on the processor, the AI process's GPU memory is not the model's size: a part that
+            // fits says nothing of the whole (one that does not fit still does not).
+            (Some(n), Some(v)) if cpu_part && n <= v as f64 => {
+                if let Some(p) = placement {
+                    item.evidence.push(ev(
+                        "gpu.proc.first.local",
+                        format!(
+                            "the AI process held about {} in graphics memory; layers kept on the processor are not \
+                             counted, so the model's full size is not known",
+                            value::gib_text(p.sessions.map_or(p.peak_bytes, |s| s.typical()))
+                        ),
+                    ));
+                }
+                item.actions.push(format!(
+                    "Raise {GPU_LAYERS} until the graphics memory is nearly full; if the model does not fit, use a \
+                     smaller quantisation or a shorter context."
+                ));
+            }
             (Some(n), Some(v)) if n <= v as f64 => {
                 item.evidence.push(ev(
                     "gpu.proc.first.local",
@@ -4145,17 +4379,19 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 ));
             }
             (Some(n), Some(v)) => {
+                // T4-02: with layers on the processor the need is a lower bound.
+                let more = if cpu_part { "more than " } else { "" };
                 item.evidence.push(ev(
                     "gpu.proc.first.local",
                     format!(
-                        "the model needs about {:.1} GiB with its context, more than the installed {}",
+                        "the model needs {more}about {:.1} GiB with its context, more than the installed {}",
                         n / GIB as f64,
                         value::gib_text(v)
                     ),
                 ));
                 item.actions.push(format!(
                     "Use a smaller quantisation or a shorter context so that the model fits in the {} of VRAM \
-                     (it needs about {:.1} GiB), then raise {GPU_LAYERS}.",
+                     (it needs {more}about {:.1} GiB), then raise {GPU_LAYERS}.",
                     value::gib_text(v),
                     n / GIB as f64
                 ));
@@ -4165,6 +4401,12 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                  context (Perfy did not compare the model's size with the VRAM: one of them was not read)."
             )),
         }
+        // T4-03 (BC-3111): the memory profile's gain from the speeds the Memory profile check compares, not a fixed
+        // DDR5-4800 to 6000 ratio.
+        let profile = (d2 == Some(Day0State::Advised))
+            .then(|| ctx.profile_speeds())
+            .flatten();
+        let expo = profile.map(|(from, to)| f64::from(to) / f64::from(from.max(1)));
         match d2 {
             Some(Day0State::Advised) => {
                 // H1-18 (BC-1011): the BIOS update is named only while it is advised.
@@ -4181,26 +4423,29 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     }
                 ));
                 item.after.push("D2".to_owned());
-                item.ceiling = Some(format!(
-                    "With the memory profile (memory about {EXPO_SPEEDUP} times as fast): {}, since system memory \
-                     limited {} of the time and the rest does not speed up.",
-                    words::gain(
-                        amdahl(share, EXPO_SPEEDUP),
-                        amdahl(share, EXPO_SPEEDUP),
-                        "tokens per second"
-                    ),
-                    words::pct(share)
-                ));
+                if let (Some((from, to)), Some(k)) = (profile, expo) {
+                    item.ceiling = Some(format!(
+                        "With the memory profile (memory from {from} to {to} MT/s, about {k:.2} times as fast): {}, \
+                         since system memory limited {} of the time and the rest does not speed up.",
+                        words::gain(amdahl(share, k), amdahl(share, k), "tokens per second"),
+                        words::pct(share)
+                    ));
+                }
             }
             Some(Day0State::Ok) | Some(Day0State::NotApplicable) => {}
-            _ => item
-                .notes
-                .push("The Memory profile check has no conclusion yet; check it first.".to_owned()),
+            // T4-12: what the missing conclusion means for this item; the check runs by itself.
+            Some(_) => item.notes.push(
+                "The Memory profile check has no conclusion yet (see Memory profile for what it is missing), so no \
+                 gain from the memory profile is given."
+                    .to_owned(),
+            ),
+            None => item.notes.push(
+                "The Memory profile check was not evaluated with this advice, so no gain from the memory profile is \
+                 given."
+                    .to_owned(),
+            ),
         }
-        let expo = (d2 == Some(Day0State::Advised)).then_some(EXPO_SPEEDUP);
-        if let Some(text) =
-            placement_ceiling(placement, bw_vram, speed.as_ref().map(|(_, m)| *m), expo)
-        {
+        if let Some(text) = placement_ceiling(placement, bw_vram, dram.as_ref(), expo) {
             item.ceiling = Some(text);
         }
         // N3A-F05 (BC-1630): the card's title on this processor's family ("Memory profile (XMP)" on Intel).
@@ -4211,12 +4456,14 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         // 249 (AR-09): the purchase refers to AI.vram's size only when AI.vram gives one (a model that needs more than
         // the installed VRAM, sized from at least two sessions).
         let mut scratch = TelemetryItem::new(RuleKey::AiVram, Some(w), 0.0, String::new());
-        let sized = ai_vram_purchase(ctx, placement, &mut scratch).is_some();
+        let sized = !on_processor
+            && ai_vram_purchase(ctx, placement, cpu_part, None, &mut scratch).is_some();
         if sized {
             item.purchase = Some(Purchase {
+                // T4-14: a card, not its memory alone, is what one buys.
                 text: format!(
-                    "graphics memory for the model, of the size the item Model larger than VRAM gives; \
-                     {AI_GPU_CRITERION}"
+                    "a graphics card with enough memory for the model, of the size given under Model larger than \
+                     VRAM; {AI_GPU_CRITERION}"
                 ),
                 cost: Cost::High,
                 status: if behind.is_empty() {
@@ -4256,9 +4503,10 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             RuleKey::AiVram,
             Some(w),
             share,
+            // T4-18: full VRAM is the measurement; what filled it is inferred.
             format!(
-                "Graphics memory (VRAM) was full in {} of {}: the model or its context does not fit, so part of \
-                 it waits in the slower system memory.",
+                "Graphics memory (VRAM) was full in {} of {}: the model, its context or other programs used all of \
+                 it, so part of the model likely waited in the slower system memory.",
                 words::pct(share),
                 words::time_of(w, a.seconds, a.days.len())
             ),
@@ -4272,7 +4520,13 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         ));
         item.actions
             .push("Use a smaller quantisation or a shorter context.".to_owned());
-        item.purchase = ai_vram_purchase(ctx, placement, &mut item);
+        // T4-07, T4-19: the items its notes point to, only those that are shown.
+        let shown: Vec<&str> = ai_tag_items(ctx, a)
+            .into_iter()
+            .filter(|r| matches!(r, RuleKey::AiVramTaken | RuleKey::AiKvGrowth))
+            .map(RuleKey::title)
+            .collect();
+        item.purchase = ai_vram_purchase(ctx, placement, cpu_part, Some(&shown), &mut item);
         // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
         let recurred = recur(
             &mut item,
@@ -4315,8 +4569,8 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             gpu,
             format!(
                 "The GPU limited the local AI model in {} of {} with the whole model in graphics memory: each \
-                 token reads the model from graphics memory, so its speed sets the token rate. This is how token \
-                 generation works on a graphics card: nothing to change.",
+                 token reads the model's weights from graphics memory, so that memory's speed sets the token rate. \
+                 This is how token generation works on a graphics card: nothing to change.",
                 words::pct(gpu),
                 words::time_of(w, a.seconds, a.days.len())
             ),
@@ -4348,18 +4602,22 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     value::token_ceiling(p.peak_bytes, 0, bw_vram?, 0.0).map(|c| (p, c))
                 }),
             ) {
+                // T4-05 (BC-3113): the AI process's whole memory stands in for the weights, so the figure is below
+                // the true limit, and a mixture-of-experts model reads only part of its weights per token.
                 (Some(gbps), Some((p, c))) => format!(
-                    "At most about {c:.0} tokens per second at this GPU's {gbps} GB/s for the {:.1} GB the AI \
-                     process held (a cautious figure: its whole memory counts as the model); a GPU with faster \
-                     graphics memory raises it in proportion.",
-                    p.peak_bytes as f64 / 1e9
+                    "Estimated limit: about {c:.0} tokens per second at this GPU's {gbps} GB/s for the {} the AI \
+                     process held; that memory includes the context buffers, so the real limit is somewhat higher. \
+                     {MOE_NOTE} A GPU with faster graphics memory raises the limit in proportion.",
+                    value::gib_text(p.peak_bytes)
                 ),
                 (Some(gbps), None) => format!(
-                    "The token rate is at most this GPU's {gbps} GB/s divided by the size of the model; a GPU \
+                    "The token rate is limited to about this GPU's {gbps} GB/s divided by the size of the weights \
+                     read for each token (the whole model, or the active part of a mixture-of-experts model); a GPU \
                      with faster graphics memory raises it in proportion."
                 ),
-                (None, _) => "The token rate is at most the graphics memory speed divided by the size of the \
-                              model."
+                (None, _) => "The token rate is limited to about the graphics memory's speed divided by the size \
+                              of the weights read for each token (the whole model, or the active part of a \
+                              mixture-of-experts model)."
                     .to_owned(),
             },
         );
@@ -4387,9 +4645,14 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
 /// the installed VRAM; `None` with a note when the need fits (other VRAM holders or the context limit instead) or
 /// cannot be sized. A session far above the typical one is named as a one-off. Without the per-process series the
 /// adapter's dedicated memory is reported, which cannot exceed the installed VRAM: a lower bound, never a size.
+/// `cpu_part` (T4-02): layers ran on the processor, outside the GPU memory the size is read from, so the need is a
+/// lower bound: a fit is not concluded, and a class is "at least". `shown`: the titles of the AI items the notes may
+/// point to (T4-07, T4-19); `None` when the notes are not shown (AI.membw's check of the size).
 fn ai_vram_purchase(
     ctx: &Ctx<'_>,
     placement: Option<AiPlacement>,
+    cpu_part: bool,
+    shown: Option<&[&str]>,
     item: &mut TelemetryItem,
 ) -> Option<Purchase> {
     let gib = GIB as f64;
@@ -4409,10 +4672,11 @@ fn ai_vram_purchase(
                         value::gib_text(peaks.highest)
                     ),
                 ));
+                // T4-19: in the words of the card.
                 item.notes.push(
-                    "No GPU size: the adapter's dedicated memory cannot exceed the installed VRAM, so it is a lower \
-                     bound of the model's need; the size needs the AI process's own GPU memory (per-process \
-                     series), which these sessions do not have."
+                    "No graphics card size is given: the card's memory in use cannot exceed its installed memory, so \
+                     it shows only that the model needs at least that much; a size needs the AI process's own \
+                     graphics memory, which Perfy did not read in these sessions."
                         .to_owned(),
                 );
             }
@@ -4457,101 +4721,188 @@ fn ai_vram_purchase(
             value::gib_text(typical)
         ));
     }
+    // T4-02 (BC-3112): with layers on the processor, the GPU memory is only part of the model: no fit is concluded.
+    if cpu_part && installed.is_some_and(|v| need <= v as f64) {
+        item.notes.push(format!(
+            "No graphics card size is given: the AI process held {} of graphics memory in a typical session, but \
+             part of the model ran on the processor, and Perfy does not measure that part.",
+            value::gib_text(typical)
+        ));
+        return None;
+    }
     if let Some(v) = installed.filter(|v| need <= *v as f64) {
+        // T4-19: one statement per sentence; T4-07: "see" only the items that are shown.
         item.notes.push(format!(
             "No GPU purchase: the model needs about {:.1} GiB in a typical session (its peak of {} plus 15 %), \
-             which fits in the installed {}: other programs holding graphics memory or the model's growing memory limit \
-             instead (see Other programs hold the VRAM the model needs, and Model memory grows out \
-             of VRAM).",
+             which fits in the installed {}. Other programs holding graphics memory, or the model's memory growing \
+             during replies, likely filled it instead{}.",
             need / gib,
             value::gib_text(typical),
-            value::gib_text(v)
+            value::gib_text(v),
+            see_titles(shown)
         ));
         return None;
     }
     let now = installed.map_or(String::new(), |v| format!("; now {}", value::gib_text(v)));
+    let Some(gb) = vram_class_gb(need) else {
+        // T4-20: above the largest class there is nothing to buy; a note, not a purchase line that advises against
+        // buying. Physical memory pressure is not named: it is shown only when memory ran short, which this rule
+        // does not know.
+        item.notes.push(format!(
+            "No GPU purchase: the model needs {}about {:.1} GiB, more than the {} GB class Perfy sizes for{}; keep \
+             part of the model in system memory instead.",
+            if cpu_part { "more than " } else { "" },
+            need / gib,
+            VRAM_CLASSES_GB.last().copied().unwrap_or_default(),
+            installed.map_or(String::new(), |v| format!(
+                " (the installed card has {})",
+                value::gib_text(v)
+            ))
+        ));
+        return None;
+    };
     Some(Purchase {
-        text: match vram_class_gb(need) {
-            Some(gb) => format!(
+        text: if cpu_part {
+            // T4-02: the class holds the measured part; the layers on the processor need more.
+            format!(
+                "a GPU of at least the {gb} GB VRAM class: the model needs more than about {:.1} GiB, its typical \
+                 session peak in graphics memory of {} plus 15 %, as layers that ran on the processor are not \
+                 counted{now}; {AI_GPU_CRITERION}",
+                need / gib,
+                value::gib_text(typical)
+            )
+        } else {
+            format!(
                 "a GPU of the {gb} GB VRAM class: the model needs about {:.1} GiB, its typical session peak of {} \
                  plus 15 %{now}; {AI_GPU_CRITERION}",
                 need / gib,
                 value::gib_text(typical)
-            ),
-            None => format!(
-                "more than 48 GB of graphics memory (the model needs about {:.1} GiB{now}): keep part of the model \
-                 in system memory instead (see Physical memory pressure)",
-                need / gib
-            ),
+            )
         },
         cost: Cost::High,
         status: PurchaseStatus::AfterFreeFixes,
     })
 }
 
-/// The ceiling of the stored offload placement (ai-inference.md §4.4, AI-D1): now, all in VRAM and, when EXPO is
-/// advised, with EXPO; `None` without the placement or a bandwidth.
+/// " (see A)", " (see A, and B)" for the titles that are shown (T4-07); empty without one, or when the notes are
+/// not shown.
+fn see_titles(shown: Option<&[&str]>) -> String {
+    match shown.unwrap_or_default() {
+        [] => String::new(),
+        [one] => format!(" (see {one})"),
+        [init @ .., last] => format!(" (see {}, and {last})", init.join(", ")),
+    }
+}
+
+/// The ceiling of the stored offload placement (ai-inference.md §4.4, AI-D1): now, all in VRAM and, when the memory
+/// profile is advised, with its speed ratio `expo` (T4-03); `None` without the placement or a bandwidth. T4-04
+/// (BC-3113): the AI process's whole memory stands in for the weights, which puts the figures below the true limits,
+/// so they are estimates, not "at most" bounds, and a mixture-of-experts model can exceed them.
 fn placement_ceiling(
     placement: Option<AiPlacement>,
     bw_vram: Option<f64>,
-    mts: Option<u32>,
+    dram: Option<&Dram>,
     expo: Option<f64>,
 ) -> Option<String> {
     let (v, r) = placement?.offload?;
-    let bw_dram = value::dram_bandwidth(mts?);
+    let dram = dram?;
+    let bw_dram = dram.bandwidth();
     let g = value::ceiling_gains(v, r, bw_vram?, bw_dram, expo.unwrap_or(1.0))?;
     let mut text = format!(
-        "At most about {:.0} tokens per second as the model is placed now ({:.1} GB in graphics memory, {:.1} GB \
-         in system memory at {:.1} GB/s; a cautious figure: its whole memory counts as the model)",
-        g.now,
-        v as f64 / 1e9,
-        r as f64 / 1e9,
-        bw_dram / 1e9
+        "Estimated token-rate limits, with {} of the model in graphics memory and {} in system memory at about {:.1} \
+         GB/s ({}): about {:.0} tokens per second as the model is placed now",
+        value::gib_text(v),
+        value::gib_text(r),
+        bw_dram / 1e9,
+        dram.text(),
+        g.now
     );
     if let Some(all) = g.all_in_vram {
         text.push_str(&format!(
-            "; at most about {all:.0} with the whole model in graphics memory"
+            "; about {all:.0} with the whole model in graphics memory"
         ));
     }
     if let (Some(e), Some(_)) = (g.expo, expo) {
-        text.push_str(&format!("; at most about {e:.0} with the memory profile"));
+        text.push_str(&format!("; about {e:.0} with the memory profile"));
     }
-    text.push('.');
+    text.push_str(&format!(
+        ". Perfy counts the AI process's whole memory as the model, so the real limits are somewhat higher; their \
+         ratios still show what each change gains. {MOE_NOTE}"
+    ));
     Some(text)
+}
+
+/// 249 (AR-09): whether the others' graphics memory explains the offload: the installed VRAM less the model's part in
+/// it (medians while offloaded) is at least the model's part in system memory. `None` when Perfy cannot compare (the
+/// installed VRAM or the placement was not read).
+fn others_cover_spill(ctx: &Ctx<'_>) -> Option<bool> {
+    let installed = ctx.discrete_gpu().and_then(|(_, v)| v)?;
+    let (local, spilled) = ctx.inputs.telemetry.ai_placement.and_then(|p| p.offload)?;
+    Some(installed.saturating_sub(local) >= spilled)
+}
+
+/// The AI tag items [`ai_tags`] gives, in its order (T4-07: AI.vram names only these).
+fn ai_tag_items(ctx: &Ctx<'_>, a: &Agg) -> Vec<RuleKey> {
+    [
+        (RuleKey::AiWrongGpu, Tag::WrongGpu),
+        (RuleKey::AiVramTaken, Tag::VramTaken),
+        (RuleKey::AiKvGrowth, Tag::KvGrowth),
+        (RuleKey::AiCpuSplit, Tag::CpuSplit),
+    ]
+    .into_iter()
+    .filter(|(rule, tag)| {
+        a.share(a.tag_seconds(*tag)) >= AI_TAG_SHARE
+            && (*rule != RuleKey::AiVramTaken || others_cover_spill(ctx) == Some(true))
+    })
+    .map(|(rule, _)| rule)
+    .collect()
 }
 
 /// The AI tags of ai-inference.md §4.5 with their free fixes; no purchase.
 fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     let w = Workload::Ai;
     let conf = a.confidence();
+    // T4-17: the tag's threshold (1 GB) in the GiB the other memory amounts use.
+    let taken = format!(
+        "Other programs held at least {:.1} GiB of VRAM while part of the model was in system memory",
+        (crate::ai::VRAM_TAKEN_BYTES as f64 / GIB as f64 * 10.0).floor() / 10.0
+    );
     let rules: [(RuleKey, Tag, ResourceKind, &str, &str, &str); 4] = [
         (
             RuleKey::AiWrongGpu,
             Tag::WrongGpu,
             ResourceKind::Gpu,
             "The model ran on the integrated GPU while a discrete GPU exists",
-            "the integrated GPU shares the slower system memory, so tokens come several times slower",
-            "Select the discrete GPU in the runtime's GPU or device setting, then reload the model.",
+            // T4-23: what the user would notice, and the setting's names.
+            "the integrated GPU uses the slower system memory, so tokens are generated several times more slowly",
+            "Select the discrete GPU in the runtime's GPU or device setting (llama-server: --device, with \
+             --list-devices to show the names), then reload the model.",
         ),
         (
             RuleKey::AiVramTaken,
             Tag::VramTaken,
             ResourceKind::Vram,
-            "Other programs held at least 1 GB of VRAM while part of the model was in system memory",
-            "they held at least as much graphics memory as the part of the model in system memory, so without them \
-             the model would fit, and that part slows each token",
-            "Close the programs that hold VRAM (a browser, a game, a second model; Explain on Bottlenecks names \
-             them), or unload the other model (Ollama keep_alive, LM Studio unload), before loading the model.",
+            &taken,
+            // T4-24: the comparison is of medians and counts all memory the model did not use.
+            "the graphics memory the model did not use was at least as large as its part in system memory, so \
+             without the other programs the model would likely fit; that part slows each token",
+            // T4-25: where the names are, and the runtimes' unload controls.
+            "Close the programs that hold VRAM (a browser, a game, a second model; the item's Cause line names \
+             them), or unload the other model (Ollama: ollama stop with the model's name, or keep_alive set to 0; LM \
+             Studio: Eject), before loading the model.",
         ),
         (
             RuleKey::AiKvGrowth,
             Tag::KvGrowth,
             ResourceKind::Vram,
             "The model's graphics memory grew during replies until part of it moved to system memory",
-            "the part pushed out to system memory slows each token",
-            "Use a shorter context, or a smaller KV cache type (for example q8_0) so that the model stays in VRAM. \
-             A q8_0 V cache needs flash attention on (llama-server: --flash-attn with --cache-type-k q8_0 and \
-             --cache-type-v q8_0).",
+            "that part slows each token",
+            // T4-06 (BC-3114): llama-server's --flash-attn takes a value (on, off or auto); without one it reads the
+            // next option as its value and does not start.
+            "Use a shorter context (llama-server: -c; Ollama and LM Studio: the context length setting), or a \
+             smaller KV cache type such as q8_0, so that the model stays in VRAM. A q8_0 V cache needs flash \
+             attention on (llama-server: --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0; Ollama: its \
+             flash attention and KV cache type environment variables).",
         ),
         (
             RuleKey::AiCpuSplit,
@@ -4559,9 +4910,11 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             ResourceKind::MemBw,
             "The model's threads kept at least half of the logical processors busy while part of the model was in \
              system memory",
-            "the threads then wait for system memory together, as a runtime's threads do when that part sets the pace",
-            "Compare the runtime's tokens per second with fewer threads (its thread setting): when the part in \
-             system memory sets the pace, fewer threads can be as fast.",
+            // T4-26: an inference, not a fact; the settings named.
+            "when the part in system memory sets the token rate, more threads mostly wait for that memory and add \
+             little speed",
+            "Compare the runtime's tokens per second with fewer threads (llama-server: -t; Ollama: the thread count \
+             parameter): when the part in system memory sets the pace, fewer threads can be as fast.",
         ),
     ];
     for (rule, tag, kind, what, why, action) in rules {
@@ -4573,15 +4926,8 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         // in system memory (a 27 GiB model on a 16 GiB card does not fit whatever the others hold). Otherwise, or
         // when Perfy cannot compare, their names are a note under the AI.vram item.
         if rule == RuleKey::AiVramTaken {
-            let installed = ctx.discrete_gpu().and_then(|(_, v)| v);
-            let fits = match (
-                installed,
-                ctx.inputs.telemetry.ai_placement.and_then(|p| p.offload),
-            ) {
-                (Some(vram), Some((local, spilled))) => vram.saturating_sub(local) >= spilled,
-                _ => false,
-            };
-            if !fits {
+            let cover = others_cover_spill(ctx);
+            if cover != Some(true) {
                 // DEC-213 (BC-2956): the AI workload's episodes, as the share counts its seconds.
                 let holders = super::cause::of_episodes(
                     ctx.inputs.telemetry.episodes.iter().filter(|e| {
@@ -4596,12 +4942,20 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     .first()
                     .map(|e| e.value.clone())
                     .unwrap_or_else(|| "the programs were not recorded".to_owned());
+                // T4-07 (BC-3115): a conclusion only from a comparison; without one, the note says so.
                 if let Some(v) = out.iter_mut().find(|i| i.rule == RuleKey::AiVram) {
-                    v.notes.push(format!(
-                        "Other programs held graphics memory while part of the model was in system memory, less \
-                         than that part or by an amount Perfy could not compare, so closing them alone does not \
-                         make the model fit: {named}."
-                    ));
+                    v.notes.push(if cover == Some(false) {
+                        format!(
+                            "Other programs held graphics memory while part of the model was in system memory, but \
+                             less than that part, so closing them alone does not make the model fit: {named}."
+                        )
+                    } else {
+                        format!(
+                            "Other programs held graphics memory while part of the model was in system memory: \
+                             {named}. Perfy could not compare the amounts (the installed VRAM or the model's \
+                             placement was not read), so it cannot tell whether closing them makes the model fit."
+                        )
+                    });
                 }
                 continue;
             }
@@ -4620,22 +4974,23 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             "label.tags",
             format!("{} {} of local AI time", tag.name(), words::pct(share)),
         ));
-        // 249 (AR-09): the growth as measured, in GB, without claiming that the context caused it (llama.cpp-based
-        // runtimes allocate the KV cache when they load the model).
+        // 249 (AR-09): the growth as measured, without claiming that the context caused it (llama.cpp-based runtimes
+        // allocate the KV cache when they load the model). T4-17, T4-21: in GiB, the peak and the median while
+        // offloaded told apart.
         if rule == RuleKey::AiKvGrowth
             && let Some(p) = ctx.inputs.telemetry.ai_placement
         {
             let moved = p.offload.map_or(String::new(), |(_, r)| {
                 format!(
-                    ", {:.1} GB of it in system memory while offloaded",
-                    r as f64 / 1e9
+                    "; while offloaded, a median {} of it was in system memory",
+                    value::gib_text(r)
                 )
             });
             item.summary = item.summary.replacen(
-                ": the part pushed out",
+                ": that part slows",
                 &format!(
-                    " (the AI process peaked at {:.1} GB of graphics memory{moved}): the part pushed out",
-                    p.peak_bytes as f64 / 1e9
+                    " (the AI process peaked at {}{moved}): that part slows",
+                    value::gib_text(p.peak_bytes)
                 ),
                 1,
             );
@@ -4867,6 +5222,25 @@ fn sure(item: &mut TelemetryItem, reason: &str) {
     );
 }
 
+/// The confidence reason of an episode item (X.nvme, X.hdd, X.network): its episodes and days; below its recurrence,
+/// the recurrence's own text, which states them (T4-50: the count was given twice in one sentence).
+fn episode_reason(
+    episodes: usize,
+    days: usize,
+    recurrence: &super::inputs::EpisodeDays,
+    met: bool,
+) -> String {
+    if met {
+        format!(
+            "{} on {}",
+            words::count(episodes, "episode", "episodes"),
+            words::count(days, "day", "days")
+        )
+    } else {
+        format!("not enough for advice: {}", recurrence.text())
+    }
+}
+
 /// Cross-workload rules (§6.2): their own recurrence conditions instead of a per-workload minimum. A workload counts
 /// for the memory and commit shares only with at least [`CROSS_MIN_SECONDS`] of clean seconds (H1-05, BC-1010): a
 /// share of a 20 s workload says nothing.
@@ -4943,9 +5317,10 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             RuleKey::CrossMemory,
             None,
             share,
+            // T4-34: compression does not use the disk, and the disk wait is likely, not measured per second.
             format!(
-                "Memory ran short in {} of {}{during}: Windows had to page or compress memory, so programs waited \
-                 for the disk.",
+                "Memory ran short in {} of {}{during}: with little memory free, Windows pages memory to the disk or \
+                 compresses it, so programs wait.",
                 words::duration(mem_on),
                 whole.text()
             ),
@@ -4984,12 +5359,26 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             whole.seconds,
             &whole.days,
         ));
-        item.actions
-            .push("Close or limit the largest memory users while the workload runs.".to_owned());
+        // T4-35: a whole-PC item: where the largest users are shown, background programs and those that start with
+        // Windows, whatever the workload.
+        item.actions.push(
+            "Close the programs that use the most memory, or limit them, when memory runs short: the item's Cause line \
+             names those Perfy recorded, and Task Manager (Ctrl+Shift+Esc, Processes, sorted by Memory) shows them at \
+             any time."
+                .to_owned(),
+        );
+        item.actions.push(
+            "Close the browser tabs and background programs you are not using, and turn off the programs you do not \
+             need at startup (Task Manager, Startup apps): each holds memory while it runs."
+                .to_owned(),
+        );
         item.notes.extend(note.clone());
         if d4 == Some(Day0State::Advised) {
+            // T4-36: the item's order already puts it after the Commit pressure check, and a page file frees no
+            // memory.
             item.actions.push(
-                "Apply the fixes of the Commit pressure check first: they also free memory."
+                "Apply the fixes of the Commit pressure check: where it lists them, a WSL memory cap and unloading \
+                 models also free memory; its page file size does not."
                     .to_owned(),
             );
             item.after.push("D4".to_owned());
@@ -5028,19 +5417,22 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             item.sources
                 .push(format!("fact memory: {}", f.provenance()));
         }
-        if let (Some((_, m)), true) = (
-            ctx.memory_speed(),
+        // T4-16: what the fixes give a local model: an end to the paging, not a token rate above the memory's speed;
+        // T4-15: the channels the modules use.
+        if let (Some(d), true) = (
+            ctx.dram(),
             whole
                 .workloads
                 .iter()
                 .any(|(w, a)| *w == Workload::Ai && a.on_seconds(kind(ResourceKind::Mem)) > 0),
         ) {
             item.ceiling = Some(format!(
-                "For a model that runs from system memory, each token reads the part of the model held there once: \
-                 at the {:.1} GB/s of {m} MT/s dual-channel memory, 10 GB in system memory allow at most about {:.0} \
-                 tokens per second.",
-                value::dram_bandwidth(m) / 1e9,
-                value::dram_bandwidth(m) / 1e10
+                "Enough free memory stops the paging, but a local model that runs partly from system memory gets no \
+                 faster than that memory: each token reads that part, so at about {:.1} GB/s ({}) every 10 GB of it \
+                 limits the rate to about {:.0} tokens per second. {MOE_NOTE}",
+                d.bandwidth() / 1e9,
+                d.text(),
+                d.bandwidth() / 1e10
             ));
         }
         item.purchase = kit.map(|text| Purchase {
@@ -5161,11 +5553,12 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 words::duration(commit_on),
                 whole.text(),
                 whole.range(),
+                // T4-37: the RAM, a word the user knows, not "memory itself".
                 if their_mem == 0 {
-                    "during that time memory itself did not run short".to_owned()
+                    "during that time the RAM itself did not run short".to_owned()
                 } else {
                     format!(
-                        "memory itself ran short in only {} of the time of {}",
+                        "the RAM itself ran short in only {} of the time of {}",
                         words::pct(m),
                         if with_commit.len() == 1 {
                             "that workload"
@@ -5230,9 +5623,10 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                     .to_owned(),
             ),
             _ => {
+                // T4-39: the dialog's path as the Commit pressure check gives it.
                 item.actions.push(
-                    "Check that the page file is not turned off or capped small (System, Advanced system \
-                     settings, Performance, Virtual memory): let Windows manage it, or give it a custom size."
+                    "Check that the page file is not turned off or capped small (Win+R, SystemPropertiesPerformance, \
+                     Advanced, Virtual memory, Change): let Windows manage it, or give it a custom size."
                         .to_owned(),
                 );
                 if d4 == Some(Day0State::Ok) {
@@ -5243,8 +5637,18 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 }
             }
         }
+        // T4-39: freeing commit is free and immediate; an advised item only (information gives no step).
+        if !information {
+            item.actions.push(
+                "When commit nears the limit, close or restart the programs that hold the most of it (the item's \
+                 Cause line names them); for a local AI runtime, unload the models you are not using."
+                    .to_owned(),
+            );
+        }
+        // T4-38: more RAM raises the limit too; the page file does it for free.
         item.notes.push(
-            "No RAM purchase: a full commit limit with free RAM is fixed by the pagefile, not by more RAM."
+            "No RAM purchase: more RAM would also raise the commit limit, but a larger page file raises it for free \
+             while the RAM is not full."
                 .to_owned(),
         );
         item.notes.extend(note.clone());
@@ -5384,16 +5788,27 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             let information = designed && deficit.is_none_or(|d| d < COOLING_DEFICIT_ADVISED);
             let during = workloads_text(&clean, |a| a.tag_seconds(Tag::ThermalLimit))
                 .map_or(String::new(), |t| format!(" (by workload: {t})"));
+            // T4-41: the clock the loss is measured against, as `deficit` takes it.
+            let reference =
+                if learned.is_some_and(|l| clocks.is_some_and(|c| l.mhz > c.reference_mhz)) {
+                    "the clock of the runs that started cool"
+                } else {
+                    "the clock of the first seconds"
+                };
             let summary = if information {
+                // T4-40: both thresholds named, each against its clock.
                 format!(
-                    "The CPU reached its temperature limit and ran below the clock of its first seconds in {} of the \
-                     {} during which all its cores were busy{during}.{held} This processor boosts until that limit \
-                     by design; Perfy advises on cooling only when the clock falls {} or more below that{}.",
+                    "The CPU reached its temperature limit and ran at least {:.0} % below {reference} in {} of the {} \
+                     during which all its cores were busy{during}.{held} This processor boosts until its temperature \
+                     limit by design; Perfy advises on cooling only when the clock at the limit is {} or more below \
+                     {reference}{}.",
+                    // 1 - 0.9 is 0.0999... in binary: rounded, as the threshold is a whole percent.
+                    ((1.0 - crate::tags::CLOCK_DEFICIT_RATIO) * 100.0).round(),
                     words::pct(share.min(1.0)),
                     words::duration(cpu_on),
                     words::pct(COOLING_DEFICIT_ADVISED),
                     deficit.map_or(String::new(), |d| format!(
-                        ", and it fell {}",
+                        ", and it was {} below",
                         words::pct(d)
                     ))
                 )
@@ -5409,11 +5824,12 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             // 221c (cpu-support.md §1.2), BC-2947: a laptop's cooler is part of the laptop (the shared laptop test).
             let laptop = cpu::laptop(ctx).is_some();
             // DEC-204: the gain of a better cooler, bounded by the measured loss.
+            // T4-41: one bound, against the clock the loss is measured from.
             if let Some(d) = deficit {
                 let r = 1.0 / (1.0 - d);
                 item.ceiling = Some(format!(
-                    "{} raises the all-core clock by at most the loss measured against the first seconds: {}, an \
-                     upper bound; long all-core work speeds up less than the clock.",
+                    "{} can give back the clock lost at the limit, measured against {reference}: {}. Long all-core \
+                     work speeds up less than the clock.",
                     if laptop {
                         "Cooling that removes more heat (clean vents and fans, a stronger fan mode)"
                     } else {
@@ -5489,10 +5905,16 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                         .to_owned(),
                 );
             } else {
+                // T4-42: dust first, as on a laptop; where the fan curves are set.
+                item.actions.push(
+                    "Clean dust from the cooler's fins, the fans and the case filters.".to_owned(),
+                );
                 item.actions
                     .push("Check the cooler mounting and the thermal paste.".to_owned());
-                item.actions
-                    .push("Check the fan curves and the case airflow.".to_owned());
+                item.actions.push(
+                    "Check the fan curves (in the BIOS or the board maker's app) and the case airflow."
+                        .to_owned(),
+                );
                 // DEC-204: a cooler purchase only with a measured bound of at least DISPLAY_GAIN_MIN, as GAME.gpu and
                 // the CPU purchase require (review L2: a deficit of 0 gave a purchase whose gain was "at most 0 %").
                 if deficit.is_some_and(|d| 1.0 / (1.0 - d) >= DISPLAY_GAIN_MIN) {
@@ -5503,8 +5925,8 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                     });
                 } else if deficit.is_some() {
                     item.notes.push(format!(
-                        "No cooler purchase: the clock lost at the limit is under {} of the first seconds' clock, so \
-                         a better cooler would gain little.",
+                        "No cooler purchase: the clock lost at the limit is under {} of {reference}, so a better \
+                         cooler would gain little.",
                         words::pct(1.0 - 1.0 / DISPLAY_GAIN_MIN)
                     ));
                 } else {
@@ -5601,16 +6023,22 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             .filter(|c| c.is_finite())
             .reduce(f64::max);
         let peak_text = peak.map_or(String::new(), |c| format!(", up to {c:.0} °C"));
+        // T4-47: one drive or several, and what the counters show in plain words.
+        let several = names.len() > 1;
         let mut item = TelemetryItem::new(
             RuleKey::CrossNvme,
             None,
             episode_share(&nvme, aggs),
             format!(
-                "The NVMe drive {} reported thermal management {} for {} in all{peak_text}: while it manages its \
-                 temperature it may slow its reads and writes.",
+                "The NVMe {} {} slowed {} to lower {} temperature {} for {} in all{peak_text}, as {} \
+                 thermal-management counters show: while a drive does this, its reads and writes may be slower.",
+                if several { "drives" } else { "drive" },
                 names.into_iter().collect::<Vec<_>>().join(", "),
+                if several { "themselves" } else { "itself" },
+                if several { "their" } else { "its" },
                 words::count(nvme.len(), "time", "times"),
-                words::duration(u64::try_from(throttled).unwrap_or(0))
+                words::duration(u64::try_from(throttled).unwrap_or(0)),
+                if several { "their" } else { "its" }
             ),
         );
         item.evidence.push(ev(
@@ -5631,13 +6059,18 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 .missing
                 .push("telemetry disk.temp of the drive during those episodes".to_owned()),
         }
+        // T4-47: no acronym, and the temperature only when it was read.
         item.notes.push(
-            "Perfy does not read the drive's own temperature thresholds (WCTEMP and CCTEMP); it reports the \
-             composite temperature and the drive's thermal-management counters."
+            "Perfy does not read the drive's own warning and critical temperatures; it reads the drive's \
+             thermal-management counters and, when available, its temperature."
                 .to_owned(),
         );
-        item.actions
-            .push("Check the M.2 heatsink, its thermal pad and the airflow over it.".to_owned());
+        // T4-48: the step does not assume a heatsink is fitted; many boards ship one for each M.2 slot.
+        item.actions.push(
+            "Check that the drive sits under a heatsink (many boards ship one for each M.2 slot: fit it if it is \
+             unused), that its thermal pad touches the drive, and that air flows over it."
+                .to_owned(),
+        );
         let mut item = finish(
             item,
             ctx.severity(None, ResourceKind::Disk),
@@ -5645,16 +6078,7 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             false,
             met,
         );
-        let reason = format!(
-            "{} on {}{}",
-            words::count(nvme.len(), "episode", "episodes"),
-            words::count(days, "day", "days"),
-            if met {
-                String::new()
-            } else {
-                format!(", not enough for advice: {}", recurrence.text())
-            }
-        );
+        let reason = episode_reason(nvme.len(), days, &recurrence, met);
         sure(&mut item, &reason);
         // DEC-206: the programs whose I/O the throttled episodes carried.
         with_cause(&mut item, t, ResourceKind::Disk, |e| {
@@ -5708,23 +6132,30 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             .push("Move data that is written often or in long runs to an SSD.".to_owned());
         // 249 (AR-08): a purchase only when the facts file names the model SMR; otherwise the cause is not known.
         if fact.is_some() {
+            // T4-49: the acronym explained.
             item.purchase = Some(Purchase {
-                text: "an SSD, or a CMR hard disk, for data written in long runs".to_owned(),
+                text: "an SSD, or a CMR (conventional, not shingled) hard disk, for data written in long runs"
+                    .to_owned(),
                 cost: Cost::Medium,
                 status: PurchaseStatus::AfterFreeFixes,
             });
         }
         if let Some(f) = fact {
+            // T4-11: the maker's workload rating counts the data read and written, not the writes alone.
             if let Some(tb) = f.value.rated_tb_per_year {
                 item.notes.push(format!(
-                    "Compare the yearly writes with the rated workload of {tb} TB per year."
+                    "Compare the data the disk reads and writes in a year with its rated workload of {tb} TB per \
+                     year: the maker's rating counts both."
                 ));
             }
             item.sources
                 .push(format!("fact SMR drive: {}", f.provenance()));
         } else {
+            // T4-49: Perfy's list, not "the facts file"; the summary names a likely cause, which this cannot confirm.
             item.notes.push(
-                "Whether the disk records with SMR is not in the facts file, so the cause is not named.".to_owned(),
+                "Perfy's list of drives does not say whether this disk uses SMR (shingled) recording, so the cause \
+                 cannot be confirmed."
+                    .to_owned(),
             );
         }
         item.missing.push(
@@ -5738,16 +6169,7 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             false,
             met,
         );
-        let reason = format!(
-            "{} on {}{}",
-            words::count(smr.len(), "episode", "episodes"),
-            words::count(days, "day", "days"),
-            if met {
-                String::new()
-            } else {
-                format!(", not enough for advice: {}", recurrence.text())
-            }
-        );
+        let reason = episode_reason(smr.len(), days, &recurrence, met);
         sure(&mut item, &reason);
         // 249 (AR-08): without the SMR fact the cause is not known: information, the step an option.
         if fact.is_none() {
@@ -5835,16 +6257,7 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             false,
             met,
         );
-        let reason = format!(
-            "{} on {}{}",
-            words::count(degraded, "episode", "episodes"),
-            words::count(days, "day", "days"),
-            if met {
-                String::new()
-            } else {
-                format!(", not enough for advice: {}", recurrence.text())
-            }
-        );
+        let reason = episode_reason(degraded, days, &recurrence, met);
         sure(&mut item, &reason);
         // DEC-206: the dates of the weak-link episodes (traffic is not measured per program).
         with_cause_if_any(&mut item, t, ResourceKind::Net, |e| {

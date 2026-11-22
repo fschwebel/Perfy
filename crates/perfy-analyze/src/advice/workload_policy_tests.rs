@@ -511,8 +511,10 @@ fn a_compiler_without_a_cache_gets_the_step_and_a_bounded_cpu_purchase() {
     let i = find(&a, RuleKey::BuildCpu).expect("BUILD.cpu");
     assert_eq!(i.phase, Phase::Advised, "{i:?}");
     assert!(
-        i.actions[0].starts_with("Use a compiler cache (sccache, ccache or buildcache)")
-            && i.actions[0].contains("rustc.exe"),
+        // T4-08: only sccache wraps rustc, and the step says that Perfy cannot see a cache that runs.
+        i.actions[0].starts_with(
+            "Use a compiler cache for repeated builds (sccache for rustc.exe): none was"
+        ) && i.actions[0].ends_with("skip this step if it is."),
         "{:?}",
         i.actions
     );
@@ -597,7 +599,8 @@ fn boost_to_the_temperature_limit_within_15_percent_is_information() {
         "{i:?}"
     );
     assert!(
-        i.summary.contains("boosts until that limit by design")
+        i.summary
+            .contains("boosts until its temperature limit by design")
             && i.summary.contains("(by workload: compiling 100 %)"),
         "{}",
         i.summary
@@ -721,6 +724,8 @@ fn the_wsl_cap_once_is_not_advised() {
                 let mut s = session(Workload::Build, d, 1800);
                 s.start = Timestamp::from_secs(NOW - d * DAY + k * 1800);
                 s.end = Timestamp::from_secs(NOW - d * DAY + (k + 1) * 1800);
+                // T4-10: builds that run in WSL; a Windows build gets no cap step.
+                s.top = vec![("vmmemwsl.exe".to_owned(), 0.8)];
                 sessions.push(s);
             }
         }

@@ -19,7 +19,7 @@ D2 Memory profile (EXPO): advised (Info, cost free, confidence Medium)
     2. Check in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1); if it shows 2:1, set UCLK DIV1 MODE to UCLK equal to MEMCLK.
     3. Run a dedicated memory stress test for several hours.
     4. Perfy cannot read the System log yet: for the next 14 days, check Event Viewer (Windows Logs, System) for WHEA-Logger events 18, 19 or 47, Kernel-Power 41 or BugCheck 1001 that appear after the change; on any of them, roll back to JEDEC (profile disabled).
-  Ceiling: Dual-channel memory moves at most 76.8 GB/s at 4800 MT/s and 96.0 GB/s at 6000 MT/s: up to 25 % more; programs that wait on memory gain at most that, local language models that run from system memory the most, games and builds less.
+  Ceiling: Memory moves at most 76.8 GB/s at 4800 MT/s and 96.0 GB/s at 6000 MT/s (two channels assumed): up to 25 % more. Programs limited by memory bandwidth gain at most that; local language models that run in system memory come closest, and games and builds gain less.
   Notes:
     - SoC voltage not recorded yet (Ryzen Master SDK).
 

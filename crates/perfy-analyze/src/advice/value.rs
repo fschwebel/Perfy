@@ -136,13 +136,69 @@ pub fn grouped(n: u64) -> String {
     out
 }
 
+/// Bytes moved per transfer by one memory channel (64 bits: one DDR4 module, or the two 32-bit subchannels of a DDR5
+/// module).
+pub const DRAM_BYTES_PER_CHANNEL: f64 = 8.0;
+/// The channels assumed when the inventory does not tell which ones the modules use: a desktop's two.
+pub const DRAM_CHANNELS_ASSUMED: u32 = 2;
 /// Bytes moved per transfer by a dual-channel desktop memory system (2 × 64-bit channels).
-pub const DRAM_BYTES_PER_TRANSFER: f64 = 16.0;
+pub const DRAM_BYTES_PER_TRANSFER: f64 = DRAM_BYTES_PER_CHANNEL * DRAM_CHANNELS_ASSUMED as f64;
 
-/// `bw_dram` (ai-inference.md §3): the theoretical system memory bandwidth, 16 B × MT/s, bytes/s (76.8 GB/s at
-/// 4800 MT/s, 96 GB/s at 6000).
+/// `bw_dram` (ai-inference.md §3) with two channels assumed: 16 B × MT/s, bytes/s (76.8 GB/s at 4800 MT/s, 96 GB/s at
+/// 6000). The advice reads the channels the modules use ([`memory_channels`], [`dram_bandwidth_on`]).
 pub fn dram_bandwidth(mts: u32) -> f64 {
-    DRAM_BYTES_PER_TRANSFER * f64::from(mts) * 1e6
+    dram_bandwidth_on(mts, DRAM_CHANNELS_ASSUMED)
+}
+
+/// The theoretical system memory bandwidth of `channels` 64-bit channels at `mts`, bytes/s: 8 B × channels × MT/s
+/// (38.4 GB/s on one channel at 4800 MT/s, 76.8 GB/s on two).
+pub fn dram_bandwidth_on(mts: u32, channels: u32) -> f64 {
+    DRAM_BYTES_PER_CHANNEL * f64::from(channels) * f64::from(mts) * 1e6
+}
+
+/// The memory channels the installed modules use, as Memory slots reads them (each module's bank locator, else its
+/// device locator, [`super::slots::channel_of`]): the number of distinct channels when every module's channel is
+/// known, one for a single module; `None` when Perfy cannot tell (no module, a channel not named, or fewer modules
+/// listed than `memory.count`), where the advice assumes [`DRAM_CHANNELS_ASSUMED`] and says so. T4-15, T1-06
+/// (BC-3110): the bandwidth was 16 B × MT/s whatever the population, twice the real one with one module or with every
+/// module on one channel.
+pub fn memory_channels(inv: super::rules::Inv<'_>) -> Option<u32> {
+    let modules = inv.indices("memory");
+    let listed = u64::try_from(modules.len()).ok()?;
+    if listed == 0
+        || inv
+            .get("memory.count")
+            .and_then(count)
+            .is_some_and(|n| n != listed)
+    {
+        return None;
+    }
+    if listed == 1 {
+        return Some(1);
+    }
+    let mut channels: Vec<String> = Vec::new();
+    for i in &modules {
+        let bank = inv.get(&format!("memory.{i}.bank"));
+        let locator = inv.get(&format!("memory.{i}.locator"));
+        match super::slots::channel_of(bank, locator) {
+            super::slots::Channel::Known(p) => {
+                if !channels.contains(&p.channel) {
+                    channels.push(p.channel);
+                }
+            }
+            super::slots::Channel::Unknown(_) => return None,
+        }
+    }
+    u32::try_from(channels.len()).ok().filter(|n| *n > 0)
+}
+
+/// "one channel", "two channels", "4 channels".
+pub fn channels_text(channels: u32) -> String {
+    match channels {
+        1 => "one channel".to_owned(),
+        2 => "two channels".to_owned(),
+        n => format!("{n} channels"),
+    }
 }
 
 /// `bw_vram` (ai-inference.md §3) from a GPU fact's or ADLX's `VRAMBandwidth` in GB/s, bytes/s.
@@ -154,7 +210,8 @@ pub fn vram_bandwidth(gbps: u32) -> f64 {
 /// once, so with `vram_bytes` in VRAM and `ram_bytes` read from system memory
 /// `time per token ≥ vram_bytes / bw_vram + ram_bytes / bw_dram` and the ceiling is its inverse, in tokens/s.
 /// The sizes stand in for the weights (`vram_p` and `shared_p` include the KV cache), so the ceiling is a lower
-/// bound of the true ceiling. `None` without bytes, or without a positive bandwidth for a part that has bytes.
+/// bound of the true ceiling; a mixture-of-experts model reads only its active experts per token and can exceed it
+/// further (T4-04). `None` without bytes, or without a positive bandwidth for a part that has bytes.
 pub fn token_ceiling(vram_bytes: u64, ram_bytes: u64, bw_vram: f64, bw_dram: f64) -> Option<f64> {
     let part = |bytes: u64, bw: f64| match bytes {
         0 => Some(0.0),
@@ -171,8 +228,8 @@ pub struct CeilingGains {
     /// Everything in VRAM (`ram_bytes` moved to VRAM): a smaller model or quantisation, a shorter context, or
     /// closing the programs that hold VRAM. `None` when the model already is all in VRAM.
     pub all_in_vram: Option<f64>,
-    /// EXPO: system memory bandwidth × `expo` (1.25 from DDR5-4800 to 6000). `None` without a part in system
-    /// memory.
+    /// The memory profile: system memory bandwidth × `expo` (the profile's speed over the configured one, 1.25 from
+    /// DDR5-4800 to 6000). `None` without a part in system memory.
     pub expo: Option<f64>,
 }
 
@@ -283,6 +340,61 @@ mod tests {
         assert!(close(vram_bandwidth(640), 640e9));
         assert!(close(dram_bandwidth(4800), 76.8e9));
         assert!(close(dram_bandwidth(6000), 96e9));
+        assert!(close(dram_bandwidth_on(4800, 1), 38.4e9));
+        assert!(close(dram_bandwidth_on(4800, 4), 153.6e9));
+    }
+
+    fn snapshot(items: &[(&str, &str)]) -> perfy_model::inventory::Snapshot {
+        let items = items
+            .iter()
+            .map(|(k, v)| perfy_model::inventory::Item::new(k, v).expect("item"))
+            .collect();
+        perfy_model::inventory::Snapshot::new(perfy_model::time::Timestamp::from_secs(0), items)
+            .expect("snapshot")
+    }
+
+    fn channels_of(items: &[(&str, &str)]) -> Option<u32> {
+        let s = snapshot(items);
+        memory_channels(super::super::rules::Inv(Some(&s)))
+    }
+
+    /// T4-15, T1-06 (BC-3110): the channels come from the modules' locators, as Memory slots reads them; two modules
+    /// on channel A are one channel, not the two the bandwidth assumed.
+    #[test]
+    fn the_channels_are_read_from_the_modules_locators() {
+        let a1 = [
+            ("memory.0.bank", "P0 CHANNEL A"),
+            ("memory.0.locator", "DIMMA2"),
+        ];
+        assert_eq!(channels_of(&a1), Some(1), "one module");
+        let two = [
+            ("memory.0.bank", "P0 CHANNEL A"),
+            ("memory.1.bank", "P0 CHANNEL B"),
+            ("memory.count", "2"),
+        ];
+        assert_eq!(channels_of(&two), Some(2));
+        let one_channel = [
+            ("memory.0.bank", "P0 CHANNEL A"),
+            ("memory.0.locator", "DIMMA1"),
+            ("memory.1.bank", "P0 CHANNEL A"),
+            ("memory.1.locator", "DIMMA2"),
+        ];
+        assert_eq!(channels_of(&one_channel), Some(1), "both on channel A");
+        let intel = [
+            ("memory.0.locator", "Controller0-ChannelA-DIMM1"),
+            ("memory.1.locator", "Controller1-ChannelA-DIMM1"),
+        ];
+        assert_eq!(channels_of(&intel), Some(2), "one channel per controller");
+        let unnamed = [
+            ("memory.0.locator", "DIMM 0"),
+            ("memory.1.locator", "DIMM 1"),
+        ];
+        assert_eq!(channels_of(&unnamed), None, "no channel named");
+        let missing = [("memory.0.bank", "P0 CHANNEL A"), ("memory.count", "2")];
+        assert_eq!(channels_of(&missing), None, "a module not listed");
+        assert_eq!(channels_of(&[]), None, "no module");
+        assert_eq!(channels_text(1), "one channel");
+        assert_eq!(channels_text(4), "4 channels");
     }
 
     /// AI.3: a 21.4 GB placement on the RX 9070, 15.1 GB in VRAM and 6.3 GB in system memory at 4800 MT/s:

@@ -27,11 +27,11 @@ BUILD: 10 sessions, 0.8 h on 5 days, mean confidence 0.99 (High)
       - cause: cl.exe 19 % of CPU time, MsMpEng.exe 7.8 %, other 73 %; Compiling 100 %
       - when: 10 times on 5 days, 49 min in all; longest 4 min on 2026-10-04 10:00 UTC, 4 min on 2026-10-04 12:00, 4 min on 2026-10-05 10:00
       - telemetry label.role.cpu_all: all cores limited 100 % of compiling time
-      - telemetry workload_session.top: compilers among the busiest programs, without a compiler cache: cl.exe
+      - telemetry workload_session.top: compilers among the busiest programs, no compiler cache among them: cl.exe
       - telemetry recurrence: every core limited compiling for 10 min or more on 0 days; advice needs 3 days
       - telemetry data period: 49 min of compiling in 10 sessions on 5 days, 2026-10-04 to 2026-10-08
     Free fixes:
-      1. Use a compiler cache (sccache, ccache or buildcache) for repeated builds: cl.exe ran without one.
+      1. Use a compiler cache for repeated builds (sccache, ccache or buildcache): none was among the programs with 5 % or more of the builds' CPU time, so Perfy cannot tell whether one is in use; skip this step if it is.
     Sources:
       - fact cpu line-up: AMD product pages; AMD (Computex 2026); press, as of 2026-10-03, valid until 2027-01-01
     Notes:
@@ -53,9 +53,9 @@ AI: 3 sessions, 0.1 h on 3 days, mean confidence 0.74 (Medium)
       - telemetry recurrence: part of the model ran from system memory for 5 min or more on 0 days; advice needs 3 days
       - telemetry data period: 6 min of local AI use in 3 sessions on 3 days, 2026-10-05 to 2026-10-09
     Free fixes:
-      1. Raise the runtime's GPU layers setting (llama-server: --n-gpu-layers, or -ngl, at its maximum; Ollama and LM Studio: their GPU layers or GPU offload option at its maximum); if the model does not fit in VRAM, use a smaller quantisation or a shorter context (Perfy did not compare the model's size with the VRAM: one of them was not read).
+      1. Raise the runtime's GPU layers setting (llama-server: -ngl all; Ollama: the model parameter for the number of layers on the GPU; LM Studio: GPU Offload at its maximum); if the model does not fit in VRAM, use a smaller quantisation or a shorter context (Perfy did not compare the model's size with the VRAM: one of them was not read).
     Notes:
-      - The Memory profile check has no conclusion yet; check it first.
+      - The Memory profile check has no conclusion yet (see Memory profile for what it is missing), so no gain from the memory profile is given.
       - Early signal from 6 min of local AI use in 3 sessions on 3 days, 2026-10-05 to 2026-10-09: shown as information until the evidence minimum (≥ 3 sessions and ≥ 1 h) is met.
 
 OTHER: 0 sessions, 0.3 h on 5 days, mean confidence 0.86 (High)
@@ -64,8 +64,8 @@ OTHER: 0 sessions, 0.3 h on 5 days, mean confidence 0.86 (High)
   Limiters (dominant share): DISK B Fixture HDD 55.6 %, COMMIT 44.4 %
 
 Cross-workload:
-  X.commit Commit pressure without physical pressure: early signal (cost free, score 0.032, confidence Low)
-    Windows' commit limit (RAM plus the page file) was nearly reached in 8 min of 1.2 h of use over 8 days from 2026-10-04 to 2026-10-11 (by workload: general use 100 %); during that time memory itself did not run short. When the limit is reached, programs can fail to get memory although the RAM is not full. Confidence low: 0 days with at least 10 min near the limit, fewer than the 3 needed.
+  X.commit Commit limit nearly reached while RAM was free: early signal (cost free, score 0.032, confidence Low)
+    Windows' commit limit (RAM plus the page file) was nearly reached in 8 min of 1.2 h of use over 8 days from 2026-10-04 to 2026-10-11 (by workload: general use 100 %); during that time the RAM itself did not run short. When the limit is reached, programs can fail to get memory although the RAM is not full. Confidence low: 0 days with at least 10 min near the limit, fewer than the 3 needed.
     Evidence:
       - cause: System 33 % of the commit charge, dwm.exe 33 %, explorer.exe 33 %; General use 100 %
       - when: 4 times on 4 days, 8 min in all; longest 2 min on 2026-10-04 16:00 UTC, 2 min on 2026-10-06 16:00, 2 min on 2026-10-08 16:00
@@ -76,6 +76,7 @@ Cross-workload:
     After: D4
     Free fixes:
       1. Apply the page file fix of the Commit pressure check: it sizes the page file from the last 7 days.
+      2. When commit nears the limit, close or restart the programs that hold the most of it (the item's Cause line names them); for a local AI runtime, unload the models you are not using.
     Notes:
-      - No RAM purchase: a full commit limit with free RAM is fixed by the pagefile, not by more RAM.
+      - No RAM purchase: more RAM would also raise the commit limit, but a larger page file raises it for free while the RAM is not full.
       - Early signal from 1.2 h of use on 8 days, 2026-10-04 to 2026-10-11: shown as information until it recurs.

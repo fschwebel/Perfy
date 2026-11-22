@@ -48,7 +48,7 @@ All per second, for the inference process P (the AI workload's process) and the 
 | `adapter_p` | the adapter on which P holds the most GPU memory (`gpu.proc.*`); the stored engine use is not per adapter | which GPU runs the model |
 | `vram_others` | `gpu.vram.dedicated` of P's adapter minus `vram_p` | VRAM taken by other programs |
 | `bw_vram` | ADLX `VRAMBandwidth` (640 GB/s on the RX 9070) | VRAM ceiling |
-| `bw_dram` | 16 B × memory MT/s from the inventory (76.8 GB/s at 4800, 96 GB/s at 6000) | system RAM ceiling (theoretical) |
+| `bw_dram` | 8 B × channels × memory MT/s from the inventory, the channels from the modules' locators, two assumed when not read (76.8 GB/s at 4800 on two channels, 96 GB/s at 6000) | system RAM ceiling (theoretical) |
 
 New in this proposal: per-process `shared_p` and `vram_others` as stored series of the AI session, and `adapter_p` as
 a label input. Everything else is collected already.
@@ -99,22 +99,29 @@ In order:
 
 ### 4.4 Ceilings
 
-One token reads every resident weight once. With `b_v` bytes in VRAM and `b_r` bytes read from system RAM:
+One token of a dense model reads every resident weight once (a mixture-of-experts model reads only its active
+experts). With `b_v` bytes in VRAM and `b_r` bytes read from system RAM:
 
     time per token ≥ b_v / bw_vram + b_r / bw_dram        ceiling = 1 / that
 
-- Shown as "At most about 9 tokens per second as the model is placed now (15 GiB in graphics memory, 6 GiB in system
-  memory at 76.8 GB/s); a cautious figure. With the whole model in graphics memory, at most about 28." in the wording
-  of the advice (plain language, a bound, no formula; N5 uif), so that the user compares it with the runtime's own
-  figure. Without offload the RAM term is 0.
+- The advice (T4-04, BC-3113) shows it as "Estimated token-rate limits, with 14.1 GiB of the model in graphics memory
+  and 5.9 GiB in system memory at about 76.8 GB/s (4800 MT/s, two channels): about 9 tokens per second as the model
+  is placed now; about 30 with the whole model in graphics memory; about 11 with the memory profile. Perfy counts
+  the AI process's whole memory as the model, so the real limits are somewhat higher; their ratios still show what
+  each change gains. A mixture-of-experts model reads only part of its weights per token and can run faster." (plain
+  language, no formula), so that the user compares it with the runtime's own figure: the figures are not "at most"
+  bounds, since the sizes overstate the weights. Without offload the RAM term is 0. The Now page's AI card still
+  writes "At most about ...; a cautious figure" with two channels assumed (`perfy` crate, not changed by T4).
 - `b_v` and `b_r` are approximated by `vram_p` and `shared_p` (they overstate weights by the KV cache: the ceiling is
   a lower bound of the true ceiling, stated as such).
-- The same formula gives the gain of each fix: everything in VRAM (`b_r = 0`), EXPO (`bw_dram` × 1.25), a card with
-  more bandwidth (advisor.md keeps product names out).
+- The same formula gives the gain of each fix: everything in VRAM (`b_r = 0`), the memory profile (`bw_dram` × the
+  profile's speed over the configured one, from D2's speeds: 1.25 from DDR5-4800 to 6000, T4-03), a card with more
+  bandwidth (advisor.md keeps product names out).
 - Implementation (AI.3, `perfy_analyze::advice::value`): `token_ceiling(b_v, b_r, bw_vram, bw_dram)` and
-  `ceiling_gains` (now, all in VRAM, EXPO); `vram_bandwidth(GB/s)` from the GPU fact or ADLX, `dram_bandwidth(MT/s)`
-  = 16 B × MT/s. A ceiling needs bytes and a positive bandwidth for each part that has bytes; otherwise none is
-  shown.
+  `ceiling_gains` (now, all in VRAM, EXPO); `vram_bandwidth(GB/s)` from the GPU fact or ADLX,
+  `dram_bandwidth_on(MT/s, channels)` = 8 B × channels × MT/s with the channels of `memory_channels` (the modules'
+  bank or device locators; T4-15, BC-3110), two assumed and said when they are not read (`dram_bandwidth(MT/s)`).
+  A ceiling needs bytes and a positive bandwidth for each part that has bytes; otherwise none is shown.
 
 ### 4.5 Hidden slow-downs (tags, each with its action)
 

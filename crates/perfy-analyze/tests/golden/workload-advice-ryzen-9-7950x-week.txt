@@ -30,13 +30,13 @@ BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
     All CPU cores were busy and limited compiling in 70 % of 3.0 h of compiling over 6 days: the build used the whole processor, as a parallel build is designed to. Perfy is confident: the readings behind this were clear.
     Evidence:
       - telemetry label.role.cpu_all: all cores limited 70 % of compiling time
-      - telemetry workload_session.top: compilers among the busiest programs, without a compiler cache: cl.exe
+      - telemetry workload_session.top: compilers among the busiest programs, no compiler cache among them: cl.exe
       - telemetry recurrence: every core limited compiling for 10 min or more on 6 days (last: 2026-09-30, 2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04
     Missing:
       - fact: CPU line-up for this CPU
     Free fixes:
-      1. Use a compiler cache (sccache, ccache or buildcache) for repeated builds: cl.exe ran without one.
+      1. Use a compiler cache for repeated builds (sccache, ccache or buildcache): none was among the programs with 5 % or more of the builds' CPU time, so Perfy cannot tell whether one is in use; skip this step if it is.
     Sources:
       - fact cpu Ryzen 9 7950X: AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page
     Notes:
@@ -54,9 +54,9 @@ Cross-workload:
     Ceiling: A higher power allowance would let long all-core work run faster, with more heat and power.
     Notes:
       - Nothing to change if the all-core speed is acceptable.
-      - Precision Boost Overdrive raises this allowance; it is a BIOS or Ryzen Master option whose stability you check, and Perfy does not change it.
+      - Precision Boost Overdrive, a BIOS or Ryzen Master option, raises this allowance. AMD's warranty does not cover a processor run beyond its specifications, which this option does, and the PC needs a stability test after the change. Perfy does not change it.
   X.cooling CPU thermal limit: ok (cost -, score 0.155, confidence High)
-    The CPU reached its temperature limit and ran below the clock of its first seconds in 27 % of the 2.2 h during which all its cores were busy (by workload: compiling 100 %). This processor boosts until that limit by design; Perfy advises on cooling only when the clock falls 15 % or more below that. Confidence high: 3 days with at least 10 min at the limit.
+    The CPU reached its temperature limit and ran at least 10 % below the clock of the first seconds in 27 % of the 2.2 h during which all its cores were busy (by workload: compiling 100 %). This processor boosts until its temperature limit by design; Perfy advises on cooling only when the clock at the limit is 15 % or more below the clock of the first seconds. Confidence high: 3 days with at least 10 min at the limit.
     Evidence:
       - cause: not attributed: no stored episode covers these seconds
       - when: no episode stored

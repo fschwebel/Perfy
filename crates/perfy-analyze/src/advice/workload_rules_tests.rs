@@ -283,7 +283,8 @@ fn ai_memory_bandwidth_purchase_waits_for_expo_while_d2_is_advised() {
         ConfidenceClass::Medium,
         "MEM_BW is at most Medium"
     );
-    assert!(i.ceiling.as_deref().unwrap().contains("1.11 ×"));
+    // T4-03: without the modules' speeds (no inventory) no gain of the memory profile is given.
+    assert_eq!(i.ceiling, None);
     // H1-18 (BC-1011): the BIOS update is not named while it is not advised.
     assert!(
         i.actions.iter().all(|x| !x.contains("BIOS")),
@@ -315,6 +316,195 @@ fn ai_memory_bandwidth_purchase_waits_for_expo_while_d2_is_advised() {
         PurchaseStatus::AfterFreeFixes
     );
     assert!(i.after.is_empty());
+}
+
+/// `run` with an inventory of `items`.
+fn run_on(t: &WorkloadTelemetry, day0: Option<&Advice>, items: &[(&str, &str)]) -> WorkloadAdvice {
+    let items = items
+        .iter()
+        .map(|(k, v)| perfy_model::inventory::Item::new(k, v).unwrap())
+        .collect();
+    let inv = Snapshot::new(Timestamp::from_secs(NOW), items).unwrap();
+    evaluate(&WorkloadInputs {
+        now: Timestamp::from_secs(NOW),
+        telemetry: t,
+        day0,
+        inventory: Some(&inv),
+        facts: &PlatformFacts::builtin(),
+        history: None,
+        power_limits: None,
+    })
+}
+
+/// Two modules of `part` at `configured`, on channels A and B, and a 16 GiB discrete card.
+fn kit(part: &'static str, configured: &'static str) -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("memory.0.bank", "P0 CHANNEL A"),
+        ("memory.0.configured_speed", configured),
+        ("memory.0.part_number", part),
+        ("memory.1.bank", "P0 CHANNEL B"),
+        ("memory.1.configured_speed", configured),
+        ("memory.1.part_number", part),
+        ("memory.count", "2"),
+        ("gpu.0.kind", "discrete"),
+        ("gpu.0.vram", "16 GiB"),
+    ]
+}
+
+/// T4-03 (BC-3111): the memory profile's gain was 1.25 times for every kit (DDR5-6000 over 4800). A DDR5-5600 kit at
+/// 4800 MT/s is 1.17 times as fast, and the gain follows: 50 % of the time limited, at most about 8 % more tokens per
+/// second, not 11 %. Seen failing before the fix: "memory about 1.25 times as fast ... (1.11 ×)".
+#[test]
+fn the_memory_profile_gain_follows_the_kits_rated_speed() {
+    let advised = day0(RuleId::D2, Day0State::Advised);
+    let a = run_on(
+        &membw_ai(),
+        Some(&advised),
+        &kit("CMK32GX5M2B5600C36", "4800 MT/s"),
+    );
+    let i = item(&section(&a, Workload::Ai).items, RuleKey::AiMemBw).expect("AI.membw");
+    let ceiling = i.ceiling.as_deref().unwrap_or_default();
+    assert!(
+        ceiling.starts_with(
+            "With the memory profile (memory from 4800 to 5600 MT/s, about 1.17 times as fast): at most about 8 % \
+             more tokens per second (1.08 ×)"
+        ),
+        "{ceiling}"
+    );
+    let a = run_on(
+        &membw_ai(),
+        Some(&advised),
+        &kit("CMK32GX5M2B6000Z30", "4800 MT/s"),
+    );
+    let i = item(&section(&a, Workload::Ai).items, RuleKey::AiMemBw).expect("AI.membw");
+    assert!(
+        i.ceiling.as_deref().unwrap_or_default().contains("1.11 ×"),
+        "{:?}",
+        i.ceiling
+    );
+}
+
+/// T4-01 (BC-3112): on a PC without a discrete GPU, inference on the processor got "Part of the model ran from system
+/// memory", the comparison with graphics memory and a GPU layers step. It now says that the model ran on the processor
+/// and gives the step that applies. Seen failing before the fix: the summary started "Part of the local AI model".
+#[test]
+fn a_model_on_a_pc_without_a_discrete_gpu_gets_the_processor_texts() {
+    let integrated = [
+        ("gpu.0.kind", "integrated"),
+        ("memory.0.configured_speed", "4800 MT/s"),
+    ];
+    let a = run_on(&membw_ai(), None, &integrated);
+    let i = item(&section(&a, Workload::Ai).items, RuleKey::AiMemBw).expect("AI.membw");
+    assert_eq!(i.title(), MODEL_ON_PROCESSOR_TITLE);
+    assert!(
+        i.summary
+            .starts_with("The local AI model ran on the processor from system memory"),
+        "{}",
+        i.summary
+    );
+    assert!(!i.summary.contains("graphics memory"), "{}", i.summary);
+    assert_eq!(
+        i.actions,
+        ["Use a smaller quantisation: each token then reads less memory."]
+    );
+    assert_eq!(i.purchase, None);
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
+    // With a discrete GPU, or without the adapters (no inventory), the general texts stay.
+    let a = run_on(&membw_ai(), None, &kit("CMK32GX5M2B6000Z30", "4800 MT/s"));
+    let i = item(&section(&a, Workload::Ai).items, RuleKey::AiMemBw).expect("AI.membw");
+    assert!(
+        i.summary.starts_with("Part of the local AI model"),
+        "{}",
+        i.summary
+    );
+    let a = run(&membw_ai(), None);
+    let i = item(&section(&a, Workload::Ai).items, RuleKey::AiMemBw).expect("AI.membw");
+    assert!(
+        i.summary.starts_with("Part of the local AI model"),
+        "{}",
+        i.summary
+    );
+}
+
+/// The AI process's GPU memory peaked at `peak` GiB in two sessions, without offload medians.
+fn peaked(t: &mut WorkloadTelemetry, peak: u64) {
+    let gib = 1u64 << 30;
+    t.ai_placement = Some(AiPlacement {
+        peak_bytes: peak * gib,
+        sessions: Peaks::of(&[
+            (Timestamp::from_secs(NOW - DAY), peak * gib),
+            (Timestamp::from_secs(NOW - 2 * DAY), peak * gib),
+        ]),
+        offload: None,
+    });
+}
+
+/// T4-02 (BC-3112): MEM_BW means that the AI process's threads ran layers on the processor, outside the GPU memory the
+/// model's size is read from. A 4 GiB GPU part on a 16 GiB card was "needs about 4.6 GiB, fits: put every layer on
+/// the graphics card"; now no size is concluded and the step fills the graphics memory. Seen failing before the fix:
+/// the first step was "Put every layer of the model on the graphics card ...".
+#[test]
+fn layers_on_the_processor_leave_the_models_size_unknown() {
+    let mut t = membw_ai();
+    peaked(&mut t, 4);
+    let a = run_on(&t, None, &kit("CMK32GX5M2B6000Z30", "4800 MT/s"));
+    let i = item(&section(&a, Workload::Ai).items, RuleKey::AiMemBw).expect("AI.membw");
+    assert!(
+        i.actions[0].starts_with("Raise the runtime's GPU layers setting")
+            && i.actions[0].contains("until the graphics memory is nearly full"),
+        "{:?}",
+        i.actions
+    );
+    assert!(
+        i.evidence
+            .iter()
+            .any(|e| e.value.contains("the model's full size is not known")),
+        "{:?}",
+        i.evidence
+    );
+    assert_eq!(i.purchase, None);
+}
+
+/// T4-02: with layers on the processor and the graphics memory full, AI.vram's class is a lower bound; when the GPU
+/// part alone fits in the card, no fit is concluded and no size is given.
+#[test]
+fn ai_vram_sizes_only_a_lower_bound_when_layers_ran_on_the_processor() {
+    let mut t = membw_ai();
+    let vram = ResourceRef::new(ResourceKind::Vram, "1002:7550");
+    for d in &mut t.days {
+        d.on.push((vram.clone(), 900));
+    }
+    let a = run_on(&t, None, &kit("CMK32GX5M2B6000Z30", "4800 MT/s"));
+    let v = item(&section(&a, Workload::Ai).items, RuleKey::AiVram).expect("AI.vram");
+    let p = v
+        .purchase
+        .as_ref()
+        .expect("34.5 GiB is above the 16 GiB card");
+    assert!(
+        p.text.starts_with(
+            "a GPU of at least the 48 GB VRAM class: the model needs more than about 34.5 GiB"
+        ),
+        "{}",
+        p.text
+    );
+    let mut small = t.clone();
+    peaked(&mut small, 10);
+    let a = run_on(&small, None, &kit("CMK32GX5M2B6000Z30", "4800 MT/s"));
+    let v = item(&section(&a, Workload::Ai).items, RuleKey::AiVram).expect("AI.vram");
+    assert_eq!(v.purchase, None);
+    assert!(
+        v.notes
+            .iter()
+            .any(|n| n.starts_with("No graphics card size is given: the AI process held 10.0 GiB")),
+        "{:?}",
+        v.notes
+    );
+    assert!(
+        v.notes.iter().all(|n| !n.contains("which fits")),
+        "{:?}",
+        v.notes
+    );
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
 }
 
 #[test]
@@ -474,8 +664,10 @@ fn episode_items_need_several_episodes_on_several_days() {
         (n.phase, n.confidence),
         (Phase::EarlySignal, ConfidenceClass::Low)
     );
+    // T4-50: below the recurrence the reason is the recurrence's text, which counts the episodes and days once.
     assert!(
-        n.summary.contains("Confidence low: 3 episodes on 1 day"),
+        n.summary
+            .contains("Confidence low: not enough for advice: 3 times on 1 day ("),
         "{}",
         n.summary
     );
@@ -551,7 +743,8 @@ fn episode_items_need_several_episodes_on_several_days() {
     );
 }
 
-/// H1-20: a disk the facts file lists as SMR with a rated workload gets the SMR cause and the rated-workload note.
+/// H1-20: a disk the facts file lists as SMR with a rated workload gets the SMR cause and the rated-workload note. T4-11:
+/// the maker's rating counts the data read and written, so the note compares both, not the writes alone.
 #[test]
 fn an_smr_fact_with_a_rated_workload_names_the_cause_and_the_rating() {
     let mut facts = PlatformFacts::none();
@@ -580,7 +773,8 @@ fn an_smr_fact_with_a_rated_workload_names_the_cause_and_the_rating() {
     assert!(
         h.notes
             .iter()
-            .any(|n| n == "Compare the yearly writes with the rated workload of 55 TB per year."),
+            .any(|n| n == "Compare the data the disk reads and writes in a year with its rated workload of 55 TB \
+                           per year: the maker's rating counts both."),
         "{:?}",
         h.notes
     );
@@ -680,6 +874,54 @@ fn a_memory_purchase_needs_three_days_and_waits_for_the_commit_fixes() {
             behind: vec!["Commit pressure".to_owned()]
         }
     );
+}
+
+/// T4-35, T4-36: X.memory is a whole-PC item; its steps named "the workload", not where the largest users are shown,
+/// nor background programs and those that start with Windows, and called the page file fix of the Commit pressure check
+/// a way to free memory. T4-15, T4-16 (BC-3110): its ceiling assumed two channels as a reading, and gave no effect of
+/// the fixes; with one module it is one channel.
+#[test]
+fn x_memory_steps_cover_the_whole_pc_and_its_ceiling_the_channels() {
+    let d4 = day0(RuleId::D4, Day0State::Advised);
+    let inv = memory_inventory(
+        "DDR5",
+        1,
+        32,
+        4,
+        &[("memory.0.configured_speed", "4800 MT/s")],
+    );
+    let a = evaluate(&WorkloadInputs {
+        now: Timestamp::from_secs(NOW),
+        telemetry: &memory_pressure(3),
+        day0: Some(&d4),
+        inventory: Some(&inv),
+        facts: &PlatformFacts::builtin(),
+        history: None,
+        power_limits: None,
+    });
+    let m = item(&a.cross, RuleKey::CrossMemory).expect("X.memory");
+    let steps = m.actions.join(" ");
+    for needed in [
+        "the item's Cause line",
+        "Task Manager (Ctrl+Shift+Esc, Processes, sorted by Memory)",
+        "browser tabs and background programs",
+        "Startup apps",
+        "its page file size does not",
+    ] {
+        assert!(steps.contains(needed), "{needed} missing in {steps}");
+    }
+    assert!(!steps.contains("the workload"), "{steps}");
+    let ceiling = m.ceiling.as_deref().unwrap_or_default();
+    assert!(
+        ceiling.contains("at about 38.4 GB/s (4800 MT/s, one channel) every 10 GB of it limits the rate to about 4 \
+                          tokens per second"),
+        "{ceiling}"
+    );
+    assert!(
+        ceiling.starts_with("Enough free memory stops the paging"),
+        "{ceiling}"
+    );
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
 }
 
 #[test]
@@ -2200,7 +2442,7 @@ fn the_adapter_level_peak_is_a_lower_bound_and_never_a_size() {
     assert!(
         i.notes
             .iter()
-            .any(|n| n.contains("lower bound of the model's need")),
+            .any(|n| n.contains("the model needs at least that much")),
         "{:?}",
         i.notes
     );
@@ -2211,17 +2453,27 @@ fn the_adapter_level_peak_is_a_lower_bound_and_never_a_size() {
     );
 }
 
-/// H1-07 (BC-1011): without a .wslconfig the WSL cap step says to create the file, with a size from the RAM; with a
-/// file it says to raise its memory line.
-#[test]
-fn the_wsl_cap_step_follows_the_file_and_the_ram() {
+/// Three days of builds that ran in WSL (vmmemwsl.exe with 80 % of their CPU time), with the virtual machines at half
+/// of the RAM for 2 min a day. T4-10: a build that does not run in the virtual machine gets no cap step.
+fn builds_in_wsl() -> WorkloadTelemetry {
     let mut days = Vec::new();
+    let mut sessions = Vec::new();
     for d in 0..3 {
         let mut a = agg(Workload::Build, d, 3600);
         a.tags.push((Tag::VmAtCap, 120));
         days.push(a);
+        let mut s = session(Workload::Build, d, 3600);
+        s.top = vec![("vmmemwsl.exe".to_owned(), 0.8)];
+        sessions.push(s);
     }
-    let t = telemetry(days, Vec::new());
+    telemetry(days, sessions)
+}
+
+/// H1-07 (BC-1011): without a .wslconfig the WSL cap step says to create the file, with a size from the RAM; with a
+/// file it says to raise its memory line.
+#[test]
+fn the_wsl_cap_step_follows_the_file_and_the_ram() {
+    let t = builds_in_wsl();
     let step = |config: &str| {
         let inv = memory_inventory("DDR5", 2, 32, 4, &[("wsl.config", config)]);
         let a = evaluate(&WorkloadInputs {
@@ -2255,13 +2507,7 @@ fn the_wsl_cap_step_follows_the_file_and_the_ram() {
 /// line" of a file that may not exist; the step covers both cases, with a size from the RAM.
 #[test]
 fn the_wsl_cap_step_raises_a_line_only_when_the_value_shows_a_file() {
-    let mut days = Vec::new();
-    for d in 0..3 {
-        let mut a = agg(Workload::Build, d, 3600);
-        a.tags.push((Tag::VmAtCap, 120));
-        days.push(a);
-    }
-    let t = telemetry(days, Vec::new());
+    let t = builds_in_wsl();
     let step = |config: &str| {
         let inv = memory_inventory("DDR5", 2, 32, 4, &[("wsl.config", config)]);
         let a = evaluate(&WorkloadInputs {
@@ -2975,7 +3221,7 @@ fn x_commit_with_a_page_file_windows_manages_is_information_scoped_to_its_dates(
         assert!(
             c.summary.contains(
                 "in 2.0 h of 4.0 h of use over 4 days from 2026-09-30 to 2026-10-03 (by workload: local AI use \
-                 100 %); during that time memory itself did not run short"
+                 100 %); during that time the RAM itself did not run short"
             ),
             "{}",
             c.summary
@@ -3024,7 +3270,7 @@ fn x_commit_spread_over_three_workloads_names_them_and_the_whole_use() {
         c.phase == Phase::Advised
             && c.summary.contains(
                 "nearly reached in 1.3 h of 28 h of use over 7 days from 2026-09-28 to 2026-10-04 (by workload: \
-                 compiling 46 %, gaming 31 %, general use 23 %); during that time memory itself did not run short."
+                 compiling 46 %, gaming 31 %, general use 23 %); during that time the RAM itself did not run short."
             )
             && c.summary.contains("7 days with at least 10 min near the limit."),
         "{:?} {}",

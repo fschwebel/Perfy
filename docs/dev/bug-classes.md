@@ -15272,3 +15272,164 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-22 (item 384): GAME.ecores summary, VR.airlink summary, RENDER.vram note (fixed). Counting the NET ON
     seconds that carry `air_link` needs an intersection the rollups do not keep (open decision).
+### BC-3110 Memory bandwidth computed for two channels whatever the modules' population
+
+- **Class**: a text computes the system memory bandwidth as 16 B × MT/s (two 64-bit channels) and states it as this
+  PC's ("dual-channel memory"), while one module, or every module on one channel, gives half of it; the inventory
+  holds the modules' bank and device locators that tell the channels.
+- **Seen in**: item 385 (2026-11-22, review T4-15, T1-06): D2's ceiling on the single-channel fixture said
+  "Dual-channel memory moves at most 76.8 GB/s at 4800 MT/s" while D9 in the same advice said 38.4 GB/s on one
+  channel; AI.membw's evidence, the placement ceiling and X.memory's ceiling used the same 16 B.
+- **Search**: `rg -n "dram_bandwidth|DRAM_BYTES_PER_TRANSFER|16\.0 \*|dual-channel|Dual-channel" crates`. Fixed:
+  `value::memory_channels` reads the channels as D9 does (`slots::channel_of`; one module is one channel),
+  `value::dram_bandwidth_on` takes them, and the texts say "two channels assumed" only when the locators do not tell.
+- **Regression test**: `perfy-analyze` `advice::value::tests::the_channels_are_read_from_the_modules_locators`,
+  `advice::workload_rules::tests::x_memory_steps_cover_the_whole_pc_and_its_ceiling_the_channels` (38.4 GB/s with
+  one module) and the golden `advice-edge-single-channel.txt` (D2: 38.4 GB/s, "Single-channel memory").
+- **Instances**:
+  - 2026-11-22 (item 385): D2's ceiling, AI.membw's evidence, the AI placement ceiling, X.memory's ceiling (fixed).
+  - The Now page's AI card (`perfy` `ui::pages::now::ai::ceiling_text`) still calls `value::dram_bandwidth`, two
+    channels assumed without saying so (open: `perfy` crate).
+
+### BC-3111 A gain computed from a fixed ratio where the measured one is known
+
+- **Class**: an expected gain uses a constant documented for one configuration (EXPO as DDR5-6000 over 4800, 1.25)
+  for every PC, while the inventory gives the configured speed and the kit's rated one; the stated gain is too high
+  for a DDR5-5600 kit and too low for DDR5-6400 or DDR4-3600.
+- **Seen in**: item 385 (2026-11-22, review T4-03): AI.membw's memory-profile ceiling and its placement ceiling.
+- **Search**: `rg -n "EXPO_SPEEDUP|1\.25|SPEEDUP" crates/perfy-analyze/src/advice`. Fixed: `Ctx::profile_speeds`
+  reads the speeds the Memory profile check compares (lowest configured, lowest rated, with more than two modules at
+  most the CPU's official speed); without them no memory-profile gain is given. Fine: D2's own ceiling uses
+  target over configured; `GPU_TIER_SPEEDUP` illustrates a tier and says so.
+- **Regression test**: `perfy-analyze` `advice::workload_rules::tests::the_memory_profile_gain_follows_the_kits_rated_speed`
+  (fails before the fix with "about 1.25 times as fast ... (1.11 ×)" for a DDR5-5600 kit).
+- **Instances**:
+  - 2026-11-22 (item 385): AI.membw's ceiling and `placement_ceiling` (fixed; `EXPO_SPEEDUP` removed).
+
+### BC-3112 A size read from GPU memory taken as the local model's size while layers ran on the processor
+
+- **Class**: the AI process's GPU memory (local + non-local) stands for the model's size, but layers a runtime keeps
+  on the processor live in the process's own memory; a "fits in VRAM" conclusion, a "put every layer on the GPU"
+  step and a GPU class sized from that memory are then wrong. On a PC without a discrete GPU the texts compare with
+  graphics memory and give a GPU-layers step that has nothing to act on.
+- **Seen in**: item 385 (2026-11-22, review T4-01, T4-02): AI.membw and AI.vram.
+- **Search**: every use of `AiPlacement::peak_bytes` and `sessions` as a size (`rg -n "peak_bytes|VRAM_MARGIN"
+  crates/perfy-analyze/src/advice`). Fixed: `cpu_part` (MEM_BW on ≥ 5 % of AI time, or an offload with less than
+  the tag's 0.5 GB of non-local memory) makes the size a lower bound: no fit concluded, "more than about", "at least
+  the ... class"; adapters listed, none discrete, no offload: the processor texts. Fine: GAME.vram and RENDER.vram
+  size a game's or a renderer's own GPU memory, which has no part on the processor.
+- **Regression test**: `perfy-analyze` `advice::workload_rules::tests::layers_on_the_processor_leave_the_models_size_unknown`,
+  `ai_vram_sizes_only_a_lower_bound_when_layers_ran_on_the_processor`,
+  `a_model_on_a_pc_without_a_discrete_gpu_gets_the_processor_texts` (each fails before the fix).
+- **Instances**:
+  - 2026-11-22 (item 385): AI.membw's fit branch and step, AI.vram's purchase and fit note (fixed).
+
+### BC-3113 A lower bound of a limit stated as "at most"
+
+- **Class**: a figure known to be below the true limit (the token rate from the AI process's whole memory, KV cache
+  included, and a dense-model formula that a mixture-of-experts model exceeds) is written "at most", so the runtime
+  can exceed the stated bound.
+- **Seen in**: item 385 (2026-11-22, review T4-04, T4-05, T4-16): the AI placement ceiling, AI.bandwidth's ceiling,
+  X.memory's AI ceiling.
+- **Search**: `rg -n "At most about|at most about .* tokens|a cautious figure|token_ceiling" crates`. Fixed: the
+  figures are "estimated" and "about", with the reason the real limit is higher and the mixture-of-experts note.
+- **Regression test**: `perfy-analyze` `workload_advice` `the_ai_placement_gives_the_ceiling_and_the_vram_size` (the
+  full ceiling text).
+- **Instances**:
+  - 2026-11-22 (item 385): `placement_ceiling`, AI.bandwidth, X.memory (fixed).
+  - The Now page's AI card (`perfy` `ui::pages::now::ai::ceiling_text`, "At most about ...; a cautious figure", open:
+    `perfy` crate).
+
+### BC-3114 A command-line flag written without the value it takes
+
+- **Class**: a step that the user types gives a flag that takes a value without one, so the next option is read as
+  the value and the program does not start.
+- **Seen in**: item 385 (2026-11-22, review T4-06): AI.kvgrowth's "llama-server: --flash-attn with --cache-type-k
+  q8_0 ..."; llama-server's `--flash-attn` takes on, off or auto (tools/server/README.md).
+- **Search**: `rg -n '" *--[a-z]| --[a-z]' crates/perfy-analyze/src/advice` and the design documents: every flag in
+  an item text with what follows it. Fine: `wsl --shutdown`, `cargo build --timings`, `--device` and
+  `--list-devices` (named, not typed with a value).
+- **Regression test**: `perfy-analyze` `advice::workload_rules::config_tests::ai_kvgrowth_states_the_growth_and_the_flash_attention_prerequisite`
+  (each value-taking flag is followed by its value; fails before the fix).
+- **Instances**:
+  - 2026-11-22 (item 385): AI.kvgrowth's step and advisor.md §6.2 (fixed).
+
+### BC-3115 A conclusion drawn when the comparison it rests on was not made
+
+- **Class**: a text concludes from a comparison ("less than that part, so closing them does not make the model fit")
+  in a branch reached also when one of the compared amounts was not read (`_ => false`); or points to items ("see
+  ...") that are shown only under their own conditions.
+- **Seen in**: item 385 (2026-11-22, review T4-07, T4-19): the holders' note under AI.vram and its "No GPU purchase"
+  note.
+- **Search**: `rg -n "_ => false|unwrap_or\(false\)" crates/perfy-analyze/src/advice` and every "(see " built from a
+  constant list. Fixed: `others_cover_spill` returns `None` when it cannot compare, and the note says so; the "see"
+  list holds the AI items `ai_tag_items` gives. Fine: `workload_cpu::boosts_to_limit` (an unknown processor is not
+  assumed to boost: the advice stays advice).
+- **Regression test**: `perfy-analyze` `advice::workload_rules::config_tests::the_vram_notes_conclude_only_from_a_comparison_and_point_to_shown_items`
+  (fails before the fix with "or by an amount Perfy could not compare, so closing them alone does not make the model
+  fit").
+- **Instances**:
+  - 2026-11-22 (item 385): AI.vram's notes (fixed). T4-20's "(see Physical memory pressure)" was dropped: the rule
+    cannot know whether that item is shown.
+
+### BC-3116 An item text on a branch no golden reaches that the wording check refuses
+
+- **Class**: `words::problems` runs on the goldens' item texts and in the tests that call `wording_problems`; a branch
+  that neither reaches can hold a formula marker (" = "), a key (`profile.dev`) or a setting name with an underscore,
+  and ship it.
+- **Seen in**: item 385 (2026-11-22): BUILD.link's rustc step "set debug = \"line-tables-only\" in [profile.dev]"
+  (marker " = ", key profile.dev); no golden has rustc on the busiest thread.
+- **Search**: `rg -n '[a-z] = \\"|\[profile|\[target|config\.toml' crates/perfy-analyze/src/advice` and the
+  underscore names (`rg -n "num_|OLLAMA_|_TYPE" crates/perfy-analyze/src/advice`). Fixed: the setting in words; the
+  new steps that name settings (T4-06, T4-13, T4-26, T4-28) avoid underscores and TOML, and their tests call
+  `wording_problems`.
+- **Regression test**: `perfy-analyze` `advice::workload_rules::config_tests::build_link_steps_follow_the_busiest_program_and_name_defender`
+  and `build_link_names_the_single_thread_from_the_busiest_thread` assert `wording_problems` is empty (the first fails
+  before the fix with marker " = " and key profile.dev).
+- **Instances**:
+  - 2026-11-22 (item 385): BUILD.link's rustc step (fixed). Ollama's settings (`num_gpu`, `num_ctx`, `num_thread`,
+    `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE`) are named in words until `words::problems` allows them (open:
+    `words.rs`).
+
+### BC-3117 A program's absence from the busiest programs stated as a fact
+
+- **Class**: the sessions' top lists keep only images with 5 % or more of the session's CPU time; a text says that a
+  program did not run ("ran without one") because it is not among them, although a light process such as a
+  compiler cache rarely reaches 5 %.
+- **Seen in**: item 385 (2026-11-22, review T4-08): BUILD.cpu's "Use a compiler cache ...: cl.exe ran without one."
+- **Search**: `rg -n "ran without|did not run|without a compiler cache|none ran" crates/perfy-analyze/src/advice`.
+  Fixed: the step says that none was among the programs with 5 % or more and that Perfy cannot tell, with "skip this
+  step if it is"; the caches named follow the compilers. Fine: BUILD.vmcap says "which one is not recorded".
+- **Regression test**: `perfy-analyze` `advice::workload_rules::policy_tests::a_compiler_without_a_cache_gets_the_step_and_a_bounded_cpu_purchase`.
+- **Instances**:
+  - 2026-11-22 (item 385): BUILD.cpu's step and evidence (fixed).
+
+### BC-3118 A virtual machine's memory step given without its precondition
+
+- **Class**: BUILD.vmcap compares the sum of every virtual machine's working set with half of the RAM, but named the
+  sum WSL's and its cap; it gave "shut WSL down" to a Windows build when Windows had memory to spare, and "raise the
+  cap" to a build of programs outside the compiler list beside an idle WSL, which takes memory from that build.
+- **Seen in**: item 385 (2026-11-22, review T4-09, T4-10).
+- **Search**: every step of BUILD.vmcap and D4's WSL step against the conditions they need (where the build ran, the
+  host's memory pressure, which machine was seen). Fixed: a build runs in a machine only with `WSL_BUILD_SHARE` of
+  its CPU time; a Windows build gets the shut-down step only with MEM or COMMIT ON on ≥ 5 % of the compiling time;
+  the title, summary, recurrence and trend name WSL only for `vmmemwsl`.
+- **Regression test**: `perfy-analyze` `advice::workload_rules::config_tests::a_windows_build_beside_a_virtual_machine_gets_a_step_only_when_memory_ran_short`
+  (fails before the fix with the shut-down step and a cap step).
+- **Instances**:
+  - 2026-11-22 (item 385): BUILD.vmcap (fixed). D4's note "(see WSL memory cap reached)" names the WSL title,
+    which is now that of a WSL machine only (open: `rules.rs`, D4).
+
+### BC-3119 A share below 10 % written as a whole percent
+
+- **Class**: a text formats a share with `{:.0} %`, so 1.7 % reads "2 %" and 0.4 % reads "0 %", against advisor.md
+  §12.7 rule a (one decimal below 10 %, `words::pct`).
+- **Seen in**: item 385 (2026-11-22, review T4-50): the trend notes of the workload items
+  ("WSL memory cap reached 2 % of compiling time").
+- **Search**: `rg -n '\{:\.0\} %' crates`. Fixed: `workload_history::pct` is `words::pct`. Fine: thresholds of 10 %
+  or more (D4's 95 %), explanations and timeline labels that are not item texts. Not item texts but the same form:
+  Compare's statistics (`compare.rs`, open).
+- **Regression test**: `perfy-analyze` `advice::workload_history::tests::a_share_below_ten_percent_has_one_decimal`
+  (fails before the fix with "2 %").
+- **Instances**:
+  - 2026-11-22 (item 385): the share and headroom trends (fixed).

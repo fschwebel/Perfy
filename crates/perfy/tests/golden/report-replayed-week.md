@@ -35,12 +35,12 @@ Nothing to act on.
 - State: early signal \(cost free, confidence low, score 0.490\)
 - Finding: All CPU cores were busy and limited compiling in 100 % of 49 min of compiling over 5 days: the build used the whole processor, as a parallel build is designed to. Perfy is not sure yet: there is too little data for advice so far.
 - Free fixes:
-  1. Use a compiler cache \(sccache, ccache or buildcache\) for repeated builds: cl.exe ran without one.
+  1. Use a compiler cache for repeated builds \(sccache, ccache or buildcache\): none was among the programs with 5 % or more of the builds' CPU time, so Perfy cannot tell whether one is in use; skip this step if it is.
 - Evidence:
   - cause: cl.exe 19 % of CPU time, MsMpEng.exe 7.8 %, other 73 %; Compiling 100 %
   - when: 10 times on 5 days, 49 min in all; longest 4 min on 2026-10-04 10:00 UTC, 4 min on 2026-10-04 12:00, 4 min on 2026-10-05 10:00
   - telemetry label.role.cpu\_all: all cores limited 100 % of compiling time
-  - telemetry workload\_session.top: compilers among the busiest programs, without a compiler cache: cl.exe
+  - telemetry workload\_session.top: compilers among the busiest programs, no compiler cache among them: cl.exe
   - telemetry recurrence: every core limited compiling for 10 min or more on 0 days; advice needs 3 days
   - telemetry data period: 49 min of compiling in 10 sessions on 5 days, 2026-10-04 to 2026-10-08
 - Missing inputs:
@@ -54,7 +54,7 @@ Nothing to act on.
 - State: early signal \(cost free, confidence low, score 0.490\)
 - Finding: Part of the local AI model ran from system memory in 100 % of 6 min of local AI use over 3 days: system memory is several times slower than graphics memory, so each token waits for it. Perfy is not sure yet: there is too little data for advice so far.
 - Free fixes:
-  1. Raise the runtime's GPU layers setting \(llama-server: --n-gpu-layers, or -ngl, at its maximum; Ollama and LM Studio: their GPU layers or GPU offload option at its maximum\); if the model does not fit in VRAM, use a smaller quantisation or a shorter context \(Perfy did not compare the model's size with the VRAM: one of them was not read\).
+  1. Raise the runtime's GPU layers setting \(llama-server: -ngl all; Ollama: the model parameter for the number of layers on the GPU; LM Studio: GPU Offload at its maximum\); if the model does not fit in VRAM, use a smaller quantisation or a shorter context \(Perfy did not compare the model's size with the VRAM: one of them was not read\).
 - Evidence:
   - cause: llama-server.exe 98 % of CPU time, other 2.1 %; Local AI 100 %
   - when: 3 times on 3 days, 6 min in all; longest 2 min on 2026-10-05 14:00 UTC, 2 min on 2026-10-07 14:00, 2 min on 2026-10-09 14:00
@@ -62,7 +62,7 @@ Nothing to act on.
   - telemetry recurrence: part of the model ran from system memory for 5 min or more on 0 days; advice needs 3 days
   - telemetry data period: 6 min of local AI use in 3 sessions on 3 days, 2026-10-05 to 2026-10-09
 - Notes:
-  - The Memory profile check has no conclusion yet; check it first.
+  - The Memory profile check has no conclusion yet \(see Memory profile for what it is missing\), so no gain from the memory profile is given.
   - Early signal from 6 min of local AI use in 3 sessions on 3 days, 2026-10-05 to 2026-10-09: shown as information until the evidence minimum \(≥ 3 sessions and ≥ 1 h\) is met.
 
 ## All good

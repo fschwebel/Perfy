@@ -1162,19 +1162,33 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
         "Memory runs at {configured} MT/s; the modules are rated {rated} MT/s ({}).",
         profile.name()
     );
-    let bw = |mts: u32| 16.0 * f64::from(mts) / 1000.0;
+    // T1-06 (BC-3110): the bandwidth of the channels the modules use, as Memory slots reads them; two channels only
+    // when the locators do not tell, and then said.
+    let channels = value::memory_channels(inv);
+    let bw = |mts: u32| {
+        value::dram_bandwidth_on(mts, channels.unwrap_or(value::DRAM_CHANNELS_ASSUMED)) / 1e9
+    };
     let gain = (f64::from(target) / f64::from(configured.max(1)) - 1.0) * 100.0;
+    let (memory, assumed) = match channels {
+        Some(1) => ("Single-channel memory".to_owned(), ""),
+        Some(2) => ("Dual-channel memory".to_owned(), ""),
+        Some(n) => (format!("Memory on {}", value::channels_text(n)), ""),
+        None => ("Memory".to_owned(), " (two channels assumed)"),
+    };
     // H1-22: local language models are named only for a user who runs them (or when the labels were not read).
+    // T1-50: one statement per sentence.
     let who = match llm {
-        Some(false) => "programs that wait on memory gain at most that",
+        Some(false) => {
+            "Programs limited by memory bandwidth gain at most that; games and builds gain less."
+        }
         _ => {
-            "programs that wait on memory gain at most that, local language models that run from system memory the \
-              most"
+            "Programs limited by memory bandwidth gain at most that; local language models that run in system \
+             memory come closest, and games and builds gain less."
         }
     };
     item.ceiling = Some(format!(
-        "Dual-channel memory moves at most {:.1} GB/s at {configured} MT/s and {:.1} GB/s at {target} MT/s: up to \
-         {gain:.0} % more; {who}, games and builds less.",
+        "{memory} moves at most {:.1} GB/s at {configured} MT/s and {:.1} GB/s at {target} MT/s{assumed}: up to \
+         {gain:.0} % more. {who}",
         bw(configured),
         bw(target)
     ));

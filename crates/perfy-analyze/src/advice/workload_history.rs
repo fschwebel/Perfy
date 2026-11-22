@@ -141,6 +141,9 @@ enum Cond {
     On(ResourceKind),
     Dominant(ResourceKind),
     DominantHdd,
+    /// AI.membw (T4-50): the larger of MEM_BW ON and the `offload` tag, per day, as the rule counts its share and its
+    /// days.
+    MemBwOrOffload,
 }
 
 /// The condition each rule fires on, with its name; `None` for a rule that is not a plain share of the workload's
@@ -157,8 +160,13 @@ fn condition(rule: RuleKey) -> Option<(Cond, &'static str)> {
         RuleKey::GameDisk => (Cond::DominantHdd, "hard disk limit"),
         RuleKey::VrEncoder => (Cond::Tag(Tag::EncoderBound), "video encoder limit"),
         RuleKey::BuildCpu => (Cond::Dominant(ResourceKind::CpuAll), "all-core limit"),
-        RuleKey::BuildVmCap => (Cond::Tag(Tag::VmAtCap), "WSL memory cap reached"),
-        RuleKey::AiMemBw => (Cond::On(ResourceKind::MemBw), "memory bandwidth limit"),
+        // T4-09: the tag adds up every virtual machine's memory, WSL's or not.
+        RuleKey::BuildVmCap => (
+            Cond::Tag(Tag::VmAtCap),
+            "virtual machines at half of the RAM",
+        ),
+        // T4-50: the item's own condition and name.
+        RuleKey::AiMemBw => (Cond::MemBwOrOffload, "part of the model in system memory"),
         RuleKey::AiVram => (Cond::On(ResourceKind::Vram), "graphics memory full"),
         RuleKey::GameEcores => (Cond::Tag(Tag::EcoreMisplaced), "game on the E-cores"),
         // 247 (AR-05): GAME.gpupower and VR.gpupower are information; a "rising" trend note would read as a warning.
@@ -198,11 +206,14 @@ fn cond_seconds(d: &DayAggregate, cond: Cond) -> u64 {
             .iter()
             .filter(|(r, _)| is_hdd(r))
             .map(|(_, n)| *n)),
+        Cond::MemBwOrOffload => cond_seconds(d, Cond::On(ResourceKind::MemBw))
+            .max(cond_seconds(d, Cond::Tag(Tag::Offload))),
     }
 }
 
+/// T4-50 (BC-3119): a share as every item text writes it (advisor.md §12.7 rule a: one decimal below 10 %).
 fn pct(x: f64) -> String {
-    format!("{:.0} %", x * 100.0)
+    words::pct(x)
 }
 
 /// The days of `w` with seconds, oldest first (one row per day: the aggregate of the day's rows).

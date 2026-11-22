@@ -545,11 +545,17 @@ pub(super) fn cross_power(
         RuleKey::CrossPower,
         None,
         share,
+        // T4-43: the designed behaviour is a power limit's; with the cause unknown, said as a condition.
         format!(
-            "In {} of the {} during which all its cores were busy{during}, {what}. This is how the processor is \
-             designed to run long all-core work: it holds its power at the limit set for it.",
+            "In {} of the {} during which all its cores were busy{during}, {what}. {}",
             words::pct(share),
-            words::duration(cpu_on)
+            words::duration(cpu_on),
+            if unknown_cause {
+                "If it was the power limit, this is how the processor is designed to run long all-core work."
+            } else {
+                "This is how the processor is designed to run long all-core work: it holds its power at the limit \
+                 set for it."
+            }
         ),
     );
     // N3A-F05 (BC-1630): only the limits of the processor's vendor (PL1 and PL2 on Intel, PPT on AMD), and only those
@@ -654,9 +660,11 @@ pub(super) fn cross_power(
                 .to_owned(),
         });
     } else if ppt > 0 && !inferred {
+        // T4-45: a risky option states its precondition and what to do after it (report-style.md §5).
         item.notes.push(
-            "Precision Boost Overdrive raises this allowance; it is a BIOS or Ryzen Master option whose stability \
-             you check, and Perfy does not change it."
+            "Precision Boost Overdrive, a BIOS or Ryzen Master option, raises this allowance. AMD's warranty does \
+             not cover a processor run beyond its specifications, which this option does, and the PC needs a \
+             stability test after the change. Perfy does not change it."
                 .to_owned(),
         );
     }
@@ -701,8 +709,9 @@ pub(super) fn cross_power(
     }
     let reason = format!(
         "{}{} with at least 10 min at a power limit{}",
+        // T4-44: a grammatical clause.
         if unknown_cause && !checked {
-            "inferred from power and clock, whether its temperature was read not checked; "
+            "inferred from power and clock; Perfy could not check whether the temperature was read; "
         } else if unknown_cause {
             "inferred from power and clock, without a temperature reading; "
         } else if inferred {
@@ -955,8 +964,9 @@ pub(super) fn cross_vrm(
         RuleKey::CrossVrm,
         None,
         share,
+        // T4-46: the busy seconds with the signal are an upper bound (the rollups do not pair them per second).
         format!(
-            "On {}, for {} in all while the processor was busy, the board told the processor to slow down (PROCHOT) \
+            "On {}, for up to {} in all while the processor was busy, the board told the processor to slow down (PROCHOT) \
              while the processor itself was below its maximum temperature: {}",
             words::count(days.len(), "day", "days"),
             words::duration(seconds),
@@ -996,7 +1006,7 @@ pub(super) fn cross_vrm(
     } else {
         item.actions.push(
             "Check the airflow over the heatsinks next to the processor socket: if heat caused the signal, better \
-             airflow removes it."
+             airflow can remove it."
                 .to_owned(),
         );
     }
