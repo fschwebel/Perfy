@@ -50,6 +50,9 @@ const MAX_TEXT: usize = 1024;
 pub const RECURRENCE_SECONDS: u64 = 600;
 /// Days of recurrence for the memory and cooling purchases (§6.2), and for every workload item (DEC-205).
 pub const RECURRENCE_DAYS: usize = 3;
+/// D-11 (T4-35): days with ≥ [`RECURRENCE_SECONDS`] of memory shortage after the day X.memory first met its
+/// recurrence (its free steps first advised) before its RAM purchase appears: the free steps get those days to work.
+pub const RAM_PURCHASE_DAYS_AFTER: usize = 3;
 /// DEC-205 (AR-04): a day counts for an event-like condition (a disk episode, the WSL cap, stutter while loading) with
 /// at least this many seconds of it [P].
 pub const EVENT_DAY_SECONDS: u64 = 60;
@@ -1142,20 +1145,34 @@ fn is_nvme(r: &ResourceRef) -> bool {
 /// cross item's day is the PC's day, so 6 min of compiling and 6 min of gaming make a day with 12 min; before, each
 /// workload's row had to reach the minimum alone.
 fn days_reaching(rows: impl IntoIterator<Item = (Date, u64)>) -> usize {
+    dates_reaching(rows).len()
+}
+
+/// The UTC days of [`days_reaching`], in date order.
+fn dates_reaching(rows: impl IntoIterator<Item = (Date, u64)>) -> Vec<Date> {
     let mut per_day: std::collections::BTreeMap<Date, u64> = std::collections::BTreeMap::new();
     for (day, n) in rows {
         let e = per_day.entry(day).or_default();
         *e = e.saturating_add(n);
     }
     per_day
-        .values()
-        .filter(|n| **n >= RECURRENCE_SECONDS)
-        .count()
+        .into_iter()
+        .filter(|(_, n)| *n >= RECURRENCE_SECONDS)
+        .map(|(day, _)| day)
+        .collect()
 }
 
 /// Days on which `f(row)`, summed over the day's rows, reached [`RECURRENCE_SECONDS`] ([`days_reaching`]).
 fn recurrence(days: &[DayAggregate], f: impl Fn(&DayAggregate) -> u64) -> usize {
     days_reaching(days.iter().map(|d| (d.day, f(d))))
+}
+
+/// D-11 (T4-35): of `days` (the days of a cross item's recurrence, in date order), the day on which the item first met
+/// its recurrence (its [`RECURRENCE_DAYS`]-th day) and how many of them came after it; `None` below its recurrence.
+/// From the days read alone: no stored state, so a day older than the window no longer counts.
+fn after_first_met(days: &[Date]) -> Option<(Date, usize)> {
+    let first = *days.get(RECURRENCE_DAYS.checked_sub(1)?)?;
+    Some((first, days.len().saturating_sub(RECURRENCE_DAYS)))
 }
 
 /// [`recurrence`] of the day aggregates with what of each no stress-tool check covered (in the order of `days`).
@@ -1386,6 +1403,18 @@ fn settle_unchecked(
     if not_checked.seconds == 0 || actual == without || !actual.holds {
         return false;
     }
+    withhold_unchecked(item, not_checked, (series, what));
+    true
+}
+
+/// N4-DSR-F-01 (BC-2730): names in the evidence and the missing inputs of `item` the seconds that no stress-tool check
+/// covered and their hours (only when there are some, N4-F01-02), and withholds its purchase with a note that says
+/// why.
+fn withhold_unchecked(
+    item: &mut TelemetryItem,
+    not_checked: NotChecked,
+    (series, what): (&str, &str),
+) {
     let time = words::duration(not_checked.seconds);
     let hours = (not_checked.hours > 0).then(|| words::count(not_checked.hours, "hour", "hours"));
     item.evidence.push(ev(
@@ -1413,7 +1442,6 @@ fn settle_unchecked(
             ),
         });
     }
-    true
 }
 
 /// The reason of [`sure`] for an item that [`settle_unchecked`] settled: `reason` and the time not checked (its hours
@@ -4893,8 +4921,10 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
 /// cannot be sized. A session far above the typical one is named as a one-off. Without the per-process series the
 /// adapter's dedicated memory is reported, which cannot exceed the installed VRAM: a lower bound, never a size.
 /// `cpu_part` (T4-02): layers ran on the processor, outside the GPU memory the size is read from, so the need is a
-/// lower bound: a fit is not concluded, and a class is "at least". `shown`: the titles of the AI items the notes may
-/// point to (T4-07, T4-19); `None` when the notes are not shown (AI.membw's check of the size).
+/// lower bound: neither a fit nor a class is concluded (D-12: a class above the measured part can still be too small,
+/// and Perfy does not measure the processor's part), only that a part above every class leaves nothing to buy.
+/// `shown`: the titles of the AI items the notes may point to (T4-07, T4-19); `None` when the notes are not shown
+/// (AI.membw's check of the size).
 fn ai_vram_purchase(
     ctx: &Ctx<'_>,
     placement: Option<AiPlacement>,
@@ -4969,7 +4999,10 @@ fn ai_vram_purchase(
         ));
     }
     // T4-02 (BC-3112): with layers on the processor, the GPU memory is only part of the model: no fit is concluded.
-    if cpu_part && installed.is_some_and(|v| need <= v as f64) {
+    // D-12: nor a card size, since a class above the measured part can still be too small; only a part that exceeds
+    // every class keeps its note below (nothing to buy).
+    let class = vram_class_gb(need);
+    if cpu_part && (class.is_some() || installed.is_some_and(|v| need <= v as f64)) {
         item.notes.push(format!(
             "No graphics card size is given: the AI process held {} of graphics memory in a typical session, but \
              part of the model ran on the processor, and Perfy does not measure that part.",
@@ -4991,7 +5024,7 @@ fn ai_vram_purchase(
         return None;
     }
     let now = installed.map_or(String::new(), |v| format!("; now {}", value::gib_text(v)));
-    let Some(gb) = vram_class_gb(need) else {
+    let Some(gb) = class else {
         // T4-20: above the largest class there is nothing to buy; a note, not a purchase line that advises against
         // buying. Physical memory pressure is not named: it is shown only when memory ran short, which this rule
         // does not know.
@@ -5008,24 +5041,14 @@ fn ai_vram_purchase(
         ));
         return None;
     };
+    // D-12: reached only without layers on the processor (`cpu_part` returned above), so the size is the model's.
     Some(Purchase {
-        text: if cpu_part {
-            // T4-02: the class holds the measured part; the layers on the processor need more.
-            format!(
-                "a GPU of at least the {gb} GB VRAM class: the model needs more than about {:.1} GiB, its typical \
-                 session peak in graphics memory of {} plus 15 %, as layers that ran on the processor are not \
-                 counted{now}; {AI_GPU_CRITERION}",
-                need / gib,
-                value::gib_text(typical)
-            )
-        } else {
-            format!(
-                "a GPU of the {gb} GB VRAM class: the model needs about {:.1} GiB, its typical session peak of {} \
-                 plus 15 %{now}; {AI_GPU_CRITERION}",
-                need / gib,
-                value::gib_text(typical)
-            )
-        },
+        text: format!(
+            "a GPU of the {gb} GB VRAM class: the model needs about {:.1} GiB, its typical session peak of {} plus \
+             15 %{now}; {AI_GPU_CRITERION}",
+            need / gib,
+            value::gib_text(typical)
+        ),
         cost: Cost::High,
         status: PurchaseStatus::AfterFreeFixes,
     })
@@ -5542,14 +5565,21 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
     let mem_on = whole.on(ResourceKind::Mem);
     if mem_on > 0 && reaches(&whole, &clean, (ResourceKind::Mem, MEM_SHARE), |_| 0, 0) {
         let share = WholeUse::share_of(mem_on, whole.seconds);
-        let mem_days = recurrence(&clean_days, mem_of);
+        let mem_dates = dates_reaching(clean_days.iter().map(|d| (d.day, mem_of(d))));
+        let mem_days = mem_dates.len();
         let met = mem_days >= RECURRENCE_DAYS;
+        // D-11 (T4-35): the day the item first met its recurrence (its free steps first advised) and the days of
+        // memory shortage after it, which its RAM purchase waits for.
+        let first_met = after_first_met(&mem_dates);
         let mem_not_checked = NotChecked {
             seconds: whole_unchecked(|u| u.mem),
             hours: unchecked_hours(&clean_days, &unchecked, |_| true, |r| r.mem_hours),
         };
         // N4-DSR-F-01: the verdict with the MEM ON seconds not checked for a stress tool left out of both sides of
         // the share and out of their days, as a stress tool's seconds are.
+        let mem_days_without = recurrence_with(&clean_days, &unchecked, |d, u| {
+            mem_of(d).saturating_sub(u.mem)
+        });
         let without = Verdict {
             holds: reaches(
                 &whole,
@@ -5558,9 +5588,7 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 |w| unchecked_of(w, |u| u.mem),
                 mem_not_checked.seconds,
             ),
-            met: recurrence_with(&clean_days, &unchecked, |d, u| {
-                mem_of(d).saturating_sub(u.mem)
-            }) >= RECURRENCE_DAYS,
+            met: mem_days_without >= RECURRENCE_DAYS,
         };
         let during = workloads_text(&whole.workloads, |a| a.on_seconds(kind(ResourceKind::Mem)))
             .map_or(String::new(), |t| format!(" (by workload: {t})"));
@@ -5605,6 +5633,15 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 words::count(mem_days, "day", "days")
             ),
         ));
+        if let Some((first, after)) = first_met {
+            item.evidence.push(ev(
+                "label.role.mem",
+                format!(
+                    "{} with at least 10 min of it after {first}, the third such day",
+                    words::count(after, "day", "days")
+                ),
+            ));
+        }
         // LV-12 (BC-2883): the data period is the whole use the share is of.
         item.evidence.extend(super::workload_history::use_period(
             whole.seconds,
@@ -5698,9 +5735,11 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             },
         });
         if !met {
+            // D-11: the purchase also waits for the days after the free steps are advised.
             item.notes.push(format!(
                 "A RAM purchase needs memory running short on at least {RECURRENCE_DAYS} days with 10 min or more \
-                 ({mem_days} so far)."
+                 ({mem_days} so far), and then on {RAM_PURCHASE_DAYS_AFTER} more days after the free steps are first \
+                 advised."
             ));
         }
         let unsure = settle_unchecked(
@@ -5709,6 +5748,26 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             mem_not_checked,
             ("label.role.mem", "memory short"),
         );
+        // D-11 (T4-35, report-style.md §5: a purchase only after the free fixes): the RAM purchase waits until memory
+        // still ran short on RAM_PURCHASE_DAYS_AFTER days after the day the free steps were first advised, from the
+        // days read alone (no stored state, no user action). N4-DSR-F-01: a purchase that has those days only with the
+        // seconds no stress-tool check covered is withheld as settle_unchecked withholds one.
+        if let (false, true, Some((_, after))) = (unsure, item.purchase.is_some(), first_met) {
+            let after_without = mem_days_without.saturating_sub(RECURRENCE_DAYS);
+            if after < RAM_PURCHASE_DAYS_AFTER {
+                item.purchase = None;
+                item.notes.push(format!(
+                    "A RAM purchase waits until memory still runs short, 10 min or more a day, on \
+                     {RAM_PURCHASE_DAYS_AFTER} days after the free steps were first advised ({after} so far)."
+                ));
+            } else if after_without < RAM_PURCHASE_DAYS_AFTER {
+                withhold_unchecked(
+                    &mut item,
+                    mem_not_checked,
+                    ("label.role.mem", "memory short"),
+                );
+            }
+        }
         let mut item = finish(
             item,
             ctx.severity(None, ResourceKind::Mem),
@@ -6324,6 +6383,20 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
              unused), that its thermal pad touches the drive, and that air flows over it."
                 .to_owned(),
         );
+        // D-13 (T4-48): the usual remedy for a drive that throttles, at a low cost, after the free step. BC-2947: not
+        // on a laptop (the shared laptop test), whose case seldom has room above the drive for one.
+        if !super::rules::is_laptop(ctx.inv()) {
+            item.purchase = Some(Purchase {
+                text: if several {
+                    "an M.2 heatsink for each drive that has none (many boards include one for each M.2 slot)"
+                } else {
+                    "an M.2 heatsink for the drive, if it has none (many boards include one for each M.2 slot)"
+                }
+                .to_owned(),
+                cost: Cost::Low,
+                status: PurchaseStatus::AfterFreeFixes,
+            });
+        }
         let mut item = finish(
             item,
             ctx.severity(None, ResourceKind::Disk),

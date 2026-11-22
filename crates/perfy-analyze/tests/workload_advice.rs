@@ -510,17 +510,48 @@ fn the_ai_placement_gives_the_ceiling_and_the_vram_size() {
         .iter()
         .find(|i| i.rule.id() == "AI.vram")
         .expect("vram");
+    // T4-02, D-12: MEM_BW (layers on the processor) makes the GPU memory only part of the model: no card size.
+    assert_eq!(vram.purchase, None);
+    assert_eq!(
+        vram.notes,
+        [
+            "No graphics card size is given: the AI process held 19.9 GiB of graphics memory in a typical session, \
+             but part of the model ran on the processor, and Perfy does not measure that part.",
+            // 249: the holders of the graphics memory, which do not make the model fit.
+            "Other programs held graphics memory while part of the model was in system memory, but less than that \
+             part, so closing them alone does not make the model fit: not attributed: no stored episode covers \
+             these seconds."
+        ],
+        "{vram:?}"
+    );
+    assert!(vram.missing.is_empty(), "{vram:?}");
+    // Without MEM_BW, the whole model on the graphics card (part of it in system memory through the GPU): the
+    // size is the model's, the 24 GB class.
+    let a = run(&offload_week(), Some(&inv), Some(&day0(&inv)));
+    let vram = ai_items(&a)
+        .into_iter()
+        .find(|i| i.rule.id() == "AI.vram")
+        .expect("vram");
     let purchase = vram.purchase.as_ref().expect("purchase");
     assert!(
-        purchase
-            .text
-            // T4-02: MEM_BW (layers on the processor) makes the GPU memory a lower bound of the model's need.
-            .starts_with("a GPU of at least the 24 GB VRAM class: the model needs more than about 22.9 GiB, its typical session peak in graphics memory of 19.9 GiB plus 15 %, as layers that ran on the processor are not counted; now "),
+        purchase.text.starts_with(
+            "a GPU of the 24 GB VRAM class: the model needs about 22.9 GiB, its typical session peak of 19.9 GiB \
+             plus 15 %; now "
+        ),
         "{}",
         purchase.text
     );
-    // 249: the only note names the holders of the graphics memory, which do not make the model fit.
-    assert!(vram.missing.is_empty() && vram.notes.len() == 1, "{vram:?}");
+}
+
+/// [`ai_week`] without MEM_BW: the whole model on the graphics card, part of it in system memory through the GPU
+/// (`offload`, 6.3 GB non-local), so no layer ran on the processor (D-12).
+fn offload_week() -> WorkloadTelemetry {
+    let mut t = ai_week();
+    for d in t.days.iter_mut().filter(|d| d.workload == Workload::Ai) {
+        d.on.retain(|(r, _)| r.kind != ResourceKind::MemBw);
+        d.dominant.retain(|(r, _)| r.kind != ResourceKind::MemBw);
+    }
+    t
 }
 
 #[test]
@@ -1577,7 +1608,8 @@ fn workload_texts_on_other_cpus_never_name_what_the_family_lacks() {
 }
 
 /// N3A-F05 (BC-1630): AI.membw on the i9-13900K with the memory profile advised queues its purchase behind the
-/// card's Intel title (it named the AMD title "Memory profile (EXPO)", which no card had).
+/// card's Intel title (it named the AMD title "Memory profile (EXPO)", which no card had). D-12: the purchase needs a
+/// size from AI.vram, so the week has no layer on the processor ([`offload_week`]).
 #[test]
 fn a_purchase_queued_behind_the_memory_profile_names_the_intel_card_on_intel() {
     use perfy_analyze::advice::{Check, Item as Day0Item, RuleId, State as Day0State};
@@ -1592,7 +1624,7 @@ fn a_purchase_queued_behind_the_memory_profile_names_the_intel_card_on_intel() {
             "Memory runs at 4800 MT/s; the modules are rated 6000 MT/s (XMP).",
         )],
     );
-    let a = run(&ai_week(), Some(&inv), Some(&d0));
+    let a = run(&offload_week(), Some(&inv), Some(&d0));
     let membw = item(&a, "AI.membw").expect("AI.membw");
     assert_eq!(
         membw.purchase.as_ref().map(|p| p.status.text()),

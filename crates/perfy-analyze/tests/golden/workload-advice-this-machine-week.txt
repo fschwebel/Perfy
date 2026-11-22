@@ -176,6 +176,7 @@ Cross-workload:
       - telemetry disk.temp of the drive during those episodes
     Free fixes:
       1. Check that the drive sits under a heatsink (many boards ship one for each M.2 slot: fit it if it is unused), that its thermal pad touches the drive, and that air flows over it.
+    Purchase (only if the limit remains after the free fixes, cost low): an M.2 heatsink for the drive, if it has none (many boards include one for each M.2 slot)
     Notes:
       - Perfy does not read the drive's own warning and critical temperatures; it reads the drive's thermal-management counters and, when available, its temperature.
   X.hdd Hard disk write slowdown: early signal (cost free, score 0.002, confidence Low)

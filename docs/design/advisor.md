@@ -1078,7 +1078,12 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   GPU memory, so layers kept on the processor are not in it; with MEM_BW on ≥ 5 % of AI time (`MEM_BW_FITS`: both
   MEM_BW rules need the process's threads at full load) or an offload with less than the tag's 0.5 GB of non-local
   memory, a part that fits concludes nothing (the step raises the GPU layers until the graphics memory is nearly
-  full), a part that does not fit is "more than about" its size, and AI.vram's class is "at least" that class. T4-01:
+  full), and a part that does not fit is "more than about" its size. D-12 (2026-11-22): AI.vram then gives no graphics
+  card size (it gave "at least" the class of the part, which can still be too small), with the note "No graphics card
+  size is given: the AI process held 19.9 GiB of graphics memory in a typical session, but part of the model ran on
+  the processor, and Perfy does not measure that part."; a part above every class keeps its "No GPU purchase: ...
+  more than the 48 GB class" note. AI.membw, whose purchase refers to that size, then has none either. Measuring the
+  processor's part (ai-inference.md §4.1, the CPU-side copy) is a later item. T4-01:
   with graphics adapters in the inventory, none discrete, and no offload, the item is titled "Model runs on the
   processor from system memory" and its step is a smaller quantisation. Its purchase refers to AI.vram's size only
   when AI.vram gives one ("a graphics card with enough memory for the model, of the size given under Model larger
@@ -1151,6 +1156,17 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   nearly reached while RAM was free", T4-37) adds the step to close or restart the programs that hold the most commit
   while it is advised (T4-39), names the page file dialog as D4 does, and its no-purchase note says that more RAM
   would also raise the limit but a larger page file does it for free (T4-38).
+- RAM purchase after the free steps (D-11, 2026-11-22; T4-35, report-style.md §5): X.memory's free steps appear from
+  its third day with ≥ 10 min of memory shortage, as before; its RAM purchase appears only once memory still ran short
+  on 3 more such days after the day the item first met its recurrence (the third such day, the day its free steps
+  were first advised), so the free steps get those days to work and the earliest purchase is on the sixth day
+  (`RAM_PURCHASE_DAYS_AFTER`). The days are those of the 30-day window, read from the stored data alone: no stored
+  state, no user action, and a day older than the window no longer counts. Until then, when a kit is sized, the note
+  "A RAM purchase waits until memory still runs short, 10 min or more a day, on 3 days after the free steps were first
+  advised (1 so far)." replaces the purchase, and the evidence line "1 day with at least 10 min of it after
+  2026-10-03, the third such day" names the day; below the recurrence the note says that the purchase needs both
+  waits. Those 3 days also count without the MEM ON seconds that no stress-tool check covered (N4-DSR-F-01): a
+  purchase that reaches them only with those seconds is withheld with the stress-tool note, the item staying advised.
 - Whole-PC memory and commit (278, DEC-213): X.memory and X.commit are whole-PC rules, as X.power is. Their share,
   sentence, recurrence, cause and data period all count the same seconds: every workload's labelled seconds of the
   window without the stress-tool seconds (H1-04), the unlabelled seconds excluded. The sentence states the condition's
@@ -1218,7 +1234,11 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   Perfy reads the signal on Intel processors only. The cause and when lines come from the CPU_ALL episodes tagged
   `prochot`, when there are some.
 - NVMe: `nvme_thermal` on ≥ 3 DISK C: episodes → check that the drive sits under a heatsink (many boards ship one
-  per M.2 slot), its thermal pad and the airflow (free; T4-48: the step no longer assumes a heatsink). Otherwise
+  per M.2 slot), its thermal pad and the airflow (free; T4-48: the step no longer assumes a heatsink). Then (D-13,
+  2026-11-22) a purchase, low cost, "only if the limit remains after the free fixes": "an M.2 heatsink for the drive,
+  if it has none (many boards include one for each M.2 slot)" ("for each drive that has none" with several drives);
+  none on a laptop (the shared laptop test, BC-2947), whose case seldom has room for one. The item stays free (its
+  step first); as an early signal its purchase waits ("Purchase advice waits for more evidence."). Otherwise
   advise on NVMe only for capacity (< 10 % free [PAL]). 249 (AR-08): the tag set is per second, not per device, so
   X.nvme reads only the episodes of an NVMe drive (`Media::Nvme`, the inventory's class or the NVMe health series)
   and X.hdd only those of a hard disk; X.nvme states the throttled time and the composite temperature peak of
@@ -1990,7 +2010,8 @@ request).
   need, else the smallest four-module kit on a board with four slots (`memory.slots`), replacing the installed
   modules (`memory.count`, `memory.N.size`). No purchase, with a note, when the need fits in the installed RAM, the
   kit exceeds the board's maximum (board facts), no kit holds it, or the memory is soldered (LPDDR); without the
-  peaks or the module sizes the item lists the missing input.
+  peaks or the module sizes the item lists the missing input. A sized kit waits for the days after the free steps
+  (D-11, §6.2 Cross-workload).
 - Game VRAM (H1-02): `GAME.vram` needs `spill` on ≥ 1 % of GAME seconds besides VRAM ON ≥ 5 %. Its purchase is
   sized per game: the collector (`workload_cmd::game_vram`) reads, over the most recent 20 h of GAME seconds of
   the 200 most recent GAME sessions, one hour at a time (BC-975), the highest local + non-local GPU memory of the
@@ -2003,7 +2024,8 @@ request).
   VRAM. No purchase, with a note pointing to `AI.vramtaken` and `AI.kvgrowth`, when the need fits; a session whose
   peak is above the need is named as a one-off. Without the per-process series the adapter's dedicated memory per
   session (`WorkloadTelemetry::ai_vram_sessions`) is shown as evidence only: it cannot exceed the installed VRAM, so
-  it is a lower bound of the need and sizes nothing.
+  it is a lower bound of the need and sizes nothing. Layers on the processor (T4-02's `cpu_part`) make the per-process
+  peak a lower bound too: no fit and no class (D-12, §6.2 AI).
 
 ### 12.2c Lookbacks and recorded time (#87, #88)
 

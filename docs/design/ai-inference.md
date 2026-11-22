@@ -142,6 +142,10 @@ experts). With `b_v` bytes in VRAM and `b_r` bytes read from system RAM:
 - Timeline: phases as a lane of the AI workload; Explain names the rule of 4.3 that decided.
 - Advice: the AI rules gain the placement and the actions of 4.5, free fixes first (unload, smaller quantisation,
   shorter context, close VRAM holders, select the dGPU), then EXPO (D2), then a hardware class with its ceiling gain.
+  The class is given only while no layer runs on the processor (D-12, 2026-11-22, advisor.md §6.2 AI): Perfy sizes
+  the model from the AI process's GPU memory and does not measure the part on the processor (the CPU-side copy of
+  4.1), so a class above the GPU part can still be too small; AI.vram then says so in a note. Measuring that part is
+  a later item.
 - Colours follow the warning rule: generation bound by VRAM bandwidth is neutral; `offload`, `wrong_gpu` and
   `vram_taken` are warnings with an action.
 

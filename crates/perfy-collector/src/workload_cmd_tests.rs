@@ -1206,12 +1206,17 @@ fn the_thermal_limit_alone_or_under_a_stress_test_is_not_a_cooling_item() {
     assert_eq!(t.stress_tools, ["OCCT.exe"]);
 }
 
-/// The X.memory item of three days of F5 memory pressure (700 s a day, commit 93 % of 88 GiB) on a
-/// machine whose inventory has `memory` items.
-fn memory_advice(dir: &TestDir, memory: &[(&str, &str)]) -> (WorkloadTelemetry, TelemetryItemView) {
+/// The X.memory item of `days` days of F5 memory pressure (700 s a day, commit 93 % of 88 GiB) on a
+/// machine whose inventory has `memory` items. D-11: a RAM purchase needs 6 days, 3 after the free steps were first
+/// advised on the third.
+fn memory_advice(
+    dir: &TestDir,
+    memory: &[(&str, &str)],
+    days: i64,
+) -> (WorkloadTelemetry, TelemetryItemView) {
     let f5 = traces::f5();
-    let view = replayed_with(dir, &daily(&f5[0], 3, 700, "blender.exe"), memory);
-    let now = Timestamp::from_secs(T0 + 3 * DAY + 12 * 3600);
+    let view = replayed_with(dir, &daily(&f5[0], days, 700, "blender.exe"), memory);
+    let now = Timestamp::from_secs(T0 + days * DAY + 12 * 3600);
     let t = telemetry(&view, now).expect("telemetry");
     let e = crate::advice_cmd::evaluate(&view, now).expect("advice");
     let m = e
@@ -1245,13 +1250,14 @@ const TWO_32_DDR5: [(&str, &str); 6] = [
 ];
 
 /// H1-01 (BC-991): the RAM purchase is sized from the stored daily peaks and the inventory: 2 x 32 GB DDR5 under
-/// pressure get a 2 x 48 GB DDR5 kit, 2 x 64 GB get no purchase, and DDR4 gets a DDR4 kit.
+/// pressure on 6 days get a 2 x 48 GB DDR5 kit, 2 x 64 GB get no purchase (3 days, the need fits), and DDR4 gets a
+/// DDR4 kit.
 #[test]
 fn the_ram_purchase_follows_the_stored_peaks_and_the_installed_memory() {
     let dir = TestDir::new("workload-ram-ddr5");
-    let (t, m) = memory_advice(&dir, &TWO_32_DDR5);
+    let (t, m) = memory_advice(&dir, &TWO_32_DDR5, 6);
     let peaks = t.memory_need.expect("daily peaks");
-    assert_eq!(peaks.n, 3, "{peaks:?}");
+    assert_eq!(peaks.n, 6, "{peaks:?}");
     let gib = (1u64 << 30) as f64;
     assert!(
         (peaks.typical() as f64 / gib - 81.84).abs() < 0.1,
@@ -1270,7 +1276,7 @@ fn the_ram_purchase_follows_the_stored_peaks_and_the_installed_memory() {
         .iter()
         .map(|&(k, v)| (k, if v == "32 GiB" { "64 GiB" } else { v }))
         .collect();
-    let (_, m) = memory_advice(&dir, &two_64);
+    let (_, m) = memory_advice(&dir, &two_64, 3);
     assert_eq!(m.purchase, None);
     assert!(
         m.notes
@@ -1285,7 +1291,7 @@ fn the_ram_purchase_follows_the_stored_peaks_and_the_installed_memory() {
         .iter()
         .map(|&(k, v)| (k, if v == "DDR5" { "DDR4" } else { v }))
         .collect();
-    let (_, m) = memory_advice(&dir, &ddr4);
+    let (_, m) = memory_advice(&dir, &ddr4, 6);
     let text = m.purchase.expect("a purchase");
     assert!(text.starts_with("a 4 × 32 GB DDR4 kit (128 GB)"), "{text}");
 }

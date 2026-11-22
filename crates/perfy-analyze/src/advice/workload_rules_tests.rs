@@ -276,11 +276,32 @@ fn membw_ai() -> WorkloadTelemetry {
     t
 }
 
+/// AI sessions with the whole model on the graphics card and part of it in system memory through the GPU
+/// (`offload` in half of their seconds, 10 GiB non-local, no MEM_BW): no layer ran on the processor, so AI.vram sizes
+/// the model from the AI process's GPU memory (D-12).
+fn offload_ai() -> WorkloadTelemetry {
+    let mut t = membw_ai();
+    for d in &mut t.days {
+        d.on.clear();
+        d.tags.push((Tag::Offload, 900));
+    }
+    let gib = 1u64 << 30;
+    if let Some(p) = &mut t.ai_placement {
+        p.offload = Some((20 * gib, 10 * gib));
+    }
+    t
+}
+
 #[test]
 fn ai_memory_bandwidth_purchase_waits_for_expo_while_d2_is_advised() {
     let advised = day0(RuleId::D2, Day0State::Advised);
+    // D-12: with layers on the processor (MEM_BW) AI.vram gives no size, so AI.membw names no purchase.
     let a = run(&membw_ai(), Some(&advised));
     let i = item(&section(&a, Workload::Ai).items, RuleKey::AiMemBw).expect("MEM_BW item");
+    assert_eq!(i.purchase, None);
+    assert_eq!(i.after, ["D2"]);
+    let a = run(&offload_ai(), Some(&advised));
+    let i = item(&section(&a, Workload::Ai).items, RuleKey::AiMemBw).expect("offload item");
     assert_eq!(
         i.purchase.as_ref().unwrap().status,
         PurchaseStatus::Queued {
@@ -320,7 +341,7 @@ fn ai_memory_bandwidth_purchase_waits_for_expo_while_d2_is_advised() {
         i.actions
     );
     let done = day0(RuleId::D2, Day0State::Ok);
-    let a = run(&membw_ai(), Some(&done));
+    let a = run(&offload_ai(), Some(&done));
     let i = item(&section(&a, Workload::Ai).items, RuleKey::AiMemBw).unwrap();
     assert_eq!(
         i.purchase.as_ref().unwrap().status,
@@ -476,46 +497,71 @@ fn layers_on_the_processor_leave_the_models_size_unknown() {
     assert_eq!(i.purchase, None);
 }
 
-/// T4-02: with layers on the processor and the graphics memory full, AI.vram's class is a lower bound; when the GPU
-/// part alone fits in the card, no fit is concluded and no size is given.
+/// T4-02, D-12 (BC-3112): with layers on the processor the AI process's GPU memory is only part of the model. AI.vram
+/// gave "a GPU of at least the 48 GB VRAM class" for a 34.5 GiB part, a class that can still be too small; it now
+/// gives no graphics card size and says why, whether the part fits in the card or not. Without layers on the processor
+/// the size stands, and a part above every class still says that there is nothing to buy. Seen failing before the
+/// change: the 34.5 GiB part gave the "at least the 48 GB" purchase.
 #[test]
-fn ai_vram_sizes_only_a_lower_bound_when_layers_ran_on_the_processor() {
-    let mut t = membw_ai();
+fn ai_vram_gives_no_card_size_while_layers_ran_on_the_processor() {
     let vram = ResourceRef::new(ResourceKind::Vram, "1002:7550");
-    for d in &mut t.days {
-        d.on.push((vram.clone(), 900));
-    }
-    let a = run_on(&t, None, &kit("CMK32GX5M2B6000Z30", "4800 MT/s"));
-    let v = item(&section(&a, Workload::Ai).items, RuleKey::AiVram).expect("AI.vram");
-    let p = v
-        .purchase
-        .as_ref()
-        .expect("34.5 GiB is above the 16 GiB card");
-    assert!(
-        p.text.starts_with(
-            "a GPU of at least the 48 GB VRAM class: the model needs more than about 34.5 GiB"
-        ),
-        "{}",
-        p.text
-    );
+    let with_vram = |mut t: WorkloadTelemetry| {
+        for d in &mut t.days {
+            d.on.push((vram.clone(), 900));
+        }
+        t
+    };
+    let inv = kit("CMK32GX5M2B6000Z30", "4800 MT/s");
+    let ai_vram = |t: &WorkloadTelemetry| {
+        let a = run_on(t, None, &inv);
+        assert_eq!(a.wording_problems(), Vec::<String>::new());
+        item(&section(&a, Workload::Ai).items, RuleKey::AiVram)
+            .cloned()
+            .expect("AI.vram")
+    };
+    let no_size = |gib: &str| {
+        format!(
+            "No graphics card size is given: the AI process held {gib} of graphics memory in a typical session, but \
+             part of the model ran on the processor, and Perfy does not measure that part."
+        )
+    };
+    // 34.5 GiB needed, above the 16 GiB card.
+    let t = with_vram(membw_ai());
+    let v = ai_vram(&t);
+    assert_eq!(v.purchase, None);
+    assert!(v.notes.contains(&no_size("30.0 GiB")), "{:?}", v.notes);
+    // 11.5 GiB needed, within the card: no fit concluded either.
     let mut small = t.clone();
     peaked(&mut small, 10);
-    let a = run_on(&small, None, &kit("CMK32GX5M2B6000Z30", "4800 MT/s"));
-    let v = item(&section(&a, Workload::Ai).items, RuleKey::AiVram).expect("AI.vram");
+    let v = ai_vram(&small);
     assert_eq!(v.purchase, None);
-    assert!(
-        v.notes
-            .iter()
-            .any(|n| n.starts_with("No graphics card size is given: the AI process held 10.0 GiB")),
-        "{:?}",
-        v.notes
-    );
+    assert!(v.notes.contains(&no_size("10.0 GiB")), "{:?}", v.notes);
     assert!(
         v.notes.iter().all(|n| !n.contains("which fits")),
         "{:?}",
         v.notes
     );
-    assert_eq!(a.wording_problems(), Vec::<String>::new());
+    // Without layers on the processor the size is the model's.
+    let v = ai_vram(&with_vram(offload_ai()));
+    let p = v.purchase.as_ref().expect("a size");
+    assert!(
+        p.text
+            .starts_with("a GPU of the 48 GB VRAM class: the model needs about 34.5 GiB"),
+        "{}",
+        p.text
+    );
+    // A part above every class: nothing to buy, with layers on the processor too.
+    let mut huge = t.clone();
+    peaked(&mut huge, 45);
+    let v = ai_vram(&huge);
+    assert_eq!(v.purchase, None);
+    assert!(
+        v.notes.iter().any(|n| n.starts_with(
+            "No GPU purchase: the model needs more than about 51.7 GiB, more than the 48 GB class"
+        )),
+        "{:?}",
+        v.notes
+    );
 }
 
 #[test]
@@ -754,6 +800,72 @@ fn episode_items_need_several_episodes_on_several_days() {
     );
 }
 
+/// D-13 (T4-48): X.nvme offers a low-cost M.2 heatsink after its free step (check for one, and fit the board's if it is
+/// unused), for the drive or for each drive that has none; the item stays free, its step first. On a laptop (BC-2947)
+/// and in an early signal it offers none. Seen failing before the change: the advised item had no purchase.
+#[test]
+fn x_nvme_offers_a_heatsink_after_its_free_step() {
+    let heatsink = |text: &str| Purchase {
+        text: text.to_owned(),
+        cost: Cost::Low,
+        status: PurchaseStatus::AfterFreeFixes,
+    };
+    let mut t = telemetry(vec![agg(Workload::Other, 0, 3600)], Vec::new());
+    t.episodes = episodes(
+        ResourceKind::Disk,
+        "Fixture NVMe",
+        Tag::NvmeThermal,
+        &[0, 1, 2],
+    );
+    let a = run(&t, None);
+    let n = item(&a.cross, RuleKey::CrossNvme).expect("NVMe");
+    assert_eq!(n.phase, Phase::Advised);
+    assert_eq!(n.cost(), Some(Cost::Free), "the free step comes first");
+    assert_eq!(
+        n.purchase,
+        Some(heatsink(
+            "an M.2 heatsink for the drive, if it has none (many boards include one for each M.2 slot)"
+        ))
+    );
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
+    let mut two = t.clone();
+    two.episodes.extend(episodes(
+        ResourceKind::Disk,
+        "Other NVMe",
+        Tag::NvmeThermal,
+        &[0, 1, 2],
+    ));
+    let a = run(&two, None);
+    assert_eq!(
+        item(&a.cross, RuleKey::CrossNvme)
+            .expect("NVMe")
+            .purchase
+            .clone(),
+        Some(heatsink(
+            "an M.2 heatsink for each drive that has none (many boards include one for each M.2 slot)"
+        ))
+    );
+    // A laptop: no room for one is assumed.
+    let a = run_on(&t, None, &[("system.lid", "yes")]);
+    let n = item(&a.cross, RuleKey::CrossNvme).expect("NVMe");
+    assert_eq!((n.phase, &n.purchase), (Phase::Advised, &None));
+    // An early signal: the purchase waits.
+    t.episodes = episodes(
+        ResourceKind::Disk,
+        "Fixture NVMe",
+        Tag::NvmeThermal,
+        &[0, 0, 0],
+    );
+    let a = run(&t, None);
+    let n = item(&a.cross, RuleKey::CrossNvme).expect("NVMe");
+    assert_eq!((n.phase, &n.purchase), (Phase::EarlySignal, &None));
+    assert!(
+        n.notes.iter().any(|x| x == PURCHASE_WAITS_EVIDENCE),
+        "{:?}",
+        n.notes
+    );
+}
+
 /// H1-20: a disk the facts file lists as SMR with a rated workload gets the SMR cause and the rated-workload note. T4-11:
 /// the maker's rating counts the data read and written, so the note compares both, not the writes alone.
 #[test]
@@ -852,11 +964,12 @@ fn the_hard_disk_move_follows_the_inventorys_disk_classes() {
 
 const GIB_U: u64 = 1 << 30;
 
-/// Five AI days with MEM ON 900 s on the first `days_with`; daily memory peaks of 70, 60 and 150 GiB (the typical
-/// peak is the second-highest, 70 GiB: a need of 80.5 GiB).
+/// Five AI days (or `days_with`, when more) with MEM ON 900 s on the most recent `days_with`; daily memory peaks of
+/// 70, 60 and 150 GiB (the typical peak is the second-highest, 70 GiB: a need of 80.5 GiB). D-11: the RAM purchase
+/// needs 6 such days (3 to advise the free steps, then 3 more).
 fn memory_pressure(days_with: i64) -> WorkloadTelemetry {
     let mut days = Vec::new();
-    for d in 0..5 {
+    for d in 0..days_with.max(5) {
         let mut a = agg(Workload::Ai, d, 3600);
         if d < days_with {
             a.on.push((ResourceRef::new(ResourceKind::Mem, ""), 900));
@@ -918,16 +1031,24 @@ fn memory_item(
 }
 
 #[test]
-fn a_memory_purchase_needs_three_days_and_waits_for_the_commit_fixes() {
+fn a_memory_purchase_needs_six_days_and_waits_for_the_commit_fixes() {
     let a = run(&memory_pressure(2), None);
     let m = item(&a.cross, RuleKey::CrossMemory).expect("memory item");
     assert_eq!(m.phase, Phase::EarlySignal);
     assert_eq!(m.purchase, None);
+    // D-11: below its recurrence the note names both waits.
+    assert!(
+        m.notes.iter().any(|n| n
+            == "A RAM purchase needs memory running short on at least 3 days with 10 min or more (2 so far), and \
+                then on 3 more days after the free steps are first advised."),
+        "{:?}",
+        m.notes
+    );
     let d4 = day0(RuleId::D4, Day0State::Advised);
     let inv = memory_inventory("DDR5", 2, 32, 4, &[]);
     let a = evaluate(&WorkloadInputs {
         now: Timestamp::from_secs(NOW),
-        telemetry: &memory_pressure(3),
+        telemetry: &memory_pressure(6),
         day0: Some(&d4),
         inventory: Some(&inv),
         facts: &PlatformFacts::builtin(),
@@ -944,6 +1065,103 @@ fn a_memory_purchase_needs_three_days_and_waits_for_the_commit_fixes() {
             behind: vec!["Commit pressure".to_owned()]
         }
     );
+}
+
+/// D-11 (T4-35): the RAM purchase appeared with the free steps on the third day of memory shortage, so it could be
+/// bought before a browser was closed. It now waits until memory still ran short on 3 days after the day the item
+/// first met its recurrence (the free steps first advised), from the stored days alone; the free steps keep
+/// appearing from the third day. Seen failing before the change: 3 days gave the 2 × 48 GB purchase.
+#[test]
+fn a_ram_purchase_waits_for_three_days_of_shortage_after_the_free_steps_were_first_advised() {
+    let facts = PlatformFacts::builtin();
+    let inv = memory_inventory("DDR5", 2, 32, 4, &[]);
+    for (days, after) in [(3, 0), (4, 1), (5, 2)] {
+        let m = memory_item(&memory_pressure(days), &inv, &facts);
+        assert_eq!(m.phase, Phase::Advised, "{days} days: {m:?}");
+        assert!(!m.actions.is_empty(), "{days} days: the free steps");
+        assert_eq!(m.purchase, None, "{days} days");
+        let waits = format!(
+            "A RAM purchase waits until memory still runs short, 10 min or more a day, on 3 days after the free \
+             steps were first advised ({after} so far)."
+        );
+        assert!(m.notes.contains(&waits), "{days} days: {:?}", m.notes);
+        // The most recent `days` days ran short: the third oldest of them is the day the item first met its
+        // recurrence.
+        let first = day(days - 3);
+        let line = format!(
+            "{} with at least 10 min of it after {first}, the third such day",
+            if after == 1 {
+                "1 day".to_owned()
+            } else {
+                format!("{after} days")
+            }
+        );
+        assert!(
+            m.evidence.iter().any(|e| e.value == line),
+            "{days} days: {:?}",
+            m.evidence
+        );
+    }
+    let m = memory_item(&memory_pressure(6), &inv, &facts);
+    assert_eq!(m.phase, Phase::Advised);
+    assert_eq!(
+        m.purchase.as_ref().map(|p| (p.cost, p.status.clone())),
+        Some((Cost::Medium, PurchaseStatus::AfterFreeFixes))
+    );
+    assert!(
+        m.notes.iter().all(|n| !n.starts_with("A RAM purchase")),
+        "{:?}",
+        m.notes
+    );
+    assert_eq!(
+        run(&memory_pressure(4), None).wording_problems(),
+        Vec::<String>::new()
+    );
+}
+
+/// D-11 with N4-DSR-F-01 (BC-2730): the 3 days after the free steps were first advised count without the seconds no
+/// stress-tool check covered too: a purchase that has them only with those seconds is withheld, named as the early
+/// signal names them, while the item stays advised (its own 3 days do not rest on them).
+#[test]
+fn a_ram_purchase_does_not_rest_on_days_not_checked_for_a_stress_tool() {
+    let mut t = memory_pressure(6);
+    t.cross_days = vec![CrossDay {
+        unchecked: Unchecked {
+            mem_on: 900,
+            mem_hours: 1 << 20,
+            ..Unchecked::default()
+        },
+        ..cross_day(0, Workload::Ai)
+    }];
+    let m = memory_item(
+        &t,
+        &memory_inventory("DDR5", 2, 32, 4, &[]),
+        &PlatformFacts::builtin(),
+    );
+    assert_eq!(m.phase, Phase::Advised, "{m:?}");
+    assert_eq!(m.purchase, None);
+    assert!(
+        m.notes.iter().any(|n| n
+            == "No purchase: a stress tool may have run in the 1 hour not checked, and without their 15 min the \
+                evidence does not suffice."),
+        "{:?}",
+        m.notes
+    );
+    assert!(
+        m.evidence
+            .iter()
+            .any(|e| e.value == "memory short 15 min in 1 hour not checked for a stress tool"),
+        "{:?}",
+        m.evidence
+    );
+    // 120 s of that day not checked: it still has 10 min or more, and the purchase stays.
+    t.cross_days[0].unchecked.mem_on = 120;
+    let m = memory_item(
+        &t,
+        &memory_inventory("DDR5", 2, 32, 4, &[]),
+        &PlatformFacts::builtin(),
+    );
+    assert!(m.purchase.is_some(), "{:?}", m.notes);
 }
 
 /// T4-35, T4-36: X.memory is a whole-PC item; its steps named "the workload", not where the largest users are shown,
@@ -1530,7 +1748,7 @@ fn severity_is_the_mean_score_over_on_seconds_with_the_peaks_as_fallback() {
 
 #[test]
 fn a_memory_purchase_names_the_boards_maximum_from_the_board_facts() {
-    let t = memory_pressure(3);
+    let t = memory_pressure(6);
     let snapshot = |manufacturer: &str, product: &str| {
         memory_inventory(
             "DDR5",
@@ -2336,7 +2554,7 @@ fn the_thermal_limit_without_a_clock_deficit_is_not_a_cooling_item() {
 #[test]
 fn the_ram_kit_is_sized_from_the_typical_daily_peak_and_the_installed_type() {
     let facts = PlatformFacts::builtin();
-    let t = memory_pressure(3);
+    let t = memory_pressure(6);
     let m = memory_item(&t, &memory_inventory("DDR5", 2, 32, 4, &[]), &facts);
     let text = &m.purchase.as_ref().expect("a purchase").text;
     assert_eq!(
@@ -2388,9 +2606,17 @@ fn no_ram_purchase_when_the_need_fits_the_installed_ram() {
         "{:?}",
         m.notes
     );
+    // D-11: no purchase will come, so no note says that one waits.
+    assert!(
+        m.notes
+            .iter()
+            .all(|n| !n.starts_with("A RAM purchase waits")),
+        "{:?}",
+        m.notes
+    );
     // Soldered memory cannot be upgraded.
     let m = memory_item(
-        &memory_pressure(3),
+        &memory_pressure(6),
         &memory_inventory("LPDDR5", 2, 16, 2, &[]),
         &PlatformFacts::builtin(),
     );
@@ -2418,7 +2644,7 @@ fn no_ram_purchase_above_the_boards_maximum() {
             ("board.product", "MPG X870E CARBON WIFI (MS-7E49)"),
         ],
     );
-    let m = memory_item(&memory_pressure(3), &inv, &facts);
+    let m = memory_item(&memory_pressure(6), &inv, &facts);
     assert_eq!(m.purchase, None);
     assert!(
         m.notes
@@ -2431,7 +2657,7 @@ fn no_ram_purchase_above_the_boards_maximum() {
 
 #[test]
 fn without_the_memory_peaks_no_ram_size_is_advised() {
-    let mut t = memory_pressure(3);
+    let mut t = memory_pressure(6);
     t.memory_need = None;
     let m = memory_item(
         &t,
