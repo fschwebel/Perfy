@@ -19,7 +19,7 @@ Nothing to act on.
 
 ### D11 SSD fill level (Setup)
 
-- State: insufficient evidence \(Info, cost free\)
+- State: insufficient evidence \(Info, free\)
 - Finding: No fill level of the SSDs is stored, so their write speed cannot be compared with an emptier state.
 - Evidence:
   - telemetry NVMe health series of A Fixture NVMe: present \(an SSD\)
@@ -32,13 +32,13 @@ Nothing to act on.
 
 ### BUILD.cpu All-core CPU-bound builds (Compiling)
 
-- State: early signal \(cost free, confidence low, score 0.490\)
-- Finding: All CPU cores were busy and limited compiling in 100 % of 49 min of compiling over 5 days: the build used the whole processor, as a parallel build is designed to. Perfy is not sure yet: there is too little data for advice so far.
+- State: early signal \(free, confidence low, score 0.490\)
+- Finding: All CPU cores were busy and limited compiling in 100 % of 49 min of compiling over 5 days: the build used the whole processor, as a parallel build is designed to. Perfy is not sure yet: this has not come back on enough days for advice so far.
 - Free fixes:
   1. Use a compiler cache for repeated builds \(sccache, ccache or buildcache\): none was among the programs with 5 % or more of the builds' CPU time, so Perfy cannot tell whether one is in use; skip this step if it is.
 - Evidence:
   - cause: cl.exe 19 % of CPU time, MsMpEng.exe 7.8 %, other 73 %; Compiling 100 %
-  - when: 10 times on 5 days, 49 min in all; longest 4 min on 2026-10-04 10:00 UTC, 4 min on 2026-10-04 12:00, 4 min on 2026-10-05 10:00
+  - when: 10 times on 5 days, 49 min in all; longest 5 min on 2026-10-04 10:00 UTC, 5 min on 2026-10-04 12:00, 5 min on 2026-10-05 10:00
   - telemetry label.role.cpu\_all: all cores limited 100 % of compiling time
   - telemetry workload\_session.top: compilers among the busiest programs, no compiler cache among them: cl.exe
   - telemetry recurrence: every core limited compiling for 10 min or more on 0 days; advice needs 3 days
@@ -47,11 +47,11 @@ Nothing to act on.
   - fact: CPU line-up for this CPU
 - Notes:
   - Not advised yet: every core limited compiling for 10 min or more on 0 days; advice needs 3 days. A single evening or burst is not a pattern.
-  - Early signal from 49 min of compiling in 10 sessions on 5 days, 2026-10-04 to 2026-10-08: shown as information until it recurs.
+  - Early signal: shown as information until it recurs.
 
 ### AI.membw Part of the model runs from system memory (Local AI)
 
-- State: early signal \(cost free, confidence low, score 0.490\)
+- State: early signal \(free, confidence low, score 0.490\)
 - Finding: Part of the local AI model ran from system memory in 100 % of 6 min of local AI use over 3 days: system memory is several times slower than graphics memory, so each token waits for it. Perfy is not sure yet: there is too little data for advice so far.
 - Free fixes:
   1. Raise the runtime's GPU layers setting \(llama-server: -ngl all; Ollama: the model parameter for the number of layers on the GPU; LM Studio: GPU Offload at its maximum\); if the model does not fit in VRAM, use a smaller quantisation or a shorter context \(Perfy did not compare the model's size with the VRAM: one of them was not read\).
@@ -63,7 +63,7 @@ Nothing to act on.
   - telemetry data period: 6 min of local AI use in 3 sessions on 3 days, 2026-10-05 to 2026-10-09
 - Notes:
   - The Memory profile check has no conclusion yet \(see Memory profile for what it is missing\), so no gain from the memory profile is given.
-  - Early signal from 6 min of local AI use in 3 sessions on 3 days, 2026-10-05 to 2026-10-09: shown as information until the evidence minimum \(≥ 3 sessions and ≥ 1 h\) is met.
+  - Early signal: shown as information at least until Perfy has 3 sessions and 1 h of local AI use.
 
 ## All good
 
@@ -113,7 +113,7 @@ None in the data window.
   - SoC voltage over the last 30 days: no data
   - disks with health series: 1
   - drives with a stored write rate: 2; fill level on 0 drive-days of the last 90 days, long writes read on 0 of them \(at most 180\)
-  - primary network interface over the last 24 h: no data; NET episodes from the stored labels
+  - primary network interface over the last 24 h: no data; network episodes from the stored labels
   - labels over the last 30 days: 3310 labelled active seconds on 6 days, 13 sessions, 16 episodes
   - cool-start clock of the CPU: first 10 s of 13 of 13 all-core runs since 2026-09-11 \(at most 100\), 3 started at least 15 °C below the temperature limit: none \(fewer than 5\)
   - peak VRAM per main process \(gaming sessions\) and per AI process \(local AI sessions\): no data

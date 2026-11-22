@@ -323,7 +323,7 @@ fn the_report_follows_the_pages_groups() {
         "## To act on",
         "### D1 BIOS update (Setup)",
         "### D8 PATH folder permissions (Setup)",
-        "### X.commit Commit pressure without physical pressure (All workloads)",
+        "### X.commit Commit pressure without physical pressure (Across workloads)",
         "### GAME.vram VRAM spill (Gaming)",
         "### GAME.display Frame rate is capped (Gaming)",
         "## Early signals",
@@ -331,8 +331,8 @@ fn the_report_follows_the_pages_groups() {
         "## All good",
         "- D3 Smart Access Memory \\(Resizable BAR\\) (Setup): Resizable BAR is on",
         "## Not enough data",
-        "- D2 stability watch Memory profile \\(EXPO\\) (Setup): The System log is not read yet. Decided once Perfy \
-         reads System-log source",
+        "- D2 stability watch Memory profile \\(EXPO\\), stability watch (Setup): The System log is not read yet. \
+         Decided once Perfy reads System-log source",
         "## Workloads",
         "## Changes, annotations and runs",
     ];

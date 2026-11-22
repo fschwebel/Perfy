@@ -15433,3 +15433,109 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (fails before the fix with "2 %").
 - **Instances**:
   - 2026-11-22 (item 385): the share and headroom trends (fixed).
+### BC-3120 A number's written form chosen from its value before rounding
+
+- **Class**: a text picks the form of a number (one decimal or whole, minutes or hours, "10.0 h" or "10 h") by
+  comparing the raw value with the threshold, then rounds it, or cuts a unit instead of rounding: a value just under
+  the threshold prints the threshold in the form meant for values under it ("10.0 %", "10.0 h"), a value that rounds
+  to the whole prints as if it were all of it ("100 %" for 99.6 %), a cut prints less than was measured ("1 min" for
+  119 s), and a value that is not known prints as a measured one ("0 %" for NaN).
+- **Seen in**: item 386 (2026-11-22, review T5-19, T5-20): `words::pct` and `words::duration`, which every advice
+  text uses.
+- **Search**: `rg -n "< 10\.0|/ 60\)|/ 60," crates --type rust` next to a `format!` of the same value; the
+  formatters of durations and shares (`words`, `format::FormatProfile::duration`, `sessions_wire::span`,
+  `report::report_time`). Fine: `FormatProfile::duration` rounds the seconds first and picks its form from the
+  rounded value; `report_time` rounds its minutes.
+- **Regression test**: `perfy-analyze` `advice::words::tests::a_share_takes_its_form_after_rounding` and
+  `a_duration_takes_its_form_after_rounding` (seen failing on the former functions: "10.0 %" for 9.96 %, "1 min"
+  for 90 s).
+- **Instances**:
+  - 2026-11-22 (item 386): `words::pct`, `words::duration` (fixed).
+  - `perfy-collector` `ipc::sessions_wire::span` cuts its minutes ("12 min" for 779 s; not fixed here).
+
+### BC-3121 A reason sentence chosen from a flag that merges several conditions
+
+- **Class**: a text that says why (the certainty sentence, a "waits for" note) is chosen from one boolean that is
+  the conjunction of several conditions (`met = minimum && recurrence`), so it states one of the reasons whichever
+  failed: "there is too little data" next to "Based on 49 min of compiling in 10 sessions on 5 days" and "Evidence
+  minimum: met".
+- **Seen in**: item 386 (2026-11-22, review T5-01): `workload_rules::finish_as` with the `met` that `recur` returns;
+  the purchase note "Purchase advice waits for the evidence minimum" on the same items and on the cross-workload
+  items, which have no evidence minimum.
+- **Search**: every caller of `words::certainty` and every note pushed under `if !met` (`rg -n "certainty\(|!met"
+  crates/perfy-analyze/src/advice`). Fixed in `finish_as`, which tells an item that `recur` held back by its
+  "Not advised yet" note and a cross-workload item by its missing workload; `age_out` and GAME.display, which
+  replace the sentence themselves, keep doing so.
+- **Regression test**: `perfy-analyze`
+  `advice::workload_rules::policy_tests::an_item_that_did_not_recur_does_not_claim_too_little_data` (seen failing
+  on the former sentence choice: the summary ended with "too little data" while the minimum was met).
+- **Instances**:
+  - 2026-11-22 (item 386): the certainty sentence and the purchase note of `finish_as` (fixed).
+
+### BC-3122 A confidence shown for an item that concludes nothing
+
+- **Class**: a text shows the confidence class of an item in state Insufficient evidence, which keeps a confidence
+  inside the analysis (D3 keeps its GPU kind's) though it concluded nothing: "Cost free, confidence high" under "The
+  Resizable BAR state of the discrete GPU is not known".
+- **Seen in**: item 386 (2026-11-22, review T5-07): the Advice page's details line, the report's state line, the
+  analysis's text rendering.
+- **Search**: every reader of `AdviceItem::confidence` and `Item::confidence` that writes text (`rg -n
+  "\.confidence" crates/perfy/src/ui/pages/advice.rs crates/perfy/src/cli/report.rs
+  crates/perfy-collector/src/ipc/advice_wire.rs crates/perfy-analyze/src/advice/mod.rs`). Fixed at the wire
+  (`day0_item` sends none when `Item::concludes` is false, `telemetry_item` none for Insufficient evidence), in
+  `pages::advice::details` (which the report's state line uses) for any service, and in `Advice::render`.
+- **Regression test**: `perfy` `ui::pages::advice::tests::the_state_line_lists_what_the_item_has` and
+  `perfy-analyze` `advice::tests::the_checks_of_one_rule_are_told_apart_and_an_open_check_shows_no_confidence`
+  (seen failing on the former code: "insufficient evidence (free, confidence high)", and "confidence High" in the
+  rendering).
+- **Instances**:
+  - 2026-11-22 (item 386): the page, the report, `Advice::render`, the wire (fixed).
+  - `workload_rules::render_item` (the analysis's text rendering of telemetry items) still writes the confidence of
+    an Insufficient evidence telemetry item (not fixed here).
+
+### BC-3123 An identifier half converted into words
+
+- **Class**: a function that turns an identifier into words replaces underscores and capitalises the first letter
+  only: a key inside a longer name stays a key ("Decoded memory.0.part number"), and abbreviations lose their
+  capitals ("Cpu line-up", "X3d misplaced", "Change of bios date").
+- **Seen in**: item 386 (2026-11-22, review T5-29): `pages::advice::evidence_label` for fact, derived and change
+  sources.
+- **Search**: `rg -n "replace\('_', \" \"\)|\.to_lowercase\(\)" crates/perfy/src/ui` next to a name built from a
+  key. Fine: the other replacements name fields of a fixed list (`sensors`, `timeline`), and no other caller
+  lower-cases `inventory_key_name`.
+- **Regression test**: `perfy` `ui::pages::advice::tests::keys_and_abbreviations_inside_fact_names_read_in_words`
+  (seen failing without the key conversion: "Decoded memory.0.part_number").
+- **Instances**:
+  - 2026-11-22 (item 386): `evidence_label` (fixed).
+
+### BC-3124 A UTC time of a service text shown as is on a page in local time
+
+- **Class**: a page that shows its own times in local time ("Times in UTC+02:00") shows a time written by the
+  service or the analysis in UTC unchanged; when the text marks only its first time "UTC", the next ones read as
+  local ("longest 77 s on 2026-10-01 20:35 UTC, 22 s on 2026-10-03 11:43").
+- **Seen in**: item 386 (2026-11-22, review T5-24): the Advice page's cause and when lines, its one-line finding
+  and its evidence ("Change of BIOS date at 2026-10-03T12:00:00Z").
+- **Search**: the analysis's writers of UTC text (`rg -n "utc_text\(|utc_minute_text\(" crates/perfy-analyze/src`)
+  and the page parts that show them. Fixed on the page (`local_minutes` for "YYYY-MM-DD HH:MM[ UTC]", with
+  `local_stamps` for the ISO form, LE-16).
+- **Regression test**: `perfy` `ui::pages::advice::tests::the_times_of_a_when_line_read_in_local_time` (seen
+  failing with the line kept as received, as the page showed it before), and `ui_advice`
+  `the_cause_and_when_are_lifted_into_the_row_in_both_themes`.
+- **Instances**:
+  - 2026-11-22 (item 386): the Advice page's cause, when, finding and evidence lines (fixed).
+  - The summaries and notes that name a time keep it in UTC, each marked "UTC" (`watch.rs`, `ssd.rs`); `perfy
+    report` writes UTC by design.
+
+### BC-3125 A count of table rows named as a count of the things they belong to
+
+- **Class**: a text counts the rows of a table ("{n} Advice checks lack evidence") where several rows belong to
+  one thing (the workload advice has two lookbacks; Memory profile and Network link have two each, which no history
+  choice lacks together today): one day kept read "8 Advice checks" for six setup checks and the workload advice.
+- **Seen in**: item 386 (2026-11-22, review T5-08): `pages::recording::warning_summary` over
+  `lookback::lacking`.
+- **Search**: the readers of `lookback::lacking` and `LOOKBACKS` (`rg -n "lacking\(|LOOKBACKS" crates`): the
+  Settings summary and its full list (one line per row, which names its check, fine).
+- **Regression test**: `perfy` `ui::pages::recording::tests::the_summary_counts_checks_not_lookback_rows` (seen
+  failing on the former function: "9 Advice checks lack evidence" for one day, with the D13 row added).
+- **Instances**:
+  - 2026-11-22 (item 386): `warning_summary` (fixed).

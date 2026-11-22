@@ -1,7 +1,7 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-16 items, 6 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
+16 items, 6 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
-D1 BIOS update post-BIOS checks: alert (Warning, cost free, confidence High)
+D1 BIOS update post-BIOS checks: alert (Warning, free, confidence high)
   2 settings regressed after the BIOS change on 2026-10-03. Compared: the microcode, VBS, HVCI, the Resizable BAR state, the memory speed. Confidence high: the values before and after the change come from the inventory Perfy stored at each change.
   Evidence:
     - change bios.date at 2026-10-03T12:00:00Z: 2025-02-14 -> 2026-09-03
@@ -17,7 +17,7 @@ D1 BIOS update post-BIOS checks: alert (Warning, cost free, confidence High)
   Notes:
     - This check is shown for 14 days after the BIOS change.
 
-D2 Memory profile (EXPO) stability watch: alert (Warning, cost free, confidence Medium)
+D2 Memory profile (EXPO) stability watch: alert (Warning, free, confidence medium)
   1 System-log error event since the memory change on 2026-09-22. Confidence medium: the System log is read, but non-ECC memory errors are not reported to Windows.
   Evidence:
     - change memory.0.configured_speed at 2026-09-22T12:00:00Z: 4800 MT/s -> 6000 MT/s
@@ -30,7 +30,7 @@ D2 Memory profile (EXPO) stability watch: alert (Warning, cost free, confidence 
     - Perfy does not use the Application log: any program can write to it.
     - The memory speed is now 4800 MT/s: the events concern the configuration set on 2026-09-22.
 
-D2 Memory profile (EXPO): advised (Info, cost free, confidence High)
+D2 Memory profile (EXPO): advised (Info, free, confidence high)
   Memory runs at 4800 MT/s; the modules are rated 6000 MT/s (EXPO). Confidence high: the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers.
   Evidence:
     - inventory memory.0.part_number: F5-6000J3040G32GX2-FX5
@@ -57,7 +57,7 @@ D2 Memory profile (EXPO): advised (Info, cost free, confidence High)
     - SoC voltage peak 1.03 V over 30 days, below the 1.30 V limit.
     - The stability watch logged System-log errors after the last memory change: retry at a lower speed than that configuration, or keep JEDEC.
 
-D3 Smart Access Memory (Resizable BAR): advised (Info, cost free, confidence Medium)
+D3 Smart Access Memory (Resizable BAR): advised (Info, free, confidence medium)
   Resizable BAR (Smart Access Memory) is off on GPU 1 (1002:7550): the processor reaches only 256 MiB of its 15.8 GiB of graphics memory at a time, through a window called the BAR. Confidence medium: the BAR size is read from the card's resources, but the discrete GPU is told apart by its memory size; whether the card supports it and Windows starts in UEFI mode is not read.
   Evidence:
     - derived preconditions not read: the card's Resizable BAR support and the boot mode (UEFI or Legacy) are not reported to Perfy
@@ -77,7 +77,7 @@ D3 Smart Access Memory (Resizable BAR): advised (Info, cost free, confidence Med
     - No ceiling is given: the gain depends on the game; Compare shows the measured before and after.
     - The discrete GPU is inferred as the adapter with the most dedicated VRAM (at least 4 GiB): Windows did not say which adapter is the discrete one.
 
-D8 PATH folder permissions: advised (Warning, cost free, confidence High)
+D8 PATH folder permissions: advised (Warning, free, confidence high)
   1 machine PATH folder is writable by non-administrators, so any signed-in user can place DLLs there that a SYSTEM or service process may load. Confidence high: the folder permissions are read from Windows.
   Evidence:
     - inventory path.entries: 5
@@ -96,7 +96,7 @@ D8 PATH folder permissions: advised (Warning, cost free, confidence High)
     - 1 PATH folder can be written only by a service account (C:\Program Files\ExampleVendor\Agent): no user account can place files there, only that service's own code; information only.
     - Not checked by Perfy yet: loaded hardware-utility drivers with known security flaws (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) and the Windows Installer policies.
 
-D5 X3D configuration: advised (Info, confidence Medium)
+D5 X3D configuration: advised (Info, confidence medium)
   The 9950X3D configuration that keeps games on the cores with V-Cache is incomplete; with it, Windows parks the other core chiplet (CCD) while a game runs. Confidence medium: the settings are read from Windows, and the requirements come from community guidance; Perfy's facts hold no AMD document for them.
   Evidence:
     - change game_mode at 2026-10-02T12:00:00Z: on -> off
@@ -112,14 +112,14 @@ D5 X3D configuration: advised (Info, confidence Medium)
   Notes:
     - Game Mode was turned off on 2026-10-02 12:00 UTC and is still not on.
 
-D6 SMR hard disk and SATA link: watching (Info, cost free, confidence High)
+D6 SMR hard disk and SATA link: watching (Info, free, confidence high)
   WDC WD60EZAZ-00SF3B0 is a shingled (SMR) hard disk: long writes to it can slow down sharply. The workload items decide whether moving games or other files to a faster drive is advised (see Game data on a hard disk and Hard disk write slowdown). The SATA link error count of WDC WD60EZAZ-00SF3B0 is 746, unchanged since Perfy's first reading on 2026-09-27: these errors happened before it. Perfy advises a cable check if the count rises on 2 separate occasions. Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
   Evidence:
     - telemetry disk.crc_errors of WDC WD60EZAZ-00SF3B0: 746 on 2026-09-27, 746 on 2026-10-04
     - telemetry disk model: WDC WD60EZAZ-00SF3B0 (ATA)
     - fact SMR drive WDC WD60EZAZ: Western Digital SMR disclosure (2020), as of 2026-10-03, a fixed specification
 
-D4 Commit pressure: ok (Info, cost free, confidence Medium)
+D4 Commit pressure: ok (Info, free, confidence medium)
   Windows enlarged the page file 2 times when the commit charge (the memory programs reserved) reached the commit limit (the limit rose to 92.0 GiB), as it is designed to; Perfy does not read whether a program was refused memory. Confidence medium: the commit charge, the commit limit and the available memory are measured every second; what they mean for the page file is inferred.
   Evidence:
     - cause: game.exe 71 % of the commit charge, Discord.exe 5.0 %, other 24 %; Gaming 100 %
@@ -136,7 +136,7 @@ D4 Commit pressure: ok (Info, cost free, confidence Medium)
   Actions:
     1. Optional: a custom page file size may avoid the short waits while Windows enlarges it. Give it an initial size of at least 19 GiB (19 456 MiB) and a maximum of at least 38 GiB (38 912 MiB): Windows used up to about 30.4 GiB of page file here, and this maximum lets the limit grow as far again. Win+R, SystemPropertiesPerformance, Advanced, Virtual memory, Change: clear Automatically manage paging file size for all drives, select C:, Custom size, enter 19456 as the initial size and 38912 as the maximum (the dialog counts in MB), then Set, OK, and restart.
 
-D7 Network link: ok (Info, cost free, confidence High)
+D7 Network link: ok (Info, free, confidence high)
   The PC uses Wi-Fi, and the link was never weak while the network limited the PC between 2026-09-04 and 2026-10-04: no advice from the link type alone. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.
   Evidence:
     - telemetry net primary interface: Wi-Fi (2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z)
@@ -144,17 +144,17 @@ D7 Network link: ok (Info, cost free, confidence High)
     - telemetry NET episodes: 0 wifi_degraded, 0 wan_bound
     - telemetry NET episodes window: 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z
 
-D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
+D13 Hybrid processor setup: not applicable (Info, free, confidence high)
   The processor has one type of core: Windows has no choice of core type to make for games. Confidence high: the processor's specification gives its core types.
   Evidence:
     - fact CPU facts table: Ryzen 9 9950X3D (Zen 5): 16 cores, 32 threads, 2 CCDs, V-Cache on one, 128 MiB L3, TDP 170 W, PPT 200 W, TjMax 95 °C, integrated graphics Radeon graphics (2 compute units) (AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page)
 
-D14 Power limits: not applicable (Info, confidence High)
+D14 Power limits: not applicable (Info, confidence high)
   The processor is not an Intel processor: this check reads the power limits of Intel processors. Confidence high: the processor's name is read from the firmware.
   Evidence:
     - inventory cpu.name: AMD Ryzen 9 9950X3D 16-Core Processor
 
-D1 BIOS update: insufficient evidence (Info, cost free)
+D1 BIOS update: insufficient evidence (Info, free)
   The installed BIOS is newer than 1.A80 dated 2026-01-08, the newest release for this board in the facts file (recorded on 2026-10-06): the fact is out of date, so Perfy cannot say whether a newer release exists.
   Evidence:
     - inventory bios.version: 1.A93
@@ -167,23 +167,23 @@ D1 BIOS update: insufficient evidence (Info, cost free)
   Actions:
     1. Check the board vendor's support page for a newer BIOS (Perfy has no network access).
 
-D9 Memory slot population: insufficient evidence (Info, cost free)
+D9 Memory slot population: insufficient evidence (Info, free)
   The memory channel of 2 modules is not known, so Perfy cannot check which slots hold the modules.
   Missing:
     - the channel of memory.0: neither the bank locator (absent) nor the device locator (absent) names a channel
     - the channel of memory.1: neither the bank locator (absent) nor the device locator (absent) names a channel
 
-D10 OEM update tool: insufficient evidence (Info, cost free)
+D10 OEM update tool: insufficient evidence (Info, free)
   The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies.
   Missing:
     - inventory system.manufacturer
 
-D11 SSD fill level: insufficient evidence (Info, cost free)
+D11 SSD fill level: insufficient evidence (Info, free)
   The write speed of the drives is not stored yet.
   Missing:
     - telemetry disk.write.bytes (the write rate of each drive)
 
-D12 Integrated graphics memory: insufficient evidence (Info, cost free)
+D12 Integrated graphics memory: insufficient evidence (Info, free)
   The kind of each GPU is not fully in the inventory.
   Missing:
     - inventory gpu.0.kind

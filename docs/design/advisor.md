@@ -144,7 +144,7 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   call XMP DOCP; D2's step reads "the XMP profile (DOCP on some boards)"), from `memory.<i>.type`, else the socket
   of the CPU facts row; when neither tells it, the title is "Memory profile" and the texts say "the memory
   profile". One function gives these titles (`advice::family_title`), for the cards and for the
-  texts that name a card: AI.membw's purchase is "queued behind Memory profile (XMP)" on Intel (N3A-F05). X.power's
+  texts that name a card: AI.membw's purchase is "after Memory profile (XMP)" on Intel (N3A-F05). X.power's
   evidence names only the vendor's limits that held (PL1 and PL2 on Intel, PPT on AMD). The never-say tests read
   the evidence lines and the titles a purchase is queued behind as well (`TelemetryItem::user_texts` includes the
   latter).
@@ -796,10 +796,13 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
 - An advice item below its evidence minimum is an early signal: information, outside "To act on" and the badge,
   confidence Low, no purchase, and scored as a Low item: its confidence counts at most `LOW_SCORE_CAP` (0.49, just
   below the Medium threshold) in `share × severity × confidence / (1 + cost)`, never the raw label confidence (an
-  early signal scored 0.622 above an advised item on the development PC). A note gives the dates of its data, from
-  its data period line: "Early signal from 8.0 h of gaming in 2 sessions on 2 days, 2026-10-03 to 2026-10-04: shown
-  as information until the evidence minimum (≥ 3 sessions and ≥ 3 h) is met." (cross-workload items: "... until it
-  recurs").
+  early signal scored 0.622 above an advised item on the development PC). Its data period line gives the dates of
+  its data (the page shows it on the early signal's row), and a note says what it waits for, the minimum in words
+  (T5-17): "Early signal: shown as information at least until Perfy has 3 sessions and 3 h of gaming on 2 days."
+  ("at least": the finding must also recur, DEC-205); an item held back by its recurrence and the cross-workload
+  items: "Early signal: shown as information until it recurs." Its summary ends "Perfy is not sure yet: there is
+  too little data for advice so far." below the minimum, and "Perfy is not sure yet: this has not come back on
+  enough days for advice so far." when the minimum is met but the finding did not recur (T5-01, BC-3121).
 - An information item (designed behaviour or a measured state with nothing to change: GAME.gpupower, VR.gpupower,
   X.power, GAME.display at the card's limit or at the refresh of a VRR display, GAME.cpu1t placed, X.commit with a
   page file Windows manages) stays information with weaker evidence, at confidence Low: weaker evidence never makes
@@ -1571,6 +1574,9 @@ facts table is `advice::cpus` (§6.4, CS-C1).
   (free fixes first, D1 before D2 and D3), watches, passed checks, not applicable, insufficient evidence. Item 365:
   within one state and cost, an item with confidence Low comes after the others, unless another item must come
   after it (its rule is in that item's "after" list). The text rendering passes every string through `sanitize`.
+  The window titles a check of a rule other than its day-0 check after it (`Item::card_title`, T5-09: "BIOS update,
+  checks after the update", "Memory profile (EXPO), stability watch", "Memory profile (EXPO), SoC voltage"), and
+  the wire sends no confidence for an item that concludes nothing (`Item::concludes`, T5-07).
 - Part-number decoder (M7a.2, `advice::part`): table-driven decoding of the rated speed, CAS latency, module size,
   kit size and profile kind (EXPO, XMP, both, JEDEC, or unknown when the number does not state it) for the series
   listed in the module documentation: Corsair (Vengeance, Vengeance RGB, Dominator), G.Skill DDR5 and DDR4,
@@ -1707,11 +1713,14 @@ Entity names are identifier-free labels (GPU vendor and device id, disk model, i
   ≥ 10 % of VR time, MEM_BW ON ≥ 20 % of AI time, the 1.5 × GPU-tier speed-up that illustrates a ceiling).
 - Evidence minima (§6.1): "≥ 3 sessions / 3 h" is read as both conditions; BUILD needs either (§6.1 says "or");
   the BUILD count is its sessions. Below the minimum every item is an early signal: confidence Low, free fixes
-  only, the purchase replaced by the note "Purchase advice waits for the evidence minimum". MEDIA, VM and OTHER
+  only, the purchase replaced by the note "Purchase advice waits until Perfy has enough data on this workload." ("...
+  waits until this comes back on enough days." for an item held back by its recurrence, "... waits for more
+  evidence." for a cross-workload item). MEDIA, VM and OTHER
   get a section with their time shares and no items. The cross-workload rules use their own recurrence: MEM and
   `thermal_limit` need ≥ 3 days with ≥ 10 min (§6.3), else they are early signals.
 - An item lists its free fixes first; its purchase is a separate part at category and specification level with a
-  status: queued behind the day-0 items still advised (`AI.membw` behind D2, `X.memory` behind D4), "only if the
+  status: after the day-0 items still advised (`AI.membw` after D2, `X.memory` after D4; the page reads "Purchase,
+  high cost, after Memory profile (EXPO): ...", T5-13), "only if the
   limit remains after the free fixes" when those are settings Perfy cannot observe, or advised when the item has
   no free fix (`GAME.display`, `AI.bandwidth`). `X.commit` never carries a purchase; `VR.encoder` blocks the VR
   GPU purchase; `GAME.display` suppresses `GAME.gpu`.
@@ -1912,11 +1921,14 @@ request).
 `perfy_analyze::advice::lookback::LOOKBACKS` lists how far back each rule reads and which store tier keeps that data
 (DEC-183, RS-2): D2 30 days of SoC voltage (raw) and its 14-day watch (System log and inventory changes, kept
 whatever the history choice), D4 7 days (raw), D5 7 days of changes (kept), D7 1 day of traffic (raw) and 30 days of
-episodes, D11 90 days of fill and write history (minute rollups), D12 and D14 7 days (raw), D1 400 days of changes
-(kept), and the telemetry rules 30 days of labels, sessions and episodes plus raw data for the headroom and the
-stress check. `lookback::lacking(tiers)` gives the rows a history choice does not reach back to, for the Settings
-warning ("with a history shorter than N days these Advice items lack evidence"): 1 day lacks every row of more than
-a day, 1 week the 30- and 90-day rows, 1 month D11 only, 1 year and longer none. The texts that name these lengths
+episodes, D11 90 days of fill and write history (minute rollups), D12 and D14 7 days (raw), D13 30 days of workload
+labels (whether a game ran, T5-33), D1 400 days of changes (kept), and the telemetry rules 30 days of labels,
+sessions and episodes plus raw data for the headroom and the stress check. `lookback::lacking(tiers)` gives the rows
+a history choice does not reach back to, for the Settings warning: each row reads "Advice, Commit pressure: needs 1
+week of history for the memory and commit peaks" (the page's title of the check when the window holds the advice,
+"Workload advice" for the telemetry rules), and the summary counts the setup checks, not the rows ("4 setup checks
+and the workload advice lack evidence", T5-08). 1 day lacks every row of more than a day, 1 week the 30- and 90-day
+rows, 1 month D11 only, 1 year and longer none. The texts that name these lengths
 take them from the table; the collector's own constants (`advice_cmd::SOC_DAYS`, `MEMORY_DAYS`, `NETWORK_HOURS`,
 `CHANGE_DAYS`, `advice_cpu::CPU_DAYS`, `advice_drive::DRIVE_DAYS`, `workload_cmd::WORKLOAD_DAYS`) still hold the same
 values and are to read the table.
@@ -2097,13 +2109,18 @@ Every item text a user reads (title, summary, data period, steps, purchase, ceil
 
 - (a) What was measured, with its denominator: "in 32 % of 9.8 h of gaming over 6 days", "3 times", "for 3 min
   while compiling" (`words::pct`, `words::time_of`, `words::duration`, `words::count`). Shares are whole percents
-  from 10 %, one decimal below.
+  from 10 %, one decimal below, the form chosen after rounding ("10 %", not "10.0 %"; "over 99 %" for a share that
+  rounds to 100 % without being all of the time; "an unknown share" for one that is not finite); durations round to
+  whole minutes, the hour form chosen after rounding (T5-19, T5-20, BC-3120).
 - (b) Why it limits the user, in one clause after a colon: "the game waited for its main thread while the other
   cores had time to spare".
 - (c) What to expect from the fix as a range or a bound in user terms, never a formula: "at most about 82 % more
-  frames per second (1.82 ×)" (`words::gain`), "the model needs about 23 GiB, its typical session peak plus 15 %".
+  frames per second (1.82 ×)" (`words::gain`; "no measurable gain in frames per second" for a bound under 0.5 %,
+  T5-21), "the model needs about 23 GiB, its typical session peak plus 15 %".
 - (d) How sure Perfy is and why, as the summary's last sentence: `words::certainty` for workload items (below the
-  evidence minimum, an inferred limit, or the classifier's confidence in the seconds), the item's own reason for
+  evidence minimum, an inferred limit, or the classifier's confidence in the seconds; `words::NOT_RECURRED` for an
+  item whose workload met its minimum but whose finding did not recur, T5-01; `words::CAPPED` for one rated fairly
+  sure at most by a cap that is no inference while its readings were clear, T5-22), the item's own reason for
   the cross-workload items ("Confidence high: 3 days with at least 10 min at the limit"), and for the setup checks
   (#42) "Confidence <class>: <reason>." from the rule's `Item::why` (what the conclusion was read from, and the
   reason of a Medium: "Confidence high: read from the Windows settings.", "Confidence medium: the BAR size is read

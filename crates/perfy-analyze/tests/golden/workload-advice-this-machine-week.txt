@@ -179,7 +179,7 @@ Cross-workload:
     Notes:
       - Perfy does not read the drive's own warning and critical temperatures; it reads the drive's thermal-management counters and, when available, its temperature.
   X.hdd Hard disk write slowdown: early signal (cost free, score 0.002, confidence Low)
-    Long writes to the hard disk WDC WD60EZAZ-00SF3B0 slowed down sharply 2 times: it is an SMR (shingled) disk, which slows down sharply once its write cache is full. Confidence low: not enough for advice: 2 times on 2 days (2026-09-29 to 2026-10-01), 2 days with 60 s or more, longest 5 min on 2026-09-29; advice needs 3 days with 60 s or more each, or one episode of 10 min.
+    Long writes to the hard disk WDC WD60EZAZ-00SF3B0 slowed down sharply 2 times: it is an SMR (shingled) disk, which slows down sharply once its write cache is full. Confidence low: not enough for advice: 2 times on 2 days (2026-09-29 to 2026-10-01); on 2 of these days they added up to 60 s or more; longest 5 min on 2026-09-29 (advice needs 60 s or more on each of 3 days, or one episode of 10 min).
     Evidence:
       - cause: robocopy.exe 45 % of disk I/O, other 5.0 %, unattributed 50 %; General use 50 %, no workload 50 %
       - when: 2 times on 2 days, 10 min in all; longest 5 min on 2026-09-29 10:00 UTC, 5 min on 2026-10-01 10:00
@@ -192,8 +192,8 @@ Cross-workload:
     Sources:
       - fact SMR drive: Western Digital SMR disclosure (2020), as of 2026-10-03, a fixed specification
     Notes:
-      - Purchase advice waits for the evidence minimum.
-      - Early signal from 22 h of use on 6 days, 2026-09-29 to 2026-10-04: shown as information until it recurs.
+      - Purchase advice waits for more evidence.
+      - Early signal: shown as information until it recurs.
   X.cooling CPU thermal limit: ok (cost -, score 0.155, confidence High)
     The CPU reached its temperature limit and ran at least 10 % below the clock of the first seconds in 27 % of the 2.2 h during which all its cores were busy (by workload: compiling 100 %). This processor boosts until its temperature limit by design; Perfy advises on cooling only when the clock at the limit is 15 % or more below the clock of the first seconds. Confidence high: 3 days with at least 10 min at the limit.
     Evidence:

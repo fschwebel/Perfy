@@ -206,7 +206,7 @@ fn os_now_shows_the_replayed_trace_last_values_over_the_pipe() {
     // The details hold the window and the inventory of the collector's answer (DEC-210).
     egui_kittest::kittest::Queryable::get_by_label(&h, "Details").click();
     h.run();
-    assert!(value_of(&h, "Advice window").starts_with("Telemetry "));
+    assert!(value_of(&h, "Advice window").starts_with("Period read: "));
 }
 
 #[test]

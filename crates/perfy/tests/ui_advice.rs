@@ -191,7 +191,7 @@ fn the_header_is_one_line_and_the_inventory_moves_to_details_in_both_themes() {
         open_details(&mut h);
         assert_eq!(
             value_of(&h, "Advice window"),
-            "Telemetry 2026-09-04 to 2026-10-04"
+            "Period read: 2026-09-04 to 2026-10-04"
         );
         assert!(has_value(&h, "Inventory"));
         assert!(has_value(&h, "Gaming evidence"));
@@ -219,7 +219,7 @@ fn a_row_expands_in_place_and_several_can_be_open_in_both_themes() {
              system memory in 2.1 %: the GPU then waits for the slower system memory, which shows as stutter."
         );
         click(&mut h, "BIOS update");
-        assert_eq!(value_of(&h, "D1 details"), "Cost free, confidence medium");
+        assert_eq!(value_of(&h, "D1 details"), "Free, confidence medium");
         assert_eq!(
             value_of(&h, "D1 action 2"),
             "2. Update the BIOS from the board vendor's support page."
@@ -244,10 +244,15 @@ fn a_row_expands_in_place_and_several_can_be_open_in_both_themes() {
 fn the_cause_and_when_are_lifted_into_the_row_in_both_themes() {
     for look in [DARK, LIGHT] {
         let mut h = advice_harness(look);
+        // T5-24: the episode's UTC time in the page's local time, as the page's other times.
+        let at = perfy::cli::report::parse_utc("2026-10-02T21:12:00Z").expect("time");
+        let local = profile(look).date_time(at);
         assert_eq!(
             value_of(&h, "X.commit finding"),
-            "model-runner.exe 64 % of the commit charge, unattributed 9 %; Local AI 100 %; 12 times on 3 days; longest 41 s on \
-             2026-10-02 21:12 UTC"
+            format!(
+                "model-runner.exe 64 % of the commit charge, unattributed 9 %; Local AI 100 %; 12 times on 3 days; \
+                 longest 41 s on {local}"
+            )
         );
         click(&mut h, "Commit pressure without physical pressure");
         assert_eq!(
@@ -256,7 +261,7 @@ fn the_cause_and_when_are_lifted_into_the_row_in_both_themes() {
         );
         assert_eq!(
             value_of(&h, "X.commit when"),
-            "12 times on 3 days; longest 41 s on 2026-10-02 21:12 UTC"
+            format!("12 times on 3 days; longest 41 s on {local}")
         );
         // Each once: the open row's second line is the summary, not the cause and when again.
         assert!(!has_value(&h, "X.commit finding"));
@@ -281,7 +286,7 @@ fn the_cause_and_when_are_lifted_into_the_row_in_both_themes() {
 fn chips_filter_the_list_by_section_with_their_counts_in_both_themes() {
     for look in [DARK, LIGHT] {
         let mut h = advice_harness(look);
-        for chip in ["All (5)", "Setup (2)", "Gaming (2)", "All workloads (1)"] {
+        for chip in ["All (5)", "Setup (2)", "Gaming (2)", "Across workloads (1)"] {
             assert!(h.query_by_label(chip).is_some(), "no chip {chip}");
         }
         for none in ["Compiling (", "Local AI (", "Rendering ("] {
@@ -298,7 +303,7 @@ fn chips_filter_the_list_by_section_with_their_counts_in_both_themes() {
             "5 to act on",
             "the count stays"
         );
-        click(&mut h, "All workloads (1)");
+        click(&mut h, "Across workloads (1)");
         assert!(has_value(&h, "X.commit state"));
         assert!(!has_value(&h, "GAME.vram state"));
         click(&mut h, "All (5)");
@@ -341,14 +346,11 @@ fn early_signals_are_information_with_their_data_period_in_both_themes() {
             visuals(&h).text_color()
         );
         click(&mut h, "All-core CPU-bound builds");
-        assert_eq!(
-            value_of(&h, "BUILD.cpu details"),
-            "Cost free, confidence low"
-        );
+        assert_eq!(value_of(&h, "BUILD.cpu details"), "Free, confidence low");
         assert!(!has_value(&h, "BUILD.cpu purchase"));
         assert_eq!(
             value_of(&h, "BUILD.cpu notes 1"),
-            "Purchase advice waits for the evidence minimum."
+            "Purchase advice waits until Perfy has enough data on this workload."
         );
     }
 }
@@ -374,7 +376,7 @@ fn passing_checks_are_one_line_each_and_not_applicable_ones_are_hidden_in_both_t
         click(&mut h, "Not enough data (1)");
         assert_eq!(
             value_of(&h, "D2 stability watch not enough data"),
-            "Memory profile (EXPO): The System log is not read yet."
+            "Memory profile (EXPO), stability watch: The System log is not read yet."
         );
         expand_all(&mut h);
         assert!(!has_value(&h, "D10 state"));
@@ -410,12 +412,40 @@ fn watched_items_and_items_with_steps_are_for_information_in_both_themes() {
         assert!(h.query_by_label_contains("Not enough data (").is_none());
         click(&mut h, "For information (2)");
         assert_eq!(value_of(&h, "D3 state"), "Watching");
-        click(&mut h, "Memory profile (EXPO)");
-        // UIR-33, UIF-65: an item waiting for evidence says what decides it.
+        click(&mut h, "Memory profile (EXPO), stability watch");
+        // UIR-33, UIF-65: an item waiting for evidence names what it lacks; T5-06: as the labelled list, not a
+        // sentence built from it.
         assert_eq!(
-            value_of(&h, "D2 stability watch next"),
-            "decided once Perfy reads System-log source (WHEA-Logger, Kernel-Power, BugCheck)"
+            value_of(&h, "D2 stability watch missing"),
+            "System-log source (WHEA-Logger, Kernel-Power, BugCheck)"
         );
+        assert!(!has_value(&h, "D2 stability watch missing inputs 1"));
+        // T5-10: the state of a waiting item is named as its group.
+        assert_eq!(value_of(&h, "D2 stability watch state"), "Not enough data");
+    }
+}
+
+/// T5-11: an Ok item shown for information (it found something and offers no step) has a marker named "For
+/// information", not "Ok"; a passing check in All good keeps "Ok". In both themes.
+#[test]
+fn an_ok_item_shown_for_information_is_not_named_ok_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = docs::advice();
+        for item in &mut reply.day0 {
+            if item.id.as_str() == "D8" {
+                item.state = ItemState::Ok;
+                item.actions.clear();
+                item.notes = vec![Line(
+                    "Perfy found no step to offer for this finding, so it is shown as information, not as advice."
+                        .to_owned(),
+                )];
+            }
+        }
+        let mut h = reply_harness(reply, look);
+        click(&mut h, "For information (1)");
+        assert_eq!(value_of(&h, "D8 state"), "For information");
+        click(&mut h, "All good (1)");
+        assert_eq!(value_of(&h, "D3 state"), "Ok");
     }
 }
 
@@ -465,7 +495,7 @@ fn the_details_line_names_only_a_critical_severity_in_both_themes() {
         assert_eq!(value_of(&h, "D1 state"), "Alert");
         click(&mut h, "BIOS update");
         click(&mut h, "PATH folder permissions");
-        assert_eq!(value_of(&h, "D1 details"), "Cost free, confidence medium");
+        assert_eq!(value_of(&h, "D1 details"), "Free, confidence medium");
         assert!(
             value_of(&h, "D8 details").starts_with("Critical, "),
             "{}",
@@ -491,10 +521,7 @@ fn nothing_to_act_on_is_said_in_both_themes() {
         }
         let h = reply_harness(reply, look);
         assert_eq!(value_of(&h, "Advice count"), "0 to act on");
-        assert_eq!(
-            value_of(&h, "Advice list"),
-            "Nothing to act on found in the last 30 days"
-        );
+        assert_eq!(value_of(&h, "Advice list"), "Nothing to act on now");
     }
 }
 
@@ -507,17 +534,14 @@ fn shares_use_display_names() {
     assert_eq!(
         value_of(&h, "Gaming states"),
         format!(
-            "States: Limited {}\u{a0}%, Capped {}\u{a0}%",
+            "Time by state: Limited {}\u{a0}%, Capped {}\u{a0}%",
             p.number(40.6, 1),
             p.number(40.0, 1)
         )
     );
     assert_eq!(
         value_of(&h, "Gaming limiters"),
-        format!(
-            "Limiters (dominant share): GPU {}\u{a0}%",
-            p.number(30.0, 1)
-        )
+        format!("Time by limiting part: GPU {}\u{a0}%", p.number(30.0, 1))
     );
     assert!(value_of(&h, "Compiling limiters").contains("CPU (all cores)"));
 }
@@ -537,7 +561,7 @@ fn advice_joins_number_and_unit_with_a_no_break_space_in_both_themes() {
         assert_eq!(
             value_of(&h, "Gaming frame rate"),
             format!(
-                "Frame rate: median session p50 {}\u{a0}fps, lowest p1 {}\u{a0}fps",
+                "Frame rate: typical session median {}\u{a0}fps; lowest 1\u{a0}% low of a session {}\u{a0}fps",
                 p.number(60.0, 1),
                 p.number(41.0, 1)
             )
@@ -728,7 +752,7 @@ fn after_names_a_check_outside_the_answer_by_its_title_in_both_themes() {
                 .rect()
                 .top()
         };
-        let (label, value) = (text_top("After"), text_top("Commit pressure"));
+        let (label, value) = (text_top("Do first"), text_top("Commit pressure"));
         assert!((label - value).abs() <= 1.0, "{label} / {value}");
         assert!(
             h.query_by_role_and_label(egui::accesskit::Role::Link, "Commit pressure")
@@ -745,7 +769,7 @@ fn an_after_link_opens_the_item_it_names_in_both_themes() {
         let mut advice = docs::advice();
         advice.cross[0].after = vec![Line("D1".to_owned()), Line("BUILD.cpu".to_owned())];
         let mut h = reply_harness(advice, look);
-        click(&mut h, "All workloads (1)");
+        click(&mut h, "Across workloads (1)");
         click(&mut h, "Commit pressure without physical pressure");
         assert!(!has_value(&h, "D1 state"), "filtered out by the chip");
         h.get_by_role_and_label(egui::accesskit::Role::Link, "BIOS update")
@@ -919,7 +943,7 @@ fn limiter_shares_name_their_device_and_leave_out_zero_shares_in_both_themes() {
         assert_eq!(
             value_of(&h, "Gaming limiters"),
             format!(
-                "Limiters (dominant share): GPU AMD Radeon RX 9070 {}\u{a0}%, Disk WDC WD80EAZZ-00BKLB0 (HDD) {}\u{a0}%",
+                "Time by limiting part: GPU AMD Radeon RX 9070 {}\u{a0}%, Disk WDC WD80EAZZ-00BKLB0 (HDD) {}\u{a0}%",
                 p.number(30.0, 1),
                 p.number(0.1, 1)
             )
@@ -1002,7 +1026,8 @@ fn the_early_advice_line_names_the_missing_condition_in_both_themes() {
         assert!(!has_value(&h, "Gaming minimum"));
         assert_eq!(
             value_of(&h, "Gaming early advice"),
-            "Early advice: based on 42\u{a0}min\u{a0}00\u{a0}s of gaming; firmer after about 2\u{a0}h\u{a0}18\u{a0}min more."
+            "Early signals only: 42\u{a0}min\u{a0}00\u{a0}s of gaming so far; full advice needs at least \
+             2\u{a0}h\u{a0}18\u{a0}min more."
         );
     }
 }
@@ -1056,7 +1081,13 @@ fn the_change_list_is_grouped_newest_first_collapsed_and_filtered_in_both_themes
             "{}",
             value_of(&h, "Event 1")
         );
-        assert!(value_of(&h, "Event 2").contains("Run: cargo build -r"));
+        // T5-28: a run says how long it took, not "wall".
+        assert!(
+            value_of(&h, "Event 2")
+                .ends_with("Run: cargo build -r: took 93.5 s, CPU time 2400.0 s, exit code 0"),
+            "{}",
+            value_of(&h, "Event 2")
+        );
         assert!(!has_value(&h, "Event 3"));
         click_below(&mut h, "Minor changes (2)");
         let rows: Vec<String> = (1..=2)
@@ -1211,8 +1242,8 @@ fn a_capped_change_list_says_how_many_events_it_leaves_out_in_both_themes() {
         assert_eq!(
             value_of(&h, "Events left out"),
             format!(
-                "{n} more are not listed: setting and device changes come first, then the newest runs, notes and \
-                 other changes"
+                "{n} more are not listed: setting and device changes come first, then the newest runs, annotations \
+                 and other changes"
             )
         );
         let mut h = advice_harness(look);
@@ -1268,8 +1299,8 @@ fn a_short_workload_states_its_evidence_and_a_met_one_does_not() {
         let h = details(docs::advice(), look);
         assert_eq!(
             value_of(&h, "Compiling early advice"),
-            "Early advice: based on 1\u{a0}h\u{a0}00\u{a0}min and 4 builds of compiling; \
-             firmer after about 1\u{a0}h\u{a0}00\u{a0}min more or 6 more builds."
+            "Early signals only: 1\u{a0}h\u{a0}00\u{a0}min and 4 builds of compiling so far; \
+             full advice needs at least 1\u{a0}h\u{a0}00\u{a0}min more or 6 more builds."
         );
         assert!(
             !has_value(&h, "Gaming early advice"),
@@ -1287,8 +1318,8 @@ fn a_short_workload_states_its_evidence_and_a_met_one_does_not() {
         let h = details(reply, look);
         assert_eq!(
             value_of(&h, "Gaming early advice"),
-            "Early advice: based on 1\u{a0}h\u{a0}10\u{a0}min and 2 sessions of gaming; \
-             firmer after about 1\u{a0}h\u{a0}50\u{a0}min more and 1 more session."
+            "Early signals only: 1\u{a0}h\u{a0}10\u{a0}min and 2 sessions of gaming so far; \
+             full advice needs at least 1\u{a0}h\u{a0}50\u{a0}min more and 1 more session."
         );
         let mut reply = docs::advice();
         for w in &mut reply.workloads {
@@ -1393,7 +1424,7 @@ fn no_evidence_line_shows_a_mean_confidence() {
         click(&mut h, "BIOS update");
         assert_eq!(
             value_of(&h, "D1 details"),
-            "Cost free, confidence medium",
+            "Free, confidence medium",
             "item confidence stays"
         );
     }

@@ -1,7 +1,7 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-7 items, 0 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
+7 items, 0 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
-D12 Integrated graphics memory: ok (Info, cost free, confidence High)
+D12 Integrated graphics memory: ok (Info, free, confidence high)
   The integrated graphics reserve 128 MiB of the 48.0 GiB of RAM: less than 1 GiB, too little to be worth a BIOS change. Nothing to change. Confidence high: the reservation is read from the graphics driver.
   Evidence:
     - inventory gpu.0.kind: integrated
@@ -10,7 +10,7 @@ D12 Integrated graphics memory: ok (Info, cost free, confidence High)
     - inventory memory.0.size: 24 GiB
     - inventory memory.1.size: 24 GiB
 
-D13 Hybrid processor setup: ok (Info, cost free, confidence High)
+D13 Hybrid processor setup: ok (Info, free, confidence high)
   Game Mode is on and the Balanced plan is active: Windows can keep games on the P-cores. Nothing to change. Confidence high: read from the Windows settings.
   Evidence:
     - inventory cpu.hybrid: yes
@@ -19,17 +19,17 @@ D13 Hybrid processor setup: ok (Info, cost free, confidence High)
     - inventory game_mode: on
     - derived inventory taken: 2026-10-04 12:00 UTC
 
-D5 Core placement for games: not applicable (Info, confidence High)
+D5 Core placement for games: not applicable (Info, confidence high)
   Nothing to set: the AMD driver and power plan settings that keep games on one core chiplet apply only to some AMD Ryzen 9 processors, and this processor is not one of them. Confidence high: the processor's model is read from the firmware.
   Evidence:
     - inventory cpu.name: Intel(R) Core(TM) Ultra 9 285K
 
-D14 Power limits: not applicable (Info, confidence High)
+D14 Power limits: not applicable (Info, confidence high)
   Perfy reads the power limits only through the optional PawnIO hardware access, which recorded none, so this check is skipped. Confidence high: Perfy's records hold no power-limit reading.
   Evidence:
     - inventory cpu.vendor: GenuineIntel
 
-D1 BIOS update: insufficient evidence (Info, cost free)
+D1 BIOS update: insufficient evidence (Info, free)
   The BIOS and microcode cannot be compared with known releases.
   Evidence:
     - inventory bios.version: 2101
@@ -43,13 +43,13 @@ D1 BIOS update: insufficient evidence (Info, cost free)
   Notes:
     - No microcode fact covers this CPU: Intel's 2024 fix concerns only 13th and 14th generation Core desktop processors with a base power of 65 W or more, and this processor is not one of them.
 
-D2 Memory profile (XMP): insufficient evidence (Info, cost free)
+D2 Memory profile (XMP): insufficient evidence (Info, free)
   No memory module is in the inventory.
   Missing:
     - inventory memory.<i>.part_number
     - inventory memory.<i>.configured_speed
 
-D3 Resizable BAR: insufficient evidence (Info, cost free, confidence High)
+D3 Resizable BAR: insufficient evidence (Info, free)
   The Resizable BAR state of the discrete GPU is not known.
   Evidence:
     - inventory gpu.1.kind: discrete

@@ -1562,7 +1562,7 @@ fn a_purchase_queued_behind_the_memory_profile_names_the_intel_card_on_intel() {
     let membw = item(&a, "AI.membw").expect("AI.membw");
     assert_eq!(
         membw.purchase.as_ref().map(|p| p.status.text()),
-        Some("queued behind Memory profile (XMP)".to_owned())
+        Some("after Memory profile (XMP)".to_owned())
     );
     for text in membw.user_texts() {
         assert!(!text.contains("EXPO"), "{text}");

@@ -5,7 +5,7 @@ Inputs (read-only):
   SoC voltage over the last 30 days: no data
   disks with health series: 1
   drives with a stored write rate: 2; fill level on 0 drive-days of the last 90 days, long writes read on 0 of them (at most 180)
-  primary network interface over the last 24 h: Wi-Fi; NET episodes from the stored labels
+  primary network interface over the last 24 h: Wi-Fi; network episodes from the stored labels
   labels over the last 30 days: 4390 labelled active seconds on 8 days, 13 sessions, 21 episodes
   cool-start clock of the CPU: first 10 s of 13 of 13 all-core runs since 2026-09-12 (at most 100), 3 started at least 15 °C below the temperature limit: none (fewer than 5)
   peak VRAM per main process (gaming sessions) and per AI process (local AI sessions): no data
@@ -22,10 +22,10 @@ BUILD: 10 sessions, 0.8 h on 5 days, mean confidence 0.99 (High)
   States: LIMITED 100.0 %
   Limiters (dominant share): CPU_ALL 100.0 %
   BUILD.cpu All-core CPU-bound builds: early signal (cost free, score 0.490, confidence Low)
-    All CPU cores were busy and limited compiling in 100 % of 49 min of compiling over 5 days: the build used the whole processor, as a parallel build is designed to. Perfy is not sure yet: there is too little data for advice so far.
+    All CPU cores were busy and limited compiling in 100 % of 49 min of compiling over 5 days: the build used the whole processor, as a parallel build is designed to. Perfy is not sure yet: this has not come back on enough days for advice so far.
     Evidence:
       - cause: cl.exe 19 % of CPU time, MsMpEng.exe 7.8 %, other 73 %; Compiling 100 %
-      - when: 10 times on 5 days, 49 min in all; longest 4 min on 2026-10-04 10:00 UTC, 4 min on 2026-10-04 12:00, 4 min on 2026-10-05 10:00
+      - when: 10 times on 5 days, 49 min in all; longest 5 min on 2026-10-04 10:00 UTC, 5 min on 2026-10-04 12:00, 5 min on 2026-10-05 10:00
       - telemetry label.role.cpu_all: all cores limited 100 % of compiling time
       - telemetry workload_session.top: compilers among the busiest programs, no compiler cache among them: cl.exe
       - telemetry recurrence: every core limited compiling for 10 min or more on 0 days; advice needs 3 days
@@ -38,7 +38,7 @@ BUILD: 10 sessions, 0.8 h on 5 days, mean confidence 0.99 (High)
       - The 9950X3D is the top Zen 5 AM5 part; the 9950X3D2 (192 MB L3, 200 W, launched 2026-04-22) has the same memory specification and is a sidegrade. AMD supports AM5 through 2029.
       - No CPU purchase is advised: wait for the next generation on the same socket.
       - Not advised yet: every core limited compiling for 10 min or more on 0 days; advice needs 3 days. A single evening or burst is not a pattern.
-      - Early signal from 49 min of compiling in 10 sessions on 5 days, 2026-10-04 to 2026-10-08: shown as information until it recurs.
+      - Early signal: shown as information until it recurs.
 
 AI: 3 sessions, 0.1 h on 3 days, mean confidence 0.74 (Medium)
   Evidence minimum ≥ 3 sessions and ≥ 1 h: not met; early signals (Low, 3 sessions)
@@ -56,7 +56,7 @@ AI: 3 sessions, 0.1 h on 3 days, mean confidence 0.74 (Medium)
       1. Raise the runtime's GPU layers setting (llama-server: -ngl all; Ollama: the model parameter for the number of layers on the GPU; LM Studio: GPU Offload at its maximum); if the model does not fit in VRAM, use a smaller quantisation or a shorter context (Perfy did not compare the model's size with the VRAM: one of them was not read).
     Notes:
       - The Memory profile check has no conclusion yet (see Memory profile for what it is missing), so no gain from the memory profile is given.
-      - Early signal from 6 min of local AI use in 3 sessions on 3 days, 2026-10-05 to 2026-10-09: shown as information until the evidence minimum (≥ 3 sessions and ≥ 1 h) is met.
+      - Early signal: shown as information at least until Perfy has 3 sessions and 1 h of local AI use.
 
 OTHER: 0 sessions, 0.3 h on 5 days, mean confidence 0.86 (High)
   No workload-specific rules in v1; the time counts in the cross-workload rules.
@@ -79,4 +79,4 @@ Cross-workload:
       2. When commit nears the limit, close or restart the programs that hold the most of it (the item's Cause line names them); for a local AI runtime, unload the models you are not using.
     Notes:
       - No RAM purchase: more RAM would also raise the commit limit, but a larger page file raises it for free while the RAM is not full.
-      - Early signal from 1.2 h of use on 8 days, 2026-10-04 to 2026-10-11: shown as information until it recurs.
+      - Early signal: shown as information until it recurs.

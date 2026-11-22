@@ -1,7 +1,7 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-14 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
+14 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
-D5 X3D configuration: advised (Info, confidence Medium)
+D5 X3D configuration: advised (Info, confidence medium)
   The 9950X3D configuration that keeps games on the cores with V-Cache is incomplete; with it, Windows parks the other core chiplet (CCD) while a game runs. Confidence medium: the settings are read from Windows, and the requirements come from community guidance; Perfy's facts hold no AMD document for them.
   Evidence:
     - inventory cpu.name: AMD Ryzen 9 9950X3D 16-Core Processor
@@ -15,7 +15,7 @@ D5 X3D configuration: advised (Info, confidence Medium)
   Notes:
     - Perfy does not check the Xbox Game Bar; reports on these processors say the V-Cache driver uses it to detect games.
 
-D2 Memory profile (EXPO): ok (Info, cost free, confidence High)
+D2 Memory profile (EXPO): ok (Info, free, confidence high)
   Memory runs at 3600 MT/s, the CPU's official speed with 4 modules (rated 6000 MT/s, EXPO). Confidence high: the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers.
   Evidence:
     - inventory memory.0.part_number: F5-6000J3040G32GX2-FX5
@@ -38,7 +38,7 @@ D2 Memory profile (EXPO): ok (Info, cost free, confidence High)
   Notes:
     - With 4 modules (two per channel) the CPU's official speed is 3600 MT/s; Perfy does not advise the modules' rated 6000 MT/s on this configuration.
 
-D3 Resizable BAR: ok (Info, cost free, confidence Medium)
+D3 Resizable BAR: ok (Info, free, confidence medium)
   Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM. Confidence medium: the BAR size is read from the card's resources, but the discrete GPU is told apart by its memory size.
   Evidence:
     - inventory gpu.0.vram: 16188.5 MiB
@@ -47,7 +47,7 @@ D3 Resizable BAR: ok (Info, cost free, confidence Medium)
   Notes:
     - The discrete GPU is inferred as the adapter with the most dedicated VRAM (at least 4 GiB): Windows did not say which adapter is the discrete one.
 
-D4 Commit pressure: ok (Info, cost free, confidence Medium)
+D4 Commit pressure: ok (Info, free, confidence medium)
   Windows enlarged the page file 2 times when the commit charge (the memory programs reserved) reached the commit limit (the limit rose to 92.0 GiB), as it is designed to; Perfy does not read whether a program was refused memory. Confidence medium: the commit charge, the commit limit and the available memory are measured every second; what they mean for the page file is inferred.
   Evidence:
     - cause: game.exe 71 % of the commit charge, Discord.exe 5.0 %, other 24 %; Gaming 100 %
@@ -66,7 +66,7 @@ D4 Commit pressure: ok (Info, cost free, confidence Medium)
   Notes:
     - The RAM was short (available memory below 10 % for 60 s or more on at least 2 days): the Physical memory pressure item decides on more RAM.
 
-D7 Network link: ok (Info, cost free, confidence High)
+D7 Network link: ok (Info, free, confidence high)
   The PC uses Wi-Fi; its network slowdowns came from the Internet connection, not from the Wi-Fi link: no Ethernet advice. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.
   Evidence:
     - telemetry net primary interface: Wi-Fi (2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z)
@@ -74,7 +74,7 @@ D7 Network link: ok (Info, cost free, confidence High)
     - telemetry NET episodes: 0 wifi_degraded, 6 wan_bound
     - telemetry NET episodes window: 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z
 
-D8 PATH folder permissions: ok (Info, cost free, confidence High)
+D8 PATH folder permissions: ok (Info, free, confidence high)
   No machine PATH folder is writable by a non-administrator user; 1 is writable by service accounts only. Confidence high: the folder permissions are read from Windows.
   Evidence:
     - inventory path.entries: 2
@@ -85,7 +85,7 @@ D8 PATH folder permissions: ok (Info, cost free, confidence High)
     - 1 PATH folder can be written only by a service account (C:\Program Files\ExampleVendor\Agent): no user account can place files there, only that service's own code; information only.
     - Not checked by Perfy yet: loaded hardware-utility drivers with known security flaws (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) and the Windows Installer policies.
 
-D9 Memory slot population: ok (Info, cost free, confidence High)
+D9 Memory slot population: ok (Info, free, confidence high)
   The 4 modules run on 2 channels (A and B). Confidence high: the slots and their channels are read from the firmware.
   Evidence:
     - inventory memory.0.locator: DIMMA1
@@ -99,17 +99,17 @@ D9 Memory slot population: ok (Info, cost free, confidence High)
     - inventory memory.slots: 4
     - derived board slots from memory.slot.<j>.{locator,bank,populated}: DIMMA1 (channel A, populated); DIMMA2 (channel A, populated); DIMMB1 (channel B, populated); DIMMB2 (channel B, populated)
 
-D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
+D13 Hybrid processor setup: not applicable (Info, free, confidence high)
   The processor has one type of core: Windows has no choice of core type to make for games. Confidence high: the processor's specification gives its core types.
   Evidence:
     - fact CPU facts table: Ryzen 9 9950X3D (Zen 5): 16 cores, 32 threads, 2 CCDs, V-Cache on one, 128 MiB L3, TDP 170 W, PPT 200 W, TjMax 95 °C, integrated graphics Radeon graphics (2 compute units) (AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page)
 
-D14 Power limits: not applicable (Info, confidence High)
+D14 Power limits: not applicable (Info, confidence high)
   The processor is not an Intel processor: this check reads the power limits of Intel processors. Confidence high: the processor's name is read from the firmware.
   Evidence:
     - inventory cpu.name: AMD Ryzen 9 9950X3D 16-Core Processor
 
-D1 BIOS update: insufficient evidence (Info, cost free)
+D1 BIOS update: insufficient evidence (Info, free)
   The installed BIOS is newer than 1.A80 dated 2026-01-08, the newest release for this board in the facts file (recorded on 2026-10-06): the fact is out of date, so Perfy cannot say whether a newer release exists.
   Evidence:
     - inventory bios.date: 2026-09-03
@@ -121,22 +121,22 @@ D1 BIOS update: insufficient evidence (Info, cost free)
   Actions:
     1. Check the board vendor's support page for a newer BIOS (Perfy has no network access).
 
-D6 SMR hard disk and SATA link: insufficient evidence (Info, cost free)
+D6 SMR hard disk and SATA link: insufficient evidence (Info, free)
   No disk health telemetry is stored.
   Missing:
     - telemetry disk health (disk.crc_errors and disk models)
 
-D10 OEM update tool: insufficient evidence (Info, cost free)
+D10 OEM update tool: insufficient evidence (Info, free)
   The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies.
   Missing:
     - inventory system.manufacturer
 
-D11 SSD fill level: insufficient evidence (Info, cost free)
+D11 SSD fill level: insufficient evidence (Info, free)
   The write speed of the drives is not stored yet.
   Missing:
     - telemetry disk.write.bytes (the write rate of each drive)
 
-D12 Integrated graphics memory: insufficient evidence (Info, cost free)
+D12 Integrated graphics memory: insufficient evidence (Info, free)
   The kind of each GPU is not fully in the inventory.
   Missing:
     - inventory gpu.0.kind

@@ -1462,44 +1462,57 @@ over per-section summary cards.
 
 - **Header**: one line, "5 to act on · computed 3 min ago, at 14:00:00 · Refresh". The count is the list's (the hover
   text says how it is ordered); the age is measured on the wall clock (ADVICE-BG) and an answer older than 75 min is led
-  by a warning dot, its text plain (LA-06). Refresh asks for the advice as of now (LC-06). Under it, while the service
-  relabels the stored seconds, the relabel notice (LD-05), and with a decimal comma the note that the collector's
-  texts use a decimal point (UIF-46).
+  by a warning dot, its text plain (LA-06). Refresh asks for the advice as of now (LC-06); its hover text names what it
+  reads again (the power plan, the V-Cache service and driver, the page file and the PATH folders; the other facts
+  come from the last inventory), and while the new answer is computed a line says "Computing the advice again; the
+  advice below is the previous one" (T5-04). Under it, while the service relabels the stored seconds, the relabel
+  notice (LD-05), and with a decimal comma the note that the collector's texts use a decimal point (UIF-46).
 - **Items to act on**: Alert, then Advised, from every section (the setup checks, each workload, the cross-workload
   items) in one list: within a state the cheapest cost class first, then by score, an unscored item (a setup check)
   before the scored ones of its cost class, the answer's order for ties (`groups::ranked`). An early signal is not
   to act on (DEC-203): `to_act_on`, the header's count, the chips and the side-bar badge count Alert and Advised only.
-  An empty list reads "Nothing to act on found in the last 30 days".
-- **Chips** above the list: "Show: All (5) Setup (2) Gaming (2) All workloads (1)", one per section with an item to
+  An empty list reads "Nothing to act on now", or "Nothing else to act on now; 2 declined items are under Declined"
+  when items to act on were declined (T5-02: the answer's window is always the last 30 days whatever the store
+  holds, and the setup checks read the current inventory, so the line names no period). The count's hover text
+  says how the list is ordered, the setup checks (unscored) before the workload items at the same cost (T5-03).
+- **Chips** above the list: "Show: All (5) Setup (2) Gaming (2) Across workloads (1)", one per section with an item to
   act on, each with its count (an option row: one Tab stop, Left and Right choose). They filter the list only; no
   chips when the items are all in one section. With All the rows name their section next to their cost ("Gaming ·
   Free"); under a section's chip the cost alone.
 - **Rows**: one compact row per item, two lines whatever the width: the state marker (shape and colour of the state,
-  BC-480; the state's name as hover text and accessible value), the title, the cost at the right with a chevron, and
+  BC-480; the state's name as hover text and accessible value: "Not enough data" for Insufficient evidence, as its
+  group, and "For information" for an Ok item in that group, T5-10, T5-11), the title (a check of a rule other than
+  its day-0 check is named after it, "BIOS update, checks after the update", "Memory profile (EXPO), stability
+  watch", T5-09), the cost at the right ("Free", "Medium cost") with a chevron, and
   under them the one-line finding. The finding is the item's cause and episodes (the `cause` and `when` evidence
   lines, DEC-206, joined by "; ") when it has them, else the first sentence of its summary. Each line is cut with an
-  ellipsis to the row's width, the whole text in its hover text and accessible value, so a row's height never
+  ellipsis to the row's width, the whole text in its hover text and accessible value (its UTC times, and those of the
+  open row's cause, episodes and evidence, in the page's local time, T5-24), so a row's height never
   depends on its texts (BC-766). The row is one button named by the title, with its expanded state; a click opens
   it in place and several rows can be open. An open row shows each thing once, with light structure and no extra
   frames: its second line becomes the item's summary, wrapped, in the text colour (the one-line finding is not
   repeated); then "Based on <data period>" for a telemetry item in the weak colour; then label and value lines in
-  two columns, the labels in the weak colour as wide as the widest: "Cause" and "When" (DEC-206), "After" (LC-08:
-  the items it follows by their titles, a setup check outside the answer by its check's title, "D4" is "Commit
-  pressure"; each a link when the item is on the page, which opens its row and its group, brings back the chips'
-  All and scrolls to it) and "Next" (what decides a waiting item); then a small weak label "What to do" over the
-  numbered steps, the purchase with its status and the ceiling; the notes in the weak colour without a prefix; the
-  evidence (other than the cause and episodes), sources and missing inputs as collapsed lists ("Evidence (3)",
-  named "Evidence of BIOS update (3)"); and last a row of "Decline", "Why?" (DEC-157), "Show in Measurements" and
-  "Show sessions" that wraps, with the cost and confidence at its right in the weak colour (severity only when
-  Critical; LUI-44), on a line of its own when they do not fit. The setup checks have no links. Accessible names:
-  `<item id> state`, `finding` (closed) or `summary` (open), `cost`, `details`, `action n`, `cause`, `when`,
-  `after`, `next`, `purchase`, `ceiling`, `notes n`, `evidence n`.
+  two columns, the labels in the weak colour as wide as the widest: "Cause" and "When" (DEC-206), "Do first" (LC-08,
+  T5-15: the items it follows by their titles, a setup check outside the answer by its check's title, "D4" is
+  "Commit pressure"; each a link when the item is on the page, which opens its row and its group, brings back the
+  chips' All and scrolls to it) and, for a waiting item, "Missing inputs" (the technical list, joined by "; ", not
+  repeated as a collapsed list; T5-06); then a small weak label "What to do" over the numbered steps, the purchase
+  ("Purchase, high cost, only if the limit remains after the free fixes: <what>", "Purchase, high cost, after Memory
+  profile (EXPO): ...", T5-13) and "Upper bound of the gain: ..." (T5-14); the notes in the weak colour without a
+  prefix; the evidence (other than the cause and episodes, its sources in words, T5-29), sources and missing inputs
+  as collapsed lists ("Evidence (3)", named "Evidence of BIOS update (3)"); and last a row of "Decline", "Why?"
+  (DEC-157), "Show in Measurements" and "Show sessions" that wraps, with the cost and confidence at its right in the
+  weak colour ("Free, confidence high", "Medium cost, confidence high"; no confidence for an item that concludes
+  nothing, T5-07; severity only when Critical; LUI-44), on a line of its own when they do not fit. The setup checks
+  have no links. Accessible names: `<item id> state`, `finding` (closed) or `summary` (open), `cost`, `details`,
+  `action n`, `cause`, `when`, `after`, `missing`, `purchase`, `ceiling`, `notes n`, `evidence n`.
 - **Groups below the list**, collapsed, each "<title> (n)" and absent when empty: "For information" (Watching, and
   an Ok or Insufficient evidence item with steps, a purchase, a ceiling or notes; rows as above), "Early signals"
   (rows whose third line is the data period of their evidence, "Based on 1.0 h of compiling in 4 sessions on 2 days,
   2026-10-03 to 2026-10-04"), "All good" (one line per passing check without such content: marker, "<title>:
   <finding>", named `<id> all good`), "Not enough data" (the same for an Insufficient evidence item without such
-  content, what decides it in the hover text). A Not applicable item is not shown at all (DEC-207).
+  content, its missing inputs in the hover text, "Missing inputs: ..."). A Not applicable item is not shown at all
+  (DEC-207).
 - **Declined** (251 ADVICE-DECLINE, DEC-208, `pages::advice::decline`): an open row (to act on, for information or
   an early signal) has "Decline" next to "Why?". A declined item leaves the list, the header's count, the chips and
   the side-bar badge and is one line of the collapsed group "Declined (n)": "Undo", the marker in the weak colour
@@ -1509,32 +1522,43 @@ over per-section summary cards.
   most 128. The item returns when undone, or when its finding becomes another one: the fingerprint (FNV-1a over the
   id and the devices of its inventory evidence, `gpu.1`, `disk.0`, with the identity fields a name, model, part
   number, PCI device, slot locator or folder) differs, or its level (the severity twice, none or Info 0, Warning 1,
-  Critical 2, plus one for an Alert) is higher; changing readings, facts, dates and a lower level keep it declined. A
+  Critical 2, plus one for an Alert) is higher; changing readings, facts, dates and a lower level keep it declined.
+  A workload or cross-workload item has no severity and no inventory evidence and is never an alert, so it comes back
+  only when undone, an early signal that later becomes advice included; the hover text of "Decline" says so: "Hides
+  this item until you undo it under Declined. A setup check also comes back by itself when it concerns another
+  device, becomes more severe or becomes an alert" (T5-05). A
   string that does not parse is dropped (the item shows again) with a settings note; a damaged or missing file
   declines nothing. `perfy report` and the window's "Save report" read the same settings and list the declined items
   under "Declined". Know your PC marks the lessons of the items to act on that are not declined.
-- **Changes, annotations and runs** (collapsed, LUI-46) and **Details** (collapsed) close the page. Details holds the
-  telemetry window ("Telemetry 2026-09-04 to 2026-10-04"), the inventory line, "Inputs read (n)" with the classifier
-  version, and the evidence of each workload Perfy has seen: the early-advice line, the sessions and time, the state
-  and limiter shares and the frame rate.
+- **Changes, annotations and runs** (collapsed, LUI-46) and **Details** (collapsed) close the page. The change list
+  names an annotation "Note" or "Change note" (one label, T5-28) and a run's time "took" and "CPU time" (the service
+  sends "wall", which Compare reads); empty, it says "None from 2026-09-04 to 2026-10-04". Details holds the period
+  the advice read ("Period read: 2026-09-04 to 2026-10-04", T5-25), the inventory line, "Inputs read (n)" with the
+  classifier version, and the evidence of each workload Perfy has seen: the early-advice line, the sessions and time,
+  "Time by state", "Time by limiting part" and the frame rate ("typical session median 60 fps; lowest 1 % low of a
+  session 41 fps", T5-26). Its times are durations of the window ("16 h 00 min"); the item texts keep the analysis's
+  short form ("16 h", `words::duration`, T5-18).
 - The inventory line names the snapshot Components shows and, when the advice read the facts a user fixes again after
   it, when: "Inventory of 2026-10-31 22:48:47; power plan, V-Cache service, page file and PATH read again at
   23:59:13" (LE-15: two different "Inventory taken" times on Advice and Components). "Inputs read (17)" counts the
   inputs a capped list stands for (its last line "... and 2 more" counts 2), and the service's UTC times in the
   inputs read in the page's local time to the second (LE-16).
 - Evidence per workload (DEC-138, in Details): while a workload with rules is below its evidence minimum, one plain
-  line from the reply's workload blocks (no wire change), "Early advice: based on 25 min of compiling; firmer after
-  about 35 min more." It names what is missing, the time, the sessions (builds for Compiling) or both, joined as the
-  rule joins them ("and" for Gaming, Local AI and VR, "or" for Compiling), with the remainder rounded up to whole
-  minutes. A minimum text this build does not know gives "Early advice: based on 25 min of compiling; the evidence
-  minimum is not met yet." Once the minimum is met there is no such line. A workload Perfy never saw (no sessions,
+  line from the reply's workload blocks (no wire change), "Early signals only: 25 min 00 s and 4 builds of compiling
+  so far; full advice needs at least 1 h 35 min more or 6 more builds." It names what is missing, the time, the
+  sessions (builds for Compiling) or both, joined as the rule joins them ("and" for Gaming, Local AI and VR, "or" for
+  Compiling), with the remainder rounded up to whole minutes and written without seconds, and the days the sessions
+  must span ("2 sessions of gaming on 1 day so far; ... at least 1 more session, on 1 more day"). "At least": meeting
+  the minimum is necessary, not sufficient, since each item must also recur (T5-16). A minimum text this build does
+  not know gives "Early signals only: 25 min 00 s of compiling so far; full advice needs more data." Once the minimum
+  is met there is no such line. A workload Perfy never saw (no sessions,
   time, days or items) is not mentioned on the page. DEC-143: neither is a workload with less than 10 minutes of
   labelled time in the window and no advice item; one with any item is always shown, whatever its time. `perfy
   report` follows the same rule. The evidence line ("4 sessions, 16 h 00 min on 4 days") has no mean label
   confidence: confidence stays on each advice item.
 - The change list says when the service's cap left events out (H3-07, BC-1055): the number comes from the note among
   the reply's inputs, the title reads "(12 listed, 44 more not listed)" and a line "44 more are not listed: setting
-  and device changes come first, then the newest runs, notes and other changes" closes the list (the Bottlenecks'
+  and device changes come first, then the newest runs, annotations and other changes" closes the list (the Bottlenecks'
   "Events" list reads the same from its notes). The wire has no count field before its next version, so the window
   reads the number from the note (BC-1091). Compare's "No perfy run in the last 30 days" is said only without such a
   note; with one the page says a run may be missing and to type its label.
@@ -1557,7 +1581,7 @@ over per-section summary cards.
   keeps the key, which Compare leaves out, LC-05). A row names the adapter's inventory slot at that time, not
   "Network adapter N", which every other page gives the catalogue's adapter N (`sensors::key_subject`, BC-3041
   review m2).
-- Telemetry items: "Show in Measurements" opens Measurements on the reply's telemetry window (30 days; the exact range
+- Telemetry items: "Show in Measurements" opens Measurements on the period the advice read (30 days; the exact range
   of one item is not on the wire). The trend of an item's share and the peak VRAM (by game for GAME, by AI
   process for AI) are notes and evidence lines of the item ([advisor.md](advisor.md) 12.2a).
 - `perfy report` follows the same groups (`groups`): "To act on" ranked, each item headed "### <id> <title>

@@ -391,7 +391,7 @@ fn slow_the_advice_of_14_days_of_games_and_ai_ends_within_the_worker_deadline() 
     );
     // N3F-F06 (CP2-10): D12 read the integrated GPU within the deadline.
     assert!(
-        e.inputs.contains("integrated GPU gpu.1 over the last"),
+        e.inputs.contains("integrated GPU over the last"),
         "{}",
         e.inputs
     );

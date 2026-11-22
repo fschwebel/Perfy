@@ -27,12 +27,13 @@ pub enum Section {
 }
 
 impl Section {
-    /// The section's name on a chip and in the report: "Setup", "Gaming", "All workloads".
+    /// The section's name on a chip and in the report: "Setup", "Gaming", "Across workloads" (T5-27: next to "All",
+    /// "All workloads" read as every workload item; the section holds the cross-workload items).
     pub fn name(self) -> String {
         match self {
             Section::Setup => "Setup".to_owned(),
             Section::Workload(code) => glossary::workload_code(code),
-            Section::Cross => "All workloads".to_owned(),
+            Section::Cross => "Across workloads".to_owned(),
         }
     }
 
@@ -198,7 +199,7 @@ pub fn finding(item: &AdviceItem) -> String {
     }
 }
 
-/// The count of each section's items to act on, in the sections' order (Setup, the workloads by code, All
+/// The count of each section's items to act on, in the sections' order (Setup, the workloads by code, Across
 /// workloads); sections without one are left out.
 pub fn section_counts(acting: &[Entry<'_>]) -> Vec<(Section, usize)> {
     let mut counts: std::collections::BTreeMap<Section, usize> = std::collections::BTreeMap::new();
@@ -361,7 +362,7 @@ mod tests {
         assert_eq!(first_sentence("\u{e9}. \u{c9}t\u{e9}"), "\u{e9}.");
     }
 
-    /// The chips' counts follow the sections' order: Setup, the workloads by code, All workloads.
+    /// The chips' counts follow the sections' order: Setup, the workloads by code, Across workloads.
     #[test]
     fn sections_are_counted_in_their_order() {
         let a = item("a", ItemState::Advised);

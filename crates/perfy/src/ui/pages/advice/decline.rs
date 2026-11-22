@@ -1,6 +1,8 @@
 //! Declined advice items (251 ADVICE-DECLINE, DEC-208; ui.md §3.7): an item the user declined leaves the list, its
 //! count and the side-bar badge and is listed under "Declined" ("declined on 2026-11-15") until the user undoes it,
-//! or until its finding changes enough to be a different finding: another device, or a higher severity.
+//! or until its finding changes enough to be a different finding: another device, or a higher severity. A workload
+//! or cross-workload item has no severity, no inventory evidence and is never an alert, so it returns only when
+//! undone (T5-05).
 //!
 //! A decline is kept in the window's own per-user settings (`ui.toml`, `[advice] declined`, `prefs`), keyed by the
 //! item's id (its rule and check, "D2 stability watch", "GAME.vram"), with the UTC date, a fingerprint of the devices

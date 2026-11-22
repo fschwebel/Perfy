@@ -31,6 +31,22 @@ pub struct Row<'a> {
     pub meta: &'a str,
     /// A third line: its accessible part name and its text (an early signal's data period).
     pub extra: Option<(&'a str, &'a str)>,
+    /// The row is in "For information": an Ok item there found something and has no step (or another content), so
+    /// its marker is named [`FOR_INFORMATION`], not "Ok" (T5-11).
+    pub information: bool,
+}
+
+/// The name of the marker of an Ok item shown for information (T5-11).
+pub const FOR_INFORMATION: &str = "For information";
+
+/// The name of a state's marker: the state's name ([`glossary::advice_state`]), "For information" for an Ok item
+/// shown in that group.
+pub fn marker_word(state: ItemState, information: bool) -> &'static str {
+    if information && state == ItemState::Ok {
+        FOR_INFORMATION
+    } else {
+        glossary::advice_state(state)
+    }
 }
 
 /// The status marker's shape.
@@ -81,11 +97,11 @@ pub const MARKER: f32 = 12.0;
 /// node "<id> state" (the state's name as value and hover text).
 pub fn marker(ui: &mut Ui, rect: Rect, id: &str, state: ItemState, severity: Option<ItemSeverity>) {
     let colour = state_colour(ui, state, severity);
-    marker_in(ui, rect, id, state, colour);
+    marker_in(ui, rect, id, state, colour, glossary::advice_state(state));
 }
 
-/// [`marker`] in `colour`.
-fn marker_in(ui: &mut Ui, rect: Rect, id: &str, state: ItemState, colour: Color32) {
+/// [`marker`] in `colour`, named `word`.
+fn marker_in(ui: &mut Ui, rect: Rect, id: &str, state: ItemState, colour: Color32, word: &str) {
     let p = ui.painter();
     let c = rect.center();
     let stroke = egui::Stroke::new(1.5, colour);
@@ -138,7 +154,6 @@ fn marker_in(ui: &mut Ui, rect: Rect, id: &str, state: ItemState, colour: Color3
             p.line_segment([c - egui::vec2(r, 0.0), c + egui::vec2(r, 0.0)], stroke);
         }
     }
-    let word = glossary::advice_state(state);
     let name = format!("{id} state");
     let node = ui.interact(
         rect,
@@ -275,7 +290,15 @@ pub fn row(
         egui::vec2(inner.width(), body),
     );
     let marker_rect = Rect::from_min_size(first.left_top(), egui::vec2(MARKER, body));
-    marker(ui, marker_rect, row.id, row.state, row.severity);
+    let colour = state_colour(ui, row.state, row.severity);
+    marker_in(
+        ui,
+        marker_rect,
+        row.id,
+        row.state,
+        colour,
+        marker_word(row.state, row.information),
+    );
     let text_left = first.left() + MARKER + gap;
     // The chevron at the right of an expanding row, the cost and section before it.
     let mut right = first.right();
@@ -386,7 +409,8 @@ pub fn line(
     let marker_rect = Rect::from_min_size(inner.left_top(), egui::vec2(MARKER, body));
     if muted {
         let weak = ui.visuals().weak_text_color();
-        marker_in(ui, marker_rect, id, state, weak);
+        // A declined item was a row: an Ok one was shown for information.
+        marker_in(ui, marker_rect, id, state, weak, marker_word(state, true));
     } else {
         marker(ui, marker_rect, id, state, severity);
     }

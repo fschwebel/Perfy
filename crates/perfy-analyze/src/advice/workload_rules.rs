@@ -1727,6 +1727,8 @@ fn finish_as(
         p.status = PurchaseStatus::Advised;
     }
     let mut c = confidence.unwrap_or(0.0).clamp(0.0, 1.0);
+    // T5-22: whether the Medium cap, not the readings, makes the item Medium.
+    let lowered_by_cap = cap_medium && crate::label::class(c) == ConfidenceClass::High;
     if cap_medium {
         c = c.min(crate::label::MEDIUM_CAP);
     }
@@ -1735,22 +1737,38 @@ fn finish_as(
     if !met {
         c = c.min(LOW_SCORE_CAP);
     }
+    // T5-01 (BC-3121): an item that `recur` held back (its workload's minimum met, its finding not on enough days)
+    // has enough data; its texts name the missing recurrence instead.
+    let held_back = !met && item.notes.iter().any(|n| n.starts_with(NOT_ADVISED_YET));
     if met {
         item.confidence = crate::label::class(c);
     } else {
         item.phase = Phase::EarlySignal;
         item.confidence = ConfidenceClass::Low;
         if item.purchase.take().is_some() {
-            item.notes
-                .push("Purchase advice waits for the evidence minimum.".to_owned());
+            item.notes.push(
+                match (held_back, item.workload) {
+                    (true, _) => PURCHASE_WAITS_RECURRENCE,
+                    (false, Some(_)) => PURCHASE_WAITS,
+                    (false, None) => PURCHASE_WAITS_EVIDENCE,
+                }
+                .to_owned(),
+            );
         }
     }
     // Writing rule d (advisor.md §12.7): how sure Perfy is, and why. The cross-workload items give their own
-    // reason (`sure`: the days or episodes behind them).
+    // reason (`sure`: the days or episodes behind them). T5-22: an item made Medium by a cap that is no inference
+    // says so.
     if item.workload.is_some() {
+        let sentence = if held_back {
+            words::NOT_RECURRED
+        } else if met && !inferred && lowered_by_cap {
+            words::CAPPED
+        } else {
+            words::certainty(met, inferred, item.confidence)
+        };
         item.summary.push(' ');
-        item.summary
-            .push_str(words::certainty(met, inferred, item.confidence));
+        item.summary.push_str(sentence);
     }
     let cost = f64::from(item.cost().map_or(0, |c| c as u8));
     item.score = item.share * severity * c / (1.0 + cost);
@@ -1785,24 +1803,55 @@ fn purchase_as_option(item: &mut TelemetryItem) {
     }
 }
 
-/// DEC-203: the note of an early signal, with the dates of its data (its data period line).
-fn early_signal_note(item: &mut TelemetryItem, minimum: Option<String>) {
+/// The note of an early signal below its workload's evidence minimum whose purchase waits (DEC-203).
+pub const PURCHASE_WAITS: &str =
+    "Purchase advice waits until Perfy has enough data on this workload.";
+/// The note of an early signal whose workload met its minimum but whose finding did not recur (DEC-205), whose
+/// purchase waits.
+pub const PURCHASE_WAITS_RECURRENCE: &str =
+    "Purchase advice waits until this comes back on enough days.";
+/// The note of a cross-workload item below its own evidence (its days or episodes), whose purchase waits.
+pub const PURCHASE_WAITS_EVIDENCE: &str = "Purchase advice waits for more evidence.";
+
+/// The start of the note [`recur`] gives a finding that did not recur on the days its advice needs while its
+/// workload's minimum is met (DEC-205).
+const NOT_ADVISED_YET: &str = "Not advised yet: ";
+
+/// The evidence minimum of `w` in words, without signs (T5-17): "10 builds or 2 h of compiling", "3 sessions and 3 h
+/// of gaming on 2 days".
+fn minimum_words(m: Minimum, w: Workload) -> String {
+    let unit = match w {
+        Workload::Build => "builds",
+        Workload::Render => "renders",
+        _ => "sessions",
+    };
+    let days = if m.days > 1 {
+        format!(" on {} days", m.days)
+    } else {
+        String::new()
+    };
+    format!(
+        "{} {unit} {} {} h of {}{days}",
+        m.sessions,
+        if m.both { "and" } else { "or" },
+        m.hours,
+        words::activity(w)
+    )
+}
+
+/// DEC-203: the note of an early signal: what it waits for, the workload's evidence minimum in words (`minimum`,
+/// while it is not met) or the recurrence. Its dates are its data period line, which the page shows on its row
+/// (T5-17). Meeting the minimum is necessary, not sufficient (the finding must also recur, DEC-205): "at least until".
+fn early_signal_note(item: &mut TelemetryItem, minimum: Option<Minimum>) {
     if item.phase != Phase::EarlySignal {
         return;
     }
-    let period = item
-        .evidence
-        .iter()
-        .find(|e| {
-            matches!(&e.source, super::Source::Telemetry(s) if s == super::workload_history::DATA_PERIOD)
-        })
-        .map(|e| e.value.clone());
-    let from = period.map_or_else(String::new, |p| format!(" from {p}"));
-    item.notes.push(match minimum {
-        Some(m) => format!(
-            "Early signal{from}: shown as information until the evidence minimum ({m}) is met."
+    item.notes.push(match (minimum, item.workload) {
+        (Some(m), Some(w)) => format!(
+            "Early signal: shown as information at least until Perfy has {}.",
+            minimum_words(m, w)
         ),
-        None => format!("Early signal{from}: shown as information until it recurs."),
+        _ => "Early signal: shown as information until it recurs.".to_owned(),
     });
 }
 
@@ -1810,7 +1859,7 @@ fn early_signal_note(item: &mut TelemetryItem, minimum: Option<String>) {
 /// the evaluation: information only, without steps or purchase, "last seen" with the date. The rules ran with the
 /// minimum taken as not met, so their confidence and score are already a Low item's.
 fn age_out(items: &mut [TelemetryItem], last: Date) {
-    let waits = "Purchase advice waits for the evidence minimum.";
+    let waits = [PURCHASE_WAITS, PURCHASE_WAITS_RECURRENCE];
     let unsure = words::certainty(false, false, ConfidenceClass::Low);
     for i in items {
         // The rules ran as below the minimum; the reason here is the age of the data, not its amount.
@@ -1823,7 +1872,7 @@ fn age_out(items: &mut [TelemetryItem], last: Date) {
         i.actions.clear();
         i.after.clear();
         i.purchase = None;
-        i.notes.retain(|n| n != waits);
+        i.notes.retain(|n| !waits.contains(&n.as_str()));
         i.notes.push(format!(
             "Last seen on {last}, more than {STALE_DAYS} days ago: shown as information only; Perfy advises again \
              when it recurs."
@@ -2663,7 +2712,7 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 let mut item = finish(item, DEFAULT_SEVERITY, conf, false, false);
                 item.phase = Phase::InsufficientEvidence;
                 item.notes
-                    .retain(|n| n != "Purchase advice waits for the evidence minimum.");
+                    .retain(|n| n != PURCHASE_WAITS && n != PURCHASE_WAITS_RECURRENCE);
                 item.summary = item.summary.replace(
                     words::certainty(false, false, ConfidenceClass::Low),
                     "Perfy cannot conclude without that measurement.",
@@ -6342,7 +6391,7 @@ pub fn evaluate(inputs: &WorkloadInputs<'_>) -> WorkloadAdvice {
             age_out(&mut items, l);
         }
         for i in &mut items {
-            early_signal_note(i, minimum.filter(|_| !met).map(|m| m.full_text(w)));
+            early_signal_note(i, minimum.filter(|_| !met));
         }
         let mut states: Vec<(State, f64)> = [State::Limited, State::Unconstrained, State::Capped]
             .into_iter()
@@ -6416,7 +6465,8 @@ impl Phase {
 impl PurchaseStatus {
     pub fn text(&self) -> String {
         match self {
-            PurchaseStatus::Queued { behind } => format!("queued behind {}", behind.join(", ")),
+            // T5-13: the items to act on first, by title ("after Memory profile (EXPO)").
+            PurchaseStatus::Queued { behind } => format!("after {}", behind.join(", ")),
             PurchaseStatus::AfterFreeFixes => {
                 "only if the limit remains after the free fixes".to_owned()
             }

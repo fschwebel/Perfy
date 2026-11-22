@@ -1,7 +1,7 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-14 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
+14 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
-D8 PATH folder permissions: advised (Warning, cost free, confidence High)
+D8 PATH folder permissions: advised (Warning, free, confidence high)
   1 machine PATH folder is writable by non-administrators, so any signed-in user can place DLLs there that a SYSTEM or service process may load. Confidence high: the folder permissions are read from Windows.
   Evidence:
     - inventory path.entries: 5
@@ -20,7 +20,7 @@ D8 PATH folder permissions: advised (Warning, cost free, confidence High)
     - 1 PATH folder can be written only by a service account (C:\Program Files\ExampleVendor\Agent): no user account can place files there, only that service's own code; information only.
     - Not checked by Perfy yet: loaded hardware-utility drivers with known security flaws (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) and the Windows Installer policies.
 
-D3 Resizable BAR: ok (Info, cost free, confidence Medium)
+D3 Resizable BAR: ok (Info, free, confidence medium)
   Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM. Confidence medium: the BAR size is read from the card's resources, but the discrete GPU is told apart by its memory size.
   Evidence:
     - inventory gpu.0.device: 1002:13C0
@@ -32,56 +32,56 @@ D3 Resizable BAR: ok (Info, cost free, confidence Medium)
     - The graphics adapter GPU 0 (1002:13C0) is not evaluated: it has less dedicated graphics memory, as integrated graphics do.
     - The discrete GPU is inferred as the adapter with the most dedicated VRAM (at least 4 GiB): Windows did not say which adapter is the discrete one.
 
-D1 BIOS update: insufficient evidence (Info, cost free)
+D1 BIOS update: insufficient evidence (Info, free)
   The BIOS and microcode cannot be compared with known releases.
   Missing:
     - inventory bios.date
     - inventory board.product
     - inventory cpu.microcode
 
-D2 Memory profile: insufficient evidence (Info, cost free)
+D2 Memory profile: insufficient evidence (Info, free)
   No memory module is in the inventory.
   Missing:
     - inventory memory.<i>.part_number
     - inventory memory.<i>.configured_speed
 
-D4 Commit pressure: insufficient evidence (Info, cost free)
+D4 Commit pressure: insufficient evidence (Info, free)
   No memory telemetry is stored.
   Missing:
     - telemetry mem.commit, mem.commit.limit, mem.available, mem.total
 
-D6 SMR hard disk and SATA link: insufficient evidence (Info, cost free)
+D6 SMR hard disk and SATA link: insufficient evidence (Info, free)
   No disk health telemetry is stored.
   Missing:
     - telemetry disk health (disk.crc_errors and disk models)
 
-D7 Network link: insufficient evidence (Info, cost free)
+D7 Network link: insufficient evidence (Info, free)
   No network telemetry is stored.
   Missing:
     - telemetry network (net.rx, net.tx, net.wifi.rssi, NET episodes)
 
-D9 Memory slot population: insufficient evidence (Info, cost free)
+D9 Memory slot population: insufficient evidence (Info, free)
   No memory module is in the inventory.
   Missing:
     - inventory memory.<i>.bank or memory.<i>.locator
 
-D10 OEM update tool: insufficient evidence (Info, cost free)
+D10 OEM update tool: insufficient evidence (Info, free)
   The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies.
   Missing:
     - inventory system.manufacturer
 
-D11 SSD fill level: insufficient evidence (Info, cost free)
+D11 SSD fill level: insufficient evidence (Info, free)
   The write speed of the drives is not stored yet.
   Missing:
     - telemetry disk.write.bytes (the write rate of each drive)
 
-D12 Integrated graphics memory: insufficient evidence (Info, cost free)
+D12 Integrated graphics memory: insufficient evidence (Info, free)
   The kind of each GPU is not fully in the inventory.
   Missing:
     - inventory gpu.0.kind
     - inventory gpu.1.kind
 
-D13 Hybrid processor setup: insufficient evidence (Info, cost free)
+D13 Hybrid processor setup: insufficient evidence (Info, free)
   Whether the processor has two types of core is not in the inventory.
   Missing:
     - inventory cpu.hybrid

@@ -1,7 +1,7 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-7 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
+7 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
-D12 Integrated graphics memory: advised (Info, cost free, confidence Medium)
+D12 Integrated graphics memory: advised (Info, free, confidence medium)
   The integrated graphics reserve 2.0 GiB of the 32.0 GiB of RAM: this memory is set aside at start-up, and the integrated graphics did almost no 3D, video or compute work in 7 days (3D 0.1 %, video 0 %, compute 0 % of 9.0 h of active time). Confidence medium: the reservation is read from the graphics driver and the use is measured, but whether a program or a screen needs the integrated graphics later is not known.
   Evidence:
     - inventory gpu.0.kind: integrated
@@ -19,22 +19,22 @@ D12 Integrated graphics memory: advised (Info, cost free, confidence Medium)
   Notes:
     - With the integrated graphics off, the board's video outputs show nothing. If the graphics card ever stays black (after a driver update, for example), restart the PC: the BIOS screen and Windows Safe Mode use the card without its driver. Clearing the BIOS settings (CMOS) turns the integrated graphics on again.
 
-D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
+D13 Hybrid processor setup: not applicable (Info, free, confidence high)
   The processor has one type of core: Windows has no choice of core type to make for games. Confidence high: the core types are read from Windows.
   Evidence:
     - inventory cpu.pkg0.ccd0.kind: cores
 
-D5 Core placement for games: not applicable (Info, confidence High)
+D5 Core placement for games: not applicable (Info, confidence high)
   Nothing to set: the AMD driver and power plan settings that keep games on one core chiplet apply only to some AMD Ryzen 9 processors, and this processor is not one of them. Confidence high: the processor's model is read from the firmware.
   Evidence:
     - inventory cpu.name: AMD Ryzen 5 8600G w/ Radeon 760M Graphics
 
-D14 Power limits: not applicable (Info, confidence High)
+D14 Power limits: not applicable (Info, confidence high)
   The processor is not an Intel processor: this check reads the power limits of Intel processors. Confidence high: the processor's vendor is read from the processor.
   Evidence:
     - inventory cpu.vendor: AuthenticAMD
 
-D1 BIOS update: insufficient evidence (Info, cost free)
+D1 BIOS update: insufficient evidence (Info, free)
   The installed BIOS is newer than 1.A80 dated 2026-01-08, the newest release for this board in the facts file (recorded on 2026-10-06): the fact is out of date, so Perfy cannot say whether a newer release exists.
   Evidence:
     - inventory bios.version: 1.A93
@@ -48,13 +48,13 @@ D1 BIOS update: insufficient evidence (Info, cost free)
   Notes:
     - No microcode fact covers this CPU's family, model and stepping.
 
-D2 Memory profile (EXPO): insufficient evidence (Info, cost free)
+D2 Memory profile (EXPO): insufficient evidence (Info, free)
   No memory module is in the inventory.
   Missing:
     - inventory memory.<i>.part_number
     - inventory memory.<i>.configured_speed
 
-D3 Resizable BAR: insufficient evidence (Info, cost free, confidence High)
+D3 Resizable BAR: insufficient evidence (Info, free)
   The Resizable BAR state of the discrete GPU is not known.
   Evidence:
     - inventory gpu.1.kind: discrete

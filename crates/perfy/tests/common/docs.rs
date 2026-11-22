@@ -130,7 +130,7 @@ pub fn advice() -> AdviceReply {
     )];
     let mut d2 = item(
         "D2 stability watch",
-        "Memory profile (EXPO)",
+        "Memory profile (EXPO), stability watch",
         ItemState::InsufficientEvidence,
         "insufficient evidence",
     );
@@ -175,7 +175,7 @@ pub fn advice() -> AdviceReply {
         ),
     ];
     display.purchase = Some(l(
-        "advised (cost medium): a display of ≥ 120 Hz with VRR at 3840x2160; the GPU has time to spare, so a GPU \
+        "medium cost: a display of ≥ 120 Hz with VRR at 3840x2160; the GPU has time to spare, so a GPU \
          purchase is not advised while this holds",
     ));
     display.notes = vec![l(
@@ -216,7 +216,7 @@ pub fn advice() -> AdviceReply {
         l("Lower the texture quality or the resolution."),
     ];
     vram.purchase = Some(l(
-        "only if the limit remains after the free fixes (cost high): a GPU of the 24 GB VRAM class: game.exe needs \
+        "high cost, only if the limit remains after the free fixes: a GPU of the 24 GB VRAM class: game.exe needs \
          about 17.4 GiB, its typical session peak of 15.1 GiB plus 15 % (now 15.8 GiB)",
     ));
     let mut build = item(
@@ -246,7 +246,9 @@ pub fn advice() -> AdviceReply {
     build.sources = vec![l(
         "fact cpu line-up: AMD product pages; AMD (Computex 2026); press, as of 2026-10-03, valid until 2027-01-01",
     )];
-    build.notes = vec![l("Purchase advice waits for the evidence minimum.")];
+    build.notes = vec![l(
+        "Purchase advice waits until Perfy has enough data on this workload.",
+    )];
     let mut commit = item(
         "X.commit",
         "Commit pressure without physical pressure",

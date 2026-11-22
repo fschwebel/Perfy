@@ -4,7 +4,7 @@
 
 use super::handlers::{Refusal, open_shared};
 use perfy_analyze::advice::workload_rules::{
-    Phase, PurchaseStatus, TelemetryItem, WorkloadAdvice, resource_text,
+    Phase, Purchase, PurchaseStatus, TelemetryItem, WorkloadAdvice, resource_text,
 };
 use perfy_analyze::advice::{self, Advice, Cost, Item, Severity, State};
 use perfy_analyze::compare::{Comparison, Estimate};
@@ -64,7 +64,8 @@ pub fn day0_item(i: &Item) -> AdviceItem {
     };
     AdviceItem {
         id: line(&i.name()),
-        title: line(i.title()),
+        // T5-09: the check after the rule's title, so that two items of one rule never share a title.
+        title: line(&i.card_title()),
         state,
         state_text: line(&i.state.text()),
         severity: Some(match i.severity {
@@ -73,7 +74,9 @@ pub fn day0_item(i: &Item) -> AdviceItem {
             Severity::Critical => ItemSeverity::Critical,
         }),
         cost: i.cost.map(cost),
-        confidence: i.confidence.map(confidence),
+        // T5-07 (BC-3122): no confidence for an item that concludes nothing (a D3 whose BAR state is not known keeps
+        // its GPU kind's confidence inside the analysis).
+        confidence: i.confidence.filter(|_| i.concludes()).map(confidence),
         score: None,
         summary: line(&i.summary),
         evidence: evidence(&i.evidence),
@@ -128,29 +131,30 @@ pub fn telemetry_item(i: &TelemetryItem) -> AdviceItem {
         state_text: line(i.phase.text()),
         severity: None,
         cost: i.cost().map(cost),
-        confidence: Some(confidence(i.confidence)),
+        // T5-07: an item that concludes nothing has no confidence on the page.
+        confidence: (i.phase != Phase::InsufficientEvidence).then(|| confidence(i.confidence)),
         score: Some(i.score as f32).filter(|s| s.is_finite()),
         summary: line(&i.summary),
         evidence: evidence(&i.evidence),
         missing: capped(i.missing.iter().cloned(), wa::MAX_MISSING),
         after: capped(i.after.iter().cloned(), wa::MAX_AFTER),
         actions: capped(i.actions.iter().cloned(), wa::MAX_ACTIONS),
-        purchase: i.purchase.as_ref().map(|p| {
-            line(&format!(
-                "{} (cost {}): {}",
-                match &p.status {
-                    PurchaseStatus::Queued { behind } =>
-                        format!("queued behind {}", behind.join(", ")),
-                    other => other.text(),
-                },
-                p.cost.text(),
-                p.text
-            ))
-        }),
+        purchase: i.purchase.as_ref().map(purchase_text),
         ceiling: i.ceiling.as_deref().map(line),
         sources: capped(i.sources.iter().cloned(), wa::MAX_SOURCES),
         notes: capped(i.notes.iter().cloned(), wa::MAX_NOTES),
     }
+}
+
+/// The purchase line of a telemetry item (T5-13), after the page's "Purchase, ": its cost first, then when it applies
+/// and what to buy: "high cost, only if the limit remains after the free fixes: a GPU of the 24 GB VRAM class",
+/// "high cost, after Memory profile (EXPO): ...", "medium cost: ...".
+fn purchase_text(p: &Purchase) -> Line {
+    let cost = advice::Cost::phrase(p.cost);
+    line(&match &p.status {
+        PurchaseStatus::Advised => format!("{cost}: {}", p.text),
+        status => format!("{cost}, {}: {}", status.text(), p.text),
+    })
 }
 
 fn items<T>(list: &[T], max: usize, f: impl Fn(&T) -> AdviceItem) -> Vec<AdviceItem> {

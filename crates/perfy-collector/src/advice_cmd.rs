@@ -1656,7 +1656,7 @@ pub enum Refreshed {
 }
 
 /// The facts a [`Refresh`] reads again, as the Inputs paragraph names them.
-pub const READ_AGAIN: &str = "the power plan, the V-Cache service and driver, the pagefile and the machine PATH \
+pub const READ_AGAIN: &str = "the power plan, the V-Cache service and driver, the page file and the machine PATH \
                               (with the agent's latest Game Mode and BitLocker facts)";
 
 /// What the Inputs paragraph says of `.wslconfig` after a refresh (N3L-F07): the service has no user profile, so
@@ -1950,7 +1950,7 @@ pub(crate) fn evaluate_bounded(
         }
     ));
     out.push_str(&format!(
-        "  primary network interface over the last {NETWORK_HOURS} h: {}; NET episodes from the stored labels\n",
+        "  primary network interface over the last {NETWORK_HOURS} h: {}; network episodes from the stored labels\n",
         match telemetry.network.map(|n| n.primary) {
             Some(LinkKind::WiFi) => "Wi-Fi",
             Some(_) => "not Wi-Fi",
@@ -1958,17 +1958,24 @@ pub(crate) fn evaluate_bounded(
         }
     ));
     // Named only when the store holds them (an integrated GPU with its use, the broker's Intel series) or their
-    // read failed: most stores have neither.
+    // read failed: most stores have neither. T5-30: the items by their titles (LC-08), no inventory key.
     let cpu_days = crate::advice_cpu::CPU_DAYS;
     match &cpu_read {
         Err(e) => out.push_str(&format!(
-            "  integrated GPU use and Intel power limits (D12, D14): read error ({e})\n"
+            "  integrated GPU use and Intel power limits ({}, {}): read error ({e})\n",
+            advice::RuleId::D12.title(),
+            advice::RuleId::D14.title()
         )),
         Ok(c) => {
-            for u in &c.igpu_use {
+            let several = c.igpu_use.len() > 1;
+            for (n, u) in c.igpu_use.iter().enumerate() {
+                let which = if several {
+                    format!(" {}", n.saturating_add(1))
+                } else {
+                    String::new()
+                };
                 out.push_str(&format!(
-                    "  integrated GPU gpu.{} over the last {cpu_days} days: {} s in use\n",
-                    perfy_model::sanitize::text(&u.gpu, 8),
+                    "  integrated GPU{which} over the last {cpu_days} days: {} s in use\n",
                     u.active_seconds
                 ));
             }

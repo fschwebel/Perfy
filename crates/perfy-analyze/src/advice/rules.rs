@@ -2962,10 +2962,7 @@ pub fn d7(telemetry: &Telemetry) -> Item {
     if degraded >= WIFI_DEGRADED_MIN_EPISODES && days.recurs() {
         item.state = State::Advised;
         // Item 383 (T2-46): the threshold the episodes met is not repeated in an advised item.
-        let all = days.text();
-        let measured = all
-            .split_once("; advice needs")
-            .map_or(all.as_str(), |(m, _)| m);
+        let measured = days.measured_text();
         item.summary = format!(
             "The Wi-Fi link was weak {}{between} while the network limited the PC (a signal below -67 dBm, or a \
              link speed under half its median of the last 7 days): transfers waited for the radio link. It \

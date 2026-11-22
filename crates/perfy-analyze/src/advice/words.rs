@@ -7,33 +7,42 @@
 use crate::workload::Workload;
 
 /// A share as the user reads it: whole percents from 10 %, one decimal below ("4.2 %"), "under 0.1 %" for a share
-/// that is not zero, "0 %" for none. Not finite: "0 %".
+/// that is not zero, "0 %" for none. The form is chosen after rounding (T5-19): 9.96 % reads "10 %", not "10.0 %",
+/// and a share that rounds to 100 % without being whole reads "over 99 %". Not finite: "an unknown share".
 pub fn pct(x: f64) -> String {
-    let p = if x.is_finite() {
-        (x * 100.0).clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
+    if !x.is_finite() {
+        return "an unknown share".to_owned();
+    }
+    let p = (x * 100.0).clamp(0.0, 100.0);
+    let tenths = format!("{p:.1}");
+    let whole = format!("{p:.0}");
     if p == 0.0 {
         "0 %".to_owned()
     } else if p < 0.1 {
         "under 0.1 %".to_owned()
-    } else if p < 10.0 {
-        format!("{p:.1} %")
+    } else if p < 10.0 && tenths != "10.0" {
+        format!("{tenths} %")
+    } else if p < 100.0 && whole == "100" {
+        "over 99 %".to_owned()
     } else {
-        format!("{p:.0} %")
+        format!("{whole} %")
     }
 }
 
-/// A duration as the user reads it: "45 s", "12 min", "4.5 h", "16 h".
+/// A duration as the user reads it: "45 s", "12 min", "4.5 h", "16 h". Minutes are rounded, not cut (119 s is
+/// "2 min"), and the form is chosen after rounding (T5-20): 3,570 s reads "1.0 h" and 35,830 s "10 h", not "10.0 h".
 pub fn duration(seconds: u64) -> String {
-    let h = seconds as f64 / 3600.0;
     if seconds < 60 {
-        format!("{seconds} s")
-    } else if seconds < 3600 {
-        format!("{} min", seconds / 60)
-    } else if h < 10.0 {
-        format!("{h:.1} h")
+        return format!("{seconds} s");
+    }
+    let minutes = seconds.saturating_add(30) / 60;
+    if minutes < 60 {
+        return format!("{minutes} min");
+    }
+    let h = seconds as f64 / 3600.0;
+    let tenths = format!("{h:.1}");
+    if h < 10.0 && tenths != "10.0" {
+        format!("{tenths} h")
     } else {
         format!("{h:.0} h")
     }
@@ -104,7 +113,9 @@ pub fn confidence(c: crate::label::ConfidenceClass) -> &'static str {
 
 /// How sure Perfy is of a telemetry item, and why, as the last sentence of its summary (advisor.md §12.7, rule d):
 /// below the evidence minimum, not yet; a limit inferred from other readings, at most fairly; otherwise from the
-/// classifier's confidence in the item's seconds.
+/// classifier's confidence in the item's seconds. An item whose workload met its minimum but whose finding did not
+/// come back on enough days ends with [`NOT_RECURRED`] instead, and one rated fairly sure at most for another reason
+/// than an inference, with clear readings, with [`CAPPED`] (`workload_rules::finish_as`).
 pub fn certainty(met: bool, inferred: bool, class: crate::label::ConfidenceClass) -> &'static str {
     use crate::label::ConfidenceClass as C;
     match (met, inferred, class) {
@@ -120,13 +131,29 @@ pub fn certainty(met: bool, inferred: bool, class: crate::label::ConfidenceClass
     }
 }
 
+/// T5-01: the certainty sentence of an item whose workload has enough data (its evidence minimum is met) but whose
+/// finding did not come back on the days its advice needs (DEC-205): the data is not too little, the pattern is not
+/// there yet.
+pub const NOT_RECURRED: &str =
+    "Perfy is not sure yet: this has not come back on enough days for advice so far.";
+
+/// T5-22: the certainty sentence of an item rated fairly sure at most for another reason than an inference (every
+/// VR item, a power limit taken from the card model's typical value) whose readings were clear: "some of the
+/// readings were unclear" would be false there.
+pub const CAPPED: &str = "Perfy is fairly sure at most: the readings behind this were clear, but items of this \
+                          kind are rated fairly sure at most.";
+
 /// An expected speed-up between two ratios (`lo` ≤ `hi`, both ≥ 1) in user terms: "about 12-26 % more frames on
-/// average, at most 1.26 ×"; one value when they round alike ("at most about 11 % more tokens per second (1.11 ×)").
+/// average, at most 1.26 ×"; one value when they round alike ("at most about 11 % more tokens per second (1.11 ×)");
+/// "no measurable gain in frames" when the bound rounds to 0 % more (T5-21).
 pub fn gain(lo: f64, hi: f64, what: &str) -> String {
     let more = |r: f64| ((r - 1.0).max(0.0) * 100.0).round();
     let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
     if !lo.is_finite() || !hi.is_finite() {
         return format!("no bound can be given for the {what}");
+    }
+    if more(hi) == 0.0 {
+        return format!("no measurable gain in {what}");
     }
     if more(lo) == more(hi) {
         format!("at most about {:.0} % more {what} ({hi:.2} ×)", more(hi))
@@ -550,7 +577,6 @@ mod tests {
         assert_eq!(pct(0.0421), "4.2 %");
         assert_eq!(pct(0.0004), "under 0.1 %");
         assert_eq!(pct(0.0), "0 %");
-        assert_eq!(pct(f64::NAN), "0 %");
         assert_eq!(duration(45), "45 s");
         assert_eq!(duration(25 * 60), "25 min");
         assert_eq!(duration(35_280), "9.8 h");
@@ -559,6 +585,42 @@ mod tests {
             time_of(Workload::Game, 35_280, 6),
             "9.8 h of gaming over 6 days"
         );
+    }
+
+    /// T5-19 (BC-3120): the form of a share is chosen after rounding; a share that rounds to 100 % without being all
+    /// of the time, and one that is not known, are not printed as a measured value.
+    #[test]
+    fn a_share_takes_its_form_after_rounding() {
+        assert_eq!(pct(0.0996), "10 %");
+        assert_eq!(pct(0.09949), "9.9 %");
+        assert_eq!(pct(0.001), "0.1 %");
+        assert_eq!(pct(0.996), "over 99 %");
+        assert_eq!(pct(0.9999), "over 99 %");
+        assert_eq!(pct(0.994), "99 %");
+        assert_eq!(pct(1.0), "100 %");
+        assert_eq!(pct(1.5), "100 %");
+        assert_eq!(pct(-0.2), "0 %");
+        assert_eq!(pct(f64::NAN), "an unknown share");
+        assert_eq!(pct(f64::INFINITY), "an unknown share");
+    }
+
+    /// T5-20 (BC-3120): minutes are rounded, not cut, and the hour form is chosen after rounding.
+    #[test]
+    fn a_duration_takes_its_form_after_rounding() {
+        assert_eq!(duration(0), "0 s");
+        assert_eq!(duration(59), "59 s");
+        assert_eq!(duration(60), "1 min");
+        assert_eq!(duration(89), "1 min");
+        assert_eq!(duration(90), "2 min");
+        assert_eq!(duration(119), "2 min");
+        assert_eq!(duration(3_569), "59 min");
+        assert_eq!(duration(3_570), "1.0 h");
+        assert_eq!(duration(3_600), "1.0 h");
+        assert_eq!(duration(35_819), "9.9 h");
+        assert_eq!(duration(35_830), "10 h");
+        assert_eq!(duration(35_999), "10 h");
+        assert_eq!(duration(36_000), "10 h");
+        assert!(duration(u64::MAX).ends_with(" h"));
     }
 
     #[test]
@@ -570,6 +632,23 @@ mod tests {
         assert_eq!(
             gain(1.11, 1.11, "tokens per second"),
             "at most about 11 % more tokens per second (1.11 ×)"
+        );
+    }
+
+    /// T5-21: a bound under 0.5 % more is no gain, not "at most about 0 % more".
+    #[test]
+    fn a_bound_under_half_a_percent_is_no_gain() {
+        assert_eq!(
+            gain(1.0, 1.0, "frames per second"),
+            "no measurable gain in frames per second"
+        );
+        assert_eq!(
+            gain(1.0, 1.004, "frames per second"),
+            "no measurable gain in frames per second"
+        );
+        assert_eq!(
+            gain(1.0, 1.006, "frames per second"),
+            "about 0-1 % more frames per second on average, at most 1.01 ×"
         );
     }
 

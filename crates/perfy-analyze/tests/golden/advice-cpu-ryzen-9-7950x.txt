@@ -1,7 +1,7 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-7 items, 0 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
+7 items, 0 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
-D12 Integrated graphics memory: ok (Info, cost free, confidence High)
+D12 Integrated graphics memory: ok (Info, free, confidence high)
   The integrated graphics reserve 512 MiB of the 64.0 GiB of RAM: less than 1 GiB, too little to be worth a BIOS change. Nothing to change. Confidence high: the reservation is read from the graphics driver.
   Evidence:
     - inventory gpu.0.kind: integrated
@@ -10,23 +10,23 @@ D12 Integrated graphics memory: ok (Info, cost free, confidence High)
     - inventory memory.0.size: 32 GiB
     - inventory memory.1.size: 32 GiB
 
-D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
+D13 Hybrid processor setup: not applicable (Info, free, confidence high)
   The processor has one type of core: Windows has no choice of core type to make for games. Confidence high: the core types are read from Windows.
   Evidence:
     - inventory cpu.pkg0.ccd0.kind: ccd
     - inventory cpu.pkg0.ccd1.kind: ccd
 
-D5 Core placement for games: not applicable (Info, confidence High)
+D5 Core placement for games: not applicable (Info, confidence high)
   Nothing to set: the AMD driver and power plan settings that keep games on one core chiplet apply only to some AMD Ryzen 9 processors, and this processor is not one of them. Confidence high: the processor's model is read from the firmware.
   Evidence:
     - inventory cpu.name: AMD Ryzen 9 7950X 16-Core Processor
 
-D14 Power limits: not applicable (Info, confidence High)
+D14 Power limits: not applicable (Info, confidence high)
   The processor is not an Intel processor: this check reads the power limits of Intel processors. Confidence high: the processor's vendor is read from the processor.
   Evidence:
     - inventory cpu.vendor: AuthenticAMD
 
-D1 BIOS update: insufficient evidence (Info, cost free)
+D1 BIOS update: insufficient evidence (Info, free)
   The installed BIOS is newer than 1.A80 dated 2026-01-08, the newest release for this board in the facts file (recorded on 2026-10-06): the fact is out of date, so Perfy cannot say whether a newer release exists.
   Evidence:
     - inventory bios.version: 1.A93
@@ -40,13 +40,13 @@ D1 BIOS update: insufficient evidence (Info, cost free)
   Notes:
     - No microcode fact covers this CPU's family, model and stepping.
 
-D2 Memory profile (EXPO): insufficient evidence (Info, cost free)
+D2 Memory profile (EXPO): insufficient evidence (Info, free)
   No memory module is in the inventory.
   Missing:
     - inventory memory.<i>.part_number
     - inventory memory.<i>.configured_speed
 
-D3 Resizable BAR: insufficient evidence (Info, cost free, confidence High)
+D3 Resizable BAR: insufficient evidence (Info, free)
   The Resizable BAR state of the discrete GPU is not known.
   Evidence:
     - inventory gpu.1.kind: discrete

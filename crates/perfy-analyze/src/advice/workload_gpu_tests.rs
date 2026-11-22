@@ -126,8 +126,8 @@ fn a_game_week_at_the_power_limit_gives_one_information_item() {
 }
 
 /// VR items stay at Medium at most, as every VR item (the property test of `tests/workload_advice.rs`). The power
-/// limit is the driver's reading or the card model's prior, not an inference, so the summary ends with the sentence of
-/// the Medium class, not "inferred from other readings" (N4-ANL-06).
+/// limit is the driver's reading or the card model's prior, not an inference, so the summary does not say "inferred
+/// from other readings" (N4-ANL-06); with clear readings it says the cap, not unclear readings, made it Medium (T5-22).
 #[test]
 fn a_vr_week_at_the_power_limit_gives_the_vr_item_at_medium_at_most() {
     let inv = inventory("1002:7550");
@@ -138,12 +138,7 @@ fn a_vr_week_at_the_power_limit_gives_the_vr_item_at_medium_at_most() {
     };
     assert_eq!(item.phase, Phase::Ok);
     assert_eq!(item.confidence, ConfidenceClass::Medium);
-    assert!(
-        item.summary
-            .ends_with(words::certainty(true, false, ConfidenceClass::Medium)),
-        "{}",
-        item.summary
-    );
+    assert!(item.summary.ends_with(words::CAPPED), "{}", item.summary);
     assert!(
         item.ceiling
             .as_deref()

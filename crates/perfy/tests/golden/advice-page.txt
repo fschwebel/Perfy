@@ -6,56 +6,56 @@ D1 summary: The BIOS dated 2025-02-14 is older than the newest known release 1.B
 D1 cost: Setup · Free
 D1 action 1: 1. Keep the BitLocker recovery key and suspend BitLocker for one reboot.
 D1 action 2: 2. Update the BIOS from the board vendor's support page.
-D1 details: Cost free, confidence medium
+D1 details: Free, confidence medium
 D8 state: Advised
 D8 summary: 1 machine PATH folder is writable by non-administrators.
 D8 cost: Setup · Free
 D8 action 1: 1. Remove the write permission for non-administrators with icacls.
-D8 details: Cost free, confidence high
+D8 details: Free, confidence high
 X.commit state: Advised
 X.commit summary: Windows' commit limit (RAM plus the pagefile) was nearly reached in 20 % of 1.2 h of local AI use over 3 days while memory itself never ran short: programs can fail to get memory or close, although the RAM is not full. Perfy is confident: the readings behind this were clear.
-X.commit cost: All workloads · Free
+X.commit cost: Across workloads · Free
 X.commit cause: model-runner.exe 64 % of the commit charge, unattributed 9 %; Local AI 100 %
-X.commit when: 12 times on 3 days; longest 41 s on 2026-10-02 21:12 UTC
+X.commit when: 12 times on 3 days; longest 41 s on 2026-10-02 23:12:00
 X.commit after: Commit pressure
 X.commit action 1: 1. Apply the pagefile fix of the Commit pressure check: it sizes the pagefile from the last 7 days.
 X.commit notes 1: No RAM purchase: a full commit limit with free RAM is fixed by the pagefile, not by more RAM.
-X.commit details: Cost free, confidence high
+X.commit details: Free, confidence high
 GAME.vram state: Advised
 GAME.vram summary: Graphics memory (VRAM) was full in 6.2 % of 16 h of gaming over 4 days, and the game's data spilled to system memory in 2.1 %: the GPU then waits for the slower system memory, which shows as stutter. Perfy is confident: the readings behind this were clear.
 GAME.vram cost: Gaming · Free
 GAME.vram data period: Based on 16 h of gaming in 4 sessions on 4 days, 2026-09-30 to 2026-10-04
 GAME.vram action 1: 1. Close programs that hold graphics memory before playing (a browser with many tabs, a second game or launcher overlay, a local AI model).
 GAME.vram action 2: 2. Lower the texture quality or the resolution.
-GAME.vram purchase: Purchase: only if the limit remains after the free fixes (cost high): a GPU of the 24 GB VRAM class: game.exe needs about 17.4 GiB, its typical session peak of 15.1 GiB plus 15 % (now 15.8 GiB)
-GAME.vram details: Cost free, confidence high
+GAME.vram purchase: Purchase, high cost, only if the limit remains after the free fixes: a GPU of the 24 GB VRAM class: game.exe needs about 17.4 GiB, its typical session peak of 15.1 GiB plus 15 % (now 15.8 GiB)
+GAME.vram details: Free, confidence high
 GAME.display state: Advised
 GAME.display summary: The frame rate was capped in 40 % of 16 h of gaming over 4 days, while the GPU was idle about 45 % of each frame: the display refresh or a frame cap set the pace, not the GPU. Perfy is confident: the readings behind this were clear.
 GAME.display cost: Gaming · Medium cost
 GAME.display data period: Based on 16 h of gaming in 4 sessions on 4 days, 2026-09-30 to 2026-10-04
-GAME.display purchase: Purchase: advised (cost medium): a display of ≥ 120 Hz with VRR at 3840x2160; the GPU has time to spare, so a GPU purchase is not advised while this holds
-GAME.display ceiling: Ceiling: With a faster display: at most about 82 % more frames per second (1.82 ×), the most the GPU's idle time allows; the processor may limit sooner.
+GAME.display purchase: Purchase, medium cost: a display of ≥ 120 Hz with VRR at 3840x2160; the GPU has time to spare, so a GPU purchase is not advised while this holds
+GAME.display ceiling: Upper bound of the gain: With a faster display: at most about 82 % more frames per second (1.82 ×), the most the GPU's idle time allows; the processor may limit sooner.
 GAME.display notes 1: No GPU purchase is advised: the GPU is not what limits the frame rate.
-GAME.display details: Cost medium, confidence high
+GAME.display details: Medium cost, confidence high
 BUILD.cpu state: Early signal
 BUILD.cpu summary: All CPU cores were busy and limited compiling in 70 % of 1.0 h of compiling over 2 days: the build used the whole processor. Perfy is not sure yet: there is too little data for advice so far.
 BUILD.cpu cost: Compiling · Free
 BUILD.cpu data period: Based on 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04
 BUILD.cpu action 1: 1. Use a compiler cache (sccache) for repeated builds.
-BUILD.cpu notes 1: Purchase advice waits for the evidence minimum.
-BUILD.cpu details: Cost free, confidence low
+BUILD.cpu notes 1: Purchase advice waits until Perfy has enough data on this workload.
+BUILD.cpu details: Free, confidence low
 D3 state: Ok
 D3 all good: Smart Access Memory (Resizable BAR): Resizable BAR is on: the discrete GPU maps 16 GiB.
-D2 stability watch state: Insufficient evidence
-D2 stability watch not enough data: Memory profile (EXPO): The System log is not read yet.
-Event 1: 2026-10-03 14:00:00 Run: cargo build -r: wall 93.5 s, CPU 2400.0 s, exit code 0
+D2 stability watch state: Not enough data
+D2 stability watch not enough data: Memory profile (EXPO), stability watch: The System log is not read yet.
+Event 1: 2026-10-03 14:00:00 Run: cargo build -r: took 93.5 s, CPU time 2400.0 s, exit code 0
 Event 2: 2026-10-02 14:00:00 Change: Memory module 1: configured speed 4800 MT/s -> 6000 MT/s
-Advice window: Telemetry 2026-09-04 to 2026-10-04
+Advice window: Period read: 2026-09-04 to 2026-10-04
 Inventory: Inventory taken 2026-10-04 13:00:00
 Gaming evidence: 4 sessions, 16 h 00 min on 4 days
-Gaming states: States: Limited 40.6 %, Capped 40.0 %
-Gaming limiters: Limiters (dominant share): GPU 30.0 %
-Gaming frame rate: Frame rate: median session p50 60.0 fps, lowest p1 41.0 fps
-Compiling early advice: Early advice: based on 1 h 00 min and 4 builds of compiling; firmer after about 1 h 00 min more or 6 more builds.
+Gaming states: Time by state: Limited 40.6 %, Capped 40.0 %
+Gaming limiters: Time by limiting part: GPU 30.0 %
+Gaming frame rate: Frame rate: typical session median 60.0 fps; lowest 1 % low of a session 41.0 fps
+Compiling early advice: Early signals only: 1 h 00 min and 4 builds of compiling so far; full advice needs at least 1 h 00 min more or 6 more builds.
 Compiling evidence: 4 builds, 1 h 00 min on 2 days
-Compiling limiters: Limiters (dominant share): CPU (all cores) 70.0 %
+Compiling limiters: Time by limiting part: CPU (all cores) 70.0 %

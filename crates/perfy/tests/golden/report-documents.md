@@ -15,7 +15,7 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 
 ### D1 BIOS update (Setup)
 
-- State: advised \(Warning, cost free, confidence medium\)
+- State: advised \(Warning, free, confidence medium\)
 - Finding: The BIOS dated 2025-02-14 is older than the newest known release 1.B60 \(2026-09-03\).
 - Free fixes:
   1. Keep the BitLocker recovery key and suspend BitLocker for one reboot.
@@ -27,16 +27,16 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 
 ### D8 PATH folder permissions (Setup)
 
-- State: advised \(Warning, cost free, confidence high\)
+- State: advised \(Warning, free, confidence high\)
 - Finding: 1 machine PATH folder is writable by non-administrators.
 - Free fixes:
   1. Remove the write permission for non-administrators with icacls.
 - Evidence:
   - inventory path.001.dir: C:\\Tools\\u\{202e\}nib
 
-### X.commit Commit pressure without physical pressure (All workloads)
+### X.commit Commit pressure without physical pressure (Across workloads)
 
-- State: advised \(cost free, confidence high, score 0.098\)
+- State: advised \(free, confidence high, score 0.098\)
 - Finding: Windows' commit limit \(RAM plus the pagefile\) was nearly reached in 20 % of 1.2 h of local AI use over 3 days while memory itself never ran short: programs can fail to get memory or close, although the RAM is not full. Perfy is confident: the readings behind this were clear.
 - After: Commit pressure
 - Free fixes:
@@ -51,12 +51,12 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 
 ### GAME.vram VRAM spill (Gaming)
 
-- State: advised \(cost free, confidence high, score 0.031\)
+- State: advised \(free, confidence high, score 0.031\)
 - Finding: Graphics memory \(VRAM\) was full in 6.2 % of 16 h of gaming over 4 days, and the game's data spilled to system memory in 2.1 %: the GPU then waits for the slower system memory, which shows as stutter. Perfy is confident: the readings behind this were clear.
 - Free fixes:
   1. Close programs that hold graphics memory before playing \(a browser with many tabs, a second game or launcher overlay, a local AI model\).
   2. Lower the texture quality or the resolution.
-- Purchase: only if the limit remains after the free fixes \(cost high\): a GPU of the 24 GB VRAM class: game.exe needs about 17.4 GiB, its typical session peak of 15.1 GiB plus 15 % \(now 15.8 GiB\)
+- Purchase: high cost, only if the limit remains after the free fixes: a GPU of the 24 GB VRAM class: game.exe needs about 17.4 GiB, its typical session peak of 15.1 GiB plus 15 % \(now 15.8 GiB\)
 - Evidence:
   - telemetry label.role.vram: graphics memory full 6.2 % of gaming time
   - telemetry label.tags: spilled to system memory 2.1 % of gaming time
@@ -64,9 +64,9 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 
 ### GAME.display Frame rate is capped (Gaming)
 
-- State: advised \(cost medium, confidence high, score 0.102\)
+- State: advised \(medium cost, confidence high, score 0.102\)
 - Finding: The frame rate was capped in 40 % of 16 h of gaming over 4 days, while the GPU was idle about 45 % of each frame: the display refresh or a frame cap set the pace, not the GPU. Perfy is confident: the readings behind this were clear.
-- Purchase: advised \(cost medium\): a display of ≥ 120 Hz with VRR at 3840x2160; the GPU has time to spare, so a GPU purchase is not advised while this holds
+- Purchase: medium cost: a display of ≥ 120 Hz with VRR at 3840x2160; the GPU has time to spare, so a GPU purchase is not advised while this holds
 - Ceiling: With a faster display: at most about 82 % more frames per second \(1.82 ×\), the most the GPU's idle time allows; the processor may limit sooner.
 - Evidence:
   - telemetry label.state: frame rate capped 40 % of gaming time
@@ -81,7 +81,7 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 
 ### BUILD.cpu All-core CPU-bound builds (Compiling)
 
-- State: early signal \(cost free, confidence low, score 0.505\)
+- State: early signal \(free, confidence low, score 0.505\)
 - Finding: All CPU cores were busy and limited compiling in 70 % of 1.0 h of compiling over 2 days: the build used the whole processor. Perfy is not sure yet: there is too little data for advice so far.
 - Free fixes:
   1. Use a compiler cache \(sccache\) for repeated builds.
@@ -91,7 +91,7 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 - Sources:
   - fact cpu line-up: AMD product pages; AMD \(Computex 2026\); press, as of 2026-10-03, valid until 2027-01-01
 - Notes:
-  - Purchase advice waits for the evidence minimum.
+  - Purchase advice waits until Perfy has enough data on this workload.
 
 ## All good
 
@@ -99,7 +99,7 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 
 ## Not enough data
 
-- D2 stability watch Memory profile \(EXPO\) (Setup): The System log is not read yet. Decided once Perfy reads System-log source \(WHEA-Logger, Kernel-Power, BugCheck\).
+- D2 stability watch Memory profile \(EXPO\), stability watch (Setup): The System log is not read yet. Decided once Perfy reads System-log source \(WHEA-Logger, Kernel-Power, BugCheck\).
 
 ## Workloads
 

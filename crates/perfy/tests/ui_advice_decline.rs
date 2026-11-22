@@ -233,3 +233,35 @@ fn a_damaged_or_missing_store_is_ignored_in_both_themes() {
         assert_eq!(value_of(&h, "Advice count"), "5 to act on");
     }
 }
+
+/// T5-02: when every item to act on is declined, the empty list does not say that nothing was found: it says where
+/// the declined items are. In both themes.
+#[test]
+fn an_empty_list_says_where_the_declined_items_are_in_both_themes() {
+    use perfy_wire::advice::ItemState;
+    for look in [DARK, LIGHT] {
+        let dir = TempDir::new("advice-decline-empty");
+        let path = dir.0.join("Perfy").join("ui.toml");
+        let mut reply = docs::advice();
+        let items = reply
+            .day0
+            .iter_mut()
+            .chain(reply.workloads.iter_mut().flat_map(|w| w.items.iter_mut()))
+            .chain(reply.cross.iter_mut());
+        for item in items {
+            if item.id.as_str() != "GAME.vram"
+                && matches!(item.state, ItemState::Alert | ItemState::Advised)
+            {
+                item.state = ItemState::Ok;
+            }
+        }
+        let mut h = window(reply, &path, look);
+        assert_eq!(value_of(&h, "Advice count"), "1 to act on");
+        decline_vram(&mut h);
+        assert_eq!(value_of(&h, "Advice count"), "0 to act on");
+        assert_eq!(
+            value_of(&h, "Advice list"),
+            "Nothing else to act on now; 1 declined item is under Declined"
+        );
+    }
+}

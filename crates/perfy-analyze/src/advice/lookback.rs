@@ -7,8 +7,8 @@
 //! the evidence but never changes a share or a verdict by itself. A lookback is the wall-clock window the collector
 //! reads; the history choice decides whether that window's data is still kept.
 //!
-//! Rules not listed read the inventory only (D3, D8, D9, D10, D13), or a lifetime counter whose increase any kept
-//! span can show (D6's link errors).
+//! Rules not listed read the inventory only (D3, D8, D9, D10), or a lifetime counter whose increase any kept span
+//! can show (D6's link errors). D13 reads the workload labels of the last 30 days to tell whether a game ran (T5-33).
 
 use super::RuleId;
 use perfy_model::retention::Tiers;
@@ -55,7 +55,7 @@ impl Reader {
     pub fn title(self) -> &'static str {
         match self {
             Reader::Day0(r) => r.title(),
-            Reader::Workloads => "Workload items",
+            Reader::Workloads => "Workload advice",
         }
     }
 }
@@ -85,7 +85,7 @@ pub struct Lookback {
 }
 
 /// Every lookback, by rule.
-pub const LOOKBACKS: [Lookback; 12] = [
+pub const LOOKBACKS: [Lookback; 13] = [
     Lookback {
         reader: Reader::Day0(RuleId::D1),
         days: CHANGE_DAYS,
@@ -139,6 +139,12 @@ pub const LOOKBACKS: [Lookback; 12] = [
         days: CPU_DAYS,
         kept: Kept::Raw,
         checks: "the integrated graphics' use",
+    },
+    Lookback {
+        reader: Reader::Day0(RuleId::D13),
+        days: WORKLOAD_DAYS,
+        kept: Kept::Rest,
+        checks: "the time spent gaming",
     },
     Lookback {
         reader: Reader::Day0(RuleId::D14),
@@ -201,6 +207,7 @@ mod tests {
                 ("D7", 30),
                 ("D11", 90),
                 ("D12", 7),
+                ("D13", 30),
                 ("D14", 7),
                 ("telemetry", 30),
                 ("telemetry", 30)
@@ -216,6 +223,7 @@ mod tests {
                 ("D2", 30),
                 ("D7", 30),
                 ("D11", 90),
+                ("D13", 30),
                 ("telemetry", 30),
                 ("telemetry", 30)
             ]

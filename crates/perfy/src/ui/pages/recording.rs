@@ -298,15 +298,30 @@ pub fn basis_text(p: &FormatProfile, m: &MeasuredProfile) -> String {
 /// What a history kept with `choice` takes away: the Advice checks whose data it does not reach back to, then how
 /// far Compare reaches when the per-second data is kept less than 30 days.
 pub fn warnings(choice: Choice) -> Vec<String> {
+    warnings_with(choice, None)
+}
+
+/// [`warnings`] with the Advice page's titles when its answer is known (T5-33: "Memory profile (EXPO)", as the page
+/// names the check, not the rule's "Memory profile"): "Advice, Commit pressure: needs 1 week of history for the
+/// memory and commit peaks".
+pub fn warnings_with(
+    choice: Choice,
+    advice: Option<&perfy_wire::advice::AdviceReply>,
+) -> Vec<String> {
     let tiers = choice.tiers();
     let mut lines: Vec<String> = lookback::lacking(&tiers)
         .iter()
         .map(|l| {
+            let title = match (l.reader, advice) {
+                (lookback::Reader::Day0(rule), Some(reply)) => {
+                    crate::ui::pages::advice::title_of(reply, rule.code())
+                }
+                (reader, _) => reader.title().to_owned(),
+            };
             format!(
-                "Advice, {}: {} needs {}",
-                l.reader.title(),
-                l.checks,
-                span_text(l.days)
+                "Advice, {title}: needs {} of history for {}",
+                span_text(l.days),
+                l.checks
             )
         })
         .collect();
@@ -324,16 +339,36 @@ fn compare_reach(tiers: &Tiers) -> Option<i64> {
     tiers.raw_days.filter(|d| *d < COMPARE_DAYS)
 }
 
-/// The short form of [`warnings`] beside a choice: "6 Advice checks lack evidence; Compare reaches back 1 week";
-/// `None` when the choice takes nothing away.
+/// The short form of [`warnings`] beside a choice: "4 setup checks and the workload advice lack evidence; Compare
+/// reaches back 1 week"; `None` when the choice takes nothing away. T5-08 (BC-3125): it counts the checks, not the
+/// lookback rows (two for Memory profile, two for Network link, two for the workload advice).
 pub fn warning_summary(choice: Choice) -> Option<String> {
     let tiers = choice.tiers();
-    let advice = lookback::lacking(&tiers).len();
+    let lacking = lookback::lacking(&tiers);
+    let mut checks: Vec<perfy_analyze::advice::RuleId> = lacking
+        .iter()
+        .filter_map(|l| match l.reader {
+            lookback::Reader::Day0(rule) => Some(rule),
+            lookback::Reader::Workloads => None,
+        })
+        .collect();
+    checks.sort_unstable();
+    checks.dedup();
+    let workloads = lacking
+        .iter()
+        .any(|l| l.reader == lookback::Reader::Workloads);
     let mut parts = Vec::new();
-    match advice {
-        0 => {}
-        1 => parts.push("1 Advice check lacks evidence".to_owned()),
-        n => parts.push(format!("{n} Advice checks lack evidence")),
+    let setup = match checks.len() {
+        0 => None,
+        1 => Some("1 setup check".to_owned()),
+        n => Some(format!("{n} setup checks")),
+    };
+    match (setup, workloads) {
+        (None, false) => {}
+        (None, true) => parts.push("the workload advice lacks evidence".to_owned()),
+        (Some(s), true) => parts.push(format!("{s} and the workload advice lack evidence")),
+        (Some(s), false) if checks.len() == 1 => parts.push(format!("{s} lacks evidence")),
+        (Some(s), false) => parts.push(format!("{s} lack evidence")),
     }
     if let Some(days) = compare_reach(&tiers) {
         parts.push(format!("Compare reaches back {}", span_text(days)));
@@ -692,7 +727,8 @@ fn served(ui: &mut egui::Ui, app: &mut App, reply: &SettingsReply) {
             choice_label(reply.choice),
             summary.join("; ")
         );
-        let full = warnings(reply.choice)
+        let advice = app.advice.current_reply(app.model.connected_at);
+        let full = warnings_with(reply.choice, advice)
             .into_iter()
             .chain(growth)
             .collect::<Vec<_>>()
@@ -729,7 +765,7 @@ fn served(ui: &mut egui::Ui, app: &mut App, reply: &SettingsReply) {
     if let Some(Confirm::Shorten(choice)) = app.recording.confirm {
         if choice.code() < reply.choice.code() {
             let mut text = shorten_text(reply.choice, kept, choice);
-            let lost = warnings(choice);
+            let lost = warnings_with(choice, app.advice.current_reply(app.model.connected_at));
             if !lost.is_empty() {
                 text.push_str(" With ");
                 text.push_str(choice_label(choice));
@@ -1123,13 +1159,47 @@ mod tests {
         // 1 month keeps 30 days of every tier: the SSD check's 90 days of minute rollups only.
         assert_eq!(
             summaries[2].as_deref(),
-            Some("1 Advice check lacks evidence")
+            Some("1 setup check lacks evidence")
         );
         assert_eq!(summaries[3..], [None, None, None, None]);
         assert!(
             warnings(Choice::OneWeek)
                 .iter()
                 .any(|w| w.starts_with("Advice, Memory profile"))
+        );
+    }
+
+    /// T5-08 (BC-3125): the summary counts the setup checks that lack evidence, not the lookback rows, and names the
+    /// workload advice apart; T5-33: each warning line reads "needs <span> of history for <what>".
+    #[test]
+    fn the_summary_counts_checks_not_lookback_rows() {
+        // One day: D2, D4, D7, D11, D12, D13, D14 (two rows each for D2 and D7) and the two workload rows.
+        assert_eq!(
+            warning_summary(Choice::OneDay).as_deref(),
+            Some(
+                "7 setup checks and the workload advice lack evidence; Compare reaches back 1 day"
+            )
+        );
+        assert_eq!(
+            warning_summary(Choice::OneWeek).as_deref(),
+            Some(
+                "4 setup checks and the workload advice lack evidence; Compare reaches back 1 week"
+            )
+        );
+        let week = warnings(Choice::OneWeek);
+        assert!(
+            week.contains(
+                &"Advice, Workload advice: needs 1 month of history for each workload's labelled time, sessions \
+                  and episodes"
+                    .to_owned()
+            ),
+            "{week:?}"
+        );
+        assert!(
+            week.contains(
+                &"Advice, Hybrid processor setup: needs 1 month of history for the time spent gaming".to_owned()
+            ),
+            "{week:?}"
         );
     }
 

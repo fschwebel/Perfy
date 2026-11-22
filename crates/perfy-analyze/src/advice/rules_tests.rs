@@ -2413,7 +2413,7 @@ fn d7_names_its_window_and_advises_only_a_recurring_weak_link() {
     assert!(
         i.summary.contains("not often enough for advice")
             && i.summary
-                .contains("advice needs 3 days with 60 s or more each"),
+                .contains("advice needs 60 s or more on each of 3 days"),
         "{}",
         i.summary
     );

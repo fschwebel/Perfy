@@ -200,9 +200,22 @@ impl EpisodeDays {
                 .is_some_and(|(_, s)| s >= EPISODE_SUSTAINED_SECONDS)
     }
 
-    /// "5 times on 2 days (2026-10-01 to 2026-10-02), 1 day with 60 s or more, longest 90 s on 2026-10-02; advice needs
-    /// 3 days with 60 s or more each, or one episode of 10 min"
+    /// "5 times on 2 days (2026-10-01 to 2026-10-02); on 1 of these days they added up to 60 s or more; longest 90 s
+    /// on 2026-10-02 (advice needs 60 s or more on each of 3 days, or one episode of 10 min)". T5-32: the 60 s is the
+    /// total of a day's episodes, and the requirement stands in brackets, so that it does not read as unmet inside a
+    /// sentence that says the episodes recurred.
     pub fn text(&self) -> String {
+        format!(
+            "{} (advice needs {EPISODE_DAY_SECONDS} s or more on each of {EPISODE_RECURRENCE_DAYS} days, or one \
+             episode of {} min)",
+            self.measured_text(),
+            EPISODE_SUSTAINED_SECONDS / 60
+        )
+    }
+
+    /// [`EpisodeDays::text`] without the requirement in brackets: what was measured, for an item that is already
+    /// advised (D7, item 383 T2-46), so that it does not repeat the threshold the episodes met.
+    pub fn measured_text(&self) -> String {
         let range = match (self.first, self.last) {
             (Some(f), Some(l)) if Date::of(f) == Date::of(l) => format!(" ({})", Date::of(f)),
             (Some(f), Some(l)) => format!(" ({} to {})", Date::of(f), Date::of(l)),
@@ -211,21 +224,24 @@ impl EpisodeDays {
         let longest = self.longest.map_or(String::new(), |(t, s)| {
             // Item 374: a long episode as a duration ("26 min"), as on the cause's when line.
             format!(
-                ", longest {} on {}",
+                "; longest {} on {}",
                 super::cause::span_text(s),
                 Date::of(t)
             )
         });
+        let long = match (self.days, self.days_long) {
+            (1, 0) => format!("they added up to less than {EPISODE_DAY_SECONDS} s"),
+            (1, _) => format!("they added up to {EPISODE_DAY_SECONDS} s or more"),
+            (_, k) => {
+                format!("on {k} of these days they added up to {EPISODE_DAY_SECONDS} s or more")
+            }
+        };
         format!(
-            "{} {} on {} {}{range}, {} {} with {EPISODE_DAY_SECONDS} s or more{longest}; advice needs \
-             {EPISODE_RECURRENCE_DAYS} days with {EPISODE_DAY_SECONDS} s or more each, or one episode of {} min",
+            "{} {} on {} {}{range}; {long}{longest}",
             self.episodes,
             if self.episodes == 1 { "time" } else { "times" },
             self.days,
             if self.days == 1 { "day" } else { "days" },
-            self.days_long,
-            if self.days_long == 1 { "day" } else { "days" },
-            EPISODE_SUSTAINED_SECONDS / 60
         )
     }
 }
@@ -685,6 +701,31 @@ mod tests {
             day.saturating_add(hour.saturating_mul(H))
                 .saturating_add(second.saturating_mul(1_000_000)),
         )
+    }
+
+    /// T5-32: the 60 s are the total of a day's episodes, said of the days that reached it, and the requirement stands
+    /// in brackets; a single day says whether its episodes reached it.
+    #[test]
+    fn episode_days_say_what_the_60_s_count_and_what_advice_needs() {
+        let day = 86_400_000_000;
+        let span = |d: i64, s: i64| (at(d * 24, 0), at(d * 24, s));
+        let text = EpisodeDays::of([span(0, 40), span(0, 30), span(1, 20)]).text();
+        let first = Date::of(at(0, 0));
+        let second = Date::of(Timestamp::from_micros(at(0, 0).micros() + day));
+        assert_eq!(
+            text,
+            format!(
+                "3 times on 2 days ({first} to {second}); on 1 of these days they added up to 60 s or more; longest \
+                 40 s on {first} (advice needs 60 s or more on each of 3 days, or one episode of 10 min)"
+            )
+        );
+        let one = EpisodeDays::of([span(0, 20)]).text();
+        assert!(
+            one.starts_with(&format!(
+                "1 time on 1 day ({first}); they added up to less than 60 s; longest 20 s"
+            )),
+            "{one}"
+        );
     }
 
     /// A clean sample: stored value and usable value are the same.

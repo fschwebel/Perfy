@@ -160,6 +160,16 @@ impl Check {
             Check::SocVoltage => " SoC voltage",
         }
     }
+
+    /// The check in words after the rule's title on a card ([`Item::card_title`]); `None` for the day-0 rule.
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Check::DayZero => None,
+            Check::PostBios => Some("checks after the update"),
+            Check::StabilityWatch => Some("stability watch"),
+            Check::SocVoltage => Some("SoC voltage"),
+        }
+    }
 }
 
 /// Severity on the machine-check scale of report-style.md §6.
@@ -196,6 +206,16 @@ impl Cost {
             Cost::Low => "low",
             Cost::Medium => "medium",
             Cost::High => "high",
+        }
+    }
+
+    /// The cost class as the Advice page writes it (T5-12): "free", "low cost", "medium cost", "high cost".
+    pub fn phrase(self) -> &'static str {
+        match self {
+            Cost::Free => "free",
+            Cost::Low => "low cost",
+            Cost::Medium => "medium cost",
+            Cost::High => "high cost",
         }
     }
 }
@@ -412,6 +432,17 @@ impl Item {
         self.family_title.unwrap_or_else(|| self.rule.title())
     }
 
+    /// The title of the item's row and declined line (T5-09): [`Item::title`], and for a check other than the day-0
+    /// rule, which check after a comma ("BIOS update, checks after the update", "Memory profile (EXPO), stability
+    /// watch"; a colon would be followed by the page's own "<title>: <finding>"), so that two items of one rule never
+    /// share a title.
+    pub fn card_title(&self) -> String {
+        match self.check.label() {
+            Some(check) => format!("{}, {check}", self.title()),
+            None => self.title().to_owned(),
+        }
+    }
+
     /// The item's name, for example `D1` or `D1 post-BIOS checks`.
     pub fn name(&self) -> String {
         format!("{}{}", self.rule.code(), self.check.suffix())
@@ -544,11 +575,12 @@ impl Advice {
             None => out.push_str("; no inventory snapshot\n"),
         }
         let fired = self.items.iter().filter(|i| i.state.fires()).count();
+        // T5-31: "1 item"; an ok item without a step is information, listed with the passed checks.
         let _ = writeln!(
             out,
-            "{} items, {fired} to act on. Order: alerts, advice (free fixes first, in dependency order, low \
-             confidence last), watches, passed checks, not applicable, insufficient evidence.",
-            self.items.len()
+            "{}, {fired} to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence \
+             last), watches, passed checks and information, not applicable, insufficient evidence.",
+            plural(self.items.len(), "item", "items")
         );
         for item in &self.items {
             out.push('\n');
@@ -561,11 +593,13 @@ impl Advice {
                 item.state.text(),
                 item.severity.text()
             );
+            // T5-12: the cost as the page writes it ("free", "medium cost").
             if let Some(c) = item.cost {
-                let _ = write!(out, ", cost {}", c.text());
+                let _ = write!(out, ", {}", c.phrase());
             }
-            if let Some(c) = item.confidence {
-                let _ = write!(out, ", confidence {c:?}");
+            // T5-07, T5-31: a confidence in words, and none for an item that concludes nothing.
+            if let Some(c) = item.confidence.filter(|_| item.concludes()) {
+                let _ = write!(out, ", confidence {}", words::confidence(c));
             }
             out.push_str(")\n");
             let _ = writeln!(out, "  {}", s(&item.summary));
@@ -917,10 +951,10 @@ mod tests {
         assert_eq!(
             text,
             "Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z\n\
-             1 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence \
-             last), watches, passed checks, not applicable, insufficient evidence.\n\
+             1 item, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence \
+             last), watches, passed checks and information, not applicable, insufficient evidence.\n\
              \n\
-             D8 PATH folder permissions: advised (Warning, cost free, confidence High)\n\
+             D8 PATH folder permissions: advised (Warning, free, confidence high)\n\
              \x20 1 machine PATH folder is writable by non-administrators.\n\
              \x20 Evidence:\n\
              \x20   - inventory path.001.dir: C:\\Tools\\u{202e}nib\\x\\u{a}\n\
@@ -932,6 +966,30 @@ mod tests {
              \x20 Ceiling: none\n\
              \x20 Notes:\n\
              \x20   - A note.\n"
+        );
+    }
+
+    /// T5-09: the checks of one rule have titles of their own; T5-07 (BC-3122): an item that concludes nothing is
+    /// rendered without the confidence it keeps inside the analysis.
+    #[test]
+    fn the_checks_of_one_rule_are_told_apart_and_an_open_check_shows_no_confidence() {
+        let titled = |rule, check| Item::new(rule, check, State::Ok, "").card_title();
+        assert_eq!(titled(RuleId::D1, Check::DayZero), "BIOS update");
+        assert_eq!(
+            titled(RuleId::D1, Check::PostBios),
+            "BIOS update, checks after the update"
+        );
+        let mut watch = Item::new(RuleId::D2, Check::StabilityWatch, State::Ok, "");
+        watch.family_title = Some("Memory profile (EXPO)");
+        assert_eq!(watch.card_title(), "Memory profile (EXPO), stability watch");
+        let mut open = Item::new(RuleId::D3, Check::DayZero, State::InsufficientEvidence, "x");
+        open.confidence = Some(ConfidenceClass::High);
+        let text = Advice::new(Date::new(2026, 10, 4).expect("valid"), None, vec![open]).render();
+        assert!(
+            text.contains(
+                "D3 Smart Access Memory (Resizable BAR): insufficient evidence (Info, free)\n"
+            ),
+            "{text}"
         );
     }
 

@@ -5,7 +5,7 @@ Inputs (read-only):
   SoC voltage over the last 30 days: no data
   disks with health series: 1
   drives with a stored write rate: 0; fill level on 0 drive-days of the last 90 days, long writes read on 0 of them (at most 180)
-  primary network interface over the last 24 h: Wi-Fi; NET episodes from the stored labels
+  primary network interface over the last 24 h: Wi-Fi; network episodes from the stored labels
   labels over the last 30 days: 0 labelled active seconds on 0 days, 0 sessions, 0 episodes
   cool-start clock of the CPU: no all-core run since 2026-09-04
   peak VRAM per main process (gaming sessions) and per AI process (local AI sessions): no data
@@ -15,9 +15,9 @@ Inputs (read-only):
   platform facts: built in, as of 2026-10-03
 
 Advice as of 2026-10-04; inventory taken 2026-10-04T11:00:00Z
-14 items, 2 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
+14 items, 2 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
-D4 Commit pressure: advised (Warning, cost free, confidence Medium)
+D4 Commit pressure: advised (Warning, free, confidence medium)
   Programs reserved almost all the memory Windows can promise them: the commit charge reached 99.6 % of the commit limit (peak 76.3 GiB; the limit is the 61.6 GiB of RAM plus the page file). At the limit, a program that asks for more memory is refused and may close or crash. Windows manages the page file but did not enlarge it: the limit stayed the same for 10 min while the charge was at 98 % of it or more. At least 17.6 GiB of RAM stayed available: the commit limit ran short, not the RAM. Confidence medium: the commit charge, the commit limit and the available memory are measured every second; what they mean for the page file is inferred.
   Evidence:
     - cause: not attributed: the process rows of these seconds were not read, and no commit episode is stored
@@ -39,7 +39,7 @@ D4 Commit pressure: advised (Warning, cost free, confidence Medium)
     - The sizes: the initial size is how far the typical peak went above the RAM, plus 25 % (between 4 GiB and the size of the RAM), assuming the peaks of the last 7 days recur; the maximum is twice the initial size, at most the size of the RAM, and never below the largest page file Windows used here.
     - More RAM: not advised for this, since the RAM was not found short.
 
-D8 PATH folder permissions: advised (Warning, cost free, confidence High)
+D8 PATH folder permissions: advised (Warning, free, confidence high)
   1 machine PATH folder is writable by non-administrators, so any signed-in user can place DLLs there that a SYSTEM or service process may load. Confidence high: the folder permissions are read from Windows.
   Evidence:
     - inventory path.entries: 2
@@ -55,14 +55,14 @@ D8 PATH folder permissions: advised (Warning, cost free, confidence High)
   Notes:
     - Not checked by Perfy yet: loaded hardware-utility drivers with known security flaws (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) and the Windows Installer policies.
 
-D6 SMR hard disk and SATA link: watching (Info, cost free, confidence High)
+D6 SMR hard disk and SATA link: watching (Info, free, confidence high)
   The SATA link error count of WDC WD60EZAZ-00SF3B0 rose once, from 746 to 751, on 2026-10-04. One rise can come from a single electrical disturbance or a cable that was moved; Perfy advises a cable check if it rises again. WDC WD60EZAZ-00SF3B0 is a shingled (SMR) hard disk: long writes to it can slow down sharply. The workload items decide whether moving games or other files to a faster drive is advised (see Game data on a hard disk and Hard disk write slowdown). Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
   Evidence:
     - telemetry disk.crc_errors of WDC WD60EZAZ-00SF3B0: 746 on 2026-10-04, 751 on 2026-10-04
     - telemetry disk model: WDC WD60EZAZ-00SF3B0 (ATA)
     - fact SMR drive WDC WD60EZAZ: Western Digital SMR disclosure (2020), as of 2026-10-03, a fixed specification
 
-D3 Resizable BAR: ok (Info, cost free, confidence Medium)
+D3 Resizable BAR: ok (Info, free, confidence medium)
   Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM. Confidence medium: the BAR size is read from the card's resources, but the discrete GPU is told apart by its memory size.
   Evidence:
     - inventory gpu.0.device: 1002:7550
@@ -73,20 +73,20 @@ D3 Resizable BAR: ok (Info, cost free, confidence Medium)
   Notes:
     - The discrete GPU is inferred as the adapter with the most dedicated VRAM (at least 4 GiB): Windows did not say which adapter is the discrete one.
 
-D1 BIOS update: insufficient evidence (Info, cost free)
+D1 BIOS update: insufficient evidence (Info, free)
   The BIOS and microcode cannot be compared with known releases.
   Missing:
     - inventory bios.date
     - inventory board.product
     - inventory cpu.microcode
 
-D2 Memory profile: insufficient evidence (Info, cost free)
+D2 Memory profile: insufficient evidence (Info, free)
   No memory module is in the inventory.
   Missing:
     - inventory memory.<i>.part_number
     - inventory memory.<i>.configured_speed
 
-D7 Network link: insufficient evidence (Info, cost free)
+D7 Network link: insufficient evidence (Info, free)
   The PC uses Wi-Fi, but Perfy has no stored record of network slowdowns yet, so the link cannot be judged.
   Evidence:
     - telemetry net primary interface: Wi-Fi (2026-10-03T12:00:00Z to 2026-10-04T12:00:00Z)
@@ -94,27 +94,27 @@ D7 Network link: insufficient evidence (Info, cost free)
   Missing:
     - classifier NET episodes tagged wifi_degraded and wan_bound (stored from M6b)
 
-D9 Memory slot population: insufficient evidence (Info, cost free)
+D9 Memory slot population: insufficient evidence (Info, free)
   No memory module is in the inventory.
   Missing:
     - inventory memory.<i>.bank or memory.<i>.locator
 
-D10 OEM update tool: insufficient evidence (Info, cost free)
+D10 OEM update tool: insufficient evidence (Info, free)
   The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies.
   Missing:
     - inventory system.manufacturer
 
-D11 SSD fill level: insufficient evidence (Info, cost free)
+D11 SSD fill level: insufficient evidence (Info, free)
   The write speed of the drives is not stored yet.
   Missing:
     - telemetry disk.write.bytes (the write rate of each drive)
 
-D12 Integrated graphics memory: insufficient evidence (Info, cost free)
+D12 Integrated graphics memory: insufficient evidence (Info, free)
   The kind of each GPU is not fully in the inventory.
   Missing:
     - inventory gpu.0.kind
 
-D13 Hybrid processor setup: insufficient evidence (Info, cost free)
+D13 Hybrid processor setup: insufficient evidence (Info, free)
   Whether the processor has two types of core is not in the inventory.
   Missing:
     - inventory cpu.hybrid

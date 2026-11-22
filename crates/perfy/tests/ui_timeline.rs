@@ -1226,8 +1226,8 @@ fn a_capped_event_list_says_how_many_events_it_leaves_out_in_both_themes() {
         assert_eq!(
             value_of(&h, "Bottlenecks events left out"),
             format!(
-                "{n} more are not listed: setting and device changes come first, then the newest runs, notes and \
-                 other changes"
+                "{n} more are not listed: setting and device changes come first, then the newest runs, annotations \
+                 and other changes"
             )
         );
         // Without the note: the count alone, and no such line.

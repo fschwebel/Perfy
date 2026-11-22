@@ -132,25 +132,65 @@ fn an_early_signal_is_scored_as_a_low_item() {
     assert!((m.score - 0.8 * 0.9 * 0.8).abs() < 1e-9, "{}", m.score);
 }
 
-/// AR-03: every early signal states the dates of its data.
+/// AR-03: every early signal states the dates of its data (its data period line, which its row shows) and, in its
+/// note, what it waits for in words (T5-17: no "≥", no repeat of the data period).
 #[test]
 fn an_early_signal_states_the_dates_of_its_data() {
     let a = run(&games_on(&[0, 1], 0.8));
     let e = find(&a, RuleKey::GameGpu).expect("early signal");
+    let period = e
+        .evidence
+        .iter()
+        .find(|v| {
+            matches!(&v.source, super::super::Source::Telemetry(s)
+                if s == super::super::workload_history::DATA_PERIOD)
+        })
+        .map(|v| v.value.as_str())
+        .expect("data period");
+    assert!(
+        period.contains(&format!("{} to {}", day(1), day(0))),
+        "{period}"
+    );
     let note = e
         .notes
         .iter()
-        .find(|n| n.starts_with("Early signal from"))
+        .find(|n| n.starts_with("Early signal:"))
         .expect("early-signal note");
-    assert!(
-        note.contains(&format!("{} to {}", day(1), day(0))),
-        "{note}"
+    assert_eq!(
+        note,
+        "Early signal: shown as information at least until Perfy has 3 sessions and 3 h of gaming on 2 days."
     );
     assert!(
-        note.contains("evidence minimum (≥ 3 sessions and ≥ 3 h"),
-        "{note}"
+        e.summary
+            .ends_with(words::certainty(false, false, ConfidenceClass::Low))
     );
     assert_eq!(a.wording_problems(), Vec::<String>::new());
+}
+
+/// T5-01 (BC-3121): an item held back because its finding did not recur, while its workload's minimum is met, does
+/// not say that there is too little data: its certainty sentence names the missing recurrence.
+#[test]
+fn an_item_that_did_not_recur_does_not_claim_too_little_data() {
+    let mut t = games_on(&[0, 1, 2], 0.8);
+    t.days[2].dominant = vec![(gpu(), 500)];
+    let a = run(&t);
+    let s = a
+        .sections
+        .iter()
+        .find(|s| s.workload == Workload::Game)
+        .expect("GAME");
+    assert!(s.minimum_met, "{s:?}");
+    let i = find(&a, RuleKey::GameGpu).expect("GAME.gpu");
+    assert_eq!(i.phase, Phase::EarlySignal, "{i:?}");
+    assert!(i.summary.ends_with(words::NOT_RECURRED), "{}", i.summary);
+    assert!(!i.summary.contains("too little data"), "{}", i.summary);
+    assert!(
+        i.notes
+            .iter()
+            .any(|n| n == "Early signal: shown as information until it recurs."),
+        "{:?}",
+        i.notes
+    );
 }
 
 /// AR-03: AI items on the development PC rested on 48 min 26 days old. A workload whose last session ended more than

@@ -682,7 +682,7 @@ fn episode_items_need_several_episodes_on_several_days() {
     assert_eq!(n.phase, Phase::EarlySignal, "two days of the three needed");
     assert!(
         n.summary
-            .contains("advice needs 3 days with 60 s or more each, or one episode of 10 min"),
+            .contains("advice needs 60 s or more on each of 3 days, or one episode of 10 min"),
         "{}",
         n.summary
     );

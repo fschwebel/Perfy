@@ -2,7 +2,7 @@
 //! computed 3 min ago, at 14:00:00 · Refresh"), chips that filter the list by section, one ranked list of the items
 //! to act on (Alert, then Advised, across the setup checks, the workloads and the cross-workload items), then
 //! collapsed groups: for information, early signals, all good, not enough data, the changes, annotations and runs,
-//! and the details (telemetry window, inventory, inputs read and each workload's evidence). Not applicable items are
+//! and the details (the period read, inventory, inputs read and each workload's evidence). Not applicable items are
 //! not shown.
 //!
 //! Each item is a compact row ([`row`]): its state marker, title, one-line finding (its cause and when evidence, else
@@ -35,7 +35,7 @@ use groups::{Entry, Group, Section};
 use perfy_model::sanitize;
 use perfy_model::time::Timestamp;
 use perfy_wire::advice::{
-    AdviceItem, AdviceReply, EventKind, ItemCost, ItemSeverity, ItemState, WorkloadBlock,
+    AdviceItem, AdviceReply, EventKind, ItemSeverity, ItemState, WorkloadBlock,
 };
 
 /// Longest shown string, bytes.
@@ -315,16 +315,21 @@ pub fn state_line(item: &AdviceItem) -> String {
     }
 }
 
-/// Severity, cost and confidence of an item: "Warning", "cost free", "confidence high".
+/// Severity, cost and confidence of an item: "Warning", "free" or "medium cost" (T5-12: the row's form), "confidence
+/// high"; no confidence for an item that concludes nothing (T5-07, BC-3122: a service before item 386 sent D3's
+/// confidence while its BAR state was not known).
 fn details(item: &AdviceItem) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(s) = item.severity {
         parts.push(glossary::severity(s).to_owned());
     }
     if let Some(c) = item.cost {
-        parts.push(format!("cost {}", glossary::cost(c)));
+        parts.push(glossary::cost_phrase(c).to_owned());
     }
-    if let Some(c) = item.confidence {
+    if let Some(c) = item
+        .confidence
+        .filter(|_| item.state != ItemState::InsufficientEvidence)
+    {
         parts.push(format!(
             "confidence {}",
             glossary::item_confidence(c).to_lowercase()
@@ -415,9 +420,13 @@ pub fn title_of(reply: &AdviceReply, id: &str) -> String {
         .unwrap_or_else(|| id.to_owned())
 }
 
-/// The hover text of the count: how the list is ordered.
-pub const ORDER_REASON: &str = "Alerts first, then advice; within each, the cheapest to act on first, then by how much \
-                                of the time it limited the workload, how severe it is and how sure Perfy is";
+/// The hover text of the count: how the list is ordered (`groups::ranked`). T5-03: the setup checks have no score;
+/// at one cost they come before the scored items, in the analyzer's order (the BIOS update before the checks that
+/// wait for it).
+pub const ORDER_REASON: &str = "Alerts first, then advice; within each, the cheapest to act on first. At the same \
+                                cost, the setup checks come first, the BIOS update before the checks that wait for \
+                                it; then the workload items, by how much of the time the problem limited the \
+                                workload, how severe it is and how sure Perfy is";
 
 /// What a card needs to link to the data behind it: the window to show in History and the hover text saying which,
 /// and the workload whose sessions "Show sessions" opens (`None`: every workload).
@@ -445,6 +454,11 @@ fn undo_request_id() -> egui::Id {
 
 /// The button of an open row that declines its item (DEC-208).
 pub const DECLINE: &str = "Decline";
+/// Its hover text (T5-05): true of every section. A workload or cross-workload item is never an alert and has no
+/// severity and no inventory evidence, so its level and fingerprint never change ([`decline::holding`]): it comes
+/// back only when undone, an early signal that later becomes advice included.
+pub const DECLINE_HOVER: &str = "Hides this item until you undo it under Declined. A setup check also comes back by \
+                                 itself when it concerns another device, becomes more severe or becomes an alert";
 /// The button of a declined item that brings it back.
 pub const UNDO: &str = "Undo";
 
@@ -485,13 +499,46 @@ fn process_memory_label(series: &str) -> Option<&'static str> {
 /// "Memory module 1 speed", "fact vsync_quantised" is "Vsync quantised"; a text of another shape ("telemetry data
 /// period", "System log at ...") is kept.
 pub fn evidence_label(source: &str) -> String {
+    // T5-29: a key inside a fact or derived name in words ("decoded memory.0.part_number" is "Decoded memory module 1
+    // part number"), abbreviations in capitals ("cpu line-up" is "CPU line-up", "x3d_misplaced" "X3D misplaced"); a
+    // key template ("memory.slot.<j>.{locator,bank,populated}") stays as written (the technical detail, §12.7).
     let humanise = |name: &str| {
-        let spaced = name.replace('_', " ");
-        let mut chars = spaced.chars();
-        chars
-            .next()
-            .map(|c| c.to_uppercase().chain(chars).collect())
-            .unwrap_or_default()
+        let words: Vec<String> = name
+            .split(' ')
+            .map(|word| {
+                let key = word.contains('.')
+                    && word.split('.').all(|p| {
+                        !p.is_empty()
+                            && p.chars()
+                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                    });
+                if key {
+                    return lower_first(&crate::ui::pages::sensors::inventory_key_name(word));
+                }
+                if word.contains(['<', '{', '.']) {
+                    return word.to_owned();
+                }
+                word.split('_')
+                    .map(|part| match part {
+                        "cpu" => "CPU".to_owned(),
+                        "gpu" => "GPU".to_owned(),
+                        "igpu" => "iGPU".to_owned(),
+                        "x3d" => "X3D".to_owned(),
+                        "bios" => "BIOS".to_owned(),
+                        "soc" => "SoC".to_owned(),
+                        "ssd" => "SSD".to_owned(),
+                        "smr" => "SMR".to_owned(),
+                        "oem" => "OEM".to_owned(),
+                        "ram" => "RAM".to_owned(),
+                        "vram" => "VRAM".to_owned(),
+                        "pci" => "PCI".to_owned(),
+                        _ => part.to_owned(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        sentence(&words.join(" "))
     };
     if let Some(key) = source.strip_prefix("inventory ")
         && !key.contains(' ')
@@ -524,9 +571,10 @@ pub fn evidence_label(source: &str) -> String {
         && let Some((key, at)) = rest.split_once(" at ")
         && !key.contains(' ')
     {
+        // T5-29: "BIOS date" keeps its capitals (it read "bios date").
         return format!(
             "Change of {} at {at}",
-            crate::ui::pages::sensors::inventory_key_name(key).to_lowercase()
+            lower_first(&crate::ui::pages::sensors::inventory_key_name(key))
         );
     }
     source.to_owned()
@@ -534,11 +582,8 @@ pub fn evidence_label(source: &str) -> String {
 
 /// The cost of a row: "Free", "Low cost", "Medium cost", "High cost"; empty without a cost class.
 pub fn cost_text(item: &AdviceItem) -> String {
-    match item.cost {
-        None => String::new(),
-        Some(ItemCost::Free) => "Free".to_owned(),
-        Some(c) => format!("{} cost", sentence(glossary::cost(c))),
-    }
+    item.cost
+        .map_or_else(String::new, |c| sentence(glossary::cost_phrase(c)))
 }
 
 /// The links of a row: the telemetry items (a workload's items and the cross-workload items) link to the answer's
@@ -554,7 +599,7 @@ fn link_of(app: &App, reply: &AdviceReply, section: Section) -> Option<HistoryLi
     Some((
         (reply.from, reply.to),
         format!(
-            "Show the telemetry window the advice was built from ({} to {}) in Measurements",
+            "Show the period the advice read ({} to {}) in Measurements",
             p.date(reply.from),
             p.date(reply.to)
         ),
@@ -662,12 +707,15 @@ fn part_label(ui: &mut egui::Ui, text: &str) {
     );
 }
 
-/// The open part of a row, under its summary (DEC-210): the data period; the cause, the episodes, the items it
-/// follows and what decides a waiting item as label and value lines; "What to do" over the numbered steps, the
-/// purchase and its ceiling; the notes in the weak colour; the collapsed evidence, sources and missing inputs; then
-/// a row of "Decline", "Why?" and the links, the cost and confidence at its right in the weak colour.
+/// The open part of a row, under its summary (DEC-210): the data period; the cause, the episodes, the items to do
+/// first and a waiting item's missing inputs as label and value lines; "What to do" over the numbered steps, the
+/// purchase and the upper bound of the gain; the notes in the weak colour; the collapsed evidence, sources and missing
+/// inputs; then a row of "Decline", "Why?" and the links, the cost and confidence at its right in the weak colour.
+/// T5-24: the times of the cause, the episodes and the evidence read in the page's local time (`p`).
+#[allow(clippy::too_many_arguments)]
 fn row_content(
     ui: &mut egui::Ui,
+    p: &crate::ui::format::FormatProfile,
     reply: &AdviceReply,
     entry: &Entry<'_>,
     group: Group,
@@ -681,18 +729,18 @@ fn row_content(
     let weak = ui.visuals().weak_text_color();
     // An early signal's row already says what its data is.
     if group != Group::EarlySignals
-        && let Some(p) = data_period(item)
+        && let Some(period) = data_period(item)
     {
-        let text = format!("Based on {p}");
+        let text = format!("Based on {period}");
         widgets::named_value_coloured(ui, &format!("{id} data period"), &text, weak);
     }
     let mut lines: Vec<(&str, &str, Fact)> = Vec::new();
     // DEC-206: the cause and the episodes, lifted out of the evidence.
     if let Some(c) = groups::cause(item) {
-        lines.push(("Cause", "cause", Fact::Text(safe(c))));
+        lines.push(("Cause", "cause", Fact::Text(local_minutes(p, &safe(c)))));
     }
     if let Some(w) = groups::when(item) {
-        lines.push(("When", "when", Fact::Text(safe(w))));
+        lines.push(("When", "when", Fact::Text(local_minutes(p, &safe(w)))));
     }
     if !item.after.is_empty() {
         // LC-08: the items it follows by their titles, each a link to the item when it is on the page.
@@ -704,15 +752,14 @@ fn row_content(
                 (safe(&title_of(reply, a.as_str())), target)
             })
             .collect();
-        lines.push(("After", "after", Fact::After(after)));
+        // T5-15: "After" did not say which comes first.
+        lines.push(("Do first", "after", Fact::After(after)));
     }
-    if item.state == ItemState::InsufficientEvidence && !item.missing.is_empty() {
-        let missing: Vec<String> = item.missing.iter().map(|m| safe(m.as_str())).collect();
-        lines.push((
-            "Next",
-            "next",
-            Fact::Text(format!("decided once Perfy reads {}", missing.join("; "))),
-        ));
+    // T5-06: what a waiting item lacks, as the labelled technical list (advisor.md §12.7 lets it name keys), not a
+    // sentence built from it ("decided once Perfy reads inventory memory.<i>.part_number").
+    let missing_fact = item.state == ItemState::InsufficientEvidence && !item.missing.is_empty();
+    if missing_fact {
+        lines.push(("Missing inputs", "missing", Fact::Text(missing_text(item))));
     }
     facts(ui, &id, &lines);
     if !item.actions.is_empty() || item.purchase.is_some() || item.ceiling.is_some() {
@@ -730,7 +777,8 @@ fn row_content(
         widgets::named_value(
             ui,
             &format!("{id} purchase"),
-            &format!("Purchase: {}", safe(p.as_str())),
+            // T5-13: the service sends "high cost, only if ...: <what>"; the cost first, one colon.
+            &format!("Purchase, {}", safe(p.as_str())),
             false,
         );
     }
@@ -738,7 +786,8 @@ fn row_content(
         widgets::named_value(
             ui,
             &format!("{id} ceiling"),
-            &format!("Ceiling: {}", safe(c.as_str())),
+            // T5-14: "Ceiling" did not read as the most the fix can gain.
+            &format!("Upper bound of the gain: {}", safe(c.as_str())),
             false,
         );
     }
@@ -762,8 +811,8 @@ fn row_content(
                 .map(|e| {
                     format!(
                         "{}: {}",
-                        evidence_label(&safe(e.source.as_str())),
-                        safe(e.value.as_str())
+                        local_stamps(p, &evidence_label(&safe(e.source.as_str()))),
+                        local_minutes(p, &local_stamps(p, &safe(e.value.as_str())))
                     )
                 })
                 .collect(),
@@ -772,9 +821,14 @@ fn row_content(
             "Sources",
             item.sources.iter().map(|m| safe(m.as_str())).collect(),
         ),
+        // Shown above as a fact line for a waiting item.
         (
             "Missing inputs",
-            item.missing.iter().map(|m| safe(m.as_str())).collect(),
+            if missing_fact {
+                Vec::new()
+            } else {
+                item.missing.iter().map(|m| safe(m.as_str())).collect()
+            },
         ),
     ];
     for (title, lines) in lists {
@@ -805,10 +859,7 @@ fn row_content(
     let details = sentence(&parts.join(", "));
     ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
-        let r = ui.small_button(DECLINE).on_hover_text(
-            "Hides this item until its finding changes (another device or a higher severity); Undo under Declined \
-             brings it back",
-        );
+        let r = ui.small_button(DECLINE).on_hover_text(DECLINE_HOVER);
         r.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{id} decline"))
         });
@@ -839,7 +890,7 @@ fn row_content(
                 });
             }
             // The evidence link (ui.md §3.7, §12): the sessions behind the item, those of its workload in the
-            // telemetry window (the exact range of one item is not on the wire).
+            // period the advice read (the exact range of one item is not on the wire).
             let whose = workload.map_or_else(
                 || "every workload".to_owned(),
                 |w| format!("the {} workload", glossary::workload_code(w)),
@@ -847,7 +898,7 @@ fn row_content(
             if ui
                 .small_button("Show sessions")
                 .on_hover_text(format!(
-                    "Show the sessions of {whose} in the telemetry window on Sessions & events"
+                    "Show the sessions of {whose} in the period the advice read, on Sessions & events"
                 ))
                 .clicked()
             {
@@ -909,7 +960,7 @@ fn rows(
                 let open = app.advice.open.contains(&key);
                 let id = safe(e.item.id.as_str());
                 let title = safe(e.item.title.as_str());
-                let finding = safe(&groups::finding(e.item));
+                let finding = local_minutes(&app.profile, &safe(&groups::finding(e.item)));
                 let summary = safe(e.item.summary.as_str());
                 let second = if open && !summary.is_empty() {
                     &summary
@@ -937,6 +988,7 @@ fn rows(
                         finding: second,
                         meta: &meta,
                         extra: period.as_deref().map(|p| ("data period", p)),
+                        information: group == Group::Information,
                     },
                     Some(open),
                 );
@@ -961,7 +1013,16 @@ fn rows(
                         })
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            row_content(ui, reply, e, group, link.as_ref(), why, on_page);
+                            row_content(
+                                ui,
+                                &app.profile,
+                                reply,
+                                e,
+                                group,
+                                link.as_ref(),
+                                why,
+                                on_page,
+                            );
                         });
                 }
             }
@@ -1001,21 +1062,34 @@ fn declined_lines(ui: &mut egui::Ui, list: &[Entry<'_>], declines: &decline::Dec
     }
 }
 
+/// The missing inputs of an item, escaped and joined by "; ".
+fn missing_text(item: &AdviceItem) -> String {
+    let missing: Vec<String> = item.missing.iter().map(|m| safe(m.as_str())).collect();
+    missing.join("; ")
+}
+
 /// Draws `list` as one line each ("All good", "Not enough data"): the marker, then "<title>: <finding>", cut to the
-/// width (the whole text and, for a waiting item, what decides it in the hover text); named "<id> <part>".
-fn lines(ui: &mut egui::Ui, list: &[Entry<'_>], part: &str, reveal: Option<&str>) {
+/// width (the whole text and, for a waiting item, its missing inputs in the hover text); named "<id> <part>".
+fn lines(
+    ui: &mut egui::Ui,
+    p: &crate::ui::format::FormatProfile,
+    list: &[Entry<'_>],
+    part: &str,
+    reveal: Option<&str>,
+) {
     for e in list {
         let id = safe(e.item.id.as_str());
         let text = format!(
             "{}: {}",
             safe(e.item.title.as_str()),
-            safe(&groups::finding(e.item))
+            local_minutes(p, &safe(&groups::finding(e.item)))
         );
-        let hover = if e.item.missing.is_empty() {
-            String::new()
+        // T5-06: only a waiting item lists what it lacks (a passed check may carry a missing input it did without).
+        let hover = if e.item.state == ItemState::InsufficientEvidence && !e.item.missing.is_empty()
+        {
+            format!("Missing inputs: {}", missing_text(e.item))
         } else {
-            let missing: Vec<String> = e.item.missing.iter().map(|m| safe(m.as_str())).collect();
-            format!("Decided once Perfy reads {}", missing.join("; "))
+            String::new()
         };
         let r = row::line(
             ui,
@@ -1148,12 +1222,13 @@ fn unit_word(n: u64, unit: &'static str) -> &'static str {
     }
 }
 
-/// The one line of a workload card header while the workload is below its evidence minimum (DEC-138): "Early advice:
-/// based on 25 min of compiling; firmer after about 35 min more.". It names what is missing, from the block's
-/// sessions and seconds and this build's rule (`workload_rules::Minimum`): the time, the sessions (builds for
-/// Compiling) or both, with the remainder. `None` once the minimum is met and for a workload without rules. When the
-/// collector's minimum text is not this build's rule, or the numbers say it is met although the block does not, the
-/// line says so without a remainder.
+/// The one line of a workload's evidence in Details while the workload is below its evidence minimum (DEC-138):
+/// "Early signals only: 25 min 00 s and 4 builds of compiling so far; full advice needs at least 1 h 35 min more or
+/// 6 more builds.". It names what is missing, from the block's sessions and seconds and this build's rule
+/// (`workload_rules::Minimum`): the time, the sessions (builds for Compiling) or both, with the remainder in whole
+/// minutes, and the days the sessions must span. `None` once the minimum is met and for a workload without rules.
+/// When the collector's minimum text is not this build's rule, or the numbers say it is met although the block does
+/// not, the line says so without a remainder.
 pub fn early_advice_line(
     p: &crate::ui::format::FormatProfile,
     w: &WorkloadBlock,
@@ -1167,7 +1242,7 @@ pub fn early_advice_line(
     let time = p.duration(w.seconds as f64);
     let generic = || {
         Some(format!(
-            "Early advice: based on {time} of {name}; the evidence minimum is not met yet."
+            "Early signals only: {time} of {name} so far; full advice needs more data."
         ))
     };
     let rule = Workload::from_code(w.workload).and_then(|wl| {
@@ -1193,9 +1268,9 @@ pub fn early_advice_line(
     let mut more: Vec<String> = Vec::new();
     if time_left {
         seen.push(time.clone());
-        // Whole minutes, rounded up: "about 1 h 50 min more".
-        let left = (goal_seconds - w.seconds).div_ceil(60) * 60;
-        more.push(format!("{} more", p.duration(left as f64)));
+        // Whole minutes, rounded up, without seconds (T5-16): "1 h 50 min more", "30 min more".
+        let left = (goal_seconds - w.seconds).div_ceil(60);
+        more.push(format!("{} more", whole_minutes(p, left)));
     }
     if sessions_left > 0 {
         seen.push(format!("{sessions} {}", unit_word(sessions, unit)));
@@ -1211,9 +1286,18 @@ pub fn early_advice_line(
     }
     let joiner = if min.both { " and " } else { " or " };
     let mut more = more.join(joiner);
+    // T5-16: the sessions of the workload "on 1 day", not "1 day of gaming" (24 h).
+    let mut so_far = if seen.is_empty() {
+        name.clone()
+    } else {
+        format!("{} of {name}", seen.join(" and "))
+    };
     if days_left > 0 {
         let days = u64::from(w.days);
-        seen.push(format!("{days} {}", if days == 1 { "day" } else { "days" }));
+        so_far.push_str(&format!(
+            " on {days} {}",
+            if days == 1 { "day" } else { "days" }
+        ));
         let day_text = format!(
             "{days_left} more {}",
             if days_left == 1 { "day" } else { "days" }
@@ -1224,18 +1308,30 @@ pub fn early_advice_line(
             format!("{more}, on {day_text}")
         };
     }
+    // T5-16: "early signals" as the state and its group name them; the minimum is necessary, not sufficient (each
+    // item must also recur, DEC-205), hence "at least".
     Some(format!(
-        "Early advice: based on {} of {name}; firmer after about {more}.",
-        seen.join(" and ")
+        "Early signals only: {so_far} so far; full advice needs at least {more}."
     ))
 }
 
-/// "30 days" for a telemetry window: whole days, at least one (H2-06).
-fn period_text((from, to): (Timestamp, Timestamp)) -> String {
-    let days = (to.micros_since(from).max(0) as f64 / 86_400e6)
-        .round()
-        .max(1.0) as u64;
-    format!("{days} {}", if days == 1 { "day" } else { "days" })
+/// `minutes` as a duration without seconds: "30 min", "1 h 50 min" (the parts joined by no-break spaces, BC-225).
+fn whole_minutes(p: &crate::ui::format::FormatProfile, minutes: u64) -> String {
+    if minutes < 60 {
+        with_unit(&minutes.to_string(), "min")
+    } else {
+        p.duration(minutes.saturating_mul(60) as f64)
+    }
+}
+
+/// What the empty list says (T5-02): no period (the answer's window is always the last 30 days, whatever the store
+/// holds, and the setup checks read the current inventory), and when items to act on were declined, where they are.
+pub fn empty_list_text(declined: usize) -> String {
+    match declined {
+        0 => "Nothing to act on now".to_owned(),
+        1 => "Nothing else to act on now; 1 declined item is under Declined".to_owned(),
+        n => format!("Nothing else to act on now; {n} declined items are under Declined"),
+    }
 }
 
 /// One workload's evidence in Details: its name, the early-advice line while below the evidence minimum (DEC-138),
@@ -1255,7 +1351,8 @@ fn workload_details(ui: &mut egui::Ui, app: &App, w: &WorkloadBlock) {
         widgets::named_value(
             ui,
             &format!("{name} states"),
-            &format!("States: {text}"),
+            // T5-26: what the shares are of.
+            &format!("Time by state: {text}"),
             false,
         )
         .on_hover_text(codes);
@@ -1265,18 +1362,20 @@ fn workload_details(ui: &mut egui::Ui, app: &App, w: &WorkloadBlock) {
         widgets::named_value(
             ui,
             &format!("{name} limiters"),
-            &format!("Limiters (dominant share): {text}"),
+            &format!("Time by limiting part: {text}"),
             false,
         )
         .on_hover_text(codes);
     }
+    // T5-26: the median of the sessions' median frame rates, and the lowest of their 1 % lows (`workload_rules`).
     if let (Some(a), Some(b)) = (w.fps_p50, w.fps_p1) {
         widgets::named_value(
             ui,
             &format!("{name} frame rate"),
             &format!(
-                "Frame rate: median session p50 {}, lowest p1 {}",
+                "Frame rate: typical session median {}; lowest {} low of a session {}",
                 with_unit(&p.number(f64::from(a), 1), "fps"),
+                with_unit("1", "%"),
                 with_unit(&p.number(f64::from(b), 1), "fps")
             ),
             false,
@@ -1284,18 +1383,23 @@ fn workload_details(ui: &mut egui::Ui, app: &App, w: &WorkloadBlock) {
     }
 }
 
-/// "Details" (collapsed): the telemetry window, the inventory, the inputs read with the classifier version, and the
-/// evidence of each workload Perfy has seen (DEC-138, DEC-143).
+/// "Details" (collapsed): the period the advice read, the inventory, the inputs read with the classifier version, and
+/// the evidence of each workload Perfy has seen (DEC-138, DEC-143).
 fn details_group(ui: &mut egui::Ui, app: &App, reply: &AdviceReply) {
     egui::CollapsingHeader::new(RichText::new("Details").strong())
         .id_salt("advice-details")
         .default_open(false)
         .show(ui, |ui| {
             let p = &app.profile;
+            // T5-25: "telemetry window" is internal wording ("window" reads as the application's).
             widgets::named_value(
                 ui,
                 "Advice window",
-                &format!("Telemetry {} to {}", p.date(reply.from), p.date(reply.to)),
+                &format!(
+                    "Period read: {} to {}",
+                    p.date(reply.from),
+                    p.date(reply.to)
+                ),
                 false,
             );
             let snapshot_at = app
@@ -1395,12 +1499,10 @@ fn header(ui: &mut egui::Ui, app: &mut App, reply: Option<&AdviceReply>) {
             });
             ui.label(RichText::new("\u{b7}").weak());
         }
+        // T5-04: what Refresh reads again (`perfy-collector` `advice_cmd::READ_AGAIN`); `.wslconfig` is not.
         let refresh = ui
             .add_enabled(!app.advice.is_pending(), egui::Button::new("Refresh"))
-            .on_hover_text(
-                "Reads the machine again and computes the advice now; free fixes come first, purchases only after \
-                 enough evidence per workload",
-            );
+            .on_hover_text(REFRESH_HOVER);
         refresh.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Button, !app.advice.is_pending(), REFRESH)
         });
@@ -1413,7 +1515,16 @@ fn header(ui: &mut egui::Ui, app: &mut App, reply: Option<&AdviceReply>) {
 /// The accessible name of the header's button.
 pub const REFRESH: &str = "Refresh advice";
 
-/// The chips above the list ("Show: All (5) Setup (2) Gaming (2) All workloads (1)"): one per section with an item
+/// The hover text of Refresh (T5-04): the facts it reads again, as the service's Inputs paragraph and the inventory
+/// line name them; the rest is the last inventory snapshot's.
+pub const REFRESH_HOVER: &str = "Reads the power plan, the V-Cache service and driver, the page file and the PATH \
+                                 folders again and computes the advice now; the other facts come from the last \
+                                 inventory";
+
+/// The note while a refresh is computed (T5-04).
+pub const REFRESHING: &str = "Computing the advice again; the advice below is the previous one";
+
+/// The chips above the list ("Show: All (5) Setup (2) Gaming (2) Across workloads (1)"): one per section with an item
 /// to act on, each with its count; a pick sets [`AdviceState::section`].
 fn chips(ui: &mut egui::Ui, app: &mut App, counts: &[(Section, usize)], total: usize) {
     let mut options = vec![format!("All ({total})")];
@@ -1496,12 +1607,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         widgets::named_value(ui, "Advice note", note, false);
     }
     if app.advice.refresh_at.is_some() {
-        widgets::named_value(
-            ui,
-            "Advice refresh",
-            "Reading the machine again; the advice below is from before",
-            false,
-        );
+        widgets::named_value(ui, "Advice refresh", REFRESHING, false);
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(500));
     }
@@ -1566,13 +1672,17 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         .copied()
         .collect();
     if shown.is_empty() {
+        let declined_to_act_on = all
+            .iter()
+            .filter(|e| {
+                groups::group(e.item) == Group::ToActOn
+                    && group_of(e.item, &declines) == Group::Declined
+            })
+            .count();
         widgets::named_value(
             ui,
             "Advice list",
-            &format!(
-                "Nothing to act on found in the last {}",
-                period_text((reply.from, reply.to))
-            ),
+            &empty_list_text(declined_to_act_on),
             false,
         );
     } else {
@@ -1652,7 +1762,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         good.len(),
         opens(Group::AllGood),
         |ui| {
-            lines(ui, &good, "all good", reveal_key);
+            lines(ui, &app_ref.profile, &good, "all good", reveal_key);
         },
     );
     group_fold(
@@ -1662,7 +1772,13 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         waiting.len(),
         opens(Group::NotEnoughData),
         |ui| {
-            lines(ui, &waiting, "not enough data", reveal_key);
+            lines(
+                ui,
+                &app_ref.profile,
+                &waiting,
+                "not enough data",
+                reveal_key,
+            );
         },
     );
     group_fold(
@@ -1774,7 +1890,14 @@ fn events(ui: &mut egui::Ui, app: &mut App, reply: &AdviceReply) {
     let left_out = glossary::events_left_out(reply.inputs.iter().map(|l| l.as_str()));
     if reply.events.is_empty() {
         ui.label(heading);
-        widgets::named_value(ui, "Events", "None in the window", false);
+        // T5-28: the dates of the Details' period, not "the window" (item 374).
+        let p = &app.profile;
+        widgets::named_value(
+            ui,
+            "Events",
+            &format!("None from {} to {}", p.date(reply.from), p.date(reply.to)),
+            false,
+        );
         if let Some(text) = glossary::events_left_out_text(&app.profile, left_out) {
             widgets::named_value(ui, "Events left out", &text, false);
         }
@@ -1832,12 +1955,8 @@ fn events(ui: &mut egui::Ui, app: &mut App, reply: &AdviceReply) {
             let (main, minor): (Vec<&glossary::EventRow>, Vec<&glossary::EventRow>) =
                 shown.into_iter().partition(|r| !r.is_minor());
             let line = |r: &glossary::EventRow| {
-                format!(
-                    "{} {}: {}",
-                    p.date_time(r.at),
-                    glossary::event_kind(r.kind),
-                    r.text
-                )
+                let (label, text) = glossary::event_line(r.kind, &r.text);
+                format!("{} {label}: {text}", p.date_time(r.at))
             };
             for (n, r) in main.iter().enumerate() {
                 widgets::named_value(ui, &format!("Event {}", n + 1), &line(r), false);
@@ -1903,6 +2022,58 @@ pub fn local_stamps(p: &crate::ui::format::FormatProfile, text: &str) -> String 
     }
     out.push_str(text.get(copied..).unwrap_or_default());
     out
+}
+
+/// `text` (a cause or when line, whose times the analysis writes in UTC to the minute, "longest 77 s on 2026-10-01
+/// 20:35 UTC, 22 s on 2026-10-03 11:43") with every such time in the page's local time and without its "UTC" (T5-24:
+/// only the first time carried "UTC", so the next ones read as local on a page in local time).
+pub fn local_minutes(p: &crate::ui::format::FormatProfile, text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut copied = 0usize;
+    while i + 16 <= bytes.len() {
+        let Some((t, len)) = utc_minute(bytes.get(i..).unwrap_or_default()) else {
+            i += 1;
+            continue;
+        };
+        out.push_str(text.get(copied..i).unwrap_or_default());
+        out.push_str(&p.date_time(t));
+        i += len;
+        copied = i;
+    }
+    out.push_str(text.get(copied..).unwrap_or_default());
+    out
+}
+
+/// A UTC time to the minute at the start of `b` (`YYYY-MM-DD HH:MM`, not followed by seconds, an optional " UTC")
+/// and its length in bytes.
+fn utc_minute(b: &[u8]) -> Option<(perfy_model::time::Timestamp, usize)> {
+    let digits =
+        |r: std::ops::Range<usize>| b.get(r).is_some_and(|s| s.iter().all(u8::is_ascii_digit));
+    let at = |i: usize, c: u8| b.get(i) == Some(&c);
+    let shape = digits(0..4)
+        && at(4, b'-')
+        && digits(5..7)
+        && at(7, b'-')
+        && digits(8..10)
+        && at(10, b' ')
+        && digits(11..13)
+        && at(13, b':')
+        && digits(14..16)
+        && !b.get(16).is_some_and(|c| *c == b':' || c.is_ascii_digit());
+    if !shape {
+        return None;
+    }
+    let text = std::str::from_utf8(b.get(..16)?).ok()?;
+    let (date, time) = text.split_at(10);
+    let t = crate::cli::report::parse_utc(&format!("{date}T{}:00Z", time.trim_start()))?;
+    let len = if b.get(16..20) == Some(b" UTC".as_slice()) {
+        20
+    } else {
+        16
+    };
+    Some((t, len))
 }
 
 /// A UTC time at the start of `b` (`YYYY-MM-DDTHH:MM:SS`, an optional fraction, `Z`) and its length in bytes.
@@ -2022,7 +2193,7 @@ mod tests {
             "Memory module 1 configured speed"
         );
         assert_eq!(evidence_label("fact vsync_quantised"), "Vsync quantised");
-        assert_eq!(evidence_label("derived x3d_misplaced"), "X3d misplaced");
+        assert_eq!(evidence_label("derived x3d_misplaced"), "X3D misplaced");
         assert_eq!(evidence_label("telemetry data period"), "Data period");
         assert_eq!(
             evidence_label("telemetry disk.wear"),
@@ -2038,6 +2209,85 @@ mod tests {
         );
         assert_eq!(evidence_label(""), "");
         assert_eq!(evidence_label("fact "), "");
+    }
+
+    /// T5-29 (BC-3123): a key inside a fact or derived name reads in words and abbreviations keep their capitals; a
+    /// key template is kept as written.
+    #[test]
+    fn keys_and_abbreviations_inside_fact_names_read_in_words() {
+        assert_eq!(
+            evidence_label("derived decoded memory.0.part_number"),
+            "Decoded memory module 1 part number"
+        );
+        assert_eq!(evidence_label("fact cpu line-up"), "CPU line-up");
+        assert_eq!(
+            evidence_label("fact cpu Ryzen 9 7950X"),
+            "CPU Ryzen 9 7950X"
+        );
+        assert_eq!(
+            evidence_label("derived board slots from memory.slot.<j>.{locator,bank,populated}"),
+            "Board slots from memory.slot.<j>.{locator,bank,populated}"
+        );
+        assert_eq!(
+            evidence_label("fact AMD's SoC voltage guidance for AM5"),
+            "AMD's SoC voltage guidance for AM5"
+        );
+        assert_eq!(
+            evidence_label("change bios.date at 2026-10-03T12:00:00Z"),
+            "Change of BIOS date at 2026-10-03T12:00:00Z"
+        );
+    }
+
+    /// T5-24 (BC-3124): every UTC time of a cause or when line reads in local time, the ones the analysis leaves
+    /// without "UTC" too; a time with seconds or another shape is left to `local_stamps` or kept.
+    #[test]
+    fn the_times_of_a_when_line_read_in_local_time() {
+        let p = crate::ui::format::FormatProfile::en_us();
+        let at = |s: &str| crate::cli::report::parse_utc(s).expect("time");
+        let (a, b) = (at("2026-10-01T20:35:00Z"), at("2026-10-03T11:43:00Z"));
+        assert_eq!(
+            local_minutes(
+                &p,
+                "12 times on 3 days; longest 77 s on 2026-10-01 20:35 UTC, 22 s on 2026-10-03 11:43"
+            ),
+            format!(
+                "12 times on 3 days; longest 77 s on {}, 22 s on {}",
+                p.date_time(a),
+                p.date_time(b)
+            )
+        );
+        for kept in [
+            "on 2026-10-01 20:35:10 UTC",
+            "on 2026-10-01 2035",
+            "2026-13-01 20:35",
+            "between 2026-10-01 and 2026-10-03",
+            "\u{e9}2026-10-01 20:3",
+            "",
+        ] {
+            let shown = local_minutes(&p, kept);
+            assert!(
+                shown == kept || !shown.contains("2026-1"),
+                "{kept:?}: {shown:?}"
+            );
+        }
+        assert_eq!(
+            local_minutes(&p, "on 2026-10-01 20:35:10 UTC"),
+            "on 2026-10-01 20:35:10 UTC"
+        );
+    }
+
+    /// T5-02: the empty list names no period, and says where declined items to act on are.
+    #[test]
+    fn the_empty_list_names_no_period() {
+        assert_eq!(empty_list_text(0), "Nothing to act on now");
+        assert_eq!(
+            empty_list_text(1),
+            "Nothing else to act on now; 1 declined item is under Declined"
+        );
+        assert_eq!(
+            empty_list_text(3),
+            "Nothing else to act on now; 3 declined items are under Declined"
+        );
     }
 
     /// N4-DSR-G-02: an evidence line's process comes from either rank of `gpu.proc.*`, so its source is named
@@ -2090,8 +2340,15 @@ mod tests {
     fn the_state_line_lists_what_the_item_has() {
         assert_eq!(
             state_line(&item()),
-            "advised (cost medium, confidence high, score 0.102)"
+            "advised (medium cost, confidence high, score 0.102)"
         );
+        // T5-07 (BC-3122): an item that concludes nothing shows no confidence, whatever the service sends.
+        let mut open = item();
+        open.state = ItemState::InsufficientEvidence;
+        open.state_text = Line("insufficient evidence".to_owned());
+        open.cost = Some(ItemCost::Free);
+        open.score = None;
+        assert_eq!(state_line(&open), "insufficient evidence (free)");
         let mut bare = item();
         bare.cost = None;
         bare.confidence = None;
@@ -2114,7 +2371,9 @@ mod tests {
     }
 
     /// DEC-138: the early-advice line names the missing time or sessions with the remainder; none once the minimum
-    /// is met; a minimum text this build does not know gives no remainder; absurd numbers do not panic.
+    /// is met; a minimum text this build does not know gives no remainder; absurd numbers do not panic. T5-16: the
+    /// remainder is in whole minutes ("30 min more", not "30 min 00 s"), without "about", the days are days with
+    /// sessions ("2 sessions of gaming on 1 day"), and the state is named as its group names it.
     #[test]
     fn the_early_advice_line_follows_the_minimum_rule() {
         let p = crate::ui::format::FormatProfile::user_custom();
@@ -2136,24 +2395,24 @@ mod tests {
         assert_eq!(
             early_advice_line(&p, &block(3, 1, 5400, "≥ 10 builds or ≥ 2 h")).as_deref(),
             Some(
-                "Early advice: based on 1\u{a0}h\u{a0}30\u{a0}min and 1 build of compiling; \
-                 firmer after about 30\u{a0}min\u{a0}00\u{a0}s more or 9 more builds."
+                "Early signals only: 1\u{a0}h\u{a0}30\u{a0}min and 1 build of compiling so far; \
+                 full advice needs at least 30\u{a0}min more or 9 more builds."
             )
         );
         // Rendering (DEC-172): renders, either condition.
         assert_eq!(
             early_advice_line(&p, &block(8, 1, 1800, "≥ 3 renders or ≥ 2 h")).as_deref(),
             Some(
-                "Early advice: based on 30\u{a0}min\u{a0}00\u{a0}s and 1 render of rendering; \
-                 firmer after about 1\u{a0}h\u{a0}30\u{a0}min more or 2 more renders."
+                "Early signals only: 30\u{a0}min\u{a0}00\u{a0}s and 1 render of rendering so far; \
+                 full advice needs at least 1\u{a0}h\u{a0}30\u{a0}min more or 2 more renders."
             )
         );
         // Gaming with enough time: only the sessions are missing.
         assert_eq!(
             early_advice_line(&p, &block(2, 2, 3 * 3600, "≥ 3 sessions and ≥ 3 h")).as_deref(),
             Some(
-                "Early advice: based on 2 sessions and 1 day of gaming; firmer after about 1 more session, on 1 \
-                 more day."
+                "Early signals only: 2 sessions of gaming on 1 day so far; full advice needs at least 1 more \
+                 session, on 1 more day."
             )
         );
         let met = WorkloadBlock {
@@ -2163,7 +2422,7 @@ mod tests {
         assert_eq!(early_advice_line(&p, &met), None);
         let unknown = early_advice_line(&p, &block(2, 1, 5400, "≥ 5 runs")).expect("a line");
         assert!(
-            unknown.ends_with("the evidence minimum is not met yet."),
+            unknown.ends_with("so far; full advice needs more data."),
             "{unknown}"
         );
         let huge = block(2, u32::MAX, u64::MAX, "≥ 3 sessions and ≥ 3 h");
@@ -2196,13 +2455,15 @@ mod tests {
                 &block(3, 4 * 3600, 1, "≥ 3 sessions and ≥ 3 h on ≥ 2 days")
             )
             .as_deref(),
-            Some("Early advice: based on 1 day of gaming; firmer after about 1 more day.")
+            Some(
+                "Early signals only: gaming on 1 day so far; full advice needs at least 1 more day."
+            )
         );
         assert_eq!(
             early_advice_line(&p, &block(2, 3 * 3600, 1, "≥ 3 sessions and ≥ 3 h")).as_deref(),
             Some(
-                "Early advice: based on 2 sessions and 1 day of gaming; firmer after about 1 more session, on 1 \
-                 more day."
+                "Early signals only: 2 sessions of gaming on 1 day so far; full advice needs at least 1 more \
+                 session, on 1 more day."
             )
         );
     }

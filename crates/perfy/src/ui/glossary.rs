@@ -49,7 +49,8 @@ pub fn advice_state(s: ItemState) -> &'static str {
         ItemState::Advised => "Advised",
         ItemState::EarlySignal => "Early signal",
         ItemState::Watching => "Watching",
-        ItemState::InsufficientEvidence => "Insufficient evidence",
+        // T5-10: the name of its group, one name for one state on the page.
+        ItemState::InsufficientEvidence => "Not enough data",
         ItemState::Ok => "Ok",
         ItemState::NotApplicable => "Not applicable",
     }
@@ -64,13 +65,15 @@ pub fn severity(s: ItemSeverity) -> &'static str {
     }
 }
 
-/// The display name of a cost class, in lower case to follow "cost" ("cost free").
-pub fn cost(c: ItemCost) -> &'static str {
+/// A cost class as the Advice page and the report write it everywhere (T5-12: the row, the details line and the
+/// report's state line said "Free", "cost free" and "(cost free)"): "free", "low cost", "medium cost", "high cost";
+/// the row capitalises it.
+pub fn cost_phrase(c: ItemCost) -> &'static str {
     match c {
         ItemCost::Free => "free",
-        ItemCost::Low => "low",
-        ItemCost::Medium => "medium",
-        ItemCost::High => "high",
+        ItemCost::Low => "low cost",
+        ItemCost::Medium => "medium cost",
+        ItemCost::High => "high cost",
     }
 }
 
@@ -97,6 +100,37 @@ pub fn event_kind(k: EventKind) -> &'static str {
         EventKind::SetAside => "Data set aside",
         EventKind::RecordingChange => "Recording",
         EventKind::RetentionChange => "History size",
+    }
+}
+
+/// The label and text of an event line on the Advice page (T5-28): an annotation is a "Note" or a "Change note" (the
+/// service sends "note: <text>" and "change: <text>"; a "change" annotation is a note about a change, not a Change
+/// event), and a run reads "took" and "CPU time" for the service's "wall" and "CPU" ("cargo build: took 93.5 s, CPU
+/// time 2400.0 s, exit code 0"). The service's text is kept on the wire, where Compare reads its run labels from
+/// ": wall ". Other events: [`event_kind`] and the text as given.
+pub fn event_line(kind: EventKind, text: &str) -> (&'static str, String) {
+    match kind {
+        EventKind::Annotation => match text
+            .strip_prefix("note: ")
+            .map(|t| ("Note", t))
+            .or_else(|| text.strip_prefix("change: ").map(|t| ("Change note", t)))
+        {
+            Some((label, rest)) => (label, rest.to_owned()),
+            None => (event_kind(kind), text.to_owned()),
+        },
+        EventKind::Run => {
+            let shown = text.rsplit_once(": wall ").map_or_else(
+                || text.to_owned(),
+                |(label, rest)| {
+                    format!(
+                        "{label}: took {}",
+                        rest.replacen(", CPU ", ", CPU time ", 1)
+                    )
+                },
+            );
+            (event_kind(kind), shown)
+        }
+        _ => (event_kind(kind), text.to_owned()),
     }
 }
 
@@ -229,12 +263,13 @@ pub fn relabel_notice(share: u8) -> String {
 }
 
 /// The line under a change list that left events out: "12 more are not listed: setting and device changes come
-/// first, then the newest runs, notes and other changes". `None` when none were left out.
+/// first, then the newest runs, annotations and other changes" (T5-28: the name the list's filter gives them).
+/// `None` when none were left out.
 pub fn events_left_out_text(p: &crate::ui::format::FormatProfile, left_out: u64) -> Option<String> {
     (left_out > 0).then(|| {
         format!(
-            "{} more are not listed: setting and device changes come first, then the newest runs, notes and other \
-             changes",
+            "{} more are not listed: setting and device changes come first, then the newest runs, annotations and \
+             other changes",
             p.number(left_out as f64, 0)
         )
     })
@@ -1279,7 +1314,10 @@ mod tests {
             assert!(sentence_case(item_confidence(c)), "{c:?}");
         }
         for c in (1..=u8::MAX).filter_map(ItemCost::from_code) {
-            assert!(!cost(c).is_empty() && !cost(c).contains('_'), "{c:?}");
+            assert!(
+                !cost_phrase(c).is_empty() && !cost_phrase(c).contains('_'),
+                "{c:?}"
+            );
         }
         for k in (1..=u8::MAX).filter_map(EventKind::from_code) {
             assert!(sentence_case(event_kind(k)), "{k:?}");
@@ -1700,6 +1738,50 @@ mod tests {
         assert_eq!(
             event_text(EventKind::Annotation, "a.b.c: note"),
             "a.b.c: note"
+        );
+    }
+
+    /// T5-28: an annotation line carries one label, a "Note" or a "Change note", and a run says how long it took
+    /// and its CPU time; a text of another shape keeps the kind's name.
+    #[test]
+    fn an_event_line_has_one_label_and_plain_words() {
+        assert_eq!(
+            event_line(EventKind::Annotation, "note: fans cleaned"),
+            ("Note", "fans cleaned".to_owned())
+        );
+        assert_eq!(
+            event_line(EventKind::Annotation, "change: new cooler"),
+            ("Change note", "new cooler".to_owned())
+        );
+        assert_eq!(
+            event_line(EventKind::Annotation, "other"),
+            ("Annotation", "other".to_owned())
+        );
+        assert_eq!(
+            event_line(
+                EventKind::Run,
+                "a: b: wall 93.5 s, CPU 2400.0 s, exit code 0"
+            ),
+            (
+                "Run",
+                "a: b: took 93.5 s, CPU time 2400.0 s, exit code 0".to_owned()
+            )
+        );
+        assert_eq!(
+            event_line(
+                EventKind::Run,
+                "build: wall 1.0 s, CPU not measured, exit code 1"
+            )
+            .1,
+            "build: took 1.0 s, CPU time not measured, exit code 1"
+        );
+        assert_eq!(
+            event_line(EventKind::Run, "odd text"),
+            ("Run", "odd text".to_owned())
+        );
+        assert_eq!(
+            event_line(EventKind::Change, "Disk 2: model A -> B"),
+            ("Change", "Disk 2: model A -> B".to_owned())
         );
     }
 
