@@ -15664,3 +15664,139 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-22 (item 398): `decode_summary` (frame rates, peaks, means) and `get_shares` (fixed: a rate out of range
     reads as not measured, a share out of range is left out).
+
+### BC-3134 A sized step that, once followed, leaves its own trigger met
+
+- **Class**: a rule computes the size of its fix with a formula that does not bring the measured quantity below the
+  threshold that made the rule fire, so the item stays (advised, now without the step) after the user follows it.
+- **Seen in**: item 403 (2026-11-22, REL-F01 of the reliability review, W6-F01, C-01): D4's initial page file size
+  1.25 × (typical peak − RAM) left the typical peak at 90 % or more of the RAM plus that size whenever the peak was
+  at most 1.8 times the RAM (94.7 % with the figures of advisor.md D4), and its optional size for a page file Windows
+  manages turned the information into advice once set (a custom page file is always advisable).
+- **Search**: the steps that give a size, a speed or a level, against the trigger of their own item and of any item
+  the change makes advisable (`rg -n "at least \{|until it is|initial size" crates/perfy-analyze/src/advice`): D4's
+  size step and optional size (fixed: I ≥ P / 0.85 − R, at most the RAM, and no size when none up to the RAM clears
+  the trigger); D11's "free space until it is below <threshold>" (the step's level is the trigger's: fine); D12's
+  minimum reservation (no threshold: fine); D2's official or rated speed (the trigger is the speed itself: fine). The
+  sizes of the workload items (X.memory's kit, GAME.vram, AI.vram) were not searched by this track.
+- **Regression test**: `perfy-analyze`
+  `advice::rules::tests::d4_clears_once_its_size_is_set_whenever_the_peak_is_at_most_1_7_times_the_ram`
+  (a follow-the-advice property over 400 RAM sizes, peaks and page file modes; fails before the fix: "the size
+  leaves the peak above 85 %"), `d4_optional_size_once_set_does_not_turn_the_information_into_advice`,
+  `d4_gives_no_size_that_cannot_clear_the_trigger` and
+  `d4_with_its_size_already_set_says_that_a_larger_page_file_would_not_clear_it` (all fail before the fix).
+- **Instances**:
+  - 2026-11-22 (item 403): D4's size step and its optional size (fixed).
+
+### BC-3135 A chained step that names a step the other item no longer shows
+
+- **Class**: an item chains to another item's fix by that item's state alone ("Apply the page file fix of the Commit
+  pressure check" while D4 is advised), and the other item, advised for a reason that gives no such step, does not
+  show it.
+- **Seen in**: item 403 (2026-11-22, REL-F01, C-01 chain 1): X.commit chained to D4's page file fix while D4 was
+  advised without its size step (the custom size already set, or a peak that no size up to the RAM clears), and gave
+  its own "Check that the page file is not turned off or capped small" step beside a D4 that found that no page file
+  size clears its finding.
+- **Search**: the workload items' references to day-0 items (`rg -n "ctx.day0\(RuleId::|after.push\(\"D"
+  crates/perfy-analyze/src/advice/workload*.rs`) and the step each one names: X.commit (fixed: it reads D4's item
+  through `rules::d4_sizes_page_file` and `rules::d4_no_page_file_size`); X.memory's "Apply the fixes of the Commit
+  pressure check: where it lists them, ..." (hedged); the chains of GAME.cpu1t to D5, AI.membw to D2 and the network
+  items to D7 were not changed by this track (outside its files).
+- **Regression test**: `perfy-analyze`
+  `advice::workload_rules::tests::x_commit_chains_only_to_a_page_file_size_step_the_commit_check_shows` (fails before
+  the fix: D4 gave a size as large as the RAM for a peak of 1.75 times it, and X.commit chained to it).
+- **Instances**:
+  - 2026-11-22 (item 403): X.commit's chain to D4 (fixed).
+
+### BC-3136 A vendor figure used as a default the vendor's documents do not give
+
+- **Class**: a rule compares a reading with a vendor figure as if it were the vendor's default (the base power as
+  Intel's default PL1), where the vendor's documents give no such default and reviews report another, so a board at
+  the vendor's default keeps the item and its step for good.
+- **Seen in**: item 403 (2026-11-22, REL-F09, W6-F03): D14 compared PL1 with the base power on the Core i9-12900K and
+  the Core Ultra 5 245K, 7 265K and 9 285K rows; a test asserted the advice at 241/241 W.
+- **Search**: the facts table's figures used as targets (`rg -n "intel_figures_w|intel_limit_bound_w|base_w|
+  default_profile_w" crates/perfy-analyze/src`): D14 (fixed: `CpuSpec::intel_pl1_default_documented` and
+  `cpus::PL1_DEFAULT_UNDOCUMENTED`, no PL1 comparison on those rows); the Core i5-12400's PL1 (65 W, Intel's
+  recommended value for its line, not disputed: kept); X.power's PL1 ceiling up to the maximum turbo power (consistent
+  with the K rows; on the 12400 it names 117 W while D14 holds PL1 to 65 W, outside this track's files).
+- **Regression test**: `perfy-analyze`
+  `advice::cpu_rules::tests::d14_does_not_judge_pl1_where_intels_documents_give_no_default_pl1`
+  (fails before the fix: advised at 241/241 W with "125 W for PL1 (base power)").
+- **Instances**:
+  - 2026-11-22 (item 403): D14 on the 12900K, 245K, 265K and 285K rows (fixed).
+
+### BC-3137 A generic way back that a maker's guidance rules out for its hardware
+
+- **Class**: a step offers a generic way back ("If a game runs worse with it, turn Re-Size BAR off again") on hardware
+  whose maker states that the setting must stay on.
+- **Seen in**: item 403 (2026-11-22, REL-F13, W5 C5): D3's last step with an Intel Arc card (Intel support 000091128
+  and 000092416: Resizable BAR "must be enabled for optimal performance in all applications").
+- **Search**: the rollback and "off again" steps (`rg -n -i "off again|runs worse|roll back|turn .* off"
+  crates/perfy-analyze/src/advice --glob '!*_tests.rs'`): D3 (fixed); D2's rollback to JEDEC or the official speed
+  (no maker rules it out: fine); D12's "turn the integrated graphics off" (never on a laptop: fine); the post-BIOS
+  steps turn settings on (fine).
+- **Regression test**: `perfy-analyze`
+  `advice::rules::tests::d3_gives_no_step_that_turns_re_size_bar_off_again_on_intel_arc`
+  (fails before the fix: the last step said to turn it off again with an Intel Arc card).
+- **Instances**:
+  - 2026-11-22 (item 403): D3 with an Intel Arc card (fixed).
+
+### BC-3138 A step that raises again what another item's safety step lowered, without its limit
+
+- **Class**: an item's step undoes another item's safety step (the SoC voltage item's "set the memory to JEDEC") by
+  advising the setting again ("Enable the EXPO profile"), the reason only in a note. BC-3130 is the case of a later
+  check that adds a note; here both items are evaluated, each from its own inputs.
+- **Seen in**: item 403 (2026-11-22, REL-F14, C-01 chain 3): D2 after the SoC voltage alert.
+- **Search**: the pairs of items where one lowers what the other raises: D2 and the SoC voltage item (fixed: while
+  the alert's sustained excess is in the window, the profile step states the limit); D2 and the stability watch
+  (BC-3130, fixed by item 387; the replacement keeps the SoC sentence); the post-BIOS memory speed step after the SoC
+  item, the watch or D2's rollback lowered the speed (fixed under BC-3139); D14 and X.power's PL1 ceiling where the
+  PL1 figure is the base power (the 12400, outside this track's files; the K rows have no PL1 comparison since
+  REL-F09).
+- **Regression test**: `perfy-analyze`
+  `advice::rules::tests::d2_after_the_soc_alert_states_the_soc_limit_in_its_profile_step`
+  (follow-the-advice; fails before the fix: the step was "Enable the EXPO profile in the BIOS. ..." without the
+  limit).
+- **Instances**:
+  - 2026-11-22 (item 403): D2's profile step after the SoC voltage alert (fixed).
+
+### BC-3139 A post-change check that reads a change Perfy's own advice makes as the flash's doing
+
+- **Class**: the post-BIOS check reads a setting that changed after a BIOS update as a reset by the flash ("the
+  flash may have turned them off", "the flash reset the memory profile; re-enable EXPO"), while another item advises
+  that very change, so following one item makes the other report a regression and undo it.
+- **Seen in**: item 403 (2026-11-22, REL-F23, C-01 chain 4): the integrated graphics turned off as Integrated
+  graphics memory (D12) advises, within 14 days of a flash.
+- **Search**: each setting the post-BIOS check compares (`rg -n "regressions.push" crates/perfy-analyze/src/advice/
+  watch.rs`) against the steps of the items that change it: the integrated graphics (fixed: both readings in the
+  summary, D12's advice in the step's condition); Resizable BAR off again (fixed: "unless you turned it off because a
+  game ran worse with it", D3's last step); a lower memory speed (fixed: "the flash may have reset the memory profile.
+  Unless you lowered the speed on purpose, re-enable <profile>", after the SoC voltage item, the stability watch or
+  D2's rollback); VBS and HVCI (no item turns them off: fine); the microcode (no step: fine).
+- **Regression test**: `perfy-analyze`
+  `advice::watch::tests::post_bios_names_the_integrated_graphics_advice_when_they_are_no_longer_listed`
+  (fails before the fix: "the flash may have turned them off."), the conditions in
+  `post_bios_alerts_on_a_moved_gpu_whose_bar_is_off_now` and `assert_profile_reset_found`, and the golden
+  `advice-after-bios-flash.txt`.
+- **Instances**:
+  - 2026-11-22 (item 403): the integrated graphics, Resizable BAR and memory speed steps of the post-BIOS check
+    (fixed).
+
+### BC-3140 A step beyond the specification without the maker's warranty statement
+
+- **Class**: one item gives the maker's warranty statement for a beyond-specification option (X.power's PBO note)
+  while another item's step runs the hardware beyond its specification too (a memory profile) without it.
+- **Seen in**: item 403 (2026-11-22, REL-F27, W5 C2): D2's memory profile step (AMD's EXPO page, footnote GD-106;
+  Intel's XMP page).
+- **Search**: the steps and notes that enable an overclock or a setting beyond the specification (`rg -n -i
+  "overclock|profile in the BIOS|beyond its specifications|Precision Boost Overdrive" crates/perfy-analyze/src/advice
+  --glob '!*_tests.rs'`): D2's profile step and the two kits' hand-set speed (fixed, `rules::d2_warranty`); X.power's
+  PBO note (has it); D14 (back to Intel's limits: fine); the post-BIOS "re-enable <profile>" (restores the user's own
+  earlier configuration: fine).
+- **Regression test**: `perfy-analyze`
+  `advice::rules::tests::d2_states_the_warranty_where_its_step_runs_the_memory_beyond_the_specification`
+  (fails before the fix: no D2 text named the warranty), and `d2_on_am4_names_xmp_or_docp_and_never_expo` (the
+  sentence names no vendor page, so an AM4 card never reads EXPO).
+- **Instances**:
+  - 2026-11-22 (item 403): D2's profile step and the hand-set speed of two kits (fixed).

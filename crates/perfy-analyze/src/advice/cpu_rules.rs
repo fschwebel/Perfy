@@ -797,13 +797,18 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
     // 249: PL1 is compared with Intel's PL1 figure (the default profile's, else the base power) and PL2 with its PL2
     // figure (else the maximum turbo power), never PL1 with the turbo figure.
     let figures = row.and_then(|m| m.spec.intel_figures_w());
+    // REL-F09 (BC-3136): PL1 is compared only where Intel's documents give the model's default PL1. On the K rows where
+    // they do not, the base power is not that default (reviews give PL1 = PL2 = the maximum turbo power), and a board
+    // at Intel's default would keep the item for good.
+    let pl1_documented = row.is_none_or(|m| m.spec.intel_pl1_default_documented());
     let unlimited = |v: Option<f64>| v.is_some_and(|v| v >= NO_LIMIT_W);
     let above = |v: Option<f64>, b: Option<u16>| match (v, b) {
         (Some(v), Some(b)) => v > f64::from(b) + LIMIT_TOLERANCE_W,
         (Some(v), None) => v >= NO_LIMIT_W,
         (None, _) => false,
     };
-    let fires = above(pl1, figures.map(|f| f.0)) || above(pl2, figures.map(|f| f.1));
+    let pl1_figure = figures.filter(|_| pl1_documented).map(|f| f.0);
+    let fires = above(pl1, pl1_figure) || above(pl2, figures.map(|f| f.1));
     if figures.is_none() && !fires {
         g.missing.push(
             "fact Intel's power figures for this model (not in the CPU facts table)".to_owned(),
@@ -811,6 +816,28 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
         item.summary = format!(
             "The board sets {}; Perfy has no Intel figure for this processor to compare them with.",
             limits_text(pl1, pl2)
+        );
+        return g.finish(item);
+    }
+    // REL-F09: on those rows a PL1 above the base power is not judged: insufficient evidence, and no step.
+    if let (Some(m), Some((base_w, turbo_w, _))) = (row, figures)
+        && !fires
+        && !pl1_documented
+        && above(pl1, Some(base_w))
+    {
+        g.missing.push(format!(
+            "fact Intel's default PL1 for the {} (Intel's documents read on 2026-11-22 give none)",
+            m.name()
+        ));
+        item.summary = format!(
+            "The board sets {}; Intel's documents give no default PL1 for the {} to compare PL1 with{}.",
+            limits_text(pl1, pl2),
+            m.name(),
+            if pl2.is_some() {
+                format!(", and PL2 is within its maximum turbo power, {turbo_w} W")
+            } else {
+                String::new()
+            }
         );
         return g.finish(item);
     }
@@ -869,6 +896,11 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
         (Some((_, _, true)), _) => "In the BIOS, select Intel Default Settings and its profile whose limits \
                                     match Intel's figure above (on some boards Intel Default, or the Intel \
                                     Performance profile): free and reversible."
+            .to_owned(),
+        // REL-F09: only the PL2 figure is named on a row without a documented default PL1.
+        (Some(_), Some(_)) if !pl1_documented => "In the BIOS, select the board's Intel default limits (often \
+                                                  called Intel Default Settings), then check that PL2 is at most \
+                                                  Intel's figure above: free and reversible."
             .to_owned(),
         (Some((_, _, false)), Some(_)) => "In the BIOS, select the board's Intel default limits (often called \
                                            Intel Default Settings), which follow Intel's figures above: free and \
@@ -939,6 +971,13 @@ fn intel_figure(m: CpuMatch) -> Option<(String, String)> {
             } else {
                 format!("{pl1} W for PL1 and {pl2} W for PL2 (Intel's default profile, 2024)")
             },
+        )),
+        // REL-F09: without a documented default PL1, only the PL2 figure.
+        cpus::Power::Intel { turbo_w, .. } if !m.spec.intel_pl1_default_documented() => Some((
+            format!("Intel's maximum turbo power for the {}", m.name()),
+            format!(
+                "{turbo_w} W, its figure for PL2 (Intel's documents give no default PL1 for it)"
+            ),
         )),
         cpus::Power::Intel {
             base_w, turbo_w, ..

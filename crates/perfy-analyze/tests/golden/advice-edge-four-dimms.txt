@@ -60,7 +60,7 @@ D4 Commit pressure: ok (Info, free, confidence medium)
   Missing:
     - System log: Resource-Exhaustion-Detector events (a program refused memory) are not read, so whether anything failed is not known
   Actions:
-    1. Optional: a custom page file size may avoid the short waits while Windows enlarges it. Give it an initial size of at least 19 GiB (19 456 MiB) and a maximum of at least 38 GiB (38 912 MiB): Windows used up to about 30.4 GiB of page file here, and this maximum lets the limit grow as far again. Win+R, SystemPropertiesPerformance, Advanced, Virtual memory, Change: clear Automatically manage paging file size for all drives, select C:, Custom size, enter 19456 as the initial size and 38912 as the maximum (the dialog counts in MB), then Set, OK, and restart.
+    1. Optional: a custom page file size may avoid the short waits while Windows enlarges it. Give it an initial size of at least 29 GiB (29 696 MiB) and a maximum of at least 58 GiB (59 392 MiB): Windows used up to about 30.4 GiB of page file here, and this maximum lets the limit grow as far again. Win+R, SystemPropertiesPerformance, Advanced, Virtual memory, Change: clear Automatically manage paging file size for all drives, select C:, Custom size, enter 29696 as the initial size and 59392 as the maximum (the dialog counts in MB), then Set, OK, and restart.
   Notes:
     - The RAM was short (available memory below 10 % for 60 s or more on at least 2 days): the Physical memory pressure item decides on more RAM.
 

@@ -262,9 +262,11 @@ pub fn post_bios(
             format!("on before{}, off now", moved(b, n, "gpu")),
         ));
         // 382/T1-21: the BIOS defaults can also turn Above 4G Decoding off and CSM on, and many BIOSes hide Re-Size BAR
-        // until Above 4G Decoding is on.
-        let text =
-            "Resizable BAR is off again: in the BIOS, turn Above 4G Decoding and Re-Size BAR on and CSM off.".to_owned();
+        // until Above 4G Decoding is on. BC-3139: Resizable BAR's own last step turns it off when a game runs worse
+        // with it, so that choice is the step's condition.
+        let text = "Resizable BAR is off again: unless you turned it off because a game ran worse with it, turn Above \
+                    4G Decoding and Re-Size BAR on and CSM off in the BIOS."
+            .to_owned();
         if !regressions.contains(&text) {
             regressions.push(text);
             regressed.push("the Resizable BAR state");
@@ -306,8 +308,11 @@ pub fn post_bios(
                 &modules.key(&n.index, "configured_speed"),
                 format!("{was} MT/s before{}, {is} MT/s now", moved(b, n, "memory")),
             ));
+            // BC-3139: the SoC voltage item, the stability watch and D2's rollback lower the speed on purpose, so the
+            // flash is a possible cause, and keeping the lower speed is the step's condition.
             let text = format!(
-                "Memory runs at {is} MT/s instead of {was} MT/s: the flash reset the memory profile; re-enable {}.",
+                "Memory runs at {is} MT/s instead of {was} MT/s: the flash may have reset the memory profile. Unless \
+                 you lowered the speed on purpose, re-enable {}.",
                 profile_name(current).unwrap_or("it")
             );
             if !regressions.contains(&text) {
@@ -332,8 +337,11 @@ pub fn post_bios(
              the integrated graphics were turned off on purpose is not known"
                 .to_owned(),
         );
+        // REL-F23 (BC-3139): Integrated graphics memory (D12) advises turning them off when no screen uses the board's
+        // video outputs, so the condition names that advice.
         regressions.push(format!(
-            "The integrated graphics ({}) are no longer listed: if you did not turn them off on purpose, turn them \
+            "The integrated graphics ({}) are no longer listed: if you did not turn them off on purpose, as \
+             Integrated graphics memory advises when no screen is connected to the board's video outputs, turn them \
              on again in the BIOS (often called Integrated Graphics or IGD).",
             igpu_gone.join(", ")
         ));
@@ -375,9 +383,10 @@ pub fn post_bios(
         // 382/T1-20: integrated graphics no longer listed may be a choice: told apart from a regressed setting.
         let igpu = "the integrated graphics are no longer listed";
         item.summary = match (regressed.len(), igpu_gone.is_empty()) {
+            // REL-F23: turned off as Integrated graphics memory advises, or by the flash; Perfy cannot tell which.
             (0, _) => format!(
-                "The integrated graphics are no longer listed after the BIOS change on {date}: the flash may have \
-                 turned them off.{scope}"
+                "The integrated graphics are no longer listed after the BIOS change on {date}: they were turned off \
+                 on purpose, as Integrated graphics memory advises when no screen uses them, or by the flash.{scope}"
             ),
             (n, true) => format!(
                 "{} after the BIOS change on {date}.{scope}",

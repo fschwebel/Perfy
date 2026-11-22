@@ -15,7 +15,7 @@ D2 Memory profile (EXPO): advised (Info, free, confidence medium)
     - inventory memory.1.speed: 4800 MT/s
     - derived decoded memory.1.part_number: G.Skill DDR5-6000 CL28, kit of 2 x 16 GB (profile kind unknown)
   Actions:
-    1. Enable the modules' rated profile (EXPO or XMP) in the BIOS. The first boot may train memory for several minutes: do not power off.
+    1. Enable the modules' rated profile (EXPO or XMP) in the BIOS. The first boot may train memory for several minutes: do not power off. AMD's warranty does not cover a processor run beyond its specifications, which a memory profile can do, even through AMD's own settings.
     2. Check in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1); if it shows 2:1, set UCLK DIV1 MODE to UCLK equal to MEMCLK.
     3. Run a dedicated memory stress test for several hours.
     4. Perfy cannot read the System log yet: for the next 14 days, check Event Viewer (Windows Logs, System) for WHEA-Logger events 18, 19 or 47, Kernel-Power 41 or BugCheck 1001 that appear after the change; on any of them, roll back to JEDEC (profile disabled).

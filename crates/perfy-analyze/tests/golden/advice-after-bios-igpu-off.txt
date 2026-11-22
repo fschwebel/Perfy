@@ -18,7 +18,7 @@ D2 Memory profile (EXPO): advised (Info, free, confidence high)
     - derived decoded memory.1.part_number: G.Skill DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
     - fact official memory speed of this CPU: 5600 MT/s with 2 modules (AMD product page, as of 2026-10-03, a fixed specification)
   Actions:
-    1. Enable the EXPO profile in the BIOS. The first boot may train memory for several minutes: do not power off.
+    1. Enable the EXPO profile in the BIOS. The first boot may train memory for several minutes: do not power off. AMD's warranty does not cover a processor run beyond its specifications, which a memory profile can do, even through AMD's own settings.
     2. Check in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1); if it shows 2:1, set UCLK DIV1 MODE to UCLK equal to MEMCLK.
     3. Run a dedicated memory stress test for several hours.
     4. Perfy cannot read the System log yet: for the next 14 days, check Event Viewer (Windows Logs, System) for WHEA-Logger events 18, 19 or 47, Kernel-Power 41 or BugCheck 1001 that appear after the change; on any of them, roll back to 5600 MT/s or JEDEC (profile disabled).
@@ -54,14 +54,14 @@ D6 SMR hard disk and SATA link: watching (Info, free, confidence high)
     - fact SMR drive WDC WD60EZAZ: Western Digital SMR disclosure (2020), as of 2026-10-03, a fixed specification
 
 D1 BIOS update post-BIOS checks: ok (Info, free, confidence medium)
-  The integrated graphics are no longer listed after the BIOS change on 2026-09-29: the flash may have turned them off. Compared: the microcode, VBS, HVCI, the Resizable BAR state, the memory speed, the integrated graphics. Confidence medium: the values before and after the change come from the inventory Perfy stored at each change; whether the integrated graphics were turned off on purpose is not known.
+  The integrated graphics are no longer listed after the BIOS change on 2026-09-29: they were turned off on purpose, as Integrated graphics memory advises when no screen uses them, or by the flash. Compared: the microcode, VBS, HVCI, the Resizable BAR state, the memory speed, the integrated graphics. Confidence medium: the values before and after the change come from the inventory Perfy stored at each change; whether the integrated graphics were turned off on purpose is not known.
   Evidence:
     - change bios.date at 2026-09-29T12:00:00Z: 2025-02-14 -> 2026-09-03
     - inventory cpu.microcode: 0x0B404027 before, 0x0B404032 now
     - inventory vbs.state: running before, running now
     - inventory hvci.state: running before, running now
   Actions:
-    1. The integrated graphics (AMD Radeon(TM) Graphics) are no longer listed: if you did not turn them off on purpose, turn them on again in the BIOS (often called Integrated Graphics or IGD).
+    1. The integrated graphics (AMD Radeon(TM) Graphics) are no longer listed: if you did not turn them off on purpose, as Integrated graphics memory advises when no screen is connected to the board's video outputs, turn them on again in the BIOS (often called Integrated Graphics or IGD).
   Notes:
     - This check is shown for 14 days after the BIOS change.
 
@@ -90,7 +90,7 @@ D4 Commit pressure: ok (Info, free, confidence medium)
   Missing:
     - System log: Resource-Exhaustion-Detector events (a program refused memory) are not read, so whether anything failed is not known
   Actions:
-    1. Optional: a custom page file size may avoid the short waits while Windows enlarges it. Give it an initial size of at least 19 GiB (19 456 MiB) and a maximum of at least 38 GiB (38 912 MiB): Windows used up to about 30.4 GiB of page file here, and this maximum lets the limit grow as far again. Win+R, SystemPropertiesPerformance, Advanced, Virtual memory, Change: clear Automatically manage paging file size for all drives, select C:, Custom size, enter 19456 as the initial size and 38912 as the maximum (the dialog counts in MB), then Set, OK, and restart.
+    1. Optional: a custom page file size may avoid the short waits while Windows enlarges it. Give it an initial size of at least 29 GiB (29 696 MiB) and a maximum of at least 58 GiB (59 392 MiB): Windows used up to about 30.4 GiB of page file here, and this maximum lets the limit grow as far again. Win+R, SystemPropertiesPerformance, Advanced, Virtual memory, Change: clear Automatically manage paging file size for all drives, select C:, Custom size, enter 29696 as the initial size and 59392 as the maximum (the dialog counts in MB), then Set, OK, and restart.
 
 D7 Network link: ok (Info, free, confidence high)
   The PC uses Wi-Fi, and the link was never weak while the network limited the PC between 2026-09-04 and 2026-10-04: no advice from the link type alone. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.

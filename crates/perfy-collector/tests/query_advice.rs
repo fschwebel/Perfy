@@ -636,13 +636,14 @@ fn recurring_pressure_sizes_the_pagefile_from_the_second_highest_day() {
         d4.contains("typical peak (second-highest of 4 daily peaks)"),
         "{d4}"
     );
-    // 80 GB = 74.5 GiB with 61.6 GiB of RAM: 1.25 x 12.9 GiB = 16.2 GiB, rounded up to 17; maximum 2 x 17.
+    // 80 GB = 74.5 GiB with 61.6 GiB of RAM: 74.5 GiB / 0.85 - 61.6 GiB = 26.1 GiB, rounded up to 27 (REL-F01: the
+    // typical peak at 85 % of the limit at most); maximum 2 x 27.
     assert!(
         d4.contains("(peak 74.5 GiB; the limit is the 61.6 GiB of RAM plus the page file)"),
         "{d4}"
     );
-    assert!(d4.contains("initial at least 17 GiB"), "{d4}");
-    assert!(d4.contains("maximum at least 34 GiB"), "{d4}");
+    assert!(d4.contains("initial at least 27 GiB"), "{d4}");
+    assert!(d4.contains("maximum at least 54 GiB"), "{d4}");
 }
 
 /// One day of data: that day is the typical peak.

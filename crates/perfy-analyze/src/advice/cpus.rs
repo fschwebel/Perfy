@@ -89,6 +89,19 @@ pub const XEON_8259CL: Provenance = Provenance {
 /// then D1's Intel microcode finding and D14 stay Info, with "unverified" in their evidence.
 pub const INTEL_FACTS_CONFIRMED: bool = false;
 
+/// D14 (REL-F09): the K processors whose default PL1 Intel's documents, read on 2026-11-22, do not give, so D14
+/// compares only their PL2 (with the maximum turbo power) and a missing limit. Read: the 12th generation datasheet
+/// (Intel 655258, Volume 1, rev. 011 of 2025-05-30, "Package Turbo Specifications (S / HX - Processor Lines)"), which
+/// lists for the 8+8 core 125 W line of the Core i9-12900K a recommended PL1 of 125 W with a 56 s time window and a
+/// PL2 of 241 W, gives no minimum or maximum for either, and refers to the PKG_PWR_SKU register (614h) for the default
+/// limits; Intel's product page of the i9-12900K (base power 125 W, maximum turbo power 241 W); Intel's Core Ultra
+/// 200S launch briefing of October 2024 (base power 125 W; maximum turbo power 250 W for the 285K and 265K, 159 W for
+/// the 245K; its tests run the 285K and 265K at PL1 = PL2 = 250 W). The Core Ultra 200S datasheet (Intel 832586) did
+/// not download. Reviews give PL1 = PL2 = the maximum turbo power as Intel's default for these K processors
+/// (TechPowerUp, Igor's Lab, Tom's Hardware, as cited in the reliability review of 2026-11-22), against the base power
+/// D14 compared PL1 with.
+pub const PL1_DEFAULT_UNDOCUMENTED: &[&str] = &["12900K", "245K", "265K", "285K"];
+
 /// The vendor of a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CpuVendor {
@@ -364,6 +377,12 @@ impl CpuSpec {
             } => Some((base_w, turbo_w, false)),
             Power::Amd { .. } | Power::Server { .. } => None,
         }
+    }
+
+    /// D14 (REL-F09): whether Intel's documents give the model's default PL1, so that D14 may compare PL1 with
+    /// [`CpuSpec::intel_figures_w`]'s PL1 figure ([`PL1_DEFAULT_UNDOCUMENTED`] lists the rows where they do not).
+    pub fn intel_pl1_default_documented(&self) -> bool {
+        !PL1_DEFAULT_UNDOCUMENTED.contains(&self.token)
     }
 
     /// Whether the row's processor mixes P-cores and E-cores.

@@ -800,23 +800,85 @@ fn d14_passes_within_intels_figure() {
     no_problems(&item);
 }
 
-/// 249: PL1 was compared with the maximum turbo power, so a 12th generation board running PL1 at 241 W passed. PL1 is
-/// compared with the base power (125 W) where Intel gives no default profile; the step names both figures.
+/// REL-F09 (BC-3136): on the Core i9-12900K and the Core Ultra 5 245K, 7 265K and 9 285K, Intel's documents (read on
+/// 2026-11-22, `cpus::PL1_DEFAULT_UNDOCUMENTED`) give no default PL1 (reviews give PL1 = PL2 = the maximum turbo power),
+/// so a PL1 above the base power gives insufficient evidence and no step, while PL2 is still compared with the maximum
+/// turbo power and a missing limit still advises. Replaces the test that asserted advice for a 12900K at 241/241 W,
+/// the configuration reviews give as Intel's default (W6-F03); seen failing before the fix: Advised, "125 W for PL1
+/// (base power)", and a step to the board's Intel default limits.
 #[test]
-fn d14_compares_pl1_with_the_base_power() {
+fn d14_does_not_judge_pl1_where_intels_documents_give_no_default_pl1() {
+    for (name, turbo) in [
+        ("12th Gen Intel(R) Core(TM) i9-12900K", 241.0),
+        ("Intel(R) Core(TM) Ultra 5 245K", 159.0),
+        ("Intel(R) Core(TM) Ultra 7 265K", 250.0),
+        ("Intel(R) Core(TM) Ultra 9 285K", 250.0),
+    ] {
+        let s = snap(&[("cpu.name", name), ("cpu.vendor", "GenuineIntel")]);
+        let at_turbo = d14(Inv(Some(&s)), Some(&limits(Some(turbo), Some(turbo))));
+        assert_eq!(
+            at_turbo.state,
+            State::InsufficientEvidence,
+            "{name}: {}",
+            at_turbo.summary
+        );
+        assert!(
+            at_turbo.actions.is_empty(),
+            "{name}: {:?}",
+            at_turbo.actions
+        );
+        assert!(
+            at_turbo
+                .missing
+                .iter()
+                .any(|m| m.starts_with("fact Intel's default PL1 for the Core")),
+            "{name}: {:?}",
+            at_turbo.missing
+        );
+        assert!(
+            !at_turbo.summary.contains("base power"),
+            "{name}: {}",
+            at_turbo.summary
+        );
+        no_problems(&at_turbo);
+        // PL2 above the maximum turbo power, or no effective limit: advised, the step names the PL2 figure only.
+        for (pl1, pl2) in [(turbo, turbo + 50.0), (4095.875, 4095.875)] {
+            let item = d14(Inv(Some(&s)), Some(&limits(Some(pl1), Some(pl2))));
+            assert_eq!(item.state, State::Advised, "{name} {pl2}: {}", item.summary);
+            assert!(
+                item.summary
+                    .contains("its figure for PL2 (Intel's documents give no default PL1 for it)")
+                    && !item.summary.contains("for PL1 (base power)"),
+                "{}",
+                item.summary
+            );
+            assert!(
+                item.actions[0].contains("then check that PL2 is at most Intel's figure above"),
+                "{:?}",
+                item.actions
+            );
+            no_problems(&item);
+        }
+        let within = d14(Inv(Some(&s)), Some(&limits(Some(125.0), Some(turbo))));
+        assert_eq!(within.state, State::Ok, "{name}: {}", within.summary);
+    }
     let alder = snap(&[("cpu.name", "12th Gen Intel(R) Core(TM) i9-12900K")]);
     let item = d14(Inv(Some(&alder)), Some(&limits(Some(241.0), Some(241.0))));
+    assert_eq!(
+        item.summary,
+        "The board sets PL1 and PL2 (the long- and short-duration power limits) to 241 W; Intel's documents give no \
+         default PL1 for the Core i9-12900K to compare PL1 with, and PL2 is within its maximum turbo power, 241 W."
+    );
+    // A model whose PL1 figure no source disputes keeps the comparison: the Core i5-12400's base power, 65 W (Intel's
+    // recommended PL1 for its 6+0 core 65 W line, with a 28 s time window).
+    let locked = snap(&[("cpu.name", "12th Gen Intel(R) Core(TM) i5-12400")]);
+    let item = d14(Inv(Some(&locked)), Some(&limits(Some(117.0), Some(117.0))));
     assert_eq!(item.state, State::Advised, "{}", item.summary);
     assert!(
         item.summary
-            .contains("125 W for PL1 (base power) and 241 W for PL2 (maximum turbo power)"),
+            .contains("65 W for PL1 (base power) and 117 W for PL2 (maximum turbo power)"),
         "{}",
         item.summary
-    );
-    assert!(
-        item.actions[0].contains("Intel default limits"),
-        "{:?}",
-        item.actions
     );
     no_problems(&item);
     // An unlimited board without a row of the table: medium, the register alone was read.

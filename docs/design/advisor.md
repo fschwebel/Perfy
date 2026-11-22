@@ -119,7 +119,14 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   not; integrated graphics listed before the change and not now are a candidate regression (the BIOS defaults can turn
   them off), at medium confidence with the step to turn them on again if that was not deliberate; the summary tells
   them apart from a regressed setting ("The integrated graphics are no longer listed after the BIOS change on <date>:
-  the flash may have turned them off.", 382). D-03 (2026-11-22): with no regressed setting they are information (ok,
+  they were turned off on purpose, as Integrated graphics memory advises when no screen uses them, or by the flash.";
+  382; REL-F23, 2026-11-22, BC-3139: D12 advises turning them off when no screen is connected to the board's video
+  outputs, and the step's condition names that advice: "if you did not turn them off on purpose, as Integrated
+  graphics memory advises when no screen is connected to the board's video outputs, turn them on again"). The same
+  class: Resizable BAR off again has the condition "unless you turned it off because a game ran worse with it" (D3's
+  own last step), and a lower memory speed reads "the flash may have reset the memory profile. Unless you lowered the
+  speed on purpose, re-enable <profile>" (the SoC voltage item, the stability watch and D2's rollback lower it on
+  purpose). D-03 (2026-11-22): with no regressed setting they are information (ok,
   Info) with that step, not an alert, since Perfy cannot tell a reset from a choice and an alert would show for 14
   days; with a regressed setting the check is an alert with both steps. The check expires 14 days after the BIOS change
   (`watch::POST_BIOS_DAYS`). 382: VBS and HVCI that stopped get one step, which names the virtualization setting of
@@ -206,6 +213,24 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 - After a stability-watch alert (item 387): the first step no longer enables the profile that logged the errors; it
   says to set the memory speed by hand below the speed that logged them, timings and voltage on Auto, or to keep
   JEDEC (it was a note beside an "Enable the EXPO profile" step).
+- After the SoC voltage alert (REL-F14, 2026-11-22, BC-3138): D2 reads the alert's history in the SoC voltage
+  summary of the window. When the alert fired (a sustained excess above 1.30 V on AM5, also when the last 24 h are
+  back within the limit and the item is information), the first step, which raises the speed again after the alert's
+  "set the memory to JEDEC or the CPU's official speed" step, ends with the limit: "Keep the SoC voltage at or below
+  1.30 V, the limit of AMD's AM5 guidance: it reached 1.35 V on 2026-09-24 (see the SoC voltage item), so after this
+  change check it in the BIOS and lower it by hand if it is higher." The stability-watch replacement of the step
+  keeps that sentence. A brief reading, or a peak never above the limit, leaves the step as it is.
+- Warranty (REL-F27, 2026-11-22, BC-3140): a first step that runs the memory beyond the processor's specification
+  ends with the processor maker's statement, as X.power's PBO note does: with a memory profile on AMD "AMD's warranty
+  does not cover a processor run beyond its specifications, which a memory profile can do, even through AMD's own
+  settings." (AMD's EXPO page, footnote GD-106: running AMD processors and memory outside AMD's published
+  specifications, memory timing and voltage included, voids the warranty, even when enabled through AMD's hardware
+  or software); on Intel "Intel's processor warranty may not cover a frequency or voltage set beyond Intel's
+  specifications, which a memory profile can do." (Intel's XMP page: "Altering the frequency and/or voltage outside of
+  Intel specifications may void the processor warranty"); both pages read 2026-11-22; an unknown vendor gets the
+  maker's statement in general words. The hand-set speed of two kits gets it when its speed is above the CPU's
+  official one ("which this speed does") or that speed is not known; the step to the CPU's official speed has none.
+  The text names no vendor page, so an AM4 card never names EXPO (#113).
 
 ### D3 Smart Access Memory
 
@@ -219,7 +244,13 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   MBR2GPT converts a disk with BitLocker only while protection is suspended, and BitLocker's protectors are made again
   after the switch to UEFI (Microsoft's MBR2GPT documentation): the step says so when `bitlocker.c` reads on, as a
   condition when it is not read, and not when it reads off (382). The last step says to turn it off again if a game
-  runs worse. Confidence medium; an evidence line names the preconditions not read.
+  runs worse, except with an Intel Arc card (REL-F13, 2026-11-22, BC-3137: a discrete GPU of PCI vendor `8086` among
+  the cards D3 evaluates; the BIOS setting is one for every card): Intel states that Resizable BAR "must be enabled
+  for optimal performance in all applications" with its Arc A-Series and B-Series cards (Intel support 000091128,
+  reviewed 2025-12-02, and 000092416, reviewed 2024-12-03, read 2026-11-22), so the last step there reads "Perfy
+  checks the BAR size after the reboot. Leave Re-Size BAR on: Intel states that it must be on for optimal performance
+  in all applications with its Arc graphics cards." Confidence medium; an evidence line names the preconditions not
+  read.
 - Names and sizes (382): the summary names the card by `gpu.<i>.name` (else "GPU <i>" with its PCI id) and, for one
   card, the BAR and graphics memory sizes ("the processor reaches only 256 MiB of its 16.0 GiB of graphics memory at
   a time, through a window called the BAR"); the note on an adapter not evaluated names it the same way and says
@@ -234,11 +265,27 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 
 ### D4 Commit-only pressure
 
-- Custom page file size on C: (never "fixed", 245) with initial size ≥ 1.25 × (typical peak commit − RAM) ≈ 20 GB
-  here ((81.94 − 66.09) × 1.25), at most the size of RAM, assuming the peaks of the 7 days recur (DEC-204: the size
-  is a bound from the measured peaks, with its assumption); maximum ≥ 2 × that (at most the RAM), and never below the
-  largest page file Windows used in the window (the highest limit of the high seconds less the RAM, a lower bound of
-  what Windows allows). Free and reversible.
+- Custom page file size on C: (never "fixed", 245) with initial size I ≥ P / 0.85 − R (REL-F01, 2026-11-22; P the
+  typical peak commit, R the RAM; `rules::PAGEFILE_TARGET_RATIO`), so that once the size is in use the typical peak
+  is at most 85 % of the commit limit R + I, under the 90 % that triggers D4: 29 GiB here (81.94 GB / 0.85 − 66.09 GB
+  = 28.2 GiB, rounded up). Rounded up to whole GiB, or to whole MiB where whole GiB would exceed the RAM; at least 4
+  GiB and at most the size of RAM, assuming the peaks of the 7 days recur (DEC-204: the size is a bound from the
+  measured peaks, with its assumption); maximum ≥ 2 × that (at most the RAM), and never below the largest page file
+  Windows used in the window (the highest limit of the high seconds less the RAM, a lower bound of what Windows
+  allows). Free and reversible. Before REL-F01 the size was 1.25 × (P − R), which left P / (R + I) at 90 % or more
+  whenever P ≤ 1.8 R (19 GiB and 94.7 % here): D4 stayed advised after its step was followed.
+- No size that would not clear the trigger (REL-F01, BC-3134): when the size needed exceeds the RAM (P above about
+  1.7 R, below the unusual peak of DEC-142), D4 stays advised without a size step and says "No page file up to the
+  size of the RAM keeps the typical peak at or below 85 % of the commit limit: with a page file of <the RAM>, the
+  typical peak would still be at <share>, so no size is given."; when the custom page file already has the size D4
+  would advise while the trigger holds (the limit at the typical peak was below the RAM plus that size), D4 gives no
+  size step and says that the peak came before the page file had this size, or Windows could not create it at this
+  size, and that a larger page file would not clear this. The page file off stays a Warning with its step (with the
+  page file off the limit is the RAM, so the size needed is always below it). The optional size of a page file
+  Windows manages follows the same rule: none when no size up to the RAM clears the trigger (a custom size is always
+  advisable, so a size that did not clear it would turn the information into advice). Follow-the-advice tests set
+  the size in the inventory and the limit it gives in the telemetry, evaluate again and check that D4 clears
+  (`rules_tests.rs` `d4_clears_once_its_size_is_set_whenever_the_peak_is_at_most_1_7_times_the_ram`).
 - Wording (item 373, 2026-11-21): each summary names its subject in plain words once, "the commit charge (the
   memory programs reserved)" and "the commit limit" (the RAM plus the page file); the advised summary opens with
   what happened and what it means ("Programs reserved almost all the memory Windows can promise them: ... At the
@@ -253,7 +300,8 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   the closing "More RAM:" note.
 - When it advises (245; DEC-204, DEC-205): the state needs (a) recurrence, at least 3 UTC days with 60 s or more at
   90 % of the limit, or one episode of 30 s or more (the high seconds merged when 15 s apart or less); and (b) a page
-  file that is off, custom and smaller than the size above (or a mode not read), or managed by Windows
+  file that is off, custom (a custom page file of the size above with the trigger met gets the note of the previous
+  bullet, REL-F01) or a mode not read, or managed by Windows
   (`pagefile.mode` `automatic` or `system managed`) with commit at 98 % or more of an unchanged limit for 10
   consecutive seconds (Windows did not, or could not, enlarge it). Otherwise D4 is information (state ok, severity
   Info): with a page file Windows manages whose limit rose, "Windows enlarged the page file N times when the commit
@@ -281,7 +329,9 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   Windows disk first, `disk.<i>.system`), the size step names that drive instead of C:, and a free step moves the page
   file there: it turns off the page file on the hard disk's drives in the same dialog ("select D:, No paging file,
   Set"), or, when the custom page file was already large enough and no size step is given, first gives the SSD's drive
-  the sizes the hard disk's drive has now. A drive whose disk or class is not in the inventory, or a `pagefile.files`
+  the sizes the hard disk's drive has now; with a page file Windows manages and no size step (no size up to the RAM
+  clears the pressure, REL-F01), it gives the SSD's drive a page file Windows manages ("select C:, System managed
+  size, Set"). A drive whose disk or class is not in the inventory, or a `pagefile.files`
   not read, gives no note and no move step; with the RAM not short, the steps are unchanged.
 - Cause and episodes (DEC-206, 245): the cause line of §7 from the process rows D4 already reads for its stress-tool
   check (`advice_cmd::StressHours`, no extra read): before its first read, D4 names its high seconds
@@ -740,6 +790,24 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   else the processor base power for PL1 and the maximum turbo power for PL2 (PL1 was compared with the turbo figure
   before 249, so a board running PL1 at the turbo power passed). The figure names "Intel Default Settings" and the step
   selects that profile, never the Baseline profile below it; no value to type.
+- K processors without a documented default PL1 (REL-F09, 2026-11-22, BC-3136; `cpus::PL1_DEFAULT_UNDOCUMENTED`: Core
+  i9-12900K, Core Ultra 5 245K, 7 265K and 9 285K): reviews give PL1 = PL2 = the maximum turbo power as Intel's
+  default for them (TechPowerUp, Igor's Lab, Tom's Hardware, as cited in the reliability review of 2026-11-22), and
+  Intel's documents read on 2026-11-22 give no default PL1: the 12th generation datasheet (Intel 655258, Volume 1,
+  rev. 011 of 2025-05-30, "Package Turbo Specifications (S / HX - Processor Lines)") lists for the 8+8 core 125 W line
+  a recommended PL1 of 125 W with a 56 s time window and a PL2 of 241 W, no minimum or maximum for either, and the
+  PKG_PWR_SKU register (614h) for the default limits; Intel's i9-12900K product page gives the base power (125 W) and
+  the maximum turbo power (241 W); Intel's Core Ultra 200S launch briefing (October 2024) gives 125 W and 250 W (285K,
+  265K) or 159 W (245K), and its tests run the 285K and 265K at PL1 = PL2 = 250 W; the Core Ultra 200S datasheet
+  (Intel 832586) did not download. On these rows D14 compares PL1 with no figure: PL1 above the base power with PL2
+  within the maximum turbo power gives insufficient evidence and no step ("The board sets PL1 and PL2 (the long- and
+  short-duration power limits) to 241 W; Intel's documents give no default PL1 for the Core i9-12900K to compare PL1
+  with, and PL2 is within its maximum turbo power, 241 W."), with the missing input "fact Intel's default PL1 for
+  the <model>"; PL2 above the maximum turbo power or a missing limit still advises, the figure naming the PL2 figure
+  only ("Intel's maximum turbo power for the Core i9-12900K is 241 W, its figure for PL2 (Intel's documents give no
+  default PL1 for it)") and the step "select the board's Intel default limits (often called Intel Default Settings),
+  then check that PL2 is at most Intel's figure above". The non-K Core i5-12400 keeps its comparison of PL1 with the
+  base power (65 W, the datasheet's recommended PL1 for the 6+0 core 65 W line, with a 28 s time window).
 - Not applicable on a laptop (a laptop row of the CPU table, or `rules::is_laptop`, 249 AR-07: the PC maker sets the
   limits). Not applicable on AMD (or any other vendor) and on Intel without broker data: most Intel machines have no PawnIO,
   and an always-present insufficient-evidence card would be noise. Advised (Info; cost "-", BIOS settings the user
@@ -1276,8 +1344,14 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   commit gate only with ≥ 10 min of seconds (as DEC-143; the whole use counts every workload, DEC-213); X.memory,
   X.commit, X.cooling and X.power need ≥ 3 days with ≥ 10 min of their condition, a day summing the seconds of the
   workloads their share counts (DEC-213, BC-2956), the episode items (X.nvme, X.hdd, X.network) episodes on ≥ 2 days; below, the item is an early signal
-  with confidence Low. X.commit refers to the D4 pagefile fix only while D4 is advised; otherwise it gives its own
-  check of the pagefile settings and says why no size is given (H1-06, BC-1011). 245 (DEC-204): with a page file
+  with confidence Low. X.commit refers to the D4 pagefile fix only while D4 is advised and shows its size step
+  (REL-F01, BC-3135: `rules::d4_sizes_page_file`); otherwise it gives its own check of the pagefile settings and says
+  why no size is given (H1-06, BC-1011). When D4 found that no page file size clears its finding (above the cap of
+  DEC-142, no size up to the RAM keeping the typical peak at 85 % of the limit, or the custom page file already that
+  large; `rules::d4_no_page_file_size`), whatever D4's state, X.commit gives no page file step and says "The Commit
+  pressure check gives no page file size: by its last 7 days, a larger page file would not clear this.", and its RAM
+  note says that commit near its limit alone does not show that the RAM is short (instead of "a larger page file
+  raises it for free"). 245 (DEC-204): with a page file
   Windows manages (`pagefile.mode` `automatic` or `system managed`) and D4 not advised, X.commit is information with
   no step and never chains to D4's information; its sentence is scoped to its data and dates ("in 2.0 h of 4.0 h of
   use over 4 days from 2026-09-30 to 2026-10-03 (by workload: local AI use 100 %); during that time the RAM itself did

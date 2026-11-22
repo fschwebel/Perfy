@@ -564,6 +564,167 @@ fn ai_vram_gives_no_card_size_while_layers_ran_on_the_processor() {
     );
 }
 
+/// REL-F01: the Commit pressure check's day-0 item over 7 days of recurring commit pressure (on 3 days, at an unchanged
+/// limit) at a typical peak of `peak` with `ram` bytes of RAM and `limit` at that peak, with the page file `mode` and
+/// `config` of the inventory, no WSL and no local AI in the labels; as the day-0 evaluation shows it: advised without
+/// a step, it is information (ADVICE-ACTION).
+fn commit_check(ram: u64, peak: u64, limit: u64, mode: &str, config: &str) -> Item {
+    use crate::advice::cause::EpisodeStats;
+    use crate::advice::inputs::{CommitDetail, MemorySummary, Telemetry, WorkloadUse};
+    let start = |n: i64| Timestamp::from_secs(NOW - n * DAY - 3_600);
+    let t = Telemetry {
+        memory: Some(MemorySummary {
+            from: Timestamp::from_secs(NOW - 7 * DAY),
+            to: Timestamp::from_secs(NOW),
+            seconds: 7 * 86_400,
+            ram_bytes: ram,
+            commit_peak_bytes: peak,
+            commit_limit_at_peak_bytes: limit,
+            peak_days: 3,
+            peak_days_not_checked: 0,
+            peak_holder: None,
+            commit_high_seconds: 3_600,
+            commit_high_not_checked: 0,
+            stress: None,
+            available_min_bytes: Some(ram / 4),
+            physical_pressure_seconds: 0,
+            pagefile_usage_peak: Some(0.03),
+            detail: CommitDetail {
+                high_days: (1..=3).rev().map(|n| (day(n), 1_200)).collect(),
+                episodes: EpisodeStats::of(&[
+                    (start(3), 1_200),
+                    (start(2), 1_200),
+                    (start(1), 1_200),
+                ]),
+                flat_at_limit_seconds: 1_200,
+                limit_high_max_bytes: limit,
+                ..CommitDetail::default()
+            },
+        }),
+        workload_use: Some(WorkloadUse::default()),
+        ..Telemetry::default()
+    };
+    let inv = Snapshot::new(
+        Timestamp::from_secs(NOW),
+        vec![
+            perfy_model::inventory::Item::new("pagefile.mode", mode).unwrap(),
+            perfy_model::inventory::Item::new("pagefile.config", config).unwrap(),
+            perfy_model::inventory::Item::new("wsl.config", "absent").unwrap(),
+        ],
+    )
+    .unwrap();
+    let mut item = crate::advice::rules::d4(Inv(Some(&inv)), &t);
+    if item.advised_without_step() {
+        item.state = Day0State::Ok;
+    }
+    item
+}
+
+/// The commit check advised with its page file size step: 81.94 GB of typical peak with 66.09 GB of RAM.
+fn commit_check_with_a_size() -> Item {
+    commit_check(
+        66_090_000_000,
+        81_940_000_000,
+        82_250_000_000,
+        "automatic",
+        "?:\\pagefile.sys",
+    )
+}
+
+/// REL-F01 (BC-3135), follow-the-advice: X.commit chains to the Commit pressure check's page file fix only while that
+/// check shows its size step. Once the step is followed (its sizes in the inventory, the limit they give in the
+/// telemetry) the check clears and X.commit no longer points to it; a check that found that no page file size clears
+/// its finding (a typical peak of 1.75 times the RAM) gets no page file step from X.commit, whether it is advised with
+/// other steps or shown as information. Seen failing before the fix: X.commit said "Apply the page file fix of the
+/// Commit pressure check" beside a check advised without that step, and "Check that the page file is not turned off
+/// or capped small" beside one that found that no size clears it.
+#[test]
+fn x_commit_chains_only_to_a_page_file_size_step_the_commit_check_shows() {
+    let mut days = Vec::new();
+    for d in 0..5 {
+        let mut a = agg(Workload::Build, d, 3600);
+        a.on.push((ResourceRef::new(ResourceKind::Commit, ""), 1800));
+        days.push(a);
+    }
+    let t = telemetry(days, Vec::new());
+    let gib = 1u64 << 30;
+    let sized = commit_check_with_a_size();
+    let followed = commit_check(
+        66_090_000_000,
+        81_940_000_000,
+        66_090_000_000 + 29 * gib,
+        "custom",
+        "C:\\pagefile.sys 29696 59392",
+    );
+    let no_size = commit_check(
+        32 * gib,
+        56 * gib,
+        59 * gib,
+        "automatic",
+        "?:\\pagefile.sys",
+    );
+    let mut no_size_advised = no_size.clone();
+    no_size_advised.state = Day0State::Advised;
+    assert_eq!(sized.state, Day0State::Advised, "{}", sized.summary);
+    assert_eq!(followed.state, Day0State::Ok, "{}", followed.summary);
+    assert_eq!(no_size.state, Day0State::Ok, "{}", no_size.summary);
+    for (d4, mode, chained) in [
+        (sized, "automatic", true),
+        (followed, "custom", false),
+        (no_size, "automatic", false),
+        (no_size_advised, "automatic", false),
+    ] {
+        // What the check shows: its size step, or the note that no page file size clears its finding.
+        let shows = d4
+            .actions
+            .iter()
+            .any(|a| a.contains(" as the initial size"));
+        let no_page_file_size = d4
+            .notes
+            .iter()
+            .any(|n| n.starts_with("No page file up to the size of the RAM"));
+        let advice = Advice::new(day(0), None, vec![d4]);
+        let a = run_on(&t, Some(&advice), &[("pagefile.mode", mode)]);
+        let c = item(&a.cross, RuleKey::CrossCommit).expect("commit item");
+        let points = c
+            .actions
+            .iter()
+            .any(|x| x.contains("page file fix of the Commit pressure check"));
+        assert_eq!(
+            (points, c.after == ["D4"]),
+            (chained, chained),
+            "{mode}: {:?} {:?}",
+            c.actions,
+            c.after
+        );
+        assert!(
+            !points || shows,
+            "a chain to a step the check does not show"
+        );
+        if no_page_file_size {
+            assert!(
+                c.actions.iter().all(|x| !x.contains("page file")),
+                "{:?}",
+                c.actions
+            );
+            assert!(
+                c.notes.iter().any(|n| n
+                    == "The Commit pressure check gives no page file size: by its last 7 days, a larger page file \
+                        would not clear this."),
+                "{:?}",
+                c.notes
+            );
+            assert!(
+                c.notes
+                    .iter()
+                    .all(|n| !n.contains("a larger page file raises it for free")),
+                "{:?}",
+                c.notes
+            );
+        }
+    }
+}
+
 #[test]
 fn commit_pressure_alone_never_leads_to_a_memory_purchase() {
     let mut days = Vec::new();
@@ -573,7 +734,8 @@ fn commit_pressure_alone_never_leads_to_a_memory_purchase() {
         days.push(a);
     }
     let t = telemetry(days, Vec::new());
-    let d4 = day0(RuleId::D4, Day0State::Advised);
+    // REL-F01: the check advised with its page file size step, which X.commit chains to.
+    let d4 = Advice::new(day(0), None, vec![commit_check_with_a_size()]);
     let a = run(&t, Some(&d4));
     assert!(item(&a.cross, RuleKey::CrossMemory).is_none());
     let c = item(&a.cross, RuleKey::CrossCommit).expect("commit item");
@@ -3734,7 +3896,12 @@ fn x_commit_with_a_page_file_windows_manages_is_information_scoped_to_its_dates(
         (Day0State::Ok, Phase::Ok, false),
         (Day0State::Advised, Phase::Advised, true),
     ] {
-        let day0 = day0(RuleId::D4, d4);
+        // REL-F01: an advised check with its page file size step, which X.commit chains to.
+        let day0 = if d4 == Day0State::Advised {
+            Advice::new(day(0), None, vec![commit_check_with_a_size()])
+        } else {
+            day0(RuleId::D4, d4)
+        };
         let a = evaluate(&WorkloadInputs {
             now: Timestamp::from_secs(NOW),
             telemetry: &t,

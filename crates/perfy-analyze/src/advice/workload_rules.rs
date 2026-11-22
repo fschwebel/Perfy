@@ -5931,14 +5931,27 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             Some("automatic" | "system managed")
         );
         let information = system_managed && d4 != Some(Day0State::Advised);
+        // REL-F01 (BC-3135): the chained step names the check's page file size step, so it is given only while the
+        // check shows that step; a check that found that no page file size clears its finding gets no page file step
+        // here either.
+        let d4_item = ctx
+            .inputs
+            .day0
+            .and_then(|a| a.item(RuleId::D4, Check::DayZero));
+        let d4_sizes = d4_item.is_some_and(super::rules::d4_sizes_page_file);
+        let d4_no_size = d4_item.is_some_and(super::rules::d4_no_page_file_size);
         match d4 {
-            Some(Day0State::Advised) => {
+            Some(Day0State::Advised) if d4_sizes => {
                 item.actions.push(format!(
                     "Apply the page file fix of the Commit pressure check: it sizes the page file from the last \
                      {MEMORY_DAYS} days."
                 ));
                 item.after.push("D4".to_owned());
             }
+            _ if d4_no_size => item.notes.push(format!(
+                "The Commit pressure check gives no page file size: by its last {MEMORY_DAYS} days, a larger page \
+                 file would not clear this."
+            )),
             _ if information => item.notes.push(
                 "Windows manages the page file and enlarges it when commit nears the limit; the Commit pressure \
                  check advises a change only when the limit stayed unchanged with commit at it."
@@ -5967,11 +5980,17 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                     .to_owned(),
             );
         }
-        // T4-38: more RAM raises the limit too; the page file does it for free.
+        // T4-38: more RAM raises the limit too; the page file does it for free. REL-F01: not where the Commit pressure
+        // check found that a larger page file would not clear this.
         item.notes.push(
-            "No RAM purchase: more RAM would also raise the commit limit, but a larger page file raises it for free \
-             while the RAM is not full."
-                .to_owned(),
+            if d4_no_size {
+                "No RAM purchase: more RAM would also raise the commit limit, but commit near its limit alone does \
+                 not show that the RAM is short."
+            } else {
+                "No RAM purchase: more RAM would also raise the commit limit, but a larger page file raises it for \
+                 free while the RAM is not full."
+            }
+            .to_owned(),
         );
         item.notes.extend(note.clone());
         let unsure = settle_unchecked(

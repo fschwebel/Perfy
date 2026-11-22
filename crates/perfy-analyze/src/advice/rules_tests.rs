@@ -1021,6 +1021,118 @@ fn d2_states_the_soc_voltage_limit_only_on_am5() {
     );
 }
 
+/// REL-F14 (BC-3138), follow-the-advice: at the rated speed the SoC voltage stayed above the limit, and the SoC voltage
+/// item says to set the memory to JEDEC; once that is done (4800 MT/s, the last day back within the limit), D2 advises
+/// the profile again, and its step states the limit instead of undoing the item's step blindly. Seen failing before the
+/// fix: the step was "Enable the EXPO profile in the BIOS. The first boot ...", the excess only in a note.
+#[test]
+fn d2_after_the_soc_alert_states_the_soc_limit_in_its_profile_step() {
+    let facts = PlatformFacts::builtin();
+    let at = |configured: &str| dimms("F5-6000J3040G32GX2-FX5", configured, 2);
+    let excess = soc(1.35);
+    let rated = at("6000 MT/s");
+    let alert = soc_alert(Inv(Some(&rated)), Some(&excess)).expect("the alert");
+    assert_eq!(alert.state, State::Alert);
+    assert!(
+        alert
+            .actions
+            .iter()
+            .any(|a| a.contains("set the memory to JEDEC")),
+        "{:?}",
+        alert.actions
+    );
+    assert_eq!(
+        d2(Inv(Some(&rated)), &facts, today(), &with_soc(Some(&excess))).state,
+        State::Ok
+    );
+    // The item's step followed: JEDEC, and the last day within the limit (the item is information now).
+    let jedec = at("4800 MT/s");
+    let back = soc_recently(1.35, Some(1.10));
+    assert_eq!(
+        soc_alert(Inv(Some(&jedec)), Some(&back)).map(|i| i.state),
+        Some(State::Ok)
+    );
+    let after = d2(Inv(Some(&jedec)), &facts, today(), &with_soc(Some(&back)));
+    assert_eq!(after.state, State::Advised);
+    let step = after.actions.first().cloned().unwrap_or_default();
+    assert!(
+        step.starts_with("Enable the EXPO profile in the BIOS.")
+            && step.ends_with(
+                " Keep the SoC voltage at or below 1.30 V, the limit of AMD's AM5 guidance: it reached 1.35 V on \
+                 2026-09-24 (see the SoC voltage item), so after this change check it in the BIOS and lower it by \
+                 hand if it is higher."
+            ),
+        "{step}"
+    );
+    // A stability-watch alert replaces the step and keeps the limit.
+    let mut watched = after.clone();
+    d2_after_watch_alert(Inv(Some(&jedec)), &mut watched);
+    let replaced = watched.actions.first().cloned().unwrap_or_default();
+    assert!(
+        replaced.starts_with("The stability watch logged System-log errors")
+            && replaced.contains(" Keep the SoC voltage at or below 1.30 V"),
+        "{replaced}"
+    );
+    // Without a sustained excess (never above, or a brief reading) the step is the profile alone.
+    let brief = SocVoltageSummary {
+        sustained_minutes: 0,
+        ..back
+    };
+    for s in [soc(1.03), brief] {
+        let item = d2(Inv(Some(&jedec)), &facts, today(), &with_soc(Some(&s)));
+        assert!(
+            item.actions
+                .iter()
+                .all(|a| !a.contains("Keep the SoC voltage")),
+            "{:?}",
+            item.actions
+        );
+    }
+}
+
+/// REL-F27 (BC-3140): a step that runs the memory beyond the processor's specification (a memory profile, or a speed
+/// by hand above the official one) says what the processor's maker states about the warranty, per vendor; the step
+/// to the CPU's official speed has no such sentence. Seen failing before the fix: no D2 text named the warranty, while
+/// X.power's PBO note did.
+#[test]
+fn d2_states_the_warranty_where_its_step_runs_the_memory_beyond_the_specification() {
+    let facts = PlatformFacts::builtin();
+    let first = |s: &Snapshot| {
+        d2(Inv(Some(s)), &facts, today(), &Telemetry::default())
+            .actions
+            .first()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let amd = first(&dimms("F5-6000J3040G32GX2-FX5", "4800 MT/s", 2));
+    assert!(
+        amd.ends_with(
+            " AMD's warranty does not cover a processor run beyond its specifications, which a memory profile can \
+             do, even through AMD's own settings."
+        ),
+        "{amd}"
+    );
+    let intel = first(&kit(
+        "13th Gen Intel(R) Core(TM) i9-13900K",
+        "F5-6400J3239G32GX2-TZ5RK",
+        "32 GiB",
+        "4800 MT/s",
+    ));
+    assert!(
+        intel.ends_with(
+            " Intel's processor warranty may not cover a frequency or voltage set beyond Intel's specifications, \
+             which a memory profile can do."
+        ),
+        "{intel}"
+    );
+    // Four modules (two per channel) target the CPU's official speed: within the specification, no sentence.
+    let official = first(&dimms("F5-6000J3040G32GX2-FX5", "3200 MT/s", 4));
+    assert!(
+        official.starts_with("Set the memory speed to") && !official.contains("warranty"),
+        "{official}"
+    );
+}
+
 // --- D3 ---
 
 fn gpus(dgpu_bar: &str, dgpu_state: &str) -> Snapshot {
@@ -1109,6 +1221,47 @@ fn d3_names_the_adapters_and_the_part_of_the_graphics_memory_the_processor_reach
             .any(|n| n.starts_with("The graphics adapter AMD Radeon(TM) Graphics is not evaluated")),
         "{:?}",
         item.notes
+    );
+}
+
+/// REL-F13 (BC-3137): Intel states that Resizable BAR must be on for optimal performance in all applications with its
+/// Arc cards (support articles 000091128 and 000092416), so with an Arc card D3 gives no step that turns it off again;
+/// with another card the way back stays. Seen failing before the fix: the last step said "If a game runs worse with it,
+/// turn Re-Size BAR off again" on an Intel Arc card too.
+#[test]
+fn d3_gives_no_step_that_turns_re_size_bar_off_again_on_intel_arc() {
+    let arc = snap(&[
+        ("gpu.count", "2"),
+        ("gpu.0.device", "8086:A780"),
+        ("gpu.0.kind", "integrated"),
+        ("gpu.0.vram", "128 MiB"),
+        ("gpu.1.device", "8086:56A0"),
+        ("gpu.1.kind", "discrete"),
+        ("gpu.1.name", "Intel(R) Arc(TM) A770 Graphics"),
+        ("gpu.1.vram", "16 GiB"),
+        ("gpu.1.bar_max", "256 MiB"),
+        ("gpu.1.resizable_bar", "off"),
+    ]);
+    let item = d3(Inv(Some(&arc)), &[]);
+    assert_eq!(item.state, State::Advised);
+    assert!(
+        item.actions.iter().all(|a| !a.contains("off again")),
+        "{:?}",
+        item.actions
+    );
+    assert_eq!(
+        item.actions.last().map(String::as_str),
+        Some(
+            "Perfy checks the BAR size after the reboot. Leave Re-Size BAR on: Intel states that it must be on for \
+             optimal performance in all applications with its Arc graphics cards."
+        )
+    );
+    let radeon = d3(Inv(Some(&named_gpus(&[]))), &[]);
+    assert!(
+        radeon.actions.last().is_some_and(|a| a
+            .ends_with("If a game runs worse with it, turn Re-Size BAR off again in the BIOS.")),
+        "{:?}",
+        radeon.actions
     );
 }
 
@@ -1223,12 +1376,13 @@ fn d4_advises_a_fixed_pagefile_sized_from_the_commit_peak() {
     let s = pagefile("automatic", "?:\\pagefile.sys");
     let item = d4(Inv(Some(&s)), &memory(81_940_000_000, 3_600, 0));
     assert_eq!(item.state, State::Advised);
-    // 1.25 x (81.94 - 66.09) GB = 19.81 GB = 18.45 GiB, rounded up to 19 GiB (LUI-61: GiB first, then the MiB
-    // value of the Windows dialog with grouped digits).
+    // REL-F01: 81.94 GB / 0.85 - 66.09 GB = 30.31 GB = 28.23 GiB, rounded up to 29 GiB (LUI-61: GiB first, then the
+    // MiB value of the Windows dialog with grouped digits); 1.25 x (81.94 - 66.09) GB gave 19 GiB, which left the
+    // typical peak at 94.7 % of the limit.
     assert!(
         item.actions.iter().any(|a| a
-            .contains("initial at least 19 GiB, maximum at least 38 GiB")
-            && a.contains("enter 19456 as the initial size and 38912 as the maximum (the dialog counts in MB)")),
+            .contains("initial at least 29 GiB, maximum at least 58 GiB")
+            && a.contains("enter 29696 as the initial size and 59392 as the maximum (the dialog counts in MB)")),
         "{:?}",
         item.actions
     );
@@ -1404,46 +1558,214 @@ fn d2_steps_name_the_events_the_stability_watch_counts() {
     assert!(!LogProvider::WheaLogger.counts(17));
 }
 
-/// Item 402 (TC-A4): D4's sizing step followed (a custom page file of the sizes it gives, read from the step) leaves no
-/// sizing step and says the page file is large enough. The first half of a follow-the-advice test: whether D4 then
-/// clears is REL-F01.
-#[test]
-fn d4_gives_no_sizing_step_once_its_sizes_are_set() {
-    let t = memory(81_940_000_000, 3_600, 0);
-    let before = d4(Inv(Some(&pagefile("automatic", "?:\\pagefile.sys"))), &t);
-    let step = before
+/// The MiB a D4 step says to enter before `marker` (" as the initial size", " as the maximum").
+fn step_mib(step: &str, marker: &str) -> Option<u64> {
+    step.split(marker).next()?.rsplit(' ').next()?.parse().ok()
+}
+
+/// D4's size step followed: a custom page file of the sizes the step gives (read from its text), and the memory
+/// summary Windows then gives at the same typical peak, a commit limit of the RAM plus the initial size.
+fn follow_d4_size_step(item: &Item, t: &Telemetry) -> Option<(Snapshot, Telemetry)> {
+    let step = item
         .actions
         .iter()
-        .find(|a| a.contains(" as the initial size"))
-        .expect("a sizing step");
-    let mib = |marker: &str| -> u64 {
-        let head = step.split(marker).next().unwrap_or_default();
-        head.rsplit(' ')
-            .next()
-            .and_then(|n| n.parse().ok())
-            .expect("MiB")
-    };
-    let config = format!(
-        "C:\\pagefile.sys {} {}",
-        mib(" as the initial size"),
-        mib(" as the maximum")
+        .find(|a| a.contains(" as the initial size"))?;
+    let initial = step_mib(step, " as the initial size")?;
+    let maximum = step_mib(step, " as the maximum")?;
+    let inv = pagefile("custom", &format!("C:\\pagefile.sys {initial} {maximum}"));
+    let mut after = t.clone();
+    let m = after.memory.as_mut()?;
+    let limit = m.ram_bytes.saturating_add(initial.saturating_mul(1 << 20));
+    m.commit_limit_at_peak_bytes = limit;
+    m.detail.limit_high_max_bytes = limit;
+    Some((inv, after))
+}
+
+/// Recurring pressure at a typical peak of `peak` with `ram` bytes of RAM, on 3 days at an unchanged limit (D4 may
+/// advise): the limit at the peak is the RAM, or the peak at 95 % of it when the peak is above the RAM.
+fn pressure(ram: u64, peak: u64) -> Telemetry {
+    memory_with(|m| {
+        m.ram_bytes = ram;
+        m.commit_peak_bytes = peak;
+        m.commit_limit_at_peak_bytes = ram.max((peak as f64 / 0.95) as u64);
+        m.detail.limit_high_max_bytes = m.commit_limit_at_peak_bytes;
+        m.available_min_bytes = Some(ram / 4);
+    })
+}
+
+/// REL-F01 (BC-3134), follow-the-advice: D4's size step, once followed (the custom sizes it gives in the inventory and
+/// the commit limit they give in the telemetry), clears the 90 % trigger whenever the typical peak is at most 1.7 times
+/// the RAM, whatever the RAM (whole GiB or not) and the page file mode before. Seen failing before the fix: the
+/// 1.25 × (peak − RAM) size left the typical peak at 90 % or more of the new limit (94.7 % for 81.94 GB with 66.09 GB
+/// of RAM), and D4 stayed advised with the note that the custom page file was large enough.
+#[test]
+fn d4_clears_once_its_size_is_set_whenever_the_peak_is_at_most_1_7_times_the_ram() {
+    perfy_testkit::check("d4 size step clears the trigger", 400, |rng, _| {
+        // 4 GiB to 256 GiB of RAM in 4 KiB pages, a typical peak from 0.9 to 1.7 times it.
+        let ram = (4 * GIB_B + rng.below(252 * GIB_B)) / 4096 * 4096;
+        let off = rng.chance(0.2);
+        let k = if off {
+            // With the page file off the limit is the RAM, so the peak is at most the RAM.
+            0.9 + 0.1 * rng.unit_f64()
+        } else {
+            0.9 + 0.8 * rng.unit_f64()
+        };
+        let peak = (ram as f64 * k) as u64;
+        let t = pressure(ram, peak);
+        let s = match (off, rng.below(3)) {
+            (true, _) => snap(&[("pagefile.mode", "none"), ("wsl.config", "absent")]),
+            (false, 0) => pagefile("automatic", "?:\\pagefile.sys"),
+            (false, 1) => pagefile("system managed", "C:\\pagefile.sys 0 0"),
+            (false, _) => pagefile("custom", "C:\\pagefile.sys 2048 4096"),
+        };
+        let before = d4(Inv(Some(&s)), &t);
+        if before.state != State::Advised || before.severity != Severity::Warning {
+            return Err(format!("not advised before: {}", before.summary));
+        }
+        let Some((inv, after_t)) = follow_d4_size_step(&before, &t) else {
+            return Err(format!(
+                "no size step: {:?} {:?}",
+                before.actions, before.notes
+            ));
+        };
+        let after = d4(Inv(Some(&inv)), &after_t);
+        let limit = after_t
+            .memory
+            .as_ref()
+            .map_or(1, |m| m.commit_limit_at_peak_bytes);
+        if peak as f64 > 0.85 * limit as f64 + 1.0 {
+            return Err(format!(
+                "the size leaves the peak above 85 %: {peak} of {limit}"
+            ));
+        }
+        if after.state == State::Advised
+            || after
+                .actions
+                .iter()
+                .any(|a| a.contains(" as the initial size"))
+        {
+            return Err(format!(
+                "ram {ram}, peak {peak}: still advised after the step: {} {:?}",
+                after.summary, after.actions
+            ));
+        }
+        Ok(())
+    });
+}
+
+/// REL-F01: the page file off is a Warning with its step, and the step, followed, clears the trigger (C-17: the step is
+/// right there, so the branch is not demoted).
+#[test]
+fn d4_with_the_page_file_off_is_a_warning_whose_step_clears_it() {
+    let t = pressure(32 * GIB_B, 31 * GIB_B);
+    let off = snap(&[("pagefile.mode", "none"), ("wsl.config", "absent")]);
+    let before = d4(Inv(Some(&off)), &t);
+    assert_eq!(
+        (before.state, before.severity),
+        (State::Advised, Severity::Warning)
     );
-    let after = d4(Inv(Some(&pagefile("custom", &config))), &t);
     assert!(
-        after
-            .actions
+        before.actions[0].starts_with(
+            "The page file is off. Turn it on for C: with a custom size: initial at least"
+        ),
+        "{:?}",
+        before.actions
+    );
+    let (inv, after_t) = follow_d4_size_step(&before, &t).expect("a size step");
+    assert_eq!(d4(Inv(Some(&inv)), &after_t).state, State::Ok);
+}
+
+/// REL-F01: a typical peak above 1.7 times the RAM (and below the 1.8 times of DEC-142's unusual peak) needs more page
+/// file than the RAM: D4 stays advised, gives no size step and says why; with a custom page file as large as the RAM,
+/// the same. Seen failing before the fix: the step gave the RAM's size, which left the typical peak at 90 % or more.
+#[test]
+fn d4_gives_no_size_that_cannot_clear_the_trigger() {
+    let ram = 32 * GIB_B;
+    let t = pressure(ram, gib(56.0));
+    for s in [
+        pagefile("automatic", "?:\\pagefile.sys"),
+        pagefile("custom", "C:\\pagefile.sys 32768 32768"),
+    ] {
+        let item = d4(Inv(Some(&s)), &t);
+        assert_eq!(item.state, State::Advised, "{}", item.summary);
+        assert!(
+            item.actions
+                .iter()
+                .all(|a| !a.contains(" as the initial size")),
+            "{:?}",
+            item.actions
+        );
+        assert!(
+            item.notes.iter().any(|n| n
+                == "No page file up to the size of the RAM keeps the typical peak at or below 85 % of the commit \
+                    limit: with a page file of 32 GiB (32\u{202F}768 MiB), the typical peak would still be at 87.5 %, \
+                    so no size is given."),
+            "{:?}",
+            item.notes
+        );
+    }
+}
+
+/// REL-F01: a custom page file of the size D4 advises while the trigger still holds (the limit at the typical peak is
+/// below the RAM plus that size: the peak came before the size was set, or Windows could not create the file) gets no
+/// size step and the note that a larger page file would not clear it. Item 402 (TC-A4) had this case without the note.
+#[test]
+fn d4_with_its_size_already_set_says_that_a_larger_page_file_would_not_clear_it() {
+    let t = memory(81_940_000_000, 3_600, 0);
+    let item = d4(
+        Inv(Some(&pagefile("custom", "C:\\pagefile.sys 29696 59392"))),
+        &t,
+    );
+    assert!(
+        item.actions
             .iter()
             .all(|a| !a.contains(" as the initial size")),
         "{:?}",
-        after.actions
+        item.actions
     );
     assert!(
-        after
-            .notes
-            .iter()
-            .any(|n| n.starts_with("The custom page file already has an initial size of at least")),
+        item.notes.iter().any(|n| n
+            == "The custom page file already has an initial size of at least 29 GiB (29\u{202F}696 MiB), which keeps \
+                the typical peak at or below 85 % of the commit limit. At that peak the limit was 76.6 GiB, less than \
+                the RAM plus that size: the peak came before the page file had this size, or Windows could not create \
+                it at this size. A larger page file would not clear this."),
         "{:?}",
-        after.notes
+        item.notes
+    );
+}
+
+/// REL-F01 (BC-3134): the optional size of a page file Windows manages and enlarges, once set, clears the trigger too:
+/// a custom page file is always advisable, so an optional size that left the typical peak at 90 % turned the
+/// information into advice. Seen failing before the fix: the optional 19 GiB, once set, gave an advised Warning.
+#[test]
+fn d4_optional_size_once_set_does_not_turn_the_information_into_advice() {
+    let t = memory_with(|m| {
+        m.detail.flat_at_limit_seconds = 3;
+        m.detail.limit_growths = 3;
+        m.detail.limit_high_max_bytes = 92 * GIB_B;
+    });
+    let before = d4(Inv(Some(&pagefile("automatic", "?:\\pagefile.sys"))), &t);
+    assert_eq!(before.state, State::Ok);
+    let (inv, after_t) = follow_d4_size_step(&before, &t).expect("the optional size");
+    let after = d4(Inv(Some(&inv)), &after_t);
+    assert_eq!(after.state, State::Ok, "{}", after.summary);
+    // A peak whose size needed exceeds the RAM gets no optional size.
+    let big = memory_with(|m| {
+        m.ram_bytes = 32 * GIB_B;
+        m.commit_peak_bytes = gib(56.0);
+        m.commit_limit_at_peak_bytes = gib(60.0);
+        m.detail.flat_at_limit_seconds = 3;
+        m.detail.limit_growths = 3;
+        m.detail.limit_high_max_bytes = gib(60.0);
+    });
+    let item = d4(Inv(Some(&pagefile("automatic", "?:\\pagefile.sys"))), &big);
+    assert!(item.actions.is_empty(), "{:?}", item.actions);
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.starts_with("No custom size is suggested")),
+        "{:?}",
+        item.notes
     );
 }
 
@@ -1628,7 +1950,8 @@ fn d4_needs_its_60_s_of_pressure_from_seconds_checked_for_a_stress_tool() {
 #[test]
 fn d4_sizes_recurring_pressure_from_the_typical_peak_and_stays_within_the_ram() {
     let s = pagefile("automatic", "?:\\pagefile.sys");
-    // 100 GB of commit on the second-highest day, 66.09 GB of RAM: 1.25 x 33.91 GB = 39.5 GiB, rounded to 40.
+    // 100 GB of commit on the second-highest day, 66.09 GB of RAM: 100 GB / 0.85 - 66.09 GB = 48.0 GiB, rounded to 49
+    // (REL-F01).
     let t = memory_with(|m| {
         m.commit_peak_bytes = 100_000_000_000;
         m.commit_limit_at_peak_bytes = 105_000_000_000;
@@ -1637,10 +1960,10 @@ fn d4_sizes_recurring_pressure_from_the_typical_peak_and_stays_within_the_ram() 
     let item = d4(Inv(Some(&s)), &t);
     assert_eq!(item.state, State::Advised);
     let action = item.actions.first().expect("the pagefile action");
-    // The maximum is capped at the 61 whole GiB of RAM instead of 2 x 40 GiB.
+    // The maximum is capped at the 61 whole GiB of RAM instead of 2 x 49 GiB.
     assert!(
-        action.contains("initial at least 40 GiB, maximum at least 61 GiB")
-            && action.contains("enter 40960 as the initial size and 62464 as the maximum"),
+        action.contains("initial at least 49 GiB, maximum at least 61 GiB")
+            && action.contains("enter 50176 as the initial size and 62464 as the maximum"),
         "{action}"
     );
     assert!(
@@ -1861,14 +2184,15 @@ fn d4_with_a_system_managed_page_file_that_grew_is_information() {
         "{}",
         item.summary
     );
-    // 92 GiB of limit with 61.6 GiB of RAM: a page file of 31 GiB at least, below 2 x the 19 GiB initial size.
+    // 92 GiB of limit with 61.6 GiB of RAM: a page file of 31 GiB at least, below 2 x the 29 GiB initial size
+    // (REL-F01).
     assert_eq!(item.actions.len(), 1, "{:?}", item.actions);
     assert!(
         item.actions[0].starts_with(
             "Optional: a custom page file size may avoid the short waits while Windows enlarges it. Give it an \
-             initial size of at least 19 GiB (19\u{202F}456 MiB) and a maximum of at least 38 GiB (38\u{202F}912 \
+             initial size of at least 29 GiB (29\u{202F}696 MiB) and a maximum of at least 58 GiB (59\u{202F}392 \
              MiB): Windows used up to about 30.4 GiB of page file here"
-        ) && item.actions[0].contains("enter 19456 as the initial size and 38912 as the maximum"),
+        ) && item.actions[0].contains("enter 29696 as the initial size and 59392 as the maximum"),
         "{}",
         item.actions[0]
     );
@@ -2164,6 +2488,37 @@ fn d4_moves_a_custom_page_file_that_is_large_enough_with_its_sizes() {
         item.actions[2].contains(
             "select C:, Custom size, enter the initial and maximum sizes that D: has now, Set"
         ) && item.actions[2].contains("select D:, No paging file, Set"),
+        "{}",
+        item.actions[2]
+    );
+}
+
+/// REL-F01, D-10: a page file Windows manages on a hard disk, with a peak that no page file size up to the RAM clears,
+/// gets no size step; the move step gives the SSD a page file Windows manages, since there are no sizes to carry.
+#[test]
+fn d4_moves_a_page_file_windows_manages_without_a_size_when_none_clears_the_pressure() {
+    let s = pagefile_on(
+        Some("D:\\pagefile.sys"),
+        &[("C:", "nvme"), ("D: E:", "hdd")],
+    );
+    let mut t = pressure_with_memory_steps(true);
+    if let Some(m) = t.memory.as_mut() {
+        m.ram_bytes = 32 * GIB_B;
+        m.commit_peak_bytes = gib(56.0);
+        m.commit_limit_at_peak_bytes = gib(59.0);
+        m.detail.limit_high_max_bytes = gib(59.0);
+    }
+    let item = d4(Inv(Some(&s)), &t);
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert_eq!(
+        d4_step_heads(&item),
+        ["A WSL2 or", "ollama.exe held part", "Move the page"],
+        "{:?}",
+        item.actions
+    );
+    assert!(
+        item.actions[2]
+            .contains("select C:, System managed size, Set; select D:, No paging file, Set"),
         "{}",
         item.actions[2]
     );

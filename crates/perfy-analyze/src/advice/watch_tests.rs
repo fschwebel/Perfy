@@ -492,6 +492,34 @@ fn post_bios_tells_integrated_graphics_no_longer_listed_apart_from_a_regression(
     );
 }
 
+/// REL-F23 (BC-3139), follow-the-advice: Integrated graphics memory (D12) advises turning the integrated graphics off
+/// when no screen uses the board's video outputs; integrated graphics turned off that way within 14 days of a BIOS
+/// change do not read as "the flash may have turned them off" alone, and the condition of the step names that advice.
+/// Seen failing before the fix: "the flash may have turned them off." and "if you did not turn them off on purpose,
+/// turn them on again".
+#[test]
+fn post_bios_names_the_integrated_graphics_advice_when_they_are_no_longer_listed() {
+    let (now, changes) = igpu_turned_off("on");
+    let item = post_bios_at(Some(&now), &changes).expect("a BIOS change");
+    assert!(
+        item.summary.starts_with(
+            "The integrated graphics are no longer listed after the BIOS change on 2026-09-29: they were turned off \
+             on purpose, as Integrated graphics memory advises when no screen uses them, or by the flash."
+        ),
+        "{}",
+        item.summary
+    );
+    assert_eq!(
+        item.actions,
+        [
+            "The integrated graphics (AMD Radeon(TM) Graphics) are no longer listed: if you did not turn them off on \
+             purpose, as Integrated graphics memory advises when no screen is connected to the board's video \
+             outputs, turn them on again in the BIOS (often called Integrated Graphics or IGD)."
+        ]
+    );
+    assert_plain(&item);
+}
+
 // --- #85 INVENTORY-BY-IDENTITY: devices paired by identity, not by index (BC-04, LE-03) ---
 
 /// The inventory history of live audit LE-03: BIOS changed 5 days ago with both GPUs listed; 2 days
@@ -578,6 +606,15 @@ fn post_bios_alerts_on_a_moved_gpu_whose_bar_is_off_now() {
     assert_eq!(
         bar,
         [("gpu.0.resizable_bar", "on before (as gpu.1), off now")]
+    );
+    // BC-3139: Resizable BAR's own last step turns it off again when a game runs worse with it, so that choice is the
+    // condition of the step (it read "Resizable BAR is off again: in the BIOS, turn ... on").
+    assert!(
+        item.actions.iter().any(|a| a
+            == "Resizable BAR is off again: unless you turned it off because a game ran worse with it, turn Above 4G \
+                Decoding and Re-Size BAR on and CSM off in the BIOS."),
+        "{:?}",
+        item.actions
     );
 }
 
@@ -872,12 +909,16 @@ fn flash_reset_the_profile() -> Vec<ChangeEvent> {
     ]
 }
 
+/// BC-3139: the SoC voltage item, the stability watch and D2's rollback lower the memory speed on purpose, so the
+/// lower speed reads as a possible reset with the choice as the step's condition; it read "the flash reset the memory
+/// profile; re-enable EXPO", which undid those steps.
 fn assert_profile_reset_found(item: &Item) {
     assert_eq!(item.state, State::Alert, "{:?}", item.notes);
     assert_eq!(
         item.actions,
         [
-            "Memory runs at 4800 MT/s instead of 6000 MT/s: the flash reset the memory profile; re-enable EXPO."
+            "Memory runs at 4800 MT/s instead of 6000 MT/s: the flash may have reset the memory profile. Unless you \
+             lowered the speed on purpose, re-enable EXPO."
         ]
     );
     assert!(

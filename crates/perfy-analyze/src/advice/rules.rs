@@ -34,8 +34,12 @@ pub const LEGACY_BAR: u64 = 256 * MIB;
 pub const COMMIT_HIGH_MIN_SECONDS: u64 = 60;
 /// D4: seconds of memory data needed to conclude "no commit pressure" [P].
 pub const COMMIT_COVERAGE_MIN_SECONDS: u64 = 3600;
-/// D4: smallest fixed pagefile advised [P].
+/// D4: smallest initial size of a custom page file advised [P].
 pub const PAGEFILE_MIN: u64 = 4 * GIB;
+/// D4 (REL-F01): the share of the commit limit (the RAM plus the page file's initial size) at or below which the
+/// advised initial size keeps the typical peak: below the 90 % that triggers D4, with a margin for the days above the
+/// typical peak [P].
+pub const PAGEFILE_TARGET_RATIO: f64 = 0.85;
 /// D7: `wifi_degraded` episodes before wired advice [P].
 pub const WIFI_DEGRADED_MIN_EPISODES: u32 = 3;
 /// D6 (248, DEC-205): separate rises of the CRC error count before the cable check is advised; one rise is a note.
@@ -1247,7 +1251,7 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
             kits.iter().cloned().collect::<Vec<_>>().join(", ")
         ));
     }
-    let first = if target < rated {
+    let mut first = if target < rated {
         format!(
             "Set the memory speed to {target} MT/s in the BIOS, the CPU's official speed with {modules}. The first \
              boot may train memory for several minutes: do not power off."
@@ -1258,14 +1262,32 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
             "Set the memory speed by hand to {target} MT/s in the BIOS (the slower kit's rated speed), with the \
              timings and voltage on Auto, rather than enabling one kit's profile. The first boot may train memory \
              for several minutes: do not power off. If the PC does not finish memory training or the stress test \
-             fails, set the memory speed back to Auto (JEDEC)."
+             fails, set the memory speed back to Auto (JEDEC).{}",
+            match official_mts {
+                Some(o) if target > o => d2_warranty(inv, "this speed does"),
+                Some(_) => String::new(),
+                None => d2_warranty(
+                    inv,
+                    "a speed above the processor's official memory speed does"
+                ),
+            }
         )
     } else {
+        // REL-F27 (BC-3140): a memory profile runs the memory beyond the processor's specification, as AMD's EXPO
+        // and Intel's XMP pages say (X.power's PBO note has the same kind of sentence).
         format!(
             "Enable {profile_text} in the BIOS. The first boot may train memory for several minutes: do not power \
-             off."
+             off.{}",
+            d2_warranty(inv, "a memory profile can do")
         )
     };
+    // REL-F14 (BC-3138): once the SoC voltage item fired, the step that raises the memory speed again states the
+    // limit, so that it does not undo that item's "set the memory to JEDEC" step blindly.
+    if is_am5(inv)
+        && let Some(s) = soc_usable(soc).filter(|s| soc_alert_fired(s))
+    {
+        first.push_str(&soc_limit_in_step(s));
+    }
     item.actions = Vec::new();
     // 249 (AR-07): a laptop's firmware rarely has a memory profile or speed setting.
     if is_laptop(inv) {
@@ -1326,8 +1348,57 @@ pub(super) fn d2_after_watch_alert(inv: Inv<'_>, item: &mut Item) {
     }
     let at = usize::from(is_laptop(inv));
     if let Some(step) = item.actions.get_mut(at) {
-        D2_AFTER_WATCH_ALERT.clone_into(step);
+        // REL-F14: the SoC voltage limit the replaced step stated stays with the step that replaces it.
+        let soc = step
+            .find(SOC_IN_STEP)
+            .and_then(|i| step.get(i..))
+            .unwrap_or_default()
+            .to_owned();
+        *step = format!("{D2_AFTER_WATCH_ALERT}{soc}");
     }
+}
+
+/// REL-F27 (BC-3140): the warranty sentence of a D2 step that runs the memory beyond the processor's specification
+/// (`what`: "a memory profile can do", "this speed does"), as the vendors state it: AMD's EXPO page (footnote GD-106:
+/// running AMD processors and memory outside AMD's published specifications, memory timing and voltage included,
+/// voids the AMD product warranty, even when enabled via AMD hardware and software) and Intel's XMP page ("Altering
+/// the frequency and/or voltage outside of Intel specifications may void the processor warranty"), both read
+/// 2026-11-22. X.power's PBO note has the AMD sentence's model, without naming the page (an AM4 card never names
+/// EXPO, #113).
+fn d2_warranty(inv: Inv<'_>, what: &str) -> String {
+    match cpu_vendor(inv) {
+        Some(CpuVendor::Amd) => format!(
+            " AMD's warranty does not cover a processor run beyond its specifications, which {what}, even through \
+             AMD's own settings."
+        ),
+        Some(CpuVendor::Intel) => format!(
+            " Intel's processor warranty may not cover a frequency or voltage set beyond Intel's specifications, which \
+             {what}."
+        ),
+        None => format!(
+            " The processor maker's warranty may not cover a processor run beyond its specifications, which {what}."
+        ),
+    }
+}
+
+/// REL-F14: the start of the sentence on the SoC voltage limit in D2's speed step ([`soc_limit_in_step`]).
+const SOC_IN_STEP: &str = " Keep the SoC voltage at or below";
+
+/// REL-F14 (BC-3138): whether the SoC voltage item gave its Warning in the window: a sustained excess (250, DEC-209),
+/// also when the last day is back within the limit and the item has become information.
+fn soc_alert_fired(soc: &SocVoltageSummary) -> bool {
+    volts_above_limit(soc.peak_volts) && soc.sustained_minutes >= SOC_SUSTAINED_MINUTES
+}
+
+/// REL-F14: the sentence of D2's speed step once the SoC voltage item fired. That item's step sets the memory to JEDEC
+/// or the official speed; D2's step raises it again, so it states the limit and how to keep it.
+fn soc_limit_in_step(soc: &SocVoltageSummary) -> String {
+    format!(
+        "{SOC_IN_STEP} {SOC_LIMIT_V:.2} V, the limit of AMD's AM5 guidance: it reached {:.2} V on {} (see the SoC \
+         voltage item), so after this change check it in the BIOS and lower it by hand if it is higher.",
+        soc.peak_volts,
+        Date::of(soc.peak_at)
+    )
 }
 
 /// D2's step on the memory controller clock of an AMD platform (382/T1-07): up to the speed at which the memory
@@ -1796,6 +1867,13 @@ pub fn d3(inv: Inv<'_>, changes: &[ChangeEvent]) -> Item {
             ),
         };
         g.note("bitlocker.c");
+        // REL-F13 (BC-3137): Intel's Arc cards (a discrete GPU of PCI vendor 8086) need Resizable BAR on, so with one
+        // of them D3 gives no step that turns it off again (the BIOS setting is one for every card).
+        let arc = candidates.iter().any(|i| {
+            inv.get(&format!("gpu.{i}.device"))
+                .and_then(GpuVendor::of_device)
+                == Some(GpuVendor::Intel)
+        });
         item.actions = Vec::new();
         // 249 (AR-07): a laptop's firmware rarely has a Re-Size BAR setting.
         if is_laptop(inv) {
@@ -1827,9 +1905,18 @@ pub fn d3(inv: Inv<'_>, changes: &[ChangeEvent]) -> Item {
             "Enable Re-Size BAR (with Above 4G Decoding, CSM off) in the BIOS, after the BIOS update (see BIOS \
              update) when it is advised."
                 .to_owned(),
-            "Perfy checks the BAR size after the reboot. If a game runs worse with it, turn Re-Size BAR off again \
-             in the BIOS."
-                .to_owned(),
+            if arc {
+                // Intel support 000091128 (Intel Arc Graphics, Desktop Quick Start Guide, reviewed 2025-12-02) and
+                // 000092416 (reviewed 2024-12-03), read 2026-11-22: "Resizable BAR must be enabled for optimal
+                // performance in all applications" with Arc A-Series and B-Series graphics.
+                "Perfy checks the BAR size after the reboot. Leave Re-Size BAR on: Intel states that it must be on \
+                 for optimal performance in all applications with its Arc graphics cards."
+                    .to_owned()
+            } else {
+                "Perfy checks the BAR size after the reboot. If a game runs worse with it, turn Re-Size BAR off again \
+                 in the BIOS."
+                    .to_owned()
+            },
         ]);
         item.evidence.push(Evidence::derived(
             "preconditions not read",
@@ -1979,8 +2066,14 @@ fn hdd_paging_note(hdd: &[(String, String)]) -> String {
 
 /// D-10: the step that moves the page file from the hard disk's drives `hdd` to the SSD's drive `to`. After the size
 /// step (`after_size`), that step has already given `to` a page file, so this one turns off the others; otherwise
-/// it carries their sizes.
-fn move_pagefile_step(hdd: &[(String, String)], to: &str, after_size: bool) -> String {
+/// it carries their sizes, or, for a page file Windows manages (`system_managed`, REL-F01: no size step when no size
+/// up to the RAM clears the pressure), gives `to` a page file Windows manages.
+fn move_pagefile_step(
+    hdd: &[(String, String)],
+    to: &str,
+    after_size: bool,
+    system_managed: bool,
+) -> String {
     let letters: Vec<String> = hdd.iter().map(|(l, _)| l.clone()).collect();
     let what = if hdd.len() == 1 {
         "the page file"
@@ -1996,6 +2089,12 @@ fn move_pagefile_step(hdd: &[(String, String)], to: &str, after_size: bool) -> S
         format!(
             "Move {what} from {}, to {to}, an SSD: once the step above has given {to} a page file, in the same \
              dialog ({PAGEFILE_DIALOG_PATH}) {off}, then OK, and restart. Free, and reversible in the same dialog.",
+            hdd_drives_text(hdd)
+        )
+    } else if system_managed {
+        format!(
+            "Move {what} from {}, to {to}, an SSD: in the page file dialog ({PAGEFILE_DIALOG_PATH}) select {to}, \
+             System managed size, Set; {off}; then OK, and restart. Free, and reversible in the same dialog.",
             hdd_drives_text(hdd)
         )
     } else {
@@ -2035,6 +2134,65 @@ fn ssd_drive(inv: Inv<'_>, away: &[(String, String)]) -> Option<(String, String)
 /// D4's missing input while it concludes on pressure (245).
 const EXHAUSTION_NOT_READ: &str = "System log: Resource-Exhaustion-Detector events (a program refused memory) are not \
      read, so whether anything failed is not known";
+
+/// The words of D4's size step after its subject ("Give the page file on C: a custom size: initial at least ..."):
+/// [`d4_sizes_page_file`] finds the step by them (REL-F01).
+const SIZE_STEP: &str = "a custom size: initial at least";
+/// The start of D4's note when no page file up to the size of the RAM keeps the typical peak at or below
+/// [`PAGEFILE_TARGET_RATIO`] of the limit (REL-F01).
+const NO_SIZE_CLEARS: &str = "No page file up to the size of the RAM";
+/// The start of D4's note when the custom page file already has the size D4 would advise (REL-F01).
+const SIZE_ALREADY_SET: &str = "The custom page file already has an initial size of at least";
+/// D4's note above the cap of DEC-142.
+const UNUSUAL_PEAK: &str = "The peak is unusual: a page file sized for it would be larger than the RAM, so no size is advised.";
+
+/// Whether D4's item gives its page file size step (REL-F01): X.commit chains only to that step.
+pub fn d4_sizes_page_file(item: &Item) -> bool {
+    item.rule == RuleId::D4
+        && item.check == Check::DayZero
+        && item.actions.iter().any(|a| a.contains(SIZE_STEP))
+}
+
+/// Whether D4's item found that no page file size clears its finding (REL-F01): above the cap of DEC-142, no size up
+/// to the RAM reaching [`PAGEFILE_TARGET_RATIO`], or the custom page file already that large. X.commit then gives
+/// no page file step of its own.
+pub fn d4_no_page_file_size(item: &Item) -> bool {
+    item.rule == RuleId::D4
+        && item.check == Check::DayZero
+        && item.notes.iter().any(|n| {
+            n.starts_with(NO_SIZE_CLEARS) || n.starts_with(SIZE_ALREADY_SET) || n == UNUSUAL_PEAK
+        })
+}
+
+/// D4's initial page file size in MiB (REL-F01): the size that keeps the typical peak `peak` at or below
+/// [`PAGEFILE_TARGET_RATIO`] of the commit limit with `ram` bytes of RAM (peak / 0.85 − RAM), rounded up to whole
+/// GiB, or to whole MiB where whole GiB would exceed the RAM, and at least [`PAGEFILE_MIN`] (at most the RAM). `Err`
+/// with the cap, the RAM in whole MiB (at least 1 GiB), when the size needed exceeds it.
+fn pagefile_initial_mib(peak: u64, ram: u64) -> Result<u64, u64> {
+    let cap = (ram / MIB).max(1024);
+    let needed = (peak as f64 / PAGEFILE_TARGET_RATIO - ram as f64).max(0.0);
+    let whole_gib = ((needed / GIB as f64).ceil() as u64).saturating_mul(1024);
+    let mib = if whole_gib <= cap {
+        whole_gib
+    } else {
+        (needed / MIB as f64).ceil() as u64
+    };
+    if mib <= cap {
+        Ok(mib.max((PAGEFILE_MIN / MIB).min(cap)))
+    } else {
+        Err(cap)
+    }
+}
+
+/// A page file size in MiB as D4's texts give it in GiB: whole GiB as an integer ("29"), else with one decimal
+/// ("61.3").
+fn gib_of_mib(mib: u64) -> String {
+    if mib.is_multiple_of(1024) {
+        (mib / 1024).to_string()
+    } else {
+        format!("{:.1}", mib as f64 / 1024.0)
+    }
+}
 
 /// D4 commit pressure, its cause and its episodes first among the evidence (DEC-206).
 pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
@@ -2241,8 +2399,9 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         }
         return g.finish(item);
     }
-    // DEC-142: the advised pagefile never exceeds the RAM. A size above it means the peak is unusual (a stress
-    // test the seed list does not know, or a leak): say so, name the holder, change nothing.
+    // DEC-142: the advised pagefile never exceeds the RAM. A peak whose 1.25 × (peak − RAM) exceeds the RAM is
+    // unusual (a stress test the seed list does not know, or a leak): say so, name the holder, change nothing.
+    // REL-F01: below that, a peak whose size needed exceeds the RAM gets the advised item without a size step.
     let deficit = m.commit_peak_bytes.saturating_sub(m.ram_bytes) as f64 * 1.25;
     if m.ram_bytes == 0 || deficit > m.ram_bytes as f64 {
         item.state = State::Ok;
@@ -2266,10 +2425,7 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
                 gib_text(m.ram_bytes)
             ),
         };
-        item.notes.push(
-            "The peak is unusual: a page file sized for it would be larger than the RAM, so no size is advised."
-                .to_owned(),
-        );
+        item.notes.push(UNUSUAL_PEAK.to_owned());
         return g.finish(item);
     }
     let d = &m.detail;
@@ -2294,9 +2450,13 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     item.confidence = Some(ConfidenceClass::Medium);
     item.why = Some(D4_DIAGNOSIS.to_owned());
     let ram_gib = m.ram_bytes / GIB;
-    let initial =
-        ((deficit.max(PAGEFILE_MIN as f64) / GIB as f64).ceil() as u64).min(ram_gib.max(1));
-    let initial_mib = initial.saturating_mul(1024);
+    // REL-F01: the initial size keeps the typical peak at or below 85 % of the commit limit, so that the step, once
+    // followed, clears the 90 % trigger (1.25 × (peak − RAM) left it at 90 % or more whenever peak ≤ 1.8 × RAM).
+    // `Err`: even a page file as large as the RAM would not, and no size is given.
+    let sizing = pagefile_initial_mib(m.commit_peak_bytes, m.ram_bytes);
+    let initial_mib = match sizing {
+        Ok(mib) | Err(mib) => mib,
+    };
     // DEC-204: never a maximum below the largest page file Windows used in the window (the highest limit of the high
     // seconds less the RAM, a lower bound of what Windows allows).
     let measured_mib = d
@@ -2309,6 +2469,12 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         .min(ram_gib.saturating_mul(1024))
         .max(initial_mib)
         .max(measured_mib);
+    // REL-F01: the typical peak's share of a limit with a page file as large as the RAM, for the note that no size
+    // clears the pressure.
+    let at_cap_pct = |cap_mib: u64| {
+        m.commit_peak_bytes as f64 * 100.0
+            / (m.ram_bytes as f64 + cap_mib as f64 * MIB as f64).max(1.0)
+    };
     // 245: "the RAM ran short" needs 60 s below 10 % available on 2 days; less is a measured line, not a finding.
     let ram_short = d
         .low_available_days
@@ -2340,7 +2506,7 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         plural(days_high, "day", "days"),
         duration(longest)
     );
-    let size = |mib: u64| format!("{} GiB ({} MiB)", mib / 1024, grouped(mib));
+    let size = |mib: u64| format!("{} GiB ({} MiB)", gib_of_mib(mib), grouped(mib));
     if !(advisable && recurs) {
         // Information (DEC-204, DEC-205): nothing to fix.
         item.state = State::Ok;
@@ -2366,7 +2532,17 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
                 FLAT_AT_LIMIT_RATIO * 100.0
             )
         };
-        if system_managed && !flat && d.limit_growths > 0 {
+        // REL-F01 (BC-3134): a custom size is always advisable, so the optional size is one that clears the trigger
+        // once set; when no size up to the RAM does, none is suggested.
+        if system_managed && !flat && d.limit_growths > 0 && sizing.is_err() {
+            item.notes.push(format!(
+                "No custom size is suggested: even a page file of {}, the size of the RAM, would leave the typical \
+                 peak at {:.1} % of the commit limit, above the {:.0} % a custom size has to reach.",
+                size(initial_mib),
+                at_cap_pct(initial_mib),
+                PAGEFILE_TARGET_RATIO * 100.0
+            ));
+        } else if system_managed && !flat && d.limit_growths > 0 {
             // 382/T1-37: the largest page file used, computed; one statement per sentence; the dialog's path.
             item.actions.push(format!(
                 "Optional: a custom page file size may avoid the short waits while Windows enlarges it. Give it an \
@@ -2433,11 +2609,20 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             m.peak_days
         ));
     }
+    // REL-F01: the custom page file's initial sizes added up, when it has a custom size.
+    let custom_initial = config
+        .filter(|_| mode == Some("custom"))
+        .and_then(value::pagefile_sizes)
+        .map(|entries| entries.iter().map(|e| e.1).fold(0u64, u64::saturating_add));
+    // The size step is given when a size up to the RAM clears the trigger and the custom page file is smaller.
+    let sized = sizing.is_ok() && custom_initial.is_none_or(|c| c < initial_mib);
     if m.peak_days_not_checked > 0 {
         item.notes.push(format!(
             "The peaks of {} were not checked for a running stress test (the bound of process-row reads of one \
-             evaluation): the size comes from the other days and may be too small.",
-            plural(m.peak_days_not_checked as usize, "day", "days")
+             evaluation): {} comes from the other days and may be too {}.",
+            plural(m.peak_days_not_checked as usize, "day", "days"),
+            if sized { "the size" } else { "the typical peak" },
+            if sized { "small" } else { "low" }
         ));
     }
     if let Some(s) = &m.stress {
@@ -2476,16 +2661,24 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     }
     let size_letter = ssd.as_ref().map_or("C:", |(l, _)| l.as_str());
     let mut pagefile_steps = Vec::new();
-    let fixed_enough = mode == Some("custom")
-        && config
-            .and_then(value::pagefile_sizes)
-            .is_some_and(|entries| {
-                entries.iter().map(|e| e.1).fold(0u64, u64::saturating_add) >= initial_mib
-            });
-    if fixed_enough {
+    let target = PAGEFILE_TARGET_RATIO * 100.0;
+    if sizing.is_err() {
+        // REL-F01: the size step would leave the trigger met once followed; say so instead of giving it.
         item.notes.push(format!(
-            "The custom page file already has an initial size of at least {}.",
-            size(initial_mib)
+            "{NO_SIZE_CLEARS} keeps the typical peak at or below {target:.0} % of the commit limit: with a page file \
+             of {}, the typical peak would still be at {:.1} %, so no size is given.",
+            size(initial_mib),
+            at_cap_pct(initial_mib)
+        ));
+    } else if !sized {
+        // REL-F01: a custom page file of this size keeps the typical peak at 85 % of the limit or less once in use,
+        // so a trigger still met says that it was not in use at that peak.
+        item.notes.push(format!(
+            "{SIZE_ALREADY_SET} {}, which keeps the typical peak at or below {target:.0} % of the commit limit. At \
+             that peak the limit was {}, less than the RAM plus that size: the peak came before the page file had \
+             this size, or Windows could not create it at this size. A larger page file would not clear this.",
+            size(initial_mib),
+            gib_text(m.commit_limit_at_peak_bytes)
         ));
     } else {
         // LUI-61: GiB to read, with the MiB value the Windows dialog takes (it labels it MB). Item 373: the dialog's
@@ -2493,29 +2686,30 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         // 382/T1-36: "turn it on on" was a doubled word in the branch no fixture reached. D-10: on the SSD the page file
         // moves to.
         pagefile_steps.push(format!(
-            "{} a custom size: initial at least {} GiB, maximum at least {} GiB. {}, enter {} as the initial size and \
-             {} as the maximum (the dialog counts in MB), then Set, OK, and restart. Free, and reversible in the same \
-             dialog.",
+            "{} {SIZE_STEP} {} GiB, maximum at least {} GiB. {}, enter {} as the initial size and {} as the maximum \
+             (the dialog counts in MB), then Set, OK, and restart. Free, and reversible in the same dialog.",
             if mode == Some("none") {
                 format!("The page file is off. Turn it on for {size_letter} with")
             } else {
                 format!("Give the page file on {size_letter}")
             },
-            initial_mib / 1024,
-            maximum_mib / 1024,
+            gib_of_mib(initial_mib),
+            gib_of_mib(maximum_mib),
             pagefile_dialog(size_letter),
             initial_mib,
             maximum_mib
         ));
         item.notes.push(format!(
-            "The sizes: the initial size is how far the typical peak went above the RAM, plus 25 % (between {} GiB \
-             and the size of the RAM), assuming the peaks of the last {MEMORY_DAYS} days recur; the maximum is twice \
-             the initial size, at most the size of the RAM, and never below the largest page file Windows used here.",
+            "The sizes: the initial size keeps the typical peak at or below {target:.0} % of the commit limit (the \
+             RAM plus the page file): the typical peak divided by {PAGEFILE_TARGET_RATIO}, less the RAM, rounded up, \
+             between {} GiB and the size of the RAM, assuming the peaks of the last {MEMORY_DAYS} days recur; the \
+             maximum is twice the initial size, at most the size of the RAM, and never below the largest page file \
+             Windows used here.",
             PAGEFILE_MIN / GIB
         ));
     }
     if let Some((to, _)) = &ssd {
-        pagefile_steps.push(move_pagefile_step(&hdd, to, !fixed_enough));
+        pagefile_steps.push(move_pagefile_step(&hdd, to, sized, system_managed));
     }
     // The steps that free memory: a WSL cap and unloading models (D-10: first when the page file is on a hard disk).
     let mut memory_steps = Vec::new();
