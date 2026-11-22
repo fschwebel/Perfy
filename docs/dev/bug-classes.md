@@ -15800,3 +15800,237 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   sentence names no vendor page, so an AM4 card never reads EXPO).
 - **Instances**:
   - 2026-11-22 (item 403): D2's profile step and the hand-set speed of two kits (fixed).
+### BC-3146 A step that takes the monitor's preferred refresh rate for the rate Windows runs
+
+- **Class**: a step acts on `display.0.mode`, the preferred timing of the monitor's EDID, as if it were the refresh
+  rate Windows runs the display at, so it can lower the frame rate or claim a rate the user cannot find; once the step
+  is followed the inventory still reads the same mode and the step comes back.
+- **Seen in**: item 405 (2026-11-22, reliability report REL-F02, §3.2 interaction 2): GAME.cpu1t's "Cap the frame
+  rate at the display's 60 Hz" for a game at 100 fps on a 144 Hz monitor whose EDID prefers 60 Hz, and GAME.display's
+  "Set the refresh rate to 144 Hz ...: the monitor advertises up to 144 Hz and runs at 60 Hz".
+- **Search**: the readers of `display(` and `display_max_hz(` in `crates/perfy-analyze/src/advice/` (`rg -n
+  "display\(|display_max_hz\(" crates/perfy-analyze/src/advice`): GAME.cpu1t's cap step (removed), GAME.display's
+  refresh step (a check without a running rate, no ceiling), GAME.display's summaries and cap steps that name "the
+  N Hz display" and "the N Hz refresh" (open: they raise a cap, never lower one; RD-08 reads the running rate),
+  GAME.gpu's text and its bound `refresh / fps` (open, REL-F24 after RD-08), GAME.gpupower's "close to the display's
+  refresh" (open, information). The classifier's capped and vsync tests read the same mode (`mapper.rs`, outside
+  this item, unchanged by decision).
+- **Regression test**: `perfy-analyze`
+  `advice::workload_rules::reliability_tests::after_the_refresh_check_no_step_caps_the_frame_rate_at_the_preferred_mode`
+  (fails before the fix: the refresh step said "runs at 60 Hz"), and
+  `tests::a_main_thread_limit_on_an_x3d_part_always_has_a_step_and_no_frame_cap`.
+- **Instances**:
+  - 2026-11-22 (item 405): GAME.cpu1t's frame-cap step (removed with `FPS_OVER_REFRESH` and
+    `game_fps_over_refresh`) and GAME.display's refresh step (fixed). The texts that name the mode's rate stay until
+    RD-08 (open).
+
+### BC-3147 A GPU or VRAM purchase without the laptop test
+
+- **Class**: an item offers a graphics card, or sizes one, on a PC whose graphics chip is soldered to its board: the
+  processor and cooler purchases read the shared laptop test (BC-2947), the GPU and VRAM purchases did not.
+- **Seen in**: item 405 (2026-11-22, REL-F03): GAME.gpu, VR.gpu, AI.vram and AI.membw offered a card, GAME.vram and
+  RENDER.vram sized one, on a laptop.
+- **Search**: every `Purchase {` of the workload rules (`rg -n "Purchase \{" crates/perfy-analyze/src/advice`):
+  GAME.gpu, VR.gpu, AI.vram, AI.membw (fixed: `gpu_on_laptop`, the note `LAPTOP_NO_GPU_PURCHASE`, free steps kept),
+  GAME.vram and RENDER.vram (held, BC-3159, with the laptop note on a laptop); BUILD.cpu and RENDER.cpu (laptop test
+  since BC-2947), X.cooling (laptop branch), X.nvme (none on a laptop, D-13), X.memory (soldered memory refused; a
+  laptop's SO-DIMM slots can take more), GAME.vsync's display and GAME.disk's SSD (a laptop takes both: fine).
+- **Regression test**: `perfy-analyze`
+  `advice::workload_rules::reliability_tests::a_laptop_gets_no_gpu_or_vram_purchase_and_keeps_the_free_steps`
+  (fails before the fix: GAME.gpu bought "a higher GPU tier" on the laptop).
+- **Instances**:
+  - 2026-11-22 (item 405): the six items above (fixed).
+
+### BC-3148 A ceiling that does not say what kind of figure it gives
+
+- **Class**: a gain figure is printed without its kind, so an estimate reads as a bound: the window put every
+  ceiling under "Upper bound of the gain", estimates included.
+- **Seen in**: item 405 (2026-11-22, REL-F04): X.memory's token rate and AI.bandwidth's formula (estimates without the
+  word), BUILD.link, BUILD.cpu and RENDER.cpu, GAME.ecores, AI.membw's memory profile and X.cooling (bounds without
+  the word); VR.gpu's assumed tier (BC-3152).
+- **Search**: every `item.ceiling =` of `crates/perfy-analyze/src/advice/workload_*.rs`: each states its kind now:
+  upper bounds (GAME.gpu already did; BUILD.link, BUILD.cpu and RENDER.cpu, GAME.ecores, AI.membw's memory profile,
+  X.cooling "measured on this PC", fixed), estimates (AI.membw's placement and GAME.gpupower already did; AI.bandwidth
+  and X.memory, fixed); X.power's ceilings give no figure (fine); GAME.display's are removed (BC-3155). Outside these
+  files, the day-0 ceilings say "at most" or "up to" without naming the kind: D12 (`cpu_rules.rs`), D2 (`rules.rs`),
+  D6 (`slots.rs`), D11 (`ssd.rs`, no figure) (open).
+- **Regression test**: `perfy-analyze` `advice::workload_rules::reliability_tests::the_token_rate_ceilings_say_they_are_estimates`
+  and `the_bounds_say_they_are_upper_bounds` (both fail before the fix), and the workload property test
+  `advice_never_buys_early_ranks_free_fixes_first_and_cites_evidence` (every ceiling with a share, a ratio or a token
+  rate names its kind).
+- **Instances**:
+  - 2026-11-22 (item 405): the ceilings above (fixed); the day-0 ceilings (open, outside the workload rules).
+
+### BC-3149 A label that names one kind for every value under it
+
+- **Class**: a window label asserts a property of every text placed after it ("Upper bound of the gain: ..."), while
+  the service sends texts of several kinds.
+- **Seen in**: item 405 (2026-11-22, REL-F04): the Advice page's ceiling line and the report's.
+- **Search**: the labels the window and the report put before a service text (`rg -n "format!\(\"[A-Z][a-z ]+: \{"
+  crates/perfy/src/ui/pages/advice.rs crates/perfy/src/cli/report.rs`): the ceiling (fixed: "Possible gain"), the
+  purchase ("Purchase, <cost and status>", the service's own words), "Do first", "Cause", "When", "Missing inputs"
+  (names, fine). The Now page's AI token ceiling has no such label (its text says "About").
+- **Regression test**: `perfy` `ui_advice` (the ceiling's value starts with "Possible gain: ") and the goldens
+  `advice-page.txt` and `report-documents.md`.
+- **Instances**:
+  - 2026-11-22 (item 405): `pages::advice::row_content` and `cli::report` (fixed; no wire change).
+
+### BC-3150 The first discrete GPU used for an item about another card
+
+- **Class**: with two discrete cards, an item sizes or estimates against the inventory's first discrete GPU by
+  index while its device line names the card that held the model or limited the work.
+- **Seen in**: item 405 (2026-11-22, REL-F07): AI.vram, AI.membw and AI.vramtaken compared the model's need with the
+  first card's VRAM, and AI.membw and AI.bandwidth took its bandwidth fact.
+- **Search**: the callers of `Ctx::discrete_gpu` and `Ctx::gpu_fact` (`rg -n "discrete_gpu\(\)|gpu_fact"
+  crates/perfy-analyze/src/advice`): AI.membw, AI.vram, `others_cover_spill`, AI.bandwidth (fixed: `Ctx::gpu_named`
+  with `workload_device::card_device`); GAME.vram and RENDER.vram no longer size (BC-3159); AI.membw's "no discrete
+  GPU" test (existence only, fine). The vendor-named steps (GAME.gpu's upscaler, GAME.gpupower's settings note,
+  RENDER.cpu's encoder) follow the primary GPU's vendor (PG-10, `rules::gpu_vendor`), which differs from the item's
+  card only with two cards of different vendors (open; a test asserts the primary GPU's vendor).
+- **Regression test**: `perfy-analyze`
+  `advice::workload_rules::reliability_tests::with_two_cards_the_ai_items_size_against_the_card_that_ran_the_model`
+  (fails before the fix: the 20.7 GiB need "fits in the installed 24.0 GiB" of the first card).
+- **Instances**:
+  - 2026-11-22 (item 405): the AI items above (fixed); the vendor-named steps (open).
+
+### BC-3151 A size drawn from readings that cannot measure the need
+
+- **Class**: a purchase size comes from a reading that cannot show the need: commit counts memory reserved and never
+  used, and the memory in use cannot exceed the installed RAM.
+- **Seen in**: item 405 (2026-11-22, REL-F06): X.memory's RAM kit, 1.15 × the typical daily peak of the larger of
+  commit and the memory in use.
+- **Search**: the sizes the workload rules give (`rg -n "GB kit|VRAM class|needs about" crates/perfy-analyze/src/advice`):
+  X.memory (fixed: no kit size, the note `RAM_SIZE_NOT_GIVEN`; the peak still decides whether the step is given),
+  AI.vram's adapter-level peak (already no size, T4-19), AI.vram from the AI process's own memory (kept by decision),
+  GAME.vram (held, BC-3159). D4's page file size from commit is X.commit's and D4's (track 403).
+- **Regression test**: `perfy-analyze` `advice::workload_rules::reliability_tests::x_memory_gives_the_ram_step_without_a_kit_size`
+  (fails before the fix: "a 2 × 24 GB DDR5 kit (48 GB) ...").
+- **Instances**:
+  - 2026-11-22 (item 405): X.memory (fixed).
+
+### BC-3152 A gain figure from an assumed speed-up
+
+- **Class**: a ceiling illustrates a purchase with a speed-up that was assumed, not measured nor bounded.
+- **Seen in**: item 405 (2026-11-22, REL-F12): VR.gpu's "With a GPU about 1.5 times as fast" (`GPU_TIER_SPEEDUP`),
+  which DEC-204 had removed from GAME.gpu.
+- **Search**: constant speed-ups in the ceilings (`rg -n "SPEEDUP|times as fast" crates/perfy-analyze/src/advice`):
+  VR.gpu (fixed: no ceiling, the constant removed); AI.membw's memory profile takes the measured speeds (T4-03);
+  GAME.gpupower's 1-3 % is an estimate from published tests and says so (fine).
+- **Regression test**: `perfy-analyze` `advice::workload_rules::reliability_tests::vr_gpu_gives_no_ceiling_from_an_assumed_tier`
+  (fails before the fix).
+- **Instances**:
+  - 2026-11-22 (item 405): VR.gpu (fixed).
+
+### BC-3153 A hardware property that is not known taken as the advised case
+
+- **Class**: a rule treats a processor whose behaviour the facts table does not give as if it had the behaviour that
+  leads to advice and a purchase.
+- **Seen in**: item 405 (2026-11-22, REL-F08): X.cooling took AMD processors before Zen 4 and processors outside the
+  table as not boosting to their limit by design: cooling steps, a cooler purchase and the 1 / (1 − loss) figure.
+- **Search**: the readers of the CPU facts table that decide a state (`rg -n "boosts_to_limit|cpu_row\("
+  crates/perfy-analyze/src/advice/workload_*.rs`): X.cooling (fixed: information without the purchase and the
+  figure); BUILD.cpu without a row (a note, no purchase, fine); X.power without a row (generic texts, information,
+  fine); GAME.cpu1t's X3D test (checks worded as conditions when the placement is unknown, fine). D14 on rows without
+  Intel's default profile (REL-F09, `cpu_rules.rs`, outside these files, open).
+- **Regression test**: `perfy-analyze`
+  `advice::workload_rules::reliability_tests::x_cooling_is_information_where_the_boost_behaviour_is_not_known`
+  (fails before the fix: the Ryzen 9 5950X was advised).
+- **Instances**:
+  - 2026-11-22 (item 405): X.cooling (fixed).
+
+### BC-3154 One limit named as the cause where the rollups cannot tell it from another
+
+- **Class**: a text names one limit as the one that set the clock ("the power limit, not the cooling") while the
+  label rollups count the limits per day, not per second, and another limit held in the same time.
+- **Seen in**: item 405 (2026-11-22, REL-F15): X.power with `thermal_limit` in the same seconds (RunA S7: `ppt_limit`
+  21 s, `thermal_limit` 118 of 118 s), seconds that X.cooling leaves out as power-limited.
+- **Search**: the texts that rule a cause out (`rg -n "not the cooling|not the temperature" crates/perfy-analyze/src/advice`):
+  X.power (fixed: "a power or temperature limit" when `thermal_limit` held on a day with power-limit seconds, with
+  the time bound and the ceiling of an unknown cause); GAME.gpupower's "the power budget, not the temperature" is
+  bounded by its gate (the hotspot limit on less than 10 % of the power seconds) and says so (fine); X.vrm says it
+  cannot tell heat from a current limit (fine).
+- **Regression test**: `perfy-analyze`
+  `advice::workload_rules::reliability_tests::x_power_says_power_or_temperature_when_the_temperature_limit_also_held`
+  (fails before the fix).
+- **Instances**:
+  - 2026-11-22 (item 405): X.power (fixed).
+
+### BC-3155 A figure for each game from one median over every game
+
+- **Class**: a frame rate or gain is stated for "the game" from a median taken over every game's seconds, so a game
+  with less headroom than the median is promised more than it can get.
+- **Seen in**: item 405 (2026-11-22, REL-F16): GAME.display's "the PC could deliver at most about N frames per second"
+  and its ceilings, from the one headroom median of the capped time.
+- **Search**: the readers of `WorkloadTelemetry::headroom` and of the sessions' median frame rate in figures:
+  GAME.display (fixed: no figure, steps kept; per-game medians are not among the inputs); its SPIN-CAP state
+  ("would give less than 10 % more frames per second", information) and GAME.gpu's bound `refresh / fps` from the
+  median frame rate of every GPU-bound session (open: per-game medians need the collector to read them).
+- **Regression test**: `perfy-analyze`
+  `advice::workload_rules::reliability_tests::game_display_gives_no_figure_from_the_headroom_of_all_games` (fails
+  before the fix: "(1.82 ×)").
+- **Instances**:
+  - 2026-11-22 (item 405): GAME.display (fixed); the SPIN-CAP sentence and GAME.gpu's bound (open).
+
+### BC-3156 A default setting taken as the configured one
+
+- **Class**: a text takes a setting's default for its value while Perfy does not read the setting, so the step can
+  lower a value the user set or claim a cap that is not the one in force.
+- **Seen in**: item 405 (2026-11-22, REL-F19): BUILD.vmcap called half of the RAM "WSL's default memory cap" and told a
+  file Perfy did not read to be raised, or created with a line "that raises it".
+- **Search**: the texts that state a value Perfy does not read (`rg -n "memory=|default memory cap|Perfy reads only|did
+  not check" crates/perfy-analyze/src/advice`): BUILD.vmcap (fixed: the summary says "unless .wslconfig sets another",
+  the steps set the line only when it is missing or lower); GAME.display's running refresh rate (BC-3146); D4's note
+  "Virtual machines held about half of the RAM together, WSL's default memory cap, ..." (`rules.rs`, outside the
+  workload rules, open); D14's limits (read by the broker, fine).
+- **Regression test**: `perfy-analyze`
+  `advice::workload_rules::reliability_tests::the_wsl_cap_texts_hold_whether_or_not_wslconfig_sets_the_memory` (fails
+  before the fix).
+- **Instances**:
+  - 2026-11-22 (item 405): BUILD.vmcap (fixed); D4's note (open).
+
+### BC-3157 A laptop step that does not tell battery from AC power
+
+- **Class**: a step to raise a limit or change a setting applies to a laptop's battery state, where Windows or the
+  driver lowers it by design, and the workload inputs do not tell the seconds on battery from those on AC power.
+- **Seen in**: item 405 (2026-11-22, REL-F20): GAME.display's "Raise the frame cap" on a laptop.
+- **Search**: the workload steps that raise a cap or a power setting (`rg -n "Raise|raise|power plan|power mode"
+  crates/perfy-analyze/src/advice/workload_*.rs`): GAME.display's cap steps and its note after the refresh step
+  (fixed: "when the laptop is plugged in" and "leave that one" for a battery cap); GAME.ecores' Balanced plan and
+  power mode steps on a laptop mostly on battery (open: D13 reads the power source, the workload rules do not);
+  GAME.gpupower on a laptop (information, no step, open). Telling them apart needs the power source per second of the
+  condition in the workload inputs (a collector read, no wire change).
+- **Regression test**: `perfy-analyze`
+  `advice::workload_rules::reliability_tests::on_a_laptop_the_cap_step_leaves_a_battery_cap_alone` (fails before the
+  fix).
+- **Instances**:
+  - 2026-11-22 (item 405): GAME.display (fixed); GAME.ecores and GAME.gpupower (open).
+
+### BC-3158 Hardware threads counted as equal across core types
+
+- **Class**: a bound counts hardware threads as if each did the same work, while an E-core's thread does less than a
+  P-core's.
+- **Seen in**: item 405 (2026-11-22, reliability report §6): the CPU purchase bound of BUILD.cpu and RENDER.cpu
+  (`workload_cpu::build_purchase`) on sockets with E-cores ("32 hardware threads instead of 20" on an i5-13600K).
+- **Search**: the readers of `CpuSpec::threads` (`rg -n "\.threads" crates/perfy-analyze/src/advice`): the purchase
+  bound (fixed: no figure when this processor or a larger row of the socket has E-cores, the purchase and its gate
+  kept); AI.cpusplit's note states the counts as facts (fine).
+- **Regression test**: `perfy-analyze`
+  `advice::workload_rules::reliability_tests::a_cpu_purchase_on_a_hybrid_socket_gives_no_thread_bound` (fails before
+  the fix).
+- **Instances**:
+  - 2026-11-22 (item 405): `build_purchase` (fixed).
+
+### BC-3159 A purchase sized from a detection whose onset has no evidence
+
+- **Class**: a purchase and its size rest on a condition whose threshold has not been checked against a measurement
+  of the limit it stands for.
+- **Seen in**: item 405 (2026-11-22, reliability report §6, the hold): GAME.vram's gaming class and RENDER.vram's
+  "more than the current card" rest on the spill onset (`score::SPILL_S`), which can set the VRAM limit on its own.
+- **Search**: the purchases gated by the VRAM spill (`rg -n "Tag::Spill|SPILL_SHARE" crates/perfy-analyze/src/advice`):
+  GAME.vram and RENDER.vram (held: free steps kept, no purchase or size, the note `VRAM_SIZE_HELD`); AI.vram sizes
+  from the AI process's own memory, not the spill (kept by decision).
+- **Regression test**: `perfy-analyze`
+  `advice::workload_rules::reliability_tests::game_and_render_vram_hold_the_purchase_and_the_size` (fails before the
+  hold: "a GPU of the 24 GB VRAM class ...").
+- **Instances**:
+  - 2026-11-22 (item 405): GAME.vram and RENDER.vram (held until a measurement supports the onset).

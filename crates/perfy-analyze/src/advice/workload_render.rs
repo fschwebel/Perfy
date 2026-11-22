@@ -54,9 +54,6 @@ const VIDEO_EXPORTERS: [&str; 14] = [
 /// 249: command-line encoders without a hardware encoder of their own (among [`VIDEO_EXPORTERS`]).
 const CLI_SOFTWARE_ENCODERS: [&str; 3] = ["svtav1encapp.exe", "x264.exe", "x265.exe"];
 
-/// RENDER.vram (249): sessions a purchase needs at least.
-pub const RENDER_VRAM_SESSIONS: usize = 2;
-
 /// Whether one of `names` is among the sessions' busiest programs.
 fn among(top: &BTreeSet<String>, names: &[&str]) -> bool {
     names.iter().any(|n| top.contains(*n))
@@ -298,40 +295,15 @@ pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryI
                 line.value
             ));
         }
-        // 249: a purchase only for renders on the card (`render_gpu` seconds), with the graphics memory limiting at
-        // least two rendering sessions: a CPU render that fills the graphics memory is not helped by a larger card.
-        // 384: `vram_sessions` counts the rendering sessions the graphics memory limited, renders on the card or not.
-        let vram_sessions = sessions
-            .iter()
-            .filter(|s| {
-                s.limiters
-                    .iter()
-                    .any(|(r, n)| r.kind == ResourceKind::Vram && *n > 0)
-            })
-            .count();
-        let current = ctx.discrete_gpu().and_then(|(_, v)| v);
+        // 249: a larger card helps only renders on the card (`render_gpu` seconds): a CPU render that fills the graphics
+        // memory is not helped by it. The hold of 2026-11-22 (BC-3159): no purchase and no size for renders on the card
+        // either ("a graphics card with more than 16.0 GiB of graphics memory" after two sessions the graphics memory
+        // limited), until a measurement supports the spill onset; REL-F03 (BC-3147): on a laptop, why there is none.
         let on_card = a.tag_seconds(Tag::RenderGpu) > 0;
-        if on_card && vram_sessions >= RENDER_VRAM_SESSIONS {
-            // 384: lower case without a full stop, as every purchase shown after "Purchase (...):".
-            item.purchase = Some(Purchase {
-                text: match current {
-                    Some(bytes) => format!(
-                        "a graphics card with more than {} of graphics memory, supported by the renderer you use",
-                        value::gib_text(bytes)
-                    ),
-                    None => "a graphics card with more graphics memory, supported by the renderer you use"
-                        .to_owned(),
-                },
-                cost: Cost::High,
-                status: PurchaseStatus::AfterFreeFixes,
-            });
+        if gpu_on_laptop(ctx) {
+            item.notes.push(LAPTOP_NO_GPU_PURCHASE.to_owned());
         } else if on_card {
-            item.notes.push(format!(
-                "No purchase yet: a larger graphics card helps only renders that run on the card, and Perfy needs the \
-                 graphics memory to limit at least {RENDER_VRAM_SESSIONS} rendering sessions ({vram_sessions} so \
-                 far; rendering on the card {} of the rendering time).",
-                words::pct(gpu_render)
-            ));
+            item.notes.push(VRAM_SIZE_HELD.to_owned());
         } else {
             item.notes.push(
                 "No purchase: no render ran on the graphics card in this period, and a larger graphics card helps \

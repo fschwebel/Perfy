@@ -978,7 +978,17 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   of each frame of the busier of the graphics card and the processor (384; analytics.md §7.2,
   `H = 1 − max(G, C) / F`). With a spin-waiting limiter H comes from GPU busy (analytics.md
   §7.2): the 2026-10-14 evidence (60 fps on 60 Hz, GPU busy 14.4 of 16.7 ms) gives about 70 fps, up to about 16 %
-  more frames.
+  more frames. REL-F16 (2026-11-22, BC-3155): H is one median over every game's capped time, not a game's own, and
+  per-game medians are not among the inputs, so no text gives the frame rate it would allow or a gain from it: the
+  summaries keep the measured frame rate and the refresh, the steps stay, the item has no ceiling and the display
+  option no figure; H still decides the SPIN-CAP state above. REL-F20 (BC-3157): on a laptop (the shared laptop test)
+  a cap can be the one Windows or the graphics driver sets on battery, and the power source of the capped seconds is
+  not among the inputs, so the steps that raise a cap say "when the laptop is plugged in" (the conditional step:
+  "while the laptop is plugged in") and add "A cap that Windows or the graphics driver sets on battery saves the
+  battery: leave that one."; the note to raise the cap after the refresh step adds the same sentence. Telling the
+  capped seconds on AC power apart needs the power source (`power.ac`, sampled only while a battery is present) per
+  capped second: a count of CAPPED seconds on AC and on battery that the collector would read and pass with the
+  workload summaries (a collector change, not a wire change).
 - `vsync_quantised` on ≥ 10 % of GAME time → lower settings, or a VRR display. 249: no item when the display
   advertises a VRR range (`display.0.vrr`) and the sessions' median frame rate lies inside it (72 fps on a 48-144 Hz
   display is not a vsync step); on a VRR display the first step turns variable refresh on in the driver and the
@@ -995,11 +1005,19 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   sold, 32 GB GDDR7 launched 2025-01-30, as of 2026-11-22; the AI classes 24, 32 and 48 GB are not used for games); a
   need above the largest class gives no purchase, and the note names that class (384). The summary says "was full" with
   `vram_full` seconds and "was under pressure" when only the spill grew (249); since 384 the evidence and the
-  recurrence line say the same.
+  recurrence line say the same. Held since 2026-11-22 (the reliability report's §6, BC-3159): the spill onset that
+  can set the VRAM limit on its own has no evidence yet, so (3) is not given: no purchase, no class and no need in
+  GiB; the game's measured GPU memory in a typical session stays as evidence, and the note `VRAM_SIZE_HELD` says that
+  no size is given until a measurement supports it (on a laptop the laptop note instead, REL-F03 below). The gaming
+  classes and their constant are removed with it.
 - GPU ON ≥ 50 % of GAME time and not CAPPED → upscaling and settings first, then a higher GPU tier. The upscaling
   step names the upscaler of the primary GPU's vendor with FSR, which runs on any card (PG-10): "Enable FSR
   (upscaling) ..." on AMD, "Enable DLSS or FSR ..." on NVIDIA, "Enable XeSS or FSR ..." on Intel, and "Enable
-  upscaling (FSR, DLSS or XeSS) ..." for another vendor or an unknown GPU.
+  upscaling (FSR, DLSS or XeSS) ..." for another vendor or an unknown GPU. REL-F03 (2026-11-22, BC-3147): on a laptop
+  (the shared laptop test, `rules::is_laptop`, as the CPU and cooler purchases read it) GAME.gpu, GAME.vram, VR.gpu,
+  AI.vram, AI.membw and RENDER.vram give no graphics card purchase, no graphics memory class and no gain of a faster
+  card, keep their free steps, and note `LAPTOP_NO_GPU_PURCHASE` ("This PC is a laptop: its graphics chip is part of
+  the laptop's board and cannot be replaced, ...").
 - Board power limit (`GAME.gpupower`, #80, module `advice::workload_gpu`; decided 2026-10-16, wording
   W2 with the rollback sentence of W3, GP-01 to GP-07 of the retired review note [gpu-power-tag](review-notes/RETIRED.md)): with the
   evidence minimum met, the GPU `power` tag (#79) on ≥ 20 % of GAME time [P] and the hotspot limit (`thermal` tag)
@@ -1032,7 +1050,11 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   different core groups (CCDs) exchange data more slowly than within one, that Windows puts the busiest threads on
   the fastest cores first so that a game with more busy threads than one group holds runs on both, and that there
   is nothing to change (confidence low, inferred; 384: it said the chipset driver keeps a game on the first CCD,
-  which is the V-Cache driver's behaviour on X3D parts).
+  which is the V-Cache driver's behaviour on X3D parts). REL-F02 (2026-11-22, BC-3146): no step caps the frame rate at
+  the display's refresh (ADVICE-ACTION gave one from 1.05 × the refresh): `display.0.mode` is the monitor's preferred
+  EDID mode, not the rate Windows runs the display at, so a 144 Hz monitor whose EDID prefers 60 Hz got "Cap the frame
+  rate at the display's 60 Hz" for a game at 100 fps, also after GAME.display's refresh step was followed. Reading the
+  running rate is a pending decision (RD-08).
 - GAME.ecores (CS-C4, [cpu-support.md](cpu-support.md) §7.3, module `advice::workload_cpu`): `ecore_misplaced` on
   ≥ 5 % of GAME time [P] (a hybrid processor; inferred from the load of each core group, so the certainty says
   inferred and the confidence is at most Medium) → "Game threads ran on the E-cores": the summary gives the share
@@ -1070,8 +1092,9 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
 - `encoder_bound` → the streaming software's encode resolution, bitrate and codec (Meta Quest Link, Virtual Desktop
   or Steam Link named as examples, 384); never a GPU purchase.
 - GPU (VR) → render resolution and refresh rate first, then a GPU tier. The summary says that the game renders as
-  many frames as the GPU can draw and the VR runtime fills in the rest; the ceiling gives the average gain of the
-  1.5 × tier, the tier's own ratio in the GPU-bound moments, and the steps of a runtime's half-rate mode (384).
+  many frames as the GPU can draw and the VR runtime fills in the rest. REL-F12 (2026-11-22, BC-3152): no ceiling;
+  it gave the gain of a tier assumed 1.5 × as fast, an assumption that DEC-204 removed from GAME.gpu, and VR has no
+  frame rate to bound a gain with. No purchase on a laptop (REL-F03).
 - Board power limit (`VR.gpupower`, #80): as `GAME.gpupower` over VR time, at most Medium as every VR item, with the
   certainty sentence of its class, not the "inferred" one: the limit is the driver's reading or the model's prior
   (N4-ANL-06).
@@ -1127,6 +1150,11 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   with the file, check its line and raise it if needed (H1-07); when `wsl.config` shows neither (`not checked`, `no
   user profile`, `network path: not checked`, no value), create or edit the file with that line (OEM-SR-02, BC-2880);
   each ends with "Then run wsl --shutdown in a terminal: WSL reads the file when it starts again." (T4-33).
+  REL-F19 (2026-11-22, BC-3156): the service reads only the file's hash, so the texts hold whether the file sets a
+  memory line or not: the summary says "half of the RAM is WSL's memory cap unless .wslconfig sets another" (it called
+  half of the RAM "WSL's default memory cap"); with a file, "Check the [wsl2] section ...: without a memory line WSL's
+  cap is half of the RAM (32 GiB). If the builds in WSL need more and the line is missing or lower, set memory=48GB";
+  when the file was not checked, the line "unless it already sets that much or more"; without the file, unchanged.
 - Then: the 9950X3D is already the top Zen 5 part; wait for the next AM5 generation (AM5 supported through 2029; the
   9950X3D2 is a sidegrade). RAM purchase only through the memory rule below. Without a CPU line-up fact (CS-F03,
   CS-C5, N3A-F04) the purchase names the family's category, never a model, and only when the CPU facts table lists
@@ -1166,7 +1194,13 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   than VRAM"). Title "Part of the model runs from system memory". T4-04 (BC-3113): the placement's figures are
   "estimated token-rate limits", "about" each, with the note that the process's whole memory counts as the model
   (the real limits are somewhat higher) and that a mixture-of-experts model, which reads only part of its weights per
-  token, can run faster.
+  token, can run faster. REL-F07 (2026-11-22, BC-3150): with two discrete cards, AI.vram, AI.membw and AI.vramtaken
+  compare the model's need with the graphics memory of the card that held the model, the card AI.vram's device line
+  names (its graphics memory first, `workload_device::card_device`), and AI.membw and AI.bandwidth take the bandwidth
+  fact of their card; before, all took the first discrete card by index. A named card that the inventory lists as
+  integrated, or does not list, falls back on the first discrete card. On a laptop AI.vram gives its measured evidence
+  but no size and AI.membw no purchase (REL-F03). REL-F04 (BC-3148): the memory-profile gain says "an upper bound",
+  the placement and AI.bandwidth figures say they are estimates.
 - The AI tags of ai-inference.md §4.5, each on ≥ 5 % of AI seconds [P], give a free fix and no purchase:
   `wrong_gpu` → select the discrete GPU in the runtime (llama-server `--device`, `--list-devices`); `vram_taken` →
   close the programs holding VRAM (the item's Cause line names them) or unload the other model (Ollama `ollama stop`
@@ -1213,7 +1247,10 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   none (384: no render on the card at all, or the count of rendering sessions the graphics memory limited so far); a
   note names the programs that held graphics memory in the renders' VRAM episodes. 384: the summary, the evidence and
   the recurrence line say "full" or "under pressure" as `GAME.vram` does, and the summary says that a render on the
-  card waits (the item fires for renders on the processor too).
+  card waits (the item fires for renders on the processor too). Held since 2026-11-22 (BC-3159), as GAME.vram: no
+  purchase and no size for renders on the card either, with the note `VRAM_SIZE_HELD` (renders on the processor keep
+  their note that a larger card helps only renders on it; on a laptop, the laptop note); `RENDER_VRAM_SESSIONS` is
+  removed with it.
 - Not given to RENDER: the board power limit item (its 1-3 % estimate comes from game tests), Defender and the link
   step (BUILD's), an item for the video encoder at full load. The cross-workload rules apply as to every workload.
 
@@ -1228,7 +1265,14 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   programs not needed at startup (Task Manager, Startup apps); while the Commit pressure check is advised, its fixes,
   of which a WSL memory cap and unloading models free memory and a page file size does not (T4-36). Its summary says
   that Windows pages memory to the disk or compresses it (T4-34), and its ceiling for local AI that enough free
-  memory stops the paging but gives no token rate above the memory's speed (T4-16). X.commit (title "Commit limit
+  memory stops the paging but gives no token rate above the memory's speed (T4-16; REL-F04: the token rate is "an
+  estimate from the memory's theoretical speed"). REL-F06 (2026-11-22, BC-3151): the RAM purchase names no kit size:
+  "more RAM: a DDR5 kit of matching modules with more than the installed 64.0 GiB DDR5 in 2 modules; two modules keep a
+  higher official speed than four" (and the board's maximum when the board facts give it), with the note
+  `RAM_SIZE_NOT_GIVEN`: the commit peak overstates what programs need, and the memory in use cannot exceed the RAM.
+  The typical daily peak of the larger of the two stays evidence and still decides whether the step is given (1.15 ×
+  it within the installed RAM: no purchase, the pressure comes from programs holding memory together); a PC whose
+  installed RAM reaches the board's maximum gets no purchase. X.commit (title "Commit limit
   nearly reached while RAM was free", T4-37) adds the step to close or restart the programs that hold the most commit
   while it is advised (T4-39), names the page file dialog as D4 does, and its no-purchase note says that more RAM
   would also raise the limit but a larger page file does it for free (T4-38).
@@ -1272,7 +1316,11 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   speed, not a fault"; an Intel part "slows itself at its maximum temperature (TjMax 100 °C)", with the Thermal
   Velocity Boost steps named as designed on the i9 rows, and, when D14 advises, "The board sets power limits above
   Intel's figure (see Power limits): the processor reaches its maximum temperature before a power limit applies."
-  X3D parts (this machine) get no note.
+  X3D parts (this machine) get no note. REL-F08 (2026-11-22, BC-3153): on a processor whose boost behaviour the CPU
+  facts table does not give (AMD before Zen 4, a processor outside the table, none named) the item is information:
+  no step, no cooler purchase (not even as an option) and no `1 / (1 − loss)` figure; its summary ends "Perfy does not
+  know whether this processor boosts until its temperature limit by design, so it does not advise on cooling from
+  this.". Unchanged on the processors the table knows to boost until their limit.
 - Power (X.power, CS-C5, "Power limit sets the all-core clock"): `pl1_limit`, `pl2_limit`, `ppt_limit` and
   `probable_power_limit` together on ≥ 20 % of CPU-bound time [P], information (it describes designed behaviour); with ≥ 3 days of ≥ 10 min its
   confidence is the label class, else Low (246, DEC-203: never an early signal). A second at several of them counts once (N3A-F01): the cross scan counts the seconds it read, and
@@ -1297,7 +1345,15 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   Perfy describes no higher limit." at or above it, and no ceiling without the reading or the model. On Intel the
   inferred limit's ceiling (N3V-F07; it comes without the broker's reads) names a higher limit only up to Intel's
   figure for the model, "if the board's limit is below it" while no reading says where the board is, and the same
-  "already at or above" text when a reading does.
+  "already at or above" text when a reading does. REL-F15 (2026-11-22, BC-3154): the label rollups count the
+  temperature limit and the power limits per day, not per second, so when `thermal_limit` (without the stress-tool
+  seconds) also held on a day of the share's workloads that had power-limit seconds, a measured limit is not said to
+  have set the clock instead of the cooling: "the processor ran at its power allowance (PPT), and it also reached its
+  temperature limit on those days, in up to 30 min of that time: a power or temperature limit set the clock" (up to:
+  per day the smaller of the two counts), "If it was the power limit, this is how ...", an evidence line with that
+  time, and the ceiling of an unknown cause (a higher limit if a power limit held the clock, a cooler that removes
+  more heat if the temperature limit did). The inferred limit keeps its text: its tag needs the temperature below the
+  limit in its seconds (RunA S7 had `ppt_limit` 21 s and `thermal_limit` 118 of 118 s).
 - Board (X.vrm, CS-C5, "The board slowed the processor"): `prochot` ≥ 60 s [P] over the window on ≥ 2 days [P] (one
   day: early signal) → check the airflow over the voltage-regulator heatsinks next to the socket; a BIOS update can
   change the board's limits. 248 (DEC-205, AR-04): only the seconds while the processor was busy count: per day
@@ -1387,7 +1443,10 @@ X.vrm) carry the cause and when lines of §7 (DEC-206); without such episodes th
 **Designed behaviour and bounded estimates** (247, DEC-204, AR-05, AR-06). These rules supersede the bullets above
 where they differ. An information item has state ok, no step and no purchase; a purchase it would name becomes the
 note "An option, not advice: ...". Every gain or size figure is an upper bound with its assumption, or the item says
-that Perfy cannot estimate the gain.
+that Perfy cannot estimate the gain. REL-F04 (2026-11-22, BC-3148): every ceiling with a figure says in its text
+which kind it gives: an upper bound (true by construction: GAME.gpu, BUILD.link, BUILD.cpu and RENDER.cpu, GAME.ecores,
+AI.membw's memory profile, X.cooling's loss "measured on this PC"), or an estimate (AI.membw's placement, AI.bandwidth,
+X.memory's token rate, GAME.gpupower's 1-3 %); the window's label above it is neutral ("Possible gain", ui.md).
 
 - The game of a GAME session (GAME-TARGET, 274; `SessionSummary::game_image`), which every GAME item that names
   games uses (GAME.gpu, GAME.ecores, GAME.disk and its own-reads test, the VRAM peaks and sizing, X3D-PLACEMENT's
@@ -1419,7 +1478,11 @@ that Perfy cannot estimate the gain.
   detailed timings) and the top of `display.0.vrr`, values outside 0-1000 Hz ignored. At the refresh without a
   fast VRR display: when that maximum is ≥ 1.05 [P] × the current mode, the step "Set the refresh rate to 144 Hz in
   Windows (Settings, System, Display, Advanced display), if it is offered at your resolution", free, with its
-  ceiling `min(1 / (1 − H), max / refresh)`; otherwise information ("this is how a frame cap or vsync is meant to
+  ceiling `min(1 / (1 − H), max / refresh)`. REL-F02 (2026-11-22, BC-3146): the "current mode" is the monitor's
+  preferred EDID mode, not the rate Windows runs, so the step is a check that claims no running rate: "If Windows runs
+  the display below 144 Hz, set it to 144 Hz in Settings, System, Display, Advanced display, where Windows offers that
+  rate at your resolution: the monitor advertises up to 144 Hz." (it said "... and runs at 60 Hz", and came back after
+  being followed), and no ceiling (REL-F16); otherwise information ("this is how a frame cap or vsync is meant to
   work"), the ≥ 120 Hz VRR display an option in a note (none on a display of 120 Hz or more), and, without EDID
   rates, a note to check whether Windows offers a higher rate. Frame rate or refresh unknown: the refresh step when
   the maximum is above the mode, else the conditional cap step; no purchase. Without the headroom series the item
@@ -1438,7 +1501,12 @@ that Perfy cannot estimate the gain.
   a processor "of the same generation and clocks", and when a larger row of the socket is of another generation, that
   such a processor also differs in its work per clock, which the figure leaves out. No purchase below 1.10 or without a larger
   processor; when the workload's seconds reached a power or temperature limit, a note says a processor with more
-  cores within the same limits gains less. An information item keeps the purchase as an option note.
+  cores within the same limits gains less. An information item keeps the purchase as an option note. The figure says
+  "an upper bound" (REL-F04). BC-3158 (2026-11-22): the bound counts hardware threads, and an E-core's thread does
+  less work than a P-core's, so on a socket with E-cores (this processor's or a larger row's) the count overstates the
+  gain: no figure, and the note "Perfy gives no figure of the gain: it would count every hardware thread as a full
+  one, and E-cores do less work than P-cores."; the purchase keeps its 1.10 gate on the bound (an overstated bound
+  below it leaves the true gain below it too).
 - RENDER.gpu: information, only with `render_gpu` on ≥ 50 % [P] of the rendering time (`RENDER_GPU_SHARE`; one
   second used to gate it); no purchase: "Perfy cannot estimate the gain of a faster graphics card", and the card
   must be one the renderer supports.
@@ -1458,7 +1526,10 @@ that Perfy cannot estimate the gain.
   speeds up less than the clock); the cooler purchase only with it ("No cooler purchase: the clocks at the limit
   were not read" otherwise). The information summary names both thresholds, each against its clock (T4-40: the
   counted seconds are at least 10 % below it, advice from 15 %). The summary names the workloads of the seconds at
-  the limit ("by workload: compiling 70 %, gaming 30 %"); the cause line names the programs (DEC-206).
+  the limit ("by workload: compiling 70 %, gaming 30 %"); the cause line names the programs (DEC-206). REL-F08
+  (BC-3153): on any other processor (not known to boost to its limit) the item is information without the purchase
+  and without the figure (it was advice with a cooler purchase); REL-F04: the figure reads "measured on this PC
+  against ...: ..., an upper bound".
 - X.power: information, with "This is how the processor is designed to run long all-core work: it holds its power
   at the limit set for it." (T4-43: "If it was the power limit, this is how ..." when a temperature limit may have
   held the clock) and the workloads of the seconds at a power limit. The Precision Boost Overdrive note states that
@@ -1476,7 +1547,10 @@ that Perfy cannot estimate the gain.
 - Bandwidth ceilings (AI): DRAM bandwidth = 16 B × MT/s (76.8 GB/s now, 96 GB/s with EXPO); x ≈ 1 − dGPU busy during
   the AI session; EXPO tokens/s gain ≤ `1 / ((1 − x) + x / 1.25)`; "model fits in VRAM" gain ≤
   `1 / ((1 − x) + x / k)` with k = VRAM bandwidth (640 GB/s, ADLX `IADLXGPU3` `VRAMBandwidth`) / DRAM bandwidth.
-- Display ceiling: up to `1 / (1 − H)` times the frame rate.
+- Display ceiling: up to `1 / (1 − H)` times the frame rate. Not shown since REL-F16 (2026-11-22): H is one median
+  over every game's capped time; it still decides GAME.display's SPIN-CAP state.
+- Each ceiling's text says which kind of figure it gives: an upper bound (true by construction), an estimate, or a
+  value measured on this PC (REL-F04, BC-3148); the window labels it "Possible gain".
 
 ### 6.4 Platform facts
 
@@ -2326,7 +2400,10 @@ Every item text a user reads (title, summary, data period, steps, purchase, ceil
 - (c) What to expect from the fix as a range or a bound in user terms, never a formula: "at most about 82 % more
   frames per second (1.82 ×)" (`words::gain`; "no measurable gain in frames per second" for a bound under 0.5 %,
   T5-21; no text for a ratio that is not finite, and the caller then leaves the ceiling out, item 387), "the model
-  needs about 23 GiB, its typical session peak plus 15 %".
+  needs about 23 GiB, its typical session peak plus 15 %". A figure states its kind (REL-F04, 2026-11-22): an upper
+  bound (true by construction), an estimate, or a value measured on this PC ("at most about 11 % more tokens per
+  second (1.11 ×), an upper bound: ...", "an estimate from the memory's theoretical speed"); the workload property test
+  asserts it of every ceiling with a share, a ratio or a token rate.
 - (d) How sure Perfy is and why, as the summary's last sentence: `words::certainty` for workload items (below the
   evidence minimum, an inferred limit, or the classifier's confidence in the seconds; `words::NOT_RECURRED` for an
   item whose workload met its minimum but whose finding did not recur, T5-01; `words::CAPPED` for one rated fairly

@@ -882,6 +882,19 @@ fn shows_a_non_number(text: &str) -> bool {
     })
 }
 
+/// REL-F04 (BC-3148): whether a ceiling that gives a figure (a share or a ratio of the gain, or a token rate) says what
+/// kind of figure it is: an upper bound, an estimate, or a value measured on this PC. The window's label above it is
+/// neutral since then.
+fn names_its_kind(ceiling: &str) -> bool {
+    let figure =
+        ceiling.contains(" %") || ceiling.contains(" ×") || ceiling.contains("tokens per second");
+    let lower = ceiling.to_lowercase();
+    !figure
+        || ["upper bound", "estimate", "measured on this pc"]
+            .iter()
+            .any(|k| lower.contains(k))
+}
+
 /// Whether a text gives a share "N % of" above 100.
 fn share_above_100(text: &str) -> bool {
     text.match_indices(" % of").any(|(at, _)| {
@@ -946,6 +959,10 @@ fn advice_never_buys_early_ranks_free_fixes_first_and_cites_evidence() {
             let mut texts = i.user_texts().into_iter();
             if let Some(t) = texts.find(|t| shows_a_non_number(t) || share_above_100(t)) {
                 return Err(format!("{}: {t}", i.rule.id()));
+            }
+            // REL-F04 (BC-3148): every ceiling with a figure says what kind of figure it is.
+            if let Some(c) = i.ceiling.as_deref().filter(|c| !names_its_kind(c)) {
+                return Err(format!("{} ceiling without its kind: {c}", i.rule.id()));
             }
         }
         for s in &a.sections {

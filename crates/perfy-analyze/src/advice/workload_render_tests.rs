@@ -253,19 +253,17 @@ fn vram_renders(gpu_bound: bool, tags: &[Tag], limited: usize) -> WorkloadTeleme
     t
 }
 
-/// Graphics memory full with a spill: free steps first, then more memory than the current card's. 384: the purchase
-/// is a lower-case phrase without a full stop, as every other purchase.
+/// Graphics memory full with a spill: the free steps. The hold of 2026-11-22 (BC-3159): no card with more memory than
+/// the current one ("a graphics card with more than 16.0 GiB of graphics memory, supported by the renderer you use"
+/// before), and the note says the size waits for a measurement.
 #[test]
-fn a_full_graphics_memory_names_the_current_size() {
+fn a_full_graphics_memory_gives_the_free_steps_and_holds_the_size() {
     let t = vram_renders(true, &[Tag::RenderGpu, Tag::Spill], 3);
     let a = with_gpu_inventory(&t, "AMD");
     let i = item(&section(&a, Workload::Render).items, RuleKey::RenderVram).expect("RENDER.vram");
     assert_eq!(i.actions.len(), 2);
-    let p = i.purchase.as_ref().expect("purchase");
-    assert_eq!(
-        p.text,
-        "a graphics card with more than 16.0 GiB of graphics memory, supported by the renderer you use"
-    );
+    assert_eq!(i.purchase, None);
+    assert_eq!(i.notes, [VRAM_SIZE_HELD]);
 }
 
 /// 384 (BC-3100): without `vram_full` seconds the summary, the evidence and the recurrence line say "under pressure"
@@ -312,10 +310,10 @@ fn a_render_vram_spill_names_one_state_in_every_line() {
     );
 }
 
-/// 384: the no-purchase note counts what the condition counts: the rendering sessions the graphics memory limited
-/// (it called them sessions with renders on the card), and says when no render ran on the card at all.
+/// 384: the no-purchase note says when no render ran on the card at all; the hold (BC-3159) gives renders on the card,
+/// in one session or more, its own note instead of the count of sessions a purchase waited for.
 #[test]
-fn a_render_vram_note_names_what_the_purchase_waits_for() {
+fn a_render_vram_note_names_why_there_is_no_purchase() {
     let note = |t: &WorkloadTelemetry| {
         let a = with_gpu_inventory(t, "AMD");
         let i =
@@ -323,16 +321,12 @@ fn a_render_vram_note_names_what_the_purchase_waits_for() {
         assert!(i.purchase.is_none(), "{i:?}");
         i.notes
             .iter()
-            .find(|n| n.starts_with("No purchase"))
+            .find(|n| n.starts_with("No "))
             .cloned()
             .unwrap_or_default()
     };
     let one = note(&vram_renders(true, &[Tag::RenderGpu, Tag::Spill], 1));
-    assert!(
-        one.starts_with("No purchase yet: a larger graphics card helps only renders that run on the card")
-            && one.contains("at least 2 rendering sessions (1 so far; rendering on the card 100 % of the rendering time)"),
-        "{one}"
-    );
+    assert_eq!(one, VRAM_SIZE_HELD);
     let cpu = note(&vram_renders(false, &[Tag::RenderCpu, Tag::Spill], 3));
     assert_eq!(
         cpu,

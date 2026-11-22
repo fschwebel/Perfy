@@ -234,7 +234,12 @@ fn a_row_expands_in_place_and_several_can_be_open_in_both_themes() {
             "opened in place"
         );
         click(&mut h, "Frame rate is capped");
-        assert!(value_of(&h, "GAME.display ceiling").contains("1.82 ×"));
+        // REL-F04 (BC-3149): the label is neutral; the text says what kind of figure it gives.
+        let ceiling = value_of(&h, "GAME.display ceiling");
+        assert!(
+            ceiling.starts_with("Possible gain: ") && ceiling.contains("1.82 ×"),
+            "{ceiling}"
+        );
         assert!(value_of(&h, "GAME.display purchase").contains("≥ 120 Hz with VRR"));
         assert!(has_value(&h, "D1 action 1"), "the first row stays open");
         click(&mut h, "BIOS update");

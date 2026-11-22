@@ -281,10 +281,11 @@ fn game_vsync_is_quiet_inside_the_vrr_range_and_splits_its_step() {
 
 // --- GAME.vram ------------------------------------------------------------------------------------------------
 
-/// AR-09: the purchase used the AI classes (24/32/48 GB) for a game; a game that needs 13.8 GiB gets the 16 GB class.
-/// Without `vram_full` seconds the summary says "under pressure", not "full".
+/// Without `vram_full` seconds the summary says "under pressure", not "full". The hold of 2026-11-22 (BC-3159): the
+/// game's measured graphics memory is evidence, and no class or purchase is drawn from it (AR-09 and D-16 gave the
+/// gaming classes 12 to 32 GB: "a GPU of the 16 GB VRAM class" for a game needing 13.8 GiB).
 #[test]
-fn game_vram_uses_the_gaming_classes_and_says_under_pressure_without_full_seconds() {
+fn game_vram_says_under_pressure_without_full_seconds_and_holds_its_size() {
     let vram = ResourceRef::new(ResourceKind::Vram, "1002:7550");
     let mut t = games(|a, _| {
         a.on.push((vram.clone(), 900));
@@ -319,11 +320,17 @@ fn game_vram_uses_the_gaming_classes_and_says_under_pressure_without_full_second
             && evidence.iter().all(|e| !e.contains("full")),
         "{evidence:?}"
     );
-    let purchase = item.purchase.as_ref().expect("purchase");
+    assert_eq!(item.purchase, None);
     assert!(
-        purchase.text.contains("16 GB VRAM class"),
-        "{}",
-        purchase.text
+        evidence
+            .iter()
+            .any(|e| e.starts_with("game.exe: GPU memory 12.0 GiB in a typical session")),
+        "{evidence:?}"
+    );
+    assert!(
+        item.notes.iter().any(|n| n == VRAM_SIZE_HELD),
+        "{:?}",
+        item.notes
     );
     // With full seconds, "was full".
     let mut full = t.clone();
@@ -340,44 +347,23 @@ fn game_vram_uses_the_gaming_classes_and_says_under_pressure_without_full_second
         "{:?}",
         item.evidence
     );
-    // D-16: 32 GB is the largest gaming class.
-    assert_eq!(game_vram_class_gb(25.0 * GIB as f64), Some(32));
-    assert_eq!(game_vram_class_gb(33.0 * GIB as f64), None);
-    // A need above the largest class names that class (384): 30 GiB plus 15 % is 34.5 GiB.
-    let mut huge = t.clone();
-    let peak = 30 * GIB;
-    huge.game_vram[0].peaks = Peaks::of(&[
-        (Timestamp::from_secs(NOW - DAY), peak),
-        (Timestamp::from_secs(NOW - 2 * DAY), peak),
-    ])
-    .unwrap();
-    let advice = run_with(&huge, Some(&inv));
-    let item = find(&advice, RuleKey::GameVram).expect("GAME.vram");
-    assert!(
-        item.notes.iter().any(|n| n.contains(
-            "more than the largest gaming VRAM class Perfy lists (32 GB); lower the texture quality."
-        )),
-        "{:?}",
-        item.notes
-    );
-    // D-16: a need between 24 and 32 GiB (26 GiB plus 15 % is 29.9 GiB) gets the 32 GB class, not a note.
-    let mut large = t.clone();
-    let peak = 26 * GIB;
-    large.game_vram[0].peaks = Peaks::of(&[
-        (Timestamp::from_secs(NOW - DAY), peak),
-        (Timestamp::from_secs(NOW - 2 * DAY), peak),
-    ])
-    .unwrap();
-    let advice = run_with(&large, Some(&inv));
-    let item = find(&advice, RuleKey::GameVram).expect("GAME.vram");
-    let purchase = item.purchase.as_ref().map(|p| p.text.as_str());
-    assert!(
-        purchase.is_some_and(
-            |p| p.starts_with("a GPU of the 32 GB VRAM class: game.exe needs about 29.9 GiB")
-        ),
-        "{purchase:?} {:?}",
-        item.notes
-    );
+    // A need above every gaming class, or between 24 and 32 GiB, gives no class either.
+    for gib in [26, 30] {
+        let mut large = t.clone();
+        large.game_vram[0].peaks = Peaks::of(&[
+            (Timestamp::from_secs(NOW - DAY), gib * GIB),
+            (Timestamp::from_secs(NOW - 2 * DAY), gib * GIB),
+        ])
+        .unwrap();
+        let advice = run_with(&large, Some(&inv));
+        let item = find(&advice, RuleKey::GameVram).expect("GAME.vram");
+        assert_eq!(item.purchase, None, "{gib} GiB");
+        assert!(
+            item.user_texts().iter().all(|x| !x.contains("VRAM class")),
+            "{gib} GiB: {:?}",
+            item.user_texts()
+        );
+    }
 }
 
 // --- GAME.disk ------------------------------------------------------------------------------------------------
@@ -516,7 +502,8 @@ fn build_vmcap_follows_the_virtual_machine_and_the_build() {
     let advice = run_with(&in_wsl, Some(&inv));
     let item = find(&advice, RuleKey::BuildVmCap).expect("BUILD.vmcap");
     let steps = item.actions.join(" ");
-    assert!(steps.starts_with("Check the memory line"), "{steps}");
+    // REL-F19 (BC-3156): the file's section is checked, its memory line set only when missing or lower.
+    assert!(steps.starts_with("Check the [wsl2] section"), "{steps}");
     assert!(
         steps.ends_with(
             "Then run wsl --shutdown in a terminal: WSL reads the file when it starts again."
@@ -998,10 +985,11 @@ fn render_cpu_steps_follow_the_gpu_and_the_encoder() {
     assert!(!steps.contains("export settings"), "{steps}");
 }
 
-/// RENDER.vram: a CPU render that fills the graphics memory got a card purchase; it needs GPU rendering seconds and
-/// two sessions.
+/// RENDER.vram: a CPU render that fills the graphics memory got a card purchase; a larger card helps only renders on
+/// it. The hold of 2026-11-22 (BC-3159): renders on the card seen twice get no purchase or size either, and the note
+/// says why.
 #[test]
-fn render_vram_buys_only_for_gpu_renders_seen_twice() {
+fn render_vram_gives_no_purchase_for_cpu_renders_and_holds_it_for_gpu_renders() {
     let vram = ResourceRef::new(ResourceKind::Vram, "1002:7550");
     let cpu_render = renders("blender.exe", |a| {
         a.on.push((vram.clone(), 900));
@@ -1021,7 +1009,12 @@ fn render_vram_buys_only_for_gpu_renders_seen_twice() {
     }
     let advice = run_with(&gpu_render, Some(&card("16 GiB")));
     let item = find(&advice, RuleKey::RenderVram).expect("RENDER.vram");
-    assert!(item.purchase.is_some());
+    assert!(item.purchase.is_none());
+    assert!(
+        item.notes.iter().any(|n| n == VRAM_SIZE_HELD),
+        "{:?}",
+        item.notes
+    );
 }
 
 // --- X.nvme, X.hdd, X.network --------------------------------------------------------------------------------

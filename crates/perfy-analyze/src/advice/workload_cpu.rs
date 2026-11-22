@@ -202,9 +202,10 @@ pub(super) fn game_ecores(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<Telem
             "Choose a power mode other than Best power efficiency in Settings, System, Power & battery.".to_owned(),
         );
     }
+    // REL-F04 (BC-3148): its kind first.
     item.ceiling = Some(
-        "Moving the game back to the P-cores can speed up those moments by up to the speed difference of the two \
-         core types; the rest of the gaming time does not change."
+        "An upper bound: moving the game back to the P-cores speeds up those moments by at most the speed difference \
+         of the two core types; the rest of the gaming time does not change."
             .to_owned(),
     );
     item.notes.push(
@@ -355,6 +356,10 @@ pub(super) fn build_purchase(ctx: &Ctx<'_>, item: &mut TelemetryItem, x: f64, li
     }
     let k = f64::from(most) / f64::from(current);
     let bound = amdahl(x, k);
+    // BC-3158: the bound counts hardware threads, and an E-core's thread does less work than a P-core's, so on a socket
+    // with E-cores (this processor's or a larger one's) the count overstates the gain: no figure. The purchase keeps
+    // its gate on the bound: an overstated bound below it leaves the true gain below it too.
+    let hybrid = m.spec.hybrid() || larger.iter().any(|s| s.hybrid());
     // T4-30 (item 387): the bound counts threads only; the socket's larger rows can be of another generation, which
     // does more or less work per clock, so the figure holds for the same generation and clocks and the text says what
     // it leaves out (the table's generation names do not order the generations).
@@ -364,20 +369,23 @@ pub(super) fn build_purchase(ctx: &Ctx<'_>, item: &mut TelemetryItem, x: f64, li
     } else {
         ""
     };
-    item.ceiling = words::gain(bound, bound, "speed").map(|g| {
-        format!(
-            "With a processor of {most} hardware threads instead of {current}, of the same generation and clocks: \
-             {g}. Only the {} of the time in which every core was busy speeds up, at most in proportion to the \
-             threads; the rest does not.{other_generation}",
-            words::pct(x)
-        )
-    });
+    // REL-F04 (BC-3148): its kind in its text.
+    item.ceiling = words::gain(bound, bound, "speed")
+        .filter(|_| !hybrid)
+        .map(|g| {
+            format!(
+                "With a processor of {most} hardware threads instead of {current}, of the same generation and \
+                 clocks: {g}, an upper bound. Only the {} of the time in which every core was busy speeds up, at most \
+                 in proportion to the threads; the rest does not.{other_generation}",
+                words::pct(x)
+            )
+        });
     if limited {
-        item.notes.push(
+        item.notes.push(format!(
             "The processor reached a power or temperature limit during this work (see the cross-workload items): a \
-             processor with more cores within the same limits gains less than this bound."
-                .to_owned(),
-        );
+             processor with more cores within the same limits gains less{}.",
+            if hybrid { "" } else { " than this bound" }
+        ));
     }
     if bound < DISPLAY_GAIN_MIN {
         item.notes.push(format!(
@@ -385,6 +393,13 @@ pub(super) fn build_purchase(ctx: &Ctx<'_>, item: &mut TelemetryItem, x: f64, li
             words::pct(DISPLAY_GAIN_MIN - 1.0)
         ));
         return;
+    }
+    if hybrid {
+        item.notes.push(
+            "Perfy gives no figure of the gain: it would count every hardware thread as a full one, and E-cores do \
+             less work than P-cores."
+                .to_owned(),
+        );
     }
     let text = if vendor == CpuVendor::Intel && larger.iter().any(|s| s.hybrid()) {
         // 384: the purchase is shared by BUILD.cpu and RENDER.cpu; the work it speeds up is the item's own.
@@ -459,7 +474,8 @@ pub(super) fn cooling_notes(ctx: &Ctx<'_>) -> Vec<String> {
 
 /// 247 (DEC-204, AR-05): whether the processor boosts until its temperature limit by design, from the CPU facts
 /// table: AMD Zen 4 and Zen 5 (Precision Boost runs to Tctl's limit when the cooling allows, V-Cache parts to their
-/// lower limit) and Intel processors (Turbo Boost runs to TjMax). Unknown processors are not assumed to.
+/// lower limit) and Intel processors (Turbo Boost runs to TjMax). For any other processor (AMD before Zen 4, one
+/// outside the table, none named) the behaviour is not known; REL-F08 (BC-3153): X.cooling is then information.
 pub(super) fn boosts_to_limit(ctx: &Ctx<'_>) -> bool {
     let inv = ctx.inv();
     match (cpu_vendor(inv), cpu_row(inv)) {
@@ -475,12 +491,17 @@ pub(super) fn boosts_to_limit(ctx: &Ctx<'_>) -> bool {
 
 /// X.power (CS-C5): a power limit, not the cooling, set the all-core clock in ≥ 20 % of CPU-bound time. `days` are the
 /// cross days with, per day aggregate, the seconds at one or more of X.power's limits (`cross_days`): a second at PL1
-/// and PL2 counts once (N3A-F01, BC-1600), in the share and in the day test alike; and what of them no stress-tool
-/// check covered (N4-DSR-F-01, BC-2730).
+/// and PL2 counts once (N3A-F01, BC-1600), in the share and in the day test alike; what of them no stress-tool check
+/// covered (N4-DSR-F-01, BC-2730); and their `thermal_limit` seconds without the stress tool's (REL-F15, BC-3154).
 pub(super) fn cross_power(
     ctx: &Ctx<'_>,
     clean: &[(Workload, Agg)],
-    (clean_days, power_days, unchecked): (&[DayAggregate], &[u64], &[UncheckedDay]),
+    (clean_days, power_days, unchecked, thermal_days): (
+        &[DayAggregate],
+        &[u64],
+        &[UncheckedDay],
+        &[u64],
+    ),
     mean_conf: Option<f64>,
     note: Option<&String>,
     out: &mut Vec<TelemetryItem>,
@@ -571,6 +592,24 @@ pub(super) fn cross_power(
     // N3V-F06: without the scan's rows (its read failed, or no scanned hour held the inferred seconds) Perfy does not
     // know whether the temperature was read.
     let checked = probable_read > 0;
+    // REL-F15 (BC-3154): the label rollups count the temperature limit and the power limits per day, not per second.
+    // On a day of the share's workloads with seconds at both, the temperature limit may have held in the seconds at a
+    // power limit (RunA S7: PPT 21 s, the temperature limit 118 of 118 s), so a measured limit is not said to have set
+    // the clock instead of the cooling. Per day the smaller of the two counts bounds the seconds with both.
+    let thermal_too = clean_days
+        .iter()
+        .zip(power_days)
+        .zip(thermal_days)
+        .filter(|((d, _), _)| in_clean(d))
+        .fold(0u64, |s, ((_, p), t)| s.saturating_add((*p).min(*t)));
+    let both = !inferred && thermal_too > 0;
+    let held = if pl1 >= pl2 && pl1 >= ppt {
+        "the processor held its package power at its long-term limit (PL1)"
+    } else if pl2 >= ppt {
+        "the processor held its package power at its short-term limit (PL2)"
+    } else {
+        "the processor ran at its power allowance (PPT)"
+    };
     let what = if unknown_cause {
         format!(
             "a power or temperature limit probably held the all-core clock: the processor's power stayed level while \
@@ -585,16 +624,14 @@ pub(super) fn cross_power(
         "the processor probably held a power limit: its power stayed level while its clock stayed below the clock \
          of the first seconds, and its temperature stayed below its limit"
             .to_owned()
-    } else if pl1 >= pl2 && pl1 >= ppt {
-        "the processor held its package power at its long-term limit (PL1): the power limit, not the cooling, set \
-         the clock"
-            .to_owned()
-    } else if pl2 >= ppt {
-        "the processor held its package power at its short-term limit (PL2): the power limit, not the cooling, set \
-         the clock"
-            .to_owned()
+    } else if both {
+        format!(
+            "{held}, and it also reached its temperature limit on those days, in up to {} of that time: a power or \
+             temperature limit set the clock",
+            words::duration(thermal_too)
+        )
     } else {
-        "the processor ran at its power allowance (PPT): the power limit, not the cooling, set the clock".to_owned()
+        format!("{held}: the power limit, not the cooling, set the clock")
     };
     // 247 (DEC-204, AR-05): designed behaviour, with the workloads whose seconds held the limit.
     let during = workloads_text(clean, |a| {
@@ -614,7 +651,7 @@ pub(super) fn cross_power(
             "In {} of the {} during which all its cores were busy{during}, {what}. {}",
             words::pct(share),
             words::duration(cpu_on),
-            if unknown_cause {
+            if unknown_cause || both {
                 "If it was the power limit, this is how the processor is designed to run long all-core work."
             } else {
                 "This is how the processor is designed to run long all-core work: it holds its power at the limit \
@@ -659,9 +696,21 @@ pub(super) fn cross_power(
     // 221c (cpu-support.md §1.2): a laptop processor's limits are the PC maker's, never compared with Intel's figure;
     // BC-2947: any laptop by the shared test, not only a laptop row of the table.
     let laptop = laptop(ctx);
+    if both {
+        item.evidence.push(ev(
+            "label.tags",
+            format!(
+                "at the temperature limit on the same days in up to {} of the time at a power limit (the label \
+                 rollups do not pair the two per second)",
+                words::duration(thermal_too)
+            ),
+        ));
+    }
+    // REL-F15 (BC-3154): with the temperature limit on the same days, the ceiling names both changes, as for an
+    // unknown cause.
     item.ceiling = if let Some(l) = &laptop {
-        Some(laptop_power_ceiling(l, unknown_cause))
-    } else if unknown_cause {
+        Some(laptop_power_ceiling(l, unknown_cause || both))
+    } else if unknown_cause || both {
         Some(if intel {
             intel_inferred_ceiling(gain(), true)
         } else {

@@ -33,7 +33,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
     Free fixes:
       1. Turn Game Mode on in Settings, Gaming, Game Mode.
       2. Check in Xbox Game Bar (Win+G, Settings) that "Remember this is a game" is ticked while the game runs.
-    Ceiling: Moving the game back to the P-cores can speed up those moments by up to the speed difference of the two core types; the rest of the gaming time does not change.
+    Ceiling: An upper bound: moving the game back to the P-cores speeds up those moments by at most the speed difference of the two core types; the rest of the gaming time does not change.
     Notes:
       - Some boards can turn the E-cores off; this lowers the speed of builds and other multithreaded work, and Perfy does not advise it.
       - Trend: game on the E-cores 18 % of gaming time from 2026-10-01 to 2026-10-02, 18 % from 2026-10-03 to 2026-10-04: steady.

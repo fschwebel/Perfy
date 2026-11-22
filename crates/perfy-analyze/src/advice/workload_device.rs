@@ -89,6 +89,14 @@ fn busiest(list: &[(ResourceRef, u64)], k: ResourceKind) -> Option<&str> {
 
 /// The graphics card of a GPU or VRAM item ([`About::Card`]): its `GPU <vendor:device>` name.
 fn card(a: &Agg, first: ResourceKind) -> Option<String> {
+    let name = card_device(a, first)?;
+    Some(resource_text(&ResourceRef::new(ResourceKind::Gpu, name)))
+}
+
+/// REL-F07 (BC-3150): the device id (`1002:7550`, the resource's name) of the graphics card a GPU or VRAM item of a
+/// workload is about, the card its device line names ([`card`]): read first from the resources of `first`, as
+/// [`about`] gives it. The items size and estimate against this card, not the inventory's first discrete GPU.
+pub(super) fn card_device(a: &Agg, first: ResourceKind) -> Option<&str> {
     let order = if first == ResourceKind::Vram {
         [
             (&a.on, ResourceKind::Vram),
@@ -104,8 +112,7 @@ fn card(a: &Agg, first: ResourceKind) -> Option<String> {
             (&a.dominant, ResourceKind::Vram),
         ]
     };
-    let name = order.iter().find_map(|(list, k)| busiest(list, *k))?;
-    Some(resource_text(&ResourceRef::new(ResourceKind::Gpu, name)))
+    order.iter().find_map(|(list, k)| busiest(list, *k))
 }
 
 /// The drives of a disk item ([`About::Drives`]), as `DISK <model>`, in name order, at most [`MAX_DEVICES`].

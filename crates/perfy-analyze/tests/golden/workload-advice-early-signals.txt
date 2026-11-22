@@ -26,12 +26,11 @@ GAME: 2 sessions, 8.0 h on 2 days, mean confidence 0.82 (High)
       - telemetry label.tags: spilled to system memory 2.1 % of gaming time
       - telemetry recurrence: the graphics memory was under pressure for 10 min or more on 2 days (2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 8.0 h of gaming in 2 sessions on 2 days, 2026-10-03 to 2026-10-04
-    Missing:
-      - GPU memory of the game's main process (gpu.proc.*) during gaming sessions (VRAM sizing)
     Free fixes:
       1. Close programs that hold graphics memory before playing (a browser with many tabs, a second game or launcher overlay, a local AI model).
       2. Lower the texture quality or the resolution.
     Notes:
+      - No graphics card purchase or graphics memory size is given: the spill Perfy reads has not been checked yet against a measurement showing that the graphics memory alone was the limit, and no size is given until a measurement supports it.
       - Early signal: shown as information at least until Perfy has 3 sessions and 3 h of gaming on 2 days.
   GAME.disk Game data on a hard disk: early signal (cost free, score 0.016, confidence Low)
     The hard disk WDC WD60EZAZ-00SF3B0 limited the game in 5.6 % of 8.0 h of gaming over 2 days, with 2 min of stutter while it loaded data: the game waited for the disk. Perfy is not sure yet: there is too little data for advice so far.
@@ -48,7 +47,7 @@ GAME: 2 sessions, 8.0 h on 2 days, mean confidence 0.82 (High)
     Notes:
       - Early signal: shown as information at least until Perfy has 3 sessions and 3 h of gaming on 2 days.
   GAME.display Frame rate is capped: ok (cost -, score 0.169, confidence Low)
-    The frame rate was capped in 40 % of 8.0 h of gaming over 2 days, while the busier of the graphics card and the processor was idle about 45 % of each frame: the game is held at about 60 frames per second by a frame cap or vsync and the 60 Hz display; without them the PC could deliver at most about 109 frames per second. Perfy is not sure yet: there is too little data for advice so far.
+    The frame rate was capped in 40 % of 8.0 h of gaming over 2 days, while the busier of the graphics card and the processor was idle about 45 % of each frame: the game is held at about 60 frames per second by a frame cap or vsync and the 60 Hz display. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - telemetry label.state: frame rate capped 40 % of gaming time
       - telemetry label.headroom: the busier of the GPU and the processor idle about 45 % of each frame (median of the capped time)
@@ -60,7 +59,7 @@ GAME: 2 sessions, 8.0 h on 2 days, mean confidence 0.82 (High)
     Notes:
       - No GPU purchase is advised: the GPU is not what limits the frame rate.
       - The game runs at the display's refresh (60 frames per second on a 60 Hz display): this is how a frame cap or vsync is meant to work.
-      - An option, not advice: a display of ≥ 120 Hz with VRR at 3840x2160; with it the PC could deliver at most about 82 % more frames per second (1.82 ×), about 109 instead of 60 (an upper bound from the idle time in each frame; the processor may limit sooner).
+      - An option, not advice: a display of ≥ 120 Hz with VRR at 3840x2160.
 
 BUILD: 4 sessions, 1.0 h on 2 days, mean confidence 0.82 (High)
   Evidence minimum ≥ 10 builds or ≥ 2 h: not met; early signals (Low, 4 sessions)
@@ -91,7 +90,7 @@ BUILD: 4 sessions, 1.0 h on 2 days, mean confidence 0.82 (High)
     Free fixes:
       1. Find the step the other cores wait for in the build tool's timing report (for example cargo build --timings, or the build log of Ninja or MSBuild).
       2. For development builds, keep link-time optimisation off and the debug information minimal.
-    Ceiling: A faster serial step saves at most the single-thread time of each build, about 3 min on average; the rest of the build does not change.
+    Ceiling: An upper bound: a faster serial step saves at most the single-thread time of each build, measured at about 3 min on average; the rest of the build does not change.
     Notes:
       - Which program ran the single thread is not recorded for these builds: the step cannot be named as linking.
       - Early signal: shown as information at least until Perfy has 10 builds or 2 h of compiling.

@@ -390,7 +390,8 @@ fn a_gpu_bound_game_below_the_refresh_gets_a_bounded_purchase() {
     );
 }
 
-/// GAME.display (AR-06): a 144 Hz monitor left at 60 Hz gets the free setting, not a display purchase.
+/// GAME.display (AR-06): a 144 Hz monitor left at 60 Hz gets the free setting, not a display purchase. REL-F02
+/// (BC-3146): worded as a check, since the mode read is the monitor's preferred one, not the rate Windows runs.
 #[test]
 fn a_144_hz_monitor_at_60_hz_gets_the_refresh_setting_not_a_display() {
     let mut t = games_on(&[0, 1, 2], 0.1);
@@ -416,9 +417,9 @@ fn a_144_hz_monitor_at_60_hz_gets_the_refresh_setting_not_a_display() {
         "{i:?}"
     );
     assert!(
-        i.actions
-            .first()
-            .is_some_and(|s| s.starts_with("Set the refresh rate to 144 Hz in Windows")),
+        i.actions.first().is_some_and(
+            |s| s.starts_with("If Windows runs the display below 144 Hz, set it to 144 Hz")
+        ),
         "{:?}",
         i.actions
     );
@@ -659,12 +660,13 @@ fn boost_to_the_temperature_limit_within_15_percent_is_information() {
     assert_eq!(a.wording_problems(), Vec::<String>::new());
 }
 
-/// X.cooling (DEC-204, review L2): on a processor that does not boost to its limit by design, a measured loss whose
-/// bound is under 10 % (a clock at or above the first seconds' clock), or a clock that is not a number, gives no
-/// cooler purchase: the gain cannot be bounded above that.
+/// X.cooling (DEC-204, review L2): a measured loss whose bound is under 10 % (a clock at or above the first seconds'
+/// clock), or a clock that is not a number, gives no cooler purchase: the gain cannot be bounded above that. REL-F08
+/// (BC-3153): on a processor whose boost behaviour Perfy does not know (the Zen 2 Ryzen 7 3700X, outside the table) no
+/// loss gives one; on a Zen 4 part a loss of 18 % does.
 #[test]
 fn a_cooler_purchase_needs_a_bound_of_at_least_ten_percent() {
-    let hot = |clock: f64| {
+    let hot = |clock: f64, cpu: &str| {
         let days = (0..3)
             .map(|d| {
                 let mut a = agg(Workload::Build, d, 3600);
@@ -685,17 +687,26 @@ fn a_cooler_purchase_needs_a_bound_of_at_least_ten_percent() {
         run_with(
             &t,
             Some(&inventory(&[
-                ("cpu.name", "AMD Ryzen 7 3700X 8-Core Processor"),
+                ("cpu.name", cpu),
                 ("cpu.vendor", "AuthenticAMD"),
             ])),
         )
     };
+    let (zen2, zen4) = (
+        "AMD Ryzen 7 3700X 8-Core Processor",
+        "AMD Ryzen 7 7700X 8-Core Processor",
+    );
     for clock in [4500.0, 4300.0, f64::NAN] {
-        let a = hot(clock);
-        let i = find(&a, RuleKey::CrossCooling).expect("X.cooling");
-        assert!(i.purchase.is_none(), "clock {clock}: {i:?}");
+        for cpu in [zen2, zen4] {
+            let a = hot(clock, cpu);
+            let i = find(&a, RuleKey::CrossCooling).expect("X.cooling");
+            assert!(i.purchase.is_none(), "clock {clock} on {cpu}: {i:?}");
+        }
     }
-    let a = hot(3600.0);
+    let a = hot(3600.0, zen2);
+    let i = find(&a, RuleKey::CrossCooling).expect("X.cooling");
+    assert!(i.purchase.is_none() && i.ceiling.is_none(), "{i:?}");
+    let a = hot(3600.0, zen4);
     let i = find(&a, RuleKey::CrossCooling).expect("X.cooling");
     assert!(i.purchase.is_some(), "{i:?}");
 }

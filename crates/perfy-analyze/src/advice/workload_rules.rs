@@ -14,7 +14,9 @@
 //!   it fall back to the mean of their peak S̃; 0.6, the ON onset, when no session has either) and
 //!   `confidence` the mean label confidence of the workload's seconds.
 //! - Ceilings (§6.3): `1 / ((1 − x) + x / k)`, worded in plain language with the share x and the speed-up k
-//!   (the formula stays in code, not in the advice text); the display ceiling `1 / (1 − H)`.
+//!   (the formula stays in code, not in the advice text). REL-F04 (BC-3148): each one says what kind of figure it
+//!   gives: an upper bound (true by construction), an estimate, or a value measured on this PC; the window's label
+//!   above it is neutral. GAME.display gives none (REL-F16): its headroom is one median over every game's capped time.
 //! - Category and specification level (§1): purchases name a category and specification; product names come
 //!   only from valid platform facts (90 days), whose source and as-of date are listed.
 //!
@@ -129,9 +131,6 @@ pub const GAME_BAR_CHECK: &str = "Check in Xbox Game Bar (Win+G, Settings) that 
      ticked while the game runs, so that its threads run on the cores with V-Cache.";
 /// GAME.cpu1t: misplaced games whose listing is given as evidence.
 pub const GAMES_LISTED_SHOWN: usize = 5;
-/// GAME.cpu1t: a median frame rate of at least this multiple of the refresh rate gets the frame-cap step
-/// (ADVICE-ACTION) [P].
-pub const FPS_OVER_REFRESH: f64 = 1.05;
 /// GAME.vram: background holders of GPU memory named at most (H1-10).
 pub const VRAM_HOLDERS_SHOWN: usize = 3;
 /// GAME.disk: seconds of `stutter_disk` before the item fires on stutter alone (H1-23: one second is not a pattern)
@@ -202,15 +201,14 @@ const MOE_NOTE: &str =
 pub const AI_GPU_CRITERION: &str = "choose one that the inference runtime you use supports";
 /// AI: VRAM classes, GB (§6.2).
 pub const VRAM_CLASSES_GB: [u64; 3] = [24, 32, 48];
-/// GAME.vram (249): the VRAM classes of gaming graphics cards, GB. D-16: 32 GB since a gaming card of that class is
-/// sold (NVIDIA GeForce RTX 5090, 32 GB GDDR7, launched 2025-01-30; as of 2026-11-22). Item texts name the class,
-/// never a product.
-pub const GAME_VRAM_CLASSES_GB: [u64; 5] = [12, 16, 20, 24, 32];
-/// GAME.vram (384): the largest of [`GAME_VRAM_CLASSES_GB`], named in the note when a game needs more.
-const GAME_VRAM_LARGEST_GB: u64 = {
-    let [.., largest] = GAME_VRAM_CLASSES_GB;
-    largest
-};
+/// The hold of the reliability report's §6 (2026-11-22, BC-3159): GAME.vram and RENDER.vram give no graphics card
+/// purchase and no graphics memory size. The spill onset of their condition (the `spill` gate of the VRAM score,
+/// `crate::score::SPILL_S`) has not been compared with a measurement of the graphics memory limiting on its own, so a
+/// size drawn from it is not supported yet; GAME.vram's gaming classes (249, D-16: 12 to 32 GB) and RENDER.vram's
+/// "more than the current card" rested on it. The free steps stay.
+pub const VRAM_SIZE_HELD: &str = "No graphics card purchase or graphics memory size is given: the spill Perfy reads \
+     has not been checked yet against a measurement showing that the graphics memory alone was the limit, and no size \
+     is given until a measurement supports it.";
 /// Cross-workload: MEM ON share of a workload's time (§6.2: ≥ 5 %).
 pub const MEM_SHARE: f64 = 0.05;
 /// The RAM need is this × the typical daily peak of memory use [P].
@@ -232,8 +230,6 @@ pub const CROSS_MIN_SECONDS: u64 = 600;
 pub const EPISODE_DAYS: usize = 2;
 /// Cross-workload: hard-disk write-slowdown episodes before the item fires (H1-20: one episode is not a pattern) [P].
 pub const HDD_CLIFF_EPISODES: usize = 2;
-/// The speed-up assumed to illustrate a GPU-tier ceiling [P].
-pub const GPU_TIER_SPEEDUP: f64 = 1.5;
 /// AI: share of AI seconds with `wrong_gpu`, `vram_taken`, `kv_growth` or `cpu_split` for its item
 /// (ai-inference.md §4.5) [P].
 pub const AI_TAG_SHARE: f64 = 0.05;
@@ -1355,6 +1351,9 @@ struct CrossRead {
     stress: u64,
     /// Per day aggregate, in the order of `days`: what of it no stress-tool check covered (N4-DSR-F-01).
     unchecked: Vec<UncheckedDay>,
+    /// REL-F15 (BC-3154): per day aggregate, in the order of `days`, its `thermal_limit` seconds without the stress
+    /// tool's, lost clock or not and at a power limit or not (`days` keeps only X.cooling's count of them).
+    thermal: Vec<u64>,
 }
 
 /// N4-DSR-F-01 (BC-2730): the seconds of one day aggregate that no stress-tool check covered, as the cross items
@@ -1481,11 +1480,13 @@ fn unchecked_reason(reason: &str, not_checked: NotChecked) -> String {
 /// minute bound (`CrossDay::thermal_power_unread`), else the largest single limit of the day. X.power's seconds at a
 /// power limit count each second once: the collector's count of the seconds it read and its bound for the others,
 /// else [`power_union_bound`] of the day's tags (N3A-F01). N4-DSR-F-01 (BC-2730): with, per day aggregate, the part
-/// of those seconds that comes from hours the collector did not read ([`UncheckedDay`]).
+/// of those seconds that comes from hours the collector did not read ([`UncheckedDay`]). REL-F15 (BC-3154): and its
+/// `thermal_limit` seconds without the stress tool's, for X.power's cause.
 fn cross_days(t: &WorkloadTelemetry) -> CrossRead {
     let mut stress = 0u64;
     let mut power_days = Vec::with_capacity(t.days.len());
     let mut unchecked = Vec::with_capacity(t.days.len());
+    let mut thermal_days = Vec::with_capacity(t.days.len());
     let days = t
         .days
         .iter()
@@ -1551,6 +1552,7 @@ fn cross_days(t: &WorkloadTelemetry) -> CrossRead {
                     day_tag(&d, Tag::ProbablePowerLimit),
                 ),
             });
+            thermal_days.push(thermal.saturating_sub(row.map_or(0, |c| c.stress_thermal)));
             d.tags.retain(|(x, _)| *x != Tag::ThermalLimit);
             if counted > 0 {
                 d.tags.push((Tag::ThermalLimit, counted));
@@ -1563,6 +1565,7 @@ fn cross_days(t: &WorkloadTelemetry) -> CrossRead {
         power: power_days,
         stress,
         unchecked,
+        thermal: thermal_days,
     }
 }
 
@@ -1670,9 +1673,31 @@ impl Ctx<'_> {
         best
     }
 
-    /// The valid GPU fact of the discrete GPU.
-    fn gpu_fact(&self) -> Option<&super::facts::Fact<super::facts::GpuSpec>> {
-        let (device, _) = self.discrete_gpu()?;
+    /// REL-F07 (BC-3150): the GPU an item is about, by the device id its device line names (`device`, `1002:7550`;
+    /// [`device::card_device`]): the inventory's GPU with that id when it is discrete, or of no stated kind, as
+    /// [`Ctx::discrete_gpu`] reads them; else, and without a device, [`Ctx::discrete_gpu`]. With two discrete cards the
+    /// first one by index sized a model that ran on the other.
+    fn gpu_named(&self, device: Option<&str>) -> Option<(String, Option<u64>)> {
+        let inv = self.inv();
+        if let Some(d) = device.map(str::trim).filter(|d| !d.is_empty()) {
+            for i in inv.indices("gpu") {
+                let id = inv.get(&format!("gpu.{i}.device")).unwrap_or("").trim();
+                let kind = inv.get(&format!("gpu.{i}.kind"));
+                if id.eq_ignore_ascii_case(d) && matches!(kind, Some("discrete") | None) {
+                    let vram = inv.get(&format!("gpu.{i}.vram")).and_then(value::bytes);
+                    return Some((id.to_owned(), vram));
+                }
+            }
+        }
+        self.discrete_gpu()
+    }
+
+    /// The valid GPU fact of the GPU `device` names ([`Ctx::gpu_named`]).
+    fn gpu_fact_of(
+        &self,
+        device: Option<&str>,
+    ) -> Option<&super::facts::Fact<super::facts::GpuSpec>> {
+        let (device, _) = self.gpu_named(device)?;
         self.inputs
             .facts
             .gpus
@@ -2429,78 +2454,42 @@ fn display_near_card_limit(
     )
 }
 
-/// H1-02 (BC-950, BC-991): the GAME.vram purchase from the game that needs the most GPU memory in a typical
-/// session ([`VRAM_MARGIN`] × the second-highest session peak of its main process, with at least
-/// [`VRAM_SIZING_SESSIONS`] sessions), `None` with a note when that need fits in the installed VRAM (the settings or
-/// other VRAM holders limit instead) or cannot be sized.
-fn game_vram_purchase(
-    ctx: &Ctx<'_>,
-    installed: Option<u64>,
-    item: &mut TelemetryItem,
-) -> Option<Purchase> {
-    let gib = GIB as f64;
-    let games = &ctx.inputs.telemetry.game_vram;
-    let Some(g) = games
+/// H1-02 (BC-950): the GPU memory of the game that held the most of it in a typical session (the second-highest
+/// session peak of its main process, with at least [`VRAM_SIZING_SESSIONS`] sessions), as measured evidence. The hold
+/// of 2026-11-22 ([`VRAM_SIZE_HELD`], BC-3159): no size and no purchase are drawn from it.
+fn game_vram_evidence(ctx: &Ctx<'_>, item: &mut TelemetryItem) {
+    let Some(g) = ctx
+        .inputs
+        .telemetry
+        .game_vram
         .iter()
         .filter(|g| g.peaks.n >= VRAM_SIZING_SESSIONS)
         .max_by_key(|g| (g.peaks.typical(), std::cmp::Reverse(g.image.clone())))
     else {
-        if games.is_empty() {
-            item.missing.push(
-                "GPU memory of the game's main process (gpu.proc.*) during gaming sessions (VRAM sizing)"
-                    .to_owned(),
-            );
-        } else {
-            item.notes.push(format!(
-                "No GPU purchase yet: a size needs at least {VRAM_SIZING_SESSIONS} sessions of the same game in \
-                 which Perfy saw its own GPU memory."
-            ));
-        }
-        return None;
+        return;
     };
-    let typical = g.peaks.typical();
-    let need = VRAM_MARGIN * typical as f64;
-    let image = sanitize_image(&g.image);
     item.evidence.push(ev(
         "gpu.proc.first.local",
         format!(
-            "{image}: GPU memory {} in a typical session (second-highest of {} sessions; highest {})",
-            value::gib_text(typical),
+            "{}: GPU memory {} in a typical session (second-highest of {} sessions; highest {})",
+            sanitize_image(&g.image),
+            value::gib_text(g.peaks.typical()),
             g.peaks.n,
             value::gib_text(g.peaks.highest)
         ),
     ));
-    let now = installed.map_or(String::new(), |v| format!("; now {}", value::gib_text(v)));
-    if let Some(v) = installed.filter(|v| need <= *v as f64) {
-        item.notes.push(format!(
-            "No GPU purchase: {image} needs about {:.1} GiB (its typical peak of {} plus 15 %), which fits in the \
-             installed {}: the graphics settings or other programs holding VRAM cause the spill.",
-            need / gib,
-            value::gib_text(typical),
-            value::gib_text(v)
-        ));
-        return None;
-    }
-    // 249: the gaming VRAM classes, not the AI ones.
-    let Some(gb) = game_vram_class_gb(need) else {
-        item.notes.push(format!(
-            "No GPU purchase: {image} needs {:.1} GiB, more than the largest gaming VRAM class Perfy lists \
-             ({GAME_VRAM_LARGEST_GB} GB); lower the texture quality.",
-            need / gib
-        ));
-        return None;
-    };
-    Some(Purchase {
-        text: format!(
-            "a GPU of the {gb} GB VRAM class: {image} needs about {:.1} GiB, its typical session peak of {} plus \
-             15 %{now}",
-            need / gib,
-            value::gib_text(typical)
-        ),
-        cost: Cost::High,
-        status: PurchaseStatus::AfterFreeFixes,
-    })
 }
+
+/// REL-F03 (BC-3147): whether the PC is a laptop by the shared test ([`crate::advice::rules::is_laptop`], as the
+/// processor and cooler purchases read it): its graphics chip is part of its board, so a GPU or VRAM item gives no
+/// graphics card purchase and no graphics memory size, and says why ([`LAPTOP_NO_GPU_PURCHASE`]).
+fn gpu_on_laptop(ctx: &Ctx<'_>) -> bool {
+    super::rules::is_laptop(ctx.inv())
+}
+
+/// REL-F03 (BC-3147): the note of a GPU or VRAM item on a laptop, in place of its purchase.
+pub const LAPTOP_NO_GPU_PURCHASE: &str = "This PC is a laptop: its graphics chip is part of the laptop's board and \
+     cannot be replaced, so Perfy gives no graphics card purchase and no graphics memory size.";
 
 /// 249, 384 (BC-3100): the state GAME.vram and RENDER.vram name for their share of VRAM ON time: "full" with
 /// `vram_full` seconds, "under pressure" when only the spill grew; the summary, the evidence and the recurrence line
@@ -2548,23 +2537,6 @@ fn move_target(inv: super::rules::Inv<'_>, room: &str) -> (String, Option<&'stat
 /// An image name from the store for an item text: printable characters, at most 64.
 fn sanitize_image(image: &str) -> String {
     image.chars().filter(|c| !c.is_control()).take(64).collect()
-}
-
-/// The median frame rate of the game sessions and the display's refresh rate, when the frame rate is at least
-/// [`FPS_OVER_REFRESH`] times the refresh rate (ADVICE-ACTION); `None` without either input.
-fn game_fps_over_refresh(ctx: &Ctx<'_>, w: Workload) -> Option<(f64, f64)> {
-    let mut p50: Vec<f64> = ctx
-        .sessions(w)
-        .iter()
-        .filter_map(|s| s.fps_p50)
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .collect();
-    p50.sort_by(f64::total_cmp);
-    let fps = p50.get(p50.len() / 2).copied()?;
-    let hz = display(ctx.inv())
-        .0
-        .filter(|hz| hz.is_finite() && *hz > 0.0)?;
-    (fps >= FPS_OVER_REFRESH * hz).then_some((fps, hz))
 }
 
 /// GAME.gpu's upscaling step for the vendor of the primary GPU (PG-10, CS-C6's vendor naming): the vendor's own
@@ -2627,24 +2599,21 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 }
                 display_holds = true;
                 // 384: the sessions' whole median covers their time capped or not, so below the refresh the summary
-                // does not say that a frame cap held it there; D-15: the capped seconds' median does.
+                // does not say that a frame cap held it there; D-15: the capped seconds' median does. REL-F16
+                // (BC-3155): H is one median over every game's capped time, not a game's own, so no text gives the
+                // frame rate it would allow ("at most about N frames per second") or a gain from it; the steps stay.
                 let held = match (at_refresh, fps, refresh) {
                     (Some(true), Some(f), Some(hz)) => format!(
                         ": the game is held at about {f:.0} frames per second by a frame cap or vsync and the {hz:.0} \
-                         Hz display; without them the PC could deliver at most about {:.0} frames per second.",
-                        f * gpu_gain
+                         Hz display."
                     ),
                     (Some(false), Some(f), Some(hz)) if of_capped => format!(
                         ": in that time a frame cap or vsync held the game at a median {f:.0} frames per second, below \
-                         the {hz:.0} Hz refresh of the display; with the cap at the refresh, the PC could deliver at \
-                         most about {:.0} frames per second.",
-                        (f * gpu_gain).min(hz)
+                         the {hz:.0} Hz refresh of the display."
                     ),
                     (Some(false), Some(f), Some(hz)) => format!(
                         ": the sessions ran at a median {f:.0} frames per second, below the {hz:.0} Hz refresh of the \
-                         display; where a frame cap set the pace, the PC could deliver at most about {:.0} frames per \
-                         second.",
-                        (f * gpu_gain).min(hz)
+                         display."
                     ),
                     _ => ": the display refresh or a frame cap set the pace, not the graphics card or the processor."
                         .to_owned(),
@@ -2710,68 +2679,68 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 // 384: with VRR the cap stays a few frames per second below the highest refresh, inside the VRR range
                 // (at the top of the range the display falls back to vsync or tearing); without VRR it can go.
                 let vrr_display = vrr == Some(true);
-                let set_refresh = |item: &mut TelemetryItem, m: f64, hz: f64| {
+                // REL-F20 (BC-3157): on a laptop a frame cap can be the one Windows or the graphics driver sets on
+                // battery, and the power source of the capped seconds is not among the inputs: the steps that raise a
+                // cap apply to the time plugged in and leave a battery cap alone.
+                let laptop = super::rules::is_laptop(inv);
+                let battery = if laptop {
+                    " A cap that Windows or the graphics driver sets on battery saves the battery: leave that one."
+                } else {
+                    ""
+                };
+                // REL-F02 (BC-3146): `display.0.mode` is the monitor's preferred mode, not the rate Windows runs it at
+                // (reading that rate is a pending decision), so the refresh step is a check that claims no running
+                // rate, and no gain is given against that mode: once followed, the preferred mode reads the same.
+                let set_refresh = |item: &mut TelemetryItem, m: f64| {
                     item.actions.push(format!(
-                        "Set the refresh rate to {m:.0} Hz in Windows (Settings, System, Display, Advanced display), \
-                         if it is offered at your resolution: the monitor advertises up to {m:.0} Hz and runs at \
-                         {hz:.0} Hz."
+                        "If Windows runs the display below {m:.0} Hz, set it to {m:.0} Hz in Settings, System, \
+                         Display, Advanced display, where Windows offers that rate at your resolution: the monitor \
+                         advertises up to {m:.0} Hz."
                     ));
                     item.notes.push(if vrr_display {
-                        "At the higher refresh rate, raise the game's frame cap to a few frames per second below it, \
-                         so that the frame rate stays in the display's VRR range."
-                            .to_owned()
-                    } else {
-                        "At the higher refresh rate, raise the game's frame cap to it or remove the cap: the cap holds \
-                         the frame rate otherwise."
-                            .to_owned()
-                    });
-                    let r = gpu_gain.min(m / hz).max(1.0);
-                    // T5-21, item 387: no ceiling when no bound can be given.
-                    item.ceiling = words::gain(r, r, "frames per second").map(|g| {
                         format!(
-                            "At {m:.0} Hz: {g} (an upper bound from the idle time in each frame); the processor may \
-                             limit sooner."
+                            "At the higher refresh rate, raise the game's frame cap to a few frames per second below \
+                             it, so that the frame rate stays in the display's VRR range.{battery}"
+                        )
+                    } else {
+                        format!(
+                            "At the higher refresh rate, raise the game's frame cap to it or remove the cap: the cap \
+                             holds the frame rate otherwise.{battery}"
                         )
                     });
                 };
                 // 384: the cap step for a frame rate below the refresh, worded as a condition when the frame rate is
                 // the sessions' whole median (sessions stored before D-15): it covers their uncapped time too, so a
                 // cap below the refresh is not shown.
+                let plugged = if laptop {
+                    " while the laptop is plugged in"
+                } else {
+                    ""
+                };
                 let raise_cap = |to: &str| {
                     if vrr_display {
                         format!(
-                            "If the game or the graphics driver caps the frame rate below the display's {to}, raise \
-                             that cap to a few frames per second below the refresh, which keeps the frame rate in the \
-                             display's VRR range"
+                            "If the game or the graphics driver caps the frame rate below the display's {to}{plugged}, \
+                             raise that cap to a few frames per second below the refresh, which keeps the frame rate \
+                             in the display's VRR range"
                         )
                     } else {
                         format!(
-                            "If the game or the graphics driver caps the frame rate below the display's {to}, raise \
-                             that cap to the refresh or remove it"
+                            "If the game or the graphics driver caps the frame rate below the display's {to}{plugged}, \
+                             raise that cap to the refresh or remove it"
                         )
                     }
                 };
-                // The display purchase is an option of an information item, never advice (DEC-204).
-                let display_option = |item: &mut TelemetryItem, f: Option<f64>| {
+                // The display purchase is an option of an information item, never advice (DEC-204); REL-F16: without
+                // a frame rate drawn from the headroom.
+                let display_option = |item: &mut TelemetryItem| {
                     if refresh.is_some_and(|hz| hz >= 120.0) {
                         return;
                     }
-                    let rate = f.map_or(String::new(), |f| {
-                        format!(", about {:.0} instead of {f:.0}", f * gpu_gain)
-                    });
-                    item.notes.push(
-                        match words::gain(gpu_gain, gpu_gain, "frames per second") {
-                            Some(g) => format!(
-                                "An option, not advice: {}; with it the PC could deliver {g}{rate} (an upper bound \
-                                 from the idle time in each frame; the processor may limit sooner).",
-                                display_purchase(res.as_deref())
-                            ),
-                            None => format!(
-                                "An option, not advice: {}.",
-                                display_purchase(res.as_deref())
-                            ),
-                        },
-                    );
+                    item.notes.push(format!(
+                        "An option, not advice: {}.",
+                        display_purchase(res.as_deref())
+                    ));
                     if edid_max.is_none() {
                         item.notes.push(
                             "Perfy did not read the highest refresh rate the monitor supports: check whether Windows \
@@ -2794,71 +2763,56 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     (Some(true), Some(f), Some(hz)) => {
                         item.notes.push(no_gpu.to_owned());
                         match higher {
-                            Some((m, _)) => set_refresh(&mut item, m, hz),
+                            Some((m, _)) => set_refresh(&mut item, m),
                             None => {
                                 // 247 (DEC-204): vsync at the display's refresh is designed behaviour.
                                 item.notes.push(format!(
                                     "The game runs at the display's refresh ({f:.0} frames per second on a {hz:.0} \
                                      Hz display): this is how a frame cap or vsync is meant to work."
                                 ));
-                                display_option(&mut item, Some(f));
+                                display_option(&mut item);
                                 information = true;
                             }
                         }
                     }
                     (Some(false), Some(f), Some(hz)) if of_capped => {
                         // D-15: the capped seconds' median is the frame rate the cap held: the step names it.
+                        let raise = if laptop {
+                            "When the laptop is plugged in, raise"
+                        } else {
+                            "Raise"
+                        };
                         item.actions.push(if vrr_display {
                             format!(
-                                "Raise the frame cap that held the game at about {f:.0} frames per second, in the game \
-                                 or the graphics driver, to a few frames per second below the {hz:.0} Hz refresh, \
-                                 which keeps the frame rate in the display's VRR range."
+                                "{raise} the frame cap that held the game at about {f:.0} frames per second, in the \
+                                 game or the graphics driver, to a few frames per second below the {hz:.0} Hz refresh, \
+                                 which keeps the frame rate in the display's VRR range.{battery}"
                             )
                         } else {
                             format!(
-                                "Raise the frame cap that held the game at about {f:.0} frames per second, in the game \
-                                 or the graphics driver, to the {hz:.0} Hz refresh, or remove it."
+                                "{raise} the frame cap that held the game at about {f:.0} frames per second, in the \
+                                 game or the graphics driver, to the {hz:.0} Hz refresh, or remove it.{battery}"
                             )
                         });
                         item.notes.push(no_gpu.to_owned());
-                        let r = gpu_gain.min(hz / f).max(1.0);
-                        item.ceiling = words::gain(r, r, "frames per second").map(|g| {
-                            format!(
-                                "With the cap at the refresh: {g} in the capped time, up to the display's {hz:.0} Hz; \
-                                 the processor may limit sooner."
-                            )
-                        });
                     }
                     (Some(false), Some(f), Some(hz)) => {
                         item.actions.push(format!(
-                            "{}: the sessions ran at a median {f:.0} frames per second.",
+                            "{}: the sessions ran at a median {f:.0} frames per second.{battery}",
                             raise_cap(&format!("{hz:.0} Hz"))
                         ));
                         item.notes.push(no_gpu.to_owned());
-                        let r = gpu_gain.min(hz / f).max(1.0);
-                        item.ceiling = words::gain(r, r, "frames per second").map(|g| {
-                            format!(
-                                "With a higher cap, where a cap set the pace: {g}, up to the display's {hz:.0} Hz; \
-                                 the processor may limit sooner."
-                            )
-                        });
                     }
                     _ => {
                         // The frame rate or the refresh rate is not known: the steps are worded as conditions.
                         item.notes.push(no_gpu.to_owned());
                         match higher {
-                            Some((m, hz)) => set_refresh(&mut item, m, hz),
+                            Some((m, _)) => set_refresh(&mut item, m),
                             None => {
-                                item.actions.push(format!("{}.", raise_cap("refresh")));
-                                item.ceiling =
-                                    words::gain(gpu_gain, gpu_gain, "frames per second").map(|g| {
-                                        format!(
-                                            "With a higher cap: {g}, the most the idle time in each frame allows; \
-                                             the processor may limit sooner."
-                                        )
-                                    });
+                                item.actions
+                                    .push(format!("{}.{battery}", raise_cap("refresh")));
                                 if !fast_vrr {
-                                    display_option(&mut item, fps);
+                                    display_option(&mut item);
                                 }
                             }
                         }
@@ -3099,8 +3053,17 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         }
         item.actions
             .push("Lower the texture quality or the resolution.".to_owned());
-        let current = ctx.discrete_gpu().and_then(|(_, v)| v);
-        item.purchase = game_vram_purchase(ctx, current, &mut item);
+        // The hold (BC-3159) and REL-F03 (BC-3147): the game's measured GPU memory as evidence, no size and no
+        // purchase; on a laptop the note says that its graphics chip cannot be replaced.
+        game_vram_evidence(ctx, &mut item);
+        item.notes.push(
+            if gpu_on_laptop(ctx) {
+                LAPTOP_NO_GPU_PURCHASE
+            } else {
+                VRAM_SIZE_HELD
+            }
+            .to_owned(),
+        );
         // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
         let recurred = recur(
             &mut item,
@@ -3203,6 +3166,11 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 ),
             ));
         }
+        // REL-F03 (BC-3147): a laptop's graphics chip cannot be replaced: no purchase and no gain of a faster card.
+        let laptop = gpu_on_laptop(ctx);
+        if laptop {
+            item.notes.push(LAPTOP_NO_GPU_PURCHASE.to_owned());
+        }
         let item = if at_refresh {
             // 247 (DEC-204): a GPU-bound game close to the display's refresh is the GPU working as designed.
             item.notes.push(
@@ -3226,6 +3194,7 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             // 247 (DEC-204): any faster card speeds up only the GPU-bound share of the time, and the display shows at
             // most its refresh rate: the gain is bounded by both, from measured data only.
             match rate {
+                _ if laptop => {}
                 Some((f, hz)) => {
                     let bound = (1.0 / (1.0 - gpu.clamp(0.0, 0.99))).min(hz / f).max(1.0);
                     item.ceiling = words::gain(bound, bound, "frames per second").map(|g| {
@@ -3416,16 +3385,9 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             // CS-C5: the E-core step first on a hybrid part, the CCD-split note on two CCDs without V-Cache.
             cpu::cpu1t_family(ctx, a, &mut item);
         }
-        // ADVICE-ACTION: frames above the display's refresh rate are never shown and still load the main thread.
-        if placed.is_none()
-            && let Some((fps, hz)) = game_fps_over_refresh(ctx, w)
-        {
-            item.actions.push(format!(
-                "Cap the frame rate at the display's {hz:.0} Hz, in the game or in the graphics driver: the game \
-                 ran at about {fps:.0} frames per second, and the frames the display cannot show still load the \
-                 main thread."
-            ));
-        }
+        // REL-F02 (BC-3146): no step caps the frame rate at the display's refresh (ADVICE-ACTION gave one from 1.05 ×
+        // the refresh): `display.0.mode` is the monitor's preferred mode, not the rate Windows runs it at, so a
+        // 144 Hz monitor that prefers 60 Hz got "cap at 60 Hz" for a game at 100 fps. It waits for that rate's reading.
         if placed.is_none() && x3d {
             match d5 {
                 Some(Day0State::Advised) => item.after.push("D5".to_owned()),
@@ -3676,23 +3638,17 @@ fn vr(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         ));
         item.actions
             .push("Lower the VR render resolution or the headset refresh rate.".to_owned());
-        if encoder < ENCODER_SHARE {
+        // REL-F12 (BC-3152): no ceiling. It illustrated a GPU tier assumed 1.5 times as fast, an assumption and not a
+        // measurement, which DEC-204 removed from GAME.gpu; VR has no frame rate to bound a gain with.
+        if gpu_on_laptop(ctx) {
+            // REL-F03 (BC-3147).
+            item.notes.push(LAPTOP_NO_GPU_PURCHASE.to_owned());
+        } else if encoder < ENCODER_SHARE {
             item.purchase = Some(Purchase {
                 text: "a higher GPU tier".to_owned(),
                 cost: Cost::High,
                 status: PurchaseStatus::AfterFreeFixes,
             });
-            // 384: the Amdahl ratio is the average over the VR time; in the GPU-bound seconds the ratio is the tier's
-            // own, and the VR runtime's half-rate mode turns the gain into steps.
-            let average = amdahl(gpu, GPU_TIER_SPEEDUP);
-            item.ceiling = Some(format!(
-                "With a GPU about {GPU_TIER_SPEEDUP} times as fast: about {:.0} % more frames per second in VR on \
-                 average ({average:.2} ×), up to {GPU_TIER_SPEEDUP} times as many in the moments the GPU limited ({} \
-                 of the time); the rest does not speed up. Where the VR runtime holds the frame rate at half the \
-                 headset's refresh, the gain comes in steps.",
-                ((average - 1.0).max(0.0) * 100.0).round(),
-                words::pct(gpu)
-            ));
         } else {
             item.notes.push(
                 "No GPU purchase while the video encoder limits streaming (see VR streaming encoder-bound).".to_owned(),
@@ -4032,10 +3988,10 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     .to_owned(),
             );
         }
-        // T4-27: a sentence with its verb, so that the bound bounds something.
+        // T4-27: a sentence with its verb, so that the bound bounds something. REL-F04 (BC-3148): its kind first.
         item.ceiling = Some(format!(
-            "A faster serial step saves at most the single-thread time of each build, about {} on average; the rest \
-             of the build does not change.",
+            "An upper bound: a faster serial step saves at most the single-thread time of each build, measured at \
+             about {} on average; the rest of the build does not change.",
             words::duration(per_build)
         ));
         // H1-17 (BC-1014): lld is advised only when the builds do not use it already.
@@ -4290,9 +4246,11 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 "{what} held about half of the RAM for {dur} while a Windows build ran: memory it holds is not \
                  available to the build."
             ),
+            // REL-F19 (BC-3156): half of the RAM is WSL's cap only without a memory line in .wslconfig, which Perfy
+            // does not read: the summary says so instead of calling it the cap.
             VmKind::Wsl | VmKind::Unknown => format!(
-                "{what} used about half of the RAM, WSL's default memory cap, for {dur} while compiling: at that cap \
-                 it frees memory or swaps, which slows what runs in it."
+                "{what} used about half of the RAM for {dur} while compiling: half of the RAM is WSL's memory cap \
+                 unless .wslconfig sets another, and at its cap WSL frees memory or swaps, which slows what runs in it."
             ),
             VmKind::Other => {
                 format!("{what} used about half of the RAM for {dur} while compiling.")
@@ -4412,21 +4370,34 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                                         above half of the RAM: without the file the cap is half of the RAM."
                     .to_owned(),
                 // OEM-SR-02 (BC-2880): "Raise" only when the value shows a file; any other value (not checked, no
-                // user profile, a network profile, no value) shows neither, so the step covers both cases.
-                (Some(c), _) if wslconfig_shows_file(c) => "Check the memory line of the [wsl2] section in \
-                    %USERPROFILE%\\.wslconfig (Perfy reads only the file's hash, not its value): if the builds in WSL \
-                    need more, raise it, keeping a quarter of the RAM for Windows."
+                // user profile, a network profile, no value) shows neither, so the step covers both cases. REL-F19
+                // (BC-3156): Perfy does not read the file's memory line, so the step holds whether the file sets one
+                // or not, and never lowers a higher one.
+                (Some(c), Some(r)) if wslconfig_shows_file(c) && r >= 8 => format!(
+                    "Check the [wsl2] section of %USERPROFILE%\\.wslconfig (Perfy reads only the file's hash, not its \
+                     value): without a memory line WSL's cap is half of the RAM ({} GiB). If the builds in WSL need \
+                     more and the line is missing or lower, set memory={}GB, which leaves a quarter of the RAM to \
+                     Windows.",
+                    r / 2,
+                    r.saturating_mul(3) / 4
+                ),
+                (Some(c), _) if wslconfig_shows_file(c) => "Check the [wsl2] section of %USERPROFILE%\\.wslconfig \
+                    (Perfy reads only the file's hash, not its value): without a memory line WSL's cap is half of the \
+                    RAM. If the builds in WSL need more and the line is missing or lower than three quarters of the \
+                    RAM, set it to three quarters, which leaves a quarter of the RAM to Windows."
                     .to_owned(),
                 (_, Some(r)) if r >= 8 => format!(
-                    "Create or edit %USERPROFILE%\\.wslconfig so that its [wsl2] section has the line memory={}GB \
-                     (Perfy did not check whether the file exists): without the file the cap is half of the RAM ({} \
-                     GiB); this raises it and leaves a quarter of the RAM to Windows.",
+                    "Create or edit %USERPROFILE%\\.wslconfig so that its [wsl2] section has the line memory={}GB, \
+                     unless it already sets that much or more (Perfy did not check whether the file exists or what it \
+                     sets): without a memory line WSL's cap is half of the RAM ({} GiB), and this line leaves a quarter \
+                     of the RAM to Windows.",
                     r.saturating_mul(3) / 4,
                     r / 2
                 ),
-                _ => "Create or edit %USERPROFILE%\\.wslconfig so that its [wsl2] section has a memory line above \
-                      half of the RAM (Perfy did not check whether the file exists): without the file the cap is half \
-                      of the RAM; keep a quarter of the RAM for Windows."
+                _ => "Create or edit %USERPROFILE%\\.wslconfig so that its [wsl2] section has a memory line of three \
+                      quarters of the RAM, unless it already sets that much or more (Perfy did not check whether the \
+                      file exists or what it sets): without a memory line WSL's cap is half of the RAM, and that line \
+                      leaves a quarter of the RAM to Windows."
                     .to_owned(),
             };
             format!("{step}{RESTART}")
@@ -4504,14 +4475,6 @@ fn wslconfig_shows_file(value: &str) -> bool {
     value.starts_with("sha256:") || value == "unreadable" || value == "too large"
 }
 
-/// 249: the smallest gaming VRAM class (GB) holding `bytes`, else `None` (larger than 24 GB).
-pub fn game_vram_class_gb(bytes: f64) -> Option<u64> {
-    GAME_VRAM_CLASSES_GB
-        .iter()
-        .copied()
-        .find(|gb| bytes <= *gb as f64 * GIB as f64)
-}
-
 /// The smallest VRAM class (GB) holding `bytes`, else `None` (larger than 48 GB).
 pub fn vram_class_gb(bytes: f64) -> Option<u64> {
     VRAM_CLASSES_GB
@@ -4531,8 +4494,13 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     let dram = ctx.dram();
     let placement = ctx.inputs.telemetry.ai_placement;
     let offload = a.share(a.tag_seconds(Tag::Offload));
+    // REL-F07 (BC-3150): the card that held the model, as AI.vram's device line names it (its graphics memory first);
+    // AI.membw and AI.vramtaken size and estimate against it too, not against the first discrete card.
+    let model_card = device::card_device(a, ResourceKind::Vram);
+    let installed = ctx.gpu_named(model_card).and_then(|(_, v)| v);
+    let laptop = gpu_on_laptop(ctx);
     let bw_vram = ctx
-        .gpu_fact()
+        .gpu_fact_of(model_card)
         .map(|f| value::vram_bandwidth(f.value.vram_bandwidth_gbps));
     // T4-02 (BC-3112): the AI process's GPU memory is the whole model only when no layer ran on the processor. MEM_BW
     // needs the process's threads at full load (rule (i): layers on the processor beside a full VRAM; rule (ii):
@@ -4613,9 +4581,8 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             ));
         }
         // Free fixes first (ai-inference.md §5), then EXPO (D2), then hardware. 249 (AR-09): the model's need is
-        // compared with the installed VRAM: a model that fits is told to put every layer on the GPU, one that does
-        // not to shrink.
-        let installed = ctx.discrete_gpu().and_then(|(_, v)| v);
+        // compared with the installed VRAM (REL-F07: of the card that held the model): a model that fits is told to
+        // put every layer on the GPU, one that does not to shrink.
         let need = placement.map(|p| {
             let typical = p.sessions.map_or(p.peak_bytes, |s| s.typical());
             VRAM_MARGIN * typical as f64
@@ -4703,10 +4670,12 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 item.after.push("D2".to_owned());
                 if let (Some((from, to)), Some(k)) = (profile, expo) {
                     let r = amdahl(share, k);
+                    // REL-F04 (BC-3148): the kind of the figure, in its text.
                     item.ceiling = words::gain(r, r, "tokens per second").map(|g| {
                         format!(
                             "With the memory profile (memory from {from} to {to} MT/s, about {k:.2} times as fast): \
-                             {g}, since system memory limited {} of the time and the rest does not speed up.",
+                             {g}, an upper bound: system memory limited {} of the time, at most that part speeds up \
+                             with the memory, and the rest does not.",
                             words::pct(share)
                         )
                     });
@@ -4737,8 +4706,19 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         // the installed VRAM, sized from at least two sessions).
         let mut scratch = TelemetryItem::new(RuleKey::AiVram, Some(w), 0.0, String::new());
         let sized = !on_processor
-            && ai_vram_purchase(ctx, placement, cpu_part, None, &mut scratch).is_some();
-        if sized {
+            && ai_vram_purchase(
+                ctx,
+                placement,
+                cpu_part,
+                None,
+                (installed, false),
+                &mut scratch,
+            )
+            .is_some();
+        if sized && laptop {
+            // REL-F03 (BC-3147): the size AI.vram would give is no purchase on a laptop.
+            item.notes.push(LAPTOP_NO_GPU_PURCHASE.to_owned());
+        } else if sized {
             item.purchase = Some(Purchase {
                 // T4-14: a card, not its memory alone, is what one buys.
                 text: format!(
@@ -4813,7 +4793,14 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             .filter(|r| matches!(r, RuleKey::AiVramTaken | RuleKey::AiKvGrowth))
             .map(RuleKey::title)
             .collect();
-        item.purchase = ai_vram_purchase(ctx, placement, cpu_part, Some(&shown), &mut item);
+        item.purchase = ai_vram_purchase(
+            ctx,
+            placement,
+            cpu_part,
+            Some(&shown),
+            (installed, laptop),
+            &mut item,
+        );
         // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
         let recurred = recur(
             &mut item,
@@ -4880,13 +4867,16 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 words::pct(membw)
             ),
         ));
-        let bw = ctx.gpu_fact();
+        // REL-F07 (BC-3150): the card its device line names (the GPU that limited first), not the first discrete card.
+        let bw = ctx.gpu_fact_of(device::card_device(a, ResourceKind::Gpu));
         let current = bw.map(|f| f.value.vram_bandwidth_gbps);
+        let bw_card = bw.map(|f| value::vram_bandwidth(f.value.vram_bandwidth_gbps));
+        // REL-F04 (BC-3148): each form says it is an estimate.
         item.ceiling = Some(
             match (
                 current,
                 placement.and_then(|p| {
-                    value::token_ceiling(p.peak_bytes, 0, bw_vram?, 0.0).map(|c| (p, c))
+                    value::token_ceiling(p.peak_bytes, 0, bw_card?, 0.0).map(|c| (p, c))
                 }),
             ) {
                 // T4-05 (BC-3113): the AI process's whole memory stands in for the weights, so the figure is below
@@ -4898,12 +4888,12 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     value::gib_text(p.peak_bytes)
                 ),
                 (Some(gbps), None) => format!(
-                    "The token rate is limited to about this GPU's {gbps} GB/s divided by the size of the weights \
-                     read for each token (the whole model, or the active part of a mixture-of-experts model); a GPU \
-                     with faster graphics memory raises it in proportion."
+                    "An estimate: the token rate is limited to about this GPU's {gbps} GB/s divided by the size of the \
+                     weights read for each token (the whole model, or the active part of a mixture-of-experts model); \
+                     a GPU with faster graphics memory raises it in proportion."
                 ),
-                (None, _) => "The token rate is limited to about the graphics memory's speed divided by the size \
-                              of the weights read for each token (the whole model, or the active part of a \
+                (None, _) => "An estimate: the token rate is limited to about the graphics memory's speed divided by \
+                              the size of the weights read for each token (the whole model, or the active part of a \
                               mixture-of-experts model)."
                     .to_owned(),
             },
@@ -4936,16 +4926,18 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
 /// lower bound: neither a fit nor a class is concluded (D-12: a class above the measured part can still be too small,
 /// and Perfy does not measure the processor's part), only that a part above every class leaves nothing to buy.
 /// `shown`: the titles of the AI items the notes may point to (T4-07, T4-19); `None` when the notes are not shown
-/// (AI.membw's check of the size).
+/// (AI.membw's check of the size). `installed` (REL-F07, BC-3150): the graphics memory of the card the item is about;
+/// `laptop` (REL-F03, BC-3147): the PC is a laptop, so after the measured evidence the item gives no size and says
+/// why.
 fn ai_vram_purchase(
     ctx: &Ctx<'_>,
     placement: Option<AiPlacement>,
     cpu_part: bool,
     shown: Option<&[&str]>,
+    (installed, laptop): (Option<u64>, bool),
     item: &mut TelemetryItem,
 ) -> Option<Purchase> {
     let gib = GIB as f64;
-    let installed = ctx.discrete_gpu().and_then(|(_, v)| v);
     let Some(p) = placement else {
         let t = ctx.inputs.telemetry;
         match t
@@ -4962,16 +4954,22 @@ fn ai_vram_purchase(
                     ),
                 ));
                 // T4-19: in the words of the card.
-                item.notes.push(
-                    "No graphics card size is given: the card's memory in use cannot exceed its installed memory, so \
-                     it shows only that the model needs at least that much; a size needs the AI process's own \
-                     graphics memory, which Perfy did not read in these sessions."
-                        .to_owned(),
-                );
+                if !laptop {
+                    item.notes.push(
+                        "No graphics card size is given: the card's memory in use cannot exceed its installed memory, \
+                         so it shows only that the model needs at least that much; a size needs the AI process's own \
+                         graphics memory, which Perfy did not read in these sessions."
+                            .to_owned(),
+                    );
+                }
             }
-            None => item.missing.push(
+            None if !laptop => item.missing.push(
                 "telemetry gpu.vram.dedicated during local AI sessions (VRAM sizing)".to_owned(),
             ),
+            None => {}
+        }
+        if laptop {
+            item.notes.push(LAPTOP_NO_GPU_PURCHASE.to_owned());
         }
         return None;
     };
@@ -4993,6 +4991,10 @@ fn ai_vram_purchase(
             value::gib_text(peaks.highest)
         ),
     ));
+    if laptop {
+        item.notes.push(LAPTOP_NO_GPU_PURCHASE.to_owned());
+        return None;
+    }
     if peaks.n < VRAM_SIZING_SESSIONS {
         item.notes.push(format!(
             "No GPU size yet: a size needs at least {VRAM_SIZING_SESSIONS} local AI sessions in which Perfy saw the \
@@ -5116,9 +5118,12 @@ fn placement_ceiling(
 
 /// 249 (AR-09): whether the others' graphics memory explains the offload: the installed VRAM less the model's part in
 /// it (medians while offloaded) is at least the model's part in system memory. `None` when Perfy cannot compare (the
-/// installed VRAM or the placement was not read).
-fn others_cover_spill(ctx: &Ctx<'_>) -> Option<bool> {
-    let installed = ctx.discrete_gpu().and_then(|(_, v)| v)?;
+/// installed VRAM or the placement was not read). REL-F07 (BC-3150): the VRAM of the card AI.vramtaken's device line
+/// names (the AI workload's card, its graphics memory first), not the first discrete card's.
+fn others_cover_spill(ctx: &Ctx<'_>, a: &Agg) -> Option<bool> {
+    let installed = ctx
+        .gpu_named(device::card_device(a, ResourceKind::Vram))
+        .and_then(|(_, v)| v)?;
     let (local, spilled) = ctx.inputs.telemetry.ai_placement.and_then(|p| p.offload)?;
     Some(installed.saturating_sub(local) >= spilled)
 }
@@ -5134,7 +5139,7 @@ fn ai_tag_items(ctx: &Ctx<'_>, a: &Agg) -> Vec<RuleKey> {
     .into_iter()
     .filter(|(rule, tag)| {
         a.share(a.tag_seconds(*tag)) >= AI_TAG_SHARE
-            && (*rule != RuleKey::AiVramTaken || others_cover_spill(ctx) == Some(true))
+            && (*rule != RuleKey::AiVramTaken || others_cover_spill(ctx, a) == Some(true))
     })
     .map(|(rule, _)| rule)
     .collect()
@@ -5212,7 +5217,7 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         // in system memory (a 27 GiB model on a 16 GiB card does not fit whatever the others hold). Otherwise, or
         // when Perfy cannot compare, their names are a note under the AI.vram item.
         if rule == RuleKey::AiVramTaken {
-            let cover = others_cover_spill(ctx);
+            let cover = others_cover_spill(ctx, a);
             if cover != Some(true) {
                 // DEC-213 (BC-2956): the AI workload's episodes, as the share counts its seconds.
                 let holders = super::cause::of_episodes(
@@ -5349,19 +5354,9 @@ fn episode_share(episodes: &[&EpisodeSummary], aggs: &[(Workload, Agg)]) -> f64 
     }
 }
 
-/// Module sizes (GiB) sold for a memory type: DDR5 up to 64 GB modules, DDR4 up to 32 GB, DDR3 up to 8 GB.
-fn module_sizes(memory_type: Option<&str>) -> &'static [u64] {
-    match memory_type {
-        Some("DDR4") => &[8, 16, 32],
-        Some("DDR3") => &[4, 8],
-        _ => &[8, 16, 24, 32, 48, 64],
-    }
-}
-
 /// The installed memory from the inventory.
 struct Installed {
     modules: u64,
-    slots: Option<u64>,
     kind: Option<String>,
     bytes: u64,
 }
@@ -5381,7 +5376,6 @@ fn installed_memory(inv: Inv<'_>) -> Option<Installed> {
             .get("memory.count")
             .and_then(value::count)
             .unwrap_or(sizes.len() as u64),
-        slots: inv.get("memory.slots").and_then(value::count),
         kind: indices
             .iter()
             .find_map(|i| inv.get(&format!("memory.{i}.type")))
@@ -5395,29 +5389,36 @@ fn installed_memory(inv: Inv<'_>) -> Option<Installed> {
     })
 }
 
-/// H1-01 (BC-991): the RAM kit for the measured need, `None` with a note when nothing should be bought. The need is
-/// [`MEM_MARGIN`] × the typical daily peak of memory use (commit or in use, without stress-tool minutes:
-/// [`WorkloadTelemetry::memory_need`]); the kit is the smallest two-module kit of the installed type that holds it,
-/// else the smallest four-module kit when the board has four slots; nothing when the need fits in the installed RAM,
-/// exceeds the board's maximum, or the memory is soldered (LPDDR).
-fn memory_kit(
+/// REL-F06 (BC-3151): why X.memory names no RAM size.
+pub const RAM_SIZE_NOT_GIVEN: &str = "No RAM size is given: the commit peak overstates what programs need (it counts \
+     memory they reserved and may never use), and the memory in use cannot exceed the installed RAM, so neither shows \
+     how much more is needed.";
+
+/// X.memory's RAM purchase, `None` with a note when nothing should be bought. REL-F06 (BC-3151): without a size. H1-01
+/// sized a kit from [`MEM_MARGIN`] × the typical daily peak of memory use, the larger of commit and the memory in use
+/// without stress-tool minutes ([`WorkloadTelemetry::memory_need`]); commit overstates the need and the memory in use
+/// cannot exceed the RAM, so neither measures how much more is needed ([`RAM_SIZE_NOT_GIVEN`]). That peak still
+/// decides whether the RAM step is given: below the installed RAM with the margin, the RAM was not full at the typical
+/// daily peak (an overstated peak that fits leaves the conclusion true), and the pressure comes from programs holding
+/// memory together. Nothing either when the memory is soldered (LPDDR).
+fn memory_purchase(
     ctx: &Ctx<'_>,
     need: Option<Peaks>,
     board_max_gb: Option<u64>,
     item: &mut TelemetryItem,
 ) -> Option<String> {
     let Some(peaks) = need else {
-        item.missing
-            .push("daily peaks of mem.commit and mem.available (RAM sizing)".to_owned());
+        item.missing.push(
+            "daily peaks of mem.commit and mem.available (to compare with the installed RAM)"
+                .to_owned(),
+        );
         return None;
     };
-    let gib = GIB as f64;
     let typical = peaks.typical();
-    let need = MEM_MARGIN * typical as f64;
     item.evidence.push(ev(
         "mem.commit",
         format!(
-            "typical daily peak of memory use {} ({} of {}); need {MEM_MARGIN} × {} = {:.1} GiB",
+            "typical daily peak of memory use, the larger of commit and the memory in use: {} ({} of {})",
             value::gib_text(typical),
             if peaks.second.is_some() {
                 "second-highest"
@@ -5425,8 +5426,6 @@ fn memory_kit(
                 "highest"
             },
             super::plural(peaks.n as usize, "day", "days"),
-            value::gib_text(typical),
-            need / gib
         ),
     ));
     let Some(m) = installed_memory(ctx.inv()) else {
@@ -5446,45 +5445,29 @@ fn memory_kit(
         ));
         return None;
     }
-    if need <= m.bytes as f64 {
+    if MEM_MARGIN * typical as f64 <= m.bytes as f64 {
         item.notes.push(format!(
-            "No RAM purchase: the need of {:.1} GiB fits in the installed {installed}; the pressure comes from \
-             programs holding memory at the same time, which the free fixes address.",
-            need / gib
+            "No RAM purchase: memory use peaked at {} on a typical day, below the installed {installed}; the pressure \
+             comes from programs holding memory at the same time, which the free fixes address.",
+            value::gib_text(typical)
         ));
         return None;
     }
-    let sizes = module_sizes(m.kind.as_deref());
-    let fits = |n: u64| {
-        sizes
-            .iter()
-            .map(move |s| (n, *s))
-            .find(|(n, s)| n.saturating_mul(*s) as f64 * gib >= need)
-    };
-    let kit = fits(2).or_else(|| fits(4).filter(|_| m.slots.is_none_or(|s| s >= 4)));
-    let Some((n, size)) = kit else {
+    // Without a size, the board's maximum leaves room for more only above the installed RAM (the facts give GiB).
+    if let Some(max) = board_max_gb.filter(|max| m.bytes >= max.saturating_mul(GIB)) {
         item.notes.push(format!(
-            "No RAM purchase: the need of {:.1} GiB is larger than any {kind} kit the board takes.",
-            need / gib
-        ));
-        return None;
-    };
-    let total = n.saturating_mul(size);
-    if let Some(max) = board_max_gb.filter(|max| total > *max) {
-        item.notes.push(format!(
-            "No RAM purchase: the need of {:.1} GiB needs {total} GB, above the board's maximum of {max} GB.",
-            need / gib
+            "No RAM purchase: the installed {installed} already reaches the board's maximum of {max} GB."
         ));
         return None;
     }
-    let speed = if n == 2 {
-        "two DIMMs keep the higher official speed"
-    } else {
-        "four DIMMs run at a lower official speed"
+    item.notes.push(RAM_SIZE_NOT_GIVEN.to_owned());
+    let kit = match m.kind.as_deref() {
+        Some(k) => format!("a {k} kit of matching modules"),
+        None => "a kit of matching modules of the installed type".to_owned(),
     };
     let mut text = format!(
-        "a {n} × {size} GB {kind} kit ({total} GB) replacing the installed {installed} (need {:.1} GiB); {speed}",
-        need / gib
+        "more RAM: {kit} with more than the installed {installed}; two modules keep a higher official speed than \
+         four"
     );
     if let Some(max) = board_max_gb {
         text.push_str(&format!("; the board takes at most {max} GB"));
@@ -5544,6 +5527,7 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
         power: power_days,
         stress,
         unchecked,
+        thermal: thermal_days,
     } = cross_days(t);
     let clean: Vec<(Workload, Agg)> = aggs
         .iter()
@@ -5697,7 +5681,7 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             item.sources
                 .push(format!("fact board memory: {}", f.provenance()));
         }
-        let kit = memory_kit(
+        let kit = memory_purchase(
             ctx,
             t.memory_need,
             max.map(|(_, m)| u64::from(m)),
@@ -5718,7 +5702,8 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 .push(format!("fact memory: {}", f.provenance()));
         }
         // T4-16: what the fixes give a local model: an end to the paging, not a token rate above the memory's speed;
-        // T4-15: the channels the modules use.
+        // T4-15: the channels the modules use. REL-F04 (BC-3148): the token rate is an estimate from the memory's
+        // theoretical speed, and says so.
         if let (Some(d), true) = (
             ctx.dram(),
             whole
@@ -5729,7 +5714,8 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             item.ceiling = Some(format!(
                 "Enough free memory stops the paging, but a local model that runs partly from system memory gets no \
                  faster than that memory: each token reads that part, so at about {:.1} GB/s ({}) every 10 GB of it \
-                 limits the rate to about {:.0} tokens per second. {MOE_NOTE}",
+                 limits the rate to about {:.0} tokens per second, an estimate from the memory's theoretical speed. \
+                 {MOE_NOTE}",
                 d.bandwidth() / 1e9,
                 d.text(),
                 d.bandwidth() / 1e10
@@ -6126,7 +6112,12 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 })
                 .filter(|d| d.is_finite());
             let designed = cpu::boosts_to_limit(ctx);
-            let information = designed && deficit.is_none_or(|d| d < COOLING_DEFICIT_ADVISED);
+            // REL-F08 (BC-3153): the CPU facts table knows the processors that boost until their temperature limit
+            // by design (AMD Zen 4 and Zen 5, Intel); for any other (AMD before Zen 4, a processor outside the table,
+            // no processor name) that behaviour is not known, and the lost clock may be designed: information without
+            // the cooler purchase and without the gain of a better cooler.
+            let unknown_boost = !designed;
+            let information = unknown_boost || deficit.is_none_or(|d| d < COOLING_DEFICIT_ADVISED);
             let during = workloads_text(&clean, |a| a.tag_seconds(Tag::ThermalLimit))
                 .map_or(String::new(), |t| format!(" (by workload: {t})"));
             // T4-41: the clock the loss is measured against, as `deficit` takes it.
@@ -6136,7 +6127,15 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 } else {
                     "the clock of the first seconds"
                 };
-            let summary = if information {
+            let summary = if unknown_boost {
+                format!(
+                    "The CPU reached its temperature limit and lost clock speed in {} of the {} during which all \
+                     its cores were busy{during}.{held} Perfy does not know whether this processor boosts until its \
+                     temperature limit by design, so it does not advise on cooling from this.",
+                    words::pct(share.min(1.0)),
+                    words::duration(cpu_on)
+                )
+            } else if information {
                 // T4-40: both thresholds named, each against its clock.
                 format!(
                     "The CPU reached its temperature limit and ran at least {:.0} % below {reference} in {} of the {} \
@@ -6164,15 +6163,16 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             let mut item = TelemetryItem::new(RuleKey::CrossCooling, None, share.min(1.0), summary);
             // 221c (cpu-support.md §1.2), BC-2947: a laptop's cooler is part of the laptop (the shared laptop test).
             let laptop = cpu::laptop(ctx).is_some();
-            // DEC-204: the gain of a better cooler, bounded by the measured loss.
+            // DEC-204: the gain of a better cooler, bounded by the measured loss. REL-F08: none while the boost
+            // behaviour is not known. REL-F04 (BC-3148): an upper bound of a loss measured on this PC, and it says so.
             // T4-41: one bound, against the clock the loss is measured from.
-            if let Some(d) = deficit {
+            if let Some(d) = deficit.filter(|_| !unknown_boost) {
                 let r = 1.0 / (1.0 - d);
                 // T5-21, item 387: a loss of the whole clock gives no bound, and no ceiling.
                 item.ceiling = words::gain(r, r, "clock speed").map(|g| {
                     format!(
-                        "{} can give back the clock lost at the limit, measured against {reference}: {g}. Long \
-                         all-core work speeds up less than the clock.",
+                        "{} can give back the clock lost at the limit, measured on this PC against {reference}: {g}, \
+                         an upper bound. Long all-core work speeds up less than the clock.",
                         if laptop {
                             "Cooling that removes more heat (clean vents and fans, a stronger fan mode)"
                         } else {
@@ -6335,7 +6335,7 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
     cpu::cross_power(
         ctx,
         &clean,
-        (&clean_days, &power_days, &unchecked),
+        (&clean_days, &power_days, &unchecked, &thermal_days),
         mean_conf,
         note.as_ref(),
         out,
@@ -7044,3 +7044,7 @@ mod policy_tests;
 #[cfg(test)]
 #[path = "workload_config_tests.rs"]
 mod config_tests;
+
+#[cfg(test)]
+#[path = "workload_reliability_tests.rs"]
+mod reliability_tests;

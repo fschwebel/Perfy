@@ -1249,9 +1249,10 @@ const TWO_32_DDR5: [(&str, &str); 6] = [
     ("memory.1.size", "32 GiB"),
 ];
 
-/// H1-01 (BC-991): the RAM purchase is sized from the stored daily peaks and the inventory: 2 x 32 GB DDR5 under
-/// pressure on 6 days get a 2 x 48 GB DDR5 kit, 2 x 64 GB get no purchase (3 days, the need fits), and DDR4 gets a
-/// DDR4 kit.
+/// H1-01 (BC-991): the RAM purchase follows the stored daily peaks and the inventory: 2 x 32 GB DDR5 under pressure
+/// on 6 days get the RAM step, 2 x 64 GB get no purchase (3 days, the peak fits), and DDR4 gets a DDR4 kit. REL-F06
+/// (BC-3151): without a kit size, since the peak is the commit (81.8 GiB, above the 61.8 GiB in use), which overstates
+/// the need (it gave "a 2 x 48 GB DDR5 kit (96 GB)" and "a 4 x 32 GB DDR4 kit (128 GB)").
 #[test]
 fn the_ram_purchase_follows_the_stored_peaks_and_the_installed_memory() {
     let dir = TestDir::new("workload-ram-ddr5");
@@ -1266,7 +1267,7 @@ fn the_ram_purchase_follows_the_stored_peaks_and_the_installed_memory() {
     let text = m.purchase.expect("a purchase");
     assert!(
         text.starts_with(
-            "a 2 × 48 GB DDR5 kit (96 GB) replacing the installed 64.0 GiB DDR5 in 2 modules"
+            "more RAM: a DDR5 kit of matching modules with more than the installed 64.0 GiB DDR5 in 2 modules"
         ),
         "{text}"
     );
@@ -1281,7 +1282,7 @@ fn the_ram_purchase_follows_the_stored_peaks_and_the_installed_memory() {
     assert!(
         m.notes
             .iter()
-            .any(|n| n.starts_with("No RAM purchase: the need of")),
+            .any(|n| n.starts_with("No RAM purchase: memory use peaked at")),
         "{:?}",
         m.notes
     );
@@ -1293,7 +1294,10 @@ fn the_ram_purchase_follows_the_stored_peaks_and_the_installed_memory() {
         .collect();
     let (_, m) = memory_advice(&dir, &ddr4, 6);
     let text = m.purchase.expect("a purchase");
-    assert!(text.starts_with("a 4 × 32 GB DDR4 kit (128 GB)"), "{text}");
+    assert!(
+        text.starts_with("more RAM: a DDR4 kit of matching modules"),
+        "{text}"
+    );
 }
 
 /// H1-01 with H1-04: a day whose highest minute had a stress tool running takes its next minute without one.

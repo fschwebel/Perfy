@@ -1510,7 +1510,9 @@ over per-section summary cards.
   chips' All and scrolls to it) and, for a waiting item, "Missing inputs" (the technical list, joined by "; ", not
   repeated as a collapsed list; T5-06); then a small weak label "What to do" over the numbered steps, the purchase
   ("Purchase, high cost, only if the limit remains after the free fixes: <what>", "Purchase, high cost, after Memory
-  profile (EXPO): ...", T5-13) and "Upper bound of the gain: ..." (T5-14); the notes in the weak colour without a
+  profile (EXPO): ...", T5-13) and "Possible gain: ..." (T5-14; REL-F04, 2026-11-22: "Upper bound of the gain" called
+  estimates upper bounds, and the text now says which kind of figure it gives; the report's line reads the same); the
+  notes in the weak colour without a
   prefix; the evidence (other than the cause and episodes, its sources in words, T5-29), sources and missing inputs
   as collapsed lists ("Evidence (3)", named "Evidence of BIOS update (3)"); and last a row of "Decline", "Why?"
   (DEC-157), "Show in Measurements" and "Show sessions" that wraps, with the cost and confidence at its right in the

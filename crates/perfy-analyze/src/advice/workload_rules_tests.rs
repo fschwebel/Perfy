@@ -174,8 +174,10 @@ fn a_gpu_bound_game_gets_free_fixes_then_a_gpu_tier_with_its_ceiling() {
     );
 }
 
+/// REL-F16 (BC-3155): the headroom is one median over every game's capped time, so the item gives no gain from it (it
+/// gave "at most about 82 % more frames per second (1.82 ×)").
 #[test]
-fn the_display_rule_suppresses_gpu_tier_advice_and_states_the_headroom_ceiling() {
+fn the_display_rule_suppresses_gpu_tier_advice_and_gives_no_headroom_figure() {
     let mut t = gpu_bound_games(3, 0.55);
     for d in &mut t.days {
         d.states = vec![(State::Capped, 1440), (State::Limited, 2160)];
@@ -184,7 +186,8 @@ fn the_display_rule_suppresses_gpu_tier_advice_and_states_the_headroom_ceiling()
     let a = run(&t, None);
     let s = section(&a, Workload::Game);
     let d = item(&s.items, RuleKey::GameDisplay).expect("display item");
-    assert!(d.ceiling.as_deref().unwrap().contains("1.82 ×"));
+    assert_eq!(d.ceiling, None);
+    assert!(!d.actions.is_empty(), "the step stays");
     // 247 (DEC-204): the display is an option, never the advice.
     assert_eq!(d.purchase, None);
     assert!(
@@ -1220,7 +1223,8 @@ fn a_memory_purchase_needs_six_days_and_waits_for_the_commit_fixes() {
     let m = item(&a.cross, RuleKey::CrossMemory).unwrap();
     assert_eq!(m.phase, Phase::Advised);
     let p = m.purchase.as_ref().unwrap();
-    assert!(p.text.starts_with("a 2 × 48 GB DDR5 kit"), "{}", p.text);
+    // REL-F06 (BC-3151): without a kit size (it was "a 2 × 48 GB DDR5 kit").
+    assert!(p.text.starts_with("more RAM: a DDR5 kit"), "{}", p.text);
     assert_eq!(
         p.status,
         PurchaseStatus::Queued {
@@ -1615,10 +1619,11 @@ fn a_game_at_the_refresh_of_a_vrr_display_gets_nothing_to_change() {
     );
 }
 
-/// H1-12 (BC-1014): a game clearly below the refresh is told to raise the cap, with its frame rate, and the gain is
-/// bounded by the refresh (144 / 90 = 1.6) before the GPU's idle time (1.82).
+/// H1-12 (BC-1014): a game clearly below the refresh is told to raise the cap, with its frame rate. REL-F16 (BC-3155):
+/// no gain is given (it was bounded by the refresh, 144 / 90 = 1.6, before the idle time of one median over every
+/// game's capped time).
 #[test]
-fn a_game_below_the_refresh_gets_the_cap_step_bounded_by_the_refresh() {
+fn a_game_below_the_refresh_gets_the_cap_step_without_a_figure() {
     let i = display_item(Some(90.0), 0.45);
     assert!(
         i.actions.first().is_some_and(|a| a.starts_with(
@@ -1629,22 +1634,19 @@ fn a_game_below_the_refresh_gets_the_cap_step_bounded_by_the_refresh() {
         "{:?}",
         i.actions
     );
-    let c = i.ceiling.as_deref().expect("ceiling");
-    assert!(c.contains("(1.60 ×)"), "{c}");
+    assert_eq!(i.ceiling, None);
 }
 
 /// SPIN-CAP (DEC-150, the 2026-10-14 evidence): a game held at 60 fps by its cap on a 60 Hz display, with the GPU
 /// idle 14 % of each frame. 247 (DEC-204, AR-05): vsync at the refresh is designed behaviour: information, with a
-/// higher-refresh display as an option and the frame rate the card could deliver.
+/// higher-refresh display as an option. REL-F16 (BC-3155): without the frame rate the PC could deliver.
 #[test]
 fn a_game_at_the_refresh_with_a_little_headroom_is_information_with_a_display_option() {
     let i = display_item_on("3840x2160 60.00 Hz", "not advertised", Some(60.0), 0.14);
-    // 384: the figure is an upper bound, and the headroom is the PC's (the busier of the GPU and the processor).
     assert!(
         i.summary.contains(
-            "held at about 60 frames per second by a frame cap or vsync and the 60 Hz display; without them the PC \
-             could deliver at most about 70 frames per second"
-        ),
+            "held at about 60 frames per second by a frame cap or vsync and the 60 Hz display. Perfy"
+        ) && !i.summary.contains("could deliver"),
         "{}",
         i.summary
     );
@@ -1654,10 +1656,9 @@ fn a_game_at_the_refresh_with_a_little_headroom_is_information_with_a_display_op
         "{i:?}"
     );
     assert!(
-        i.notes.iter().any(|n| n.starts_with(
-            "An option, not advice: a display of ≥ 120 Hz with VRR at 3840x2160; with it the PC could deliver at \
-             most about 16 % more frames per second (1.16 ×), about 70 instead of 60"
-        )),
+        i.notes
+            .iter()
+            .any(|n| n == "An option, not advice: a display of ≥ 120 Hz with VRR at 3840x2160."),
         "{:?}",
         i.notes
     );
@@ -1709,11 +1710,10 @@ fn below_the_minimum_gain_the_display_rule_has_nothing_to_change() {
 #[test]
 fn a_cap_below_the_refresh_is_raised_instead_of_buying_a_display() {
     let i = display_item_on("2560x1440 144.00 Hz", "not advertised", Some(60.0), 0.14);
-    // N3S-F05: the estimate stops at the refresh (60 x 1.16 = 70 fps, below 144 Hz here).
+    // REL-F16 (BC-3155): no frame rate from the headroom (it said "the PC could deliver at most about 70").
     assert!(
         i.summary.contains(
-            "the sessions ran at a median 60 frames per second, below the 144 Hz refresh of the display; where a \
-             frame cap set the pace, the PC could deliver at most about 70 frames per second."
+            "the sessions ran at a median 60 frames per second, below the 144 Hz refresh of the display. Perfy"
         ) && !i.summary.contains("held at about"),
         "{}",
         i.summary
@@ -1772,10 +1772,10 @@ fn capped_display_item(
         .clone()
 }
 
-/// D-15: the frame rate of the capped seconds decides, bounds and words the cap step: sessions at a median 100 fps
-/// whose capped time ran at 60 fps on a 144 Hz display were told "if a cap holds the frame rate below the refresh"
-/// with the 100 fps of their whole time; now the summary and the step name the cap at 60 fps, and the bound is the
-/// capped time's.
+/// D-15: the frame rate of the capped seconds decides and words the cap step: sessions at a median 100 fps whose
+/// capped time ran at 60 fps on a 144 Hz display were told "if a cap holds the frame rate below the refresh" with the
+/// 100 fps of their whole time; now the summary and the step name the cap at 60 fps. REL-F16 (BC-3155): no gain from
+/// the headroom of every game's capped time.
 #[test]
 fn a_cap_below_the_refresh_names_the_capped_frame_rate() {
     let capped = [Some(60.0); 3];
@@ -1783,8 +1783,7 @@ fn a_cap_below_the_refresh_names_the_capped_frame_rate() {
     assert!(
         i.summary.contains(
             ": in that time a frame cap or vsync held the game at a median 60 frames per second, below the 144 Hz \
-             refresh of the display; with the cap at the refresh, the PC could deliver at most about 70 frames per \
-             second."
+             refresh of the display. Perfy"
         ),
         "{}",
         i.summary
@@ -1796,14 +1795,7 @@ fn a_cap_below_the_refresh_names_the_capped_frame_rate() {
              to the 144 Hz refresh, or remove it."
         ]
     );
-    let c = i.ceiling.as_deref().expect("ceiling");
-    assert!(
-        c.starts_with(
-            "With the cap at the refresh: at most about 16 % more frames per second (1.16 ×) in the capped \
-             time"
-        ),
-        "{c}"
-    );
+    assert_eq!(i.ceiling, None);
     assert!(
         i.evidence.iter().any(|e| e.source
             == crate::advice::Source::Telemetry("workload_session.fps_capped".to_owned())
@@ -1875,13 +1867,19 @@ fn sessions_stored_before_the_capped_frame_rate_keep_the_whole_median() {
     );
 }
 
-/// H1-11 (BC-1015): a GPU idle 90 % of each frame does not promise ten times the frame rate: at most twice.
+/// H1-11 (BC-1015): a GPU idle 90 % of each frame did not promise ten times the frame rate, at most twice; REL-F16
+/// (BC-3155): no figure from the headroom at all, whatever its value, and the steps stay.
 #[test]
-fn the_display_gain_is_bounded_whatever_the_headroom() {
+fn the_display_item_gives_no_gain_whatever_the_headroom() {
     for fps in [None, Some(40.0)] {
         let i = display_item(fps, 0.9);
-        let c = i.ceiling.as_deref().expect("ceiling");
-        assert!(c.contains("(2.00 ×)"), "{fps:?}: {c}");
+        assert_eq!(i.ceiling, None, "{fps:?}");
+        assert!(!i.actions.is_empty(), "{fps:?}");
+        assert!(
+            i.user_texts().iter().all(|x| !x.contains(" ×")),
+            "{fps:?}: {:?}",
+            i.user_texts()
+        );
     }
 }
 
@@ -2345,8 +2343,11 @@ fn an_advised_item_without_a_step_is_information_and_not_counted() {
     assert!(items.iter().all(|i| !i.advised_without_step()));
 }
 
+/// ADVICE-ACTION: a main-thread limit on an X3D part always has a step. REL-F02 (BC-3146): never a frame cap at the
+/// display's refresh, which is the monitor's preferred mode and not the rate Windows runs (it gave "Cap the frame rate
+/// at the display's 144 Hz" to a game at 240 fps).
 #[test]
-fn a_main_thread_limit_on_an_x3d_part_always_has_a_step_and_a_frame_cap_above_the_refresh() {
+fn a_main_thread_limit_on_an_x3d_part_always_has_a_step_and_no_frame_cap() {
     let run = |fps: Option<f64>, mode: Option<&str>| {
         let mut t = main_thread_games(600);
         for s in &mut t.sessions {
@@ -2372,16 +2373,8 @@ fn a_main_thread_limit_on_an_x3d_part_always_has_a_step_and_a_frame_cap_above_th
             .expect("GAME.cpu1t")
             .clone()
     };
-    let over = run(Some(240.0), Some("2560x1440 144.00 Hz"));
-    assert_eq!(over.actions.len(), 2, "{:?}", over.actions);
-    assert_eq!(over.actions[0], CPU_SETTINGS_STEP);
-    assert!(
-        over.actions[1].starts_with("Cap the frame rate at the display's 144 Hz")
-            && over.actions[1].contains("about 240 frames per second"),
-        "{:?}",
-        over.actions
-    );
     for (fps, mode) in [
+        (Some(240.0), Some("2560x1440 144.00 Hz")),
         (Some(143.0), Some("2560x1440 144.00 Hz")),
         (Some(240.0), None),
         (None, Some("2560x1440 144.00 Hz")),
@@ -2588,6 +2581,29 @@ fn with_clocks(mut t: WorkloadTelemetry) -> WorkloadTelemetry {
     t
 }
 
+/// REL-F08 (BC-3153): `t` evaluated on a processor known to boost until its temperature limit by design (the Zen 4
+/// Ryzen 9 7950X), where X.cooling advises from a loss of 15 %; where the boost behaviour is not known (no processor
+/// name, as `run` gives) X.cooling is information.
+fn run_boosting(t: &WorkloadTelemetry) -> WorkloadAdvice {
+    let inv = perfy_model::inventory::Snapshot::new(
+        Timestamp::from_secs(NOW),
+        vec![
+            perfy_model::inventory::Item::new("cpu.name", "AMD Ryzen 9 7950X 16-Core Processor")
+                .unwrap(),
+        ],
+    )
+    .unwrap();
+    evaluate(&WorkloadInputs {
+        now: Timestamp::from_secs(NOW),
+        telemetry: t,
+        day0: None,
+        inventory: Some(&inv),
+        facts: &PlatformFacts::builtin(),
+        history: None,
+        power_limits: None,
+    })
+}
+
 /// COOLING-REF (DEC-152): the item states the measured clocks when the cross scan read them, and keeps its text
 /// without them.
 #[test]
@@ -2682,8 +2698,8 @@ fn the_cooling_item_states_the_cool_start_clock() {
 
 #[test]
 fn the_thermal_limit_without_a_clock_deficit_is_not_a_cooling_item() {
-    assert!(item(&run(&hot_days(0), None).cross, RuleKey::CrossCooling).is_none());
-    let a = run(&with_clocks(hot_days(3000)), None);
+    assert!(item(&run_boosting(&hot_days(0)).cross, RuleKey::CrossCooling).is_none());
+    let a = run_boosting(&with_clocks(hot_days(3000)));
     let c = item(&a.cross, RuleKey::CrossCooling).expect("cooling item");
     assert_eq!(c.phase, Phase::Advised);
     assert!(c.purchase.is_some());
@@ -2698,7 +2714,7 @@ fn the_thermal_limit_without_a_clock_deficit_is_not_a_cooling_item() {
             ..cross_day(n, Workload::Build)
         })
         .collect();
-    assert!(item(&run(&t, None).cross, RuleKey::CrossCooling).is_none());
+    assert!(item(&run_boosting(&t).cross, RuleKey::CrossCooling).is_none());
     for c in &mut t.cross_days {
         c.stress_seconds = 0;
         c.stress_cpu_on = 0;
@@ -2706,51 +2722,49 @@ fn the_thermal_limit_without_a_clock_deficit_is_not_a_cooling_item() {
         c.thermal_deficit = 100;
     }
     assert!(
-        item(&run(&t, None).cross, RuleKey::CrossCooling).is_none(),
+        item(&run_boosting(&t).cross, RuleKey::CrossCooling).is_none(),
         "100 s of 3600 s are below the 20 % share"
     );
 }
 
-// --- H1-01: the RAM kit from the installed memory and the measured need ------------------------------------------
+// --- H1-01, REL-F06: the RAM step from the installed memory and the measured peaks -------------------------------
 
+/// REL-F06 (BC-3151): the typical daily peak of memory use (the larger of commit and the memory in use) is evidence
+/// and decides whether the RAM step is given, but sizes no kit (it gave "a 2 × 48 GB DDR5 kit (96 GB) ... (need 80.5
+/// GiB)", and "a 4 × 32 GB DDR4 kit (128 GB)" or nothing by the slots).
 #[test]
-fn the_ram_kit_is_sized_from_the_typical_daily_peak_and_the_installed_type() {
+fn the_ram_step_names_the_installed_type_without_a_kit_size() {
     let facts = PlatformFacts::builtin();
     let t = memory_pressure(6);
     let m = memory_item(&t, &memory_inventory("DDR5", 2, 32, 4, &[]), &facts);
     let text = &m.purchase.as_ref().expect("a purchase").text;
     assert_eq!(
         text,
-        "a 2 × 48 GB DDR5 kit (96 GB) replacing the installed 64.0 GiB DDR5 in 2 modules (need 80.5 GiB); \
-         two DIMMs keep the higher official speed"
+        "more RAM: a DDR5 kit of matching modules with more than the installed 64.0 GiB DDR5 in 2 modules; two \
+         modules keep a higher official speed than four"
     );
     assert!(
-        m.evidence.iter().any(|e| e
-            .value
-            .starts_with("typical daily peak of memory use 70.0 GiB (second-highest of 3 days)")),
+        m.evidence.iter().any(|e| e.value
+            == "typical daily peak of memory use, the larger of commit and the memory in use: 70.0 GiB \
+                (second-highest of 3 days)"),
         "{:?}",
         m.evidence
     );
-    // DDR4 has no 48 GB modules: four 32 GB modules on a four-slot board, nothing on a two-slot one.
-    let m = memory_item(&t, &memory_inventory("DDR4", 2, 16, 4, &[]), &facts);
     assert!(
-        m.purchase
-            .as_ref()
-            .unwrap()
-            .text
-            .starts_with("a 4 × 32 GB DDR4 kit (128 GB)"),
-        "{:?}",
-        m.purchase
-    );
-    let m = memory_item(&t, &memory_inventory("DDR4", 2, 16, 2, &[]), &facts);
-    assert_eq!(m.purchase, None);
-    assert!(
-        m.notes
-            .iter()
-            .any(|n| n.contains("larger than any DDR4 kit")),
+        m.notes.iter().any(|n| n == RAM_SIZE_NOT_GIVEN),
         "{:?}",
         m.notes
     );
+    for slots in [2, 4] {
+        let m = memory_item(&t, &memory_inventory("DDR4", 2, 16, slots, &[]), &facts);
+        assert!(
+            m.purchase.as_ref().is_some_and(|p| p
+                .text
+                .starts_with("more RAM: a DDR4 kit of matching modules")),
+            "{slots} slots: {:?}",
+            m.purchase
+        );
+    }
 }
 
 #[test]
@@ -2763,7 +2777,8 @@ fn no_ram_purchase_when_the_need_fits_the_installed_ram() {
     assert_eq!(m.purchase, None);
     assert!(
         m.notes.iter().any(|n| n.starts_with(
-            "No RAM purchase: the need of 80.5 GiB fits in the installed 128.0 GiB DDR5 in 2 modules"
+            "No RAM purchase: memory use peaked at 70.0 GiB on a typical day, below the installed 128.0 GiB DDR5 in \
+             2 modules"
         )),
         "{:?}",
         m.notes
@@ -2806,19 +2821,21 @@ fn no_ram_purchase_above_the_boards_maximum() {
             ("board.product", "MPG X870E CARBON WIFI (MS-7E49)"),
         ],
     );
+    // REL-F06 (BC-3151): without a kit size, the installed RAM against the board's maximum (it said the 96 GB kit
+    // was above it).
     let m = memory_item(&memory_pressure(6), &inv, &facts);
     assert_eq!(m.purchase, None);
     assert!(
-        m.notes
-            .iter()
-            .any(|n| n.ends_with("needs 96 GB, above the board's maximum of 64 GB.")),
+        m.notes.iter().any(|n| n
+            == "No RAM purchase: the installed 64.0 GiB DDR5 in 2 modules already reaches the board's maximum of 64 \
+                GB."),
         "{:?}",
         m.notes
     );
 }
 
 #[test]
-fn without_the_memory_peaks_no_ram_size_is_advised() {
+fn without_the_memory_peaks_no_ram_step_is_given() {
     let mut t = memory_pressure(6);
     t.memory_need = None;
     let m = memory_item(
@@ -2828,7 +2845,9 @@ fn without_the_memory_peaks_no_ram_size_is_advised() {
     );
     assert_eq!(m.purchase, None);
     assert!(
-        m.missing.iter().any(|x| x.contains("RAM sizing")),
+        m.missing
+            .iter()
+            .any(|x| x.contains("to compare with the installed RAM")),
         "{:?}",
         m.missing
     );
@@ -2901,41 +2920,46 @@ fn one_second_of_spill_is_not_a_vram_item() {
     assert!(game_vram_item(&spilling_games(540), "12 GiB").is_some());
 }
 
+/// The hold of 2026-11-22 (BC-3159): the game's GPU memory in a typical session is measured evidence, and no class,
+/// need or purchase is drawn from it, whatever the installed card (it gave "a GPU of the 24 GB VRAM class: game.exe
+/// needs about 20.7 GiB ..." on 12 GiB, and "No GPU purchase: game.exe needs about 20.7 GiB ..., which fits" on 24
+/// GiB); the free steps stay.
 #[test]
-fn the_game_vram_class_comes_from_the_typical_session_of_the_game() {
-    let i = game_vram_item(&spilling_games(540), "12 GiB").expect("VRAM item");
-    assert_eq!(i.phase, Phase::Advised);
-    assert_eq!(
-        i.purchase.as_ref().map(|p| p.text.as_str()),
-        Some(
-            "a GPU of the 24 GB VRAM class: game.exe needs about 20.7 GiB, its typical session peak of 18.0 GiB plus 15 %; now 12.0 GiB"
-        )
-    );
-}
-
-#[test]
-fn no_gpu_purchase_when_the_game_fits_the_installed_vram() {
-    let i = game_vram_item(&spilling_games(540), "24 GiB").expect("VRAM item");
-    assert_eq!(i.purchase, None);
-    assert!(
-        i.notes.iter().any(|n| n.starts_with(
-            "No GPU purchase: game.exe needs about 20.7 GiB (its typical peak of 18.0 GiB plus 15 %), which fits in the installed 24.0 GiB"
-        )),
-        "{:?}",
-        i.notes
-    );
-    // One session of the game, or no per-process data: nothing is sized.
+fn the_game_vram_item_states_the_games_memory_and_holds_the_size() {
+    for vram in ["12 GiB", "24 GiB"] {
+        let i = game_vram_item(&spilling_games(540), vram).expect("VRAM item");
+        assert_eq!(
+            (i.phase, i.purchase.is_none()),
+            (Phase::Advised, true),
+            "{vram}"
+        );
+        assert!(!i.actions.is_empty(), "{vram}");
+        assert!(
+            i.evidence.iter().any(|e| e.value
+                == "game.exe: GPU memory 18.0 GiB in a typical session (second-highest of 3 sessions; highest 22.0 GiB)"),
+            "{vram}: {:?}",
+            i.evidence
+        );
+        assert_eq!(
+            i.notes
+                .iter()
+                .filter(|n| n.starts_with("No "))
+                .collect::<Vec<_>>(),
+            [VRAM_SIZE_HELD],
+            "{vram}"
+        );
+    }
+    // One session of the game, or no per-process data: no evidence of the game's memory, and nothing missing.
     let mut t = spilling_games(540);
     t.game_vram[0].peaks = Peaks::of(&[(Timestamp::from_secs(NOW - DAY), 30 * GIB_U)]).unwrap();
     let i = game_vram_item(&t, "12 GiB").expect("VRAM item");
     assert_eq!(i.purchase, None);
     t.game_vram.clear();
     let i = game_vram_item(&t, "12 GiB").expect("VRAM item");
-    assert_eq!(i.purchase, None);
-    assert!(
-        i.missing.iter().any(|m| m.contains("VRAM sizing")),
-        "{:?}",
-        i.missing
+    assert_eq!(
+        (i.purchase.is_none(), i.missing.is_empty()),
+        (true, true),
+        "{i:?}"
     );
 }
 
@@ -3074,7 +3098,8 @@ fn builds_in_wsl() -> WorkloadTelemetry {
 }
 
 /// H1-07 (BC-1011): without a .wslconfig the WSL cap step says to create the file, with a size from the RAM; with a
-/// file it says to raise its memory line.
+/// file it says to check its [wsl2] section, and REL-F19 (BC-3156) to set the memory line only when it is missing or
+/// lower, since Perfy does not read it.
 #[test]
 fn the_wsl_cap_step_follows_the_file_and_the_ram() {
     let t = builds_in_wsl();
@@ -3102,7 +3127,7 @@ fn the_wsl_cap_step_follows_the_file_and_the_ram() {
     );
     let present = step("sha256:00");
     assert!(
-        present[0].starts_with("Check the memory line"),
+        present[0].starts_with("Check the [wsl2] section of %USERPROFILE%\\.wslconfig"),
         "{present:?}"
     );
 }
@@ -3145,7 +3170,7 @@ fn the_wsl_cap_step_raises_a_line_only_when_the_value_shows_a_file() {
             "Create or edit %USERPROFILE%\\.wslconfig so that its [wsl2] section has the line memory=48GB"
         )) && shown
             .iter()
-            .all(|(_, a)| a[0].starts_with("Check the memory line")),
+            .all(|(_, a)| a[0].starts_with("Check the [wsl2] section of %USERPROFILE%\\.wslconfig")),
         "{unknown:?} {shown:?}"
     );
 }
@@ -3532,12 +3557,12 @@ fn hot_row(n: i64, read: u64) -> CrossDay {
 #[test]
 fn lost_clock_seconds_not_checked_for_a_stress_tool_give_no_cooling_purchase() {
     let mut t = with_clocks(hot_days(3000));
-    let checked = run(&t, None);
+    let checked = run_boosting(&t);
     let c = item(&checked.cross, RuleKey::CrossCooling).expect("cooling item");
     assert!(c.purchase.is_some() && c.phase == Phase::Advised, "{c:?}");
     for (name, reads) in [("every day", [0, 0, 0]), ("one day", [0, 3000, 3000])] {
         t.cross_days = (0..3).zip(reads).map(|(n, r)| hot_row(n, r)).collect();
-        let a = run(&t, None);
+        let a = run_boosting(&t);
         let c = item(&a.cross, RuleKey::CrossCooling).expect("cooling item");
         assert_eq!(
             (c.phase, c.confidence, c.purchase.is_none()),
@@ -3568,7 +3593,7 @@ fn lost_clock_seconds_not_checked_for_a_stress_tool_give_no_cooling_purchase() {
         .zip([2000, 3000, 3000])
         .map(|(n, r)| hot_row(n, r))
         .collect();
-    let a = run(&t, None);
+    let a = run_boosting(&t);
     let c = item(&a.cross, RuleKey::CrossCooling).expect("cooling item");
     assert!(c.purchase.is_some() && c.phase == Phase::Advised, "{c:?}");
 }
@@ -3718,7 +3743,7 @@ fn thermal_seconds_of_hours_read_count_from_their_labels() {
     }
     let mut t = with_clocks(telemetry(days, Vec::new()));
     t.cross_days = rows;
-    let a = run(&t, None);
+    let a = run_boosting(&t);
     let c = item(&a.cross, RuleKey::CrossCooling).expect("cooling item");
     assert_eq!(
         (
@@ -3747,7 +3772,7 @@ fn time_not_checked_without_its_hours_names_no_zero_hours() {
             ..cross_day(n, Workload::Build)
         })
         .collect();
-    let a = run(&t, None);
+    let a = run_boosting(&t);
     let c = item(&a.cross, RuleKey::CrossCooling).expect("cooling item");
     let texts: Vec<&str> = c
         .user_texts()

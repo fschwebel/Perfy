@@ -707,7 +707,7 @@ fn part_label(ui: &mut egui::Ui, text: &str) {
 
 /// The open part of a row, under its summary (DEC-210): the data period; the cause, the episodes, the items to do
 /// first and a waiting item's missing inputs as label and value lines; "What to do" over the numbered steps, the
-/// purchase and the upper bound of the gain; the notes in the weak colour; the collapsed evidence, sources and missing
+/// purchase and the possible gain; the notes in the weak colour; the collapsed evidence, sources and missing
 /// inputs; then a row of "Decline", "Why?" and the links, the cost and confidence at its right in the weak colour.
 /// T5-24: the times of the cause, the episodes and the evidence read in the page's local time (`p`).
 #[allow(clippy::too_many_arguments)]
@@ -784,8 +784,10 @@ fn row_content(
         widgets::named_value(
             ui,
             &format!("{id} ceiling"),
-            // T5-14: "Ceiling" did not read as the most the fix can gain.
-            &format!("Upper bound of the gain: {}", safe(c.as_str())),
+            // T5-14: "Ceiling" did not read as the most the fix can gain. REL-F04 (BC-3149): a neutral label, since
+            // the text says what kind of figure it gives (an upper bound, an estimate or a value measured on this
+            // PC); "Upper bound of the gain" called estimates upper bounds.
+            &format!("Possible gain: {}", safe(c.as_str())),
             false,
         );
     }

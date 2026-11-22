@@ -37,7 +37,7 @@ GAME.display summary: The frame rate was capped in 40 % of 16 h of gaming over 4
 GAME.display cost: Gaming · Medium cost
 GAME.display data period: Based on 16 h of gaming in 4 sessions on 4 days, 2026-09-30 to 2026-10-04
 GAME.display purchase: Purchase, medium cost: a display of ≥ 120 Hz with VRR at 3840x2160; the GPU has time to spare, so a GPU purchase is not advised while this holds
-GAME.display ceiling: Upper bound of the gain: With a faster display: at most about 82 % more frames per second (1.82 ×), the most the idle time in each frame allows; the processor may limit sooner.
+GAME.display ceiling: Possible gain: With a faster display: at most about 82 % more frames per second (1.82 ×), the most the idle time in each frame allows; the processor may limit sooner.
 GAME.display notes 1: No GPU purchase is advised: the GPU is not what limits the frame rate.
 GAME.display details: Medium cost, confidence high
 BUILD.cpu state: Early signal

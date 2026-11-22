@@ -70,7 +70,7 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 - State: advised \(medium cost, confidence high, score 0.102\)
 - Finding: The frame rate was capped in 40 % of 16 h of gaming over 4 days, while the busier of the graphics card and the processor was idle about 45 % of each frame: the game is held at about 60 frames per second by a frame cap or vsync and the 60 Hz display; without them the PC could deliver at most about 109 frames per second. Perfy is confident: the readings behind this were clear.
 - Purchase: medium cost: a display of ≥ 120 Hz with VRR at 3840x2160; the GPU has time to spare, so a GPU purchase is not advised while this holds
-- Upper bound of the gain: With a faster display: at most about 82 % more frames per second \(1.82 ×\), the most the idle time in each frame allows; the processor may limit sooner.
+- Possible gain: With a faster display: at most about 82 % more frames per second \(1.82 ×\), the most the idle time in each frame allows; the processor may limit sooner.
 - Evidence:
   - telemetry label.state: frame rate capped 40 % of gaming time
   - telemetry label.headroom: the busier of the GPU and the processor idle about 45 % of each frame \(median of the capped time\)

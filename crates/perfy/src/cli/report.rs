@@ -124,8 +124,8 @@ impl Writer<'_> {
         }
         if let Some(c) = &i.ceiling {
             let c = self.md(c.as_str());
-            // T5-14 (item 387): the page's label.
-            self.line(&format!("- Upper bound of the gain: {c}"));
+            // T5-14 (item 387): the page's label; REL-F04 (BC-3149): neutral, as the text says its kind.
+            self.line(&format!("- Possible gain: {c}"));
         }
         if !i.evidence.is_empty() {
             self.line("- Evidence:");

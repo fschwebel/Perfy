@@ -26,12 +26,11 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
       - telemetry label.tags: spilled to system memory 2.1 % of gaming time
       - telemetry recurrence: the graphics memory was under pressure for 10 min or more on 4 days (2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
-    Missing:
-      - GPU memory of the game's main process (gpu.proc.*) during gaming sessions (VRAM sizing)
     Free fixes:
       1. Close programs that hold graphics memory before playing (a browser with many tabs, a second game or launcher overlay, a local AI model).
       2. Lower the texture quality or the resolution.
     Notes:
+      - No graphics card purchase or graphics memory size is given: the spill Perfy reads has not been checked yet against a measurement showing that the graphics memory alone was the limit, and no size is given until a measurement supports it.
       - Trend: graphics memory under pressure 6.2 % of gaming time from 2026-10-01 to 2026-10-02, 6.2 % from 2026-10-03 to 2026-10-04: steady.
   GAME.disk Game data on a hard disk: advised (cost free, score 0.027, confidence High)
     The hard disk WDC WD60EZAZ-00SF3B0 limited the game in 5.6 % of 16 h of gaming over 4 days, with 3 min of stutter while it loaded data: the game waited for the disk. Perfy is confident: the readings behind this were clear.
@@ -48,7 +47,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
     Notes:
       - Trend: hard disk limit 5.6 % of gaming time from 2026-10-01 to 2026-10-02, 5.6 % from 2026-10-03 to 2026-10-04: steady.
   GAME.display Frame rate is capped: ok (cost -, score 0.282, confidence High)
-    The frame rate was capped in 40 % of 16 h of gaming over 4 days, while the busier of the graphics card and the processor was idle about 45 % of each frame: the game is held at about 60 frames per second by a frame cap or vsync and the 60 Hz display; without them the PC could deliver at most about 109 frames per second. Perfy is confident: the readings behind this were clear.
+    The frame rate was capped in 40 % of 16 h of gaming over 4 days, while the busier of the graphics card and the processor was idle about 45 % of each frame: the game is held at about 60 frames per second by a frame cap or vsync and the 60 Hz display. Perfy is confident: the readings behind this were clear.
     Evidence:
       - telemetry label.state: frame rate capped 40 % of gaming time
       - telemetry label.headroom: the busier of the GPU and the processor idle about 45 % of each frame (median of the capped time)
@@ -60,7 +59,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
     Notes:
       - No GPU purchase is advised: the GPU is not what limits the frame rate.
       - The game runs at the display's refresh (60 frames per second on a 60 Hz display): this is how a frame cap or vsync is meant to work.
-      - An option, not advice: a display of ≥ 120 Hz with VRR at 3840x2160; with it the PC could deliver at most about 82 % more frames per second (1.82 ×), about 109 instead of 60 (an upper bound from the idle time in each frame; the processor may limit sooner).
+      - An option, not advice: a display of ≥ 120 Hz with VRR at 3840x2160.
       - Trend: capped frame rate 40 % of gaming time from 2026-10-01 to 2026-10-02, 40 % from 2026-10-03 to 2026-10-04: steady.
 
 BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
@@ -92,7 +91,7 @@ BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
     Free fixes:
       1. Find the step the other cores wait for in the build tool's timing report (for example cargo build --timings, or the build log of Ninja or MSBuild).
       2. For development builds, keep link-time optimisation off and the debug information minimal.
-    Ceiling: A faster serial step saves at most the single-thread time of each build, about 3 min on average; the rest of the build does not change.
+    Ceiling: An upper bound: a faster serial step saves at most the single-thread time of each build, measured at about 3 min on average; the rest of the build does not change.
     Notes:
       - Which program ran the single thread is not recorded for these builds: the step cannot be named as linking.
       - Trend: one-thread limit 22 % of compiling time from 2026-09-29 to 2026-10-01, 22 % from 2026-10-02 to 2026-10-04: steady.
@@ -135,7 +134,7 @@ AI: 4 sessions, 1.3 h on 4 days, mean confidence 0.82 (High)
     Free fixes:
       1. Raise the runtime's GPU layers setting (llama-server: -ngl all; Ollama: the num_gpu parameter; LM Studio: GPU Offload at its maximum); if the model does not fit in VRAM, use a smaller quantisation or a shorter context (Perfy did not compare the model's size with the VRAM: one of them was not read).
       2. Then enable the memory profile (EXPO, see Memory profile), after the BIOS update.
-    Ceiling: With the memory profile (memory from 4800 to 6000 MT/s, about 1.25 times as fast): at most about 11 % more tokens per second (1.11 ×), since system memory limited 50 % of the time and the rest does not speed up.
+    Ceiling: With the memory profile (memory from 4800 to 6000 MT/s, about 1.25 times as fast): at most about 11 % more tokens per second (1.11 ×), an upper bound: system memory limited 50 % of the time, at most that part speeds up with the memory, and the rest does not.
   AI.vram Model larger than VRAM: advised (cost free, score 0.148, confidence Medium)
     Graphics memory (VRAM) was under pressure in 33 % of 1.3 h of local AI use over 4 days: the model, its context or other programs used nearly all of it, so part of the model may have waited in the slower system memory. Perfy is fairly sure at most: this limit is inferred from other readings, not measured directly.
     Evidence:

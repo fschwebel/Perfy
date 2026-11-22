@@ -15,7 +15,6 @@ VR: 3 sessions, 3.0 h on 3 days, mean confidence 0.82 (High)
     Free fixes:
       1. Lower the VR render resolution or the headset refresh rate.
     Purchase (only if the limit remains after the free fixes, cost high): a higher GPU tier
-    Ceiling: With a GPU about 1.5 times as fast: about 25 % more frames per second in VR on average (1.25 ×), up to 1.5 times as many in the moments the GPU limited (60 % of the time); the rest does not speed up. Where the VR runtime holds the frame rate at half the headset's refresh, the gain comes in steps.
   VR.gpupower Board power limit sets the GPU clock: ok (cost -, score 0.255, confidence Medium)
     The graphics card held its board power at its limit in 40 % of 3.0 h of VR over 3 days, while its hotspot temperature was at its limit in less than 10 % of that time: the power budget, not the temperature, set its clock in those seconds. Perfy is fairly sure at most: the power limit it compared with is the card model's typical value, not the graphics driver's reading.
     Evidence:
