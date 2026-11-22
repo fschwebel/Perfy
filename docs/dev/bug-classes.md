@@ -16109,3 +16109,47 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-22 (item 404): open, outside item 404's files (`perfy-collect` `providers/gpu.rs` `clamp_ratio`,
     `perfy-model` `metrics.rs`): the engine's scale (two units in one node, up to 200 %) needs a decision, a
     per-engine maximum or a normalisation by the provider, and the same check on other cards.
+
+### BC-3160 A monitor's advertised timing read as the rate Windows runs
+
+- **Class**: code takes a display's EDID timing (its preferred timing, or the rates its timings list) as the refresh
+  rate Windows runs, so a monitor run at another rate than the one its EDID prefers, or a game on another display than
+  the first, is judged at the wrong rate.
+- **Seen in**: REL-F02 (docs/design/review-notes/advice-reliability-2026-11-22.md §3.1): GAME.display, GAME.vsync,
+  GAME.gpu, GAME.cpu1t and the classifier's CAPPED and vsync tests read `display.0.mode`, the EDID preferred timing of
+  the first display; Windows' active mode was not read anywhere.
+- **Search**: `rg -n "refresh|display\.0\.|refresh_hz" crates/perfy-analyze/src crates/perfy-collect/src
+  crates/perfy-collector/src crates/perfy/src`; an EDID key or `DisplayInfo::refresh_hz` used as the rate the display
+  runs now is an instance, one used as the monitor's capability (its highest rate, its VRR range) is not.
+- **Prevention**: the rate Windows runs is the per-second series `session.display.refresh` (item 406: the agent reads
+  `targetInfo.refreshRate` of the active display path of the foreground window's monitor,
+  `perfy_win::display::refresh_of`); the inventory's `display.<i>.*` keys describe the monitor (sensors.md §12).
+- **Regression test**: `perfy-win` `display::tests::os_the_foreground_display_runs_at_the_rate_of_its_current_mode`
+  (the rate read against the frequency `EnumDisplaySettingsW` gives for the current mode, an independent read) and
+  `a_source_has_the_rate_of_its_available_paths_when_they_agree`; the readers' tests come with the track that moves
+  them to the series.
+- **Instances**:
+  - 2026-11-22 (item 406): the reading and its series added; its readers move in a later track: `perfy-analyze`
+    `mapper.rs:918` (`display.0.mode` parsed into `DisplayInfo::refresh_hz`), `label.rs:503` and `:577` (the
+    classifier's capped and vsync tests), `advice/workload_rules.rs:2214-2262`, `:2414`, `:2692-2705` and `:3193`
+    (GAME.display, GAME.vsync, GAME.gpu, GAME.cpu1t); `perfy-collect` `inventory.rs:153-155` writes the EDID preferred
+    timing as `display.<i>.mode` (a monitor fact, right as such, named "mode"). Related: `workload_rules.rs:2230-2232`
+    takes an EDID rate up to 1 000 Hz, the native rate of the fastest monitors sold in 2026, exactly at the bound.
+
+### BC-3161 A clock's display scale applied to every hertz quantity
+
+- **Class**: a formatter scales every `Unit::Hertz` value as a clock (GHz or MHz), so a quantity of a few hundred hertz
+  reads as 0.
+- **Seen in**: item 406 (2026-11-22): `perfy_model::metrics::plausible_text` wrote the plausible range of
+  `session.display.refresh` (1 to 10 000 Hz) as "0 GHz to 0 GHz" in the generated table of metrics.md.
+- **Search**: `rg -n "Unit::Hertz" crates xtask`.
+- **Prevention**: a hertz quantity below 1 MHz is written in Hz (`plausible_text` since item 406, `resolution_text`
+  and the collector's `format::value` already).
+- **Regression test**: `perfy-model` `metrics::tests::plausible_ranges_read_in_the_unit` (fails before: "0 GHz to 0
+  GHz").
+- **Instances**:
+  - 2026-11-22 (item 406): `plausible_text` (fixed). Outside the item's files, for the track that shows the series in
+    the window: `perfy` `ui/format.rs:539` (`shown_scale`: a hertz value under 1 GHz reads in whole MHz, so 144 Hz
+    reads "0 MHz") and `:580` (`display_scale`: GHz); `ui/widgets/live.rs:54` (the widths reserved for hertz values) and
+    `ui/pages/history/axis.rs:686`. The History picker lists every stored series, so `session.display.refresh` reads
+    in MHz there until the window formats it in Hz.
