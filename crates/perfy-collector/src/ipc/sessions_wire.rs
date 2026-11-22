@@ -182,15 +182,22 @@ fn rank(e: &Event, tier: Option<ChangeTier>) -> u8 {
     }
 }
 
-/// A duration in words: "45 s", "12 min", "2 h 05 min", "3 d 4 h".
+/// A duration in words: "45 s", "12 min", "2 h 05 min", "3 d 4 h". Item 387 (BC-3120): each unit is rounded, not
+/// cut, and the form is chosen after rounding ("13 min" for 779 s, "1 h 00 min" for 3,590 s, "1 d 0 h" for 86,370 s).
 pub(crate) fn span(us: u64) -> String {
-    let s = us / 1_000_000;
-    match s {
-        0..60 => format!("{s} s"),
-        60..3_600 => format!("{} min", s / 60),
-        3_600..86_400 => format!("{} h {:02} min", s / 3_600, (s % 3_600) / 60),
-        _ => format!("{} d {} h", s / 86_400, (s % 86_400) / 3_600),
+    let s = us.saturating_add(500_000) / 1_000_000;
+    if s < 60 {
+        return format!("{s} s");
     }
+    let minutes = s.saturating_add(30) / 60;
+    if minutes < 60 {
+        return format!("{minutes} min");
+    }
+    if minutes < 24 * 60 {
+        return format!("{} h {:02} min", minutes / 60, minutes % 60);
+    }
+    let hours = s.saturating_add(1_800) / 3_600;
+    format!("{} d {} h", hours / 24, hours % 24)
 }
 
 fn event(at: Timestamp, kind: EventKind, text: &str) -> Option<EventLine> {

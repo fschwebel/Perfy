@@ -2,27 +2,30 @@ Time offset: Times in UTC+02:00
 Advice count: 5 to act on
 Advice as of: computed 0 s ago, at 14:00:00
 D1 state: Advised
-D1 summary: The BIOS dated 2025-02-14 is older than the newest known release 1.B60 (2026-09-03).
+D1 summary: Update the BIOS: the BIOS is older than 1.B60 dated 2026-09-03, the newest release for this board in the facts file (recorded on 2026-10-03), and the processor runs microcode 0xB404027, older than 0xB404032, the first revision with AMD's security fix AMD-SB-7033 (EntrySign). Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
 D1 cost: Setup · Free
-D1 action 1: 1. Keep the BitLocker recovery key and suspend BitLocker for one reboot.
-D1 action 2: 2. Update the BIOS from the board vendor's support page.
+D1 action 1: 1. Confirm the newest BIOS for this board on the board vendor's support page (Perfy has no network access; the facts file can be outdated).
+D1 action 2: 2. Read the release notes before flashing: BIOS updates are often one-way (many boards refuse to go back to an older version), and a release can reset or remove settings.
+D1 action 3: 3. If BitLocker protects a drive, before flashing keep the BitLocker recovery key at hand and suspend BitLocker for one reboot (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator PowerShell).
+D1 action 4: 4. Flash the BIOS. The flash may reset the firmware TPM (AMD fTPM): the Windows Hello PIN may need to be set up again.
 D1 details: Free, confidence medium
 D8 state: Advised
-D8 summary: 1 machine PATH folder is writable by non-administrators.
+D8 summary: 1 machine PATH folder is writable by non-administrators, so any signed-in user can place DLLs there that a SYSTEM or service process may load. Confidence high: the folder permissions are read from Windows.
 D8 cost: Setup · Free
 D8 action 1: 1. Remove the write permission for non-administrators with icacls.
 D8 details: Free, confidence high
 X.commit state: Advised
-X.commit summary: Windows' commit limit (RAM plus the pagefile) was nearly reached in 20 % of 1.2 h of local AI use over 3 days while memory itself never ran short: programs can fail to get memory or close, although the RAM is not full. Perfy is confident: the readings behind this were clear.
+X.commit summary: Windows' commit limit (RAM plus the page file) was nearly reached in 36 min of 3.0 h of use over 3 days from 2026-10-02 to 2026-10-04 (by workload: local AI use 100 %); during that time the RAM itself did not run short. When the limit is reached, programs can fail to get memory although the RAM is not full. Confidence high: 3 days with at least 10 min near the limit.
 X.commit cost: Across workloads · Free
 X.commit cause: model-runner.exe 64 % of the commit charge, unattributed 9 %; Local AI 100 %
-X.commit when: 12 times on 3 days; longest 41 s on 2026-10-02 23:12:00
+X.commit when: 3 times on 3 days, 36 min in all; longest 14 min on 2026-10-02 23:12:00
 X.commit after: Commit pressure
-X.commit action 1: 1. Apply the pagefile fix of the Commit pressure check: it sizes the pagefile from the last 7 days.
-X.commit notes 1: No RAM purchase: a full commit limit with free RAM is fixed by the pagefile, not by more RAM.
+X.commit action 1: 1. Apply the page file fix of the Commit pressure check: it sizes the page file from the last 7 days.
+X.commit action 2: 2. When commit nears the limit, close or restart the programs that hold the most of it (the item's Cause line names them); for a local AI runtime, unload the models you are not using.
+X.commit notes 1: No RAM purchase: more RAM would also raise the commit limit, but a larger page file raises it for free while the RAM is not full.
 X.commit details: Free, confidence high
 GAME.vram state: Advised
-GAME.vram summary: Graphics memory (VRAM) was full in 6.2 % of 16 h of gaming over 4 days, and the game's data spilled to system memory in 2.1 %: the GPU then waits for the slower system memory, which shows as stutter. Perfy is confident: the readings behind this were clear.
+GAME.vram summary: Graphics memory (VRAM) was under pressure in 6.2 % of 16 h of gaming over 4 days, and the game's data spilled to system memory in 2.1 %: the GPU then waits for the slower system memory, which shows as stutter. Perfy is confident: the readings behind this were clear.
 GAME.vram cost: Gaming · Free
 GAME.vram data period: Based on 16 h of gaming in 4 sessions on 4 days, 2026-09-30 to 2026-10-04
 GAME.vram action 1: 1. Close programs that hold graphics memory before playing (a browser with many tabs, a second game or launcher overlay, a local AI model).
@@ -30,22 +33,22 @@ GAME.vram action 2: 2. Lower the texture quality or the resolution.
 GAME.vram purchase: Purchase, high cost, only if the limit remains after the free fixes: a GPU of the 24 GB VRAM class: game.exe needs about 17.4 GiB, its typical session peak of 15.1 GiB plus 15 % (now 15.8 GiB)
 GAME.vram details: Free, confidence high
 GAME.display state: Advised
-GAME.display summary: The frame rate was capped in 40 % of 16 h of gaming over 4 days, while the GPU was idle about 45 % of each frame: the display refresh or a frame cap set the pace, not the GPU. Perfy is confident: the readings behind this were clear.
+GAME.display summary: The frame rate was capped in 40 % of 16 h of gaming over 4 days, while the busier of the graphics card and the processor was idle about 45 % of each frame: the game is held at about 60 frames per second by a frame cap or vsync and the 60 Hz display; without them the PC could deliver at most about 109 frames per second. Perfy is confident: the readings behind this were clear.
 GAME.display cost: Gaming · Medium cost
 GAME.display data period: Based on 16 h of gaming in 4 sessions on 4 days, 2026-09-30 to 2026-10-04
 GAME.display purchase: Purchase, medium cost: a display of ≥ 120 Hz with VRR at 3840x2160; the GPU has time to spare, so a GPU purchase is not advised while this holds
-GAME.display ceiling: Upper bound of the gain: With a faster display: at most about 82 % more frames per second (1.82 ×), the most the GPU's idle time allows; the processor may limit sooner.
+GAME.display ceiling: Upper bound of the gain: With a faster display: at most about 82 % more frames per second (1.82 ×), the most the idle time in each frame allows; the processor may limit sooner.
 GAME.display notes 1: No GPU purchase is advised: the GPU is not what limits the frame rate.
 GAME.display details: Medium cost, confidence high
 BUILD.cpu state: Early signal
-BUILD.cpu summary: All CPU cores were busy and limited compiling in 70 % of 1.0 h of compiling over 2 days: the build used the whole processor. Perfy is not sure yet: there is too little data for advice so far.
+BUILD.cpu summary: All CPU cores were busy and limited compiling in 70 % of 1.0 h of compiling over 2 days: the build used the whole processor, as a parallel build is designed to. Perfy is not sure yet: there is too little data for advice so far.
 BUILD.cpu cost: Compiling · Free
-BUILD.cpu data period: Based on 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04
-BUILD.cpu action 1: 1. Use a compiler cache (sccache) for repeated builds.
+BUILD.cpu data period: Based on 1.0 h of compiling in 4 builds on 2 days, 2026-10-03 to 2026-10-04
+BUILD.cpu action 1: 1. Use a compiler cache for repeated builds (sccache, ccache or buildcache): none was among the programs with 5 % or more of the builds' CPU time, so Perfy cannot tell whether one is in use; skip this step if it is.
 BUILD.cpu notes 1: Purchase advice waits until Perfy has enough data on this workload.
 BUILD.cpu details: Free, confidence low
 D3 state: Ok
-D3 all good: Smart Access Memory (Resizable BAR): Resizable BAR is on: the discrete GPU maps 16 GiB.
+D3 all good: Smart Access Memory (Resizable BAR): Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM.
 D2 stability watch state: Not enough data
 D2 stability watch not enough data: Memory profile (EXPO), stability watch: The System log is not read yet.
 Event 1: 2026-10-03 14:00:00 Run: cargo build -r: took 93.5 s, CPU time 2400.0 s, exit code 0

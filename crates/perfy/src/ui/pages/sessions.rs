@@ -711,14 +711,11 @@ pub fn event_rows<'a>(events: impl IntoIterator<Item = &'a EventLine>) -> Vec<gl
 }
 
 /// A row of an event list: "12 Oct 18:02:00  Sleep: the PC went to sleep", "12 Oct 18:02:00  Change: Display
-/// LS32R75 removed: ..." (a change names its keys in words).
+/// LS32R75 removed: ..." (a change names its keys in words). T5-28 (item 387): an annotation reads "Note: ..." or
+/// "Change note: ..." and a run "took ..., CPU time ...", as on the Advice page ([`glossary::event_line`]).
 pub fn row_text(r: &glossary::EventRow, p: &FormatProfile) -> String {
-    format!(
-        "{}  {}: {}",
-        when(p, r.at),
-        glossary::event_kind(r.kind),
-        r.text
-    )
+    let (label, text) = glossary::event_line(r.kind, &r.text);
+    format!("{}  {label}: {text}", when(p, r.at))
 }
 
 /// The events of `reply` within the session's span, newest first.

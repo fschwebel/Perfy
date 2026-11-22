@@ -70,7 +70,7 @@ BUILD: 4 sessions, 1.0 h on 2 days, mean confidence 0.82 (High)
       - telemetry label.role.cpu_all: all cores limited 70 % of compiling time
       - telemetry workload_session.top: compilers among the busiest programs, no compiler cache among them: cl.exe
       - telemetry recurrence: every core limited compiling for 10 min or more on 2 days (2026-10-03, 2026-10-04); advice needs 3 days
-      - telemetry data period: 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04
+      - telemetry data period: 1.0 h of compiling in 4 builds on 2 days, 2026-10-03 to 2026-10-04
     Free fixes:
       1. Use a compiler cache for repeated builds (sccache, ccache or buildcache): none was among the programs with 5 % or more of the builds' CPU time, so Perfy cannot tell whether one is in use; skip this step if it is.
     Sources:
@@ -85,7 +85,7 @@ BUILD: 4 sessions, 1.0 h on 2 days, mean confidence 0.82 (High)
       - telemetry label.role.cpu_1t: one thread limited 22 % of compiling time
       - telemetry workload_session.top: linkers among the busiest programs: lld-link.exe
       - telemetry recurrence: one CPU thread limited compiling for 5 min or more on 2 days (2026-10-03, 2026-10-04); advice needs 3 days
-      - telemetry data period: 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04
+      - telemetry data period: 1.0 h of compiling in 4 builds on 2 days, 2026-10-03 to 2026-10-04
     Free fixes:
       1. Find the step the other cores wait for in the build tool's timing report (for example cargo build --timings, or the build log of Ninja or MSBuild).
       2. For development builds, keep link-time optimisation off and the debug information minimal.
@@ -98,7 +98,7 @@ BUILD: 4 sessions, 1.0 h on 2 days, mean confidence 0.82 (High)
     Evidence:
       - telemetry workload_session.top: MsMpEng.exe 12 % of CPU time over 4 build sessions
       - telemetry recurrence: builds ran with Defender at 10 % of their CPU time or more for 10 min or more on 2 days (2026-10-03, 2026-10-04); advice needs 3 days
-      - telemetry data period: 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04
+      - telemetry data period: 1.0 h of compiling in 4 builds on 2 days, 2026-10-03 to 2026-10-04
     Free fixes:
       1. Create a Dev Drive (Settings, System, Storage, Advanced storage settings, Disks & volumes, Create Dev Drive; it needs administrator rights and at least 50 GB of free space, and an existing drive cannot be converted) and put the source trees, the build outputs and the package caches on it: the Cargo registry, the NuGet packages folder and the npm cache, each moved with its tool's cache setting. Defender scans a Dev Drive in performance mode, after a file is opened instead of before.
       2. Only if a Dev Drive is not possible: add Defender folder exclusions for the project folders only (Windows Security, Virus & threat protection, Manage settings, Exclusions), never a drive root, %TEMP%, Downloads or a process. Files in an excluded folder are not scanned at all, so exclude only folders whose content you trust; to undo, remove the exclusion from the same list.
@@ -112,7 +112,7 @@ BUILD: 4 sessions, 1.0 h on 2 days, mean confidence 0.82 (High)
       - telemetry label.tags: virtual machines at half of the RAM 1 min while compiling
       - telemetry workload_session.top: vmmemwsl.exe 0 % and vmmem.exe 0 % of the builds' CPU time
       - inventory wsl.config: absent
-      - telemetry data period: 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04
+      - telemetry data period: 1.0 h of compiling in 4 builds on 2 days, 2026-10-03 to 2026-10-04
     Notes:
       - Perfy adds up the memory of every virtual machine (vmmemwsl.exe and vmmem.exe) and compares the total with half of the RAM.
       - Windows was not short of memory while compiling, so the virtual machine's memory did not slow the build.
@@ -129,16 +129,16 @@ AI: 1 session, 0.3 h on 1 day, mean confidence 0.82 (High)
       - telemetry recurrence: part of the model ran from system memory for 5 min or more on 1 day (2026-10-03); advice needs 3 days
       - telemetry data period: 20 min of local AI use in 1 session on 1 day, 2026-10-03
     Free fixes:
-      1. Raise the runtime's GPU layers setting (llama-server: -ngl all; Ollama: the model parameter for the number of layers on the GPU; LM Studio: GPU Offload at its maximum); if the model does not fit in VRAM, use a smaller quantisation or a shorter context (Perfy did not compare the model's size with the VRAM: one of them was not read).
+      1. Raise the runtime's GPU layers setting (llama-server: -ngl all; Ollama: the num_gpu parameter; LM Studio: GPU Offload at its maximum); if the model does not fit in VRAM, use a smaller quantisation or a shorter context (Perfy did not compare the model's size with the VRAM: one of them was not read).
     Notes:
       - The Memory profile check was not evaluated with this advice, so no gain from the memory profile is given.
       - Early signal: shown as information at least until Perfy has 3 sessions and 1 h of local AI use.
   AI.vram Model larger than VRAM: early signal (cost free, score 0.098, confidence Low)
-    Graphics memory (VRAM) was full in 33 % of 20 min of local AI use over 1 day: the model, its context or other programs used all of it, so part of the model likely waited in the slower system memory. Perfy is not sure yet: there is too little data for advice so far.
+    Graphics memory (VRAM) was under pressure in 33 % of 20 min of local AI use over 1 day: the model, its context or other programs used nearly all of it, so part of the model may have waited in the slower system memory. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
-      - telemetry label.role.vram: graphics memory full 33 % of local AI time
+      - telemetry label.role.vram: graphics memory under pressure 33 % of local AI time
       - telemetry gpu.vram.dedicated: 14.7 GiB in a typical local AI session, highest 14.7 GiB (adapter level)
-      - telemetry recurrence: the graphics memory was full for 5 min or more on 1 day (2026-10-03); advice needs 3 days
+      - telemetry recurrence: the graphics memory was under pressure for 5 min or more on 1 day (2026-10-03); advice needs 3 days
       - telemetry data period: 20 min of local AI use in 1 session on 1 day, 2026-10-03
     Free fixes:
       1. Use a smaller quantisation or a shorter context.

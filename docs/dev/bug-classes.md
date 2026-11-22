@@ -15197,6 +15197,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `d13_does_not_apply_to_one_core_type`, `d7_texts_say_what_was_recorded` (each fails before the fix).
 - **Instances**:
   - 2026-11-22 (item 383): D6, D7, D8, D10 and D13 (fixed).
+  - 2026-11-22 (item 387): D1's `D1_COMPARED` is reached with both compared on both branches (an advised D1 has a
+    BIOS or a microcode behind a fact, a passed one a BIOS not older than its fact); its unreachable "neither" arm
+    said "both are compared" and now says neither could be compared (`d1_reason_never_claims_a_comparison_it_did_not_make`).
+    D6 named a SATA SSD as "not in the facts file's list of shingled (SMR) hard disks": the inventory's class now
+    leaves it out of the SMR lookup and the reason calls it an SSD (`d6_leaves_a_sata_ssd_out_of_the_smr_lookup`,
+    fails before the fix) (fixed).
 
 ### BC-3092 A step that refers to text the item does not show
 
@@ -15232,6 +15238,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     line (fixed). AI.vram's summary, evidence and recurrence line say "was full" from VRAM ON without the
     `vram_full` test (`workload_rules.rs`, AI rules), and the trend labels of GAME.vram, AI.vram and RENDER.vram say
     "graphics memory full" (`workload_history::condition`) (open, other files).
+  - 2026-11-22 (item 387): AI.vram's summary, evidence and recurrence line use `vram_state` ("under pressure ...
+    nearly all of it ... may have waited" without `vram_full` seconds); the trend label of the VRAM rules says
+    "graphics memory under pressure" without `vram_full` seconds in the days read (`workload_history::trend`;
+    `the_condition_follows_the_rule_state_tag_and_resource` fails before the fix) (fixed).
 
 ### BC-3101 A free step whose target the inventory does not show
 
@@ -15251,6 +15261,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     decision). X.hdd's "Move data that is written often or in long runs to an SSD." does not check for an SSD
     (`workload_rules.rs`, cross rules), and the disk health check's note says "moving games to the NVMe drive"
     (`rules.rs`) (open, other files).
+  - 2026-11-22 (item 387): X.hdd's step takes its target from the disk classes through the helper GAME.disk now uses
+    (`workload_rules::move_target`; `the_hard_disk_move_follows_the_inventorys_disk_classes` fails before the fix);
+    the disk health note had already become "moving games or other files to a faster drive" in item 383 (fixed).
 
 ### BC-3102 A share worded as a part of another condition's time
 
@@ -15290,6 +15303,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-22 (item 385): D2's ceiling, AI.membw's evidence, the AI placement ceiling, X.memory's ceiling (fixed).
   - The Now page's AI card (`perfy` `ui::pages::now::ai::ceiling_text`) still calls `value::dram_bandwidth`, two
     channels assumed without saying so (open: `perfy` crate).
+  - 2026-11-22 (item 387): the Now page's AI card reads the channels through `value::memory_channels` and names them
+    (`perfy` `ui_now_ai` `the_ceiling_names_the_channels_its_bandwidth_assumes`). The same population error in D2's
+    official speed and in the AI memory-profile gain (`Ctx::profile_speeds`): two modules on channel A counted as one
+    per channel because only more than two modules counted as two per channel; both now count the modules per
+    channel (`value::channel_population`, `rules::two_per_channel`; `d2_counts_the_modules_per_channel_from_their_channels`
+    and `edge_two_modules_on_one_channel_get_a_slot_warning`, which fail before the fix). The single-channel golden's
+    D2 now passes at the official speed for two per channel, so the 38.4 GB/s ceiling is asserted by the new D2 test
+    on one module instead (fixed).
 
 ### BC-3111 A gain computed from a fixed ratio where the measured one is known
 
@@ -15339,6 +15360,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-22 (item 385): `placement_ceiling`, AI.bandwidth, X.memory (fixed).
   - The Now page's AI card (`perfy` `ui::pages::now::ai::ceiling_text`, "At most about ...; a cautious figure", open:
     `perfy` crate).
+  - 2026-11-22 (item 387): the Now page's AI card says "About ... tokens per second ..." with the reason the real
+    rates are higher (`perfy` `ui_now_ai` `an_offloaded_model_shows_its_placement_a_warning_and_the_ceiling`) (fixed).
 
 ### BC-3114 A command-line flag written without the value it takes
 
@@ -15390,6 +15413,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-22 (item 385): BUILD.link's rustc step (fixed). Ollama's settings (`num_gpu`, `num_ctx`, `num_thread`,
     `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE`) are named in words until `words::problems` allows them (open:
     `words.rs`).
+  - 2026-11-22 (item 387): `words::problems` allows Ollama's names and the ffmpeg hardware encoders RENDER.cpu's
+    command-line step names (`h264_amf`, `h264_nvenc`, `h264_qsv`; no golden reaches that step); GPU_LAYERS,
+    AI.kvgrowth and AI.cpusplit name the Ollama settings (`the_names_the_user_types_pass_the_wording_check`, which
+    fails before the fix) (fixed).
 
 ### BC-3117 A program's absence from the busiest programs stated as a fact
 
@@ -15419,6 +15446,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-22 (item 385): BUILD.vmcap (fixed). D4's note "(see WSL memory cap reached)" names the WSL title,
     which is now that of a WSL machine only (open: `rules.rs`, D4).
+  - 2026-11-22 (item 387): D4's note says "Virtual machines held about half of the RAM together, WSL's default memory
+    cap, for <time> in the last 30 days" and names no title: the tag `vm_at_cap` adds up every virtual machine at any
+    time of the labels' window, and BUILD.vmcap exists only for builds (`d4_names_wsl_only_when_it_ran`) (fixed).
 
 ### BC-3119 A share below 10 % written as a whole percent
 
@@ -15433,6 +15463,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (fails before the fix with "2 %").
 - **Instances**:
   - 2026-11-22 (item 385): the share and headroom trends (fixed).
+  - 2026-11-22 (item 387): Compare's mix and coverage warnings use `words::pct` ("Compiling 8.0 % against 69 %";
+    `a_mix_that_differs_in_several_workloads_is_one_warning_with_display_names`); its statistics table keeps one
+    decimal for every share (fixed).
+
 ### BC-3120 A number's written form chosen from its value before rounding
 
 - **Class**: a text picks the form of a number (one decimal or whole, minutes or hours, "10.0 h" or "10 h") by
@@ -15452,6 +15486,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-22 (item 386): `words::pct`, `words::duration` (fixed).
   - `perfy-collector` `ipc::sessions_wire::span` cuts its minutes ("12 min" for 779 s; not fixed here).
+  - 2026-11-22 (item 387): `sessions_wire::span` rounds each unit and chooses its form after rounding ("13 min" for
+    779 s, "1 h 00 min" for 3,590 s; `a_span_rounds_and_chooses_its_form_after_rounding`, which fails before the
+    fix) (fixed).
 
 ### BC-3121 A reason sentence chosen from a flag that merges several conditions
 
@@ -15471,6 +15508,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   on the former sentence choice: the summary ended with "too little data" while the minimum was met).
 - **Instances**:
   - 2026-11-22 (item 386): the certainty sentence and the purchase note of `finish_as` (fixed).
+  - 2026-11-22 (item 387, T5-22): the power-limit items passed `w == Vr || prior` as one cap flag, so `words::CAPPED`
+    said "items of this kind are rated fairly sure at most" for both reasons; `finish_info_capped` takes the cap's
+    reason (`workload_gpu::PRIOR_CAP_REASON`, `VR_CAP_REASON`) and `words::capped` names it
+    (`a_game_item_on_the_card_models_typical_limit_names_that_reason`, which fails before the fix) (fixed).
 
 ### BC-3122 A confidence shown for an item that concludes nothing
 
@@ -15492,6 +15533,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-22 (item 386): the page, the report, `Advice::render`, the wire (fixed).
   - `workload_rules::render_item` (the analysis's text rendering of telemetry items) still writes the confidence of
     an Insufficient evidence telemetry item (not fixed here).
+  - 2026-11-22 (item 387): `render_item` leaves the confidence out for an Insufficient evidence item
+    (`without_headroom_the_display_rule_lists_the_missing_input`, which fails before the fix with "confidence Low")
+    (fixed).
 
 ### BC-3123 An identifier half converted into words
 
@@ -15539,3 +15583,56 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   failing on the former function: "9 Advice checks lack evidence" for one day, with the D13 row added).
 - **Instances**:
   - 2026-11-22 (item 386): `warning_summary` (fixed).
+
+### BC-3130 A step left as the rule wrote it while another check's finding contradicts it
+
+- **Class**: a rule writes its steps for the usual case, and a later check that knows more adds a note beside them
+  instead of changing them, so the item says two opposite things: "Enable the EXPO profile in the BIOS" as step 1
+  and "retry at a lower speed than that configuration, or keep JEDEC" as a note once the stability watch logged
+  errors under that profile.
+- **Seen in**: item 387 (2026-11-22, the "outside this track" note of the fix of item 382): D2 and the stability
+  watch in `advice::evaluate_with`.
+- **Search**: every place where one item's outcome changes another item after the rules ran (`rg -n "notes.push|
+  actions\.(push|insert)|actions\[" crates/perfy-analyze/src/advice/mod.rs`, and the workload items' `after` chains in
+  `workload_rules.rs`): the watch alert (fixed); `settle_steps` (turns an item without a step into information,
+  fine); the `after` chains order items and change no step (fine).
+- **Regression test**: `perfy-analyze` `advice::tests::d2_advice_mentions_errors_logged_under_the_previous_attempt`
+  (fails before the fix: the first step was "Enable the EXPO profile").
+- **Instances**:
+  - 2026-11-22 (item 387): D2 after a stability-watch alert: `rules::d2_after_watch_alert` replaces the profile or
+    speed step with one that stays below the speed that logged errors, or keeps JEDEC (fixed).
+
+### BC-3131 A helper's fallback text placed inside a sentence written for its usual value
+
+- **Class**: a text helper returns a fallback phrase for an input it cannot express ("no bound can be given for the
+  frames per second" for a ratio that is not finite), and the callers embed its result in a sentence written for the
+  usual value, which then contradicts the fallback ("At 144 Hz: no bound can be given ... (an upper bound from the
+  idle time in each frame)").
+- **Seen in**: item 387 (2026-11-22, review T5-21, left over by item 386): `words::gain` and its eight callers
+  (GAME.display's four ceilings and its display option note, GAME.gpu's GPU tier ceiling, AI.membw's memory-profile
+  ceiling, X.cooling's cooler ceiling, BUILD.cpu's and RENDER.cpu's processor purchase).
+- **Search**: helpers of `words` and `value` that return a sentence part for every input (`rg -n "pub fn .*-> String"
+  crates/perfy-analyze/src/advice/words.rs`), and for each the inputs it cannot express. `words::gain` now returns
+  `None` for a ratio that is not finite and every caller leaves its ceiling or the option's gain out; `words::pct`
+  gives "an unknown share", which reads inside its sentences ("in an unknown share of 16 h", item 386, fine).
+- **Regression test**: `perfy-analyze` `advice::words::tests::a_ratio_that_is_not_finite_gives_no_gain_text` (fails
+  before the fix: the helper returned the fallback sentence part).
+- **Instances**:
+  - 2026-11-22 (item 387): `words::gain` and its callers (fixed).
+
+### BC-3132 A service text shown raw on one page and reworded on another
+
+- **Class**: the window rewords a service's text on one page (an annotation's "note: " prefix as the label "Note", a
+  run's "wall" as "took") and another page or the report shows the same line as the service sent it, so one event
+  reads "Note: new cooler" on Advice and "Annotation: note: new cooler" elsewhere.
+- **Seen in**: item 387 (2026-11-22, review T5-28, left over by item 386): Sessions & events' event rows and the
+  report's event table, next to the Advice page's `glossary::event_line`.
+- **Search**: the readers of `EventLine::text` and of `glossary::event_kind` (`rg -n "event_kind\(|\.text\.0|
+  event_rows\(" crates/perfy/src`): Advice (uses `event_line`), Sessions & events (`sessions::row_text`, fixed),
+  the report (fixed), Bottlenecks (`timeline::event_texts`, open).
+- **Regression test**: `perfy` `ui_sessions` `sessions_are_listed_newest_first_with_the_events_in_both_themes`
+  (fails before the fix: "Annotation: note: new cooler"), and the report golden `report-documents.md` (the run
+  line).
+- **Instances**:
+  - 2026-11-22 (item 387): `sessions::row_text` and the report's event table (fixed). Bottlenecks' event list
+    (`pages::timeline::event_texts`) still writes `glossary::event_kind` and the service's text (open: `timeline.rs`).

@@ -110,8 +110,11 @@ experts). With `b_v` bytes in VRAM and `b_r` bytes read from system RAM:
   the AI process's whole memory as the model, so the real limits are somewhat higher; their ratios still show what
   each change gains. A mixture-of-experts model reads only part of its weights per token and can run faster." (plain
   language, no formula), so that the user compares it with the runtime's own figure: the figures are not "at most"
-  bounds, since the sizes overstate the weights. Without offload the RAM term is 0. The Now page's AI card still
-  writes "At most about ...; a cautious figure" with two channels assumed (`perfy` crate, not changed by T4).
+  bounds, since the sizes overstate the weights. Without offload the RAM term is 0. The Now page's AI card words it
+  alike since item 387: "About 9 tokens per second as the model is placed now (14.1 GiB in graphics memory, 5.9 GiB
+  in system memory at 76.8 GB/s, two channels). With the whole model in graphics memory, about 30. Perfy counts the AI
+  process's whole memory as the model, so the real rates are somewhat higher." (the channels the modules use, "two
+  channels assumed" only when the inventory does not tell).
 - `b_v` and `b_r` are approximated by `vram_p` and `shared_p` (they overstate weights by the KV cache: the ceiling is
   a lower bound of the true ceiling, stated as such).
 - The same formula gives the gain of each fix: everything in VRAM (`b_r = 0`), the memory profile (`bw_dram` × the

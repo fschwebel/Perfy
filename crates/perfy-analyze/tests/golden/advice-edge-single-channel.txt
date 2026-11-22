@@ -1,5 +1,5 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-14 items, 4 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
+14 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
 D1 BIOS update: advised (Warning, free, confidence medium)
   Update the BIOS: the BIOS is older than 1.A80 dated 2026-01-08, the newest release for this board in the facts file (recorded on 2026-10-06), and the processor runs microcode 0xB404027, older than 0xB404032, the first revision with AMD's security fix AMD-SB-7033 (EntrySign). Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
@@ -20,33 +20,6 @@ D1 BIOS update: advised (Warning, free, confidence medium)
     5. The flash loads BIOS defaults: after it, turn EXPO (see Memory profile), Re-Size BAR (see Smart Access Memory) and SVM Mode back on if they were on, and restore the fan curves. WSL2, virtualization-based security (VBS) and Memory integrity (HVCI) need SVM Mode.
   Notes:
     - After the reboot Perfy compares the microcode, VBS and HVCI, the Resizable BAR state, the memory speed and the integrated graphics with their values before the flash, and says what the flash reset.
-
-D2 Memory profile (EXPO): advised (Info, free, confidence high)
-  Memory runs at 4800 MT/s; the modules are rated 6000 MT/s (EXPO). Confidence high: the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers.
-  Evidence:
-    - inventory memory.0.part_number: F5-6000J3040G32GX2-FX5
-    - inventory memory.0.size: 32 GiB
-    - inventory memory.0.configured_speed: 4800 MT/s
-    - inventory memory.0.speed: 4800 MT/s
-    - inventory memory.0.configured_voltage: 1100 mV
-    - derived decoded memory.0.part_number: G.Skill DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
-    - inventory memory.1.part_number: F5-6000J3040G32GX2-FX5
-    - inventory memory.1.size: 32 GiB
-    - inventory memory.1.configured_speed: 4800 MT/s
-    - inventory memory.1.speed: 4800 MT/s
-    - inventory memory.1.configured_voltage: 1100 mV
-    - derived decoded memory.1.part_number: G.Skill DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
-    - fact official memory speed of this CPU: 5600 MT/s with 2 modules (AMD product page, as of 2026-10-03, a fixed specification)
-  After: D1
-  Actions:
-    1. Enable the EXPO profile in the BIOS. The first boot may train memory for several minutes: do not power off.
-    2. Check in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1); if it shows 2:1, set UCLK DIV1 MODE to UCLK equal to MEMCLK.
-    3. Run a dedicated memory stress test for several hours.
-    4. Perfy cannot read the System log yet: for the next 14 days, check Event Viewer (Windows Logs, System) for WHEA-Logger events 18, 19 or 47, Kernel-Power 41 or BugCheck 1001 that appear after the change; on any of them, roll back to 5600 MT/s or JEDEC (profile disabled).
-  Ceiling: Single-channel memory moves at most 38.4 GB/s at 4800 MT/s and 48.0 GB/s at 6000 MT/s: up to 25 % more. Programs limited by memory bandwidth gain at most that; local language models that run in system memory come closest, and games and builds gain less.
-  Notes:
-    - 6000 MT/s is above the CPU's official 5600 MT/s with 2 modules: running it is an overclock.
-    - SoC voltage not recorded yet (Ryzen Master SDK).
 
 D8 PATH folder permissions: advised (Warning, free, confidence high)
   1 machine PATH folder is writable by non-administrators, so any signed-in user can place DLLs there that a SYSTEM or service process may load. Confidence high: the folder permissions are read from Windows.
@@ -86,6 +59,26 @@ D9 Memory slot population: advised (Warning, free, confidence medium)
   Notes:
     - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
     - Before touching the modules, discharge static electricity by touching a bare metal part of the case, and hold the modules by their edges.
+
+D2 Memory profile (EXPO): ok (Info, free, confidence high)
+  Memory runs at 4800 MT/s, above the CPU's official 3600 MT/s with 2 modules (both on one channel) and below their rated 6000 MT/s (EXPO). Confidence high: the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers.
+  Evidence:
+    - inventory memory.0.part_number: F5-6000J3040G32GX2-FX5
+    - inventory memory.0.size: 32 GiB
+    - inventory memory.0.configured_speed: 4800 MT/s
+    - inventory memory.0.speed: 4800 MT/s
+    - inventory memory.0.configured_voltage: 1100 mV
+    - derived decoded memory.0.part_number: G.Skill DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
+    - inventory memory.1.part_number: F5-6000J3040G32GX2-FX5
+    - inventory memory.1.size: 32 GiB
+    - inventory memory.1.configured_speed: 4800 MT/s
+    - inventory memory.1.speed: 4800 MT/s
+    - inventory memory.1.configured_voltage: 1100 mV
+    - derived decoded memory.1.part_number: G.Skill DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
+    - fact official memory speed of this CPU: 3600 MT/s with 2 modules, both on one channel (AMD product page, as of 2026-10-03, a fixed specification)
+  Notes:
+    - With 2 modules (both on one channel) the CPU's official speed is 3600 MT/s; Perfy does not advise the modules' rated 6000 MT/s on this configuration.
+    - With one module on each of two channels (see Memory slot population), the CPU's official speed is 5600 MT/s.
 
 D3 Smart Access Memory (Resizable BAR): ok (Info, free, confidence high)
   Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM. Confidence high: the BAR size is read from the card's resources, and Windows reports which adapter is discrete.

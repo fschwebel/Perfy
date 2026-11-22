@@ -64,19 +64,26 @@ pub fn advice_with_expo() -> AdviceReply {
         ),
     ];
     d2.after = vec![l("D1")];
+    // Item 387: the steps and the ceiling as the engine words them since items 382 and 385.
     d2.actions = vec![
         l(
             "Enable the EXPO profile in the BIOS. The first boot may train memory for several minutes: do not power off.",
         ),
         l(
-            "Confirm in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1).",
+            "Check in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1); if it \
+             shows 2:1, set UCLK DIV1 MODE to UCLK equal to MEMCLK.",
         ),
         l("Run a dedicated memory stress test for several hours."),
+        l(
+            "Perfy cannot read the System log yet: for the next 14 days, check Event Viewer (Windows Logs, System) for \
+             WHEA-Logger events 18, 19 or 47, Kernel-Power 41 or BugCheck 1001 that appear after the change; on any of \
+             them, roll back to JEDEC (profile disabled).",
+        ),
     ];
     d2.ceiling = Some(l(
-        "Dual-channel memory moves at most 76.8 GB/s at 4800 MT/s and 96.0 GB/s at 6000 MT/s: up to 25 % more; \
-         programs that wait on memory gain at most that, local language models that run from system memory the \
-         most, games and builds less.",
+        "Dual-channel memory moves at most 76.8 GB/s at 4800 MT/s and 96.0 GB/s at 6000 MT/s: up to 25 % more. \
+         Programs limited by memory bandwidth gain at most that; local language models that run in system memory \
+         come closest, and games and builds gain less.",
     ));
     reply.day0.retain(|i| i.id.0 != "D8");
     reply.day0.insert(1, d2);
@@ -89,19 +96,41 @@ pub fn advice() -> AdviceReply {
     d1.severity = Some(ItemSeverity::Warning);
     d1.cost = Some(ItemCost::Free);
     d1.confidence = Some(ItemConfidence::Medium);
-    d1.summary =
-        l("The BIOS dated 2025-02-14 is older than the newest known release 1.B60 (2026-09-03).");
+    // Item 387: the summary and the first steps as the engine words them (a BIOS older than the facts file's release
+    // and a microcode below AMD's security fix: a Warning).
+    d1.summary = l(
+        "Update the BIOS: the BIOS is older than 1.B60 dated 2026-09-03, the newest release for this board in the \
+         facts file (recorded on 2026-10-03), and the processor runs microcode 0xB404027, older than 0xB404032, the \
+         first revision with AMD's security fix AMD-SB-7033 (EntrySign). Confidence medium: the BIOS date is read \
+         from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; \
+         a fact used comes with a caveat (see its evidence line).",
+    );
     d1.evidence = vec![
         ev("inventory bios.version", "1.A50"),
         ev("inventory bios.date", "2025-02-14"),
         ev(
-            "fact newest BIOS",
-            "1.B60 (AGESA 1.3.0.1d), BIOS aggregator listing, as of 2026-10-03",
+            "fact BIOS release known for this board",
+            "at least 1.B60 dated 2026-09-03 existed on 2026-10-03; a newer one may exist (BIOS aggregator listing)",
         ),
     ];
     d1.actions = vec![
-        l("Keep the BitLocker recovery key and suspend BitLocker for one reboot."),
-        l("Update the BIOS from the board vendor's support page."),
+        l(
+            "Confirm the newest BIOS for this board on the board vendor's support page (Perfy has no network access; \
+             the facts file can be outdated).",
+        ),
+        l(
+            "Read the release notes before flashing: BIOS updates are often one-way (many boards refuse to go back to \
+             an older version), and a release can reset or remove settings.",
+        ),
+        l(
+            "If BitLocker protects a drive, before flashing keep the BitLocker recovery key at hand and suspend \
+             BitLocker for one reboot (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator \
+             PowerShell).",
+        ),
+        l(
+            "Flash the BIOS. The flash may reset the firmware TPM (AMD fTPM): the Windows Hello PIN may need to be set \
+             up again.",
+        ),
     ];
     let mut d3 = item(
         "D3",
@@ -112,7 +141,10 @@ pub fn advice() -> AdviceReply {
     d3.severity = Some(ItemSeverity::Info);
     d3.cost = Some(ItemCost::Free);
     d3.confidence = Some(ItemConfidence::High);
-    d3.summary = l("Resizable BAR is on: the discrete GPU maps 16 GiB.");
+    d3.summary = l(
+        "Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM. Confidence high: the BAR size is read \
+         from the card's resources, and Windows reports which adapter is discrete.",
+    );
     d3.evidence = vec![ev("inventory gpu.1.bar_max", "16 GiB")];
     let mut d8 = item(
         "D8",
@@ -123,7 +155,10 @@ pub fn advice() -> AdviceReply {
     d8.severity = Some(ItemSeverity::Warning);
     d8.cost = Some(ItemCost::Free);
     d8.confidence = Some(ItemConfidence::High);
-    d8.summary = l("1 machine PATH folder is writable by non-administrators.");
+    d8.summary = l(
+        "1 machine PATH folder is writable by non-administrators, so any signed-in user can place DLLs there that a \
+         SYSTEM or service process may load. Confidence high: the folder permissions are read from Windows.",
+    );
     d8.evidence = vec![ev("inventory path.001.dir", "C:\\Tools\u{202e}nib")];
     d8.actions = vec![l(
         "Remove the write permission for non-administrators with icacls.",
@@ -150,10 +185,12 @@ pub fn advice() -> AdviceReply {
     display.score = Some(0.102);
     // The telemetry items are worded as the engine words them since H1-13 (plain language, what was measured over
     // how much time, a bound, how sure Perfy is): no state codes, no formulas, no rule ids.
+    // Item 387: the idle time is the busier of the GPU and the processor's, as the engine words it since item 384.
     display.summary = l(
-        "The frame rate was capped in 40 % of 16 h of gaming over 4 days, while the GPU was idle about 45 % of each \
-         frame: the display refresh or a frame cap set the pace, not the GPU. Perfy is confident: the readings \
-         behind this were clear.",
+        "The frame rate was capped in 40 % of 16 h of gaming over 4 days, while the busier of the graphics card and \
+         the processor was idle about 45 % of each frame: the game is held at about 60 frames per second by a frame \
+         cap or vsync and the 60 Hz display; without them the PC could deliver at most about 109 frames per second. \
+         Perfy is confident: the readings behind this were clear.",
     );
     display.evidence = vec![
         ev(
@@ -162,7 +199,7 @@ pub fn advice() -> AdviceReply {
         ),
         ev(
             "telemetry label.headroom",
-            "GPU idle about 45 % of each frame (median of the capped time)",
+            "the busier of the GPU and the processor idle about 45 % of each frame (median of the capped time)",
         ),
         ev(
             "telemetry workload_session.fps_p50",
@@ -182,22 +219,23 @@ pub fn advice() -> AdviceReply {
         "No GPU purchase is advised: the GPU is not what limits the frame rate.",
     )];
     display.ceiling = Some(l(
-        "With a faster display: at most about 82 % more frames per second (1.82 ×), the most the GPU's idle time \
-         allows; the processor may limit sooner.",
+        "With a faster display: at most about 82 % more frames per second (1.82 ×), the most the idle time in each \
+         frame allows; the processor may limit sooner.",
     ));
     let mut vram = item("GAME.vram", "VRAM spill", ItemState::Advised, "advised");
     vram.cost = Some(ItemCost::Free);
     vram.confidence = Some(ItemConfidence::High);
     vram.score = Some(0.031);
+    // Item 387: without "graphics memory full" seconds the engine names the state "under pressure" (item 384).
     vram.summary = l(
-        "Graphics memory (VRAM) was full in 6.2 % of 16 h of gaming over 4 days, and the game's data spilled to \
-         system memory in 2.1 %: the GPU then waits for the slower system memory, which shows as stutter. Perfy is \
-         confident: the readings behind this were clear.",
+        "Graphics memory (VRAM) was under pressure in 6.2 % of 16 h of gaming over 4 days, and the game's data \
+         spilled to system memory in 2.1 %: the GPU then waits for the slower system memory, which shows as \
+         stutter. Perfy is confident: the readings behind this were clear.",
     );
     vram.evidence = vec![
         ev(
             "telemetry label.role.vram",
-            "graphics memory full 6.2 % of gaming time",
+            "graphics memory under pressure 6.2 % of gaming time",
         ),
         ev(
             "telemetry label.tags",
@@ -228,9 +266,11 @@ pub fn advice() -> AdviceReply {
     build.cost = Some(ItemCost::Free);
     build.confidence = Some(ItemConfidence::Low);
     build.score = Some(0.505);
+    // Item 387: the summary, the data period's unit and the compiler-cache step as the engine words them.
     build.summary = l(
         "All CPU cores were busy and limited compiling in 70 % of 1.0 h of compiling over 2 days: the build used \
-         the whole processor. Perfy is not sure yet: there is too little data for advice so far.",
+         the whole processor, as a parallel build is designed to. Perfy is not sure yet: there is too little data \
+         for advice so far.",
     );
     build.evidence = vec![
         ev(
@@ -239,19 +279,24 @@ pub fn advice() -> AdviceReply {
         ),
         ev(
             "telemetry data period",
-            "1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04",
+            "1.0 h of compiling in 4 builds on 2 days, 2026-10-03 to 2026-10-04",
         ),
     ];
-    build.actions = vec![l("Use a compiler cache (sccache) for repeated builds.")];
+    build.actions = vec![l(
+        "Use a compiler cache for repeated builds (sccache, ccache or buildcache): none was among the programs with \
+         5 % or more of the builds' CPU time, so Perfy cannot tell whether one is in use; skip this step if it is.",
+    )];
     build.sources = vec![l(
         "fact cpu line-up: AMD product pages; AMD (Computex 2026); press, as of 2026-10-03, valid until 2027-01-01",
     )];
     build.notes = vec![l(
         "Purchase advice waits until Perfy has enough data on this workload.",
     )];
+    // Item 387: the title, the summary, the steps and the note as the engine words them since items 385 and 386; the
+    // times agree with the confidence reason (3 days with 10 min or more).
     let mut commit = item(
         "X.commit",
-        "Commit pressure without physical pressure",
+        "Commit limit nearly reached while RAM was free",
         ItemState::Advised,
         "advised",
     );
@@ -259,9 +304,10 @@ pub fn advice() -> AdviceReply {
     commit.confidence = Some(ItemConfidence::High);
     commit.score = Some(0.098);
     commit.summary = l(
-        "Windows' commit limit (RAM plus the pagefile) was nearly reached in 20 % of 1.2 h of local AI use over 3 \
-         days while memory itself never ran short: programs can fail to get memory or close, although the RAM is \
-         not full. Perfy is confident: the readings behind this were clear.",
+        "Windows' commit limit (RAM plus the page file) was nearly reached in 36 min of 3.0 h of use over 3 days \
+         from 2026-10-02 to 2026-10-04 (by workload: local AI use 100 %); during that time the RAM itself did not \
+         run short. When the limit is reached, programs can fail to get memory although the RAM is not full. \
+         Confidence high: 3 days with at least 10 min near the limit.",
     );
     // DEC-206: the cause and the episodes first among the evidence lines, as the collector sends them.
     commit.evidence = vec![
@@ -271,7 +317,7 @@ pub fn advice() -> AdviceReply {
         ),
         ev(
             perfy_wire::advice::EVIDENCE_WHEN,
-            "12 times on 3 days; longest 41 s on 2026-10-02 21:12 UTC",
+            "3 times on 3 days, 36 min in all; longest 14 min on 2026-10-02 21:12 UTC",
         ),
         ev(
             "telemetry label.role.commit",
@@ -283,11 +329,18 @@ pub fn advice() -> AdviceReply {
         ),
     ];
     commit.after = vec![l("D4")];
-    commit.actions = vec![l(
-        "Apply the pagefile fix of the Commit pressure check: it sizes the pagefile from the last 7 days.",
-    )];
+    commit.actions = vec![
+        l(
+            "Apply the page file fix of the Commit pressure check: it sizes the page file from the last 7 days.",
+        ),
+        l(
+            "When commit nears the limit, close or restart the programs that hold the most of it (the item's Cause \
+             line names them); for a local AI runtime, unload the models you are not using.",
+        ),
+    ];
     commit.notes = vec![l(
-        "No RAM purchase: a full commit limit with free RAM is fixed by the pagefile, not by more RAM.",
+        "No RAM purchase: more RAM would also raise the commit limit, but a larger page file raises it for free \
+         while the RAM is not full.",
     )];
 
     AdviceReply {

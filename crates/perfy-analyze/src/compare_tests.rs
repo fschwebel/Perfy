@@ -228,10 +228,11 @@ fn a_mix_that_differs_in_several_workloads_is_one_warning_with_display_names() {
         .iter()
         .filter(|w| w.starts_with("Workload mix differs"))
         .collect();
+    // Item 387 (BC-3119): a share below 10 % with one decimal, as the advice writes it.
     assert_eq!(
         mix,
         [
-            "Workload mix differs: Gaming 82 % of the labelled time on A against 0 % on B, Compiling 8 % against \
+            "Workload mix differs: Gaming 82 % of the labelled time on A against 0 % on B, Compiling 8.0 % against \
              69 %, General use 10 % against 31 %."
         ]
     );

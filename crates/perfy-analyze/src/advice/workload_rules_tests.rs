@@ -239,6 +239,15 @@ fn without_headroom_the_display_rule_lists_the_missing_input() {
     let d = item(&section(&a, Workload::Game).items, RuleKey::GameDisplay).expect("display item");
     assert_eq!(d.purchase, None);
     assert!(d.missing.iter().any(|m| m.contains("label.headroom")));
+    // Item 387 (BC-3122): the text rendering shows no confidence for an item that concludes nothing (it wrote
+    // "confidence Low" there).
+    assert_eq!(d.phase, Phase::InsufficientEvidence);
+    let rendered = a.render();
+    let line = rendered
+        .lines()
+        .find(|l| l.contains("GAME.display") && l.contains("insufficient evidence"))
+        .expect("the display item's line");
+    assert!(!line.contains("confidence"), "{line}");
 }
 
 /// AI sessions with MEM_BW ON in half of their seconds.
@@ -777,6 +786,65 @@ fn an_smr_fact_with_a_rated_workload_names_the_cause_and_the_rating() {
                            per year: the maker's rating counts both."),
         "{:?}",
         h.notes
+    );
+}
+
+/// Item 387 (BC-3101): the hard disk write slowdown's move goes where the inventory shows a faster drive, as
+/// GAME.disk's does; on a PC whose disks are all hard disks the step says one is needed first (it said "to an SSD"
+/// whatever the inventory).
+#[test]
+fn the_hard_disk_move_follows_the_inventorys_disk_classes() {
+    let mut t = telemetry(vec![agg(Workload::Other, 0, 3600)], Vec::new());
+    t.episodes = episodes(ResourceKind::Disk, "Fixture HDD", Tag::SmrCliff, &[0, 2]);
+    // An SMR disk of the facts file: the item gives its step (without the fact it is information without a step).
+    let mut facts = PlatformFacts::none();
+    facts.smr.push(crate::advice::facts::Fact::new(
+        crate::advice::facts::SmrDrive {
+            model: "Fixture HDD".to_owned(),
+            rated_tb_per_year: None,
+        },
+        day(0),
+        "fixture manual",
+        None,
+    ));
+    let step = |classes: &[&str]| {
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        // The first disk is the hard disk of the episodes; the others are the PC's other drives.
+        for (i, c) in classes.iter().enumerate() {
+            let model = if i == 0 {
+                "Fixture HDD".to_owned()
+            } else {
+                format!("Disk {i}")
+            };
+            pairs.push((format!("disk.{i}.model"), model));
+            pairs.push((format!("disk.{i}.class"), (*c).to_owned()));
+        }
+        let items = pairs
+            .iter()
+            .map(|(k, v)| perfy_model::inventory::Item::new(k, v).expect("item"))
+            .collect();
+        let inv = Snapshot::new(Timestamp::from_secs(NOW), items).expect("snapshot");
+        let a = evaluate(&WorkloadInputs {
+            now: Timestamp::from_secs(NOW),
+            telemetry: &t,
+            day0: None,
+            inventory: Some(&inv),
+            facts: &facts,
+            history: None,
+            power_limits: None,
+        });
+        item(&a.cross, RuleKey::CrossHdd)
+            .and_then(|h| h.actions.first().cloned())
+            .expect("a step")
+    };
+    assert_eq!(
+        step(&["hdd", "hdd"]),
+        "Move data that is written often or in long runs to an SSD. The PC has only hard disks, so this needs one \
+         first: an NVMe drive if the board has a free M.2 slot, else a SATA SSD."
+    );
+    assert_eq!(
+        step(&["hdd", "nvme"]),
+        "Move data that is written often or in long runs to an NVMe drive with room for it."
     );
 }
 

@@ -150,13 +150,19 @@ fn the_condition_follows_the_rule_state_tag_and_resource() {
         vsync.contains("frames held to the refresh 50 %") && vsync.ends_with("falling."),
         "{vsync}"
     );
+    // T3-16 (item 387, BC-3100): without `vram_full` seconds the VRAM share is named as the summary names it.
     let vram = trend(&days, Workload::Game, RuleKey::GameVram).expect("trend");
     assert!(
-        vram.contains("graphics memory full 0 %")
+        vram.contains("graphics memory under pressure 0 %")
             && vram.contains("10 %")
             && vram.ends_with("rising."),
         "{vram}"
     );
+    if let Some(d) = days.last_mut() {
+        d.tags.push((Tag::VramFull, 60));
+    }
+    let vram = trend(&days, Workload::Game, RuleKey::GameVram).expect("trend");
+    assert!(vram.contains("graphics memory full 0 %"), "{vram}");
 }
 
 #[test]

@@ -290,13 +290,14 @@ pub fn data_period(
         session_days(sessions)
     };
     let range = range_text(*dates.first()?, *dates.last()?);
+    // T5-18 (item 387): the sessions in the workload's unit, "in 4 builds" for Compiling, as the page's Details name them.
     Some(Evidence::telemetry(
         DATA_PERIOD,
         format!(
             "{} of {} in {} on {}, {range}",
             words::duration(seconds),
             words::activity(w),
-            plural(sessions.len(), "session", "sessions"),
+            words::sessions(w, sessions.len()),
             plural(dates.len(), "day", "days"),
         ),
     ))
@@ -310,6 +311,16 @@ pub fn trend(days: &[DayAggregate], w: Workload, rule: RuleKey) -> Option<String
     if rows.len() < TREND_MIN_DAYS {
         return None;
     }
+    // T3-16 (item 387, BC-3100): the VRAM share is named as the item's summary names it: "full" only with
+    // `vram_full` seconds in the days read, "under pressure" otherwise.
+    let full = rows.iter().any(|(_, _, rs)| {
+        rs.iter()
+            .any(|d| cond_seconds(d, Cond::Tag(Tag::VramFull)) > 0)
+    });
+    let name = match cond {
+        Cond::On(ResourceKind::Vram) if !full => "graphics memory under pressure",
+        _ => name,
+    };
     let (early, late) = rows.split_at(rows.len() / 2);
     let half = |part: &[(Date, u64, Vec<&DayAggregate>)]| {
         let seconds = part.iter().fold(0u64, |s, (_, n, _)| s.saturating_add(*n));

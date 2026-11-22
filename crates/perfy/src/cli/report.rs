@@ -114,7 +114,8 @@ impl Writer<'_> {
                 .iter()
                 .map(|a| self.md(&crate::ui::pages::advice::title_of(self.advice, a.as_str())))
                 .collect();
-            self.line(&format!("- After: {}", after.join(", ")));
+            // T5-15 (item 387): the page's label; "After" did not say which comes first.
+            self.line(&format!("- Do first: {}", after.join(", ")));
         }
         self.list("Free fixes", &i.actions, true);
         if let Some(p) = &i.purchase {
@@ -123,7 +124,8 @@ impl Writer<'_> {
         }
         if let Some(c) = &i.ceiling {
             let c = self.md(c.as_str());
-            self.line(&format!("- Ceiling: {c}"));
+            // T5-14 (item 387): the page's label.
+            self.line(&format!("- Upper bound of the gain: {c}"));
         }
         if !i.evidence.is_empty() {
             self.line("- Evidence:");
@@ -146,21 +148,32 @@ impl Writer<'_> {
         self.line("");
         let days = format!("{} {}", w.days, if w.days == 1 { "day" } else { "days" });
         let time = report_time(w.seconds);
+        // T5-18 (item 387): the sessions in the workload's unit, "4 builds" for Compiling, as the page names them.
+        let workload = perfy_analyze::workload::Workload::from_code(w.workload);
+        let sessions = workload.map_or_else(
+            || {
+                format!(
+                    "{} {}",
+                    w.sessions,
+                    if w.sessions == 1 {
+                        "session"
+                    } else {
+                        "sessions"
+                    }
+                )
+            },
+            |k| {
+                perfy_analyze::advice::words::sessions(
+                    k,
+                    usize::try_from(w.sessions).unwrap_or(usize::MAX),
+                )
+            },
+        );
         // Other forms no sessions: no "0 sessions" beside its time (LUI-11).
-        let evidence = if perfy_analyze::workload::Workload::from_code(w.workload)
-            == Some(perfy_analyze::workload::Workload::Other)
-        {
+        let evidence = if workload == Some(perfy_analyze::workload::Workload::Other) {
             format!("{time} on {days}")
         } else {
-            format!(
-                "{} {}, {time} on {days}",
-                w.sessions,
-                if w.sessions == 1 {
-                    "session"
-                } else {
-                    "sessions"
-                }
-            )
+            format!("{sessions}, {time} on {days}")
         };
         self.line(&format!("- Evidence: {evidence}"));
         match &w.minimum {
@@ -171,9 +184,7 @@ impl Writer<'_> {
             Some(m) => {
                 let m = self.md(m.as_str());
                 self.line(&format!(
-                    "- Early signals (Low, {} {}): evidence minimum {m} not met; no purchase is advised yet",
-                    w.sessions,
-                    if w.sessions == 1 { "session" } else { "sessions" }
+                    "- Early signals (Low, {sessions}): evidence minimum {m} not met; no purchase is advised yet"
                 ));
             }
             None => self.line(
@@ -191,19 +202,18 @@ impl Writer<'_> {
                 })
                 .collect()
         };
+        // T5-26 (item 387): the page's labels, which say what the shares are of and define the frame rates.
         if !w.states.is_empty() {
             let s = shares(&w.states, self).join(", ");
-            self.line(&format!("- States: {s}"));
+            self.line(&format!("- Time by state: {s}"));
         }
         if !w.limiters.is_empty() {
             let s = shares(&w.limiters, self).join(", ");
-            self.line(&format!(
-                "- Limiters (share of the workload's seconds as dominant): {s}"
-            ));
+            self.line(&format!("- Time by limiting part: {s}"));
         }
         if let (Some(a), Some(b)) = (w.fps_p50, w.fps_p1) {
             self.line(&format!(
-                "- Frame rate: median session p50 {a:.1} fps, lowest p1 {b:.1} fps"
+                "- Frame rate: typical session median {a:.1} fps; lowest 1 % low of a session {b:.1} fps"
             ));
         }
         self.line("");
@@ -234,12 +244,11 @@ impl Writer<'_> {
             let (id, name) = (self.md(i.id.as_str()), self.md(i.title.as_str()));
             let finding = self.md(&groups::finding(i));
             let mut line = format!("- {id} {name} ({}): {finding}", e.section.name());
-            if !i.missing.is_empty() {
+            // T5-06 (item 387): as on the page, a waiting item lists what it lacks under its label, not as a sentence
+            // built from the technical list; a passed check may carry a missing input it did without.
+            if i.state == ItemState::InsufficientEvidence && !i.missing.is_empty() {
                 let missing: Vec<String> = i.missing.iter().map(|m| self.md(m.as_str())).collect();
-                line.push_str(&format!(
-                    " Decided once Perfy reads {}.",
-                    missing.join("; ")
-                ));
+                line.push_str(&format!(" Missing inputs: {}.", missing.join("; ")));
             }
             self.line(&line);
         }
@@ -430,6 +439,18 @@ pub fn render(input: &ReportInput<'_>) -> String {
         w.line("| Time (UTC) | Kind | Event |");
         w.line("|---|---|---|");
         for e in &a.events {
+            // T5-28 (item 387): annotations and runs as the Advice page words them (`glossary::event_line`): "note"
+            // or "change note", and a run's "took" and "CPU time" for the service's "wall" and "CPU".
+            if matches!(e.kind, EventKind::Annotation | EventKind::Run) {
+                let (label, text) = crate::ui::glossary::event_line(e.kind, e.text.as_str());
+                let text = w.md(&text);
+                w.line(&format!(
+                    "| {} | {} | {text} |",
+                    utc_text(e.at),
+                    label.to_lowercase()
+                ));
+                continue;
+            }
             let kind = match e.kind {
                 EventKind::Change => "change",
                 EventKind::Annotation => "annotation",

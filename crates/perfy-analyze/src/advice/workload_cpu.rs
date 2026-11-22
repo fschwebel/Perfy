@@ -301,13 +301,23 @@ pub(super) fn build_purchase(ctx: &Ctx<'_>, item: &mut TelemetryItem, x: f64, li
     }
     let k = f64::from(most) / f64::from(current);
     let bound = amdahl(x, k);
-    item.ceiling = Some(format!(
-        "With a processor of {most} hardware threads instead of {current}: {}, an upper bound: only the {} of the time \
-         in which every core was busy speeds up, at most with the number of threads at the same clocks, and the rest \
-         does not speed up.",
-        words::gain(bound, bound, "speed"),
-        words::pct(x)
-    ));
+    // T4-30 (item 387): the bound counts threads only; the socket's larger rows can be of another generation, which
+    // does more or less work per clock, so the figure holds for the same generation and clocks and the text says what
+    // it leaves out (the table's generation names do not order the generations).
+    let other_generation = if larger.iter().any(|s| s.generation != m.spec.generation) {
+        " A processor of another generation on the same socket also differs in its work per clock, which this figure \
+         leaves out."
+    } else {
+        ""
+    };
+    item.ceiling = words::gain(bound, bound, "speed").map(|g| {
+        format!(
+            "With a processor of {most} hardware threads instead of {current}, of the same generation and clocks: \
+             {g}. Only the {} of the time in which every core was busy speeds up, at most in proportion to the \
+             threads; the rest does not.{other_generation}",
+            words::pct(x)
+        )
+    });
     if limited {
         item.notes.push(
             "The processor reached a power or temperature limit during this work (see the cross-workload items): a \

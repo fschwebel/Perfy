@@ -528,6 +528,18 @@ fn d1_names_the_firmware_tpm_and_the_virtualization_setting_of_the_processors_ve
     );
 }
 
+/// Item 387 (BC-3091): D1's reason says what was compared; with neither the BIOS nor the microcode compared it said
+/// "both are compared" (no caller reaches that case today; the reason must not claim a reading either way).
+#[test]
+fn d1_reason_never_claims_a_comparison_it_did_not_make() {
+    assert_eq!(d1_compared(true, true, true), D1_COMPARED);
+    let neither = d1_compared(false, false, false);
+    assert!(
+        !neither.contains("both are compared") && neither.starts_with("neither"),
+        "{neither}"
+    );
+}
+
 // --- D2 ---
 
 fn dimms(part: &str, configured: &str, count: usize) -> Snapshot {
@@ -572,6 +584,68 @@ fn d2_advises_expo_when_memory_runs_below_its_rating() {
         item.notes
             .iter()
             .any(|n| n.contains("above the CPU's official 5600 MT/s"))
+    );
+}
+
+/// T1-06, item 387 (BC-3110): the ceiling of one module is that of one channel, and the official speed is the one
+/// for one module per channel; two modules named on one channel are two per channel and compare with the official
+/// speed for that population (they took the one-per-channel speed from the count of modules).
+#[test]
+fn d2_counts_the_modules_per_channel_from_their_channels() {
+    let one = dimms("F5-6000J3040G32GX2-FX5", "4800 MT/s", 1);
+    let item = d2(
+        Inv(Some(&one)),
+        &PlatformFacts::builtin(),
+        today(),
+        &Telemetry::default(),
+    );
+    assert_eq!(item.state, State::Advised);
+    assert!(
+        item.ceiling.as_deref().is_some_and(|c| c.starts_with(
+            "Single-channel memory moves at most 38.4 GB/s at 4800 MT/s and 48.0 GB/s at 6000 MT/s"
+        )),
+        "{:?}",
+        item.ceiling
+    );
+    let mut pairs: Vec<(String, String)> = vec![(
+        "cpu.name".to_owned(),
+        "AMD Ryzen 9 9950X3D 16-Core Processor".to_owned(),
+    )];
+    for i in 0..2 {
+        for (k, v) in [
+            ("part_number", "F5-6000J3040G32GX2-FX5"),
+            ("size", "32 GiB"),
+            ("configured_speed", "3600 MT/s"),
+            ("bank", "P0 CHANNEL A"),
+        ] {
+            pairs.push((format!("memory.{i}.{k}"), v.to_owned()));
+        }
+    }
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let shared = snap(&refs);
+    let item = d2(
+        Inv(Some(&shared)),
+        &PlatformFacts::builtin(),
+        today(),
+        &Telemetry::default(),
+    );
+    assert_eq!(item.state, State::Ok, "{}", item.summary);
+    assert!(
+        item.summary.starts_with(
+            "Memory runs at 3600 MT/s, the CPU's official speed with 2 modules, both on one channel"
+        ),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.notes.iter().any(|n| n
+            == "With one module on each of two channels (see Memory slot population), the CPU's official speed is \
+                5600 MT/s."),
+        "{:?}",
+        item.notes
     );
 }
 
@@ -1260,11 +1334,12 @@ fn d4_names_wsl_only_when_it_ran() {
         "{:?}",
         at_cap.actions
     );
+    // Item 387 (T4-09, BC-3118): the tag adds up every virtual machine's memory at any time of the labels' window;
+    // the note names neither WSL alone nor a compiling item that may not exist.
     assert!(
-        at_cap
-            .notes
-            .iter()
-            .any(|n| n.contains("no lower cap is advised")),
+        at_cap.notes.iter().any(|n| n
+            == "Virtual machines held about half of the RAM together, WSL's default memory cap, for 2 min in the last \
+                30 days: no lower WSL cap is advised."),
         "{:?}",
         at_cap.notes
     );
@@ -2228,7 +2303,12 @@ fn hdd(first: u64, last: u64) -> Telemetry {
 
 #[test]
 fn d6_watches_an_smr_disk_with_a_stable_crc_count() {
-    let item = d6(&hdd(746, 746), &PlatformFacts::builtin(), today());
+    let item = d6(
+        Inv(None),
+        &hdd(746, 746),
+        &PlatformFacts::builtin(),
+        today(),
+    );
     assert_eq!(item.state, State::Watching { until: None });
     assert!(item.summary.contains("SMR"));
     // Item 383 (T2-11, T2-12): the date is Perfy's first reading; D6 advises, never alerts; no NVMe drive is
@@ -2252,7 +2332,12 @@ fn d6_watches_an_smr_disk_with_a_stable_crc_count() {
 
 #[test]
 fn d6_advises_the_cable_when_the_crc_count_rises() {
-    let item = d6(&hdd(746, 751), &PlatformFacts::builtin(), today());
+    let item = d6(
+        Inv(None),
+        &hdd(746, 751),
+        &PlatformFacts::builtin(),
+        today(),
+    );
     assert_eq!(item.state, State::Advised);
     assert_eq!(item.severity, Severity::Warning);
     // Item 383 (T2-10, T2-14): the disk is named and switched off first; the rises stay in the stored series, so the
@@ -2276,7 +2361,7 @@ fn d6_one_crc_increment_is_a_note_with_its_date_and_a_second_rise_is_advised() {
         c.rises = 1;
         c.last_rise_at = Some(Timestamp::from_secs(NOW - 86_400));
     }
-    let i = d6(&t, &PlatformFacts::builtin(), today());
+    let i = d6(Inv(None), &t, &PlatformFacts::builtin(), today());
     assert_eq!(i.state, State::Watching { until: None }, "{i:?}");
     assert!(i.actions.is_empty(), "{:?}", i.actions);
     assert!(
@@ -2287,14 +2372,19 @@ fn d6_one_crc_increment_is_a_note_with_its_date_and_a_second_rise_is_advised() {
         "{}",
         i.summary
     );
-    let i = d6(&hdd(746, 751), &PlatformFacts::builtin(), today());
+    let i = d6(
+        Inv(None),
+        &hdd(746, 751),
+        &PlatformFacts::builtin(),
+        today(),
+    );
     assert_eq!(i.state, State::Advised);
     assert!(i.summary.contains("2 separate rises"), "{}", i.summary);
 }
 
 #[test]
 fn d6_does_not_call_a_drive_smr_without_a_fact() {
-    let item = d6(&hdd(0, 0), &PlatformFacts::none(), today());
+    let item = d6(Inv(None), &hdd(0, 0), &PlatformFacts::none(), today());
     assert_eq!(item.state, State::Ok);
     // Item 383 (T2-13): a model the facts file does not list (a SATA SSD, or a hard disk not known as SMR) is named
     // in the reason, which no longer says that the recording technology of each model was read.
@@ -2312,6 +2402,27 @@ fn d6_does_not_call_a_drive_smr_without_a_fact() {
     );
 }
 
+/// Item 387 (T2-13): a SATA drive the inventory classes as an SSD is left out of the SMR lookup: shingled recording
+/// concerns hard disks, and the reason says the SSD is one instead of "not in the list of shingled hard disks".
+#[test]
+fn d6_leaves_a_sata_ssd_out_of_the_smr_lookup() {
+    let mut t = hdd(0, 0);
+    t.disks[0].model = "Samsung SSD 870 EVO 1TB".to_owned();
+    let inv = snap(&[
+        ("disk.0.model", "Samsung SSD 870 EVO 1TB"),
+        ("disk.0.class", "ssd"),
+    ]);
+    let item = d6(Inv(Some(&inv)), &t, &PlatformFacts::none(), today());
+    assert_eq!(item.state, State::Ok);
+    assert_eq!(
+        item.why.as_deref(),
+        Some(
+            "the link error counts are read from the drives; Samsung SSD 870 EVO 1TB is an SSD by the inventory, \
+             which shingled recording does not concern"
+        )
+    );
+}
+
 #[test]
 fn d6_uses_only_valid_smr_facts() {
     let mut facts = PlatformFacts::none();
@@ -2324,7 +2435,7 @@ fn d6_uses_only_valid_smr_facts() {
         "Western Digital SMR disclosure (2020)",
         None,
     ));
-    let item = d6(&hdd(0, 0), &facts, today());
+    let item = d6(Inv(None), &hdd(0, 0), &facts, today());
     assert_eq!(item.state, State::Ok);
 }
 
@@ -2340,7 +2451,7 @@ fn d6_cites_the_rated_workload_of_an_smr_fact() {
         "fixture manual",
         None,
     ));
-    let item = d6(&hdd(746, 746), &facts, today());
+    let item = d6(Inv(None), &hdd(746, 746), &facts, today());
     assert!(item.summary.contains("SMR"), "{}", item.summary);
     assert!(
         item.evidence.iter().any(|e| e

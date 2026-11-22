@@ -154,15 +154,25 @@ pub(super) fn gpu_power(
     // as every VR item. Either way without the "inferred from other readings" sentence (N4-ANL-06): the limit is the
     // driver's reading or the card model's prior.
     // DEC-203: one policy for information items: below the evidence minimum it stays information, confidence Low.
-    out.push(finish_info(
-        item,
-        ctx.severity(Some(w), ResourceKind::Gpu),
-        a.confidence(),
-        w == Workload::Vr || prior,
-        false,
-        met,
-    ));
+    // T5-22 (item 387): the certainty sentence of an item the cap lowered names the cap's reason.
+    let cap_reason = if prior {
+        Some(PRIOR_CAP_REASON)
+    } else if w == Workload::Vr {
+        Some(VR_CAP_REASON)
+    } else {
+        None
+    };
+    let (severity, confidence) = (ctx.severity(Some(w), ResourceKind::Gpu), a.confidence());
+    out.push(match cap_reason {
+        Some(reason) => finish_info_capped(item, severity, confidence, reason, met),
+        None => finish_info(item, severity, confidence, false, false, met),
+    });
 }
+
+/// Why a power-limit item compared with the card model's typical limit is rated fairly sure at most (T5-22).
+pub(super) const PRIOR_CAP_REASON: &str = "the power limit it compared with is the card model's typical value, not the graphics driver's reading";
+/// Why a VR item is rated fairly sure at most (analytics.md §7.3: the headset's frames are not read, T5-22).
+pub(super) const VR_CAP_REASON: &str = "in VR it does not read the headset's own frame timing";
 
 #[cfg(test)]
 #[path = "workload_gpu_tests.rs"]

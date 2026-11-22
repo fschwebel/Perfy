@@ -42,7 +42,7 @@ Nothing to act on.
   - telemetry label.role.cpu\_all: all cores limited 100 % of compiling time
   - telemetry workload\_session.top: compilers among the busiest programs, no compiler cache among them: cl.exe
   - telemetry recurrence: every core limited compiling for 10 min or more on 0 days; advice needs 3 days
-  - telemetry data period: 49 min of compiling in 10 sessions on 5 days, 2026-10-04 to 2026-10-08
+  - telemetry data period: 49 min of compiling in 10 builds on 5 days, 2026-10-04 to 2026-10-08
 - Missing inputs:
   - fact: CPU line-up for this CPU
 - Notes:
@@ -54,7 +54,7 @@ Nothing to act on.
 - State: early signal \(free, confidence low, score 0.490\)
 - Finding: Part of the local AI model ran from system memory in 100 % of 6 min of local AI use over 3 days: system memory is several times slower than graphics memory, so each token waits for it. Perfy is not sure yet: there is too little data for advice so far.
 - Free fixes:
-  1. Raise the runtime's GPU layers setting \(llama-server: -ngl all; Ollama: the model parameter for the number of layers on the GPU; LM Studio: GPU Offload at its maximum\); if the model does not fit in VRAM, use a smaller quantisation or a shorter context \(Perfy did not compare the model's size with the VRAM: one of them was not read\).
+  1. Raise the runtime's GPU layers setting \(llama-server: -ngl all; Ollama: the num\_gpu parameter; LM Studio: GPU Offload at its maximum\); if the model does not fit in VRAM, use a smaller quantisation or a shorter context \(Perfy did not compare the model's size with the VRAM: one of them was not read\).
 - Evidence:
   - cause: llama-server.exe 98 % of CPU time, other 2.1 %; Local AI 100 %
   - when: 3 times on 3 days, 6 min in all; longest 2 min on 2026-10-05 14:00 UTC, 2 min on 2026-10-07 14:00, 2 min on 2026-10-09 14:00
@@ -72,33 +72,33 @@ Nothing to act on.
 
 ## Not enough data
 
-- D1 BIOS update (Setup): The BIOS and microcode cannot be compared with known releases. Decided once Perfy reads inventory bios.date; inventory board.product; inventory cpu.microcode.
-- D2 Memory profile (Setup): No memory module is in the inventory. Decided once Perfy reads inventory memory.\<i\>.part\_number; inventory memory.\<i\>.configured\_speed.
-- D3 Resizable BAR (Setup): No GPU is in the inventory. Decided once Perfy reads inventory gpu.\<i\>.bar\_max; inventory gpu.\<i\>.resizable\_bar.
-- D7 Network link (Setup): No network telemetry is stored. Decided once Perfy reads telemetry network \(net.rx, net.tx, net.wifi.rssi, NET episodes\).
-- D8 PATH folder permissions (Setup): The permissions of the machine PATH folders are not in the inventory. Decided once Perfy reads inventory path.\<nnn\>.acl.
-- D9 Memory slot population (Setup): No memory module is in the inventory. Decided once Perfy reads inventory memory.\<i\>.bank or memory.\<i\>.locator.
-- D10 OEM update tool (Setup): The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies. Decided once Perfy reads inventory system.manufacturer.
-- D12 Integrated graphics memory (Setup): No GPU is in the inventory. Decided once Perfy reads inventory gpu.\<i\>.kind; inventory gpu.\<i\>.vram.
-- D13 Hybrid processor setup (Setup): Whether the processor has two types of core is not in the inventory. Decided once Perfy reads inventory cpu.hybrid.
-- D5 X3D configuration (Setup): The processor model is not in the inventory. Decided once Perfy reads inventory cpu.name.
-- D14 Power limits (Setup): The processor's vendor is not in the inventory. Decided once Perfy reads inventory cpu.vendor.
+- D1 BIOS update (Setup): The BIOS and microcode cannot be compared with known releases. Missing inputs: inventory bios.date; inventory board.product; inventory cpu.microcode.
+- D2 Memory profile (Setup): No memory module is in the inventory. Missing inputs: inventory memory.\<i\>.part\_number; inventory memory.\<i\>.configured\_speed.
+- D3 Resizable BAR (Setup): No GPU is in the inventory. Missing inputs: inventory gpu.\<i\>.bar\_max; inventory gpu.\<i\>.resizable\_bar.
+- D7 Network link (Setup): No network telemetry is stored. Missing inputs: telemetry network \(net.rx, net.tx, net.wifi.rssi, NET episodes\).
+- D8 PATH folder permissions (Setup): The permissions of the machine PATH folders are not in the inventory. Missing inputs: inventory path.\<nnn\>.acl.
+- D9 Memory slot population (Setup): No memory module is in the inventory. Missing inputs: inventory memory.\<i\>.bank or memory.\<i\>.locator.
+- D10 OEM update tool (Setup): The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies. Missing inputs: inventory system.manufacturer.
+- D12 Integrated graphics memory (Setup): No GPU is in the inventory. Missing inputs: inventory gpu.\<i\>.kind; inventory gpu.\<i\>.vram.
+- D13 Hybrid processor setup (Setup): Whether the processor has two types of core is not in the inventory. Missing inputs: inventory cpu.hybrid.
+- D5 X3D configuration (Setup): The processor model is not in the inventory. Missing inputs: inventory cpu.name.
+- D14 Power limits (Setup): The processor's vendor is not in the inventory. Missing inputs: inventory cpu.vendor.
 
 ## Workloads
 
 ### BUILD
 
-- Evidence: 10 sessions, 0.8 h on 5 days
+- Evidence: 10 builds, 0.8 h on 5 days
 - Evidence minimum ≥ 10 builds or ≥ 2 h: met
-- States: Limited 100.0 %
-- Limiters (share of the workload's seconds as dominant): CPU \(all cores\) 100.0 %
+- Time by state: Limited 100.0 %
+- Time by limiting part: CPU \(all cores\) 100.0 %
 
 ### AI
 
 - Evidence: 3 sessions, 0.1 h on 3 days
 - Early signals (Low, 3 sessions): evidence minimum ≥ 3 sessions and ≥ 1 h not met; no purchase is advised yet
-- States: Limited 100.0 %
-- Limiters (share of the workload's seconds as dominant): Memory bandwidth 100.0 %
+- Time by state: Limited 100.0 %
+- Time by limiting part: Memory bandwidth 100.0 %
 
 ## Changes, annotations and runs
 

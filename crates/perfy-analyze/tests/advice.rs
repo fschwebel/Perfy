@@ -538,6 +538,17 @@ fn edge_two_modules_on_one_channel_get_a_slot_warning() {
             .is_some_and(|x| x.contains("DIMMA2 and DIMMB2")),
         "the slots to use"
     );
+    // Item 387 (BC-3110): two modules on channel A are two per channel: D2 compares with the CPU's official speed for
+    // two per channel (it took the one-per-channel 5600 MT/s from the count of modules and advised the profile).
+    let d2 = a.item(RuleId::D2, Check::DayZero).expect("D2");
+    assert!(
+        d2.evidence.iter().any(|e| e
+            .value
+            .starts_with("3600 MT/s with 2 modules, both on one channel")),
+        "{:?}",
+        d2.evidence
+    );
+    assert_ne!(d2.state, State::Advised, "{}", d2.summary);
     golden("edge-single-channel", &a);
 }
 

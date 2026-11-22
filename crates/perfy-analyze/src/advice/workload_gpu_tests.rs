@@ -138,11 +138,40 @@ fn a_vr_week_at_the_power_limit_gives_the_vr_item_at_medium_at_most() {
     };
     assert_eq!(item.phase, Phase::Ok);
     assert_eq!(item.confidence, ConfidenceClass::Medium);
-    assert!(item.summary.ends_with(words::CAPPED), "{}", item.summary);
+    // Item 387: the sentence names the cap's reason.
+    assert!(
+        item.summary.ends_with(&words::capped(VR_CAP_REASON)),
+        "{}",
+        item.summary
+    );
     assert!(
         item.ceiling
             .as_deref()
             .is_some_and(|c| c.contains("frames per second in VR"))
+    );
+}
+
+/// T5-22 (item 387): without the driver's power limit in the window, a game item with clear readings is rated fairly
+/// sure at most because Perfy compared with the card model's typical limit, and its certainty sentence says so instead
+/// of "items of this kind are rated fairly sure at most".
+#[test]
+fn a_game_item_on_the_card_models_typical_limit_names_that_reason() {
+    let inv = inventory("1002:7550");
+    let mut t = week(Workload::Game, 4, 0.34, 0.0);
+    t.gpu_power_limit_read = None;
+    let a = run(&t, Some(&inv));
+    let found = items(&a, RuleKey::GameGpuPower);
+    let [item] = found.as_slice() else {
+        panic!("one item: {found:?}");
+    };
+    assert_eq!(item.confidence, ConfidenceClass::Medium);
+    assert!(
+        item.summary.ends_with(
+            "Perfy is fairly sure at most: the power limit it compared with is the card model's typical value, not \
+             the graphics driver's reading."
+        ),
+        "{}",
+        item.summary
     );
 }
 

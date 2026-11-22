@@ -155,10 +155,8 @@ pub fn ceiling_text(model: &Model, profile: &FormatProfile, ai: &AiNow) -> Optio
         .gpus
         .iter()
         .find(|f| f.value.matches(&pci) && f.valid_on(today))?;
-    let mts = model
-        .inventory
-        .as_ref()?
-        .as_ref()?
+    let inventory = model.inventory.as_ref()?.as_ref()?;
+    let mts = inventory
         .items
         .iter()
         .filter(|i| {
@@ -168,17 +166,28 @@ pub fn ceiling_text(model: &Model, profile: &FormatProfile, ai: &AiNow) -> Optio
                 .is_some_and(|r| r.ends_with(".configured_speed"))
         })
         .find_map(|i| value::mts(&i.value))?;
-    let (bw_vram, bw_dram) = (
-        value::vram_bandwidth(gpu.value.vram_bandwidth_gbps),
-        value::dram_bandwidth(mts),
+    // Item 387 (BC-3110): the channels the modules use, read as the advice reads them; two are assumed, and said, only
+    // when the inventory does not tell.
+    let channels = memory_channels(inventory);
+    let bw_dram = value::dram_bandwidth_on(mts, channels.unwrap_or(value::DRAM_CHANNELS_ASSUMED));
+    let channels_text = channels.map_or_else(
+        || {
+            format!(
+                "{} assumed",
+                value::channels_text(value::DRAM_CHANNELS_ASSUMED)
+            )
+        },
+        value::channels_text,
     );
+    let bw_vram = value::vram_bandwidth(gpu.value.vram_bandwidth_gbps);
     let g = value::ceiling_gains(ai.vram_bytes, ai.shared_bytes, bw_vram, bw_dram, 1.0)?;
     // H2-17: the sizes in the units and the number style of the placement line above, the caveat in plain words.
     let size = |metric: &str, b: u64| profile.quantity(Unit::Byte, metric, b as f64);
-    // N5 uif: in the wording of the advice (plain language, a bound, no formula): "at most about", whole tokens.
+    // Item 387 (BC-3113): in the wording of the advice's placement ceiling: "about", whole tokens, and why the real
+    // rates are higher (the AI process's whole memory stands in for the model), never "at most".
     let mut text = format!(
-        "At most about {} tokens per second as the model is placed now ({} in graphics memory, {} in system \
-         memory at {}); a cautious figure.",
+        "About {} tokens per second as the model is placed now ({} in graphics memory, {} in system memory at {}, \
+         {channels_text}).",
         profile.number(g.now, 0),
         size("gpu.proc.first.local", ai.vram_bytes),
         size("gpu.proc.first.non_local", ai.shared_bytes),
@@ -186,11 +195,28 @@ pub fn ceiling_text(model: &Model, profile: &FormatProfile, ai: &AiNow) -> Optio
     );
     if let Some(all) = g.all_in_vram {
         text.push_str(&format!(
-            " With the whole model in graphics memory, at most about {}.",
+            " With the whole model in graphics memory, about {}.",
             profile.number(all, 0)
         ));
     }
+    text.push_str(
+        " Perfy counts the AI process's whole memory as the model, so the real rates are somewhat higher.",
+    );
     Some(text)
+}
+
+/// The memory channels of the service's inventory ([`value::memory_channels`] over its `memory.` items); `None` when
+/// they are not told or an item does not form a valid snapshot.
+fn memory_channels(inventory: &perfy_wire::ui::InventorySnapshot) -> Option<u32> {
+    use perfy_model::inventory::{Item, Snapshot};
+    let items: Vec<Item> = inventory
+        .items
+        .iter()
+        .filter(|i| i.key.as_str().starts_with("memory."))
+        .filter_map(|i| Item::new(i.key.as_str(), &i.value).ok())
+        .collect();
+    let snapshot = Snapshot::new(inventory.taken_at, items).ok()?;
+    value::memory_channels(perfy_analyze::advice::rules::Inv(Some(&snapshot)))
 }
 
 /// What a limiter means, in the hover text of the "Limited by" line (H2-17; it named a rule of a design document).

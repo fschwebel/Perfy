@@ -31,7 +31,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
       1. Close programs that hold graphics memory before playing (a browser with many tabs, a second game or launcher overlay, a local AI model).
       2. Lower the texture quality or the resolution.
     Notes:
-      - Trend: graphics memory full 6.2 % of gaming time from 2026-10-01 to 2026-10-02, 6.2 % from 2026-10-03 to 2026-10-04: steady.
+      - Trend: graphics memory under pressure 6.2 % of gaming time from 2026-10-01 to 2026-10-02, 6.2 % from 2026-10-03 to 2026-10-04: steady.
   GAME.disk Game data on a hard disk: advised (cost free, score 0.027, confidence High)
     The hard disk WDC WD60EZAZ-00SF3B0 limited the game in 5.6 % of 16 h of gaming over 4 days, with 3 min of stutter while it loaded data: the game waited for the disk. Perfy is confident: the readings behind this were clear.
     Evidence:
@@ -71,7 +71,7 @@ BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
       - telemetry label.role.cpu_all: all cores limited 70 % of compiling time
       - telemetry workload_session.top: compilers among the busiest programs, no compiler cache among them: cl.exe
       - telemetry recurrence: every core limited compiling for 10 min or more on 6 days (last: 2026-09-30, 2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
-      - telemetry data period: 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04
+      - telemetry data period: 3.0 h of compiling in 12 builds on 6 days, 2026-09-29 to 2026-10-04
     Free fixes:
       1. Use a compiler cache for repeated builds (sccache, ccache or buildcache): none was among the programs with 5 % or more of the builds' CPU time, so Perfy cannot tell whether one is in use; skip this step if it is.
     Sources:
@@ -86,7 +86,7 @@ BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
       - telemetry label.role.cpu_1t: one thread limited 22 % of compiling time
       - telemetry workload_session.top: linkers among the busiest programs: lld-link.exe
       - telemetry recurrence: one CPU thread limited compiling for 5 min or more on 6 days (last: 2026-09-30, 2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
-      - telemetry data period: 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04
+      - telemetry data period: 3.0 h of compiling in 12 builds on 6 days, 2026-09-29 to 2026-10-04
     Free fixes:
       1. Find the step the other cores wait for in the build tool's timing report (for example cargo build --timings, or the build log of Ninja or MSBuild).
       2. For development builds, keep link-time optimisation off and the debug information minimal.
@@ -99,7 +99,7 @@ BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
     Evidence:
       - telemetry workload_session.top: MsMpEng.exe 12 % of CPU time over 12 build sessions
       - telemetry recurrence: builds ran with Defender at 10 % of their CPU time or more for 10 min or more on 6 days (last: 2026-09-30, 2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
-      - telemetry data period: 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04
+      - telemetry data period: 3.0 h of compiling in 12 builds on 6 days, 2026-09-29 to 2026-10-04
     Free fixes:
       1. Create a Dev Drive (Settings, System, Storage, Advanced storage settings, Disks & volumes, Create Dev Drive; it needs administrator rights and at least 50 GB of free space, and an existing drive cannot be converted) and put the source trees, the build outputs and the package caches on it: the Cargo registry, the NuGet packages folder and the npm cache, each moved with its tool's cache setting. Defender scans a Dev Drive in performance mode, after a file is opened instead of before.
       2. Only if a Dev Drive is not possible: add Defender folder exclusions for the project folders only (Windows Security, Virus & threat protection, Manage settings, Exclusions), never a drive root, %TEMP%, Downloads or a process. Files in an excluded folder are not scanned at all, so exclude only folders whose content you trust; to undo, remove the exclusion from the same list.
@@ -112,7 +112,7 @@ BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
       - telemetry label.tags: virtual machines at half of the RAM 3 min while compiling
       - telemetry workload_session.top: vmmemwsl.exe 0 % and vmmem.exe 0 % of the builds' CPU time
       - inventory wsl.config: absent
-      - telemetry data period: 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04
+      - telemetry data period: 3.0 h of compiling in 12 builds on 6 days, 2026-09-29 to 2026-10-04
     Notes:
       - Perfy adds up the memory of every virtual machine (vmmemwsl.exe and vmmem.exe) and compares the total with half of the RAM.
       - Windows was not short of memory while compiling, so the virtual machine's memory did not slow the build.
@@ -131,15 +131,15 @@ AI: 4 sessions, 1.3 h on 4 days, mean confidence 0.82 (High)
       - telemetry data period: 1.3 h of local AI use in 4 sessions on 4 days, 2026-09-30 to 2026-10-03
     After: D2
     Free fixes:
-      1. Raise the runtime's GPU layers setting (llama-server: -ngl all; Ollama: the model parameter for the number of layers on the GPU; LM Studio: GPU Offload at its maximum); if the model does not fit in VRAM, use a smaller quantisation or a shorter context (Perfy did not compare the model's size with the VRAM: one of them was not read).
+      1. Raise the runtime's GPU layers setting (llama-server: -ngl all; Ollama: the num_gpu parameter; LM Studio: GPU Offload at its maximum); if the model does not fit in VRAM, use a smaller quantisation or a shorter context (Perfy did not compare the model's size with the VRAM: one of them was not read).
       2. Then enable the memory profile (EXPO, see Memory profile), after the BIOS update.
     Ceiling: With the memory profile (memory from 4800 to 6000 MT/s, about 1.25 times as fast): at most about 11 % more tokens per second (1.11 ×), since system memory limited 50 % of the time and the rest does not speed up.
   AI.vram Model larger than VRAM: advised (cost free, score 0.148, confidence Medium)
-    Graphics memory (VRAM) was full in 33 % of 1.3 h of local AI use over 4 days: the model, its context or other programs used all of it, so part of the model likely waited in the slower system memory. Perfy is fairly sure at most: this limit is inferred from other readings, not measured directly.
+    Graphics memory (VRAM) was under pressure in 33 % of 1.3 h of local AI use over 4 days: the model, its context or other programs used nearly all of it, so part of the model may have waited in the slower system memory. Perfy is fairly sure at most: this limit is inferred from other readings, not measured directly.
     Evidence:
-      - telemetry label.role.vram: graphics memory full 33 % of local AI time
+      - telemetry label.role.vram: graphics memory under pressure 33 % of local AI time
       - telemetry gpu.vram.dedicated: 14.7 GiB in a typical local AI session, highest 14.7 GiB (adapter level)
-      - telemetry recurrence: the graphics memory was full for 5 min or more on 4 days (2026-09-30, 2026-10-01, 2026-10-02, 2026-10-03); advice needs 3 days
+      - telemetry recurrence: the graphics memory was under pressure for 5 min or more on 4 days (2026-09-30, 2026-10-01, 2026-10-02, 2026-10-03); advice needs 3 days
       - telemetry data period: 1.3 h of local AI use in 4 sessions on 4 days, 2026-09-30 to 2026-10-03
     Free fixes:
       1. Use a smaller quantisation or a shorter context.
@@ -188,7 +188,7 @@ Cross-workload:
     Missing:
       - how busy the hard disk was during interactive use (the agent does not report it yet)
     Free fixes:
-      1. Move data that is written often or in long runs to an SSD.
+      1. Move data that is written often or in long runs to an SSD with room for it, if the PC has one.
     Sources:
       - fact SMR drive: Western Digital SMR disclosure (2020), as of 2026-10-03, a fixed specification
     Notes:

@@ -29,7 +29,7 @@ BUILD: 10 sessions, 0.8 h on 5 days, mean confidence 0.99 (High)
       - telemetry label.role.cpu_all: all cores limited 100 % of compiling time
       - telemetry workload_session.top: compilers among the busiest programs, no compiler cache among them: cl.exe
       - telemetry recurrence: every core limited compiling for 10 min or more on 0 days; advice needs 3 days
-      - telemetry data period: 49 min of compiling in 10 sessions on 5 days, 2026-10-04 to 2026-10-08
+      - telemetry data period: 49 min of compiling in 10 builds on 5 days, 2026-10-04 to 2026-10-08
     Free fixes:
       1. Use a compiler cache for repeated builds (sccache, ccache or buildcache): none was among the programs with 5 % or more of the builds' CPU time, so Perfy cannot tell whether one is in use; skip this step if it is.
     Sources:
@@ -53,7 +53,7 @@ AI: 3 sessions, 0.1 h on 3 days, mean confidence 0.74 (Medium)
       - telemetry recurrence: part of the model ran from system memory for 5 min or more on 0 days; advice needs 3 days
       - telemetry data period: 6 min of local AI use in 3 sessions on 3 days, 2026-10-05 to 2026-10-09
     Free fixes:
-      1. Raise the runtime's GPU layers setting (llama-server: -ngl all; Ollama: the model parameter for the number of layers on the GPU; LM Studio: GPU Offload at its maximum); if the model does not fit in VRAM, use a smaller quantisation or a shorter context (Perfy did not compare the model's size with the VRAM: one of them was not read).
+      1. Raise the runtime's GPU layers setting (llama-server: -ngl all; Ollama: the num_gpu parameter; LM Studio: GPU Offload at its maximum); if the model does not fit in VRAM, use a smaller quantisation or a shorter context (Perfy did not compare the model's size with the VRAM: one of them was not read).
     Notes:
       - The Memory profile check has no conclusion yet (see Memory profile for what it is missing), so no gain from the memory profile is given.
       - Early signal: shown as information at least until Perfy has 3 sessions and 1 h of local AI use.

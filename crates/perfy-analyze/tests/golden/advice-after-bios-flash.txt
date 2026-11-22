@@ -47,7 +47,7 @@ D2 Memory profile (EXPO): advised (Info, free, confidence high)
     - derived decoded memory.1.part_number: G.Skill DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
     - fact official memory speed of this CPU: 5600 MT/s with 2 modules (AMD product page, as of 2026-10-03, a fixed specification)
   Actions:
-    1. Enable the EXPO profile in the BIOS. The first boot may train memory for several minutes: do not power off.
+    1. The stability watch logged System-log errors after the last memory change: set the memory speed by hand in the BIOS below the speed that logged them, with the timings and voltage on Auto, or keep JEDEC (profile disabled). The first boot may train memory for several minutes: do not power off.
     2. Check in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1); if it shows 2:1, set UCLK DIV1 MODE to UCLK equal to MEMCLK.
     3. Run a dedicated memory stress test for several hours.
     4. Perfy then watches the System log for 14 days; on any memory or crash error, roll back to 5600 MT/s or JEDEC (profile disabled).
@@ -55,7 +55,6 @@ D2 Memory profile (EXPO): advised (Info, free, confidence high)
   Notes:
     - 6000 MT/s is above the CPU's official 5600 MT/s with 2 modules: running it is an overclock.
     - SoC voltage peak 1.03 V over 30 days, below the 1.30 V limit.
-    - The stability watch logged System-log errors after the last memory change: retry at a lower speed than that configuration, or keep JEDEC.
 
 D3 Smart Access Memory (Resizable BAR): advised (Info, free, confidence medium)
   Resizable BAR (Smart Access Memory) is off on GPU 1 (1002:7550): the processor reaches only 256 MiB of its 15.8 GiB of graphics memory at a time, through a window called the BAR. Confidence medium: the BAR size is read from the card's resources, but the discrete GPU is told apart by its memory size; whether the card supports it and Windows starts in UEFI mode is not read.

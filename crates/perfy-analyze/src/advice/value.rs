@@ -163,6 +163,15 @@ pub fn dram_bandwidth_on(mts: u32, channels: u32) -> f64 {
 /// (BC-3110): the bandwidth was 16 B × MT/s whatever the population, twice the real one with one module or with every
 /// module on one channel.
 pub fn memory_channels(inv: super::rules::Inv<'_>) -> Option<u32> {
+    let population = channel_population(inv)?;
+    u32::try_from(population.len()).ok().filter(|n| *n > 0)
+}
+
+/// The modules on each channel the installed modules use, read as [`memory_channels`] reads the channels (`[2]`: two
+/// modules on one channel; `[1, 1]`: one module on each of two channels); `None` when Perfy cannot tell. Item 387
+/// (BC-3110): D2's official speed counts the modules per channel from these, not from the number of modules, so two
+/// modules on channel A are two per channel.
+pub fn channel_population(inv: super::rules::Inv<'_>) -> Option<Vec<u32>> {
     let modules = inv.indices("memory");
     let listed = u64::try_from(modules.len()).ok()?;
     if listed == 0
@@ -174,22 +183,23 @@ pub fn memory_channels(inv: super::rules::Inv<'_>) -> Option<u32> {
         return None;
     }
     if listed == 1 {
-        return Some(1);
+        return Some(vec![1]);
     }
-    let mut channels: Vec<String> = Vec::new();
+    let mut channels: Vec<(String, u32)> = Vec::new();
     for i in &modules {
         let bank = inv.get(&format!("memory.{i}.bank"));
         let locator = inv.get(&format!("memory.{i}.locator"));
         match super::slots::channel_of(bank, locator) {
             super::slots::Channel::Known(p) => {
-                if !channels.contains(&p.channel) {
-                    channels.push(p.channel);
+                match channels.iter_mut().find(|(c, _)| *c == p.channel) {
+                    Some((_, n)) => *n = n.saturating_add(1),
+                    None => channels.push((p.channel, 1)),
                 }
             }
             super::slots::Channel::Unknown(_) => return None,
         }
     }
-    u32::try_from(channels.len()).ok().filter(|n| *n > 0)
+    Some(channels.into_iter().map(|(_, n)| n).collect())
 }
 
 /// "one channel", "two channels", "4 channels".
@@ -393,6 +403,14 @@ mod tests {
         let missing = [("memory.0.bank", "P0 CHANNEL A"), ("memory.count", "2")];
         assert_eq!(channels_of(&missing), None, "a module not listed");
         assert_eq!(channels_of(&[]), None, "no module");
+        let population = |items: &[(&str, &str)]| {
+            let s = snapshot(items);
+            channel_population(super::super::rules::Inv(Some(&s)))
+        };
+        assert_eq!(population(&one_channel), Some(vec![2]), "two on channel A");
+        assert_eq!(population(&two), Some(vec![1, 1]));
+        assert_eq!(population(&a1), Some(vec![1]));
+        assert_eq!(population(&unnamed), None);
         assert_eq!(channels_text(1), "one channel");
         assert_eq!(channels_text(4), "4 channels");
     }

@@ -173,10 +173,15 @@ const D1_COMPARED: &str = "the BIOS date is read from the firmware and the micro
      compared with the releases in the facts file";
 
 /// D1's certainty reason from what was compared (382/T1-16): both, the BIOS alone (`micro_read`: the microcode was read,
-/// but no fact covers it), or the microcode alone.
+/// but no fact covers it), or the microcode alone. Both callers compare at least one (an advised D1 has a BIOS or a
+/// microcode behind a fact, a passed one a BIOS not older than the fact); item 387 (BC-3091): without either the
+/// reason says so instead of "both are compared".
 fn d1_compared(bios: bool, micro: bool, micro_read: bool) -> String {
     match (bios, micro) {
-        (true, true) | (false, false) => D1_COMPARED.to_owned(),
+        (true, true) => D1_COMPARED.to_owned(),
+        (false, false) => {
+            "neither the BIOS nor the microcode could be compared with a release in the facts file".to_owned()
+        }
         (true, false) => format!(
             "the BIOS date is read from the firmware and compared with the releases in the facts file; {}",
             if micro_read {
@@ -960,6 +965,13 @@ fn check_action(m: OemMatch<'_>, subject: &str) -> String {
 
 // --- D2 memory profile ------------------------------------------------------------------------------------
 
+/// Whether a channel holds two of the `modules` installed modules (item 387, BC-3110): from the channels the modules
+/// use ([`value::channel_population`]), so two modules on channel A are two per channel; else, on the two-channel
+/// desktop platform Perfy assumes, more than two modules. D2 and the AI memory-profile gain read it alike.
+pub(super) fn two_per_channel(inv: Inv<'_>, modules: usize) -> bool {
+    value::channel_population(inv).map_or(modules > 2, |p| p.iter().any(|m| *m > 1))
+}
+
 /// D2 over the inventory; `telemetry` gives the SoC voltage summary, whether the System log is read (the stability
 /// watch, H1-08) and whether local language models ran (H1-22).
 pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetry) -> Item {
@@ -1041,8 +1053,27 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
     };
     let mut notes = Vec::new();
     let n = dimms.len();
-    // Perfy assumes a two-channel desktop platform: more than two modules means two per channel.
-    let two_per_channel = n > 2;
+    // Item 387 (BC-3110): the modules per channel from the channels they use, as Memory slots reads them, so two
+    // modules on channel A are two per channel; only when the locators do not tell is a two-channel desktop platform
+    // assumed, where more than two modules means two per channel.
+    let population = value::channel_population(inv);
+    let two_per_channel = two_per_channel(inv, n);
+    // 382/T1-22: "modules" in every text; not every channel holds two with three modules, and two modules on one
+    // channel are "both on one channel".
+    let per_channel = match population.as_deref() {
+        Some([2]) => "both on one channel",
+        Some(p) if p.iter().all(|m| *m > 1) => "two per channel",
+        Some(_) => "two on one channel",
+        None if n == 3 => "two on one channel",
+        None => "two per channel",
+    };
+    // How the official speed's module count reads: "2 modules, both on one channel" where the count alone would be
+    // read as one per channel.
+    let modules = if two_per_channel {
+        format!("{n} modules, {per_channel}")
+    } else {
+        format!("{n} modules")
+    };
     let cpu = inv.get("cpu.name");
     let official = cpu.and_then(|name| {
         facts
@@ -1058,16 +1089,10 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
         };
         g.evidence.push(Evidence::fact(
             "official memory speed of this CPU",
-            format!("{mts} MT/s with {n} modules ({})", f.provenance()),
+            format!("{mts} MT/s with {modules} ({})", f.provenance()),
         ));
         mts
     });
-    // 382/T1-22: "modules" in every text; with three modules not every channel holds two.
-    let per_channel = if n == 3 {
-        "two on one channel"
-    } else {
-        "two per channel"
-    };
     // With two modules per channel the rated profile is not advised: the target is the official speed, which
     // needs a fact.
     let target = match (two_per_channel, official_mts) {
@@ -1098,6 +1123,17 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
             )
         });
     }
+    // Item 387: two modules that share a channel while the other is free run at the lower official speed; on one
+    // channel each the official speed is the higher one (Memory slot population advises the move).
+    if matches!(population.as_deref(), Some([2]))
+        && let Some(f) = official
+    {
+        notes.push(format!(
+            "With one module on each of two channels (see Memory slot population), the CPU's official speed is {} \
+             MT/s.",
+            f.value.one_dimm_per_channel_mts
+        ));
+    }
     if configured >= target || profile == Profile::Jedec {
         item.state = State::Ok;
         item.confidence = Some(ConfidenceClass::High);
@@ -1117,8 +1153,7 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
             )
         } else if configured == target {
             format!(
-                "Memory runs at {configured} MT/s, the CPU's official speed with {n} modules (rated {rated} MT/s, \
-                 {}).",
+                "Memory runs at {configured} MT/s, the CPU's official speed with {modules} (rated {rated} MT/s, {}).",
                 profile.name()
             )
         } else {
@@ -1214,7 +1249,7 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
     }
     let first = if target < rated {
         format!(
-            "Set the memory speed to {target} MT/s in the BIOS, the CPU's official speed with {n} modules. The first \
+            "Set the memory speed to {target} MT/s in the BIOS, the CPU's official speed with {modules}. The first \
              boot may train memory for several minutes: do not power off."
         )
     } else if mixed {
@@ -1274,6 +1309,24 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
     }
     item.notes = notes;
     g.finish(item)
+}
+
+/// D2's first step once the stability watch logged System-log errors after the last memory change (item 387): the
+/// profile or speed step would repeat the configuration that logged them.
+const D2_AFTER_WATCH_ALERT: &str = "The stability watch logged System-log errors after the last memory change: set the \
+     memory speed by hand in the BIOS below the speed that logged them, with the timings and voltage on Auto, or keep \
+     JEDEC (profile disabled). The first boot may train memory for several minutes: do not power off.";
+
+/// Replaces the profile or speed step of an advised D2 once the stability watch alerted (item 387: the step said
+/// "Enable the EXPO profile" while a note said to retry lower). The step is the first after the laptop step.
+pub(super) fn d2_after_watch_alert(inv: Inv<'_>, item: &mut Item) {
+    if item.rule != RuleId::D2 || item.check != Check::DayZero || item.state != State::Advised {
+        return;
+    }
+    let at = usize::from(is_laptop(inv));
+    if let Some(step) = item.actions.get_mut(at) {
+        D2_AFTER_WATCH_ALERT.clone_into(step);
+    }
 }
 
 /// D2's step on the memory controller clock of an AMD platform (382/T1-07): up to the speed at which the memory
@@ -2285,11 +2338,14 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     let used = telemetry.workload_use;
     let at_cap = used.is_some_and(|u| u.vm_at_cap_seconds >= VM_AT_CAP_SECONDS);
     match wsl {
-        _ if at_cap => item.notes.push(
-            "The WSL virtual machine already reached its memory cap during builds (see WSL memory cap reached): no \
-             lower cap is advised."
-                .to_owned(),
-        ),
+        // Item 387 (T4-09, BC-3118): the tag adds up every virtual machine's memory, at any time of the labels'
+        // window, and the compiling item that names it exists only when it happened during builds; no title is
+        // referred to.
+        _ if at_cap => item.notes.push(format!(
+            "Virtual machines held about half of the RAM together, WSL's default memory cap, for {} in the last \
+             {WORKLOAD_DAYS} days: no lower WSL cap is advised.",
+            duration(used.map_or(0, |u| u.vm_at_cap_seconds))
+        )),
         Some("absent") => match used.map(|u| u.vm_seconds > 0) {
             Some(false) => {}
             // 382/T1-39: the file caps WSL2 only, and only once WSL restarts.
@@ -2320,8 +2376,9 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     // seconds; any AI second in the window is not a cause.
     if let Some(why) = d4_ai(m) {
         item.actions.push(format!(
-            "{why}: unload the models you are not using (Ollama keep_alive, LM Studio unload), as a model kept in \
-             graphics memory likely reserves system memory too."
+            "{why}: unload the models you are not using ({}), as a model kept in graphics memory likely reserves \
+             system memory too.",
+            super::words::UNLOAD_MODELS
         ));
     }
     if let Some(first) = item.actions.first_mut() {
@@ -2669,7 +2726,18 @@ fn and_list(items: &[String]) -> String {
     }
 }
 
-pub fn d6(telemetry: &Telemetry, facts: &PlatformFacts, today: Date) -> Item {
+/// Item 387 (T2-13): whether the inventory classes the drive `model` as an SSD (`disk.<i>.class` `ssd` or `nvme`, the
+/// models compared word by word as D11 compares them): shingled recording concerns hard disks only.
+fn inventory_ssd(inv: Inv<'_>, model: &str) -> bool {
+    inv.indices("disk").iter().any(|i| {
+        inv.get(&format!("disk.{i}.model"))
+            .is_some_and(|m| crate::mapper::same_disk_model(m, model))
+            && matches!(inv.get(&format!("disk.{i}.class")), Some("ssd" | "nvme"))
+    })
+}
+
+/// D6 over the disk health telemetry; `inv` tells the SATA SSDs apart, which the SMR lookup leaves out.
+pub fn d6(inv: Inv<'_>, telemetry: &Telemetry, facts: &PlatformFacts, today: Date) -> Item {
     let mut item = Item::new(RuleId::D6, Check::DayZero, State::InsufficientEvidence, "");
     if telemetry.disks.is_empty() {
         item.missing
@@ -2696,9 +2764,10 @@ pub fn d6(telemetry: &Telemetry, facts: &PlatformFacts, today: Date) -> Item {
     let mut rose_once = Vec::new();
     let mut historical = Vec::new();
     let mut smr = Vec::new();
-    // Item 383 (T2-13): the SATA models the facts file does not list (an SSD, or a hard disk not known as SMR), and
-    // those whose entry expired: the certainty reason names them instead of "the recording technology of each model".
-    let (mut unlisted, mut expired) = (Vec::new(), Vec::new());
+    // Item 383 (T2-13): the SATA models the facts file does not list (a hard disk not known as SMR), and those whose
+    // entry expired: the certainty reason names them instead of "the recording technology of each model". Item 387:
+    // the SATA SSDs of the inventory are left out of the SMR lookup and named apart.
+    let (mut unlisted, mut expired, mut ssds) = (Vec::new(), Vec::new(), Vec::new());
     let mut sata = 0usize;
     for d in &disks {
         if let Some(c) = d.crc_errors {
@@ -2747,6 +2816,10 @@ pub fn d6(telemetry: &Telemetry, facts: &PlatformFacts, today: Date) -> Item {
             continue;
         }
         sata = sata.saturating_add(1);
+        if inventory_ssd(inv, &d.model) {
+            ssds.push(d.model.clone());
+            continue;
+        }
         match facts.smr.iter().find(|f| f.value.matches(&d.model)) {
             Some(f) if f.valid_on(today) => {
                 item.evidence.push(Evidence::telemetry(
@@ -2774,11 +2847,31 @@ pub fn d6(telemetry: &Telemetry, facts: &PlatformFacts, today: Date) -> Item {
         }
     }
     item.confidence = Some(ConfidenceClass::High);
+    let ssd_text = (!ssds.is_empty()).then(|| {
+        format!(
+            "{} {} by the inventory, which shingled recording does not concern",
+            and_list(&ssds),
+            if ssds.len() == 1 {
+                "is an SSD"
+            } else {
+                "are SSDs"
+            }
+        )
+    });
     item.why = Some(if sata == 0 {
         "the disk health telemetry holds NVMe drives only, which have no SATA link and are not hard disks"
             .to_owned()
+    } else if let (Some(s), true) = (&ssd_text, ssds.len() == sata) {
+        format!("the link error counts are read from the drives; {s}")
     } else if unlisted.is_empty() && expired.is_empty() {
-        D6_READ.to_owned()
+        match &ssd_text {
+            Some(s) => format!(
+                "the link error counts are read from the drives, and the recording technology of {} from the facts \
+                 file; {s}",
+                and_list(&smr)
+            ),
+            None => D6_READ.to_owned(),
+        }
     } else {
         let mut w = "the link error counts are read from the drives".to_owned();
         if !smr.is_empty() {
@@ -2799,6 +2892,10 @@ pub fn d6(telemetry: &Telemetry, facts: &PlatformFacts, today: Date) -> Item {
                 "; the facts file's entry for {} has expired",
                 and_list(&expired)
             ));
+        }
+        if let Some(s) = &ssd_text {
+            w.push_str("; ");
+            w.push_str(s);
         }
         w
     });

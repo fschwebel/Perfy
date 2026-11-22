@@ -296,8 +296,10 @@ fn mix_shares(s: &Side) -> Vec<(Workload, f64)> {
 
 /// One warning for the workloads whose share differs (`differs`: workload, share on A, share on B, in the window's
 /// workload order), each by its display name, the sides named once: "Workload mix differs: Gaming 82 % of the
-/// labelled time on A against 0 % on B, Compiling 8 % against 69 %." (LV-07, BC-2882). `None` when none differs.
+/// labelled time on A against 0 % on B, Compiling 8.3 % against 69 %." (LV-07, BC-2882). `None` when none differs.
+/// Item 387 (BC-3119): the shares in the form of the advice's item texts (`words::pct`: one decimal below 10 %).
 fn mix_warning(differs: &[(Workload, f64, f64)], of: &str, a: &Side, b: &Side) -> Option<String> {
+    use crate::advice::words::pct;
     let parts: Vec<String> = differs
         .iter()
         .enumerate()
@@ -305,14 +307,14 @@ fn mix_warning(differs: &[(Workload, f64, f64)], of: &str, a: &Side, b: &Side) -
             let name = crate::advice::words::workload_name(*w);
             if i == 0 {
                 format!(
-                    "{name} {:.0} % {of} on {} against {:.0} % on {}",
-                    x * 100.0,
+                    "{name} {} {of} on {} against {} on {}",
+                    pct(*x),
                     a.name,
-                    y * 100.0,
+                    pct(*y),
                     b.name
                 )
             } else {
-                format!("{name} {:.0} % against {:.0} %", x * 100.0, y * 100.0)
+                format!("{name} {} against {}", pct(*x), pct(*y))
             }
         })
         .collect();
@@ -398,11 +400,12 @@ pub fn compare(a: &Side, b: &Side, filter: &str) -> Comparison {
         (!v.is_empty()).then(|| mean(&v))
     };
     match (coverage(a), coverage(b)) {
+        // Item 387 (BC-3119): the shares as the advice writes them.
         (Some(x), Some(y)) if (x - y).abs() > COVERAGE_GAP => warnings.push(format!(
-            "Coverage differs: {:.0} % of the unit seconds labelled on {} against {:.0} % on {} (more than {:.0} points).",
-            x * 100.0,
+            "Coverage differs: {} of the unit seconds labelled on {} against {} on {} (more than {:.0} points).",
+            crate::advice::words::pct(x),
             a.name,
-            y * 100.0,
+            crate::advice::words::pct(y),
             b.name,
             COVERAGE_GAP * 100.0
         )),

@@ -32,7 +32,7 @@ BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
       - telemetry label.role.cpu_all: all cores limited 70 % of compiling time
       - telemetry workload_session.top: compilers among the busiest programs, no compiler cache among them: cl.exe
       - telemetry recurrence: every core limited compiling for 10 min or more on 6 days (last: 2026-09-30, 2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
-      - telemetry data period: 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04
+      - telemetry data period: 3.0 h of compiling in 12 builds on 6 days, 2026-09-29 to 2026-10-04
     Missing:
       - fact: CPU line-up for this CPU
     Free fixes:

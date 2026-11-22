@@ -193,6 +193,14 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 - Passed above the official speed (382): with two modules per channel, a speed above the CPU's official one and below
   the rating reads "above the CPU's official 3600 MT/s with 4 modules (two per channel) and below their rated 6000
   MT/s", never "the CPU's official speed"; the item stays ok. The texts say "modules", never "DIMMs".
+- Modules per channel (item 387, BC-3110): counted from the channels the modules use, as Memory slot population
+  reads them (`value::channel_population`), so two modules on channel A are two per channel ("2 modules (both on
+  one channel)", with the official speed for two per channel, and a note giving the official speed with one module on
+  each of two channels); more than two modules count as two per channel only when the locators do not name the
+  channels.
+- After a stability-watch alert (item 387): the first step no longer enables the profile that logged the errors; it
+  says to set the memory speed by hand below the speed that logged them, timings and voltage on Auto, or to keep
+  JEDEC (it was a note beside an "Enable the EXPO profile" step).
 
 ### D3 Smart Access Memory
 
@@ -296,14 +304,19 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   that the pressure does not recur). Without any second at 90 %, the summary says that the charge stayed below it
   over the hours of memory data.
 - Cap WSL memory: WSL2 runs without a `.wslconfig`, so its default cap is 50 % of RAM.
-- Unload idle LLMs (Ollama `keep_alive`, LM Studio unload); models resident in VRAM likely raise system commit, since
+- Unload idle LLMs (item 387, one wording for every item, `words::UNLOAD_MODELS`: Ollama's `ollama stop` with the
+  model's name or `keep_alive` set to 0, LM Studio's Eject or `lms unload`); models resident in VRAM likely raise
+  system commit, since
   every WDDM allocation has a committed backing store. Only when the cause names an inference runtime
   (`workload::is_inference_runtime`) among its 3 images, or local AI labels cover 50 % or more of the labelled high
   seconds (245, DEC-206; AI seconds elsewhere in the window are not a cause).
 - The WSL step follows the stored labels of the 30-day telemetry window (`Telemetry::workload_use`, H1-22,
   BC-1012): named when VM seconds exist, left out when the labels show none, worded as a condition ("If you use
-  WSL2, ...") when no labels were read. While the WSL VM runs at its cap (`vm_at_cap` ≥ 60 s), D4 advises no lower
-  cap and points to BUILD.vmcap (H1-07, BC-1011). Without a usable `mem.available` sample D4 says available memory
+  WSL2, ...") when no labels were read. While virtual machines hold about half of the RAM (`vm_at_cap` ≥ 60 s), D4
+  advises no lower cap (H1-07, BC-1011); item 387 (T4-09, BC-3118): its note says "Virtual machines held about half
+  of the RAM together, WSL's default memory cap, for <time> in the last 30 days", since the tag adds up every
+  virtual machine at any time of the labels' window, and names no BUILD.vmcap title (that item exists only for
+  builds, and its title depends on `vmmemwsl`). Without a usable `mem.available` sample D4 says available memory
   was not measured instead of "commit-only pressure" (H1-15, BC-1013).
 - RAM purchase only through the MEM rule of §6.2 (physical pressure), never for COMMIT alone.
 
@@ -356,9 +369,11 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   a cable check if the count rises on 2 separate occasions". A listed SMR disk is named as a shingled hard disk whose
   long writes can slow down sharply; the workload items Game data on a hard disk and Hard disk write slowdown decide
   on moving files to a faster drive (D6 does not check that an NVMe drive exists). A SATA model the facts file does
-  not list (a SATA SSD, or a hard disk not known as SMR) is named in the certainty reason ("<model> is not in the
-  facts file's list of shingled (SMR) hard disks") instead of the note "SMR unknown"; with NVMe drives only, the
-  reason says that they have no SATA link and are not hard disks.
+  not list (a hard disk not known as SMR) is named in the certainty reason ("<model> is not in the facts file's list
+  of shingled (SMR) hard disks") instead of the note "SMR unknown"; item 387 (T2-13): a SATA drive whose inventory
+  class (`disk.<i>.class`, the model compared as D11 compares it) is `ssd` or `nvme` is left out of the SMR lookup
+  and named as an SSD ("<model> is an SSD by the inventory, which shingled recording does not concern"); with NVMe
+  drives only, the reason says that they have no SATA link and are not hard disks.
 
 ### D7 Network
 
@@ -994,8 +1009,8 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   249 (AR-09): AI.membw also fires on `offload` ≥ 20 % of AI time (a partial offload with free VRAM shows no MEM_BW
   but still runs layers from system memory). Its first step compares the model's need (1.15 × the AI process's
   typical session peak) with the installed VRAM: a model that fits is told to put every layer on the GPU with the
-  runtime's GPU layers setting (T4-13: llama-server `-ngl all`, Ollama's model parameter for the layers on the GPU
-  (`num_gpu`), LM Studio's GPU Offload); one that does not, to use a smaller quantisation or a shorter context so that
+  runtime's GPU layers setting (T4-13: llama-server `-ngl all`, Ollama's `num_gpu` parameter, named since item 387
+  allows it in `words::problems`, LM Studio's GPU Offload); one that does not, to use a smaller quantisation or a shorter context so that
   it fits, naming both sizes; without either size the step is a check. T4-02 (BC-3112): the size is the AI process's
   GPU memory, so layers kept on the processor are not in it; with MEM_BW on ≥ 5 % of AI time (`MEM_BW_FITS`: both
   MEM_BW rules need the process's threads at full load) or an offload with less than the tag's 0.5 GB of non-local
@@ -1011,8 +1026,10 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
 - The AI tags of ai-inference.md §4.5, each on ≥ 5 % of AI seconds [P], give a free fix and no purchase:
   `wrong_gpu` → select the discrete GPU in the runtime (llama-server `--device`, `--list-devices`); `vram_taken` →
   close the programs holding VRAM (the item's Cause line names them) or unload the other model (Ollama `ollama stop`
-  or `keep_alive` 0, LM Studio's Eject); `kv_growth` → a shorter context or a smaller KV cache type; `cpu_split`
-  (AI-D3, a hint) → fewer CPU threads may help when the part in system memory dominates (llama-server `-t`).
+  or `keep_alive` 0, LM Studio's Eject or `lms unload`); `kv_growth` → a shorter context or a smaller KV cache type
+  (item 387: Ollama's `num_ctx`, `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q8_0` named); `cpu_split`
+  (AI-D3, a hint) → fewer CPU threads may help when the part in system memory dominates (llama-server `-t`, Ollama
+  `num_thread`).
   249 (AR-09): AI.vramtaken only when the others' graphics memory (the installed VRAM less the model's part in it
   while offloaded) is at least the model's part in system memory, so that the model would likely fit without them (a
   27 GiB model on a 16 GiB card does not); otherwise, or when Perfy cannot compare, the holders of the tagged VRAM
@@ -1149,7 +1166,10 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   thermal-management counters show, in the singular or plural.
 - HDD: `smr_cliff` on ≥ 2 episodes, or HDD busy ≥ 50 % during Interactive use → move often-written data to an SSD;
   the disk is a purchase (an SSD, or a CMR (conventional, not shingled) HDD when the facts file names the model SMR);
-  compare the data read and written per year with the 55 TB rating, which counts both (T4-11: the makers' workload
+  item 387 (BC-3101): the move's target follows the inventory's disk classes as GAME.disk's does ("to an NVMe drive
+  with room for it", "to an SSD with room for it", "to an SSD" with "The PC has only hard disks, so this needs one
+  first" when every disk is a hard disk, "..., if the PC has one" without classes); compare the data read and written
+  per year with the 55 TB rating, which counts both (T4-11: the makers' workload
   rate counts the data transferred to or from the disk). The confidence reason of X.nvme, X.hdd and X.network below
   their recurrence is the recurrence's text alone (T4-50). The text says "SMR" only when the facts file does (H1-20). 249 (AR-08): without the SMR fact
   the item is information without a purchase (its step an option in a note). The classifier's write run (classifier
@@ -1249,7 +1269,9 @@ that Perfy cannot estimate the gain.
   for nvcc) and the item is advice; with a cache, the note "A compiler cache already runs during the builds". The CPU
   purchase (also RENDER.cpu's) states its bound `1 / ((1 − x) + x / k)` with x the all-core share and k the ratio
   of hardware threads of the largest processor of the socket in the table to this one's (the work scales at most
-  with the threads at the same clocks; the rest does not speed up); no purchase below 1.10 or without a larger
+  with the threads at the same clocks; the rest does not speed up). T4-30 (item 387): the text says the figure is for
+  a processor "of the same generation and clocks", and when a larger row of the socket is of another generation, that
+  such a processor also differs in its work per clock, which the figure leaves out. No purchase below 1.10 or without a larger
   processor; when the workload's seconds reached a power or temperature limit, a note says a processor with more
   cores within the same limits gains less. An information item keeps the purchase as an option note.
 - RENDER.gpu: information, only with `render_gpu` on ≥ 50 % [P] of the rendering time (`RENDER_GPU_SHARE`; one
@@ -1260,7 +1282,7 @@ that Perfy cannot estimate the gain.
   no purchase.
 - AI.cpusplit: information. The summary says the threads kept at least half of the logical processors busy (the
   tag's test), never "every physical core"; the note "Compare the runtime's tokens per second with fewer threads
-  (llama-server: -t; Ollama: the thread count parameter)"; the physical core and thread counts only from the CPU
+  (llama-server: -t; Ollama: num_thread)"; the physical core and thread counts only from the CPU
   facts table.
 - X.cooling: on a processor that boosts to its temperature limit by design (`workload_cpu::boosts_to_limit`: AMD
   Zen 4 and Zen 5, Intel processors of the table), information unless the measured loss, `1 − clock / max(first
@@ -1596,7 +1618,7 @@ facts table is `advice::cpus` (§6.4, CS-C1).
   | Rule | Inventory keys | Telemetry and facts | Fires when | Thresholds |
   |---|---|---|---|---|
   | D1 | `bios.version`, `bios.date`, `board.{manufacturer,product}`, `system.{manufacturer,product,sku}`, `cpu.microcode`, `bitlocker.*`; `cpu.name`, `cpu.vendor`, `cpu.model` for Intel | facts: newest BIOS per board or per Dell, HP or Lenovo system (§6.4), first fixed microcode (same upper 24 bits of the AMD patch level; Intel 13th and 14th generation desktop: 0x12F from the CPU facts table, Info while unverified); both are lower bounds (DEC-113) | BIOS date older than the facts' release, or microcode below the fixed revision (Warning), whatever the fact's age; "current" (ok) needs a fact at most 120 days old, otherwise insufficient evidence ("cannot confirm it is current") | 120 days |
-  | D2 | `memory.<i>.{part_number,size,speed,configured_speed,configured_voltage}`, `cpu.name` | part-number decoder; facts: official speed per DIMM count | configured speed below the decoded rated speed of every module (an undecoded part, or a decoded size that differs from `memory.<i>.size`, gives insufficient evidence); with more than two modules (two per channel on a two-channel desktop) the target is the CPU's official speed for that count, never the rated profile, and without that fact the rule reports insufficient evidence; after a stability-watch alert the advice says to retry lower | - |
+  | D2 | `memory.<i>.{part_number,size,speed,configured_speed,configured_voltage}`, `cpu.name` | part-number decoder; facts: official speed per DIMM count | configured speed below the decoded rated speed of every module (an undecoded part, or a decoded size that differs from `memory.<i>.size`, gives insufficient evidence); with two modules on a channel (from the modules' channels, item 387; more than two modules when the locators do not tell) the target is the CPU's official speed for two per channel, never the rated profile, and without that fact the rule reports insufficient evidence; after a stability-watch alert the first step sets a speed below the one that logged errors, or JEDEC | - |
   | D3 | `gpu.<i>.{device,vram,bar_max,resizable_bar,kind}` | - | the discrete GPU's `resizable_bar` is `off`, or unknown with a 256 MiB BAR; without `gpu.<i>.kind` the discrete GPU is the adapter with the most VRAM, at least 4 GiB [P] (confidence Medium), so the integrated GPU's 256 MiB BAR never fires the rule | 4 GiB [P] |
   | D4 | `pagefile.{mode,config}`, `wsl.config` | `mem.commit`, `mem.commit.limit`, `mem.available`, `mem.total`, `mem.pagefile.usage` | commit ≥ 90 % of the limit for ≥ 60 s outside stress-tool seconds, and a typical peak (second-highest daily peak) ≥ 90 % [P]; "ok" needs ≥ 1 h of data [P]; advised only with recurrence (3 days with 60 s, or one 30 s episode [P]) and a page file that is off, custom and small, or managed by Windows at 98 % of an unchanged limit for 10 s [P], else information (245); custom page file initial ≥ 1.25 × (typical peak commit − RAM), at least 4 GiB [P], maximum 2 × that, both at most the RAM, the maximum never below the largest page file Windows used; above that cap, no pagefile advice and the holder of the peak is named (DEC-142) | 60 s, 1 h, 4 GiB [P] |
   | D5 | `cpu.name`, `cpu.pkg0.ccdC.l3_bytes`, `power.plan`, `x3d.service`, `x3d.driver`, `game_mode`, `game_bar` | CPU facts table (V-Cache layout) | a dual-CCD X3D part with one V-Cache CCD (7900X3D, 7950X3D, 9900X3D, 9950X3D, or measured so) without the Balanced plan, the running service, the driver or Game Mode; V-Cache on every CCD (single-CCD X3D, 9950X3D2) is not applicable | 64 MiB L3 |
@@ -1806,12 +1828,15 @@ request).
   in the workload items ("in 50 % of 47 min of local AI use over 1 day") are the same days. The recurrence of
   X.memory and X.commit counts the days with at least 10 min of the condition summed over the workloads (DEC-213),
   so it can count fewer days than the "over N days" beside it. One day is named once ("on 1 day, 2026-10-16"). The
-  Advice page shows it as "Based on ..." under the item's summary.
+  Advice page shows it as "Based on ..." under the item's summary. T5-18 (item 387): the sessions are counted in the
+  workload's unit, as the page's Details count them ("in 4 builds" for Compiling, "in 3 renders" for Rendering,
+  `words::sessions`).
 - A trend note for the rules whose condition is a share of the workload's seconds (state, tag, ON or dominant
   resource: `GAME.display`, `.vsync`, `.vram`, `.gpu`, `.cpu1t`, `.disk`, `VR.encoder`, `VR.gpu`, `BUILD.cpu`, `.link`,
   `.vmcap`, `AI.membw`, `AI.vram`): the share over the first and over the second half of the workload's days with
   data, with their dates, "rising" or "falling" from 10 points, else "steady". Nothing is told below 4 days with
-  data or 1 h in a half.
+  data or 1 h in a half. T3-16 (item 387, BC-3100): the VRAM share is "graphics memory under pressure" without
+  `vram_full` seconds in the days read and "graphics memory full" with them, as the items' summaries name it.
 - `GAME.vram` and `AI.vram` add the peak dedicated VRAM, by game for GAME and by AI process for AI: the
   collector (`advice_cmd::vram_peaks`) reads, over the GAME sessions of the window (the 400 most recent),
   `gpu.vram.dedicated` of the discrete GPU and groups the peaks by the session's game (§6.2, GAME-TARGET; the image
@@ -2116,11 +2141,14 @@ Every item text a user reads (title, summary, data period, steps, purchase, ceil
   cores had time to spare".
 - (c) What to expect from the fix as a range or a bound in user terms, never a formula: "at most about 82 % more
   frames per second (1.82 ×)" (`words::gain`; "no measurable gain in frames per second" for a bound under 0.5 %,
-  T5-21), "the model needs about 23 GiB, its typical session peak plus 15 %".
+  T5-21; no text for a ratio that is not finite, and the caller then leaves the ceiling out, item 387), "the model
+  needs about 23 GiB, its typical session peak plus 15 %".
 - (d) How sure Perfy is and why, as the summary's last sentence: `words::certainty` for workload items (below the
   evidence minimum, an inferred limit, or the classifier's confidence in the seconds; `words::NOT_RECURRED` for an
   item whose workload met its minimum but whose finding did not recur, T5-01; `words::CAPPED` for one rated fairly
-  sure at most by a cap that is no inference while its readings were clear, T5-22), the item's own reason for
+  sure at most by a cap that is no inference while its readings were clear, T5-22, or `words::capped` with the cap's
+  own reason where the rule knows it, item 387: "the power limit it compared with is the card model's typical value,
+  not the graphics driver's reading", "in VR it does not read the headset's own frame timing"), the item's own reason for
   the cross-workload items ("Confidence high: 3 days with at least 10 min at the limit"), and for the setup checks
   (#42) "Confidence <class>: <reason>." from the rule's `Item::why` (what the conclusion was read from, and the
   reason of a Medium: "Confidence high: read from the Windows settings.", "Confidence medium: the BAR size is read
@@ -2135,7 +2163,9 @@ Never in these texts: classifier states and resource codes (`CPU_1T`, `CAPPED`, 
 seconds`), tag names (`stutter_disk`), rule and plan ids (`D4`, `GAME.vram`, `M7b`, `DD3`), the planning marker
 [P], formulas (`=`, `1 / (1 − H)`, `16 B × 6000 MT/s`), design-document references (`advisor.md §6.2`) and
 inventory key templates (`gpu.<i>.kind`). Another item is named by its title ("see Memory profile"). File names
-(`fix-path-acl.ps1`, `MsMpEng.exe`) and settings names the user types (`keep_alive`, `q8_0`) are allowed. The
+(`fix-path-acl.ps1`, `MsMpEng.exe`) and settings names the user types (`keep_alive`, `q8_0`; since item 387 Ollama's
+`num_ctx`, `num_gpu`, `num_thread`, `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE` and the ffmpeg encoders
+`h264_amf`, `h264_nvenc`, `h264_qsv`) are allowed. The
 evidence, missing-input and source lists are the technical detail and keep series names and keys.
 
 `words::problems` finds the forbidden forms; `WorkloadAdvice::wording_problems` and `Advice::wording_problems`

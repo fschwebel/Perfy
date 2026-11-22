@@ -62,6 +62,21 @@ pub fn activity(w: Workload) -> &'static str {
     }
 }
 
+/// A count of a workload's sessions in its own unit (DEC-172, T5-18): "4 builds" for Compiling, "1 render" for
+/// Rendering, "3 sessions" for the others, as the Advice page's Details and the evidence minimum name them.
+pub fn sessions(w: Workload, n: usize) -> String {
+    match w {
+        Workload::Build => count(n, "build", "builds"),
+        Workload::Render => count(n, "render", "renders"),
+        _ => count(n, "session", "sessions"),
+    }
+}
+
+/// How to unload a local language model, one wording for every item that names it (T4-25, item 387): Ollama's
+/// command and its `keep_alive` setting, LM Studio's Eject and its command line.
+pub const UNLOAD_MODELS: &str = "in Ollama, run ollama stop with the model's name or set keep_alive to 0; in LM \
+                                 Studio, eject the model or run lms unload";
+
 /// The display name of a workload, as the window names it everywhere the user sees one (DEC-129, DEC-172; `perfy`
 /// `ui::glossary::workload`): "Gaming" for `GAME`, "Compiling" for `BUILD`, "General use" for `OTHER`. The texts
 /// built here (Compare's warnings, LV-07) use it in place of the code.
@@ -143,19 +158,26 @@ pub const NOT_RECURRED: &str =
 pub const CAPPED: &str = "Perfy is fairly sure at most: the readings behind this were clear, but items of this \
                           kind are rated fairly sure at most.";
 
+/// T5-22, item 387: [`CAPPED`] with the cap's own reason when the rule knows it ("Perfy is fairly sure at most: the
+/// power limit it compared with is the card model's typical value, not the graphics driver's reading.").
+pub fn capped(reason: &str) -> String {
+    format!("Perfy is fairly sure at most: {reason}.")
+}
+
 /// An expected speed-up between two ratios (`lo` ≤ `hi`, both ≥ 1) in user terms: "about 12-26 % more frames on
 /// average, at most 1.26 ×"; one value when they round alike ("at most about 11 % more tokens per second (1.11 ×)");
-/// "no measurable gain in frames" when the bound rounds to 0 % more (T5-21).
-pub fn gain(lo: f64, hi: f64, what: &str) -> String {
+/// "no measurable gain in frames" when the bound rounds to 0 % more (T5-21). `None` for a ratio that is not finite:
+/// no bound can be given, and the caller leaves the ceiling out (T5-21, item 387: "no bound can be given ..." sat in
+/// sentences that went on to call it an upper bound).
+pub fn gain(lo: f64, hi: f64, what: &str) -> Option<String> {
     let more = |r: f64| ((r - 1.0).max(0.0) * 100.0).round();
     let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
     if !lo.is_finite() || !hi.is_finite() {
-        return format!("no bound can be given for the {what}");
+        return None;
     }
-    if more(hi) == 0.0 {
-        return format!("no measurable gain in {what}");
-    }
-    if more(lo) == more(hi) {
+    Some(if more(hi) == 0.0 {
+        format!("no measurable gain in {what}")
+    } else if more(lo) == more(hi) {
         format!("at most about {:.0} % more {what} ({hi:.2} ×)", more(hi))
     } else {
         format!(
@@ -163,7 +185,7 @@ pub fn gain(lo: f64, hi: f64, what: &str) -> String {
             more(lo),
             more(hi)
         )
-    }
+    })
 }
 
 /// Settings whose values Perfy never gives (cpu-support.md §7.1): PBO and its limits, Curve Optimizer, undervolting,
@@ -479,7 +501,21 @@ pub fn problems(text: &str) -> Vec<String> {
         "MEM",
         "DISK",
     ];
-    const ALLOWED_UNDERSCORE: [&str; 3] = ["keep_alive", "q8_0", "WD_BLACK"];
+    // Settings and encoder names the user types (advisor.md §12.7); item 387 (BC-3116): Ollama's parameters and
+    // environment variables, and the ffmpeg hardware encoders RENDER.cpu names.
+    const ALLOWED_UNDERSCORE: [&str; 11] = [
+        "keep_alive",
+        "q8_0",
+        "WD_BLACK",
+        "num_ctx",
+        "num_gpu",
+        "num_thread",
+        "OLLAMA_FLASH_ATTENTION",
+        "OLLAMA_KV_CACHE_TYPE",
+        "h264_amf",
+        "h264_nvenc",
+        "h264_qsv",
+    ];
     const MARKERS: [&str; 8] = ["[P]", "§", ".md", "<i>", "x (", "× (", " = ", "≤"];
     let mut out = setting_values(text);
     out.extend(doubled_words(text));
@@ -626,12 +662,12 @@ mod tests {
     #[test]
     fn a_gain_is_a_range_with_its_bound() {
         assert_eq!(
-            gain(1.12, 1.26, "frames"),
-            "about 12-26 % more frames on average, at most 1.26 ×"
+            gain(1.12, 1.26, "frames").as_deref(),
+            Some("about 12-26 % more frames on average, at most 1.26 ×")
         );
         assert_eq!(
-            gain(1.11, 1.11, "tokens per second"),
-            "at most about 11 % more tokens per second (1.11 ×)"
+            gain(1.11, 1.11, "tokens per second").as_deref(),
+            Some("at most about 11 % more tokens per second (1.11 ×)")
         );
     }
 
@@ -639,17 +675,42 @@ mod tests {
     #[test]
     fn a_bound_under_half_a_percent_is_no_gain() {
         assert_eq!(
-            gain(1.0, 1.0, "frames per second"),
-            "no measurable gain in frames per second"
+            gain(1.0, 1.0, "frames per second").as_deref(),
+            Some("no measurable gain in frames per second")
         );
         assert_eq!(
-            gain(1.0, 1.004, "frames per second"),
-            "no measurable gain in frames per second"
+            gain(1.0, 1.004, "frames per second").as_deref(),
+            Some("no measurable gain in frames per second")
         );
         assert_eq!(
-            gain(1.0, 1.006, "frames per second"),
-            "about 0-1 % more frames per second on average, at most 1.01 ×"
+            gain(1.0, 1.006, "frames per second").as_deref(),
+            Some("about 0-1 % more frames per second on average, at most 1.01 ×")
         );
+    }
+
+    /// T5-21, item 387: a ratio that is not finite gives no gain text, so the caller leaves its ceiling out instead
+    /// of writing "no bound can be given" inside a sentence that calls it an upper bound.
+    #[test]
+    fn a_ratio_that_is_not_finite_gives_no_gain_text() {
+        for r in [f64::INFINITY, f64::NAN] {
+            assert_eq!(gain(r, r, "frames per second"), None, "{r}");
+            assert_eq!(gain(1.1, r, "frames per second"), None, "{r}");
+        }
+    }
+
+    /// Item 387 (BC-3116): the settings and encoder names the steps tell the user to type pass the wording check.
+    #[test]
+    fn the_names_the_user_types_pass_the_wording_check() {
+        for good in [
+            "llama-server: -c; Ollama: num_ctx",
+            "Ollama: OLLAMA_FLASH_ATTENTION=1 and OLLAMA_KV_CACHE_TYPE=q8_0",
+            "Ollama: num_gpu; Ollama: num_thread",
+            "encode with ffmpeg (h264_amf, h264_nvenc, h264_qsv and their HEVC and AV1 forms)",
+            UNLOAD_MODELS,
+        ] {
+            assert_eq!(problems(good), Vec::<String>::new(), "{good}");
+        }
+        assert!(!problems("tagged vram_full").is_empty());
     }
 
     #[test]

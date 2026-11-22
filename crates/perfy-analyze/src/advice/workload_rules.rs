@@ -185,9 +185,9 @@ pub const MEM_BW_FITS: f64 = 0.05;
 /// AI: VRAM sizing margin (§6.2: 1.15 × peak).
 pub const VRAM_MARGIN: f64 = 1.15;
 /// AI.membw (T4-13): the runtimes' GPU layers settings, as their documentation names them (llama-server's `-ngl`
-/// takes `all`; LM Studio's load settings name it GPU Offload).
-const GPU_LAYERS: &str = "the runtime's GPU layers setting (llama-server: -ngl all; Ollama: the model parameter for \
-                          the number of layers on the GPU; LM Studio: GPU Offload at its maximum)";
+/// takes `all`; LM Studio's load settings name it GPU Offload; item 387: Ollama's `num_gpu` parameter by its name).
+const GPU_LAYERS: &str = "the runtime's GPU layers setting (llama-server: -ngl all; Ollama: the num_gpu parameter; \
+                          LM Studio: GPU Offload at its maximum)";
 /// AI.membw (T4-01): the title when the model ran on the processor, without a discrete GPU.
 pub const MODEL_ON_PROCESSOR_TITLE: &str = "Model runs on the processor from system memory";
 /// AI token-rate limits (T4-04, T4-05, T4-16): "one token reads every weight once" holds for a dense model only.
@@ -1624,9 +1624,10 @@ impl Ctx<'_> {
     }
 
     /// T4-03 (BC-3111): the speeds the Memory profile check compares, read as it reads them: the modules' lowest
-    /// configured speed, and the speed it advises, the modules' lowest rated speed, with more than two modules (two
-    /// per channel) at most the processor's official speed for that population. `None` when a module's speed or
-    /// rated profile is not read, or when the advised speed is not above the configured one.
+    /// configured speed, and the speed it advises, the modules' lowest rated speed, with two modules on a channel
+    /// (item 387, BC-3110: from the channels they use, else more than two modules) at most the processor's official
+    /// speed for that population. `None` when a module's speed or rated profile is not read, or when the advised
+    /// speed is not above the configured one.
     fn profile_speeds(&self) -> Option<(u32, u32)> {
         let inv = self.inv();
         let modules: Vec<String> = inv
@@ -1651,7 +1652,7 @@ impl Ctx<'_> {
             rated = Some(rated.map_or(r, |m| m.min(r)));
         }
         let (configured, rated) = (configured?, rated?);
-        let target = if modules.len() > 2 {
+        let target = if super::rules::two_per_channel(inv, modules.len()) {
             let name = inv.get("cpu.name")?;
             let official = self
                 .inputs
@@ -1706,18 +1707,22 @@ fn finish(
     cap_medium: bool,
     met: bool,
 ) -> TelemetryItem {
-    finish_as(item, severity, confidence, cap_medium, cap_medium, met)
+    finish_as(
+        item, severity, confidence, cap_medium, cap_medium, None, met,
+    )
 }
 
 /// [`finish`] with the Medium cap and the "inferred" certainty sentence apart (N4-ANL-06): an item capped at Medium
 /// as every item of its workload, whose limit is read rather than inferred (VR.gpupower: the driver's power limit or
-/// the card model's prior), ends with the sentence of its class.
+/// the card model's prior), ends with the sentence of its class. `cap_reason`: why a cap that is no inference applies,
+/// for the certainty sentence of an item it lowered (T5-22, item 387).
 fn finish_as(
     mut item: TelemetryItem,
     severity: f64,
     confidence: Option<f64>,
     cap_medium: bool,
     inferred: bool,
+    cap_reason: Option<&str>,
     met: bool,
 ) -> TelemetryItem {
     if let Some(p) = &mut item.purchase
@@ -1761,14 +1766,14 @@ fn finish_as(
     // says so.
     if item.workload.is_some() {
         let sentence = if held_back {
-            words::NOT_RECURRED
+            words::NOT_RECURRED.to_owned()
         } else if met && !inferred && lowered_by_cap {
-            words::CAPPED
+            cap_reason.map_or_else(|| words::CAPPED.to_owned(), words::capped)
         } else {
-            words::certainty(met, inferred, item.confidence)
+            words::certainty(met, inferred, item.confidence).to_owned()
         };
         item.summary.push(' ');
-        item.summary.push_str(sentence);
+        item.summary.push_str(&sentence);
     }
     let cost = f64::from(item.cost().map_or(0, |c| c as u8));
     item.score = item.share * severity * c / (1.0 + cost);
@@ -1788,7 +1793,23 @@ fn finish_info(
 ) -> TelemetryItem {
     let mut item = item;
     purchase_as_option(&mut item);
-    let mut item = finish_as(item, severity, confidence, cap_medium, inferred, met);
+    let mut item = finish_as(item, severity, confidence, cap_medium, inferred, None, met);
+    item.phase = Phase::Ok;
+    item
+}
+
+/// [`finish_info`] for an information item capped at Medium for `reason`, which is no inference (T5-22, item 387):
+/// with clear readings its certainty sentence names the reason ("Perfy is fairly sure at most: {reason}.").
+fn finish_info_capped(
+    item: TelemetryItem,
+    severity: f64,
+    confidence: Option<f64>,
+    reason: &str,
+    met: bool,
+) -> TelemetryItem {
+    let mut item = item;
+    purchase_as_option(&mut item);
+    let mut item = finish_as(item, severity, confidence, true, false, Some(reason), met);
     item.phase = Phase::Ok;
     item
 }
@@ -2388,6 +2409,34 @@ fn vram_state(a: &Agg) -> (&'static str, &'static str) {
     }
 }
 
+/// The sentence a move to a faster drive adds on a PC whose disks are all hard disks.
+const HARD_DISKS_ONLY: &str = "The PC has only hard disks, so this needs one first: an NVMe drive if the board has a \
+                               free M.2 slot, else a SATA SSD.";
+
+/// 384, item 387 (BC-3101): where a move to a faster drive goes, from the inventory's disk classes: an NVMe drive,
+/// else an SSD ("with room for {room}"); with every disk classed as a hard disk the PC has no SSD, and the second
+/// value is the sentence that says one is needed first. GAME.disk and the hard disk write slowdown word it alike.
+fn move_target(inv: super::rules::Inv<'_>, room: &str) -> (String, Option<&'static str>) {
+    let classes: Vec<Option<&str>> = inv
+        .indices("disk")
+        .iter()
+        .map(|i| inv.get(&format!("disk.{i}.class")))
+        .collect();
+    let has_class = |c: &str| classes.contains(&Some(c));
+    if has_class("nvme") {
+        (format!("to an NVMe drive with room for {room}"), None)
+    } else if has_class("ssd") {
+        (format!("to an SSD with room for {room}"), None)
+    } else if !classes.is_empty() && classes.iter().all(|c| *c == Some("hdd")) {
+        ("to an SSD".to_owned(), Some(HARD_DISKS_ONLY))
+    } else {
+        (
+            format!("to an SSD with room for {room}, if the PC has one"),
+            None,
+        )
+    }
+}
+
 /// An image name from the store for an item text: printable characters, at most 64.
 fn sanitize_image(image: &str) -> String {
     image.chars().filter(|c| !c.is_control()).take(64).collect()
@@ -2556,11 +2605,13 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                             .to_owned()
                     });
                     let r = gpu_gain.min(m / hz).max(1.0);
-                    item.ceiling = Some(format!(
-                        "At {m:.0} Hz: {} (an upper bound from the idle time in each frame); the processor may limit \
-                         sooner.",
-                        words::gain(r, r, "frames per second")
-                    ));
+                    // T5-21, item 387: no ceiling when no bound can be given.
+                    item.ceiling = words::gain(r, r, "frames per second").map(|g| {
+                        format!(
+                            "At {m:.0} Hz: {g} (an upper bound from the idle time in each frame); the processor may \
+                             limit sooner."
+                        )
+                    });
                 };
                 // 384: the cap step for a frame rate below the refresh, worded as a condition: the sessions' median
                 // covers their uncapped time too, so a cap below the refresh is not shown.
@@ -2586,12 +2637,19 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     let rate = f.map_or(String::new(), |f| {
                         format!(", about {:.0} instead of {f:.0}", f * gpu_gain)
                     });
-                    item.notes.push(format!(
-                        "An option, not advice: {}; with it the PC could deliver {}{rate} (an upper bound from the \
-                         idle time in each frame; the processor may limit sooner).",
-                        display_purchase(res.as_deref()),
-                        words::gain(gpu_gain, gpu_gain, "frames per second")
-                    ));
+                    item.notes.push(
+                        match words::gain(gpu_gain, gpu_gain, "frames per second") {
+                            Some(g) => format!(
+                                "An option, not advice: {}; with it the PC could deliver {g}{rate} (an upper bound \
+                                 from the idle time in each frame; the processor may limit sooner).",
+                                display_purchase(res.as_deref())
+                            ),
+                            None => format!(
+                                "An option, not advice: {}.",
+                                display_purchase(res.as_deref())
+                            ),
+                        },
+                    );
                     if edid_max.is_none() {
                         item.notes.push(
                             "Perfy did not read the highest refresh rate the monitor supports: check whether Windows \
@@ -2633,11 +2691,12 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                         ));
                         item.notes.push(no_gpu.to_owned());
                         let r = gpu_gain.min(hz / f).max(1.0);
-                        item.ceiling = Some(format!(
-                            "With a higher cap, where a cap set the pace: {}, up to the display's {hz:.0} Hz; the \
-                             processor may limit sooner.",
-                            words::gain(r, r, "frames per second")
-                        ));
+                        item.ceiling = words::gain(r, r, "frames per second").map(|g| {
+                            format!(
+                                "With a higher cap, where a cap set the pace: {g}, up to the display's {hz:.0} Hz; \
+                                 the processor may limit sooner."
+                            )
+                        });
                     }
                     _ => {
                         // The frame rate or the refresh rate is not known: the steps are worded as conditions.
@@ -2646,11 +2705,13 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                             Some((m, hz)) => set_refresh(&mut item, m, hz),
                             None => {
                                 item.actions.push(format!("{}.", raise_cap("refresh")));
-                                item.ceiling = Some(format!(
-                                    "With a higher cap: {}, the most the idle time in each frame allows; the \
-                                     processor may limit sooner.",
-                                    words::gain(gpu_gain, gpu_gain, "frames per second")
-                                ));
+                                item.ceiling =
+                                    words::gain(gpu_gain, gpu_gain, "frames per second").map(|g| {
+                                        format!(
+                                            "With a higher cap: {g}, the most the idle time in each frame allows; \
+                                             the processor may limit sooner."
+                                        )
+                                    });
                                 if !fast_vrr {
                                     display_option(&mut item, fps);
                                 }
@@ -2881,9 +2942,9 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     .to_owned(),
             ),
             None if !ai_images.is_empty() => item.actions.push(format!(
-                "Unload the local AI models before playing ({} ran during your games): in Ollama, run ollama stop \
-                 with the model's name; in LM Studio, eject the model or run lms unload; close other AI programs.",
-                ai_images.into_iter().collect::<Vec<_>>().join(", ")
+                "Unload the local AI models before playing ({} ran during your games): {}; close other AI programs.",
+                ai_images.into_iter().collect::<Vec<_>>().join(", "),
+                words::UNLOAD_MODELS
             )),
             None => item.actions.push(
                 "Close programs that hold graphics memory before playing (a browser with many tabs, a second game \
@@ -3022,13 +3083,14 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             match rate {
                 Some((f, hz)) => {
                     let bound = (1.0 / (1.0 - gpu.clamp(0.0, 0.99))).min(hz / f).max(1.0);
-                    item.ceiling = Some(format!(
-                        "With any faster graphics card: {}, an upper bound: the GPU limited {} of the time and the \
-                         rest does not speed up, and the {hz:.0} Hz display shows at most {hz:.0} frames per second; \
-                         the processor may limit sooner.",
-                        words::gain(bound, bound, "frames per second"),
-                        words::pct(gpu)
-                    ));
+                    item.ceiling = words::gain(bound, bound, "frames per second").map(|g| {
+                        format!(
+                            "With any faster graphics card: {g}, an upper bound: the GPU limited {} of the time and \
+                             the rest does not speed up, and the {hz:.0} Hz display shows at most {hz:.0} frames per \
+                             second; the processor may limit sooner.",
+                            words::pct(gpu)
+                        )
+                    });
                     if bound >= DISPLAY_GAIN_MIN {
                         item.purchase = Some(Purchase {
                             text: "a higher GPU tier".to_owned(),
@@ -3303,15 +3365,6 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         .into_iter()
         .collect();
         let inv = ctx.inv();
-        // 384 (BC-3101): the move's target from the inventory's disk classes: an NVMe drive, else an SSD; with every
-        // disk classified as a hard disk, the PC has no SSD and the step says that one is needed first.
-        let classes: Vec<Option<&str>> = inv
-            .indices("disk")
-            .iter()
-            .map(|i| inv.get(&format!("disk.{i}.class")))
-            .collect();
-        let has_class = |c: &str| classes.contains(&Some(c));
-        let hard_disks_only = !classes.is_empty() && classes.iter().all(|c| *c == Some("hdd"));
         let disk = if names.is_empty() {
             "A hard disk".to_owned()
         } else {
@@ -3369,24 +3422,12 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 games.into_iter().collect::<Vec<_>>().join(", ")
             )
         };
-        let target = if has_class("nvme") {
-            "to an NVMe drive with room for them"
-        } else if has_class("ssd") {
-            "to an SSD with room for them"
-        } else if hard_disks_only {
-            "to an SSD"
-        } else {
-            "to an SSD with room for them, if the PC has one"
-        };
+        let (target, first) = move_target(inv, "them");
         let launcher = "Use the launcher's own move option where it offers one (Steam does, in the game's \
                         Properties), so that the launcher still finds the game.";
-        item.actions.push(if hard_disks_only {
-            format!(
-                "{what} {target}. The PC has only hard disks, so this needs one first: an NVMe drive if the board \
-                 has a free M.2 slot, else a SATA SSD. {launcher}"
-            )
-        } else {
-            format!("{what} {target}. {launcher}")
+        item.actions.push(match first {
+            Some(first) => format!("{what} {target}. {first} {launcher}"),
+            None => format!("{what} {target}. {launcher}"),
         });
         // DEC-206: the game's episodes of a hard disk, or of a disk with stutter while loading.
         with_cause(&mut item, ctx.inputs.telemetry, ResourceKind::Disk, |e| {
@@ -4473,12 +4514,14 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 ));
                 item.after.push("D2".to_owned());
                 if let (Some((from, to)), Some(k)) = (profile, expo) {
-                    item.ceiling = Some(format!(
-                        "With the memory profile (memory from {from} to {to} MT/s, about {k:.2} times as fast): {}, \
-                         since system memory limited {} of the time and the rest does not speed up.",
-                        words::gain(amdahl(share, k), amdahl(share, k), "tokens per second"),
-                        words::pct(share)
-                    ));
+                    let r = amdahl(share, k);
+                    item.ceiling = words::gain(r, r, "tokens per second").map(|g| {
+                        format!(
+                            "With the memory profile (memory from {from} to {to} MT/s, about {k:.2} times as fast): \
+                             {g}, since system memory limited {} of the time and the rest does not speed up.",
+                            words::pct(share)
+                        )
+                    });
                 }
             }
             Some(Day0State::Ok) | Some(Day0State::NotApplicable) => {}
@@ -4548,14 +4591,21 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     }
     if vram_on >= MEM_BW_SHARE || vram_dom >= MEM_BW_SHARE {
         let share = vram_on.max(vram_dom);
+        // Item 387 (BC-3100): the state as GAME.vram and RENDER.vram name it: "full" only with `vram_full` seconds.
+        let (state, recurring) = vram_state(a);
+        let (used, waited) = if state == "full" {
+            ("all", "likely waited")
+        } else {
+            ("nearly all", "may have waited")
+        };
         let mut item = TelemetryItem::new(
             RuleKey::AiVram,
             Some(w),
             share,
-            // T4-18: full VRAM is the measurement; what filled it is inferred.
+            // T4-18: the VRAM state is the measurement; what filled it is inferred.
             format!(
-                "Graphics memory (VRAM) was full in {} of {}: the model, its context or other programs used all of \
-                 it, so part of the model likely waited in the slower system memory.",
+                "Graphics memory (VRAM) was {state} in {} of {}: the model, its context or other programs used \
+                 {used} of it, so part of the model {waited} in the slower system memory.",
                 words::pct(share),
                 words::time_of(w, a.seconds, a.days.len())
             ),
@@ -4563,7 +4613,7 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         item.evidence.push(ev(
             "label.role.vram",
             format!(
-                "graphics memory full {} of local AI time",
+                "graphics memory {state} {} of local AI time",
                 words::pct(vram_on)
             ),
         ));
@@ -4582,7 +4632,7 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             &Recurrence::of(
                 &ctx.inputs.telemetry.days,
                 w,
-                "the graphics memory was full",
+                recurring,
                 (AI_DAY_SECONDS, RECURRENCE_DAYS),
                 |d| day_on_max(d, ResourceKind::Vram).max(day_dominant(d, ResourceKind::Vram)),
             ),
@@ -4916,6 +4966,12 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         "Other programs held at least {:.1} GiB of VRAM while part of the model was in system memory",
         (crate::ai::VRAM_TAKEN_BYTES as f64 / GIB as f64 * 10.0).floor() / 10.0
     );
+    // T4-25: where the names are; item 387: the runtimes' unload controls in the one wording every item uses.
+    let close_or_unload = format!(
+        "Close the programs that hold VRAM (a browser, a game, a second model; the item's Cause line names them), or \
+         unload the other model ({}), before loading the model.",
+        words::UNLOAD_MODELS
+    );
     let rules: [(RuleKey, Tag, ResourceKind, &str, &str, &str); 4] = [
         (
             RuleKey::AiWrongGpu,
@@ -4935,10 +4991,7 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             // T4-24: the comparison is of medians and counts all memory the model did not use.
             "the graphics memory the model did not use was at least as large as its part in system memory, so \
              without the other programs the model would likely fit; that part slows each token",
-            // T4-25: where the names are, and the runtimes' unload controls.
-            "Close the programs that hold VRAM (a browser, a game, a second model; the item's Cause line names \
-             them), or unload the other model (Ollama: ollama stop with the model's name, or keep_alive set to 0; LM \
-             Studio: Eject), before loading the model.",
+            &close_or_unload,
         ),
         (
             RuleKey::AiKvGrowth,
@@ -4947,11 +5000,12 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             "The model's graphics memory grew during replies until part of it moved to system memory",
             "that part slows each token",
             // T4-06 (BC-3114): llama-server's --flash-attn takes a value (on, off or auto); without one it reads the
-            // next option as its value and does not start.
-            "Use a shorter context (llama-server: -c; Ollama and LM Studio: the context length setting), or a \
+            // next option as its value and does not start. Item 387 (BC-3116): Ollama's names, which the wording
+            // check now allows.
+            "Use a shorter context (llama-server: -c; Ollama: num_ctx; LM Studio: the context length setting), or a \
              smaller KV cache type such as q8_0, so that the model stays in VRAM. A q8_0 V cache needs flash \
-             attention on (llama-server: --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0; Ollama: its \
-             flash attention and KV cache type environment variables).",
+             attention on (llama-server: --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0; Ollama: \
+             OLLAMA_FLASH_ATTENTION=1 and OLLAMA_KV_CACHE_TYPE=q8_0).",
         ),
         (
             RuleKey::AiCpuSplit,
@@ -4962,8 +5016,8 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             // T4-26: an inference, not a fact; the settings named.
             "when the part in system memory sets the token rate, more threads mostly wait for that memory and add \
              little speed",
-            "Compare the runtime's tokens per second with fewer threads (llama-server: -t; Ollama: the thread count \
-             parameter): when the part in system memory sets the pace, fewer threads can be as fast.",
+            "Compare the runtime's tokens per second with fewer threads (llama-server: -t; Ollama: num_thread): \
+             when the part in system memory sets the pace, fewer threads can be as fast.",
         ),
     ];
     for (rule, tag, kind, what, why, action) in rules {
@@ -5876,16 +5930,18 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             // T4-41: one bound, against the clock the loss is measured from.
             if let Some(d) = deficit {
                 let r = 1.0 / (1.0 - d);
-                item.ceiling = Some(format!(
-                    "{} can give back the clock lost at the limit, measured against {reference}: {}. Long all-core \
-                     work speeds up less than the clock.",
-                    if laptop {
-                        "Cooling that removes more heat (clean vents and fans, a stronger fan mode)"
-                    } else {
-                        "A cooler that removes more heat"
-                    },
-                    words::gain(r, r, "clock speed")
-                ));
+                // T5-21, item 387: a loss of the whole clock gives no bound, and no ceiling.
+                item.ceiling = words::gain(r, r, "clock speed").map(|g| {
+                    format!(
+                        "{} can give back the clock lost at the limit, measured against {reference}: {g}. Long \
+                         all-core work speeds up less than the clock.",
+                        if laptop {
+                            "Cooling that removes more heat (clean vents and fans, a stronger fan mode)"
+                        } else {
+                            "A cooler that removes more heat"
+                        }
+                    )
+                });
             }
             if let Some(c) = clocks {
                 let temp = c
@@ -6177,8 +6233,14 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 words::count(days, "day", "days")
             ),
         ));
-        item.actions
-            .push("Move data that is written often or in long runs to an SSD.".to_owned());
+        // Item 387 (BC-3101): the target from the inventory's disk classes, as GAME.disk words it.
+        let (target, first) = move_target(ctx.inv(), "it");
+        item.actions.push(match first {
+            Some(first) => {
+                format!("Move data that is written often or in long runs {target}. {first}")
+            }
+            None => format!("Move data that is written often or in long runs {target}."),
+        });
         // 249 (AR-08): a purchase only when the facts file names the model SMR; otherwise the cause is not known.
         if fact.is_some() {
             // T4-49: the acronym explained.
@@ -6486,15 +6548,20 @@ pub fn resource_text(r: &ResourceRef) -> String {
 
 fn render_item(out: &mut String, item: &TelemetryItem) {
     let s = |t: &str| sanitize::text(t, MAX_TEXT);
+    // Item 387 (BC-3122): an item that concludes nothing shows no confidence, as on the wire and the page.
+    let confidence = if item.phase == Phase::InsufficientEvidence {
+        String::new()
+    } else {
+        format!(", confidence {:?}", item.confidence)
+    };
     let _ = writeln!(
         out,
-        "  {} {}: {} (cost {}, score {:.3}, confidence {:?})",
+        "  {} {}: {} (cost {}, score {:.3}{confidence})",
         item.rule.id(),
         item.title(),
         item.phase.text(),
         item.cost().map_or("-", Cost::text),
         item.score,
-        item.confidence
     );
     let _ = writeln!(out, "    {}", s(&item.summary));
     if !item.evidence.is_empty() {

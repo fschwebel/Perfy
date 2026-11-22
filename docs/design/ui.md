@@ -1508,7 +1508,7 @@ over per-section summary cards.
   `action n`, `cause`, `when`, `after`, `missing`, `purchase`, `ceiling`, `notes n`, `evidence n`.
 - **Groups below the list**, collapsed, each "<title> (n)" and absent when empty: "For information" (Watching, and
   an Ok or Insufficient evidence item with steps, a purchase, a ceiling or notes; rows as above), "Early signals"
-  (rows whose third line is the data period of their evidence, "Based on 1.0 h of compiling in 4 sessions on 2 days,
+  (rows whose third line is the data period of their evidence, "Based on 1.0 h of compiling in 4 builds on 2 days,
   2026-10-03 to 2026-10-04"), "All good" (one line per passing check without such content: marker, "<title>:
   <finding>", named `<id> all good`), "Not enough data" (the same for an Insufficient evidence item without such
   content, its missing inputs in the hover text, "Missing inputs: ..."). A Not applicable item is not shown at all

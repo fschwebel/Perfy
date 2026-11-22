@@ -691,7 +691,7 @@ pub fn evaluate_with(inputs: &Inputs<'_>, cpu: &CpuTelemetry) -> Advice {
         rules::d3(inv, inputs.changes),
         rules::d4(inv, inputs.telemetry),
         rules::d5(inv, inputs.changes, inputs.now),
-        rules::d6(inputs.telemetry, inputs.facts, today),
+        rules::d6(inv, inputs.telemetry, inputs.facts, today),
         rules::d7(inputs.telemetry),
         rules::d8(inv),
         slots::d9(inv, inputs.facts, today),
@@ -717,14 +717,10 @@ pub fn evaluate_with(inputs: &Inputs<'_>, cpu: &CpuTelemetry) -> Advice {
         .iter()
         .any(|i| i.check == Check::StabilityWatch && i.state == State::Alert);
     if watch_alert {
+        // Item 387: the step itself says to stay below the speed that logged errors, instead of a note that
+        // contradicted the "Enable the profile" step.
         for i in &mut items {
-            if i.rule == RuleId::D2 && i.check == Check::DayZero && i.state == State::Advised {
-                i.notes.push(
-                    "The stability watch logged System-log errors after the last memory change: retry at a lower \
-                     speed than that configuration, or keep JEDEC."
-                        .to_owned(),
-                );
-            }
+            rules::d2_after_watch_alert(inv, i);
         }
     }
     for i in &mut items {
@@ -1113,10 +1109,20 @@ mod tests {
         });
         let d2 = advice.item(RuleId::D2, Check::DayZero).expect("D2");
         assert_eq!(d2.state, State::Advised);
+        // Item 387: the first step stays below the speed that logged errors; it said "Enable the EXPO profile" while
+        // a note said to retry lower.
         assert!(
-            d2.notes
-                .iter()
-                .any(|n| n.contains("stability watch logged"))
+            d2.actions.first().is_some_and(|a| a.starts_with(
+                "The stability watch logged System-log errors after the last memory change: set the memory speed by \
+                 hand in the BIOS below the speed that logged them"
+            )),
+            "{:?}",
+            d2.actions
+        );
+        assert!(
+            d2.actions.iter().all(|a| !a.starts_with("Enable ")),
+            "{:?}",
+            d2.actions
         );
     }
 }

@@ -153,12 +153,13 @@ fn the_report_names_states_devices_and_sources_as_the_window_does() {
         redactor: None,
         declines: &Declines::new(),
     });
+    // T5-26 (item 387): the page's labels.
     assert!(
-        text.contains("- States: Limited 40.6 %, Capped 40.0 %"),
+        text.contains("- Time by state: Limited 40.6 %, Capped 40.0 %"),
         "{text}"
     );
     assert!(
-        text.contains("dominant): GPU AMD Radeon RX 9070 30.0 %"),
+        text.contains("- Time by limiting part: GPU AMD Radeon RX 9070 30.0 %"),
         "{text}"
     );
     assert!(
@@ -233,9 +234,9 @@ fn a_network_limiter_is_named_without_its_alias_in_the_report() {
     };
     let r = fake_redactor();
     for (code, shown) in [
-        ("NET Wi-Fi", "dominant): Network Wi-Fi 30.0 %"),
-        ("NET wired", "dominant): Network wired 30.0 %"),
-        ("NET {65616a6e...}", "dominant): Network 30.0 %"),
+        ("NET Wi-Fi", "limiting part: Network Wi-Fi 30.0 %"),
+        ("NET wired", "limiting part: Network wired 30.0 %"),
+        ("NET {65616a6e...}", "limiting part: Network 30.0 %"),
     ] {
         let mut a = docs::advice();
         a.workloads[0].limiters[0].name = Line(code.to_owned());
@@ -323,7 +324,7 @@ fn the_report_follows_the_pages_groups() {
         "## To act on",
         "### D1 BIOS update (Setup)",
         "### D8 PATH folder permissions (Setup)",
-        "### X.commit Commit pressure without physical pressure (Across workloads)",
+        "### X.commit Commit limit nearly reached while RAM was free (Across workloads)",
         "### GAME.vram VRAM spill (Gaming)",
         "### GAME.display Frame rate is capped (Gaming)",
         "## Early signals",
@@ -331,8 +332,9 @@ fn the_report_follows_the_pages_groups() {
         "## All good",
         "- D3 Smart Access Memory \\(Resizable BAR\\) (Setup): Resizable BAR is on",
         "## Not enough data",
+        // T5-06 (item 387): the page's label for what a waiting item lacks.
         "- D2 stability watch Memory profile \\(EXPO\\), stability watch (Setup): The System log is not read yet. \
-         Decided once Perfy reads System-log source",
+         Missing inputs: System-log source",
         "## Workloads",
         "## Changes, annotations and runs",
     ];
@@ -349,17 +351,18 @@ fn the_report_follows_the_pages_groups() {
         "{text}"
     );
     assert!(text.contains("  - cause: "), "{text}");
-    assert!(text.contains("  - when: 12 times on 3 days"), "{text}");
+    assert!(text.contains("  - when: 3 times on 3 days"), "{text}");
 }
 
-/// LC-08: "After" names the item it follows by its title; an id of no item of the answer stays as received.
+/// LC-08: "Do first" (T5-15, item 387: the page's label) names the item it follows by its title; an id of no item of
+/// the answer stays as received.
 #[test]
 fn the_after_line_names_items_by_title() {
     let mut advice = docs::advice();
     advice.cross[0].after = vec![Line("D3".to_owned()), Line("D99".to_owned())];
     let text = report(&advice, None);
     assert!(
-        text.contains("- After: Smart Access Memory \\(Resizable BAR\\), D99\n"),
+        text.contains("- Do first: Smart Access Memory \\(Resizable BAR\\), D99\n"),
         "{text}"
     );
 }

@@ -164,7 +164,9 @@ fn sessions_are_listed_newest_first_with_the_events_in_both_themes() {
         assert!(build < gaming, "newest first: {titles:?}");
         assert!(value_of(&h, "Event 1").contains("Sleep: the PC went to sleep"));
         let note = value_of(&h, "Event 2");
-        assert!(note.contains("Annotation: "), "{note}");
+        // T5-28 (item 387): one label, as on the Advice page, not "Annotation: note: ...".
+        assert!(note.contains("Note: new cooler"), "{note}");
+        assert!(!note.contains("Annotation"), "{note}");
         assert!(!note.contains('\u{202e}'), "escaped: {note}");
     }
 }
@@ -246,7 +248,7 @@ fn an_opened_session_shows_its_summary_events_and_episodes_in_both_themes() {
             value_of(&h, &format!("{n} frame rate")),
             "Frame rate: median 144\u{a0}fps, 1\u{a0}% low 62\u{a0}fps"
         );
-        assert!(value_of(&h, &format!("{n} event 1")).contains("Annotation"));
+        assert!(value_of(&h, &format!("{n} event 1")).contains("Note: new cooler"));
         let episode = value_of(&h, &format!("{n} episode 1"));
         assert!(episode.starts_with("Limited by: CPU"), "{episode}");
         assert!(

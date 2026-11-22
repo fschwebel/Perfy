@@ -16,7 +16,7 @@ D5 X3D configuration: advised (Info, confidence medium)
     - Perfy does not check the Xbox Game Bar; reports on these processors say the V-Cache driver uses it to detect games.
 
 D2 Memory profile (EXPO): ok (Info, free, confidence high)
-  Memory runs at 3600 MT/s, the CPU's official speed with 4 modules (rated 6000 MT/s, EXPO). Confidence high: the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers.
+  Memory runs at 3600 MT/s, the CPU's official speed with 4 modules, two per channel (rated 6000 MT/s, EXPO). Confidence high: the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers.
   Evidence:
     - inventory memory.0.part_number: F5-6000J3040G32GX2-FX5
     - inventory memory.0.size: 32 GiB
@@ -34,7 +34,7 @@ D2 Memory profile (EXPO): ok (Info, free, confidence high)
     - inventory memory.3.size: 32 GiB
     - inventory memory.3.configured_speed: 3600 MT/s
     - derived decoded memory.3.part_number: G.Skill DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
-    - fact official memory speed of this CPU: 3600 MT/s with 4 modules (AMD product page, as of 2026-10-03, a fixed specification)
+    - fact official memory speed of this CPU: 3600 MT/s with 4 modules, two per channel (AMD product page, as of 2026-10-03, a fixed specification)
   Notes:
     - With 4 modules (two per channel) the CPU's official speed is 3600 MT/s; Perfy does not advise the modules' rated 6000 MT/s on this configuration.
 

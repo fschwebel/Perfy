@@ -126,7 +126,7 @@ fn expand_all(h: &mut H) {
     for title in [
         "BIOS update",
         "PATH folder permissions",
-        "Commit pressure without physical pressure",
+        "Commit limit nearly reached while RAM was free",
         "VRAM spill",
         "Frame rate is capped",
         "All-core CPU-bound builds",
@@ -206,7 +206,9 @@ fn a_row_expands_in_place_and_several_can_be_open_in_both_themes() {
         let mut h = advice_harness(look);
         assert_eq!(
             value_of(&h, "D1 finding"),
-            "The BIOS dated 2025-02-14 is older than the newest known release 1.B60 (2026-09-03)."
+            "Update the BIOS: the BIOS is older than 1.B60 dated 2026-09-03, the newest release for this board in the \
+             facts file (recorded on 2026-10-03), and the processor runs microcode 0xB404027, older than 0xB404032, \
+             the first revision with AMD's security fix AMD-SB-7033 (EntrySign)."
         );
         assert_eq!(value_of(&h, "D1 cost"), "Setup \u{b7} Free");
         assert_eq!(
@@ -215,14 +217,16 @@ fn a_row_expands_in_place_and_several_can_be_open_in_both_themes() {
         );
         assert_eq!(
             value_of(&h, "GAME.vram finding"),
-            "Graphics memory (VRAM) was full in 6.2 % of 16 h of gaming over 4 days, and the game's data spilled to \
-             system memory in 2.1 %: the GPU then waits for the slower system memory, which shows as stutter."
+            "Graphics memory (VRAM) was under pressure in 6.2 % of 16 h of gaming over 4 days, and the game's data \
+             spilled to system memory in 2.1 %: the GPU then waits for the slower system memory, which shows as \
+             stutter."
         );
         click(&mut h, "BIOS update");
         assert_eq!(value_of(&h, "D1 details"), "Free, confidence medium");
         assert_eq!(
             value_of(&h, "D1 action 2"),
-            "2. Update the BIOS from the board vendor's support page."
+            "2. Read the release notes before flashing: BIOS updates are often one-way (many boards refuse to go back \
+             to an older version), and a release can reset or remove settings."
         );
         assert!(
             top(&h, "D1 action 2") < top(&h, "D8 state"),
@@ -250,18 +254,18 @@ fn the_cause_and_when_are_lifted_into_the_row_in_both_themes() {
         assert_eq!(
             value_of(&h, "X.commit finding"),
             format!(
-                "model-runner.exe 64 % of the commit charge, unattributed 9 %; Local AI 100 %; 12 times on 3 days; \
-                 longest 41 s on {local}"
+                "model-runner.exe 64 % of the commit charge, unattributed 9 %; Local AI 100 %; 3 times on 3 days, 36 \
+                 min in all; longest 14 min on {local}"
             )
         );
-        click(&mut h, "Commit pressure without physical pressure");
+        click(&mut h, "Commit limit nearly reached while RAM was free");
         assert_eq!(
             value_of(&h, "X.commit cause"),
             "model-runner.exe 64 % of the commit charge, unattributed 9 %; Local AI 100 %"
         );
         assert_eq!(
             value_of(&h, "X.commit when"),
-            format!("12 times on 3 days; longest 41 s on {local}")
+            format!("3 times on 3 days, 36 min in all; longest 14 min on {local}")
         );
         // Each once: the open row's second line is the summary, not the cause and when again.
         assert!(!has_value(&h, "X.commit finding"));
@@ -272,7 +276,7 @@ fn the_cause_and_when_are_lifted_into_the_row_in_both_themes() {
         );
         click(
             &mut h,
-            "Evidence of Commit pressure without physical pressure (2)",
+            "Evidence of Commit limit nearly reached while RAM was free (2)",
         );
         let first = value_of(&h, "X.commit evidence 1");
         assert!(!first.contains("model-runner"), "{first}");
@@ -339,7 +343,7 @@ fn early_signals_are_information_with_their_data_period_in_both_themes() {
         assert_eq!(value_of(&h, "BUILD.cpu state"), "Early signal");
         assert_eq!(
             value_of(&h, "BUILD.cpu data period"),
-            "Based on 1.0 h of compiling in 4 sessions on 2 days, 2026-10-03 to 2026-10-04"
+            "Based on 1.0 h of compiling in 4 builds on 2 days, 2026-10-03 to 2026-10-04"
         );
         assert_eq!(
             marker_colour(&h, "BUILD.cpu state"),
@@ -370,7 +374,7 @@ fn passing_checks_are_one_line_each_and_not_applicable_ones_are_hidden_in_both_t
         click(&mut h, "All good (1)");
         assert_eq!(
             value_of(&h, "D3 all good"),
-            "Smart Access Memory (Resizable BAR): Resizable BAR is on: the discrete GPU maps 16 GiB."
+            "Smart Access Memory (Resizable BAR): Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM."
         );
         assert_eq!(value_of(&h, "D3 state"), "Ok");
         click(&mut h, "Not enough data (1)");
@@ -707,19 +711,20 @@ fn after_and_the_collapsible_headers_name_items_by_title_in_both_themes() {
         let mut advice = docs::advice();
         advice.cross[0].after = vec![Line("D3".to_owned()), Line("D99".to_owned())];
         let mut h = reply_harness(advice, look);
-        click(&mut h, "Commit pressure without physical pressure");
+        click(&mut h, "Commit limit nearly reached while RAM was free");
         assert_eq!(
             value_of(&h, "X.commit after"),
             "Smart Access Memory (Resizable BAR), D99"
         );
         assert!(h.query_by_label_contains("of X.commit").is_none());
         assert!(
-            h.query_by_label("Evidence of Commit pressure without physical pressure (2)")
+            h.query_by_label("Evidence of Commit limit nearly reached while RAM was free (2)")
                 .is_some()
         );
         assert_eq!(
             value_of(&h, "X.commit notes 1"),
-            "No RAM purchase: a full commit limit with free RAM is fixed by the pagefile, not by more RAM."
+            "No RAM purchase: more RAM would also raise the commit limit, but a larger page file raises it for free \
+             while the RAM is not full."
         );
         // D3 is on the page (All good): a link; D99 is not: plain text.
         assert!(
@@ -742,7 +747,7 @@ fn after_and_the_collapsible_headers_name_items_by_title_in_both_themes() {
 fn after_names_a_check_outside_the_answer_by_its_title_in_both_themes() {
     for look in [DARK, LIGHT] {
         let mut h = advice_harness(look);
-        click(&mut h, "Commit pressure without physical pressure");
+        click(&mut h, "Commit limit nearly reached while RAM was free");
         assert_eq!(value_of(&h, "X.commit after"), "Commit pressure");
         // The value sits on the line of its label.
         let text_top = |text: &str| {
@@ -770,7 +775,7 @@ fn an_after_link_opens_the_item_it_names_in_both_themes() {
         advice.cross[0].after = vec![Line("D1".to_owned()), Line("BUILD.cpu".to_owned())];
         let mut h = reply_harness(advice, look);
         click(&mut h, "Across workloads (1)");
-        click(&mut h, "Commit pressure without physical pressure");
+        click(&mut h, "Commit limit nearly reached while RAM was free");
         assert!(!has_value(&h, "D1 state"), "filtered out by the chip");
         h.get_by_role_and_label(egui::accesskit::Role::Link, "BIOS update")
             .click();

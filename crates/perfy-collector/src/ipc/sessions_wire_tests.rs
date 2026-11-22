@@ -501,3 +501,19 @@ fn absurd_stored_sessions_still_give_a_valid_reply() {
     );
     round_trips(&reply);
 }
+
+/// Item 387 (BC-3120): a duration rounds each unit and chooses its form after rounding; it cut them before ("12 min"
+/// for 779 s, "59 min" for 3,590 s).
+#[test]
+fn a_span_rounds_and_chooses_its_form_after_rounding() {
+    let s = |secs: u64| span(secs * 1_000_000);
+    assert_eq!(s(45), "45 s");
+    assert_eq!(span(59_600_000), "1 min");
+    assert_eq!(s(779), "13 min");
+    assert_eq!(s(3_590), "1 h 00 min");
+    assert_eq!(s(7_470), "2 h 05 min");
+    assert_eq!(s(86_369), "23 h 59 min");
+    assert_eq!(s(86_370), "1 d 0 h");
+    assert_eq!(s(273_600), "3 d 4 h");
+    assert!(span(u64::MAX).ends_with(" h"));
+}

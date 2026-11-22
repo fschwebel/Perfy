@@ -152,6 +152,56 @@ fn inventory() -> InventorySnapshot {
     }
 }
 
+/// An inventory of `items` (key, value), taken at the trace's last tick.
+fn inventory_of(items: &[(&str, &str)]) -> InventorySnapshot {
+    InventorySnapshot {
+        taken_at: last_tick(&fixture_trace()),
+        items: items
+            .iter()
+            .map(|(k, v)| InventoryItem {
+                key: InventoryKey::new(k).expect("key"),
+                value: (*v).to_owned(),
+            })
+            .collect(),
+    }
+}
+
+/// Item 387 (BC-3110): the card's system memory bandwidth uses the channels the modules use, as the advice reads them,
+/// and says "two channels assumed" only when the inventory does not tell; it assumed two channels without saying so.
+#[test]
+fn the_ceiling_names_the_channels_its_bandwidth_assumes() {
+    let mut s = Session::ai(&[Tag::Offload, Tag::Generate], (15 * GIB, 6 * GIB));
+    s.mem_bw_on = true;
+    for (items, channels) in [
+        (
+            vec![
+                ("memory.0.configured_speed", "4800 MT/s"),
+                ("memory.0.bank", "P0 CHANNEL A"),
+                ("memory.1.configured_speed", "4800 MT/s"),
+                ("memory.1.bank", "P0 CHANNEL B"),
+            ],
+            ", two channels).",
+        ),
+        (
+            vec![
+                ("memory.0.configured_speed", "4800 MT/s"),
+                ("memory.0.locator", "DIMM 0"),
+                ("memory.1.configured_speed", "4800 MT/s"),
+                ("memory.1.locator", "DIMM 1"),
+            ],
+            ", two channels assumed).",
+        ),
+    ] {
+        let mut h = source_harness(
+            TraceSource::new(trace(&s)).with_inventory(inventory_of(&items)),
+            DARK,
+        );
+        tall(&mut h);
+        let ceiling = value_of(&h, "AI token ceiling");
+        assert!(ceiling.contains(channels), "{channels} in {ceiling}");
+    }
+}
+
 fn harness(s: &Session, look: Look) -> egui_kittest::Harness<'static, perfy::ui::app::App> {
     let mut h = source_harness(TraceSource::new(trace(s)).with_inventory(inventory()), look);
     tall(&mut h);
@@ -205,11 +255,16 @@ fn an_offloaded_model_shows_its_placement_a_warning_and_the_ceiling() {
             "an offload is a warning"
         );
         let ceiling = value_of(&h, "AI token ceiling");
-        // The advice's wording: a bound ("at most about"), plain words, the whole model as the second bound.
+        // Item 387 (BC-3113): the advice's wording: "about", plain words, the whole model as the second figure, and
+        // why the real rates are higher; never "at most" for a figure below the real limit. One module is one channel
+        // (BC-3110).
         assert!(
-            ceiling.starts_with("At most about ")
+            ceiling.starts_with("About ")
                 && ceiling.contains(" tokens per second as the model is placed now (")
-                && ceiling.ends_with("With the whole model in graphics memory, at most about 28."),
+                && ceiling
+                    .contains(", one channel). With the whole model in graphics memory, about 28.")
+                && ceiling.ends_with("so the real rates are somewhat higher.")
+                && !ceiling.contains("at most"),
             "{ceiling}"
         );
         // H2-17: the same sizes as the placement line, in the same units and number style, and no jargon.
