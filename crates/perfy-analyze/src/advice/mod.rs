@@ -1,4 +1,4 @@
-//! Day-0 advice D1-D14, post-change checks and the stability watch (docs/design/advisor.md §3-§5, M7a).
+//! Day-0 advice D1-D19, post-change checks and the stability watch (docs/design/advisor.md §3-§5, M7a).
 //!
 //! The advisor is a pure function of its [`Inputs`]: the latest inventory snapshot, the inventory change
 //! events, summary telemetry, the platform facts and "now". Each rule gives one [`Item`] whose [`State`] says

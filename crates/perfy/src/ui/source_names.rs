@@ -118,6 +118,14 @@ pub const SOURCES: [SourceName; 24] = [
     ),
 ];
 
+/// Sources that store events rather than catalogue series, so no metric names them (item 409: the collector's
+/// System-log reader, sensors.md), named the same way.
+pub const EVENT_SOURCES: [SourceName; 1] = [s(
+    "eventlog",
+    "Windows System log",
+    "Stop errors, unexpected restarts, graphics driver resets and hardware errors",
+)];
+
 /// The parts of the collector host that report a status of their own while the host runs without them (R28-F02;
 /// `perfy-collector` `exits::Cause::part`, D30): not catalogue sources, but named the same way.
 pub const HOST_PARTS: [SourceName; 2] = [
@@ -137,6 +145,7 @@ pub const HOST_PARTS: [SourceName; 2] = [
 pub fn lookup(id: &str) -> SourceName {
     SOURCES
         .iter()
+        .chain(EVENT_SOURCES.iter())
         .chain(HOST_PARTS.iter())
         .copied()
         .find(|s| s.id == id)
@@ -675,6 +684,12 @@ mod tests {
     fn the_collector_host_parts_have_names() {
         assert_eq!(display_name("host-runtime"), "Collector runtime");
         assert_eq!(display_name("host-store"), "Collector store");
+    }
+
+    /// Item 409: the System-log reader is named, not shown by its id.
+    #[test]
+    fn the_system_log_source_has_a_name() {
+        assert_eq!(display_name("eventlog"), "Windows System log");
     }
 
     #[test]
