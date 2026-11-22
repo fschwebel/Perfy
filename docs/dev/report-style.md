@@ -20,7 +20,7 @@ Status: v1, revised 2026-11-07
 | Cross-check (V7) | `docs/hardware/cross-check.md` (not written yet) | protocol in [testing.md](testing.md) |
 | Acceptance (V4), overhead (V5) | `docs/dev/acceptance.md` (not written yet), [overhead.md](overhead.md) | protocol in [testing.md](testing.md) |
 | Run records | `docs/dev/runs/<id>.md` | command, start UTC, ETA, end criteria, stop procedure |
-| Review reports on request | Markdown file in the repository or a local folder | UI/UX, code quality, security assessment; nothing is uploaded unless the user asks |
+| Review reports on request | Markdown file in the repository or a local folder | UI/UX, code quality, security assessment |
 
 ## 2. Wording
 
