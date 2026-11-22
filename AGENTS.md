@@ -133,6 +133,10 @@ Details: [docs/dev/testing.md](docs/dev/testing.md). Summary:
   on main, run `cargo xtask check --full` once there, and fast-forward main only if it exits 0; main never holds an
   ungated tree.
 - The orchestrator integrates their commits and alone edits `docs/dev/PROGRESS.md` and the root `Cargo.toml`.
+- A parallel track does not edit `docs/dev/bug-classes.md`: it writes its new or changed bug-class entries, in
+  the file's format, in its report, and its commit message names the classes; the orchestrator adds the entries
+  with the integration. Tracks that all append to that file conflict at every integration, each conflict costs
+  a gate, and git's union merge was measured to move an edited line into another entry without a conflict.
 - Save progress on disk often (commits, run records, PROGRESS.md), so that work survives an interruption.
 
 ## 6. Privileged execution
