@@ -15823,6 +15823,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-22 (item 405): GAME.cpu1t's frame-cap step (removed with `FPS_OVER_REFRESH` and
     `game_fps_over_refresh`) and GAME.display's refresh step (fixed). The texts that name the mode's rate stay until
     RD-08 (open).
+  - 2026-11-22 (item 408): every open instance fixed (GAME.display's summaries and cap steps, GAME.gpu's text and
+    bound, GAME.gpupower, GAME.cpu1t's cap step back on the running rate).
 
 ### BC-3147 A GPU or VRAM purchase without the laptop test
 
@@ -15843,23 +15845,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 
 ### BC-3148 A ceiling that does not say what kind of figure it gives
 
-- **Class**: a gain figure is printed without its kind, so an estimate reads as a bound: the window put every
-  ceiling under "Upper bound of the gain", estimates included.
-- **Seen in**: item 405 (2026-11-22, REL-F04): X.memory's token rate and AI.bandwidth's formula (estimates without the
-  word), BUILD.link, BUILD.cpu and RENDER.cpu, GAME.ecores, AI.membw's memory profile and X.cooling (bounds without
-  the word); VR.gpu's assumed tier (BC-3152).
-- **Search**: every `item.ceiling =` of `crates/perfy-analyze/src/advice/workload_*.rs`: each states its kind now:
-  upper bounds (GAME.gpu already did; BUILD.link, BUILD.cpu and RENDER.cpu, GAME.ecores, AI.membw's memory profile,
-  X.cooling "measured on this PC", fixed), estimates (AI.membw's placement and GAME.gpupower already did; AI.bandwidth
-  and X.memory, fixed); X.power's ceilings give no figure (fine); GAME.display's are removed (BC-3155). Outside these
-  files, the day-0 ceilings say "at most" or "up to" without naming the kind: D12 (`cpu_rules.rs`), D2 (`rules.rs`),
-  D6 (`slots.rs`), D11 (`ssd.rs`, no figure) (open).
-- **Regression test**: `perfy-analyze` `advice::workload_rules::reliability_tests::the_token_rate_ceilings_say_they_are_estimates`
-  and `the_bounds_say_they_are_upper_bounds` (both fail before the fix), and the workload property test
-  `advice_never_buys_early_ranks_free_fixes_first_and_cites_evidence` (every ceiling with a share, a ratio or a token
-  rate names its kind).
-- **Instances**:
-  - 2026-11-22 (item 405): the ceilings above (fixed); the day-0 ceilings (open, outside the workload rules).
+- **Search** (item 410): the day-0 ceilings (`rg -n "ceiling = Some" crates/perfy-analyze/src/advice/{rules,slots,
+  cpu_rules,ssd,wired_link}.rs`): D2 and D9 "an upper bound from the memory's theoretical speed", D12 "an upper
+  bound: the size of the reservation, read from the graphics driver", D11 "an upper bound measured on this PC" and
+  "an estimate from how most TLC and QLC SSDs work, not a speed measured on this drive" (fixed); D19's new ceiling
+  says "an upper bound" (built that way). The window's hand-written fixture `crates/perfy/tests/common/docs.rs`
+  keeps D2's former text (open, cosmetic).
+- **Regression test** (added): `tests/advice.rs` golden helper and `rules_never_cite_or_fire_on_evidence_they_were_not_given`
+  (every day-0 ceiling names its kind); the unit tests `d2_counts_the_modules_per_channel_from_their_channels`,
+  `d9_ceiling_has_no_formula`, `d12_advises_giving_back_an_unused_reservation` and the two SSD fill tests (fail before
+  the fix).
+- **Instances** (added):
+  - 2026-11-22 (item 410): the day-0 ceilings (fixed).
 
 ### BC-3149 A label that names one kind for every value under it
 
@@ -15970,23 +15967,19 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   before the fix: "(1.82 ×)").
 - **Instances**:
   - 2026-11-22 (item 405): GAME.display (fixed); the SPIN-CAP sentence and GAME.gpu's bound (open).
+  - 2026-11-22 (item 408): the SPIN-CAP state and GAME.gpu's bound (fixed), and found in the search: GAME.gpupower's
+    "close to the refresh" and GAME.cpu1t's cap step, both per game now (fixed). Open: GAME.vsync's "inside the VRR
+    range" test still takes one median over the sessions at the running rate (it suppresses the item; it gives no
+    figure).
 
 ### BC-3156 A default setting taken as the configured one
 
-- **Class**: a text takes a setting's default for its value while Perfy does not read the setting, so the step can
-  lower a value the user set or claim a cap that is not the one in force.
-- **Seen in**: item 405 (2026-11-22, REL-F19): BUILD.vmcap called half of the RAM "WSL's default memory cap" and told a
-  file Perfy did not read to be raised, or created with a line "that raises it".
-- **Search**: the texts that state a value Perfy does not read (`rg -n "memory=|default memory cap|Perfy reads only|did
-  not check" crates/perfy-analyze/src/advice`): BUILD.vmcap (fixed: the summary says "unless .wslconfig sets another",
-  the steps set the line only when it is missing or lower); GAME.display's running refresh rate (BC-3146); D4's note
-  "Virtual machines held about half of the RAM together, WSL's default memory cap, ..." (`rules.rs`, outside the
-  workload rules, open); D14's limits (read by the broker, fine).
-- **Regression test**: `perfy-analyze`
-  `advice::workload_rules::reliability_tests::the_wsl_cap_texts_hold_whether_or_not_wslconfig_sets_the_memory` (fails
-  before the fix).
-- **Instances**:
-  - 2026-11-22 (item 405): BUILD.vmcap (fixed); D4's note (open).
+- **Search** (item 410): D4's note (fixed: "half of the RAM is WSL's memory cap unless .wslconfig sets another, so
+  no lower WSL cap is advised"; `rules.rs`).
+- **Regression test** (added): `perfy-analyze` `advice::rules::tests::d4_names_wsl_only_when_it_ran` (fails before
+  the fix: "WSL's default memory cap").
+- **Instances** (added):
+  - 2026-11-22 (item 410): D4's note (fixed).
 
 ### BC-3157 A laptop step that does not tell battery from AC power
 
@@ -16004,6 +15997,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   fix).
 - **Instances**:
   - 2026-11-22 (item 405): GAME.display (fixed); GAME.ecores and GAME.gpupower (open).
+  - 2026-11-22 (item 408): GAME.ecores' plan and mode steps and GAME.gpupower (fixed); GAME.display's step now gated
+    on the capped time on mains power.
 
 ### BC-3158 Hardware threads counted as equal across core types
 
@@ -16067,6 +16062,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     cards one that only encodes can be taken for the card the frames are drawn on (`GpuSignals::load` would not);
     `xtask/src/calibrate.rs` signal `g` calibrates the idle gate's `IDLE_GPU` with the gate's measure, which did not
     change, but its comment still calls it "g as the classifier computes it".
+  - 2026-11-22 (item 408): `Inventory::render_gpu` (fixed); `xtask/src/calibrate.rs` comment "g as the classifier
+    computes it" (open, outside these files).
 
 ### BC-3143 A tie order that relies on a correction some seconds cannot have
 
@@ -16135,6 +16132,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     (GAME.display, GAME.vsync, GAME.gpu, GAME.cpu1t); `perfy-collect` `inventory.rs:153-155` writes the EDID preferred
     timing as `display.<i>.mode` (a monitor fact, right as such, named "mode"). Related: `workload_rules.rs:2230-2232`
     takes an EDID rate up to 1 000 Hz, the native rate of the fastest monitors sold in 2026, exactly at the bound.
+  - 2026-11-22 (item 408): the classifier's CAPPED tests and spin targets (fixed). Outside these files:
+    `perfy-collector` `doctor.rs:615` prints `display.N.mode` as "display 0: <monitor> 3840x2160 60.00 Hz" without
+    saying it is the preferred timing (open); `perfy-collect` `inventory.rs:153-155` names the fact `mode` (documented
+    as the EDID preferred timing in sensors.md, fine).
 
 ### BC-3161 A clock's display scale applied to every hertz quantity
 
@@ -16153,3 +16154,193 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     reads "0 MHz") and `:580` (`display_scale`: GHz); `ui/widgets/live.rs:54` (the widths reserved for hertz values) and
     `ui/pages/history/axis.rs:686`. The History picker lists every stored series, so `session.display.refresh` reads
     in MHz there until the window formats it in Hz.
+  - 2026-11-22 (item 408): `format.rs` and `live.rs` (fixed); `axis.rs` needed no change.
+
+### BC-3180 A slow series' samples counted or joined as seconds
+
+- **Class**: a series written every few seconds (the battery source's `power.ac`, every 5 s) is counted sample by
+  sample as if each were a second, or joined to per-second labels by exact tick, so durations come out several times
+  too short or most seconds read no value.
+- **Seen in**: item 408 (2026-11-22), reading the power source of each GAME second for G-08.
+- **Search**: the readers of slow series in the advice inputs (`rg -n "\"power\.ac\"|\"disk\.temp\"|battery\."
+  crates/perfy-collector/src`): item 408's `workload_cmd::game_seconds` (the newest sample within 10 s,
+  `latest_at`, fine); `advice_cpu::ac_power` (D13) counts `power.ac` samples as seconds, so D13's evidence "on battery
+  N and on AC power M of the recorded time" gives durations five times too short (open, outside item 408's files; the
+  ratio that decides `mostly_on_battery` is right); `nvme_temp_peaks` takes a maximum of `disk.temp` (fine).
+- **Regression test**: `perfy-collector`
+  `workload_cmd::tests::the_game_seconds_give_each_sessions_rate_and_power_source` (5 s samples stand for the
+  seconds within 10 s; a sample older than that, or a value other than 0 or 1, is no reading).
+- **Instances**:
+  - 2026-11-22 (item 408): `game_seconds` (written with the hold); D13's `ac_power` (open).
+
+### BC-3181 A bound taken against a rate that can be below the true one
+
+- **Class**: an upper bound divides by a display rate that can be lower than the one in force (the monitor's EDID
+  preferred timing, while Windows can run the display faster), so the figure is not a bound.
+- **Seen in**: item 408 (2026-11-22, RD-08): GAME.gpu's `min(1 / (1 − x), refresh / fps)` on the preferred 60 Hz of
+  a monitor run at 144 Hz gave "at most 33 %" where up to 3.2 times was possible.
+- **Search**: the bounds and "close to the refresh" tests with a display rate (`rg -n "hz / f|GPU_AT_REFRESH|AT_REFRESH"
+  crates/perfy-analyze/src/advice`): GAME.gpu and GAME.gpupower (fixed: `refresh::bound_rate`, the running rate, else
+  the monitor's highest advertised rate, else the preferred mode); GAME.display's figures (removed by REL-F16).
+- **Regression test**: `perfy-analyze`
+  `advice::workload_rules::refresh::tests::without_a_reading_the_gpu_bound_takes_the_monitors_highest_rate` (fails
+  with the preferred mode: 1.33 ×).
+- **Instances**:
+  - 2026-11-22 (item 408): GAME.gpu and GAME.gpupower (fixed).
+
+### BC-3182 Frame-rate figures mixed across sessions run under different conditions
+
+- **Class**: a GAME item compares one median of the sessions' frame rates with one display rate, though the window
+  holds sessions run at another refresh rate (before a refresh change the item itself advised) or, on a laptop, on
+  battery (a battery cap of 30 fps), so the item describes a setup that is no longer in force or is the battery's.
+- **Seen in**: item 408 (2026-11-22, RD-08, G-08): after "Set the refresh rate to 144 Hz" was followed, the sessions
+  vsync'd at 60 fps kept the median at 60 and the item would have told the user to raise a cap "held at 60 fps".
+- **Search**: the GAME items' frame-rate figures (`rg -n "median_fps|capped_fps|ctx.sessions\(w\)"
+  crates/perfy-analyze/src/advice`): GAME.display, GAME.gpu, GAME.gpupower, GAME.vsync's VRR-range test, GAME.cpu1t's
+  cap (fixed: `refresh::game_rate`, the sessions at the latest running rate, a laptop's sessions mostly on mains);
+  GAME.ecores and GAME.disk name games only (fine); VR, AI and RENDER compare no frame rate with a display rate.
+- **Regression test**: `perfy-analyze` `refresh::tests::sessions_at_another_rate_are_left_out_of_the_frame_rates`,
+  `a_laptops_sessions_on_battery_are_left_out_of_the_frame_rates`.
+- **Instances**:
+  - 2026-11-22 (item 408): the five GAME items above (fixed).
+
+### BC-3170 A wording check that reads a name the user types as a formula or a key
+
+- **Class**: `words::problems` flags a name the user reads or types in Windows as a forbidden form: a setting whose
+  name ends in x before a bracket ("Intel VT-x (Intel)") as the formula marker "x (", a console file
+  ("services.msc") as an inventory key; the checks then carry exclusions that can hide a real finding of that form.
+- **Seen in**: item 402 (TC-N1, TC-N2, 2026-11-22), excluded in `tests/advice.rs` until item 410.
+- **Search**: each marker and pattern of `words::problems` against the names the texts use (`rg -n "\.msc|\.cpl|
+  VT-x|max \(" crates/perfy-analyze/src/advice`): the "x (" marker (fixed: an x after a letter, digit, hyphen,
+  underscore or dot ends a word and is no formula; "max (" was flagged as well); the key rule's file extensions
+  (fixed: `.msc` and `.cpl` join `.exe`, `.ps1`, `.dll`, `.sys`, `.msi`); "× (", " = ", "≤", "§", ".md", "<i>" and
+  the id rule (no name the texts use has them, fine).
+- **Regression test**: `perfy-analyze`
+  `advice::words::tests::a_setting_name_ending_in_x_and_a_console_file_pass_the_wording_check` (fails before the
+  fix: `marker "x ("` on "Intel VT-x (Intel)"), and `tests/advice.rs`
+  `rules_never_cite_or_fire_on_evidence_they_were_not_given` without its exclusions.
+- **Instances**:
+  - 2026-11-22 (item 410): D1's virtualization setting and D5's service step (fixed in the check, texts unchanged).
+
+### BC-3171 An advised item without a step left to the generic fallback
+
+- **Class**: a rule ends advised with no step in a case it can tell (no step applies), so `evaluate` shows it as
+  information with the generic `NO_STEP_NOTE`, while its summary and notes still read as advice ("Advised: ...").
+- **Seen in**: item 403 (REL-F01, 2026-11-22): D4 when no page file up to the RAM clears its trigger, or the custom
+  page file already has the size, without a WSL or model step; excluded in `tests/advice.rs` until item 410.
+- **Search**: the day-0 rules that can end advised with an empty step list (the property test asserts no
+  `NO_STEP_NOTE` over 3 000 random cases, now without exclusions): D4 (fixed: information written for the case); D18
+  (new: information when every step is in X3D configuration or Hybrid processor setup); the workload items (their
+  property test asserts the same, no instance).
+- **Regression test**: `perfy-analyze` `advice::rules::tests::d4_without_a_step_that_applies_is_information_that_says_why`
+  (fails before the fix: advised Warning without a step).
+- **Instances**:
+  - 2026-11-22 (item 410): D4 (fixed).
+
+### BC-3172 A step that two items give on one PC
+
+- **Class**: two items give the same step for one setting on the same PC, each with its own reason, so the user
+  reads it twice and "To act on" counts it twice.
+- **Seen in**: item 410 (2026-11-22): D18 checks the power plan and mode on every PC while D5 (X3D) and D13 (hybrid)
+  check them on theirs; D17 and D11 both concern free space on the Windows drive.
+- **Search**: the step texts that several items build (`rg -n "Select the Balanced power plan|power mode other than|
+  Turn Game Mode on|Free space on" crates/perfy-analyze/src/advice`): D18 against D5 and D13 (fixed by design: D18
+  names the other item instead, `power_settings::given_by`); D17 against D11 (note points to SSD fill level);
+  GAME.ecores (`workload_cpu.rs`) repeats D13's Game Mode, plan and mode steps on a hybrid PC (open, outside the
+  setup checks); the X3D workload items refer to D5 (`D5_STEP`, fine).
+- **Regression test**: `perfy-analyze` `advice::power_settings::tests::a_step_another_item_gives_is_not_repeated` and
+  `on_a_hybrid_pc_the_plan_step_is_given_once`; `tests/advice.rs`
+  `a_filled_ssd_that_writes_slower_gets_the_fill_level_advice_and_the_hard_disk_is_left_out` (D17's note).
+- **Instances**:
+  - 2026-11-22 (item 410): D18 and D17 (built that way); GAME.ecores (open).
+
+### BC-3186 A Perfy process that leaves Windows' default error mode, so a DLL the loader cannot map stops a thread on a modal dialog
+
+- **Class**: a process that loads DLLs (its own explicit loads, a vendor library, a library's dependency, PDH's
+  Perflib providers, the graphics driver) without `SEM_FAILCRITICALERRORS` in its error mode: when the loader cannot
+  map one (a file that is not a PE image, a damaged or planted file, a broken dependency), Windows shows a modal Bad
+  Image dialog and the thread waits until someone clicks OK. In session 0, in a broker helper or in an unattended
+  run nobody does: the source hangs until a watchdog ends it, a test until its limit.
+- **Seen in**: item 414 (2026-11-22): a gate started from PowerShell ran `perfy-broker` `tests/wksta_diag.rs`
+  `user_the_record_names_where_wkscli_came_from`, whose copy of `rm_probe` (U4, default DLL search) reached a planted
+  `wkscli.dll` that is not a PE image; the copy showed a Bad Image dialog (on the lock screen too) and the test
+  waited for its 120 s limit. From Git Bash (children inherit 0x0003) it returned 193 at once. No Perfy binary set
+  its error mode.
+- **Search**: the first statement of every `main()` (`rg -n "fn main\(\)" crates --type rust`); the loads in
+  processes that may not set it (`rg -n "LoadLibrary" crates --type rust`).
+- **Prevention**: every binary's first statement is `perfy_win::errormode::turn_off_dialogs()` (adds
+  `SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX`, keeps the inherited bits, never `SEM_NOGPFAULTERRORBOX`); the
+  verified vendor loader turns the dialogs off before its `LoadLibraryExW` in any process; a new binary is added to
+  `perfy-probe` `tests/first_in_main.rs`.
+- **Regression test**: `perfy-probe` `tests/first_in_main.rs` `every_binary_turns_the_loader_dialogs_off_first_in_main`;
+  `perfy-broker` `tests/wksta_diag.rs` `user_a_helper_started_with_the_default_error_mode_turns_the_dialogs_off_itself`
+  (record 0x00000000 before the fix) and `user_the_record_names_where_wkscli_came_from` (U4 started with the default
+  mode, killed after 15 s); `perfy-win` `vendor::tests::a_verified_load_turns_the_loader_dialogs_off_first` (mode 0
+  before the fix) and `errormode::tests`.
+- **Instances**:
+  - 2026-11-22 (item 414): `perfy-collector`, `perfy-broker` (service, console, helpers), `rm_probe` (coordinator,
+    SDK helper, workstation helper), `perfy-agent`, `perfy`, `perfy-probe`, the examples `gallery`, `adlx_dump`,
+    `adl_dump`, `power_cap_probe`, and `perfy_win::vendor` `load_verified` and `load_test_dll`: fixed. Not changed:
+    `perfy-msi-lint` (development tool), `xtask` (std only), the custom-action DLL (a DLL must not change the error
+    mode of Windows Installer's process).
+
+### BC-3187 A test that makes the loader fail in a process whose error mode came from the shell
+
+- **Class**: a test that plants a file that is not a PE image, loads a DLL whose initialisation fails, or starts a
+  child that may fail before its `main`, in a process (or a child) whose error mode it does not set: from a shell
+  that passes Windows' default down, the loader shows a modal dialog and the test waits for its limit; from Git Bash
+  (dialogs off) the same test passes at once, so the usual gate hides it.
+- **Seen in**: item 414 (2026-11-22), `perfy-broker` `tests/wksta_diag.rs`; found by search:
+  `perfy-win` `dll::tests::search_no_longer_reaches_the_current_folder` and
+  `vendor::tests::a_planted_dependency_next_to_a_vendor_dll_is_not_used` (in-process loads that reach a non-PE file
+  by design), `helper::tests::os_measure_what_a_helper_inherits` (its Win32k cases end helpers with
+  STATUS_DLL_INIT_FAILED before main), `perfy-probe` `tests/planted_dll.rs` and `perfy-elevated-tests`
+  `v9_planted_dll_next_to_a_staged_exe_is_not_loaded` (a regression would stop the copy before its main).
+- **Search**: `rg -n "not a PE|planted|0xC000_0142|STATUS_DLL_INIT" crates --type rust`, and the tests that start a
+  child under a mitigation that can fail its start.
+- **Prevention**: testing.md section 1 "No test leaves a modal dialog": turn the dialogs off in the test process
+  first (its children inherit them off); in a crate without `perfy-win`, end the child after a limit.
+- **Regression test**: none of its own: the tests above pass from Git Bash with or without the change, and a check
+  from a default-mode start without it would show the dialog; `perfy-win` `errormode::tests::a_child_inherits_the_mode_unless_created_with_the_default_mode`
+  checks the inheritance the fix relies on.
+- **Instances**:
+  - 2026-11-22 (item 414): the five tests of "Seen in": fixed (the elevated one ends its copy after 30 s).
+
+### BC-3188 A test of a binary's handling of a loader failure that lets the binary inherit the test runner's error mode
+
+- **Class**: a test that starts a Perfy binary to check what it does when a DLL fails to load, while the binary
+  inherits the error mode of the test process and so of the shell that started the gate: the result depends on that
+  shell (Git Bash's dialogs-off mode made `rm_probe` look correct), as BC-64's restricted DLL search did for unit
+  tests.
+- **Seen in**: item 414 (2026-11-22): `perfy-broker` `tests/wksta_diag.rs` `helper_copy_record` started the copy with
+  `Command::output()`, inheriting the mode.
+- **Search**: tests that start a shipped or probe binary next to a planted file or with a failing dependency
+  (`rg -n "CARGO_BIN_EXE_|copy\(" crates/*/tests --type rust` and the planted-file search of BC-3187).
+- **Prevention**: such a test creates the binary with `CREATE_DEFAULT_ERROR_MODE` (Windows' default whatever
+  started the gate) and ends it after a short limit.
+- **Regression test**: `perfy-broker` `tests/wksta_diag.rs`
+  `user_a_helper_started_with_the_default_error_mode_turns_the_dialogs_off_itself` (fails with 0x00000000 without the
+  fix whatever the shell).
+- **Instances**:
+  - 2026-11-22 (item 414): `tests/wksta_diag.rs` (fixed); `perfy` `tests/cli_marks.rs` starts `perfy` with
+    `CREATE_DEFAULT_ERROR_MODE` for the same reason. No other test checks a binary's own handling of a load failure.
+
+### BC-3189 A child that inherits Perfy's error mode where the user's program should keep its own
+
+- **Class**: `CreateProcess` passes the parent's error mode to the child unless `CREATE_DEFAULT_ERROR_MODE` is given;
+  once a Perfy process turns its dialogs off, every program it starts for the user would run with them off too (a
+  missing DLL in a benchmark command would end it with 0xC0000135 and no dialog naming the DLL; Explorer would not
+  prompt for a drive that is not ready), while a program of the user should behave as without Perfy.
+- **Seen in**: item 414 (2026-11-22), the review of every process start before the change took effect.
+- **Search**: `perfy_win::helper::spawn_inner` (the one `CreateProcessW`), `start_elevated` (`ShellExecuteExW`),
+  `rg -n "process::Command|Command::new\(" crates --type rust` outside tests.
+- **Prevention**: each start decides: Perfy's own children and PresentMon inherit (dialogs off also before their
+  `main`); a program of the user is created with `perfy_win::errormode::user_program_flags()`.
+- **Regression test**: `perfy-win` `helper::tests::a_helper_inherits_the_dialogs_off_and_a_program_gets_the_default_mode`
+  (program 32769 instead of 0 without the change) and `a_program_keeps_the_dialogs_off_that_the_starting_shell_turned_off`;
+  `perfy` `tests/cli_marks.rs` `os_run_gives_the_command_the_error_mode_perfy_was_started_with` (32769 instead of 0
+  without the flag).
+- **Instances**:
+  - 2026-11-22 (item 414): `start_program` (the window's agent, Explorer, Task Manager) and `perfy run`'s command:
+    fixed. Broker helpers, PresentMon, rm_probe and workstation helpers, the agent's worker: inherit by decision;
+    `start_elevated`: created by Windows' elevation service, inherits nothing.
