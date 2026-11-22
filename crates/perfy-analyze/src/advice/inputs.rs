@@ -283,7 +283,8 @@ pub struct NetworkSummary {
 /// The System-log providers the stability watch reads (advisor.md §5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LogProvider {
-    /// `Microsoft-Windows-WHEA-Logger`: events 17, 18, 19 and 47.
+    /// `Microsoft-Windows-WHEA-Logger`: events 18, 19 and 47 (D-09: not 17, a corrected error whose component is
+    /// usually a PCI Express link).
     WheaLogger,
     /// `Microsoft-Windows-Kernel-Power`: event 41.
     KernelPower,
@@ -300,14 +301,42 @@ impl LogProvider {
         }
     }
 
-    /// Whether event `id` of this provider counts for the stability watch.
+    /// Whether event `id` of this provider counts for the stability watch ([`WATCHED_EVENTS`]).
     pub fn counts(self, id: u32) -> bool {
-        match self {
-            LogProvider::WheaLogger => matches!(id, 17 | 18 | 19 | 47),
-            LogProvider::KernelPower => id == 41,
-            LogProvider::BugCheck => id == 1001,
-        }
+        WATCHED_EVENTS
+            .iter()
+            .any(|(p, ids)| *p == self && ids.contains(&id))
     }
+}
+
+/// The System-log events the stability watch counts, per provider (advisor.md §5). D-09 (2026-11-22): WHEA-Logger
+/// event 17 is left out: it is a corrected hardware error whose component is usually a PCI Express root port or
+/// endpoint, logged on some PCs before any memory change, while the watch's step rolls the memory back.
+pub const WATCHED_EVENTS: [(LogProvider, &[u32]); 3] = [
+    (LogProvider::WheaLogger, &[18, 19, 47]),
+    (LogProvider::KernelPower, &[41]),
+    (LogProvider::BugCheck, &[1001]),
+];
+
+/// The events of [`WATCHED_EVENTS`] as D2's steps name them, "WHEA-Logger events 18, 19 or 47, Kernel-Power 41 or
+/// BugCheck 1001" (D-09: the steps name what the watch counts).
+pub fn watched_events_text() -> String {
+    let or_list = |items: &[String]| match items {
+        [init @ .., last] if !init.is_empty() => format!("{} or {last}", init.join(", ")),
+        _ => items.concat(),
+    };
+    let parts: Vec<String> = WATCHED_EVENTS
+        .iter()
+        .map(|(p, ids)| {
+            let numbers: Vec<String> = ids.iter().map(u32::to_string).collect();
+            if numbers.len() > 1 {
+                format!("{} events {}", p.name(), or_list(&numbers))
+            } else {
+                format!("{} {}", p.name(), or_list(&numbers))
+            }
+        })
+        .collect();
+    or_list(&parts)
 }
 
 /// One System-log event.

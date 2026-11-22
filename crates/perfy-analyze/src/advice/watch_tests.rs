@@ -179,6 +179,27 @@ fn stability_watch_alerts_on_whea_errors_in_the_window_only() {
     assert_eq!(item.evidence.len(), 2, "the change and one event");
 }
 
+/// D-09: WHEA-Logger event 17 is a corrected error, usually of a PCI Express link, logged on some PCs before any
+/// memory change; it raised the alert whose step rolls the memory back. Events 18, 19 and 47 still count.
+#[test]
+fn stability_watch_does_not_count_whea_logger_event_17() {
+    let watch = |id: u32| {
+        let log = [event(1, LogProvider::WheaLogger, id)];
+        stability_watch(None, &expo_on(3), Some(&log), Timestamp::from_secs(NOW)).expect("watch")
+    };
+    let corrected = watch(17);
+    assert_eq!(
+        corrected.state,
+        State::Watching {
+            until: Date::new(2026, 10, 15)
+        }
+    );
+    assert_eq!(corrected.evidence.len(), 1, "the change only");
+    for id in [18, 19, 47] {
+        assert_eq!(watch(id).state, State::Alert, "WHEA-Logger {id}");
+    }
+}
+
 #[test]
 fn stability_watch_completes_without_events() {
     // 250 (DEC-207): a time-bound check that found nothing expires after its window.
@@ -279,6 +300,34 @@ fn x3d_history_names_recent_regressions_only() {
     assert!(x3d_history(&changes[1..], Timestamp::from_secs(NOW)).is_empty());
 }
 
+/// D-05: like the service, driver and Game Mode keys, the power plan lists only a regression: a change away from
+/// Balanced (by name or by its GUID), across a value not read; a change to Balanced is a fix, and a change between
+/// two other plans leaves nothing to undo that the card's own step does not already give.
+#[test]
+fn x3d_history_lists_only_power_plan_changes_away_from_balanced() {
+    let plans = |old: &str, new: &str| {
+        x3d_history(
+            &[change(1, "power.plan", Some(old), Some(new))],
+            Timestamp::from_secs(NOW),
+        )
+        .len()
+    };
+    assert_eq!(plans("Balanced", "High performance"), 1);
+    assert_eq!(plans(crate::advice::rules::BALANCED_GUID, "custom"), 1);
+    assert_eq!(plans("High performance", "Balanced"), 0, "a fix");
+    assert_eq!(plans("custom", "balanced"), 0, "a fix, any case");
+    assert_eq!(
+        plans("High performance", "Power saver"),
+        0,
+        "not from Balanced"
+    );
+    let across_gap = [
+        change(3, "power.plan", Some("High performance"), None),
+        change(2, "power.plan", None, Some("Balanced")),
+    ];
+    assert!(x3d_history(&across_gap, Timestamp::from_secs(NOW)).is_empty());
+}
+
 /// BC-313 (LUI-08): a value that was not read in one snapshot (`on -> (absent) -> on` around an agent restart)
 /// is no change of the X3D configuration; 6 of the 7 hits of the 2026-10-09 alert were such pairs.
 #[test]
@@ -372,8 +421,8 @@ fn a_watch_alert_does_not_ask_to_roll_back_a_speed_already_lowered() {
     );
 }
 
-/// 382/T1-49: a change of the power plan to Balanced read "is Balanced again" although the plan was not Balanced
-/// before, and "(now paused)" named the value set at the change next to "is running again".
+/// 382/T1-49: "(now paused)" named the value set at the change next to "is running again"; a plan that left Balanced
+/// and is Balanced now reads "is Balanced again".
 #[test]
 fn x3d_history_notes_say_again_only_for_a_value_that_was_good_before() {
     let notes = |changes: &[ChangeEvent], now: &'static str| {
@@ -382,16 +431,6 @@ fn x3d_history_notes_say_again_only_for_a_value_that_was_good_before() {
         x3d_merge_history(&mut item, &history, |_| Some(now));
         item.notes.join("\n")
     };
-    let to_balanced = notes(
-        &[change(
-            1,
-            "power.plan",
-            Some("High performance"),
-            Some("Balanced"),
-        )],
-        "Balanced",
-    );
-    assert!(!to_balanced.contains("again"), "{to_balanced}");
     let back = notes(
         &[change(
             1,
@@ -410,6 +449,30 @@ fn x3d_history_notes_say_again_only_for_a_value_that_was_good_before() {
         !paused.contains("(now paused)") && paused.contains("is running again"),
         "{paused}"
     );
+}
+
+/// D-03: integrated graphics no longer listed after a BIOS change, with no setting regressed, are information with
+/// the step: Perfy cannot tell a reset from a choice, and an alert would show for 14 days. With a regressed setting
+/// the check stays an alert and keeps both steps.
+#[test]
+fn post_bios_shows_integrated_graphics_alone_no_longer_listed_as_information() {
+    let (now, changes) = igpu_turned_off("on");
+    let item = post_bios_at(Some(&now), &changes).expect("a BIOS change");
+    assert_eq!(item.state, State::Ok, "{}", item.summary);
+    assert_eq!(item.severity, Severity::Info);
+    assert_eq!(item.confidence, Some(ConfidenceClass::Medium));
+    assert_eq!(item.actions.len(), 1, "{:?}", item.actions);
+    assert!(
+        item.actions[0]
+            .starts_with("The integrated graphics (AMD Radeon(TM) Graphics) are no longer listed"),
+        "{:?}",
+        item.actions
+    );
+    let (now, changes) = igpu_turned_off("off");
+    let both = post_bios_at(Some(&now), &changes).expect("a BIOS change");
+    assert_eq!(both.state, State::Alert, "{}", both.summary);
+    assert_eq!(both.severity, Severity::Warning);
+    assert_eq!(both.actions.len(), 2, "{:?}", both.actions);
 }
 
 /// 382/T1-20: with only the integrated graphics no longer listed, the summary said a setting regressed, and the
@@ -480,8 +543,8 @@ fn post_bios_pairs_gpus_by_identity_after_the_integrated_gpu_is_turned_off() {
     let (now, changes) = igpu_turned_off("on");
     let item = post_bios_at(Some(&now), &changes).expect("a BIOS change");
     // 250: the integrated GPU that is gone is a candidate regression at medium confidence (the BIOS defaults can turn
-    // it off), never "Resizable BAR is off again".
-    assert_eq!(item.state, State::Alert, "{:?}", item.actions);
+    // it off), never "Resizable BAR is off again"; D-03: information with its step, not an alert.
+    assert_eq!(item.state, State::Ok, "{:?}", item.actions);
     assert_eq!(item.confidence, Some(ConfidenceClass::Medium));
     assert_eq!(item.actions.len(), 1, "{:?}", item.actions);
     assert!(

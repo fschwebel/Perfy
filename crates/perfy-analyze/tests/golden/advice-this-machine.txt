@@ -137,7 +137,7 @@ D5 X3D configuration: ok (Info, confidence medium)
     - inventory game_bar: present
     - derived inventory taken: 2026-10-04 12:00 UTC
   Notes:
-    - If the power plan, the V-Cache service or driver, or Game Mode changes, this card shows the change for 7 days.
+    - If the power plan leaves Balanced, the V-Cache service stops running, its driver is removed or Game Mode is turned off, this card shows the change for 7 days.
 
 D13 Hybrid processor setup: not applicable (Info, free, confidence high)
   The processor has one type of core: Windows has no choice of core type to make for games. Confidence high: the processor's specification gives its core types.

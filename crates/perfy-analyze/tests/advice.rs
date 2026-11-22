@@ -713,8 +713,8 @@ fn after_the_integrated_gpu_is_turned_off_no_setting_reads_as_regressed() {
     );
     let post = a.item(RuleId::D1, Check::PostBios).expect("a BIOS change");
     // 250: the integrated GPU that is gone is a candidate regression (medium confidence), named by the earlier
-    // snapshot's name (LV-08); no Resizable BAR regression is read from the move.
-    assert_eq!(post.state, State::Alert, "{:?}", post.actions);
+    // snapshot's name (LV-08); no Resizable BAR regression is read from the move. D-03: information with its step.
+    assert_eq!(post.state, State::Ok, "{:?}", post.actions);
     assert!(
         post.actions.iter().all(|x| !x.contains("Resizable BAR"))
             && post.actions.iter().any(|x| {
@@ -1187,6 +1187,11 @@ const POOL: &[(&str, &[&str])] = &[
         "cpu.vendor",
         &["AuthenticAMD", "GenuineIntel", "HygonGenuine"],
     ),
+    // D-10: the page file's drive on a hard disk or an SSD, or a class not known.
+    ("disk.0.class", &["nvme", "ssd", "hdd", "unknown"]),
+    ("disk.0.volumes", &["C:", "C: E:"]),
+    ("disk.1.class", &["hdd", "ssd"]),
+    ("disk.1.volumes", &["D:", "D: E:"]),
     ("game_mode", &["on", "off"]),
     ("gpu.0.bar_max", &["256 MiB", "16 GiB"]),
     ("gpu.0.device", &["1002:13C0", "1002:7550"]),
@@ -1235,6 +1240,15 @@ const POOL: &[(&str, &[&str])] = &[
             "?:\\pagefile.sys",
             "C:\\pagefile.sys 20480 40960",
             "C:\\pagefile.sys 1024 2048",
+        ],
+    ),
+    (
+        "pagefile.files",
+        &[
+            "C:\\pagefile.sys",
+            "D:\\pagefile.sys",
+            "D:\\pagefile.sys; E:\\pagefile.sys",
+            "zz",
         ],
     ),
     (
@@ -1381,12 +1395,20 @@ fn random_case(rng: &mut Rng) -> Case {
             sustained_minutes: u32::try_from(rng.below(4)).unwrap_or(0),
         }
     });
-    let memory = rng.chance(0.5).then(|| MemorySummary {
-        seconds: pick(rng, &["100", "4000", "604800"]).parse().unwrap_or(0),
-        commit_high_seconds: pick(rng, &["0", "30", "60", "5000"]).parse().unwrap_or(0),
-        physical_pressure_seconds: pick(rng, &["0", "900"]).parse().unwrap_or(0),
-        commit_peak_bytes: rng.range_i64(20, 90) as u64 * GB,
-        ..commit_pressure()
+    let memory = rng.chance(0.5).then(|| {
+        let mut m = MemorySummary {
+            seconds: pick(rng, &["100", "4000", "604800"]).parse().unwrap_or(0),
+            commit_high_seconds: pick(rng, &["0", "30", "60", "5000"]).parse().unwrap_or(0),
+            physical_pressure_seconds: pick(rng, &["0", "900"]).parse().unwrap_or(0),
+            commit_peak_bytes: rng.range_i64(20, 90) as u64 * GB,
+            ..commit_pressure()
+        };
+        // D-10: the RAM short too on 2 days.
+        if rng.chance(0.5) {
+            m.detail.low_available_days = vec![(Date::of(ts(2)), 450), (Date::of(ts(1)), 450)];
+            m.detail.low_available = EpisodeStats::of(&[(ts(2), 450), (ts(1), 450)]);
+        }
+        m
     });
     let mut disks = Vec::new();
     for _ in 0..rng.below(3) {

@@ -1373,6 +1373,37 @@ fn d2_promises_the_stability_watch_only_when_the_system_log_is_read() {
     );
 }
 
+/// D-09: D2's step names the events the stability watch counts, whether Perfy reads the System log or the user
+/// checks Event Viewer; "on any memory or crash error" did not say which, and WHEA-Logger 17 no longer counts.
+#[test]
+fn d2_steps_name_the_events_the_stability_watch_counts() {
+    use crate::advice::inputs::LogProvider;
+    const EVENTS: &str = "WHEA-Logger events 18, 19 or 47, Kernel-Power 41 or BugCheck 1001";
+    let s = dimms("F5-6000J3040G32GX2-FX5", "4800 MT/s", 2);
+    for log in [None, Some(Vec::new())] {
+        let t = Telemetry {
+            system_log: log,
+            ..Telemetry::default()
+        };
+        let item = d2(Inv(Some(&s)), &PlatformFacts::builtin(), today(), &t);
+        let step = item.actions.last().cloned().unwrap_or_default();
+        assert!(
+            step.contains(EVENTS) && !step.contains("any memory or crash error"),
+            "{step}"
+        );
+    }
+    for (provider, id) in [
+        (LogProvider::WheaLogger, 18),
+        (LogProvider::WheaLogger, 19),
+        (LogProvider::WheaLogger, 47),
+        (LogProvider::KernelPower, 41),
+        (LogProvider::BugCheck, 1001),
+    ] {
+        assert!(provider.counts(id), "{provider:?} {id}");
+    }
+    assert!(!LogProvider::WheaLogger.counts(17));
+}
+
 #[test]
 fn d4_keeps_a_large_enough_custom_pagefile() {
     let s = pagefile("custom", "C:\\pagefile.sys 20480 40960");
@@ -1948,6 +1979,219 @@ fn d4_says_the_ram_ran_short_only_with_a_minute_on_two_days() {
         "{}",
         short.summary
     );
+}
+
+/// A page file Windows manages at `files` (`pagefile.files`), no `.wslconfig`, and one disk per `(volumes, class)`.
+fn pagefile_on(files: Option<&str>, disks: &[(&str, &str)]) -> Snapshot {
+    let mut pairs: Vec<(String, String)> = vec![
+        ("pagefile.mode".to_owned(), "automatic".to_owned()),
+        ("pagefile.config".to_owned(), "?:\\pagefile.sys".to_owned()),
+        ("wsl.config".to_owned(), "absent".to_owned()),
+    ];
+    if let Some(f) = files {
+        pairs.push(("pagefile.files".to_owned(), f.to_owned()));
+    }
+    for (i, (volumes, class)) in disks.iter().enumerate() {
+        pairs.push((format!("disk.{i}.class"), (*class).to_owned()));
+        pairs.push((format!("disk.{i}.volumes"), (*volumes).to_owned()));
+    }
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    snap(&refs)
+}
+
+/// Recurring commit pressure with a WSL2 virtual machine in the labels and ollama.exe holding the commit charge (both
+/// memory steps apply); `short`: the RAM was short too (below 10 % available for 300 s on 2 days).
+fn pressure_with_memory_steps(short: bool) -> Telemetry {
+    use crate::advice::inputs::WorkloadUse;
+    let mut t = memory(81_940_000_000, 3_600, if short { 600 } else { 0 });
+    t.workload_use = Some(WorkloadUse {
+        vm_seconds: 600,
+        labelled_days: 7,
+        ..WorkloadUse::default()
+    });
+    if let Some(m) = t.memory.as_mut() {
+        m.detail.holders = vec![("ollama.exe".to_owned(), 2_000.0)];
+        m.detail.holder_seconds = 3_600;
+    }
+    t
+}
+
+/// The first words of each step, in order: the memory steps ("A WSL2", "ollama.exe held") and the page file steps
+/// ("Give the page file", "Move the page file").
+fn d4_step_heads(item: &Item) -> Vec<String> {
+    item.actions
+        .iter()
+        .map(|a| a.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// D-10: with the RAM short too and the page file on a hard disk, the steps that free memory come first, a note says
+/// why paging to a hard disk is slow, and a free step moves the page file to the PC's SSD.
+#[test]
+fn d4_with_short_ram_and_the_page_file_on_a_hard_disk_frees_memory_first_and_moves_it_to_an_ssd() {
+    let s = pagefile_on(
+        Some("D:\\pagefile.sys"),
+        &[("C:", "nvme"), ("D: E:", "hdd")],
+    );
+    let item = d4(Inv(Some(&s)), &pressure_with_memory_steps(true));
+    assert_eq!(item.state, State::Advised);
+    assert_eq!(
+        d4_step_heads(&item),
+        [
+            "A WSL2 or",
+            "ollama.exe held part",
+            "Give the page",
+            "Move the page"
+        ],
+        "{:?}",
+        item.actions
+    );
+    assert!(
+        item.actions[2].starts_with("Give the page file on C: a custom size")
+            && item.actions[2].contains("select C:, Custom size"),
+        "{}",
+        item.actions[2]
+    );
+    assert!(
+        item.actions[3].starts_with("Move the page file from D:, a hard disk, to C:, an SSD:")
+            && item.actions[3].contains("select D:, No paging file, Set"),
+        "{}",
+        item.actions[3]
+    );
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.starts_with("The page file is on D:, a hard disk: while the RAM is short")),
+        "{:?}",
+        item.notes
+    );
+    for text in item.user_texts() {
+        assert_eq!(
+            crate::advice::words::problems(text),
+            Vec::<String>::new(),
+            "{text}"
+        );
+    }
+}
+
+/// D-10: two page files on one hard disk are named together, and each is turned off.
+#[test]
+fn d4_moves_two_page_files_of_one_hard_disk() {
+    let s = pagefile_on(
+        Some("D:\\pagefile.sys; E:\\pagefile.sys"),
+        &[("C:", "nvme"), ("D: E:", "hdd")],
+    );
+    let item = d4(Inv(Some(&s)), &pressure_with_memory_steps(true));
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.starts_with("The page files on D: and E: are on a hard disk: while")),
+        "{:?}",
+        item.notes
+    );
+    assert!(
+        item.actions.last().is_some_and(|a| a
+            .starts_with("Move the page files from D: and E:, on a hard disk, to C:, an SSD:")
+            && a.contains(
+                "select D:, No paging file, Set; select E:, No paging file, Set, then OK"
+            )),
+        "{:?}",
+        item.actions
+    );
+}
+
+/// D-10: a custom page file on the hard disk already large enough gets no size step, so the move step carries its
+/// sizes to the SSD.
+#[test]
+fn d4_moves_a_custom_page_file_that_is_large_enough_with_its_sizes() {
+    let s = snap(&[
+        ("pagefile.mode", "custom"),
+        ("pagefile.config", "D:\\pagefile.sys 40960 81920"),
+        ("pagefile.files", "D:\\pagefile.sys"),
+        ("wsl.config", "absent"),
+        ("disk.0.class", "ssd"),
+        ("disk.0.volumes", "C:"),
+        ("disk.1.class", "hdd"),
+        ("disk.1.volumes", "D:"),
+    ]);
+    let item = d4(Inv(Some(&s)), &pressure_with_memory_steps(true));
+    assert_eq!(
+        d4_step_heads(&item),
+        ["A WSL2 or", "ollama.exe held part", "Move the page"],
+        "{:?}",
+        item.actions
+    );
+    assert!(
+        item.actions[2].contains(
+            "select C:, Custom size, enter the initial and maximum sizes that D: has now, Set"
+        ) && item.actions[2].contains("select D:, No paging file, Set"),
+        "{}",
+        item.actions[2]
+    );
+}
+
+/// D-10: the note without the move step when no disk with a drive letter is an SSD; nothing of D-10 when the RAM was
+/// not short, when the page file's drive class is unknown or when the page file's location is not read.
+#[test]
+fn d4_moves_the_page_file_only_with_short_ram_a_hard_disk_and_an_ssd() {
+    let hdd_note = |i: &Item| {
+        i.notes
+            .iter()
+            .any(|n| n.contains("a hard disk: while the RAM is short"))
+    };
+    let no_ssd = d4(
+        Inv(Some(&pagefile_on(
+            Some("C:\\pagefile.sys"),
+            &[("C: D:", "hdd")],
+        ))),
+        &pressure_with_memory_steps(true),
+    );
+    assert!(hdd_note(&no_ssd), "{:?}", no_ssd.notes);
+    assert_eq!(
+        d4_step_heads(&no_ssd),
+        ["A WSL2 or", "ollama.exe held part", "Give the page"],
+        "{:?}",
+        no_ssd.actions
+    );
+    let unchanged = ["Give the page", "A WSL2 or", "ollama.exe held part"];
+    for (files, disks, short) in [
+        (
+            Some("D:\\pagefile.sys"),
+            &[("C:", "nvme"), ("D:", "hdd")][..],
+            false,
+        ),
+        (
+            Some("D:\\pagefile.sys"),
+            &[("C:", "nvme"), ("D:", "unknown")][..],
+            true,
+        ),
+        (Some("D:\\pagefile.sys"), &[("C:", "nvme")][..], true),
+        (None, &[("C:", "nvme"), ("D:", "hdd")][..], true),
+        (
+            Some("C:\\pagefile.sys"),
+            &[("C:", "ssd"), ("D:", "hdd")][..],
+            true,
+        ),
+    ] {
+        let item = d4(
+            Inv(Some(&pagefile_on(files, disks))),
+            &pressure_with_memory_steps(short),
+        );
+        assert_eq!(
+            d4_step_heads(&item),
+            unchanged,
+            "{files:?} {disks:?} {short}: {:?}",
+            item.actions
+        );
+        assert!(
+            !hdd_note(&item),
+            "{files:?} {disks:?} {short}: {:?}",
+            item.notes
+        );
+    }
 }
 
 /// DEC-206 (AR-01): the step "unload the models" only when the cause names an inference runtime or local AI covers

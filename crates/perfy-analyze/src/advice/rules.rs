@@ -1286,19 +1286,20 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
     }
     item.actions.extend([
         "Run a dedicated memory stress test for several hours.".to_owned(),
-        // H1-08 (BC-1013): the watch is promised only while Perfy reads the System log.
+        // H1-08 (BC-1013): the watch is promised only while Perfy reads the System log. D-09: both steps name the events
+        // the watch counts (WHEA-Logger 17, a corrected error usually of a PCI Express link, is not one of them).
         if log_read {
             format!(
-                "Perfy then watches the System log for {STABILITY_DAYS} days; on any memory or crash error, roll \
-                 back to {rollback}."
+                "Perfy then watches the System log for {STABILITY_DAYS} days for {}; on any of them, roll back to \
+                 {rollback}.",
+                super::inputs::watched_events_text()
             )
         } else {
-            // 382/T1-08: WHEA-Logger event 17 is a corrected PCI Express error (Advanced Error Reporting), not a memory
-            // error, and is left out.
             format!(
                 "Perfy cannot read the System log yet: for the next {STABILITY_DAYS} days, check Event Viewer \
-                 (Windows Logs, System) for WHEA-Logger events 18, 19 or 47, Kernel-Power 41 or BugCheck 1001 that \
-                 appear after the change; on any of them, roll back to {rollback}."
+                 (Windows Logs, System) for {} that appear after the change; on any of them, roll back to \
+                 {rollback}.",
+                super::inputs::watched_events_text()
             )
         },
     ]);
@@ -1878,9 +1879,159 @@ pub const RAM_SHORT_SECONDS: u64 = 60;
 pub const RAM_SHORT_DAYS: usize = 2;
 /// D4's model step: local AI on this share of the labelled high seconds or more [P].
 pub const D4_AI_LABEL_SHARE: f64 = 0.5;
-/// D4's page file dialog, as the steps name it (item 373; 382/T1-37: the optional step names it too).
-const PAGEFILE_DIALOG: &str = "Win+R, SystemPropertiesPerformance, Advanced, Virtual memory, Change: clear \
-     Automatically manage paging file size for all drives, select C:, Custom size";
+/// The way to Windows' page file dialog, as D4's steps name it (item 373).
+const PAGEFILE_DIALOG_PATH: &str =
+    "Win+R, SystemPropertiesPerformance, Advanced, Virtual memory, Change";
+
+/// D4's page file dialog for a custom size on drive `letter` (item 373; 382/T1-37: the optional step names it too;
+/// D-10: the SSD the page file moves to).
+fn pagefile_dialog(letter: &str) -> String {
+    format!(
+        "{PAGEFILE_DIALOG_PATH}: clear Automatically manage paging file size for all drives, select {letter}, Custom \
+         size"
+    )
+}
+
+/// A 7,200-rpm hard disk's rate for transfers of 4 KB, the size of one page (Microsoft's page file guidance, "How to
+/// determine the appropriate page file size for 64-bit versions of Windows", 2026-02-12; D-10).
+const HDD_PAGING_RATE: &str = "about 800 KB per second";
+
+/// D-10: the drive letters ("D:") of `pagefile.files` (`C:\pagefile.sys; D:\pagefile.sys`), in the order listed,
+/// each once.
+fn pagefile_letters(inv: Inv<'_>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in inv.get("pagefile.files").unwrap_or_default().split(';') {
+        let mut chars = entry.trim().chars();
+        if let (Some(l), Some(':')) = (chars.next(), chars.next())
+            && l.is_ascii_alphabetic()
+        {
+            let letter = format!("{}:", l.to_ascii_uppercase());
+            if !out.contains(&letter) {
+                out.push(letter);
+            }
+        }
+    }
+    out
+}
+
+/// D-10: the index of the disk whose `disk.<i>.volumes` lists drive `letter` ("D:").
+fn disk_of_letter(inv: Inv<'_>, letter: &str) -> Option<String> {
+    inv.indices("disk").into_iter().find(|i| {
+        inv.get(&format!("disk.{i}.volumes"))
+            .is_some_and(|v| v.split_whitespace().any(|l| l.eq_ignore_ascii_case(letter)))
+    })
+}
+
+/// D-10: the page file's drives on a disk the inventory classes as a hard disk (`disk.<i>.class` `hdd`), with the
+/// disk's index; a drive whose disk or class is not known is left out.
+fn pagefile_on_hdd(inv: Inv<'_>) -> Vec<(String, String)> {
+    pagefile_letters(inv)
+        .into_iter()
+        .filter_map(|l| {
+            let i = disk_of_letter(inv, &l)?;
+            (inv.get(&format!("disk.{i}.class")) == Some("hdd")).then_some((l, i))
+        })
+        .collect()
+}
+
+/// D-10: the page file's drives on a hard disk, as the texts name them: "D:, a hard disk" or "D: and E:, on a hard
+/// disk" ("on hard disks" for several disks).
+fn hdd_drives_text(hdd: &[(String, String)]) -> String {
+    let letters: Vec<String> = hdd.iter().map(|(l, _)| l.clone()).collect();
+    match letters.as_slice() {
+        [one] => format!("{one}, a hard disk"),
+        _ => format!("{}, on {}", and_list(&letters), hard_disks(hdd)),
+    }
+}
+
+/// D-10: "a hard disk" when the drives `hdd` lie on one disk, else "hard disks".
+fn hard_disks(hdd: &[(String, String)]) -> &'static str {
+    let mut disks: Vec<&str> = hdd.iter().map(|(_, i)| i.as_str()).collect();
+    disks.sort_unstable();
+    disks.dedup();
+    if disks.len() == 1 {
+        "a hard disk"
+    } else {
+        "hard disks"
+    }
+}
+
+/// D-10: why a page file on a hard disk is slow while the RAM is short: "The page file is on D:, a hard disk: ..." or
+/// "The page files on D: and E: are on a hard disk: ...".
+fn hdd_paging_note(hdd: &[(String, String)]) -> String {
+    let subject = match hdd {
+        [_] => format!("The page file is on {}", hdd_drives_text(hdd)),
+        _ => {
+            let letters: Vec<String> = hdd.iter().map(|(l, _)| l.clone()).collect();
+            format!(
+                "The page files on {} are on {}",
+                and_list(&letters),
+                hard_disks(hdd)
+            )
+        }
+    };
+    format!(
+        "{subject}: while the RAM is short, Windows moves memory to the page file and reads it back 4 KB at a time \
+         when a program needs it, and a 7,200-rpm hard disk handles {HDD_PAGING_RATE} of such transfers (Microsoft's \
+         page file guidance), so programs wait for the disk."
+    )
+}
+
+/// D-10: the step that moves the page file from the hard disk's drives `hdd` to the SSD's drive `to`. After the size
+/// step (`after_size`), that step has already given `to` a page file, so this one turns off the others; otherwise
+/// it carries their sizes.
+fn move_pagefile_step(hdd: &[(String, String)], to: &str, after_size: bool) -> String {
+    let letters: Vec<String> = hdd.iter().map(|(l, _)| l.clone()).collect();
+    let what = if hdd.len() == 1 {
+        "the page file"
+    } else {
+        "the page files"
+    };
+    let off: Vec<String> = letters
+        .iter()
+        .map(|l| format!("select {l}, No paging file, Set"))
+        .collect();
+    let off = off.join("; ");
+    if after_size {
+        format!(
+            "Move {what} from {}, to {to}, an SSD: once the step above has given {to} a page file, in the same \
+             dialog ({PAGEFILE_DIALOG_PATH}) {off}, then OK, and restart. Free, and reversible in the same dialog.",
+            hdd_drives_text(hdd)
+        )
+    } else {
+        let sizes = match letters.as_slice() {
+            [one] => format!("that {one} has now"),
+            _ => format!("of {} added up", and_list(&letters)),
+        };
+        format!(
+            "Move {what} from {}, to {to}, an SSD: in the page file dialog ({PAGEFILE_DIALOG_PATH}) select {to}, \
+             Custom size, enter the initial and maximum sizes {sizes}, Set; {off}; then OK, and restart. Free, and \
+             reversible in the same dialog.",
+            hdd_drives_text(hdd)
+        )
+    }
+}
+
+/// D-10: a drive on an SSD (`disk.<i>.class` `ssd` or `nvme`) to move the page file to, with the disk's index: the
+/// first letter of the Windows disk (`disk.<i>.system`) when it is an SSD, else of the first SSD with a letter; never
+/// one of the hard disk's letters `away`.
+fn ssd_drive(inv: Inv<'_>, away: &[(String, String)]) -> Option<(String, String)> {
+    let mut ssds: Vec<String> = inv
+        .indices("disk")
+        .into_iter()
+        .filter(|i| matches!(inv.get(&format!("disk.{i}.class")), Some("ssd" | "nvme")))
+        .collect();
+    ssds.sort_by_key(|i| inv.get(&format!("disk.{i}.system")) != Some("yes"));
+    ssds.into_iter().find_map(|i| {
+        let letter = inv
+            .get(&format!("disk.{i}.volumes"))?
+            .split_whitespace()
+            .find(|l| !away.iter().any(|(a, _)| a.eq_ignore_ascii_case(l)))?
+            .to_ascii_uppercase();
+        Some((letter, i))
+    })
+}
+
 /// D4's missing input while it concludes on pressure (245).
 const EXHAUSTION_NOT_READ: &str = "System log: Resource-Exhaustion-Detector events (a program refused memory) are not \
      read, so whether anything failed is not known";
@@ -2220,11 +2371,12 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             item.actions.push(format!(
                 "Optional: a custom page file size may avoid the short waits while Windows enlarges it. Give it an \
                  initial size of at least {} and a maximum of at least {}: Windows used up to about {} of page file \
-                 here, and this maximum lets the limit grow as far again. {PAGEFILE_DIALOG}, enter {} as the initial \
-                 size and {} as the maximum (the dialog counts in MB), then Set, OK, and restart.",
+                 here, and this maximum lets the limit grow as far again. {}, enter {} as the initial size and {} as \
+                 the maximum (the dialog counts in MB), then Set, OK, and restart.",
                 size(initial_mib),
                 size(maximum_mib),
                 gib_text(d.limit_high_max_bytes.saturating_sub(m.ram_bytes)),
+                pagefile_dialog("C:"),
                 initial_mib,
                 maximum_mib
             ));
@@ -2297,6 +2449,33 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             gib_text(s.tool.bytes)
         ));
     }
+    // D-10 (2026-11-22): with the RAM short too, Windows pages memory out, and a page file on a hard disk makes that
+    // slow: the steps that free memory come first, a note says why, and a step moves the page file to an SSD when the
+    // PC has one. A drive whose disk or class the inventory does not give is not taken for a hard disk.
+    let hdd = if ram_short {
+        pagefile_on_hdd(inv)
+    } else {
+        Vec::new()
+    };
+    let ssd = if hdd.is_empty() {
+        None
+    } else {
+        ssd_drive(inv, &hdd)
+    };
+    if !hdd.is_empty() {
+        g.note("pagefile.files");
+        let mut disks: Vec<&str> = hdd.iter().map(|(_, i)| i.as_str()).collect();
+        disks.extend(ssd.as_ref().map(|(_, i)| i.as_str()));
+        disks.sort_by_key(|i| value::count(i));
+        disks.dedup();
+        for i in disks {
+            g.note(&format!("disk.{i}.class"));
+            g.note(&format!("disk.{i}.volumes"));
+        }
+        item.notes.push(hdd_paging_note(&hdd));
+    }
+    let size_letter = ssd.as_ref().map_or("C:", |(l, _)| l.as_str());
+    let mut pagefile_steps = Vec::new();
     let fixed_enough = mode == Some("custom")
         && config
             .and_then(value::pagefile_sizes)
@@ -2311,18 +2490,20 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     } else {
         // LUI-61: GiB to read, with the MiB value the Windows dialog takes (it labels it MB). Item 373: the dialog's
         // path and the numbers to type in the action; DEC-204's bound and its assumption in a note.
-        // 382/T1-36: "turn it on on" was a doubled word in the branch no fixture reached.
-        item.actions.push(format!(
-            "{} a custom size: initial at least {} GiB, maximum at least {} GiB. {PAGEFILE_DIALOG}, enter {} as the \
-             initial size and {} as the maximum (the dialog counts in MB), then Set, OK, and restart. Free, and \
-             reversible in the same dialog.",
+        // 382/T1-36: "turn it on on" was a doubled word in the branch no fixture reached. D-10: on the SSD the page file
+        // moves to.
+        pagefile_steps.push(format!(
+            "{} a custom size: initial at least {} GiB, maximum at least {} GiB. {}, enter {} as the initial size and \
+             {} as the maximum (the dialog counts in MB), then Set, OK, and restart. Free, and reversible in the same \
+             dialog.",
             if mode == Some("none") {
-                "The page file is off. Turn it on for C: with"
+                format!("The page file is off. Turn it on for {size_letter} with")
             } else {
-                "Give the page file on C:"
+                format!("Give the page file on {size_letter}")
             },
             initial_mib / 1024,
             maximum_mib / 1024,
+            pagefile_dialog(size_letter),
             initial_mib,
             maximum_mib
         ));
@@ -2333,6 +2514,11 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             PAGEFILE_MIN / GIB
         ));
     }
+    if let Some((to, _)) = &ssd {
+        pagefile_steps.push(move_pagefile_step(&hdd, to, !fixed_enough));
+    }
+    // The steps that free memory: a WSL cap and unloading models (D-10: first when the page file is on a hard disk).
+    let mut memory_steps = Vec::new();
     // H1-07, H1-22 (BC-1011): WSL is named only for a user who runs it (or, without labels, as a condition), and a
     // lower WSL cap is never advised while the VM already runs at its cap.
     let used = telemetry.workload_use;
@@ -2349,7 +2535,7 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         Some("absent") => match used.map(|u| u.vm_seconds > 0) {
             Some(false) => {}
             // 382/T1-39: the file caps WSL2 only, and only once WSL restarts.
-            seen => item.actions.push(format!(
+            seen => memory_steps.push(format!(
                 "{}: without a %USERPROFILE%\\.wslconfig file, WSL2 may take up to half of the RAM. To cap it, create \
                  that file with a [wsl2] section and a memory= line, then run wsl --shutdown.{}",
                 if seen == Some(true) {
@@ -2375,11 +2561,18 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     // DEC-206 (AR-01): the model step only when the cause names an inference runtime or local AI covers the high
     // seconds; any AI second in the window is not a cause.
     if let Some(why) = d4_ai(m) {
-        item.actions.push(format!(
+        memory_steps.push(format!(
             "{why}: unload the models you are not using ({}), as a model kept in graphics memory likely reserves \
              system memory too.",
             super::words::UNLOAD_MODELS
         ));
+    }
+    if hdd.is_empty() {
+        item.actions.extend(pagefile_steps);
+        item.actions.extend(memory_steps);
+    } else {
+        item.actions.extend(memory_steps);
+        item.actions.extend(pagefile_steps);
     }
     if let Some(first) = item.actions.first_mut() {
         *first = capitalise(first);
@@ -2674,9 +2867,10 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
              plan, the V-Cache service and driver, and Game Mode. With it, Windows parks the other core chiplet (CCD) \
              while a game runs."
         );
+        // D-05: the history lists only changes away from these settings.
         item.notes.push(format!(
-            "If the power plan, the V-Cache service or driver, or Game Mode changes, this card shows the change for \
-             {ALERT_DAYS} days."
+            "If the power plan leaves Balanced, the V-Cache service stops running, its driver is removed or Game Mode \
+             is turned off, this card shows the change for {ALERT_DAYS} days."
         ));
     } else {
         item.state = State::Advised;

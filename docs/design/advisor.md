@@ -52,7 +52,7 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 | D2 | memory runs below its rated EXPO profile | 2×32 GB F5-6000J3040G32GX2-FX5 (DDR5-6000 30-36-36-76, 1.40 V, EXPO) at 4800 MT/s, 1.1 V | Enable EXPO after D1, with a stress test and the 14-day stability watch | free |
 | D3 | Smart Access Memory (Resizable BAR) inactive | dGPU BAR 256 MiB; no ≥ 16 GiB range in `Win32_DeviceMemoryAddress`; Above-4G decoding on | Enable Re-Size BAR in the BIOS after D1 | free |
 | D4 | commit-only pressure | commit peaked at 99.6 % of its limit (81.94 of 82.25 GB); available stayed 18.9-35.1 GB; pagefile peak use 3 % of 5 091 MB (system-managed) | A system-managed page file that Windows enlarged is information (245); otherwise a custom page file size, WSL memory cap, unloading models only when the cause names them; no RAM purchase | free |
-| D5 | X3D configuration check | Balanced plan; `amd3dvcacheSvc` running (Automatic); V-Cache Optimizer driver 1.0.0.12; Game Mode on by default; Xbox Game Bar present | Configuration is correct; alert on any change | - |
+| D5 | X3D configuration check | Balanced plan; `amd3dvcacheSvc` running (Automatic); V-Cache Optimizer driver 1.0.0.12; Game Mode on by default; Xbox Game Bar present | Configuration is correct; a change away from it is shown for 7 days (D-05) | - |
 | D6 | games on an SMR HDD; SATA CRC count | D: = WDC WD80EAAZ 8 TB SMR; UDMA CRC count (SMART C7) 12 | Watch D: during GAME; alert on the CRC count only if it increases | free |
 | D7 | Wi-Fi primary, Ethernet unused | Wi-Fi 6E adapter at 1.20 Gbit/s; Ethernet disconnected | Suggest a wired link only after `wifi_degraded` episodes | free |
 | D8 | PATH folder permissions | A folder in the machine PATH that Authenticated Users can modify; a board vendor utility's drivers with a CVE history | Fix the folder's permissions with icacls, with a backup and an undo; driver note for information | free |
@@ -113,13 +113,15 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   what was compared: both, the BIOS alone ("no microcode fact covers this processor" or "the microcode was not
   read"), or the microcode alone.
 - After the reboot Perfy checks: BIOS and microcode changed; VBS and HVCI still running; the Resizable BAR state;
-  configured memory speed; the integrated graphics. Any regression raises an alert. 250 (AR-11): the summary names
-  what was compared ("Compared: the microcode, VBS, HVCI, the Resizable BAR state, the memory speed, the integrated
-  graphics", the last only when integrated graphics were listed before the change, 382) and a note what was not;
-  integrated graphics listed before the change and not now are a candidate regression (the BIOS defaults can turn
-  them off), an alert at medium confidence with the step to turn them on again if that was not deliberate; the
-  summary tells them apart from a regressed setting ("The integrated graphics are no longer listed after the BIOS
-  change on <date>: the flash may have turned them off.", 382); the check expires 14 days after the BIOS change
+  configured memory speed; the integrated graphics. Any regressed setting raises an alert. 250 (AR-11): the summary
+  names what was compared ("Compared: the microcode, VBS, HVCI, the Resizable BAR state, the memory speed, the
+  integrated graphics", the last only when integrated graphics were listed before the change, 382) and a note what was
+  not; integrated graphics listed before the change and not now are a candidate regression (the BIOS defaults can turn
+  them off), at medium confidence with the step to turn them on again if that was not deliberate; the summary tells
+  them apart from a regressed setting ("The integrated graphics are no longer listed after the BIOS change on <date>:
+  the flash may have turned them off.", 382). D-03 (2026-11-22): with no regressed setting they are information (ok,
+  Info) with that step, not an alert, since Perfy cannot tell a reset from a choice and an alert would show for 14
+  days; with a regressed setting the check is an alert with both steps. The check expires 14 days after the BIOS change
   (`watch::POST_BIOS_DAYS`). 382: VBS and HVCI that stopped get one step, which names the virtualization setting of
   the processor's vendor and Secure Boot; the Resizable BAR step names Above 4G Decoding, Re-Size BAR and CSM, as
   D3's step does.
@@ -160,7 +162,10 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   for several hours, then the 14-day stability watch (§5) runs automatically. While the System log is not read (no
   source yet), the step instead tells the user which events to look for in Event Viewer over 14 days (H1-08,
   BC-1013): WHEA-Logger 18, 19 or 47, Kernel-Power 41 or BugCheck 1001 that appear after the change (382: WHEA-Logger
-  17 is a corrected PCI Express error, not a memory error, and is not named).
+  17 is a corrected PCI Express error, not a memory error, and is not named). D-09 (2026-11-22): while the System log
+  is read, the step names the same events ("Perfy then watches the System log for 14 days for WHEA-Logger events 18,
+  19 or 47, Kernel-Power 41 or BugCheck 1001; on any of them, roll back to ..."); both steps take them from the list
+  the watch counts (`inputs::WATCHED_EVENTS`, §5).
 - The user checks UCLK = MEMCLK (1:1) in the BIOS up to 6000 MT/s on AM5 (with the setting to change, UCLK DIV1 MODE,
   when it shows 2:1) and up to 3600 MT/s on AM4; above these speeds the step says to leave the memory controller clock
   on Auto, since the BIOS runs it at half the memory clock (2:1) on purpose and a forced 1:1 may not start (382). The
@@ -265,6 +270,19 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 - The RAM (245): "the RAM was short too" needs 60 s or more below 10 % available on 2 days or more; less is a
   measured note ("Available memory fell below 10 % of the RAM for 7 s in all, 3 times, longest 4 s"), the low
   seconds in runs of consecutive seconds (a missed sample does not split a run).
+- Page file on a hard disk (D-10, 2026-11-22): when D4 advises and the RAM was short too, the drive letters of
+  `pagefile.files` are mapped to the disk whose `disk.<i>.volumes` lists them; a page file on a disk whose
+  `disk.<i>.class` is `hdd` changes the steps. The steps that free memory (the WSL cap and unloading models, when they
+  apply) come before the page file steps; a note says why: "The page file is on D:, a hard disk: while the RAM is
+  short, Windows moves memory to the page file and reads it back 4 KB at a time when a program needs it, and a
+  7,200-rpm hard disk handles about 800 KB per second of such transfers (Microsoft's page file guidance), so programs
+  wait for the disk." (the rate is Microsoft's figure for 4 KB transfers, "How to determine the appropriate page file
+  size for 64-bit versions of Windows", 2026-02-12). When a disk of class `ssd` or `nvme` has a drive letter (the
+  Windows disk first, `disk.<i>.system`), the size step names that drive instead of C:, and a free step moves the page
+  file there: it turns off the page file on the hard disk's drives in the same dialog ("select D:, No paging file,
+  Set"), or, when the custom page file was already large enough and no size step is given, first gives the SSD's drive
+  the sizes the hard disk's drive has now. A drive whose disk or class is not in the inventory, or a `pagefile.files`
+  not read, gives no note and no move step; with the RAM not short, the steps are unchanged.
 - Cause and episodes (DEC-206, 245): the cause line of §7 from the process rows D4 already reads for its stress-tool
   check (`advice_cmd::StressHours`, no extra read): before its first read, D4 names its high seconds
   (`advice_cmd::SecondSet`, one bit per second of the window), and each block read keeps, per hour, for the wanted
@@ -326,16 +344,23 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   (Balanced plan, the V-Cache service and driver, Game Mode) is in place; with it, Windows parks the other core
   chiplet (CCD) while a game runs. These requirements come from community guidance; no AMD document was found
   (confidence Medium, said by the certainty sentence only since 382). The Xbox Game Bar is not checked (the agent does
-  not read `game_bar` yet): a note says so, or that it is not installed when `game_bar` reads absent (382).
-- Alert when the power plan changes, the service stops, the driver is removed or Game Mode is turned off.
+  not read `game_bar` yet): a note says so, or that it is not installed when `game_bar` reads absent (382). D-04
+  (2026-11-22) chose an Info step once the agent reads `game_bar`; the read is not implemented: the one registry read
+  Microsoft documents for the Store apps installed for the current user
+  (`HKCU\Software\Classes\ActivatableClasses\Package`, "Find the Application User Model ID of an installed app",
+  2024-10-31) finds no such key on a Windows 11 build 26300 PC that has the Game Bar installed, and the documented
+  package query (`GetPackagesByPackageFamily`, appmodel.h) is an API call, not a registry or file read.
+- Alert when the power plan leaves Balanced, the service stops, the driver is removed or Game Mode is turned off.
 - 250: the incomplete configuration is Info, not Warning (community guidance); the plan step names the active plan
   (a custom copy of Balanced reads as another plan; `custom` reads "a custom plan, not Balanced itself", 382); the
   evidence gives the L3 per CCD in MiB; the certainty sentence says that Perfy's facts hold no AMD document, not that
   none exists.
 - Steps (382): a service that is not installed (`x3d.service` `absent`) gets one step, to install AMD's chipset
   driver package, which installs the service and the driver; a stopped service whose start type is not Automatic is
-  set to Automatic in Services, then started. A power plan change back to Balanced reads "is Balanced", "again" only
-  when the plan was Balanced before the change.
+  set to Automatic in Services, then started. D-05 (2026-11-22): the change history lists only power plan changes
+  away from Balanced (by name or GUID), as it lists only regressions of the service, driver and Game Mode keys: a
+  change to Balanced is a fix, and a change between two other plans adds nothing to the plan step. A listed plan
+  change that was undone reads "is Balanced again".
 - Scope (CS-C2): the V-Cache layout comes from the inventory's L3 size per CCD (`cpu.pkg0.ccdC.l3_bytes`: one CCD of
   at least 64 MiB, two equal CCDs of at least 64 MiB, or two different with the larger at least 64 MiB), else from
   the CPU facts table (§6.4). V-Cache on the only CCD (5800X3D, 7800X3D, 9800X3D, ...) or on both CCDs (9950X3D2) is
@@ -780,7 +805,9 @@ GPU's `off` replaced by the discrete GPU's `on`) is not cited.
   placeholder on one side (§4, N4-AFX-01). A module removed from an earlier slot moves the later modules down one index,
   which starts no watch by itself (#85); a module that moved and changed at once is compared at its old and its new
   index.
-- Reads the **System log only**: WHEA-Logger 17/18/19/47, Kernel-Power 41, BugCheck 1001. Any of these raises an
+- Reads the **System log only**: WHEA-Logger 18/19/47, Kernel-Power 41, BugCheck 1001 (`inputs::WATCHED_EVENTS`;
+  D-09, 2026-11-22: not WHEA-Logger 17, a corrected error whose component is usually a PCI Express link, logged on
+  some PCs before any memory change, while the alert's step rolls the memory back). Any of these raises an
   alert with the rollback path; when the memory speed is already lower than the one set at the change, the first
   step keeps it there until a stress test passes at a higher speed (382).
 - The Application Error 1000 rate against the 14 days before is advisory only: the Application log can be written by
@@ -1620,7 +1647,7 @@ facts table is `advice::cpus` (§6.4, CS-C1).
   | D1 | `bios.version`, `bios.date`, `board.{manufacturer,product}`, `system.{manufacturer,product,sku}`, `cpu.microcode`, `bitlocker.*`; `cpu.name`, `cpu.vendor`, `cpu.model` for Intel | facts: newest BIOS per board or per Dell, HP or Lenovo system (§6.4), first fixed microcode (same upper 24 bits of the AMD patch level; Intel 13th and 14th generation desktop: 0x12F from the CPU facts table, Info while unverified); both are lower bounds (DEC-113) | BIOS date older than the facts' release, or microcode below the fixed revision (Warning), whatever the fact's age; "current" (ok) needs a fact at most 120 days old, otherwise insufficient evidence ("cannot confirm it is current") | 120 days |
   | D2 | `memory.<i>.{part_number,size,speed,configured_speed,configured_voltage}`, `cpu.name` | part-number decoder; facts: official speed per DIMM count | configured speed below the decoded rated speed of every module (an undecoded part, or a decoded size that differs from `memory.<i>.size`, gives insufficient evidence); with two modules on a channel (from the modules' channels, item 387; more than two modules when the locators do not tell) the target is the CPU's official speed for two per channel, never the rated profile, and without that fact the rule reports insufficient evidence; after a stability-watch alert the first step sets a speed below the one that logged errors, or JEDEC | - |
   | D3 | `gpu.<i>.{device,vram,bar_max,resizable_bar,kind}` | - | the discrete GPU's `resizable_bar` is `off`, or unknown with a 256 MiB BAR; without `gpu.<i>.kind` the discrete GPU is the adapter with the most VRAM, at least 4 GiB [P] (confidence Medium), so the integrated GPU's 256 MiB BAR never fires the rule | 4 GiB [P] |
-  | D4 | `pagefile.{mode,config}`, `wsl.config` | `mem.commit`, `mem.commit.limit`, `mem.available`, `mem.total`, `mem.pagefile.usage` | commit ≥ 90 % of the limit for ≥ 60 s outside stress-tool seconds, and a typical peak (second-highest daily peak) ≥ 90 % [P]; "ok" needs ≥ 1 h of data [P]; advised only with recurrence (3 days with 60 s, or one 30 s episode [P]) and a page file that is off, custom and small, or managed by Windows at 98 % of an unchanged limit for 10 s [P], else information (245); custom page file initial ≥ 1.25 × (typical peak commit − RAM), at least 4 GiB [P], maximum 2 × that, both at most the RAM, the maximum never below the largest page file Windows used; above that cap, no pagefile advice and the holder of the peak is named (DEC-142) | 60 s, 1 h, 4 GiB [P] |
+  | D4 | `pagefile.{mode,config}`, `wsl.config`; with the RAM short too, `pagefile.files` and `disk.<i>.{volumes,class,system}` (D-10) | `mem.commit`, `mem.commit.limit`, `mem.available`, `mem.total`, `mem.pagefile.usage` | commit ≥ 90 % of the limit for ≥ 60 s outside stress-tool seconds, and a typical peak (second-highest daily peak) ≥ 90 % [P]; "ok" needs ≥ 1 h of data [P]; advised only with recurrence (3 days with 60 s, or one 30 s episode [P]) and a page file that is off, custom and small, or managed by Windows at 98 % of an unchanged limit for 10 s [P], else information (245); custom page file initial ≥ 1.25 × (typical peak commit − RAM), at least 4 GiB [P], maximum 2 × that, both at most the RAM, the maximum never below the largest page file Windows used; above that cap, no pagefile advice and the holder of the peak is named (DEC-142) | 60 s, 1 h, 4 GiB [P] |
   | D5 | `cpu.name`, `cpu.pkg0.ccdC.l3_bytes`, `power.plan`, `x3d.service`, `x3d.driver`, `game_mode`, `game_bar` | CPU facts table (V-Cache layout) | a dual-CCD X3D part with one V-Cache CCD (7900X3D, 7950X3D, 9900X3D, 9950X3D, or measured so) without the Balanced plan, the running service, the driver or Game Mode; V-Cache on every CCD (single-CCD X3D, 9950X3D2) is not applicable | 64 MiB L3 |
   | D6 | - | disk models and `disk.crc_errors` (first and latest value); facts: SMR models | the CRC count rose in the stored window (Warning); an SMR disk or a stable non-zero count gives a watch | - |
   | D7 | - | primary link, `net.wifi.rssi`, `wifi_degraded` and `wan_bound` episodes | Wi-Fi primary with ≥ 3 `wifi_degraded` episodes [P]; `wan_bound` never leads to Ethernet advice; without stored NET episodes (before M6b) a Wi-Fi link gives insufficient evidence | 3 episodes [P] |
@@ -1671,17 +1698,18 @@ facts table is `advice::cpus` (§6.4, CS-C1).
   the `old` value of its earliest change at or after the event, else its current value:
   - D1 post-BIOS checks, after the latest `bios.version` or `bios.date` change: microcode changed or not (Info),
     `vbs.state` and `hvci.state` no longer running, any `gpu.<i>.resizable_bar` from `on` to another value, any
-    `memory.<i>.configured_speed` lower than before. A regression is an alert (Warning) with its fix; keys absent
-    before and after are listed as not checked.
+    `memory.<i>.configured_speed` lower than before, integrated graphics listed before and not now. A regressed
+    setting is an alert (Warning) with its fix; integrated graphics no longer listed, with no regressed setting, are
+    information with their step (D-03); keys absent before and after are listed as not checked.
   - D2 stability watch, after the latest change that raises a `memory.<i>.configured_speed` or
     `configured_voltage` or replaces a `memory.<i>.part_number` (keys that appear or disappear, and lower speeds,
     do not start it: a newer collector adds keys, and a rollback is the safe direction): 14
-    days of System-log events WHEA-Logger 17, 18, 19 and 47, Kernel-Power 41 and BugCheck 1001; any event is an
-    alert with the rollback path (and a note when the configuration has changed since); otherwise "watching until" the end date, then ok. Without a System-log source the
+    days of System-log events WHEA-Logger 18, 19 and 47 (not 17, D-09), Kernel-Power 41 and BugCheck 1001; any
+    event is an alert with the rollback path (and a note when the configuration has changed since); otherwise "watching until" the end date, then ok. Without a System-log source the
     watch reports insufficient evidence. The Application log is not used.
   - D5 change history, inside the D5 X3D configuration card (one card; BC-590), while D5 applies: within the last
-    7 days [P], a power-plan change, the V-Cache service leaving `running`, the driver removed, or Game Mode turned
-    off; a key not read in one snapshot is no change by itself (BC-313): each value is compared with the last value
+    7 days [P], the power plan leaving Balanced (D-05), the V-Cache service leaving `running`, the driver removed, or
+    Game Mode turned off; a key not read in one snapshot is no change by itself (BC-313): each value is compared with the last value
     known before it, across such gaps (R18-F02: `running -> (absent) -> stopped` is listed, its evidence marked
     "not read in between"), and a first value with nothing known before it lists nothing. Each change is one
     evidence line and one note in UTC ("The V-Cache service was stopped on 2026-10-09 19:09 UTC and is running again;

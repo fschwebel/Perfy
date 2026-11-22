@@ -1,17 +1,5 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-15 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
-
-D1 BIOS update post-BIOS checks: alert (Warning, free, confidence medium)
-  The integrated graphics are no longer listed after the BIOS change on 2026-09-29: the flash may have turned them off. Compared: the microcode, VBS, HVCI, the Resizable BAR state, the memory speed, the integrated graphics. Confidence medium: the values before and after the change come from the inventory Perfy stored at each change; whether the integrated graphics were turned off on purpose is not known.
-  Evidence:
-    - change bios.date at 2026-09-29T12:00:00Z: 2025-02-14 -> 2026-09-03
-    - inventory cpu.microcode: 0x0B404027 before, 0x0B404032 now
-    - inventory vbs.state: running before, running now
-    - inventory hvci.state: running before, running now
-  Actions:
-    1. The integrated graphics (AMD Radeon(TM) Graphics) are no longer listed: if you did not turn them off on purpose, turn them on again in the BIOS (often called Integrated Graphics or IGD).
-  Notes:
-    - This check is shown for 14 days after the BIOS change.
+15 items, 2 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
 D2 Memory profile (EXPO): advised (Info, free, confidence high)
   Memory runs at 4800 MT/s; the modules are rated 6000 MT/s (EXPO). Confidence high: the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers.
@@ -64,6 +52,18 @@ D6 SMR hard disk and SATA link: watching (Info, free, confidence high)
     - telemetry disk.crc_errors of WDC WD60EZAZ-00SF3B0: 746 on 2026-09-27, 746 on 2026-10-04
     - telemetry disk model: WDC WD60EZAZ-00SF3B0 (ATA)
     - fact SMR drive WDC WD60EZAZ: Western Digital SMR disclosure (2020), as of 2026-10-03, a fixed specification
+
+D1 BIOS update post-BIOS checks: ok (Info, free, confidence medium)
+  The integrated graphics are no longer listed after the BIOS change on 2026-09-29: the flash may have turned them off. Compared: the microcode, VBS, HVCI, the Resizable BAR state, the memory speed, the integrated graphics. Confidence medium: the values before and after the change come from the inventory Perfy stored at each change; whether the integrated graphics were turned off on purpose is not known.
+  Evidence:
+    - change bios.date at 2026-09-29T12:00:00Z: 2025-02-14 -> 2026-09-03
+    - inventory cpu.microcode: 0x0B404027 before, 0x0B404032 now
+    - inventory vbs.state: running before, running now
+    - inventory hvci.state: running before, running now
+  Actions:
+    1. The integrated graphics (AMD Radeon(TM) Graphics) are no longer listed: if you did not turn them off on purpose, turn them on again in the BIOS (often called Integrated Graphics or IGD).
+  Notes:
+    - This check is shown for 14 days after the BIOS change.
 
 D3 Smart Access Memory (Resizable BAR): ok (Info, free, confidence high)
   Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM. Confidence high: the BAR size is read from the card's resources, and Windows reports which adapter is discrete.
@@ -126,7 +126,7 @@ D5 X3D configuration: ok (Info, confidence medium)
     - inventory game_bar: present
     - derived inventory taken: 2026-10-04 12:00 UTC
   Notes:
-    - If the power plan, the V-Cache service or driver, or Game Mode changes, this card shows the change for 7 days.
+    - If the power plan leaves Balanced, the V-Cache service stops running, its driver is removed or Game Mode is turned off, this card shows the change for 7 days.
 
 D12 Integrated graphics memory: not applicable (Info, free, confidence high)
   No integrated graphics are active: no memory is set aside for them. Confidence high: the kind of each GPU is read from the graphics driver.

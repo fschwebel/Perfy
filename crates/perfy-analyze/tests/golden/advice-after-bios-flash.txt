@@ -50,7 +50,7 @@ D2 Memory profile (EXPO): advised (Info, free, confidence high)
     1. The stability watch logged System-log errors after the last memory change: set the memory speed by hand in the BIOS below the speed that logged them, with the timings and voltage on Auto, or keep JEDEC (profile disabled). The first boot may train memory for several minutes: do not power off.
     2. Check in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1); if it shows 2:1, set UCLK DIV1 MODE to UCLK equal to MEMCLK.
     3. Run a dedicated memory stress test for several hours.
-    4. Perfy then watches the System log for 14 days; on any memory or crash error, roll back to 5600 MT/s or JEDEC (profile disabled).
+    4. Perfy then watches the System log for 14 days for WHEA-Logger events 18, 19 or 47, Kernel-Power 41 or BugCheck 1001; on any of them, roll back to 5600 MT/s or JEDEC (profile disabled).
   Ceiling: Memory moves at most 76.8 GB/s at 4800 MT/s and 96.0 GB/s at 6000 MT/s (two channels assumed): up to 25 % more. Programs limited by memory bandwidth gain at most that; local language models that run in system memory come closest, and games and builds gain less.
   Notes:
     - 6000 MT/s is above the CPU's official 5600 MT/s with 2 modules: running it is an overclock.

@@ -366,8 +366,12 @@ pub fn post_bios(
     if regressions.is_empty() {
         item.summary = format!("No regression after the BIOS change on {date}.{scope}");
     } else {
-        item.state = State::Alert;
-        item.severity = Severity::Warning;
+        // D-03 (2026-11-22): integrated graphics no longer listed, with no regressed setting, are information with
+        // their step: Perfy cannot tell a reset from a choice, and an alert would show for POST_BIOS_DAYS days.
+        if !regressed.is_empty() {
+            item.state = State::Alert;
+            item.severity = Severity::Warning;
+        }
         // 382/T1-20: integrated graphics no longer listed may be a choice: told apart from a regressed setting.
         let igpu = "the integrated graphics are no longer listed";
         item.summary = match (regressed.len(), igpu_gone.is_empty()) {
@@ -644,8 +648,10 @@ pub struct X3dChange {
     pub bridged: bool,
 }
 
-/// D5 change history: within the last [`ALERT_DAYS`], the power plan changed, the V-Cache service stopped, its
-/// driver was removed or Game Mode was turned off, oldest first. Empty when nothing qualifies.
+/// D5 change history: within the last [`ALERT_DAYS`], the power plan left Balanced, the V-Cache service stopped, its
+/// driver was removed or Game Mode was turned off, oldest first: only changes away from the good value (D-05,
+/// 2026-11-22: a change of the plan to Balanced is a fix, as a service started again is). Empty when nothing
+/// qualifies.
 ///
 /// A key that was not read in a snapshot (`(absent)`: the agent not yet connected, LUI-08, BC-313; an SCM or
 /// power query error) is no change by itself: each key's value is compared with the last value known before it,
@@ -657,7 +663,7 @@ pub fn x3d_history(changes: &[ChangeEvent], now: Timestamp) -> Vec<X3dChange> {
         .checked_add_micros(ALERT_DAYS.saturating_mul(DAY_US).saturating_neg())
         .unwrap_or(now);
     let regression = |key: &str, old: &str, new: &str| match key {
-        "power.plan" => old != new,
+        "power.plan" => x3d_value_is_good(key, Some(old)) && !x3d_value_is_good(key, Some(new)),
         "x3d.service" => old == "running" && new != "running",
         "x3d.driver" => !old.eq_ignore_ascii_case("absent") && new.eq_ignore_ascii_case("absent"),
         "game_mode" => old == "on" && new == "off",
@@ -758,14 +764,10 @@ pub fn x3d_merge_history<'a>(
                 "is on again",
                 "is still not on",
             ),
+            // D-05: only a change away from Balanced is listed, so the plan was Balanced before it.
             _ => (
                 format!("The power plan changed from {old} to {new} on {at}"),
-                // 382/T1-49: "again" only when the plan was Balanced before the change.
-                if x3d_value_is_good(&c.key, c.old.as_deref()) {
-                    "is Balanced again"
-                } else {
-                    "is Balanced"
-                },
+                "is Balanced again",
                 "is still not Balanced",
             ),
         };
