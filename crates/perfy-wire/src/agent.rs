@@ -1,9 +1,11 @@
-//! Message set v5 of the agent pipe (docs/design/ipc.md §7), also used by console hosts (`--agent-pipe`).
+//! Message set v6 of the agent pipe (docs/design/ipc.md §7), also used by console hosts (`--agent-pipe`).
 //! Version 2 adds the cooler messages (M9.9) and changes the layout of `Foreground`: the foreground process's
 //! PID and CreateTime travel with its image name (M8.18). Version 3 adds `GameListed` (X3D-PLACEMENT, tag 0x2A):
 //! whether Windows lists the foreground process's image as a game; the earlier layouts are unchanged. Version 4 adds
 //! `WslConfig` and `Displays` (items 222, 223), version 5 `GameBar` (item 395, tag 0x2D): whether the Xbox Game Bar is
-//! installed for the agent's user. An agent and a collector of different versions refuse each other at the `Hello`.
+//! installed for the agent's user, version 6 `ForegroundRefresh` (item 406, tag 0x2E): the refresh rate Windows runs
+//! the display that shows the foreground window at. An agent and a collector of different versions refuse each other
+//! at the `Hello`.
 //!
 //! The handshake reuses the frozen layouts of the UI message set (ipc.md §2.3): the agent's first message is
 //! the UI `Hello` (tag 0x01, `req_id`, `Hello` with client kind 3), and the collector answers with the UI
@@ -11,9 +13,9 @@
 //! carry no request id: the agent sends data and the collector answers nothing but `Configure`, `Shutdown` or
 //! an `Error` that ends the connection.
 //!
-//! Agent tags are `0x20..=0x2D` (the cooler messages `0x28` and `0x29` since protocol 2, M9.9, `GameListed`
+//! Agent tags are `0x20..=0x2E` (the cooler messages `0x28` and `0x29` since protocol 2, M9.9, `GameListed`
 //! `0x2A` since protocol 3, `WslConfig` and `Displays` `0x2B` and `0x2C` since protocol 4, `GameBar` `0x2D` since
-//! protocol 5), collector tags
+//! protocol 5, `ForegroundRefresh` `0x2E` since protocol 6), collector tags
 //! `0xA0..=0xA1`, so a message sent in the wrong direction is
 //! refused as an unknown tag. Everything the agent sends is untrusted input (ipc.md §7.3): the decoders
 //! enforce the caps and the canonical form; the collector also checks the meaning (known GPUs, declared
@@ -34,8 +36,8 @@ use std::fmt;
 
 /// Protocol version of the agent pipe in this build; the agent's `Hello` must carry it exactly (2: the cooler
 /// messages, M9.9, and the foreground's PID and CreateTime, M8.18; 3: `GameListed`, X3D-PLACEMENT; 4: `WslConfig` and `Displays`,
-/// item 222; 5: `GameBar`, item 395).
-pub const PROTO_VERSION: u32 = 5;
+/// item 222; 5: `GameBar`, item 395; 6: `ForegroundRefresh`, item 406).
+pub const PROTO_VERSION: u32 = 6;
 
 /// Largest payload of an agent message (agent to collector).
 pub const MAX_AGENT_PAYLOAD: usize = 16 * 1024;
@@ -73,6 +75,7 @@ const TAG_GAME_LISTED: u8 = 0x2A;
 const TAG_WSL_CONFIG: u8 = 0x2B;
 const TAG_DISPLAYS: u8 = 0x2C;
 const TAG_GAME_BAR: u8 = 0x2D;
+const TAG_FOREGROUND_REFRESH: u8 = 0x2E;
 /// Most connected displays one `Displays` report lists (item 223).
 pub const MAX_DISPLAYS: usize = 16;
 /// Longest monitor instance id, bytes.
@@ -912,6 +915,10 @@ pub enum AgentMessage {
     Displays(Vec<ConnectedDisplay>),
     /// Whether the Xbox Game Bar is installed for the agent's user (protocol 5, item 395).
     GameBar(GameBar),
+    /// The refresh rate, in hertz, Windows runs the display that shows the foreground window at (protocol 6, item
+    /// 406): `None` without a foreground window on a display or when the read failed. The agent sends every read. The
+    /// codec carries any finite value; the collector keeps only a plausible rate (`agent_hub`).
+    ForegroundRefresh(Option<f64>),
 }
 
 /// Seconds between heartbeats of an otherwise silent agent; the collector drops a connection silent for
@@ -995,6 +1002,10 @@ impl Wire for AgentMessage {
                 w.u8(TAG_GAME_BAR);
                 state.encode(w)
             }
+            AgentMessage::ForegroundRefresh(hz) => {
+                w.u8(TAG_FOREGROUND_REFRESH);
+                hz.encode(w)
+            }
         }
     }
 
@@ -1043,6 +1054,7 @@ impl Wire for AgentMessage {
             TAG_WSL_CONFIG => AgentMessage::WslConfig(WslConfig::decode(r)?),
             TAG_DISPLAYS => AgentMessage::Displays(decode_list(r, "displays", MAX_DISPLAYS)?),
             TAG_GAME_BAR => AgentMessage::GameBar(GameBar::decode(r)?),
+            TAG_FOREGROUND_REFRESH => AgentMessage::ForegroundRefresh(Option::decode(r)?),
             other => {
                 return Err(DecodeError::UnknownTag {
                     what: "agent message tag",

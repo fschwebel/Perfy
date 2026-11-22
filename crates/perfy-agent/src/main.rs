@@ -90,7 +90,8 @@ fn run_preflight(path: &str) -> u8 {
 }
 
 /// The agent's sources, each built on its own thread (AGENTS.md §15): the session values, BitLocker (a shell
-/// property store that may be slow), the `.wslconfig` state, the displays, the Xbox Game Bar, the cooler and the GPU.
+/// property store that may be slow), the `.wslconfig` state, the displays, the Xbox Game Bar, the refresh rate of the
+/// foreground window's display, the cooler and the GPU.
 fn sources(
     resumed: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     log: &std::sync::Arc<perfy_model::log::Logger>,
@@ -133,6 +134,15 @@ fn sources(
             name: "game_bar",
             make: Box::new(|| {
                 Ok(Box::new(SessionSource::with(Parts::GAME_BAR)) as Box<dyn link::Source>)
+            }),
+            status: None,
+        },
+        // Item 406: the refresh rate of the display that shows the foreground window, a display-driver query of its
+        // own (a slow driver stalls only this read).
+        contain::Spec {
+            name: "refresh",
+            make: Box::new(|| {
+                Ok(Box::new(SessionSource::with(Parts::REFRESH)) as Box<dyn link::Source>)
             }),
             status: None,
         },

@@ -94,6 +94,17 @@ fn with_host<T>(
     providers: Vec<Box<dyn Provider>>,
     body: impl FnOnce(&str) -> T,
 ) -> (T, Result<(), String>, String) {
+    with_host_in(None, dir, providers, body)
+}
+
+/// [`with_host`] with an agent hub (item 406): the console pipe then also serves the agent message set, as with
+/// `--pipe` (`main.rs`).
+fn with_host_in<T>(
+    agents: Option<Arc<crate::agent_hub::AgentHub>>,
+    dir: &TestDir,
+    providers: Vec<Box<dyn Provider>>,
+    body: impl FnOnce(&str) -> T,
+) -> (T, Result<(), String>, String) {
     let name = test_name();
     let args = args(dir, &name);
     let (send, commands) = mpsc::channel();
@@ -102,7 +113,10 @@ fn with_host<T>(
         let mut out = out.clone();
         std::thread::spawn(move || {
             run_with(
-                &Layout::console(),
+                &Layout {
+                    agents,
+                    ..Layout::console()
+                },
                 &args,
                 providers,
                 &|| false,
@@ -258,6 +272,417 @@ fn os_with_every_optional_source_absent_the_host_serves_the_pipe_and_stores_nati
         "{status:?}"
     );
     assert!(samples >= 2, "cpu samples {samples}\n{out}");
+}
+
+// --- The agent's refresh rate (item 406) --------------------------------------------------------------------
+
+/// The refresh series of the agent's session values (item 406).
+const REFRESH: &str = "session.display.refresh";
+
+/// An agent hub whose console session is this process's session, as the agents of these tests run here.
+fn console_hub() -> Arc<crate::agent_hub::AgentHub> {
+    let mine = perfy_win::session::current_session().expect("session");
+    Arc::new(crate::agent_hub::AgentHub::with(
+        crate::agent_hub::DEFAULT_CONFIGURE,
+        Box::new(move || Some(mine)),
+        Box::new(|| Some(Ok(Vec::new()))),
+        Box::new(|| {
+            (
+                perfy_win::clock::qpc_now(),
+                perfy_win::clock::qpc_frequency(),
+            )
+        }),
+    ))
+}
+
+/// The stored points of `metric` of the `agent` source from `from` to now; `None` until the store and the series
+/// exist.
+fn agent_points(
+    dir: &TestDir,
+    metric: &str,
+    from: Timestamp,
+) -> Option<Vec<perfy_store::reader::RawPoint>> {
+    let view = StoreView::open(&dir.join("data").join(crate::datadir::DB_FILE)).ok()?;
+    let series = view.series().ok()?;
+    let s = series
+        .iter()
+        .find(|s| s.metric == metric && s.source == crate::agent_source::SOURCE)?;
+    Some(view.read_series(s.id, from, format::utc_now()).ok()?.points)
+}
+
+/// The values of the stored points of `metric` of the `agent` source from `from` on (none while not stored).
+fn agent_values(dir: &TestDir, metric: &str, from: Timestamp) -> Vec<f64> {
+    agent_points(dir, metric, from)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|p| p.value)
+        .collect()
+}
+
+/// A connection to the pipe `name` in the agent's role whose `Hello` carries agent protocol `proto`, and the
+/// collector's answer.
+fn agent_hello(
+    name: &str,
+    proto: u32,
+) -> (
+    perfy_ipc::conn::FrameConn,
+    Option<perfy_wire::agent::CollectorMessage>,
+) {
+    use perfy_wire::agent::AgentMessage;
+    use perfy_wire::ui::Hello;
+    let mut conn = perfy_ipc::client::open_authenticated(
+        name,
+        &ServerCheck::console_host(),
+        Duration::from_secs(5),
+    )
+    .expect("authentic server")
+    .0;
+    agent_send(
+        &mut conn,
+        &AgentMessage::Hello {
+            req_id: 1,
+            hello: Hello {
+                proto_version: proto,
+                build_id: perfy_ipc::client::build_id(),
+                client_kind: ClientKind::Agent,
+            },
+        },
+    );
+    let answer = agent_receive(&mut conn);
+    (conn, answer)
+}
+
+fn agent_send(conn: &mut perfy_ipc::conn::FrameConn, m: &perfy_wire::agent::AgentMessage) {
+    conn.write_payload(
+        &m.to_payload().expect("encodes"),
+        perfy_wire::agent::MAX_AGENT_PAYLOAD,
+        Duration::from_secs(5),
+    )
+    .expect("sent");
+}
+
+fn agent_receive(
+    conn: &mut perfy_ipc::conn::FrameConn,
+) -> Option<perfy_wire::agent::CollectorMessage> {
+    match conn.read_frame(Instant::now() + Duration::from_secs(10)) {
+        Ok(perfy_ipc::conn::Incoming::Frame(p)) => {
+            perfy_wire::agent::CollectorMessage::from_payload(&p).ok()
+        }
+        _ => None,
+    }
+}
+
+/// An agent of this protocol, accepted (`HelloAck`, then `Configure`).
+fn agent_connected(name: &str) -> perfy_ipc::conn::FrameConn {
+    use perfy_wire::agent::{CollectorMessage, PROTO_VERSION};
+    let (mut conn, answer) = agent_hello(name, PROTO_VERSION);
+    assert!(
+        matches!(answer, Some(CollectorMessage::HelloAck { req_id: 1, .. })),
+        "{answer:?}"
+    );
+    assert!(
+        matches!(
+            agent_receive(&mut conn),
+            Some(CollectorMessage::Configure(_))
+        ),
+        "no Configure"
+    );
+    conn
+}
+
+/// The `agent` provider of a build before item 406, which described three session series (fixed values): the
+/// collector before the upgrade, in the test of the stored data.
+struct SessionBefore406;
+
+impl Provider for SessionBefore406 {
+    fn source(&self) -> &str {
+        crate::agent_source::SOURCE
+    }
+
+    fn describe(&self) -> Vec<perfy_model::identity::SeriesDesc> {
+        [
+            "session.interactive",
+            "session.game_mode",
+            "session.game_listed",
+        ]
+        .iter()
+        .filter_map(|m| {
+            perfy_model::metrics::desc(
+                m,
+                perfy_model::identity::EntityKey::system(),
+                crate::agent_source::SOURCE,
+            )
+            .ok()
+        })
+        .collect()
+    }
+
+    fn cadence(&self) -> Cadence {
+        Cadence::FAST_1S
+    }
+
+    fn sample(
+        &mut self,
+        _ctx: &perfy_collect::provider::TickCtx,
+        out: &mut perfy_collect::provider::FrameWriter,
+    ) -> Result<(), ProviderError> {
+        out.put(0, 1.0);
+        out.put(1, 1.0);
+        out.put(2, 0.0);
+        Ok(())
+    }
+}
+
+/// Item 406 (storage-format.md §10, decide-brief §2): a store written by a collector from before the refresh series
+/// opens after the upgrade and keeps the session values it holds; the new series is registered beside them and has no
+/// sample before the upgrade, so those seconds read as not measured (no value and no flag, never 0: the reader gives
+/// one point per tick of the series' sample group, and a tick without a sample of the series is such a point), and it
+/// holds values from the agent's first report on.
+#[test]
+fn os_seconds_stored_before_the_refresh_series_read_as_not_measured() {
+    let dir = TestDir::new("host-refresh-upgrade");
+    let before = format::utc_now();
+    let old: Vec<Box<dyn Provider>> = vec![Box::new(SessionBefore406)];
+    let (stored_before, result, out) = with_host(&dir, old, |_| {
+        poll_until(RUN_DEADLINE, || {
+            let n = agent_values(&dir, "session.game_mode", before).len();
+            (n >= 3, n)
+        })
+    });
+    assert!(result.is_ok(), "{result:?}\n{out}");
+    assert!(
+        stored_before >= 3,
+        "game mode samples {stored_before}\n{out}"
+    );
+    assert!(
+        agent_points(&dir, REFRESH, before).is_none(),
+        "the series did not exist before"
+    );
+    let upgrade = format::utc_now();
+    let hub = console_hub();
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(
+        crate::agent_source::SessionProvider::new(Arc::clone(&hub)),
+    )];
+    let (seen, result, out) = with_host_in(Some(hub), &dir, providers, |name| {
+        let _ = connect(name);
+        let mut agent = agent_connected(name);
+        agent_send(
+            &mut agent,
+            &perfy_wire::agent::AgentMessage::GameMode(perfy_wire::agent::GameMode::On),
+        );
+        poll_until(RUN_DEADLINE, || {
+            agent_send(
+                &mut agent,
+                &perfy_wire::agent::AgentMessage::ForegroundRefresh(Some(144.0)),
+            );
+            let values = agent_values(&dir, REFRESH, before);
+            (values.contains(&144.0), values)
+        })
+    });
+    assert!(result.is_ok(), "{result:?}\n{out}");
+    assert!(seen.contains(&144.0), "{seen:?}\n{out}");
+    let refresh = agent_points(&dir, REFRESH, before).expect("the series after the upgrade");
+    let (earlier, later): (Vec<&perfy_store::reader::RawPoint>, Vec<_>) =
+        refresh.iter().partition(|p| p.ts < upgrade);
+    assert!(
+        earlier
+            .iter()
+            .all(|p| p.value.is_none() && p.flags == perfy_model::frame::SampleFlags::NONE),
+        "a sample before the upgrade: {earlier:?}"
+    );
+    assert!(later.iter().any(|p| p.value == Some(144.0)), "{later:?}");
+    assert!(!refresh.iter().any(|p| p.value == Some(0.0)), "{refresh:?}");
+    let view = StoreView::open(&dir.join("data").join(crate::datadir::DB_FILE)).expect("view");
+    let first = view
+        .series()
+        .expect("series")
+        .into_iter()
+        .find(|s| s.metric == REFRESH && s.source == crate::agent_source::SOURCE)
+        .and_then(|s| s.first_ts);
+    assert!(
+        first.is_some_and(|t| t >= upgrade),
+        "the series' first sample is after the upgrade: {first:?}"
+    );
+    let mode = agent_points(&dir, "session.game_mode", before).expect("game mode");
+    assert!(
+        mode.iter().any(|p| p.ts < upgrade && p.value == Some(1.0))
+            && mode.iter().any(|p| p.ts >= upgrade && p.value == Some(1.0)),
+        "the session values stored before the upgrade are kept, and written after it: {mode:?}"
+    );
+}
+
+/// Item 406 (fault battery, AGENTS.md §15): this machine's native providers and the agent providers, first with no
+/// agent (the `agent` source Unavailable with `NoAgentInSession`, its series without a value), then with an agent of
+/// the previous protocol (refused at its `Hello`), an agent that sends no refresh rate, then garbage rates (0, a
+/// negative, below 1 Hz, above 10 000 Hz, 2^32 - 1, the largest double), a plausible rate, and a failed read (no
+/// rate). Throughout, the CPU source stays Ok and stored, the agent's Game Mode keeps being stored, the refresh series
+/// holds a value only for the plausible rate, and each garbage rate is counted as rejected. NaN and the infinities
+/// cannot be encoded (the codec refuses them, `perfy-wire` `the_foreground_refresh_carries_a_finite_rate_or_none`);
+/// the hub's own check of them is `agent_source` `the_refresh_rate_is_written_only_when_plausible_and_the_other_values_go_on`.
+#[test]
+fn os_an_agents_missing_or_garbage_refresh_rates_leave_the_other_sources_and_the_store_working() {
+    use perfy_wire::agent::{AgentMessage, CollectorMessage, GameMode, PROTO_VERSION};
+    let dir = TestDir::new("host-refresh-faults");
+    let hub = console_hub();
+    let mut providers = native();
+    providers.extend(crate::agent_hub::providers(&hub));
+    let garbage = [0.0, -60.0, 0.5, 10_000.5, 4_294_967_295.0, f64::MAX];
+    let from = format::utc_now();
+    let (checks, result, out) = with_host_in(Some(Arc::clone(&hub)), &dir, providers, |name| {
+        let mut client = connect(name);
+        // No agent: the refresh series is stored without a value while the CPU source samples.
+        let no_agent = poll_until(RUN_DEADLINE, || {
+            let points = agent_points(&dir, REFRESH, from).unwrap_or_default();
+            let (cpu, _) = stored_now(&dir, from).unwrap_or((0, 0));
+            (points.len() >= 2 && cpu >= 2, (points, cpu))
+        });
+        let status_without_agent = statuses(&mut client);
+        // An agent of the previous protocol is refused with a reply naming both versions, and not registered.
+        let (_old, answer) = agent_hello(name, PROTO_VERSION - 1);
+        let refused = match &answer {
+            Some(CollectorMessage::Error(e)) => {
+                e.code == perfy_wire::ui::ErrorCode::ProtocolMismatch
+                    && e.detail
+                        .contains(&format!("agent protocol {}", PROTO_VERSION - 1))
+            }
+            _ => false,
+        };
+        let registered_after_refusal = hub.connected();
+        let mut agent = agent_connected(name);
+        agent_send(&mut agent, &AgentMessage::GameMode(GameMode::On));
+        let keep_alive = |agent: &mut perfy_ipc::conn::FrameConn| {
+            agent_send(agent, &AgentMessage::InputIdle { idle_ms: 0 });
+        };
+        // An agent that never sends the rate: Game Mode is stored, the rate is not.
+        let phase_start = format::utc_now();
+        let without = poll_until(RUN_DEADLINE, || {
+            keep_alive(&mut agent);
+            let modes = agent_values(&dir, "session.game_mode", phase_start).len();
+            let points = agent_points(&dir, REFRESH, phase_start).map_or(0, |p| p.len());
+            (modes >= 3 && points >= 3, (modes, points))
+        });
+        let rate_without = agent_values(&dir, REFRESH, phase_start);
+        // Garbage rates, each after a plausible one, end with no rate.
+        let garbage_start = format::utc_now();
+        for hz in garbage {
+            agent_send(&mut agent, &AgentMessage::ForegroundRefresh(Some(60.0)));
+            agent_send(&mut agent, &AgentMessage::ForegroundRefresh(Some(hz)));
+        }
+        let rejected = poll_until(RUN_DEADLINE, || {
+            keep_alive(&mut agent);
+            // The hub numbers its agents from 1 and never registered the refused one: this agent is 1.
+            let rejected = hub.counters_of(1).map_or(0, |c| c.rejected);
+            (rejected >= garbage.len() as u64, rejected)
+        });
+        let after_garbage = format::utc_now();
+        let modes_after_garbage = poll_until(RUN_DEADLINE, || {
+            keep_alive(&mut agent);
+            let n = agent_values(&dir, "session.game_mode", after_garbage).len();
+            (n >= 3, n)
+        });
+        let rate_after_garbage = agent_values(&dir, REFRESH, after_garbage);
+        // A plausible rate is stored at the store's 0.01 Hz step.
+        let plausible = poll_until(RUN_DEADLINE, || {
+            keep_alive(&mut agent);
+            agent_send(&mut agent, &AgentMessage::ForegroundRefresh(Some(143.856)));
+            let values = agent_values(&dir, REFRESH, garbage_start);
+            (values.iter().any(|v| (v - 143.86).abs() < 1e-6), values)
+        });
+        // A failed read (no rate): the series has no value again; Game Mode goes on.
+        agent_send(&mut agent, &AgentMessage::ForegroundRefresh(None));
+        let failed = format::utc_now();
+        let after_failure = poll_until(RUN_DEADLINE, || {
+            keep_alive(&mut agent);
+            let points = agent_points(&dir, REFRESH, failed).unwrap_or_default();
+            let modes = agent_values(&dir, "session.game_mode", failed).len();
+            let done = modes >= 3 && points.iter().filter(|p| p.value.is_none()).count() >= 3;
+            (done, (modes, points))
+        });
+        let status = statuses(&mut client);
+        (
+            (no_agent, status_without_agent),
+            refused,
+            registered_after_refusal,
+            without,
+            rate_without,
+            rejected,
+            modes_after_garbage,
+            rate_after_garbage,
+            plausible,
+            after_failure,
+            status,
+        )
+    });
+    let (
+        ((no_agent_points, no_agent_cpu), status_without_agent),
+        refused,
+        registered_after_refusal,
+        without,
+        rate_without,
+        rejected,
+        modes_after_garbage,
+        rate_after_garbage,
+        plausible,
+        (modes_after_failure, points_after_failure),
+        status,
+    ) = checks;
+    assert!(result.is_ok(), "{result:?}\n{out}");
+    assert!(
+        no_agent_points.len() >= 2 && no_agent_points.iter().all(|p| p.value.is_none()),
+        "no value without an agent: {no_agent_points:?}"
+    );
+    assert!(
+        no_agent_cpu >= 2,
+        "cpu samples without an agent {no_agent_cpu}"
+    );
+    assert_eq!(
+        status_of(&status_without_agent, crate::agent_source::SOURCE)
+            .and_then(SourceStatus::reason),
+        Some(ReasonCode::NoAgentInSession),
+        "{status_without_agent:?}"
+    );
+    assert_eq!(
+        status_of(&status_without_agent, "pdh-cpu").map(SourceStatus::is_ok),
+        Some(true),
+        "{status_without_agent:?}"
+    );
+    assert!(refused, "the previous protocol is refused\n{out}");
+    assert_eq!(registered_after_refusal, 0, "not registered");
+    assert!(
+        without.0 >= 3 && without.1 >= 3,
+        "game mode samples and refresh points without a rate: {without:?}"
+    );
+    assert!(rate_without.is_empty(), "{rate_without:?}");
+    assert_eq!(rejected, garbage.len() as u64, "each garbage rate counted");
+    assert!(modes_after_garbage >= 3, "{modes_after_garbage}");
+    assert!(rate_after_garbage.is_empty(), "{rate_after_garbage:?}");
+    assert!(
+        plausible
+            .iter()
+            .all(|v| (v - 143.86).abs() < 1e-6 || *v == 60.0),
+        "only the plausible rates are stored: {plausible:?}"
+    );
+    assert!(
+        plausible.iter().any(|v| (v - 143.86).abs() < 1e-6),
+        "{plausible:?}"
+    );
+    assert!(modes_after_failure >= 3, "{modes_after_failure}");
+    assert!(
+        points_after_failure.iter().any(|p| p.value.is_none()),
+        "{points_after_failure:?}"
+    );
+    assert_eq!(
+        status_of(&status, "pdh-cpu").map(SourceStatus::is_ok),
+        Some(true),
+        "{status:?}"
+    );
+    assert_eq!(
+        status_of(&status, crate::agent_source::SOURCE).map(SourceStatus::is_ok),
+        Some(true),
+        "{status:?}"
+    );
+    let (samples, _) = stored(&dir, from);
+    assert!(samples >= RUN_COUNT, "cpu samples {samples}\n{out}");
 }
 
 /// A factory that finds no device (the fault battery's "absent" at start, SIDE-01).

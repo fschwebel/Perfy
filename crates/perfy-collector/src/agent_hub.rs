@@ -17,6 +17,10 @@
 //!   idle time is never stored or logged.
 //! - `GameListed` (X3D-PLACEMENT) is kept only for the agent's current foreground report (same PID and CreateTime);
 //!   a listing of another process is dropped and counted, and a new foreground clears it.
+//! - `ForegroundRefresh` (item 406): the refresh rate of the display that shows the foreground window is kept only
+//!   inside `perfy_model::metrics::REFRESH_RANGE` (finite, 1 to 10 000 Hz); any other value is dropped and counted as
+//!   rejected, and it ends the previous report, as does a report of no rate: the series has no value until the next
+//!   plausible report. A report older than [`REFRESH_REPORT_MAX_AGE`] is stale (the agent sends every read).
 
 use perfy_model::identity::EntityKey;
 use perfy_model::status::SourceStatus;
@@ -35,6 +39,10 @@ pub const MAX_SAMPLES_PER_SERIES_S: u32 = 2;
 pub const INTERACTIVE_WITHIN: Duration = Duration::from_secs(60);
 /// An `InputIdle` report older than this is stale (the agent reports every second).
 pub const IDLE_REPORT_MAX_AGE: Duration = Duration::from_secs(10);
+/// Item 406: a `ForegroundRefresh` report older than this is stale: three of the agent's periodic reads (it reads every
+/// 5 s and at each change of the foreground window or its display, and sends every read), so a read that hangs stops
+/// the series instead of repeating its last rate.
+pub const REFRESH_REPORT_MAX_AGE: Duration = Duration::from_secs(15);
 /// How far ahead of the collector's QPC an agent's sample time may be (clock reads on two threads).
 pub const MAX_QPC_AHEAD: Duration = Duration::from_secs(1);
 
@@ -91,6 +99,8 @@ struct Agent {
     displays: Option<Vec<ConnectedDisplay>>,
     /// Whether the Xbox Game Bar is installed for the agent's user (item 395).
     game_bar: Option<GameBar>,
+    /// Item 406: when the last `ForegroundRefresh` came and its rate, if plausible.
+    refresh: Option<(Instant, Option<f64>)>,
     /// The latest finite cooler values (M9.9) and the agent QPC of their read.
     cooler: Option<(u64, Vec<CoolerValue>)>,
     cooler_status: Option<SourceStatus>,
@@ -100,7 +110,8 @@ struct Agent {
 /// What an agent's data cost the checks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counters {
-    /// Values that are not finite, of an undeclared or unsupported metric, or of an unknown GPU.
+    /// Values that are not finite, of an undeclared or unsupported metric, or of an unknown GPU, and refresh rates
+    /// outside the plausible range (item 406).
     pub rejected: u64,
     /// Values above the per-series rate.
     pub rate_dropped: u64,
@@ -111,12 +122,15 @@ pub struct Counters {
 }
 
 /// The session values of the active agent, for the `agent` provider.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SessionValues {
     pub interactive: Option<bool>,
     pub game_mode: Option<GameMode>,
     /// Whether Windows lists the current foreground image as a game; `None` without a listing for it.
     pub game_listed: Option<GameListing>,
+    /// Item 406: the refresh rate, Hz, of the display that shows the foreground window: a plausible rate of a report
+    /// at most [`REFRESH_REPORT_MAX_AGE`] old, else `None`.
+    pub refresh_hz: Option<f64>,
 }
 
 /// The facts of the active agent, for the inventory (advisor.md: `game_mode`, `bitlocker.<letter>`).
@@ -602,6 +616,7 @@ impl AgentHub {
             wsl: None,
             displays: None,
             game_bar: None,
+            refresh: None,
             cooler: None,
             cooler_status: None,
             counters: Counters::default(),
@@ -786,6 +801,15 @@ impl AgentHub {
                 agent.game_bar = Some(state);
                 return Ok(changed);
             }
+            AgentMessage::ForegroundRefresh(hz) => {
+                // Untrusted (ipc.md §7.3): only a plausible rate is kept; any other one is counted and, as a report
+                // of no rate, ends the previous one, so a stale rate is never stored for a display that changed.
+                let kept = hz.filter(|v| perfy_model::metrics::REFRESH_RANGE.contains(*v));
+                if hz.is_some() && kept.is_none() {
+                    agent.counters.rejected = agent.counters.rejected.saturating_add(1);
+                }
+                agent.refresh = Some((Instant::now(), kept));
+            }
             AgentMessage::GpuStatus(status) => agent.gpu_status = Some(status),
             AgentMessage::Cooler(sample) => {
                 let ahead = MAX_QPC_AHEAD.as_secs().saturating_mul(frequency);
@@ -855,7 +879,7 @@ impl AgentHub {
             .flatten()
     }
 
-    /// The active agent's Interactive flag and Game Mode.
+    /// The active agent's Interactive flag, Game Mode, game listing and refresh rate.
     pub fn session_values(&self) -> Option<SessionValues> {
         self.with_active(|a| SessionValues {
             interactive: a
@@ -863,6 +887,9 @@ impl AgentHub {
                 .and_then(|(at, idle_ms)| interactive(at.elapsed(), idle_ms)),
             game_mode: a.game_mode,
             game_listed: a.game_listed.map(|l| l.listed),
+            refresh_hz: a
+                .refresh
+                .and_then(|(at, hz)| fresh_refresh(at.elapsed(), hz)),
         })
     }
 
@@ -918,6 +945,11 @@ pub fn interactive(age: Duration, idle_ms: u32) -> Option<bool> {
     }
     let idle = Duration::from_millis(u64::from(idle_ms)).saturating_add(age);
     Some(idle < INTERACTIVE_WITHIN)
+}
+
+/// Item 406: the refresh rate of a report kept `age` ago: `None` when the report is stale or held no plausible rate.
+pub fn fresh_refresh(age: Duration, hz: Option<f64>) -> Option<f64> {
+    hz.filter(|_| age <= REFRESH_REPORT_MAX_AGE)
 }
 
 /// What a declaration is judged against: the last D3DKMT enumeration that succeeded and its QPC time, whether its

@@ -16,8 +16,8 @@ use perfy_wire::ui::{
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
-const AGENT_TAGS: [u8; 15] = [
-    0x01, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D,
+const AGENT_TAGS: [u8; 16] = [
+    0x01, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E,
 ];
 const COLLECTOR_TAGS: [u8; 4] = [0x81, 0xFF, 0xA0, 0xA1];
 
@@ -102,7 +102,12 @@ fn status(rng: &mut Rng) -> SourceStatus {
 }
 
 fn agent_message(rng: &mut Rng) -> AgentMessage {
-    match rng.below(15) {
+    match rng.below(16) {
+        // Item 406: any finite rate, the absurd ones included (the collector judges them), or none.
+        15 => AgentMessage::ForegroundRefresh((rng.below(5) != 0).then(|| {
+            let any = value(rng);
+            pick(rng, &[any, 59.94, 143.856, 1e-300])
+        })),
         14 => AgentMessage::GameBar(pick(rng, GameBar::ALL)),
         13 => {
             let mut displays = Vec::new();
@@ -430,8 +435,7 @@ fn caps_and_canonical_order_are_enforced_in_both_directions() {
     }
 }
 
-/// Item 395 (protocol 5): `GameBar` carries one of three codes; another code, a missing or longer body, and the next
-/// tag (0x2E, not in this protocol) are refused.
+/// Item 395 (protocol 5): `GameBar` carries one of three codes; another code, a missing or longer body are refused.
 #[test]
 fn the_game_bar_message_takes_three_codes_only() {
     for (code, state) in [
@@ -450,7 +454,6 @@ fn the_game_bar_message_takes_three_codes_only() {
         &[0x2D, 0xFF],
         &[0x2D],
         &[0x2D, 1, 0],
-        &[0x2E, 1],
     ] {
         assert!(AgentMessage::from_payload(bad).is_err(), "{bad:?}");
     }
@@ -458,6 +461,68 @@ fn the_game_bar_message_takes_three_codes_only() {
         [GameBar::Installed, GameBar::NotInstalled, GameBar::Unknown].map(GameBar::inventory_value),
         ["present", "absent", "unknown"]
     );
+}
+
+/// Item 406 (protocol 6): `ForegroundRefresh` is an option marker, then for a rate its IEEE 754 double (little
+/// endian). Every finite value travels, the absurd ones too (the collector judges them); NaN and the infinities are
+/// refused in both directions, as are another marker, a short or a longer body, and the next tag (0x2F, not in this
+/// protocol).
+#[test]
+fn the_foreground_refresh_carries_a_finite_rate_or_none() {
+    let with = |marker: u8, value: f64| {
+        let mut bytes = vec![0x2E, marker];
+        bytes.extend_from_slice(&value.to_le_bytes());
+        bytes
+    };
+    assert_eq!(
+        AgentMessage::from_payload(&[0x2E, 0]),
+        Ok(AgentMessage::ForegroundRefresh(None))
+    );
+    for hz in [
+        60_000.0 / 1_001.0,
+        144.0,
+        0.0,
+        -0.0,
+        -60.0,
+        1e-300,
+        f64::MAX,
+    ] {
+        let message = AgentMessage::ForegroundRefresh(Some(hz));
+        assert_eq!(
+            message.to_payload().as_deref(),
+            Ok(&with(1, hz)[..]),
+            "{hz}"
+        );
+        assert_eq!(
+            AgentMessage::from_payload(&with(1, hz)),
+            Ok(message),
+            "{hz}"
+        );
+    }
+    for hz in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(
+            AgentMessage::ForegroundRefresh(Some(hz))
+                .to_payload()
+                .is_err(),
+            "{hz} encoded"
+        );
+        assert!(
+            AgentMessage::from_payload(&with(1, hz)).is_err(),
+            "{hz} decoded"
+        );
+    }
+    let mut longer = with(1, 144.0);
+    longer.push(0);
+    for bad in [
+        &with(2, 144.0)[..],
+        &with(1, 144.0)[..9],
+        &[0x2E],
+        &[0x2E, 0, 0],
+        &longer,
+        &[0x2F, 0],
+    ] {
+        assert!(AgentMessage::from_payload(bad).is_err(), "{bad:?}");
+    }
 }
 
 #[test]
@@ -609,6 +674,14 @@ fn agent_examples() -> Vec<(&'static str, AgentMessage)> {
             ]),
         ),
         ("game-bar", AgentMessage::GameBar(GameBar::NotInstalled)),
+        (
+            "foreground-refresh",
+            AgentMessage::ForegroundRefresh(Some(60_000.0 / 1_001.0)),
+        ),
+        (
+            "foreground-refresh-none",
+            AgentMessage::ForegroundRefresh(None),
+        ),
         (
             "gpu-status",
             AgentMessage::GpuStatus(SourceStatus::Unavailable {

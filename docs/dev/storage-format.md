@@ -378,6 +378,15 @@ Traces hold image names: captured traces are never committed; committed fixtures
 6. Every format version has a golden fixture of the encoder's output, and the decoder of the current build is
    tested on the goldens of every older version.
 
+A new catalogue metric needs no format change: its series is a new `series` row (§3) with the scale of its metric
+([../design/metrics.md](../design/metrics.md)), in the sample group of its cadence, written from its provider's first
+sample on; no blob version and no `user_version` step. A series without a chunk in a block reads as invalid samples
+there, and its slots of the open block before its first sample are unset, so the seconds stored before it existed
+read as points without a value or a flag, not measured, never 0; `series.first_ts` is its first sample. Example:
+`session.display.refresh` (item 406, 0.01 Hz), which `perfy-collector`
+`host::fault_tests::os_seconds_stored_before_the_refresh_series_read_as_not_measured` adds to a store written without
+it and reads over both runs.
+
 ## 11. The freeze
 
 Before the freeze (M2c, 2026-10-12), schema v0 (`user_version` 0) changed without migration: a database of an older

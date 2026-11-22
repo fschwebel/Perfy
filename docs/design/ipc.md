@@ -674,10 +674,30 @@ later snapshot keeps the last value while the agent is away. Version 4 agents ar
 (`ipc::agent_tests::os_an_earlier_protocol_agent_is_refused_with_a_clear_status`); the earlier layouts are unchanged
 byte for byte. Golden frame `agent-game-bar.hex`.
 
+Agent protocol version 6 (item 406, REL-F02): one more agent message, tag 0x2E, `ForegroundRefresh`, an option (u8 0
+none; 1 followed by an IEEE 754 double, little endian, finite as every float, §2.2): the refresh rate, Hz, Windows runs
+the display that shows the foreground window at, where the inventory's EDID values give only the monitor's preferred
+timing. The agent reads it in its own source (`refresh`, so that a display driver slow to answer stalls only this
+read) with `perfy_win::display::refresh_of`: `MonitorFromWindow` on the foreground window, that monitor's GDI device
+name (`GetMonitorInfoW` with `MONITORINFOEXW`), the active display paths whose source has that name
+(`QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`, `DisplayConfigGetDeviceInfo` with
+`DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME`), and their `targetInfo.refreshRate`, a rational. None when a step fails,
+when the rational has a zero term, when the path's target is not available (a monitor just removed), or when a cloned
+source drives its displays at different rates; no window title is read (DEC-80). It looks at the foreground window
+and its monitor every second (`GetForegroundWindow`, `MonitorFromWindow`), reads the rate at once when either changed
+and every 5 s otherwise (a read costs about 11 µs on the development PC, so the period bounds the seconds a mode change
+goes unseen, not the cost), and sends every read, none without a foreground window on a display or when the read
+fails. Version 5 agents are refused at the `Hello`
+(`ipc::agent_tests::os_an_earlier_protocol_agent_is_refused_with_a_clear_status`), and an agent of protocol 6 refused
+by a collector of protocol 5, between an upgrade of the files and the service's restart, keeps running, builds no
+source and asks again (`link::tests::os_a_refusal_by_an_earlier_protocol_collector_is_retried_without_starting_a_source`);
+the earlier layouts are unchanged byte for byte. Golden frames `agent-foreground-refresh.hex` and
+`agent-foreground-refresh-none.hex`.
+
 Server implemented (M4a.1, `perfy-collector/src/ipc/agent_session.rs`, `agent_hub.rs`): the service serves
 `\\.\pipe\Perfy.Agent.v1` next to the UI pipe, with the same descriptor and readers; it accepts only the agent
 client kind, and the UI pipe refuses that kind. A console-host pipe serves both message sets (§1). After the `Hello`
-(the agent protocol of this build, 5 since item 395, and this build's id; an agent of another protocol or build gets
+(the agent protocol of this build, 6 since item 406, and this build's id; an agent of another protocol or build gets
 `ProtocolMismatch` with a detail naming both versions and builds, which the agent logs before it retries, and the
 collector logs the refusal with the agent's session and PID) the agent is registered with its pipe client's session
 id, token user SID and
@@ -718,6 +738,15 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
 - `GameBar` is a closed enum; it only sets the inventory value `game_bar`, which D5 (X3D configuration) reads: `absent`
   adds an Info step to install the Xbox Game Bar, every other value adds nothing. A tampered agent can make that step
   show or hide, nothing else. After a user switch the value becomes the new user's once that agent reports.
+- `ForegroundRefresh` (item 406) is a number: the hub keeps it only within `perfy_model::metrics::REFRESH_RANGE`
+  (finite, 1 to 10 000 Hz: 0 Hz and below are no rate; ten times the 1 000 Hz monitors sold in 2026), drops any other
+  value and counts it in `rejected` (logged at the disconnect), unlike a GPU or cooler value outside its range, which
+  is kept flagged IMPLAUSIBLE (DEC-125), because a rate outside the range is no display mode at all. A report of no
+  rate or of a refused rate ends the previous one, and a report older than 15 s (three of the agent's 5 s reads,
+  `agent_hub::REFRESH_REPORT_MAX_AGE`) is stale, so a read that hangs stops the series rather than repeating a rate.
+  The `agent` source writes it as `session.display.refresh` (Hz, 0.01 Hz). A tampered agent can make that series
+  show any rate in the range, or none, for its own session's seconds; it changes no inventory fact and triggers no
+  snapshot.
 - `Status` reports `NoAgentInSession` when the active console session has no agent connection.
 - Implemented (M4a.1, `agent_hub.rs`): a declared GPU is kept only if `gpu/<instance>` is one of the collector's own
   D3DKMT hardware GPUs. The declaration is judged against an enumeration through the settle gate of the
@@ -744,8 +773,9 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   value outside the metric's physical range is kept and stored flagged IMPLAUSIBLE by the assembler (DEC-125,
   IMPL-BOUNDARY collector side, 2026-10-12; cooler values alike); a (GPU, metric) pair twice in one message ends the connection; above 2 values per series and second the
   value is dropped and counted. Only the console session's agent is read by the providers: the `agent` source
-  writes `session.interactive` (input within 60 s, from `InputIdle`; a report older than 10 s is STALE) and
-  `session.game_mode`, and reports `Unavailable{NoAgentInSession}` without an agent. The foreground report is kept
+  writes `session.interactive` (input within 60 s, from `InputIdle`; a report older than 10 s is STALE),
+  `session.game_mode`, `session.game_listed` and `session.display.refresh` (item 406; STALE without a plausible
+  report of at most 15 s), and reports `Unavailable{NoAgentInSession}` without an agent. The foreground report is kept
   in memory; the collector's sink takes the row of the reported (PID, CreateTime) in its own process snapshot and
   refuses the report when that row's image name differs, when the row is outside the agent's own session (the
   session of its pipe client), in session 0, or a system process of the session (M8.19) (counted in
@@ -754,8 +784,9 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
 - Agent sources (M4a.2, `perfy-agent/src/sources.rs`): `InputIdle` every second; `Foreground` (the foreground
   window's process: its PID, and its CreateTime and image name from a class-5 process snapshot taken when the
   foreground PID changes, M8.18) when it changes, checked every second; `GameMode` (`HKCU\Software\Microsoft\GameBar` `AutoGameModeEnabled`, absent = on) every 30 s when it
-  changes; `BitLocker` (shell property, fixed volumes) at each connection and every 10 minutes when it changes. All
-  are sent again after a reconnection.
+  changes; `BitLocker` (shell property, fixed volumes) at each connection and every 10 minutes when it changes;
+  `ForegroundRefresh` (item 406, source `refresh`) at each change of the foreground window or its monitor, looked at
+  every second, and every 5 s otherwise, every read sent. All are sent again after a reconnection.
 
 ## 8. Broker pipe `\\.\pipe\Perfy.Broker.v1`
 

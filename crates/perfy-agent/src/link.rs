@@ -1007,6 +1007,57 @@ mod tests {
         );
     }
 
+    /// Item 406 (ipc.md §2.3, agent protocol 6): a collector of an earlier protocol refuses this agent at the `Hello`
+    /// with `ProtocolMismatch` (the case between an upgrade of the files and the service's restart). The agent builds
+    /// no source while refused, keeps running and asks again, and its sources start once a collector of its protocol
+    /// accepts it.
+    #[test]
+    fn os_a_refusal_by_an_earlier_protocol_collector_is_retried_without_starting_a_source() {
+        let name = perfy_ipc::name::test_name();
+        let refusal = CollectorMessage::Error(perfy_wire::ui::ErrorReply {
+            req_id: Some(1),
+            code: perfy_wire::ui::ErrorCode::ProtocolMismatch,
+            detail: format!(
+                "agent protocol {PROTO_VERSION} (build 0.1.0) refused: this collector speaks agent protocol {}, \
+                 build 0.1.0",
+                PROTO_VERSION - 1
+            ),
+        });
+        let (_server, rx, hellos) = answering(&name, vec![refusal.clone(), refusal]);
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = Arc::new(Stop::new().unwrap());
+        let agent = {
+            let (target, stop, spec) = (Target::Console(name), Arc::clone(&stop), counted(&builds));
+            std::thread::spawn(move || {
+                run(
+                    &target,
+                    &check_for(&target),
+                    &stop,
+                    vec![spec],
+                    &crate::logging::logger(None),
+                    &|| Ok(()),
+                    SHORT,
+                )
+            })
+        };
+        let end = Instant::now() + Duration::from_secs(20);
+        while hellos.load(Ordering::SeqCst) < 2 {
+            assert!(Instant::now() < end, "the refused agent did not ask again");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), 0, "no source while refused");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(20)).unwrap(),
+            AgentMessage::Heartbeat
+        );
+        stop.request();
+        assert_eq!(agent.join().unwrap(), Ending::Stopped);
+        assert_eq!(
+            (hellos.load(Ordering::SeqCst), builds.load(Ordering::SeqCst)),
+            (3, 1)
+        );
+    }
+
     #[test]
     fn the_denied_wait_starts_at_a_minute_and_doubles_to_ten() {
         let s = Duration::from_secs;

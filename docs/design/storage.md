@@ -485,6 +485,7 @@ Resolution = max(sensor LSB, analysis step):
 | link speeds (capacity, not traffic) | 1 kbit/s (125 B/s), exact for every standard speed |
 | memory | 1 MiB |
 | energy deltas | 1 mJ |
+| display refresh rate (item 406) | 0.01 Hz, the step of the frame rate it is compared with (`frame.fps`); a refresh rate is no clock |
 
 - A sensor with a coarser native LSB keeps its native LSB. A resolution change creates a new series. The resolution
   of every stored metric is in [metrics.md](metrics.md).

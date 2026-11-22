@@ -104,7 +104,8 @@ fn only_the_console_session_agent_counts() {
         Some(SessionValues {
             interactive: None,
             game_mode: None,
-            game_listed: None
+            game_listed: None,
+            refresh_hz: None,
         })
     );
     f.hub.unregister(mine);
@@ -335,6 +336,64 @@ fn the_interactive_flag_needs_input_within_60_s_and_a_fresh_report() {
     assert_eq!(interactive(Duration::ZERO, 60_000), Some(false));
     assert_eq!(interactive(Duration::from_secs(5), 56_000), Some(false));
     assert_eq!(interactive(Duration::from_secs(11), 0), None);
+}
+
+/// Item 406: a refresh report is used for three of the agent's 5 s reads, then it is stale (a read that hangs stops
+/// the series instead of repeating the last rate); a report of no rate stays none.
+#[test]
+fn a_refresh_rate_needs_a_report_of_at_most_15_s() {
+    assert_eq!(fresh_refresh(Duration::ZERO, Some(144.0)), Some(144.0));
+    assert_eq!(
+        fresh_refresh(REFRESH_REPORT_MAX_AGE, Some(144.0)),
+        Some(144.0)
+    );
+    assert_eq!(
+        fresh_refresh(
+            REFRESH_REPORT_MAX_AGE + Duration::from_millis(1),
+            Some(144.0)
+        ),
+        None
+    );
+    assert_eq!(fresh_refresh(Duration::ZERO, None), None);
+    assert_eq!(REFRESH_REPORT_MAX_AGE, Duration::from_secs(15));
+}
+
+/// Item 406: the refresh rate of another session's agent is never the console's; the console agent's own report
+/// is, and a garbage rate from either is counted against that agent only.
+#[test]
+fn only_the_console_agents_refresh_rate_is_used_and_garbage_is_counted_per_agent() {
+    let f = fixture(Some(1));
+    let other = f.hub.register(identity(2)).unwrap();
+    let mine = f.hub.register(identity(1)).unwrap();
+    let report = |id, hz| {
+        f.hub
+            .apply(id, AgentMessage::ForegroundRefresh(Some(hz)))
+            .unwrap()
+    };
+    report(other, 240.0);
+    assert_eq!(f.hub.session_values().unwrap().refresh_hz, None);
+    report(mine, 60.0);
+    report(other, -1.0);
+    assert_eq!(f.hub.session_values().unwrap().refresh_hz, Some(60.0));
+    report(mine, f64::NAN);
+    assert_eq!(f.hub.session_values().unwrap().refresh_hz, None);
+    assert_eq!(
+        (
+            f.hub.counters_of(mine).unwrap().rejected,
+            f.hub.counters_of(other).unwrap().rejected
+        ),
+        (1, 1)
+    );
+    // A report changes no inventory fact: the facts listener is not called for it (no snapshot per report).
+    let calls = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&calls);
+    f.hub.set_facts_listener(Box::new(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    }));
+    report(mine, 144.0);
+    report(mine, 59.94);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(f.hub.facts().unwrap(), AgentFacts::default());
 }
 
 #[test]

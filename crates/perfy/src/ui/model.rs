@@ -235,6 +235,7 @@ const METRIC_LABELS: &[(&str, &str)] = &[
     ("session.interactive", "Interactive"),
     ("session.game_mode", "Game Mode"),
     ("session.game_listed", "Listed as a game"),
+    ("session.display.refresh", "Display refresh rate"),
     ("label.state", "State"),
     ("label.reason", "State reason"),
     ("label.workload", "Workload"),

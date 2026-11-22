@@ -144,6 +144,9 @@ const KIB_S: f64 = 1024.0;
 /// Link speeds: 1 kbit/s.
 const LINK: f64 = 125.0;
 const TEMP: f64 = 0.1;
+/// Display refresh rates (item 406): 0.01 Hz, the step of the frame rate (`frame.fps`) they are compared with; it holds
+/// 59.94 Hz and 143.86 Hz to within 0.005 Hz.
+const REFRESH: f64 = 0.01;
 
 const LP_CCD_PKG: &[EntityForm] = &[CpuLogical, CpuCcd, CpuPackage];
 const CCD_PKG: &[EntityForm] = &[CpuCcd, CpuPackage];
@@ -479,6 +482,19 @@ const fn net(
 /// more (crafted intervals near 0) is clamped to it, and a stored value above it is not used.
 pub const MAX_FRAME_FPS: f64 = 10_000.0;
 
+/// The plausible refresh rates of a display, Hz (item 406, `session.display.refresh`). The collector's agent hub keeps
+/// the agent's report only inside this range and drops and counts any other value, as it does a GPU value it rejects.
+/// Lower bound 1 Hz: 0 Hz and below are no rate, and every real mode lies far above (the slowest common video rate is
+/// film's 23.976 Hz). Upper bound 10 000 Hz: ten times the fastest mode of a monitor sold in 2026 (1 000 Hz at 1080p,
+/// LG UltraGear 25G590B; Notebookcheck, 2026-05-19), DEC-217's tenfold margin over the highest setting found, so a
+/// faster monitor of the next years still reads; it is also [`MAX_FRAME_FPS`], the highest frame rate the store
+/// keeps, against which a refresh rate is compared. A failed read's garbage lies outside (a ratio of 2^32 - 1 to 1
+/// is 4.3e9 Hz).
+pub const REFRESH_RANGE: Plausible = Plausible {
+    min: 1.0,
+    max: MAX_FRAME_FPS,
+};
+
 /// The catalogue, grouped by domain. Append-only once the format is frozen (M2c).
 #[rustfmt::skip]
 pub const METRICS: &[MetricSpec] = &[
@@ -665,6 +681,7 @@ pub const METRICS: &[MetricSpec] = &[
     row("session.interactive", &[Sys], Unit::Count, State, 1.0, "agent", "agent session", Implemented("M4a"), "1 when the console session had keyboard or mouse input in the last 60 s, else 0 (from the agent's input idle time, never stored)"),
     row("session.game_mode", &[Sys], Unit::Count, State, 1.0, "agent", "agent session", Implemented("M4a"), "Game Mode setting of the console session's user: 1 on, 0 off"),
     row("session.game_listed", &[Sys], Unit::Count, State, 1.0, "agent", "agent session", Implemented("X3D-PLACEMENT"), "whether Windows lists the foreground image as a game (GameConfigStore, read by the agent): 1 listed, 0 not listed; no value when unknown"),
+    row("session.display.refresh", &[Sys], Unit::Hertz, Gauge, REFRESH, "agent", "agent session", Implemented("REFRESH-ACTIVE"), "refresh rate Windows runs the display that shows the foreground window at (the active mode, read by the agent; not the monitor's EDID timing); no value without a foreground window on a display, when the read failed or gave a rate outside the plausible range, or when the agent's last report is older than 15 s"),
     // Per-second labels of the online classifier (analytics.md §11.1, sample group `labels`).
     label("label.state", &[Sys], Unit::Count, State, 1.0, "state of the second: 1 IDLE, 2 LIMITED, 3 UNCONSTRAINED, 4 CAPPED"),
     label("label.workload", &[Sys], Unit::Count, State, 1.0, "workload of an ACTIVE second (analytics.md §4 code)"),
@@ -991,6 +1008,7 @@ pub const PLAUSIBLE: &[(&str, Option<Plausible>)] = &[
     ("session.interactive", P_BOOL),
     ("session.game_mode", P_BOOL),
     ("session.game_listed", P_BOOL),
+    ("session.display.refresh", Some(REFRESH_RANGE)),
     ("label.state", P_NONE),
     ("label.workload", P_NONE),
     ("label.reason", P_NONE),
@@ -1093,7 +1111,8 @@ pub fn plausible_text(unit: Unit, range: Option<Plausible>) -> String {
     };
     let one = |v: f64| match unit {
         Unit::Ratio => format!("{} %", num(v * 100.0)),
-        Unit::Hertz => format!("{} GHz", num(v / 1e9)),
+        // Clocks in GHz; a range below 1 MHz (a display's refresh rate, item 406) in Hz, where GHz read "0 GHz".
+        Unit::Hertz if r.max >= 1e6 => format!("{} GHz", num(v / 1e9)),
         Unit::Byte => binary(v).map_or_else(|| format!("{} B", num(v)), str::to_owned),
         Unit::BytePerSecond => {
             binary(v).map_or_else(|| format!("{} B/s", num(v)), |t| format!("{t}/s"))
@@ -1388,6 +1407,8 @@ mod tests {
                 Unit::Volt => Some(1e-3),
                 // A median of clock readings stored at 1 MHz is a whole or half MHz (N3C-F01, storage.md §9).
                 Unit::Hertz if m.metric == "label.clock.reference" => Some(CLOCK / 2.0),
+                // A display's refresh rate is no clock: the frame rate's step (item 406, storage.md §9).
+                Unit::Hertz if m.metric == "session.display.refresh" => Some(REFRESH),
                 Unit::Hertz => Some(CLOCK),
                 Unit::RevolutionsPerMinute => Some(1.0),
                 Unit::BytePerSecond if m.metric.starts_with("net.link.") => Some(LINK),
@@ -1635,6 +1656,44 @@ mod tests {
         assert_eq!(plausible_text(Unit::Ratio, P_SHARE), "-5 % to 105 %");
         assert_eq!(plausible_text(Unit::Byte, P_BYTES), "0 B to 1 EiB");
         assert_eq!(plausible_text(Unit::Hertz, P_CLOCK), "0 GHz to 15 GHz");
+        // Item 406: a refresh rate reads in Hz ("0 GHz to 0 GHz" before).
+        assert_eq!(
+            plausible_text(Unit::Hertz, Some(REFRESH_RANGE)),
+            "1 Hz to 10000 Hz"
+        );
         assert_eq!(plausible_text(Unit::Count, None), "any finite");
+    }
+
+    /// Item 406: the active refresh rate is a per-second gauge of the agent in Hz at the frame rate's 0.01 step; its
+    /// plausible range keeps every real mode (24p film to the 1 000 Hz monitors of 2026, with a tenfold margin) and
+    /// no garbage (0, negatives, a read's 4.3e9 Hz, NaN, infinities).
+    #[test]
+    fn the_display_refresh_rate_is_a_plausible_hertz_series_of_the_agent() {
+        let row = spec("session.display.refresh", "agent").expect("catalogued");
+        assert_eq!(
+            (row.entities, row.unit, row.kind, row.resolution),
+            (&[Sys][..], Unit::Hertz, Gauge, 0.01)
+        );
+        assert_eq!(row.plausible(), Some(REFRESH_RANGE));
+        for hz in [
+            1.0, 23.976, 59.94, 60.0, 143.856, 1_000.0, 1_100.0, 10_000.0,
+        ] {
+            assert!(REFRESH_RANGE.contains(hz), "{hz}");
+        }
+        for hz in [
+            0.0,
+            -0.0,
+            -60.0,
+            0.999,
+            1e-300,
+            10_000.01,
+            4_294_967_295.0,
+            f64::MAX,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert!(!REFRESH_RANGE.contains(hz), "{hz}");
+        }
     }
 }

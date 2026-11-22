@@ -18,6 +18,12 @@
 //!   installed for the user (`perfy_win::package`, `GetPackagesByPackageFamily`, which answers for the calling user, so
 //!   only the agent can ask it), read at start and every 600 s in its own source, sent when it changes; any error is
 //!   sent as unknown.
+//! - Refresh rate (item 406): the rate Windows runs the display that shows the foreground window at
+//!   (`perfy_win::display::refresh_of`: the active display mode, not the monitor's EDID timing), in its own source so
+//!   that a display driver slow to answer stalls only this read. The foreground window and its display are looked at
+//!   every second (two cheap calls, no title read: DEC-80); the rate is read at once when either changed and every
+//!   [`REFRESH_EVERY`] otherwise, and every read is sent (none without a foreground window on a display or when a step
+//!   of the read fails), so the service can tell a fresh report from a stale one.
 //!
 //! Everything is sent again after a reconnection. The agent runs BitLocker as a source of its own ([`Parts`]), so
 //! that a slow shell property store does not hold the foreground and idle values (AGENTS.md §15).
@@ -47,6 +53,61 @@ pub const DISPLAYS_EVERY: Duration = Duration::from_secs(15);
 /// Item 395: how often the Xbox Game Bar's installation is checked (an install or a removal shows within this time;
 /// the inventory takes an agent fact change at most every 10 minutes anyway).
 pub const GAME_BAR_EVERY: Duration = Duration::from_secs(600);
+/// Item 406: how often the foreground window and the display that shows it are looked at (`GetForegroundWindow` and
+/// `MonitorFromWindow`); a change reads the refresh rate at once, as the foreground app is checked every second.
+pub const REFRESH_CHECK_EVERY: Duration = Duration::from_secs(1);
+/// Item 406: how often the refresh rate is read again while the foreground window and its display stay the same, to
+/// catch a change of the display mode on that display (a game that switches the mode after it came to the front, a
+/// change in Settings): such a change shows within 5 s. A read costs about 11 µs (development PC, 200 reads of a
+/// debug build, 2026-11-22), so the period is not set by its cost but by the display-driver calls and messages it
+/// takes (one of each per 5 s instead of per second) against the seconds a mode change goes unseen (at most 5 per
+/// change; mode changes are rare). The service judges a report stale after three periods
+/// (`agent_hub::REFRESH_REPORT_MAX_AGE`, 15 s), so a read that hangs stops the series instead of repeating a rate.
+pub const REFRESH_EVERY: Duration = Duration::from_secs(5);
+
+/// When the refresh rate is read (item 406): at the first look, when the place of the foreground window (the window
+/// and the display that shows it, or none) differs from the place of the last read, and [`REFRESH_EVERY`] after the
+/// last read otherwise. Generic over the place so that the schedule is tested without windows.
+#[derive(Debug, Clone)]
+struct RefreshWatch<T> {
+    /// The place at the last read; `None` before the first.
+    last: Option<Option<T>>,
+    /// When the next read is due for an unchanged place.
+    next: Option<Instant>,
+}
+
+impl<T: PartialEq> RefreshWatch<T> {
+    fn new() -> RefreshWatch<T> {
+        RefreshWatch {
+            last: None,
+            next: None,
+        }
+    }
+
+    /// Whether a read is due at `now` with the foreground at `place`; a due read is recorded as done.
+    fn due(&mut self, now: Instant, place: Option<T>) -> bool {
+        let moved = self.last.as_ref() != Some(&place);
+        let due = moved || self.next.is_none_or(|n| now >= n);
+        if due {
+            self.last = Some(place);
+            self.next = now.checked_add(REFRESH_EVERY);
+        }
+        due
+    }
+}
+
+/// The report of one refresh read (item 406): the rate in hertz of the display that shows the foreground window at
+/// `place`, read by `read`; none without a place (no foreground window on a display) or when the read fails.
+pub fn refresh_report<T>(
+    place: Option<T>,
+    read: impl FnOnce(T) -> Option<perfy_win::display::RefreshRate>,
+) -> AgentMessage {
+    AgentMessage::ForegroundRefresh(
+        place
+            .and_then(read)
+            .map(perfy_win::display::RefreshRate::hz),
+    )
+}
 
 /// The Xbox Game Bar's state from the count of its packages installed for the user (item 395): installed with at
 /// least one, not installed with none, unknown when the query failed or answered garbage (`perfy_win::package`).
@@ -250,6 +311,8 @@ pub struct Parts {
     pub displays: bool,
     /// Whether the Xbox Game Bar is installed (item 395).
     pub game_bar: bool,
+    /// The refresh rate of the display that shows the foreground window (item 406).
+    pub refresh: bool,
 }
 
 impl Parts {
@@ -262,6 +325,7 @@ impl Parts {
         wsl: false,
         displays: false,
         game_bar: false,
+        refresh: false,
     };
     /// Input idle, foreground app and Game Mode.
     pub const SESSION: Parts = Parts {
@@ -293,6 +357,12 @@ impl Parts {
         game_bar: true,
         ..Parts::NONE
     };
+    /// The refresh rate of the foreground window's display only (item 406): a source of its own, so that a display
+    /// driver slow to answer stalls only this read, never the foreground app or the input idle time.
+    pub const REFRESH: Parts = Parts {
+        refresh: true,
+        ..Parts::NONE
+    };
     pub const ALL: Parts = Parts {
         idle: true,
         foreground: true,
@@ -301,6 +371,7 @@ impl Parts {
         wsl: true,
         displays: true,
         game_bar: true,
+        refresh: true,
     };
 }
 
@@ -327,6 +398,9 @@ pub struct SessionSource {
     read_displays: Option<Vec<ConnectedDisplay>>,
     sent_displays: Option<Vec<ConnectedDisplay>>,
     sent_game_bar: Option<GameBar>,
+    /// Item 406: the look at the foreground window's place, and when the refresh rate is read.
+    refresh_check: Every,
+    refresh: RefreshWatch<perfy_win::display::Shown>,
 }
 
 impl Default for SessionSource {
@@ -357,6 +431,8 @@ impl SessionSource {
             read_displays: None,
             sent_displays: None,
             sent_game_bar: None,
+            refresh_check: Every::new(REFRESH_CHECK_EVERY),
+            refresh: RefreshWatch::new(),
         }
     }
 }
@@ -464,6 +540,14 @@ impl Source for SessionSource {
                 self.sent_game_bar = Some(current);
             }
         }
+        // Item 406: every read is sent, a failed one as no rate, so the service never keeps a rate for a display that
+        // changed; a read that hangs sends nothing (the watchdog reports it) and the service lets its rate go stale.
+        if self.parts.refresh && self.refresh_check.due(now) {
+            let place = perfy_win::display::foreground();
+            if self.refresh.due(now, place) {
+                out.push(refresh_report(place, perfy_win::display::refresh_of));
+            }
+        }
     }
 
     fn connected(&mut self) {
@@ -471,7 +555,8 @@ impl Source for SessionSource {
     }
 
     /// The first due time of its parts (item 255): one that was never read is due now. The game list is read again
-    /// at a foreground check (every second), so it adds no time of its own.
+    /// at a foreground check (every second), and the refresh rate at a look at the foreground window's place (every
+    /// second, item 406), so neither adds a time of its own.
     fn next_due(&self, now: Instant) -> Option<Instant> {
         let p = self.parts;
         [
@@ -482,6 +567,7 @@ impl Source for SessionSource {
             (p.wsl, self.wsl),
             (p.displays, self.displays),
             (p.game_bar, self.game_bar),
+            (p.refresh, self.refresh_check),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -622,6 +708,94 @@ mod tests {
         assert!(
             matches!(out.as_slice(), [AgentMessage::GameBar(_)]),
             "{out:?}"
+        );
+    }
+
+    /// Item 406: the refresh rate is read at the first look, at once when the foreground window or its display
+    /// changes (none counts as a place: a window that leaves every display, or no foreground window), and every 5 s
+    /// otherwise, counted from the last read.
+    #[test]
+    fn the_refresh_rate_is_read_on_a_change_of_place_and_every_5_s() {
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        let mut w = RefreshWatch::new();
+        assert!(w.due(t, Some(1u8)), "first look");
+        assert!(!w.due(t + s(1), Some(1)));
+        assert!(!w.due(t + s(4), Some(1)));
+        assert!(w.due(t + REFRESH_EVERY, Some(1)), "5 s after the last read");
+        assert!(w.due(t + s(6), Some(2)), "another window or display");
+        assert!(!w.due(t + s(7), Some(2)));
+        assert!(!w.due(t + s(10), Some(2)), "the period restarts at a read");
+        assert!(w.due(t + s(11), Some(2)));
+        assert!(w.due(t + s(12), None), "no foreground window on a display");
+        assert!(!w.due(t + s(13), None));
+        assert!(w.due(t + s(14), Some(2)), "back to a window");
+        assert_eq!(REFRESH_EVERY, s(5));
+    }
+
+    /// Item 406: a read gives the rate in hertz; no place (no foreground window on a display) reads nothing, and a
+    /// failed read is sent as no rate, so the service stores no value for it rather than the last rate.
+    #[test]
+    fn a_failed_or_impossible_refresh_read_is_sent_as_no_rate() {
+        use perfy_win::display::RefreshRate;
+        assert_eq!(
+            refresh_report(Some(7u8), |_| RefreshRate::new(144, 1)),
+            AgentMessage::ForegroundRefresh(Some(144.0))
+        );
+        assert_eq!(
+            refresh_report(Some(7u8), |_| RefreshRate::new(60_000, 1_001)),
+            AgentMessage::ForegroundRefresh(Some(60_000.0 / 1_001.0))
+        );
+        assert_eq!(
+            refresh_report(Some(7u8), |_| None),
+            AgentMessage::ForegroundRefresh(None)
+        );
+        let mut read = false;
+        assert_eq!(
+            refresh_report(None::<u8>, |_| {
+                read = true;
+                RefreshRate::new(60, 1)
+            }),
+            AgentMessage::ForegroundRefresh(None)
+        );
+        assert!(!read, "nothing to read without a place");
+        // Whatever Windows answers, what is sent encodes: a valid rate is finite (the codec refuses NaN).
+        for (n, d) in [(1, u32::MAX), (u32::MAX, 1), (u32::MAX, u32::MAX)] {
+            let m = refresh_report(Some(0u8), |_| RefreshRate::new(n, d));
+            assert!(m.to_payload().is_ok(), "{m:?}");
+        }
+    }
+
+    /// Item 406: the refresh source sends one report at its first poll, nothing before its next look, one at least at
+    /// each period (the foreground may also change meanwhile), and one again after a reconnection; it sends nothing
+    /// else.
+    #[test]
+    fn os_the_refresh_source_reports_at_start_each_period_and_after_a_reconnection() {
+        let mut s = SessionSource::with(Parts::REFRESH);
+        let t = Instant::now();
+        let mut out = Vec::new();
+        s.poll(t, &mut out);
+        assert!(
+            matches!(out.as_slice(), [AgentMessage::ForegroundRefresh(_)]),
+            "{out:?}"
+        );
+        out.clear();
+        s.poll(t + REFRESH_CHECK_EVERY / 2, &mut out);
+        assert!(out.is_empty(), "before the next look: {out:?}");
+        for k in 1..=2u32 {
+            out.clear();
+            s.poll(t + REFRESH_EVERY * k, &mut out);
+            assert!(
+                matches!(out.as_slice(), [AgentMessage::ForegroundRefresh(_)]),
+                "period {k}: {out:?}"
+            );
+        }
+        s.connected();
+        out.clear();
+        s.poll(t + REFRESH_EVERY * 2 + REFRESH_CHECK_EVERY / 2, &mut out);
+        assert!(
+            matches!(out.as_slice(), [AgentMessage::ForegroundRefresh(_)]),
+            "after a reconnection: {out:?}"
         );
     }
 
@@ -772,6 +946,7 @@ mod tests {
             (Parts::WSL, WSL_EVERY),
             (Parts::DISPLAYS, DISPLAYS_EVERY),
             (Parts::GAME_BAR, GAME_BAR_EVERY),
+            (Parts::REFRESH, REFRESH_CHECK_EVERY),
         ] {
             let mut s = SessionSource::with(parts);
             assert_eq!(s.next_due(t), Some(t), "never read: due now");

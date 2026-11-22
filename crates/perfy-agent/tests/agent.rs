@@ -272,8 +272,9 @@ fn os_the_worker_says_hello_reports_the_session_and_closes_on_request() {
     // The session sources report at once (SG3a-04: an image name, never a path).
     let mut kinds = std::collections::BTreeSet::new();
     let end = Instant::now() + WAIT;
-    // Item 223: the displays only where Windows lists them for this session (an interactive desktop).
-    let expected = 6 + usize::from(perfy_win::display::connected().is_ok_and(|d| !d.is_empty()));
+    // Item 223: the displays only where Windows lists them for this session (an interactive desktop). Item 406: the
+    // refresh report always (no rate without a foreground window on a display).
+    let expected = 7 + usize::from(perfy_win::display::connected().is_ok_and(|d| !d.is_empty()));
     while kinds.len() < expected {
         let left = end.saturating_duration_since(Instant::now());
         match f.next(left).expect("the session reports") {
@@ -309,6 +310,12 @@ fn os_the_worker_says_hello_reports_the_session_and_closes_on_request() {
             Seen::Message(AgentMessage::Displays(_)) => kinds.insert("displays"),
             // Item 395: the Xbox Game Bar state, from its own source.
             Seen::Message(AgentMessage::GameBar(_)) => kinds.insert("game bar"),
+            // Item 406: the refresh rate of the foreground window's display, from its own source; a rate is a
+            // finite positive number (the codec already refuses NaN and the infinities).
+            Seen::Message(AgentMessage::ForegroundRefresh(hz)) => {
+                assert!(hz.is_none_or(|v| v > 0.0), "{hz:?}");
+                kinds.insert("refresh")
+            }
             _ => false,
         };
     }

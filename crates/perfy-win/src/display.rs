@@ -4,6 +4,8 @@
 //! Item 223: the displays connected now ([`connected`], read by the agent in the user's session) narrow that list
 //! in the inventory, so the inventory changes when a monitor is connected, disconnected or switched off for longer
 //! than the agent's two reads (sensors.md section 12).
+//! Item 406: the refresh rate Windows runs the display that shows the foreground window at ([`foreground`],
+//! [`refresh_of`], read by the agent): the active mode, where the EDID gives only the monitor's preferred timing.
 //!
 //! The EDID bytes include the monitor's serial number (bytes 12-15 and the 0xFF descriptor): callers parse
 //! only the timing and range fields and never store, log or print the raw bytes.
@@ -165,13 +167,15 @@ pub fn instance_of_interface(path: &str) -> Option<String> {
     ok.then_some(id)
 }
 
-/// The displays Windows shows the desktop on now (`QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`), primary first.
-/// Needs the caller's interactive session (a service in session 0 gets `ERROR_ACCESS_DENIED`).
-pub fn connected() -> Result<Vec<Connected>> {
+/// The active display paths and the mode table that goes with them (`QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`),
+/// at most [`MAX_PATHS`] paths and twice as many modes. Needs the caller's interactive session (a service in
+/// session 0, or a remote session, gets `ERROR_ACCESS_DENIED`).
+fn active_paths() -> Result<(
+    Vec<windows_sys::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO>,
+    Vec<windows_sys::Win32::Devices::Display::DISPLAYCONFIG_MODE_INFO>,
+)> {
     use windows_sys::Win32::Devices::Display::{
-        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
-        DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, GetDisplayConfigBufferSizes,
         QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
     };
     use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
@@ -217,67 +221,7 @@ pub fn connected() -> Result<Vec<Connected>> {
         }
         paths.truncate(usize::try_from(n_paths).unwrap_or(0));
         modes.truncate(usize::try_from(n_modes).unwrap_or(0));
-        let mut out = Vec::with_capacity(paths.len());
-        for path in &paths {
-            // SAFETY: without QDC_VIRTUAL_MODE_AWARE the union holds `modeInfoIdx`.
-            let mode_index = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
-            let at_origin = usize::try_from(mode_index)
-                .ok()
-                .and_then(|i| modes.get(i))
-                .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
-                .is_some_and(|m| {
-                    // SAFETY: a source mode entry holds `sourceMode`.
-                    let position = unsafe { m.Anonymous.sourceMode.position };
-                    position.x == 0 && position.y == 0
-                });
-            // SAFETY: plain data, all-zero is valid.
-            let mut name: DISPLAYCONFIG_TARGET_DEVICE_NAME = unsafe { core::mem::zeroed() };
-            name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-            name.header.size =
-                u32::try_from(core::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>())
-                    .unwrap_or(0);
-            name.header.adapterId = path.targetInfo.adapterId;
-            name.header.id = path.targetInfo.id;
-            // SAFETY: the pointer covers the whole `name` (the header is the first field of the `repr(C)`
-            // DISPLAYCONFIG_TARGET_DEVICE_NAME, so the pointer to `name` is a pointer to its header), and the header
-            // names that type and its full size, which is what the API writes.
-            let named = unsafe {
-                DisplayConfigGetDeviceInfo(
-                    core::ptr::addr_of_mut!(name).cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>(),
-                )
-            } == 0;
-            let instance_id = if named {
-                let len = name
-                    .monitorDevicePath
-                    .iter()
-                    .position(|c| *c == 0)
-                    .unwrap_or(name.monitorDevicePath.len());
-                let path_text =
-                    String::from_utf16_lossy(name.monitorDevicePath.get(..len).unwrap_or(&[]));
-                instance_of_interface(&path_text)
-            } else {
-                None
-            };
-            // A cloned desktop shows one source at 0,0 on several displays: only the first is the primary.
-            let primary = at_origin && !out.iter().any(|c: &Connected| c.primary);
-            out.push(Connected {
-                instance_id,
-                connection: Connection::from_technology(path.targetInfo.outputTechnology),
-                primary,
-            });
-        }
-        // Primary first, then Windows' order; one entry per monitor (a cloned desktop lists a monitor once).
-        out.sort_by_key(|c| !c.primary);
-        let mut seen = Vec::new();
-        out.retain(|c| match &c.instance_id {
-            Some(id) if seen.contains(id) => false,
-            Some(id) => {
-                seen.push(id.clone());
-                true
-            }
-            None => true,
-        });
-        return Ok(out);
+        return Ok((paths, modes));
     }
     Err(Error::win32(
         "QueryDisplayConfig",
@@ -285,8 +229,268 @@ pub fn connected() -> Result<Vec<Connected>> {
     ))
 }
 
+/// The displays Windows shows the desktop on now (`QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`), primary first.
+/// Needs the caller's interactive session (a service in session 0 gets `ERROR_ACCESS_DENIED`).
+pub fn connected() -> Result<Vec<Connected>> {
+    use windows_sys::Win32::Devices::Display::{
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+        DisplayConfigGetDeviceInfo,
+    };
+    let (paths, modes) = active_paths()?;
+    let mut out = Vec::with_capacity(paths.len());
+    for path in &paths {
+        // SAFETY: without QDC_VIRTUAL_MODE_AWARE the union holds `modeInfoIdx`.
+        let mode_index = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
+        let at_origin = usize::try_from(mode_index)
+            .ok()
+            .and_then(|i| modes.get(i))
+            .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+            .is_some_and(|m| {
+                // SAFETY: a source mode entry holds `sourceMode`.
+                let position = unsafe { m.Anonymous.sourceMode.position };
+                position.x == 0 && position.y == 0
+            });
+        // SAFETY: plain data, all-zero is valid.
+        let mut name: DISPLAYCONFIG_TARGET_DEVICE_NAME = unsafe { core::mem::zeroed() };
+        name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        name.header.size =
+            u32::try_from(core::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>()).unwrap_or(0);
+        name.header.adapterId = path.targetInfo.adapterId;
+        name.header.id = path.targetInfo.id;
+        // SAFETY: the pointer covers the whole `name` (the header is the first field of the `repr(C)`
+        // DISPLAYCONFIG_TARGET_DEVICE_NAME, so the pointer to `name` is a pointer to its header), and the header
+        // names that type and its full size, which is what the API writes.
+        let named = unsafe {
+            DisplayConfigGetDeviceInfo(
+                core::ptr::addr_of_mut!(name).cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>(),
+            )
+        } == 0;
+        let instance_id = if named {
+            let path_text = String::from_utf16_lossy(until_nul(&name.monitorDevicePath));
+            instance_of_interface(&path_text)
+        } else {
+            None
+        };
+        // A cloned desktop shows one source at 0,0 on several displays: only the first is the primary.
+        let primary = at_origin && !out.iter().any(|c: &Connected| c.primary);
+        out.push(Connected {
+            instance_id,
+            connection: Connection::from_technology(path.targetInfo.outputTechnology),
+            primary,
+        });
+    }
+    // Primary first, then Windows' order; one entry per monitor (a cloned desktop lists a monitor once).
+    out.sort_by_key(|c| !c.primary);
+    let mut seen = Vec::new();
+    out.retain(|c| match &c.instance_id {
+        Some(id) if seen.contains(id) => false,
+        Some(id) => {
+            seen.push(id.clone());
+            true
+        }
+        None => true,
+    });
+    Ok(out)
+}
+
 /// At most this many display paths are read.
 const MAX_PATHS: usize = 64;
+
+/// `s` up to its first NUL (all of it without one).
+fn until_nul(s: &[u16]) -> &[u16] {
+    let len = s.iter().position(|c| *c == 0).unwrap_or(s.len());
+    s.get(..len).unwrap_or(s)
+}
+
+// --- Active refresh rate (item 406) -------------------------------------------------------------------------
+
+/// A refresh rate as Windows reports it for a display path: `DISPLAYCONFIG_RATIONAL`, a number of hertz given as a
+/// numerator and a denominator. Valid only with both non-zero: a zero denominator is no number, and DISPLAYCONFIG
+/// writes 0/0 for a rate it does not specify ("A refresh rate with both the numerator and denominator set to zero
+/// indicates that the caller does not specify a refresh rate", Microsoft Learn, `DISPLAYCONFIG_PATH_TARGET_INFO`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefreshRate {
+    numerator: u32,
+    denominator: u32,
+}
+
+impl RefreshRate {
+    /// `numerator / denominator` Hz; `None` when either is zero.
+    pub fn new(numerator: u32, denominator: u32) -> Option<RefreshRate> {
+        (numerator != 0 && denominator != 0).then_some(RefreshRate {
+            numerator,
+            denominator,
+        })
+    }
+
+    pub fn numerator(self) -> u32 {
+        self.numerator
+    }
+
+    pub fn denominator(self) -> u32 {
+        self.denominator
+    }
+
+    /// The rate in hertz: finite and above zero, since both terms are non-zero 32-bit integers (from 2.3e-10 Hz to
+    /// 4.3e9 Hz; whether that is a plausible display rate is the reader's judgement).
+    pub fn hz(self) -> f64 {
+        f64::from(self.numerator) / f64::from(self.denominator)
+    }
+
+    /// Whether `self` and `other` are the same number (60/1 and 60000/1000 are).
+    pub fn same_as(self, other: RefreshRate) -> bool {
+        let cross = |a: u32, b: u32| u64::from(a).checked_mul(u64::from(b));
+        cross(self.numerator, other.denominator) == cross(other.numerator, self.denominator)
+    }
+}
+
+/// Where the foreground window is shown: the window and the monitor that shows it, as handle values that are only
+/// compared (a new window in front, or the window moved to another display). Nothing else of the window is read: no
+/// title, class or position (DEC-80).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shown {
+    window: usize,
+    monitor: usize,
+}
+
+/// The foreground window and the monitor that shows it (`GetForegroundWindow`, then `MonitorFromWindow` with
+/// `MONITOR_DEFAULTTONULL`): `None` without a foreground window (a locked or secure desktop) or when no display shows
+/// it.
+pub fn foreground() -> Option<Shown> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    // SAFETY: no precondition.
+    let window = unsafe { GetForegroundWindow() };
+    if window.is_null() {
+        return None;
+    }
+    let monitor = monitor_of(window)?;
+    Some(Shown {
+        window: window.addr(),
+        monitor: monitor.addr(),
+    })
+}
+
+/// The monitor that shows `window` (the one with the largest part of it; a minimized window's restored place), or
+/// `None` when no monitor does or the handle is no window (any more).
+fn monitor_of(
+    window: windows_sys::Win32::Foundation::HWND,
+) -> Option<windows_sys::Win32::Graphics::Gdi::HMONITOR> {
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow};
+    // SAFETY: MonitorFromWindow takes any handle value; a window that was destroyed, or a value that is no window,
+    // gives NULL with MONITOR_DEFAULTTONULL, as does a window that no display shows.
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
+    (!monitor.is_null()).then_some(monitor)
+}
+
+/// The GDI device name of `monitor` (`\\.\DISPLAY1`), from `GetMonitorInfoW` with a `MONITORINFOEXW`; `None` when the
+/// call fails (a monitor removed since its handle was taken) or the name is empty.
+fn monitor_device(monitor: windows_sys::Win32::Graphics::Gdi::HMONITOR) -> Option<Vec<u16>> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MONITORINFOEXW};
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = u32::try_from(core::mem::size_of::<MONITORINFOEXW>()).ok()?;
+    // SAFETY: `info` is a MONITORINFOEXW whose `cbSize` is its full size, which tells the API to fill the extended
+    // structure; MONITORINFOEXW is `repr(C)` and starts with its MONITORINFO, so the pointer is a MONITORINFO pointer
+    // to that many writable bytes. A handle that is no monitor makes the call fail without writing.
+    let ok =
+        unsafe { GetMonitorInfoW(monitor, core::ptr::addr_of_mut!(info).cast::<MONITORINFO>()) };
+    if ok == 0 {
+        return None;
+    }
+    let device = until_nul(&info.szDevice);
+    (!device.is_empty()).then(|| device.to_vec())
+}
+
+/// The GDI device name of the source of display path `path` (`DisplayConfigGetDeviceInfo` with
+/// `DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME`); `None` when it cannot be read or is empty.
+fn source_device(
+    path: &windows_sys::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO,
+) -> Option<Vec<u16>> {
+    use windows_sys::Win32::Devices::Display::{
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    };
+    let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+    name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    name.header.size =
+        u32::try_from(core::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>()).ok()?;
+    name.header.adapterId = path.sourceInfo.adapterId;
+    name.header.id = path.sourceInfo.id;
+    // SAFETY: the pointer covers the whole `name` (the header is the first field of the `repr(C)`
+    // DISPLAYCONFIG_SOURCE_DEVICE_NAME), and the header names that type and its full size, which is what the API
+    // writes.
+    let rc = unsafe {
+        DisplayConfigGetDeviceInfo(
+            core::ptr::addr_of_mut!(name).cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let device = until_nul(&name.viewGdiDeviceName);
+    (!device.is_empty()).then(|| device.to_vec())
+}
+
+/// One active display path as [`rate_of_source`] judges it: the GDI device name of its source (`None` when it could
+/// not be read), whether its target is available (`targetAvailable`: a monitor removed a moment ago can leave its
+/// path active, Microsoft Learn), and its target's refresh rate as numerator and denominator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PathRate {
+    source: Option<Vec<u16>>,
+    available: bool,
+    numerator: u32,
+    denominator: u32,
+}
+
+/// Whether two GDI device names are the same, ignoring ASCII case (`\\.\DISPLAY1`).
+fn same_device(a: &[u16], b: &[u16]) -> bool {
+    let upper = |c: u16| u8::try_from(c).map_or(c, |b| u16::from(b.to_ascii_uppercase()));
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| upper(*x) == upper(*y))
+}
+
+/// The refresh rate of the source named `device` among the active paths `paths`: the rate of the paths of that
+/// source whose target is available, when each is valid and all are the same number. `None` when no such path
+/// exists, a rate is invalid ([`RefreshRate::new`]), or a cloned source drives its displays at different rates (no
+/// single rate to report).
+fn rate_of_source(device: &[u16], paths: &[PathRate]) -> Option<RefreshRate> {
+    let mut rate: Option<RefreshRate> = None;
+    for path in paths
+        .iter()
+        .filter(|p| p.available && p.source.as_deref().is_some_and(|s| same_device(s, device)))
+    {
+        let this = RefreshRate::new(path.numerator, path.denominator)?;
+        match rate {
+            Some(known) if !known.same_as(this) => return None,
+            _ => rate = Some(this),
+        }
+    }
+    rate
+}
+
+/// The refresh rate Windows runs the display that shows `shown`'s window at, now (item 406, REL-F02): the window's
+/// monitor (`MonitorFromWindow` again, as the window may have moved since `shown` was taken), that monitor's GDI
+/// device name (`GetMonitorInfoW`), the active display paths whose source has that name
+/// (`QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`, `DisplayConfigGetDeviceInfo` with
+/// `DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME`), and their `targetInfo.refreshRate`, "the refresh rate of the
+/// target" (Microsoft Learn, `DISPLAYCONFIG_PATH_TARGET_INFO`) as [`rate_of_source`] judges it. `None` when any step
+/// fails or the rate is invalid. This is the mode Windows runs, not the monitor's preferred timing (its EDID, which
+/// the inventory reads). Needs the caller's interactive session; reads no window title.
+pub fn refresh_of(shown: Shown) -> Option<RefreshRate> {
+    let window: windows_sys::Win32::Foundation::HWND =
+        core::ptr::without_provenance_mut(shown.window);
+    let device = monitor_device(monitor_of(window)?)?;
+    let (paths, _) = active_paths().ok()?;
+    let rates: Vec<PathRate> = paths
+        .iter()
+        .map(|p| PathRate {
+            source: source_device(p),
+            available: p.targetInfo.targetAvailable != 0,
+            numerator: p.targetInfo.refreshRate.Numerator,
+            denominator: p.targetInfo.refreshRate.Denominator,
+        })
+        .collect();
+    rate_of_source(&device, &rates)
+}
 
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used)]
@@ -347,6 +551,146 @@ mod tests {
         if let Ok(list) = connected() {
             assert!(list.iter().filter(|c| c.primary).count() <= 1, "{list:?}");
             assert!(list.iter().skip(1).all(|c| !c.primary), "{list:?}");
+        }
+    }
+
+    /// Item 406: a rate needs a non-zero numerator and denominator (0/0 is DISPLAYCONFIG's "not specified"); equal
+    /// fractions are the same rate.
+    #[test]
+    fn a_refresh_rate_needs_a_non_zero_numerator_and_denominator() {
+        assert_eq!(RefreshRate::new(0, 0), None);
+        assert_eq!(RefreshRate::new(60, 0), None);
+        assert_eq!(RefreshRate::new(0, 1), None);
+        assert_eq!(RefreshRate::new(144, 1).unwrap().hz(), 144.0);
+        let ntsc = RefreshRate::new(60_000, 1_001).unwrap();
+        assert!((ntsc.hz() - 59.940_06).abs() < 1e-5, "{}", ntsc.hz());
+        assert_eq!((ntsc.numerator(), ntsc.denominator()), (60_000, 1_001));
+        assert!(
+            RefreshRate::new(60, 1)
+                .unwrap()
+                .same_as(RefreshRate::new(60_000, 1_000).unwrap())
+        );
+        assert!(!RefreshRate::new(60, 1).unwrap().same_as(ntsc));
+        // The extremes stay finite and positive.
+        assert_eq!(RefreshRate::new(u32::MAX, 1).unwrap().hz(), 4_294_967_295.0);
+        let tiny = RefreshRate::new(1, u32::MAX).unwrap().hz();
+        assert!(tiny.is_finite() && tiny > 0.0, "{tiny}");
+        assert!(
+            RefreshRate::new(u32::MAX, u32::MAX)
+                .unwrap()
+                .same_as(RefreshRate::new(1, 1).unwrap())
+        );
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn path(source: Option<&str>, available: bool, numerator: u32, denominator: u32) -> PathRate {
+        PathRate {
+            source: source.map(wide),
+            available,
+            numerator,
+            denominator,
+        }
+    }
+
+    /// Item 406: the rate of a display is that of the active paths of its source; another source's rate, a path whose
+    /// name did not read or whose target is gone, an invalid rate and clones at different rates give none of it.
+    #[test]
+    fn a_source_has_the_rate_of_its_available_paths_when_they_agree() {
+        let one = wide(r"\\.\DISPLAY1");
+        let rate = |paths: &[PathRate]| rate_of_source(&one, paths).map(RefreshRate::hz);
+        let primary = path(Some(r"\\.\DISPLAY1"), true, 144_000, 1_000);
+        let second = path(Some(r"\\.\DISPLAY2"), true, 60, 1);
+        assert_eq!(rate(&[second.clone(), primary.clone()]), Some(144.0));
+        assert_eq!(rate(&[second]), None, "no path of that source");
+        assert_eq!(rate(&[]), None);
+        assert_eq!(
+            rate(&[path(Some(r"\\.\display1"), true, 120, 1)]),
+            Some(120.0),
+            "the name's case does not matter"
+        );
+        assert_eq!(rate(&[path(Some(r"\\.\DISPLAY10"), true, 120, 1)]), None);
+        assert_eq!(rate(&[path(None, true, 120, 1)]), None, "an unread name");
+        assert_eq!(
+            rate(&[path(Some(r"\\.\DISPLAY1"), true, 0, 0)]),
+            None,
+            "not specified"
+        );
+        assert_eq!(
+            rate(&[path(Some(r"\\.\DISPLAY1"), true, 60, 0)]),
+            None,
+            "no number"
+        );
+        assert_eq!(
+            rate(&[path(Some(r"\\.\DISPLAY1"), false, 60, 1)]),
+            None,
+            "a removed monitor's path"
+        );
+        // A source cloned to two displays: one rate when they agree (as numbers), none when they differ.
+        let clone_60 = path(Some(r"\\.\DISPLAY1"), true, 60_000, 1_000);
+        assert_eq!(
+            rate(&[path(Some(r"\\.\DISPLAY1"), true, 60, 1), clone_60.clone()]),
+            Some(60.0)
+        );
+        assert_eq!(rate(&[primary.clone(), clone_60.clone()]), None);
+        assert_eq!(
+            rate(&[path(Some(r"\\.\DISPLAY1"), false, 30, 1), clone_60]),
+            Some(60.0),
+            "a removed clone does not count"
+        );
+        assert_eq!(
+            rate(&[primary, path(Some(r"\\.\DISPLAY1"), true, 0, 0)]),
+            None,
+            "an invalid clone"
+        );
+    }
+
+    /// Item 406: a handle that is no window has no display, so no refresh rate (`MonitorFromWindow` gives NULL).
+    #[test]
+    fn os_a_handle_that_is_no_window_has_no_refresh_rate() {
+        for window in [0, usize::MAX - 0xFF] {
+            assert_eq!(
+                refresh_of(Shown { window, monitor: 0 }),
+                None,
+                "{window:#x}"
+            );
+        }
+    }
+
+    /// Item 406: valid in an interactive session with a display: the display that shows the foreground window runs at
+    /// a rate whose whole hertz is the frequency `EnumDisplaySettingsW` reports for that display's current mode (an
+    /// independent read of the same mode); without a foreground window or a display, both reads may give nothing.
+    #[test]
+    fn os_the_foreground_display_runs_at_the_rate_of_its_current_mode() {
+        use windows_sys::Win32::Graphics::Gdi::{
+            DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
+        };
+        let Some(shown) = foreground() else {
+            return;
+        };
+        let Some(rate) = refresh_of(shown) else {
+            return;
+        };
+        let hz = rate.hz();
+        assert!((1.0..=10_000.0).contains(&hz), "{rate:?}");
+        let window: windows_sys::Win32::Foundation::HWND =
+            core::ptr::without_provenance_mut(shown.window);
+        let Some(mut device) = monitor_of(window).and_then(monitor_device) else {
+            return;
+        };
+        device.push(0);
+        let mut mode = DEVMODEW {
+            dmSize: u16::try_from(core::mem::size_of::<DEVMODEW>()).unwrap(),
+            ..Default::default()
+        };
+        // SAFETY: `device` is a NUL-terminated GDI device name and `mode` a DEVMODEW whose dmSize is its size.
+        let ok = unsafe { EnumDisplaySettingsW(device.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) };
+        // 0 and 1 mean the hardware's default rate (DEVMODE documentation): nothing to compare.
+        if ok != 0 && mode.dmDisplayFrequency > 1 {
+            let whole = f64::from(mode.dmDisplayFrequency);
+            assert!((hz - whole).abs() < 1.0, "{rate:?} against {whole} Hz");
         }
     }
 

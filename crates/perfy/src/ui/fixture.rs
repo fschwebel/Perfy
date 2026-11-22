@@ -78,6 +78,7 @@ pub const METRICS: &[(&str, &str)] = &[
     ("session.interactive", "agent"),
     ("session.game_mode", "agent"),
     ("session.game_listed", "agent"),
+    ("session.display.refresh", "agent"),
     ("frame.fps", "presentmon"),
     ("frame.time.p50", "presentmon"),
     ("frame.time.p99", "presentmon"),
@@ -429,6 +430,14 @@ pub fn scenario(
         &sys,
         "agent",
         Signal::constant(1.0),
+    )?;
+    // 406: the display showing the foreground window runs at the 60 Hz the fixture's game presents at.
+    add(
+        FAST,
+        "session.display.refresh",
+        &sys,
+        "agent",
+        Signal::constant(60.0),
     )?;
     // PresentMon: the target presents at the 60 Hz refresh with vsync, after 5 s of loading. The jitter on the
     // 0 fps of the loading seconds is clamped: a frame rate is never negative (UIF-63, BC-139).

@@ -6,6 +6,11 @@
 //! - `session.game_listed` (X3D-PLACEMENT): whether Windows lists the foreground image as a game
 //!   (`HKCU\System\GameConfigStore\Children`, read by the agent), 1 listed, 0 not listed; STALE when unknown or
 //!   not reported for the current foreground.
+//! - `session.display.refresh` (item 406): the refresh rate, Hz, Windows runs the display that shows the foreground
+//!   window at (`ForegroundRefresh`); STALE (no value) before the agent's first report, when it reports no rate (no
+//!   foreground window on a display, a failed read), after a rate the hub refused as implausible, and when its last
+//!   report is older than `agent_hub::REFRESH_REPORT_MAX_AGE`. An agent that never sends it (one whose read always
+//!   fails) leaves only this series without values.
 //!
 //! Only the agent of the active console session counts ([`AgentHub`]). Without one the provider reports
 //! `Absent{NoAgentInSession}`: the runtime writes SOURCE_ERROR samples, marks the source Unavailable with that
@@ -21,11 +26,12 @@ use std::sync::Arc;
 
 /// The source name of the session series.
 pub const SOURCE: &str = "agent";
-/// The series, in `describe()` order.
-pub const SERIES: [&str; 3] = [
+/// The series, in `describe()` order (a new series is appended: the order is each value's index in the frame).
+pub const SERIES: [&str; 4] = [
     "session.interactive",
     "session.game_mode",
     "session.game_listed",
+    "session.display.refresh",
 ];
 
 /// The `agent` provider.
@@ -75,6 +81,10 @@ impl Provider for SessionProvider {
             Some(GameListing::Yes) => out.put(2, 1.0),
             Some(GameListing::No) => out.put(2, 0.0),
             Some(GameListing::Unknown) | None => out.invalid(2, SampleFlags::STALE),
+        }
+        match values.refresh_hz {
+            Some(hz) => out.put(3, hz),
+            None => out.invalid(3, SampleFlags::STALE),
         }
         Ok(())
     }
@@ -150,7 +160,8 @@ mod tests {
             [
                 (0, None, SampleFlags::STALE),
                 (1, None, SampleFlags::STALE),
-                (2, None, SampleFlags::STALE)
+                (2, None, SampleFlags::STALE),
+                (3, None, SampleFlags::STALE)
             ]
         );
         h.apply(id, AgentMessage::InputIdle { idle_ms: 1500 })
@@ -158,12 +169,15 @@ mod tests {
         h.apply(id, AgentMessage::GameMode(GameMode::Off)).unwrap();
         out.clear();
         p.sample(&ctx(), &mut out).unwrap();
+        // Item 406: an agent that never reports the refresh rate (one whose read always fails) leaves only that
+        // series without a value.
         assert_eq!(
             out.entries(),
             [
                 (0, Some(1.0), SampleFlags::NONE),
                 (1, Some(0.0), SampleFlags::NONE),
-                (2, None, SampleFlags::STALE)
+                (2, None, SampleFlags::STALE),
+                (3, None, SampleFlags::STALE)
             ]
         );
         h.apply(id, AgentMessage::InputIdle { idle_ms: 120_000 })
@@ -221,5 +235,69 @@ mod tests {
             "a listing of another process is dropped"
         );
         assert_eq!(h.counters_of(id).unwrap().stale_listings, 1);
+    }
+
+    /// Item 406 (fault battery): a plausible refresh rate of the foreground's display is written; garbage (NaN,
+    /// infinities, 0, negatives, below 1 Hz, above 10 000 Hz, huge) and a report of no rate leave the series without
+    /// a value, and garbage is counted as rejected; the other session values keep being written throughout.
+    #[test]
+    fn the_refresh_rate_is_written_only_when_plausible_and_the_other_values_go_on() {
+        let h = hub(Some(1));
+        let id = h.register(identity(1)).unwrap();
+        let mut p = SessionProvider::new(Arc::clone(&h));
+        h.apply(id, AgentMessage::GameMode(GameMode::On)).unwrap();
+        let sample = |p: &mut SessionProvider| {
+            let mut out = FrameWriter::new();
+            p.sample(&ctx(), &mut out).unwrap();
+            (out.entries()[1], out.entries()[3])
+        };
+        let mode_on = (1, Some(1.0), SampleFlags::NONE);
+        let no_rate = (3, None, SampleFlags::STALE);
+        assert_eq!(
+            sample(&mut p),
+            (mode_on, no_rate),
+            "before the first report"
+        );
+        let report = |hz| h.apply(id, AgentMessage::ForegroundRefresh(hz)).unwrap();
+        report(Some(143.856));
+        assert_eq!(
+            sample(&mut p),
+            (mode_on, (3, Some(143.856), SampleFlags::NONE))
+        );
+        let garbage = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -0.0,
+            -60.0,
+            0.5,
+            10_000.5,
+            4_294_967_295.0,
+            f64::MAX,
+        ];
+        for hz in garbage {
+            report(Some(60.0));
+            report(Some(hz));
+            assert_eq!(sample(&mut p), (mode_on, no_rate), "{hz}");
+        }
+        assert_eq!(
+            h.counters_of(id).unwrap().rejected,
+            garbage.len() as u64,
+            "each implausible rate is counted"
+        );
+        report(Some(60.0));
+        report(None);
+        assert_eq!(sample(&mut p), (mode_on, no_rate), "no rate now");
+        assert_eq!(
+            h.counters_of(id).unwrap().rejected,
+            garbage.len() as u64,
+            "no rate is no rejection"
+        );
+        report(Some(59.94));
+        assert_eq!(
+            sample(&mut p),
+            (mode_on, (3, Some(59.94), SampleFlags::NONE))
+        );
     }
 }
