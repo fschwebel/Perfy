@@ -8,7 +8,8 @@
 //! reads; the history choice decides whether that window's data is still kept.
 //!
 //! Rules not listed read the inventory only (D3, D8, D9, D10), or a lifetime counter whose increase any kept span
-//! can show (D6's link errors). D13 reads the workload labels of the last 30 days to tell whether a game ran (T5-33).
+//! can show (D6's link errors; D16's error counts, with its latest warning and wear readings, item 410). D13 reads the
+//! workload labels of the last 30 days to tell whether a game ran (T5-33).
 
 use super::RuleId;
 use perfy_model::retention::Tiers;
@@ -32,6 +33,9 @@ pub const CPU_DAYS: i64 = 7;
 /// The telemetry rules (and D7's episodes): days of labels, sessions and episodes read
 /// (`workload_cmd::WORKLOAD_DAYS`) [P].
 pub const WORKLOAD_DAYS: i64 = 30;
+/// D17, D18 and D19 (item 410): the newest readings of the last 24 h (D11's latest fill level of the Windows disk,
+/// `advice_cmd::power_state`, `advice_cmd::wired_links`).
+pub const LATEST_DAYS: i64 = 1;
 
 /// The rule, or group of rules, a lookback belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +89,7 @@ pub struct Lookback {
 }
 
 /// Every lookback, by rule.
-pub const LOOKBACKS: [Lookback; 13] = [
+pub const LOOKBACKS: [Lookback; 16] = [
     Lookback {
         reader: Reader::Day0(RuleId::D1),
         days: CHANGE_DAYS,
@@ -163,6 +167,24 @@ pub const LOOKBACKS: [Lookback; 13] = [
         days: WORKLOAD_DAYS,
         kept: Kept::Raw,
         checks: "the frame-rate headroom of capped games and the stress-tool check",
+    },
+    Lookback {
+        reader: Reader::Day0(RuleId::D17),
+        days: LATEST_DAYS,
+        kept: Kept::Raw,
+        checks: "how full the disk that holds Windows is",
+    },
+    Lookback {
+        reader: Reader::Day0(RuleId::D18),
+        days: LATEST_DAYS,
+        kept: Kept::Raw,
+        checks: "the power mode and Energy saver",
+    },
+    Lookback {
+        reader: Reader::Day0(RuleId::D19),
+        days: LATEST_DAYS,
+        kept: Kept::Raw,
+        checks: "the link speed of the wired network adapters",
     },
 ];
 
@@ -261,6 +283,26 @@ mod tests {
             .collect();
         assert!(kept.iter().all(|l| l.kept == Kept::Always), "{kept:?}");
         assert_eq!(kept.len(), 3);
+    }
+
+    /// Item 410: D17, D18 and D19 read the newest readings of the last day, which every history choice keeps; D16 reads
+    /// lifetime counts, as D6 does, and is not listed.
+    #[test]
+    fn the_checks_of_the_latest_readings_never_lack() {
+        let latest: Vec<&str> = LOOKBACKS
+            .iter()
+            .filter(|l| l.days == LATEST_DAYS && l.kept == Kept::Raw)
+            .map(|l| l.reader.code())
+            .collect();
+        assert_eq!(latest, ["D7", "D17", "D18", "D19"]);
+        for c in Choice::all() {
+            assert!(
+                lacking(&c.tiers())
+                    .iter()
+                    .all(|l| !matches!(l.reader.code(), "D16" | "D17" | "D18" | "D19")),
+                "{c:?}"
+            );
+        }
     }
 
     #[test]

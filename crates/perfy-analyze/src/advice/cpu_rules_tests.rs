@@ -131,9 +131,13 @@ fn d12_advises_giving_back_an_unused_reservation() {
          DVMT Pre-Allocated on Intel boards) to its minimum. If no screen is connected to the board's video \
          outputs, you can turn the integrated graphics off instead."
     );
+    // Item 410 (BC-3148): the ceiling says what kind of figure it is.
     assert_eq!(
         item.ceiling.as_deref(),
-        Some("Up to 2.0 GiB more RAM for Windows, the size of the reservation.")
+        Some(
+            "Up to 2.0 GiB more RAM for Windows, an upper bound: the size of the reservation, read from the graphics \
+             driver."
+        )
     );
     no_problems(&item);
 }

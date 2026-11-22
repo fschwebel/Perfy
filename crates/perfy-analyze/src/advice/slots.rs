@@ -602,11 +602,13 @@ pub fn d9(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
     }
     if let Some(mts) = speeds.iter().copied().min() {
         let single = 8.0 * f64::from(mts) / 1000.0;
-        // Item 383 (T2-20): no formula; the same words as the Memory profile ceiling.
+        // Item 383 (T2-20): no formula; the same words as the Memory profile ceiling. Item 410 (BC-3148): the figure
+        // says its kind.
         item.ceiling = Some(format!(
             "Dual-channel memory moves at most {:.1} GB/s at {mts} MT/s, against {single:.1} GB/s on one channel: \
-             up to twice as much (100 % more); programs that wait on memory gain at most that, local language \
-             models that run from system memory and integrated graphics the most, games and builds less.",
+             up to twice as much (100 % more), an upper bound from the memory's theoretical speed; programs that \
+             wait on memory gain at most that, local language models that run from system memory and integrated \
+             graphics the most, games and builds less.",
             single * 2.0
         ));
     }

@@ -1,5 +1,5 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-14 items, 0 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
+18 items, 0 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
 D2 Memory profile (EXPO): ok (Info, free, confidence high)
   Memory runs at 6000 MT/s, its rated speed (EXPO). Confidence high: the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers.
@@ -57,6 +57,15 @@ D9 Memory slot population: ok (Info, free, confidence medium)
   Notes:
     - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
 
+D18 Power settings: ok (Info, free, confidence high)
+  The Balanced plan is active: nothing to change. Perfy has no recent reading of the power mode and Energy saver, so they are not checked. Confidence high: the plan is read from Windows' settings.
+  Evidence:
+    - inventory power.plan: 381b4222-f694-41f0-9685-ff5bb260df2e
+    - derived inventory taken: 2026-10-04 12:00 UTC
+  Missing:
+    - telemetry power.saver of the last 24 h
+    - telemetry power.effective_mode of the last 24 h with a power mode
+
 D5 X3D configuration: ok (Info, confidence medium)
   The 9950X3D configuration that keeps games on the cores with V-Cache is in place: the Balanced power plan, the V-Cache service and driver, and Game Mode. With it, Windows parks the other core chiplet (CCD) while a game runs. Confidence medium: the settings are read from Windows, and the requirements come from community guidance; Perfy's facts hold no AMD document for them.
   Evidence:
@@ -85,6 +94,9 @@ D13 Hybrid processor setup: not applicable (Info, free, confidence high)
   Evidence:
     - fact CPU facts table: Ryzen 9 9950X3D (Zen 5): 16 cores, 32 threads, 2 CCDs, V-Cache on one, 128 MiB L3, TDP 170 W, PPT 200 W, TjMax 95 °C, integrated graphics Radeon graphics (2 compute units) (AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page)
 
+D19 Wired network speed: not applicable (Info, free, confidence high)
+  No network adapter other than Wi-Fi had a link in the last 24 h, so there is no wired link to check. Confidence high: the network links are read from Windows.
+
 D14 Power limits: not applicable (Info, confidence high)
   The processor is not an Intel processor: this check reads the power limits of Intel processors. Confidence high: the processor's name is read from the firmware.
   Evidence:
@@ -112,3 +124,13 @@ D11 SSD fill level: insufficient evidence (Info, free)
   The write speed of the drives is not stored yet.
   Missing:
     - telemetry disk.write.bytes (the write rate of each drive)
+
+D16 Drive health: insufficient evidence (Info, free)
+  No drive health readings of the last 30 days are stored.
+  Missing:
+    - telemetry disk health (disk.reallocated, disk.pending, disk.uncorrectable, disk.media_errors, disk.critical_warning, disk.spare, disk.wear)
+
+D17 Free space on the Windows drive: insufficient evidence (Info, free)
+  Which disk holds Windows is not in the inventory.
+  Missing:
+    - inventory disk.<i>.system (the disk that holds Windows)

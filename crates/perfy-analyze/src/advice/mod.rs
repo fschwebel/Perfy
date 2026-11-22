@@ -36,6 +36,11 @@ pub mod watch;
 pub mod words;
 pub mod workload_history;
 pub mod workload_rules;
+// Item 410: D16 to D19.
+pub mod health;
+pub mod power_settings;
+pub mod system_volume;
+pub mod wired_link;
 
 use crate::label::ConfidenceClass;
 use date::{Date, utc_text};
@@ -53,7 +58,7 @@ const MAX_TEXT: usize = 1024;
 pub const NO_STEP_NOTE: &str =
     "Perfy found no step to offer for this finding, so it is shown as information, not as advice.";
 
-/// The day-0 rules of advisor.md §3 (D9: DEC-87; D10: DEC-113; D12-D14: cpu-support.md §7.2).
+/// The day-0 rules of advisor.md §3 (D9: DEC-87; D10: DEC-113; D12-D14: cpu-support.md §7.2; D16-D19: item 410).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RuleId {
     D1,
@@ -70,10 +75,14 @@ pub enum RuleId {
     D12,
     D13,
     D14,
+    D16,
+    D17,
+    D18,
+    D19,
 }
 
 impl RuleId {
-    pub const ALL: [RuleId; 14] = [
+    pub const ALL: [RuleId; 18] = [
         RuleId::D1,
         RuleId::D2,
         RuleId::D3,
@@ -88,6 +97,10 @@ impl RuleId {
         RuleId::D12,
         RuleId::D13,
         RuleId::D14,
+        RuleId::D16,
+        RuleId::D17,
+        RuleId::D18,
+        RuleId::D19,
     ];
 
     pub fn code(self) -> &'static str {
@@ -106,6 +119,10 @@ impl RuleId {
             RuleId::D12 => "D12",
             RuleId::D13 => "D13",
             RuleId::D14 => "D14",
+            RuleId::D16 => "D16",
+            RuleId::D17 => "D17",
+            RuleId::D18 => "D18",
+            RuleId::D19 => "D19",
         }
     }
 
@@ -125,6 +142,10 @@ impl RuleId {
             RuleId::D12 => "Integrated graphics memory",
             RuleId::D13 => "Hybrid processor setup",
             RuleId::D14 => "Power limits",
+            RuleId::D16 => "Drive health",
+            RuleId::D17 => "Free space on the Windows drive",
+            RuleId::D18 => "Power settings",
+            RuleId::D19 => "Wired network speed",
         }
     }
 
@@ -701,6 +722,14 @@ pub fn evaluate_with(inputs: &Inputs<'_>, cpu: &CpuTelemetry) -> Advice {
         cpu_rules::d13(inv, inputs.telemetry, cpu.ac.as_ref()),
         cpu_rules::d14(inv, cpu.power_limits.as_ref()),
     ];
+    // Item 410: D17 and D18 read the setup checks above whose steps they do not repeat (D11; D5 and D13).
+    let checks = [
+        health::d16(inv, inputs.telemetry),
+        system_volume::d17(inv, inputs.telemetry, &items),
+        power_settings::d18(inv, inputs.telemetry, &items),
+        wired_link::d19(inputs.telemetry),
+    ];
+    items.extend(checks);
     items.extend(rules::soc_alert(inv, inputs.telemetry.soc_voltage.as_ref()));
     items.extend(watch::post_bios(
         inputs.inventory,

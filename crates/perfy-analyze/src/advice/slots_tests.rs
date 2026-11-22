@@ -247,8 +247,9 @@ fn d9_ceiling_has_no_formula() {
         item.ceiling.as_deref(),
         Some(
             "Dual-channel memory moves at most 76.8 GB/s at 4800 MT/s, against 38.4 GB/s on one channel: up to \
-             twice as much (100 % more); programs that wait on memory gain at most that, local language models that \
-             run from system memory and integrated graphics the most, games and builds less."
+             twice as much (100 % more), an upper bound from the memory's theoretical speed; programs that wait on \
+             memory gain at most that, local language models that run from system memory and integrated graphics \
+             the most, games and builds less."
         )
     );
 }

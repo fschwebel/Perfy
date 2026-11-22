@@ -1,5 +1,5 @@
 Advice as of 2026-10-04; no inventory snapshot
-14 items, 0 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
+18 items, 0 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
 D1 BIOS update: insufficient evidence (Info, free)
   The BIOS and microcode cannot be compared with known releases.
@@ -65,6 +65,27 @@ D13 Hybrid processor setup: insufficient evidence (Info, free)
   Whether the processor has two types of core is not in the inventory.
   Missing:
     - inventory cpu.hybrid
+
+D16 Drive health: insufficient evidence (Info, free)
+  No drive health readings of the last 30 days are stored.
+  Missing:
+    - telemetry disk health (disk.reallocated, disk.pending, disk.uncorrectable, disk.media_errors, disk.critical_warning, disk.spare, disk.wear)
+
+D17 Free space on the Windows drive: insufficient evidence (Info, free)
+  Which disk holds Windows is not in the inventory.
+  Missing:
+    - inventory disk.<i>.system (the disk that holds Windows)
+
+D18 Power settings: insufficient evidence (Info, free)
+  The power plan, the power mode and Energy saver are not recorded.
+  Missing:
+    - inventory power.plan
+    - telemetry power.effective_mode and power.saver of the last 24 h
+
+D19 Wired network speed: insufficient evidence (Info, free)
+  No link speed of a network adapter other than Wi-Fi was recorded in the last 24 h.
+  Missing:
+    - telemetry net.link.rx of the network adapters other than Wi-Fi in the last 24 h
 
 D5 X3D configuration: insufficient evidence (Info)
   The processor model is not in the inventory.

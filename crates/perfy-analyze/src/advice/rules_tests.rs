@@ -600,9 +600,11 @@ fn d2_counts_the_modules_per_channel_from_their_channels() {
         &Telemetry::default(),
     );
     assert_eq!(item.state, State::Advised);
+    // Item 410 (BC-3148): the ceiling says what kind of figure it is.
     assert!(
         item.ceiling.as_deref().is_some_and(|c| c.starts_with(
-            "Single-channel memory moves at most 38.4 GB/s at 4800 MT/s and 48.0 GB/s at 6000 MT/s"
+            "Single-channel memory moves at most 38.4 GB/s at 4800 MT/s and 48.0 GB/s at 6000 MT/s: up to 25 % more, \
+             an upper bound from the memory's theoretical speed."
         )),
         "{:?}",
         item.ceiling
@@ -1489,14 +1491,76 @@ fn d4_names_wsl_only_when_it_ran() {
         at_cap.actions
     );
     // Item 387 (T4-09, BC-3118): the tag adds up every virtual machine's memory at any time of the labels' window;
-    // the note names neither WSL alone nor a compiling item that may not exist.
+    // the note names neither WSL alone nor a compiling item that may not exist. Item 410 (BC-3156): half of the RAM is
+    // WSL's cap only while .wslconfig sets no other, which Perfy does not read; the note no longer calls it the default
+    // cap in force (seen failing before the change: "WSL's default memory cap").
     assert!(
         at_cap.notes.iter().any(|n| n
-            == "Virtual machines held about half of the RAM together, WSL's default memory cap, for 2 min in the last \
-                30 days: no lower WSL cap is advised."),
+            == "Virtual machines held about half of the RAM together for 2 min in the last 30 days: half of the RAM \
+                is WSL's memory cap unless .wslconfig sets another, so no lower WSL cap is advised."),
         "{:?}",
         at_cap.notes
     );
+}
+
+/// Item 410 (BC-3171): D4 with no step that applies (no page file up to the size of the RAM clears the trigger, or the
+/// custom page file already has the size that would, and neither a WSL cap nor unloading models applies) is
+/// information written for that case: its summary says why there is no step, and the recurrence note no longer reads
+/// "Advised". Seen failing before the change: advised with no step, left to the generic fallback of `evaluate`.
+#[test]
+fn d4_without_a_step_that_applies_is_information_that_says_why() {
+    let no_wsl = |mode: &str, config: &str| {
+        snap(&[
+            ("pagefile.mode", mode),
+            ("pagefile.config", config),
+            ("wsl.config", "sha256:00"),
+        ])
+    };
+    let cases = [
+        (
+            no_wsl("automatic", "?:\\pagefile.sys"),
+            pressure(32 * GIB_B, gib(56.0)),
+            "Perfy gives no step for this: no page file up to the size of the RAM would clear it (see the notes).",
+        ),
+        (
+            no_wsl("custom", "C:\\pagefile.sys 29696 59392"),
+            memory(81_940_000_000, 3_600, 0),
+            "Perfy gives no step for this: the custom page file already has the size that would clear it (see the \
+             notes).",
+        ),
+    ];
+    for (inv, t, why) in cases {
+        let item = d4(Inv(Some(&inv)), &t);
+        assert!(item.actions.is_empty(), "{:?}", item.actions);
+        assert_eq!(
+            (item.state, item.severity),
+            (State::Ok, Severity::Info),
+            "{}",
+            item.summary
+        );
+        assert!(item.summary.ends_with(why), "{}", item.summary);
+        assert!(
+            item.notes
+                .iter()
+                .any(|n| n.starts_with("Recurrence: the charge"))
+                && item.notes.iter().all(|n| !n.starts_with("Advised")),
+            "{:?}",
+            item.notes
+        );
+        let words: Vec<String> = item
+            .user_texts()
+            .iter()
+            .flat_map(|t| crate::advice::words::problems(t))
+            .collect();
+        assert_eq!(words, Vec::<String>::new());
+    }
+    // With a WSL step that applies, the item stays advised with it.
+    let with_wsl = d4(
+        Inv(Some(&pagefile("automatic", "?:\\pagefile.sys"))),
+        &pressure(32 * GIB_B, gib(56.0)),
+    );
+    assert_eq!(with_wsl.state, State::Advised);
+    assert!(!with_wsl.actions.is_empty());
 }
 
 /// H1-08 (BC-1013): the 14-day watch is promised only while Perfy reads the System log; otherwise the step names the

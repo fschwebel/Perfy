@@ -12,11 +12,14 @@
 
 use perfy_analyze::advice::cause::EpisodeStats;
 use perfy_analyze::advice::date::Date;
+use perfy_analyze::advice::health::{DriveHealth, HealthReading};
 use perfy_analyze::advice::inputs::{
     AcPower, CommitDetail, CounterSpan, DiskProtocol, DiskSummary, DriveDay, DriveWrites,
     EpisodeDays, IgpuUse, LatestFill, LinkKind, LogProvider, MemorySummary, NetworkSummary,
     PowerLimitSummary, SocVoltageSummary, SystemLogEvent,
 };
+use perfy_analyze::advice::power_settings::{PowerReading, PowerState};
+use perfy_analyze::advice::wired_link::WiredLink;
 use perfy_analyze::advice::{
     Advice, ChangeEvent, Check, CpuTelemetry, Inputs, NO_STEP_NOTE, PlatformFacts, RuleId,
     Severity, Source, State, Telemetry, evaluate, evaluate_with,
@@ -96,6 +99,10 @@ fn golden(name: &str, advice: &Advice) {
             "{name}: {}",
             item.summary
         );
+        // Item 410 (BC-3148): every ceiling says what kind of figure it gives.
+        if let Some(c) = item.ceiling.as_deref() {
+            assert!(names_its_kind(c), "{name}: {}: {c}", item.name());
+        }
     }
     perfy_testkit::golden::assert_text(
         &dir().join(format!("golden/advice-{name}.txt")),
@@ -220,6 +227,7 @@ fn this_machine_telemetry() -> Telemetry {
         network: Some(network(LinkKind::WiFi, 0, 0)),
         system_log: None,
         workload_use: None,
+        ..Telemetry::default()
     }
 }
 
@@ -249,6 +257,10 @@ fn this_machine_gets_bios_expo_and_path_advice_but_not_re_size_bar_nor_a_page_fi
             State::InsufficientEvidence, // D12 2.0 GiB reserved, the integrated GPU's use not passed
             State::NotApplicable,        // D13 one core type
             State::NotApplicable,        // D14 not an Intel processor
+            State::InsufficientEvidence, // D16 no drive health readings in this summary
+            State::InsufficientEvidence, // D17 the capture predates disk.<i>.system
+            State::Ok,                   // D18 the Balanced plan, the power readings not passed
+            State::NotApplicable,        // D19 Wi-Fi only
         ]
     );
     golden("this-machine", &a);
@@ -361,6 +373,7 @@ fn a_clean_machine_gets_no_advice() {
         network: Some(network(LinkKind::Ethernet, 0, 0)),
         system_log: Some(Vec::new()),
         workload_use: None,
+        ..Telemetry::default()
     };
     let a = run(
         Some(&fixture("clean")),
@@ -382,6 +395,7 @@ fn a_filled_ssd_that_writes_slower_gets_the_fill_level_advice_and_the_hard_disk_
         ("disk.0.model", "WD_BLACK SN850X 2000GB"),
         ("disk.0.class", "nvme"),
         ("disk.0.volumes", "C:"),
+        ("disk.0.system", "yes"),
         ("disk.1.model", "WDC WD60EZAZ-00SF3B0"),
         ("disk.1.class", "hdd"),
         ("disk.1.volumes", "D:"),
@@ -429,7 +443,93 @@ fn a_filled_ssd_that_writes_slower_gets_the_fill_level_advice_and_the_hard_disk_
     };
     let a = run(Some(&inventory), &[], &telemetry, &PlatformFacts::builtin());
     assert_eq!(state(&a, RuleId::D11), State::Advised);
+    // Item 410: the Windows drive's fill is information, and its note points to the step above instead of repeating
+    // a way to free space.
+    let d17 = a.item(RuleId::D17, Check::DayZero).expect("D17");
+    assert_eq!(d17.state, State::Ok);
+    assert_eq!(
+        d17.notes,
+        ["SSD fill level advises freeing space on this drive."]
+    );
     golden("ssd-fill", &a);
+}
+
+/// Item 410: the setup checks D16 to D19 on the clean machine with a hard disk whose reallocated sectors rose twice,
+/// an NVMe drive below its spare threshold, Energy saver on (no battery), the Windows drive 93 % full and a wired
+/// link at 100 Mbit/s of an adapter whose highest speed the inventory does not record.
+#[test]
+fn a_failing_drive_energy_saver_and_a_slow_wired_link_get_the_new_setup_checks() {
+    let mut items = fixture("clean").items().to_vec();
+    for (k, v) in [
+        ("disk.count", "2"),
+        ("disk.0.model", "WD_BLACK SN850X 2000GB"),
+        ("disk.0.class", "nvme"),
+        ("disk.0.volumes", "C:"),
+        ("disk.0.system", "yes"),
+        ("disk.1.model", "WDC WD60EZAZ-00SF3B0"),
+        ("disk.1.class", "hdd"),
+        ("disk.1.volumes", "D:"),
+    ] {
+        items.retain(|i| i.key != k);
+        items.push(Item::new(k, v).expect("valid inventory item"));
+    }
+    let inventory = Snapshot::new(ts(0), items).expect("snapshot");
+    let span = |first: u64, last: u64, rises: u32| CounterSpan {
+        first,
+        first_at: ts(20),
+        last,
+        last_at: ts(0),
+        rises,
+        last_rise_at: (rises > 0).then(|| ts(2)),
+    };
+    let reading = |value: f64| HealthReading { at: ts(0), value };
+    let mut hdd = DriveHealth::new("WDC WD60EZAZ-00SF3B0", DiskProtocol::Ata);
+    hdd.reallocated = Some(span(8, 24, 2));
+    hdd.pending = Some(span(0, 0, 0));
+    hdd.uncorrectable = Some(span(0, 0, 0));
+    let mut ssd = DriveHealth::new("WD_BLACK SN850X 2000GB", DiskProtocol::Nvme);
+    ssd.media_errors = Some(span(0, 0, 0));
+    ssd.critical_warning = Some(reading(1.0));
+    ssd.spare = Some(reading(0.08));
+    ssd.wear = Some(reading(0.41));
+    let telemetry = Telemetry {
+        disks: vec![nvme(), smr_hdd(0, 0)],
+        drive_writes: vec![DriveWrites {
+            model: "WD_BLACK SN850X 2000GB".to_owned(),
+            days: Vec::new(),
+            latest_fill: Some(LatestFill {
+                at: Timestamp::from_secs(NOW - 600),
+                fill: 0.93,
+            }),
+        }],
+        network: Some(network(LinkKind::Other, 0, 0)),
+        drive_health: vec![hdd, ssd],
+        power_state: Some(PowerState {
+            saver: Some(PowerReading {
+                at: Timestamp::from_secs(NOW - 60),
+                value: 1.0,
+            }),
+            mode: Some(PowerReading {
+                at: Timestamp::from_secs(NOW - 60),
+                value: 0.0,
+            }),
+            ac: None,
+            battery: false,
+        }),
+        wired_links: vec![WiredLink {
+            at: Timestamp::from_secs(NOW - 60),
+            bits: 100e6,
+            max_bits: None,
+            ethernet: None,
+        }],
+        ..Telemetry::default()
+    };
+    let a = run(Some(&inventory), &[], &telemetry, &PlatformFacts::builtin());
+    assert_eq!(state(&a, RuleId::D16), State::Advised);
+    assert_eq!(state(&a, RuleId::D17), State::Ok);
+    assert_eq!(state(&a, RuleId::D18), State::Advised);
+    assert_eq!(state(&a, RuleId::D19), State::Ok);
+    golden("new-setup-checks", &a);
 }
 
 #[test]
@@ -454,6 +554,7 @@ fn edge_re_size_bar_off_with_an_unknown_part_and_a_rising_crc_count() {
         network: Some(network(LinkKind::WiFi, 4, 0)),
         system_log: None,
         workload_use: None,
+        ..Telemetry::default()
     };
     let a = run(
         Some(&fixture("edge-rebar-off")),
@@ -502,6 +603,7 @@ fn edge_four_dimms_get_no_expo_advice_and_a_wrong_power_plan_does() {
         network: Some(network(LinkKind::WiFi, 0, 6)),
         system_log: None,
         workload_use: None,
+        ..Telemetry::default()
     };
     let a = run(
         Some(&fixture("edge-four-dimms")),
@@ -1301,7 +1403,115 @@ const POOL: &[(&str, &[&str])] = &[
     ("wsl.config", &["absent", "sha256:00", "no user profile"]),
     ("x3d.driver", &["1.0.0.12", "absent"]),
     ("x3d.service", &["running", "stopped"]),
+    // Item 410: D16's and D17's drives (the Windows disk, two disks of one model), D18's plan and laptop facts.
+    (
+        "disk.0.model",
+        &["WD_BLACK SN850X 2000GB", "WDC WD60EZAZ-00SF3B0"],
+    ),
+    ("disk.0.system", &["yes", "no"]),
+    (
+        "disk.1.model",
+        &["WDC WD60EZAZ-00SF3B0", "WD_BLACK SN850X 2000GB"],
+    ),
+    (
+        "power.plan_guid",
+        &[
+            "381b4222-f694-41f0-9685-ff5bb260df2e",
+            "a1841308-3541-4fab-bc81-f71556f20b4a",
+        ],
+    ),
+    ("system.chassis", &["desktop", "laptop"]),
 ];
+
+/// Item 410: D16's error counts, absurd values included (a count no drive reports, a rise above a lower first value).
+fn random_span(rng: &mut Rng) -> Option<CounterSpan> {
+    const COUNTS: [u64; 5] = [0, 1, 8, 16, u64::MAX];
+    rng.chance(0.7).then(|| {
+        let first = COUNTS[usize::try_from(rng.below(5)).unwrap_or(0)];
+        let last = COUNTS[usize::try_from(rng.below(5)).unwrap_or(0)];
+        let rises = u32::try_from(rng.below(3)).unwrap_or(0);
+        CounterSpan {
+            first,
+            first_at: ts(9),
+            last,
+            last_at: ts(0),
+            rises,
+            last_rise_at: (rises > 0).then(|| ts(1)),
+        }
+    })
+}
+
+/// Item 410: one of D16's state readings (warning bits, spare, wear), absurd values included.
+fn random_reading(rng: &mut Rng) -> Option<HealthReading> {
+    const VALUES: [f64; 12] = [
+        0.0,
+        1.0,
+        2.0,
+        4.0,
+        8.0,
+        0.05,
+        1.03,
+        f64::NAN,
+        f64::INFINITY,
+        -1.0,
+        256.0,
+        1e300,
+    ];
+    rng.chance(0.7).then(|| HealthReading {
+        at: ts(rng.range_i64(0, 3)),
+        value: VALUES[usize::try_from(rng.below(12)).unwrap_or(0)],
+    })
+}
+
+/// Item 410: D16's drives, D18's power readings and D19's links, absurd values included.
+fn random_new_checks(rng: &mut Rng) -> (Vec<DriveHealth>, Option<PowerState>, Vec<WiredLink>) {
+    let drives = (0..rng.below(3))
+        .map(|_| {
+            let on_nvme = rng.chance(0.5);
+            let mut d = if on_nvme {
+                DriveHealth::new(&nvme().model, DiskProtocol::Nvme)
+            } else {
+                DriveHealth::new("WDC WD60EZAZ-00SF3B0", DiskProtocol::Ata)
+            };
+            if on_nvme {
+                d.media_errors = random_span(rng);
+                d.critical_warning = random_reading(rng);
+                d.spare = random_reading(rng);
+            } else {
+                d.reallocated = random_span(rng);
+                d.pending = random_span(rng);
+                d.uncorrectable = random_span(rng);
+            }
+            d.wear = random_reading(rng);
+            d
+        })
+        .collect();
+    const FLAGS: [f64; 4] = [0.0, 1.0, 0.5, f64::NAN];
+    const MODES: [f64; 8] = [0.0, 1.0, 2.0, 4.0, 5.0, 7.0, 2.5, f64::NAN];
+    let power = |rng: &mut Rng, values: &[f64]| {
+        rng.chance(0.8).then(|| PowerReading {
+            at: ts(0),
+            value: values[usize::try_from(rng.below(values.len() as u64)).unwrap_or(0)],
+        })
+    };
+    let state = rng.chance(0.6).then(|| PowerState {
+        saver: power(rng, &FLAGS),
+        mode: power(rng, &MODES),
+        ac: power(rng, &FLAGS),
+        battery: rng.chance(0.4),
+    });
+    const SPEEDS: [f64; 9] = [10e6, 100e6, 1e9, 2.5e9, 3e6, f64::NAN, 0.0, -1.0, 1e15];
+    let speed = |rng: &mut Rng| SPEEDS[usize::try_from(rng.below(9)).unwrap_or(0)];
+    let links = (0..rng.below(3))
+        .map(|_| WiredLink {
+            at: ts(0),
+            bits: speed(rng),
+            max_bits: rng.chance(0.5).then(|| speed(rng)),
+            ethernet: [None, Some(true), Some(false)][usize::try_from(rng.below(3)).unwrap_or(0)],
+        })
+        .collect();
+    (drives, state, links)
+}
 
 /// The keys of the random change events; the identity keys (#85) move devices between indices.
 const CHANGE_KEYS: &[&str] = &[
@@ -1385,6 +1595,16 @@ fn random_cpu(rng: &mut Rng) -> CpuTelemetry {
             on_battery_seconds: s(rng),
         }),
     }
+}
+
+/// Item 410 (BC-3148): whether a day-0 ceiling says what kind of figure it gives, as the workload ceilings do since
+/// item 405 (`tests/workload_advice.rs`): an upper bound, an estimate, or a value measured on this PC. Every day-0
+/// ceiling names its kind, those without a figure included.
+fn names_its_kind(ceiling: &str) -> bool {
+    let lower = ceiling.to_lowercase();
+    ["upper bound", "estimate", "measured on this pc"]
+        .iter()
+        .any(|k| lower.contains(k))
 }
 
 /// Whether a text shows a number that is not one: `NaN`, `inf` or `infinity` as a word.
@@ -1556,6 +1776,7 @@ fn random_case(rng: &mut Rng) -> Case {
     } else {
         Vec::new()
     };
+    let (drive_health, power_state, wired_links) = random_new_checks(rng);
     Case {
         items,
         changes,
@@ -1567,6 +1788,9 @@ fn random_case(rng: &mut Rng) -> Case {
             network,
             system_log,
             workload_use: None,
+            drive_health,
+            power_state,
+            wired_links,
         },
         cpu: random_cpu(rng),
     }
@@ -1618,14 +1842,14 @@ fn rules_never_cite_or_fire_on_evidence_they_were_not_given() {
             let shown = texts.filter(|t| shows_a_non_number(t));
             found.extend(shown.map(|t| format!("{}: {t:?}", item.name())));
         }
-        // Known findings, left out until their fix: REL-F01, a custom page file of the advised size leaves D4 advised
-        // without a step; TC-N1, the wording check reads the setting name "Intel VT-x (Intel)" as the formula marker
-        // "x ("; TC-N2, it reads "services.msc" in D5's service step as an inventory key.
-        found.retain(|p| {
-            !(p == "D4: advised without a step"
-                || (p.contains("marker \"x (\"") && p.contains("VT-x (Intel)"))
-                || p.starts_with("D5: key services.msc"))
-        });
+        // Item 410: no known finding is left out any more (D4 without a step that applies is information written for
+        // that case; the wording check reads "Intel VT-x (Intel)" and "services.msc" as the names they are). Every
+        // day-0 ceiling says what kind of figure it gives (BC-3148).
+        for item in advice.items() {
+            if let Some(c) = item.ceiling.as_deref().filter(|c| !names_its_kind(c)) {
+                found.push(format!("{}: ceiling without its kind: {c}", item.name()));
+            }
+        }
         if !found.is_empty() {
             return Err(format!("{found:?}\n{}", advice.render()));
         }
@@ -1655,6 +1879,10 @@ fn rules_never_cite_or_fire_on_evidence_they_were_not_given() {
                         }
                         RuleId::D13 => case.cpu.ac.is_some(),
                         RuleId::D14 => case.cpu.power_limits.is_some(),
+                        RuleId::D16 => !case.telemetry.drive_health.is_empty(),
+                        RuleId::D17 => !case.telemetry.drive_writes.is_empty(),
+                        RuleId::D18 => case.telemetry.power_state.is_some(),
+                        RuleId::D19 => !case.telemetry.wired_links.is_empty(),
                         _ => false,
                     },
                     Source::Change { key, at } => {
@@ -1688,7 +1916,7 @@ fn rules_never_cite_or_fire_on_evidence_they_were_not_given() {
 #[test]
 fn rules_without_their_input_family_never_fire() {
     type Strip = fn(&mut Case);
-    let families: [(RuleId, Check, Strip); 18] = [
+    let families: [(RuleId, Check, Strip); 22] = [
         (RuleId::D1, Check::DayZero, |c| {
             c.items.retain(|i| {
                 !(i.key.starts_with("bios.")
@@ -1745,6 +1973,20 @@ fn rules_without_their_input_family_never_fire() {
         (RuleId::D2, Check::SocVoltage, |c| {
             c.telemetry.soc_voltage = None
         }),
+        // Item 410: D16 to D19.
+        (RuleId::D16, Check::DayZero, |c| {
+            c.telemetry.drive_health.clear()
+        }),
+        (RuleId::D17, Check::DayZero, |c| {
+            c.items.retain(|i| !i.key.starts_with("disk."))
+        }),
+        (RuleId::D18, Check::DayZero, |c| {
+            c.telemetry.power_state = None;
+            c.items.retain(|i| !i.key.starts_with("power."));
+        }),
+        (RuleId::D19, Check::DayZero, |c| {
+            c.telemetry.wired_links.clear()
+        }),
     ];
     perfy_testkit::prop::check("advice-input-families", 2_000, |rng, _| {
         let base = random_case(rng);
@@ -1789,6 +2031,9 @@ fn advice_does_not_depend_on_input_order() {
         if let Some(log) = shuffled.telemetry.system_log.as_mut() {
             shuffle(rng, log);
         }
+        // Item 410: D16's drives and D19's links.
+        shuffle(rng, &mut shuffled.telemetry.drive_health);
+        shuffle(rng, &mut shuffled.telemetry.wired_links);
         let second = eval_case(&shuffled, shuffled.items.clone()).render();
         if first != second {
             return Err(format!("order changed the advice:\n{first}\n---\n{second}"));
@@ -1885,6 +2130,24 @@ fn absurd_inputs_never_panic_and_give_well_formed_advice() {
                 [usize::try_from(rng.below(5)).unwrap_or(0)];
             n.wifi_degraded_episodes = Some(u32::MAX);
             n.wan_bound_episodes = Some(u32::MAX);
+        }
+        // Item 410: D16's counts and models, D19's speeds.
+        for d in &mut case.telemetry.drive_health {
+            for span in [&mut d.reallocated, &mut d.media_errors]
+                .into_iter()
+                .flatten()
+            {
+                span.first = any(rng);
+                span.last = any(rng);
+                span.rises = u32::MAX;
+            }
+            if rng.chance(0.3) {
+                d.model = pick(rng, ABSURD).to_owned();
+            }
+        }
+        for l in &mut case.telemetry.wired_links {
+            l.bits =
+                [f64::MAX, f64::MIN_POSITIVE, 100e6][usize::try_from(rng.below(3)).unwrap_or(0)];
         }
         let items = case.items.clone();
         let advice =

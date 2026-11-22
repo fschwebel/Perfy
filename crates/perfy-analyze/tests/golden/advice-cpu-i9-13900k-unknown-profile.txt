@@ -43,7 +43,7 @@ D2 Memory profile (XMP): advised (Info, free, confidence medium)
     1. Enable the modules' rated profile (XMP) in the BIOS. The first boot may train memory for several minutes: do not power off. Intel's processor warranty may not cover a frequency or voltage set beyond Intel's specifications, which a memory profile can do.
     2. Run a dedicated memory stress test for several hours.
     3. Perfy cannot read the System log yet: for the next 14 days, check Event Viewer (Windows Logs, System) for WHEA-Logger events 18, 19 or 47, Kernel-Power 41 or BugCheck 1001 that appear after the change; on any of them, roll back to JEDEC (profile disabled).
-  Ceiling: Memory moves at most 76.8 GB/s at 4800 MT/s and 96.0 GB/s at 6000 MT/s (two channels assumed): up to 25 % more. Programs limited by memory bandwidth gain at most that; local language models that run in system memory come closest, and games and builds gain less.
+  Ceiling: Memory moves at most 76.8 GB/s at 4800 MT/s and 96.0 GB/s at 6000 MT/s (two channels assumed): up to 25 % more, an upper bound from the memory's theoretical speed. Programs limited by memory bandwidth gain at most that; local language models that run in system memory come closest, and games and builds gain less.
 
 D13 Hybrid processor setup: advised (Info, free, confidence high)
   Game Mode is off on a processor with P-cores and E-cores: Microsoft says Game Mode helps keep a game's frame rate steady, and it may help Windows keep the game's threads on the P-cores (unverified). Confidence high: read from the Windows settings.

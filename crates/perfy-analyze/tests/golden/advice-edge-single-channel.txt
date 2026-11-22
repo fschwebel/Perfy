@@ -1,5 +1,5 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-14 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
+18 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
 D1 BIOS update: advised (Warning, free, confidence medium)
   Update the BIOS: the BIOS is older than 1.A80 dated 2026-01-08, the newest release for this board in the facts file (recorded on 2026-10-06), and the processor runs microcode 0xB404027, older than 0xB404032, the first revision with AMD's security fix AMD-SB-7033 (EntrySign). Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
@@ -55,7 +55,7 @@ D9 Memory slot population: advised (Warning, free, confidence medium)
     1. Confirm in the board manual's memory installation section which slots to use before moving any module: some boards differ from the usual layout.
     2. Shut down, switch off the power supply and move the modules to DIMMA2 and DIMMB2 (one per channel, the slots the board manual recommends for two modules).
     3. The first boot after the move retrains the memory and can take several minutes: do not power off.
-  Ceiling: Dual-channel memory moves at most 76.8 GB/s at 4800 MT/s, against 38.4 GB/s on one channel: up to twice as much (100 % more); programs that wait on memory gain at most that, local language models that run from system memory and integrated graphics the most, games and builds less.
+  Ceiling: Dual-channel memory moves at most 76.8 GB/s at 4800 MT/s, against 38.4 GB/s on one channel: up to twice as much (100 % more), an upper bound from the memory's theoretical speed; programs that wait on memory gain at most that, local language models that run from system memory and integrated graphics the most, games and builds less.
   Notes:
     - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
     - Before touching the modules, discharge static electricity by touching a bare metal part of the case, and hold the modules by their edges.
@@ -91,6 +91,16 @@ D3 Smart Access Memory (Resizable BAR): ok (Info, free, confidence high)
     - inventory gpu.1.bar_max: 16 GiB
   Notes:
     - The graphics adapter GPU 0 (1002:13C0) is not evaluated: Windows reports it as integrated graphics.
+
+D18 Power settings: ok (Info, free, confidence high)
+  The Balanced plan is active: nothing to change. Perfy has no recent reading of the power mode and Energy saver, so they are not checked. Confidence high: the plan is read from Windows' settings.
+  Evidence:
+    - inventory power.plan: Balanced
+    - inventory power.plan_guid: 381b4222-f694-41f0-9685-ff5bb260df2e
+    - derived inventory taken: 2026-10-04 12:00 UTC
+  Missing:
+    - telemetry power.saver of the last 24 h
+    - telemetry power.effective_mode of the last 24 h with a power mode
 
 D13 Hybrid processor setup: not applicable (Info, free, confidence high)
   The processor has one type of core: Windows has no choice of core type to make for games. Confidence high: the processor's specification gives its core types.
@@ -137,6 +147,21 @@ D12 Integrated graphics memory: insufficient evidence (Info, free)
     - inventory memory.1.size: 32 GiB
   Missing:
     - telemetry gpu.util.3d of the integrated GPU (gpu.0) over the last 7 days
+
+D16 Drive health: insufficient evidence (Info, free)
+  No drive health readings of the last 30 days are stored.
+  Missing:
+    - telemetry disk health (disk.reallocated, disk.pending, disk.uncorrectable, disk.media_errors, disk.critical_warning, disk.spare, disk.wear)
+
+D17 Free space on the Windows drive: insufficient evidence (Info, free)
+  Which disk holds Windows is not in the inventory.
+  Missing:
+    - inventory disk.<i>.system (the disk that holds Windows)
+
+D19 Wired network speed: insufficient evidence (Info, free)
+  No link speed of a network adapter other than Wi-Fi was recorded in the last 24 h.
+  Missing:
+    - telemetry net.link.rx of the network adapters other than Wi-Fi in the last 24 h
 
 D5 X3D configuration: insufficient evidence (Info)
   The X3D configuration is not fully in the inventory.

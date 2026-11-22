@@ -13,6 +13,7 @@ Inputs (read-only):
   Windows game list for the misplaced games, while each had the foreground: no data
   System log: not read (no source yet)
   platform facts: built in, as of 2026-10-03
+  Drive health over the last 30 days: 0 drives with readings; Power settings (power mode and Energy saver over the last 24 h): no data; Wired network speed (link speed of the network adapters other than Wi-Fi over the last 24 h): 0 adapters
 
 Telemetry advice as of 2026-10-12; data 2026-09-12T12:00:00Z to 2026-10-12T12:00:00Z; classifier version 17
 Per workload: free fixes first (by score), then purchases; purchases only once the evidence minimum is met.

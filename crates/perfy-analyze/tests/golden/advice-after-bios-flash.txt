@@ -1,5 +1,5 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-16 items, 6 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
+20 items, 6 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
 D1 BIOS update post-BIOS checks: alert (Warning, free, confidence high)
   2 settings regressed after the BIOS change on 2026-10-03. Compared: the microcode, VBS, HVCI, the Resizable BAR state, the memory speed. Confidence high: the values before and after the change come from the inventory Perfy stored at each change.
@@ -51,7 +51,7 @@ D2 Memory profile (EXPO): advised (Info, free, confidence high)
     2. Check in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1); if it shows 2:1, set UCLK DIV1 MODE to UCLK equal to MEMCLK.
     3. Run a dedicated memory stress test for several hours.
     4. Perfy then watches the System log for 14 days for WHEA-Logger events 18, 19 or 47, Kernel-Power 41 or BugCheck 1001; on any of them, roll back to 5600 MT/s or JEDEC (profile disabled).
-  Ceiling: Memory moves at most 76.8 GB/s at 4800 MT/s and 96.0 GB/s at 6000 MT/s (two channels assumed): up to 25 % more. Programs limited by memory bandwidth gain at most that; local language models that run in system memory come closest, and games and builds gain less.
+  Ceiling: Memory moves at most 76.8 GB/s at 4800 MT/s and 96.0 GB/s at 6000 MT/s (two channels assumed): up to 25 % more, an upper bound from the memory's theoretical speed. Programs limited by memory bandwidth gain at most that; local language models that run in system memory come closest, and games and builds gain less.
   Notes:
     - 6000 MT/s is above the CPU's official 5600 MT/s with 2 modules: running it is an overclock.
     - SoC voltage peak 1.03 V over 30 days, below the 1.30 V limit.
@@ -143,10 +143,22 @@ D7 Network link: ok (Info, free, confidence high)
     - telemetry NET episodes: 0 wifi_degraded, 0 wan_bound
     - telemetry NET episodes window: 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z
 
+D18 Power settings: ok (Info, free, confidence high)
+  The Balanced plan is active: nothing to change. Perfy has no recent reading of the power mode and Energy saver, so they are not checked. Confidence high: the plan is read from Windows' settings.
+  Evidence:
+    - inventory power.plan: Balanced
+    - derived inventory taken: 2026-10-04 12:00 UTC
+  Missing:
+    - telemetry power.saver of the last 24 h
+    - telemetry power.effective_mode of the last 24 h with a power mode
+
 D13 Hybrid processor setup: not applicable (Info, free, confidence high)
   The processor has one type of core: Windows has no choice of core type to make for games. Confidence high: the processor's specification gives its core types.
   Evidence:
     - fact CPU facts table: Ryzen 9 9950X3D (Zen 5): 16 cores, 32 threads, 2 CCDs, V-Cache on one, 128 MiB L3, TDP 170 W, PPT 200 W, TjMax 95 °C, integrated graphics Radeon graphics (2 compute units) (AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page)
+
+D19 Wired network speed: not applicable (Info, free, confidence high)
+  No network adapter other than Wi-Fi had a link in the last 24 h, so there is no wired link to check. Confidence high: the network links are read from Windows.
 
 D14 Power limits: not applicable (Info, confidence high)
   The processor is not an Intel processor: this check reads the power limits of Intel processors. Confidence high: the processor's name is read from the firmware.
@@ -187,3 +199,13 @@ D12 Integrated graphics memory: insufficient evidence (Info, free)
   Missing:
     - inventory gpu.0.kind
     - inventory gpu.1.kind
+
+D16 Drive health: insufficient evidence (Info, free)
+  No drive health readings of the last 30 days are stored.
+  Missing:
+    - telemetry disk health (disk.reallocated, disk.pending, disk.uncorrectable, disk.media_errors, disk.critical_warning, disk.spare, disk.wear)
+
+D17 Free space on the Windows drive: insufficient evidence (Info, free)
+  Which disk holds Windows is not in the inventory.
+  Missing:
+    - inventory disk.<i>.system (the disk that holds Windows)

@@ -1,5 +1,5 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-14 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
+18 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
 D11 SSD fill level: advised (Info, free, confidence medium)
   The WD_BLACK SN850X 2000GB drive (C:) is 85 % full, and its long writes (50 MB/s or more for at least 2 min) ran at a median of 120 MB/s over 16 min in total on 4 days at 80 % to 85 % full, against 480 MB/s over 30 min in total on 10 days at 60 % to 64 % full when it was emptier: most SSDs write fast into a cache kept in their free space, and that cache shrinks as the drive fills, so long writes fall to the slower speed of the flash. Freeing space should bring long writes back toward their earlier speed; short writes and reads are not affected. Confidence medium: the fill level and the write speed of each drive are recorded every minute, but the speed of a long write also depends on where the data came from, which is not recorded.
@@ -13,7 +13,7 @@ D11 SSD fill level: advised (Info, free, confidence medium)
   Actions:
     1. Free space on the WD_BLACK SN850X 2000GB drive (C:) until it is at most 64 % full, the level at which its long writes were fast: delete what you no longer need, empty the Recycle Bin, or move large files (games, videos, archives) to another drive.
     2. Keep large copies and downloads on a drive with more free space.
-  Ceiling: Long writes at most as fast as they were when the drive was emptier; reads do not change.
+  Ceiling: Long writes at most as fast as they were when the drive was emptier, an upper bound measured on this PC; reads do not change.
 
 D6 SMR hard disk and SATA link: watching (Info, free, confidence high)
   WDC WD60EZAZ-00SF3B0 is a shingled (SMR) hard disk: long writes to it can slow down sharply. The workload items decide whether moving games or other files to a faster drive is advised (see Game data on a hard disk and Hard disk write slowdown). Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
@@ -67,6 +67,25 @@ D9 Memory slot population: ok (Info, free, confidence medium)
     - fact slots the board prefers for two modules: DIMMA2 and DIMMB2 (MSI AM5 user guide, DDR5 DIMM slots: "Always insert memory modules in the DIMMA2 slot first", as of 2026-10-04, a fixed specification; partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read)
   Notes:
     - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
+
+D17 Free space on the Windows drive: ok (Info, free, confidence high)
+  The Windows drive (C:) is 85 % full at the latest readings (the median of the 15 min to 2026-10-04 11:00 UTC): Windows needs free space on its drive to install updates, typically 2 GB to 3 GB or more for a monthly quality update and 6 GB to 11 GB or more for a feature update, as Microsoft gives them. Perfy records how full the drive is, not its size, so it cannot tell whether that much is free. Confidence high: the fill level is read from Windows every minute.
+  Evidence:
+    - inventory disk.0.system: yes
+    - inventory disk.0.model: WD_BLACK SN850X 2000GB
+    - inventory disk.0.volumes: C:
+    - telemetry disk.fill of WD_BLACK SN850X 2000GB: 85 % (the median of the 15 min to 2026-10-04 11:00 UTC)
+  Notes:
+    - SSD fill level advises freeing space on this drive.
+
+D18 Power settings: ok (Info, free, confidence high)
+  The Balanced plan is active: nothing to change. Perfy has no recent reading of the power mode and Energy saver, so they are not checked. Confidence high: the plan is read from Windows' settings.
+  Evidence:
+    - inventory power.plan: 381b4222-f694-41f0-9685-ff5bb260df2e
+    - derived inventory taken: 2026-10-04 12:00 UTC
+  Missing:
+    - telemetry power.saver of the last 24 h
+    - telemetry power.effective_mode of the last 24 h with a power mode
 
 D5 X3D configuration: ok (Info, confidence medium)
   The 9950X3D configuration that keeps games on the cores with V-Cache is in place: the Balanced power plan, the V-Cache service and driver, and Game Mode. With it, Windows parks the other core chiplet (CCD) while a game runs. Confidence medium: the settings are read from Windows, and the requirements come from community guidance; Perfy's facts hold no AMD document for them.
@@ -123,3 +142,13 @@ D10 OEM update tool: insufficient evidence (Info, free)
   The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies.
   Missing:
     - inventory system.manufacturer
+
+D16 Drive health: insufficient evidence (Info, free)
+  No drive health readings of the last 30 days are stored.
+  Missing:
+    - telemetry disk health (disk.reallocated, disk.pending, disk.uncorrectable, disk.media_errors, disk.critical_warning, disk.spare, disk.wear)
+
+D19 Wired network speed: insufficient evidence (Info, free)
+  No link speed of a network adapter other than Wi-Fi was recorded in the last 24 h.
+  Missing:
+    - telemetry net.link.rx of the network adapters other than Wi-Fi in the last 24 h

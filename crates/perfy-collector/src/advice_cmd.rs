@@ -17,7 +17,11 @@
 //!   `wifi_degraded` and `wan_bound` over the telemetry window ([`crate::workload_cmd::WORKLOAD_DAYS`]);
 //! - the CPU-family telemetry of D12 and D14 over the last [`crate::advice_cpu::CPU_DAYS`] days, passed with
 //!   `advice::evaluate_with` ([`crate::advice_cpu`]): the integrated GPU's 3D use in the seconds labelled in use,
-//!   and the broker's Intel power limits and throttle seconds.
+//!   and the broker's Intel power limits and throttle seconds;
+//! - item 410: per disk, D16's error counts with their rises of the last [`D16_RISE_DAYS`] days and its latest
+//!   warning, spare and wear readings ([`drive_health`]); D18's newest power mode, Energy saver and power source
+//!   readings ([`power_state`]); D19's newest link speed of each interface without a Wi-Fi signal series
+//!   ([`wired_links`]).
 //!
 //! Then the per-workload telemetry advice (advisor.md §6, M7b) over the stored labels
 //! ([`crate::workload_cmd`]). The System log is not read (no source yet), so the stability watch reports
@@ -27,12 +31,15 @@
 use crate::advice_timing::mark;
 use perfy_analyze::advice::cause::Runs;
 use perfy_analyze::advice::date::Date;
+use perfy_analyze::advice::health::{D16_RISE_DAYS, DriveHealth, HealthReading};
 use perfy_analyze::advice::inputs::{
     COMMIT_EPISODE_GAP_SECONDS, CommitDetail, CommitHolder, CounterSpan, DiskProtocol, DiskSummary,
     DriveWrites, EpisodeDays, FLAT_AT_LIMIT_RATIO, LinkKind, MemorySummary, NetworkSummary,
     SOC_RECENT_HOURS, SocFold, SocVoltageSummary, StressCommit, WorkloadUse,
 };
+use perfy_analyze::advice::power_settings::{POWER_HOURS, PowerReading, PowerState};
 use perfy_analyze::advice::rules::D6_RISE_DAYS;
+use perfy_analyze::advice::wired_link::{LINK_HOURS, WiredLink};
 use perfy_analyze::advice::workload_history::{
     GameListedSeconds, StoredHistory, VramPeak, X3dPlacement,
 };
@@ -1556,6 +1563,223 @@ fn network(
     }))
 }
 
+/// D16 (item 410): the lifetime error counts of the drive health providers (sensors.md §6.2).
+const HEALTH_COUNTS: [&str; 4] = [
+    "disk.reallocated",
+    "disk.pending",
+    "disk.uncorrectable",
+    "disk.media_errors",
+];
+/// D16: the state readings of the drive health providers.
+const HEALTH_STATES: [&str; 3] = ["disk.critical_warning", "disk.spare", "disk.wear"];
+
+/// D16: a lifetime count over every kept reading, as D6 reads its link errors: the raw samples of the last
+/// [`D16_RISE_DAYS`] days, and before them one envelope column for the oldest kept reading and the highest value, so
+/// that a reading of years of "Keep everything" is never held at once (a rise counts only above that highest value,
+/// [`counter_rises`]). `None` without a reading in the window.
+fn health_span(
+    view: &StoreView,
+    e: &SeriesEntry,
+    since: Timestamp,
+    to: Timestamp,
+) -> Result<Option<CounterSpan>, String> {
+    checkpoint()?;
+    let window = values(view, e, since, to)?;
+    let mut before_window: Option<(Timestamp, f64, f64)> = None;
+    if let Some(first) = e.first_ts.filter(|f| *f < since) {
+        checkpoint()?;
+        let q = view
+            .query_series(e.id, first, since, 1)
+            .map_err(ctx("query"))?;
+        before_window = q
+            .columns
+            .first()
+            .filter(|c| c.first.is_finite() && c.max.is_finite())
+            .map(|c| (first, c.first, c.max));
+    }
+    let (Some(last), Some(head)) = (window.last(), window.first()) else {
+        return Ok(None);
+    };
+    let mut v: Vec<(i64, f64)> = Vec::with_capacity(window.len().saturating_add(1));
+    if let Some((_, _, highest)) = before_window {
+        v.push((since.micros().saturating_sub(1), highest));
+    }
+    v.extend(window.iter().copied());
+    let (rises, last_rise_at) = counter_rises(&v, since);
+    let (first, first_at) = match before_window {
+        Some((at, value, _)) => (value, at),
+        None => (head.1, Timestamp::from_micros(head.0)),
+    };
+    Ok(Some(CounterSpan {
+        first: first.max(0.0) as u64,
+        first_at,
+        last: last.1.max(0.0) as u64,
+        last_at: Timestamp::from_micros(last.0),
+        rises,
+        last_rise_at,
+    }))
+}
+
+/// The newest usable sample of `e` in `[from, to)` whose value `keep` takes: the series' latest sample; when that is
+/// older than `from` there is none; when `keep` refuses it or it is not usable (IMPLAUSIBLE), the window read back one
+/// day at a time (D18's power mode while a game hides it, a state whose newest reading is implausible).
+fn newest_where(
+    view: &StoreView,
+    e: &SeriesEntry,
+    from: Timestamp,
+    to: Timestamp,
+    keep: impl Fn(f64) -> bool,
+) -> Result<Option<(Timestamp, f64)>, String> {
+    checkpoint()?;
+    let latest = view.latest(e.id).map_err(ctx("latest"))?;
+    let Some(newest_at) = latest.points.iter().map(|p| p.ts).max() else {
+        return Ok(None);
+    };
+    if newest_at < from {
+        return Ok(None);
+    }
+    let newest = |points: &[perfy_store::reader::RawPoint]| {
+        points
+            .iter()
+            .filter(|p| p.ts >= from && p.ts < to)
+            .filter_map(|p| p.usable().filter(|v| keep(*v)).map(|v| (p.ts, v)))
+            .max_by_key(|(t, _)| *t)
+    };
+    if let Some(found) = newest(&latest.points) {
+        return Ok(Some(found));
+    }
+    let mut end = to.micros().min(newest_at.micros().saturating_add(1));
+    while end > from.micros() {
+        checkpoint()?;
+        let start = end.saturating_sub(DAY_US).max(from.micros());
+        let read = view
+            .read_series(
+                e.id,
+                Timestamp::from_micros(start),
+                Timestamp::from_micros(end),
+            )
+            .map_err(ctx("read"))?;
+        if let Some(found) = newest(&read.points) {
+            return Ok(Some(found));
+        }
+        end = start;
+    }
+    Ok(None)
+}
+
+/// D16 (item 410): the health readings of each disk entity with drive health series (sensors.md §6.2), the counts
+/// with their rises of the last [`D16_RISE_DAYS`] days and the latest states of that window; only the model part of
+/// the entity key is passed (never the serial).
+pub(crate) fn drive_health(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    now: Timestamp,
+) -> Result<Vec<DriveHealth>, String> {
+    let to = Timestamp::from_micros(now.micros().saturating_add(1));
+    let since = before(now, D16_RISE_DAYS * DAY_US);
+    let mut drives: BTreeMap<&str, DriveHealth> = BTreeMap::new();
+    for e in entries.iter().filter(|e| {
+        matches!(e.source.as_str(), "ata" | "nvme")
+            && (HEALTH_COUNTS.contains(&e.metric.as_str())
+                || HEALTH_STATES.contains(&e.metric.as_str()))
+    }) {
+        let Some(model) = disk_model(&e.entity) else {
+            continue;
+        };
+        let protocol = if e.source == "nvme" {
+            DiskProtocol::Nvme
+        } else {
+            DiskProtocol::Ata
+        };
+        let d = drives
+            .entry(e.entity.as_str())
+            .or_insert_with(|| DriveHealth::new(&model, protocol));
+        let state = |view: &StoreView| {
+            newest_where(view, e, since, to, |_| true)
+                .map(|r| r.map(|(at, value)| HealthReading { at, value }))
+        };
+        match e.metric.as_str() {
+            "disk.reallocated" => d.reallocated = health_span(view, e, since, to)?,
+            "disk.pending" => d.pending = health_span(view, e, since, to)?,
+            "disk.uncorrectable" => d.uncorrectable = health_span(view, e, since, to)?,
+            "disk.media_errors" => d.media_errors = health_span(view, e, since, to)?,
+            "disk.critical_warning" => d.critical_warning = state(view)?,
+            "disk.spare" => d.spare = state(view)?,
+            "disk.wear" => d.wear = state(view)?,
+            _ => {}
+        }
+    }
+    Ok(drives.into_values().collect())
+}
+
+/// D18 (item 410): the newest `power.saver`, `power.effective_mode` with a power mode (codes 0 to 4: a game in Game
+/// Mode or mixed reality hides the mode) and `power.ac` readings of the last [`POWER_HOURS`] hours; `None` when the
+/// store has no `power` series (a store from before LAP-03).
+pub(crate) fn power_state(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    now: Timestamp,
+) -> Result<Option<PowerState>, String> {
+    let from = before(now, POWER_HOURS * HOUR_US);
+    let to = Timestamp::from_micros(now.micros().saturating_add(1));
+    let series = |metric: &str| {
+        entries
+            .iter()
+            .find(|e| e.metric == metric && e.entity == "sys")
+    };
+    let (saver, mode, ac) = (
+        series("power.saver"),
+        series("power.effective_mode"),
+        series("power.ac"),
+    );
+    if saver.is_none() && mode.is_none() {
+        return Ok(None);
+    }
+    let reading = |e: Option<&SeriesEntry>, keep: &dyn Fn(f64) -> bool| match e {
+        Some(e) => newest_where(view, e, from, to, keep)
+            .map(|r| r.map(|(at, value)| PowerReading { at, value })),
+        None => Ok(None),
+    };
+    Ok(Some(PowerState {
+        saver: reading(saver, &|_| true)?,
+        mode: reading(mode, &|v| (0.0..=4.0).contains(&v))?,
+        ac: reading(ac, &|_| true)?,
+        battery: ac.is_some(),
+    }))
+}
+
+/// D19 (item 410): per network interface without a Wi-Fi signal series, its newest receive link speed of the last
+/// [`LINK_HOURS`] hours, in bit/s (`net.link.rx` is stored in B/s). The adapter's type and highest speed are not in
+/// the inventory yet, so they are passed as not known.
+pub(crate) fn wired_links(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    now: Timestamp,
+) -> Result<Vec<WiredLink>, String> {
+    let from = before(now, LINK_HOURS * HOUR_US);
+    let to = Timestamp::from_micros(now.micros().saturating_add(1));
+    let wifi: std::collections::BTreeSet<&str> = entries
+        .iter()
+        .filter(|e| e.metric == "net.wifi.rssi")
+        .map(|e| e.entity.as_str())
+        .collect();
+    let mut out = Vec::new();
+    for e in entries
+        .iter()
+        .filter(|e| e.metric == "net.link.rx" && !wifi.contains(e.entity.as_str()))
+    {
+        if let Some((at, bytes)) = newest_where(view, e, from, to, |v| v > 0.0)? {
+            out.push(WiredLink {
+                at,
+                bits: bytes * 8.0,
+                max_bits: None,
+                ethernet: None,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// 248 (DEC-205, AR-04): how many times a lifetime counter rose between two consecutive samples (`(micros, value)`,
 /// time order) at or after `since`, and the time of its last rise in all of `v`. Values that are not finite are
 /// skipped; a fall (a reset) is no rise, and a rise counts only above the highest value seen so far, the readings
@@ -1813,6 +2037,53 @@ pub(crate) fn evaluate_bounded(
             })
             .collect(),
     };
+    // Item 410: D16, D18 and D19 are optional: a read that fails passes nothing and is named below.
+    let health_read = optional(drive_health(view, &entries, now))?;
+    let power_read = optional(power_state(view, &entries, now))?;
+    let links_read = optional(wired_links(view, &entries, now))?;
+    mark("drive health, power settings and wired links (D16, D18, D19)");
+    let health_line = match &health_read {
+        Ok(d) => {
+            // The drives with a reading in the window (a series whose readings are all older counts as none).
+            let read = d
+                .iter()
+                .filter(|d| {
+                    [
+                        &d.reallocated,
+                        &d.pending,
+                        &d.uncorrectable,
+                        &d.media_errors,
+                    ]
+                    .iter()
+                    .any(|c| c.is_some())
+                        || [&d.critical_warning, &d.spare, &d.wear]
+                            .iter()
+                            .any(|r| r.is_some())
+                })
+                .count();
+            format!(
+                "{read} {} with readings",
+                if read == 1 { "drive" } else { "drives" }
+            )
+        }
+        Err(e) => format!("read error ({e})"),
+    };
+    let power_line = match &power_read {
+        Ok(Some(p)) => match p.saver.or(p.mode) {
+            Some(r) => format!("newest reading at {}", crate::format::utc(r.at)),
+            None => format!("no reading in the last {POWER_HOURS} h"),
+        },
+        Ok(None) => "no data".to_owned(),
+        Err(e) => format!("read error ({e})"),
+    };
+    let links_line = match &links_read {
+        Ok(l) => format!(
+            "{} {}",
+            l.len(),
+            if l.len() == 1 { "adapter" } else { "adapters" }
+        ),
+        Err(e) => format!("read error ({e})"),
+    };
     let telemetry = Telemetry {
         memory: memory_read.summary,
         soc_voltage: soc_voltage(view, &entries, now)?,
@@ -1821,6 +2092,9 @@ pub(crate) fn evaluate_bounded(
         network,
         system_log: None,
         workload_use: workload_use(&labels.days),
+        drive_health: health_read.unwrap_or_default(),
+        power_state: power_read.ok().flatten(),
+        wired_links: links_read.unwrap_or_default(),
     };
     mark("SoC voltage and disks");
     // D12 and D14 (CPU-TELEMETRY) are optional: a read that fails passes nothing and is named below.
@@ -2047,6 +2321,16 @@ pub(crate) fn evaluate_bounded(
     ));
     out.push_str("  System log: not read (no source yet)\n");
     out.push_str("  platform facts: built in, as of 2026-10-03\n");
+    // Item 410: D16, D18 and D19 by their titles (T5-30), in one line and last: the reply carries at most 16 Inputs
+    // lines (`perfy_wire::advice::MAX_INPUTS`), so the lines above keep their place under that cap.
+    out.push_str(&format!(
+        "  {} over the last {D16_RISE_DAYS} days: {health_line}; {} (power mode and Energy saver over the last \
+         {POWER_HOURS} h): {power_line}; {} (link speed of the network adapters other than Wi-Fi over the last \
+         {LINK_HOURS} h): {links_line}\n",
+        advice::RuleId::D16.title(),
+        advice::RuleId::D18.title(),
+        advice::RuleId::D19.title()
+    ));
     let workload = workload_rules::evaluate(&WorkloadInputs {
         now,
         telemetry: &labels,
@@ -4063,3 +4347,8 @@ mod tests {
         assert_eq!(b.seconds, 5);
     }
 }
+
+/// Item 410: the inputs of D16, D18 and D19 over real stores.
+#[cfg(test)]
+#[path = "advice_checks_tests.rs"]
+mod checks_tests;

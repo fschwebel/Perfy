@@ -81,6 +81,10 @@ Nothing to act on.
 - D10 OEM update tool (Setup): The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies. Missing inputs: inventory system.manufacturer.
 - D12 Integrated graphics memory (Setup): No GPU is in the inventory. Missing inputs: inventory gpu.\<i\>.kind; inventory gpu.\<i\>.vram.
 - D13 Hybrid processor setup (Setup): Whether the processor has two types of core is not in the inventory. Missing inputs: inventory cpu.hybrid.
+- D16 Drive health (Setup): No drive health readings of the last 30 days are stored. Missing inputs: telemetry disk health \(disk.reallocated, disk.pending, disk.uncorrectable, disk.media\_errors, disk.critical\_warning, disk.spare, disk.wear\).
+- D17 Free space on the Windows drive (Setup): Which disk holds Windows is not in the inventory. Missing inputs: inventory disk.\<i\>.system \(the disk that holds Windows\).
+- D18 Power settings (Setup): The power plan, the power mode and Energy saver are not recorded. Missing inputs: inventory power.plan; telemetry power.effective\_mode and power.saver of the last 24 h.
+- D19 Wired network speed (Setup): No link speed of a network adapter other than Wi-Fi was recorded in the last 24 h. Missing inputs: telemetry net.link.rx of the network adapters other than Wi-Fi in the last 24 h.
 - D5 X3D configuration (Setup): The processor model is not in the inventory. Missing inputs: inventory cpu.name.
 - D14 Power limits (Setup): The processor's vendor is not in the inventory. Missing inputs: inventory cpu.vendor.
 
@@ -121,5 +125,6 @@ None in the data window.
   - Windows game list for the misplaced games, while each had the foreground: no data
   - System log: not read \(no source yet\)
   - platform facts: built in, as of 2026-10-03
+  - Drive health over the last 30 days: 0 drives with readings; Power settings \(power mode and Energy saver over the last 24 h\): no data; Wired network speed \(link speed of the network adapters other than Wi-Fi over the last 24 h\): 0 adapters
 - Sources: none reported
 - No agent in the session: Game Mode, foreground, BitLocker and ADLX inputs are missing

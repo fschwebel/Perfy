@@ -1,0 +1,299 @@
+// Test fixtures use small constants, far from overflow, and index lists whose length they assert.
+#![allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
+use super::*;
+use crate::advice::words;
+use perfy_model::inventory::{Item as InvItem, Snapshot};
+
+/// 2026-10-04T12:00:00Z.
+const NOW: i64 = 1_791_115_200;
+const DAY: i64 = 86_400;
+
+fn ts(days_ago: i64) -> Timestamp {
+    Timestamp::from_secs(NOW - days_ago * DAY)
+}
+
+/// A SATA disk on D: and an NVMe drive on C:, as the inventory lists them.
+fn inventory() -> Snapshot {
+    let items = [
+        ("disk.count", "2"),
+        ("disk.0.model", "Fixture NVMe 2TB"),
+        ("disk.0.class", "nvme"),
+        ("disk.0.volumes", "C:"),
+        ("disk.1.model", "Fixture HDD 6TB"),
+        ("disk.1.class", "hdd"),
+        ("disk.1.volumes", "D:"),
+    ]
+    .iter()
+    .map(|(k, v)| InvItem::new(k, v).expect("valid item"))
+    .collect();
+    Snapshot::new(ts(0), items).expect("snapshot")
+}
+
+/// A count read from 7 days ago to now, with `rises` rises in the window, the last 1 day ago.
+fn span(first: u64, last: u64, rises: u32) -> CounterSpan {
+    CounterSpan {
+        first,
+        first_at: ts(7),
+        last,
+        last_at: ts(0),
+        rises,
+        last_rise_at: (rises > 0).then(|| ts(1)),
+    }
+}
+
+fn reading(value: f64) -> HealthReading {
+    HealthReading { at: ts(0), value }
+}
+
+fn sata(reallocated: CounterSpan) -> DriveHealth {
+    DriveHealth {
+        reallocated: Some(reallocated),
+        pending: Some(span(0, 0, 0)),
+        uncorrectable: Some(span(0, 0, 0)),
+        ..DriveHealth::new("Fixture HDD 6TB", DiskProtocol::Ata)
+    }
+}
+
+fn nvme(warning: f64, spare: f64, wear: f64) -> DriveHealth {
+    DriveHealth {
+        media_errors: Some(span(0, 0, 0)),
+        critical_warning: Some(reading(warning)),
+        spare: Some(reading(spare)),
+        wear: Some(reading(wear)),
+        ..DriveHealth::new("Fixture NVMe 2TB", DiskProtocol::Nvme)
+    }
+}
+
+fn eval(drives: Vec<DriveHealth>) -> Item {
+    let inv = inventory();
+    d16(
+        Inv(Some(&inv)),
+        &Telemetry {
+            drive_health: drives,
+            ..Telemetry::default()
+        },
+    )
+}
+
+/// Every text the user reads passes the wording check (advisor.md §12.7).
+fn plain(item: &Item) {
+    for t in item.user_texts() {
+        assert_eq!(words::problems(t), Vec::<String>::new(), "{t}");
+    }
+}
+
+#[test]
+fn without_readings_the_check_names_what_is_missing() {
+    let item = eval(Vec::new());
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert!(item.confidence.is_none() && !item.concludes());
+    assert!(
+        item.missing[0].starts_with("telemetry disk health"),
+        "{:?}",
+        item.missing
+    );
+}
+
+/// G-02: a rise of SMART 5 within 30 days is advised (Warning), with the backup first, then the maker's tool, the drive
+/// named with its letter, and Backblaze's figures as the reason.
+#[test]
+fn a_rising_reallocated_count_is_advised_with_the_backup_first() {
+    let item = eval(vec![sata(span(8, 16, 2)), nvme(0.0, 1.0, 0.03)]);
+    assert_eq!(
+        (item.state, item.severity),
+        (State::Advised, Severity::Warning)
+    );
+    assert_eq!(
+        item.summary,
+        "On the Fixture HDD 6TB drive (D:), the count of reallocated sectors (sectors the drive replaced with spare \
+         ones after errors) rose 2 times in the last 30 days, to 16, the last time on 2026-10-03: Backblaze, which \
+         records the health of many thousands of its hard disks, found one of five such error counts, this one among \
+         them, above zero on 77 % of its drives that failed and on 4 % of those still working."
+    );
+    assert_eq!(
+        item.actions,
+        [
+            "Back up the files you need from the Fixture HDD 6TB drive (D:) to another drive now, before anything \
+             else.",
+            "Then run the diagnostic tool of the drive's maker (from the maker's support site) on the Fixture HDD 6TB \
+             drive (D:), and follow what it finds: the maker decides whether the drive needs replacing."
+        ]
+    );
+    assert_eq!(item.confidence, Some(ConfidenceClass::High));
+    plain(&item);
+}
+
+/// The NVMe critical warning bits that concern health are named, with the spare left; a temperature bit alone is no
+/// advice (a note points to the thermal item), and a bit Perfy does not know is not judged.
+#[test]
+fn nvme_critical_warnings_are_advised_and_a_temperature_alone_is_a_note() {
+    let item = eval(vec![nvme(f64::from(SPARE_LOW | READ_ONLY), 0.05, 0.4)]);
+    assert_eq!(
+        (item.state, item.severity),
+        (State::Advised, Severity::Warning)
+    );
+    assert!(
+        item.summary.starts_with(
+            "The Fixture NVMe 2TB drive (C:) reported at its latest reading, on 2026-10-04 12:00 UTC, that its spare \
+             capacity, which replaces worn-out blocks, has fallen below the threshold its maker set (5.0 % spare \
+             left) and it has made its storage read-only:"
+        ),
+        "{}",
+        item.summary
+    );
+    plain(&item);
+    let hot = eval(vec![nvme(f64::from(TEMPERATURE), 1.0, 0.4)]);
+    assert_eq!(hot.state, State::Ok);
+    assert!(
+        hot.notes
+            .iter()
+            .any(|n| n.contains("temperature outside its limits")
+                && n.contains("NVMe thermal throttling")),
+        "{:?}",
+        hot.notes
+    );
+    let unknown = eval(vec![nvme(32.0, 1.0, 0.4)]);
+    assert_eq!(unknown.state, State::Ok);
+    assert!(
+        unknown
+            .notes
+            .iter()
+            .any(|n| n.ends_with("a warning bit that Perfy does not know, so it is not judged.")),
+        "{:?}",
+        unknown.notes
+    );
+}
+
+/// NVMe media errors that rose are data the drive could not recover (Warning); a percentage used at 100 % or more is
+/// advised as information, since the specification says it need not mean a failure.
+#[test]
+fn media_errors_warn_and_a_used_up_endurance_is_information_advice() {
+    let mut errors = nvme(0.0, 1.0, 0.4);
+    errors.media_errors = Some(span(0, 3, 1));
+    let item = eval(vec![errors]);
+    assert_eq!(
+        (item.state, item.severity),
+        (State::Advised, Severity::Warning)
+    );
+    assert!(
+        item.summary.contains(
+            "rose 1 time in the last 30 days, to 3, the last time on 2026-10-03: each one is data"
+        ),
+        "{}",
+        item.summary
+    );
+    let worn = eval(vec![nvme(0.0, 1.0, 1.03)]);
+    assert_eq!(
+        (worn.state, worn.severity),
+        (State::Advised, Severity::Info)
+    );
+    assert!(
+        worn.summary
+            .starts_with("The Fixture NVMe 2TB drive (C:) has used 103 % of its rated endurance"),
+        "{}",
+        worn.summary
+    );
+    assert_eq!(worn.actions.len(), 2);
+    plain(&item);
+    plain(&worn);
+}
+
+/// A count above zero that did not rise in the window is watched (D6's form): unchanged since the oldest reading, or
+/// not risen in the last 30 days; a pending count back to 0 is a note.
+#[test]
+fn old_errors_are_watched_and_a_count_back_to_zero_is_a_note() {
+    let item = eval(vec![sata(span(8, 8, 0))]);
+    assert_eq!(item.state, State::Watching { until: None });
+    assert!(
+        item.summary.starts_with(
+            "On the Fixture HDD 6TB drive (D:), the count of reallocated sectors (sectors the drive replaced with \
+             spare ones after errors) is 8, unchanged since the oldest reading Perfy keeps, on 2026-09-27."
+        ),
+        "{}",
+        item.summary
+    );
+    assert!(item.actions.is_empty());
+    let older = eval(vec![sata(span(4, 8, 0))]);
+    assert!(
+        older
+            .summary
+            .contains("is 8 and has not risen in the last 30 days."),
+        "{}",
+        older.summary
+    );
+    let mut back = sata(span(0, 0, 0));
+    back.pending = Some(span(0, 0, 1));
+    let item = eval(vec![back]);
+    assert_eq!(item.state, State::Ok);
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.contains("pending sectors") && n.ends_with("and is back to 0.")),
+        "{:?}",
+        item.notes
+    );
+    plain(&item);
+}
+
+#[test]
+fn healthy_drives_pass_and_name_their_wear() {
+    let item = eval(vec![sata(span(0, 0, 0)), nvme(0.0, 1.0, 0.03)]);
+    assert_eq!(item.state, State::Ok);
+    assert_eq!(
+        item.summary,
+        "No error count rose in the last 30 days and no drive reports a warning: the Fixture HDD 6TB drive (D:) and \
+         the Fixture NVMe 2TB drive (C:) (3 % of its rated endurance used)."
+    );
+    plain(&item);
+}
+
+/// AGENTS.md §15: readings no drive reports (NaN, infinities, negative, huge, fractional bits) never fire, never
+/// panic and never show a number that is not one; a drive whose every reading is unusable counts as not read.
+#[test]
+fn absurd_readings_never_fire_nor_panic() {
+    for v in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -1.0,
+        1e300,
+        2.5,
+        256.0,
+    ] {
+        let mut d = DriveHealth::new("Fixture NVMe 2TB", DiskProtocol::Nvme);
+        d.critical_warning = Some(reading(v));
+        d.spare = Some(reading(v));
+        d.wear = Some(reading(if v == 2.5 { 2.6 } else { v }));
+        let item = eval(vec![d]);
+        assert!(!item.state.fires(), "{v}: {}", item.summary);
+        assert_eq!(item.state, State::InsufficientEvidence, "{v}");
+        for t in item.user_texts() {
+            assert!(!t.contains("NaN") && !t.contains("inf"), "{t}");
+        }
+    }
+    let mut huge = sata(span(u64::MAX, u64::MAX, u32::MAX));
+    huge.pending = Some(span(1 << 60, 1 << 61, 3));
+    huge.uncorrectable = None;
+    let item = eval(vec![huge]);
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+}
+
+/// The text does not depend on the order of the drives.
+#[test]
+fn the_order_of_the_drives_does_not_change_the_text() {
+    let a = vec![sata(span(8, 16, 2)), nvme(f64::from(RELIABILITY), 0.5, 1.2)];
+    let mut b = a.clone();
+    b.reverse();
+    assert_eq!(eval(a), eval(b));
+}
+
+/// Follow the advice: once the counts stop rising for 30 days (a replaced cable does not matter here; the backup and
+/// the maker's verdict do), the rise leaves the window and the item is watched, not advised.
+#[test]
+fn the_advice_ends_when_the_count_stops_rising_for_30_days() {
+    let before = eval(vec![sata(span(8, 16, 2))]);
+    assert_eq!(before.state, State::Advised);
+    let after = eval(vec![sata(span(8, 16, 0))]);
+    assert_eq!(after.state, State::Watching { until: None });
+}

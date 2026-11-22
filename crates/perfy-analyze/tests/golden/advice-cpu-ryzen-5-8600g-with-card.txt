@@ -15,7 +15,7 @@ D12 Integrated graphics memory: advised (Info, free, confidence medium)
     - derived days of use: 0 days with 60 s or more of 3D, video codec or compute work at 5.0 % or more (use recurs from 2 days)
   Actions:
     1. Set the integrated graphics memory option in the BIOS (often called UMA Frame Buffer Size on AMD boards, DVMT Pre-Allocated on Intel boards) to its minimum. If no screen is connected to the board's video outputs, you can turn the integrated graphics off instead.
-  Ceiling: Up to 2.0 GiB more RAM for Windows, the size of the reservation.
+  Ceiling: Up to 2.0 GiB more RAM for Windows, an upper bound: the size of the reservation, read from the graphics driver.
   Notes:
     - With the integrated graphics off, the board's video outputs show nothing. If the graphics card ever stays black (after a driver update, for example), restart the PC: the BIOS screen and Windows Safe Mode use the card without its driver. Clearing the BIOS settings (CMOS) turns the integrated graphics on again.
 

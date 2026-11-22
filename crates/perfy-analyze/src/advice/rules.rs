@@ -1225,9 +1225,10 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
              memory come closest, and games and builds gain less."
         }
     };
+    // Item 410 (BC-3148): the figure says its kind, as the workload ceilings do since item 405.
     item.ceiling = Some(format!(
         "{memory} moves at most {:.1} GB/s at {configured} MT/s and {:.1} GB/s at {target} MT/s{assumed}: up to \
-         {gain:.0} % more. {who}",
+         {gain:.0} % more, an upper bound from the memory's theoretical speed. {who}",
         bw(configured),
         bw(target)
     ));
@@ -2720,10 +2721,11 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     match wsl {
         // Item 387 (T4-09, BC-3118): the tag adds up every virtual machine's memory, at any time of the labels'
         // window, and the compiling item that names it exists only when it happened during builds; no title is
-        // referred to.
+        // referred to. Item 410 (BC-3156): half of the RAM is WSL's cap only while .wslconfig sets no other, which
+        // Perfy does not read, as BUILD.vmcap says since item 405.
         _ if at_cap => item.notes.push(format!(
-            "Virtual machines held about half of the RAM together, WSL's default memory cap, for {} in the last \
-             {WORKLOAD_DAYS} days: no lower WSL cap is advised.",
+            "Virtual machines held about half of the RAM together for {} in the last {WORKLOAD_DAYS} days: half of \
+             the RAM is WSL's memory cap unless .wslconfig sets another, so no lower WSL cap is advised.",
             duration(used.map_or(0, |u| u.vm_at_cap_seconds))
         )),
         Some("absent") => match used.map(|u| u.vm_seconds > 0) {
@@ -2771,7 +2773,26 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     if let Some(first) = item.actions.first_mut() {
         *first = capitalise(first);
     }
-    item.notes.push(if ram_short {
+    // Item 410 (BC-3171): no step applies (no page file size up to the RAM clears the trigger, or the custom page
+    // file already has that size, and neither a WSL cap nor unloading models applies): the reading is information,
+    // with the reason said here, not an advised item without a step that `evaluate` shows with its generic note.
+    if item.actions.is_empty() {
+        item.state = State::Ok;
+        item.severity = Severity::Info;
+        item.summary.push_str(if sizing.is_err() {
+            " Perfy gives no step for this: no page file up to the size of the RAM would clear it (see the notes)."
+        } else {
+            " Perfy gives no step for this: the custom page file already has the size that would clear it (see the \
+             notes)."
+        });
+        if let Some(n) = item.notes.iter_mut().find(|n| n.starts_with("Advised: ")) {
+            *n = format!("Recurrence: {recurrence}.");
+        }
+    }
+    item.notes.push(if ram_short && item.actions.is_empty() {
+        // Item 410: no free fix to wait for.
+        "More RAM: the Physical memory pressure item decides.".to_owned()
+    } else if ram_short {
         "More RAM: the Physical memory pressure item decides, once these free fixes are applied."
             .to_owned()
     } else if m.available_min_bytes.is_some() {

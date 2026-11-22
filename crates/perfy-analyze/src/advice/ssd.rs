@@ -547,8 +547,11 @@ pub fn d11(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             })
             .collect();
         item.actions.push(keep);
+        // Item 410 (BC-3148): the ceiling says its kind: the emptier side's speed was measured here.
         item.ceiling = Some(
-            "Long writes at most as fast as they were when the drive was emptier; reads do not change.".to_owned(),
+            "Long writes at most as fast as they were when the drive was emptier, an upper bound measured on this \
+             PC; reads do not change."
+                .to_owned(),
         );
         // 363: a full drive with nothing to compare is named too, as a note under the measured slowdown.
         for (s, _) in &uncompared {
@@ -583,8 +586,10 @@ pub fn d11(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             })
             .collect();
         item.actions.push(keep);
+        // Item 410 (BC-3148): nothing was measured to compare, so the ceiling says it is an estimate.
         item.ceiling = Some(
-            "Long writes that keep the speed of the drive's cache for longer; reads do not change."
+            "Long writes that keep the speed of the drive's cache for longer, an estimate from how most TLC and QLC \
+             SSDs work, not a speed measured on this drive; reads do not change."
                 .to_owned(),
         );
     } else if !unknown.is_empty() {

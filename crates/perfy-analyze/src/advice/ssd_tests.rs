@@ -122,7 +122,14 @@ fn a_drive_that_filled_up_and_wrote_slower_is_advised_with_both_speeds_and_fill_
          long writes were fast: delete what you no longer need, empty the Recycle Bin, or move large files (games, \
          videos, archives) to another drive."
     );
-    assert!(item.ceiling.is_some());
+    // Item 410 (BC-3148): the ceiling says what kind of figure it is, an upper bound from the speed measured here.
+    assert_eq!(
+        item.ceiling.as_deref(),
+        Some(
+            "Long writes at most as fast as they were when the drive was emptier, an upper bound measured on this \
+             PC; reads do not change."
+        )
+    );
     assert!(item.missing.is_empty(), "{:?}", item.missing);
     assert_plain(&item);
 }
@@ -251,7 +258,14 @@ fn a_drive_full_since_its_first_recorded_day_is_advised_with_low_confidence() {
         "{:?}",
         item.actions
     );
-    assert!(item.ceiling.is_some());
+    // Item 410 (BC-3148): no speed was measured to compare, so the ceiling says it is an estimate.
+    assert_eq!(
+        item.ceiling.as_deref(),
+        Some(
+            "Long writes that keep the speed of the drive's cache for longer, an estimate from how most TLC and QLC \
+             SSDs work, not a speed measured on this drive; reads do not change."
+        )
+    );
     assert_plain(&item);
 }
 

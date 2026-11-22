@@ -523,7 +523,18 @@ pub fn problems(text: &str) -> Vec<String> {
         out.push("a time over 0 days".to_owned());
     }
     for m in MARKERS {
-        if text.contains(m) {
+        // TC-N1 (item 410, BC-3170): "x (" is a multiplication only where the x stands alone ("1.25 x (peak"), not at
+        // the end of a word ("Intel VT-x (Intel)", "max (").
+        let found = if m == "x (" {
+            text.match_indices(m).any(|(at, _)| {
+                text.get(..at)
+                    .and_then(|head| head.chars().next_back())
+                    .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.')))
+            })
+        } else {
+            text.contains(m)
+        };
+        if found {
             out.push(format!("marker {m:?}"));
         }
     }
@@ -560,13 +571,14 @@ pub fn problems(text: &str) -> Vec<String> {
         {
             out.push(format!("rule id {w}"));
         }
-        // Inventory key templates and series names (gpu.0.kind, mem.commit, label.role.gpu).
+        // Inventory key templates and series names (gpu.0.kind, mem.commit, label.role.gpu). TC-N2 (item 410,
+        // BC-3170): the consoles and Control Panel applets the user types (services.msc, ncpa.cpl) are file names.
         if w.contains('.')
             && w.chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_')
             && w.split('.').count() >= 2
             && w.split('.').all(|p| !p.is_empty())
-            && ![".exe", ".ps1", ".dll", ".sys", ".msi"]
+            && ![".exe", ".ps1", ".dll", ".sys", ".msi", ".msc", ".cpl"]
                 .iter()
                 .any(|x| w.ends_with(x))
             && !w
@@ -802,6 +814,29 @@ mod tests {
             "Its long-term limit (PL1) is 125 W, so the clock stays below 5 GHz.",
         ] {
             assert_eq!(problems(good), Vec::<String>::new(), "{good}");
+        }
+    }
+
+    /// TC-N1, TC-N2 (item 410, BC-3170): a setting name that ends in x before a bracket ("Intel VT-x (Intel)") is no
+    /// formula, and a console file the user types ("services.msc", "ncpa.cpl") is no inventory key; a multiplication
+    /// written with an x, and a key, are still found.
+    #[test]
+    fn a_setting_name_ending_in_x_and_a_console_file_pass_the_wording_check() {
+        for good in [
+            "Turn SVM Mode (AMD) or Intel VT-x (Intel) on again in the BIOS.",
+            "Set the amd3dvcacheSvc service to Automatic in Services (services.msc), then start it.",
+            "Open the network connections (ncpa.cpl) and the Device Manager (devmgmt.msc).",
+            "The largest value is the max (the highest reading).",
+        ] {
+            assert_eq!(problems(good), Vec::<String>::new(), "{good}");
+        }
+        for bad in [
+            "a page file of 1.25 x (peak - RAM)",
+            "x (the share) of the time",
+            "the size is P x (1 - H)",
+            "change event on gpu.0.bar_max",
+        ] {
+            assert!(!problems(bad).is_empty(), "{bad}");
         }
     }
 

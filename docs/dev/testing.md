@@ -215,8 +215,12 @@ Rules per tier:
     The Advice properties (`perfy-analyze` `tests/advice.rs`, `tests/workload_advice.rs`; item 402) check across
     every item, on random inputs that include D12-D14's CPU telemetry and reach the RAM, VRAM and GPU purchases: no
     alert or advised item without a step, a certainty for each day-0 conclusion, plain wording, no "NaN" or "inf" in
-    a text, no share above 100 %, and no purchase from an item shown as information or lacking evidence. A known
-    defect is left out by a short list in the test that names it, until its fix.
+    a text, no share above 100 %, and no purchase from an item shown as information or lacking evidence. Every
+    ceiling with a figure names its kind, an upper bound, an estimate or a value measured on this PC
+    (`tests/workload_advice.rs` since item 405, REL-F04; every day-0 ceiling in `tests/advice.rs` and its golden helper
+    since item 410). Since item 410 the random inputs reach D16 to D19 (drive health, the Windows drive's fill, the
+    power readings, the wired link speeds) with absurd values. A known defect is left out by a short list in the test
+    that names it, until its fix; item 410 emptied the list of `tests/advice.rs`.
 - **Dev-dependencies**: only `egui_kittest` (`default-features = false`; no `wgpu`, `snapshot` or `eframe` feature).
   `proptest`, `insta`, `tempfile`, `criterion` and `wgpu` are not used (DEC-77). Dev-dependencies need cargo-vet
   `safe-to-run`; build scripts and proc-macros need `safe-to-deploy` (AGENTS.md §7).

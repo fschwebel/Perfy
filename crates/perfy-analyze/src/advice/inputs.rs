@@ -585,6 +585,12 @@ pub struct Telemetry {
     pub system_log: Option<Vec<SystemLogEvent>>,
     /// What the stored labels say about the workloads that day-0 steps name (H1-22); `None`: no labels read.
     pub workload_use: Option<WorkloadUse>,
+    /// D16 (item 410): the health readings of each drive; empty when none is stored.
+    pub drive_health: Vec<super::health::DriveHealth>,
+    /// D18 (item 410): the newest power mode, Energy saver and power source readings; `None` when not read.
+    pub power_state: Option<super::power_settings::PowerState>,
+    /// D19 (item 410): the link speed of each network adapter other than Wi-Fi; empty when none was recorded.
+    pub wired_links: Vec<super::wired_link::WiredLink>,
 }
 
 /// Labelled seconds of the telemetry window that tell whether a day-0 step applies (H1-07, H1-22): D4 names WSL and

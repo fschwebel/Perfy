@@ -2,7 +2,7 @@
 
 The advisor turns inventory facts and the per-workload limiter labels of [analytics.md](analytics.md) into ranked
 advice: free fixes first, purchases only after enough evidence per workload, each item with its evidence, an as-of
-date and a ceiling rather than a promise. This document specifies the day-0 rules D1-D14, the per-workload telemetry
+date and a ceiling rather than a promise. This document specifies the day-0 rules D1-D19, the per-workload telemetry
 rules, scoring, the stability watch, Compare statistics and the Markdown report.
 
 Status: v1 design, 2026-10-03 (from the planning phase)
@@ -62,6 +62,10 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 | D12 | integrated graphics that reserve at least 1 GiB of RAM and did no work next to a discrete card (CS-C3) | insufficient evidence: 2.0 GiB reserved by the Radeon graphics, their use not passed to the advisor yet | Set the UMA frame buffer to its minimum, or turn the integrated graphics off | free |
 | D13 | a processor with P-cores and E-cores with Game Mode off, the Power saver plan or the Best power efficiency mode (CS-C3) | not applicable (one core type) | Turn Game Mode on; Balanced plan; another power mode | free |
 | D14 | Intel PL1 or PL2 above Intel's figure for the model, or no effective limit (CS-C3) | not applicable (AMD) | Information: the limits are BIOS settings the user decides | - |
+| D16 | a drive's SMART 5, 197 or 198 count or NVMe media errors rose in the last 30 days, an NVMe critical warning, or 100 % of its rated endurance used (item 410) | no health reading in the fixture summary | Back up the drive's data first, then run its maker's diagnostic tool | free |
+| D17 | how full the disk that holds Windows is (item 410) | the capture predates `disk.<i>.system` | Information: Microsoft's free space figures for updates, and where Windows shows and frees space | - |
+| D18 | the Power saver plan, the Best power efficiency mode or Energy saver while plugged in, on every PC (item 410) | Balanced plan; the power readings not in the fixture summary | Select Balanced, another power mode, or turn Energy saver off, unless X3D configuration or Hybrid processor setup gives the step | free |
+| D19 | a wired link at 10 or 100 Mbit/s of an adapter that supports 1 Gbit/s (item 410) | Wi-Fi only | Check the cable (Cat 5e or better) and the port; information while the adapter's highest speed is not in the inventory | free |
 
 ### D1 BIOS update
 
@@ -164,6 +168,8 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   channels). Per workload: CPU-side LLM tokens/s up to ≈ +25 %; small gain for X3D gaming; modest for builds. T1-06
   (BC-3110): the ceiling reads the channels the modules use as D9 does (`value::memory_channels`: bank locator, else
   device locator; one module is one channel) and says "two channels assumed" only when the locators do not tell.
+  Item 410 (BC-3148): the ceiling names its kind, "up to 25 % more, an upper bound from the memory's theoretical
+  speed", as the workload ceilings do since item 405 (REL-F04); D9, D11 and D12 do the same.
 - Two dual-rank DIMMs: AMD's official speed is DDR5-5600, so 6000 MT/s is an overclock.
 - Safety: the first boot may train memory for several minutes; do not power off. Run a dedicated memory stress test
   for several hours, then the 14-day stability watch (§5) runs automatically. While the System log is not read (no
@@ -286,6 +292,14 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   advisable, so a size that did not clear it would turn the information into advice). Follow-the-advice tests set
   the size in the inventory and the limit it gives in the telemetry, evaluate again and check that D4 clears
   (`rules_tests.rs` `d4_clears_once_its_size_is_set_whenever_the_peak_is_at_most_1_7_times_the_ram`).
+- No step that applies (item 410, BC-3171): when neither case above leaves a step (no size step, and neither a WSL cap
+  nor unloading models applies, nor a move to an SSD), D4 is information written for the case (ok, Info), not an
+  advised item without a step shown by the generic fallback (`NO_STEP_NOTE`): the summary keeps the reading and ends
+  with "Perfy gives no step for this: no page file up to the size of the RAM would clear it (see the notes)." or "...:
+  the custom page file already has the size that would clear it (see the notes).", the recurrence note reads
+  "Recurrence: ..." instead of "Advised: ...", and the RAM note has no free fixes to wait for. Why information and not
+  a larger page file: DEC-142 keeps the advised page file at most the size of the RAM, and no other documented step
+  applies; with a WSL or model step D4 stays advised with it.
 - Wording (item 373, 2026-11-21): each summary names its subject in plain words once, "the commit charge (the
   memory programs reserved)" and "the commit limit" (the RAM plus the page file); the advised summary opens with
   what happened and what it means ("Programs reserved almost all the memory Windows can promise them: ... At the
@@ -382,10 +396,13 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   BC-1012): named when VM seconds exist, left out when the labels show none, worded as a condition ("If you use
   WSL2, ...") when no labels were read. While virtual machines hold about half of the RAM (`vm_at_cap` ≥ 60 s), D4
   advises no lower cap (H1-07, BC-1011); item 387 (T4-09, BC-3118): its note says "Virtual machines held about half
-  of the RAM together, WSL's default memory cap, for <time> in the last 30 days", since the tag adds up every
-  virtual machine at any time of the labels' window, and names no BUILD.vmcap title (that item exists only for
-  builds, and its title depends on `vmmemwsl`). Without a usable `mem.available` sample D4 says available memory
-  was not measured instead of "commit-only pressure" (H1-15, BC-1013).
+  of the RAM together for <time> in the last 30 days", since the tag adds up every virtual machine at any time of
+  the labels' window, and names no BUILD.vmcap title (that item exists only for builds, and its title depends on
+  `vmmemwsl`). Item 410 (BC-3156): the note goes on "half of the RAM is WSL's memory cap unless .wslconfig sets
+  another, so no lower WSL cap is advised", as BUILD.vmcap says since item 405; it called half of the RAM "WSL's
+  default memory cap" as if that were the cap in force, while Perfy does not read the file. Without a usable
+  `mem.available` sample D4 says available memory was not measured instead of "commit-only pressure" (H1-15,
+  BC-1013).
 - RAM purchase only through the MEM rule of §6.2 (physical pressure), never for COMMIT alone.
 
 ### D5 X3D setup
@@ -573,7 +590,8 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
     file has them, else the empty slots of the other channel(s). With one module the fix is a second module, a
     purchase: the item then has no cost class. Ceiling: the bandwidth of one and of two channels at the modules'
     speed (8 B per transfer per channel), up to twice as much; the text gives no formula and uses the words of the
-    Memory profile ceiling (item 383, T2-20). Item 383 (T2-21, T2-22): a second module, or a module moved, goes to
+    Memory profile ceiling (item 383, T2-20), its kind included ("an upper bound from the memory's theoretical
+    speed", item 410, BC-3148). Item 383 (T2-21, T2-22): a second module, or a module moved, goes to
     one of the empty slots ("DIMMB1 or DIMMB2 (channel B)"; "an empty slot of channel B" when the board names none),
     "so that each channel holds one module" for two modules, "the same number of modules" for an even count on two
     channels, and "as evenly as the channels allow" otherwise; the purchase step says that the ceiling tells which
@@ -696,13 +714,15 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   first named, the minutes a total, "most SSDs" since some keep a cache of fixed size); one step per drive frees
   space on it down to the highest fill at which its long writes were fast ("until it is at most 64 % full, the level
   at which its long writes were fast", item 383, T2-30: just below the threshold may not bring that speed back) or
-  moves large files, and the ceiling is the speed of the emptier side. Confidence Medium because the speed of a long
+  moves large files, and the ceiling is the speed of the emptier side ("an upper bound measured on this PC", item 410,
+  BC-3148). Confidence Medium because the speed of a long
   write also depends on the data's source, which is not recorded; the reason also says what was read (the fill level
   and the write speed, every minute). Item 363: advised with confidence Low when the full side has its 10 min of
   long writes but the emptier side has fewer (no emptier day at all when Perfy was installed on a drive that was
   already full and it stayed full), with the full side's speed, minutes, days and fill range and what the emptier
   side lacks ("...; no day at most 65 % full was recorded to compare them with: most TLC and QLC SSDs write fast into a
-  cache ..."); the same steps, and the ceiling is long writes that keep the cache's speed for longer. Confidence Low
+  cache ..."); the same steps, and the ceiling is long writes that keep the cache's speed for longer ("an estimate
+  from how most TLC and QLC SSDs work, not a speed measured on this drive", item 410, BC-3148). Confidence Low
   because no slowdown was measured and some SSDs keep a cache of fixed size. When another drive's slowdown was
   measured, the advice keeps confidence Medium and names such a drive in a note. Ok when no SSD is above the
   threshold, the fill was a one-off, or the speed held. Insufficient evidence when a full SSD has fewer than 10 min
@@ -736,8 +756,9 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   graphics memory option to its minimum (often called UMA Frame Buffer Size on AMD boards, DVMT Pre-Allocated on
   Intel boards *(unverified per board)*), and, as a second sentence, the integrated graphics off when no screen uses
   the board's outputs, with a note on the way back when the card stays black (three sentences: restart, the BIOS
-  screen and Safe Mode, clearing the CMOS; #143); ceiling: the size of the reservation; on a laptop,
-  `rules::is_laptop` (249, AR-07), the step never turns them off, since the built-in screen may use them); ok when
+  screen and Safe Mode, clearing the CMOS; #143); ceiling: the size of the reservation ("Up to 2.0 GiB more RAM for
+  Windows, an upper bound: the size of the reservation, read from the graphics driver.", item 410, BC-3148); on a
+  laptop, `rules::is_laptop` (249, AR-07), the step never turns them off, since the built-in screen may use them); ok when
   used, next to a card with the use found ("... are in use: 3D, video or compute work on 3 of 7 days (...)", or the
   shares on average; item 383, T2-32: games run on the card there); a reservation below 1 GiB is "too little to be
   worth a BIOS change" (T2-31); insufficient evidence without the use, with less than 1 h of it, or with a GPU whose
@@ -835,6 +856,156 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 - Warning instead of Info on the 13th and 14th generation models once a facts review confirms the figures
   (`cpus::INTEL_FACTS_CONFIRMED`). The lock bit of `MSR_PKG_POWER_LIMIT` has no series and is not shown.
 - The collector does not pass `power_limits` yet (the broker series are planned, track B).
+
+### D16 Drive health
+
+- Item 410 (2026-11-22, gap G-02 of the coverage catalogue, review-notes/advice-reliability-2026-11-22/W5-coverage.md):
+  the drive health series of [sensors.md](sensors.md) §6.2, read by no rule before. Module `advice::health`. Inputs
+  (`Telemetry::drive_health`, `perfy-collector` `advice_cmd::drive_health`): per disk entity (its model, never the
+  serial), the lifetime counts SMART 5 (`disk.reallocated`), 197 (`disk.pending`) and 198 (`disk.uncorrectable`) of
+  a SATA drive and the media errors (`disk.media_errors`) of an NVMe drive, each over every kept reading with its
+  rises of the last 30 days (`D16_RISE_DAYS`, counted as D6 counts its link errors: a rise only above the highest
+  value before it; the raw samples of the window, and one envelope column before it, so that years of "Keep
+  everything" are never read at once); and the latest usable `disk.critical_warning`, `disk.spare` and `disk.wear` of
+  those 30 days (an IMPLAUSIBLE newest reading gives way to the newest usable one).
+- Thresholds and sources (read 2026-11-22):
+  - NVMe: Microsoft Learn, "NVME_HEALTH_INFO_LOG" (nvme.h reference, 2021-02-19), which documents the NVM Express
+    SMART / Health Information log: critical warning bit 0 "the available spare space has fallen below the
+    threshold", bit 2 "the NVM subsystem reliability has been degraded due to significant media related errors or any
+    internal error", bit 3 "the media has been placed in read only mode", bit 4 "the volatile memory backup device has
+    failed" (each a finding, with the spare left for bit 0); bit 1, a temperature above or below a threshold, is a
+    note that points to NVMe thermal throttling; bits 5 to 7 are reserved there (a note, not judged). The bits
+    "represent the current associated state and are not persistent", so the latest reading decides. A percentage used
+    of 100 "indicates that the estimated endurance ... has been consumed, but may not indicate an NVM subsystem
+    failure" (the ATA Percentage Used Endurance Indicator of a SATA SSD reads the same); media errors count
+    "occurrences where the controller detected an unrecovered data integrity error".
+  - SATA: Backblaze, "What S.M.A.R.T. Hard Drive Errors Actually Tell Us About Failures" (blog, October 2016): SMART 5,
+    187, 188, 197 and 198 are the counts Backblaze uses; "When the RAW value for one of these five attributes is
+    greater than zero, we have a reason to investigate"; one of them was above zero on 76.7 % of the failed drives
+    and on 4.2 % of the operational ones. Perfy stores 5, 197 and 198 (187 and 188 are not read).
+  - The steps: back up first, then the drive maker's diagnostic tool, which decides on the drive (the makers'
+    support sites publish one for their drives); Perfy names no product.
+- States: advised (Warning) when a count rose in the last 30 days and is above 0, or a health bit is set; advised
+  (Info) when the only finding is a percentage used of 100 % or more; watching when a count is above 0 without a rise
+  in the window ("unchanged since the oldest reading Perfy keeps", or "has not risen in the last 30 days", as D6
+  watches its link errors), with "Perfy advises a backup and the maker's check if such a count rises within 30
+  days"; a count that rose and is back to 0 (pending sectors resolved) is a note; ok otherwise, naming each drive with
+  its wear. Insufficient evidence without a usable reading of the last 30 days. Confidence high: the counts and the
+  warnings are read from the drives themselves. Two steps per drive with a finding, the drive named by its model and
+  its letters (when one disk of the inventory has the model): "Back up the files you need from the <model> drive (D:)
+  to another drive now, before anything else." and "Then run the diagnostic tool of the drive's maker (from the
+  maker's support site) on the <model> drive (D:), and follow what it finds: the maker decides whether the drive needs
+  replacing."
+- Texts: "On the <model> drive (D:), the count of reallocated sectors (sectors the drive replaced with spare ones
+  after errors) rose 2 times in the last 30 days, to 24, the last time on 2026-10-02: Backblaze, which records the
+  health of many thousands of its hard disks, found one of five such error counts, this one among them, above zero on
+  77 % of its drives that failed and on 4 % of those still working."; "The <model> drive
+  (C:) reported at its latest reading, on 2026-10-04 12:00 UTC, that its spare capacity, which replaces worn-out
+  blocks, has fallen below the threshold its maker set (8.0 % spare left): the drive raises this critical warning
+  about its own health, as the NVMe specification defines it."
+- Readings no drive reports (AGENTS.md §15): a count of 2^53 or more, a warning byte that is not an integer from 0 to
+  255, a spare outside 0 to 1 and a wear outside 0 to 255 % are left out ("not a reading" in the evidence) and never
+  fire. Not in the lookback table (`advice::lookback`): lifetime counts, as D6's; D17, D18 and D19 read the newest
+  readings of the last day (`lookback::LATEST_DAYS`), which every history choice keeps.
+
+### D17 Free space on the Windows drive
+
+- Item 410 (2026-11-22, gap G-13): how full the disk that holds Windows is, from the fill level stored every minute
+  (`disk.fill`, [sensors.md](sensors.md) §6.3) as D11 reads it (`DriveWrites::latest_fill`: the median of the 15
+  minutes up to the newest reading of the last 24 h). Module `advice::system_volume`. The disk is the one whose
+  `disk.<i>.system` is `yes`; its model finds its stored fill (two disks of one model cannot be told apart:
+  insufficient evidence); a disk with several letters gives the share of all of them together, and the text says so.
+- No documented threshold applies: Microsoft gives the free space updates need in GB ("Free up space for Windows
+  updates", Microsoft Support, read 2026-11-22: "Typically, feature updates require 6 GB – 11 GB or more of free
+  space, while quality updates require 2 GB – 3 GB or more"; with reserved storage, "an update will first use the
+  reserved storage space before using other disk space"), and Perfy stores the share used, not the drive's size (the
+  inventory records no sizes, sensors.md §6.3). So the item is information (ok, Info) that states the reading and
+  Microsoft's figures and gives no step: "The Windows drive (C:) is 93 % full at the latest readings (the median of
+  the 15 min to 2026-10-04 11:50 UTC): Windows needs free space on its drive to install updates, typically 2 GB to 3 GB
+  or more for a monthly quality update and 6 GB to 11 GB or more for a feature update, as Microsoft gives them. Perfy
+  records how full the drive is, not its size, so it cannot tell whether that much is free." Confidence high: the
+  fill level is read from Windows every minute.
+- Note: where Windows shows the free space and frees some ("Settings, System, Storage shows how much space is free;
+  its Cleanup recommendations and Storage Sense remove temporary files and other files Windows no longer needs.",
+  Microsoft's "Free up space for Windows updates" and "Free up drive space in Windows", read 2026-11-22). No duplicated
+  step: when SSD fill level advises freeing space on this drive (its step names the drive), the note reads "SSD fill
+  level advises freeing space on this drive." instead.
+- Insufficient evidence without `disk.<i>.system`, with several disks marked, without the disk's model, or without
+  a usable level in the last 24 h (NaN, infinities, below 0 or above 1.05 are no reading). A step with a threshold
+  needs the drive's free bytes or size in the store (a later item: the fill provider reads both from
+  `GetDiskFreeSpaceExW` and stores only the share).
+
+### D18 Power settings
+
+- Item 410 (2026-11-22, gap G-07): the power plan, the power mode and Energy saver on every PC, one item. Module
+  `advice::power_settings`. Inputs: `power.plan` and `power.plan_guid` (inventory, read again at each Refresh, LC-06),
+  and the newest readings of the last 24 h of `power.saver`, `power.effective_mode` with a power mode (codes 0 to 4 of
+  `EFFECTIVE_POWER_MODE`; a game in Game Mode, 5, or mixed reality, 6, hides the mode, so the newest reading before it
+  is taken) and `power.ac` (`Telemetry::power_state`, `perfy-collector` `advice_cmd::power_state`).
+- Findings, judged as the settings apply at the latest reading, on a PC without a battery or a laptop plugged in: the
+  Power saver plan (Windows describes it in Control Panel, Power Options, as saving energy "by reducing your
+  computer's performance where possible", and the power mode "will appear on a device only when the Balanced power
+  plan, or any plan that is derived from Balanced, is selected": Microsoft Learn, "Customize the Windows performance
+  power slider", updated 2025-02-25); Energy saver on (Microsoft Learn, "Energy saver", 2024-06-19: it balances
+  performance against energy use, "Users cannot change the power mode" and "Display brightness is reduced by 30%"
+  while it is on); the Best power efficiency mode with Energy saver off (code 1, which Energy saver's standard mode
+  shares: Microsoft Learn, "EFFECTIVE_POWER_MODE"; Microsoft Support, "Power settings in Windows 11": it reduces power
+  consumption "by limiting background activity", and "Tips to improve PC performance in Windows": "If power usage is
+  not a concern, selecting Best performance can help the CPU run at higher performance when needed"). With the Power
+  saver plan the mode is not judged (Windows does not offer it; the plan's step comes first). All read 2026-11-22.
+- Steps: the plan, D13's "Select the Balanced power plan in Control Panel, Power Options." (Microsoft's "Change the
+  power mode for your Windows PC": with another plan, "open Control Panel > System and Security > Power Options", then
+  select Balanced); the mode, D13's "Choose a power mode other than Best power efficiency in Settings, System, Power &
+  battery."; Energy saver, "Turn Energy saver off in Quick Settings, or in Settings, System, Power & battery, Energy
+  saver, where you can also turn off Always use energy saver." Advised (Info, free) with the steps; confidence high:
+  "the plan is read from Windows' settings, and the power mode and Energy saver from Windows' power readings".
+- One item, no step repeated (decision of item 410): D5 (X3D) and D13 (hybrid processors) check the plan and the mode
+  on their PCs for reasons of their own (V-Cache parking, the faster cores). D18 reads the items `evaluate_with` built
+  before it: a finding whose step an advised D5 or D13 gives already (D5's or D13's "Select the Balanced power plan",
+  D13's power mode step) is named in D18's summary with the note "Hybrid processor setup gives the step for the power
+  plan." and no step of its own; with every step elsewhere D18 is information, so that the setting is not counted
+  twice in "To act on". Why this way: those items keep their processor-specific reasons and their tests, and D18's
+  steps and theirs stay one text each (`cpu_rules::BALANCED_PLAN_STEP`, `POWER_MODE_STEP`); D13 shown as information
+  (no game ran) gives no step, so D18 gives it, since these settings slow every workload, not games only.
+- On battery (a laptop on battery at the latest reading) the settings save the battery as designed, as D13 says for
+  a laptop: information, "At the latest reading this laptop ran on battery, where these settings save the battery as
+  designed: ... Nothing to change on battery.", and a note that Perfy checks them again while it is plugged in. A
+  laptop (`rules::is_laptop`, or a `power.ac` series) without a `power.ac` reading gives insufficient evidence and
+  names it. With nothing found, ok with what was read ("The Balanced plan is active, the power mode is Balanced and
+  Energy saver is off: nothing to change."), and what was not read named ("Perfy has no recent reading of the power
+  mode and Energy saver, so they are not checked."). Values no reading has (a flag other than 0 or 1, a mode code that
+  is not an integer from 0 to 4, NaN) count as not recorded.
+
+### D19 Wired network speed
+
+- Item 410 (2026-11-22, gap G-15): a wired Ethernet link at 10 or 100 Mbit/s of an adapter that supports 1 Gbit/s
+  or more. Module `advice::wired_link`. Inputs (`Telemetry::wired_links`, `perfy-collector` `advice_cmd::wired_links`):
+  per interface without a Wi-Fi signal series, its newest receive link speed (`net.link.rx`, stored in B/s, passed in
+  bit/s) of the last 24 h. The adapter's type (Ethernet or another kind, such as Bluetooth or a phone's USB link) and
+  its highest speed are not in the inventory (sensors.md §12 lists `net.N.entity` and `net.N.alias` only); the input
+  carries both as not known until a reading records them (the `net` provider reads `IfType` and the physical medium
+  but stores neither; the highest speed needs the driver's `*SpeedDuplex` values, a later item).
+- Source of the threshold: Gigabit Ethernet over copper (1000BASE-T, IEEE 802.3 clause 40) needs all four pairs of a
+  category 5 or better cable, and a link whose cable or port cannot carry it falls back to 100 Mbit/s or 10 Mbit/s
+  (a link at 10 or 100 Mbit/s within 0.5 %). Source of the steps: Intel, "Ethernet Link Speed Capped at 100 Mbps"
+  (support article 000058908, last reviewed 2021-07-08, read 2026-11-22): a Gigabit adapter "reporting as 100 Mbps is
+  almost certainly a physical issue with the networking equipment", usually the cable; "Cat 6 is preferred to Cat
+  5e"; "Try different ports on your access point (hub, switch, router)" and power-cycle it; the adapter stays on Auto
+  Negotiation.
+- States: advised (Info, free) when the adapter is wired Ethernet and supports 1 Gbit/s or more (from the inputs),
+  with the steps "Replace the network cable with one labelled Cat 5e or better (Cat 6 preferred), and check that both
+  plugs click into place." and "If the link stays slow, plug the cable into another port of the router or switch, one
+  that supports 1 Gbit/s, and switch the router or switch off and on again. Leave the adapter's speed setting on Auto
+  Negotiation.", and the ceiling "Transfers through this link at most 10 times as fast (1 Gbit/s against 100 Mbit/s),
+  an upper bound: a connection to the Internet that is slower than the link gains nothing."; information (ok) while
+  the type or the highest speed is not known, which is every PC today: "A network adapter other than Wi-Fi is linked
+  at 100 Mbit/s (latest reading ...): a wired link falls back to 100 Mbit/s or 10 Mbit/s when its cable is damaged or
+  has fewer than the four working pairs that 1 Gbit/s needs, or when a port at either end is slower. Perfy does not
+  record the adapter's type or its highest speed, so it cannot tell whether this link runs below what it could.", with
+  the cable and port check as a note; ok for links at other speeds, an adapter of 100 Mbit/s at most, or one that is
+  not Ethernet; not applicable when the network data has no link other than Wi-Fi; insufficient evidence without
+  network data. Speeds no link has (NaN, 0, negative, above 1 Tbit/s) are left out. Confidence high: the link speed is
+  read from Windows.
 
 ## 4. Change events and post-change checks
 
@@ -2403,7 +2574,8 @@ Every item text a user reads (title, summary, data period, steps, purchase, ceil
   needs about 23 GiB, its typical session peak plus 15 %". A figure states its kind (REL-F04, 2026-11-22): an upper
   bound (true by construction), an estimate, or a value measured on this PC ("at most about 11 % more tokens per
   second (1.11 ×), an upper bound: ...", "an estimate from the memory's theoretical speed"); the workload property test
-  asserts it of every ceiling with a share, a ratio or a token rate.
+  asserts it of every ceiling with a share, a ratio or a token rate. Item 410 (BC-3148): the setup checks too (D2,
+  D9, D11, D12, D19); the `advice` golden helper and property test assert it of every day-0 ceiling.
 - (d) How sure Perfy is and why, as the summary's last sentence: `words::certainty` for workload items (below the
   evidence minimum, an inferred limit, or the classifier's confidence in the seconds; `words::NOT_RECURRED` for an
   item whose workload met its minimum but whose finding did not recur, T5-01; `words::CAPPED` for one rated fairly
@@ -2426,7 +2598,9 @@ seconds`), tag names (`stutter_disk`), rule and plan ids (`D4`, `GAME.vram`, `M7
 inventory key templates (`gpu.<i>.kind`). Another item is named by its title ("see Memory profile"). File names
 (`fix-path-acl.ps1`, `MsMpEng.exe`) and settings names the user types (`keep_alive`, `q8_0`; since item 387 Ollama's
 `num_ctx`, `num_gpu`, `num_thread`, `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE` and the ffmpeg encoders
-`h264_amf`, `h264_nvenc`, `h264_qsv`) are allowed. The
+`h264_amf`, `h264_nvenc`, `h264_qsv`) are allowed, and since item 410 (TC-N2, BC-3170) the consoles and Control
+Panel applets the user types (`services.msc`, `ncpa.cpl`) and a setting name that ends in x before a bracket ("Intel
+VT-x (Intel)", TC-N1: the formula marker "x (" counts an x that stands alone, as in "1.25 x (P − R)"). The
 evidence, missing-input and source lists are the technical detail and keep series names and keys.
 
 `words::problems` finds the forbidden forms; `WorkloadAdvice::wording_problems` and `Advice::wording_problems`

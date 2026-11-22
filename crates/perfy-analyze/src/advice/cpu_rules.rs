@@ -264,8 +264,9 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
              screen is connected to the board's video outputs, you can turn the integrated graphics off instead."
         )
     }];
+    // Item 410 (BC-3148): the figure says its kind.
     item.ceiling = Some(format!(
-        "Up to {} more RAM for Windows, the size of the reservation.",
+        "Up to {} more RAM for Windows, an upper bound: the size of the reservation, read from the graphics driver.",
         gib_text(reserve)
     ));
     if !laptop {
@@ -338,6 +339,15 @@ fn installed_ram(g: &mut Gather<'_>, inv: Inv<'_>) -> Option<u64> {
 
 /// D13's certainty reason when it judges the settings (writing rule d, #42).
 const SETTINGS_READ: &str = "read from the Windows settings";
+
+/// D13's step for the Power saver plan; Power settings (D18) gives the same step on every other PC and does not
+/// repeat it where D13 gives it (item 410).
+pub const BALANCED_PLAN_STEP: &str =
+    "Select the Balanced power plan in Control Panel, Power Options.";
+
+/// D13's step for the Best power efficiency mode; D18 likewise (item 410).
+pub const POWER_MODE_STEP: &str =
+    "Choose a power mode other than Best power efficiency in Settings, System, Power & battery.";
 
 /// Whether the processor mixes core types, with the evidence that says so and, for the certainty sentence (writing
 /// rule d, #42), its class and where that comes from.
@@ -503,16 +513,12 @@ pub fn d13(inv: Inv<'_>, telemetry: &Telemetry, ac: Option<&AcPower>) -> Item {
             why.push(format!(
                 "the Power saver plan sends more work to {slow} and lowers the clocks"
             ));
-            actions
-                .push("Select the Balanced power plan in Control Panel, Power Options.".to_owned());
+            actions.push(BALANCED_PLAN_STEP.to_owned());
         }
         if efficiency {
             found.push("the power mode is Best power efficiency".to_owned());
             why.push(format!("this mode sends more work to {slow}"));
-            actions.push(
-                "Choose a power mode other than Best power efficiency in Settings, System, Power & battery."
-                    .to_owned(),
-            );
+            actions.push(POWER_MODE_STEP.to_owned());
         }
     }
     let found: Vec<&str> = found.iter().map(String::as_str).collect();
