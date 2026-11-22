@@ -235,6 +235,9 @@ Policy details: `docs/security/dependencies.md`. Summary:
   User-Agent.
 - The same identifiers never enter the repository (code, fixtures, logs, documents). Write `%USERPROFILE%` instead of
   a concrete profile path and "the user" instead of a name. Leakcheck enforces this on tracked and staged files and on changed or new files not staged yet (BC-2941).
+- Documents, commit messages and test names never name the development PC's hardware models (processor,
+  graphics card, board, sensor chip, memory kit, drives, display, cooler): write "the development PC" and
+  generic terms. A table of supported hardware may name a device without saying that the development PC has it.
 - Personal activity, such as game names and the time of the user's actions, never enters files or commit messages;
   private terms are listed outside the repository (`%LOCALAPPDATA%\Perfy-dev\private-terms.txt`, read by leakcheck),
   and a commit message is checked with `cargo xtask leakcheck --message <file>` before the commit (the commit-msg
