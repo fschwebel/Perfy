@@ -112,6 +112,7 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
 | `episode` | M6b: resource kind, entity key (text), start, end, sustained, tags, confidence, workload, classifier version, top images blob; committed with the next stage row |
 | `workload_session` | M6b: workload, start, end, seconds, classifier version, summary blob; committed with the next stage row |
 | `label_rollup` | M6b: level (60 or 3600), UTC day, label rollup blob (§10); UNIQUE(level, day) |
+| `system_event` | G-01 (item 409, schema v2): the System-log events the collector's `eventlog` source read ([sensors.md](sensors.md) §20), one row each: time created, kind (WHEA-Logger 18, 19, 47, Kernel-Power 41, BugCheck 1001, Display 4101, Resource-Exhaustion-Detector 2004), record ID; UNIQUE(time, kind, record); at most 100 of one kind per UTC day; the reader's coverage and position in `job_state` (`system_log/...`) |
 
 - The series catalogue has an epoch that increases when series are added; clients fetch it with `Catalog{epoch}`.
   The writer also keeps a catalogue revision in memory (`catalogue::Revision`, item 258): it advances after each
@@ -121,7 +122,9 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   compaction and the relabel touch chunk, rollup and label rows only), so the collector keeps its `Catalog` reply
   while the revision does not advance ([ipc.md](ipc.md) §6.5). Code that ever changes or deletes those rows
   advances the revision after its commit.
-- `user_version` is 0 for v0 and 1 after the freeze.
+- `user_version` is 0 for v0, 1 after the freeze and 2 since the `system_event` table (G-01, item 409): the first
+  schema step after the freeze, which a host runs at its start ([../dev/storage-format.md](../dev/storage-format.md)
+  §11); a store of v1 keeps every row.
 - Golden: `crates/perfy-store/tests/golden/schema-v0.sql` holds the schema objects `check` compares (test
   `the_schema_matches_its_golden`). M1b.20 added the `proc_*` tables, their indexes and the `proc_block` origin
   of `quarantine`; a database created before refuses to open with `SchemaMismatch` (schema v0 is not frozen; no
@@ -737,7 +740,7 @@ Resolution = max(sensor LSB, analysis step):
   | raw chunks and process blocks | `raw_days` (30; `None`: forever) |
   | L1 rollups | `l1_days` (365; `None`: forever) |
   | label rollups of level 60 | forever; with a bounded history tier, `l1_days` |
-  | the history tier: L2 rollups, label rollups of level 3600, process aggregates, events other than inventory changes (annotations, marks, recording and history changes among them, except the recording change in force at the cutoff), episodes, workload sessions, boot sessions, quarantined rows | `history_days` (`None`: forever) |
+  | the history tier: L2 rollups, label rollups of level 3600, process aggregates, events other than inventory changes (annotations, marks, recording and history changes among them, except the recording change in force at the cutoff), episodes, workload sessions, boot sessions, quarantined rows, the System-log events (`system_event`, by their time; G-01) | `history_days` (`None`: forever) |
   | image names | forever; with a bounded history tier, until no instance and no process aggregate names them |
   | inventory snapshots, inventory change events (kind 6), the catalogue | forever (DEC-185 RS-2) |
 
@@ -757,7 +760,7 @@ Resolution = max(sensor LSB, analysis step):
   `retention/label_l1` (label rollups of level 60 older than `l1_days`; failpoint `retention.before_commit`),
   `retention/l2` (numeric and label rollups of level 3600; failpoint `retention.l2.before_commit`) and
   `retention/history` (process aggregates by day, episodes and workload sessions by their end, events other than
-  inventory changes and the recording change in force at the cutoff (§4), boot sessions by their end and quarantined rows by their data's time; failpoint
+  inventory changes and the recording change in force at the cutoff (§4), boot sessions by their end, quarantined rows by their data's time and the System-log events by their time (G-01); failpoint
   `retention.history.before_commit`), then, in one transaction, the image names that no instance and no process
   aggregate names, except those of instances the writer has not committed yet (`jobs::Keep::images`). A pass
   deletes only days before both its cutoff and the `rollup`, `proc_day` and `label_rollup` marks, and lists its

@@ -305,13 +305,13 @@ mod tests {
         open(&legacy, Access::ReadWrite)
             .expect("create")
             .execute_batch(
-                "INSERT INTO event (ts, kind, data) VALUES (1, 99, X'00'); PRAGMA user_version = 0;",
+                "INSERT INTO event (ts, kind, data) VALUES (1, 99, X'00'); DROP TABLE system_event; PRAGMA user_version = 0;",
             )
             .expect("v0 store");
         legacy
     }
 
-    /// FZ-6: `migrate` moves `perfy.v0.db` to `perfy.db` and then migrates it to schema v1.
+    /// FZ-6: `migrate` moves `perfy.v0.db` to `perfy.db` and then migrates it to the current schema.
     #[test]
     fn migrate_renames_the_old_store_name_and_migrates_the_store() {
         let dir = TestDir::new("migrate-cmd-rename");

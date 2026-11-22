@@ -1,5 +1,5 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-18 items, 2 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
+19 items, 2 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
 D16 Drive health: advised (Warning, free, confidence high)
   On the WDC WD60EZAZ-00SF3B0 drive (D:), the count of reallocated sectors (sectors the drive replaced with spare ones after errors) rose 2 times in the last 30 days, to 24, the last time on 2026-10-02: Backblaze, which records the health of many thousands of its hard disks, found one of five such error counts, this one among them, above zero on 77 % of its drives that failed and on 4 % of those still working. The WD_BLACK SN850X 2000GB drive (C:) reported at its latest reading, on 2026-10-04 12:00 UTC, that its spare capacity, which replaces worn-out blocks, has fallen below the threshold its maker set (8.0 % spare left): the drive raises this critical warning about its own health, as the NVMe specification defines it. Confidence high: the error counts and warnings are read from the drives themselves.
@@ -162,3 +162,8 @@ D11 SSD fill level: insufficient evidence (Info, free)
     - inventory disk.0.volumes: C:
   Missing:
     - telemetry disk.fill (the fill level of each drive, recorded every minute)
+
+D15 Crashes and restarts: insufficient evidence (Info, free)
+  The System log has not been read yet, so crashes and restarts are not known.
+  Missing:
+    - System log: BugCheck 1001, WHEA-Logger 18, Kernel-Power 41 and Display 4101 events (not read yet)

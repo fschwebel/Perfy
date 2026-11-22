@@ -68,6 +68,7 @@ mod settings_file;
 mod startcheck;
 mod store_thread;
 mod synthetic;
+mod system_log;
 mod timeline;
 mod workload_cmd;
 
@@ -190,9 +191,16 @@ fn main() -> ExitCode {
             if let (Some(hub), cli::Source::Native) = (&agents, &args.source) {
                 providers.extend(agent_hub::providers(hub));
             }
+            // G-01: the System log's hardware-error and crash events, stored by the host's writer.
+            let system_log =
+                matches!(args.source, cli::Source::Native).then(system_log::Link::default);
+            if let Some(link) = &system_log {
+                providers.push(system_log::provider(link));
+            }
             let layout = layout::Layout {
                 agents,
                 recording,
+                system_log,
                 ..layout::Layout::console()
             };
             let result = host::run_with(

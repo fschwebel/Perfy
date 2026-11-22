@@ -69,6 +69,7 @@ pub mod storage;
 pub mod suspend;
 pub mod svcreg;
 pub mod svcsetup;
+pub mod systemlog;
 pub mod token;
 pub mod trust;
 pub mod tz;

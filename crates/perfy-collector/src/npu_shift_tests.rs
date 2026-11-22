@@ -5,7 +5,7 @@
 //! (`perfy_collect::inventory::gpu_facts`), and run Advice's post-BIOS checks (D1) and stability watch (D2) of
 //! `perfy-analyze` over it: they pair devices by identity (#85a), so the shift raises no alert.
 
-use perfy_analyze::advice::inputs::SystemLogEvent;
+use perfy_analyze::advice::inputs::SystemLog;
 use perfy_analyze::advice::watch::{post_bios, stability_watch};
 use perfy_analyze::advice::{ChangeEvent, State};
 use perfy_collect::inventory::{Facts, GpuRead, gpu_facts};
@@ -249,7 +249,11 @@ fn the_stability_watch_raises_no_alert_across_the_npu_shift() {
             snapshot(2, "1.20", "6000 MT/s", true),
         ],
     );
-    let log: [SystemLogEvent; 0] = [];
+    let log = SystemLog::of_events(
+        Timestamp::from_secs(NOW - 30 * 86_400),
+        Timestamp::from_secs(NOW),
+        &[],
+    );
     let item = stability_watch(Some(&now), &changes, Some(&log), Timestamp::from_secs(NOW))
         .expect("a memory change");
     assert!(matches!(item.state, State::Watching { .. }), "{item:?}");

@@ -1173,17 +1173,18 @@ mod tests {
     /// workload advice apart; T5-33: each warning line reads "needs <span> of history for <what>".
     #[test]
     fn the_summary_counts_checks_not_lookback_rows() {
-        // One day: D2, D4, D7, D11, D12, D13, D14 (two rows each for D2 and D7) and the two workload rows.
+        // One day: D2, D4, D7, D11, D12, D13, D14, D15 (two rows each for D2 and D7) and the two workload rows; one
+        // week: D2, D7, D11, D13 and D15 (G-01: the System-log events are kept with the history tier).
         assert_eq!(
             warning_summary(Choice::OneDay).as_deref(),
             Some(
-                "7 setup checks and the workload advice lack evidence; Compare reaches back 1 day"
+                "8 setup checks and the workload advice lack evidence; Compare reaches back 1 day"
             )
         );
         assert_eq!(
             warning_summary(Choice::OneWeek).as_deref(),
             Some(
-                "4 setup checks and the workload advice lack evidence; Compare reaches back 1 week"
+                "5 setup checks and the workload advice lack evidence; Compare reaches back 1 week"
             )
         );
         let week = warnings(Choice::OneWeek);

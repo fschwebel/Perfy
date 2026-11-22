@@ -1,5 +1,6 @@
-//! The SQLite database: opening with hardened settings, and schema version 1 (the format frozen at M2c; its
-//! schema objects are those of the development schema v0, which `migrate` moves to v1).
+//! The SQLite database: opening with hardened settings, and schema version 2: the objects of version 1 (the format
+//! frozen at M2c; they are those of the development schema v0, which `migrate` moves to v1) and, since G-01, the
+//! `system_event` table ([`V2_OBJECTS`], added by the migration step from v1 to v2).
 //!
 //! Only the collector opens the database, which lives in its admin-only data folder. Connections use
 //! explicit open flags (no URI filenames, no shared cache, no mutex: one connection per thread) and are then
@@ -19,8 +20,9 @@ use std::time::Duration;
 
 /// `PRAGMA application_id` of a Perfy database: "PRFY".
 pub const APPLICATION_ID: i64 = 0x5052_4659;
-/// `PRAGMA user_version`: 0 during development, 1 since the format freeze (M2c).
-pub const SCHEMA_VERSION: i64 = 1;
+/// `PRAGMA user_version`: 0 during development, 1 since the format freeze (M2c), 2 since the System-log events
+/// (G-01, item 409).
+pub const SCHEMA_VERSION: i64 = 2;
 /// The writer waits at most this long for a lock held by a reader's checkpoint.
 pub const BUSY_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Page cache of the writer's connection, KiB (SQLite's default, set explicitly; V5, docs/dev/overhead.md).
@@ -30,9 +32,9 @@ pub const WRITER_CACHE_KIB: i64 = 2_000;
 /// less per running query).
 pub const READER_CACHE_KIB: i64 = 512;
 
-/// Schema version 1, with the objects of version 0 unchanged. STRICT tables, blobs only in rowid tables,
-/// timestamps in microseconds UTC.
-const SCHEMA: &str = "
+/// The objects of schema version 1, those of version 0 unchanged. STRICT tables, blobs only in rowid tables,
+/// timestamps in microseconds UTC. Version 2 adds [`V2_OBJECTS`].
+const SCHEMA_V1: &str = "
 CREATE TABLE unit (
     id INTEGER PRIMARY KEY,
     symbol TEXT NOT NULL UNIQUE
@@ -204,6 +206,32 @@ CREATE TABLE label_rollup (
 ) STRICT;
 ";
 
+/// The objects schema version 2 adds to version 1 (G-01, item 409): the System-log events the collector read
+/// ([`crate::system_event`]), one row per event: its time created (µs UTC), its kind
+/// (`perfy_model::syslog::SystemEvent` code, append-only) and its record ID. The unique key keeps an event read twice
+/// once, and orders the rows by time for the window reads and the retention; a log cleared since gives its records
+/// new times, so an ID used again is another event. The migration step from v1 to v2 runs this text
+/// (`crate::migrate`).
+pub(crate) const V2_OBJECTS: &str = "
+CREATE TABLE system_event (
+    id INTEGER PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    kind INTEGER NOT NULL CHECK (kind BETWEEN 1 AND 255),
+    record INTEGER NOT NULL CHECK (record >= 0),
+    UNIQUE (ts, kind, record)
+) STRICT;
+";
+
+/// The SQL that creates the objects of schema `version` (0 to [`SCHEMA_VERSION`]) in an empty database, in order;
+/// `None` for another version.
+fn schema_texts(version: i64) -> Option<&'static [&'static str]> {
+    match version {
+        0 | 1 => Some(&[SCHEMA_V1]),
+        2 => Some(&[SCHEMA_V1, V2_OBJECTS]),
+        _ => None,
+    }
+}
+
 /// How a connection may use the database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
@@ -315,9 +343,9 @@ pub fn open(path: &Path, access: Access) -> Result<Connection, DbError> {
 }
 
 /// Opens a Perfy database of an older schema version (at most this build's) for the migration
-/// (`crate::migrate`): the hardened settings of [`open`], the application id and the schema objects checked,
-/// the version not. Schema versions 0 and 1 have the same objects, so they are compared with this build's;
-/// a later schema step that changes objects needs the objects of each version. Never creates a file.
+/// (`crate::migrate`): the hardened settings of [`open`], the application id checked, and the schema objects
+/// compared with those of the file's own version (versions 0 and 1 have the same objects; version 2 adds
+/// [`V2_OBJECTS`]). Never creates a file.
 pub fn open_older(path: &Path, access: Access) -> Result<Connection, DbError> {
     let flags = match access {
         Access::ReadWrite => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -325,11 +353,15 @@ pub fn open_older(path: &Path, access: Access) -> Result<Connection, DbError> {
     };
     let conn = Connection::open_with_flags(path, flags)?;
     harden(&conn)?;
-    check_objects(&conn)?;
+    let app: i64 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    if app != APPLICATION_ID {
+        return Err(DbError::ForeignDatabase(app));
+    }
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if !(0..=SCHEMA_VERSION).contains(&version) {
         return Err(DbError::UnsupportedVersion(version));
     }
+    check_objects(&conn, version)?;
     match access {
         Access::ReadWrite => {
             conn.pragma_update(None, "synchronous", "FULL")?;
@@ -482,7 +514,9 @@ fn create(conn: &Connection) -> Result<(), DbError> {
     conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let result = (|| -> Result<(), DbError> {
-        conn.execute_batch(SCHEMA)?;
+        for text in schema_texts(SCHEMA_VERSION).unwrap_or_default() {
+            conn.execute_batch(text)?;
+        }
         let mut insert = conn.prepare("INSERT INTO unit (id, symbol) VALUES (?1, ?2)")?;
         for unit in Unit::all() {
             insert.execute((i64::from(unit.code()), unit.symbol()))?;
@@ -534,32 +568,40 @@ fn check(conn: &Connection) -> Result<(), DbError> {
     if version != SCHEMA_VERSION {
         return Err(DbError::UnsupportedVersion(version));
     }
-    check_objects(conn)
+    check_objects(conn, SCHEMA_VERSION)
 }
 
-/// This build's schema objects, as [`schema_objects`] lists them for a new database. They follow from [`SCHEMA`]
-/// alone, so they are built once per process: built at each open they took 0.6 to 0.8 ms, more than a third of a
-/// read-only open (P-F11 of the 0.2.4 audit), and every pipe request that reads the store opens a connection.
-/// Nothing of the database under check enters them. A failure to build them is not kept: the next open builds
-/// them again.
-fn expected_objects() -> Result<&'static [(String, String, String)], DbError> {
-    static EXPECTED: OnceLock<Vec<(String, String, String)>> = OnceLock::new();
-    if let Some(objects) = EXPECTED.get() {
+/// The schema objects of `version`, as [`schema_objects`] lists them for a new database of that version. They follow
+/// from [`schema_texts`] alone, so they are built once per process and version: built at each open they took 0.6 to
+/// 0.8 ms, more than a third of a read-only open (P-F11 of the 0.2.4 audit), and every pipe request that reads the
+/// store opens a connection. Nothing of the database under check enters them. A failure to build them is not kept:
+/// the next open builds them again.
+fn expected_objects(version: i64) -> Result<&'static [(String, String, String)], DbError> {
+    static V1: OnceLock<Vec<(String, String, String)>> = OnceLock::new();
+    static V2: OnceLock<Vec<(String, String, String)>> = OnceLock::new();
+    let (kept, texts) = match (version, schema_texts(version)) {
+        (0 | 1, Some(texts)) => (&V1, texts),
+        (2, Some(texts)) => (&V2, texts),
+        _ => return Err(DbError::UnsupportedVersion(version)),
+    };
+    if let Some(objects) = kept.get() {
         return Ok(objects);
     }
     let reference = Connection::open_in_memory()?;
-    reference.execute_batch(SCHEMA)?;
+    for text in texts {
+        reference.execute_batch(text)?;
+    }
     let built = schema_objects(&reference)?;
-    Ok(EXPECTED.get_or_init(|| built))
+    Ok(kept.get_or_init(|| built))
 }
 
-/// The application id is Perfy's and the schema objects are exactly this build's.
-fn check_objects(conn: &Connection) -> Result<(), DbError> {
+/// The application id is Perfy's and the schema objects are exactly those of `version`.
+fn check_objects(conn: &Connection, version: i64) -> Result<(), DbError> {
     let app: i64 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
     if app != APPLICATION_ID {
         return Err(DbError::ForeignDatabase(app));
     }
-    let expected = expected_objects()?;
+    let expected = expected_objects(version)?;
     let actual = schema_objects(conn)?;
     if actual.as_slice() != expected {
         let name = actual
@@ -595,7 +637,7 @@ mod tests {
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         for (name, wanted) in [
             ("application_id", APPLICATION_ID.to_string()),
-            ("user_version", "1".to_owned()),
+            ("user_version", "2".to_owned()),
             ("journal_mode", "wal".to_owned()),
             ("synchronous", "2".to_owned()),
             ("auto_vacuum", "2".to_owned()),
@@ -737,25 +779,68 @@ mod tests {
         assert_eq!(accepted, THREADS);
     }
 
+    fn objects_text(objects: &[(String, String, String)]) -> String {
+        objects
+            .iter()
+            .map(|(kind, name, sql)| format!("-- {kind} {name}\n{sql};\n"))
+            .collect()
+    }
+
     /// The schema objects of a new database, as `check` compares them: a schema change shows in review. The
     /// v0 golden stays as the reference of the development schema; v1 kept its objects (the migration step
-    /// from v0 to v1 relies on it).
+    /// from v0 to v1 relies on it), and the objects `open_older` expects of a v1 file are still v1's; v2 is v1
+    /// with the `system_event` table (G-01).
     #[test]
     fn the_schema_matches_its_golden() {
         let dir = TestDir::new("db-schema");
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
-        let text: String = schema_objects(&conn)
-            .expect("schema")
-            .into_iter()
-            .map(|(kind, name, sql)| format!("-- {kind} {name}\n{sql};\n"))
-            .collect();
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
-        perfy_testkit::golden::assert_text(&dir.join("schema-v1.sql"), &text);
+        let text = objects_text(&schema_objects(&conn).expect("schema"));
+        let golden = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+        perfy_testkit::golden::assert_text(&golden.join("schema-v2.sql"), &text);
+        let v1 = objects_text(expected_objects(1).expect("v1 objects"));
         assert_eq!(
-            std::fs::read_to_string(dir.join("schema-v0.sql")).expect("v0 golden"),
-            std::fs::read_to_string(dir.join("schema-v1.sql")).expect("v1 golden"),
+            std::fs::read_to_string(golden.join("schema-v1.sql")).expect("v1 golden"),
+            v1,
+            "a v1 file is checked against the objects of the freeze"
+        );
+        assert_eq!(
+            std::fs::read_to_string(golden.join("schema-v0.sql")).expect("v0 golden"),
+            std::fs::read_to_string(golden.join("schema-v1.sql")).expect("v1 golden"),
             "schema v1 has the objects of v0"
         );
+        let added: Vec<String> = schema_objects(&conn)
+            .expect("schema")
+            .into_iter()
+            .filter(|o| !expected_objects(1).expect("v1").contains(o))
+            .map(|(_, name, _)| name)
+            .collect();
+        assert_eq!(added, ["system_event"]);
+    }
+
+    /// A file of each older version is accepted by `open_older` only with the objects of its own version: a v1 file
+    /// that already holds the v2 table, or a v2 file without it, is refused.
+    #[test]
+    fn open_older_checks_the_objects_of_the_files_own_version() {
+        let dir = TestDir::new("db-older-objects");
+        let path = dir.join("perfy.db");
+        drop(open(&path, Access::ReadWrite).expect("create"));
+        for (sql, accepted) in [
+            ("PRAGMA user_version = 1;", false),
+            ("DROP TABLE system_event; PRAGMA user_version = 1;", true),
+            ("PRAGMA user_version = 0;", true),
+            ("PRAGMA user_version = 2;", false),
+        ] {
+            Connection::open(&path)
+                .expect("raw")
+                .execute_batch(sql)
+                .expect("change");
+            let result = open_older(&path, Access::ReadOnly);
+            assert_eq!(result.is_ok(), accepted, "{sql}: {:?}", result.err());
+        }
+        assert!(matches!(
+            open(&path, Access::ReadOnly),
+            Err(DbError::SchemaMismatch(_))
+        ));
     }
 
     #[test]

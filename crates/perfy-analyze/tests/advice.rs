@@ -15,8 +15,8 @@ use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::health::{DriveHealth, HealthReading};
 use perfy_analyze::advice::inputs::{
     AcPower, CommitDetail, CounterSpan, DiskProtocol, DiskSummary, DriveDay, DriveWrites,
-    EpisodeDays, IgpuUse, LatestFill, LinkKind, LogProvider, MemorySummary, NetworkSummary,
-    PowerLimitSummary, SocVoltageSummary, SystemLogEvent,
+    EpisodeDays, IgpuUse, LatestFill, LinkKind, LogDay, MemorySummary, NetworkSummary,
+    PowerLimitSummary, SocVoltageSummary, SystemEvent, SystemLog,
 };
 use perfy_analyze::advice::power_settings::{PowerReading, PowerState};
 use perfy_analyze::advice::wired_link::WiredLink;
@@ -42,6 +42,11 @@ fn dir() -> PathBuf {
 
 fn ts(days_ago: i64) -> Timestamp {
     Timestamp::from_secs(NOW - days_ago * DAY)
+}
+
+/// The System log read over the 30 days before NOW, without an event (G-01).
+fn quiet_log() -> SystemLog {
+    SystemLog::of_events(ts(30), ts(0), &[])
 }
 
 fn items_of(text: &str) -> Vec<Item> {
@@ -257,6 +262,7 @@ fn this_machine_gets_bios_expo_and_path_advice_but_not_re_size_bar_nor_a_page_fi
             State::InsufficientEvidence, // D12 2.0 GiB reserved, the integrated GPU's use not passed
             State::NotApplicable,        // D13 one core type
             State::NotApplicable,        // D14 not an Intel processor
+            State::InsufficientEvidence, // D15 the System log not passed
             State::InsufficientEvidence, // D16 no drive health readings in this summary
             State::InsufficientEvidence, // D17 the capture predates disk.<i>.system
             State::Ok,                   // D18 the Balanced plan, the power readings not passed
@@ -371,7 +377,7 @@ fn a_clean_machine_gets_no_advice() {
         disks: vec![nvme()],
         drive_writes: Vec::new(),
         network: Some(network(LinkKind::Ethernet, 0, 0)),
-        system_log: Some(Vec::new()),
+        system_log: Some(quiet_log()),
         workload_use: None,
         ..Telemetry::default()
     };
@@ -737,11 +743,11 @@ fn flash_history() -> Vec<ChangeEvent> {
 #[test]
 fn after_a_bios_flash_the_resets_and_the_watch_raise_alerts() {
     let telemetry = Telemetry {
-        system_log: Some(vec![SystemLogEvent {
-            at: ts(8),
-            provider: LogProvider::WheaLogger,
-            id: 19,
-        }]),
+        system_log: Some(SystemLog::of_events(
+            ts(30),
+            ts(0),
+            &[(ts(8), SystemEvent::CorrectedHardwareError)],
+        )),
         ..this_machine_telemetry()
     };
     let a = run(
@@ -1720,23 +1726,56 @@ fn random_case(rng: &mut Rng) -> Case {
         }
         n
     });
+    // G-01: the System log per day and kind: usable entries of every kind, and absurd ones (no event, times outside
+    // their day, a day that is not a midnight, the extremes of the time range, a window that runs backwards).
     let system_log = rng.chance(0.5).then(|| {
-        let ids = [
-            (LogProvider::WheaLogger, 19),
-            (LogProvider::KernelPower, 41),
-            (LogProvider::BugCheck, 7),
-        ];
-        (0..rng.below(3))
-            .map(|n| {
-                let i = usize::try_from(rng.below(3)).unwrap_or(0);
-                let (provider, id) = ids.get(i).copied().unwrap_or(ids[0]);
-                SystemLogEvent {
-                    at: Timestamp::from_secs(NOW - rng.range_i64(0, 20) * DAY + n as i64),
-                    provider,
-                    id,
+        let day_us = DAY * 1_000_000;
+        let days = (0..rng.below(6))
+            .map(|_| {
+                let kind = SystemEvent::ALL
+                    .get(usize::try_from(rng.below(7)).unwrap_or(0))
+                    .copied()
+                    .unwrap_or(SystemEvent::StopError);
+                let day =
+                    (NOW * 1_000_000).div_euclid(day_us) * day_us - rng.range_i64(0, 31) * day_us;
+                let first = day + rng.range_i64(0, day_us / 2);
+                let last = first + rng.range_i64(0, day_us / 2);
+                let count = u32::try_from(rng.range_i64(1, 150)).unwrap_or(1);
+                let entry = LogDay {
+                    day: Timestamp::from_micros(day),
+                    kind,
+                    count,
+                    capped: count >= 100,
+                    first: Timestamp::from_micros(first),
+                    last: Timestamp::from_micros(if count == 1 { first } else { last }),
+                };
+                match rng.below(8) {
+                    0 => LogDay { count: 0, ..entry },
+                    1 => LogDay {
+                        first: Timestamp::from_micros(last + 1),
+                        ..entry
+                    },
+                    2 => LogDay {
+                        day: Timestamp::from_micros(day + 1),
+                        ..entry
+                    },
+                    3 => LogDay {
+                        day: Timestamp::from_micros(i64::MIN),
+                        first: Timestamp::from_micros(i64::MIN),
+                        last: Timestamp::from_micros(i64::MAX),
+                        count: u32::MAX,
+                        ..entry
+                    },
+                    _ => entry,
                 }
             })
-            .collect()
+            .collect();
+        let (from, to) = if rng.chance(0.1) {
+            (ts(0), ts(30))
+        } else {
+            (ts(rng.range_i64(0, 31)), ts(0))
+        };
+        SystemLog { from, to, days }
     });
     // D11: an NVMe drive (an SSD by its health series when it is among the disks) with random fills and rates, and a
     // random latest reading (370, review F01: absurd ones included).
@@ -1888,11 +1927,10 @@ fn rules_never_cite_or_fire_on_evidence_they_were_not_given() {
                     Source::Change { key, at } => {
                         case.changes.iter().any(|c| &c.key == key && c.at == *at)
                     }
-                    Source::SystemLog(at) => case
-                        .telemetry
-                        .system_log
-                        .as_ref()
-                        .is_some_and(|l| l.iter().any(|x| x.at == *at)),
+                    // G-01: the time of an event of the log (the first or the last of a day), or the end of the read.
+                    Source::SystemLog(at) => case.telemetry.system_log.as_ref().is_some_and(|l| {
+                        l.to == *at || l.days.iter().any(|d| d.first == *at || d.last == *at)
+                    }),
                     Source::Fact(_) | Source::Derived(_) => true,
                     // DEC-206: D4's cause and episodes come from its memory telemetry.
                     Source::Cause | Source::When => {
@@ -2029,7 +2067,7 @@ fn advice_does_not_depend_on_input_order() {
         shuffle(rng, &mut shuffled.changes);
         shuffle(rng, &mut shuffled.telemetry.disks);
         if let Some(log) = shuffled.telemetry.system_log.as_mut() {
-            shuffle(rng, log);
+            shuffle(rng, &mut log.days);
         }
         // Item 410: D16's drives and D19's links.
         shuffle(rng, &mut shuffled.telemetry.drive_health);

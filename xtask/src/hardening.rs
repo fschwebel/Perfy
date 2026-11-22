@@ -20,7 +20,8 @@ pub const BINARY_DLLS: &[(&str, &[&str])] = &[
         // Native providers (PDH, D3DKMT in gdi32, configuration manager notifications, IP Helper, WLAN),
         // suspend and resume notifications (powrprof), pipe security, tokens and the PresentMon ETW session stop
         // (advapi32); M8: the Authenticode check of the PresentMon executable before every start (wintrust,
-        // crypt32; security-architecture.md section 3 step 5).
+        // crypt32; security-architecture.md section 3 step 5); G-01 (item 409): the System log read through the
+        // local event log service (wevtapi, `perfy_win::systemlog`).
         "perfy-collector",
         &[
             "pdh.dll",
@@ -32,6 +33,7 @@ pub const BINARY_DLLS: &[(&str, &[&str])] = &[
             "advapi32.dll",
             "wintrust.dll",
             "crypt32.dll",
+            "wevtapi.dll",
         ],
     ),
     (

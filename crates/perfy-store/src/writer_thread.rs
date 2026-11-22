@@ -119,6 +119,12 @@ enum Command {
         Box<crate::relabel::Rewrite>,
         mpsc::Sender<Result<crate::relabel::Applied, RelabelRefusal>>,
     ),
+    /// A batch of the System-log reader (G-01), stored at once in its own transaction; the answer comes after the
+    /// commit.
+    SystemEvents(
+        Box<crate::system_event::Batch>,
+        mpsc::Sender<Result<crate::system_event::Stored, String>>,
+    ),
 }
 
 /// Why the writer did not apply a relabel rewrite (N3R-F05).
@@ -471,6 +477,14 @@ impl State {
                     self.last_error = Some(format!("inventory: {e}"));
                 }
             }
+            Command::SystemEvents(batch, answer) => {
+                let stored = self.writer.record_system_events(&batch).map_err(|e| {
+                    let text = format!("system events: {e}");
+                    self.last_error = Some(text.clone());
+                    text
+                });
+                let _ = answer.send(stored);
+            }
             Command::Flush(answer) => {
                 let report = self.flush();
                 self.note_commits();
@@ -634,6 +648,21 @@ impl FrameSender {
                 mpsc::TrySendError::Full(_) => QUEUE_FULL.to_owned(),
                 mpsc::TrySendError::Disconnected(_) => STOPPED.to_owned(),
             })
+    }
+
+    /// Stores a batch of the System-log reader (G-01) and waits at most `timeout` for the commit, without waiting for
+    /// room in the queue: `Err` at once when it is full ([`QUEUE_FULL`]) or the writer thread has stopped, and when
+    /// the commit failed or did not answer in time. The reader keeps its batch and position on `Err` and reads them
+    /// again (the store keeps an event read twice once).
+    pub fn try_system_events(
+        &self,
+        batch: crate::system_event::Batch,
+        timeout: Duration,
+    ) -> Result<crate::system_event::Stored, String> {
+        self.try_ask(
+            |answer| Command::SystemEvents(Box::new(batch), answer),
+            timeout,
+        )
     }
 
     /// Sends a request and waits for its answer at most `timeout` after it is queued.

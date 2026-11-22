@@ -281,6 +281,16 @@ pub fn random_frame(
     frame(group, tick, &samples)
 }
 
+/// Makes the store of `conn`, created by this build, a file of the older schema `version` (0 or 1): the objects that
+/// schema v2 added are dropped (the `system_event` table, G-01) and `user_version` is set, so that the file has
+/// exactly the objects of its version.
+pub fn make_older(conn: &Connection, version: i64) {
+    conn.execute_batch("DROP TABLE system_event;")
+        .expect("the objects of v1");
+    conn.pragma_update(None, "user_version", version)
+        .expect("an older version");
+}
+
 /// Every row of the tables the job writes or deletes, for comparisons.
 pub fn dump(conn: &Connection) -> Vec<String> {
     let mut out = Vec::new();

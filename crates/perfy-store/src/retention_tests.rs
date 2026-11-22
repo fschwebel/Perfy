@@ -172,6 +172,12 @@ fn fill(dir: &Path) -> (Writer, SeriesId) {
         }
         insert_episode(conn, &episode(d)).expect("episode");
         insert_session(conn, &session(d)).expect("session");
+        // G-01: one System-log event a day, kept with the history tier.
+        conn.execute(
+            "INSERT INTO system_event (ts, kind, record) VALUES (?1, 4, ?2)",
+            (at.micros(), d + 1),
+        )
+        .expect("system event");
         if d % 10 == 0 {
             event::insert(
                 conn,
@@ -234,6 +240,7 @@ fn kept(conn: &Connection) -> BTreeMap<&'static str, Vec<i64>> {
         ("episodes", "SELECT end_ts FROM episode"),
         ("sessions", "SELECT end_ts FROM workload_session"),
         ("quarantine", "SELECT ts FROM quarantine"),
+        ("system events", "SELECT ts FROM system_event"),
     ] {
         out.insert(name, days(conn, sql));
     }
@@ -276,6 +283,7 @@ fn expected(p: &JobPolicy) -> BTreeMap<&'static str, Vec<i64>> {
     out.insert("episodes", history.clone());
     out.insert("sessions", history.clone());
     out.insert("quarantine", tenth(history.clone()));
+    out.insert("system events", history.clone());
     // old.exe ran on days 0-4: named while their process aggregates are kept.
     out.insert(
         "old.exe named",

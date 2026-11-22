@@ -1,5 +1,5 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-18 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
+19 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
 D1 BIOS update: advised (Warning, free, confidence medium)
   Update the BIOS: the BIOS is older than 1.A80 dated 2026-01-08, the newest release for this board in the facts file (recorded on 2026-10-06), and the processor runs microcode 0xB404027, older than 0xB404032, the first revision with AMD's security fix AMD-SB-7033 (EntrySign). Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
@@ -183,6 +183,11 @@ D12 Integrated graphics memory: insufficient evidence (Info, free)
     - telemetry mem.total: 61.6 GiB visible to Windows
   Missing:
     - telemetry gpu.util.3d of the integrated GPU (gpu.0) over the last 7 days
+
+D15 Crashes and restarts: insufficient evidence (Info, free)
+  The System log has not been read yet, so crashes and restarts are not known.
+  Missing:
+    - System log: BugCheck 1001, WHEA-Logger 18, Kernel-Power 41 and Display 4101 events (not read yet)
 
 D16 Drive health: insufficient evidence (Info, free)
   No drive health readings of the last 30 days are stored.

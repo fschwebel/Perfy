@@ -2411,3 +2411,62 @@ per zone on `chip/acpitz:<zone path>` (lower case; the window names it `Thermal 
   `PdhCollectQueryData` that blocks inside pdh.dll is covered only by the lane watchdog, as for every PDH source.
 - Not measured yet: the read as the service account (`NT SERVICE\Perfy`) on a laptop; the next release on the
   tester's laptop confirms it.
+
+## 20. System log events (collector, G-01, item 409)
+
+The `eventlog` source (`perfy-collector` `system_log.rs`, reader `perfy_win::systemlog`) reads seven events of the
+Windows System log, identified by provider and event ID only (`perfy_model::syslog::SystemEvent`, stored codes 1-7):
+
+| Code | Event | Provider name in the log | ID | Source checked (read 2026-11-22) |
+|---|---|---|---|---|
+| 1 | fatal hardware error | `Microsoft-Windows-WHEA-Logger` | 18 | WHEA-Logger manifest of Windows 11 (`wevtutil gp Microsoft-Windows-WHEA-Logger /ge /gm`): "A fatal hardware error has occurred. Reported by component: Processor Core"; provider name: Microsoft Learn, "Querying the System Event Log for Hardware Error Events" (2024-12-17) |
+| 2 | corrected hardware error | `Microsoft-Windows-WHEA-Logger` | 19 | the same manifest: "A corrected hardware error has occurred. Reported by component: Processor Core" |
+| 3 | corrected memory error | `Microsoft-Windows-WHEA-Logger` | 47 | the same manifest: "A corrected hardware error has occurred. Component: Memory" |
+| 4 | unexpected restart | `Microsoft-Windows-Kernel-Power` | 41 | Microsoft Learn, "Event ID 41 The system has rebooted without cleanly shutting down first" (2026-02-12) |
+| 5 | stop error | `Microsoft-Windows-WER-SystemErrorReporting` or `BugCheck` | 1001 | Microsoft Learn, "Troubleshoot stop errors: Best practices and dump configuration recommendations" (2026-02-12): "event ID 1001, Level: Error, and Source: BugCheck"; Windows 11 writes the provider name `Microsoft-Windows-WER-SystemErrorReporting`, whose display name is BugCheck (the publisher `BugCheck` has the same GUID; a filter on `BugCheck` found none of the development PC's 1001 events) |
+| 6 | graphics driver reset | `Display` | 4101 | Microsoft Learn (archived TechNet), "Event ID 4101 — Display Driver Timeout Detection and Recovery" (updated 2007-12-11); the classic source `Display` is registered on Windows 11 (`wevtutil gp Display`) |
+| 7 | low virtual memory warning | `Microsoft-Windows-Resource-Exhaustion-Detector` | 2004 | Microsoft Learn (archived), "Event ID 2004 — Resource Exhaustion Detector" (2010-02-02) |
+
+The same IDs of other providers are other events (the development PC's System log holds IDs 18 and 19 of the
+Windows Update client, Kernel-Boot, Wininit and TPM, and 2004 of the Setup provider), so a provider and an ID always
+go together. WHEA-Logger 17 (a corrected error, usually of a PCI Express link) is not read (D-09).
+
+- Read: `EvtQuery` on the System channel with an XPath filter on the seven provider and ID pairs, and for each event
+  only four System properties rendered through a values context (provider name, event ID, record ID, time created);
+  never the message text, the user SID, the computer name or the event data. Each rendered buffer is checked (four
+  values of the expected types, a NUL-terminated provider name inside the buffer, at most 256 UTF-16 units); an event
+  that does not render so is counted as malformed and left out.
+- Position: a read resumes after the record ID it stopped at, by an `EvtSeek` past a bookmark built for that ID, so
+  the event log service evaluates the filter only on the records written since. Measured on the development PC
+  (System log of 48 MB, 89 716 records, debug build, 2026-11-22): a read after the newest record 0.7 ms, after a record
+  9 000 records back 18 ms, the whole log 164 ms; the filtered first read of 30 days about 220 ms. The position (record
+  ID and its time created) is kept in the store (`job_state` `system_log/record`, `system_log/record_time`), so a
+  restart resumes there. Each poll reads the record at the position again: missing or with another time, the log was
+  cleared or wrapped past it, and the read starts from the oldest record with a time condition, from the end of the
+  covered time less 10 min. The first read ever covers the last 30 days, or the log's oldest record when it is younger.
+- Period: 5 min (sample group 5) on a slow lane of its own; the source describes no series. The Advice reads these
+  events per UTC day, and the stability watch and D15 over 14 and 30 days, so minutes of delay change no conclusion;
+  after an unexpected restart the events are stored within 5 minutes of the collector's start. A poll costs the
+  event log service about 1 to 20 ms; a shorter period would add nothing the Advice uses.
+- Bounds: at most 2 048 events per poll and a 20 s budget per call (under the lane's 30 s soft budget and 60 s hard
+  limit); a flood is read 2 048 events a poll from the position, the coverage ending at the last event read. The store
+  keeps at most 100 events of one kind per UTC day (`MAX_PER_KIND_DAY`; a day at the cap reads "at least"). An event
+  whose time is before 2000 or more than a day after the tick is refused as absurd.
+- Store: each event once in `system_event` (time created, kind, record ID; storage-format.md §3), sent to the writer
+  thread with `FrameSender::try_system_events` (never waiting for room in the queue; a batch the store does not take is
+  kept and sent again at the next poll before any read), with the coverage `system_log/from` and `system_log/until`.
+  The Advice reads the last 30 days per day and kind within the coverage (`StoreView::system_log`).
+- Failures (AGENTS.md §15): access denied makes the source `Unavailable{NeedsElevation}`, an absent channel
+  `Unavailable{NotPresent}`, a filter the service refuses `Unavailable{NotSupported}`; an unreachable event log service
+  (RPC errors), a time-out or a store that does not take the batch is `Transient`. A hung call is the lane watchdog's
+  (`Unavailable{Hung}` after 60 s). None stops the collector's start. Fault tests: `system_log_tests.rs` (each error,
+  absurd and unrelated records, a flood, a cleared log, a store that refuses, a hang in the runtime next to a 1 s source
+  whose samples reach the store meanwhile) and the reader's own (`perfy_win::systemlog`: malformed buffers, 20 000
+  seeded cases, an absent channel, a refused query).
+- Access as the service (`NT SERVICE\Perfy`): the System channel's access list (`wevtutil gl System`, `channelAccess`,
+  development PC, 2026-11-22) is `O:BAG:SYD:(A;;0xf0007;;;SY)(A;;0x7;;;BA)(A;;0x3;;;BO)(A;;0x5;;;SO)(A;;0x1;;;IU)`
+  `(A;;0x3;;;SU)(A;;0x1;;;S-1-5-3)(A;;0x2;;;S-1-5-33)(A;;0x1;;;S-1-5-32-573)`: SU, the SERVICE group (S-1-5-6) that
+  every service's token holds, may read (0x1) and write (0x2). The service account therefore reads the log through
+  that entry. *(Not measured as the service: the console host runs as the user, an interactive user (IU, read); the
+  next staged install checks the source's status in the service.)*
+- Window: the source has no display name in the window's Sources table yet (an unknown source keeps its id there).

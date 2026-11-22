@@ -1290,6 +1290,16 @@ impl Writer {
         crate::inventory::record_families_with(&mut self.conn, reading, &mut self.inventory_keys)
             .map_err(|e| WriterError::from(e).classify())
     }
+
+    /// Stores a batch of the System-log reader (G-01) with its coverage, in a transaction of its own
+    /// ([`crate::system_event::record`]).
+    pub fn record_system_events(
+        &mut self,
+        batch: &crate::system_event::Batch,
+    ) -> Result<crate::system_event::Stored, WriterError> {
+        crate::system_event::record(&mut self.conn, batch)
+            .map_err(|e| WriterError::from(e).classify())
+    }
 }
 
 /// A sample that is invalid and unflagged: the series had no sample at that tick.

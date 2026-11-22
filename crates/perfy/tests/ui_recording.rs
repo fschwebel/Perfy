@@ -413,8 +413,9 @@ fn only_the_choice_in_force_states_what_it_takes_away_in_both_themes() {
         );
         let week = value_of(&h, &warning_name(Choice::OneWeek));
         assert!(week.starts_with("With 1 week: "), "{week}");
+        // G-01 (item 409): D15's 30 days of System-log events are kept with the history tier.
         assert!(
-            week.contains("4 setup checks and the workload advice lack evidence"),
+            week.contains("5 setup checks and the workload advice lack evidence"),
             "{week}"
         );
         assert!(week.contains("Compare reaches back 1 week"), "{week}");

@@ -36,7 +36,12 @@ Advice page, report, Annotate/Mark, Compare statistics).
   BIOS version and date, microcode, drivers, Windows build, power plan, HAGS, VBS/HVCI state, pagefile configuration,
   `.wslconfig` hash, PATH-directory ACLs, BitLocker state (agent, shell property `System.Volume.BitLockerProtection`).
 - Label rollups, episodes and sessions from the classifier.
-- System-log events for the stability watch (§5).
+- System-log events (G-01, REL-F10, item 409): the events the collector's `eventlog` source stored
+  ([sensors.md](sensors.md) §20), per UTC day and kind with the first and last time, over the last 30 days within what
+  it covered (`inputs::SystemLog`): WHEA-Logger 18, 19 and 47, Kernel-Power 41, BugCheck 1001, Display 4101 and
+  Resource-Exhaustion-Detector 2004. Read by the stability watch (§5), D4 and D15. A day of one kind holds at most 100
+  stored events and then reads "at least"; an entry that cannot be a reading (no event, times outside its day, a day
+  given twice) is left out, and a window that runs backwards is no reading (`LogDay::usable`, `SystemLog::usable`).
 - Part-number decoder (Corsair, G.Skill, Kingston, Crucial, TeamGroup; Samsung and Lexar DDR4, JEDEC only): SMBIOS
   reports only the JEDEC speed, so the rated EXPO profile comes from the part number.
 - Platform-facts file (§6.4).
@@ -62,6 +67,7 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 | D12 | integrated graphics that reserve at least 1 GiB of RAM and did no work next to a discrete card (CS-C3) | insufficient evidence: 2.0 GiB reserved by the Radeon graphics, their use not passed to the advisor yet | Set the UMA frame buffer to its minimum, or turn the integrated graphics off | free |
 | D13 | a processor with P-cores and E-cores with Game Mode off, the Power saver plan or the Best power efficiency mode (CS-C3) | not applicable (one core type) | Turn Game Mode on; Balanced plan; another power mode | free |
 | D14 | Intel PL1 or PL2 above Intel's figure for the model, or no effective limit (CS-C3) | not applicable (AMD) | Information: the limits are BIOS settings the user decides | - |
+| D15 | stop errors, fatal hardware errors, unexpected restarts or graphics driver resets in the System log over 30 days (G-01) | read from the System log once the `eventlog` source has stored it | Microsoft's steps for a stop error or a fatal hardware error; information with the counts otherwise | free |
 | D16 | a drive's SMART 5, 197 or 198 count or NVMe media errors rose in the last 30 days, an NVMe critical warning, or 100 % of its rated endurance used (item 410) | no health reading in the fixture summary | Back up the drive's data first, then run its maker's diagnostic tool | free |
 | D17 | how full the disk that holds Windows is (item 410) | the capture predates `disk.<i>.system` | Information: Microsoft's free space figures for updates, and where Windows shows and frees space | - |
 | D18 | the Power saver plan, the Best power efficiency mode or Energy saver while plugged in, on every PC (item 410) | Balanced plan; the power readings not in the fixture summary | Select Balanced, another power mode, or turn Energy saver off, unless X3D configuration or Hybrid processor setup gives the step | free |
@@ -173,7 +179,8 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 - Two dual-rank DIMMs: AMD's official speed is DDR5-5600, so 6000 MT/s is an overclock.
 - Safety: the first boot may train memory for several minutes; do not power off. Run a dedicated memory stress test
   for several hours, then the 14-day stability watch (§5) runs automatically. While the System log is not read (no
-  source yet), the step instead tells the user which events to look for in Event Viewer over 14 days (H1-08,
+  events stored by the `eventlog` source in the last 30 days, G-01), the step instead tells the user which events to
+  look for in Event Viewer over 14 days (H1-08,
   BC-1013): WHEA-Logger 18, 19 or 47, Kernel-Power 41 or BugCheck 1001 that appear after the change (382: WHEA-Logger
   17 is a corrected PCI Express error, not a memory error, and is not named). D-09 (2026-11-22): while the System log
   is read, the step names the same events ("Perfy then watches the System log for 14 days for WHEA-Logger events 18,
@@ -320,13 +327,25 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   consecutive seconds (Windows did not, or could not, enlarge it). Otherwise D4 is information (state ok, severity
   Info): with a page file Windows manages whose limit rose, "Windows enlarged the page file N times when the commit
   charge (the memory programs reserved) reached the commit limit (the limit rose to X GiB), as it is designed to;
-  Perfy does not read whether a program was refused memory", with one optional step (a
+  Perfy does not read whether a program was refused memory" (with the System log read, the clause after the semicolon
+  is what the log shows instead, G-01 below), with one optional step (a
   custom initial size to avoid the waits while Windows enlarges it, its maximum never below the largest page file
   Windows used, which the step gives, and the dialog's path); without a rise, "Windows manages the page file and
   could still enlarge it: the charge never stayed at 98 % of an unchanged limit for 10 s" (382: no "nothing
-  failed", since the Resource-Exhaustion-Detector events are not read); without recurrence, the days and the longest
-  episode against the thresholds. A rise counts once per run of consecutive rising seconds after a second at 90 %. The
-  Resource-Exhaustion-Detector events of the System log are not read, which the item names as a missing input.
+  failed"); without recurrence, the days and the longest
+  episode against the thresholds. A rise counts once per run of consecutive rising seconds after a second at 90 %.
+- Windows' low virtual memory warnings (G-01, REL-F10, item 409; `rules::d4_low_memory`): Resource-Exhaustion-Detector
+  2004, "Windows successfully diagnosed a low virtual memory condition", which Windows logs when "the system commit
+  charge reaches a critical level" (Microsoft Learn, archived, "Event ID 2004 — Resource Exhaustion Detector",
+  2010-02-02, read 2026-11-22). The same page calls it "a normal condition" that needs no action, so D4 takes the
+  warnings as evidence that Windows ran short of virtual memory, never as a trigger: they change no state, step or
+  figure. With the System log read, D4 cites their count over the window read (an evidence line
+  "Resource-Exhaustion-Detector 2004: N from <day> to <day>") and says it in plain words, "Windows logged a low virtual
+  memory warning 3 times from 2026-10-23 to 2026-11-22, the last on 2026-11-20" or "Windows logged no low virtual
+  memory warning from ... to ...": in the summary of a page file Windows enlarged, in place of "Perfy does not read
+  whether a program was refused memory", and as a note of every other concluded item. While the log is not read, the
+  missing input "System log: Resource-Exhaustion-Detector events (a program refused memory) are not read, so whether
+  anything failed is not known" stays (in the branches past the cap check, as before).
 - Confidence (245): the readings are measured (the ok verdicts on the readings alone stay high), what they mean for
   the page file is inferred, so advice, the growth information and "a stress test or a leak" are at most medium.
 - The RAM (245): "the RAM was short too" needs 60 s or more below 10 % available on 2 days or more; less is a
@@ -857,6 +876,46 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   (`cpus::INTEL_FACTS_CONFIRMED`). The lock bit of `MSR_PKG_POWER_LIMIT` has no series and is not shown.
 - The collector does not pass `power_limits` yet (the broker series are planned, track B).
 
+### D15 Crashes and restarts
+
+G-01 (REL-F10, RD-09, item 409; `advice::crashes`). Inputs: the System log as stored (§2), its stop errors (BugCheck
+1001), fatal hardware errors (WHEA-Logger 18), unexpected restarts (Kernel-Power 41) and graphics driver resets
+(Display 4101) over the last 30 days (`lookback::SYSTEM_LOG_DAYS`) within the window read, counted per kind with the
+date of the last one. Kept with the history tier (`lookback` D15, 30 days).
+
+- Sources (read 2026-11-22). Steps only where Microsoft documents them (DEC-247):
+  - a stop error: Microsoft Support, "Troubleshooting Windows unexpected restarts and stop code errors" (no date
+    shown): remove hardware added before the errors, check Device Manager for a device marked with an exclamation
+    point, keep 10 % to 15 % of the drive free and install the latest updates, then restore Windows to a restore point.
+    The page's safe-mode step is left out: Perfy runs, so Windows starts.
+  - a fatal hardware error: Microsoft Learn, "Bug Check 0x124 WHEA_UNCORRECTABLE_ERROR" (2022-12-12), Cause: "If
+    over-clocking has been enabled, try disabling it. Confirm that any cooling systems such as fans are functional. Run
+    system diagnostics to confirm that the system memory isn't defective." (Windows Memory Diagnostic, `mdsched`).
+  - an unexpected restart: Microsoft Learn, "Event ID 41 The system has rebooted without cleanly shutting down first"
+    (2026-02-12): Windows logs it after a stop error, a power cut, the power button held down or a PC that stopped
+    responding, and tells them apart only in the event data (BugcheckCode, PowerButtonTimestamp), which Perfy does not
+    read; its troubleshooting steps depend on that data, so D15 gives none for restarts alone.
+  - a graphics driver reset: Microsoft Learn (archived), "Event ID 4101 — Display Driver Timeout Detection and
+    Recovery" (updated 2007-12-11): Windows resets a graphics driver that stopped responding for 2 seconds; the reset
+    names no cause, and the page's steps (a newer driver, the TDR registry delay) are not judged (RD-10), so D15 gives
+    none.
+- States: insufficient evidence without the System log or with a window that runs backwards ("The System log has not
+  been read yet, so crashes and restarts are not known."; missing input "System log: BugCheck 1001, WHEA-Logger 18,
+  Kernel-Power 41 and Display 4101 events (not read yet)"). Information (ok, Info, confidence high "read from the
+  Windows System log") with no event ("The System log records no stop error, fatal hardware error, unexpected restart
+  or graphics driver reset from 2026-10-23 to 2026-11-22."). Advised (Warning, free) with a stop error or a fatal
+  hardware error: the steps of the hardware page first (overclock off, cooling, memory test), then those of the stop
+  error page. Information otherwise (unexpected restarts or graphics driver resets alone), with the counts.
+- Texts (§12.7): "The System log records 2 stop errors (the last on 2026-11-20) and 3 unexpected restarts (the last
+  on 2026-11-20) from 2026-10-23 to 2026-11-22: Windows stopped or restarted without closing the programs, which loses
+  their unsaved work."; with graphics driver resets alone the reason after the colon is "the graphics driver stopped
+  responding for 2 seconds or more and Windows reset it, which makes the display freeze or flicker". A day at the
+  store's cap reads "at least" ("at least 100 graphics driver resets"). Notes say what an unexpected restart and a
+  graphics driver reset are, and that the reset names no cause. Evidence: one line per kind ("BugCheck 1001: 2 from
+  2026-10-23 to 2026-11-22"), at the time of the last event.
+- Tests: `crashes_tests.rs` (each state, the step order, the window, the cap, absurd entries, the certainty sentence,
+  the wording check); the advice property test draws random System logs with absurd entries; the collector's
+  `system_log_tests.rs` takes stored events through `advice_cmd::evaluate`.
 ### D16 Drive health
 
 - Item 410 (2026-11-22, gap G-02 of the coverage catalogue, review-notes/advice-reliability-2026-11-22/W5-coverage.md):
@@ -1053,9 +1112,19 @@ GPU's `off` replaced by the discrete GPU's `on`) is not cited.
 
 ## 5. Stability watch (after a memory change)
 
-- 250 (AR-11, DEC-207): the watch is not shown while the System log is not read (`Telemetry::system_log` `None`, no
-  reader yet; D2's step names the events to look for in Event Viewer instead), and a watch that found no event is not
-  shown after its 14-day window; one that found events stays an alert.
+- 250 (AR-11, DEC-207): the watch is not shown while the System log is not read (`Telemetry::system_log` `None`: no
+  event stored by the `eventlog` source in the last 30 days, or a window that runs backwards; D2's step names the
+  events to look for in Event Viewer instead), and a watch that found no event is not shown after its 14-day window;
+  one that found events stays an alert.
+- Input (G-01, REL-F10, item 409): the stored System log per UTC day and kind (§2, [sensors.md](sensors.md) §20),
+  which made the watch run for the first time. Each day of a watched kind from the change to the end of the watch
+  counts (`SystemLog::in_span`); on the day of the change, a day whose last event is after the change counts as at
+  least one event and one whose events are all before it counts none (the first and last times are known, the others
+  not), so the summary then reads "At least 1 System-log error event since the memory change on ..."; a day at the
+  store's cap counts as at least its count. Evidence: one line per day and kind ("WHEA-Logger 19: 3 on 2026-11-20",
+  "Kernel-Power 41: at least 1 on 2026-11-19"). A note says when the log was read only from a day after the change
+  ("The System log was read from <day> only: events between the change and that day are not known.") or last read
+  more than a day before now ("The System log was last read on <day>: later events are not known yet.").
 
 - Starts when a change event shows a new memory configuration (for example EXPO enabled); runs 14 days. A configuration
   is new for a slot: at each time of a `memory.<i>` change, newest first, the modules just before and just after are
@@ -2169,8 +2238,9 @@ facts table is `advice::cpus` (§6.4, CS-C1).
     `configured_voltage` or replaces a `memory.<i>.part_number` (keys that appear or disappear, and lower speeds,
     do not start it: a newer collector adds keys, and a rollback is the safe direction): 14
     days of System-log events WHEA-Logger 18, 19 and 47 (not 17, D-09), Kernel-Power 41 and BugCheck 1001; any
-    event is an alert with the rollback path (and a note when the configuration has changed since); otherwise "watching until" the end date, then ok. Without a System-log source the
-    watch reports insufficient evidence. The Application log is not used.
+    event is an alert with the rollback path (and a note when the configuration has changed since); otherwise "watching until" the end date, then ok. Without the
+    System log (no events stored by the `eventlog` source, G-01) the watch is not shown (250). The Application log is
+    not used.
   - D5 change history, inside the D5 X3D configuration card (one card; BC-590), while D5 applies: within the last
     7 days [P], the power plan leaving Balanced (D-05), the V-Cache service leaving `running`, the driver removed, or
     Game Mode turned off; a key not read in one snapshot is no change by itself (BC-313): each value is compared with the last value
@@ -2446,16 +2516,19 @@ request).
 ### 12.2c Lookbacks and recorded time (#87, #88)
 
 `perfy_analyze::advice::lookback::LOOKBACKS` lists how far back each rule reads and which store tier keeps that data
-(DEC-183, RS-2): D2 30 days of SoC voltage (raw) and its 14-day watch (System log and inventory changes, kept
-whatever the history choice), D4 7 days (raw), D5 7 days of changes (kept), D7 1 day of traffic (raw) and 30 days of
+(DEC-183, RS-2): D2 30 days of SoC voltage (raw) and its 14-day watch (the System-log events, stored since G-01 and
+kept with the history tier), D4 7 days (raw), D5 7 days of changes (kept), D7 1 day of traffic (raw) and 30 days of
 episodes, D11 90 days of fill and write history (minute rollups), D12 and D14 7 days (raw), D13 30 days of workload
-labels (whether a game ran, T5-33), D1 400 days of changes (kept), and the telemetry rules 30 days of labels,
+labels (whether a game ran, T5-33), D15 30 days of System-log events (history tier, G-01), D1 400 days of changes
+(kept), and the telemetry rules 30 days of labels,
 sessions and episodes plus raw data for the headroom and the stress check. `lookback::lacking(tiers)` gives the rows
 a history choice does not reach back to, for the Settings warning: each row reads "Advice, Commit pressure: needs 1
 week of history for the memory and commit peaks" (the page's title of the check when the window holds the advice,
-"Workload advice" for the telemetry rules), and the summary counts the setup checks, not the rows ("4 setup checks
-and the workload advice lack evidence", T5-08). 1 day lacks every row of more than a day, 1 week the 30- and 90-day
-rows, 1 month D11 only, 1 year and longer none. The texts that name these lengths
+"Workload advice" for the telemetry rules), and the summary counts the setup checks, not the rows ("5 setup checks
+and the workload advice lack evidence" for 1 week since G-01, T5-08). 1 day lacks every row of more than a day, 1
+week the 14-, 30- and 90-day rows, 1 month D11 only, 1 year and longer none. D4's 30 days of low virtual memory
+warnings have no row: they add evidence to D4's 7-day verdict, and its texts give the span the log covered. The texts
+that name these lengths
 take them from the table; the collector's own constants (`advice_cmd::SOC_DAYS`, `MEMORY_DAYS`, `NETWORK_HOURS`,
 `CHANGE_DAYS`, `advice_cpu::CPU_DAYS`, `advice_drive::DRIVE_DAYS`, `workload_cmd::WORKLOAD_DAYS`) still hold the same
 values and are to read the table.

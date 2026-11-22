@@ -2,7 +2,7 @@
 #![allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 use super::*;
-use crate::advice::inputs::LogProvider;
+use crate::advice::inputs::{LogDay, SystemEvent, SystemLog};
 use perfy_model::inventory::{Item as InvItem, Snapshot};
 
 /// 2026-10-04T12:00:00Z.
@@ -146,18 +146,28 @@ fn expo_on(days_ago: i64) -> Vec<ChangeEvent> {
     )]
 }
 
-fn event(days_ago: i64, provider: LogProvider, id: u32) -> SystemLogEvent {
-    SystemLogEvent {
-        at: Timestamp::from_secs(NOW - days_ago * DAY),
-        provider,
-        id,
-    }
+fn event(days_ago: i64, kind: SystemEvent) -> (Timestamp, SystemEvent) {
+    (Timestamp::from_secs(NOW - days_ago * DAY), kind)
+}
+
+/// The System log read over the 30 days before NOW, holding `events`.
+fn log_of(events: &[(Timestamp, SystemEvent)]) -> SystemLog {
+    SystemLog::of_events(
+        Timestamp::from_secs(NOW - 30 * DAY),
+        Timestamp::from_secs(NOW),
+        events,
+    )
+}
+
+/// The System log read over the 30 days before NOW, without an event.
+fn quiet() -> SystemLog {
+    log_of(&[])
 }
 
 #[test]
 fn stability_watch_runs_for_fourteen_days_after_a_memory_change() {
-    let item =
-        stability_watch(None, &expo_on(3), Some(&[]), Timestamp::from_secs(NOW)).expect("watch");
+    let item = stability_watch(None, &expo_on(3), Some(&quiet()), Timestamp::from_secs(NOW))
+        .expect("watch");
     assert_eq!(
         item.state,
         State::Watching {
@@ -168,42 +178,243 @@ fn stability_watch_runs_for_fourteen_days_after_a_memory_change() {
 
 #[test]
 fn stability_watch_alerts_on_whea_errors_in_the_window_only() {
-    let log = [
-        event(5, LogProvider::WheaLogger, 19), // before the change: ignored
-        event(2, LogProvider::WheaLogger, 1),  // not a watched event id
-        event(1, LogProvider::WheaLogger, 19),
-    ];
+    let log = log_of(&[
+        event(5, SystemEvent::CorrectedHardwareError), // before the change: ignored
+        event(2, SystemEvent::GraphicsDriverReset),    // read, but not a watched event
+        event(1, SystemEvent::CorrectedHardwareError),
+    ]);
     let item =
         stability_watch(None, &expo_on(3), Some(&log), Timestamp::from_secs(NOW)).expect("watch");
     assert_eq!(item.state, State::Alert);
     assert_eq!(item.evidence.len(), 2, "the change and one event");
+    assert!(
+        item.summary
+            .starts_with("1 System-log error event since the memory change on 2026-10-01."),
+        "{}",
+        item.summary
+    );
 }
 
-/// D-09: WHEA-Logger event 17 is a corrected error, usually of a PCI Express link, logged on some PCs before any
-/// memory change; it raised the alert whose step rolls the memory back. Events 18, 19 and 47 still count.
+/// D-09: WHEA-Logger event 17 (a corrected error, usually of a PCI Express link) is not read at all (G-01), and the
+/// events read for other checks (graphics driver resets, low virtual memory warnings) raise no alert; WHEA-Logger
+/// 18, 19 and 47, Kernel-Power 41 and BugCheck 1001 do.
 #[test]
-fn stability_watch_does_not_count_whea_logger_event_17() {
-    let watch = |id: u32| {
-        let log = [event(1, LogProvider::WheaLogger, id)];
+fn stability_watch_counts_the_watched_events_only() {
+    let watch = |kind: SystemEvent| {
+        let log = log_of(&[event(1, kind)]);
         stability_watch(None, &expo_on(3), Some(&log), Timestamp::from_secs(NOW)).expect("watch")
     };
-    let corrected = watch(17);
     assert_eq!(
-        corrected.state,
-        State::Watching {
-            until: Date::new(2026, 10, 15)
-        }
+        SystemEvent::classify("Microsoft-Windows-WHEA-Logger", 17),
+        None
     );
-    assert_eq!(corrected.evidence.len(), 1, "the change only");
-    for id in [18, 19, 47] {
-        assert_eq!(watch(id).state, State::Alert, "WHEA-Logger {id}");
+    for kind in [
+        SystemEvent::GraphicsDriverReset,
+        SystemEvent::LowVirtualMemory,
+    ] {
+        let item = watch(kind);
+        assert_eq!(
+            item.state,
+            State::Watching {
+                until: Date::new(2026, 10, 15)
+            },
+            "{kind:?}"
+        );
+        assert_eq!(item.evidence.len(), 1, "the change only");
     }
+    for kind in WATCHED {
+        assert_eq!(watch(kind).state, State::Alert, "{kind:?}");
+    }
+}
+
+const WATCHED: [SystemEvent; 5] = crate::advice::inputs::WATCHED_EVENTS;
+
+/// G-01: the input is per UTC day: on the day of the change, a day whose last event is after the change counts as at
+/// least one event, a day whose events are all before it counts none; a day at the store's cap counts as at least its
+/// count.
+#[test]
+fn the_day_of_the_change_counts_only_what_is_after_the_change() {
+    let at = |s: i64| Timestamp::from_secs(s);
+    // expo_on(3): the change at NOW - 3 days, 12:00 UTC.
+    let change = NOW - 3 * DAY;
+    let day = (change / DAY) * DAY;
+    let entry = |first: i64, last: i64, count: u32, capped: bool| LogDay {
+        day: at(day),
+        kind: SystemEvent::UnexpectedRestart,
+        count,
+        capped,
+        first: at(first),
+        last: at(last),
+    };
+    let watch = |days: Vec<LogDay>| {
+        let log = SystemLog {
+            from: at(NOW - 30 * DAY),
+            to: at(NOW),
+            days,
+        };
+        stability_watch(None, &expo_on(3), Some(&log), at(NOW)).expect("watch")
+    };
+    let before = watch(vec![entry(day + 60, change - 60, 3, false)]);
+    assert!(matches!(before.state, State::Watching { .. }), "{before:?}");
+    let around = watch(vec![entry(day + 60, change + 60, 3, false)]);
+    assert_eq!(around.state, State::Alert);
+    assert!(
+        around
+            .summary
+            .starts_with("At least 1 System-log error event since the memory change"),
+        "{}",
+        around.summary
+    );
+    assert!(
+        around
+            .evidence
+            .iter()
+            .any(|e| e.value == "Kernel-Power 41: at least 1 on 2026-10-01"),
+        "{:?}",
+        around.evidence
+    );
+    let next = |n: u32, capped: bool| LogDay {
+        day: at(day + DAY),
+        kind: SystemEvent::CorrectedMemoryError,
+        count: n,
+        capped,
+        first: at(day + DAY + 10),
+        last: at(day + DAY + 20),
+    };
+    let exact = watch(vec![next(5, false)]);
+    assert!(
+        exact.summary.starts_with("5 System-log error events since"),
+        "{}",
+        exact.summary
+    );
+    let capped = watch(vec![next(100, true)]);
+    assert!(
+        capped
+            .summary
+            .starts_with("At least 100 System-log error events since"),
+        "{}",
+        capped.summary
+    );
+}
+
+/// G-01, AGENTS.md section 15: entries that cannot be a reading (no event, the first after the last, times outside
+/// their day, a day that is not a midnight, a day repeated) and a read window that runs backwards never raise the
+/// alert and never fail; a log read only from after the change, or last read days ago, says so.
+#[test]
+fn absurd_log_entries_raise_nothing() {
+    let at = |s: i64| Timestamp::from_secs(s);
+    let day = ((NOW - DAY) / DAY) * DAY;
+    let good = LogDay {
+        day: at(day),
+        kind: SystemEvent::StopError,
+        count: 2,
+        capped: false,
+        first: at(day + 10),
+        last: at(day + 20),
+    };
+    for bad in [
+        LogDay { count: 0, ..good },
+        LogDay {
+            first: at(day + 30),
+            ..good
+        },
+        LogDay {
+            last: at(day + DAY + 5),
+            ..good
+        },
+        LogDay {
+            first: at(day - 5),
+            ..good
+        },
+        LogDay {
+            day: at(day + 7),
+            ..good
+        },
+        LogDay { count: 1, ..good },
+        LogDay {
+            day: Timestamp::from_micros(i64::MAX),
+            first: Timestamp::from_micros(i64::MAX),
+            last: Timestamp::from_micros(i64::MAX),
+            ..good
+        },
+    ] {
+        let log = SystemLog {
+            from: at(NOW - 30 * DAY),
+            to: at(NOW),
+            days: vec![bad],
+        };
+        let item = stability_watch(None, &expo_on(3), Some(&log), at(NOW)).expect("watch");
+        assert!(
+            matches!(item.state, State::Watching { .. }),
+            "{bad:?}: {item:?}"
+        );
+    }
+    let backwards = SystemLog {
+        from: at(NOW),
+        to: at(NOW - DAY),
+        days: vec![good],
+    };
+    assert!(stability_watch(None, &expo_on(3), Some(&backwards), at(NOW)).is_none());
+    let twice = SystemLog {
+        from: at(NOW - 30 * DAY),
+        to: at(NOW),
+        days: vec![good, LogDay { count: 5, ..good }],
+    };
+    let item = stability_watch(None, &expo_on(3), Some(&twice), at(NOW)).expect("watch");
+    assert!(
+        matches!(item.state, State::Watching { .. }),
+        "a day given twice: {item:?}"
+    );
+    let once = SystemLog {
+        days: vec![good],
+        ..twice
+    };
+    let item = stability_watch(None, &expo_on(3), Some(&once), at(NOW)).expect("watch");
+    assert!(
+        item.summary.starts_with("2 System-log error events"),
+        "{}",
+        item.summary
+    );
+    let late = SystemLog {
+        from: at(NOW - DAY),
+        to: at(NOW - 2 * 3600),
+        days: Vec::new(),
+    };
+    let item = stability_watch(None, &expo_on(3), Some(&late), at(NOW)).expect("watch");
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.starts_with("The System log was read from 2026-10-03 only")),
+        "{:?}",
+        item.notes
+    );
+    let stale = SystemLog {
+        from: at(NOW - 30 * DAY),
+        to: at(NOW - 2 * DAY),
+        days: Vec::new(),
+    };
+    let item = stability_watch(None, &expo_on(3), Some(&stale), at(NOW)).expect("watch");
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.starts_with("The System log was last read on 2026-10-02")),
+        "{:?}",
+        item.notes
+    );
 }
 
 #[test]
 fn stability_watch_completes_without_events() {
     // 250 (DEC-207): a time-bound check that found nothing expires after its window.
-    assert!(stability_watch(None, &expo_on(20), Some(&[]), Timestamp::from_secs(NOW)).is_none());
+    assert!(
+        stability_watch(
+            None,
+            &expo_on(20),
+            Some(&quiet()),
+            Timestamp::from_secs(NOW)
+        )
+        .is_none()
+    );
 }
 
 /// 250 (DEC-207): the post-BIOS check is shown for 14 days after the BIOS change, then expires.
@@ -224,7 +435,7 @@ fn post_bios_expires_after_its_window() {
 #[test]
 fn only_a_higher_speed_or_voltage_or_new_modules_start_the_watch() {
     let now = Timestamp::from_secs(NOW);
-    let starts = |c: ChangeEvent| stability_watch(None, &[c], Some(&[]), now).is_some();
+    let starts = |c: ChangeEvent| stability_watch(None, &[c], Some(&quiet()), now).is_some();
     assert!(starts(change(
         1,
         "memory.0.configured_voltage",
@@ -265,7 +476,7 @@ fn a_part_number_that_reads_a_placeholder_on_one_side_starts_no_watch() {
             ("memory.0.part_number", new),
         ]);
         let c = change(1, "memory.0.part_number", Some(old), Some(new));
-        stability_watch(Some(&slot), &[c], Some(&[]), now).is_some()
+        stability_watch(Some(&slot), &[c], Some(&quiet()), now).is_some()
     };
     assert!(
         !starts("Unknown", "F5-6000J3040G32GX2-FX5"),
@@ -379,7 +590,7 @@ fn x3d_history_compares_the_last_known_value_across_a_value_not_read() {
 #[test]
 fn a_watch_alert_says_when_the_configuration_changed_since() {
     let s = snap(&[("memory.0.configured_speed", "4800 MT/s")]);
-    let log = [event(1, LogProvider::BugCheck, 1001)];
+    let log = log_of(&[event(1, SystemEvent::StopError)]);
     let now = Timestamp::from_secs(NOW);
     let item = stability_watch(Some(&s), &expo_on(3), Some(&log), now).expect("watch");
     assert_eq!(item.state, State::Alert);
@@ -394,7 +605,7 @@ fn a_watch_alert_says_when_the_configuration_changed_since() {
 #[test]
 fn a_watch_alert_does_not_ask_to_roll_back_a_speed_already_lowered() {
     let s = snap(&[("memory.0.configured_speed", "4800 MT/s")]);
-    let log = [event(1, LogProvider::BugCheck, 1001)];
+    let log = log_of(&[event(1, SystemEvent::StopError)]);
     let item = stability_watch(Some(&s), &expo_on(3), Some(&log), Timestamp::from_secs(NOW))
         .expect("watch");
     assert!(
@@ -811,7 +1022,7 @@ fn a_shift_of_modules_starts_no_watch_but_a_new_module_in_a_slot_does() {
     let now = Timestamp::from_secs(NOW);
     let (snapshot, changes) = four_modules(true, "6000 MT/s");
     assert!(
-        stability_watch(Some(&snapshot), &changes, Some(&[]), now).is_none(),
+        stability_watch(Some(&snapshot), &changes, Some(&quiet()), now).is_none(),
         "the shift is no memory change"
     );
     // A new kit Z in DIMMA2 (memory.0 since the removal) one day ago.
@@ -829,7 +1040,7 @@ fn a_shift_of_modules_starts_no_watch_but_a_new_module_in_a_slot_does() {
         })
         .collect();
     let replaced = Snapshot::new(Timestamp::from_secs(NOW), items).expect("snapshot");
-    let item = stability_watch(Some(&replaced), &changes_z, Some(&[]), now).expect("watch");
+    let item = stability_watch(Some(&replaced), &changes_z, Some(&quiet()), now).expect("watch");
     assert_eq!(
         item.evidence.first().map(|e| e.source.clone()),
         Some(Source::Change {
@@ -841,7 +1052,7 @@ fn a_shift_of_modules_starts_no_watch_but_a_new_module_in_a_slot_does() {
     let mut moved = changes;
     moved.retain(|c| c.key != "memory.0.part_number");
     moved.push(change(2, "memory.0.part_number", Some("X"), Some("Z")));
-    let item = stability_watch(Some(&replaced), &moved, Some(&[]), now).expect("watch");
+    let item = stability_watch(Some(&replaced), &moved, Some(&quiet()), now).expect("watch");
     assert!(
         item.evidence.first().is_some_and(
             |e| e.value == "Y -> Z (memory.1.part_number before, memory.0.part_number after)"
@@ -1307,7 +1518,7 @@ fn a_profile_enabled_in_the_snapshot_that_added_the_bank_key_starts_the_watch() 
     let item = stability_watch(
         Some(&kit_now("6000 MT/s")),
         &changes,
-        Some(&[]),
+        Some(&quiet()),
         Timestamp::from_secs(NOW),
     )
     .expect("watch");
@@ -1398,8 +1609,13 @@ fn a_module_replaced_at_the_index_of_a_module_without_a_slot_starts_the_watch() 
         ("F5-6000J3040G32GX2-FX5", "32 GiB"),
         ("KF560C36-16", "16 GiB"),
     );
-    let item =
-        stability_watch(Some(&now), &changes, Some(&[]), Timestamp::from_secs(NOW)).expect("watch");
+    let item = stability_watch(
+        Some(&now),
+        &changes,
+        Some(&quiet()),
+        Timestamp::from_secs(NOW),
+    )
+    .expect("watch");
     assert_eq!(
         item.evidence.first().map(|e| e.value.as_str()),
         Some("F5-6000J3040G32GX2-FX5 -> KF560C36-16")
@@ -1491,7 +1707,12 @@ fn slow_d3_and_the_stability_watch_stay_fast_over_10000_change_events() {
             })
             .collect();
         let started = Instant::now();
-        let watch = stability_watch(Some(&modules), &flaps, Some(&[]), Timestamp::from_secs(NOW));
+        let watch = stability_watch(
+            Some(&modules),
+            &flaps,
+            Some(&quiet()),
+            Timestamp::from_secs(NOW),
+        );
         let watch_time = started.elapsed();
         assert!(
             watch_time < bound,

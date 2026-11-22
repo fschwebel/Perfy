@@ -32,6 +32,7 @@ pub mod retention;
 pub mod rmsdk;
 pub mod sanitize;
 pub mod status;
+pub mod syslog;
 pub mod time;
 pub mod toml_subset;
 pub mod units;

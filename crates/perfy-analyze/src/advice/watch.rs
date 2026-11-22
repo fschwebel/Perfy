@@ -8,7 +8,7 @@
 
 use super::date::{Date, utc_minute_text, utc_text};
 use super::devices::{self, Device, Family, When};
-use super::inputs::{ChangeEvent, SystemLogEvent};
+use super::inputs::{ChangeEvent, LogDay, SystemLog, WATCHED_EVENTS};
 use super::lookback::{ALERT_DAYS, STABILITY_DAYS};
 use super::{Check, Evidence, Item, RuleId, Severity, Source, State, plural};
 use crate::label::ConfidenceClass;
@@ -549,10 +549,15 @@ fn watch_start(current: Option<&Snapshot>, changes: &[ChangeEvent]) -> Option<Wa
 }
 
 /// The D2 stability watch after the latest memory change that starts it ([`watch_start`]); `None` without one.
+///
+/// G-01 (REL-F10, item 409): its input is the System log as the collector stored it, per UTC day and kind
+/// ([`SystemLog`]): the events of [`super::inputs::WATCHED_EVENTS`] from the change to the end of the watch. On the
+/// day of the change, an event counts when the first or the last of that day is after it (a lower bound, "at least");
+/// a day at the store's cap counts as at least its count.
 pub fn stability_watch(
     current: Option<&Snapshot>,
     changes: &[ChangeEvent],
-    system_log: Option<&[SystemLogEvent]>,
+    system_log: Option<&SystemLog>,
     now: Timestamp,
 ) -> Option<Item> {
     let change = watch_start(current, changes)?;
@@ -572,33 +577,55 @@ pub fn stability_watch(
     item.notes
         .push("Perfy does not use the Application log: any program can write to it.".to_owned());
     // 250 (AR-11, DEC-207): a watch without its data source is not shown (D2's step names the events to look for
-    // instead, H1-08).
-    let log = system_log?;
-    let mut events: Vec<&SystemLogEvent> = log
-        .iter()
-        .filter(|e| e.at >= start && e.at < end && e.provider.counts(e.id))
-        .collect();
-    events.sort();
+    // instead, H1-08). A read window that runs backwards is no source.
+    let log = system_log.filter(|l| l.usable())?;
+    let mut found: Vec<(&LogDay, u64, bool, Timestamp)> =
+        log.in_span(&WATCHED_EVENTS, start, end).collect();
+    found.sort_by_key(|(d, ..)| (d.day, d.kind));
     item.confidence = Some(ConfidenceClass::Medium);
     item.why = Some(
         "the System log is read, but non-ECC memory errors are not reported to Windows".to_owned(),
     );
-    for e in &events {
+    let (mut count, mut exact) = (0u64, true);
+    for (d, n, whole, last) in &found {
+        count = count.saturating_add(*n);
+        exact &= *whole;
         item.evidence.push(Evidence {
-            source: Source::SystemLog(e.at),
-            value: format!("{} {}", e.provider.name(), e.id),
+            source: Source::SystemLog(*last),
+            value: format!(
+                "{} {}: {}{n} on {}",
+                d.kind.source(),
+                d.kind.event_id(),
+                if *whole { "" } else { "at least " },
+                Date::of(d.day)
+            ),
         });
     }
-    if !events.is_empty() {
+    // G-01: the log read after the change, or not read in recent days, is said; events outside the read are not known.
+    if log.from > start {
+        item.notes.push(format!(
+            "The System log was read from {} only: events between the change and that day are not known.",
+            Date::of(log.from)
+        ));
+    }
+    if log
+        .to
+        .checked_add_micros(DAY_US)
+        .is_some_and(|fresh| fresh < now.min(end))
+    {
+        item.notes.push(format!(
+            "The System log was last read on {}: later events are not known yet.",
+            Date::of(log.to)
+        ));
+    }
+    if count > 0 {
         item.state = State::Alert;
         item.severity = Severity::Warning;
+        let events = usize::try_from(count).unwrap_or(usize::MAX);
         item.summary = format!(
-            "{} since the memory change on {}.",
-            plural(
-                events.len(),
-                "System-log error event",
-                "System-log error events"
-            ),
+            "{}{} since the memory change on {}.",
+            if exact { "" } else { "At least " },
+            plural(events, "System-log error event", "System-log error events"),
             Date::of(start)
         );
         // The slot's value now, at its index now (#85).

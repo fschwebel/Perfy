@@ -11,12 +11,12 @@ Inputs (read-only):
   peak VRAM per main process (gaming sessions) and per AI process (local AI sessions): no data
   parked flags of the CCD without V-Cache during gaming sessions: no V-Cache CCD in the inventory, or no data
   Windows game list for the misplaced games, while each had the foreground: no data
-  System log: not read (no source yet)
+  System log: not read in the last 30 days (no reader, or nothing stored yet)
   platform facts: built in, as of 2026-10-03
   Drive health over the last 30 days: 0 drives with readings; Power settings (power mode and Energy saver over the last 24 h): no data; Wired network speed (link speed of the network adapters other than Wi-Fi over the last 24 h): 0 adapters
 
 Advice as of 2026-10-04; inventory taken 2026-10-04T11:00:00Z
-18 items, 2 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
+19 items, 2 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
 D4 Commit pressure: advised (Warning, free, confidence medium)
   Programs reserved almost all the memory Windows can promise them: the commit charge reached 99.6 % of the commit limit (peak 76.3 GiB; the limit is the 61.6 GiB of RAM plus the page file). At the limit, a program that asks for more memory is refused and may close or crash. Windows manages the page file but did not enlarge it: the limit stayed the same for 10 min while the charge was at 98 % of it or more. At least 17.6 GiB of RAM stayed available: the commit limit ran short, not the RAM. Confidence medium: the commit charge, the commit limit and the available memory are measured every second; what they mean for the page file is inferred.
@@ -122,6 +122,11 @@ D13 Hybrid processor setup: insufficient evidence (Info, free)
   Whether the processor has two types of core is not in the inventory.
   Missing:
     - inventory cpu.hybrid
+
+D15 Crashes and restarts: insufficient evidence (Info, free)
+  The System log has not been read yet, so crashes and restarts are not known.
+  Missing:
+    - System log: BugCheck 1001, WHEA-Logger 18, Kernel-Power 41 and Display 4101 events (not read yet)
 
 D16 Drive health: insufficient evidence (Info, free)
   No drive health readings of the last 30 days are stored.

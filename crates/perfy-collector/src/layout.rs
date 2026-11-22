@@ -80,6 +80,9 @@ pub struct Layout {
     /// replay's end, a part that stopped. `None`: the stop arrives as a command (the service), and the host loop
     /// waits for a command or for its next deadline (item 255, P-F03).
     pub stop_poll: Option<Duration>,
+    /// G-01: the link of the System-log source ([`crate::system_log`]): the host gives it the writer's sender and the
+    /// reader's stored position once the writer thread runs. `None`: no such source (a replay, the synthetic source).
+    pub system_log: Option<crate::system_log::Link>,
 }
 
 /// The default [`Layout::stop_wait`]: with the runtime stop and the flush it stays well within the service's
@@ -106,6 +109,7 @@ impl Layout {
             store_spawn: crate::store_thread::spawn_with,
             recording: crate::settings_control::RecordingSwitch::until_known(),
             stop_poll: Some(crate::host::STOP_POLL),
+            system_log: None,
         }
     }
 
@@ -128,6 +132,7 @@ impl Layout {
             store_spawn: crate::store_thread::spawn_with,
             recording: crate::settings_control::RecordingSwitch::until_known(),
             stop_poll: None,
+            system_log: None,
         }
     }
 

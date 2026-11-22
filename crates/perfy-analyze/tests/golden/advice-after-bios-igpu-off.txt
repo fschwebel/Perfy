@@ -1,5 +1,5 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-19 items, 2 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
+20 items, 2 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
 D2 Memory profile (EXPO): advised (Info, free, confidence high)
   Memory runs at 4800 MT/s; the modules are rated 6000 MT/s (EXPO). Confidence high: the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers.
@@ -179,6 +179,11 @@ D11 SSD fill level: insufficient evidence (Info, free)
   The write speed of the drives is not stored yet.
   Missing:
     - telemetry disk.write.bytes (the write rate of each drive)
+
+D15 Crashes and restarts: insufficient evidence (Info, free)
+  The System log has not been read yet, so crashes and restarts are not known.
+  Missing:
+    - System log: BugCheck 1001, WHEA-Logger 18, Kernel-Power 41 and Display 4101 events (not read yet)
 
 D16 Drive health: insufficient evidence (Info, free)
   No drive health readings of the last 30 days are stored.

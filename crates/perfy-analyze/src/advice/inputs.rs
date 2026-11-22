@@ -8,6 +8,7 @@ use super::facts::PlatformFacts;
 use super::workload_rules::EpisodeSummary;
 use crate::workload::Workload;
 use perfy_model::inventory::Snapshot;
+pub use perfy_model::syslog::SystemEvent;
 use perfy_model::time::Timestamp;
 
 /// One inventory change event (`InventoryChange`): a key added (`old` empty), removed (`new` empty) or changed;
@@ -281,71 +282,202 @@ pub struct NetworkSummary {
     pub episodes_window: Option<(Timestamp, Timestamp)>,
 }
 
-/// The System-log providers the stability watch reads (advisor.md §5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum LogProvider {
-    /// `Microsoft-Windows-WHEA-Logger`: events 18, 19 and 47 (D-09: not 17, a corrected error whose component is
-    /// usually a PCI Express link).
-    WheaLogger,
-    /// `Microsoft-Windows-Kernel-Power`: event 41.
-    KernelPower,
-    /// `BugCheck`: event 1001.
-    BugCheck,
-}
-
-impl LogProvider {
-    pub fn name(self) -> &'static str {
-        match self {
-            LogProvider::WheaLogger => "WHEA-Logger",
-            LogProvider::KernelPower => "Kernel-Power",
-            LogProvider::BugCheck => "BugCheck",
-        }
-    }
-
-    /// Whether event `id` of this provider counts for the stability watch ([`WATCHED_EVENTS`]).
-    pub fn counts(self, id: u32) -> bool {
-        WATCHED_EVENTS
-            .iter()
-            .any(|(p, ids)| *p == self && ids.contains(&id))
-    }
-}
-
-/// The System-log events the stability watch counts, per provider (advisor.md §5). D-09 (2026-11-22): WHEA-Logger
-/// event 17 is left out: it is a corrected hardware error whose component is usually a PCI Express root port or
-/// endpoint, logged on some PCs before any memory change, while the watch's step rolls the memory back.
-pub const WATCHED_EVENTS: [(LogProvider, &[u32]); 3] = [
-    (LogProvider::WheaLogger, &[18, 19, 47]),
-    (LogProvider::KernelPower, &[41]),
-    (LogProvider::BugCheck, &[1001]),
+/// The System-log events the stability watch counts (advisor.md §5): WHEA-Logger 18, 19 and 47, Kernel-Power 41 and
+/// BugCheck 1001. D-09 (2026-11-22): WHEA-Logger event 17 is left out: it is a corrected hardware error whose
+/// component is usually a PCI Express root port or endpoint, logged on some PCs before any memory change, while the
+/// watch's step rolls the memory back (Perfy does not read it at all).
+pub const WATCHED_EVENTS: [SystemEvent; 5] = [
+    SystemEvent::FatalHardwareError,
+    SystemEvent::CorrectedHardwareError,
+    SystemEvent::CorrectedMemoryError,
+    SystemEvent::UnexpectedRestart,
+    SystemEvent::StopError,
 ];
 
 /// The events of [`WATCHED_EVENTS`] as D2's steps name them, "WHEA-Logger events 18, 19 or 47, Kernel-Power 41 or
-/// BugCheck 1001" (D-09: the steps name what the watch counts).
+/// BugCheck 1001" (D-09: the steps name what the watch counts), by their source in Event Viewer.
 pub fn watched_events_text() -> String {
     let or_list = |items: &[String]| match items {
         [init @ .., last] if !init.is_empty() => format!("{} or {last}", init.join(", ")),
         _ => items.concat(),
     };
-    let parts: Vec<String> = WATCHED_EVENTS
+    let mut sources: Vec<(&str, Vec<String>)> = Vec::new();
+    for k in WATCHED_EVENTS {
+        match sources.iter_mut().find(|(s, _)| *s == k.source()) {
+            Some((_, ids)) => ids.push(k.event_id().to_string()),
+            None => sources.push((k.source(), vec![k.event_id().to_string()])),
+        }
+    }
+    let parts: Vec<String> = sources
         .iter()
-        .map(|(p, ids)| {
-            let numbers: Vec<String> = ids.iter().map(u32::to_string).collect();
-            if numbers.len() > 1 {
-                format!("{} events {}", p.name(), or_list(&numbers))
+        .map(|(source, ids)| {
+            if ids.len() > 1 {
+                format!("{source} events {}", or_list(ids))
             } else {
-                format!("{} {}", p.name(), or_list(&numbers))
+                format!("{source} {}", or_list(ids))
             }
         })
         .collect();
     or_list(&parts)
 }
 
-/// One System-log event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SystemLogEvent {
-    pub at: Timestamp,
-    pub provider: LogProvider,
-    pub id: u32,
+/// G-01 (item 409): the System-log events the collector stored (`perfy_store::system_event`), per UTC day and kind,
+/// over the part of the window that its reader covered and the history still holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemLog {
+    /// The time the read covers: events outside it are not known.
+    pub from: Timestamp,
+    pub to: Timestamp,
+    /// At most one entry per day and kind, in any order.
+    pub days: Vec<LogDay>,
+}
+
+/// The events of one kind on one UTC day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogDay {
+    /// The day's midnight (UTC).
+    pub day: Timestamp,
+    pub kind: SystemEvent,
+    /// Events of that kind that day (at least 1).
+    pub count: u32,
+    /// The store keeps no more of one kind a day (`perfy_store::system_event::MAX_PER_KIND_DAY`): `count` is a lower
+    /// bound.
+    pub capped: bool,
+    /// The time created of the first and the last of them.
+    pub first: Timestamp,
+    pub last: Timestamp,
+}
+
+const LOG_DAY_US: i64 = 86_400_000_000;
+
+impl LogDay {
+    /// Whether the entry can be a reading: at least one event, the day a UTC midnight, the first event not after the
+    /// last, both on that day, and one time when there is one event. Rules leave out an entry that is not.
+    pub fn usable(&self) -> bool {
+        let day = self.day.micros();
+        let end = day.checked_add(LOG_DAY_US);
+        self.count >= 1
+            && day.rem_euclid(LOG_DAY_US) == 0
+            && end.is_some_and(|end| {
+                day <= self.first.micros() && self.first <= self.last && self.last.micros() < end
+            })
+            && (self.count > 1 || self.first == self.last)
+    }
+}
+
+/// What [`SystemLog::tally`] counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tally {
+    /// Events in the span (a lower bound unless `exact`).
+    pub count: u64,
+    /// Whether `count` is exact: no day at the store's cap, none that only part of the span covers.
+    pub exact: bool,
+    /// The time of the latest event known to be in the span.
+    pub last: Option<Timestamp>,
+}
+
+impl SystemLog {
+    /// Whether the read window can be a reading (it does not run backwards).
+    pub fn usable(&self) -> bool {
+        self.from <= self.to
+    }
+
+    /// The usable entries of `kinds` with an event known in `[a, b)` and inside the read window, with the events of
+    /// each that are in the span: (entry, lower bound, exact, latest time in the span). A day that the span cuts (the
+    /// day of a change) counts its first or last event when that one is inside, as a lower bound. A day and kind
+    /// given twice is not a reading (the store gives one entry each): neither entry counts, whatever their order.
+    pub fn in_span<'a>(
+        &'a self,
+        kinds: &'a [SystemEvent],
+        a: Timestamp,
+        b: Timestamp,
+    ) -> impl Iterator<Item = (&'a LogDay, u64, bool, Timestamp)> + 'a {
+        let (a, b) = (
+            a.max(self.from),
+            b.min(self.to.checked_add_micros(1).unwrap_or(self.to)),
+        );
+        let usable = move |d: &&LogDay| d.usable() && kinds.contains(&d.kind);
+        let repeated = move |d: &LogDay| {
+            self.days
+                .iter()
+                .filter(|e| usable(e) && e.day == d.day && e.kind == d.kind)
+                .nth(1)
+                .is_some()
+        };
+        self.days
+            .iter()
+            .filter(usable)
+            .filter(move |d| !repeated(d))
+            .filter_map(move |d| {
+                let inside = |t: Timestamp| a <= t && t < b;
+                if inside(d.first) && inside(d.last) {
+                    Some((d, u64::from(d.count), !d.capped, d.last))
+                } else {
+                    let known = [d.first, d.last]
+                        .into_iter()
+                        .filter(|t| inside(*t))
+                        .collect::<Vec<_>>();
+                    let lower = if d.count > 1 {
+                        known.len()
+                    } else {
+                        known.len().min(1)
+                    };
+                    known
+                        .last()
+                        .map(|last| (d, u64::try_from(lower).unwrap_or(1), false, *last))
+                }
+            })
+    }
+
+    /// The events of `kinds` in `[a, b)` (see [`SystemLog::in_span`]); nothing when the read window is not usable.
+    pub fn tally(&self, kinds: &[SystemEvent], a: Timestamp, b: Timestamp) -> Tally {
+        if !self.usable() {
+            return Tally::default();
+        }
+        let mut t = Tally {
+            exact: true,
+            ..Tally::default()
+        };
+        for (_, n, exact, last) in self.in_span(kinds, a, b) {
+            t.count = t.count.saturating_add(n);
+            t.exact &= exact;
+            t.last = t.last.max(Some(last));
+        }
+        t
+    }
+
+    /// The log of `events` (time, kind) read over `[from, to]`, grouped per UTC day and kind as the store groups
+    /// them (tests, and a reader that has single events).
+    pub fn of_events(
+        from: Timestamp,
+        to: Timestamp,
+        events: &[(Timestamp, SystemEvent)],
+    ) -> SystemLog {
+        let mut days: Vec<LogDay> = Vec::new();
+        for (at, kind) in events {
+            let day = Timestamp::from_micros(
+                at.micros()
+                    .div_euclid(LOG_DAY_US)
+                    .saturating_mul(LOG_DAY_US),
+            );
+            match days.iter_mut().find(|d| d.day == day && d.kind == *kind) {
+                Some(d) => {
+                    d.count = d.count.saturating_add(1);
+                    d.first = d.first.min(*at);
+                    d.last = d.last.max(*at);
+                }
+                None => days.push(LogDay {
+                    day,
+                    kind: *kind,
+                    count: 1,
+                    capped: false,
+                    first: *at,
+                    last: *at,
+                }),
+            }
+        }
+        SystemLog { from, to, days }
+    }
 }
 
 /// The SoC voltage over a window of stored seconds (series `cpu.voltage.soc` of the `rmsdk` source), usable
@@ -581,8 +713,9 @@ pub struct Telemetry {
     /// The drives with a stored write rate (D11); empty when none.
     pub drive_writes: Vec<DriveWrites>,
     pub network: Option<NetworkSummary>,
-    /// `None`: the System log is not read (no source); `Some(vec![])`: read, no event.
-    pub system_log: Option<Vec<SystemLogEvent>>,
+    /// G-01: the System-log events of the last `lookback::SYSTEM_LOG_DAYS` days per day and kind; `None`: the log was
+    /// not read (no source, or nothing of the window covered); `Some` with no day: read, no event.
+    pub system_log: Option<SystemLog>,
     /// What the stored labels say about the workloads that day-0 steps name (H1-22); `None`: no labels read.
     pub workload_use: Option<WorkloadUse>,
     /// D16 (item 410): the health readings of each drive; empty when none is stored.

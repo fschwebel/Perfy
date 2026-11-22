@@ -36,13 +36,16 @@ version or a new schema step (§10).
   `mmap_size=0` and `trusted_schema` off (`db.rs`); the page cache is 2,000 KiB for the writer and 512 KiB for a
   read-only connection.
 - `PRAGMA application_id` = `0x50524659` ("PRFY"). `PRAGMA user_version` = 0 for the development schema v0, 1
-  since the freeze (`perfy_store::db::SCHEMA_VERSION`). Schema v1 has the objects of v0 as they stood at the
-  freeze; `perfy-collector migrate` moves a v0 file to v1 (§11).
+  since the freeze, 2 since the System-log events (G-01, item 409; `perfy_store::db::SCHEMA_VERSION`). Schema v1 has
+  the objects of v0 as they stood at the freeze; schema v2 has v1's objects and the `system_event` table
+  (`db::V2_OBJECTS`). `perfy-collector migrate`, and every host at its start, move an older file to v2 (§11).
 - A file is opened only if its application id is Perfy's, its `user_version` is this build's and its schema
   objects (type, name, SQL text, SQLite's own objects left out) equal this build's exactly; anything else is
-  refused unchanged (`ForeignDatabase`, `UnsupportedVersion`, `SchemaMismatch`). The golden
-  `crates/perfy-store/tests/golden/schema-v1.sql` holds the objects; `schema-v0.sql` stays as the reference of
-  v0 and is checked to be the same text.
+  refused unchanged (`ForeignDatabase`, `UnsupportedVersion`, `SchemaMismatch`). The migration opens an older file
+  (`db::open_older`) only with the objects of its own version (v0 and v1: v1's). The golden
+  `crates/perfy-store/tests/golden/schema-v2.sql` holds the objects; `schema-v1.sql` stays as the reference of v1
+  (checked against the objects a v1 file must have) and `schema-v0.sql` as that of v0 (checked to be the same text as
+  v1's).
 - All tables are STRICT; blobs live only in rowid tables; there are no triggers or views.
 
 ## 3. Tables
@@ -70,6 +73,7 @@ version or a new schema step (§10).
 | `episode` | id, resource 0-255, entity TEXT, start_ts, end_ts > start_ts, sustained 0/1, tags ≥ 0, confidence 0-1, workload 0-255 NULL, version ≥ 0, top = episode blob (§6.3); index on end_ts | writer (classifier) | history tier |
 | `workload_session` | id, workload 1-255, start_ts, end_ts > start_ts, seconds > 0, version ≥ 0, summary = session blob (§6.3); index on end_ts | writer (classifier) | history tier |
 | `label_rollup` | id, level (60, 3600), day, data = label rollup blob (§6.2); UNIQUE (level, day) | daily job | L1 forever (with a bounded history tier, `l1_days`), L2 history tier |
+| `system_event` | id, ts (the event's time created), kind 1-255 (`perfy_model::syslog::SystemEvent` code, append-only: 1 WHEA-Logger 18, 2 WHEA-Logger 19, 3 WHEA-Logger 47, 4 Kernel-Power 41, 5 BugCheck 1001, 6 Display 4101, 7 Resource-Exhaustion-Detector 2004), record ≥ 0 (its record ID in the System log); UNIQUE (ts, kind, record); since schema v2 (G-01) | writer, from the `eventlog` source (`system_event::record`): each event once, at most 100 of one kind per UTC day | history tier |
 
 "Kept" follows `JobPolicy` ([storage.md](../design/storage.md) §10): `raw_days`, `l1_days` and the history tier
 `history_days`, forever by default (the "Keep summaries" history choice, #87; "Keep everything" keeps `raw_days` and `l1_days`
@@ -338,6 +342,11 @@ last three with a bounded history tier, #87), `vacuum`. Each holds a timestamp (
   sealed label block with that start and tick count keeps older labels (its seconds' measurements are gone, or it
   could not be relabelled), so that the relabel skips it until a newer version; a block whose tick count changed
   (compaction) is pending again (storage.md §10, analytics.md §11.3).
+- `system_log/from` and `system_log/until` (G-01, item 409): the earliest and the latest time the System-log reader
+  covered (µs; written with each of its batches, `from` kept and `until` raised); the Advice reads the events of its
+  window within them and after `retention/history`. `system_log/record` (a record ID, not a time) and
+  `system_log/record_time` (that record's time created, µs): where the next read starts, and how it tells a log
+  cleared since ([../design/sensors.md](../design/sensors.md) §20).
 
 ## 9. Replay trace (lossless capture)
 
@@ -410,3 +419,11 @@ v0 schema was refused and recreated. The freeze fixed:
 From then on, a format change is only a new blob version (rule 1) or a new `user_version` with its migration step
 (rule 4): v1 data stays readable by every later build. The freeze checklist is in
 [runs/M2c-capture.md](runs/M2c-capture.md) §7.
+
+The first such step (G-01, item 409) moves schema v1 to v2: one transaction creates the empty `system_event` table
+from the same text as a new database (`db::V2_OBJECTS`) and sets `user_version` to 2; every v1 row stays as it is and
+no blob changes (crash-tested at `migrate.before_commit`: a crash leaves version 1 without the table, and the next
+start adds it). A host runs it at start before the writer opens the store (`host::migrate_older_store`), as it runs the
+step from v0. A build before v2 refuses a v2 file (`UnsupportedVersion`); the MSI refuses a downgrade (MSI-T5). Tests:
+`migrate_tests.rs` `a_v1_store_moves_to_v2_and_keeps_its_data`, `host_fault_tests.rs`
+`os_a_host_started_on_an_older_store_migrates_it_and_serves` (from v0 and from v1).

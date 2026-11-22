@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::labels::tests::{golden_session, session};
-use crate::testutil::{BASE, HOUR, SECOND, fixture, frame};
+use crate::testutil::{BASE, HOUR, SECOND, fixture, frame, make_older};
 use crate::writer::StagePolicy;
 use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_testkit::TestDir;
@@ -104,13 +104,15 @@ fn an_undecodable_blob_is_an_error_not_a_panic() {
 #[test]
 fn the_schema_version_check_refuses_newer_files_and_missing_steps() {
     assert!(matches!(schema_steps(0, 0), Ok(steps) if steps.is_empty()));
-    assert!(matches!(schema_steps(1, 1), Ok(steps) if steps.is_empty()));
+    assert!(matches!(schema_steps(2, 2), Ok(steps) if steps.is_empty()));
     assert!(matches!(
-        schema_steps(2, 1),
-        Err(MigrateError::Newer { file: 2, build: 1 })
+        schema_steps(3, 2),
+        Err(MigrateError::Newer { file: 3, build: 2 })
     ));
     assert!(matches!(schema_steps(0, 1), Ok(steps) if steps.len() == 1 && steps[0].from == 0));
-    assert!(matches!(schema_steps(1, 2), Err(MigrateError::NoStep(1))));
+    assert!(matches!(schema_steps(1, 2), Ok(steps) if steps.len() == 1 && steps[0].from == 1));
+    assert!(matches!(schema_steps(0, 2), Ok(steps) if steps.iter().map(|s| s.from).eq([0, 1])));
+    assert!(matches!(schema_steps(2, 3), Err(MigrateError::NoStep(2))));
 }
 
 /// The version of the file and the rows of the tables, read without the store's checks.
@@ -131,10 +133,10 @@ fn raw(path: &Path) -> (i64, Vec<String>) {
 }
 
 /// The freeze (M2c): a v0 database written by the current writer (v1 kept the objects of v0; only
-/// `user_version` was 0) is refused by `db::open`, moves to v1 with its older blobs re-encoded and the same
-/// rows, and a second run changes nothing.
+/// `user_version` was 0; the v2 table dropped) is refused by `db::open`, moves to the current schema with its
+/// older blobs re-encoded and the same rows, and a second run changes nothing.
 #[test]
-fn a_v0_database_moves_to_v1_once_with_the_same_values() {
+fn a_v0_database_moves_to_the_current_schema_once_with_the_same_values() {
     let dir = TestDir::new("migrate-v0");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
     let s = series[&GroupId(1)][0];
@@ -154,8 +156,7 @@ fn a_v0_database_moves_to_v1_once_with_the_same_values() {
         [golden("proc-block-v2.hex")],
     )
     .expect("older process block");
-    conn.pragma_update(None, "user_version", 0)
-        .expect("a v0 file");
+    make_older(conn, 0);
     drop(w);
     let path = dir.join("perfy.db");
     let (version, before) = raw(&path);
@@ -165,12 +166,12 @@ fn a_v0_database_moves_to_v1_once_with_the_same_values() {
         Err(DbError::UnsupportedVersion(0))
     ));
     let planned = plan(&path).expect("plan");
-    assert_eq!(planned.steps.len(), 1, "{planned:?}");
+    assert_eq!(planned.steps.len(), 2, "{planned:?}");
     assert_eq!(planned.to_rewrite(), 1, "{planned:?}");
     let report = migrate(&path).expect("migrate");
-    assert_eq!(report.steps.len(), 1);
+    assert_eq!(report.steps.len(), 2);
     assert_eq!(report.rewritten, BTreeMap::from([(Blob::Processes, 1)]));
-    let conn = db::open(&path, Access::ReadOnly).expect("a v1 file opens");
+    let conn = db::open(&path, Access::ReadOnly).expect("a current file opens");
     let blob: Vec<u8> = conn
         .query_row(
             "SELECT data FROM proc_block WHERE block_start = 0",
@@ -189,26 +190,100 @@ fn a_v0_database_moves_to_v1_once_with_the_same_values() {
     );
     drop(conn);
     let (version, after) = raw(&path);
-    assert_eq!(version, 1);
+    assert_eq!(version, db::SCHEMA_VERSION);
     assert_eq!(after, before, "the same rows and samples");
     assert!(plan(&path).expect("plan").is_noop());
     assert_eq!(migrate(&path).expect("again"), Report::default());
 }
 
 /// A crash inside the v0 to v1 step (failpoint `migrate.before_commit`, BC-660) leaves the file at version
-/// 0, and the next run moves it to version 1.
+/// 0, and the next run moves it to the current version.
 #[test]
 fn a_crash_in_the_schema_step_leaves_version_0() {
     let dir = TestDir::new("migrate-v0-crash");
     let path = dir.join("perfy.db");
     {
         let conn = db::open(&path, Access::ReadWrite).expect("create");
-        conn.pragma_update(None, "user_version", 0).expect("v0");
+        make_older(&conn, 0);
     }
     assert_eq!(crash_migration(&path), Some(crate::failpoint::EXIT_CODE));
     assert_eq!(db::probe(&path).expect("probe").1, 0, "still version 0");
-    assert_eq!(migrate(&path).expect("migrate").steps.len(), 1);
-    assert_eq!(db::probe(&path).expect("probe").1, 1);
+    assert_eq!(migrate(&path).expect("migrate").steps.len(), 2);
+    assert_eq!(db::probe(&path).expect("probe").1, db::SCHEMA_VERSION);
+}
+
+/// G-01 (item 409): a store of schema v1 with data in every kind of table opens after the step to v2 with the same
+/// rows, an empty `system_event` table that takes the reader's batches, and the writer resumes on it; a crash inside
+/// the step leaves version 1 without the table, and the next run adds it.
+#[test]
+fn a_v1_store_moves_to_v2_and_keeps_its_data() {
+    let dir = TestDir::new("migrate-v1");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&GroupId(1)][0];
+    for i in 0..20 {
+        let f = frame(
+            GroupId(1),
+            BASE + 4 * HOUR - 10 * SECOND + i * SECOND,
+            &[(s, Some(i as f64), SampleFlags::NONE)],
+        );
+        w.accept(&f).expect("accept");
+    }
+    assert!(w.record_session(session(0, 600)));
+    w.stage().expect("stage");
+    let conn = w.connection();
+    crate::event::insert(
+        conn,
+        &crate::event::Event::Suspend {
+            ts: Timestamp::from_micros(BASE),
+        },
+    )
+    .expect("event");
+    make_older(conn, 1);
+    drop(w);
+    let path = dir.join("perfy.db");
+    let (version, before) = raw(&path);
+    assert_eq!(version, 1);
+    let history = |path: &Path| {
+        crate::testutil::dump_history(&db::open_older(path, Access::ReadOnly).expect("open"))
+    };
+    let history_before = history(&path);
+    assert!(matches!(
+        db::open(&path, Access::ReadOnly),
+        Err(DbError::UnsupportedVersion(1))
+    ));
+    assert_eq!(crash_migration(&path), Some(crate::failpoint::EXIT_CODE));
+    assert_eq!(db::probe(&path).expect("probe").1, 1, "still version 1");
+    assert_eq!(raw(&path).1, before, "the crash changed nothing");
+    assert_eq!(
+        migrate_schema(&path).expect("the schema step"),
+        ["schema v1 to v2 (G-01: the system_event table of the System-log events)"]
+    );
+    let (version, after) = raw(&path);
+    assert_eq!(version, 2);
+    assert_eq!(after, before, "the same rows and samples");
+    assert_eq!(
+        history(&path),
+        history_before,
+        "the same events and sessions"
+    );
+    let mut conn = db::open(&path, Access::ReadWrite).expect("a v2 file opens");
+    let batch = crate::system_event::Batch {
+        events: vec![crate::system_event::EventRow {
+            ts: Timestamp::from_micros(BASE + HOUR),
+            kind: 4,
+            record: 7,
+        }],
+        from: Timestamp::from_micros(BASE),
+        until: Timestamp::from_micros(BASE + 2 * HOUR),
+        position: None,
+    };
+    assert_eq!(
+        crate::system_event::record(&mut conn, &batch)
+            .expect("the table takes a batch")
+            .stored,
+        1
+    );
+    crate::writer::Writer::resume(conn, StagePolicy::default()).expect("the writer resumes");
 }
 
 #[test]
@@ -510,9 +585,12 @@ fn an_older_file_with_changed_objects_is_refused_unchanged() {
         let path = dir.join("perfy.db");
         drop(db::open(&path, Access::ReadWrite).expect("create"));
         {
+            // A v0 file (without the table v2 added) with one object changed.
             let raw = Connection::open(&path).expect("raw");
-            raw.execute_batch(&format!("{change} PRAGMA user_version = 0;"))
-                .expect("change");
+            raw.execute_batch(&format!(
+                "DROP TABLE system_event; {change} PRAGMA user_version = 0;"
+            ))
+            .expect("change");
         }
         assert_eq!(
             db::probe(&path).expect("probe"),

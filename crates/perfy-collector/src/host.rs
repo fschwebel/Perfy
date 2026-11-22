@@ -538,6 +538,17 @@ pub fn run_with(
     } else {
         None
     };
+    // G-01: the System-log source resumes where the store says it stopped; a state that does not read starts it
+    // again from 30 days back (the store keeps an event read twice once).
+    let system_log_state = layout.system_log.as_ref().map(|_| {
+        perfy_store::system_event::reader_state(writer.connection()).unwrap_or_else(|e| {
+            log.warn(
+                crate::system_log::SOURCE,
+                &format!("the System-log reader's position was not read: {e}"),
+            );
+            perfy_store::system_event::ReaderState::default()
+        })
+    });
     let note_clock = Arc::clone(&store_clock);
     // ADVICE-BG: inventory and settings changes ask the Advice worker for a new evaluation.
     let advice_trigger = ipc.as_ref().and_then(IpcServer::advice_trigger);
@@ -600,6 +611,10 @@ pub fn run_with(
                 &format!("the {what} was not recorded in the store: {e}"),
             );
         }
+    }
+    // G-01: the System-log source stores its events through the writer from its first poll on.
+    if let (Some(link), Some(state)) = (&layout.system_log, system_log_state) {
+        link.attach(store.sender(), state);
     }
     if let Some(ipc) = &ipc {
         ipc.set_store(crate::ipc::StoreLink {

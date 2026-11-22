@@ -48,6 +48,7 @@ pub mod sealed_days;
 pub mod shared_open;
 pub mod stage;
 pub mod stats;
+pub mod system_event;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub mod ticks;

@@ -377,6 +377,16 @@ impl StoreView {
         Ok(event::load_range(&self.conn, from, to)?)
     }
 
+    /// The System-log events of `[from, to)` per UTC day and kind, inside what the reader covered (G-01,
+    /// [`crate::system_event::window`]); `None` when it covered nothing of the window.
+    pub fn system_log(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<Option<crate::system_event::Window>, ViewError> {
+        Ok(crate::system_event::window(&self.conn, from, to)?)
+    }
+
     /// The events of `[from, to]` with the count of older rows left out beyond [`event::MAX_EVENT_ROWS`]
     /// ([`event::load_range_capped`]).
     pub fn events_read(

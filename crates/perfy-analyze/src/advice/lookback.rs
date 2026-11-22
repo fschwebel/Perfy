@@ -33,6 +33,9 @@ pub const CPU_DAYS: i64 = 7;
 /// The telemetry rules (and D7's episodes): days of labels, sessions and episodes read
 /// (`workload_cmd::WORKLOAD_DAYS`) [P].
 pub const WORKLOAD_DAYS: i64 = 30;
+/// D15, D4's low virtual memory warnings and the stability watch: days of System-log events read
+/// (`advice_cmd::SYSTEM_LOG_DAYS`; G-01).
+pub const SYSTEM_LOG_DAYS: i64 = 30;
 /// D17, D18 and D19 (item 410): the newest readings of the last 24 h (D11's latest fill level of the Windows disk,
 /// `advice_cmd::power_state`, `advice_cmd::wired_links`).
 pub const LATEST_DAYS: i64 = 1;
@@ -71,9 +74,9 @@ pub enum Kept {
     Raw,
     /// Minute rollups.
     Minute,
-    /// Hour rollups, label rollups, sessions, episodes and events.
+    /// Hour rollups, label rollups, sessions, episodes and events (the System-log events among them, G-01).
     Rest,
-    /// Inventory changes (kept whatever the choice) or the Windows System log (not Perfy's store).
+    /// Inventory changes (kept whatever the choice).
     Always,
 }
 
@@ -89,7 +92,7 @@ pub struct Lookback {
 }
 
 /// Every lookback, by rule.
-pub const LOOKBACKS: [Lookback; 16] = [
+pub const LOOKBACKS: [Lookback; 17] = [
     Lookback {
         reader: Reader::Day0(RuleId::D1),
         days: CHANGE_DAYS,
@@ -105,7 +108,7 @@ pub const LOOKBACKS: [Lookback; 16] = [
     Lookback {
         reader: Reader::Day0(RuleId::D2),
         days: STABILITY_DAYS,
-        kept: Kept::Always,
+        kept: Kept::Rest,
         checks: "System-log errors after a memory change",
     },
     Lookback {
@@ -169,6 +172,12 @@ pub const LOOKBACKS: [Lookback; 16] = [
         checks: "the frame-rate headroom of capped games and the stress-tool check",
     },
     Lookback {
+        reader: Reader::Day0(RuleId::D15),
+        days: SYSTEM_LOG_DAYS,
+        kept: Kept::Rest,
+        checks: "stop errors, unexpected restarts, graphics driver resets and fatal hardware errors",
+    },
+    Lookback {
         reader: Reader::Day0(RuleId::D17),
         days: LATEST_DAYS,
         kept: Kept::Raw,
@@ -225,6 +234,7 @@ mod tests {
             codes(Choice::OneDay),
             [
                 ("D2", 30),
+                ("D2", 14),
                 ("D4", 7),
                 ("D7", 30),
                 ("D11", 90),
@@ -232,7 +242,8 @@ mod tests {
                 ("D13", 30),
                 ("D14", 7),
                 ("telemetry", 30),
-                ("telemetry", 30)
+                ("telemetry", 30),
+                ("D15", 30)
             ]
         );
     }
@@ -243,11 +254,13 @@ mod tests {
             codes(Choice::OneWeek),
             [
                 ("D2", 30),
+                ("D2", 14),
                 ("D7", 30),
                 ("D11", 90),
                 ("D13", 30),
                 ("telemetry", 30),
-                ("telemetry", 30)
+                ("telemetry", 30),
+                ("D15", 30)
             ]
         );
     }
@@ -269,7 +282,8 @@ mod tests {
         }
     }
 
-    /// Inventory changes and the System log are kept whatever the choice: their lookbacks never lack.
+    /// Inventory changes are kept whatever the choice: their lookbacks never lack. The System-log events are kept
+    /// with the history tier since they are stored (G-01).
     #[test]
     fn what_every_choice_keeps_never_lacks() {
         let none = Tiers {
@@ -282,7 +296,7 @@ mod tests {
             .filter(|l| !lacking(&none).contains(l))
             .collect();
         assert!(kept.iter().all(|l| l.kept == Kept::Always), "{kept:?}");
-        assert_eq!(kept.len(), 3);
+        assert_eq!(kept.len(), 2);
     }
 
     /// Item 410: D17, D18 and D19 read the newest readings of the last day, which every history choice keeps; D16 reads

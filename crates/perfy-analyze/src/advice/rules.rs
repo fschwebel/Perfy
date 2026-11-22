@@ -2195,7 +2195,8 @@ fn gib_of_mib(mib: u64) -> String {
     }
 }
 
-/// D4 commit pressure, its cause and its episodes first among the evidence (DEC-206).
+/// D4 commit pressure, its cause and its episodes first among the evidence (DEC-206), and Windows' own low virtual
+/// memory warnings of the System log (G-01).
 pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     let mut item = d4_item(inv, telemetry);
     if let Some(lines) = telemetry.memory.as_ref().and_then(d4_cause) {
@@ -2212,7 +2213,75 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             );
         }
     }
+    // G-01 (REL-F10, item 409): what the System log says, as evidence and as a sentence of every concluded item that
+    // does not already say it in its summary.
+    if let Some(low) = d4_low_memory(telemetry) {
+        item.evidence.push(Evidence {
+            source: Source::SystemLog(low.tally.last.unwrap_or(low.to)),
+            value: format!(
+                "Resource-Exhaustion-Detector 2004: {}{} from {} to {}",
+                if low.tally.exact { "" } else { "at least " },
+                low.tally.count,
+                super::date::Date::of(low.from),
+                super::date::Date::of(low.to)
+            ),
+        });
+        if item.state != State::InsufficientEvidence && !item.summary.contains(LOW_MEMORY_WORDS) {
+            item.notes.push(format!("{}.", low.clause()));
+        }
+    }
     item
+}
+
+/// The words of D4's sentence about Windows' low virtual memory warnings ([`D4LowMemory::clause`]).
+const LOW_MEMORY_WORDS: &str = "low virtual memory warning";
+
+/// G-01 (item 409): the low virtual memory warnings of the System log over the window the collector passed
+/// (`lookback::SYSTEM_LOG_DAYS`): Resource-Exhaustion-Detector 2004, "Windows successfully diagnosed a low virtual
+/// memory condition", which Windows logs when "the system commit charge reaches a critical level" (Microsoft Learn,
+/// archived, "Event ID 2004 — Resource Exhaustion Detector", 2010-02-02, read 2026-11-22). The same page calls it "a
+/// normal condition" that needs no action, so D4 takes it as evidence that Windows ran short of virtual memory, never
+/// as a trigger of its own.
+struct D4LowMemory {
+    tally: super::inputs::Tally,
+    from: Timestamp,
+    to: Timestamp,
+}
+
+impl D4LowMemory {
+    /// "Windows logged a low virtual memory warning 3 times from 2026-10-23 to 2026-11-22, the last on 2026-11-20",
+    /// "Windows logged no low virtual memory warning from ... to ...".
+    fn clause(&self) -> String {
+        let span = format!(
+            "from {} to {}",
+            super::date::Date::of(self.from),
+            super::date::Date::of(self.to)
+        );
+        match (self.tally.count, self.tally.last) {
+            (0, _) | (_, None) => format!("Windows logged no {LOW_MEMORY_WORDS} {span}"),
+            (n, Some(last)) => format!(
+                "Windows logged a {LOW_MEMORY_WORDS} {}{} {span}, the last on {}",
+                if self.tally.exact { "" } else { "at least " },
+                times(n),
+                super::date::Date::of(last)
+            ),
+        }
+    }
+}
+
+/// D4's low virtual memory warnings, or `None` while the System log is not read (or its window runs backwards).
+fn d4_low_memory(telemetry: &Telemetry) -> Option<D4LowMemory> {
+    let log = telemetry.system_log.as_ref().filter(|l| l.usable())?;
+    let end = log.to.checked_add_micros(1).unwrap_or(log.to);
+    Some(D4LowMemory {
+        tally: log.tally(
+            &[super::inputs::SystemEvent::LowVirtualMemory],
+            log.from,
+            end,
+        ),
+        from: log.from,
+        to: log.to,
+    })
 }
 
 fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
@@ -2434,7 +2503,11 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     let config = g.note("pagefile.config");
     let wsl = g.need("wsl.config");
     g.missing.clear();
-    g.missing.push(EXHAUSTION_NOT_READ.to_owned());
+    // G-01: missing only while the System log is not read.
+    let low_memory = d4_low_memory(telemetry);
+    if low_memory.is_none() {
+        g.missing.push(EXHAUSTION_NOT_READ.to_owned());
+    }
     // DEC-205: advice needs the pressure on 3 days with 60 s each, or one episode of 30 s.
     let days_high = d
         .high_days
@@ -2519,12 +2592,17 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
                  {D4_EPISODE_MIN_SECONDS} s in one episode."
             )
         } else if d.limit_growths > 0 {
-            // 382/T1-11: Perfy does not read whether a program was refused memory (the missing input says so).
+            // 382/T1-11: Perfy does not read whether a program was refused memory (the missing input says so). G-01:
+            // with the System log read, what Windows' own warnings say instead.
             format!(
                 "Windows enlarged the page file {} when {D4_CHARGE} reached the commit limit (the limit rose to {}), \
-                 as it is designed to; Perfy does not read whether a program was refused memory.",
+                 as it is designed to; {}.",
                 times(u64::from(d.limit_growths)),
-                gib_text(d.limit_high_max_bytes)
+                gib_text(d.limit_high_max_bytes),
+                low_memory.as_ref().map_or_else(
+                    || "Perfy does not read whether a program was refused memory".to_owned(),
+                    D4LowMemory::clause
+                )
             )
         } else {
             format!(

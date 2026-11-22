@@ -1,5 +1,5 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-18 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
+19 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
 D11 SSD fill level: advised (Info, free, confidence medium)
   The WD_BLACK SN850X 2000GB drive (C:) is 85 % full, and its long writes (50 MB/s or more for at least 2 min) ran at a median of 120 MB/s over 16 min in total on 4 days at 80 % to 85 % full, against 480 MB/s over 30 min in total on 10 days at 60 % to 64 % full when it was emptier: most SSDs write fast into a cache kept in their free space, and that cache shrinks as the drive fills, so long writes fall to the slower speed of the flash. Freeing space should bring long writes back toward their earlier speed; short writes and reads are not affected. Confidence medium: the fill level and the write speed of each drive are recorded every minute, but the speed of a long write also depends on where the data came from, which is not recorded.
@@ -142,6 +142,11 @@ D10 OEM update tool: insufficient evidence (Info, free)
   The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies.
   Missing:
     - inventory system.manufacturer
+
+D15 Crashes and restarts: insufficient evidence (Info, free)
+  The System log has not been read yet, so crashes and restarts are not known.
+  Missing:
+    - System log: BugCheck 1001, WHEA-Logger 18, Kernel-Power 41 and Display 4101 events (not read yet)
 
 D16 Drive health: insufficient evidence (Info, free)
   No drive health readings of the last 30 days are stored.

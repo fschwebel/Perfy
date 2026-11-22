@@ -1,5 +1,5 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-18 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
+19 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
 D5 X3D configuration: advised (Info, confidence medium)
   The 9950X3D configuration that keeps games on the cores with V-Cache is incomplete; with it, Windows parks the other core chiplet (CCD) while a game runs. Confidence medium: the settings are read from Windows, and the requirements come from community guidance; Perfy's facts hold no AMD document for them.
@@ -150,6 +150,11 @@ D12 Integrated graphics memory: insufficient evidence (Info, free)
   The kind of each GPU is not fully in the inventory.
   Missing:
     - inventory gpu.0.kind
+
+D15 Crashes and restarts: insufficient evidence (Info, free)
+  The System log has not been read yet, so crashes and restarts are not known.
+  Missing:
+    - System log: BugCheck 1001, WHEA-Logger 18, Kernel-Power 41 and Display 4101 events (not read yet)
 
 D16 Drive health: insufficient evidence (Info, free)
   No drive health readings of the last 30 days are stored.

@@ -1,4 +1,4 @@
-file 0.23 MB (0.02 MB free)
+file 0.24 MB (0.02 MB free)
 data            rows  bytes  samples  days  bytes/sample
 raw chunks         5   1622     3000     1         0.541
 raw ticks          1     33      600     1         0.055

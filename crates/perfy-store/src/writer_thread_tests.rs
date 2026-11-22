@@ -563,9 +563,52 @@ fn every_try_request_on_a_full_queue_answers_queue_full() {
         sender
             .try_set_policy(JobPolicy::default(), ts(BASE), Duration::ZERO)
             .map(|_| ()),
+        sender
+            .try_system_events(system_batch(), Duration::ZERO)
+            .map(|_| ()),
     ];
     drop(queue);
-    assert_eq!(answers, [0, 1, 2, 3].map(|_| Err(QUEUE_FULL.to_owned())));
+    assert_eq!(answers, [0, 1, 2, 3, 4].map(|_| Err(QUEUE_FULL.to_owned())));
+}
+
+fn system_batch() -> crate::system_event::Batch {
+    crate::system_event::Batch {
+        events: vec![crate::system_event::EventRow {
+            ts: ts(BASE + HOUR),
+            kind: 5,
+            record: 3,
+        }],
+        from: ts(BASE),
+        until: ts(BASE + 2 * HOUR),
+        position: Some(crate::system_event::Position {
+            record: 9,
+            time: ts(BASE + 2 * HOUR),
+        }),
+    }
+}
+
+/// G-01: a batch of the System-log reader is stored at once and answered after its commit; the same batch again
+/// stores nothing new, and the coverage and the position are in the store.
+#[test]
+fn a_system_log_batch_is_stored_and_answered() {
+    let dir = TestDir::new("thread-system-events");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
+    let sender = handle.sender();
+    let first = sender
+        .try_system_events(system_batch(), STATUS_WAIT)
+        .expect("stored");
+    let again = sender
+        .try_system_events(system_batch(), STATUS_WAIT)
+        .expect("stored again");
+    handle.shutdown().expect("shutdown");
+    assert_eq!((first.stored, again.stored, again.duplicates), (1, 0, 1));
+    let conn = crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadOnly).expect("open");
+    let state = crate::system_event::reader_state(&conn).expect("state");
+    assert_eq!(
+        (state.from, state.until, state.position.map(|p| p.record)),
+        (Some(ts(BASE)), Some(ts(BASE + 2 * HOUR)), Some(9))
+    );
 }
 
 /// BC-2203 (S6-M1): a flush or a policy change from a pipe request is refused at once on a full queue (a stalled

@@ -1268,39 +1268,45 @@ fn os_after_repeated_exits_for_one_cause_the_host_stays_up_degraded() {
     );
 }
 
-/// T4-F01: a host started on a store of an older schema version that has a migration step (here v0, as every
-/// store collected before the M2c freeze) migrates it in place after taking the lock and before the writer
-/// resumes, then serves the pipe; the stored rows are kept.
+/// T4-F01: a host started on a store of an older schema version that has a migration step (v0, as every store
+/// collected before the M2c freeze, and v1, as every store before the System-log events of G-01) migrates it in
+/// place after taking the lock and before the writer resumes, then serves the pipe; the stored rows are kept.
 #[test]
 fn os_a_host_started_on_an_older_store_migrates_it_and_serves() {
-    let dir = TestDir::new("host-older-store");
-    let db_path = dir.join("data").join(crate::datadir::DB_FILE);
-    std::fs::create_dir_all(dir.join("data")).expect("data dir");
-    db::open(&db_path, Access::ReadWrite)
-        .expect("create")
-        .execute_batch(
-            "INSERT INTO event (ts, kind, data) VALUES (1, 99, X'00'); PRAGMA user_version = 0;",
-        )
-        .expect("older store");
-    assert_eq!(db::probe(&db_path).expect("probe"), (db::APPLICATION_ID, 0));
-    let (status, result, out) = with_host(&dir, Vec::new(), |name| {
-        let mut client = connect(name);
-        client.request(Request::Status, Duration::from_secs(10))
-    });
-    assert!(matches!(status, Ok(Reply::Status(_))), "{status:?}\n{out}");
-    assert_eq!(result, Ok(()), "{out}");
-    assert_eq!(
-        db::probe(&db_path).expect("probe"),
-        (db::APPLICATION_ID, db::SCHEMA_VERSION),
-        "migrated"
-    );
-    let conn = db::open(&db_path, Access::ReadOnly).expect("open");
-    let kept: i64 = conn
-        .query_row("SELECT count(*) FROM event WHERE kind = 99", [], |r| {
-            r.get(0)
-        })
-        .expect("count");
-    assert_eq!(kept, 1, "the stored rows are kept");
+    for version in [0, 1] {
+        let dir = TestDir::new(&format!("host-older-store-v{version}"));
+        let db_path = dir.join("data").join(crate::datadir::DB_FILE);
+        std::fs::create_dir_all(dir.join("data")).expect("data dir");
+        db::open(&db_path, Access::ReadWrite)
+            .expect("create")
+            .execute_batch(&format!(
+                "INSERT INTO event (ts, kind, data) VALUES (1, 99, X'00'); DROP TABLE system_event; \
+                 PRAGMA user_version = {version};"
+            ))
+            .expect("older store");
+        assert_eq!(
+            db::probe(&db_path).expect("probe"),
+            (db::APPLICATION_ID, version)
+        );
+        let (status, result, out) = with_host(&dir, Vec::new(), |name| {
+            let mut client = connect(name);
+            client.request(Request::Status, Duration::from_secs(10))
+        });
+        assert!(matches!(status, Ok(Reply::Status(_))), "{status:?}\n{out}");
+        assert_eq!(result, Ok(()), "{out}");
+        assert_eq!(
+            db::probe(&db_path).expect("probe"),
+            (db::APPLICATION_ID, db::SCHEMA_VERSION),
+            "migrated from v{version}"
+        );
+        let conn = db::open(&db_path, Access::ReadOnly).expect("open");
+        let kept: i64 = conn
+            .query_row("SELECT count(*) FROM event WHERE kind = 99", [], |r| {
+                r.get(0)
+            })
+            .expect("count");
+        assert_eq!(kept, 1, "the stored rows are kept (v{version})");
+    }
 }
 
 /// R2-F02: a host started on an older store runs only the schema step before it serves; the blob rewrite is
@@ -1332,7 +1338,7 @@ fn os_a_host_serves_an_older_store_before_its_blobs_are_rewritten() {
         (format::utc_now().micros(), newer.as_slice()),
     )
     .expect("newer blob");
-    conn.execute_batch("PRAGMA user_version = 0;")
+    conn.execute_batch("DROP TABLE system_event; PRAGMA user_version = 0;")
         .expect("older store");
     drop(conn);
     let (status, result, out) = with_host(&dir, Vec::new(), |name| {
@@ -1442,7 +1448,7 @@ fn os_a_failed_schema_step_is_recorded_and_reported_by_doctor() {
     let db_path = args.data_dir.join(crate::datadir::DB_FILE);
     db::open(&db_path, Access::ReadWrite)
         .expect("create")
-        .execute_batch("ALTER TABLE event ADD COLUMN extra INTEGER; PRAGMA user_version = 0;")
+        .execute_batch("DROP TABLE system_event; ALTER TABLE event ADD COLUMN extra INTEGER; PRAGMA user_version = 0;")
         .expect("changed v0 file");
     let (_send, commands) = mpsc::channel();
     let result = run_with(
@@ -1478,14 +1484,14 @@ fn legacy_v0_store(data: &std::path::Path) -> std::path::PathBuf {
     db::open(&legacy, Access::ReadWrite)
         .expect("create")
         .execute_batch(
-            "INSERT INTO event (ts, kind, data) VALUES (1, 99, X'00'); PRAGMA user_version = 0;",
+            "INSERT INTO event (ts, kind, data) VALUES (1, 99, X'00'); DROP TABLE system_event; PRAGMA user_version = 0;",
         )
         .expect("v0 store");
     legacy
 }
 
 /// FZ-6: a host started on a data directory that holds only `perfy.v0.db` (schema v0) moves it to `perfy.db`
-/// after taking the lock, migrates it to schema v1 and serves the pipe; the stored rows are kept and the old
+/// after taking the lock, migrates it to the current schema and serves the pipe; the stored rows are kept and the old
 /// name is gone.
 #[test]
 fn os_a_host_started_on_the_v0_file_name_renames_it_migrates_it_and_serves() {

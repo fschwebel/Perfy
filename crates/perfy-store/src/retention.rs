@@ -9,7 +9,8 @@
 //! - `retention/history`: the rest of the history, by the UTC day of its time: process aggregates (`proc_day`, by
 //!   day), episodes and workload sessions (by their end), events other than inventory changes (annotations, marks,
 //!   sleeps, clock steps, disk-full and quarantine records, recording and retention changes), boot sessions (by
-//!   their end) and quarantined rows (by their data's time). Failpoint `retention.history.before_commit`.
+//!   their end), quarantined rows (by their data's time) and the System-log events (`system_event`, by their time;
+//!   G-01). Failpoint `retention.history.before_commit`.
 //!   Except the recording change in force at the cutoff (#88: the latest one before it that decodes): a stop older
 //!   than the history still explains the gaps of the ongoing stop ([`crate::event::gap_cause`]) and stays the
 //!   host's record of the recording state at start; the changes it supersedes go. At most one such row is kept.
@@ -113,6 +114,7 @@ const HISTORY: Pass = Pass {
         "SELECT ts FROM event WHERE ts < ?1 AND kind <> 6 AND id IS NOT :keep",
         "SELECT end_ts FROM session WHERE end_ts < ?1",
         "SELECT ts FROM quarantine WHERE ts < ?1",
+        "SELECT ts FROM system_event WHERE ts < ?1",
     ],
     delete: &[
         "DELETE FROM proc_day WHERE day >= ?1 AND day < ?2",
@@ -121,6 +123,7 @@ const HISTORY: Pass = Pass {
         "DELETE FROM event WHERE ts >= ?1 AND ts < ?2 AND kind <> 6 AND id IS NOT :keep",
         "DELETE FROM session WHERE end_ts >= ?1 AND end_ts < ?2",
         "DELETE FROM quarantine WHERE ts >= ?1 AND ts < ?2",
+        "DELETE FROM system_event WHERE ts >= ?1 AND ts < ?2",
     ],
     keeps_recording_state: true,
 };

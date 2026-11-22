@@ -371,6 +371,11 @@ fn production(
         let mut providers = runtime::providers(&Source::Native, &mut skipped);
         // The same list as the console host's (BC-2926: this one lacked `nvml`).
         providers.extend(crate::agent_hub::providers(&agents));
+        // G-01: the System log's hardware-error and crash events, read as NT SERVICE\Perfy (the channel's access
+        // list admits the SERVICE group, S-1-5-6, to read; a refusal leaves the source Unavailable with its reason).
+        let system_log = crate::system_log::Link::default();
+        providers.push(crate::system_log::provider(&system_log));
+        layout.system_log = Some(system_log);
         // The broker's Ryzen Master and PawnIO values, when the Broker feature installed the broker service (M4b,
         // M9.7).
         // SIDE-01: without the broker service the two sources get no status entry, as before: BrokerNotRunning is

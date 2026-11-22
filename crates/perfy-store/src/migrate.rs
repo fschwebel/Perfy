@@ -6,9 +6,10 @@
 //!   forward by the steps of [`SCHEMA_STEPS`], one per version, each in one transaction; a newer version (a
 //!   later build wrote the file) or another application id is refused, and nothing is changed. Until the M2c
 //!   freeze there was no step: schema v0 changed without migration. The freeze added the step from v0 to v1,
-//!   which keeps every schema object (v1 is v0 as it stood at the freeze, checked against the build's schema
-//!   by [`db::open_older`]) and sets `user_version` to 1. Each step runs in its own transaction, with
-//!   `user_version` set in the same transaction, so a crash leaves either version.
+//!   which keeps every schema object (v1 is v0 as it stood at the freeze, checked against v1's objects by
+//!   [`db::open_older`]) and sets `user_version` to 1; G-01 (item 409) the step from v1 to v2, which adds the
+//!   `system_event` table. Each step runs in its own transaction, with `user_version` set in the same
+//!   transaction, so a crash leaves either version.
 //! - Blobs: every stored blob whose format version is older than the version this build writes is decoded and
 //!   written again at the current version ([`reencode`]); a blob already at the current version is left as it
 //!   is, so a second run changes nothing. The values are the decoded values (the quantized LSBs do not change),
@@ -56,15 +57,29 @@ pub struct SchemaStep {
 }
 
 /// The schema steps, in version order.
-pub const SCHEMA_STEPS: &[SchemaStep] = &[SchemaStep {
-    from: 0,
-    what: "schema v0 to v1 (the format frozen at M2c: the same objects, user_version 1)",
-    apply: v0_to_v1,
-}];
+pub const SCHEMA_STEPS: &[SchemaStep] = &[
+    SchemaStep {
+        from: 0,
+        what: "schema v0 to v1 (the format frozen at M2c: the same objects, user_version 1)",
+        apply: v0_to_v1,
+    },
+    SchemaStep {
+        from: 1,
+        what: "schema v1 to v2 (G-01: the system_event table of the System-log events)",
+        apply: v1_to_v2,
+    },
+];
 
 /// v0 to v1: no object changes (the objects were checked by [`db::open_older`]).
 fn v0_to_v1(_conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
+}
+
+/// v1 to v2 (G-01, item 409): the `system_event` table, empty; every v1 row stays as it is. The objects of the v1
+/// file were checked by [`db::open_older`], and the table is created from the same text as in a new database, so
+/// the migrated file has exactly the v2 objects.
+fn v1_to_v2(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(db::V2_OBJECTS)
 }
 
 /// A kind of stored blob that has more than one format version.

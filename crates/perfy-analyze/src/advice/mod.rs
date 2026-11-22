@@ -20,6 +20,7 @@ pub mod cause;
 pub mod chassis;
 pub mod cpu_rules;
 pub mod cpus;
+pub mod crashes;
 pub mod date;
 mod devices;
 pub mod facts;
@@ -75,6 +76,7 @@ pub enum RuleId {
     D12,
     D13,
     D14,
+    D15,
     D16,
     D17,
     D18,
@@ -82,7 +84,7 @@ pub enum RuleId {
 }
 
 impl RuleId {
-    pub const ALL: [RuleId; 18] = [
+    pub const ALL: [RuleId; 19] = [
         RuleId::D1,
         RuleId::D2,
         RuleId::D3,
@@ -97,6 +99,7 @@ impl RuleId {
         RuleId::D12,
         RuleId::D13,
         RuleId::D14,
+        RuleId::D15,
         RuleId::D16,
         RuleId::D17,
         RuleId::D18,
@@ -119,6 +122,7 @@ impl RuleId {
             RuleId::D12 => "D12",
             RuleId::D13 => "D13",
             RuleId::D14 => "D14",
+            RuleId::D15 => "D15",
             RuleId::D16 => "D16",
             RuleId::D17 => "D17",
             RuleId::D18 => "D18",
@@ -142,6 +146,7 @@ impl RuleId {
             RuleId::D12 => "Integrated graphics memory",
             RuleId::D13 => "Hybrid processor setup",
             RuleId::D14 => "Power limits",
+            RuleId::D15 => "Crashes and restarts",
             RuleId::D16 => "Drive health",
             RuleId::D17 => "Free space on the Windows drive",
             RuleId::D18 => "Power settings",
@@ -721,6 +726,7 @@ pub fn evaluate_with(inputs: &Inputs<'_>, cpu: &CpuTelemetry) -> Advice {
         cpu_rules::d12(inv, inputs.telemetry, &cpu.igpu_use),
         cpu_rules::d13(inv, inputs.telemetry, cpu.ac.as_ref()),
         cpu_rules::d14(inv, cpu.power_limits.as_ref()),
+        crashes::d15(inputs.telemetry.system_log.as_ref(), inputs.now),
     ];
     // Item 410: D17 and D18 read the setup checks above whose steps they do not repeat (D11; D5 and D13).
     let checks = [
@@ -739,7 +745,7 @@ pub fn evaluate_with(inputs: &Inputs<'_>, cpu: &CpuTelemetry) -> Advice {
     items.extend(watch::stability_watch(
         inputs.inventory,
         inputs.changes,
-        inputs.telemetry.system_log.as_deref(),
+        inputs.telemetry.system_log.as_ref(),
         inputs.now,
     ));
     let watch_alert = items
@@ -1098,7 +1104,7 @@ mod tests {
 
     #[test]
     fn d2_advice_mentions_errors_logged_under_the_previous_attempt() {
-        use inputs::{LogProvider, SystemLogEvent};
+        use inputs::{SystemEvent, SystemLog};
         use perfy_model::inventory::{Item as InvItem, Snapshot};
         let now = Timestamp::from_secs(1_791_115_200);
         let day = 86_400_000_000;
@@ -1122,11 +1128,11 @@ mod tests {
             new: Some("6000 MT/s".to_owned()),
         }];
         let telemetry = Telemetry {
-            system_log: Some(vec![SystemLogEvent {
-                at: at(4),
-                provider: LogProvider::WheaLogger,
-                id: 19,
-            }]),
+            system_log: Some(SystemLog::of_events(
+                at(30),
+                now,
+                &[(at(4), SystemEvent::CorrectedHardwareError)],
+            )),
             ..Telemetry::default()
         };
         let advice = evaluate(&Inputs {

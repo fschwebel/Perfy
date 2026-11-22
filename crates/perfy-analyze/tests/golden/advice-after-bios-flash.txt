@@ -1,5 +1,5 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-20 items, 6 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
+21 items, 6 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
 D1 BIOS update post-BIOS checks: alert (Warning, free, confidence high)
   2 settings regressed after the BIOS change on 2026-10-03. Compared: the microcode, VBS, HVCI, the Resizable BAR state, the memory speed. Confidence high: the values before and after the change come from the inventory Perfy stored at each change.
@@ -21,7 +21,7 @@ D2 Memory profile (EXPO) stability watch: alert (Warning, free, confidence mediu
   1 System-log error event since the memory change on 2026-09-22. Confidence medium: the System log is read, but non-ECC memory errors are not reported to Windows.
   Evidence:
     - change memory.0.configured_speed at 2026-09-22T12:00:00Z: 4800 MT/s -> 6000 MT/s
-    - System log at 2026-09-26T12:00:00Z: WHEA-Logger 19
+    - System log at 2026-09-26T12:00:00Z: WHEA-Logger 19: 1 on 2026-09-26
   Actions:
     1. Keep the memory at 4800 MT/s or at the CPU's official speed until a stress test passes at a higher speed.
     2. Run the memory stress test again before trying a higher speed.
@@ -119,7 +119,7 @@ D6 SMR hard disk and SATA link: watching (Info, free, confidence high)
     - fact SMR drive WDC WD60EZAZ: Western Digital SMR disclosure (2020), as of 2026-10-03, a fixed specification
 
 D4 Commit pressure: ok (Info, free, confidence medium)
-  Windows enlarged the page file 2 times when the commit charge (the memory programs reserved) reached the commit limit (the limit rose to 92.0 GiB), as it is designed to; Perfy does not read whether a program was refused memory. Confidence medium: the commit charge, the commit limit and the available memory are measured every second; what they mean for the page file is inferred.
+  Windows enlarged the page file 2 times when the commit charge (the memory programs reserved) reached the commit limit (the limit rose to 92.0 GiB), as it is designed to; Windows logged no low virtual memory warning from 2026-09-04 to 2026-10-04. Confidence medium: the commit charge, the commit limit and the available memory are measured every second; what they mean for the page file is inferred.
   Evidence:
     - cause: game.exe 71 % of the commit charge, Discord.exe 5.0 %, other 24 %; Gaming 100 %
     - when: 80 times on 6 days, 12 min in all; longest 77 s on 2026-10-01 20:35 UTC, 22 s on 2026-10-03 11:43, 21 s on 2026-09-30 16:23
@@ -130,8 +130,7 @@ D4 Commit pressure: ok (Info, free, confidence medium)
     - inventory pagefile.config: ?:\pagefile.sys
     - inventory wsl.config: absent
     - derived inventory taken: 2026-10-04 12:00 UTC
-  Missing:
-    - System log: Resource-Exhaustion-Detector events (a program refused memory) are not read, so whether anything failed is not known
+    - System log at 2026-10-04T12:00:00Z: Resource-Exhaustion-Detector 2004: 0 from 2026-09-04 to 2026-10-04
   Actions:
     1. Optional: a custom page file size may avoid the short waits while Windows enlarges it. Give it an initial size of at least 29 GiB (29 696 MiB) and a maximum of at least 58 GiB (59 392 MiB): Windows used up to about 30.4 GiB of page file here, and this maximum lets the limit grow as far again. Win+R, SystemPropertiesPerformance, Advanced, Virtual memory, Change: clear Automatically manage paging file size for all drives, select C:, Custom size, enter 29696 as the initial size and 59392 as the maximum (the dialog counts in MB), then Set, OK, and restart.
 
@@ -142,6 +141,9 @@ D7 Network link: ok (Info, free, confidence high)
     - telemetry net.wifi.rssi: median -58 dBm
     - telemetry NET episodes: 0 wifi_degraded, 0 wan_bound
     - telemetry NET episodes window: 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z
+
+D15 Crashes and restarts: ok (Info, free, confidence high)
+  The System log records no stop error, fatal hardware error, unexpected restart or graphics driver reset from 2026-09-04 to 2026-10-04. Confidence high: read from the Windows System log.
 
 D18 Power settings: ok (Info, free, confidence high)
   The Balanced plan is active: nothing to change. Perfy has no recent reading of the power mode and Energy saver, so they are not checked. Confidence high: the plan is read from Windows' settings.

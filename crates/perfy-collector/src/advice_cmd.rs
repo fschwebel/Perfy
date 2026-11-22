@@ -23,9 +23,11 @@
 //!   readings ([`power_state`]); D19's newest link speed of each interface without a Wi-Fi signal series
 //!   ([`wired_links`]).
 //!
+//! - G-01: the System-log events of the last [`SYSTEM_LOG_DAYS`] days per UTC day and kind, as the `eventlog` source
+//!   stored them ([`crate::system_log`]), for D4, the stability watch and D15.
+//!
 //! Then the per-workload telemetry advice (advisor.md §6, M7b) over the stored labels
-//! ([`crate::workload_cmd`]). The System log is not read (no source yet), so the stability watch reports
-//! insufficient evidence. The platform facts are the built-in ones. Every string printed goes through
+//! ([`crate::workload_cmd`]). The platform facts are the built-in ones. Every string printed goes through
 //! `perfy_model::sanitize`.
 
 use crate::advice_timing::mark;
@@ -34,8 +36,9 @@ use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::health::{D16_RISE_DAYS, DriveHealth, HealthReading};
 use perfy_analyze::advice::inputs::{
     COMMIT_EPISODE_GAP_SECONDS, CommitDetail, CommitHolder, CounterSpan, DiskProtocol, DiskSummary,
-    DriveWrites, EpisodeDays, FLAT_AT_LIMIT_RATIO, LinkKind, MemorySummary, NetworkSummary,
-    SOC_RECENT_HOURS, SocFold, SocVoltageSummary, StressCommit, WorkloadUse,
+    DriveWrites, EpisodeDays, FLAT_AT_LIMIT_RATIO, LinkKind, LogDay, MemorySummary, NetworkSummary,
+    SOC_RECENT_HOURS, SocFold, SocVoltageSummary, StressCommit, SystemEvent, SystemLog,
+    WorkloadUse,
 };
 use perfy_analyze::advice::power_settings::{POWER_HOURS, PowerReading, PowerState};
 use perfy_analyze::advice::rules::D6_RISE_DAYS;
@@ -69,6 +72,38 @@ pub const MEMORY_DAYS: i64 = 7;
 pub const NETWORK_HOURS: i64 = 24;
 /// Days of inventory change events read for the post-change checks.
 pub const CHANGE_DAYS: i64 = 400;
+/// G-01: days of System-log events read for D4, the stability watch and D15 (`lookback::SYSTEM_LOG_DAYS`).
+pub const SYSTEM_LOG_DAYS: i64 = perfy_analyze::advice::lookback::SYSTEM_LOG_DAYS;
+
+/// G-01 (REL-F10, item 409): the System-log events of the last [`SYSTEM_LOG_DAYS`] days per UTC day and kind, as the
+/// collector's reader stored them (`perfy_store::system_event`), within what it covered; `None` while it covered
+/// nothing of them. A stored kind this build does not know (a later build's) is left out; a day at the store's cap
+/// reads as "at least".
+fn system_log(view: &StoreView, now: Timestamp) -> Result<Option<SystemLog>, String> {
+    let from = before(now, SYSTEM_LOG_DAYS.saturating_mul(DAY_US));
+    let Some(w) = view.system_log(from, now).map_err(ctx("System log"))? else {
+        return Ok(None);
+    };
+    let days = w
+        .days
+        .iter()
+        .filter_map(|d| {
+            Some(LogDay {
+                day: d.day,
+                kind: SystemEvent::from_code(d.kind)?,
+                count: d.count,
+                capped: d.count >= perfy_store::system_event::MAX_PER_KIND_DAY,
+                first: d.first,
+                last: d.last,
+            })
+        })
+        .collect();
+    Ok(Some(SystemLog {
+        from: w.from,
+        to: w.to,
+        days,
+    }))
+}
 
 const HOUR_US: i64 = 3_600_000_000;
 const DAY_US: i64 = 24 * HOUR_US;
@@ -2037,6 +2072,8 @@ pub(crate) fn evaluate_bounded(
             })
             .collect(),
     };
+    // G-01: the System log as the collector's reader stored it; a read that fails passes none and is named below.
+    let log_read = optional(system_log(view, now))?;
     // Item 410: D16, D18 and D19 are optional: a read that fails passes nothing and is named below.
     let health_read = optional(drive_health(view, &entries, now))?;
     let power_read = optional(power_state(view, &entries, now))?;
@@ -2090,13 +2127,13 @@ pub(crate) fn evaluate_bounded(
         disks: disks(view, &entries, now)?,
         drive_writes,
         network,
-        system_log: None,
+        system_log: log_read.clone().ok().flatten(),
         workload_use: workload_use(&labels.days),
         drive_health: health_read.unwrap_or_default(),
         power_state: power_read.ok().flatten(),
         wired_links: links_read.unwrap_or_default(),
     };
-    mark("SoC voltage and disks");
+    mark("SoC voltage, disks and the System log");
     // D12 and D14 (CPU-TELEMETRY) are optional: a read that fails passes nothing and is named below.
     let cpu_read = optional(crate::advice_cpu::cpu_telemetry(
         view,
@@ -2319,7 +2356,22 @@ pub(crate) fn evaluate_bounded(
             Ok(_) => "no data".to_owned(),
         }
     ));
-    out.push_str("  System log: not read (no source yet)\n");
+    // G-01: what the System-log reader covered of the last 30 days.
+    out.push_str(&match &log_read {
+        Err(e) => format!("  System log: read error ({e})\n"),
+        Ok(None) => format!(
+            "  System log: not read in the last {SYSTEM_LOG_DAYS} days (no reader, or nothing stored yet)\n"
+        ),
+        Ok(Some(l)) => format!(
+            "  System log from {} to {}: {} event(s) of the kinds read\n",
+            crate::format::utc(l.from),
+            crate::format::utc(l.to),
+            l.days
+                .iter()
+                .map(|d| u64::from(d.count))
+                .fold(0u64, u64::saturating_add)
+        ),
+    });
     out.push_str("  platform facts: built in, as of 2026-10-03\n");
     // Item 410: D16, D18 and D19 by their titles (T5-30), in one line and last: the reply carries at most 16 Inputs
     // lines (`perfy_wire::advice::MAX_INPUTS`), so the lines above keep their place under that cap.

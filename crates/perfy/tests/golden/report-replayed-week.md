@@ -81,6 +81,7 @@ Nothing to act on.
 - D10 OEM update tool (Setup): The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies. Missing inputs: inventory system.manufacturer.
 - D12 Integrated graphics memory (Setup): No GPU is in the inventory. Missing inputs: inventory gpu.\<i\>.kind; inventory gpu.\<i\>.vram.
 - D13 Hybrid processor setup (Setup): Whether the processor has two types of core is not in the inventory. Missing inputs: inventory cpu.hybrid.
+- D15 Crashes and restarts (Setup): The System log has not been read yet, so crashes and restarts are not known. Missing inputs: System log: BugCheck 1001, WHEA-Logger 18, Kernel-Power 41 and Display 4101 events \(not read yet\).
 - D16 Drive health (Setup): No drive health readings of the last 30 days are stored. Missing inputs: telemetry disk health \(disk.reallocated, disk.pending, disk.uncorrectable, disk.media\_errors, disk.critical\_warning, disk.spare, disk.wear\).
 - D17 Free space on the Windows drive (Setup): Which disk holds Windows is not in the inventory. Missing inputs: inventory disk.\<i\>.system \(the disk that holds Windows\).
 - D18 Power settings (Setup): The power plan, the power mode and Energy saver are not recorded. Missing inputs: inventory power.plan; telemetry power.effective\_mode and power.saver of the last 24 h.
@@ -123,7 +124,7 @@ None in the data window.
   - peak VRAM per main process \(gaming sessions\) and per AI process \(local AI sessions\): no data
   - parked flags of the CCD without V-Cache during gaming sessions: no V-Cache CCD in the inventory, or no data
   - Windows game list for the misplaced games, while each had the foreground: no data
-  - System log: not read \(no source yet\)
+  - System log: not read in the last 30 days \(no reader, or nothing stored yet\)
   - platform facts: built in, as of 2026-10-03
   - Drive health over the last 30 days: 0 drives with readings; Power settings \(power mode and Energy saver over the last 24 h\): no data; Wired network speed \(link speed of the network adapters other than Wi-Fi over the last 24 h\): 0 adapters
 - Sources: none reported

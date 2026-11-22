@@ -1,5 +1,5 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
-18 items, 0 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
+19 items, 0 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
 D2 Memory profile (EXPO): ok (Info, free, confidence high)
   Memory runs at 6000 MT/s, its rated speed (EXPO). Confidence high: the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers.
@@ -31,6 +31,9 @@ D4 Commit pressure: ok (Info, free, confidence high)
     - telemetry mem.commit: peak 37.3 GiB of a 76.6 GiB limit (48.6 %); 0 s at 90 % or more, 2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z
     - telemetry mem.available: minimum 17.6 GiB of 61.6 GiB RAM; 0 s below 10 % of RAM
     - telemetry mem.pagefile.usage: peak 3.0 %
+    - System log at 2026-10-04T12:00:00Z: Resource-Exhaustion-Detector 2004: 0 from 2026-09-04 to 2026-10-04
+  Notes:
+    - Windows logged no low virtual memory warning from 2026-09-04 to 2026-10-04.
 
 D6 SMR hard disk and SATA link: ok (Info, free, confidence high)
   No known SMR hard disk and no SATA link error. Confidence high: the disk health telemetry holds NVMe drives only, which have no SATA link and are not hard disks.
@@ -56,6 +59,9 @@ D9 Memory slot population: ok (Info, free, confidence medium)
     - fact slots the board prefers for two modules: DIMMA2 and DIMMB2 (MSI AM5 user guide, DDR5 DIMM slots: "Always insert memory modules in the DIMMA2 slot first", as of 2026-10-04, a fixed specification; partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read)
   Notes:
     - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
+
+D15 Crashes and restarts: ok (Info, free, confidence high)
+  The System log records no stop error, fatal hardware error, unexpected restart or graphics driver reset from 2026-09-04 to 2026-10-04. Confidence high: read from the Windows System log.
 
 D18 Power settings: ok (Info, free, confidence high)
   The Balanced plan is active: nothing to change. Perfy has no recent reading of the power mode and Energy saver, so they are not checked. Confidence high: the plan is read from Windows' settings.

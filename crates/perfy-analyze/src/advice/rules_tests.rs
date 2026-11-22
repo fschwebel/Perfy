@@ -1582,7 +1582,7 @@ fn d2_promises_the_stability_watch_only_when_the_system_log_is_read() {
         "{unread}"
     );
     let read = last(&Telemetry {
-        system_log: Some(Vec::new()),
+        system_log: Some(quiet_log()),
         ..Telemetry::default()
     });
     assert!(
@@ -1595,10 +1595,10 @@ fn d2_promises_the_stability_watch_only_when_the_system_log_is_read() {
 /// checks Event Viewer; "on any memory or crash error" did not say which, and WHEA-Logger 17 no longer counts.
 #[test]
 fn d2_steps_name_the_events_the_stability_watch_counts() {
-    use crate::advice::inputs::LogProvider;
+    use crate::advice::inputs::{SystemEvent, WATCHED_EVENTS};
     const EVENTS: &str = "WHEA-Logger events 18, 19 or 47, Kernel-Power 41 or BugCheck 1001";
     let s = dimms("F5-6000J3040G32GX2-FX5", "4800 MT/s", 2);
-    for log in [None, Some(Vec::new())] {
+    for log in [None, Some(quiet_log())] {
         let t = Telemetry {
             system_log: log,
             ..Telemetry::default()
@@ -1610,16 +1610,34 @@ fn d2_steps_name_the_events_the_stability_watch_counts() {
             "{step}"
         );
     }
-    for (provider, id) in [
-        (LogProvider::WheaLogger, 18),
-        (LogProvider::WheaLogger, 19),
-        (LogProvider::WheaLogger, 47),
-        (LogProvider::KernelPower, 41),
-        (LogProvider::BugCheck, 1001),
-    ] {
-        assert!(provider.counts(id), "{provider:?} {id}");
+    let watched: Vec<(&str, u16)> = WATCHED_EVENTS
+        .iter()
+        .map(|k| (k.source(), k.event_id()))
+        .collect();
+    assert_eq!(
+        watched,
+        [
+            ("WHEA-Logger", 18),
+            ("WHEA-Logger", 19),
+            ("WHEA-Logger", 47),
+            ("Kernel-Power", 41),
+            ("BugCheck", 1001)
+        ]
+    );
+    assert_eq!(
+        SystemEvent::classify("Microsoft-Windows-WHEA-Logger", 17),
+        None
+    );
+}
+
+/// The System log read over the 30 days before the fixtures' day, without an event (G-01).
+fn quiet_log() -> crate::advice::inputs::SystemLog {
+    let to = perfy_model::time::Timestamp::from_secs(1_791_115_200);
+    crate::advice::inputs::SystemLog {
+        from: perfy_model::time::Timestamp::from_micros(to.micros() - 30 * 86_400_000_000),
+        to,
+        days: Vec::new(),
     }
-    assert!(!LogProvider::WheaLogger.counts(17));
 }
 
 /// The MiB a D4 step says to enter before `marker` (" as the initial size", " as the maximum").
@@ -2121,6 +2139,128 @@ fn d4_never_says_that_nothing_failed() {
             item.summary
         );
     }
+}
+
+/// G-01 (item 409): `telemetry` with the System log read over the 30 days before NOW, holding a low virtual memory
+/// warning on each day of `days_ago`.
+fn with_low_memory(mut t: Telemetry, days_ago: &[i64]) -> Telemetry {
+    use crate::advice::inputs::{SystemEvent, SystemLog};
+    let at = |d: i64| Timestamp::from_secs(NOW - d * 86_400);
+    let events: Vec<(Timestamp, SystemEvent)> = days_ago
+        .iter()
+        .map(|d| (at(*d), SystemEvent::LowVirtualMemory))
+        .collect();
+    t.system_log = Some(SystemLog::of_events(at(30), at(0), &events));
+    t
+}
+
+/// G-01 (REL-F10): with the System log read, D4 says what Windows' own low virtual memory warnings show where it said
+/// that Perfy does not read whether a program was refused memory, cites them as evidence and no longer lists them as
+/// missing; the warnings never change D4's state (Microsoft calls the event a normal condition: evidence, not a
+/// trigger). Before item 409 the summary kept "Perfy does not read ..." and the missing input whatever the log held.
+#[test]
+fn d4_states_windows_low_virtual_memory_warnings_when_the_log_is_read() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let enlarged = memory_with(|m| {
+        m.detail.flat_at_limit_seconds = 3;
+        m.detail.limit_growths = 3;
+        m.detail.limit_high_max_bytes = 92 * GIB_B;
+    });
+    let without = d4(Inv(Some(&s)), &enlarged);
+    let warned = d4(Inv(Some(&s)), &with_low_memory(enlarged.clone(), &[20, 2]));
+    let quiet = d4(Inv(Some(&s)), &with_low_memory(enlarged, &[]));
+    assert_eq!(
+        (without.state, warned.state, quiet.state),
+        (State::Ok, State::Ok, State::Ok)
+    );
+    assert!(
+        warned.summary.contains(
+            "as it is designed to; Windows logged a low virtual memory warning 2 times from 2026-09-04 to \
+             2026-10-04, the last on 2026-10-02."
+        ),
+        "{}",
+        warned.summary
+    );
+    assert!(
+        quiet.summary.contains(
+            "; Windows logged no low virtual memory warning from 2026-09-04 to 2026-10-04."
+        ),
+        "{}",
+        quiet.summary
+    );
+    assert!(
+        without
+            .summary
+            .contains("Perfy does not read whether a program was refused memory")
+    );
+    for item in [&warned, &quiet] {
+        assert!(
+            !item
+                .missing
+                .iter()
+                .any(|m| m.contains("Resource-Exhaustion-Detector")),
+            "{:?}",
+            item.missing
+        );
+        assert!(
+            item.evidence
+                .iter()
+                .any(|e| e.value.starts_with("Resource-Exhaustion-Detector 2004: ")),
+            "{:?}",
+            item.evidence
+        );
+        // The sentence is in the summary, not repeated in a note.
+        assert!(!item.notes.iter().any(|n| n.contains("low virtual memory")));
+    }
+    // An advised D4 (a custom page file) and a D4 below the trigger carry the sentence as a note, state unchanged.
+    let custom = pagefile("custom", "C:\\pagefile.sys 4096 8192");
+    for (snapshot, telemetry) in [
+        (&custom, memory(81_940_000_000, 3_600, 0)),
+        (&s, memory(40_000_000_000, 0, 0)),
+    ] {
+        let before = d4(Inv(Some(snapshot)), &telemetry);
+        let after = d4(Inv(Some(snapshot)), &with_low_memory(telemetry, &[1]));
+        assert_eq!(before.state, after.state);
+        assert!(
+            after.notes.iter().any(|n| n
+                == "Windows logged a low virtual memory warning 1 time from 2026-09-04 to 2026-10-04, the last \
+                    on 2026-10-03."),
+            "{:?}",
+            after.notes
+        );
+        for text in after.user_texts() {
+            assert_eq!(
+                crate::advice::words::problems(text),
+                Vec::<String>::new(),
+                "{text}"
+            );
+        }
+    }
+}
+
+/// G-01, AGENTS.md section 15: a System log whose window runs backwards is not read: D4 keeps the missing input and
+/// cites nothing of it.
+#[test]
+fn d4_takes_a_backwards_system_log_as_not_read() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let mut t = with_low_memory(memory(81_940_000_000, 3_600, 0), &[1]);
+    if let Some(l) = t.system_log.as_mut() {
+        std::mem::swap(&mut l.from, &mut l.to);
+    }
+    let item = d4(Inv(Some(&s)), &t);
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m.contains("Resource-Exhaustion-Detector events")),
+        "{:?}",
+        item.missing
+    );
+    assert!(
+        !item
+            .evidence
+            .iter()
+            .any(|e| matches!(e.source, Source::SystemLog(_)))
+    );
 }
 
 /// 382/T1-12: the note gave the whole commit charge of the stress-test second as the stress tool's share.
