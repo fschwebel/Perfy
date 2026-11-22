@@ -1,22 +1,12 @@
 # Perfy
 
-Perfy is a hardware and performance monitor for Windows 11 desktops. A background service records the PC's sensors
-and performance counters once per second while you use it, for example to play a game, build software or run a local
-AI model. For each second, Perfy works out **which component limits the current workload**, and its Advice page lists
-**the changes that would help, starting with the free ones**.
+Perfy is a hardware and performance monitor for Windows 11 desktops. While you game, build software, render video or
+run a local AI model, it records the PC's sensors and performance counters once per second, works out **which
+component limits the workload**, and lists **the changes that would help, free ones first**.
 
-Perfy is for:
-
-- PC enthusiasts who want the best performance from their hardware and want to measure the effect of each change;
-- gamers who want to know why a game stutters or misses its frame rate;
-- developers whose builds take long, and creators who render or encode video;
-- local AI users who run language or image models on their graphics card;
-- VR players who stream to a headset.
-
-**Support is most complete on AMD Ryzen processors and AMD Radeon graphics cards.** Support for Intel processors and
-NVIDIA graphics cards is partial. The Components page lists what Perfy reads of each component of your PC and what
-it cannot read, with the reason. To report a missing or wrong value, open an issue on the project's GitHub page. The
-developer guide, [docs/dev/README.md](docs/dev/README.md), explains how to build Perfy and work on it.
+**Support is most complete on AMD Ryzen processors and Radeon graphics cards.** Intel and NVIDIA support is partial;
+the Components page shows what Perfy can and cannot read on your PC. Report a missing or wrong value in a GitHub
+issue. Developer guide: [docs/dev/README.md](docs/dev/README.md).
 
 ## Screenshots
 
