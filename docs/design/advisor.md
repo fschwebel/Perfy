@@ -1156,11 +1156,41 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   a cap can be the one Windows or the graphics driver sets on battery, and the power source of the capped seconds is
   not among the inputs, so the steps that raise a cap say "when the laptop is plugged in" (the conditional step:
   "while the laptop is plugged in") and add "A cap that Windows or the graphics driver sets on battery saves the
-  battery: leave that one."; the note to raise the cap after the refresh step adds the same sentence. Telling the
-  capped seconds on AC power apart needs the power source (`power.ac`, sampled only while a battery is present) per
-  capped second: a count of CAPPED seconds on AC and on battery that the collector would read and pass with the
-  workload summaries (a collector change, not a wire change).
-- `vsync_quantised` on ≥ 10 % of GAME time → lower settings, or a VRR display. 249: no item when the display
+  battery: leave that one."; the note to raise the cap after the refresh step adds the same sentence.
+  Item 408 (2026-11-22, RD-08, BC-3146, BC-3155, BC-3157; `advice::workload_rules::refresh`). **The rate.** The item
+  compares frame rates with the rate Windows ran the display at (`session.display.refresh`, item 406): the collector
+  takes the median of that series over each GAME session's seconds (`workload_cmd::game_seconds`, raw data, no stored
+  change) and the item uses the latest session's, with the frame rates of the sessions Windows ran at that rate
+  (within 1 %, `SAME_RATE`); the sessions at another rate, or without a reading while others have one, are left out,
+  and an evidence line counts them. Only without any reading (sessions stored before item 406, no agent) the
+  monitor's preferred EDID mode stands in, and no text gives it as the running rate. The summary states the rate:
+  "Windows ran the display at 60 Hz, and the monitor advertises up to 144 Hz." (or "..., the highest rate the monitor
+  advertises."), with the preferred mode "The monitor's preferred mode is 60 Hz and it advertises up to 144 Hz; Perfy
+  did not read the rate Windows ran it at."; the frame rate is held "at" or "below the display's refresh" ("the refresh
+  of the display's preferred mode" without a reading). The refresh step, when the highest advertised rate is at least
+  1.05 times the running one, sets it: "Set the refresh rate to 144 Hz in Settings, System, Display, Advanced display,
+  where Windows offers that rate at your resolution: Windows ran the display at 60 Hz, and the monitor advertises up to
+  144 Hz." ("When the laptop is plugged in, set ..." on a laptop); without a reading it stays the check of REL-F02. The
+  cap steps raise a cap to the running rate ("to 144 Hz, or remove it"; with VRR "to a few frames per second below
+  144 Hz"), and without a reading to "the refresh rate Windows runs the display at (Settings, System, Display,
+  Advanced display)". After the step is followed, the next sessions read the new rate: no step names the old one
+  (test `after_the_refresh_step_no_step_caps_at_the_old_rate`). **The SPIN-CAP state per game** (BC-3155): the
+  collector also gives each game's median headroom over its CAPPED seconds (the game of the stored session holding
+  the second, `GameHeadroom`), and "the PC is close to its own limit" needs the highest of them to give less than 1.10
+  ("in each game the busier of the graphics card and the processor was idle at most about N of each frame"); without
+  per-game medians the window's median decides only when the sessions name at most one game. **The power source**
+  (G-08, BC-3157): the collector counts the CAPPED GAME seconds on mains power and on battery (`power.ac`, the newest
+  sample within 10 s; written only while a battery is present). On a laptop with those counts, a step that raises a
+  cap needs the capped time on mains power to reach the item's own 30 % of the gaming time; below, no step raises a cap,
+  and a note gives the share of the capped time on battery and says that "on battery, laptops lower their power and can
+  cap the frame rate by design, to make the battery last" (ASUS ROG, "How to improve your gaming laptop's performance
+  on battery power", 2023-02-17, read 2026-11-22: NVIDIA BatteryBoost is on by default on battery and capped the frame
+  rate at 30 fps in ASUS's test); an item left without a step is information. The frame rates of a laptop come from its
+  sessions mostly on mains power (a session's GAME seconds by power source), so a battery cap of 30 fps does not read as
+  the cap of the game.
+- `vsync_quantised` on ≥ 10 % of GAME time → lower settings, or a VRR display (item 408: the tag is set against the
+  rate Windows ran the display at, classifier version 18, and the half-refresh cap names it: "cap the frame rate at
+  72 frames per second, half the 144 Hz Windows ran the display at"). 249: no item when the display
   advertises a VRR range (`display.0.vrr`) and the sessions' median frame rate lies inside it (72 fps on a 48-144 Hz
   display is not a vsync step); on a VRR display the first step turns variable refresh on in the driver and the
   display's menu; the graphics-settings step only when the GPU limited at least as much as the processor, and the
@@ -1205,6 +1235,12 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   classifier stored them or the relabel (DEC-153) recomputed them. Below the evidence minimum it stays information at
   confidence Low (246, DEC-203; it was not given then, since an early signal counted in "To act on").
   AI is left out: token generation is mostly bound by VRAM bandwidth, and the estimate comes from game tests.
+  Item 408 (G-08, BC-3157): the collector counts the GAME seconds with the `power` tag on mains power and on battery.
+  On a laptop with those counts and more of them on battery, the ceiling says that most of those seconds were on
+  battery, where laptops lower their power by design (the source of GAME.display above), so the limit there is the
+  battery's, not a setting of the card, that plugged in the card can draw more, and that Perfy gives no figure; the
+  notes on the card's setting are left out. With some seconds on battery, a note gives their share and says that the
+  limit in them was the battery's; a laptop without counts gets a note that the power source was not read.
 - CPU_1T → only the step that applies (X3D-PLACEMENT). Placed: the V-Cache CCD ran the game (`x3d_misplaced` on no
   second, and the CCD without V-Cache parked during ≥ 50 % of the measured GAME seconds [P]) → "The V-Cache CCD
   ran the game: CCD1 was parked n % of the game's time.", no action, state ok. Misplaced (`x3d_misplaced` on some
@@ -1224,8 +1260,16 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   which is the V-Cache driver's behaviour on X3D parts). REL-F02 (2026-11-22, BC-3146): no step caps the frame rate at
   the display's refresh (ADVICE-ACTION gave one from 1.05 × the refresh): `display.0.mode` is the monitor's preferred
   EDID mode, not the rate Windows runs the display at, so a 144 Hz monitor whose EDID prefers 60 Hz got "Cap the frame
-  rate at the display's 60 Hz" for a game at 100 fps, also after GAME.display's refresh step was followed. Reading the
-  running rate is a pending decision (RD-08).
+  rate at the display's 60 Hz" for a game at 100 fps, also after GAME.display's refresh step was followed. Item 408 (RD-08):
+  the step comes back on the rate Windows ran the display at, never on the preferred mode. The games of the sessions at
+  that rate (GAME.display's set) whose main thread limited them and whose own median frame rate is at least 1.05 times
+  the rate (`FPS_OVER_REFRESH`, BC-3155: each game's median, not one over every game) get "Cap the frame rate at 60 Hz,
+  the rate Windows ran the display at, in the game or in the graphics driver: game.exe ran at a median 100 frames per
+  second, and the frames the display cannot show still load the main thread." (with VRR "a few frames per second below
+  60 Hz, ..., which keeps it in the display's VRR range"); when the monitor advertises a rate at least 1.05 times higher,
+  the step sets that rate first ("Set the refresh rate to 144 Hz ...: game.exe ran at a median 100 frames per second,
+  above the 60 Hz Windows ran the display at, and the monitor advertises up to 144 Hz."), and the evaluation at the new
+  rate decides the cap. Without a reading, no cap step.
 - GAME.ecores (CS-C4, [cpu-support.md](cpu-support.md) §7.3, module `advice::workload_cpu`): `ecore_misplaced` on
   ≥ 5 % of GAME time [P] (a hybrid processor; inferred from the load of each core group, so the certainty says
   inferred and the confidence is at most Medium) → "Game threads ran on the E-cores": the summary gives the share
@@ -1234,7 +1278,17 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   steps in order: Game Mode on (only when `game_mode` is off), Game Bar's "Remember this is a game" (a check unless
   the listing shows the game unlisted), the Balanced plan (Control Panel, Power Options) when the Power saver plan is
   set and a power mode other than Best power efficiency (Settings, System, Power & battery) when that mode is set,
-  each its own step worded as the power setup check words it (384). D-17 (item 391): the label rollups count the
+  each its own step worded as the power setup check words it (384). Item 408 (G-08, BC-3157): on a laptop a
+  power-saving plan or mode makes the battery last by design, and Windows keeps the power mode chosen on mains power
+  apart from the one on battery (Microsoft Learn, "Customize the Windows performance power slider", read 2026-11-22:
+  `DefaultOverlayAcPowerScheme`, `DefaultOverlayDcPowerScheme`). The collector counts the `ecore_misplaced` GAME
+  seconds on mains power and on battery; on a laptop with those counts the two steps need the E-core seconds on mains
+  power to reach 5 % of the gaming time (`ECORE_SHARE`), else a note gives their share on battery and no plan or mode
+  step is given; the steps read "When you game with the laptop plugged in, select the Balanced power plan in Control
+  Panel, Power Options; on battery, the Power saver plan makes the battery last." and "With the laptop plugged in,
+  choose a power mode other than Best power efficiency in Settings, System, Power & battery: Windows keeps the mode
+  chosen on mains power apart from the one on battery." (a laptop without counts gets the same wording). D-17 (item
+  391): the label rollups count the
   seconds in which the processor limited the frames while the game's threads ran on the E-cores (analytics.md §11.2);
   the item fires when they reach ≥ 5 % of GAME time [P], scores that share, says "the processor limited the frames
   in N of that time" (a part of the E-core time), adds the overlap's share of the gaming time to the evidence, and
@@ -1637,16 +1691,27 @@ X.memory's token rate, GAME.gpupower's 1-3 %); the window's label above it is ne
   ceiling of any faster card, `min(1 / (1 − x), refresh / fps)` with x the GPU-bound share (an upper bound: the rest
   does not speed up and the display shows at most its refresh); the GPU-tier purchase only when that bound reaches
   1.10 [P]; without the frame rate or the refresh, no ceiling and no purchase ("Perfy cannot estimate the gain"),
-  with the missing input named. The 1.5 × example tier is gone.
+  with the missing input named. The 1.5 × example tier is gone. Item 408 (RD-08, BC-3146): the rate is the one
+  Windows ran the display at (GAME.display's sessions at it); without a reading the highest rate the monitor
+  advertises (its EDID rates and the top of its VRR range), which bounds any rate Windows runs it at, so the bound
+  stays an upper bound (the preferred mode can be lower than the rate Windows runs: "at most 60 frames per second" on
+  a display run at 144 Hz was no bound); without that the preferred mode. BC-3155: the figures are each game's own, from
+  its sessions (the stored game): its median frame rate and its GPU-bound share (the GPU-dominant seconds of its
+  sessions over their seconds); "close to the refresh" needs every GPU-bound game at 90 % of it, and the ceiling is
+  the largest of the games' bounds, "an upper bound for the game with the most to gain, b.exe: the GPU limited 60 % of
+  its time ...". One median over every session called a game at 40 fps "close to the refresh" beside a game at 135 fps.
 - GAME.gpupower (and VR.gpupower): information without the trend note (a "rising" trend read as a warning); in GAME,
-  with the sessions' frame rate at ≥ 90 % of the refresh, the ceiling says that a higher power limit adds few frames
+  with the frame rate of every game at ≥ 90 % of the refresh (item 408: each game's median over its sessions, BC-3155,
+  against GAME.gpu's rate, RD-08), the ceiling says that a higher power limit adds few frames
   the display can show (384), without the 1-3 % figure; in VR the ceiling adds that the runtime's fixed frame rates
   can hide so small a gain (384). Confidence at most Medium when the driver's board power limit
   (`gpu.power.limit`) has no sample in the window (`WorkloadTelemetry::gpu_power_limit_read`, from the catalogue's
   last tick): the tag then used the card model's typical limit, which a note says. Kept as its own item rather
   than a note of GAME.gpu, which fires on different seconds.
 - GAME.display: the monitor's highest advertised refresh is the largest of `display.0.refresh_rates` (EDID
-  detailed timings) and the top of `display.0.vrr`, values outside 0-1000 Hz ignored. At the refresh without a
+  detailed timings) and the top of `display.0.vrr`, values outside 0-1000 Hz ignored. Item 408 (RD-08): "the current
+  mode" below is the rate Windows ran the display at when it was read (§6.2), and the step then sets the highest rate
+  instead of checking it. At the refresh without a
   fast VRR display: when that maximum is ≥ 1.05 [P] × the current mode, the step "Set the refresh rate to 144 Hz in
   Windows (Settings, System, Display, Advanced display), if it is offered at your resolution", free, with its
   ceiling `min(1 / (1 − H), max / refresh)`. REL-F02 (2026-11-22, BC-3146): the "current mode" is the monitor's
@@ -2225,6 +2290,14 @@ request).
   `ai_members` is left out, since no process block is decoded).
 - Names: GPU vendor and device id, disk model with its medium from the inventory's `disk.N.class` (else SSD when
   the disk has NVMe health series), `Wi-Fi` or `wired` for an interface.
+- The GAME seconds (item 408, `workload_cmd::game_seconds`, `WorkloadTelemetry::game_seconds`): one UTC day at a time
+  over the days whose rollups hold GAME seconds, the series `label.workload`, `label.state`, `label.tags`,
+  `label.headroom`, `session.display.refresh` and `power.ac` (from 10 s before the day); per stored GAME session the
+  median running refresh rate over its seconds with a value in `REFRESH_RANGE` and its seconds by power source; the
+  CAPPED, `ecore_misplaced` and `power` GAME seconds by power source; per game the upper median of `label.headroom`
+  over its CAPPED seconds. An optional input: a read error leaves it empty (the items then read the preferred mode and
+  no power source) and the Inputs paragraph names it; an interrupted read ends the evaluation. No stored or wire
+  change: the series are the raw data of the window.
 - D7 now gets the stored NET episodes tagged `wifi_degraded` and `wan_bound`, but only when the window has labels:
   a store without labels keeps D7 at insufficient evidence.
 - Test (`workload_cmd_tests.rs`, about 12 s): fixture seconds over 8 UTC days (ten F2 builds, three 120 s F14

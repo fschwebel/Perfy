@@ -84,8 +84,19 @@ use perfy_model::time::Timestamp;
 /// engine no longer turns the GPU ON; and a tie of a VR second between the GPU and CPU_1T goes to the GPU
 /// (`label::tie_rank_vr`). The GPU score, so the state and the dominant resource, of seconds of every workload can
 /// change, and the dominant resource of VR seconds; the idle gate and the workload rules read what they read before.
-/// The relabel of DEC-153 recomputes the stored seconds.
-pub const CLASSIFIER_VERSION: u32 = 17;
+/// The relabel of DEC-153 recomputes the stored seconds. 18 (408, RD-08, BC-3160, BC-3142): the CAPPED tests and the
+/// spin-waiting limiter's targets read the refresh rate Windows ran the display of the foreground window at in the
+/// second (`session.display.refresh`, item 406; `Inventory::display_of`), and the monitor's EDID preferred timing only
+/// without it (seconds stored before item 406, no agent, a failed read): a monitor whose EDID prefers 60 Hz and that
+/// Windows runs at 144 Hz had its vsync at 144 fps not CAPPED, and one that prefers 144 Hz run at 60 Hz had a 72 fps
+/// frame time taken for two refresh periods (`vsync_quantised`). So
+/// the state, the reason, the headroom, the `vsync_quantised` tag and the dominant resource of GAME seconds with frame
+/// data can change. In the same raise, with two or more discrete GPUs, `Inventory::render_gpu` picks the card by its
+/// graphics and compute load (`GpuSignals::load`) instead of the activity of every engine, so a card that only encodes
+/// is not taken for the one the frames are drawn on: the GAME fallback's streak (GAME-LOWFPS) and the frame-related
+/// rules read the right card, which can move seconds between GAME and the workloads after it. The relabel of DEC-153
+/// recomputes the stored seconds.
+pub const CLASSIFIER_VERSION: u32 = 18;
 /// Source of the label series.
 pub const SOURCE: &str = "analytics";
 

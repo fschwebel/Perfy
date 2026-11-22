@@ -284,7 +284,10 @@ fn a_gpu_bound_game_at_the_refresh_is_information_without_a_purchase() {
         i.summary
             .contains("The GPU limited the game (game.exe) in 80 %")
             && i.summary
-                .contains("the frame rate is close to the display's refresh (at least 90 % of it)"),
+                .contains(
+                    "the frame rate of each game is close to the refresh of the display's preferred mode (at \
+                     least 90 % of it)"
+                ),
         "{}",
         i.summary
     );

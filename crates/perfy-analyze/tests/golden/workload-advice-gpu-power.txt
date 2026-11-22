@@ -35,13 +35,14 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
   Limiters (dominant share): GPU 1002:7550 70.0 %
   Frame rate: median session p50 60.0 fps, lowest p1 41.0 fps
   GAME.gpu GPU-bound: ok (cost -, score 0.494, confidence High)
-    The GPU limited the game in 70 % of 16 h of gaming over 4 days, at a median 60 frames per second on the 60 Hz display: the frame rate is close to the display's refresh (at least 90 % of it), so a faster graphics card would add few frames the display can show, mostly in the heavier scenes. Perfy is confident: the readings behind this were clear.
+    The GPU limited the game (Game.exe) in 70 % of 16 h of gaming over 4 days, at a median 60 frames per second on a display of up to 60 Hz: the frame rate of each game is close to the display's highest refresh (at least 90 % of it), so a faster graphics card would add few frames the display can show, mostly in the heavier scenes. Perfy is confident: the readings behind this were clear.
     Evidence:
       - telemetry device: GPU 1002:7550
       - telemetry label.role.gpu: GPU limited 70 % of gaming time
       - telemetry label.state: frame rate capped 0 % of gaming time
       - telemetry workload_session.fps_p50: median 60 frames per second over 4 sessions
       - inventory display.0.mode: 3840x2160 60.00 Hz
+      - telemetry workload_session.game: game of the GPU-bound sessions: Game.exe
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
     Notes:
       - Little to gain: the graphics card draws nearly every frame the display shows, and a faster one would mainly speed up the heavier scenes.
@@ -54,7 +55,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
       - telemetry label.role.gpu: GPU limited 70 % of gaming time
       - telemetry label.tags: hotspot at its limit 1.0 % of gaming time
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
-    Ceiling: The game already runs close to the display's refresh (60 frames per second on the 60 Hz display): a higher power limit would add few frames the display can show, with more power draw, heat and fan noise.
+    Ceiling: The game already runs close to the display's highest refresh (about 60 frames per second on a display of up to 60 Hz): a higher power limit would add few frames the display can show, with more power draw, heat and fan noise.
     Notes:
       - The graphics driver's power limit was not read in this period: Perfy compared the board power with the typical limit of the card model, so it is fairly sure at most.
       - The power limit is a setting of the card in AMD Software (Performance, Tuning); changing it is your choice, and Perfy does not change it.

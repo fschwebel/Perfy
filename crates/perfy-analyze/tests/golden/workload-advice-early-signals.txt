@@ -47,7 +47,7 @@ GAME: 2 sessions, 8.0 h on 2 days, mean confidence 0.82 (High)
     Notes:
       - Early signal: shown as information at least until Perfy has 3 sessions and 3 h of gaming on 2 days.
   GAME.display Frame rate is capped: ok (cost -, score 0.169, confidence Low)
-    The frame rate was capped in 40 % of 8.0 h of gaming over 2 days, while the busier of the graphics card and the processor was idle about 45 % of each frame: the game is held at about 60 frames per second by a frame cap or vsync and the 60 Hz display. Perfy is not sure yet: there is too little data for advice so far.
+    The frame rate was capped in 40 % of 8.0 h of gaming over 2 days, while the busier of the graphics card and the processor was idle about 45 % of each frame: the game is held at about 60 frames per second by a frame cap or vsync at the refresh of the display's preferred mode. The monitor's preferred mode is 60 Hz; Perfy did not read the rate Windows ran it at. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - telemetry label.state: frame rate capped 40 % of gaming time
       - telemetry label.headroom: the busier of the GPU and the processor idle about 45 % of each frame (median of the capped time)
@@ -58,7 +58,7 @@ GAME: 2 sessions, 8.0 h on 2 days, mean confidence 0.82 (High)
       - telemetry data period: 8.0 h of gaming in 2 sessions on 2 days, 2026-10-03 to 2026-10-04
     Notes:
       - No GPU purchase is advised: the GPU is not what limits the frame rate.
-      - The game runs at the display's refresh (60 frames per second on a 60 Hz display): this is how a frame cap or vsync is meant to work.
+      - The game runs at the refresh of the display's preferred mode (about 60 frames per second on a display whose preferred mode is 60 Hz): this is how a frame cap or vsync is meant to work.
       - An option, not advice: a display of ≥ 120 Hz with VRR at 3840x2160.
 
 BUILD: 4 sessions, 1.0 h on 2 days, mean confidence 0.82 (High)

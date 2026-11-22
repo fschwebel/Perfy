@@ -17,7 +17,11 @@
 //!   clock deficit (H1-04), from the per-second records and process rows of the hours whose buckets hold MEM ON,
 //!   COMMIT ON or `thermal_limit` seconds, at most [`MAX_SCAN_HOURS`] of them;
 //! - per UTC day, the highest minute of memory use (commit or in use) outside stress-tool minutes (H1-01);
-//! - per game, the session peaks of its main process's GPU memory, local + non-local (H1-02).
+//! - per game, the session peaks of its main process's GPU memory, local + non-local (H1-02);
+//! - over the GAME seconds of the UTC days whose rollups hold some (item 408, [`game_seconds`]): per GAME session, the
+//!   refresh rate Windows ran the display at (`session.display.refresh`) and the power source of its seconds; the
+//!   power source of the CAPPED, `ecore_misplaced` and GPU `power` seconds (`power.ac`, written only with a battery);
+//!   per game, the median headroom of its CAPPED seconds.
 //!
 //! Resources are named without identifiers: GPU vendor and device id, disk model, `Wi-Fi` or `wired` for an
 //! interface; a disk's medium comes from the inventory's `disk.N.class` (by model), else from its NVMe health
@@ -26,9 +30,10 @@
 use crate::advice_timing::mark;
 use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::workload_rules::{
-    AiPlacement, CappedFps, CoolingClocks, CrossDay, DayAggregate, EpisodeSummary, GameVram,
-    HeadroomDay, LearnedClock, MAX_STRESS_TOOLS, Media, Overlaps, POWER_TAGS, Peaks, ResourceRef,
-    SessionSummary, Unchecked, VramHolder, WorkloadTelemetry, power_union_bound,
+    AiPlacement, CappedFps, CoolingClocks, CrossDay, DayAggregate, EpisodeSummary, GameHeadroom,
+    GameSeconds, GameVram, HeadroomDay, LearnedClock, MAX_STRESS_TOOLS, Media, Overlaps,
+    POWER_TAGS, Peaks, PowerSplit, ResourceRef, SessionReadings, SessionSummary, Unchecked,
+    VramHolder, WorkloadTelemetry, power_union_bound,
 };
 use perfy_analyze::inventory::DiskClass;
 use perfy_analyze::label::{State, Tag, Tags};
@@ -1645,6 +1650,182 @@ pub(crate) fn headroom(
     Ok((overall, days.into_values().collect()))
 }
 
+/// Item 408 (G-08): a `power.ac` sample (the battery source writes one every 5 s, LAP-04) stands for the seconds up to
+/// two periods after it; a second further from every sample has no power reading.
+pub const POWER_HOLD_US: i64 = 10_000_000;
+
+/// The value of the newest sample of `series` (in time order) at or before the tick `t` and less than `hold_us` before
+/// it, looked for from `*at` on, which moves up to it: for ticks asked in rising order.
+fn latest_at(series: &[(i64, f64)], at: &mut usize, t: i64, hold_us: i64) -> Option<f64> {
+    while series.get(at.saturating_add(1)).is_some_and(|p| p.0 <= t) {
+        *at = at.saturating_add(1);
+    }
+    series
+        .get(*at)
+        .filter(|p| p.0 <= t && t.saturating_sub(p.0) < hold_us)
+        .map(|p| p.1)
+}
+
+/// Counts one second in a power split: `power.ac` 1 on mains power, 0 on battery; any other value is no reading.
+fn add_power(split: &mut Option<PowerSplit>, ac: Option<f64>) {
+    let mains = match ac {
+        Some(1.0) => true,
+        Some(0.0) => false,
+        _ => return,
+    };
+    let s = split.get_or_insert_with(PowerSplit::default);
+    if mains {
+        s.mains = s.mains.saturating_add(1);
+    } else {
+        s.battery = s.battery.saturating_add(1);
+    }
+}
+
+/// Item 408 (RD-08, G-08, BC-3155): what the GAME seconds of the window read besides the labels and summaries, one UTC
+/// day at a time over the days whose rollups hold GAME seconds (`game_days`), each series read once per day into
+/// buffers used again for the next day (as [`headroom`]): per stored GAME session, the median of
+/// `session.display.refresh` over its GAME seconds with a plausible value (`perfy_model::metrics::REFRESH_RANGE`) and
+/// its GAME seconds by power source (`power.ac`, the newest sample at or before the second within [`POWER_HOLD_US`]);
+/// the CAPPED, `ecore_misplaced` and GPU `power` GAME seconds by power source; per game (the session's
+/// [`SessionSummary::game_image`]; a second outside every stored session, or in one without a game, in the group
+/// without a name), the upper median of `label.headroom` over its CAPPED seconds, as the window's. Without the label
+/// series nothing is read; a missing `session.display.refresh` or `power.ac` series reads as no value.
+pub(crate) fn game_seconds(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    sessions: &[SessionSummary],
+    game_days: &BTreeSet<Date>,
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<GameSeconds, String> {
+    let sys = EntityKey::system();
+    let (Some(ws), Some(ss)) = (
+        find(entries, "label.workload", sys.as_str()),
+        find(entries, "label.state", sys.as_str()),
+    ) else {
+        return Ok(GameSeconds::default());
+    };
+    let tags_e = find(entries, "label.tags", sys.as_str());
+    let head_e = find(entries, "label.headroom", sys.as_str());
+    let refresh_e = find(entries, "session.display.refresh", sys.as_str());
+    let power_e = entries
+        .iter()
+        .find(|e| e.metric == "power.ac" && e.entity == sys.as_str() && e.source == "battery");
+    let game = f64::from(Workload::Game.code());
+    let capped = f64::from(State::Capped.code());
+    let ecore_bit = 1u64 << (Tag::EcoreMisplaced as u8);
+    let power_bit = 1u64 << (Tag::Power as u8);
+    let mut games: Vec<&SessionSummary> = sessions
+        .iter()
+        .filter(|s| s.workload == Workload::Game)
+        .collect();
+    games.sort_by_key(|s| s.start);
+    // Per session (in `games` order): its refresh readings and its power split.
+    let mut rates: Vec<Vec<f64>> = vec![Vec::new(); games.len()];
+    let mut powers: Vec<Option<PowerSplit>> = vec![None; games.len()];
+    let mut out = GameSeconds::default();
+    let mut heads: BTreeMap<Option<String>, Vec<f64>> = BTreeMap::new();
+    let (mut wv, mut sv, mut tv, mut hv, mut rv, mut pv) = (
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let read = |e: Option<&SeriesEntry>, a, b, buf: &mut Vec<(i64, f64)>| match e {
+        Some(e) => day_values(view, e, a, b, buf),
+        None => {
+            buf.clear();
+            Ok(())
+        }
+    };
+    for (a, b) in crate::advice_cmd::utc_days(from, to) {
+        if !game_days.contains(&Date::of(a)) {
+            continue;
+        }
+        day_values(view, ws, a, b, &mut wv)?;
+        if !wv.iter().any(|(_, w)| *w == game) {
+            continue;
+        }
+        day_values(view, ss, a, b, &mut sv)?;
+        read(tags_e, a, b, &mut tv)?;
+        read(head_e, a, b, &mut hv)?;
+        read(refresh_e, a, b, &mut rv)?;
+        // The power sample of the day's first seconds can be up to one hold before midnight.
+        let before = Timestamp::from_micros(a.micros().saturating_sub(POWER_HOLD_US));
+        read(power_e, before, b, &mut pv)?;
+        let (mut si, mut ti, mut hi, mut ri, mut pi) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        for &(t, w) in &wv {
+            if w != game {
+                continue;
+            }
+            let state = value_at(&sv, &mut si, t);
+            let tags = value_at(&tv, &mut ti, t)
+                .filter(|v| v.is_finite() && *v >= 0.0 && *v <= u64::MAX as f64)
+                .map_or(0, |v| v as u64);
+            let h = value_at(&hv, &mut hi, t).filter(|h| h.is_finite());
+            let hz = value_at(&rv, &mut ri, t)
+                .filter(|hz| perfy_model::metrics::REFRESH_RANGE.contains(*hz));
+            let ac = latest_at(&pv, &mut pi, t, POWER_HOLD_US);
+            let at = games.partition_point(|s| s.start.micros() <= t);
+            let session = at
+                .checked_sub(1)
+                .filter(|&i| games.get(i).is_some_and(|s| t <= s.end.micros()));
+            if let Some(i) = session {
+                if let (Some(hz), Some(v)) = (hz, rates.get_mut(i)) {
+                    v.push(hz);
+                }
+                if let Some(p) = powers.get_mut(i) {
+                    add_power(p, ac);
+                }
+            }
+            let is_capped = state == Some(capped);
+            if is_capped {
+                add_power(&mut out.capped_power, ac);
+                if let Some(h) = h {
+                    let game = session
+                        .and_then(|i| games.get(i))
+                        .and_then(|s| s.game_image())
+                        .map(str::to_owned);
+                    heads.entry(game).or_default().push(h);
+                }
+            }
+            if tags & ecore_bit != 0 {
+                add_power(&mut out.ecore_power, ac);
+            }
+            if tags & power_bit != 0 {
+                add_power(&mut out.gpu_limit_power, ac);
+            }
+        }
+    }
+    out.sessions = games
+        .iter()
+        .zip(rates)
+        .zip(powers)
+        .filter_map(|((s, r), power)| {
+            let refresh_hz = median(r);
+            (refresh_hz.is_some() || power.is_some()).then_some(SessionReadings {
+                start: s.start,
+                refresh_hz,
+                power,
+            })
+        })
+        .collect();
+    out.game_headroom = heads
+        .into_iter()
+        .filter_map(|(game, v)| {
+            let seconds = u64::try_from(v.len()).unwrap_or(u64::MAX);
+            Some(GameHeadroom {
+                game,
+                median: upper_median(v)?,
+                seconds,
+            })
+        })
+        .collect();
+    Ok(out)
+}
+
 /// The series of `metric` on the discrete GPUs (inventory `gpu.N.kind`; every GPU when the inventory names none).
 fn discrete_series<'a>(
     view: &StoreView,
@@ -2243,6 +2424,9 @@ pub(crate) struct ReadNotes {
     /// LE-08: the AI process of each AI session the placement read (the most recent [`AI_PLACEMENT_SECONDS_MAX`] AI
     /// seconds), for the VRAM history line.
     pub ai_processes: Vec<AiProcess>,
+    /// Item 408: the error that ended the scan of the GAME seconds ([`game_seconds`]); the GAME items then read the
+    /// preferred display mode and no power source, as for older data.
+    pub game_seconds_error: Option<String>,
 }
 
 /// The Inputs line of the cool-start clock (DEC-152): what it read and what it learned; empty after a read error
@@ -2346,6 +2530,11 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
         out.push_str(&format!(
             "  daily memory peaks: {} peak-candidate minutes unknown, their process rows did not read ({e})\n",
             m.unreadable
+        ));
+    }
+    if let Some(e) = &n.game_seconds_error {
+        out.push_str(&format!(
+            "  GAME seconds (refresh rate Windows ran, power source, headroom per game): read error ({e})\n"
         ));
     }
     let g = &n.game_vram;
@@ -2510,6 +2699,22 @@ pub(crate) fn telemetry_read(
     mark("game VRAM");
     let (ai_placement, ai_processes) = ai_placement_read(view, &entries, &sessions)?;
     notes.ai_processes = ai_processes;
+    // Item 408: an optional input; an interrupted read ends the evaluation (BC-975).
+    let game_days: BTreeSet<Date> = out
+        .iter()
+        .filter(|d| d.workload == Workload::Game && d.seconds > 0)
+        .map(|d| d.day)
+        .collect();
+    let game_seconds = match crate::advice_cmd::optional(game_seconds(
+        view, &entries, &sessions, &game_days, from, to,
+    ))? {
+        Ok(g) => g,
+        Err(e) => {
+            notes.game_seconds_error = Some(e);
+            GameSeconds::default()
+        }
+    };
+    mark("telemetry: GAME seconds");
     // 249 (AR-08): the composite temperature peaks of the NVMe drives' thermal episodes; a read error passes none.
     let nvme_temp_peaks = crate::advice_cmd::optional(nvme_temp_peaks(view, &entries, &episodes))?
         .unwrap_or_default();
@@ -2533,6 +2738,7 @@ pub(crate) fn telemetry_read(
         cooling,
         gpu_power_limit_read: Some(gpu_power_limit_read(&entries, from)),
         nvme_temp_peaks,
+        game_seconds,
     };
     mark("AI placement");
     Ok((telemetry, notes))

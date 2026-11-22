@@ -697,10 +697,12 @@ impl Classifier {
         // Raw scores.
         let top = score::top_thread(input, Some(&decision));
         let mut scores = self.raw_scores(input, &ctx);
-        let mut capped = capped_test(frames, inv.display);
+        // RD-08 (item 408): the rate Windows ran the display at in this second, else the EDID preferred timing.
+        let display = inv.display_of(input);
+        let mut capped = capped_test(frames, display);
         // DEC-150: a limiter that spin-waits keeps the CPU busy for the whole frame; its headroom is the GPU's, and
         // unknown (not the CPU's spin) when the GPU busy time is not measured (N3S-F01).
-        capped.spin = self.spin.step(frames, inv.display, &capped);
+        capped.spin = self.spin.step(frames, display, &capped);
         if capped.spin.is_some_and(|sp| !sp.excursion)
             && let Some(fv) = frames.as_ref()
         {

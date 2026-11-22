@@ -546,6 +546,20 @@ fn the_headroom_is_summarised_per_day_from_the_capped_seconds() {
         "same trace, same median: {:?}",
         t.headroom_days
     );
+    // Item 408: the telemetry carries the scan of the GAME seconds; one game, so its median is the window's. The
+    // replayed trace has no agent refresh series and no battery: no rate, no power source.
+    let g = &t.game_seconds;
+    assert!(
+        matches!(g.game_headroom.as_slice(), [one] if (one.median - h).abs() < 1e-9),
+        "{:?}",
+        g.game_headroom
+    );
+    assert_eq!(g.capped_power, None);
+    assert!(
+        g.sessions
+            .iter()
+            .all(|s| s.refresh_hz.is_none() && s.power.is_none())
+    );
 }
 
 /// The headroom of a window as it was read before item 254: each of the three series over the whole window at
@@ -1855,10 +1869,18 @@ fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
             ..CoolRead::default()
         },
         ai_processes: Vec::new(),
+        game_seconds_error: Some("labels: disk I/O error".to_owned()),
     };
     let text = notes_lines(&notes);
     assert!(
         text.contains("cool-start clock of the CPU: read error (clocks: disk I/O error)"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "GAME seconds (refresh rate Windows ran, power source, headroom per game): read error (labels: disk I/O \
+             error)"
+        ),
         "{text}"
     );
     assert_eq!(cool_line(&notes.cool), "", "the error line names it");
@@ -3094,4 +3116,243 @@ fn a_limiter_disk_takes_its_medium_whatever_the_whitespace_runs_of_its_model() {
     let r = names.resource(ResourceKind::Disk, key.as_str());
     assert_eq!(r.name, "Fixture Archive HDD");
     assert_eq!(r.media, Some(Media::Hdd));
+}
+
+/// A GAME session of `image` over `[from, to)` (seconds since `T0`), for [`game_seconds`].
+fn game_session(image: &str, from: i64, to: i64) -> SessionSummary {
+    SessionSummary {
+        workload: Workload::Game,
+        start: Timestamp::from_secs(T0 + from),
+        end: Timestamp::from_secs(T0 + to - 1),
+        seconds: u32::try_from(to - from).unwrap_or(0),
+        limiters: Vec::new(),
+        peaks: Vec::new(),
+        means: Vec::new(),
+        top: Vec::new(),
+        fps_p50: None,
+        fps_p1: None,
+        game: Some(image.to_owned()),
+        fps_capped: None,
+    }
+}
+
+/// One second of the store written by [`game_seconds_store`]: (workload code, state, headroom, tags, refresh rate).
+type GameSecond = (f64, State, Option<f64>, u64, Option<f64>);
+
+/// Item 408: a store of one day with the label series, `session.display.refresh` (1 s) and `power.ac` (5 s, source
+/// `battery`) as the providers write them: `second(t)` gives each second of `[0, 6000)` since `T0`, `power(t)` each
+/// 5 s sample of `[900, 4000)`. `with_agent` and `with_battery` leave the series out.
+fn game_seconds_store(
+    dir: &TestDir,
+    second: impl Fn(i64) -> GameSecond,
+    power: impl Fn(i64) -> f64,
+    with_agent: bool,
+    with_battery: bool,
+) -> StoreView {
+    use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
+    use perfy_model::metrics;
+    let db = dir.join("perfy.db");
+    let policy = StagePolicy {
+        interval_us: 6 * 3_600_000_000,
+        max_pending_samples: 1 << 18,
+        ..StagePolicy::default()
+    };
+    let mut w = Writer::new(open(&db, Access::ReadWrite).expect("open"), policy);
+    let since = Timestamp::from_secs(T0);
+    let (g1, g2) = (GroupId(1), GroupId(2));
+    w.register_group(g1, "fast", 1_000_000).expect("group");
+    w.register_group(g2, "slow", 5_000_000).expect("group");
+    let mut reg = |metric: &str, source: &str, g: GroupId| {
+        let d = metrics::desc(metric, EntityKey::system(), source).expect("series");
+        w.register_series(&d, g, since).expect("register")
+    };
+    let labels: Vec<_> = [
+        "label.workload",
+        "label.state",
+        "label.headroom",
+        "label.tags",
+    ]
+    .iter()
+    .map(|m| reg(m, "analytics", g1))
+    .collect();
+    let refresh = with_agent.then(|| reg("session.display.refresh", "agent", g1));
+    let ac = with_battery.then(|| reg("power.ac", "battery", g2));
+    let value = |v: Option<f64>| Sample {
+        value: v,
+        flags: if v.is_some() {
+            SampleFlags::NONE
+        } else {
+            SampleFlags::STALE
+        },
+    };
+    for t in 0..6000 {
+        let (workload, state, headroom, tags, hz) = second(t);
+        let mut samples = vec![
+            (labels[0], value(Some(workload))),
+            (labels[1], value(Some(f64::from(state.code())))),
+            (labels[2], value(headroom)),
+            (labels[3], value(Some(tags as f64))),
+        ];
+        if let Some(id) = refresh {
+            samples.push((id, value(hz)));
+        }
+        samples.sort_by_key(|(id, _)| *id);
+        w.accept(&GroupFrame {
+            group: g1,
+            tick: Timestamp::from_secs(T0 + t),
+            samples,
+        })
+        .expect("accept");
+        if let Some(id) = ac
+            && (900..4000).contains(&t)
+            && t % 5 == 0
+        {
+            w.accept(&GroupFrame {
+                group: g2,
+                tick: Timestamp::from_secs(T0 + t),
+                samples: vec![(id, value(Some(power(t))))],
+            })
+            .expect("accept");
+        }
+    }
+    w.stage().expect("stage");
+    drop(w);
+    StoreView::open(&db).expect("view")
+}
+
+/// Item 408's fixture: a.exe on battery at 60 Hz over [1000, 1600) (CAPPED, H 0.2, the GPU at its power limit); b.exe
+/// on mains power at 144 Hz over [3000, 3600) (CAPPED with H 0.5 for its first 300 s, LIMITED after, its threads on the
+/// E-cores for its first 100 s; one second of refresh 0 Hz, one without a value; `power.ac` 2, no reading, from 3500);
+/// CAPPED GAME seconds with H 0.9 at 120 Hz over [5000, 5060) outside every session, without a power sample.
+fn game_seconds_fixture(t: i64) -> GameSecond {
+    let game = f64::from(Workload::Game.code());
+    let other = f64::from(Workload::Other.code());
+    let ecore = 1u64 << (Tag::EcoreMisplaced as u8);
+    let power = 1u64 << (Tag::Power as u8);
+    match t {
+        1000..1600 => (game, State::Capped, Some(0.2), power, Some(60.0)),
+        3000..3600 => {
+            let hz = match t {
+                3100 => Some(0.0),
+                3101 => None,
+                _ => Some(144.0),
+            };
+            let tags = if t < 3100 { ecore } else { 0 };
+            if t < 3300 {
+                (game, State::Capped, Some(0.5), tags, hz)
+            } else {
+                (game, State::Limited, Some(0.7), tags, hz)
+            }
+        }
+        5000..5060 => (game, State::Capped, Some(0.9), 0, Some(120.0)),
+        _ => (other, State::Limited, None, 0, None),
+    }
+}
+
+fn game_seconds_power(t: i64) -> f64 {
+    match t {
+        ..2000 => 0.0,
+        3500.. => 2.0,
+        _ => 1.0,
+    }
+}
+
+/// Item 408 (RD-08, G-08, BC-3155): the scan of the GAME seconds gives each session's running refresh rate (a value
+/// outside the plausible range and a STALE second left out) and the power source of its seconds, the power source of
+/// the CAPPED, `ecore_misplaced` and GPU `power` seconds (a `power.ac` value other than 0 or 1, or a sample more than
+/// 10 s old, is no reading), and the median headroom of each game's CAPPED seconds (seconds outside every session in
+/// the group without a game).
+#[test]
+fn the_game_seconds_give_each_sessions_rate_and_power_source() {
+    let dir = TestDir::new("workload-game-seconds");
+    let view = game_seconds_store(&dir, game_seconds_fixture, game_seconds_power, true, true);
+    let entries = view.series().expect("catalogue");
+    let sessions = [
+        game_session("a.exe", 1000, 1600),
+        game_session("b.exe", 3000, 3600),
+    ];
+    let days = BTreeSet::from([Date::of(Timestamp::from_secs(T0))]);
+    let (from, to) = (Timestamp::from_secs(T0), Timestamp::from_secs(T0 + DAY));
+    let g = game_seconds(&view, &entries, &sessions, &days, from, to).expect("scan");
+    assert_eq!(
+        g.sessions,
+        [
+            SessionReadings {
+                start: Timestamp::from_secs(T0 + 1000),
+                refresh_hz: Some(60.0),
+                power: Some(PowerSplit {
+                    mains: 0,
+                    battery: 600
+                }),
+            },
+            SessionReadings {
+                start: Timestamp::from_secs(T0 + 3000),
+                refresh_hz: Some(144.0),
+                power: Some(PowerSplit {
+                    mains: 500,
+                    battery: 0
+                }),
+            },
+        ]
+    );
+    assert_eq!(
+        g.capped_power,
+        Some(PowerSplit {
+            mains: 300,
+            battery: 600
+        })
+    );
+    assert_eq!(
+        g.ecore_power,
+        Some(PowerSplit {
+            mains: 100,
+            battery: 0
+        })
+    );
+    assert_eq!(
+        g.gpu_limit_power,
+        Some(PowerSplit {
+            mains: 0,
+            battery: 600
+        })
+    );
+    let heads: Vec<(Option<&str>, f64, u64)> = g
+        .game_headroom
+        .iter()
+        .map(|h| (h.game.as_deref(), h.median, h.seconds))
+        .collect();
+    assert_eq!(
+        heads,
+        [
+            (None, 0.9, 60),
+            (Some("a.exe"), 0.2, 600),
+            (Some("b.exe"), 0.5, 300)
+        ]
+    );
+    // A day without GAME seconds in its rollups is not read.
+    let none = game_seconds(&view, &entries, &sessions, &BTreeSet::new(), from, to).expect("scan");
+    assert_eq!(none, GameSeconds::default());
+}
+
+/// AGENTS.md section 15: without an agent (no `session.display.refresh`) and without a battery (no `power.ac`, a
+/// desktop) the scan gives no rate and no power source, and still the headroom of each game; garbage tags (none of
+/// the two bits) count nothing.
+#[test]
+fn without_the_agent_or_a_battery_the_game_seconds_read_no_rate_and_no_power() {
+    let dir = TestDir::new("workload-game-seconds-desktop");
+    let view = game_seconds_store(&dir, game_seconds_fixture, game_seconds_power, false, false);
+    let entries = view.series().expect("catalogue");
+    let sessions = [
+        game_session("a.exe", 1000, 1600),
+        game_session("b.exe", 3000, 3600),
+    ];
+    let days = BTreeSet::from([Date::of(Timestamp::from_secs(T0))]);
+    let (from, to) = (Timestamp::from_secs(T0), Timestamp::from_secs(T0 + DAY));
+    let g = game_seconds(&view, &entries, &sessions, &days, from, to).expect("scan");
+    assert!(g.sessions.is_empty(), "{:?}", g.sessions);
+    assert_eq!(
+        (g.capped_power, g.ecore_power, g.gpu_limit_power),
+        (None, None, None)
+    );
+    assert_eq!(g.game_headroom.len(), 3, "{:?}", g.game_headroom);
 }

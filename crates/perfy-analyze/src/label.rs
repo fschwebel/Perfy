@@ -514,7 +514,9 @@ pub const VSYNC_BUSY_MAX: f64 = 0.85;
 pub const APP_LIMITER_WAIT: f64 = 0.25;
 pub const APP_LIMITER_GPU_MAX: f64 = 0.8;
 
-/// Evaluates the CAPPED rules on usable frame data. "Nothing is ON" is checked by the caller.
+/// Evaluates the CAPPED rules on usable frame data. "Nothing is ON" is checked by the caller. `display` is the
+/// second's ([`crate::inventory::Inventory::display_of`], RD-08, item 408): the rate Windows ran the display at in
+/// that second, else the monitor's EDID preferred timing.
 ///
 /// F10c (§14 item 6): with a 60 fps cap on a 60 Hz display F ≈ T, so the ±3 % test alone cannot tell an app
 /// limiter from vsync. Provisional default: when PresentMon reports a sync interval of 0 (presents without
@@ -605,8 +607,8 @@ pub struct SpinWindow {
     run: std::collections::VecDeque<SpinSample>,
 }
 
-/// The target period (ms) the frame time `f` is pinned to: the display refresh period or a common cap within
-/// [`SPIN_TOLERANCE`], the nearest one.
+/// The target period (ms) the frame time `f` is pinned to: the display refresh period (of the second's `display`,
+/// [`capped_test`]) or a common cap within [`SPIN_TOLERANCE`], the nearest one.
 pub fn spin_target(f: f64, display: Option<DisplayInfo>) -> Option<f64> {
     let refresh = display
         .map(|d| d.refresh_hz)

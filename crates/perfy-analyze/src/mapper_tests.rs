@@ -2065,3 +2065,36 @@ fn held_readings_label_each_second_as_readings_written_every_second() {
             .all(|l| l.tags.contains(crate::label::Tag::PptLimit))
     );
 }
+
+/// RD-08 (item 408): `session.display.refresh` gives the second's refresh rate; a sample without a value (STALE: no
+/// report, a refused or older report) gives none, and a stored value outside `REFRESH_RANGE` is no rate
+/// (AGENTS.md section 15: zero, negative, below 1 Hz, NaN, infinite, huge).
+#[test]
+fn the_running_refresh_rate_maps_when_plausible() {
+    let keys = vec![
+        key("session.interactive", EntityKey::system()),
+        key("session.display.refresh", EntityKey::system()),
+    ];
+    let id = id_of(&keys, "session.display.refresh", &EntityKey::system());
+    let mut m = Mapper::new(layout(&keys));
+    let at = |m: &mut Mapper, s: i64, v: Option<f64>| {
+        m.second(Timestamp::from_secs(s), &[(id, v)], None)
+            .session
+            .refresh_hz
+    };
+    assert_eq!(at(&mut m, 1, Some(143.98)), Some(143.98));
+    assert_eq!(at(&mut m, 2, None), None, "a STALE sample");
+    let mut s = 3;
+    for garbage in [0.0, -60.0, 0.5, f64::NAN, f64::INFINITY, 1e5, f64::MAX] {
+        assert_eq!(at(&mut m, s, Some(garbage)), None, "{garbage}");
+        s += 1;
+    }
+    assert_eq!(at(&mut m, s, Some(60.0)), Some(60.0));
+    // The agent is not listed as missing with only this series.
+    let i = m.second(Timestamp::from_secs(s + 1), &[], None);
+    assert!(
+        !i.unavailable.iter().any(|(src, _)| *src == Source::Agent),
+        "{:?}",
+        i.unavailable
+    );
+}

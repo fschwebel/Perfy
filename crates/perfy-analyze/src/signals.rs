@@ -392,6 +392,12 @@ pub struct SessionSignals {
     pub game_mode: Option<bool>,
     /// User input within the last 60 s (the derived flag only).
     pub interactive: Option<bool>,
+    /// The refresh rate, Hz, Windows ran the display that shows the foreground window at in this second
+    /// (`session.display.refresh`, item 406: the active mode, not the monitor's EDID timing); `None` when the series has
+    /// no fresh plausible value (no agent, a failed read, a report older than 15 s, seconds stored before item 406).
+    /// The CAPPED tests read it before the inventory's preferred mode (RD-08, item 408:
+    /// [`crate::inventory::Inventory::display_of`]).
+    pub refresh_hz: Option<f64>,
 }
 
 /// One process of the class 5 snapshot for this second.

@@ -105,9 +105,34 @@ fn gpu_bound_games(n: i64, gpu_share: f64) -> WorkloadTelemetry {
         let mut a = agg(Workload::Game, d, 3600);
         a.dominant.push((gpu(), (3600.0 * gpu_share) as u64));
         days.push(a);
-        sessions.push(session(Workload::Game, d, 3600));
+        // Item 408 (BC-3155): the session's own GPU-bound seconds, as the days', for the per-game bound.
+        let mut s = session(Workload::Game, d, 3600);
+        s.limiters.push((gpu(), (3600.0 * gpu_share) as u32));
+        sessions.push(s);
     }
     telemetry(days, sessions)
+}
+
+/// RD-08 (item 408): `t` with Windows running the display at `hz` in every GAME session.
+fn running_at(t: &mut WorkloadTelemetry, hz: f64) {
+    t.game_seconds.sessions = t
+        .sessions
+        .iter()
+        .filter(|s| s.workload == Workload::Game)
+        .map(|s| SessionReadings {
+            start: s.start,
+            refresh_hz: Some(hz),
+            power: None,
+        })
+        .collect();
+}
+
+/// The rate of an inventory mode text (`2560x1440 144.00 Hz`).
+fn mode_hz(mode: &str) -> f64 {
+    mode.split_whitespace()
+        .nth(1)
+        .and_then(|h| h.parse().ok())
+        .expect("a mode with its rate")
 }
 
 #[test]
@@ -1516,6 +1541,7 @@ fn a_display_of_120_hz_gets_the_frame_cap_fix_and_no_display_purchase() {
         d.states = vec![(State::Capped, 2000), (State::Limited, 1600)];
     }
     t.headroom.push((Workload::Game, 0.4));
+    running_at(&mut t, 144.0);
     let snapshot = |vrr: &str| {
         perfy_model::inventory::Snapshot::new(
             Timestamp::from_secs(NOW),
@@ -1543,7 +1569,7 @@ fn a_display_of_120_hz_gets_the_frame_cap_fix_and_no_display_purchase() {
     let d = item(&section(&vrr, Workload::Game).items, RuleKey::GameDisplay).unwrap();
     assert_eq!(d.purchase, None);
     assert!(
-        d.actions[0].contains("raise that cap to a few frames per second below the refresh")
+        d.actions[0].contains("raise that cap to a few frames per second below 144 Hz")
             && !d.actions[0].contains("remove"),
         "{:?}",
         d.actions
@@ -1554,7 +1580,7 @@ fn a_display_of_120_hz_gets_the_frame_cap_fix_and_no_display_purchase() {
     let d = item(&section(&fixed, Workload::Game).items, RuleKey::GameDisplay).unwrap();
     assert_eq!(d.purchase, None);
     assert!(
-        d.actions[0].contains("raise that cap to the refresh or remove it"),
+        d.actions[0].contains("raise that cap to 144 Hz or remove it"),
         "{:?}",
         d.actions
     );
@@ -1581,6 +1607,7 @@ fn display_item_on(mode: &str, vrr: &str, fps: Option<f64>, h: f64) -> Telemetry
         s.fps_p50 = fps;
     }
     t.headroom.push((Workload::Game, h));
+    running_at(&mut t, mode_hz(mode));
     let inv = perfy_model::inventory::Snapshot::new(
         Timestamp::from_secs(NOW),
         vec![
@@ -1613,7 +1640,9 @@ fn a_game_at_the_refresh_of_a_vrr_display_gets_nothing_to_change() {
     assert!(
         i.notes
             .iter()
-            .any(|n| n.contains("141 frames per second on a 144 Hz display")),
+            .any(|n| n.contains(
+                "141 frames per second with Windows running the display at 144 Hz), and the display has VRR"
+            )),
         "{:?}",
         i.notes
     );
@@ -1627,8 +1656,7 @@ fn a_game_below_the_refresh_gets_the_cap_step_without_a_figure() {
     let i = display_item(Some(90.0), 0.45);
     assert!(
         i.actions.first().is_some_and(|a| a.starts_with(
-            "If the game or the graphics driver caps the frame rate below the \
-                                            display's 144 Hz"
+            "If the game or the graphics driver caps the frame rate below 144 Hz, the rate Windows ran the display at"
         ) && a
             .ends_with("the sessions ran at a median 90 frames per second.")),
         "{:?}",
@@ -1645,7 +1673,8 @@ fn a_game_at_the_refresh_with_a_little_headroom_is_information_with_a_display_op
     let i = display_item_on("3840x2160 60.00 Hz", "not advertised", Some(60.0), 0.14);
     assert!(
         i.summary.contains(
-            "held at about 60 frames per second by a frame cap or vsync and the 60 Hz display. Perfy"
+            "held at about 60 frames per second by a frame cap or vsync at the display's refresh. Windows ran the \
+             display at 60 Hz. Perfy"
         ) && !i.summary.contains("could deliver"),
         "{}",
         i.summary
@@ -1713,15 +1742,16 @@ fn a_cap_below_the_refresh_is_raised_instead_of_buying_a_display() {
     // REL-F16 (BC-3155): no frame rate from the headroom (it said "the PC could deliver at most about 70").
     assert!(
         i.summary.contains(
-            "the sessions ran at a median 60 frames per second, below the 144 Hz refresh of the display. Perfy"
+            "the sessions ran at a median 60 frames per second, below the display's refresh. Windows ran the \
+             display at 144 Hz. Perfy"
         ) && !i.summary.contains("held at about"),
         "{}",
         i.summary
     );
     assert!(
         i.actions.first().is_some_and(|a| a.starts_with(
-            "If the game or the graphics driver caps the frame rate below the display's 144 Hz, raise that cap to the \
-             refresh or remove it"
+            "If the game or the graphics driver caps the frame rate below 144 Hz, the rate Windows ran the display \
+             at, raise that cap to 144 Hz or remove it"
         )),
         "{:?}",
         i.actions
@@ -1750,6 +1780,7 @@ fn capped_display_item(
         });
     }
     t.headroom.push((Workload::Game, h));
+    running_at(&mut t, mode_hz(mode));
     let inv = perfy_model::inventory::Snapshot::new(
         Timestamp::from_secs(NOW),
         vec![
@@ -1782,8 +1813,8 @@ fn a_cap_below_the_refresh_names_the_capped_frame_rate() {
     let i = capped_display_item("2560x1440 144.00 Hz", "not advertised", 100.0, capped, 0.14);
     assert!(
         i.summary.contains(
-            ": in that time a frame cap or vsync held the game at a median 60 frames per second, below the 144 Hz \
-             refresh of the display. Perfy"
+            ": in that time a frame cap or vsync held the game at a median 60 frames per second, below the \
+             display's refresh. Windows ran the display at 144 Hz. Perfy"
         ),
         "{}",
         i.summary
@@ -1792,7 +1823,7 @@ fn a_cap_below_the_refresh_names_the_capped_frame_rate() {
         i.actions,
         [
             "Raise the frame cap that held the game at about 60 frames per second, in the game or the graphics driver, \
-             to the 144 Hz refresh, or remove it."
+             to 144 Hz, or remove it."
         ]
     );
     assert_eq!(i.ceiling, None);
@@ -1809,8 +1840,7 @@ fn a_cap_below_the_refresh_names_the_capped_frame_rate() {
         i.actions,
         [
             "Raise the frame cap that held the game at about 60 frames per second, in the game or the graphics driver, \
-             to a few frames per second below the 144 Hz refresh, which keeps the frame rate in the display's VRR \
-             range."
+             to a few frames per second below 144 Hz, which keeps the frame rate in the display's VRR range."
         ]
     );
 }
@@ -1834,7 +1864,9 @@ fn the_capped_frame_rate_tells_a_game_at_the_refresh() {
     assert!(
         i.notes
             .iter()
-            .any(|n| n.contains("142 frames per second on a 144 Hz display with VRR")),
+            .any(|n| n.contains(
+                "142 frames per second with Windows running the display at 144 Hz), and the display has VRR"
+            )),
         "{:?}",
         i.notes
     );
@@ -1853,7 +1885,7 @@ fn sessions_stored_before_the_capped_frame_rate_keep_the_whole_median() {
     );
     assert!(
         i.summary.contains(
-            "the sessions ran at a median 100 frames per second, below the 144 Hz refresh"
+            "the sessions ran at a median 100 frames per second, below the display's refresh"
         ),
         "{}",
         i.summary

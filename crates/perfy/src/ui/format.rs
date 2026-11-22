@@ -534,8 +534,25 @@ pub fn scale_value(unit: Unit, metric: &str, v: f64) -> Scaled {
     }
 }
 
-/// [`display_scale`] with the rule of [`scale_value`] for clocks: under 1 GHz they read in whole MHz.
+/// BC-3161 (item 408): the hertz series that are no clocks: a display's refresh rate (`session.display.refresh`,
+/// stored at 0.01 Hz). They read in Hz with two decimals ("143.98 Hz"), whatever the magnitude; in the clocks' units a
+/// refresh of 144 Hz read "0 MHz" or "0.00 GHz". Every hertz row of the catalogue finer than 1 Hz is listed
+/// (`every_hertz_series_finer_than_a_hertz_reads_in_hertz`).
+pub const LOW_HERTZ: [&str; 1] = ["session.display.refresh"];
+
+/// Whether a hertz quantity reads in Hz rather than in a clock's MHz or GHz (BC-3161): a series of [`LOW_HERTZ`], or a
+/// value of any hertz series above 0 and below 1 kHz (a magnitude of 0 is a unit hint, and an idle clock's 0 reads
+/// "0 MHz").
+fn in_hertz(unit: Unit, metric: &str, typical: f64) -> bool {
+    unit == Unit::Hertz && (LOW_HERTZ.contains(&metric) || (typical > 0.0 && typical < 1e3))
+}
+
+/// [`display_scale`] with the rule of [`scale_value`] for clocks: under 1 GHz they read in whole MHz; a quantity of
+/// [`in_hertz`] reads in Hz.
 pub fn shown_scale(unit: Unit, metric: &str, typical: f64) -> DisplayScale {
+    if in_hertz(unit, metric, typical) {
+        return display_scale(unit, metric, typical);
+    }
     if unit == Unit::Hertz && typical < 1e9 {
         // A clock under 1 GHz (an idle GPU) reads in whole MHz, not "0.04 GHz".
         return DisplayScale {
@@ -576,6 +593,8 @@ pub fn display_scale(unit: Unit, metric: &str, typical: f64) -> DisplayScale {
         Unit::Joule => ds(1.0, 1, "J"),
         Unit::Volt => ds(1.0, 3, "V"),
         Unit::Ampere => ds(1.0, 1, "A"),
+        // BC-3161 (item 408): a display's refresh rate and any hertz quantity below 1 kHz in Hz with 2 decimals.
+        Unit::Hertz if in_hertz(unit, metric, typical) => ds(1.0, 2, "Hz"),
         // UIR-24 (UIR-D6): GHz with 2 decimals, as Task Manager and Ryzen Master; MHz only in the per-core table.
         Unit::Hertz => ds(1e-9, 2, "GHz"),
         // PA-18: storage amounts in SI units, as storage rates (MB/s) and drive sizes; memory and VRAM in GiB.
@@ -1085,6 +1104,44 @@ mod tests {
         assert_eq!(p.quantity(Unit::Hertz, "gpu.clock.core", 0.0), "0\u{a0}MHz");
         assert_eq!(p.mhz(5.4504e9), "5,450\u{a0}MHz");
         assert_eq!(FormatProfile::user_custom().mhz(5.4504e9), "5 450\u{a0}MHz");
+    }
+
+    /// BC-3161 (item 408): a display's refresh rate reads in Hz with two decimals, as stored, whatever its magnitude;
+    /// it read "0 MHz" (a value) and "GHz" (the History picker's unit hint). A clock keeps its units.
+    #[test]
+    fn a_refresh_rate_reads_in_hertz_with_two_decimals() {
+        let p = FormatProfile::en_us();
+        let r = "session.display.refresh";
+        assert_eq!(p.quantity(Unit::Hertz, r, 143.98), "143.98\u{a0}Hz");
+        assert_eq!(p.quantity(Unit::Hertz, r, 59.94), "59.94\u{a0}Hz");
+        assert_eq!(p.quantity(Unit::Hertz, r, 1_000.0), "1,000.00\u{a0}Hz");
+        assert_eq!(
+            display_scale(Unit::Hertz, r, 0.0).symbol,
+            "Hz",
+            "the unit hint"
+        );
+        let axis = display_scale(Unit::Hertz, r, 144.0);
+        assert_eq!((axis.factor, axis.decimals), (1.0, 2));
+        // Any hertz value below 1 kHz reads in Hz; a clock's 0 and its MHz and GHz stay.
+        assert_eq!(p.quantity(Unit::Hertz, "gpu.clock", 500.0), "500\u{a0}Hz");
+        assert_eq!(
+            display_scale(Unit::Hertz, "cpu.freq.actual", 0.0).symbol,
+            "GHz"
+        );
+        assert_eq!(
+            p.quantity(Unit::Hertz, "cpu.freq.actual", 4.2e9),
+            "4.20\u{a0}GHz"
+        );
+    }
+
+    /// BC-3161: every hertz series the catalogue stores finer than 1 Hz is no clock and is in [`LOW_HERTZ`].
+    #[test]
+    fn every_hertz_series_finer_than_a_hertz_reads_in_hertz() {
+        for m in perfy_model::metrics::METRICS {
+            if m.unit == Unit::Hertz && m.resolution < 1.0 {
+                assert!(LOW_HERTZ.contains(&m.metric), "{}", m.metric);
+            }
+        }
     }
 
     #[test]

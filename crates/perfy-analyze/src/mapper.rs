@@ -33,6 +33,10 @@
 //! - Counters the classifier compares between seconds are accumulated from the stored per-tick deltas:
 //!   `gpu.vram.evicted` (evicted bytes) and `disk.throttle.time` (NVMe thermal management, whole seconds).
 //! - Agent session (DEC-100 item 5): `session.interactive` gives [`SessionSignals::interactive`].
+//!   `session.display.refresh` (item 406) gives [`SessionSignals::refresh_hz`], the refresh rate Windows ran the
+//!   display of the foreground window at, when the second has a value inside `perfy_model::metrics::REFRESH_RANGE`
+//!   (the collector stores no value once the agent's report is older than 15 s); the CAPPED tests read it before the
+//!   EDID preferred mode `display.0.mode` (RD-08, item 408, classifier version 18).
 //!   `session.game_mode` is the user's Game Mode *setting* (DEC-100 item 8), not Game Mode being active, which
 //!   is what [`SessionSignals::game_mode`] means: a setting that is off gives `Some(false)` (Game Mode cannot be
 //!   active), a setting that is on gives `None` (it may or may not be active), so the setting never makes a
@@ -191,6 +195,7 @@ pub const READS: &[(&str, EntityForm)] = &[
     ("frame.pid", Sys),
     ("session.game_mode", Sys),
     ("session.interactive", Sys),
+    ("session.display.refresh", Sys),
 ];
 
 /// The metrics of [`READS`] that only an Intel CPU stores (the broker's IntelMSR reads, cpu-support.md §4.3).
@@ -302,8 +307,10 @@ const GPU_ADAPTER_FIELDS: usize = GpuField::FirstPid as usize;
 enum SessionField {
     GameModeSetting,
     Interactive,
+    /// `session.display.refresh` (item 406, RD-08).
+    DisplayRefresh,
 }
-const SESSION_FIELDS: usize = 2;
+const SESSION_FIELDS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiskField {
@@ -422,6 +429,7 @@ fn field(metric: &str, form: EntityForm) -> Option<Field> {
         ("net.tx.discards", Net) => Field::Net(N::TxDiscards),
         ("session.game_mode", Sys) => Field::Session(S::GameModeSetting),
         ("session.interactive", Sys) => Field::Session(S::Interactive),
+        ("session.display.refresh", Sys) => Field::Session(S::DisplayRefresh),
         _ => return None,
     })
 }
@@ -769,7 +777,8 @@ impl Layout {
 pub struct MachineFacts {
     pub gpus: Vec<GpuFact>,
     pub disks: Vec<DiskFact>,
-    /// The first display's preferred refresh rate and VRR support.
+    /// The first display's preferred refresh rate (its EDID preferred timing, not the rate Windows runs it at, which
+    /// the second's [`SessionSignals::refresh_hz`] gives) and VRR support.
     pub display: Option<DisplayInfo>,
     /// The L3 size of each CCD entity (`cpu.pkgP.ccdC.l3_bytes`), bytes: the V-Cache CCD is the one with the
     /// strictly largest ([`crate::inventory::vcache_ccd`]).
@@ -1798,7 +1807,8 @@ fn nets(v: &Values) -> Vec<NetSignals> {
 }
 
 /// The agent's session facts: the Game Mode setting (only "off" is a fact about Game Mode being active, see the
-/// module documentation) and the Interactive flag.
+/// module documentation), the Interactive flag and the refresh rate Windows ran the foreground window's display at
+/// (item 406; a stored value outside `REFRESH_RANGE` is no rate, as the collector's hub drops such a report).
 fn session(v: &Values) -> SessionSignals {
     SessionSignals {
         foreground: None,
@@ -1807,6 +1817,9 @@ fn session(v: &Values) -> SessionSignals {
             .filter(|s| *s < 0.5)
             .map(|_| false),
         interactive: v.session(SessionField::Interactive).map(|i| i >= 0.5),
+        refresh_hz: v
+            .session(SessionField::DisplayRefresh)
+            .filter(|hz| perfy_model::metrics::REFRESH_RANGE.contains(*hz)),
     }
 }
 

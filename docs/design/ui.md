@@ -2304,6 +2304,7 @@ proposals, 2026-11-05); the shared components that read them are in `ui::kit`. T
 | Current | A | 0.1 A |
 | Voltage | V (mV resolution) | 1 mV |
 | Clock | GHz with 2 decimals; MHz in the Now per-core table (UIR-24) | 1 MHz |
+| Display refresh rate (`session.display.refresh`) and any hertz value below 1 kHz | Hz with 2 decimals ("143.98 Hz"; BC-3161, item 408: `format::LOW_HERTZ`; the clock units gave "0 MHz"); listed in the Measurements picker under Session | 0.01 Hz |
 | Fan and pump speed | rpm | 1 rpm |
 | Energy | J | 1 mJ (deltas) |
 | Memory, VRAM | GiB, MiB (IEC) | 1 MiB |

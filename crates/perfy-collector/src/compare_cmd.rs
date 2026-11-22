@@ -72,9 +72,15 @@ fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
 /// workload with a top GPU process, and v17 (404, REL-F05: `g` without the Video Codec and Copy engines, in the GPU
 /// score and MEM_BW rule (i); REL-F21: a VR tie between the GPU and CPU_1T goes to the GPU) can change the GPU score,
 /// so the state and the dominant resource, of seconds in every workload; the idle gate and the workload rules read
-/// what they read before.
+/// what they read before, and v18 (408, RD-08: the CAPPED tests on the refresh rate Windows ran the display at, else
+/// the EDID preferred timing; BC-3142: `Inventory::render_gpu` by the graphics and compute load) can change the state
+/// and the dominant resource of GAME seconds with frame data on any machine with an agent, and, on machines with two or
+/// more discrete GPUs, move seconds between GAME (its fallback's GAME-LOWFPS streak reads the render card) and BUILD,
+/// RENDER, AI, VM, MEDIA and OTHER; VR is left out (rule 1 reads no render card). Its row lists those workloads on
+/// every machine: Compare does not read the GPU count of a unit, so a unit of a machine with one discrete GPU is
+/// counted as reached, a "not comparable" that the labels themselves would not need.
 /// A raise needs its row here (`every_classifier_version_has_its_row`).
-const LABEL_CHANGES: [(u32, &[Workload]); 16] = [
+const LABEL_CHANGES: [(u32, &[Workload]); 17] = [
     (2, &[Workload::Ai, Workload::Other]),
     (3, &[Workload::Game, Workload::Other]),
     (4, &[]),
@@ -187,6 +193,18 @@ const LABEL_CHANGES: [(u32, &[Workload]); 16] = [
         17,
         &[
             Workload::Vr,
+            Workload::Game,
+            Workload::Build,
+            Workload::Render,
+            Workload::Ai,
+            Workload::Vm,
+            Workload::Media,
+            Workload::Other,
+        ],
+    ),
+    (
+        18,
+        &[
             Workload::Game,
             Workload::Build,
             Workload::Render,

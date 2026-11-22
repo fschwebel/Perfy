@@ -12,9 +12,10 @@
 
 use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::workload_rules::{
-    AiPlacement, CappedFps, CoolingClocks, CrossDay, DayAggregate, EpisodeSummary, GameVram, Media,
-    Overlaps, Peaks, Phase, ResourceRef, SessionSummary, TelemetryItem, Unchecked, WorkloadAdvice,
-    WorkloadInputs, WorkloadTelemetry, evaluate,
+    AiPlacement, CappedFps, CoolingClocks, CrossDay, DayAggregate, EpisodeSummary, GameHeadroom,
+    GameSeconds, GameVram, Media, Overlaps, Peaks, Phase, PowerSplit, ResourceRef, SessionReadings,
+    SessionSummary, TelemetryItem, Unchecked, WorkloadAdvice, WorkloadInputs, WorkloadTelemetry,
+    evaluate,
 };
 use perfy_analyze::advice::{Advice, Inputs, NO_STEP_NOTE, PlatformFacts, Source, Telemetry};
 use perfy_analyze::label::{ConfidenceClass, State, Tag, Tags};
@@ -49,6 +50,20 @@ fn inventory() -> Snapshot {
             Item::new(k, v).expect("valid item")
         })
         .collect();
+    Snapshot::new(ts(0, 0), items).expect("snapshot")
+}
+
+/// `inv` with `extra` items replacing or adding keys (item 408: the laptop variant of the property test).
+fn with_items(inv: &Snapshot, extra: &[(&str, &str)]) -> Snapshot {
+    let mut items: Vec<Item> = inv
+        .items()
+        .iter()
+        .filter(|i| !extra.iter().any(|(k, _)| i.key == *k))
+        .cloned()
+        .collect();
+    for (k, v) in extra {
+        items.push(Item::new(k, v).expect("valid item"));
+    }
     Snapshot::new(ts(0, 0), items).expect("snapshot")
 }
 
@@ -294,6 +309,7 @@ fn this_machine_week() -> WorkloadTelemetry {
         cooling: None,
         gpu_power_limit_read: None,
         nvme_temp_peaks: Vec::new(),
+        game_seconds: GameSeconds::default(),
     }
 }
 
@@ -594,7 +610,10 @@ fn gpu_power_week() -> WorkloadTelemetry {
         g.dominant = vec![(gpu(), 10_080)];
         g.tags = vec![(Tag::Power, 4_896), (Tag::Thermal, 144)];
         days.push(g.build());
-        sessions.push(session(Workload::Game, n, 4 * 3600, &[("Game.exe", 0.9)]));
+        // Item 408 (BC-3155): the session's own GPU-bound seconds, as the day's.
+        let mut s = session(Workload::Game, n, 4 * 3600, &[("Game.exe", 0.9)]);
+        s.limiters = vec![(gpu(), 10_080)];
+        sessions.push(s);
     }
     for n in 0..3 {
         let mut v = day(Workload::Vr, n, 3600);
@@ -824,6 +843,11 @@ fn random_telemetry(rng: &mut Rng) -> WorkloadTelemetry {
             .chance(0.5)
             .then(|| (rng.below(24_000_000_000), rng.below(64_000_000_000))),
     });
+    let game_starts: Vec<Timestamp> = sessions
+        .iter()
+        .filter(|s| s.workload == Workload::Game)
+        .map(|s| s.start)
+        .collect();
     WorkloadTelemetry {
         from: ts(7, 0),
         to: ts(0, 0),
@@ -870,6 +894,67 @@ fn random_telemetry(rng: &mut Rng) -> WorkloadTelemetry {
         }),
         gpu_power_limit_read: rng.chance(0.5).then(|| rng.chance(0.5)),
         nvme_temp_peaks: Vec::new(),
+        game_seconds: random_game_seconds(rng, &game_starts),
+    }
+}
+
+/// Item 408: a running refresh rate a store could hold, absurd ones included.
+fn random_rate(rng: &mut Rng) -> Option<f64> {
+    match rng.below(10) {
+        0 => None,
+        1 => Some(0.0),
+        2 => Some(f64::NAN),
+        3 => Some(f64::INFINITY),
+        4 => Some(-60.0),
+        5 => Some(1e9),
+        6 => Some(60.0),
+        7 => Some(143.98),
+        8 => Some(240.0),
+        _ => Some(144.0),
+    }
+}
+
+/// Item 408 (G-08): seconds on mains power and on battery, or none read.
+fn random_split(rng: &mut Rng) -> Option<PowerSplit> {
+    rng.chance(0.5).then(|| PowerSplit {
+        mains: rng.below(20_000),
+        battery: rng.below(20_000),
+    })
+}
+
+/// Item 408: the collector's readings of the GAME seconds for some of the GAME sessions, with absurd rates and
+/// headrooms (NaN, negative, above 1).
+fn random_game_seconds(rng: &mut Rng, game_starts: &[Timestamp]) -> GameSeconds {
+    let mut readings = Vec::new();
+    for start in game_starts {
+        if rng.chance(0.7) {
+            readings.push(SessionReadings {
+                start: *start,
+                refresh_hz: random_rate(rng),
+                power: random_split(rng),
+            });
+        }
+    }
+    let mut game_headroom = Vec::new();
+    for n in 0..rng.below(3) {
+        let median = match rng.below(5) {
+            0 => f64::NAN,
+            1 => -0.5,
+            2 => 7.0,
+            _ => rng.unit_f64(),
+        };
+        game_headroom.push(GameHeadroom {
+            game: rng.chance(0.5).then(|| format!("game{n}.exe")),
+            median,
+            seconds: rng.below(10_000),
+        });
+    }
+    GameSeconds {
+        sessions: readings,
+        capped_power: random_split(rng),
+        ecore_power: random_split(rng),
+        gpu_limit_power: random_split(rng),
+        game_headroom,
     }
 }
 
@@ -912,9 +997,17 @@ fn share_above_100(text: &str) -> bool {
 fn advice_never_buys_early_ranks_free_fixes_first_and_cites_evidence() {
     let inv = inventory();
     let d0 = day0(&inv);
+    // Item 408 (G-08): half the cases on a laptop (the lid fact), whose GAME steps read the power source.
+    let laptop = with_items(&inv, &[("system.lid", "yes")]);
+    let d0_laptop = day0(&laptop);
     perfy_testkit::check("workload-advice-invariants", 512, |rng, _| {
         let t = random_telemetry(rng);
-        let a = run(&t, Some(&inv), Some(&d0));
+        let (inv, d0) = if rng.chance(0.5) {
+            (&laptop, &d0_laptop)
+        } else {
+            (&inv, &d0)
+        };
+        let a = run(&t, Some(inv), Some(d0));
         // #80: the texts of every item, the GPU power-limit items included, follow the writing rules.
         let problems = a.wording_problems();
         if !problems.is_empty() {

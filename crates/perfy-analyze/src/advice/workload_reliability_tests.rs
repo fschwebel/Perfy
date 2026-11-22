@@ -223,6 +223,8 @@ fn gpu_week() -> WorkloadTelemetry {
         days.push(g);
         let mut s = session(Workload::Game, d, 3600);
         s.fps_p50 = Some(45.0);
+        // Item 408 (BC-3155): the session's own GPU-bound seconds, as the day's.
+        s.limiters.push((gpu(CARD), 2880));
         sessions.push(s);
         let mut v = agg(Workload::Vr, d, 3600);
         v.dominant.push((gpu(CARD), 2880));

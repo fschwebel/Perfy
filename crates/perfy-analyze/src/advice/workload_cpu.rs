@@ -193,14 +193,47 @@ pub(super) fn game_ecores(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<Telem
     // 384: one step per setting found, each with its own place (the power plan is in Control Panel, the power mode in
     // Settings), worded as the power setup check words them.
     let saver = plan.is_some_and(is_power_saver) || plan_guid.is_some_and(is_power_saver);
-    if saver {
-        item.actions
-            .push("Select the Balanced power plan in Control Panel, Power Options.".to_owned());
+    let efficiency = mode.is_some_and(is_efficiency_mode);
+    // G-08 (item 408, BC-3157): on a laptop a power-saving plan or mode makes the battery last by design, and Windows
+    // keeps the power mode chosen on mains power apart from the one on battery (Microsoft Learn, "Customize the Windows
+    // performance power slider", read 2026-11-22): the steps are for the time plugged in, and only while the game's
+    // threads ran on the E-cores on mains power in at least the item's share of the gaming time (`ECORE_SHARE`), when
+    // the power source of those seconds was read.
+    let laptop = super::super::rules::is_laptop(inv);
+    let power = super::refresh::laptop_power(ctx, ctx.inputs.telemetry.game_seconds.ecore_power);
+    if let Some(p) = power {
+        item.evidence.push(super::refresh::power_evidence(
+            "game threads on the E-cores",
+            p,
+        ));
     }
-    if mode.is_some_and(is_efficiency_mode) {
-        item.actions.push(
-            "Choose a power mode other than Best power efficiency in Settings, System, Power & battery.".to_owned(),
-        );
+    let on_mains = power.is_none_or(|p| p.mains as f64 >= ECORE_SHARE * a.seconds as f64);
+    if (saver || efficiency) && !on_mains {
+        item.notes.push(format!(
+            "The game's threads ran on the E-cores on battery in {} of that time with a power reading: {}, so Perfy \
+             gives no power plan or power mode step for it.",
+            words::pct(power.and_then(|p| p.battery_share()).unwrap_or(0.0)),
+            super::refresh::BATTERY_BY_DESIGN
+        ));
+    } else {
+        if saver {
+            item.actions.push(if laptop {
+                "When you game with the laptop plugged in, select the Balanced power plan in Control Panel, Power \
+                 Options; on battery, the Power saver plan makes the battery last."
+                    .to_owned()
+            } else {
+                "Select the Balanced power plan in Control Panel, Power Options.".to_owned()
+            });
+        }
+        if efficiency {
+            item.actions.push(if laptop {
+                "With the laptop plugged in, choose a power mode other than Best power efficiency in Settings, System, \
+                 Power & battery: Windows keeps the mode chosen on mains power apart from the one on battery."
+                    .to_owned()
+            } else {
+                "Choose a power mode other than Best power efficiency in Settings, System, Power & battery.".to_owned()
+            });
+        }
     }
     // REL-F04 (BC-3148): its kind first.
     item.ceiling = Some(

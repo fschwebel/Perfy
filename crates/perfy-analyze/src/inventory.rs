@@ -22,7 +22,9 @@ pub struct Inventory {
     pub disks: Vec<DiskInfo>,
     /// Network interfaces, indexed by `NetSignals::interface`.
     pub nets: Vec<NetInfo>,
-    /// Primary display; `None` when unknown (no CAPPED test is then possible).
+    /// Primary display from the inventory: its EDID preferred timing and VRR support; `None` when unknown. The CAPPED
+    /// tests read [`Inventory::display_of`], which takes the rate Windows ran the display at in the second when the
+    /// agent gave one (RD-08, item 408).
     pub display: Option<DisplayInfo>,
     /// CPU facts (cpu-support.md §6.1). No constant power prior: a 200 W prior made every other CPU's power tags
     /// wrong (CS-F01); `probable_power_limit` takes a measured limit or the in-episode plateau.
@@ -233,7 +235,10 @@ pub struct NetInfo {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DisplayInfo {
+    /// Hz: the EDID preferred timing in [`Inventory::display`]; the rate Windows ran the display at in the
+    /// [`DisplayInfo`] of [`Inventory::display_of`] when the second has one.
     pub refresh_hz: f64,
+    /// The monitor advertises a VRR range (`display.0.vrr`).
     pub vrr: bool,
 }
 
@@ -260,12 +265,34 @@ impl Inventory {
             .map(|(i, _)| i)
     }
 
+    /// The display the CAPPED tests of a second read (analytics.md §7.2, RD-08, item 408): the refresh rate Windows
+    /// ran the display of the foreground window at in that second ([`crate::signals::SessionSignals::refresh_hz`],
+    /// `session.display.refresh`) when it has one, else the inventory's EDID preferred timing; the VRR flag is the
+    /// inventory's (false without an inventory display). The preferred timing can say 60 Hz on a monitor Windows runs
+    /// at 144 Hz (BC-3160), so a game held at 144 fps by vsync was not CAPPED; the other way round, a 72 fps frame time
+    /// was taken for two refresh periods. `None` when neither gives a rate.
+    pub fn display_of(&self, input: &crate::signals::SecondInput) -> Option<DisplayInfo> {
+        match input
+            .session
+            .refresh_hz
+            .filter(|hz| perfy_model::metrics::REFRESH_RANGE.contains(*hz))
+        {
+            Some(refresh_hz) => Some(DisplayInfo {
+                refresh_hz,
+                vrr: self.display.is_some_and(|d| d.vrr),
+            }),
+            None => self.display,
+        }
+    }
+
     /// The GPU the second's game draws on (PG-06, analytics.md §4, §5.3): with two or more discrete adapters, the one
     /// on which the presenting process (the frame data's, else the foreground process) holds the most local memory
-    /// (its `gpu.proc.*` memory, [`crate::signals::ProcessSample::gpu_on`]), else the busiest
-    /// ([`crate::signals::GpuSignals::busy`]), else [`Inventory::dgpu`]; ties go to the lower index. With one
-    /// discrete adapter it is that one, without one `None`. PresentMon's GPU busy belongs to the adapter that draws
-    /// the frames, not to the first one in entity order (`gpu/<PnP instance id>` sorts `VEN_1002` before `VEN_10DE`).
+    /// (its `gpu.proc.*` memory, [`crate::signals::ProcessSample::gpu_on`]), else the one with the highest graphics
+    /// and compute load ([`crate::signals::GpuSignals::load`], item 408, BC-3142: not the activity of every engine,
+    /// so a card that only encodes or copies is not taken for the card the frames are drawn on), else
+    /// [`Inventory::dgpu`]; ties go to the lower index. With one discrete adapter it is that one, without one `None`.
+    /// PresentMon's GPU busy belongs to the adapter that draws the frames, not to the first one in entity order
+    /// (`gpu/<PnP instance id>` sorts `VEN_1002` before `VEN_10DE`).
     pub fn render_gpu(&self, input: &crate::signals::SecondInput) -> Option<usize> {
         let discrete: Vec<usize> = self.discrete_gpus().collect();
         if discrete.len() < 2 {
@@ -292,7 +319,7 @@ impl Inventory {
             .filter_map(|&d| {
                 input
                     .gpu(d)
-                    .and_then(crate::signals::GpuSignals::busy)
+                    .and_then(crate::signals::GpuSignals::load)
                     .filter(|b| b.is_finite())
                     .map(|b| (b, d))
             })
@@ -528,5 +555,94 @@ mod tests {
         assert_eq!(inv.dgpu(), Some(0));
         inv.gpus.reverse();
         assert_eq!(inv.dgpu(), Some(1));
+    }
+
+    fn with_refresh(hz: Option<f64>) -> crate::signals::SecondInput {
+        let mut i = crate::signals::SecondInput::empty(perfy_model::time::Timestamp::from_secs(0));
+        i.session.refresh_hz = hz;
+        i
+    }
+
+    /// RD-08 (item 408, BC-3160): the CAPPED tests read the rate Windows ran the display at in the second, with the
+    /// inventory's VRR flag; the EDID preferred timing only without that rate.
+    #[test]
+    fn the_capped_display_is_the_running_rate_else_the_preferred_mode() {
+        let mut inv = Inventory::reference_machine();
+        inv.display = Some(DisplayInfo {
+            refresh_hz: 60.0,
+            vrr: true,
+        });
+        assert_eq!(
+            inv.display_of(&with_refresh(Some(143.98))),
+            Some(DisplayInfo {
+                refresh_hz: 143.98,
+                vrr: true
+            })
+        );
+        assert_eq!(inv.display_of(&with_refresh(None)), inv.display);
+        inv.display = None;
+        assert_eq!(
+            inv.display_of(&with_refresh(Some(144.0))),
+            Some(DisplayInfo {
+                refresh_hz: 144.0,
+                vrr: false
+            }),
+            "a running rate without an inventory display"
+        );
+        assert_eq!(inv.display_of(&with_refresh(None)), None);
+    }
+
+    /// AGENTS.md §15: a rate outside `REFRESH_RANGE` (absent, zero, negative, NaN, infinite, huge) is no rate, and the
+    /// preferred mode is read instead.
+    #[test]
+    fn an_absurd_running_rate_falls_back_to_the_preferred_mode() {
+        let inv = Inventory::reference_machine();
+        for hz in [
+            0.0,
+            -144.0,
+            0.5,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            4.3e9,
+            f64::MAX,
+        ] {
+            assert_eq!(inv.display_of(&with_refresh(Some(hz))), inv.display, "{hz}");
+        }
+    }
+
+    /// BC-3142 (item 408): with two discrete cards and no memory of the presenting process, the card the frames are
+    /// drawn on is the one with the graphics and compute load, not the one whose encoder is busiest.
+    #[test]
+    fn a_card_that_only_encodes_is_not_the_render_gpu() {
+        let mut inv = Inventory::reference_machine();
+        inv.gpus[1].kind = GpuKind::Discrete;
+        let mut i = with_refresh(None);
+        i.gpus = vec![
+            crate::signals::GpuSignals {
+                adapter: 0,
+                util_3d: Some(0.01),
+                util_compute: Some(0.0),
+                util_video_codec: Some(0.9),
+                // PDH's overall reading: the busiest engine of any class.
+                util: Some(0.9),
+                ..crate::signals::GpuSignals::default()
+            },
+            crate::signals::GpuSignals {
+                adapter: 1,
+                util_3d: Some(0.6),
+                util_compute: Some(0.0),
+                util_video_codec: Some(0.0),
+                util: Some(0.6),
+                ..crate::signals::GpuSignals::default()
+            },
+        ];
+        assert_eq!(inv.render_gpu(&i), Some(1));
+        // The load decides whatever the order: the drawing card first.
+        i.gpus.reverse();
+        for (n, g) in i.gpus.iter_mut().enumerate() {
+            g.adapter = n;
+        }
+        assert_eq!(inv.render_gpu(&i), Some(0));
     }
 }

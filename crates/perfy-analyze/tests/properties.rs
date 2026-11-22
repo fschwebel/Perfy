@@ -529,10 +529,13 @@ fn the_render_gpu_is_a_discrete_adapter_in_range_or_none() {
         }
         let mut blind = i.clone();
         blind.processes = None;
+        // Item 408 (BC-3142): every reading of the load the choice reads (`GpuSignals::load`) is blank.
         for g in &mut blind.gpus {
             g.util = Some(f64::NAN);
             g.util_3d = None;
             g.util_compute = None;
+            g.util_other = None;
+            g.util_vendor = Some(f64::NAN);
         }
         if two.render_gpu(&blind) != two.dgpu() {
             return Err("without signals the render GPU is the first discrete one".to_owned());

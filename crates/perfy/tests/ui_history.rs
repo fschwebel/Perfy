@@ -1357,3 +1357,29 @@ fn a_chart_with_a_right_axis_aligns_with_the_others_in_both_themes() {
         }
     }
 }
+
+/// BC-3161 (item 408): the display's refresh rate (the agent's `session.display.refresh`, a constant 60 Hz in the
+/// fixture) is listed by the picker of Measurements in Hz, and its min and max read in Hz with two decimals; the picker
+/// gave it "GHz" and a value read "0 MHz". In both themes.
+#[test]
+fn the_display_refresh_rate_reads_in_hertz_in_both_themes() {
+    let trace = fixture_trace();
+    let id = id_of(&trace, "session.display.refresh", "agent");
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(fixture_source(), look);
+        open(&mut h, "Measurements");
+        search(&mut h, "refresh");
+        tick(&mut h, "System: Display refresh rate (Hz)");
+        add(&mut h, 1);
+        let (min, max) = min_max(&h, "System: Display refresh rate");
+        assert_eq!(
+            (min.clone(), max.clone()),
+            expected_min_max(&trace, id, look)
+        );
+        // Two decimals in the look's number style (a decimal comma in one of them).
+        assert!(
+            ["60.00\u{a0}Hz", "60,00\u{a0}Hz"].contains(&max.as_str()),
+            "{look:?}: {max}"
+        );
+    }
+}

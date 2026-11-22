@@ -91,12 +91,37 @@ pub(super) fn gpu_power(
         "frames per second"
     };
     // 247 (DEC-204): a game already close to the display's refresh (from GPU_AT_REFRESH of it) gains few frames the
-    // display can show, so no figure then.
+    // display can show, so no figure then. RD-08 (item 408, BC-3146): the rate Windows ran the display at, else the
+    // monitor's highest rate (the preferred mode can be lower than the rate Windows runs), and the sessions at it;
+    // BC-3155: each game's own median frame rate, so the sentence holds for every game, not only for the median.
     let at_refresh = (w == Workload::Game)
-        .then(|| median_fps(&ctx.sessions(w)).map(|(f, _)| f))
-        .flatten()
-        .zip(display(ctx.inv()).0)
-        .filter(|(f, hz)| *f >= GPU_AT_REFRESH * hz);
+        .then(|| {
+            let gr = super::refresh::game_rate(ctx);
+            let r = super::refresh::bound_rate(ctx, &gr)?;
+            let figures = super::refresh::per_game(&gr.sessions, |_| true);
+            let lowest = super::refresh::every_game_at(&figures, GPU_AT_REFRESH, r.hz)?;
+            Some((
+                lowest,
+                r,
+                figures.iter().filter(|g| g.fps.is_some()).count(),
+            ))
+        })
+        .flatten();
+    // G-08 (item 408, BC-3157): on a laptop, the seconds at the power limit on battery are at the battery's limit,
+    // which a laptop lowers by design; the card's own setting and the figure are about the seconds on mains power.
+    let laptop = super::super::rules::is_laptop(ctx.inv());
+    let power = (w == Workload::Game)
+        .then(|| {
+            super::refresh::laptop_power(ctx, ctx.inputs.telemetry.game_seconds.gpu_limit_power)
+        })
+        .flatten();
+    let mostly_battery = power.is_some_and(|p| p.battery > p.mains);
+    if let Some(p) = power {
+        item.evidence.push(super::refresh::power_evidence(
+            "board power at its limit",
+            p,
+        ));
+    }
     // 384: the estimate is a range, and it applies only while the GPU limits the frames (the item fires on the power
     // tag alone); in VR the runtime's fixed frame rates can hide so small a gain.
     let vr_steps = if w == Workload::Vr {
@@ -106,10 +131,22 @@ pub(super) fn gpu_power(
         ""
     };
     item.ceiling = Some(match at_refresh {
-        Some((f, hz)) => format!(
-            "The game already runs close to the display's refresh ({f:.0} frames per second on the {hz:.0} Hz \
-             display): a higher power limit would add few frames the display can show, with more power draw, heat \
-             and fan noise."
+        _ if mostly_battery => format!(
+            "Most of those seconds were on battery: {}, so the limit there is the battery's, not a setting of the card; \
+             plugged in, the card can draw more power. Perfy gives no figure for it.",
+            super::refresh::BATTERY_BY_DESIGN
+        ),
+        Some((f, r, 1)) => format!(
+            "The game already runs close to {} (about {f:.0} frames per second {}): a higher power limit would add few \
+             frames the display can show, with more power draw, heat and fan noise.",
+            r.refresh_word(),
+            r.on()
+        ),
+        Some((f, r, _)) => format!(
+            "Every game already runs close to {} (a median of at least {f:.0} frames per second {}): a higher power \
+             limit would add few frames the display can show, with more power draw, heat and fan noise.",
+            r.refresh_word(),
+            r.on()
         ),
         None => format!(
             "A higher power limit lets the card hold higher clocks under load: about 1-3 % more {frames}, and only \
@@ -126,8 +163,24 @@ pub(super) fn gpu_power(
                 .to_owned(),
         );
     }
-    // The setting's place by the vendor of the primary GPU (the window's order: discrete, then the most VRAM).
-    if gpu_vendor(ctx.inv()) == Some(GpuVendor::Amd) {
+    match power {
+        Some(p) if p.battery > 0 && !mostly_battery => item.notes.push(format!(
+            "{} of those seconds were on battery: {}, so the limit in them was the battery's, not a setting of the \
+             card.",
+            words::pct(p.battery_share().unwrap_or(0.0)),
+            super::refresh::BATTERY_BY_DESIGN
+        )),
+        None if laptop && w == Workload::Game => item.notes.push(format!(
+            "Perfy did not read whether those seconds were on battery: {}.",
+            super::refresh::BATTERY_BY_DESIGN
+        )),
+        _ => {}
+    }
+    // The setting's place by the vendor of the primary GPU (the window's order: discrete, then the most VRAM); none
+    // when the limit was the battery's (G-08).
+    if mostly_battery {
+        // G-08: no setting of the card to name, the limit was the battery's.
+    } else if gpu_vendor(ctx.inv()) == Some(GpuVendor::Amd) {
         item.notes.push(
             "The power limit is a setting of the card in AMD Software (Performance, Tuning); changing it is your \
              choice, and Perfy does not change it."

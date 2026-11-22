@@ -51,6 +51,9 @@ fn ordinary(unit: Unit, metric: &str) -> &'static [f64] {
         Unit::Watt | Unit::Ampere => &[999.9],
         Unit::Joule => &[99.9],
         Unit::Volt => &[-12.0],
+        // BC-3161 (item 408): a display's refresh rate reads in Hz ("1 000.00 Hz" for the fastest monitors of 2026); a
+        // clock's widths ("9.99 GHz") would size its column for a ten-digit number of hertz.
+        Unit::Hertz if crate::ui::format::LOW_HERTZ.contains(&metric) => &[1_000.0],
         Unit::Hertz => &[9.99e9, 999e6],
         Unit::Byte if metric.starts_with("disk.") => &[999.9e9],
         Unit::Byte => &[99.9 * GIB, 999.0 * 1_048_576.0],

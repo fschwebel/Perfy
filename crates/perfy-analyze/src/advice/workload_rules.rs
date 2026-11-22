@@ -520,6 +520,10 @@ pub struct WorkloadTelemetry {
     /// 249 (AR-08): per NVMe drive (its model), the highest composite temperature (`disk.temp`, °C) in its
     /// `nvme_thermal` episodes; empty when not read.
     pub nvme_temp_peaks: Vec<(String, f64)>,
+    /// Item 408: what the collector read of the GAME seconds besides the labels and summaries: the refresh rate Windows
+    /// ran the display at per session (RD-08), the power source of the CAPPED, `ecore_misplaced` and GPU power-limit
+    /// seconds (G-08) and the headroom of each game (BC-3155). Default: not read.
+    pub game_seconds: GameSeconds,
 }
 
 /// The clocks of the `thermal_limit` seconds that also had `clock_deficit`, without the stress-tool seconds
@@ -619,6 +623,7 @@ impl WorkloadTelemetry {
             cooling: None,
             gpu_power_limit_read: None,
             nvme_temp_peaks: Vec::new(),
+            game_seconds: GameSeconds::default(),
         }
     }
 }
@@ -2380,34 +2385,45 @@ fn display_purchase(res: Option<&str>) -> String {
 /// GAME.display when the median headroom `h` of the capped time gives less than [`DISPLAY_GAIN_MIN`] (SPIN-CAP,
 /// DEC-150): the PC is close to its own limit (H is the idle share of the busier of the GPU and the processor,
 /// analytics.md §7.2), so neither a higher-refresh display nor a higher frame cap would give a gain worth a step; the
-/// item says so with state ok. `rate` is the median frame rate and the display's refresh rate, when both are known:
-/// the median of the capped seconds when `of_capped` (D-15), else the sessions' whole median.
+/// item says so with state ok. `rate` is the median frame rate and the display rate, when both are known: the median
+/// of the capped seconds when `of_capped` (D-15), else the sessions' whole median. `h` is the headroom that decided
+/// (BC-3155, item 408: the highest of the games' own medians of their capped time when `per_game`).
 #[allow(clippy::too_many_arguments)]
 fn display_near_card_limit(
     ctx: &Ctx<'_>,
     a: &Agg,
     capped: f64,
-    h: f64,
-    rate: Option<(f64, f64)>,
+    (h, per_game): (f64, bool),
+    rate: Option<(f64, refresh::Rate)>,
     of_capped: bool,
     conf: Option<f64>,
     met: bool,
 ) -> TelemetryItem {
     let w = Workload::Game;
-    let at = rate.map_or(String::new(), |(f, hz)| {
-        format!(", at about {f:.0} frames per second on the {hz:.0} Hz display")
+    let at = rate.map_or(String::new(), |(f, r)| {
+        format!(", at about {f:.0} frames per second {}", r.on())
     });
+    let idle = if per_game {
+        format!(
+            "in each game the busier of the graphics card and the processor was idle at most about {} of each frame \
+             (the median of that game's capped time)",
+            words::pct(h.clamp(0.0, 1.0))
+        )
+    } else {
+        format!(
+            "the busier of the graphics card and the processor was idle only about {} of each frame",
+            words::pct(h.clamp(0.0, 1.0))
+        )
+    };
     let mut item = TelemetryItem::new(
         RuleKey::GameDisplay,
         Some(w),
         capped,
         format!(
-            "The frame rate was capped in {} of {}{at}, while the busier of the graphics card and the processor was \
-             idle only about {} of each frame: the PC is close to its own limit, so a higher-refresh display or a \
-             higher frame cap would give less than {} more frames per second.",
+            "The frame rate was capped in {} of {}{at}, while {idle}: the PC is close to its own limit, so a \
+             higher-refresh display or a higher frame cap would give less than {} more frames per second.",
             words::pct(capped),
             words::time_of(w, a.seconds, a.days.len()),
-            words::pct(h.clamp(0.0, 1.0)),
             words::pct(DISPLAY_GAIN_MIN - 1.0)
         ),
     );
@@ -2417,11 +2433,24 @@ fn display_near_card_limit(
     ));
     item.evidence.push(ev(
         "label.headroom",
-        format!(
-            "the busier of the GPU and the processor idle about {} of each frame (median of the capped time)",
-            words::pct(h)
-        ),
+        if per_game {
+            format!(
+                "the busier of the GPU and the processor idle at most about {} of each frame (the highest of the \
+                 games' medians of their capped time)",
+                words::pct(h)
+            )
+        } else {
+            format!(
+                "the busier of the GPU and the processor idle about {} of each frame (median of the capped time)",
+                words::pct(h)
+            )
+        },
     ));
+    if let Some((_, r)) = rate
+        && let Some(e) = r.evidence(refresh::game_rate(ctx).sessions.len())
+    {
+        item.evidence.push(e);
+    }
     if let Some((f, _)) = rate {
         item.evidence.push(if of_capped {
             ev(
@@ -2539,6 +2568,65 @@ fn sanitize_image(image: &str) -> String {
     image.chars().filter(|c| !c.is_control()).take(64).collect()
 }
 
+/// GAME.cpu1t (ADVICE-ACTION, RD-08): the games of the main-thread-bound sessions at the running rate whose own median
+/// frame rate is at least this multiple of the rate Windows ran the display at get the frame-cap step [P].
+pub const FPS_OVER_REFRESH: f64 = 1.05;
+
+/// GAME.cpu1t's frame-cap step (ADVICE-ACTION; RD-08, item 408, BC-3146): only with the rate Windows ran the display at
+/// (`session.display.refresh`), never with the preferred EDID mode. The games of the sessions at that rate whose main
+/// thread limited them and whose own median frame rate (BC-3155) is at least [`FPS_OVER_REFRESH`] times the rate: a cap
+/// at the rate (a few frames per second below it on a VRR display, 384), or, when the monitor advertises a rate at least
+/// [`REFRESH_ABOVE_MODE`] times higher, the refresh raised to that rate first; the next evaluation at the new rate
+/// decides the cap. `None` otherwise.
+fn frame_cap_step(ctx: &Ctx<'_>, gr: &refresh::GameRate<'_>, vrr: bool) -> Option<String> {
+    let r = gr.rate.filter(|r| r.running())?;
+    let faster: Vec<refresh::GameFigures> =
+        refresh::per_game(&gr.sessions, refresh::main_thread_bound)
+            .into_iter()
+            .filter(|g| {
+                g.fps
+                    .is_some_and(|f| f.is_finite() && f >= FPS_OVER_REFRESH * r.hz)
+            })
+            .collect();
+    let lowest = faster.iter().filter_map(|g| g.fps).reduce(f64::min)?;
+    let names: Vec<&str> = faster.iter().filter_map(|g| g.game.as_deref()).collect();
+    let ran = match (names.as_slice(), faster.len()) {
+        ([one], 1) => format!("{one} ran at a median {lowest:.0} frames per second"),
+        ([], 1) => format!("the game ran at a median {lowest:.0} frames per second"),
+        _ if !names.is_empty() => format!(
+            "{} ran at a median {lowest:.0} frames per second or more",
+            names.join(", ")
+        ),
+        _ => format!("the games ran at a median {lowest:.0} frames per second or more"),
+    };
+    let hz = r.hz;
+    let laptop = super::rules::is_laptop(ctx.inv());
+    if let Some(m) = display_max_hz(ctx.inv()).filter(|m| *m >= REFRESH_ABOVE_MODE * hz) {
+        return Some(format!(
+            "{} the refresh rate to {m:.0} Hz in Settings, System, Display, Advanced display, where Windows offers \
+             that rate at your resolution: {ran}, above the {hz:.0} Hz Windows ran the display at, and the monitor \
+             advertises up to {m:.0} Hz.",
+            if laptop {
+                "When the laptop is plugged in, set"
+            } else {
+                "Set"
+            }
+        ));
+    }
+    Some(if vrr {
+        format!(
+            "Cap the frame rate a few frames per second below {hz:.0} Hz, the rate Windows ran the display at, in the \
+             game or in the graphics driver, which keeps it in the display's VRR range: {ran}, and the frames the \
+             display cannot show still load the main thread."
+        )
+    } else {
+        format!(
+            "Cap the frame rate at {hz:.0} Hz, the rate Windows ran the display at, in the game or in the graphics \
+             driver: {ran}, and the frames the display cannot show still load the main thread."
+        )
+    })
+}
+
 /// GAME.gpu's upscaling step for the vendor of the primary GPU (PG-10, CS-C6's vendor naming): the vendor's own
 /// upscaler with FSR, which runs on any card; a generic step for another vendor or an unknown GPU.
 pub fn upscaling_step(vendor: Option<super::rules::GpuVendor>) -> &'static str {
@@ -2563,7 +2651,11 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         .iter()
         .find(|(x, _)| *x == w)
         .map(|(_, h)| *h);
-    let (hz, res, vrr) = display(inv);
+    let (_, res, vrr) = display(inv);
+    // RD-08 (item 408, BC-3146): the rate Windows ran the display at, else the monitor's preferred mode, and the
+    // sessions whose frame rates are compared with it (G-08: on a laptop those mostly on mains power).
+    let gr = refresh::game_rate(ctx);
+    let hz = gr.rate.map(|r| r.hz);
     let mut display_holds = false;
     if capped >= DISPLAY_CAPPED_SHARE {
         match headroom {
@@ -2573,23 +2665,26 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 // a frame cap below it. D-15: the median of the CAPPED seconds, the frame rate the cap held, when every
                 // session carries it; for sessions stored before it, the sessions' whole median, which mixes in
                 // their uncapped time, with the conditional texts of 384.
-                let sessions = ctx.sessions(w);
-                let capped_rate = capped_fps(&sessions);
+                let sessions = &gr.sessions;
+                let capped_rate = capped_fps(sessions);
                 let of_capped = capped_rate.is_some();
-                let rate = capped_rate.or_else(|| median_fps(&sessions));
+                let rate = capped_rate.or_else(|| median_fps(sessions));
                 let fps = rate.map(|(f, _)| f);
-                let refresh = hz.filter(|hz| hz.is_finite() && *hz > 0.0);
-                let at_refresh = fps.zip(refresh).map(|(f, hz)| f >= AT_REFRESH * hz);
+                let refresh = gr.rate;
+                let at_refresh = fps.zip(refresh).map(|(f, r)| f >= AT_REFRESH * r.hz);
                 // H1-11 (BC-1015): the idle share of a frame (of the busier of the GPU and the processor, analytics.md
                 // §7.2) bounds the gain, and at most twice the frame rate is claimed ([`DISPLAY_GAIN_MAX`]).
-                let gpu_gain = (1.0 / (1.0 - h.clamp(0.0, 0.99))).min(DISPLAY_GAIN_MAX);
-                // SPIN-CAP (DEC-150): below the minimum gain the PC is close to its own limit.
-                if gpu_gain < DISPLAY_GAIN_MIN {
+                let gain = |h: f64| (1.0 / (1.0 - h.clamp(0.0, 0.99))).min(DISPLAY_GAIN_MAX);
+                // SPIN-CAP (DEC-150): below the minimum gain the PC is close to its own limit. BC-3155 (item 408): the
+                // gain of each game, from its own capped time: the highest of the games' medians decides.
+                if let Some((hd, per_game)) = refresh::deciding_headroom(ctx, h)
+                    && gain(hd) < DISPLAY_GAIN_MIN
+                {
                     out.push(display_near_card_limit(
                         ctx,
                         a,
                         capped,
-                        h,
+                        (hd, per_game),
                         fps.zip(refresh),
                         of_capped,
                         conf,
@@ -2602,29 +2697,35 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 // does not say that a frame cap held it there; D-15: the capped seconds' median does. REL-F16
                 // (BC-3155): H is one median over every game's capped time, not a game's own, so no text gives the
                 // frame rate it would allow ("at most about N frames per second") or a gain from it; the steps stay.
+                // RD-08: "the display's refresh" is the rate the next sentence gives.
                 let held = match (at_refresh, fps, refresh) {
-                    (Some(true), Some(f), Some(hz)) => format!(
-                        ": the game is held at about {f:.0} frames per second by a frame cap or vsync and the {hz:.0} \
-                         Hz display."
+                    (Some(true), Some(f), Some(r)) => format!(
+                        ": the game is held at about {f:.0} frames per second by a frame cap or vsync at {}.",
+                        r.refresh_word()
                     ),
-                    (Some(false), Some(f), Some(hz)) if of_capped => format!(
+                    (Some(false), Some(f), Some(r)) if of_capped => format!(
                         ": in that time a frame cap or vsync held the game at a median {f:.0} frames per second, below \
-                         the {hz:.0} Hz refresh of the display."
+                         {}.",
+                        r.refresh_word()
                     ),
-                    (Some(false), Some(f), Some(hz)) => format!(
-                        ": the sessions ran at a median {f:.0} frames per second, below the {hz:.0} Hz refresh of the \
-                         display."
+                    (Some(false), Some(f), Some(r)) => format!(
+                        ": the sessions ran at a median {f:.0} frames per second, below {}.",
+                        r.refresh_word()
                     ),
                     _ => ": the display refresh or a frame cap set the pace, not the graphics card or the processor."
                         .to_owned(),
                 };
+                // 247 (DEC-204, AR-06): the monitor's highest advertised refresh, when it is above the rate: the step
+                // is a setting, not a purchase.
+                let edid_max = display_max_hz(inv);
+                let rates = refresh::rates_sentence(refresh, edid_max);
                 let mut item = TelemetryItem::new(
                     RuleKey::GameDisplay,
                     Some(w),
                     capped,
                     format!(
                         "The frame rate was capped in {} of {}, while the busier of the graphics card and the \
-                         processor was idle about {} of each frame{held}",
+                         processor was idle about {} of each frame{held}{rates}",
                         words::pct(capped),
                         words::time_of(w, a.seconds, a.days.len()),
                         words::pct(h)
@@ -2658,6 +2759,18 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                         )
                     });
                 }
+                if let Some(e) = refresh.and_then(|r| r.evidence(gr.sessions.len())) {
+                    item.evidence.push(e);
+                }
+                if gr.left_out > 0 {
+                    item.evidence.push(ev(
+                        "session.display.refresh",
+                        format!(
+                            "{} left out of the frame rates: run at another refresh rate or mostly on battery",
+                            words::count(gr.left_out, "gaming session", "gaming sessions")
+                        ),
+                    ));
+                }
                 if let Some(m) = inv.get("display.0.mode") {
                     item.evidence.push(Evidence::inventory("display.0.mode", m));
                 }
@@ -2666,37 +2779,68 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 }
                 let no_gpu =
                     "No GPU purchase is advised: the GPU is not what limits the frame rate.";
-                // 247 (DEC-204, AR-06): the monitor's highest advertised refresh, when it is above the current mode:
-                // the step is a setting, not a purchase.
-                let edid_max = display_max_hz(inv);
                 if let Some(m) = inv.get("display.0.refresh_rates") {
                     item.evidence
                         .push(Evidence::inventory("display.0.refresh_rates", m));
                 }
                 let higher = edid_max
                     .zip(refresh)
-                    .filter(|(m, hz)| *m >= REFRESH_ABOVE_MODE * hz);
+                    .filter(|(m, r)| *m >= REFRESH_ABOVE_MODE * r.hz)
+                    .map(|(m, _)| m);
                 // 384: with VRR the cap stays a few frames per second below the highest refresh, inside the VRR range
                 // (at the top of the range the display falls back to vsync or tearing); without VRR it can go.
                 let vrr_display = vrr == Some(true);
                 // REL-F20 (BC-3157): on a laptop a frame cap can be the one Windows or the graphics driver sets on
-                // battery, and the power source of the capped seconds is not among the inputs: the steps that raise a
-                // cap apply to the time plugged in and leave a battery cap alone.
+                // battery: the steps that raise a cap apply to the time plugged in and leave a battery cap alone.
                 let laptop = super::rules::is_laptop(inv);
                 let battery = if laptop {
                     " A cap that Windows or the graphics driver sets on battery saves the battery: leave that one."
                 } else {
                     ""
                 };
-                // REL-F02 (BC-3146): `display.0.mode` is the monitor's preferred mode, not the rate Windows runs it at
-                // (reading that rate is a pending decision), so the refresh step is a check that claims no running
-                // rate, and no gain is given against that mode: once followed, the preferred mode reads the same.
+                // G-08 (item 408, BC-3157): with the power source of the capped seconds read, a cap is raised only
+                // for the capped time on mains power, which must hold the item's own share of the gaming time.
+                let power =
+                    refresh::laptop_power(ctx, ctx.inputs.telemetry.game_seconds.capped_power);
+                if let Some(p) = power {
+                    item.evidence
+                        .push(refresh::power_evidence("frame rate capped", p));
+                }
+                let raise_allowed =
+                    power.is_none_or(|p| p.mains as f64 >= DISPLAY_CAPPED_SHARE * a.seconds as f64);
+                let battery_cap = |item: &mut TelemetryItem| {
+                    if let Some(p) = power {
+                        item.notes.push(format!(
+                            "The frame rate was capped on battery in {} of the capped time with a power reading: {}, \
+                             so Perfy gives no step to raise a cap there, and the capped time on mains power is too \
+                             short for one.",
+                            words::pct(p.battery_share().unwrap_or(0.0)),
+                            refresh::BATTERY_BY_DESIGN
+                        ));
+                    }
+                };
+                // RD-08 (item 408): with the rate Windows ran the display at, the step sets the monitor's highest rate
+                // when Windows ran it below; with the preferred mode only (no reading), the step is a check that
+                // claims no running rate (REL-F02), and no gain is given against that mode either way (REL-F16).
                 let set_refresh = |item: &mut TelemetryItem, m: f64| {
-                    item.actions.push(format!(
-                        "If Windows runs the display below {m:.0} Hz, set it to {m:.0} Hz in Settings, System, \
-                         Display, Advanced display, where Windows offers that rate at your resolution: the monitor \
-                         advertises up to {m:.0} Hz."
-                    ));
+                    item.actions.push(match refresh {
+                        Some(r) if r.running() => format!(
+                            "{} the refresh rate to {m:.0} Hz in Settings, System, Display, Advanced display, where \
+                             Windows offers that rate at your resolution: Windows ran the display at {:.0} Hz, and the \
+                             monitor advertises up to {m:.0} Hz.",
+                            if laptop {
+                                "When the laptop is plugged in, set"
+                            } else {
+                                "Set"
+                            },
+                            r.hz
+                        ),
+                        _ => format!(
+                            "If Windows runs the display below {m:.0} Hz, set it to {m:.0} Hz in Settings, System, \
+                             Display, Advanced display, where Windows offers that rate at your resolution: the \
+                             monitor advertises up to {m:.0} Hz."
+                        ),
+                    });
                     item.notes.push(if vrr_display {
                         format!(
                             "At the higher refresh rate, raise the game's frame cap to a few frames per second below \
@@ -2711,30 +2855,55 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 };
                 // 384: the cap step for a frame rate below the refresh, worded as a condition when the frame rate is
                 // the sessions' whole median (sessions stored before D-15): it covers their uncapped time too, so a
-                // cap below the refresh is not shown.
+                // cap below the refresh is not shown. RD-08: the target is the rate Windows ran the display at; with
+                // the preferred mode only, the rate Windows runs, which the step tells where to read.
                 let plugged = if laptop {
                     " while the laptop is plugged in"
                 } else {
                     ""
                 };
-                let raise_cap = |to: &str| {
-                    if vrr_display {
-                        format!(
-                            "If the game or the graphics driver caps the frame rate below the display's {to}{plugged}, \
-                             raise that cap to a few frames per second below the refresh, which keeps the frame rate \
-                             in the display's VRR range"
-                        )
-                    } else {
-                        format!(
-                            "If the game or the graphics driver caps the frame rate below the display's {to}{plugged}, \
-                             raise that cap to the refresh or remove it"
-                        )
+                let target = match refresh {
+                    Some(r) if r.running() => format!("{:.0} Hz", r.hz),
+                    _ => "the refresh rate Windows runs the display at (Settings, System, Display, Advanced display)"
+                        .to_owned(),
+                };
+                let raise_cap = || match refresh {
+                    Some(r) if r.running() => {
+                        let below = format!("{:.0} Hz, the rate Windows ran the display at", r.hz);
+                        if vrr_display {
+                            format!(
+                                "If the game or the graphics driver caps the frame rate below {below}{plugged}, raise \
+                                 that cap to a few frames per second below {:.0} Hz, which keeps the frame rate in the \
+                                 display's VRR range",
+                                r.hz
+                            )
+                        } else {
+                            format!(
+                                "If the game or the graphics driver caps the frame rate below {below}{plugged}, raise \
+                                 that cap to {:.0} Hz or remove it",
+                                r.hz
+                            )
+                        }
+                    }
+                    _ => {
+                        if vrr_display {
+                            format!(
+                                "If the game or the graphics driver caps the frame rate below {target}{plugged}, raise \
+                                 that cap to a few frames per second below that rate, which keeps the frame rate in \
+                                 the display's VRR range"
+                            )
+                        } else {
+                            format!(
+                                "If the game or the graphics driver caps the frame rate below {target}{plugged}, raise \
+                                 that cap to that rate or remove it"
+                            )
+                        }
                     }
                 };
                 // The display purchase is an option of an information item, never advice (DEC-204); REL-F16: without
                 // a frame rate drawn from the headroom.
                 let display_option = |item: &mut TelemetryItem| {
-                    if refresh.is_some_and(|hz| hz >= 120.0) {
+                    if hz.is_some_and(|hz| hz >= 120.0) {
                         return;
                     }
                     item.notes.push(format!(
@@ -2751,66 +2920,82 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 };
                 let mut information = false;
                 match (at_refresh, fps, refresh) {
-                    (Some(true), Some(f), Some(hz)) if fast_vrr => {
-                        // The recommended VRR setup: nothing to change, nothing to buy.
+                    (Some(true), Some(f), Some(r)) if fast_vrr && higher.is_none() => {
+                        // The recommended VRR setup: nothing to change, nothing to buy. RD-08: unless Windows ran the
+                        // display below the highest rate the monitor advertises (the next arm sets it).
                         item.notes.push(format!(
-                            "The game already runs at the display's refresh ({f:.0} frames per second on a \
-                             {hz:.0} Hz display with VRR): nothing to change."
+                            "The game already runs at {} (about {f:.0} frames per second {}), and the display has \
+                             VRR: nothing to change.",
+                            r.refresh_word(),
+                            r.on()
                         ));
                         item.notes.push(no_gpu.to_owned());
                         information = true;
                     }
-                    (Some(true), Some(f), Some(hz)) => {
+                    (Some(true), Some(f), Some(r)) => {
                         item.notes.push(no_gpu.to_owned());
                         match higher {
-                            Some((m, _)) => set_refresh(&mut item, m),
+                            Some(m) => set_refresh(&mut item, m),
                             None => {
                                 // 247 (DEC-204): vsync at the display's refresh is designed behaviour.
                                 item.notes.push(format!(
-                                    "The game runs at the display's refresh ({f:.0} frames per second on a {hz:.0} \
-                                     Hz display): this is how a frame cap or vsync is meant to work."
+                                    "The game runs at {} (about {f:.0} frames per second {}): this is how a frame cap \
+                                     or vsync is meant to work.",
+                                    r.refresh_word(),
+                                    r.on()
                                 ));
                                 display_option(&mut item);
                                 information = true;
                             }
                         }
                     }
-                    (Some(false), Some(f), Some(hz)) if of_capped => {
+                    (Some(false), Some(f), Some(_)) if of_capped => {
                         // D-15: the capped seconds' median is the frame rate the cap held: the step names it.
-                        let raise = if laptop {
-                            "When the laptop is plugged in, raise"
+                        if raise_allowed {
+                            let raise = if laptop {
+                                "When the laptop is plugged in, raise"
+                            } else {
+                                "Raise"
+                            };
+                            item.actions.push(if vrr_display {
+                                format!(
+                                    "{raise} the frame cap that held the game at about {f:.0} frames per second, in \
+                                     the game or the graphics driver, to a few frames per second below {target}, which \
+                                     keeps the frame rate in the display's VRR range.{battery}"
+                                )
+                            } else {
+                                format!(
+                                    "{raise} the frame cap that held the game at about {f:.0} frames per second, in \
+                                     the game or the graphics driver, to {target}, or remove it.{battery}"
+                                )
+                            });
                         } else {
-                            "Raise"
-                        };
-                        item.actions.push(if vrr_display {
-                            format!(
-                                "{raise} the frame cap that held the game at about {f:.0} frames per second, in the \
-                                 game or the graphics driver, to a few frames per second below the {hz:.0} Hz refresh, \
-                                 which keeps the frame rate in the display's VRR range.{battery}"
-                            )
-                        } else {
-                            format!(
-                                "{raise} the frame cap that held the game at about {f:.0} frames per second, in the \
-                                 game or the graphics driver, to the {hz:.0} Hz refresh, or remove it.{battery}"
-                            )
-                        });
+                            battery_cap(&mut item);
+                        }
                         item.notes.push(no_gpu.to_owned());
                     }
-                    (Some(false), Some(f), Some(hz)) => {
-                        item.actions.push(format!(
-                            "{}: the sessions ran at a median {f:.0} frames per second.{battery}",
-                            raise_cap(&format!("{hz:.0} Hz"))
-                        ));
+                    (Some(false), Some(f), Some(_)) => {
+                        if raise_allowed {
+                            item.actions.push(format!(
+                                "{}: the sessions ran at a median {f:.0} frames per second.{battery}",
+                                raise_cap()
+                            ));
+                        } else {
+                            battery_cap(&mut item);
+                        }
                         item.notes.push(no_gpu.to_owned());
                     }
                     _ => {
                         // The frame rate or the refresh rate is not known: the steps are worded as conditions.
                         item.notes.push(no_gpu.to_owned());
                         match higher {
-                            Some((m, _)) => set_refresh(&mut item, m),
+                            Some(m) => set_refresh(&mut item, m),
                             None => {
-                                item.actions
-                                    .push(format!("{}.{battery}", raise_cap("refresh")));
+                                if raise_allowed {
+                                    item.actions.push(format!("{}.{battery}", raise_cap()));
+                                } else {
+                                    battery_cap(&mut item);
+                                }
                                 if !fast_vrr {
                                     display_option(&mut item);
                                 }
@@ -2818,6 +3003,8 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                         }
                     }
                 }
+                // G-08: a cap withheld on battery can leave no step: the item is then information.
+                information |= item.actions.is_empty();
                 let item = if information {
                     finish_info(
                         item,
@@ -2883,9 +3070,9 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     }
     let vsync = a.share(a.tag_seconds(Tag::VsyncQuantised));
     // 249: inside a VRR display's range the display follows the frame rate, so a frame time near two refresh
-    // periods (72 fps on a 144 Hz display) is not a vsync step: no item.
+    // periods (72 fps on a 144 Hz display) is not a vsync step: no item. RD-08: the sessions at the rate Windows ran.
     let in_vrr_range = vrr_range(inv)
-        .zip(median_fps(&ctx.sessions(w)).map(|(f, _)| f))
+        .zip(median_fps(&gr.sessions).map(|(f, _)| f))
         .is_some_and(|((lo, hi), f)| f >= lo && f <= hi);
     if vsync >= VSYNC_SHARE && !in_vrr_range {
         let mut item = TelemetryItem::new(
@@ -2935,10 +3122,18 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             );
         }
         if a.share(cpu_limited) >= VSYNC_SHARE {
+            // RD-08 (item 408): with the rate Windows ran the display at, the half rate is a number.
+            let half = match gr.rate {
+                Some(r) if r.running() => format!(
+                    "at {:.0} frames per second, half the {:.0} Hz Windows ran the display at,",
+                    r.hz / 2.0,
+                    r.hz
+                ),
+                _ => "at half the refresh rate,".to_owned(),
+            };
             item.actions.push(format!(
                 "Where the processor limited the frames, lowering the resolution does not help. \
-                 {CPU_SETTINGS_STEP} You can also cap the frame rate at half the refresh rate, which vsync then holds \
-                 steadily."
+                 {CPU_SETTINGS_STEP} You can also cap the frame rate {half} which vsync then holds steadily."
             ));
         }
         if vrr != Some(true) {
@@ -3090,18 +3285,21 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     }
     let gpu = a.share(a.dominant_seconds(kind(ResourceKind::Gpu)));
     if gpu >= GPU_SHARE && !display_holds && capped < DISPLAY_CAPPED_SHARE {
-        let sessions = ctx.sessions(w);
+        // RD-08 (item 408): the sessions at the rate Windows ran the display at.
+        let sessions = &gr.sessions;
         // 247 (AR-05), GAME-TARGET (274): the games of the GPU-bound sessions, by their stored game.
-        let games = session_games(&sessions, |s| {
-            s.limiters
-                .iter()
-                .any(|(r, n)| r.kind == ResourceKind::Gpu && *n > 0)
-        });
-        let fps = median_fps(&sessions);
-        // The display's refresh: its current mode, else the top of its VRR range.
-        let refresh = hz.or_else(|| display_max_hz(inv).filter(|_| vrr == Some(true)));
+        let games = session_games(sessions, refresh::gpu_bound);
+        let fps = median_fps(sessions);
+        // RD-08 (BC-3146): the rate Windows ran the display at; without it the monitor's highest rate (the top of its
+        // VRR range included), which bounds any rate Windows can run it at, else its preferred mode.
+        let refresh = refresh::bound_rate(ctx, &gr);
         let rate = fps.map(|(f, _)| f).zip(refresh);
-        let at_refresh = rate.is_some_and(|(f, hz)| f >= GPU_AT_REFRESH * hz);
+        // BC-3155 (item 408): each GPU-bound game's own median frame rate and GPU-bound share, not one median over
+        // every game: a game below the median would be promised less than it can gain.
+        let figures = refresh::per_game(sessions, refresh::gpu_bound);
+        let at_refresh = refresh
+            .and_then(|r| refresh::every_game_at(&figures, GPU_AT_REFRESH, r.hz))
+            .is_some();
         let named = if games.is_empty() {
             String::new()
         } else {
@@ -3112,15 +3310,16 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         } else {
             String::new()
         };
-        let pace = rate.map_or(String::new(), |(f, hz)| {
-            format!(", at a median {f:.0} frames per second on the {hz:.0} Hz display")
+        let pace = rate.map_or(String::new(), |(f, r)| {
+            format!(", at a median {f:.0} frames per second {}", r.on())
         });
         // 384: from GPU_AT_REFRESH (90 %) of the refresh, not at it: a faster card still adds a few frames the
         // display can show, mostly in the heavier scenes below the median.
         let what = if at_refresh {
             format!(
-                "the frame rate is close to the display's refresh (at least {} of it), so a faster graphics card \
-                 would add few frames the display can show, mostly in the heavier scenes",
+                "the frame rate of each game is close to {} (at least {} of it), so a faster graphics card would \
+                 add few frames the display can show, mostly in the heavier scenes",
+                refresh.map_or("the display's refresh", |r| r.refresh_word()),
                 words::pct(GPU_AT_REFRESH)
             )
         } else {
@@ -3152,6 +3351,9 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     words::count(n, "session", "sessions")
                 ),
             ));
+        }
+        if let Some(e) = refresh.and_then(|r| r.evidence(sessions.len())) {
+            item.evidence.push(e);
         }
         if let Some(m) = inv.get("display.0.mode") {
             item.evidence.push(Evidence::inventory("display.0.mode", m));
@@ -3192,17 +3394,44 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             item.actions
                 .push("Lower the most expensive graphics settings.".to_owned());
             // 247 (DEC-204): any faster card speeds up only the GPU-bound share of the time, and the display shows at
-            // most its refresh rate: the gain is bounded by both, from measured data only.
-            match rate {
+            // most its refresh rate: the gain is bounded by both, from measured data only. BC-3155 (item 408): per
+            // game, from its own GPU-bound share and median frame rate; the largest bound, the game with the most to
+            // gain, holds for every game.
+            let best = refresh.and_then(|r| {
+                figures
+                    .iter()
+                    .filter_map(|g| {
+                        let f = g.fps.filter(|f| f.is_finite() && *f > 0.0)?;
+                        let bound = (1.0 / (1.0 - g.gpu_share.clamp(0.0, 0.99)))
+                            .min(r.hz / f)
+                            .max(1.0);
+                        Some((g, bound))
+                    })
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(g, bound)| (g, bound, r))
+            });
+            match best {
                 _ if laptop => {}
-                Some((f, hz)) => {
-                    let bound = (1.0 / (1.0 - gpu.clamp(0.0, 0.99))).min(hz / f).max(1.0);
-                    item.ceiling = words::gain(bound, bound, "frames per second").map(|g| {
+                Some((g, bound, r)) => {
+                    let hz = r.hz;
+                    let (whose, of) = match (&g.game, figures.len() > 1) {
+                        (Some(name), true) => (
+                            format!(" for the game with the most to gain, {name}"),
+                            "of its time",
+                        ),
+                        (None, true) => (
+                            " for the sessions with the most to gain".to_owned(),
+                            "of their time",
+                        ),
+                        _ => (String::new(), "of the time"),
+                    };
+                    item.ceiling = words::gain(bound, bound, "frames per second").map(|gain| {
                         format!(
-                            "With any faster graphics card: {g}, an upper bound: the GPU limited {} of the time and \
-                             the rest does not speed up, and the {hz:.0} Hz display shows at most {hz:.0} frames per \
-                             second; the processor may limit sooner.",
-                            words::pct(gpu)
+                            "With any faster graphics card: {gain}, an upper bound{whose}: the GPU limited {} {of} \
+                             and the rest does not speed up, and {} shows at most {hz:.0} frames per second; the \
+                             processor may limit sooner.",
+                            words::pct(g.gpu_share),
+                            r.display_shows()
                         )
                     });
                     if bound >= DISPLAY_GAIN_MIN {
@@ -3225,8 +3454,8 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                             .to_owned(),
                     );
                     item.missing.push(
-                        "the sessions' frame rate (frame timing) or the display's refresh rate (inventory \
-                         display.0.mode)"
+                        "the sessions' frame rate (frame timing) or the display's refresh rate (agent \
+                         session.display.refresh, inventory display.0.mode)"
                             .to_owned(),
                     );
                 }
@@ -3385,9 +3614,15 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             // CS-C5: the E-core step first on a hybrid part, the CCD-split note on two CCDs without V-Cache.
             cpu::cpu1t_family(ctx, a, &mut item);
         }
-        // REL-F02 (BC-3146): no step caps the frame rate at the display's refresh (ADVICE-ACTION gave one from 1.05 ×
-        // the refresh): `display.0.mode` is the monitor's preferred mode, not the rate Windows runs it at, so a
-        // 144 Hz monitor that prefers 60 Hz got "cap at 60 Hz" for a game at 100 fps. It waits for that rate's reading.
+        // ADVICE-ACTION, REL-F02 and RD-08 (item 408, BC-3146): frames above the display's refresh are never shown
+        // and still load the main thread, so a game that ran faster gets a frame cap at the rate Windows ran the
+        // display at, never at the monitor's preferred mode (a 144 Hz monitor that prefers 60 Hz got "cap at 60 Hz"
+        // for a game at 100 fps); when the monitor advertises a higher rate, the step raises the refresh first.
+        if placed.is_none()
+            && let Some(step) = frame_cap_step(ctx, &gr, vrr == Some(true))
+        {
+            item.actions.push(step);
+        }
         if placed.is_none() && x3d {
             match d5 {
                 Some(Day0State::Advised) => item.after.push("D5".to_owned()),
@@ -7032,6 +7267,11 @@ mod render;
 #[path = "workload_device.rs"]
 mod device;
 pub use device::{DEVICE, MAX_DEVICES, is_device};
+
+/// The display rate, the power source and the per-game figures of the GAME items (item 408).
+#[path = "workload_refresh.rs"]
+mod refresh;
+pub use refresh::{GameHeadroom, GameSeconds, PowerSplit, SAME_RATE, SessionReadings};
 
 #[cfg(test)]
 #[path = "workload_rules_tests.rs"]
