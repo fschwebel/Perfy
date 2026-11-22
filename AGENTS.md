@@ -47,6 +47,11 @@ Status: v1 design, 2026-10-03 (from the planning phase)
   to 12 and `NEXTEST_TEST_THREADS` of 8 to 12, about 40 build jobs in total; the orchestrator's own gate runs may
   use 16. A single build alone may use `-j32`. Timing-sensitive tests can flake under this load: re-run once, and
   report a test that fails twice.
+- On the development PC, a long agent workload (a gate, a release build, a mutation or coverage run, a stress
+  tool) is bracketed with `"C:\Program Files\Perfy\perfy.exe" mark start agent-<what>` and `mark stop
+  agent-<what>` when Perfy is installed, so that its stored history tells these periods from the owner's own use;
+  a mark that fails does not stop the work. `perfy run` is not used for this: it also puts the command in a job
+  object and counts its process tree as Compiling.
 - Release builds use `--locked --offline` and a fresh target directory.
 - Never build or test with `--all-features`. The `rmsdk` feature needs `PERFY_RMSDK_DIR` (a development build input,
   never read at runtime); never point a build at `AMDRMSDKPATH`, which may refer to a different SDK
