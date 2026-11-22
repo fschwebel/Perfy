@@ -56,6 +56,9 @@ Status: v1 design, 2026-10-03 (from the planning phase)
   `xtask/src/envpins.rs` anywhere except `.cargo/config.toml`; the check fails if they are set elsewhere.
   Exception (D1, SG6D-F11): the release builds of `cargo xtask msi` and `cargo xtask hardening` append the computed
   `--remap-path-prefix` flags and `/PDBALTPATH` to the rustflags through `--config` (`xtask/src/remap.rs`).
+  Exception (item 400): `cargo llvm-cov` sets its own instrumentation flags for a coverage measurement, in its own
+  target folder (`target\llvm-cov-target`); it never builds a shipped binary and is not the gate
+  ([testing.md](docs/dev/testing.md#19-measuring-the-tests)).
 - `xtask` uses the standard library only. Commands: `bench-format`, `calibrate`, `changelog`, `check`,
   `compare-hwinfo`, `facts`, `graph`, `hardening` (`--list-imports`), `icon` (`--check`), `leakcheck`
   (`--artefacts`), `licence`, `manifests`, `msi`, `screenshots`, `scrub`, `snapshot` (the publication commit of

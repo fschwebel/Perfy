@@ -744,3 +744,27 @@ a harness:
 4. Broker helper: a mode of the fake helper (`PERFY_T_HELPER`, `PERFY_T_PAWNIO`) for each misbehaviour.
 5. Each test asserts what keeps working (the other sources' values on every tick, the store, the classifier or the
    pipe), not only that the faulty source fails.
+
+## 19. Measuring the tests
+
+Two developer tools (item 400, [tools.md](../security/tools.md)) measure whether the tests would notice a wrong
+result, rather than how many tests exist. Neither runs in the gate, and neither builds a shipped binary. Their
+outputs stay in a scratch folder outside the repository; a result that supports a decision is recorded with its
+date, scope and command (report-style.md section 4).
+
+- **Mutation testing** (`cargo-mutants`): it changes the code on purpose (a comparison, a threshold, a removed
+  condition, a function body replaced by a default) and runs the tests against each change. A change no test
+  notices (`MISSED`) is a candidate for a missing assertion; a text-only change can be covered by the wording
+  goldens on purpose, and some changes do not alter behaviour (equivalent mutants). Scope it to one package and to
+  the files that matter:
+  `cargo mutants --package perfy-analyze --file <path> ... --test-tool nextest --jobs 4 --output <scratch folder>`.
+  After a change, `--in-diff <diff file>` tests only the mutants on the changed lines. Cost on the development PC
+  (2026-11-22): about 20 s of build and 38 s of tests per mutant, so about 15 s per mutant with 4 jobs; perfy-analyze
+  holds 7,286 mutants. Limit runs to pure packages (perfy-analyze, perfy-model): a mutant must never reach a test
+  that touches the OS, a pipe, ETW or the registry. Its working copies live in `%TEMP%` and are removed at the end
+  of the run.
+- **Coverage** (`cargo-llvm-cov` with the rustup component `llvm-tools`): `cargo llvm-cov nextest --workspace --locked`
+  runs the tests with instrumentation in `target\llvm-cov-target` (AGENTS.md section 2, the coverage exception) and
+  `cargo llvm-cov report --summary-only` lists the lines and branches no test runs. It shows code no test reaches;
+  it does not show whether a test checks the result, which is what mutation testing measures.
+
