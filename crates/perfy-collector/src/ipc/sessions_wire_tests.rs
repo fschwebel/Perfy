@@ -47,6 +47,7 @@ fn row(workload: u8, start: i64, seconds: u32) -> SessionRow {
         fps_p50: Some(120.0),
         fps_p1: Some(60.0),
         game: None,
+        fps_capped: None,
     }
 }
 

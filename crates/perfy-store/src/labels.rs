@@ -15,9 +15,12 @@
 //!   seconds in 0.01 % and the number of ON seconds), then top images (as an episode's), then a byte with bit 0
 //!   "fps p50 follows" and bit 1 "fps p1 follows" and those rates in 0.001 fps. Version 1 summaries (written
 //!   before) decode without means. Version 3 (GAME-TARGET, 274): the same layout, and bit 2 of that byte "game
-//!   follows", then after the rates the game's image name (at most [`MAX_TEXT`] bytes, not empty). Bit 2 is refused
-//!   in versions 1 and 2, every other bit in every version. A build before version 3 refuses a version 3 summary:
-//!   its readers leave the row out as one that does not decode, and its migration stops at it as a newer blob.
+//!   follows", then after the rates the game's image name (at most [`MAX_TEXT`] bytes, not empty). Version 4 (D-15):
+//!   the same layout, and bit 3 of that byte "capped frame rate follows", then after the game the number of the
+//!   session's CAPPED seconds with a frame rate and, when it is not 0, their median rate in 0.001 fps. Bit 2 is
+//!   refused in versions 1 and 2, bit 3 in versions 1 to 3, every other bit in every version. A build before
+//!   version N refuses a version N summary: its readers leave the row out as one that does not decode, and its
+//!   migration stops at it as a newer blob.
 //!
 //! Decoding is bounded (every count capped before allocation, trailing bytes rejected) and never panics.
 
@@ -29,13 +32,16 @@ use rusqlite::Connection;
 const VERSION: u8 = 1;
 /// Version byte of the session summaries of DEC-99 item 5 (the means over ON seconds), before the game.
 const MEANS_VERSION: u8 = 2;
-/// Version byte of the session summary since GAME-TARGET (274): the game of a GAME session may follow.
-pub const SUMMARY_VERSION: u8 = 3;
+/// Version byte of the session summaries of GAME-TARGET (274): the game of a GAME session may follow.
+const GAME_VERSION: u8 = 3;
+/// Version byte of the session summary since D-15: the frame rate of a GAME session's CAPPED seconds may follow.
+pub const SUMMARY_VERSION: u8 = 4;
 /// Frame-rate flags byte of the summary: the median rate follows, the 1st percentile follows, the game follows
-/// (version 3).
+/// (version 3), the capped frame rate follows (version 4).
 const FLAG_FPS_P50: u8 = 1;
 const FLAG_FPS_P1: u8 = 2;
 const FLAG_GAME: u8 = 4;
+const FLAG_FPS_CAPPED: u8 = 8;
 /// Items of one list at most.
 pub const MAX_LIST: usize = 64;
 /// Bytes of one text (image name, entity key) at most.
@@ -97,6 +103,18 @@ pub struct SessionRow {
     /// GAME: the image name of the process the GAME label named in most of the session's seconds (GAME-TARGET,
     /// 274); `None` without one and in summaries of versions 1 and 2.
     pub game: Option<String>,
+    /// GAME (D-15): the frame rate of the session's CAPPED seconds; `None` for the other workloads and in summaries
+    /// of versions 1 to 3 (not measured).
+    pub fps_capped: Option<CappedFps>,
+}
+
+/// The frame rate of a GAME session's CAPPED seconds (D-15).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CappedFps {
+    /// CAPPED seconds with a frame rate.
+    pub seconds: u32,
+    /// Their median frame rate; `Some` exactly when `seconds` is not 0.
+    pub p50: Option<f64>,
 }
 
 fn text_ok(t: &str) -> bool {
@@ -148,6 +166,9 @@ impl SessionRow {
                 .game
                 .as_deref()
                 .is_none_or(|g| !g.is_empty() && text_ok(g))
+            && self
+                .fps_capped
+                .is_none_or(|c| fps_ok(c.p50) && c.p50.is_some() == (c.seconds > 0))
     }
 }
 
@@ -237,12 +258,24 @@ pub fn encode_summary(s: &SessionRow) -> Vec<u8> {
     let flag = |set: bool, bit: u8| if set { bit } else { 0 };
     w.u8(flag(s.fps_p50.is_some(), FLAG_FPS_P50)
         | flag(s.fps_p1.is_some(), FLAG_FPS_P1)
-        | flag(game.is_some(), FLAG_GAME));
+        | flag(game.is_some(), FLAG_GAME)
+        | flag(s.fps_capped.is_some(), FLAG_FPS_CAPPED));
     for f in [s.fps_p50, s.fps_p1].into_iter().flatten() {
         w.varint(units(f, FPS_PER_ONE));
     }
     if let Some(g) = game {
         put_text(&mut w, g);
+    }
+    // D-15: the median follows a count that is not 0; a count without a median (which `valid` refuses) is written as
+    // no capped second, so the blob always decodes.
+    if let Some(c) = s.fps_capped {
+        match c.p50.filter(|_| c.seconds > 0) {
+            Some(p50) => {
+                w.varint(u64::from(c.seconds));
+                w.varint(units(p50, FPS_PER_ONE));
+            }
+            None => w.varint(0),
+        }
     }
     w.into_vec()
 }
@@ -251,7 +284,7 @@ fn seconds(r: &mut Reader<'_>) -> Result<u32, DecodeError> {
     u32::try_from(r.varint()?).map_err(|_| DecodeError::Invalid("seconds"))
 }
 
-/// Decodes a session's summary (version 1, 2 or 3) into `row` (whose columns are already set).
+/// Decodes a session's summary (version 1 to 4) into `row` (whose columns are already set).
 pub(crate) fn decode_summary(row: &mut SessionRow, data: &[u8]) -> Result<(), DecodeError> {
     let mut r = Reader::new(data);
     let version = r.u8()?;
@@ -291,10 +324,10 @@ pub(crate) fn decode_summary(row: &mut SessionRow, data: &[u8]) -> Result<(), De
     }
     row.top = get_shares(&mut r)?;
     let flags = r.u8()?;
-    let known = if version >= SUMMARY_VERSION {
-        FLAG_FPS_P50 | FLAG_FPS_P1 | FLAG_GAME
-    } else {
-        FLAG_FPS_P50 | FLAG_FPS_P1
+    let known = match version {
+        SUMMARY_VERSION.. => FLAG_FPS_P50 | FLAG_FPS_P1 | FLAG_GAME | FLAG_FPS_CAPPED,
+        GAME_VERSION => FLAG_FPS_P50 | FLAG_FPS_P1 | FLAG_GAME,
+        _ => FLAG_FPS_P50 | FLAG_FPS_P1,
     };
     if flags & !known != 0 {
         return Err(DecodeError::Invalid("frame rate flags"));
@@ -311,6 +344,15 @@ pub(crate) fn decode_summary(row: &mut SessionRow, data: &[u8]) -> Result<(), De
             return Err(DecodeError::Invalid("an empty game image"));
         }
         row.game = Some(game);
+    }
+    if flags & FLAG_FPS_CAPPED != 0 {
+        let n = seconds(&mut r)?;
+        let p50 = if n > 0 {
+            Some(r.varint()? as f64 / FPS_PER_ONE)
+        } else {
+            None
+        };
+        row.fps_capped = Some(CappedFps { seconds: n, p50 });
     }
     r.finish()
 }
@@ -510,6 +552,7 @@ fn session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         fps_p50: None,
         fps_p1: None,
         game: None,
+        fps_capped: None,
     })
 }
 

@@ -13,11 +13,20 @@
 //! its entity key, a state, workload or reason a code, the tags a bitset. Values that are not valid codes are
 //! ignored (a second without a valid state is not counted).
 //!
-//! Blob (version 1; no envelope, like the inventory snapshot): level (varint), the resources of the day
+//! Blob (version 2; no envelope, like the inventory snapshot): level (varint), the resources of the day
 //! (count, then kind suffix and entity key as length-prefixed UTF-8), the non-empty buckets (count, then per
 //! bucket: the bucket index as a delta from the previous index + 1, seconds, confidence count and sum in
 //! 0.001 units, versions, state × dominant × workload combinations, ON-seconds per resource, seconds per
-//! tag). Every count is capped before allocation, indexes must increase, and trailing bytes are rejected.
+//! tag, and since version 2 the seconds per overlap of [`OVERLAPS`]: count, then per overlap its code, strictly
+//! increasing, and its seconds). Version 1 blobs (written before the overlaps, D-17) decode with
+//! [`LabelRollup::overlaps_counted`] false: their overlaps are not measured, not zero. Every count is capped before
+//! allocation, indexes must increase, unknown overlap codes are refused, and trailing bytes are rejected.
+//!
+//! The overlaps (D-17) are the seconds in which a tag held while a resource of given kinds had a role in the same
+//! second, which the seconds per tag and the ON-seconds per resource cannot give: VR.airlink's `air_link` with a
+//! network interface ON, GAME.ecores' `ecore_misplaced` with the main thread or every core dominant. Their tag bits
+//! and kind suffixes are the classifier's codes, which never change their meaning (storage-format.md §10 rule 2);
+//! the tests check them against `perfy_analyze`.
 
 use crate::bytes::{DecodeError, Reader, Writer};
 use crate::catalogue::{self, CatalogueError};
@@ -34,8 +43,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Every day before this mark has its label rollups.
 pub const LABEL_ROLLUP_KEY: &str = "label_rollup";
-/// Version byte of the blob.
-const VERSION: u8 = 1;
+/// Version byte of the blob since the overlaps (D-17).
+const VERSION: u8 = 2;
+/// Version byte of the blobs written before the overlaps; they decode without them.
+const VERSION_1: u8 = 1;
 /// Resources of one day at most.
 pub const MAX_RESOURCES: usize = 1024;
 /// Combinations of one bucket at most.
@@ -46,6 +57,39 @@ const MAX_VERSIONS: usize = 16;
 const MAX_TEXT: usize = 512;
 /// Confidence sums are kept in units of 0.001 (the resolution of `label.confidence`).
 const CONFIDENCE_PER_ONE: f64 = 1000.0;
+
+/// An overlap a bucket counts (D-17): the seconds in which tag bit `tag` held while a resource whose kind suffix is
+/// one of `kinds` was dominant (`dominant`) or ON (role 1 to 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Overlap {
+    /// The code stored in the blob (append-only).
+    pub code: u8,
+    /// The tag bit of `label.tags` (the classifier's `Tag` code).
+    pub tag: u8,
+    /// `label.role.<kind>` suffixes.
+    pub kinds: &'static [&'static str],
+    /// `true`: the resource is the dominant one (role 3); `false`: it is ON (role 1, 2 or 3).
+    pub dominant: bool,
+}
+
+/// VR.airlink (D-17): `air_link` (tag 30, the PC sending the VR stream over its own Wi-Fi) while a network
+/// interface was ON (busy near its capacity).
+pub const AIR_LINK_NET_ON: Overlap = Overlap {
+    code: 0,
+    tag: 30,
+    kinds: &["net"],
+    dominant: false,
+};
+/// GAME.ecores (D-17): `ecore_misplaced` (tag 38, the game's busy threads on the E-cores) while the main thread or
+/// every core was the dominant resource (the processor limited the frames).
+pub const ECORE_CPU_DOMINANT: Overlap = Overlap {
+    code: 1,
+    tag: 38,
+    kinds: &["cpu_1t", "cpu_all"],
+    dominant: true,
+};
+/// The overlaps of version 2, by code.
+pub const OVERLAPS: [Overlap; 2] = [AIR_LINK_NET_ON, ECORE_CPU_DOMINANT];
 
 /// One second of the per-second record, as the store reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -85,6 +129,9 @@ pub struct LabelBucket {
     pub on: Vec<(usize, u32)>,
     /// Seconds per tag bit.
     pub tags: Vec<(u8, u32)>,
+    /// Seconds per overlap code ([`OVERLAPS`]), the overlaps with seconds only; empty in a version 1 blob, whose
+    /// rollup says so ([`LabelRollup::overlaps_counted`]).
+    pub overlaps: Vec<(u8, u32)>,
 }
 
 impl LabelBucket {
@@ -104,6 +151,9 @@ pub struct LabelRollup {
     pub resources: Vec<(String, String)>,
     /// Non-empty buckets, by index.
     pub buckets: Vec<LabelBucket>,
+    /// Whether the buckets count the overlaps (D-17): false for a rollup stored before them (blob version 1), whose
+    /// overlaps were not measured.
+    pub overlaps_counted: bool,
 }
 
 impl LabelRollup {
@@ -202,14 +252,29 @@ fn catalogue_error(e: CatalogueError) -> JobError {
     JobError::Catalogue(e)
 }
 
-/// A bucket being built: the bucket, its combinations, ON-seconds, tag seconds and versions.
+/// A bucket being built: the bucket, its combinations, ON-seconds, tag seconds, versions and overlap seconds.
 type Acc = (
     LabelBucket,
     BTreeMap<Combo, u32>,
     BTreeMap<usize, u32>,
     BTreeMap<u8, u32>,
     BTreeSet<u32>,
+    BTreeMap<u8, u32>,
 );
+
+/// Whether second `s` holds overlap `o`; `of_kind[i]` tells whether resource `i` is of one of its kinds.
+fn holds(o: &Overlap, of_kind: &[bool], s: &LabelSecond) -> bool {
+    o.tag < 64
+        && s.tags & (1u64 << o.tag) != 0
+        && s.roles.iter().any(|(i, role)| {
+            of_kind.get(*i).copied().unwrap_or(false)
+                && if o.dominant {
+                    *role == 3
+                } else {
+                    matches!(role, 1..=3)
+                }
+        })
+}
 
 /// The rollup of one day and level from its per-second records.
 pub fn compute(
@@ -220,13 +285,23 @@ pub fn compute(
 ) -> LabelRollup {
     let mut buckets: BTreeMap<usize, Acc> = BTreeMap::new();
     let end = day.micros() + DAY_US;
+    // Per overlap, whether each resource is of one of its kinds.
+    let of_kind: Vec<Vec<bool>> = OVERLAPS
+        .iter()
+        .map(|o| {
+            resources
+                .iter()
+                .map(|(kind, _)| o.kinds.contains(&kind.as_str()))
+                .collect()
+        })
+        .collect();
     for (t, s) in seconds {
         if t.micros() < day.micros() || t.micros() >= end {
             continue;
         }
         let Some(state) = s.state else { continue };
         let index = ((t.micros() - day.micros()) / level.bucket_us()) as usize;
-        let (b, combos, on, tags, versions) = buckets.entry(index).or_default();
+        let (b, combos, on, tags, versions, overlaps) = buckets.entry(index).or_default();
         b.index = index;
         b.seconds += 1;
         if let Some(c) = s.confidence {
@@ -254,6 +329,11 @@ pub fn compute(
                 *tags.entry(bit).or_default() += 1;
             }
         }
+        for (o, k) in OVERLAPS.iter().zip(&of_kind) {
+            if holds(o, k, s) {
+                *overlaps.entry(o.code).or_default() += 1;
+            }
+        }
     }
     LabelRollup {
         level,
@@ -261,14 +341,16 @@ pub fn compute(
         resources: resources.to_vec(),
         buckets: buckets
             .into_values()
-            .map(|(mut b, combos, on, tags, versions)| {
+            .map(|(mut b, combos, on, tags, versions, overlaps)| {
                 b.combos = combos.into_iter().collect();
                 b.on = on.into_iter().collect();
                 b.tags = tags.into_iter().collect();
                 b.versions = versions.into_iter().collect();
+                b.overlaps = overlaps.into_iter().collect();
                 b
             })
             .collect(),
+        overlaps_counted: true,
     }
 }
 
@@ -282,7 +364,8 @@ fn get_text(r: &mut Reader<'_>) -> Result<String, DecodeError> {
     String::from_utf8(r.bytes(n)?.to_vec()).map_err(|_| DecodeError::Invalid("label rollup text"))
 }
 
-/// Encodes a rollup (texts longer than the limit are cut to an empty text, which decodes).
+/// Encodes a rollup at version 2 (texts longer than the limit are cut to an empty text, which decodes; overlaps with a
+/// code [`OVERLAPS`] does not hold, or out of order, are left out, so the blob always decodes).
 pub fn encode(r: &LabelRollup) -> Vec<u8> {
     let mut w = Writer::new();
     w.u8(VERSION);
@@ -321,6 +404,24 @@ pub fn encode(r: &LabelRollup) -> Vec<u8> {
             w.u8(*bit);
             w.varint(u64::from(*n));
         }
+        let mut last: Option<u8> = None;
+        let overlaps: Vec<(u8, u32)> = b
+            .overlaps
+            .iter()
+            .filter(|(code, _)| {
+                let ok = usize::from(*code) < OVERLAPS.len() && last.is_none_or(|l| *code > l);
+                if ok {
+                    last = Some(*code);
+                }
+                ok
+            })
+            .copied()
+            .collect();
+        w.varint(overlaps.len() as u64);
+        for (code, n) in overlaps {
+            w.u8(code);
+            w.varint(u64::from(n));
+        }
     }
     w.into_vec()
 }
@@ -329,10 +430,11 @@ fn small(r: &mut Reader<'_>, what: &'static str) -> Result<u32, DecodeError> {
     u32::try_from(r.varint()?).map_err(|_| DecodeError::Invalid(what))
 }
 
-/// Decodes a stored rollup of `day`.
+/// Decodes a stored rollup of `day` (version 1 or 2).
 pub fn decode(day: Timestamp, data: &[u8]) -> Result<LabelRollup, DecodeError> {
     let mut r = Reader::new(data);
-    if r.u8()? != VERSION {
+    let version = r.u8()?;
+    if !(VERSION_1..=VERSION).contains(&version) {
         return Err(DecodeError::Invalid("label rollup version"));
     }
     let level = i64::try_from(r.varint()?)
@@ -403,6 +505,18 @@ pub fn decode(day: Timestamp, data: &[u8]) -> Result<LabelRollup, DecodeError> {
             }
             b.tags.push((bit, small(&mut r, "tag seconds")?));
         }
+        if version >= VERSION {
+            let k = r.count("overlaps", OVERLAPS.len() as u64)?;
+            for _ in 0..k {
+                let code = r.u8()?;
+                if usize::from(code) >= OVERLAPS.len()
+                    || b.overlaps.last().is_some_and(|(l, _)| code <= *l)
+                {
+                    return Err(DecodeError::Invalid("overlap code"));
+                }
+                b.overlaps.push((code, small(&mut r, "overlap seconds")?));
+            }
+        }
         buckets.push(b);
     }
     r.finish()?;
@@ -411,6 +525,7 @@ pub fn decode(day: Timestamp, data: &[u8]) -> Result<LabelRollup, DecodeError> {
         day,
         resources,
         buckets,
+        overlaps_counted: version >= VERSION,
     })
 }
 

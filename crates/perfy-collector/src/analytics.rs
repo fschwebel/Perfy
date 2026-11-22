@@ -1262,6 +1262,11 @@ pub fn session_row(s: &Session, layout: &Layout) -> SessionRow {
             .as_deref()
             .map(|g| perfy_model::sanitize::text(g, perfy_model::sanitize::MAX_NAME))
             .filter(|g| !g.is_empty()),
+        // D-15: the frame rate of the GAME session's CAPPED seconds.
+        fps_capped: s.fps_capped.map(|c| perfy_store::labels::CappedFps {
+            seconds: c.seconds,
+            p50: c.p50,
+        }),
     }
 }
 

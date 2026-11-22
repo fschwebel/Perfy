@@ -1634,6 +1634,7 @@ fn heavy_store_holding(
         fps_p50: None,
         fps_p1: None,
         game: None,
+        fps_capped: None,
     };
     for k in 0..game_hours {
         assert!(w.record_session(session(game_from + k * h)), "session");
@@ -1674,6 +1675,7 @@ fn game_sessions(view: &StoreView, now: Timestamp) -> Vec<SessionSummary> {
             fps_p50: None,
             fps_p1: None,
             game: s.game,
+            fps_capped: None,
         })
         .collect()
 }
@@ -2167,6 +2169,7 @@ fn the_power_limit_seconds_of_an_unread_hour_count_once() {
             ),
             bucket(601, vec![(Tag::PptLimit as u8, 10)]),
         ],
+        overlaps_counted: true,
     };
     let mut out = BTreeMap::new();
     unread_buckets(std::slice::from_ref(&rollup), &BTreeSet::new(), &mut out);
@@ -2221,6 +2224,7 @@ fn the_cooling_bound_of_an_unread_hour_takes_a_limit_off_once_within_the_thermal
         day: Timestamp::from_secs(T0),
         resources: Vec::new(),
         buckets: vec![hot, bucket(601, vec![(Tag::PptLimit as u8, 60)])],
+        overlaps_counted: true,
     };
     let mut out = BTreeMap::new();
     let total = unread_buckets(std::slice::from_ref(&rollup), &BTreeSet::new(), &mut out);
@@ -2443,6 +2447,7 @@ fn power_limited_hours_do_not_push_a_thermal_hour_out_of_the_scan() {
         day: Timestamp::from_secs(T0 + d * DAY),
         resources: Vec::new(),
         buckets,
+        overlaps_counted: true,
     };
     let mut rollups: Vec<LabelRollup> = (0..3)
         .map(|d| {
@@ -2705,6 +2710,7 @@ fn hours_not_read_count_lost_clock_only_up_to_their_own_clock_deficit() {
             .filter(|(_, n)| *n > 0)
             .map(|(t, n)| (t as u8, n))
             .collect(),
+        overlaps: Vec::new(),
     };
     let mut rollups = Vec::new();
     let mut rows = BTreeMap::new();
@@ -2719,6 +2725,7 @@ fn hours_not_read_count_lost_clock_only_up_to_their_own_clock_deficit() {
             day: Timestamp::from_secs(start),
             resources: vec![("cpu_all".to_owned(), String::new())],
             buckets,
+            overlaps_counted: true,
         });
         // The read hour, as `CrossCount::hour` counts its labels.
         read_hours.insert((start + 10 * 3600) / 3600);
@@ -2800,6 +2807,76 @@ fn the_cross_scan_reads_its_highest_ranked_hours_first() {
     assert!(stress >= 600, "{cross:?}");
 }
 
+/// D-17: a bucket's overlaps are shared among its workloads as its tags are (VR 40 and GAME 20 of its 60 active
+/// seconds), and the day of a rollup stored before the overlaps has none (not measured), never zero.
+#[test]
+fn the_overlaps_are_shared_as_the_tags_and_missing_before_they_were_counted() {
+    use perfy_analyze::advice::workload_rules::Overlaps;
+    use perfy_store::label_rollup::Combo;
+    let combo = |w: Workload, n: u32| {
+        (
+            Combo {
+                state: State::Limited.code(),
+                dominant: None,
+                workload: Some(w.code()),
+            },
+            n,
+        )
+    };
+    let bucket = LabelBucket {
+        index: 600,
+        seconds: 60,
+        combos: vec![combo(Workload::Vr, 40), combo(Workload::Game, 20)],
+        tags: vec![(Tag::AirLink as u8, 30), (Tag::EcoreMisplaced as u8, 12)],
+        overlaps: vec![(AIR_LINK_NET_ON.code, 24), (ECORE_CPU_DOMINANT.code, 9)],
+        ..LabelBucket::default()
+    };
+    let names = Names {
+        disks: MachineFacts::default(),
+        nvme_entities: BTreeSet::new(),
+        wifi_entities: BTreeSet::new(),
+    };
+    let of = |counted: bool| {
+        let rollup = LabelRollup {
+            level: Level::L1,
+            day: Timestamp::from_secs(T0),
+            resources: Vec::new(),
+            buckets: vec![bucket.clone()],
+            overlaps_counted: counted,
+        };
+        let (mut out, mut versions) = (Vec::new(), BTreeSet::new());
+        days(&names, &[rollup], &mut out, &mut versions);
+        out.sort_by_key(|d| d.workload.code());
+        out.into_iter()
+            .map(|d| (d.workload, d.tags, d.overlaps))
+            .collect::<Vec<_>>()
+    };
+    let mut expected = vec![
+        (
+            Workload::Vr,
+            vec![(Tag::AirLink, 20), (Tag::EcoreMisplaced, 8)],
+            Some(Overlaps {
+                air_link_net: 16,
+                ecore_cpu: 6,
+            }),
+        ),
+        (
+            Workload::Game,
+            vec![(Tag::AirLink, 10), (Tag::EcoreMisplaced, 4)],
+            Some(Overlaps {
+                air_link_net: 8,
+                ecore_cpu: 3,
+            }),
+        ),
+    ];
+    expected.sort_by_key(|r| r.0.code());
+    assert_eq!(of(true), expected);
+    for row in &mut expected {
+        row.2 = None;
+    }
+    assert_eq!(of(false), expected);
+}
+
 /// N4-DSR-F-01 (BC-2730): an hour not read is named for X.cooling when it holds lost-clock seconds, the seconds that
 /// `cross_days` counts for the hours not read (N4-F01R-01: per bucket the smaller of its `thermal_limit` and
 /// `clock_deficit` seconds): 30 s at the limit with 20 s of clock deficit in the bucket of 10:00 mark that hour and
@@ -2836,6 +2913,7 @@ fn the_hours_not_read_are_named_by_their_thermal_and_memory_seconds() {
             bucket(12 * 60, vec![(Tag::ThermalLimit as u8, 30)], Vec::new()),
             bucket(14 * 60, Vec::new(), vec![(0, 40)]),
         ],
+        overlaps_counted: true,
     };
     let mut out = BTreeMap::new();
     unread_buckets(std::slice::from_ref(&rollup), &BTreeSet::new(), &mut out);

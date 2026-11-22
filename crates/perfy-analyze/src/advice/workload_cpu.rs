@@ -53,19 +53,40 @@ pub(super) fn profile_name(ctx: &Ctx<'_>) -> Option<&'static str> {
 
 // --- GAME.ecores ------------------------------------------------------------------------------------------
 
+/// The share of the gaming time in which the processor (the game's main thread, CPU_1T, or every core, CPU_ALL) was
+/// dominant: it limited the frames.
+fn cpu_bound_share(a: &Agg) -> f64 {
+    a.share(
+        a.dominant_seconds(kind(ResourceKind::Cpu1T))
+            .saturating_add(a.dominant_seconds(kind(ResourceKind::CpuAll))),
+    )
+}
+
+/// Whether GAME.ecores fires. D-17: the placement matters only while the processor limits the frames, so with the
+/// overlap counted by the label rollups the item needs [`ECORE_SHARE`] of the gaming time in which both held; label
+/// rollups stored before it give two shares of the whole gaming time, each needed at [`ECORE_SHARE`] (249).
+fn ecores_fire(a: &Agg) -> bool {
+    match a.overlaps {
+        Some(o) => a.share(o.ecore_cpu) >= ECORE_SHARE,
+        None => {
+            a.share(a.tag_seconds(Tag::EcoreMisplaced)) >= ECORE_SHARE
+                && cpu_bound_share(a) >= ECORE_SHARE
+        }
+    }
+}
+
 /// GAME.ecores (CS-C4): the game's busy threads ran on the E-cores while the P-cores were mostly idle.
 pub(super) fn game_ecores(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     let w = Workload::Game;
-    let share = a.share(a.tag_seconds(Tag::EcoreMisplaced));
-    // 249: the placement matters only when the processor limited the frames: the game's main thread (CPU_1T) or every
-    // core (CPU_ALL) dominant in at least the same share of the gaming time.
-    let cpu_bound = a.share(
-        a.dominant_seconds(kind(ResourceKind::Cpu1T))
-            .saturating_add(a.dominant_seconds(kind(ResourceKind::CpuAll))),
-    );
-    if share < ECORE_SHARE || cpu_bound < ECORE_SHARE {
+    let ecore_seconds = a.tag_seconds(Tag::EcoreMisplaced);
+    let share = a.share(ecore_seconds);
+    let cpu_bound = cpu_bound_share(a);
+    if !ecores_fire(a) {
         return;
     }
+    // D-17: the seconds in which the processor limited the frames while the game ran on the E-cores; `None` with label
+    // rollups stored before they were counted.
+    let both = a.overlaps.map(|o| o.ecore_cpu);
     let inv = ctx.inv();
     // 249, GAME-TARGET (274): the stored games of the sessions the processor limited.
     let games = session_games(&ctx.sessions(w), |s| {
@@ -78,21 +99,37 @@ pub(super) fn game_ecores(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<Telem
     } else {
         format!(" ({})", games.join(", "))
     };
-    // 384 (BC-3102): the processor's share is of the whole gaming time; its overlap with the E-core seconds is not
-    // counted, so the text does not state one.
-    let mut item = TelemetryItem::new(
-        RuleKey::GameEcores,
-        Some(w),
-        share,
-        format!(
-            "In {} of {}{named}, the game's busy threads ran on the E-cores while the P-cores were mostly idle, and \
-             the processor limited the frames in {} of the gaming time: E-cores run at a lower clock and do less \
-             work per clock, so a frame that waits for the processor takes longer while the game runs on them.",
-            words::pct(share),
-            words::time_of(w, a.seconds, a.days.len()),
-            words::pct(cpu_bound)
+    let mut item = match both {
+        // D-17: the overlap, as a part of the E-core time.
+        Some(n) => TelemetryItem::new(
+            RuleKey::GameEcores,
+            Some(w),
+            a.share(n),
+            format!(
+                "In {} of {}{named}, the game's busy threads ran on the E-cores while the P-cores were mostly idle, \
+                 and the processor limited the frames in {} of that time: E-cores run at a lower clock and do less \
+                 work per clock, so a frame that waits for the processor takes longer while the game runs on them.",
+                words::pct(share),
+                words::time_of(w, a.seconds, a.days.len()),
+                words::pct(WholeUse::share_of(n, ecore_seconds))
+            ),
         ),
-    );
+        // 384 (BC-3102): without the overlap the processor's share is of the whole gaming time, and the text says so.
+        None => TelemetryItem::new(
+            RuleKey::GameEcores,
+            Some(w),
+            share,
+            format!(
+                "In {} of {}{named}, the game's busy threads ran on the E-cores while the P-cores were mostly idle, \
+                 and the processor limited the frames in {} of the gaming time: E-cores run at a lower clock and do \
+                 less work per clock, so a frame that waits for the processor takes longer while the game runs on \
+                 them.",
+                words::pct(share),
+                words::time_of(w, a.seconds, a.days.len()),
+                words::pct(cpu_bound)
+            ),
+        ),
+    };
     item.evidence.push(ev(
         "label.role.cpu_1t",
         format!(
@@ -108,6 +145,15 @@ pub(super) fn game_ecores(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<Telem
             words::pct(share)
         ),
     ));
+    if let Some(n) = both {
+        item.evidence.push(ev(
+            "label.tags",
+            format!(
+                "the processor limited the frames while the game's threads ran on the E-cores {} of gaming time",
+                words::pct(a.share(n))
+            ),
+        ));
+    }
     let game_mode = inv.get("game_mode").map(str::trim);
     let plan = inv.get("power.plan");
     let plan_guid = inv.get("power.plan_guid");
@@ -166,18 +212,25 @@ pub(super) fn game_ecores(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<Telem
          Perfy does not advise it."
             .to_owned(),
     );
-    // DEC-205 (AR-04): advice needs the placement on 3 days with 10 min or more each.
-    let recurred = recur(
-        &mut item,
-        &Recurrence::of(
+    // DEC-205 (AR-04): advice needs the placement on 3 days with 10 min or more each; D-17: with the overlap counted,
+    // 10 min of it, while the processor limited the frames.
+    let recurrence = match both {
+        Some(_) => Recurrence::of(
+            &ctx.inputs.telemetry.days,
+            w,
+            "the processor limited the frames while the game's threads ran on the E-cores",
+            (RECURRENCE_SECONDS, RECURRENCE_DAYS),
+            |d| d.overlaps.map_or(0, |o| o.ecore_cpu),
+        ),
+        None => Recurrence::of(
             &ctx.inputs.telemetry.days,
             w,
             "game threads ran on the E-cores",
             (RECURRENCE_SECONDS, RECURRENCE_DAYS),
             |d| day_tag(d, Tag::EcoreMisplaced),
         ),
-        met,
-    );
+    };
+    let recurred = recur(&mut item, &recurrence, met);
     out.push(finish(
         item,
         ctx.severity(Some(w), ResourceKind::Cpu1T),
@@ -193,8 +246,9 @@ pub(super) fn game_ecores(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<Telem
 /// ran on the E-cores, and the CCD-split note on an AMD part with two CCDs and no V-Cache.
 pub(super) fn cpu1t_family(ctx: &Ctx<'_>, a: &Agg, item: &mut TelemetryItem) {
     let inv = ctx.inv();
-    let ecores = a.share(a.tag_seconds(Tag::EcoreMisplaced));
-    if ecores >= ECORE_SHARE && hybrid(inv) {
+    // D-17: the step points at GAME.ecores only when that item fires (with the overlap counted, it can stay away
+    // although the E-core share alone reaches its threshold).
+    if ecores_fire(a) && hybrid(inv) {
         item.actions.insert(0, ECORES_FIRST.to_owned());
     }
     let split = a.share(a.tag_seconds(Tag::CcdSplitGame));

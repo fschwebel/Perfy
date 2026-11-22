@@ -50,7 +50,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
     Evidence:
       - telemetry label.state: frame rate capped 40 % of gaming time
       - telemetry label.headroom: the busier of the GPU and the processor idle about 45 % of each frame (median of the capped time)
-      - telemetry workload_session.fps_p50: median 60 frames per second over 4 sessions
+      - telemetry workload_session.fps_capped: median 60 frames per second in the capped time of 4 sessions
       - inventory display.0.mode: 3840x2160 60.00 Hz
       - inventory display.0.vrr: not advertised
       - inventory display.0.refresh_rates: 60.00 Hz

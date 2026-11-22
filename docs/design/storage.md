@@ -547,12 +547,16 @@ Resolution = max(sensor LSB, analysis step):
   (sealed ticks of a group holding `label.*` series) and level, one `label_rollup` row (UNIQUE level, day)
   whose blob holds the day's resources (kind suffix and entity key) and its non-empty buckets: seconds with a
   valid state, the confidence count and sum (0.001 units, exact), the classifier versions, the seconds per state
-  × dominant × workload, the ON-seconds per resource and the seconds per tag. One transaction per day with the
+  × dominant × workload, the ON-seconds per resource, the seconds per tag and, since D-17 (item 391, blob version
+  2), the seconds of the overlaps of `label_rollup::OVERLAPS` (a tag and a resource role in the same second, which the
+  other counts cannot give; [../dev/storage-format.md](../dev/storage-format.md) §6.2). Rows stored before decode
+  without them, as not measured; no schema change. One transaction per day with the
   mark `label_rollup` (failpoint `label_rollup.before_commit`, covered by the job crash test); a re-run writes
   the same blobs. Raw retention waits for the mark, so labels are rolled up before their raw days go. The
   current day is computed on the fly from raw data and the open block (`label_rollup::load`,
   `StoreView::label_rollups`). Tested: L2 buckets are the sums of their L1 buckets, the blob round-trips and
-  survives 10^5 arbitrary inputs, the stored rollup equals the live one.
+  survives 10^5 arbitrary inputs, the stored rollup equals the live one, the overlaps equal a per-second count, and
+  the version 1 golden decodes without overlaps.
 - Relabel (RELABEL, DEC-153, [analytics.md](analytics.md) §11.3): after a raise of the classifier version, one of
   the rewrites of sealed raw rows besides compaction and the blob migration (the other is the repair below). Per
   sealed block of the `labels` group, one transaction replaces its `label.*` chunks (same keys; the ticks row is

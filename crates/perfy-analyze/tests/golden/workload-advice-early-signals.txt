@@ -46,19 +46,19 @@ GAME: 2 sessions, 8.0 h on 2 days, mean confidence 0.82 (High)
     Notes:
       - Early signal: shown as information at least until Perfy has 3 sessions and 3 h of gaming on 2 days.
   GAME.display Frame rate is capped: ok (cost -, score 0.169, confidence Low)
-    The frame rate was capped in 40 % of 8.0 h of gaming over 2 days, while the busier of the graphics card and the processor was idle about 45 % of each frame: the game is held at about 59 frames per second by a frame cap or vsync and the 60 Hz display; without them the PC could deliver at most about 107 frames per second. Perfy is not sure yet: there is too little data for advice so far.
+    The frame rate was capped in 40 % of 8.0 h of gaming over 2 days, while the busier of the graphics card and the processor was idle about 45 % of each frame: the game is held at about 60 frames per second by a frame cap or vsync and the 60 Hz display; without them the PC could deliver at most about 109 frames per second. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - telemetry label.state: frame rate capped 40 % of gaming time
       - telemetry label.headroom: the busier of the GPU and the processor idle about 45 % of each frame (median of the capped time)
-      - telemetry workload_session.fps_p50: median 59 frames per second over 2 sessions
+      - telemetry workload_session.fps_capped: median 60 frames per second in the capped time of 2 sessions
       - inventory display.0.mode: 3840x2160 60.00 Hz
       - inventory display.0.vrr: not advertised
       - inventory display.0.refresh_rates: 60.00 Hz
       - telemetry data period: 8.0 h of gaming in 2 sessions on 2 days, 2026-10-03 to 2026-10-04
     Notes:
       - No GPU purchase is advised: the GPU is not what limits the frame rate.
-      - The game runs at the display's refresh (59 frames per second on a 60 Hz display): this is how a frame cap or vsync is meant to work.
-      - An option, not advice: a display of ≥ 120 Hz with VRR at 3840x2160; with it the PC could deliver at most about 82 % more frames per second (1.82 ×), about 107 instead of 59 (an upper bound from the idle time in each frame; the processor may limit sooner).
+      - The game runs at the display's refresh (60 frames per second on a 60 Hz display): this is how a frame cap or vsync is meant to work.
+      - An option, not advice: a display of ≥ 120 Hz with VRR at 3840x2160; with it the PC could deliver at most about 82 % more frames per second (1.82 ×), about 109 instead of 60 (an upper bound from the idle time in each frame; the processor may limit sooner).
 
 BUILD: 4 sessions, 1.0 h on 2 days, mean confidence 0.82 (High)
   Evidence minimum ≥ 10 builds or ≥ 2 h: not met; early signals (Low, 4 sessions)

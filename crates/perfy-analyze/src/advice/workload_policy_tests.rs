@@ -35,6 +35,7 @@ fn agg(w: Workload, n: i64, seconds: u64) -> DayAggregate {
         dominant: Vec::new(),
         on: Vec::new(),
         tags: Vec::new(),
+        overlaps: None,
     }
 }
 
@@ -52,6 +53,7 @@ fn session(w: Workload, n: i64, seconds: u32) -> SessionSummary {
         fps_p50: None,
         fps_p1: None,
         game: None,
+        fps_capped: None,
     }
 }
 

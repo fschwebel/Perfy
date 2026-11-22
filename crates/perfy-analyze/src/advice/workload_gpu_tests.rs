@@ -36,6 +36,7 @@ fn week(w: Workload, n: i64, power: f64, thermal: f64) -> WorkloadTelemetry {
                 (Tag::Power, (3600.0 * power) as u64),
                 (Tag::Thermal, (3600.0 * thermal) as u64),
             ],
+            overlaps: None,
         });
         sessions.push(SessionSummary {
             workload: w,
@@ -49,6 +50,7 @@ fn week(w: Workload, n: i64, power: f64, thermal: f64) -> WorkloadTelemetry {
             fps_p50: None,
             fps_p1: None,
             game: None,
+            fps_capped: None,
         });
     }
     WorkloadTelemetry {

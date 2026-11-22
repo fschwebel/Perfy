@@ -33,6 +33,7 @@ use super::workload_history::{Listed, listed_verdict};
 use super::{Advice, Check, Cost, Evidence, RuleId, State as Day0State};
 use crate::label::{ConfidenceClass, State, Tag, Tags};
 use crate::score::ResourceKind;
+pub use crate::session::CappedFps;
 use crate::workload::Workload;
 use perfy_model::inventory::Snapshot;
 use perfy_model::sanitize;
@@ -198,8 +199,10 @@ const MOE_NOTE: &str =
 pub const AI_GPU_CRITERION: &str = "choose one that the inference runtime you use supports";
 /// AI: VRAM classes, GB (§6.2).
 pub const VRAM_CLASSES_GB: [u64; 3] = [24, 32, 48];
-/// GAME.vram (249): the VRAM classes of gaming graphics cards, GB.
-pub const GAME_VRAM_CLASSES_GB: [u64; 4] = [12, 16, 20, 24];
+/// GAME.vram (249): the VRAM classes of gaming graphics cards, GB. D-16: 32 GB since a gaming card of that class is
+/// sold (NVIDIA GeForce RTX 5090, 32 GB GDDR7, launched 2025-01-30; as of 2026-11-22). Item texts name the class,
+/// never a product.
+pub const GAME_VRAM_CLASSES_GB: [u64; 5] = [12, 16, 20, 24, 32];
 /// GAME.vram (384): the largest of [`GAME_VRAM_CLASSES_GB`], named in the note when a game needs more.
 const GAME_VRAM_LARGEST_GB: u64 = {
     let [.., largest] = GAME_VRAM_CLASSES_GB;
@@ -291,6 +294,9 @@ pub struct SessionSummary {
     /// `None` for sessions stored before it, sessions of Game Mode alone and the other workloads. Use
     /// [`SessionSummary::game_image`] to name the game.
     pub game: Option<String>,
+    /// GAME (D-15): the frame rate of the session's CAPPED seconds; `None` for the other workloads and for sessions
+    /// stored before it (not measured).
+    pub fps_capped: Option<CappedFps>,
 }
 
 impl SessionSummary {
@@ -346,6 +352,29 @@ pub struct DayAggregate {
     pub dominant: Vec<(ResourceRef, u64)>,
     pub on: Vec<(ResourceRef, u64)>,
     pub tags: Vec<(Tag, u64)>,
+    /// D-17: the seconds in which two conditions of an item held together, shared as the tags are; `None` for a day
+    /// whose label rollup was stored before the rollups counted them (not measured, not zero).
+    pub overlaps: Option<Overlaps>,
+}
+
+/// D-17: the overlaps of two item conditions that the label rollups count (`perfy_store::label_rollup::OVERLAPS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Overlaps {
+    /// VR.airlink: `air_link` (the PC sent the VR stream over its own Wi-Fi) while a network interface was ON (busy
+    /// near its capacity).
+    pub air_link_net: u64,
+    /// GAME.ecores: `ecore_misplaced` (the game's busy threads on the E-cores) while CPU_1T or CPU_ALL was dominant
+    /// (the processor limited the frames).
+    pub ecore_cpu: u64,
+}
+
+impl Overlaps {
+    fn add(self, o: Overlaps) -> Overlaps {
+        Overlaps {
+            air_link_net: self.air_link_net.saturating_add(o.air_link_net),
+            ecore_cpu: self.ecore_cpu.saturating_add(o.ecore_cpu),
+        }
+    }
 }
 
 /// The stress-tool and thermal seconds of one workload on one UTC day, from the per-second records and the process
@@ -975,6 +1004,8 @@ struct Agg {
     /// The days with seconds of the workload; after `Agg::on_session_days`, the days its sessions ran on (the
     /// "over N days" of the shares).
     days: BTreeSet<Date>,
+    /// D-17: the overlaps of the window's days; `None` when a day's label rollup did not count them.
+    overlaps: Option<Overlaps>,
 }
 
 fn add<K: PartialEq + Clone>(list: &mut Vec<(K, u64)>, key: &K, n: u64) {
@@ -1011,8 +1042,13 @@ impl Agg {
     }
 
     fn of(days: &[DayAggregate], w: Workload) -> Agg {
-        let mut a = Agg::default();
+        let mut a = Agg {
+            overlaps: Some(Overlaps::default()),
+            ..Agg::default()
+        };
         for d in days.iter().filter(|d| d.workload == w) {
+            // D-17: measured only when every day of the window counted them.
+            a.overlaps = a.overlaps.zip(d.overlaps).map(|(x, y)| x.add(y));
             a.seconds = a.seconds.saturating_add(d.seconds);
             a.confidence_sum += d.confidence_sum;
             a.confidence_n = a.confidence_n.saturating_add(d.confidence_n);
@@ -2192,6 +2228,25 @@ fn vrr_range(inv: Inv<'_>) -> Option<(f64, f64)> {
     (lo < hi).then_some((lo, hi))
 }
 
+/// D-15: the evidence key of the capped seconds' frame rate (the session summary's field).
+const CAPPED_FPS_SERIES: &str = "workload_session.fps_capped";
+
+/// D-15: the median of the sessions' median frame rates over their CAPPED seconds, with the number of sessions that
+/// have one; `None` when a session was stored before the figure (not measured) or no session has capped seconds with
+/// a frame rate.
+fn capped_fps(sessions: &[&SessionSummary]) -> Option<(f64, usize)> {
+    if sessions.iter().any(|s| s.fps_capped.is_none()) {
+        return None;
+    }
+    let mut p50: Vec<f64> = sessions
+        .iter()
+        .filter_map(|s| s.fps_capped.and_then(|c| c.p50))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    p50.sort_by(f64::total_cmp);
+    p50.get(p50.len() / 2).copied().map(|f| (f, p50.len()))
+}
+
 /// The median of the sessions' median frame rates (`fps_p50`), with the number of sessions that have one.
 fn median_fps(sessions: &[&SessionSummary]) -> Option<(f64, usize)> {
     let mut p50: Vec<f64> = sessions
@@ -2260,14 +2315,16 @@ fn display_purchase(res: Option<&str>) -> String {
 /// GAME.display when the median headroom `h` of the capped time gives less than [`DISPLAY_GAIN_MIN`] (SPIN-CAP,
 /// DEC-150): the PC is close to its own limit (H is the idle share of the busier of the GPU and the processor,
 /// analytics.md §7.2), so neither a higher-refresh display nor a higher frame cap would give a gain worth a step; the
-/// item says so with state ok. `rate` is the sessions' median frame rate and the display's refresh rate, when both are
-/// known.
+/// item says so with state ok. `rate` is the median frame rate and the display's refresh rate, when both are known:
+/// the median of the capped seconds when `of_capped` (D-15), else the sessions' whole median.
+#[allow(clippy::too_many_arguments)]
 fn display_near_card_limit(
     ctx: &Ctx<'_>,
     a: &Agg,
     capped: f64,
     h: f64,
     rate: Option<(f64, f64)>,
+    of_capped: bool,
     conf: Option<f64>,
     met: bool,
 ) -> TelemetryItem {
@@ -2301,10 +2358,17 @@ fn display_near_card_limit(
         ),
     ));
     if let Some((f, _)) = rate {
-        item.evidence.push(ev(
-            "workload_session.fps_p50",
-            format!("median {f:.0} frames per second over the sessions"),
-        ));
+        item.evidence.push(if of_capped {
+            ev(
+                CAPPED_FPS_SERIES,
+                format!("median {f:.0} frames per second in the capped time of the sessions"),
+            )
+        } else {
+            ev(
+                "workload_session.fps_p50",
+                format!("median {f:.0} frames per second over the sessions"),
+            )
+        });
     }
     let inv = ctx.inv();
     if let Some(m) = inv.get("display.0.mode") {
@@ -2409,13 +2473,17 @@ fn vram_state(a: &Agg) -> (&'static str, &'static str) {
     }
 }
 
-/// The sentence a move to a faster drive adds on a PC whose disks are all hard disks.
+/// The sentence a move to a faster drive adds on a PC whose disks are all hard disks (the hard disk write slowdown).
 const HARD_DISKS_ONLY: &str = "The PC has only hard disks, so this needs one first: an NVMe drive if the board has a \
                                free M.2 slot, else a SATA SSD.";
+/// D-14: GAME.disk's purchase on a PC whose disks are all hard disks, instead of a move step.
+pub const GAME_SSD_PURCHASE: &str =
+    "an SSD for the games (an NVMe drive if the board has a free M.2 slot)";
 
 /// 384, item 387 (BC-3101): where a move to a faster drive goes, from the inventory's disk classes: an NVMe drive,
 /// else an SSD ("with room for {room}"); with every disk classed as a hard disk the PC has no SSD, and the second
-/// value is the sentence that says one is needed first. GAME.disk and the hard disk write slowdown word it alike.
+/// value is the sentence that says one is needed first. GAME.disk and the hard disk write slowdown word the target
+/// alike; with hard disks only GAME.disk gives its purchase instead of the step (D-14).
 fn move_target(inv: super::rules::Inv<'_>, room: &str) -> (String, Option<&'static str>) {
     let classes: Vec<Option<&str>> = inv
         .indices("disk")
@@ -2489,16 +2557,15 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         match headroom {
             Some(h) => 'display: {
                 let fast_vrr = hz.is_some_and(|hz| hz >= 120.0) && vrr == Some(true);
-                // H1-12 (BC-1014): the sessions' median frame rate against the refresh rate tells a display at its
-                // refresh from a frame cap below it.
-                let mut p50: Vec<f64> = ctx
-                    .sessions(w)
-                    .iter()
-                    .filter_map(|s| s.fps_p50)
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .collect();
-                p50.sort_by(f64::total_cmp);
-                let fps = p50.get(p50.len() / 2).copied();
+                // H1-12 (BC-1014): the median frame rate against the refresh rate tells a display at its refresh from
+                // a frame cap below it. D-15: the median of the CAPPED seconds, the frame rate the cap held, when every
+                // session carries it; for sessions stored before it, the sessions' whole median, which mixes in
+                // their uncapped time, with the conditional texts of 384.
+                let sessions = ctx.sessions(w);
+                let capped_rate = capped_fps(&sessions);
+                let of_capped = capped_rate.is_some();
+                let rate = capped_rate.or_else(|| median_fps(&sessions));
+                let fps = rate.map(|(f, _)| f);
                 let refresh = hz.filter(|hz| hz.is_finite() && *hz > 0.0);
                 let at_refresh = fps.zip(refresh).map(|(f, hz)| f >= AT_REFRESH * hz);
                 // H1-11 (BC-1015): the idle share of a frame (of the busier of the GPU and the processor, analytics.md
@@ -2512,19 +2579,26 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                         capped,
                         h,
                         fps.zip(refresh),
+                        of_capped,
                         conf,
                         met,
                     ));
                     break 'display;
                 }
                 display_holds = true;
-                // 384: the sessions' median frame rate covers their whole time, capped or not, so below the refresh
-                // the summary does not say that a frame cap held it there.
+                // 384: the sessions' whole median covers their time capped or not, so below the refresh the summary
+                // does not say that a frame cap held it there; D-15: the capped seconds' median does.
                 let held = match (at_refresh, fps, refresh) {
                     (Some(true), Some(f), Some(hz)) => format!(
                         ": the game is held at about {f:.0} frames per second by a frame cap or vsync and the {hz:.0} \
                          Hz display; without them the PC could deliver at most about {:.0} frames per second.",
                         f * gpu_gain
+                    ),
+                    (Some(false), Some(f), Some(hz)) if of_capped => format!(
+                        ": in that time a frame cap or vsync held the game at a median {f:.0} frames per second, below \
+                         the {hz:.0} Hz refresh of the display; with the cap at the refresh, the PC could deliver at \
+                         most about {:.0} frames per second.",
+                        (f * gpu_gain).min(hz)
                     ),
                     (Some(false), Some(f), Some(hz)) => format!(
                         ": the sessions ran at a median {f:.0} frames per second, below the {hz:.0} Hz refresh of the \
@@ -2559,14 +2633,21 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                         words::pct(h)
                     ),
                 ));
-                if let Some(f) = fps {
-                    item.evidence.push(ev(
-                        "workload_session.fps_p50",
-                        format!(
-                            "median {f:.0} frames per second over {}",
-                            words::count(p50.len(), "session", "sessions")
-                        ),
-                    ));
+                if let Some((f, n)) = rate {
+                    let sessions = words::count(n, "session", "sessions");
+                    item.evidence.push(if of_capped {
+                        ev(
+                            CAPPED_FPS_SERIES,
+                            format!(
+                                "median {f:.0} frames per second in the capped time of {sessions}"
+                            ),
+                        )
+                    } else {
+                        ev(
+                            "workload_session.fps_p50",
+                            format!("median {f:.0} frames per second over {sessions}"),
+                        )
+                    });
                 }
                 if let Some(m) = inv.get("display.0.mode") {
                     item.evidence.push(Evidence::inventory("display.0.mode", m));
@@ -2613,8 +2694,9 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                         )
                     });
                 };
-                // 384: the cap step for a frame rate below the refresh, worded as a condition: the sessions' median
-                // covers their uncapped time too, so a cap below the refresh is not shown.
+                // 384: the cap step for a frame rate below the refresh, worded as a condition when the frame rate is
+                // the sessions' whole median (sessions stored before D-15): it covers their uncapped time too, so a
+                // cap below the refresh is not shown.
                 let raise_cap = |to: &str| {
                     if vrr_display {
                         format!(
@@ -2683,6 +2765,29 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                                 information = true;
                             }
                         }
+                    }
+                    (Some(false), Some(f), Some(hz)) if of_capped => {
+                        // D-15: the capped seconds' median is the frame rate the cap held: the step names it.
+                        item.actions.push(if vrr_display {
+                            format!(
+                                "Raise the frame cap that held the game at about {f:.0} frames per second, in the game \
+                                 or the graphics driver, to a few frames per second below the {hz:.0} Hz refresh, \
+                                 which keeps the frame rate in the display's VRR range."
+                            )
+                        } else {
+                            format!(
+                                "Raise the frame cap that held the game at about {f:.0} frames per second, in the game \
+                                 or the graphics driver, to the {hz:.0} Hz refresh, or remove it."
+                            )
+                        });
+                        item.notes.push(no_gpu.to_owned());
+                        let r = gpu_gain.min(hz / f).max(1.0);
+                        item.ceiling = words::gain(r, r, "frames per second").map(|g| {
+                            format!(
+                                "With the cap at the refresh: {g} in the capped time, up to the display's {hz:.0} Hz; \
+                                 the processor may limit sooner."
+                            )
+                        });
                     }
                     (Some(false), Some(f), Some(hz)) => {
                         item.actions.push(format!(
@@ -3425,10 +3530,18 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         let (target, first) = move_target(inv, "them");
         let launcher = "Use the launcher's own move option where it offers one (Steam does, in the game's \
                         Properties), so that the launcher still finds the game.";
-        item.actions.push(match first {
-            Some(first) => format!("{what} {target}. {first} {launcher}"),
-            None => format!("{what} {target}. {launcher}"),
-        });
+        match first {
+            // D-14: with every disk a hard disk there is no free step: the move needs a drive the PC does not have, so
+            // the item's step is that purchase, and it stays advised through it (ADVICE-ACTION).
+            Some(_) => {
+                item.purchase = Some(Purchase {
+                    text: GAME_SSD_PURCHASE.to_owned(),
+                    cost: Cost::Medium,
+                    status: PurchaseStatus::Advised,
+                });
+            }
+            None => item.actions.push(format!("{what} {target}. {launcher}")),
+        }
         // DEC-206: the game's episodes of a hard disk, or of a disk with stutter while loading.
         with_cause(&mut item, ctx.inputs.telemetry, ResourceKind::Disk, |e| {
             e.workload == Some(w) && (hdd(&e.resource) || e.tags.contains(Tag::StutterDisk))
@@ -3573,22 +3686,43 @@ fn vr(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     gpu::gpu_power(ctx, a, w, met, out);
     let air = a.tag_seconds(Tag::AirLink);
     let net = a.share(a.on_max(kind(ResourceKind::Net)));
-    if air > 0 && net >= AIR_LINK_NET_SHARE {
-        // 384 (BC-3102): `air_link` is the PC's own Wi-Fi sending the stream; the network share is NET ON over all the
-        // VR time, not over the `air_link` seconds, and the text says so.
-        let mut item = TelemetryItem::new(
-            RuleKey::VrAirLink,
-            Some(w),
-            net,
-            format!(
-                "The PC sent the VR stream over its own Wi-Fi for {} during {}, and its network link was busy near \
-                 its capacity in {} of the VR time: with both the PC and the headset on Wi-Fi, each frame crosses \
-                 the radio link twice and reaches the headset late.",
-                words::duration(air),
-                words::time_of(w, a.seconds, a.days.len()),
-                words::pct(net)
+    // D-17: the label rollups count the seconds in which the PC sent the stream over its own Wi-Fi while its network
+    // link was busy near its capacity; the item fires on them. Rollups stored before (`None`) give two shares of the
+    // whole VR time only, and the item keeps its former condition and wording (384, BC-3102).
+    let both = a.overlaps.map(|o| o.air_link_net);
+    let fires = match both {
+        Some(n) => a.share(n) >= AIR_LINK_NET_SHARE,
+        None => air > 0 && net >= AIR_LINK_NET_SHARE,
+    };
+    if fires {
+        let mut item = match both {
+            Some(n) => TelemetryItem::new(
+                RuleKey::VrAirLink,
+                Some(w),
+                a.share(n),
+                format!(
+                    "The PC sent the VR stream over its own Wi-Fi for {} during {}, and its network link was busy \
+                     near its capacity in {} of that time: with both the PC and the headset on Wi-Fi, each frame \
+                     crosses the radio link twice and reaches the headset late.",
+                    words::duration(air),
+                    words::time_of(w, a.seconds, a.days.len()),
+                    words::pct(WholeUse::share_of(n, air))
+                ),
             ),
-        );
+            None => TelemetryItem::new(
+                RuleKey::VrAirLink,
+                Some(w),
+                net,
+                format!(
+                    "The PC sent the VR stream over its own Wi-Fi for {} during {}, and its network link was busy \
+                     near its capacity in {} of the VR time: with both the PC and the headset on Wi-Fi, each frame \
+                     crosses the radio link twice and reaches the headset late.",
+                    words::duration(air),
+                    words::time_of(w, a.seconds, a.days.len()),
+                    words::pct(net)
+                ),
+            ),
+        };
         item.evidence.push(ev(
             "label.tags",
             format!(
@@ -3600,6 +3734,16 @@ fn vr(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             "label.role.net",
             format!("network link busy {} of VR time", words::pct(net)),
         ));
+        if let Some(n) = both {
+            item.evidence.push(ev(
+                "label.tags",
+                format!(
+                    "VR stream sent over the PC's Wi-Fi while the network link was busy {} during VR ({} of VR time)",
+                    words::duration(n),
+                    words::pct(a.share(n))
+                ),
+            ));
+        }
         item.actions.push(
             "Connect the PC to the router by cable, so that only the headset uses Wi-Fi."
                 .to_owned(),
@@ -3617,7 +3761,11 @@ fn vr(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 w,
                 "the network link was busy while the PC streamed VR over Wi-Fi",
                 (RECURRENCE_SECONDS, RECURRENCE_DAYS),
-                |d| day_on_max(d, ResourceKind::Net).min(day_tag(d, Tag::AirLink)),
+                // D-17: the counted overlap; before it, the smaller of the two counts (an upper bound of it).
+                |d| match (both, d.overlaps) {
+                    (Some(_), Some(o)) => o.air_link_net,
+                    _ => day_on_max(d, ResourceKind::Net).min(day_tag(d, Tag::AirLink)),
+                },
             ),
             met,
         );

@@ -39,6 +39,7 @@ fn agg(w: Workload, n: i64, seconds: u64) -> DayAggregate {
         dominant: Vec::new(),
         on: Vec::new(),
         tags: Vec::new(),
+        overlaps: None,
     }
 }
 
@@ -56,6 +57,7 @@ fn session(w: Workload, n: i64, seconds: u32, image: &str) -> SessionSummary {
         fps_p50: None,
         fps_p1: None,
         game: None,
+        fps_capped: None,
     }
 }
 
@@ -144,6 +146,79 @@ fn game_ecores_needs_cpu_bound_frames_and_names_the_game() {
     let steps = item.actions.join(" ");
     assert!(!steps.contains("foreground"), "{steps}");
     assert!(steps.contains("Game Mode"), "{steps}");
+}
+
+/// Three gaming days with the E-core tag 900 s and the main thread dominant 1200 s a day, `both` of them together (the
+/// overlap the label rollups count, D-17).
+fn ecore_games(both: u64) -> WorkloadTelemetry {
+    games(move |a, s| {
+        a.tags.push((Tag::EcoreMisplaced, 900));
+        a.dominant.push((cpu1t(), 1200));
+        a.overlaps = Some(Overlaps {
+            air_link_net: 0,
+            ecore_cpu: both,
+        });
+        s.limiters.push((cpu1t(), 1200));
+    })
+}
+
+/// D-17: with the overlap counted, GAME.ecores states it as a part of the E-core time ("in N of that time", which 384
+/// could not say), scores it as a share of the gaming time, and GAME.cpu1t points to it.
+#[test]
+fn game_ecores_states_the_measured_overlap() {
+    let inv = inventory(HYBRID);
+    let advice = run_with(&ecore_games(600), Some(&inv));
+    let item = find(&advice, RuleKey::GameEcores).expect("GAME.ecores");
+    assert!(
+        item.summary.starts_with(
+            "In 25 % of 3.0 h of gaming over 3 days (game.exe), the game's busy threads ran on the E-cores while the \
+             P-cores were mostly idle, and the processor limited the frames in 67 % of that time:"
+        ),
+        "{}",
+        item.summary
+    );
+    assert!((item.share - 600.0 / 3600.0).abs() < 1e-9, "{}", item.share);
+    assert!(
+        item.evidence.iter().any(|e| e.value
+            == "the processor limited the frames while the game's threads ran on the E-cores 17 % of gaming time"),
+        "{:?}",
+        item.evidence
+    );
+    let cpu1t = find(&advice, RuleKey::GameCpu1t).expect("GAME.cpu1t");
+    assert!(
+        cpu1t.actions[0].starts_with("See Game threads ran on the E-cores"),
+        "{:?}",
+        cpu1t.actions
+    );
+}
+
+/// D-17: the E-core tag on 25 % and the processor limiting 33 % of the gaming time, but together in 2.8 % only: no
+/// GAME.ecores, and GAME.cpu1t does not point to it; before, the two shares alone fired it.
+#[test]
+fn game_ecores_needs_the_two_conditions_together() {
+    let inv = inventory(HYBRID);
+    let advice = run_with(&ecore_games(100), Some(&inv));
+    assert!(find(&advice, RuleKey::GameEcores).is_none());
+    let cpu1t = find(&advice, RuleKey::GameCpu1t).expect("GAME.cpu1t");
+    assert!(
+        cpu1t
+            .actions
+            .iter()
+            .all(|a| !a.starts_with("See Game threads ran")),
+        "{:?}",
+        cpu1t.actions
+    );
+    // A day whose rollup was stored before the overlaps: the two shares, as 384 words them.
+    let mut mixed = ecore_games(100);
+    mixed.days[0].overlaps = None;
+    let advice = run_with(&mixed, Some(&inv));
+    let item = find(&advice, RuleKey::GameEcores).expect("GAME.ecores");
+    assert!(
+        item.summary
+            .contains("and the processor limited the frames in 33 % of the gaming time:"),
+        "{}",
+        item.summary
+    );
 }
 
 // --- GAME.vsync -----------------------------------------------------------------------------------------------
@@ -265,10 +340,12 @@ fn game_vram_uses_the_gaming_classes_and_says_under_pressure_without_full_second
         "{:?}",
         item.evidence
     );
-    assert_eq!(game_vram_class_gb(25.0 * GIB as f64), None);
-    // A need above the largest class names that class (384).
+    // D-16: 32 GB is the largest gaming class.
+    assert_eq!(game_vram_class_gb(25.0 * GIB as f64), Some(32));
+    assert_eq!(game_vram_class_gb(33.0 * GIB as f64), None);
+    // A need above the largest class names that class (384): 30 GiB plus 15 % is 34.5 GiB.
     let mut huge = t.clone();
-    let peak = 26 * GIB;
+    let peak = 30 * GIB;
     huge.game_vram[0].peaks = Peaks::of(&[
         (Timestamp::from_secs(NOW - DAY), peak),
         (Timestamp::from_secs(NOW - 2 * DAY), peak),
@@ -278,9 +355,27 @@ fn game_vram_uses_the_gaming_classes_and_says_under_pressure_without_full_second
     let item = find(&advice, RuleKey::GameVram).expect("GAME.vram");
     assert!(
         item.notes.iter().any(|n| n.contains(
-            "more than the largest gaming VRAM class Perfy lists (24 GB); lower the texture quality."
+            "more than the largest gaming VRAM class Perfy lists (32 GB); lower the texture quality."
         )),
         "{:?}",
+        item.notes
+    );
+    // D-16: a need between 24 and 32 GiB (26 GiB plus 15 % is 29.9 GiB) gets the 32 GB class, not a note.
+    let mut large = t.clone();
+    let peak = 26 * GIB;
+    large.game_vram[0].peaks = Peaks::of(&[
+        (Timestamp::from_secs(NOW - DAY), peak),
+        (Timestamp::from_secs(NOW - 2 * DAY), peak),
+    ])
+    .unwrap();
+    let advice = run_with(&large, Some(&inv));
+    let item = find(&advice, RuleKey::GameVram).expect("GAME.vram");
+    let purchase = item.purchase.as_ref().map(|p| p.text.as_str());
+    assert!(
+        purchase.is_some_and(
+            |p| p.starts_with("a GPU of the 32 GB VRAM class: game.exe needs about 29.9 GiB")
+        ),
+        "{purchase:?} {:?}",
         item.notes
     );
 }

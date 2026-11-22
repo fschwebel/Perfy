@@ -5,7 +5,7 @@ lossless replay trace: SQLite settings, every table, the blob envelope, every bl
 codecs, the rollups, the label series and the event payloads, with the compatibility rules and what the freeze
 fixes. [../design/storage.md](../design/storage.md) gives the design reasons; this document states the bytes.
 
-Status: v1, revised 2026-11-07. The format is frozen (M2c, merged 2026-10-13 as 86202081; freeze decisions FZ-1 to
+Status: v1, revised 2026-11-22. The format is frozen (M2c, merged 2026-10-13 as 86202081; freeze decisions FZ-1 to
 FZ-6 of [runs/M2c-capture.md](runs/M2c-capture.md) §7.1, approved in DEC-133). From v1 on, a change is a new blob
 version or a new schema step (§10).
 
@@ -248,33 +248,50 @@ Goldens: `rollup-l1-v0.hex`, `rollup-l2-v0.hex`.
 
 ### 6.2 Label rollup blob
 
-No envelope (`label_rollup.rs`): version byte 1, level (varint), resource count (≤ 1024) and per resource its
-`label.role.<kind>` suffix and entity key (texts ≤ 512 B), bucket count, then per non-empty bucket: index (varint
-delta from the previous index + 1), seconds, confidence count, confidence sum (0.001 units), version count (≤ 16)
-and versions, combination count (≤ 4096) and per combination state (u8), dominant (varint: 0 none, else resource
-index + 1), workload (u8, 0 none) and seconds, ON count and per entry resource index and seconds, tag count and per
-entry tag bit (u8) and seconds.
+No envelope (`label_rollup.rs`): version byte 2 (1 before D-17, item 391), level (varint), resource count (≤ 1024)
+and per resource its `label.role.<kind>` suffix and entity key (texts ≤ 512 B), bucket count, then per non-empty
+bucket: index (varint delta from the previous index + 1), seconds, confidence count, confidence sum (0.001 units),
+version count (≤ 16) and versions, combination count (≤ 4096) and per combination state (u8), dominant (varint: 0
+none, else resource index + 1), workload (u8, 0 none) and seconds, ON count and per entry resource index and
+seconds, tag count and per entry tag bit (u8) and seconds; version 2: overlap count (≤ 2) and per overlap its code
+(u8, strictly increasing) and seconds, the overlaps with seconds only.
+
+Overlap codes (append-only, rule 2; `label_rollup::OVERLAPS`): 0 the seconds with tag 30 (`air_link`) and a resource
+of kind `net` ON (role 1, 2 or 3), VR.airlink's; 1 the seconds with tag 38 (`ecore_misplaced`) and a resource of kind
+`cpu_1t` or `cpu_all` dominant (role 3), GAME.ecores'. A version 1 rollup decodes with no overlaps and
+`overlaps_counted` false: its overlaps were not measured, and the advice reads them as such, never as zero. Unknown,
+repeated or unordered codes are refused. Label rollups are not part of the blob rewrite (§8): a version 1 row stays
+until the relabel or the daily job writes its day again. A build before version 2 refuses a version 2 row: its
+readers count the day as corrupt and compute it from raw data while that exists (`label_rollup::load`). Goldens:
+`label-rollup-v1.hex` (decoded) and `label-rollup-v2.hex` (encoder output).
 
 ### 6.3 Episode and session blobs
 
 No envelope (`labels.rs`); shares and scores in 0.01 % units (varint), frame rates in 0.001 fps.
 
 - `episode.top` (version 1): image count (≤ 64), then per image its name (≤ 1024 B) and share.
-- `workload_session.summary` (version 3 since GAME-TARGET, item 274; version 2 since DEC-99 item 5; versions 1 and 2
-  decode, version 1 without means, both without a game): states (count, then state code u8 and seconds), limiters
+- `workload_session.summary` (version 4 since D-15, item 391; version 3 since GAME-TARGET, item 274; version 2 since
+  DEC-99 item 5; versions 1 to 3 decode, version 1 without means, versions 1 and 2 without a game, versions 1 to 3
+  without the capped frame rate): states (count, then state code u8 and seconds), limiters
   (count, then resource kind u8, entity key text and seconds), peaks (count, then kind u8, entity key and the
   highest S̃), version 2: means (count ≤ 64, then kind u8, entity key, the mean S̃ over the resource's ON seconds and
   the number of those seconds, at least 1), top images (as an episode's), a byte with bit 0 "fps p50 follows" and
   bit 1 "fps p1 follows", then those rates; version 3: bit 2 of that byte "game follows", then after the rates the
   game, the image name of the process the GAME label named in most of the session's seconds (text, 1 to 1024 B; the
-  collector writes it display-safe and at most 260 B). Bit 2 is refused in versions 1 and 2, bits 3-7 in every
-  version, an empty game too. Goldens: `session-summary-v1.hex` and `session-summary-v2.hex` (decoded),
-  `session-summary-v3.hex` (encoder output). Version 3 is a new version byte (§10 rule 1), not a flag bit alone, so
-  that a build before it stops its migration at such a summary (`MigrateError::NewerBlob`) instead of counting it
-  as undecodable. A build before version 3 (an uninstall followed by the install of an older build over the kept data
-  folder; the MSI refuses a downgrade, MSI-T5) leaves every version 3 summary out of its reads as a row that does not
-  decode (`labels::Read::corrupt`), and its writer's blob rewrite ends at the first one with an error that the next
-  writer start meets again; nothing panics, and every other row reads.
+  collector writes it display-safe and at most 260 B); version 4: bit 3 "capped frame rate follows", then after the
+  game the number of the session's CAPPED seconds with a frame rate (varint) and, when it is not 0, their median
+  frame rate (nearest rank). The collector sets bit 3 on every GAME session it summarises, with a count of 0 when no
+  second was capped, so that "none capped" is told apart from a summary of an older version (not measured). Bit 2 is
+  refused in versions 1 and 2, bit 3 in versions 1 to 3, bits 4-7 in every version, an empty game too, and a row
+  whose median is not there exactly when its count is not 0 is refused by `SessionRow::valid`. Goldens:
+  `session-summary-v1.hex`, `session-summary-v2.hex` and `session-summary-v3.hex` (decoded),
+  `session-summary-v4.hex` (encoder output). Versions 3 and 4 are new version bytes (§10 rule 1), not flag bits
+  alone, so that a build before them stops its migration at such a summary (`MigrateError::NewerBlob`) instead of
+  counting it as undecodable; a build's writer rewrites the older summaries at its version (§8), with the capped
+  frame rate left out (not measured). A build before version N (an uninstall followed by the install of an older
+  build over the kept data folder; the MSI refuses a downgrade, MSI-T5) leaves every version N summary out of its
+  reads as a row that does not decode (`labels::Read::corrupt`), and its writer's blob rewrite ends at the first one
+  with an error that the next writer start meets again; nothing panics, and every other row reads.
 
 ### 6.4 Label series
 

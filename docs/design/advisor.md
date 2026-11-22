@@ -878,18 +878,27 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   VRR 4K display would allow up to 1 / (1 − H) times the frame rate". Below that gain the PC (the busier of the GPU
   and the processor) is close to its own limit: nothing to change (state ok, no action, no purchase; the summary says
   a higher-refresh display or a higher cap would give less than 10 % more frames). GPU-tier advice is suppressed
-  while the rule advises. The sessions' median `fps_p50` against the refresh rate decides the step (H1-12): at ≥ 95 %
+  while the rule advises. The median frame rate against the refresh rate decides the step (H1-12): since D-15 (item
+  391) the median over the sessions of their capped seconds' median (the session summary's capped frame rate,
+  analytics.md §11.2), the frame rate the cap held; when a session of the window was stored before that figure (not
+  measured), the sessions' whole median `fps_p50` and the conditional texts of 384 below. At ≥ 95 %
   of the refresh [P] on a ≥ 120 Hz VRR display, nothing to change (state ok, no action); at the refresh of another
   display, the display purchase, the summary saying that the game is held at N fps by a frame cap or vsync and the
   N Hz display and that without them the PC could deliver at most about N / (1 − H) fps, the ceiling the gain with
   that frame rate (an upper bound from the idle time in each frame), and a note to raise the game's cap with the new
   display (384: with VRR to a few frames per second below the refresh, so that the display stays in its VRR range;
-  without VRR to the refresh, or off); clearly below the refresh, the step to raise a frame cap below the refresh,
-  worded as a condition since the sessions' median covers their uncapped time too (384), with the same VRR rule (the
-  summary gives the median and the frame rate the PC could deliver at most where a cap set the pace, up to the
-  display's refresh), with the gain bounded by refresh / fps; frame rate or refresh unknown, the cap step worded as a
-  condition (VRR) or the display purchase. The gain 1 / (1 − H) is capped at 2 × [P] (H1-11: the time per frame is
-  taken as constant, and in a spin-waiting limiter's seconds H is the GPU's alone), and H is worded as the idle share
+  without VRR to the refresh, or off); clearly below the refresh, with the capped frame rate (D-15), the summary says
+  that in the capped time a frame cap or vsync held the game at a median N fps and that with the cap at the refresh
+  the PC could deliver at most about min(N / (1 − H), refresh) fps, the step "Raise the frame cap that held the game
+  at about N frames per second, in the game or the graphics driver, to ..." (the VRR rule above), and the ceiling the
+  gain in the capped time bounded by refresh / fps; with the sessions' whole median, the step to raise a frame cap
+  below the refresh is worded as a condition since that median covers their uncapped time too (384), with the same
+  VRR rule (the summary gives the median and the frame rate the PC could deliver at most where a cap set the pace, up
+  to the display's refresh), with the gain bounded by refresh / fps; frame rate or refresh unknown, the cap step
+  worded as a condition (VRR) or the display purchase. The evidence names the figure used
+  (`workload_session.fps_capped` or `workload_session.fps_p50`). The gain 1 / (1 − H) is capped at 2 × [P] (H1-11:
+  the time per frame is taken as constant, and in a spin-waiting limiter's seconds H is the GPU's alone), and H is
+  worded as the idle share
   of each frame of the busier of the graphics card and the processor (384; analytics.md §7.2,
   `H = 1 − max(G, C) / F`). With a spin-waiting limiter H comes from GPU busy (analytics.md
   §7.2): the 2026-10-14 evidence (60 fps on 60 Hz, GPU busy 14.4 of 16.7 ms) gives about 70 fps, up to about 16 %
@@ -906,8 +915,9 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   `WorkloadTelemetry::game_vram_holders`, H1-10); "none seen" is said, and only without the per-process series is the
   step generic, naming an inference runtime only when one ran during GAME (384: how to unload a model in Ollama and
   LM Studio); (2) lower textures or resolution; (3) then the VRAM class of the game's need, among the gaming classes
-  12, 16, 20 and 24 GB (249, `GAME_VRAM_CLASSES_GB`; the AI classes 24, 32 and 48 GB are not used for games); a need
-  above the largest class gives no purchase, and the note names that class (384). The summary says "was full" with
+  12, 16, 20, 24 and 32 GB (249, `GAME_VRAM_CLASSES_GB`; 32 GB since D-16, item 391: a gaming card of that class is
+  sold, 32 GB GDDR7 launched 2025-01-30, as of 2026-11-22; the AI classes 24, 32 and 48 GB are not used for games); a
+  need above the largest class gives no purchase, and the note names that class (384). The summary says "was full" with
   `vram_full` seconds and "was under pressure" when only the spill grew (249); since 384 the evidence and the
   recurrence line say the same.
 - GPU ON ≥ 50 % of GAME time and not CAPPED → upscaling and settings first, then a higher GPU tier. The upscaling
@@ -955,16 +965,25 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   steps in order: Game Mode on (only when `game_mode` is off), Game Bar's "Remember this is a game" (a check unless
   the listing shows the game unlisted), the Balanced plan (Control Panel, Power Options) when the Power saver plan is
   set and a power mode other than Best power efficiency (Settings, System, Power & battery) when that mode is set,
-  each its own step worded as the power setup check words it (384); the processor's share is of the whole gaming
-  time, its overlap with the E-core seconds not counted (384); no "keep the game in the foreground" step (249,
+  each its own step worded as the power setup check words it (384). D-17 (item 391): the label rollups count the
+  seconds in which the processor limited the frames while the game's threads ran on the E-cores (analytics.md §11.2);
+  the item fires when they reach ≥ 5 % of GAME time [P], scores that share, says "the processor limited the frames
+  in N of that time" (a part of the E-core time), adds the overlap's share of the gaming time to the evidence, and
+  needs 10 min of it on 3 days for advice. When a day of the window has a label rollup stored before the overlap (not
+  measured), the item keeps the 249 condition (both shares ≥ 5 % of GAME time) and gives the processor's share of the
+  whole gaming time (384). GAME.cpu1t's step "See Game threads ran on the E-cores first" follows the same condition,
+  so it never points to an item that is not there. No "keep the game in the foreground" step (249,
   AR-09: the tag counts the seconds the game had
   the foreground); the ceiling is worded without a number (the clocks per core group are not in the summaries); a
   note says that turning E-cores off is not advised. No purchase.
 - HDD dominant ≥ 5 % of GAME time, or `stutter_disk` ≥ 60 s [P] → move the install folders of the games of the
   sessions the HDD limited (their game, below) to an NVMe drive, or to an SSD when the inventory lists no NVMe disk
-  (H1-23), with room for them and through the launcher's own move option where it has one (384). 384: with every
-  disk classed `hdd` the step says that the PC has no SSD and needs one first (still a free step: a purchase instead
-  is an open decision); a disk without a class makes the SSD a condition ("if the PC has one"). 249: stutter
+  (H1-23), with room for them and through the launcher's own move option where it has one (384). D-14 (item 391):
+  with every disk classed `hdd` there is no free step (the move needs a drive the PC does not have); the purchase "an
+  SSD for the games (an NVMe drive if the board has a free M.2 slot)" at a medium cost is the item's step, status
+  advised, so the item stays advised through it (ADVICE-ACTION) and counts in "To act on" at its cost; below its
+  evidence or recurrence it is an early signal whose purchase waits (384 gave a free step that said the PC needs an
+  SSD first). A disk without a class makes the SSD a condition ("if the PC has one"). 249: stutter
   counts only when a hard disk limited some gaming seconds (the aggregates or a session's limiters) or the game's own
   reads were on one (a stored DISK episode of a hard disk during GAME whose top list holds a session's game); a
   hard disk elsewhere in the PC is not the game's. Without hard-disk seconds the summary says the game stuttered while
@@ -982,8 +1001,12 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   (N4-ANL-06).
 - `air_link` + NET → wire the PC to the router, then the headset on 5 GHz, or on 6 GHz when the headset and the
   router support Wi-Fi 6E (384: 6 GHz is the headset's band, not an alternative to the cable). The summary says that
-  the PC sent the stream over its own Wi-Fi (what `air_link` measures) and gives the NET ON share over the whole VR
-  time (the overlap with the `air_link` seconds is not counted).
+  the PC sent the stream over its own Wi-Fi (what `air_link` measures) and, since D-17 (item 391), that its network
+  link was busy near its capacity in N of that time: the label rollups count the seconds with both (NET ON with
+  `air_link`, analytics.md §11.2); the item fires when they reach ≥ 5 % of VR time [P], scores that share, lists it
+  in the evidence and needs 10 min of it on 3 days for advice. When a day of the window has a label rollup stored
+  before the overlap (not measured), the item keeps the 384 condition (`air_link` seconds and NET ON ≥ 5 % of VR
+  time) and gives the NET ON share over the whole VR time.
 
 **BUILD**
 
@@ -1239,9 +1262,9 @@ pattern.", and every such item has the evidence line "recurrence" with the same 
 
 | Rule | A day counts with | Days | Or |
 |---|---|---|---|
-| GAME.display, GAME.vsync, GAME.vram, GAME.gpu, GAME.cpu1t, GAME.ecores | 10 min of the condition (capped, `vsync_quantised`, VRAM ON, GPU or CPU_1T dominant, `ecore_misplaced`) | 3 | |
+| GAME.display, GAME.vsync, GAME.vram, GAME.gpu, GAME.cpu1t, GAME.ecores | 10 min of the condition (capped, `vsync_quantised`, VRAM ON, GPU or CPU_1T dominant; GAME.ecores: `ecore_misplaced` while CPU_1T or CPU_ALL dominant, counted by the label rollups since D-17, `ecore_misplaced` alone in a window with a rollup stored before) | 3 | |
 | GAME.disk | 60 s of a hard disk dominant or `stutter_disk` | 3 | |
-| VR.encoder, VR.gpu, VR.airlink | 10 min (`encoder_bound`, GPU dominant, NET ON with `air_link`) | 3 | |
+| VR.encoder, VR.gpu, VR.airlink | 10 min (`encoder_bound`, GPU dominant, NET ON with `air_link`: counted by the label rollups since D-17, the smaller of the two counts in a window with a rollup stored before) | 3 | |
 | BUILD.defender | 10 min of build sessions with `MsMpEng.exe` at ≥ 10 % of their CPU time | 3 | |
 | BUILD.link | 5 min of CPU_1T dominant (link steps are short) | 3 | |
 | BUILD.cpu (its compiler-cache step) | 10 min of CPU_ALL dominant | 3 | |

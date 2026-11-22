@@ -14,7 +14,9 @@
 //! median and 1st percentile of the per-second frame rate and the game: the image of the process the GAME label named
 //! in most of the session's seconds (GAME-TARGET, 274: [`crate::workload::WorkloadTagger::game_target`]), `None` when
 //! no second named one (Game Mode alone). The busiest program by CPU time is not the game: a compiler running beside
-//! a game can lead the session's CPU time.
+//! a game can lead the session's CPU time. D-15: for GAME also the median frame rate over the session's CAPPED
+//! seconds with a frame rate, with their number ([`CappedFps`]): the frame rate a frame cap or vsync held, which the
+//! whole session's median mixes with its uncapped time.
 
 use crate::label::State;
 use crate::pipeline::{EPISODE_SHARE_MIN, TOP_PROCESSES, TickLabel};
@@ -60,6 +62,18 @@ pub struct Session {
     /// GAME: the image of the process the GAME label named in most of the session's seconds (ties: the first by
     /// lower-case image); `None` when no second named one, and for the other workloads.
     pub game: Option<String>,
+    /// GAME (D-15): the frame rate of the session's CAPPED seconds; `None` for the other workloads (and, in the
+    /// stored sessions, for those summarised before it: not measured).
+    pub fps_capped: Option<CappedFps>,
+}
+
+/// The frame rate of a GAME session's CAPPED seconds (D-15).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CappedFps {
+    /// CAPPED seconds with a frame rate.
+    pub seconds: u32,
+    /// Their median frame rate (nearest rank, as `Session::fps_p50`); `None` when `seconds` is 0.
+    pub p50: Option<f64>,
 }
 
 impl Session {
@@ -82,6 +96,8 @@ struct Open {
     cpu_by_image: BTreeMap<String, (String, f64)>,
     cpu_total: f64,
     fps: Vec<f64>,
+    /// GAME (D-15): the frame rates of the CAPPED seconds.
+    fps_capped: Vec<f64>,
     /// GAME: seconds per image the label named, by lower-case image (the image as first seen, and the seconds).
     games: BTreeMap<String, (String, u32)>,
 }
@@ -125,6 +141,7 @@ impl SessionTracker {
             cpu_by_image: BTreeMap::new(),
             cpu_total: 0.0,
             fps: Vec::new(),
+            fps_capped: Vec::new(),
             games: BTreeMap::new(),
         });
         open.last = t;
@@ -159,6 +176,9 @@ impl SessionTracker {
             && let Some(fps) = input.frames.and_then(|f| f.fps).filter(|f| f.is_finite())
         {
             open.fps.push(fps);
+            if label.state == State::Capped {
+                open.fps_capped.push(fps);
+            }
         }
         if w == Workload::Game
             && let Some(p) = label.game.and_then(|k| input.process(k))
@@ -196,13 +216,15 @@ impl SessionTracker {
         top.truncate(TOP_PROCESSES);
         let mut fps = o.fps;
         fps.sort_by(f64::total_cmp);
-        let rank = |q: f64| -> Option<f64> {
+        let rank = |fps: &[f64], q: f64| -> Option<f64> {
             if fps.is_empty() {
                 return None;
             }
             let i = ((q * fps.len() as f64).ceil() as usize).clamp(1, fps.len()) - 1;
             fps.get(i).copied()
         };
+        let mut capped = o.fps_capped;
+        capped.sort_by(f64::total_cmp);
         Some(Session {
             workload: o.workload,
             start: Timestamp::from_micros(o.start),
@@ -218,8 +240,14 @@ impl SessionTracker {
                 .map(|(r, (sum, n))| (r, (sum / f64::from(n)).clamp(0.0, 1.0), n))
                 .collect(),
             top,
-            fps_p50: rank(0.5),
-            fps_p1: rank(0.01),
+            fps_p50: rank(&fps, 0.5),
+            fps_p1: rank(&fps, 0.01),
+            // D-15: every GAME session carries the figure, 0 seconds included, so "none capped" is told apart from a
+            // session summarised before it.
+            fps_capped: (o.workload == Workload::Game).then(|| CappedFps {
+                seconds: u32::try_from(capped.len()).unwrap_or(u32::MAX),
+                p50: rank(&capped, 0.5),
+            }),
             // The most seconds; on a tie the first by lower-case image (the map's order), the same in every run.
             game: o
                 .games
@@ -397,6 +425,48 @@ mod tests {
         assert_eq!(w, [(Workload::Build, 0, 90), (Workload::Game, 90, 200)]);
         assert_eq!(sessions[1].fps_p50, Some(60.0));
         assert_eq!(sessions[1].fps_p1, Some(60.0));
+        assert_eq!(
+            sessions[0].fps_capped, None,
+            "frame rates are kept for games only"
+        );
+        assert_eq!(
+            sessions[1].fps_capped,
+            Some(CappedFps {
+                seconds: 0,
+                p50: None
+            }),
+            "a game without CAPPED seconds counts none: measured, not missing"
+        );
+    }
+
+    /// D-15: the capped frame rate is the median over the CAPPED seconds only, not over the whole session.
+    #[test]
+    fn the_capped_frame_rate_is_the_median_of_the_capped_seconds() {
+        let mut tr = SessionTracker::new();
+        for t in 0..120 {
+            let mut l = label(t, Some(Workload::Game), None);
+            // 40 seconds held at 60 fps by a cap, then 80 seconds at 100 fps without one.
+            let fps = if t < 40 {
+                l.state = State::Capped;
+                60.0
+            } else {
+                100.0
+            };
+            assert!(tr.observe(&input(t, "game.exe", Some(fps)), &l).is_none());
+        }
+        // A CAPPED second without a frame rate is not counted.
+        let mut l = label(120, Some(Workload::Game), None);
+        l.state = State::Capped;
+        assert!(tr.observe(&input(120, "game.exe", None), &l).is_none());
+        let s = tr.finish().expect("a session");
+        assert_eq!(s.fps_p50, Some(100.0), "the whole session's median");
+        assert_eq!(
+            s.fps_capped,
+            Some(CappedFps {
+                seconds: 40,
+                p50: Some(60.0)
+            })
+        );
     }
 }
 

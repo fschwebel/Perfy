@@ -12,9 +12,9 @@
 
 use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::workload_rules::{
-    AiPlacement, CoolingClocks, CrossDay, DayAggregate, EpisodeSummary, Media, Peaks, Phase,
-    ResourceRef, SessionSummary, TelemetryItem, Unchecked, WorkloadAdvice, WorkloadInputs,
-    WorkloadTelemetry, evaluate,
+    AiPlacement, CappedFps, CoolingClocks, CrossDay, DayAggregate, EpisodeSummary, Media, Overlaps,
+    Peaks, Phase, ResourceRef, SessionSummary, TelemetryItem, Unchecked, WorkloadAdvice,
+    WorkloadInputs, WorkloadTelemetry, evaluate,
 };
 use perfy_analyze::advice::{Advice, Inputs, PlatformFacts, Source, Telemetry};
 use perfy_analyze::label::{ConfidenceClass, State, Tag, Tags};
@@ -86,6 +86,8 @@ struct Day {
     dominant: Vec<(ResourceRef, u64)>,
     on: Vec<(ResourceRef, u64)>,
     tags: Vec<(Tag, u64)>,
+    /// D-17: the label rollups of this build count the overlaps (none unless a scenario sets them).
+    overlaps: Option<Overlaps>,
 }
 
 fn day(w: Workload, n: i64, seconds: u64) -> Day {
@@ -97,6 +99,7 @@ fn day(w: Workload, n: i64, seconds: u64) -> Day {
         dominant: Vec::new(),
         on: Vec::new(),
         tags: Vec::new(),
+        overlaps: Some(Overlaps::default()),
     }
 }
 
@@ -121,6 +124,7 @@ impl Day {
             dominant: self.dominant,
             on: self.on,
             tags: self.tags,
+            overlaps: self.overlaps,
         }
     }
 }
@@ -145,6 +149,11 @@ fn session(w: Workload, n: i64, seconds: u32, top: &[(&str, f64)]) -> SessionSum
         fps_p50: (w == Workload::Game).then_some(58.0 + n as f64),
         fps_p1: (w == Workload::Game).then_some(41.0 + n as f64),
         game: None,
+        // D-15: the capped seconds held at the 60 Hz refresh of the fixture's display.
+        fps_capped: (w == Workload::Game).then_some(CappedFps {
+            seconds: seconds * 2 / 5,
+            p50: Some(60.0),
+        }),
     }
 }
 
@@ -705,14 +714,34 @@ fn random_telemetry(rng: &mut Rng) -> WorkloadTelemetry {
             let tag = Tag::all()[rng.below(Tag::all().len() as u64) as usize];
             d.tags.push((tag, rng.below(seconds + 1)));
         }
+        // D-17: counted or not (a rollup stored before the overlaps).
+        d.overlaps = rng.chance(0.5).then(|| Overlaps {
+            air_link_net: rng.below(seconds + 1),
+            ecore_cpu: rng.below(seconds + 1),
+        });
         days.push(d.build());
         if rng.chance(0.7) {
-            sessions.push(session(
+            let mut s = session(
                 w,
                 rng.range_i64(0, 7),
                 rng.below(7200) as u32 + 60,
                 &[("MsMpEng.exe", rng.unit_f64())],
-            ));
+            );
+            // D-15: measured or not (a session stored before it), absurd rates included.
+            if rng.chance(0.5) {
+                let p50 = match rng.below(5) {
+                    0 => None,
+                    1 => Some(f64::NAN),
+                    2 => Some(-1.0),
+                    3 => Some(1e12),
+                    _ => Some(rng.unit_f64() * 300.0),
+                };
+                s.fps_capped = rng.chance(0.7).then(|| CappedFps {
+                    seconds: rng.below(7200) as u32,
+                    p50,
+                });
+            }
+            sessions.push(s);
         }
     }
     let mut episodes = Vec::new();
@@ -847,7 +876,8 @@ fn cpu_inventory(name: &str, extra: &[(&str, &str)]) -> Snapshot {
 }
 
 /// Four GAME evenings of 4 h on a hybrid processor: GPU-bound 30 %, the main thread 25 %, and the game's threads on
-/// the E-cores `ecore_seconds` a day (inferred by the classifier from the load of each core group).
+/// the E-cores `ecore_seconds` a day (inferred by the classifier from the load of each core group), three quarters of
+/// them while the main thread limited the frames (D-17).
 fn hybrid_game_week(ecore_seconds: u64) -> WorkloadTelemetry {
     let mut days = Vec::new();
     let mut sessions = Vec::new();
@@ -855,6 +885,10 @@ fn hybrid_game_week(ecore_seconds: u64) -> WorkloadTelemetry {
         let mut g = day(Workload::Game, n, 4 * 3600);
         g.dominant = vec![(gpu(), 4320), (r(ResourceKind::Cpu1T, ""), 3600)];
         g.tags = vec![(Tag::EcoreMisplaced, ecore_seconds)];
+        g.overlaps = Some(Overlaps {
+            air_link_net: 0,
+            ecore_cpu: ecore_seconds * 3 / 4,
+        });
         days.push(g.build());
         sessions.push(session(Workload::Game, n, 4 * 3600, &[("Game.exe", 0.9)]));
     }

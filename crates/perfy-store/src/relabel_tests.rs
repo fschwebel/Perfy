@@ -310,6 +310,7 @@ fn session(start: i64, version: u32) -> SessionRow {
         fps_p50: None,
         fps_p1: None,
         game: None,
+        fps_capped: None,
     }
 }
 

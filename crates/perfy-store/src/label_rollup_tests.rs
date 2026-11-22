@@ -27,7 +27,8 @@ fn random_second(rng: &mut Rng, resources: usize) -> LabelSecond {
         state: rng.chance(0.95).then(|| 1 + rng.below(4) as u8),
         workload: rng.chance(0.7).then(|| 1 + rng.below(7) as u8),
         confidence: rng.chance(0.9).then(|| rng.below(1001)),
-        tags: rng.next_u64() & 0x7fff_ffff,
+        // Bits 0 to 38: the overlaps' tags (30 and 38) among them.
+        tags: rng.next_u64() & 0x7f_ffff_ffff,
         version: Some(1),
         roles,
     }
@@ -47,9 +48,11 @@ fn random_day(rng: &mut Rng, resources: usize) -> Vec<(Timestamp, LabelSecond)> 
     out
 }
 
+/// `n` resources, of the overlaps' kinds and others in turn.
 fn resources(n: usize) -> Vec<(String, String)> {
+    const KINDS: [&str; 4] = ["disk", "net", "cpu_1t", "cpu_all"];
     (0..n)
-        .map(|i| ("disk".to_owned(), format!("disk/m/{i}")))
+        .map(|i| (KINDS[i % KINDS.len()].to_owned(), format!("e/{i}")))
         .collect()
 }
 
@@ -69,19 +72,33 @@ fn hourly_buckets_are_the_sums_of_their_minutes() {
             let seconds: u32 = minutes.iter().map(|m| m.seconds).sum();
             let conf: u64 = minutes.iter().map(|m| m.confidence_sum).sum();
             let mut combos: BTreeMap<Combo, u32> = BTreeMap::new();
+            let mut overlaps: BTreeMap<u8, u32> = BTreeMap::new();
             for m in &minutes {
                 for (c, n) in &m.combos {
                     *combos.entry(*c).or_default() += n;
+                }
+                for (o, n) in &m.overlaps {
+                    *overlaps.entry(*o).or_default() += n;
                 }
             }
             if seconds != b.seconds
                 || conf != b.confidence_sum
                 || combos.into_iter().collect::<Vec<_>>() != b.combos
+                || overlaps.into_iter().collect::<Vec<_>>() != b.overlaps
             {
                 return Err(format!("hour {} differs from its minutes", b.index));
             }
+            let tag = |bit: u8| {
+                b.tags
+                    .iter()
+                    .find(|(t, _)| *t == bit)
+                    .map_or(0, |(_, n)| *n)
+            };
             if b.combos.iter().map(|(_, n)| n).sum::<u32>() != b.seconds
                 || b.on.iter().any(|(_, n)| *n > b.seconds)
+                || b.overlaps
+                    .iter()
+                    .any(|(o, n)| *n > tag(OVERLAPS[usize::from(*o)].tag))
             {
                 return Err(format!("hour {}: inconsistent counts", b.index));
             }
@@ -128,13 +145,205 @@ fn tag_codes_above_thirty_round_trip() {
     assert_eq!(decode(ts(BASE), &encode(&r)).expect("decodes"), r);
 }
 
+fn golden(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("golden")
+        .join(name)
+}
+
+/// The resources and the per-second records of a day.
+type Records = (Vec<(String, String)>, Vec<(Timestamp, LabelSecond)>);
+
+/// The rollup of the blob goldens: a network interface ON with `air_link` and the main thread dominant with
+/// `ecore_misplaced`, in two minutes.
+fn golden_seconds() -> Records {
+    let res = vec![
+        ("cpu_1t".to_owned(), "cpu/pkg0".to_owned()),
+        ("net".to_owned(), "net/if/1".to_owned()),
+    ];
+    let second = |workload: u8, tags: u64, roles: Vec<(usize, u8)>| LabelSecond {
+        state: Some(2),
+        workload: Some(workload),
+        confidence: Some(875),
+        tags,
+        version: Some(16),
+        roles,
+    };
+    let seconds = vec![
+        (ts(BASE), second(4, 1 << 30, vec![(0, 0), (1, 1)])),
+        (ts(BASE + SECOND), second(4, 1 << 30, vec![(0, 0), (1, 0)])),
+        (
+            ts(BASE + 60 * SECOND),
+            second(1, 1 << 38, vec![(0, 3), (1, 0)]),
+        ),
+        (
+            ts(BASE + 61 * SECOND),
+            second(1, 1 << 38, vec![(0, 1), (1, 0)]),
+        ),
+    ];
+    (res, seconds)
+}
+
+/// D-17: version 1 rollups (written by the encoder before the overlaps) still decode, with the same buckets and the
+/// overlaps not counted: not measured, not zero.
+#[test]
+fn version_1_rollups_decode_without_overlaps() {
+    let (res, seconds) = golden_seconds();
+    let text = std::fs::read_to_string(golden("label-rollup-v1.hex")).expect("fixture");
+    let back = decode(ts(BASE), &perfy_testkit::golden::from_hex_dump(&text)).expect("decodes");
+    let mut expected = compute(Level::L1, ts(BASE), &seconds, &res);
+    for b in &mut expected.buckets {
+        b.overlaps.clear();
+    }
+    expected.overlaps_counted = false;
+    assert_eq!(back, expected);
+}
+
+/// The version 2 layout must never change.
+#[test]
+fn version_2_layout_is_stable() {
+    let (res, seconds) = golden_seconds();
+    let r = compute(Level::L1, ts(BASE), &seconds, &res);
+    let blob = encode(&r);
+    assert_eq!(blob.first(), Some(&VERSION));
+    perfy_testkit::golden::assert_bytes(&golden("label-rollup-v2.hex"), &blob);
+    assert_eq!(decode(ts(BASE), &blob).expect("decodes"), r);
+}
+
+/// D-17: an overlap counts the seconds in which its tag and its resource's role held together, not the seconds of
+/// either alone: `air_link` with the network interface ON (not merely present), `ecore_misplaced` with the main
+/// thread dominant (not merely ON).
+#[test]
+fn an_overlap_counts_the_seconds_with_both_conditions() {
+    let (res, seconds) = golden_seconds();
+    let r = compute(Level::L1, ts(BASE), &seconds, &res);
+    assert!(r.overlaps_counted);
+    let [first, second] = r.buckets.as_slice() else {
+        panic!("two minutes: {:?}", r.buckets);
+    };
+    assert_eq!(first.tags, [(30, 2)], "air_link in both seconds");
+    assert_eq!(first.on, [(1, 1)], "the interface ON in one");
+    assert_eq!(first.overlaps, [(AIR_LINK_NET_ON.code, 1)]);
+    assert_eq!(second.tags, [(38, 2)]);
+    assert_eq!(second.on, [(0, 2)], "the main thread ON in both seconds");
+    assert_eq!(
+        second.overlaps,
+        [(ECORE_CPU_DOMINANT.code, 1)],
+        "dominant in one"
+    );
+}
+
+/// D-17: the overlaps of random days equal a per-second oracle.
+#[test]
+fn overlaps_match_a_per_second_count() {
+    check("label-rollup-overlaps", 20, |rng, _| {
+        let res = resources(1 + rng.below(6) as usize);
+        let seconds = random_day(rng, res.len());
+        let r = compute(Level::L2, ts(BASE), &seconds, &res);
+        let mut expected: BTreeMap<(usize, u8), u32> = BTreeMap::new();
+        for (t, s) in &seconds {
+            if s.state.is_none() || t.micros() >= BASE + DAY {
+                continue;
+            }
+            let hour = ((t.micros() - BASE) / (3600 * SECOND)) as usize;
+            let role_of = |kinds: &[&str], dominant: bool| {
+                s.roles.iter().any(|(i, role)| {
+                    kinds.contains(&res[*i].0.as_str())
+                        && if dominant { *role == 3 } else { *role >= 1 }
+                })
+            };
+            if s.tags & (1 << 30) != 0 && role_of(&["net"], false) {
+                *expected.entry((hour, 0)).or_default() += 1;
+            }
+            if s.tags & (1 << 38) != 0 && role_of(&["cpu_1t", "cpu_all"], true) {
+                *expected.entry((hour, 1)).or_default() += 1;
+            }
+        }
+        let got: BTreeMap<(usize, u8), u32> = r
+            .buckets
+            .iter()
+            .flat_map(|b| b.overlaps.iter().map(|(o, n)| ((b.index, *o), *n)))
+            .collect();
+        if got != expected {
+            return Err(format!("{got:?} != {expected:?}"));
+        }
+        Ok(())
+    });
+}
+
+/// D-17: the overlaps' tag bits and kind suffixes are the classifier's (`perfy_analyze`'s tag codes and record
+/// suffixes), which never change their meaning.
+#[test]
+fn the_overlaps_name_the_classifiers_codes() {
+    use perfy_analyze::label::Tag;
+    use perfy_analyze::record::suffix;
+    use perfy_analyze::score::ResourceKind;
+    let of = |o: Overlap| (o.tag, o.kinds.to_vec(), o.dominant);
+    assert_eq!(
+        of(AIR_LINK_NET_ON),
+        (Tag::AirLink as u8, vec![suffix(ResourceKind::Net)], false)
+    );
+    assert_eq!(
+        of(ECORE_CPU_DOMINANT),
+        (
+            Tag::EcoreMisplaced as u8,
+            vec![suffix(ResourceKind::Cpu1T), suffix(ResourceKind::CpuAll)],
+            true
+        )
+    );
+    for (i, o) in OVERLAPS.iter().enumerate() {
+        assert_eq!(usize::from(o.code), i, "codes are the overlaps' order");
+    }
+}
+
+/// D-17: unknown, repeated or unordered overlap codes are refused, and so is the overlap list in a version 1 blob;
+/// overlaps the encoder cannot write are left out, so its blob always decodes.
+#[test]
+fn malformed_overlaps_are_refused() {
+    let (res, seconds) = golden_seconds();
+    let r = compute(Level::L1, ts(BASE), &seconds, &res);
+    let good = encode(&r);
+    // The second minute ends the blob: its overlap count, code 1 and 1 second.
+    assert_eq!(good[good.len() - 3..], [1, 1, 1]);
+    let with = |tail: &[u8]| {
+        let mut b = good[..good.len() - 3].to_vec();
+        b.extend_from_slice(tail);
+        b
+    };
+    assert!(decode(ts(BASE), &with(&[1, 1, 1])).is_ok());
+    assert!(
+        decode(ts(BASE), &with(&[1, 2, 1])).is_err(),
+        "an unknown code"
+    );
+    assert!(
+        decode(ts(BASE), &with(&[2, 1, 1, 1, 1])).is_err(),
+        "a repeated code"
+    );
+    assert!(
+        decode(ts(BASE), &with(&[2, 1, 1, 0, 1])).is_err(),
+        "codes out of order"
+    );
+    assert!(
+        decode(ts(BASE), &with(&[3, 0, 1, 1, 1, 1, 1])).is_err(),
+        "more codes than exist"
+    );
+    let mut as_v1 = good.clone();
+    as_v1[0] = VERSION_1;
+    assert!(decode(ts(BASE), &as_v1).is_err(), "overlaps in version 1");
+    let mut odd = r.clone();
+    odd.buckets[1].overlaps = vec![(1, 1), (0, 4), (9, 2)];
+    let back = decode(ts(BASE), &encode(&odd)).expect("decodes");
+    assert_eq!(back.buckets[1].overlaps, [(1, 1)]);
+}
+
 #[test]
 fn arbitrary_bytes_never_panic_the_decoder() {
     check("label-rollup-decode", 100_000, |rng, _| {
         let len = rng.below(128) as usize;
         let mut data = rng.bytes(len);
         if let Some(first) = data.first_mut() {
-            *first = VERSION;
+            *first = if rng.chance(0.5) { VERSION } else { VERSION_1 };
         }
         if let Some(level) = data.get_mut(1) {
             *level = if rng.chance(0.5) { 60 } else { 0x90 };

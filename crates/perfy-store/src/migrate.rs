@@ -249,6 +249,7 @@ pub fn reencode(blob: Blob, bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
                 fps_p50: None,
                 fps_p1: None,
                 game: None,
+                fps_capped: None,
             };
             labels::decode_summary(&mut row, bytes).map_err(|x| e(&x))?;
             labels::encode_summary(&row)

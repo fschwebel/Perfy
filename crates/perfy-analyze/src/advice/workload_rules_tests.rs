@@ -32,6 +32,7 @@ fn agg(w: Workload, n: i64, seconds: u64) -> DayAggregate {
         dominant: Vec::new(),
         on: Vec::new(),
         tags: Vec::new(),
+        overlaps: None,
     }
 }
 
@@ -49,6 +50,7 @@ fn session(w: Workload, n: i64, seconds: u32) -> SessionSummary {
         fps_p50: None,
         fps_p1: None,
         game: None,
+        fps_capped: None,
     }
 }
 
@@ -1345,6 +1347,152 @@ fn a_cap_below_the_refresh_is_raised_instead_of_buying_a_display() {
         i.actions
     );
     assert_eq!(i.purchase, None);
+}
+
+/// GAME.display as [`display_item_on`], each session also carrying the median frame rate of its CAPPED seconds
+/// (`capped`, D-15; `None`: a session stored before it).
+fn capped_display_item(
+    mode: &str,
+    vrr: &str,
+    fps: f64,
+    capped: [Option<f64>; 3],
+    h: f64,
+) -> TelemetryItem {
+    let mut t = gpu_bound_games(3, 0.1);
+    for d in &mut t.days {
+        d.states = vec![(State::Capped, 2000), (State::Limited, 1600)];
+    }
+    for (s, c) in t.sessions.iter_mut().zip(capped) {
+        s.fps_p50 = Some(fps);
+        s.fps_capped = c.map(|p50| CappedFps {
+            seconds: 2000,
+            p50: Some(p50),
+        });
+    }
+    t.headroom.push((Workload::Game, h));
+    let inv = perfy_model::inventory::Snapshot::new(
+        Timestamp::from_secs(NOW),
+        vec![
+            perfy_model::inventory::Item::new("display.0.mode", mode).unwrap(),
+            perfy_model::inventory::Item::new("display.0.vrr", vrr).unwrap(),
+        ],
+    )
+    .unwrap();
+    let a = evaluate(&WorkloadInputs {
+        now: Timestamp::from_secs(NOW),
+        telemetry: &t,
+        day0: None,
+        inventory: Some(&inv),
+        facts: &PlatformFacts::builtin(),
+        history: None,
+        power_limits: None,
+    });
+    item(&section(&a, Workload::Game).items, RuleKey::GameDisplay)
+        .expect("GAME.display")
+        .clone()
+}
+
+/// D-15: the frame rate of the capped seconds decides, bounds and words the cap step: sessions at a median 100 fps
+/// whose capped time ran at 60 fps on a 144 Hz display were told "if a cap holds the frame rate below the refresh"
+/// with the 100 fps of their whole time; now the summary and the step name the cap at 60 fps, and the bound is the
+/// capped time's.
+#[test]
+fn a_cap_below_the_refresh_names_the_capped_frame_rate() {
+    let capped = [Some(60.0); 3];
+    let i = capped_display_item("2560x1440 144.00 Hz", "not advertised", 100.0, capped, 0.14);
+    assert!(
+        i.summary.contains(
+            ": in that time a frame cap or vsync held the game at a median 60 frames per second, below the 144 Hz \
+             refresh of the display; with the cap at the refresh, the PC could deliver at most about 70 frames per \
+             second."
+        ),
+        "{}",
+        i.summary
+    );
+    assert_eq!(
+        i.actions,
+        [
+            "Raise the frame cap that held the game at about 60 frames per second, in the game or the graphics driver, \
+             to the 144 Hz refresh, or remove it."
+        ]
+    );
+    let c = i.ceiling.as_deref().expect("ceiling");
+    assert!(
+        c.starts_with(
+            "With the cap at the refresh: at most about 16 % more frames per second (1.16 ×) in the capped \
+             time"
+        ),
+        "{c}"
+    );
+    assert!(
+        i.evidence.iter().any(|e| e.source
+            == crate::advice::Source::Telemetry("workload_session.fps_capped".to_owned())
+            && e.value == "median 60 frames per second in the capped time of 3 sessions"),
+        "{:?}",
+        i.evidence
+    );
+    // A VRR display keeps the cap in its range.
+    let i = capped_display_item("2560x1440 144.00 Hz", "48-144 Hz", 100.0, capped, 0.14);
+    assert_eq!(
+        i.actions,
+        [
+            "Raise the frame cap that held the game at about 60 frames per second, in the game or the graphics driver, \
+             to a few frames per second below the 144 Hz refresh, which keeps the frame rate in the display's VRR \
+             range."
+        ]
+    );
+}
+
+/// D-15: sessions at a median 90 fps whose capped time ran at the 144 Hz refresh of a VRR display are the
+/// recommended setup (nothing to change); the whole median put them below the refresh, with a cap step.
+#[test]
+fn the_capped_frame_rate_tells_a_game_at_the_refresh() {
+    let i = capped_display_item(
+        "2560x1440 144.00 Hz",
+        "48-144 Hz",
+        90.0,
+        [Some(142.0); 3],
+        0.45,
+    );
+    assert_eq!(
+        (i.phase, i.actions.is_empty(), i.purchase.is_none()),
+        (Phase::Ok, true, true),
+        "{i:?}"
+    );
+    assert!(
+        i.notes
+            .iter()
+            .any(|n| n.contains("142 frames per second on a 144 Hz display with VRR")),
+        "{:?}",
+        i.notes
+    );
+}
+
+/// D-15: a window holding a session stored before the capped frame rate keeps the sessions' whole median and the
+/// conditional wording of 384 (the capped time of the older session was not measured).
+#[test]
+fn sessions_stored_before_the_capped_frame_rate_keep_the_whole_median() {
+    let i = capped_display_item(
+        "2560x1440 144.00 Hz",
+        "not advertised",
+        100.0,
+        [Some(60.0), None, Some(60.0)],
+        0.14,
+    );
+    assert!(
+        i.summary.contains(
+            "the sessions ran at a median 100 frames per second, below the 144 Hz refresh"
+        ),
+        "{}",
+        i.summary
+    );
+    assert!(
+        i.actions.first().is_some_and(
+            |a| a.starts_with("If the game or the graphics driver caps the frame rate")
+        ),
+        "{:?}",
+        i.actions
+    );
 }
 
 /// H1-11 (BC-1015): a GPU idle 90 % of each frame does not promise ten times the frame rate: at most twice.
@@ -2762,8 +2910,7 @@ fn the_disk_item_needs_a_minute_of_stutter_and_names_the_game() {
             "Move the install folders of these games (Game.exe) to an NVMe drive with room for them. {launcher}"
         )]
     );
-    // 384 (BC-3101): a SATA SSD is named as the target; with hard disks only, the free step said "Move Game.exe to
-    // an SSD." although the PC had none, and now says that one is needed first.
+    // 384 (BC-3101): a SATA SSD is named as the target.
     let i = disk_item(&games(30), "ssd").expect("GAME.disk");
     assert_eq!(
         i.actions,
@@ -2771,13 +2918,32 @@ fn the_disk_item_needs_a_minute_of_stutter_and_names_the_game() {
             "Move the install folders of these games (Game.exe) to an SSD with room for them. {launcher}"
         )]
     );
-    let i = disk_item(&games(30), "").expect("GAME.disk");
+    assert_eq!((i.purchase.as_ref(), i.cost()), (None, Some(Cost::Free)));
+    // D-14: with hard disks only, the step said "this needs one first" and the item counted as free; now it has no
+    // free step, and the SSD is its purchase, at a medium cost, through which it stays advised (the stutter recurs on
+    // the 3 days).
+    let i = disk_item(&games(120), "").expect("GAME.disk");
+    assert!(i.actions.is_empty(), "{:?}", i.actions);
     assert_eq!(
-        i.actions,
-        [format!(
-            "Move the install folders of these games (Game.exe) to an SSD. The PC has only hard disks, so this needs \
-             one first: an NVMe drive if the board has a free M.2 slot, else a SATA SSD. {launcher}"
-        )]
+        i.purchase,
+        Some(Purchase {
+            text: "an SSD for the games (an NVMe drive if the board has a free M.2 slot)"
+                .to_owned(),
+            cost: Cost::Medium,
+            status: PurchaseStatus::Advised,
+        })
+    );
+    assert_eq!((i.phase, i.cost()), (Phase::Advised, Some(Cost::Medium)));
+    // Below the recurrence the item is an early signal whose purchase waits, never a free step.
+    let i = disk_item(&games(30), "").expect("GAME.disk");
+    assert!(
+        i.actions.is_empty() && i.purchase.is_none() && i.phase == Phase::EarlySignal,
+        "{i:?}"
+    );
+    assert!(
+        i.notes.iter().any(|n| n == PURCHASE_WAITS_RECURRENCE),
+        "{:?}",
+        i.notes
     );
     // A disk without a class: the PC may have an SSD, and the step says so as a condition.
     let i = disk_item(&games(30), "unknown").expect("GAME.disk");
@@ -2849,6 +3015,75 @@ fn wireless_vr_names_the_pcs_wifi_and_the_share_of_the_vr_time() {
             && i.actions[1].contains("6 GHz if both the headset and the router support Wi-Fi 6E"),
         "{:?}",
         i.actions
+    );
+}
+
+/// `vr_and_build_week` with the overlaps counted by the label rollups: `both` seconds a day in which the PC streamed
+/// over its own Wi-Fi while its network link was busy.
+fn wireless_vr_with_overlap(both: u64) -> WorkloadTelemetry {
+    let mut t = vr_and_build_week();
+    for d in &mut t.days {
+        d.overlaps = Some(Overlaps {
+            air_link_net: if d.workload == Workload::Vr { both } else { 0 },
+            ecore_cpu: 0,
+        });
+    }
+    t
+}
+
+/// D-17: with the overlap counted, VR.airlink states it as a part of the streaming time ("in N of that time", which
+/// 384 could not say), scores it as a share of the VR time and needs it on the days its advice counts.
+#[test]
+fn wireless_vr_states_the_measured_overlap() {
+    let a = run(&wireless_vr_with_overlap(600), None);
+    let i = item(&section(&a, Workload::Vr).items, RuleKey::VrAirLink).expect("VR.airlink");
+    assert!(
+        i.summary.starts_with(
+            "The PC sent the VR stream over its own Wi-Fi for 3.3 h during 4.0 h of VR over 4 days, and its network \
+             link was busy near its capacity in 20 % of that time:"
+        ),
+        "{}",
+        i.summary
+    );
+    assert!((i.share - 2400.0 / 14400.0).abs() < 1e-9, "{}", i.share);
+    assert!(
+        i.evidence.iter().any(|e| e
+            .value
+            .contains("while the network link was busy 40 min during VR (17 % of VR time)")),
+        "{:?}",
+        i.evidence
+    );
+    // 10 min of the overlap on each of the 4 days.
+    assert_eq!(i.phase, Phase::Advised);
+    let i = item(
+        &section(&run(&wireless_vr_with_overlap(540), None), Workload::Vr).items,
+        RuleKey::VrAirLink,
+    )
+    .cloned()
+    .expect("VR.airlink");
+    assert_eq!(i.phase, Phase::EarlySignal, "9 min a day: no recurrence");
+}
+
+/// D-17: the two conditions on most of the VR time but rarely together (the network busy while the headset streamed
+/// over another link): no item; before, the two shares alone fired it.
+#[test]
+fn wireless_vr_needs_the_two_conditions_together() {
+    let a = run(&wireless_vr_with_overlap(60), None);
+    assert!(
+        item(&section(&a, Workload::Vr).items, RuleKey::VrAirLink).is_none(),
+        "1.7 % of the VR time"
+    );
+    // A window with a day whose rollup was stored before the overlaps keeps the two shares (384).
+    let mut mixed = wireless_vr_with_overlap(60);
+    if let Some(d) = mixed.days.iter_mut().find(|d| d.workload == Workload::Vr) {
+        d.overlaps = None;
+    }
+    let a = run(&mixed, None);
+    let i = item(&section(&a, Workload::Vr).items, RuleKey::VrAirLink).expect("VR.airlink");
+    assert!(
+        i.summary.contains("in 17 % of the VR time:"),
+        "{}",
+        i.summary
     );
 }
 

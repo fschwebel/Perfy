@@ -677,7 +677,11 @@ Label reason codes (u8; distinct from the collector's u16 source `ReasonCode`):
   tested as the foreground for a user mapping or a presenting streak, GAME-FOCUS included, else the PresentMon target
   when the second has frames; none for Game Mode alone, which names no process, SG4-F04), ties to the first image by
   lower-case name, none when no second named one. The advisor names games from it, not from the busiest program,
-  which a build running beside the game can lead ([advisor.md](advisor.md) §6.2).
+  which a build running beside the game can lead ([advisor.md](advisor.md) §6.2). D-15 (item 391, summary version
+  4): for GAME also the number of CAPPED seconds with a frame rate and their median frame rate (nearest rank, none
+  when the count is 0), the frame rate a frame cap or vsync held, which the whole session's median mixes with its
+  uncapped time; GAME.display decides from it ([advisor.md](advisor.md) §6.2). Summaries stored before carry no
+  such figure: not measured, never zero.
 - Storage (M6b, `perfy_store::labels`): tables `episode` (resource kind, entity key, start, end, sustained,
   tags, confidence, workload, classifier version, top images) and `workload_session` (workload, start, end,
   seconds, version, summary blob), written by the analytics thread through the writer thread and committed with
@@ -685,11 +689,17 @@ Label reason codes (u8; distinct from the collector's u16 source `ReasonCode`):
   could not finish anyway), or before a seal that stores their ticks (BC-2500); kept forever. The kill harness
   checks that the stored rows are exactly those queued before the committed frames.
 - Label rollups (L1 = 60 s, L2 = 3600 s): seconds per state × dominant × workload; ON-seconds per resource; seconds per
-  tag; mean confidence; classifier version. Retention ([storage.md](storage.md) §10): raw 30 days, L1 365 days; L2,
+  tag; mean confidence; classifier version; since D-17 (item 391, blob version 2) the seconds of two overlaps that
+  the other counts cannot give, each a tag and a resource role in the same second: `air_link` with a network
+  interface ON (VR.airlink) and `ecore_misplaced` with CPU_1T or CPU_ALL dominant (GAME.ecores). The advice shares a
+  bucket's overlaps among its workloads as it shares its tags; rollups stored before carry none (not measured, never
+  zero), and the two items then keep their two shares of the whole workload time ([advisor.md](advisor.md) §6.2).
+  Retention ([storage.md](storage.md) §10): raw 30 days, L1 365 days; L2,
   label rollups, events, episodes and sessions forever. Labels therefore survive the 30-day raw window.
   Implementation (M6b): `perfy_store::label_rollup`, built by the daily job from the stored per-second records
   (both levels kept forever, L1 included: about 20-40 B per non-empty minute, some 30 KB per active day and
-  11 MB per year at most *(estimate)*); raw retention waits for
+  11 MB per year at most *(estimate)*; version 2 adds 1 B per non-empty bucket and about 3 B per overlap it holds);
+  raw retention waits for
   them ([storage.md](storage.md) §10).
 - The classifier is versioned. The offline recompute over raw data uses the same code and records its version.
 

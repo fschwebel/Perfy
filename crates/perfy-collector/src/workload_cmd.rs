@@ -4,8 +4,9 @@
 //!
 //! - per UTC day and workload, from the L1 label rollups (stored for rolled-up days, computed from raw data for
 //!   the later ones): seconds, seconds per state and per dominant resource (exact, from the state × dominant ×
-//!   workload combinations), ON-seconds per resource and seconds per tag (kept per 60 s bucket, not per
-//!   workload: shared among the bucket's workloads in proportion to their seconds), the confidence sum;
+//!   workload combinations), ON-seconds per resource, seconds per tag and the overlaps of D-17 (kept per 60 s
+//!   bucket, not per workload: shared among the bucket's workloads in proportion to their seconds; the overlaps are
+//!   `None` for a day whose rollup was stored before they were counted), the confidence sum;
 //! - the workload sessions and limiter episodes of the window;
 //! - the median `label.headroom` over the CAPPED seconds of each workload (raw data, 30 days);
 //! - the highest `gpu.vram.dedicated` of the discrete GPU during each AI session (adapter level);
@@ -25,9 +26,9 @@
 use crate::advice_timing::mark;
 use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::workload_rules::{
-    AiPlacement, CoolingClocks, CrossDay, DayAggregate, EpisodeSummary, GameVram, HeadroomDay,
-    LearnedClock, MAX_STRESS_TOOLS, Media, POWER_TAGS, Peaks, ResourceRef, SessionSummary,
-    Unchecked, VramHolder, WorkloadTelemetry, power_union_bound,
+    AiPlacement, CappedFps, CoolingClocks, CrossDay, DayAggregate, EpisodeSummary, GameVram,
+    HeadroomDay, LearnedClock, MAX_STRESS_TOOLS, Media, Overlaps, POWER_TAGS, Peaks, ResourceRef,
+    SessionSummary, Unchecked, VramHolder, WorkloadTelemetry, power_union_bound,
 };
 use perfy_analyze::inventory::DiskClass;
 use perfy_analyze::label::{State, Tag, Tags};
@@ -40,7 +41,7 @@ use perfy_model::identity::EntityKey;
 use perfy_model::sanitize;
 use perfy_model::time::Timestamp;
 use perfy_store::catalogue::SeriesEntry;
-use perfy_store::label_rollup::{LabelBucket, LabelRollup};
+use perfy_store::label_rollup::{AIR_LINK_NET_ON, ECORE_CPU_DOMINANT, LabelBucket, LabelRollup};
 use perfy_store::rollup::Level;
 use perfy_store::view::StoreView;
 use std::collections::{BTreeMap, BTreeSet};
@@ -146,6 +147,8 @@ struct Acc {
     dominant: BTreeMap<ResourceRef, u64>,
     on: BTreeMap<ResourceRef, f64>,
     tags: BTreeMap<u8, f64>,
+    /// D-17: the overlap seconds per code, shared as the tags are.
+    overlaps: BTreeMap<u8, f64>,
 }
 
 /// The active (not IDLE) seconds of each workload code in a bucket.
@@ -225,9 +228,16 @@ fn days(
                 for (bit, s) in &b.tags {
                     *acc.tags.entry(*bit).or_default() += f64::from(*s) * part;
                 }
+                // D-17: an overlap is a part of its tag's seconds, counted over the same seconds, so it is shared
+                // in the same proportion.
+                for (code, s) in &b.overlaps {
+                    *acc.overlaps.entry(*code).or_default() += f64::from(*s) * part;
+                }
             }
         }
         let day = Date::of(r.day);
+        // D-17: a rollup stored before the overlaps did not measure them.
+        let counted = r.overlaps_counted;
         for (w, acc) in by_workload {
             let Some(workload) = Workload::from_code(w) else {
                 continue;
@@ -235,6 +245,15 @@ fn days(
             if acc.seconds == 0 {
                 continue;
             }
+            let overlap = |code: u8| {
+                acc.overlaps
+                    .get(&code)
+                    .map_or(0, |v| v.round().max(0.0) as u64)
+            };
+            let overlaps = counted.then(|| Overlaps {
+                air_link_net: overlap(AIR_LINK_NET_ON.code),
+                ecore_cpu: overlap(ECORE_CPU_DOMINANT.code),
+            });
             out.push(DayAggregate {
                 workload,
                 day,
@@ -259,6 +278,7 @@ fn days(
                     .filter_map(|(bit, v)| Some((tag_of_bit(bit)?, v.round() as u64)))
                     .filter(|(_, v)| *v > 0)
                     .collect(),
+                overlaps,
             });
         }
     }
@@ -2398,6 +2418,11 @@ pub(crate) fn telemetry_read(
                 fps_p50: s.fps_p50,
                 fps_p1: s.fps_p1,
                 game: s.game,
+                // D-15: `None` for summaries stored before it (not measured).
+                fps_capped: s.fps_capped.map(|c| CappedFps {
+                    seconds: c.seconds,
+                    p50: c.p50,
+                }),
             })
         })
         .collect();

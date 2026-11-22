@@ -2083,6 +2083,7 @@ mod tests {
             dominant: Vec::new(),
             on: Vec::new(),
             tags: Vec::new(),
+            overlaps: None,
         };
         let u = workload_use(&[
             row(Workload::Game, 18, 600),
@@ -2209,6 +2210,7 @@ mod tests {
             fps_p50: None,
             fps_p1: None,
             game: None,
+            fps_capped: None,
         };
         let sessions = [
             session(Workload::Game, 0, 100, "game.exe"),
@@ -2340,6 +2342,7 @@ mod tests {
             fps_p50: None,
             fps_p1: None,
             game: None,
+            fps_capped: None,
         };
         let sessions = [session(Workload::Game), session(Workload::Build)];
         let x3d = inventory([96 << 20, 32 << 20]);
@@ -2383,6 +2386,7 @@ mod tests {
             fps_p50: None,
             fps_p1: None,
             game: None,
+            fps_capped: None,
         }
     }
 

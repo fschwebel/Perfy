@@ -28,6 +28,7 @@ fn game(n: i64, seconds: u64, gpu_seconds: u64) -> DayAggregate {
         dominant: vec![(gpu(), gpu_seconds)],
         on: Vec::new(),
         tags: Vec::new(),
+        overlaps: None,
     }
 }
 
@@ -79,6 +80,7 @@ fn the_ai_memory_trend_counts_the_offload_as_the_item_does() {
         dominant: Vec::new(),
         on: vec![(ResourceRef::new(ResourceKind::MemBw, ""), 360)],
         tags: vec![(Tag::Offload, offload)],
+        overlaps: None,
     };
     let days: Vec<DayAggregate> = (0..6)
         .map(|i| ai(6 - i, if i < 3 { 1_440 } else { 3_600 }))
@@ -200,6 +202,7 @@ fn session(w: Workload, n: i64, hour: i64, seconds: i64) -> SessionSummary {
         fps_p50: None,
         fps_p1: None,
         game: None,
+        fps_capped: None,
     }
 }
 

@@ -2340,6 +2340,7 @@ fn the_stored_game_is_display_safe_and_bounded() {
         fps_p50: None,
         fps_p1: None,
         game: Some(game.to_owned()),
+        fps_capped: None,
     };
     let layout = Layout::new(std::iter::empty::<(SeriesId, &SeriesKey)>());
     let long = format!("{}.exe", "g".repeat(100_000));
@@ -2355,6 +2356,19 @@ fn the_stored_game_is_display_safe_and_bounded() {
         );
     }
     assert_eq!(session_row(&session(""), &layout).game, None);
+    // D-15: the frame rate of the CAPPED seconds is stored with the session, a count of 0 included.
+    for (seconds, p50) in [(40, Some(60.0)), (0, None)] {
+        let s = perfy_analyze::session::Session {
+            fps_capped: Some(perfy_analyze::session::CappedFps { seconds, p50 }),
+            ..session("game.exe")
+        };
+        let row = session_row(&s, &layout);
+        assert!(row.valid());
+        assert_eq!(
+            row.fps_capped,
+            Some(perfy_store::labels::CappedFps { seconds, p50 })
+        );
+    }
 }
 
 /// The key of `metric` on `entity` with the source the reference machine stores it from.

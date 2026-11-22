@@ -36,6 +36,10 @@ pub(crate) fn session(start_s: i64, len_s: i64) -> SessionRow {
         fps_p50: None,
         fps_p1: Some(59.5),
         game: Some("game.exe".into()),
+        fps_capped: Some(CappedFps {
+            seconds: 40,
+            p50: Some(59.5),
+        }),
     }
 }
 
@@ -115,6 +119,12 @@ fn rows_that_cannot_be_stored_are_refused_before_the_commit() {
     let mut bad = session(0, 100);
     bad.game = Some(String::new());
     assert!(!w.record_session(bad));
+    // D-15: a median exactly when capped seconds were counted, and a finite one.
+    for (seconds, p50) in [(0, Some(60.0)), (5, None), (5, Some(f64::NAN))] {
+        let mut bad = session(0, 100);
+        bad.fps_capped = Some(CappedFps { seconds, p50 });
+        assert!(!w.record_session(bad), "{seconds} {p50:?}");
+    }
     assert_eq!(w.stage().expect("stage"), 0);
     let read = episodes(
         w.connection(),
@@ -137,11 +147,19 @@ fn blobs_round_trip() {
         fps_p50: None,
         fps_p1: None,
         game: None,
+        fps_capped: None,
         ..s.clone()
     };
     decode_summary(&mut back, &encode_summary(&s)).expect("decode");
     assert_eq!(back, s);
     assert_eq!(back.game.as_deref(), Some("game.exe"));
+    assert_eq!(
+        back.fps_capped,
+        Some(CappedFps {
+            seconds: 40,
+            p50: Some(59.5)
+        })
+    );
     let e = episode(0, 10);
     assert_eq!(decode_top(&encode_top(&e.top)).expect("decode"), e.top);
 }
@@ -154,9 +172,10 @@ fn arbitrary_bytes_never_panic_the_decoders() {
         if rng.chance(0.5)
             && let Some(first) = data.first_mut()
         {
-            *first = match rng.below(3) {
+            *first = match rng.below(4) {
                 0 => VERSION,
                 1 => MEANS_VERSION,
+                2 => GAME_VERSION,
                 _ => SUMMARY_VERSION,
             };
         }
@@ -183,6 +202,7 @@ pub(crate) fn golden_session() -> SessionRow {
         fps_p50: None,
         fps_p1: Some(59.5),
         game: None,
+        fps_capped: None,
     }
 }
 
@@ -197,6 +217,17 @@ pub(crate) fn golden_game_session() -> SessionRow {
     }
 }
 
+/// The session of the version 4 golden (D-15): a GAME session with its game and the frame rate of its CAPPED seconds.
+pub(crate) fn golden_capped_session() -> SessionRow {
+    SessionRow {
+        fps_capped: Some(CappedFps {
+            seconds: 180,
+            p50: Some(59.75),
+        }),
+        ..golden_game_session()
+    }
+}
+
 /// `row` with the summary's fields cleared, the columns kept: what the readers decode into.
 fn columns_of(row: &SessionRow) -> SessionRow {
     SessionRow {
@@ -208,6 +239,7 @@ fn columns_of(row: &SessionRow) -> SessionRow {
         fps_p50: None,
         fps_p1: None,
         game: None,
+        fps_capped: None,
         ..row.clone()
     }
 }
@@ -251,19 +283,129 @@ fn version_2_summaries_still_decode() {
     assert_eq!(back, golden_session());
 }
 
-/// The version 3 layout must never change.
+/// Version 3 summaries (before D-15) still decode, with the game and without the capped frame rate: not measured.
 #[test]
-fn summary_layout_is_stable() {
-    let blob = encode_summary(&golden_game_session());
-    assert_eq!(blob.first(), Some(&SUMMARY_VERSION));
-    perfy_testkit::golden::assert_bytes(&golden("session-summary-v3.hex"), &blob);
+fn version_3_summaries_still_decode() {
+    let text = std::fs::read_to_string(golden("session-summary-v3.hex")).expect("fixture");
     let mut back = columns_of(&golden_game_session());
-    decode_summary(&mut back, &blob).expect("decode");
+    decode_summary(&mut back, &perfy_testkit::golden::from_hex_dump(&text)).expect("decode");
     assert_eq!(back, golden_game_session());
+    assert_eq!(back.fps_capped, None);
 }
 
-/// GAME-TARGET (274): a session without a game writes version 3 with the game bit clear, the version 2 layout
-/// otherwise.
+/// The version 4 layout must never change.
+#[test]
+fn summary_layout_is_stable() {
+    let blob = encode_summary(&golden_capped_session());
+    assert_eq!(blob.first(), Some(&SUMMARY_VERSION));
+    perfy_testkit::golden::assert_bytes(&golden("session-summary-v4.hex"), &blob);
+    let mut back = columns_of(&golden_capped_session());
+    decode_summary(&mut back, &blob).expect("decode");
+    assert_eq!(back, golden_capped_session());
+}
+
+/// D-15: a GAME session without CAPPED seconds keeps the count (0) and no median, so that "none capped" is told apart
+/// from "not measured".
+#[test]
+fn a_session_without_capped_seconds_keeps_a_zero_count() {
+    let row = SessionRow {
+        fps_capped: Some(CappedFps {
+            seconds: 0,
+            p50: None,
+        }),
+        ..golden_game_session()
+    };
+    assert!(row.valid());
+    let mut back = columns_of(&row);
+    decode_summary(&mut back, &encode_summary(&row)).expect("decode");
+    assert_eq!(back, row);
+}
+
+/// D-15: malformed capped frame rates are refused, never a panic: the bit in a version 3 summary, a count without its
+/// median, bytes after it, every prefix.
+#[test]
+fn a_malformed_capped_rate_is_refused() {
+    let good = encode_summary(&golden_capped_session());
+    let decode = |bytes: &[u8]| decode_summary(&mut columns_of(&golden_capped_session()), bytes);
+    assert!(decode(&good).is_ok());
+    let mut as_v3 = good.clone();
+    as_v3[0] = GAME_VERSION;
+    assert!(decode(&as_v3).is_err(), "the capped bit in version 3");
+    // The blob ends with the count (180: 2 bytes) and the median (59 750: 3 bytes).
+    let mut no_median = good.clone();
+    no_median.truncate(good.len() - 3);
+    assert!(decode(&no_median).is_err(), "a count without its median");
+    let mut trailing = good.clone();
+    trailing.push(0);
+    assert!(decode(&trailing).is_err(), "a byte after the median");
+    for n in 0..good.len() {
+        assert!(
+            decode(good.get(..n).unwrap_or_default()).is_err(),
+            "{n} bytes"
+        );
+    }
+}
+
+/// D-15: a row given to the encoder with a count but no median (which `valid` refuses) is written as no capped
+/// second, so the blob decodes.
+#[test]
+fn a_count_without_a_median_is_written_as_none_capped() {
+    let row = SessionRow {
+        fps_capped: Some(CappedFps {
+            seconds: 9,
+            p50: None,
+        }),
+        ..golden_game_session()
+    };
+    let mut back = columns_of(&row);
+    decode_summary(&mut back, &encode_summary(&row)).expect("decode");
+    assert_eq!(
+        back.fps_capped,
+        Some(CappedFps {
+            seconds: 0,
+            p50: None
+        })
+    );
+}
+
+/// D-15: a database written before version 4 (its sessions hold version 3 summaries) opens and its sessions read,
+/// their capped frame rate not measured (`None`), never zero.
+#[test]
+fn sessions_stored_before_version_4_read_as_not_measured() {
+    let dir = TestDir::new("labels-v3-db");
+    let conn = crate::db::open(&dir.join("l.db"), crate::db::Access::ReadWrite).expect("open");
+    let text = std::fs::read_to_string(golden("session-summary-v3.hex")).expect("fixture");
+    let row = golden_game_session();
+    conn.execute(
+        "INSERT INTO workload_session (workload, start_ts, end_ts, seconds, version, summary) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![
+            i64::from(row.workload),
+            row.start.micros(),
+            row.end.micros(),
+            i64::from(row.seconds),
+            i64::from(row.version),
+            perfy_testkit::golden::from_hex_dump(&text),
+        ],
+    )
+    .expect("a version 3 row");
+    let mut later = golden_capped_session();
+    later.start = row.end;
+    later.end = Timestamp::from_micros(row.end.micros() + 300 * SECOND);
+    insert_session(&conn, &later).expect("a version 4 row");
+    let read = sessions(
+        &conn,
+        Timestamp::from_micros(0),
+        Timestamp::from_micros(i64::MAX),
+    )
+    .expect("read");
+    assert!(read.corrupt.is_empty());
+    let capped: Vec<Option<CappedFps>> = read.rows.iter().map(|r| r.fps_capped).collect();
+    assert_eq!(capped, [None, later.fps_capped]);
+}
+
+/// GAME-TARGET (274), D-15: a session without a game or a capped frame rate writes the current version with those
+/// bits clear, the version 2 layout otherwise.
 #[test]
 fn a_summary_without_a_game_differs_from_version_2_by_its_version_byte_only() {
     let text = std::fs::read_to_string(golden("session-summary-v2.hex")).expect("fixture");
@@ -301,7 +443,7 @@ fn a_malformed_game_is_refused() {
     assert!(decode(&as_v2).is_err(), "the game bit in version 2");
     let unknown_bit = with(&|b| {
         if let Some(f) = b.get_mut(flags_at) {
-            *f |= 8;
+            *f |= 16;
         }
     });
     assert!(decode(&unknown_bit).is_err(), "an unknown flag bit");

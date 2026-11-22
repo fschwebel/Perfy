@@ -315,6 +315,7 @@ fn build(data: &Path, now: i64) -> StoreView {
         fps_p50: (workload == Workload::Game).then_some(120.0),
         fps_p1: (workload == Workload::Game).then_some(70.0),
         game: None,
+        fps_capped: None,
     };
     let first_day = first.div_euclid(DAY) * DAY;
     for d in 0..=DAYS {
