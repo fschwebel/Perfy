@@ -21,6 +21,7 @@ GAME: 2 sessions, 8.0 h on 2 days, mean confidence 0.82 (High)
   GAME.vram VRAM spill: early signal (cost free, score 0.018, confidence Low)
     Graphics memory (VRAM) was under pressure in 6.2 % of 8.0 h of gaming over 2 days, and the game's data spilled to system memory in 2.1 %: the GPU then waits for the slower system memory, which shows as stutter. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
+      - telemetry device: GPU 1002:7550
       - telemetry label.role.vram: graphics memory under pressure 6.2 % of gaming time
       - telemetry label.tags: spilled to system memory 2.1 % of gaming time
       - telemetry recurrence: the graphics memory was under pressure for 10 min or more on 2 days (2026-10-03, 2026-10-04); advice needs 3 days
@@ -37,6 +38,7 @@ GAME: 2 sessions, 8.0 h on 2 days, mean confidence 0.82 (High)
     Evidence:
       - cause: not attributed: no stored episode covers these seconds
       - when: no episode stored
+      - telemetry device: DISK WDC WD60EZAZ-00SF3B0
       - telemetry label.role.disk: hard disk limited 5.6 % of gaming time
       - telemetry label.tags: stutter while loading from the disk 2 min while gaming
       - telemetry recurrence: a hard disk limited the game or it stuttered while loading for 1 min or more on 2 days (2026-10-03, 2026-10-04); advice needs 3 days
@@ -136,6 +138,7 @@ AI: 1 session, 0.3 h on 1 day, mean confidence 0.82 (High)
   AI.vram Model larger than VRAM: early signal (cost free, score 0.098, confidence Low)
     Graphics memory (VRAM) was under pressure in 33 % of 20 min of local AI use over 1 day: the model, its context or other programs used nearly all of it, so part of the model may have waited in the slower system memory. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
+      - telemetry device: GPU 1002:7550
       - telemetry label.role.vram: graphics memory under pressure 33 % of local AI time
       - telemetry gpu.vram.dedicated: 14.7 GiB in a typical local AI session, highest 14.7 GiB (adapter level)
       - telemetry recurrence: the graphics memory was under pressure for 5 min or more on 1 day (2026-10-03); advice needs 3 days

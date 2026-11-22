@@ -1,8 +1,9 @@
 //! Declined advice items (251 ADVICE-DECLINE, DEC-208; ui.md §3.7): an item the user declined leaves the list, its
 //! count and the side-bar badge and is listed under "Declined" ("declined on 2026-11-15; comes back by itself if
-//! ...") until the user undoes it, or until its finding changes enough to be a different finding: another device, a
-//! higher severity, or (D-18, item 393) a workload or cross-workload item that becomes advice after it was declined
-//! as an early signal or as information.
+//! ...") until the user undoes it, or until its finding changes enough to be a different finding: another device (for
+//! a workload or cross-workload item, another graphics card or drive from item 396), a higher severity, or (D-18,
+//! item 393) a workload or cross-workload item that becomes advice after it was declined as an early signal or as
+//! information.
 //!
 //! A decline is kept in the window's own per-user settings (`ui.toml`, `[advice] declined`, `prefs`), keyed by the
 //! item's id (its rule and check, "D2 stability watch", "GAME.vram"), with the UTC date, a fingerprint of the devices
@@ -12,11 +13,17 @@
 //!   finding is about (`gpu.1`, `disk.0`, `memory.2`, `display.0`, `path.001`: a family and an instance) with the
 //!   identity of that device where the evidence carries it (a name, model, part number, PCI device, slot locator or
 //!   folder). Readings that change from one evaluation to the next (telemetry shares, facts, dates) are not in it, so
-//!   that a decline holds while the same device keeps the same finding. Inventory evidence is the one form in which
-//!   an item names a device on the wire: a workload or cross-workload item has no resource field, so its device
-//!   counts when its evidence names it (GAME.display's `display.0`, AI.membw's `memory.0`); a drive named only inside
-//!   a summary sentence (GAME.disk, X.nvme, X.hdd) is not read out of the wording, which would bring declined items
-//!   back whenever the analysis rewords them.
+//!   that a decline holds while the same device keeps the same finding. A workload or cross-workload item has no
+//!   resource field on the wire: it names its device by inventory evidence (GAME.display's `display.0`, AI.membw's
+//!   `memory.0`) or, from item 396 (D-18), by device lines ([`DEVICE_SOURCE`], "GPU 1002:7550" for the graphics card
+//!   of a GPU or VRAM item, "DISK WDC WD60EZAZ" for the drives of GAME.disk, X.nvme and X.hdd), which the fingerprint
+//!   covers too. The drive named inside a summary sentence is not read out of the wording, which would bring declined
+//!   items back whenever the analysis rewords them.
+//! - Declines stored before item 396 hold the fingerprint without the device lines ([`former_fingerprint`]); a decline
+//!   made while the item named no device holds the same. Such a decline cannot tell the device, so it keeps holding
+//!   whichever device the item names, while a decline made with the device lines comes back when they name another
+//!   device (or none). A build before item 396 does not read the device lines: a decline made with them does not hold there, and
+//!   the item shows again (the safe side).
 //! - The level ([`level`]) of a setup check is its severity (Info 0, Warning 1, Critical 2) twice, plus one
 //!   for an Alert. A workload or cross-workload item has no severity: its level is its phase (D-18), -1 while it is
 //!   not to act on (an early signal, or information) and 0 once it is advice. A higher level brings the item back; a
@@ -91,6 +98,11 @@ pub fn level(item: &AdviceItem) -> i8 {
 /// The inventory fields that name a device (its identity), whose values go into the fingerprint.
 const IDENTITY_FIELDS: [&str; 6] = ["name", "model", "part_number", "device", "locator", "dir"];
 
+/// The wire source of a device line (D-18, item 396): `telemetry device`, the series
+/// `perfy_analyze::advice::workload_rules::DEVICE`, whose value names the graphics card or drive a workload or
+/// cross-workload item is about ("GPU 1002:7550", "DISK WDC WD60EZAZ").
+pub const DEVICE_SOURCE: &str = "telemetry device";
+
 /// The device an inventory key is about, `family.N` (`gpu.1.bar_max` is `gpu.1`), and the key's last field.
 fn device_of(key: &str) -> Option<(&str, &str)> {
     let mut end = 0;
@@ -130,8 +142,17 @@ fn devices(item: &AdviceItem) -> Vec<(&str, Option<&str>)> {
         .collect()
 }
 
-/// The fingerprint of a finding: its id, and the devices of its inventory evidence with their identity.
-pub fn fingerprint(item: &AdviceItem) -> u64 {
+/// The values of an item's device lines ([`DEVICE_SOURCE`], D-18, item 396), in the evidence's order.
+fn device_lines(item: &AdviceItem) -> Vec<&str> {
+    item.evidence
+        .iter()
+        .filter(|e| e.source.as_str() == DEVICE_SOURCE)
+        .map(|e| e.value.as_str())
+        .collect()
+}
+
+/// The parts of the inventory devices: each device, and each device with its identity.
+fn inventory_parts(item: &AdviceItem) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     for (device, identity) in devices(item) {
         parts.push(device.to_owned());
@@ -139,6 +160,11 @@ pub fn fingerprint(item: &AdviceItem) -> u64 {
             parts.push(format!("{device}={identity}"));
         }
     }
+    parts
+}
+
+/// FNV-1a over the item's key and `parts`, sorted and without repeats.
+fn hash(item: &AdviceItem, mut parts: Vec<String>) -> u64 {
     parts.sort();
     parts.dedup();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -149,23 +175,47 @@ pub fn fingerprint(item: &AdviceItem) -> u64 {
     hash
 }
 
-/// The decline of `item` when it still holds: the same fingerprint and no higher level.
+/// The fingerprint of a finding: its id, the devices of its inventory evidence with their identity, and the devices
+/// its device lines name (D-18, item 396). An item without a device line has its [`former_fingerprint`].
+pub fn fingerprint(item: &AdviceItem) -> u64 {
+    let mut parts = inventory_parts(item);
+    parts.extend(
+        device_lines(item)
+            .into_iter()
+            .map(|d| format!("device={d}")),
+    );
+    hash(item, parts)
+}
+
+/// The fingerprint without the device lines: the one a build before item 396 computed and stored, and the one of a
+/// decline made while the item named no device.
+pub fn former_fingerprint(item: &AdviceItem) -> u64 {
+    hash(item, inventory_parts(item))
+}
+
+/// The decline of `item` when it still holds: the same finding and no higher level. The same finding: the
+/// [`fingerprint`], or the [`former_fingerprint`] for a decline that names no device line (one stored before item
+/// 396, or made while the item named no device), which cannot tell the device and so holds whichever the item names
+/// now: an item that stayed the same never comes back.
 pub fn holding<'a>(declines: &'a Declines, item: &AdviceItem) -> Option<&'a Declined> {
-    declines
-        .get(&key(item))
-        .filter(|d| d.fingerprint == fingerprint(item) && level(item) <= d.level)
+    declines.get(&key(item)).filter(|d| {
+        (d.fingerprint == fingerprint(item) || d.fingerprint == former_fingerprint(item))
+            && level(item) <= d.level
+    })
 }
 
 /// What brings a declined item back by itself, besides Undo (T5-05, D-18), as what follows "if it": "concerns another
 /// device" ("another folder" when its devices are PATH folders) while its fingerprint covers a device; for a setup
 /// check, "becomes more severe" below Critical and "becomes an alert" while it is none; for a workload or
 /// cross-workload item declined before it was advice, "becomes advice". `level` is the level the decline holds: the
-/// item's [`level`] when it was declined.
-pub fn returns(item: &AdviceItem, level: i8) -> Vec<&'static str> {
+/// item's [`level`] when it was declined. `lines` tells whether the decline covers the item's device lines (item 396):
+/// one that holds through the [`former_fingerprint`] does not, and only its inventory devices bring it back.
+pub fn returns(item: &AdviceItem, level: i8, lines: bool) -> Vec<&'static str> {
     let mut out = Vec::new();
     let devices = devices(item);
-    if !devices.is_empty() {
-        let folders = devices.iter().all(|(d, _)| d.starts_with("path."));
+    let lines = lines && !device_lines(item).is_empty();
+    if lines || !devices.is_empty() {
+        let folders = !lines && devices.iter().all(|(d, _)| d.starts_with("path."));
         out.push(if folders {
             "concerns another folder"
         } else {
@@ -195,9 +245,9 @@ fn either(parts: &[&str]) -> String {
 }
 
 /// The hover text of "Decline" in an item's open row (T5-05, D-18): what declining does, and what brings the item back
-/// by itself ([`returns`] at the item's level now).
+/// by itself ([`returns`] at the item's level now; a decline made now covers its device lines).
 pub fn hover(item: &AdviceItem) -> String {
-    let back = returns(item, level(item));
+    let back = returns(item, level(item), true);
     if back.is_empty() {
         "Hides this item until you undo it under Declined".to_owned()
     } else {
@@ -209,9 +259,14 @@ pub fn hover(item: &AdviceItem) -> String {
 }
 
 /// What a line under Declined says after its date (D-18): "comes back by itself if it becomes advice", or "comes back
-/// only when you undo it" when nothing else brings it back ([`returns`] at the level the decline holds).
+/// only when you undo it" when nothing else brings it back ([`returns`] at the level the decline holds, with the
+/// device lines when the decline holds through the [`fingerprint`] that covers them).
 pub fn back_text(item: &AdviceItem, declined: &Declined) -> String {
-    let back = returns(item, declined.level);
+    let back = returns(
+        item,
+        declined.level,
+        declined.fingerprint == fingerprint(item),
+    );
     if back.is_empty() {
         "comes back only when you undo it".to_owned()
     } else {
@@ -447,6 +502,101 @@ mod tests {
         );
     }
 
+    /// A workload item as the service sends it from item 396: GAME.vram with the device line of its graphics card.
+    fn on_card(card: &str, state: ItemState) -> AdviceItem {
+        let mut item = workload("GAME.vram", state);
+        item.evidence.insert(0, ev(DEVICE_SOURCE, card));
+        item
+    }
+
+    /// D-18 (item 396): a workload item declined with the device line of its graphics card stays declined while it
+    /// names the same card (its readings may change) and comes back by itself once it names another card; the hover
+    /// and the Declined line say so.
+    #[test]
+    fn a_workload_item_declined_for_one_card_comes_back_on_another() {
+        let mut declines = Declines::new();
+        let declined = on_card("GPU 1002:7550", ItemState::Advised);
+        decline(&mut declines, &declined, "2026-11-15");
+        let mut readings = declined.clone();
+        readings.evidence[1].value =
+            Line("graphics memory under pressure 9 % of gaming time".to_owned());
+        assert!(holding(&declines, &readings).is_some(), "the same card");
+        assert!(
+            holding(&declines, &on_card("GPU 10DE:2684", ItemState::Advised)).is_none(),
+            "another card"
+        );
+        assert_eq!(
+            hover(&declined),
+            "Hides this item until you undo it under Declined. It also comes back by itself if it concerns another \
+             device"
+        );
+        let d = holding(&declines, &declined).expect("declined");
+        assert_eq!(
+            back_text(&declined, d),
+            "comes back by itself if it concerns another device"
+        );
+        let drives = AdviceItem {
+            evidence: vec![
+                ev(DEVICE_SOURCE, "DISK Fixture HDD A"),
+                ev(DEVICE_SOURCE, "DISK Fixture HDD B"),
+            ],
+            ..workload("X.hdd", ItemState::Advised)
+        };
+        let mut declines = Declines::new();
+        decline(&mut declines, &drives, "2026-11-15");
+        let mut swapped = drives.clone();
+        swapped.evidence[1].value = Line("DISK Fixture HDD C".to_owned());
+        assert!(holding(&declines, &swapped).is_none(), "another drive");
+        let mut reordered = drives.clone();
+        reordered.evidence.reverse();
+        assert!(
+            holding(&declines, &reordered).is_some(),
+            "the same drives in another order"
+        );
+    }
+
+    /// D-18 (item 396): a decline stored before the device lines (the fingerprint of the item without them, level 0 as
+    /// before item 393) cannot tell the card: it holds whichever card the item names, and its Declined line does not
+    /// promise a return on another device. A decline made while the item named no device holds the same way.
+    #[test]
+    fn a_decline_stored_before_the_device_lines_holds_whatever_the_card() {
+        let before = workload("GAME.vram", ItemState::Advised);
+        let stored = format!("2026-11-15 {:016x} 0 GAME.vram", fingerprint(&before));
+        let (key, d) = parse_line(&stored).expect("the former form reads");
+        let declines: Declines = [(key, d)].into();
+        for card in ["GPU 1002:7550", "GPU 10DE:2684"] {
+            let now = on_card(card, ItemState::Advised);
+            assert_ne!(fingerprint(&now), former_fingerprint(&now), "{card}");
+            let d = holding(&declines, &now).expect(card);
+            assert_eq!(
+                back_text(&now, d),
+                "comes back only when you undo it",
+                "{card}"
+            );
+        }
+    }
+
+    /// The page reads the device lines under the source the analysis writes them with.
+    #[test]
+    fn the_device_source_is_the_one_the_analysis_writes() {
+        let source = perfy_analyze::advice::Source::Telemetry(
+            perfy_analyze::advice::workload_rules::DEVICE.to_owned(),
+        );
+        assert_eq!(source.text(), DEVICE_SOURCE);
+    }
+
+    /// An item without a device line keeps the fingerprint builds before item 396 computed (pinned here), so that the
+    /// declines stored for it hold as before.
+    #[test]
+    fn an_item_without_a_device_line_keeps_its_fingerprint() {
+        let setup = item("D11");
+        assert_eq!(fingerprint(&setup), former_fingerprint(&setup));
+        assert_eq!(fingerprint(&setup), 0xeb68_5bd0_5274_e02a);
+        let workload = workload("GAME.vram", ItemState::Advised);
+        assert_eq!(fingerprint(&workload), former_fingerprint(&workload));
+        assert_eq!(fingerprint(&workload), 0x9dc1_2e53_f815_da4e);
+    }
+
     /// T5-05, D-18: the hover text of "Decline" and the Declined line say what brings an item back by itself, and only
     /// what can: another device (a folder for PATH folders), a higher severity, an alert, advice.
     #[test]
@@ -473,7 +623,7 @@ mod tests {
             ..item("D6")
         };
         assert_eq!(
-            returns(&warning_alert, level(&warning_alert)),
+            returns(&warning_alert, level(&warning_alert), true),
             ["becomes more severe"]
         );
         let critical = AdviceItem {
@@ -481,7 +631,7 @@ mod tests {
             ..item("D11")
         };
         assert_eq!(
-            returns(&critical, level(&critical)),
+            returns(&critical, level(&critical), true),
             ["concerns another device", "becomes an alert"]
         );
         let path = AdviceItem {
@@ -491,7 +641,10 @@ mod tests {
             ],
             ..item("D8")
         };
-        assert_eq!(returns(&path, level(&path))[0], "concerns another folder");
+        assert_eq!(
+            returns(&path, level(&path), true)[0],
+            "concerns another folder"
+        );
         let early = workload("BUILD.cpu", ItemState::EarlySignal);
         assert_eq!(
             hover(&early),

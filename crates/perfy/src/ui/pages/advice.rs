@@ -2282,6 +2282,8 @@ mod tests {
         assert_eq!(evidence_label("fact vsync_quantised"), "Vsync quantised");
         assert_eq!(evidence_label("derived x3d_misplaced"), "X3D misplaced");
         assert_eq!(evidence_label("telemetry data period"), "Data period");
+        // Item 396: the device line of a workload item.
+        assert_eq!(evidence_label(decline::DEVICE_SOURCE), "Device");
         assert_eq!(
             evidence_label("telemetry disk.wear"),
             crate::ui::model::metric_label("disk.wear", "")

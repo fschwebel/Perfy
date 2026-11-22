@@ -1141,6 +1141,18 @@ fn is_nvme(r: &ResourceRef) -> bool {
     r.kind == ResourceKind::Disk && r.media == Some(Media::Nvme)
 }
 
+/// An episode X.nvme counts: an NVMe drive's, tagged `nvme_thermal` (249: the tag set is per second, not per device,
+/// so an HDD episode in the same second carries the tag too).
+fn nvme_throttled(e: &EpisodeSummary) -> bool {
+    is_nvme(&e.resource) && e.tags.contains(Tag::NvmeThermal)
+}
+
+/// An episode X.hdd counts: a hard disk's, tagged `smr_cliff` (249: an NVMe episode in a second another disk tagged is
+/// not this one).
+fn hdd_slowed(e: &EpisodeSummary) -> bool {
+    hdd(&e.resource) && e.tags.contains(Tag::SmrCliff)
+}
+
 /// The UTC days whose seconds, summed over the day's rows, reached [`RECURRENCE_SECONDS`]. DEC-213 (278, BC-2956): a
 /// cross item's day is the PC's day, so 6 min of compiling and 6 min of gaming make a day with 12 min; before, each
 /// workload's row had to reach the minimum alone.
@@ -6313,11 +6325,7 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
     // NVMe thermal: ≥ 3 NVMe episodes tagged nvme_thermal, on ≥ 2 days for normal advice (H1-05).
     // 249 (AR-08): the tag set is per second, not per device, so only the episodes of an NVMe drive count (an HDD
     // episode in the same second carries the tag too).
-    let nvme: Vec<&EpisodeSummary> = t
-        .episodes
-        .iter()
-        .filter(|e| is_nvme(&e.resource) && e.tags.contains(Tag::NvmeThermal))
-        .collect();
+    let nvme: Vec<&EpisodeSummary> = t.episodes.iter().filter(|e| nvme_throttled(e)).collect();
     if nvme.len() >= NVME_THERMAL_EPISODES {
         let names: BTreeSet<&str> = nvme.iter().map(|e| e.resource.name.as_str()).collect();
         let days = episode_days(&nvme);
@@ -6407,18 +6415,12 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
         let reason = episode_reason(nvme.len(), days, &recurrence, met);
         sure(&mut item, &reason);
         // DEC-206: the programs whose I/O the throttled episodes carried.
-        with_cause(&mut item, t, ResourceKind::Disk, |e| {
-            is_nvme(&e.resource) && e.tags.contains(Tag::NvmeThermal)
-        });
+        with_cause(&mut item, t, ResourceKind::Disk, nvme_throttled);
         out.push(item);
     }
     // Hard disk write cliff: ≥ 2 smr_cliff episodes (H1-20); "SMR" only when the facts file says the model is.
     // 249 (AR-08): the episodes of a hard disk only: an NVMe episode in a second another disk tagged is not this one.
-    let smr: Vec<&EpisodeSummary> = t
-        .episodes
-        .iter()
-        .filter(|e| hdd(&e.resource) && e.tags.contains(Tag::SmrCliff))
-        .collect();
+    let smr: Vec<&EpisodeSummary> = t.episodes.iter().filter(|e| hdd_slowed(e)).collect();
     if smr.len() >= HDD_CLIFF_EPISODES {
         let names: BTreeSet<&str> = smr.iter().map(|e| e.resource.name.as_str()).collect();
         let days = episode_days(&smr);
@@ -6511,9 +6513,7 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 .extend(steps.into_iter().map(|s| format!("An option: {s}")));
         }
         // DEC-206: the programs that wrote in the slowed episodes.
-        with_cause(&mut item, t, ResourceKind::Disk, |e| {
-            hdd(&e.resource) && e.tags.contains(Tag::SmrCliff)
-        });
+        with_cause(&mut item, t, ResourceKind::Disk, hdd_slowed);
         out.push(item);
     }
     // Network (H1-21): only a Wi-Fi link that was weak at least 3 times gives an item (a wired link, D7); a slow
@@ -6659,6 +6659,8 @@ pub fn evaluate(inputs: &WorkloadInputs<'_>) -> WorkloadAdvice {
             Workload::Render => render::render(&ctx, &a, rules_met, &mut items),
             Workload::Vm | Workload::Media | Workload::Other => {}
         }
+        // D-18 (item 396): the graphics card or drives each item is about, for the window's declines.
+        device::identify(&ctx, Some((w, &a)), &mut items);
         settle_steps(&mut items);
         rank(&mut items);
         super::workload_history::annotate(
@@ -6715,6 +6717,7 @@ pub fn evaluate(inputs: &WorkloadInputs<'_>) -> WorkloadAdvice {
     }
     let mut cross_items = Vec::new();
     cross(&ctx, &aggs, &mut cross_items);
+    device::identify(&ctx, None, &mut cross_items);
     settle_steps(&mut cross_items);
     rank(&mut cross_items);
     super::workload_history::annotate_cross(&mut cross_items, &t.days);
@@ -7005,6 +7008,11 @@ mod gpu;
 /// The RENDER rules (DEC-172).
 #[path = "workload_render.rs"]
 mod render;
+
+/// The graphics card or drives an item is about (D-18, item 396).
+#[path = "workload_device.rs"]
+mod device;
+pub use device::{DEVICE, MAX_DEVICES, is_device};
 
 #[cfg(test)]
 #[path = "workload_rules_tests.rs"]

@@ -1589,6 +1589,19 @@ D14, X.power, X.cooling, X.vrm, BUILD.cpu, D12 and D1's flash step use laptop te
   groups below for information, early signals (with the dates of their data), passing checks, checks waiting for
   data, declined items and the details (telemetry window, inventory, inputs, each workload's evidence);
   not-applicable checks are not shown.
+- **Device lines** (D-18, DEC-246, item 396, `workload_rules::device`): a workload or cross-workload item about one
+  graphics card or about drives carries one evidence line per device with the source `telemetry device`
+  (`workload_rules::DEVICE`) and the resource as the classifier names it, never a serial number: `GPU 1002:7550` (the
+  card's PCI vendor and device ids) for GAME.gpu, GAME.vram, GAME.gpupower, VR.gpu, VR.encoder, VR.gpupower,
+  AI.vram, AI.bandwidth, AI.vramtaken, AI.kvgrowth, RENDER.gpu and RENDER.vram (the card with the most limiting
+  seconds in the workload's time for a GPU item, the most VRAM ON seconds for a VRAM item, each falling back on the
+  other); `DISK <model>` for the hard disks GAME.disk names (else those of the game's sessions and disk episodes),
+  the NVMe drives of X.nvme's throttling episodes and the hard disks of X.hdd's write-slowdown episodes (at most 4,
+  in name order). The lines follow the cause and when lines, before the rule's own evidence, so that the wire's cap
+  of 16 evidence lines keeps them. The other items have none (processor, memory, display, network, settings, and
+  AI.wronggpu, which is about the choice between two GPUs). A source label, not a field: the item's layout is
+  unchanged. The window's decline fingerprint takes them, so that an item declined for one card or drive comes back
+  by itself when it concerns another ([ui.md](ui.md) §3.7, Declined); the evidence list shows them as "Device".
 - **Cause and episodes on the wire** (DEC-206): an episode-based item carries its cause and its episodes as evidence
   lines with the reserved sources `cause` and `when` (`perfy_wire::advice::EVIDENCE_CAUSE`, `EVIDENCE_WHEN`), the
   cause first. The UI protocol only adds messages between versions, never fields, so the item's layout is unchanged

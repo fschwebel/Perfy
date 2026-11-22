@@ -1534,19 +1534,26 @@ over per-section summary cards.
   The decline is kept in the window's per-user settings (`ui.toml`, `[advice] declined`, written at once): one string
   per item, "<UTC date> <fingerprint> <level> <item id>", the id (rule and check) last since it may hold spaces, at
   most 128. The item returns when undone, or when its finding becomes another one: the fingerprint (FNV-1a over the
-  id and the devices of its inventory evidence, `gpu.1`, `disk.0`, `display.0`, with the identity fields a name,
-  model, part number, PCI device, slot locator or folder) differs, or its level is higher; changing readings, facts,
-  dates and a lower level keep it declined. The level of a setup check is its severity twice (Info 0, Warning 1,
-  Critical 2) plus one for an Alert. A workload or cross-workload item has no severity and is never an
-  alert: its level is its phase (D-18, item 393), -1 while it is an early signal or information and 0 once it is
-  advice, so an early signal declined comes back once it becomes advice, and advice declined stays declined when it
-  falls back to an early signal. Such an item names a device only through its inventory evidence (GAME.display's
-  `display.0`, AI.membw's `memory.0`), which the fingerprint covers as for a setup check: the wire item has no
-  resource field, and a drive named only inside a summary sentence (GAME.disk, X.nvme, X.hdd) is not read out of the
-  wording, since a rewording would bring declined items back. Declines stored before item 393 keep their form: the
-  level 0 they hold for every workload item reads as declined at the advice phase, the reading that never brings
-  back an item that stayed the same (an early signal declined then stays declined when it becomes advice: the stored
-  form cannot tell); a build before item 393 refuses the level -1 and shows that item again. The hover text of
+  id, the devices of its inventory evidence, `gpu.1`, `disk.0`, `display.0`, with the identity fields a name,
+  model, part number, PCI device, slot locator or folder, and its device lines) differs, or its level is higher;
+  changing readings, facts, dates and a lower level keep it declined. The level of a setup check is its severity
+  twice (Info 0, Warning 1, Critical 2) plus one for an Alert. A workload or cross-workload item has no severity and
+  is never an alert: its level is its phase (D-18, item 393), -1 while it is an early signal or information and 0
+  once it is advice, so an early signal declined comes back once it becomes advice, and advice declined stays
+  declined when it falls back to an early signal. Such an item has no resource field on the wire: it names its
+  device through its inventory evidence (GAME.display's `display.0`, AI.membw's `memory.0`) or, from item 396 (D-18),
+  through device lines with the source `telemetry device` ([advisor.md](advisor.md) §7): the graphics card of a GPU
+  or VRAM item by its PCI vendor and device ids (`GPU 1002:7550`), the drives of GAME.disk, X.nvme and X.hdd by model
+  (`DISK WDC WD60EZAZ`), shown as "Device" in the item's evidence. A drive named inside a summary sentence is not read
+  out of the wording, since a rewording would bring declined items back. A decline made with device lines comes back
+  once they name another device (or none). A decline stored before item 396, or made while the item named no device,
+  holds the fingerprint without the device lines: it cannot tell the device and holds whichever the item names, so an
+  item that stayed the same never comes back, and its line under Declined does not promise a return on another device.
+  A build before item 396 does not read the device lines: a decline made with them does not hold there, and the item
+  shows again. Declines stored before item 393 keep their form: the level 0 they hold for every workload item reads
+  as declined at the advice phase, the reading that never brings back an item that stayed the same (an early signal
+  declined then stays declined when it becomes advice: the stored form cannot tell); a build before item 393 refuses
+  the level -1 and shows that item again. The hover text of
   "Decline" says what brings the item back, for that item (T5-05, D-18): "Hides this item until you undo it under
   Declined. It also comes back by itself if it concerns another device, becomes more severe or becomes an alert"
   ("another folder" for PATH folders; "becomes more severe" below Critical, "becomes an alert" while it is none,
@@ -1625,10 +1632,12 @@ over per-section summary cards.
   report's groups and order), and the unit tests of `groups`. Declines: `tests/ui_advice_decline.rs` (dark and
   light: decline and undo with the count and the badge, the settings file written and read by the next window, a
   changed device or a higher severity bringing the item back, an early signal declined coming back once it is
-  advice, a decline stored before item 393 still holding, what the Declined line says brings the item back, a
-  damaged or missing file ignored), the unit tests of `decline` (fingerprint, level and phase, a former stored line,
-  what brings an item back, stored lines, the cap) and of `prefs` (the `[advice]` round trip), and `tests/report.rs`
-  (the "Declined" group).
+  advice, a decline stored before item 393 still holding, a workload item declined for one graphics card coming
+  back on another and a decline stored before item 396 holding whatever the card, what the Declined line says brings
+  the item back, a damaged or missing file ignored), the unit tests of `decline` (fingerprint, level and phase, device
+  lines, former stored lines, the fingerprint of an item without a device line pinned, what brings an item back,
+  stored lines, the cap) and of `prefs` (the `[advice]` round trip), and `tests/report.rs` (the "Declined" group).
+  The device lines themselves: the unit tests of `workload_rules::device` in perfy-analyze.
 
 ### 3.8 About (DEC-212; Sensors & coverage, M5, until item 277)
 

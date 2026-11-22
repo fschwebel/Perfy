@@ -2,8 +2,9 @@
 //! in dark and light themes: "Decline" in an open row moves the item to "Declined" ("declined on <date>; comes back
 //! ...") and out of the list, its count and the side-bar badge; "Undo" brings it back; the decline is kept in the
 //! window's settings (`ui.toml`) and read again by the next window; a finding that changes (another device, a higher
-//! severity, an early signal that becomes advice, D-18) comes back, and a decline stored before item 393 keeps
-//! working; a damaged or missing store is ignored.
+//! severity, an early signal that becomes advice, D-18; another graphics card named by a device line, item 396) comes
+//! back, and a decline stored before item 393 or before the device lines keeps working; a damaged or missing store is
+//! ignored.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -299,6 +300,87 @@ fn a_changed_finding_comes_back_in_both_themes() {
         higher.workloads[0].items[0].severity = Some(ItemSeverity::Critical);
         let h = window(higher, &path, look);
         assert_eq!(value_of(&h, "Advice count"), "5 to act on");
+    }
+}
+
+/// The fixture with GAME.vram naming its graphics card in a device line, as the service sends it from item 396.
+fn with_card(card: &str) -> AdviceReply {
+    let mut reply = docs::advice();
+    let vram = reply.workloads[0]
+        .items
+        .iter_mut()
+        .find(|i| i.id.as_str() == "GAME.vram")
+        .expect("GAME.vram");
+    vram.evidence.insert(
+        0,
+        perfy_wire::advice::EvidenceLine {
+            source: Line(perfy::ui::pages::advice::decline::DEVICE_SOURCE.to_owned()),
+            value: Line(card.to_owned()),
+        },
+    );
+    reply
+}
+
+/// D-18 (item 396): a workload item declined while it names its graphics card says under Declined that another device
+/// brings it back, stays declined in the next window while it names the same card, and comes back once it names
+/// another card. In both themes.
+#[test]
+fn a_workload_item_declined_for_one_card_comes_back_on_another_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let dir = TempDir::new("advice-decline-card");
+        let path = dir.0.join("Perfy").join("ui.toml");
+        let mut h = window(with_card("GPU 1002:7550"), &path, look);
+        decline_vram(&mut h);
+        open_section(&mut h, "Declined (1)");
+        assert_eq!(
+            value_of(&h, "GAME.vram declined"),
+            format!(
+                "VRAM spill: declined on {}; comes back by itself if it concerns another device",
+                today()
+            )
+        );
+        drop(h);
+        let h = window(with_card("GPU 1002:7550"), &path, look);
+        assert_eq!(value_of(&h, "Advice count"), "4 to act on", "the same card");
+        drop(h);
+        let h = window(with_card("GPU 10DE:2684"), &path, look);
+        assert_eq!(value_of(&h, "Advice count"), "5 to act on", "another card");
+        assert!(has_value(&h, "GAME.vram finding"));
+        assert!(h.query_by_label_contains("Declined (").is_none());
+    }
+}
+
+/// D-18 (item 396): a decline stored before the device lines (the fingerprint of the item without them) cannot tell
+/// the card: it holds whichever card the item names now, and its line says that only Undo brings the item back. In
+/// both themes.
+#[test]
+fn a_decline_stored_before_the_device_lines_holds_whatever_the_card_in_both_themes() {
+    let before = docs::advice();
+    let item = before.workloads[0]
+        .items
+        .iter()
+        .find(|i| i.id.as_str() == "GAME.vram")
+        .expect("GAME.vram");
+    let fingerprint = perfy::ui::pages::advice::decline::fingerprint(item);
+    for look in [DARK, LIGHT] {
+        for card in ["GPU 1002:7550", "GPU 10DE:2684"] {
+            let dir = TempDir::new("advice-decline-before-card");
+            let path = dir.0.join("Perfy").join("ui.toml");
+            std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+            std::fs::write(
+                &path,
+                format!("[advice]\ndeclined = [\"2026-11-15 {fingerprint:016x} 0 GAME.vram\"]\n"),
+            )
+            .expect("a settings file written before the device lines");
+            let mut h = window(with_card(card), &path, look);
+            assert_eq!(value_of(&h, "Advice count"), "4 to act on", "{card}");
+            open_section(&mut h, "Declined (1)");
+            assert_eq!(
+                value_of(&h, "GAME.vram declined"),
+                "VRAM spill: declined on 2026-11-15; comes back only when you undo it",
+                "{card}"
+            );
+        }
     }
 }
 
