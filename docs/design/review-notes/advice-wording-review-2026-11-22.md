@@ -6,7 +6,8 @@ found 212 problems, 53 of them Major (a text that is wrong, misleading or unsafe
 checks). Items 382 to 387 applied 209 of them; 3 wait for a product decision and none was rejected. Section 4
 lists the 20 product questions the review raised, these 3 included.
 
-Status: fixes committed (items 382-387); decisions in section 4 open.
+Status: fixes committed (items 382-387); decisions in section 4 taken 2026-11-22 (DEC-246) and implemented by
+items 389-393, except D-04 (item 395) and the device part of D-18 (item 396).
 
 As of: 2026-11-22, code at 844262ed (review) and the integration of items 382-387.
 
@@ -118,8 +119,12 @@ Main kinds of Major findings:
 
 ## 4. Decisions
 
-Each text is true under the current behaviour; these questions change what an item advises. The recommended option
-is in bold.
+These questions change what an item advises. The option in bold was chosen on 2026-11-22 (DEC-246); D-01, D-02,
+D-07 and D-08 keep the former behaviour. Implemented by items 389 (D-03, D-05, D-09, D-10), 390 (D-06), 391
+(D-14 to D-17), 392 (D-11 to D-13) and 393 (D-18 to D-20). Not implemented: D-04, because the registry location
+Microsoft documents for installed packages is absent on Windows 11 build 26300 while the Game Bar is installed,
+and the package query that works (`GetPackagesByPackageFamily`) answers only in the user's session (item 395);
+D-18's device part, because the advice items carry no device field (item 396).
 
 ### 4.1 Setup checks
 
