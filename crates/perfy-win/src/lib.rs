@@ -1,7 +1,7 @@
 //! Operating-system FFI for Perfy: safe wrappers over the Win32 and WDK APIs (PDH, NtQuerySystemInformation,
 //! energy meter, D3DKMT, storage IOCTLs, power state and battery queries, IP Helper, SMBIOS, security
 //! descriptors, Authenticode, verified vendor-DLL loading, named pipes, services, console control events,
-//! monitor work areas, time zones, the user's display language).
+//! monitor work areas, time zones, the user's display language, the user's installed packages).
 //!
 //! Allowed dependencies: `windows-sys` (+ `windows-link`) only, no other Perfy crate.
 //! `unsafe` is allowed here; every unsafe block carries a `// SAFETY:` justification.
@@ -43,6 +43,7 @@ pub mod netpath;
 pub mod nt;
 pub mod oscheck;
 pub mod outfile;
+pub mod package;
 pub mod pci;
 pub mod pdh;
 pub mod pe;

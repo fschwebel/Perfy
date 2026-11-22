@@ -79,7 +79,6 @@ D5 X3D configuration: ok (Info, confidence medium)
     - derived inventory taken: 2026-10-04 12:00 UTC
   Notes:
     - If the power plan leaves Balanced, the V-Cache service stops running, its driver is removed or Game Mode is turned off, this card shows the change for 7 days.
-    - Perfy does not check the Xbox Game Bar; reports on these processors say the V-Cache driver uses it to detect games.
 
 D12 Integrated graphics memory: not applicable (Info, free, confidence high)
   No integrated graphics are active: no memory is set aside for them. Confidence high: the kind of each GPU is read from the graphics driver.

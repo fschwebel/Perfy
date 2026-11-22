@@ -12,8 +12,6 @@ D5 X3D configuration: advised (Info, confidence medium)
     - derived inventory taken: 2026-10-04 12:00 UTC
   Actions:
     1. Select the Balanced power plan (the active plan is "High performance"): the V-Cache driver parks the core chiplet without V-Cache for games only with this plan.
-  Notes:
-    - Perfy does not check the Xbox Game Bar; reports on these processors say the V-Cache driver uses it to detect games.
 
 D2 Memory profile (EXPO): ok (Info, free, confidence high)
   Memory runs at 3600 MT/s, the CPU's official speed with 4 modules, two per channel (rated 6000 MT/s, EXPO). Confidence high: the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers.

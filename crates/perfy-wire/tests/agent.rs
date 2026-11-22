@@ -16,8 +16,8 @@ use perfy_wire::ui::{
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
-const AGENT_TAGS: [u8; 14] = [
-    0x01, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C,
+const AGENT_TAGS: [u8; 15] = [
+    0x01, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D,
 ];
 const COLLECTOR_TAGS: [u8; 4] = [0x81, 0xFF, 0xA0, 0xA1];
 
@@ -102,7 +102,8 @@ fn status(rng: &mut Rng) -> SourceStatus {
 }
 
 fn agent_message(rng: &mut Rng) -> AgentMessage {
-    match rng.below(14) {
+    match rng.below(15) {
+        14 => AgentMessage::GameBar(pick(rng, GameBar::ALL)),
         13 => {
             let mut displays = Vec::new();
             for i in 0..size(rng, MAX_DISPLAYS) {
@@ -429,6 +430,36 @@ fn caps_and_canonical_order_are_enforced_in_both_directions() {
     }
 }
 
+/// Item 395 (protocol 5): `GameBar` carries one of three codes; another code, a missing or longer body, and the next
+/// tag (0x2E, not in this protocol) are refused.
+#[test]
+fn the_game_bar_message_takes_three_codes_only() {
+    for (code, state) in [
+        (1, GameBar::Installed),
+        (2, GameBar::NotInstalled),
+        (3, GameBar::Unknown),
+    ] {
+        assert_eq!(
+            AgentMessage::from_payload(&[0x2D, code]),
+            Ok(AgentMessage::GameBar(state))
+        );
+    }
+    for bad in [
+        &[0x2D, 0][..],
+        &[0x2D, 4],
+        &[0x2D, 0xFF],
+        &[0x2D],
+        &[0x2D, 1, 0],
+        &[0x2E, 1],
+    ] {
+        assert!(AgentMessage::from_payload(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(
+        [GameBar::Installed, GameBar::NotInstalled, GameBar::Unknown].map(GameBar::inventory_value),
+        ["present", "absent", "unknown"]
+    );
+}
+
 #[test]
 fn decoders_refuse_what_encoders_refuse() {
     // Hand-built payloads: tag, then the body.
@@ -577,6 +608,7 @@ fn agent_examples() -> Vec<(&'static str, AgentMessage)> {
                 },
             ]),
         ),
+        ("game-bar", AgentMessage::GameBar(GameBar::NotInstalled)),
         (
             "gpu-status",
             AgentMessage::GpuStatus(SourceStatus::Unavailable {

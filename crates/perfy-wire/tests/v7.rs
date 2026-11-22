@@ -615,10 +615,11 @@ fn new_enum_values_take_the_next_codes() {
 }
 
 /// A new shutdown reason is a new value, not a new agent protocol (ipc.md §2.3, §7.2); items 222 and 223's
-/// `WslConfig` and `Displays` messages are new tags, protocol 4 (no release used protocol 4 before both).
+/// `WslConfig` and `Displays` messages are new tags, protocol 4 (no release used protocol 4 before both); item 395's
+/// `GameBar` is a new tag after releases of protocol 4, protocol 5.
 #[test]
-fn the_agent_protocol_is_4() {
-    assert_eq!(agent::PROTO_VERSION, 4);
+fn the_agent_protocol_is_5() {
+    assert_eq!(agent::PROTO_VERSION, 5);
 }
 
 /// Protocol 7 (previous 6, oldest 2). The service accepts its own version only: a window of protocol 6 is refused

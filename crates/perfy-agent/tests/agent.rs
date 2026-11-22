@@ -273,7 +273,7 @@ fn os_the_worker_says_hello_reports_the_session_and_closes_on_request() {
     let mut kinds = std::collections::BTreeSet::new();
     let end = Instant::now() + WAIT;
     // Item 223: the displays only where Windows lists them for this session (an interactive desktop).
-    let expected = 5 + usize::from(perfy_win::display::connected().is_ok_and(|d| !d.is_empty()));
+    let expected = 6 + usize::from(perfy_win::display::connected().is_ok_and(|d| !d.is_empty()));
     while kinds.len() < expected {
         let left = end.saturating_duration_since(Instant::now());
         match f.next(left).expect("the session reports") {
@@ -307,6 +307,8 @@ fn os_the_worker_says_hello_reports_the_session_and_closes_on_request() {
             Seen::Message(AgentMessage::WslConfig(_)) => kinds.insert("wsl"),
             // Item 223: the connected displays.
             Seen::Message(AgentMessage::Displays(_)) => kinds.insert("displays"),
+            // Item 395: the Xbox Game Bar state, from its own source.
+            Seen::Message(AgentMessage::GameBar(_)) => kinds.insert("game bar"),
             _ => false,
         };
     }

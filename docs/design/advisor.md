@@ -343,13 +343,21 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 - CCD0 (LP 0-15, 96 MiB L3) carries the V-Cache. The configuration that keeps games on the cores with V-Cache
   (Balanced plan, the V-Cache service and driver, Game Mode) is in place; with it, Windows parks the other core
   chiplet (CCD) while a game runs. These requirements come from community guidance; no AMD document was found
-  (confidence Medium, said by the certainty sentence only since 382). The Xbox Game Bar is not checked (the agent does
-  not read `game_bar` yet): a note says so, or that it is not installed when `game_bar` reads absent (382). D-04
-  (2026-11-22) chose an Info step once the agent reads `game_bar`; the read is not implemented: the one registry read
-  Microsoft documents for the Store apps installed for the current user
-  (`HKCU\Software\Classes\ActivatableClasses\Package`, "Find the Application User Model ID of an installed app",
-  2024-10-31) finds no such key on a Windows 11 build 26300 PC that has the Game Bar installed, and the documented
-  package query (`GetPackagesByPackageFamily`, appmodel.h) is an API call, not a registry or file read.
+  (confidence Medium, said by the certainty sentence only since 382). D-04 (2026-11-22, item 395): the agent reads
+  whether the Xbox Game Bar is installed for the user (`game_bar`, §3), and `game_bar` `absent` adds the Info step
+  "Install the Xbox Game Bar from the Microsoft Store: AMD's guidance for these processors asks for it with Game
+  Mode, and reports say the V-Cache driver uses it to detect games." after the other steps (a passed card becomes
+  advised, Info). `present`, `unknown` (the query failed), any other value and no key (no agent report) add nothing,
+  and the former note ("Perfy does not check the Xbox Game Bar", 382) is gone: the passed summary names what was
+  checked. Source of the step: AMD's setup guide for the Ryzen 9 7950X3D and 7900X3D (community.amd.com, February
+  2023; its address now redirects to AMD's community notice) asks to turn Game Mode on and to install and update the
+  Xbox Game Bar (5.823.1271.0 or newer), as reported by TweakTown (2023-03-02) and Tom's Hardware; it gives no
+  reason, so the game detection rests on press reports. The AMD chipset release note read (7.06.02.123, 2026-11-22)
+  does not mention the Game Bar. Why the agent reads it: the one registry read Microsoft documents for the Store apps
+  installed for the current user (`HKCU\Software\Classes\ActivatableClasses\Package`, "Find the Application User
+  Model ID of an installed app", 2024-10-31) finds no such key on a Windows 11 build 26300 PC that has the Game Bar
+  installed, while the documented package query `GetPackagesByPackageFamily` (appmodel.h) answers for the calling
+  user only, so the service in session 0 cannot ask it.
 - Alert when the power plan leaves Balanced, the service stops, the driver is removed or Game Mode is turned off.
 - 250: the incomplete configuration is Info, not Warning (community guidance); the plan step names the active plan
   (a custom copy of Balanced reads as another plan; `custom` reads "a custom plan, not Balanced itself", 382); the
@@ -1704,7 +1712,7 @@ facts table is `advice::cpus` (§6.4, CS-C1).
   | D2 | `memory.<i>.{part_number,size,speed,configured_speed,configured_voltage}`, `cpu.name` | part-number decoder; facts: official speed per DIMM count | configured speed below the decoded rated speed of every module (an undecoded part, or a decoded size that differs from `memory.<i>.size`, gives insufficient evidence); with two modules on a channel (from the modules' channels, item 387; more than two modules when the locators do not tell) the target is the CPU's official speed for two per channel, never the rated profile, and without that fact the rule reports insufficient evidence; after a stability-watch alert the first step sets a speed below the one that logged errors, or JEDEC | - |
   | D3 | `gpu.<i>.{device,vram,bar_max,resizable_bar,kind}` | - | the discrete GPU's `resizable_bar` is `off`, or unknown with a 256 MiB BAR; without `gpu.<i>.kind` the discrete GPU is the adapter with the most VRAM, at least 4 GiB [P] (confidence Medium), so the integrated GPU's 256 MiB BAR never fires the rule | 4 GiB [P] |
   | D4 | `pagefile.{mode,config}`, `wsl.config`; with the RAM short too, `pagefile.files` and `disk.<i>.{volumes,class,system}` (D-10) | `mem.commit`, `mem.commit.limit`, `mem.available`, `mem.total`, `mem.pagefile.usage` | commit ≥ 90 % of the limit for ≥ 60 s outside stress-tool seconds, and a typical peak (second-highest daily peak) ≥ 90 % [P]; "ok" needs ≥ 1 h of data [P]; advised only with recurrence (3 days with 60 s, or one 30 s episode [P]) and a page file that is off, custom and small, or managed by Windows at 98 % of an unchanged limit for 10 s [P], else information (245); custom page file initial ≥ 1.25 × (typical peak commit − RAM), at least 4 GiB [P], maximum 2 × that, both at most the RAM, the maximum never below the largest page file Windows used; above that cap, no pagefile advice and the holder of the peak is named (DEC-142) | 60 s, 1 h, 4 GiB [P] |
-  | D5 | `cpu.name`, `cpu.pkg0.ccdC.l3_bytes`, `power.plan`, `x3d.service`, `x3d.driver`, `game_mode`, `game_bar` | CPU facts table (V-Cache layout) | a dual-CCD X3D part with one V-Cache CCD (7900X3D, 7950X3D, 9900X3D, 9950X3D, or measured so) without the Balanced plan, the running service, the driver or Game Mode; V-Cache on every CCD (single-CCD X3D, 9950X3D2) is not applicable | 64 MiB L3 |
+  | D5 | `cpu.name`, `cpu.pkg0.ccdC.l3_bytes`, `power.plan`, `x3d.service`, `x3d.driver`, `game_mode`, `game_bar` | CPU facts table (V-Cache layout) | a dual-CCD X3D part with one V-Cache CCD (7900X3D, 7950X3D, 9900X3D, 9950X3D, or measured so) without the Balanced plan, the running service, the driver or Game Mode, or with `game_bar` `absent` (D-04, item 395); V-Cache on every CCD (single-CCD X3D, 9950X3D2) is not applicable | 64 MiB L3 |
   | D6 | - | disk models and `disk.crc_errors` (oldest kept and latest value, rises of the last 30 days); facts: SMR models | the CRC count rose on 2 separate occasions in the last 30 days (Warning); one rise in them, older rises, an SMR disk or a stable non-zero count gives a watch | 30 days |
   | D7 | - | primary link, `net.wifi.rssi`, `wifi_degraded` and `wan_bound` episodes | Wi-Fi primary with ≥ 3 `wifi_degraded` episodes [P]; `wan_bound` never leads to Ethernet advice; without stored NET episodes (before M6b) a Wi-Fi link gives insufficient evidence | 3 episodes [P] |
   | D8 | `path.<nnn>.{dir,acl,parent,parent_acl}`, `path.entries`, `path.error` | - | a folder writable by a non-administrator trustee, or a missing folder whose nearest existing parent lets a non-administrator create it (`parent_acl` `creatable by non-admins`), is a Warning; other missing folders give Info advice, with "not checked" and the reason when `parent_acl` is `unreadable`, `no existing parent folder` or absent (snapshots before M7a.13; confidence Medium); service-SID writers or creators (`writable by service accounts only`, `creatable by service accounts only`, or `S-1-5-80-` in older snapshots) are information only; `network path: not checked`, `device path: not checked` and `relative path: not checked` entries give Info advice (remove or replace them) and are listed as not checked (BC-74) | - |
@@ -1722,14 +1730,17 @@ facts table is `advice::cpus` (§6.4, CS-C1).
   `<source>.error`. `game_mode`, `game_bar` and `bitlocker.*` are per-user or shell facts that the agent reads
   (M4a); the collector writes `not_available.game_mode` and `not_available.bitlocker` instead of a placeholder value,
   so D5 lists `game_mode` as missing and D1 keeps its BitLocker note. Keys proposed for the agent: `game_mode`
-  (`on` or `off`), `game_bar` (`present` or `absent`), `bitlocker.<drive letter>` (the protection state of that
-  volume, for example `bitlocker.c = on`) *(value mapping of `System.Volume.BitLockerProtection` to confirm at
-  M4a)*. Implemented (M4a.2): the collector merges the console session agent's facts into each inventory snapshot
+  (`on` or `off`), `game_bar` (`present`, `absent` or `unknown`), `bitlocker.<drive letter>` (the protection state
+  of that volume, for example `bitlocker.c = on`) *(value mapping of `System.Volume.BitLockerProtection` to confirm
+  at M4a)*. Implemented (M4a.2): the collector merges the console session agent's facts into each inventory snapshot
   (`agent_hub::merge_facts`; a change of them triggers a snapshot, at most one per 10 minutes, SG3AR-F02): `game_mode` (`on` or `off`) and
   `bitlocker.<letter>` for each fixed volume with a value replace `not_available.game_mode` and
   `not_available.bitlocker`. Values: 1 `on`, 2 `off`, 3 `encrypting`, 4 `decrypting`, 5 `suspended`, 6 `locked`,
   8 `waiting_for_activation`, otherwise `code <n>`; only 1 is confirmed (a protected volume, read
-  1 on 2026-10-04), the others *(unverified)*. `game_bar` is not read yet. While the agent is not connected (its
+  1 on 2026-10-04), the others *(unverified)*. `game_bar` (item 395, agent protocol 5): `present` when at least one
+  package of the family `Microsoft.XboxGamingOverlay_8wekyb3d8bbwe` is installed for the user
+  (`GetPackagesByPackageFamily`), `absent` with none, `unknown` when the query fails or answers garbage; the service
+  writes no key for it, so without an agent report there is no `game_bar`. While the agent is not connected (its
   restart, a collector start or upgrade), each family keeps its last known values (`agent_hub::FactsCarry`, seeded
   from the last stored snapshot; LUI-08, BC-313), so a restart writes no `on -> (absent) -> on` change events; a
   family never reported keeps its placeholder.

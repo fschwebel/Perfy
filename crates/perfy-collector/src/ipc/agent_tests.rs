@@ -191,11 +191,11 @@ fn os_a_wrong_protocol_version_is_refused() {
     s.server.stop();
 }
 
-/// M8.18, X3D-PLACEMENT: an agent of an earlier protocol (1: the foreground as an image name only; 2: no
-/// `GameListed`) is refused with a reply that names both versions, and is not registered.
+/// M8.18, X3D-PLACEMENT, item 395: an agent of an earlier protocol (1: the foreground as an image name only; 2: no
+/// `GameListed`; 4: no `GameBar`) is refused with a reply that names both versions, and is not registered.
 #[test]
 fn os_an_earlier_protocol_agent_is_refused_with_a_clear_status() {
-    assert_eq!(PROTO_VERSION, 4);
+    assert_eq!(PROTO_VERSION, 5);
     let s = start(AgentLimits::default());
     let mut conn = open(&s.name);
     send(
@@ -203,7 +203,7 @@ fn os_an_earlier_protocol_agent_is_refused_with_a_clear_status() {
         &AgentMessage::Hello {
             req_id: 1,
             hello: Hello {
-                proto_version: 3,
+                proto_version: 4,
                 build_id: perfy_ipc::client::build_id(),
                 client_kind: ClientKind::Agent,
             },
@@ -213,8 +213,8 @@ fn os_an_earlier_protocol_agent_is_refused_with_a_clear_status() {
         Some(CollectorMessage::Error(e)) => {
             assert_eq!(e.code, ErrorCode::ProtocolMismatch);
             assert!(
-                e.detail.starts_with("agent protocol 3 (build ")
-                    && e.detail.contains("this collector speaks agent protocol 4"),
+                e.detail.starts_with("agent protocol 4 (build ")
+                    && e.detail.contains("this collector speaks agent protocol 5"),
                 "{}",
                 e.detail
             );

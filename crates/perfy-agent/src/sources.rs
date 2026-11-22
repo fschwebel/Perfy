@@ -14,6 +14,10 @@
 //!   `HKCU\System\GameConfigStore\Children` (`perfy_win::gamestore`, undocumented, read best effort), read when
 //!   the foreground changes and every 30 s, sent with the foreground's PID and CreateTime when it changes. Only the
 //!   yes, no or unknown answer leaves the agent, never the list or a path.
+//! - Xbox Game Bar (item 395): whether a package of the family `Microsoft.XboxGamingOverlay_8wekyb3d8bbwe` is
+//!   installed for the user (`perfy_win::package`, `GetPackagesByPackageFamily`, which answers for the calling user, so
+//!   only the agent can ask it), read at start and every 600 s in its own source, sent when it changes; any error is
+//!   sent as unknown.
 //!
 //! Everything is sent again after a reconnection. The agent runs BitLocker as a source of its own ([`Parts`]), so
 //! that a slow shell property store does not hold the foreground and idle values (AGENTS.md §15).
@@ -21,8 +25,8 @@
 use crate::link::Source;
 use perfy_win::gamestore::{Children, Stamp};
 use perfy_wire::agent::{
-    AgentMessage, ConnectedDisplay, DisplayConnection, ForegroundProcess, GameListed, GameListing,
-    GameMode, ImageName, MAX_DISPLAYS, MonitorId, Volume, WslConfig,
+    AgentMessage, ConnectedDisplay, DisplayConnection, ForegroundProcess, GameBar, GameListed,
+    GameListing, GameMode, ImageName, MAX_DISPLAYS, MonitorId, Volume, WslConfig,
 };
 use std::time::{Duration, Instant};
 
@@ -40,6 +44,19 @@ pub const WSL_EVERY: Duration = Duration::from_secs(600);
 pub const MAX_WSLCONFIG: usize = 1 << 20;
 /// Item 223: how often the connected displays are read; a change is sent once two reads in a row agree.
 pub const DISPLAYS_EVERY: Duration = Duration::from_secs(15);
+/// Item 395: how often the Xbox Game Bar's installation is checked (an install or a removal shows within this time;
+/// the inventory takes an agent fact change at most every 10 minutes anyway).
+pub const GAME_BAR_EVERY: Duration = Duration::from_secs(600);
+
+/// The Xbox Game Bar's state from the count of its packages installed for the user (item 395): installed with at
+/// least one, not installed with none, unknown when the query failed or answered garbage (`perfy_win::package`).
+pub fn game_bar(count: perfy_win::Result<u32>) -> GameBar {
+    match count {
+        Ok(0) => GameBar::NotInstalled,
+        Ok(_) => GameBar::Installed,
+        Err(_) => GameBar::Unknown,
+    }
+}
 
 /// The `Displays` report of the displays Windows shows the desktop on (item 223): at most [`MAX_DISPLAYS`], in
 /// Windows' order (primary first); an instance id that is not a valid [`MonitorId`] is sent as none.
@@ -231,46 +248,50 @@ pub struct Parts {
     pub wsl: bool,
     /// The connected displays (item 223).
     pub displays: bool,
+    /// Whether the Xbox Game Bar is installed (item 395).
+    pub game_bar: bool,
 }
 
 impl Parts {
+    /// No part.
+    pub const NONE: Parts = Parts {
+        idle: false,
+        foreground: false,
+        game: false,
+        bitlocker: false,
+        wsl: false,
+        displays: false,
+        game_bar: false,
+    };
     /// Input idle, foreground app and Game Mode.
     pub const SESSION: Parts = Parts {
         idle: true,
         foreground: true,
         game: true,
-        bitlocker: false,
-        wsl: false,
-        displays: false,
+        ..Parts::NONE
     };
     /// BitLocker only.
     pub const BITLOCKER: Parts = Parts {
-        idle: false,
-        foreground: false,
-        game: false,
         bitlocker: true,
-        wsl: false,
-        displays: false,
+        ..Parts::NONE
     };
     /// The `.wslconfig` state only (item 222): a source of its own, so that a file another process of the user holds
     /// (an oplock or a lock) stalls only this read, which the source's watchdog then reports.
     pub const WSL: Parts = Parts {
-        idle: false,
-        foreground: false,
-        game: false,
-        bitlocker: false,
         wsl: true,
-        displays: false,
+        ..Parts::NONE
     };
     /// The connected displays only (item 223): a source of its own, so that a display driver slow to answer stalls
     /// only this read.
     pub const DISPLAYS: Parts = Parts {
-        idle: false,
-        foreground: false,
-        game: false,
-        bitlocker: false,
-        wsl: false,
         displays: true,
+        ..Parts::NONE
+    };
+    /// The Xbox Game Bar's installation only (item 395): a source of its own, so that a package query that waits on
+    /// Windows' package store stalls only this read.
+    pub const GAME_BAR: Parts = Parts {
+        game_bar: true,
+        ..Parts::NONE
     };
     pub const ALL: Parts = Parts {
         idle: true,
@@ -279,6 +300,7 @@ impl Parts {
         bitlocker: true,
         wsl: true,
         displays: true,
+        game_bar: true,
     };
 }
 
@@ -291,6 +313,7 @@ pub struct SessionSource {
     bitlocker: Every,
     wsl: Every,
     displays: Every,
+    game_bar: Every,
     game_list: Every,
     sent_foreground: Option<Option<ForegroundProcess>>,
     sent_listing: Option<GameListed>,
@@ -303,6 +326,7 @@ pub struct SessionSource {
     /// row agree (a mode change or a monitor waking up does not send a passing state).
     read_displays: Option<Vec<ConnectedDisplay>>,
     sent_displays: Option<Vec<ConnectedDisplay>>,
+    sent_game_bar: Option<GameBar>,
 }
 
 impl Default for SessionSource {
@@ -322,6 +346,7 @@ impl SessionSource {
             bitlocker: Every::new(BITLOCKER_EVERY),
             wsl: Every::new(WSL_EVERY),
             displays: Every::new(DISPLAYS_EVERY),
+            game_bar: Every::new(GAME_BAR_EVERY),
             game_list: Every::new(GAME_LIST_EVERY),
             sent_foreground: None,
             sent_listing: None,
@@ -331,6 +356,7 @@ impl SessionSource {
             sent_wsl: None,
             read_displays: None,
             sent_displays: None,
+            sent_game_bar: None,
         }
     }
 }
@@ -426,6 +452,16 @@ impl Source for SessionSource {
                 self.sent_displays = Some(report);
             }
         }
+        // Item 395: a failed query is sent as unknown, so the service never keeps a stale "absent" or "present".
+        if self.parts.game_bar && self.game_bar.due(now) {
+            let current = game_bar(perfy_win::package::family_count(
+                perfy_win::package::XBOX_GAME_BAR_FAMILY,
+            ));
+            if self.sent_game_bar != Some(current) {
+                out.push(AgentMessage::GameBar(current));
+                self.sent_game_bar = Some(current);
+            }
+        }
     }
 
     fn connected(&mut self) {
@@ -443,6 +479,7 @@ impl Source for SessionSource {
             (p.bitlocker, self.bitlocker),
             (p.wsl, self.wsl),
             (p.displays, self.displays),
+            (p.game_bar, self.game_bar),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -535,6 +572,55 @@ mod tests {
             })
             .collect();
         assert_eq!(displays_report(&many).len(), MAX_DISPLAYS);
+    }
+
+    /// Item 395: a package count gives installed or not installed; every failure of the query, the API missing from
+    /// the system, refusing or answering garbage (`perfy_win::package::count_of`), gives unknown, never "not
+    /// installed".
+    #[test]
+    fn the_game_bar_is_unknown_on_any_error_of_the_package_query() {
+        use perfy_win::package::count_of;
+        assert_eq!(game_bar(Ok(0)), GameBar::NotInstalled);
+        assert_eq!(game_bar(Ok(1)), GameBar::Installed);
+        assert_eq!(game_bar(Ok(3)), GameBar::Installed);
+        // ERROR_PROC_NOT_FOUND, ERROR_CALL_NOT_IMPLEMENTED: the API is missing; access denied; out of memory.
+        for code in [127, 120, 5, 8] {
+            assert_eq!(game_bar(count_of(code, 0)), GameBar::Unknown, "{code}");
+        }
+        // Garbage: a success with packages, a short buffer with none, an implausible count.
+        for (status, count) in [(0, 1), (122, 0), (122, u32::MAX)] {
+            assert_eq!(
+                game_bar(count_of(status, count)),
+                GameBar::Unknown,
+                "{status} {count}"
+            );
+        }
+        assert_eq!(game_bar(count_of(0, 0)), GameBar::NotInstalled);
+        assert_eq!(game_bar(count_of(122, 1)), GameBar::Installed);
+    }
+
+    /// Item 395: the Game Bar source reports once at start, then only when its state changes, and again after a
+    /// reconnection.
+    #[test]
+    fn os_the_game_bar_source_reports_at_start_and_after_a_reconnection() {
+        let mut s = SessionSource::with(Parts::GAME_BAR);
+        let t = Instant::now();
+        let mut out = Vec::new();
+        s.poll(t, &mut out);
+        assert!(
+            matches!(out.as_slice(), [AgentMessage::GameBar(_)]),
+            "{out:?}"
+        );
+        out.clear();
+        s.poll(t + GAME_BAR_EVERY, &mut out);
+        assert!(out.is_empty(), "the same state is not sent again: {out:?}");
+        s.connected();
+        out.clear();
+        s.poll(t + GAME_BAR_EVERY * 2, &mut out);
+        assert!(
+            matches!(out.as_slice(), [AgentMessage::GameBar(_)]),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -683,6 +769,7 @@ mod tests {
             (Parts::BITLOCKER, BITLOCKER_EVERY),
             (Parts::WSL, WSL_EVERY),
             (Parts::DISPLAYS, DISPLAYS_EVERY),
+            (Parts::GAME_BAR, GAME_BAR_EVERY),
         ] {
             let mut s = SessionSource::with(parts);
             assert_eq!(s.next_due(t), Some(t), "never read: due now");
@@ -698,14 +785,7 @@ mod tests {
                 "{parts:?}"
             );
         }
-        let none = SessionSource::with(Parts {
-            idle: false,
-            foreground: false,
-            game: false,
-            bitlocker: false,
-            wsl: false,
-            displays: false,
-        });
+        let none = SessionSource::with(Parts::NONE);
         assert_eq!(none.next_due(t), None, "no part: nothing is ever due");
     }
 
@@ -731,16 +811,18 @@ mod tests {
         assert!(fg <= listed);
         assert!(out.iter().any(|m| matches!(m, AgentMessage::GameMode(_))));
         assert!(out.iter().any(|m| matches!(m, AgentMessage::BitLocker(_))));
+        // Item 395: the Game Bar state, whatever this machine answers.
+        assert!(out.iter().any(|m| matches!(m, AgentMessage::GameBar(_))));
         out.clear();
         s.poll(t + Duration::from_millis(1500), &mut out);
         assert!(
             out.iter()
                 .any(|m| matches!(m, AgentMessage::InputIdle { .. }))
         );
-        assert!(
-            !out.iter()
-                .any(|m| matches!(m, AgentMessage::GameMode(_) | AgentMessage::BitLocker(_)))
-        );
+        assert!(!out.iter().any(|m| matches!(
+            m,
+            AgentMessage::GameMode(_) | AgentMessage::BitLocker(_) | AgentMessage::GameBar(_)
+        )));
         // A reconnection sends everything again.
         s.connected();
         out.clear();

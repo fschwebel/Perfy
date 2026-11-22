@@ -22,8 +22,8 @@ use perfy_model::identity::EntityKey;
 use perfy_model::status::SourceStatus;
 use perfy_wire::agent::{
     AgentMessage, AgentMetric, Configure, ConnectedDisplay, CoolerSample, CoolerValue,
-    ForegroundProcess, GameListed, GameListing, GameMode, GpuDecl, Samples, Unsupported, Volume,
-    WslConfig,
+    ForegroundProcess, GameBar, GameListed, GameListing, GameMode, GpuDecl, Samples, Unsupported,
+    Volume, WslConfig,
 };
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -89,6 +89,8 @@ struct Agent {
     wsl: Option<WslConfig>,
     /// The displays connected now (item 223).
     displays: Option<Vec<ConnectedDisplay>>,
+    /// Whether the Xbox Game Bar is installed for the agent's user (item 395).
+    game_bar: Option<GameBar>,
     /// The latest finite cooler values (M9.9) and the agent QPC of their read.
     cooler: Option<(u64, Vec<CoolerValue>)>,
     cooler_status: Option<SourceStatus>,
@@ -127,6 +129,8 @@ pub struct AgentFacts {
     /// The displays connected now (item 223): the `display.*` family lists them instead of every monitor the
     /// system knows.
     pub displays: Option<Vec<ConnectedDisplay>>,
+    /// Whether the Xbox Game Bar is installed (item 395): `game_bar` (`present`, `absent`, `unknown`).
+    pub game_bar: Option<GameBar>,
 }
 
 impl AgentFacts {
@@ -145,6 +149,9 @@ impl AgentFacts {
         }
         if self.displays.as_deref().is_some_and(has_real_display) {
             families.push(DISPLAY);
+        }
+        if self.game_bar.is_some() {
+            families.push(GAME_BAR);
         }
         families
     }
@@ -199,7 +206,8 @@ pub fn bitlocker_state(code: u8) -> String {
 
 /// The inventory snapshot with the agent's facts (advisor.md §3): `game_mode` (`on`, `off`) replaces
 /// `not_available.game_mode`, and `bitlocker.<letter>` (lower case, [`bitlocker_state`]) replaces
-/// `not_available.bitlocker`, once the console session's agent reported them. Without facts the snapshot is
+/// `not_available.bitlocker`, once the console session's agent reported them; `game_bar` (`present`, `absent`,
+/// `unknown`, item 395) is added, as the service writes no key for it. Without facts the snapshot is
 /// unchanged. [`FactsCarry::merge`], which the inventory thread uses, also keeps the last known facts while the
 /// agent is absent.
 #[cfg(test)]
@@ -217,6 +225,8 @@ const BITLOCKER: &str = "bitlocker";
 const WSL: &str = "wsl";
 /// Item 223: the `display.*` family, which the agent's report of the connected displays narrows.
 const DISPLAY: &str = "display";
+/// Item 395: the `game_bar` key, which only the agent writes (the service has no placeholder for it).
+const GAME_BAR: &str = "game_bar";
 
 /// Whether a display report lists a display that is not virtual (an empty report, or one of virtual monitors only,
 /// is taken while every monitor is off and says nothing of the PC's displays).
@@ -255,6 +265,7 @@ pub struct FactsCarry {
     bitlocker: Option<Vec<perfy_model::inventory::Item>>,
     wsl: Option<Vec<perfy_model::inventory::Item>>,
     display: Option<Vec<perfy_model::inventory::Item>>,
+    game_bar: Option<Vec<perfy_model::inventory::Item>>,
 }
 
 impl FactsCarry {
@@ -288,6 +299,7 @@ impl FactsCarry {
             bitlocker: family(BITLOCKER),
             wsl,
             display,
+            game_bar: family(GAME_BAR),
         }
     }
 
@@ -349,12 +361,21 @@ impl FactsCarry {
         {
             self.display = Some(items);
         }
+        if let Some(state) = facts.game_bar {
+            self.game_bar = Some(
+                Item::new(GAME_BAR, state.inventory_value())
+                    .ok()
+                    .into_iter()
+                    .collect(),
+            );
+        }
         let mut items: Vec<Item> = snapshot.items().to_vec();
         for (family, known) in [
             (GAME_MODE, &self.game_mode),
             (BITLOCKER, &self.bitlocker),
             (WSL, &self.wsl),
             (DISPLAY, &self.display),
+            (GAME_BAR, &self.game_bar),
         ] {
             if let Some(known) = known {
                 let placeholder = format!("not_available.{family}");
@@ -580,6 +601,7 @@ impl AgentHub {
             bitlocker: None,
             wsl: None,
             displays: None,
+            game_bar: None,
             cooler: None,
             cooler_status: None,
             counters: Counters::default(),
@@ -700,7 +722,8 @@ impl AgentHub {
         Ok(())
     }
 
-    /// Applies `message` to `agent`; `Ok(true)` when its Game Mode or BitLocker facts changed.
+    /// Applies `message` to `agent`; `Ok(true)` when one of its inventory facts changed (Game Mode, BitLocker,
+    /// `.wslconfig`, displays, Xbox Game Bar).
     fn apply_to(
         agent: &mut Agent,
         message: AgentMessage,
@@ -756,6 +779,11 @@ impl AgentHub {
             AgentMessage::Displays(displays) => {
                 let changed = agent.displays.as_ref() != Some(&displays);
                 agent.displays = Some(displays);
+                return Ok(changed);
+            }
+            AgentMessage::GameBar(state) => {
+                let changed = agent.game_bar != Some(state);
+                agent.game_bar = Some(state);
                 return Ok(changed);
             }
             AgentMessage::GpuStatus(status) => agent.gpu_status = Some(status),
@@ -869,6 +897,7 @@ impl AgentHub {
             bitlocker: a.bitlocker.clone(),
             wsl: a.wsl,
             displays: a.displays.clone(),
+            game_bar: a.game_bar,
         })
     }
 

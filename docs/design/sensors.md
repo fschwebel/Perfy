@@ -1878,8 +1878,9 @@ For the classifier
     - Facts of the agent (M4a): Game Mode is a per-user setting and BitLocker a shell property of the user
       session, so the collector writes `not_available.game_mode` and `not_available.bitlocker` (the reason as
       value), never a placeholder under `game_mode` or `bitlocker.` (advice D5 would read it as "off", D1 as a
-      BitLocker state). The agent will write `game_mode` (`on`, `off`), `game_bar` (`present`, `absent`) and
-      `bitlocker.<drive letter>` ([advisor.md](advisor.md) §11).
+      BitLocker state). The agent writes `game_mode` (`on`, `off`), `bitlocker.<drive letter>` and, since item 395,
+      `game_bar` (`present`, `absent`, `unknown`: a package query of the user's, `GetPackagesByPackageFamily`, so the
+      collector writes no key for it) ([advisor.md](advisor.md) §11).
     - Measured here 2026-10-04 after M2b.26 (hw test): 99 items in 3.5 ms; BIOS 1.A50 dated 2025-02-14, microcode
       `0x0B404027`, 2 of 4 slots with F5-6000J3040G32GX2-FX5 32 GiB DDR5 at 4800 MT/s and 1100 mV, the V-Cache
       service running (automatic) and driver 1.0.0.12 running, the RX 9070

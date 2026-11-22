@@ -2484,21 +2484,66 @@ fn d5_names_a_custom_power_plan_as_such() {
     );
 }
 
-/// 382/T1-45, 382/T1-46: the Xbox Game Bar is read as evidence but not checked; the passed card said the whole
-/// configuration was in place, and a note repeated the certainty sentence.
+/// D-04 (item 395): the agent reads the Xbox Game Bar as not installed: an Info step to install it, after the other
+/// steps; before, the card passed with a note that the check does not require it.
 #[test]
-fn d5_says_the_xbox_game_bar_is_not_checked_and_does_not_repeat_its_certainty() {
-    let item = x3d_with(&[("x3d.service", "running"), ("x3d.driver", "1.0.0.12")]);
-    assert_eq!(item.state, State::Ok);
-    assert!(
-        item.notes.iter().any(|n| n.contains("Xbox Game Bar")),
-        "{:?}",
-        item.notes
+fn d5_asks_to_install_the_xbox_game_bar_when_the_agent_reads_it_absent() {
+    let item = x3d_with(&[
+        ("x3d.service", "running"),
+        ("x3d.driver", "1.0.0.12"),
+        ("game_bar", "absent"),
+    ]);
+    assert_eq!(
+        (item.state, item.severity, item.actions.as_slice()),
+        (
+            State::Advised,
+            Severity::Info,
+            [GAME_BAR_INSTALL_STEP.to_owned()].as_slice()
+        )
     );
-    assert!(
-        !item.notes.iter().any(|n| n.contains("community guidance")),
+    assert!(keys(&item).contains(&"game_bar"), "{:?}", keys(&item));
+    let more = x3d_with(&[
+        ("power.plan", "High performance"),
+        ("x3d.service", "running"),
+        ("x3d.driver", "1.0.0.12"),
+        ("game_bar", "absent"),
+    ]);
+    assert_eq!(
+        more.actions.last().map(String::as_str),
+        Some(GAME_BAR_INSTALL_STEP),
         "{:?}",
-        item.notes
+        more.actions
+    );
+    assert_eq!(more.actions.len(), 2, "{:?}", more.actions);
+}
+
+/// D-04 (item 395), fault cases: the Game Bar present, the agent's query failed (`unknown`), a garbage value, or no
+/// report (no agent, an older collector's snapshot): D5 is the same as without the key, with no Game Bar step or
+/// note. 382/T1-46: no note repeats the certainty sentence.
+#[test]
+fn d5_says_nothing_of_the_xbox_game_bar_unless_it_is_absent() {
+    let base = [("x3d.service", "running"), ("x3d.driver", "1.0.0.12")];
+    let without = x3d_with(&base);
+    assert_eq!((without.state, without.actions.len()), (State::Ok, 0));
+    for value in ["present", "unknown", "Absent ", "maybe", ""] {
+        let mut pairs = base.to_vec();
+        pairs.push(("game_bar", value));
+        let item = x3d_with(&pairs);
+        assert_eq!(
+            (&item.state, &item.summary, &item.actions, &item.notes),
+            (
+                &without.state,
+                &without.summary,
+                &without.actions,
+                &without.notes
+            ),
+            "{value:?}"
+        );
+    }
+    let notes = without.notes.join(" ");
+    assert!(
+        !notes.contains("Xbox Game Bar") && !notes.contains("community guidance"),
+        "{notes}"
     );
 }
 

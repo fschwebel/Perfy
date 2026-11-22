@@ -2673,6 +2673,13 @@ pub const NO_VCACHE_TITLE: &str = "Core placement for games";
 /// §5.4).
 const VCACHE_L3_MIN: u64 = 64 * MIB;
 
+/// D5's step when the agent reads the Xbox Game Bar as not installed (D-04, item 395). AMD's setup guide for the
+/// 7950X3D and 7900X3D (community.amd.com, 2023, as reported by the press; the page no longer resolves) asks for Game
+/// Mode and an installed, up-to-date Xbox Game Bar; why (game detection) rests on press reports.
+pub const GAME_BAR_INSTALL_STEP: &str = "Install the Xbox Game Bar from the Microsoft Store: AMD's guidance for these \
+                                          processors asks for it with Game Mode, and reports say the V-Cache driver \
+                                          uses it to detect games.";
+
 /// The V-Cache layout that the inventory's L3 size per CCD of package 0 (`cpu.pkg0.ccdC.l3_bytes`) shows, with the
 /// sizes; `None` when the sizes are not written, do not parse, or show no V-Cache layout of one or two CCDs.
 fn measured_vcache(g: &mut Gather<'_>, inv: Inv<'_>) -> Option<(VCache, Vec<u64>)> {
@@ -2842,6 +2849,11 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
     if game_mode != Some("on") {
         wrong.push("Turn Game Mode on (Settings, Gaming, Game Mode).".to_owned());
     }
+    // D-04 (item 395): the agent reads whether the Xbox Game Bar is installed for the user; only `absent` gives a step.
+    // `unknown` (the package query failed) and no key (no agent report yet) say nothing.
+    if game_bar.map(str::trim) == Some("absent") {
+        wrong.push(GAME_BAR_INSTALL_STEP.to_owned());
+    }
     item.confidence = Some(ConfidenceClass::Medium);
     item.why = Some(
         "the settings are read from Windows, and the requirements come from community guidance; Perfy's facts hold \
@@ -2881,21 +2893,6 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
              parks the other core chiplet (CCD) while a game runs."
         );
         item.actions = wrong;
-    }
-    // 382/T1-45: the Xbox Game Bar is not among the settings checked (the agent does not read it yet); whether to require
-    // it is an open rule decision.
-    match game_bar.map(str::trim) {
-        Some("present") => {}
-        Some("absent") => item.notes.push(
-            "The Xbox Game Bar is not installed; reports on these processors say the V-Cache driver uses it to \
-             detect games, and this check does not require it."
-                .to_owned(),
-        ),
-        _ => item.notes.push(
-            "Perfy does not check the Xbox Game Bar; reports on these processors say the V-Cache driver uses it to \
-             detect games."
-                .to_owned(),
-        ),
     }
     // BC-590: the change history is inside this card; a change that was undone is information only.
     let history = watch::x3d_history(changes, now);

@@ -368,6 +368,7 @@ fn session_facts_follow_the_last_report() {
             bitlocker: Some(volumes),
             wsl: None,
             displays: None,
+            game_bar: None,
         })
     );
     assert_eq!(
@@ -429,6 +430,7 @@ fn facts_replace_the_not_available_items_of_the_inventory() {
             ]),
             wsl: None,
             displays: None,
+            game_bar: None,
         }),
     );
     assert_eq!(merged.get("game_mode"), Some("on"));
@@ -446,6 +448,7 @@ fn facts_replace_the_not_available_items_of_the_inventory() {
             bitlocker: None,
             wsl: None,
             displays: None,
+            game_bar: None,
         }),
     );
     assert_eq!(partial.get("game_mode"), Some("off"));
@@ -556,6 +559,7 @@ fn reported(mode: GameMode, volumes: &[(u8, u8)]) -> Option<AgentFacts> {
         ),
         wsl: None,
         displays: None,
+        game_bar: None,
     })
 }
 
@@ -778,6 +782,70 @@ fn the_agents_connected_displays_replace_every_known_monitor() {
             .merge(service(7), None)
             .get("display.count"),
         Some("2")
+    );
+}
+
+/// Item 395: the agent's Xbox Game Bar state becomes `game_bar` (`present`, `absent`, `unknown`), a change calls the
+/// listener once, the last state is kept while the agent is away and seeded from a stored snapshot; without the
+/// agent's report the snapshot has no `game_bar` (the service writes none).
+#[test]
+fn the_agents_game_bar_state_is_the_game_bar_key() {
+    use perfy_model::inventory::{Item, Snapshot};
+    let service = |secs: i64| {
+        Snapshot::new(
+            perfy_model::time::Timestamp::from_secs(secs),
+            vec![Item::new("cpu.name", "x").unwrap()],
+        )
+        .unwrap()
+    };
+    let f = fixture(Some(1));
+    let calls = Arc::new(AtomicU64::new(0));
+    let c = Arc::clone(&calls);
+    f.hub.set_facts_listener(Box::new(move || {
+        c.fetch_add(1, Ordering::SeqCst);
+    }));
+    let id = f.hub.register(identity(1)).unwrap();
+    assert_eq!(f.hub.facts().and_then(|a| a.game_bar), None);
+    for _ in 0..2 {
+        f.hub
+            .apply(id, AgentMessage::GameBar(GameBar::NotInstalled))
+            .unwrap();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "one change, one call");
+    let facts = f.hub.facts().unwrap();
+    assert_eq!(facts.families(), ["game_bar"]);
+    let mut carry = FactsCarry::default();
+    assert_eq!(
+        carry.merge(service(1), None),
+        service(1),
+        "no report: no key"
+    );
+    let merged = carry.merge(service(2), Some(facts));
+    assert_eq!(merged.get("game_bar"), Some("absent"));
+    // The agent leaves: the last state stays, and a stored snapshot seeds it.
+    let later = carry.merge(service(3), None);
+    assert_eq!(later.get("game_bar"), Some("absent"));
+    assert_eq!(
+        FactsCarry::from_snapshot(&later)
+            .merge(service(4), None)
+            .get("game_bar"),
+        Some("absent")
+    );
+    f.hub
+        .apply(id, AgentMessage::GameBar(GameBar::Unknown))
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        carry.merge(service(5), f.hub.facts()).get("game_bar"),
+        Some("unknown"),
+        "a failed query replaces the last state"
+    );
+    f.hub
+        .apply(id, AgentMessage::GameBar(GameBar::Installed))
+        .unwrap();
+    assert_eq!(
+        carry.merge(service(6), f.hub.facts()).get("game_bar"),
+        Some("present")
     );
 }
 

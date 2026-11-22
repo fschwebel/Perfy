@@ -660,10 +660,23 @@ u8 0 (none) or 1 followed by the monitor's device instance id (text of 1 to 200 
 15 s; it sends the first read at once and a change once two reads in a row agree; a failed read sends nothing. Golden
 frame `agent-displays.hex`.
 
+Agent protocol version 5 (item 395, D-04): one more agent message, tag 0x2D, `GameBar`, a u8: 1 installed, 2 not
+installed, 3 unknown: whether a package of the family `Microsoft.XboxGamingOverlay_8wekyb3d8bbwe` (the Xbox Game Bar)
+is installed for the agent's user. The agent asks `GetPackagesByPackageFamily` (appmodel.h, `perfy_win::package`)
+for the count only (null buffers of size zero, so no package name is written); the query answers for the calling
+user, so the service in session 0 cannot ask it, and the registry key Microsoft documents for the user's Store apps
+is absent on Windows 11 build 26300. A success with no package is "not installed", a short-buffer answer with 1 to
+64 packages "installed", and any other answer or error (the API missing, refused, a count that does not match the
+status) "unknown". Its own source (`game_bar`) reads it at start and every 600 s and sends it when it changes. The
+hub writes the inventory key `game_bar` (`present`, `absent`, `unknown`), which the service does not write, and a
+later snapshot keeps the last value while the agent is away. Version 4 agents are refused at the `Hello`
+(`ipc::agent_tests::os_an_earlier_protocol_agent_is_refused_with_a_clear_status`); the earlier layouts are unchanged
+byte for byte. Golden frame `agent-game-bar.hex`.
+
 Server implemented (M4a.1, `perfy-collector/src/ipc/agent_session.rs`, `agent_hub.rs`): the service serves
 `\\.\pipe\Perfy.Agent.v1` next to the UI pipe, with the same descriptor and readers; it accepts only the agent
 client kind, and the UI pipe refuses that kind. A console-host pipe serves both message sets (§1). After the `Hello`
-(the agent protocol of this build, 4 since item 222, and this build's id; an agent of another protocol or build gets
+(the agent protocol of this build, 5 since item 395, and this build's id; an agent of another protocol or build gets
 `ProtocolMismatch` with a detail naming both versions and builds, which the agent logs before it retries, and the
 collector logs the refusal with the agent's session and PID) the agent is registered with its pipe client's session
 id, token user SID and
@@ -701,6 +714,9 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   instance id is matched against the service's own `DISPLAY` list and never stored; an unknown one gives a display
   with its connection only. A report with no display that is not virtual is ignored. A tampered agent can make the
   inventory list fewer, other or more (at most 16) displays and their connections, nothing else.
+- `GameBar` is a closed enum; it only sets the inventory value `game_bar`, which D5 (X3D configuration) reads: `absent`
+  adds an Info step to install the Xbox Game Bar, every other value adds nothing. A tampered agent can make that step
+  show or hide, nothing else. After a user switch the value becomes the new user's once that agent reports.
 - `Status` reports `NoAgentInSession` when the active console session has no agent connection.
 - Implemented (M4a.1, `agent_hub.rs`): a declared GPU is kept only if `gpu/<instance>` is one of the collector's own
   D3DKMT hardware GPUs. The declaration is judged against an enumeration through the settle gate of the
