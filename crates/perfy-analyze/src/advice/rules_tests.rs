@@ -2555,14 +2555,14 @@ fn d6_watches_an_smr_disk_with_a_stable_crc_count() {
     );
     assert_eq!(item.state, State::Watching { until: None });
     assert!(item.summary.contains("SMR"));
-    // Item 383 (T2-11, T2-12): the date is Perfy's first reading; D6 advises, never alerts; no NVMe drive is
-    // assumed.
+    // Item 383 (T2-11, T2-12): the date is the oldest kept reading (item 390: Perfy's first only while it keeps
+    // every reading); D6 advises, never alerts; no NVMe drive is assumed. D-06: the rises count within 30 days.
     let first = Date::of(Timestamp::from_secs(NOW - 3 * 86_400));
     assert!(
         item.summary.contains(&format!(
-            "The SATA link error count of WDC WD60EZAZ-00SF3B0 is 746, unchanged since Perfy's first reading on \
-             {first}: these errors happened before it. Perfy advises a cable check if the count rises on 2 separate \
-             occasions."
+            "The SATA link error count of WDC WD60EZAZ-00SF3B0 is 746, unchanged since the oldest reading Perfy \
+             keeps, on {first}: these errors happened before it. Perfy advises a cable check if the count rises on \
+             2 separate occasions within 30 days."
         )),
         "{}",
         item.summary
@@ -2584,17 +2584,57 @@ fn d6_advises_the_cable_when_the_crc_count_rises() {
     );
     assert_eq!(item.state, State::Advised);
     assert_eq!(item.severity, Severity::Warning);
-    // Item 383 (T2-10, T2-14): the disk is named and switched off first; the rises stay in the stored series, so the
-    // item does not promise to clear or to alert.
+    // Item 383 (T2-14): the disk is named and switched off first. D-06 (item 390, T2-10): only the rises of the
+    // last 30 days count, so the step says when the item ends, and promises no alert.
     assert_eq!(
         item.actions,
         [
             "Shut down and switch off the power supply, then reseat or replace the SATA data cable of WDC \
              WD60EZAZ-00SF3B0, and check its port on the board and the connector on the disk.",
-            "If the count rises again after the change, try another SATA port and another cable. This item stays \
-             advised while Perfy's history holds the earlier rises, also after a successful fix.",
+            "If the count rises again after the change, try another SATA port and another cable. Perfy counts the \
+             rises of the last 30 days: once the count has not risen for 30 days, this item is no longer advised.",
         ]
     );
+    assert!(
+        item.summary.contains(&format!(
+            "rose in the last 30 days: WDC WD60EZAZ-00SF3B0 (2 separate rises, the last on {}, to 751).",
+            today()
+        )),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.actions.iter().all(|a| !a.contains("alert")),
+        "{:?}",
+        item.actions
+    );
+}
+
+/// D-06 (item 390): a count that rose while Perfy kept readings, but not in the last 30 days (the collector counts
+/// only the rises of that window), is a watch with the date of its last rise: no step, no advice.
+#[test]
+fn d6_rises_older_than_the_window_are_a_watch_with_the_last_rise_dated() {
+    let mut t = hdd(746, 751);
+    let last_rise = Timestamp::from_secs(NOW - 40 * 86_400);
+    if let Some(c) = t.disks[0].crc_errors.as_mut() {
+        c.rises = 0;
+        c.last_rise_at = Some(last_rise);
+    }
+    let i = d6(Inv(None), &t, &PlatformFacts::builtin(), today());
+    assert_eq!(i.state, State::Watching { until: None }, "{i:?}");
+    assert!(i.actions.is_empty(), "{:?}", i.actions);
+    assert!(
+        i.summary.contains(&format!(
+            "The SATA link error count of WDC WD60EZAZ-00SF3B0 is 751 and has not risen in the last 30 days; it \
+             last rose on {}. ",
+            Date::of(last_rise)
+        )) && i.summary.ends_with(
+            "Perfy advises a cable check if the count rises on 2 separate occasions within 30 days."
+        ),
+        "{}",
+        i.summary
+    );
+    assert!(!i.summary.contains("rose once"), "{}", i.summary);
 }
 
 /// 248 (DEC-205, AR-04): one rise of the CRC count is one event: a watch with its date; a second rise is advised.
@@ -2608,11 +2648,12 @@ fn d6_one_crc_increment_is_a_note_with_its_date_and_a_second_rise_is_advised() {
     let i = d6(Inv(None), &t, &PlatformFacts::builtin(), today());
     assert_eq!(i.state, State::Watching { until: None }, "{i:?}");
     assert!(i.actions.is_empty(), "{:?}", i.actions);
+    // D-06 (item 390): the rise is one of the last 30 days, and a second one advises within 30 days.
     assert!(
         i.summary.contains(&format!(
-            "WDC WD60EZAZ-00SF3B0 rose once, from 746 to 747, on {}",
+            "WDC WD60EZAZ-00SF3B0 rose once in the last 30 days, on {}, to 747.",
             Date::of(Timestamp::from_secs(NOW - 86_400))
-        )) && i.summary.contains("if it rises again"),
+        )) && i.summary.contains("if it rises again within 30 days."),
         "{}",
         i.summary
     );

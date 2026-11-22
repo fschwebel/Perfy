@@ -127,16 +127,17 @@ pub enum DiskProtocol {
     Nvme,
 }
 
-/// The first and the latest value of a lifetime counter in the stored window.
+/// The oldest kept and the latest value of a lifetime counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CounterSpan {
     pub first: u64,
     pub first_at: Timestamp,
     pub last: u64,
     pub last_at: Timestamp,
-    /// 248 (DEC-205, AR-04): how many times the counter rose between two consecutive samples, and when it last did:
-    /// one rise is one event, two are a recurrence.
+    /// 248 (DEC-205, AR-04): how many times the counter rose between two consecutive samples, one rise being one
+    /// event and two a recurrence; D-06 (item 390): only the rises of the last [`super::rules::D6_RISE_DAYS`] days.
     pub rises: u32,
+    /// When it last rose, over every kept reading (before that window too).
     pub last_rise_at: Option<Timestamp>,
 }
 

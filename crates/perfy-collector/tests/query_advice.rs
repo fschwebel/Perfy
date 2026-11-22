@@ -311,6 +311,116 @@ fn a_soc_voltage_peak_older_than_a_day_is_information_when_the_last_day_is_withi
     );
 }
 
+// --- D-06 (item 390): D6 counts the rises of the SATA link error count of the last 30 days only ---
+
+/// A data directory holding `disk.crc_errors` readings of one SMR hard disk and nothing else (the serial in the
+/// entity key is a placeholder). Each reading is (seconds before the "as of" time, value), oldest first.
+fn fill_crc<'a>(dir: &'a TestDir, readings: &[(i64, f64)]) -> &'a Path {
+    let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+    let mut w = Writer::new(conn, StagePolicy::default());
+    w.record_inventory(&snapshot(NOW_S - 3_600, BASE))
+        .expect("snapshot");
+    let g = GroupId(1);
+    w.register_group(g, "slow", 1_000_000).expect("group");
+    let disk = EntityKey::disk("WDC WD60EZAZ-00SF3B0", "PLACEHOLDER").expect("disk key");
+    let d = metrics::desc("disk.crc_errors", disk, "ata").expect("series");
+    let crc = w
+        .register_series(&d, g, Timestamp::from_secs(NOW_S - 60 * 86_400))
+        .expect("series");
+    for (before, value) in readings {
+        w.accept(&GroupFrame {
+            group: g,
+            tick: Timestamp::from_secs(NOW_S - before),
+            samples: vec![(
+                crc,
+                Sample {
+                    value: Some(*value),
+                    flags: SampleFlags::NONE,
+                },
+            )],
+        })
+        .expect("accept");
+    }
+    w.stage().expect("stage");
+    dir.path()
+}
+
+/// The D6 heading and summary lines of an advice text.
+fn d6_text(text: &str) -> String {
+    let mut lines = text.lines().skip_while(|l| !l.starts_with("D6 ")).take(2);
+    format!(
+        "{}\n{}",
+        lines.next().unwrap_or_default(),
+        lines.next().unwrap_or_default()
+    )
+}
+
+/// Two rises 40 and 35 days ago, none since (a cable change that worked): no longer advised, the count watched with
+/// the date of its last rise. The former reading of every kept sample advised a cable check here.
+#[test]
+fn crc_rises_older_than_30_days_no_longer_advise_a_cable_check() {
+    let day = 86_400;
+    let dir = TestDir::new("collector-query-advice-crc-old");
+    let text = d6_text(&advice_text(fill_crc(
+        &dir,
+        &[
+            (45 * day, 746.0),
+            (40 * day, 747.0),
+            (35 * day, 751.0),
+            (3_600, 751.0),
+        ],
+    )));
+    assert!(
+        text.starts_with("D6 SMR hard disk and SATA link: watching (Info"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "The SATA link error count of WDC WD60EZAZ-00SF3B0 is 751 and has not risen in the last 30 days; it \
+             last rose on 2026-08-30."
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("PLACEHOLDER"), "{text}");
+}
+
+/// After the same older rises, two rises within the last 30 days (the fix did not hold) advise the cable check
+/// again; one rise within them is a watch dated with that rise.
+#[test]
+fn crc_rises_within_30_days_are_still_caught_after_older_ones() {
+    let day = 86_400;
+    let old = [(45 * day, 746.0), (40 * day, 747.0), (35 * day, 751.0)];
+    let dir = TestDir::new("collector-query-advice-crc-recent");
+    let mut readings = old.to_vec();
+    readings.extend([(20 * day, 752.0), (10 * day, 755.0), (3_600, 755.0)]);
+    let text = d6_text(&advice_text(fill_crc(&dir, &readings)));
+    assert!(
+        text.starts_with("D6 SMR hard disk and SATA link: advised (Warning"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "rose in the last 30 days: WDC WD60EZAZ-00SF3B0 (2 separate rises, the last on 2026-09-24, to 755)."
+        ),
+        "{text}"
+    );
+
+    let dir = TestDir::new("collector-query-advice-crc-once");
+    let mut readings = old.to_vec();
+    readings.extend([(10 * day, 752.0), (3_600, 752.0)]);
+    let text = d6_text(&advice_text(fill_crc(&dir, &readings)));
+    assert!(
+        text.starts_with("D6 SMR hard disk and SATA link: watching (Info"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "The SATA link error count of WDC WD60EZAZ-00SF3B0 rose once in the last 30 days, on 2026-09-24, to 752."
+        ),
+        "{text}"
+    );
+}
+
 // --- D4-ROBUST (DEC-142): the commit peak is the second-highest daily peak, without stress-tool seconds ---
 
 const GIB: f64 = (1u64 << 30) as f64;

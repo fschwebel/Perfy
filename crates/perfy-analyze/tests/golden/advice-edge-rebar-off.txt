@@ -40,14 +40,14 @@ D3 Resizable BAR: advised (Info, free, confidence medium)
     - The discrete GPU is inferred as the adapter with the most dedicated VRAM (at least 4 GiB): Windows did not say which adapter is the discrete one.
 
 D6 SMR hard disk and SATA link: advised (Warning, free, confidence high)
-  The SATA link error count (CRC errors: transfers damaged between the disk and the board, which are then repeated) rose while Perfy was monitoring: WDC WD60EZAZ-00SF3B0 (from 746 to 751, 2 separate rises, the last on 2026-10-04). Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
+  The SATA link error count (CRC errors: transfers damaged between the disk and the board, which are then repeated) rose in the last 30 days: WDC WD60EZAZ-00SF3B0 (2 separate rises, the last on 2026-10-04, to 751). Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
   Evidence:
     - telemetry disk.crc_errors of WDC WD60EZAZ-00SF3B0: 746 on 2026-09-27, 751 on 2026-10-04
     - telemetry disk model: WDC WD60EZAZ-00SF3B0 (ATA)
     - fact SMR drive WDC WD60EZAZ: Western Digital SMR disclosure (2020), as of 2026-10-03, a fixed specification
   Actions:
     1. Shut down and switch off the power supply, then reseat or replace the SATA data cable of WDC WD60EZAZ-00SF3B0, and check its port on the board and the connector on the disk.
-    2. If the count rises again after the change, try another SATA port and another cable. This item stays advised while Perfy's history holds the earlier rises, also after a successful fix.
+    2. If the count rises again after the change, try another SATA port and another cable. Perfy counts the rises of the last 30 days: once the count has not risen for 30 days, this item is no longer advised.
 
 D7 Network link: advised (Info, free, confidence high)
   The Wi-Fi link was weak 4 times between 2026-09-04 and 2026-10-04 while the network limited the PC (a signal below -67 dBm, or a link speed under half its median of the last 7 days): transfers waited for the radio link. It recurred: 4 times on 4 days (2026-10-01 to 2026-10-04); on 4 of these days they added up to 60 s or more; longest 90 s on 2026-10-01. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.

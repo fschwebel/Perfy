@@ -2911,6 +2911,11 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
 
 // --- D6 SMR disk and SATA link ----------------------------------------------------------------------------
 
+/// D6 (D-06, item 390): the rises of a disk's SATA link error count are counted over this many days before the
+/// evaluation (`CounterSpan::rises`, counted by the collector), so that the advice ends at most this long after the
+/// last rise once a cable change stopped them, and a rise after the change still counts.
+pub const D6_RISE_DAYS: i64 = 30;
+
 /// "A", "A and B", "A, B and C".
 fn and_list(items: &[String]) -> String {
     match items {
@@ -2975,31 +2980,49 @@ pub fn d6(inv: Inv<'_>, telemetry: &Telemetry, facts: &PlatformFacts, today: Dat
                     Date::of(c.last_at)
                 ),
             ));
+            // D-06 (item 390): `rises` counts the rises of the last D6_RISE_DAYS days only, while `first` and `last`
+            // span every kept reading; the texts therefore name the window and give the count reached, not the
+            // `first` to `last` change, which can hold older rises.
             if c.last > c.first && c.rises >= D6_RISES {
                 rising.push((
                     d.model.clone(),
                     format!(
-                        "{} (from {} to {}, {} separate rises, the last on {})",
+                        "{} ({} separate rises, the last on {}, to {})",
                         d.model,
-                        c.first,
-                        c.last,
                         c.rises,
-                        Date::of(c.last_rise_at.unwrap_or(c.last_at))
+                        Date::of(c.last_rise_at.unwrap_or(c.last_at)),
+                        c.last
                     ),
                 ));
-            } else if c.last > c.first {
+            } else if c.last > c.first && c.rises == 1 {
                 rose_once.push(format!(
-                    "The SATA link error count of {} rose once, from {} to {}, on {}.",
+                    "The SATA link error count of {} rose once in the last {D6_RISE_DAYS} days, on {}, to {}.",
                     d.model,
-                    c.first,
-                    c.last,
-                    Date::of(c.last_rise_at.unwrap_or(c.last_at))
+                    Date::of(c.last_rise_at.unwrap_or(c.last_at)),
+                    c.last
                 ));
+            } else if c.last > c.first {
+                // D-06: the count rose while Perfy kept readings, but not in the last D6_RISE_DAYS days.
+                historical.push(match c.last_rise_at {
+                    Some(at) => format!(
+                        "The SATA link error count of {} is {} and has not risen in the last {D6_RISE_DAYS} days; \
+                         it last rose on {}.",
+                        d.model,
+                        c.last,
+                        Date::of(at)
+                    ),
+                    None => format!(
+                        "The SATA link error count of {} is {} and has not risen in the last {D6_RISE_DAYS} days.",
+                        d.model, c.last
+                    ),
+                });
             } else if c.last > 0 {
-                // Item 383 (T2-11): `first_at` is the first stored reading, not the date of the last change.
+                // Item 383 (T2-11): `first_at` is the oldest kept reading, not the date of the last change. Item 390:
+                // the history choice keeps raw readings for 30 days by default, so it is Perfy's first reading only
+                // while Perfy has recorded for less than that, or with "Keep everything".
                 historical.push(format!(
-                    "The SATA link error count of {} is {}, unchanged since Perfy's first reading on {}: these \
-                     errors happened before it.",
+                    "The SATA link error count of {} is {}, unchanged since the oldest reading Perfy keeps, on {}: \
+                     these errors happened before it.",
                     d.model,
                     c.last,
                     Date::of(c.first_at)
@@ -3099,7 +3122,7 @@ pub fn d6(inv: Inv<'_>, telemetry: &Telemetry, facts: &PlatformFacts, today: Dat
         let listed: Vec<String> = rising.iter().map(|(_, t)| t.clone()).collect();
         item.summary = format!(
             "The SATA link error count (CRC errors: transfers damaged between the disk and the board, which are \
-             then repeated) rose while Perfy was monitoring: {}.",
+             then repeated) rose in the last {D6_RISE_DAYS} days: {}.",
             and_list(&listed)
         );
         // Item 383 (T2-14): the precondition of a cable change, as for moving memory modules (D9).
@@ -3109,13 +3132,13 @@ pub fn d6(inv: Inv<'_>, telemetry: &Telemetry, facts: &PlatformFacts, today: Dat
                  and check its port on the board and the connector on the disk."
             ));
         }
-        // Item 383 (T2-10): the rises are counted over the whole stored series, so the earlier ones keep the item
-        // advised after the fix; the text says so instead of promising an alert.
-        item.actions.push(
-            "If the count rises again after the change, try another SATA port and another cable. This item stays \
-             advised while Perfy's history holds the earlier rises, also after a successful fix."
-                .to_owned(),
-        );
+        // D-06 (item 390, T2-10): only the rises of the last D6_RISE_DAYS days count, so the item ends after a
+        // successful fix; D6 advises and never alerts, so the step promises no alert.
+        item.actions.push(format!(
+            "If the count rises again after the change, try another SATA port and another cable. Perfy counts the \
+             rises of the last {D6_RISE_DAYS} days: once the count has not risen for {D6_RISE_DAYS} days, this item \
+             is no longer advised."
+        ));
     } else if !smr.is_empty() || !historical.is_empty() || !rose_once.is_empty() {
         item.state = State::Watching { until: None };
         let mut parts: Vec<String> = Vec::new();
@@ -3124,7 +3147,7 @@ pub fn d6(inv: Inv<'_>, telemetry: &Telemetry, facts: &PlatformFacts, today: Dat
             parts.extend(rose_once);
             parts.push(format!(
                 "One rise can come from a single electrical disturbance or a cable that was moved; Perfy advises a \
-                 cable check if {} again.",
+                 cable check if {} again within {D6_RISE_DAYS} days.",
                 if one { "it rises" } else { "a count rises" }
             ));
         }
@@ -3146,7 +3169,8 @@ pub fn d6(inv: Inv<'_>, telemetry: &Telemetry, facts: &PlatformFacts, today: Dat
         if !historical.is_empty() {
             parts.extend(historical);
             parts.push(format!(
-                "Perfy advises a cable check if the count rises on {D6_RISES} separate occasions."
+                "Perfy advises a cable check if the count rises on {D6_RISES} separate occasions within \
+                 {D6_RISE_DAYS} days."
             ));
         }
         item.summary = parts.join(" ");

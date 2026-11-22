@@ -53,7 +53,7 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 | D3 | Smart Access Memory (Resizable BAR) inactive | dGPU BAR 256 MiB; no ≥ 16 GiB range in `Win32_DeviceMemoryAddress`; Above-4G decoding on | Enable Re-Size BAR in the BIOS after D1 | free |
 | D4 | commit-only pressure | commit peaked at 99.6 % of its limit (81.94 of 82.25 GB); available stayed 18.9-35.1 GB; pagefile peak use 3 % of 5 091 MB (system-managed) | A system-managed page file that Windows enlarged is information (245); otherwise a custom page file size, WSL memory cap, unloading models only when the cause names them; no RAM purchase | free |
 | D5 | X3D configuration check | Balanced plan; `amd3dvcacheSvc` running (Automatic); V-Cache Optimizer driver 1.0.0.12; Game Mode on by default; Xbox Game Bar present | Configuration is correct; a change away from it is shown for 7 days (D-05) | - |
-| D6 | games on an SMR HDD; SATA CRC count | D: = WDC WD80EAAZ 8 TB SMR; UDMA CRC count (SMART C7) 12 | Watch D: during GAME; alert on the CRC count only if it increases | free |
+| D6 | games on an SMR HDD; SATA CRC count | D: = WDC WD80EAAZ 8 TB SMR; UDMA CRC count (SMART C7) 12 | Watch D: during GAME; advise a cable check if the CRC count rises twice within 30 days | free |
 | D7 | Wi-Fi primary, Ethernet unused | Wi-Fi 6E adapter at 1.20 Gbit/s; Ethernet disconnected | Suggest a wired link only after `wifi_degraded` episodes | free |
 | D8 | PATH folder permissions | A folder in the machine PATH that Authenticated Users can modify; a board vendor utility's drivers with a CVE history | Fix the folder's permissions with icacls, with a backup and an undo; driver note for information | free |
 | D9 | memory slot population (DEC-87) | 2 modules in DIMMA2 (P0 CHANNEL A) and DIMMB2 (P0 CHANNEL B) of 4 slots: dual channel in the slots the board's manual prefers *(preference unverified)* | None (ok) | free |
@@ -381,24 +381,37 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 - The CRC count of 12 may be historical; an increase while Perfy is monitoring suggests the SATA cable or connection.
 - Recurrence (248, DEC-205, AR-04): the collector counts the rises of `disk.crc_errors` between consecutive samples
   (`CounterSpan::rises`, `last_rise_at`; a fall, a counter reset, is no rise). One rise is one event (a loose cable
-  or a single disturbance): watching, with the sentences "The SATA link error count of <model> rose once, from 746 to
-  747, on 2026-10-03. One rise can come from a single electrical disturbance or a cable that was moved; Perfy advises
-  a cable check if it rises again." Advised from `D6_RISES` (2) separate rises, the summary naming them and the date
-  of the last. A rate is not used: one rise of many errors is still one event.
+  or a single disturbance): watching, with the sentences "The SATA link error count of <model> rose once in the last
+  30 days, on 2026-10-03, to 747. One rise can come from a single electrical disturbance or a cable that was moved;
+  Perfy advises a cable check if it rises again within 30 days." Advised from `D6_RISES` (2) separate rises, the
+  summary naming them, the date of the last and the count reached. A rate is not used: one rise of many errors is
+  still one event.
+- Window (D-06, item 390, review T2-10): only the rises of the last `D6_RISE_DAYS` (30) days before the evaluation
+  count. The collector still reads every kept reading of `disk.crc_errors` (`advice_cmd::disks`, from the series'
+  first sample): `first` and `first_at` stay the oldest kept reading, the highest value before the window is known
+  (a low reading just before it is no rise inside it, review I1), and `last_rise_at` dates the last rise of all
+  kept readings; `counter_rises` counts only the rises at or after `now − 30 days`. A successful cable change stops
+  the rises, and the item is no longer advised at most 30 days after the last one; a rise after the change still
+  counts. A count that rose while Perfy kept readings but not in the last 30 days is watched: "The SATA link error
+  count of <model> is 751 and has not risen in the last 30 days; it last rose on 2026-08-30." The window is the same
+  for every history choice: raw readings are kept 30 days by default, so before item 390 the kept history set the
+  window, which "Keep everything" left unbounded. The rule's texts name the window from the same constant.
 - Texts (item 383, review T2): the advised summary defines CRC errors once ("transfers damaged between the disk and the
-  board, which are then repeated"); its step names the disk and starts with "Shut down and switch off the power
-  supply". The rises are counted over the whole stored series (`disk.crc_errors` from its first sample), so the item
-  stays advised after the cable is changed while Perfy's history holds the earlier rises, and the last step says so
-  instead of "Perfy alerts again" (D6 never alerts). An unchanged count is "unchanged since Perfy's first reading on
-  <date>" (`CounterSpan::first_at` is the first stored sample, not the date of the last change), with "Perfy advises
-  a cable check if the count rises on 2 separate occasions". A listed SMR disk is named as a shingled hard disk whose
-  long writes can slow down sharply; the workload items Game data on a hard disk and Hard disk write slowdown decide
-  on moving files to a faster drive (D6 does not check that an NVMe drive exists). A SATA model the facts file does
-  not list (a hard disk not known as SMR) is named in the certainty reason ("<model> is not in the facts file's list
-  of shingled (SMR) hard disks") instead of the note "SMR unknown"; item 387 (T2-13): a SATA drive whose inventory
-  class (`disk.<i>.class`, the model compared as D11 compares it) is `ssd` or `nvme` is left out of the SMR lookup
-  and named as an SSD ("<model> is an SSD by the inventory, which shingled recording does not concern"); with NVMe
-  drives only, the reason says that they have no SATA link and are not hard disks.
+  board, which are then repeated") and says that the count "rose in the last 30 days"; its step names the disk and
+  starts with "Shut down and switch off the power supply". The last step says when the item ends instead of "Perfy
+  alerts again" (D6 never alerts): "Perfy counts the rises of the last 30 days: once the count has not risen for 30
+  days, this item is no longer advised." An unchanged count is "unchanged since the oldest reading Perfy keeps, on
+  <date>" (`CounterSpan::first_at` is the oldest kept sample, not the date of the last change; item 390: it is
+  Perfy's first reading only while Perfy has recorded for less than the raw history, or with "Keep everything"),
+  with "Perfy advises a cable check if the count rises on 2 separate occasions within 30 days". A listed SMR disk is
+  named as a shingled hard disk whose long writes can slow down sharply; the workload items Game data on a hard disk
+  and Hard disk write slowdown decide on moving files to a faster drive (D6 does not check that an NVMe drive
+  exists). A SATA model the facts file does not list (a hard disk not known as SMR) is named in the certainty reason
+  ("<model> is not in the facts file's list of shingled (SMR) hard disks") instead of the note "SMR unknown"; item
+  387 (T2-13): a SATA drive whose inventory class (`disk.<i>.class`, the model compared as D11 compares it) is `ssd`
+  or `nvme` is left out of the SMR lookup and named as an SSD ("<model> is an SSD by the inventory, which shingled
+  recording does not concern"); with NVMe drives only, the reason says that they have no SATA link and are not hard
+  disks.
 
 ### D7 Network
 
@@ -1649,7 +1662,7 @@ facts table is `advice::cpus` (§6.4, CS-C1).
   | D3 | `gpu.<i>.{device,vram,bar_max,resizable_bar,kind}` | - | the discrete GPU's `resizable_bar` is `off`, or unknown with a 256 MiB BAR; without `gpu.<i>.kind` the discrete GPU is the adapter with the most VRAM, at least 4 GiB [P] (confidence Medium), so the integrated GPU's 256 MiB BAR never fires the rule | 4 GiB [P] |
   | D4 | `pagefile.{mode,config}`, `wsl.config`; with the RAM short too, `pagefile.files` and `disk.<i>.{volumes,class,system}` (D-10) | `mem.commit`, `mem.commit.limit`, `mem.available`, `mem.total`, `mem.pagefile.usage` | commit ≥ 90 % of the limit for ≥ 60 s outside stress-tool seconds, and a typical peak (second-highest daily peak) ≥ 90 % [P]; "ok" needs ≥ 1 h of data [P]; advised only with recurrence (3 days with 60 s, or one 30 s episode [P]) and a page file that is off, custom and small, or managed by Windows at 98 % of an unchanged limit for 10 s [P], else information (245); custom page file initial ≥ 1.25 × (typical peak commit − RAM), at least 4 GiB [P], maximum 2 × that, both at most the RAM, the maximum never below the largest page file Windows used; above that cap, no pagefile advice and the holder of the peak is named (DEC-142) | 60 s, 1 h, 4 GiB [P] |
   | D5 | `cpu.name`, `cpu.pkg0.ccdC.l3_bytes`, `power.plan`, `x3d.service`, `x3d.driver`, `game_mode`, `game_bar` | CPU facts table (V-Cache layout) | a dual-CCD X3D part with one V-Cache CCD (7900X3D, 7950X3D, 9900X3D, 9950X3D, or measured so) without the Balanced plan, the running service, the driver or Game Mode; V-Cache on every CCD (single-CCD X3D, 9950X3D2) is not applicable | 64 MiB L3 |
-  | D6 | - | disk models and `disk.crc_errors` (first and latest value); facts: SMR models | the CRC count rose in the stored window (Warning); an SMR disk or a stable non-zero count gives a watch | - |
+  | D6 | - | disk models and `disk.crc_errors` (oldest kept and latest value, rises of the last 30 days); facts: SMR models | the CRC count rose on 2 separate occasions in the last 30 days (Warning); one rise in them, older rises, an SMR disk or a stable non-zero count gives a watch | 30 days |
   | D7 | - | primary link, `net.wifi.rssi`, `wifi_degraded` and `wan_bound` episodes | Wi-Fi primary with ≥ 3 `wifi_degraded` episodes [P]; `wan_bound` never leads to Ethernet advice; without stored NET episodes (before M6b) a Wi-Fi link gives insufficient evidence | 3 episodes [P] |
   | D8 | `path.<nnn>.{dir,acl,parent,parent_acl}`, `path.entries`, `path.error` | - | a folder writable by a non-administrator trustee, or a missing folder whose nearest existing parent lets a non-administrator create it (`parent_acl` `creatable by non-admins`), is a Warning; other missing folders give Info advice, with "not checked" and the reason when `parent_acl` is `unreadable`, `no existing parent folder` or absent (snapshots before M7a.13; confidence Medium); service-SID writers or creators (`writable by service accounts only`, `creatable by service accounts only`, or `S-1-5-80-` in older snapshots) are information only; `network path: not checked`, `device path: not checked` and `relative path: not checked` entries give Info advice (remove or replace them) and are listed as not checked (BC-74) | - |
   | D9 | `memory.<i>.{locator,bank}`, `memory.slot.<j>.{locator,bank,populated}`, `memory.slots`, `board.product` | facts: slots preferred for two modules per board | every module on one channel of a board with slots on another (Warning); two modules dual channel outside the preferred slots (Info); a module's channel unknown, or one channel without the board's slot channels: insufficient evidence | - |

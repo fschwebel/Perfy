@@ -68,7 +68,7 @@ D8 PATH folder permissions: advised (Warning, free, confidence high)
     - Not checked by Perfy yet: loaded hardware-utility drivers with known security flaws (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) and the Windows Installer policies.
 
 D6 SMR hard disk and SATA link: watching (Info, free, confidence high)
-  WDC WD60EZAZ-00SF3B0 is a shingled (SMR) hard disk: long writes to it can slow down sharply. The workload items decide whether moving games or other files to a faster drive is advised (see Game data on a hard disk and Hard disk write slowdown). The SATA link error count of WDC WD60EZAZ-00SF3B0 is 746, unchanged since Perfy's first reading on 2026-09-27: these errors happened before it. Perfy advises a cable check if the count rises on 2 separate occasions. Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
+  WDC WD60EZAZ-00SF3B0 is a shingled (SMR) hard disk: long writes to it can slow down sharply. The workload items decide whether moving games or other files to a faster drive is advised (see Game data on a hard disk and Hard disk write slowdown). The SATA link error count of WDC WD60EZAZ-00SF3B0 is 746, unchanged since the oldest reading Perfy keeps, on 2026-09-27: these errors happened before it. Perfy advises a cable check if the count rises on 2 separate occasions within 30 days. Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
   Evidence:
     - telemetry disk.crc_errors of WDC WD60EZAZ-00SF3B0: 746 on 2026-09-27, 746 on 2026-10-04
     - telemetry disk model: WDC WD60EZAZ-00SF3B0 (ATA)

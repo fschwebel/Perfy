@@ -7,8 +7,9 @@
 //!   without the seconds in which a known stress tool ran, read from the process rows (DEC-142);
 //! - the SoC voltage peak over the last [`SOC_DAYS`] days (`cpu.voltage.soc`, source `rmsdk`, usable samples
 //!   only);
-//! - per disk, the first and the latest `disk.crc_errors` value (ATA) since the series started, and the NVMe
-//!   disks; only the model part of the entity key is used (never the serial);
+//! - per disk, the oldest kept and the latest `disk.crc_errors` value (ATA) and the rises of the last
+//!   [`D6_RISE_DAYS`] days (D-06), and the NVMe disks; only the model part of the entity key is used (never the
+//!   serial);
 //! - per disk with a `disk.write.bytes` series (keyed by entity, passed by model), the daily fill level and the
 //!   per-minute rates of its long writes for the SSD fill rule D11 ([`crate::advice_drive`]);
 //! - the network interface with the most traffic over the last [`NETWORK_HOURS`] hours, Wi-Fi when it has a
@@ -31,6 +32,7 @@ use perfy_analyze::advice::inputs::{
     DriveWrites, EpisodeDays, FLAT_AT_LIMIT_RATIO, LinkKind, MemorySummary, NetworkSummary,
     SOC_RECENT_HOURS, SocFold, SocVoltageSummary, StressCommit, WorkloadUse,
 };
+use perfy_analyze::advice::rules::D6_RISE_DAYS;
 use perfy_analyze::advice::workload_history::{
     GameListedSeconds, StoredHistory, VramPeak, X3dPlacement,
 };
@@ -1450,6 +1452,8 @@ fn disks(
 ) -> Result<Vec<DiskSummary>, String> {
     let mut out: Vec<DiskSummary> = Vec::new();
     let to = Timestamp::from_micros(now.micros().saturating_add(1));
+    // D-06 (item 390): only the rises of the last D6_RISE_DAYS days count, so that D6 ends after a cable change.
+    let rises_since = before(now, D6_RISE_DAYS * DAY_US);
     for e in entries.iter().filter(|e| e.metric == "disk.crc_errors") {
         let Some(model) = disk_model(&e.entity) else {
             continue;
@@ -1457,9 +1461,11 @@ fn disks(
         let from = e
             .first_ts
             .unwrap_or_else(|| before(now, CHANGE_DAYS * DAY_US));
+        // Every kept reading is read: the first value and its date stay the oldest kept, and the highest value
+        // before the window is known, so a low reading just before it does not make a rise inside it (review I1).
         let v = values(view, e, from, to)?;
         // 248 (DEC-205): the rises between consecutive samples, so that one event is told from a recurrence.
-        let (rises, last_rise_at) = counter_rises(&v);
+        let (rises, last_rise_at) = counter_rises(&v, rises_since);
         let crc = match (v.first(), v.last()) {
             (Some(a), Some(b)) => Some(CounterSpan {
                 first: a.1.max(0.0) as u64,
@@ -1551,16 +1557,19 @@ fn network(
 }
 
 /// 248 (DEC-205, AR-04): how many times a lifetime counter rose between two consecutive samples (`(micros, value)`,
-/// time order), and the time of the last rise. Values that are not finite are skipped; a fall (a reset) is no rise,
-/// and a rise counts only above the highest value seen so far, so a transient low reading (746, 0, 746, 751) is one
-/// rise, not two (review I1).
-pub(crate) fn counter_rises(v: &[(i64, f64)]) -> (u32, Option<Timestamp>) {
+/// time order) at or after `since`, and the time of its last rise in all of `v`. Values that are not finite are
+/// skipped; a fall (a reset) is no rise, and a rise counts only above the highest value seen so far, the readings
+/// before `since` included, so a transient low reading (746, 0, 746, 751) is one rise, not two (review I1). D-06
+/// (item 390): D6 passes the start of its window, so that rises older than [`D6_RISE_DAYS`] days no longer count.
+pub(crate) fn counter_rises(v: &[(i64, f64)], since: Timestamp) -> (u32, Option<Timestamp>) {
     let mut rises = 0u32;
     let mut last_at = None;
     let mut highest: Option<f64> = None;
     for (t, x) in v.iter().filter(|(_, x)| x.is_finite()) {
         if highest.is_some_and(|h| *x > h) {
-            rises = rises.saturating_add(1);
+            if *t >= since.micros() {
+                rises = rises.saturating_add(1);
+            }
             last_at = Some(Timestamp::from_micros(*t));
         }
         highest = Some(highest.map_or(*x, |h| h.max(*x)));
@@ -2089,20 +2098,46 @@ mod tests {
     /// skipped.
     #[test]
     fn counter_rises_count_each_increase_between_samples() {
-        assert_eq!(counter_rises(&[]), (0, None));
-        assert_eq!(counter_rises(&[(1, 746.0), (2, 746.0)]), (0, None));
+        let all = Timestamp::from_micros(0);
+        assert_eq!(counter_rises(&[], all), (0, None));
+        assert_eq!(counter_rises(&[(1, 746.0), (2, 746.0)], all), (0, None));
         assert_eq!(
-            counter_rises(&[(1, 746.0), (2, 747.0), (3, 747.0)]),
+            counter_rises(&[(1, 746.0), (2, 747.0), (3, 747.0)], all),
             (1, Some(Timestamp::from_micros(2)))
         );
         assert_eq!(
-            counter_rises(&[(1, 5.0), (2, 0.0), (3, f64::NAN), (4, 3.0), (5, 9.0)]),
+            counter_rises(
+                &[(1, 5.0), (2, 0.0), (3, f64::NAN), (4, 3.0), (5, 9.0)],
+                all
+            ),
             (1, Some(Timestamp::from_micros(5)))
         );
         // Review I1: a transient low reading is not a rise when the counter comes back.
         assert_eq!(
-            counter_rises(&[(1, 746.0), (2, 0.0), (3, 746.0), (4, 751.0)]),
+            counter_rises(&[(1, 746.0), (2, 0.0), (3, 746.0), (4, 751.0)], all),
             (1, Some(Timestamp::from_micros(4)))
+        );
+    }
+
+    /// D-06 (item 390): only the rises at or after the window's start count; the last rise is dated over every
+    /// reading, and the highest value before the window is kept, so a low reading just before it is no rise in it.
+    #[test]
+    fn counter_rises_count_only_the_rises_since_the_window_start() {
+        let since = Timestamp::from_micros(10);
+        // Two rises before the window and none in it: no rise counted, the last one still dated.
+        assert_eq!(
+            counter_rises(&[(1, 746.0), (2, 747.0), (5, 751.0), (12, 751.0)], since),
+            (0, Some(Timestamp::from_micros(5)))
+        );
+        // One rise before the window, one at its start and one inside it.
+        assert_eq!(
+            counter_rises(&[(1, 746.0), (5, 747.0), (10, 748.0), (15, 749.0)], since),
+            (2, Some(Timestamp::from_micros(15)))
+        );
+        // A transient low reading just before the window: back to 751 inside it is no rise.
+        assert_eq!(
+            counter_rises(&[(1, 751.0), (9, 0.0), (11, 751.0)], since),
+            (0, None)
         );
     }
 
