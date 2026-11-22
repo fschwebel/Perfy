@@ -113,6 +113,56 @@ version, its own health and cost, the agent, every source with its status, and t
 Perfy reads NVIDIA graphics cards through NVIDIA's NVML library. Intel graphics get the values that Windows itself
 provides, such as load and temperature. The tray icon is planned and not built yet.
 
+## How Perfy is built
+
+```mermaid
+---
+title: "Perfy's parts"
+---
+flowchart TB
+    subgraph SESSION["Your Windows session"]
+        ui["<b>Perfy window and perfy command</b><br/>perfy.exe<br/>Runs while you use it"]
+        agent["<b>Perfy agent</b><br/>perfy-agent.exe<br/>Starts at sign-in: graphics card sensors,<br/>the program in front, Game Mode, the cooler"]
+    end
+    subgraph SERVICES["Background services, no window"]
+        coll["<b>Perfy service</b><br/>perfy-collector.exe, service 'Perfy'<br/>No administrator rights. Reads Windows<br/>counters every second, stores them, finds<br/>what limits the PC, writes the Advice"]
+        db[("<b>Perfy's data</b><br/>C:\ProgramData\Perfy\data")]
+        pm["<b>PresentMon</b><br/>Frame timing of the game in front;<br/>component 'Frame timing', on by default"]
+        broker["<b>Hardware sensors service</b><br/>perfy-broker.exe, service 'PerfyBroker'<br/>The only part that runs as SYSTEM;<br/>reads sensors, changes nothing"]
+    end
+    subgraph OTHERS["From their publishers, used when present"]
+        gpu["<b>Graphics driver</b><br/>AMD (ADLX, ADL) or NVIDIA (NVML)"]
+        kraken["<b>NZXT Kraken</b><br/>AIO cooler on USB"]
+        rm["<b>AMD Ryzen Master Monitoring SDK</b><br/>CPU temperature, power limits,<br/>per-core voltages and clocks"]
+        pawn["<b>PawnIO</b><br/>Motherboard sensors and fans;<br/>on AMD CPUs, CCD and memory temperatures"]
+    end
+
+    ui -- "pages, reports, exports" --> coll
+    agent -- "sensor values every second" --> coll
+    agent -- "reads" --> gpu
+    agent -- "reads" --> kraken
+    coll -- "writes and reads" --> db
+    coll -- "starts for the game in front" --> pm
+    coll -- "asks for readings" --> broker
+    broker -- "loads in a helper process" --> rm
+    broker -- "loads in a helper process" --> pawn
+
+    classDef perfy fill:#438dd5,stroke:#2e6295,color:#ffffff
+    classDef perfyOptional fill:#438dd5,stroke:#2e6295,color:#ffffff,stroke-width:3px,stroke-dasharray:6 4
+    classDef systemOptional fill:#b8461b,stroke:#7f3012,color:#ffffff,stroke-width:3px,stroke-dasharray:6 4
+    classDef otherOptional fill:#6b6b6b,stroke:#4d4d4d,color:#ffffff,stroke-width:3px,stroke-dasharray:6 4
+    class ui,agent,coll,db perfy
+    class pm perfyOptional
+    class broker systemOptional
+    class gpu,kraken,rm,pawn otherOptional
+```
+
+Key: solid border = always installed with Perfy, dashed border = optional. Blue = Perfy's own parts, orange = the
+only part that runs as SYSTEM, grey = software and devices from other publishers. The setup page offers the two
+optional components: Frame timing (PresentMon) and the hardware sensors service, which it shows when it finds the
+Ryzen Master SDK or PawnIO. Without an optional part, Perfy keeps working with fewer readings, and Components shows
+which readings each part gives on your PC. The agent is always installed but runs only while you are signed in.
+
 ## Privacy and security
 
 Perfy reads hardware sensors, and some of them need administrator rights. The privileged part is kept small, and the

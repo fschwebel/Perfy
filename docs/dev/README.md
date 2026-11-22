@@ -54,14 +54,17 @@ flowchart LR
     classDef person fill:#08427b,stroke:#052e56,color:#ffffff
     classDef system fill:#1168bd,stroke:#0b4884,color:#ffffff
     classDef external fill:#6b6b6b,stroke:#4d4d4d,color:#ffffff
+    classDef externalOptional fill:#6b6b6b,stroke:#4d4d4d,color:#ffffff,stroke-width:3px,stroke-dasharray:6 4
     class user person
     class perfy system
-    class win,amd,nvidia,pawnio,pm,kraken external
+    class win external
+    class amd,nvidia,pawnio,pm,kraken externalOptional
 ```
 
-Key: dark blue = person, blue = the system described, grey = systems that Perfy reads from. AMD, NVIDIA, PawnIO and
-the Kraken are optional and come from their vendors; PresentMon is bundled, pinned and hash-checked. Perfy works
-entirely offline: it uses no network service, and its collector, broker and agent import no network DLL.
+Key: dark blue = person, blue = the system described, grey = systems that Perfy reads from; dashed border =
+optional. AMD, NVIDIA, PawnIO and the Kraken come from their vendors; PresentMon is bundled, pinned and hash-checked,
+and its installer feature (Frame timing) can be left out. Perfy works entirely offline: it uses no network service,
+and its collector, broker and agent import no network DLL.
 
 ### 2.2 Processes, accounts and trust boundaries
 
@@ -100,8 +103,8 @@ flowchart TB
 
     classDef person fill:#08427b,stroke:#052e56,color:#ffffff
     classDef container fill:#438dd5,stroke:#2e6295,color:#ffffff
-    classDef privileged fill:#b8461b,stroke:#7f3012,color:#ffffff
-    classDef child fill:#85bbf0,stroke:#5d82a8,color:#000000
+    classDef privileged fill:#b8461b,stroke:#7f3012,color:#ffffff,stroke-width:3px,stroke-dasharray:6 4
+    classDef child fill:#85bbf0,stroke:#5d82a8,color:#000000,stroke-width:3px,stroke-dasharray:6 4
     classDef store fill:#438dd5,stroke:#2e6295,color:#ffffff
     class user person
     class ui,agent,coll container
@@ -111,8 +114,9 @@ flowchart TB
 ```
 
 Key: blue = Perfy processes, orange = the only code running as SYSTEM, light blue = child processes started and
-contained by their parent, cylinder = data store. Each box around processes is a trust boundary, made of one account
-and one session.
+contained by their parent, cylinder = data store; dashed border = optional (the Broker feature, and PresentMon
+through the Frame timing feature). Each box around processes is a trust boundary, made of one account and one
+session.
 
 What crosses each boundary, and how it is checked ([../design/ipc.md](../design/ipc.md)):
 
