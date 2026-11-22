@@ -470,6 +470,31 @@ fn the_vendor_comes_from_whole_words_of_the_name() {
     assert_eq!(name_vendor("Virtual CPU"), None);
 }
 
+/// 382/T1-02: the 13th and 14th generation desktop models of 65 W or more, by model number, and no other processor.
+#[test]
+fn raptor_lake_desktop_names_are_told_by_their_model_number() {
+    for name in [
+        "13th Gen Intel(R) Core(TM) i7-13700",
+        "13th Gen Intel(R) Core(TM) i5-13400F",
+        "Intel(R) Core(TM) i9-14900KS",
+        "Intel(R) Core(TM) i7-14700KF",
+    ] {
+        assert!(raptor_lake_desktop_name(name), "{name}");
+    }
+    for name in [
+        "12th Gen Intel(R) Core(TM) i5-12400F",
+        "13th Gen Intel(R) Core(TM) i7-1360P",
+        "13th Gen Intel(R) Core(TM) i9-13900HX",
+        "13th Gen Intel(R) Core(TM) i5-13400T",
+        "13th Gen Intel(R) Core(TM) i3-13100",
+        "Intel(R) Core(TM) Ultra 9 285K",
+        "AMD Ryzen 9 9950X3D 16-Core Processor",
+        "",
+    ] {
+        assert!(!raptor_lake_desktop_name(name), "{name}");
+    }
+}
+
 #[test]
 fn arbitrary_names_never_panic() {
     perfy_testkit::prop::check("cpus-arbitrary-names", 5_000, |rng, _| {

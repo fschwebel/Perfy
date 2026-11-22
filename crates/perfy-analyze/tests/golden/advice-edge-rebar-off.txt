@@ -2,7 +2,7 @@ Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
 14 items, 5 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
 
 D1 BIOS update: advised (Warning, cost free, confidence Medium)
-  Update the BIOS: the running microcode is below the first fixed revision. Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
+  Update the BIOS: the processor runs microcode 0xB404027, older than 0xB404032, the first revision with AMD's security fix AMD-SB-7033 (EntrySign). Confidence medium: the microcode is read from Windows and compared with the first fixed revision in the facts file; the BIOS could not be compared with a known release; a fact used comes with a caveat (see its evidence line).
   Evidence:
     - inventory bios.version: F12
     - inventory bios.date: 03/14/2025
@@ -15,14 +15,14 @@ D1 BIOS update: advised (Warning, cost free, confidence Medium)
     1. Confirm the newest BIOS for this board on the board vendor's support page (Perfy has no network access; the facts file can be outdated).
     2. Read the release notes before flashing: BIOS updates are often one-way (many boards refuse to go back to an older version), and a release can reset or remove settings.
     3. If BitLocker protects a drive, before flashing keep the BitLocker recovery key at hand and suspend BitLocker for one reboot (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator PowerShell).
-    4. Flash the BIOS. The flash may reset the AMD fTPM: the Windows Hello PIN may need to be set up again.
-    5. The flash loads BIOS defaults: re-enable EXPO (see Memory profile), Re-Size BAR (see Resizable BAR) and SVM Mode (needed by WSL2 and VBS/HVCI), and restore the fan curves.
+    4. Flash the BIOS. The flash may reset the firmware TPM (AMD fTPM): the Windows Hello PIN may need to be set up again.
+    5. The flash loads BIOS defaults: after it, turn EXPO (see Memory profile), Re-Size BAR (see Resizable BAR) and SVM Mode back on if they were on, and restore the fan curves. WSL2, virtualization-based security (VBS) and Memory integrity (HVCI) need SVM Mode.
   Notes:
-    - After the reboot Perfy compares the BIOS and microcode, VBS and HVCI, the GPU BAR size and the configured memory speed with their values before the flash, and says what the flash reset.
+    - After the reboot Perfy compares the microcode, VBS and HVCI, the Resizable BAR state, the memory speed and the integrated graphics with their values before the flash, and says what the flash reset.
     - Some details were not read (listed under Missing inputs); the advice above does not depend on them.
 
 D3 Resizable BAR: advised (Info, cost free, confidence Medium)
-  Resizable BAR is off on GPU 0: the largest BAR does not map the VRAM. Confidence medium: the BAR size is read from the card's resources, but the discrete GPU is told apart by its memory size; whether the card supports it and Windows starts in UEFI mode is not read.
+  Resizable BAR is off on GPU 0 (10DE:2684): the processor reaches only 256 MiB of its 24.0 GiB of graphics memory at a time, through a window called the BAR. Confidence medium: the BAR size is read from the card's resources, but the discrete GPU is told apart by its memory size; whether the card supports it and Windows starts in UEFI mode is not read.
   Evidence:
     - derived preconditions not read: the card's Resizable BAR support and the boot mode (UEFI or Legacy) are not reported to Perfy
     - inventory gpu.0.device: 10DE:2684
@@ -32,7 +32,7 @@ D3 Resizable BAR: advised (Info, cost free, confidence Medium)
   After: D1
   Actions:
     1. Check that the graphics card supports Resizable BAR (its maker's specification; most cards since 2020 do, older ones often not, and some need a card firmware update): Windows does not report it, so Perfy cannot tell.
-    2. Check that Windows starts in UEFI mode: System Information (msinfo32) must show BIOS Mode UEFI. Re-Size BAR needs CSM (legacy boot support) off, and a Windows installed in Legacy mode on an MBR disk no longer starts once CSM is off: convert the system disk first with MBR2GPT (mbr2gpt /validate /allowFullOS, then mbr2gpt /convert /allowFullOS in an administrator prompt, after a backup).
+    2. Check that Windows starts in UEFI mode: System Information (msinfo32) must show BIOS Mode UEFI. Re-Size BAR needs CSM (legacy boot support) off, and a Windows installed in Legacy mode on an MBR disk no longer starts once CSM is off: convert the system disk first with MBR2GPT (mbr2gpt /validate /allowFullOS, then mbr2gpt /convert /allowFullOS in an administrator prompt, after a backup). If BitLocker protects the system drive, keep its recovery key at hand and suspend BitLocker before the conversion; after the switch to UEFI, delete its protectors and add them again to turn it back on (Microsoft's MBR2GPT documentation).
     3. Enable Re-Size BAR (with Above 4G Decoding, CSM off) in the BIOS, after the BIOS update (see BIOS update) when it is advised.
     4. Perfy checks the BAR size after the reboot. If a game runs worse with it, turn Re-Size BAR off again in the BIOS.
   Notes:
@@ -84,7 +84,7 @@ D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
     - fact CPU facts table: Ryzen 7 9700X (Zen 5): 8 cores, 16 threads, 1 CCD, 32 MiB L3, TDP 65 W, PPT 88 W, TjMax 95 °C, integrated graphics Radeon graphics (2 compute units) (AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page)
 
 D5 Core placement for games: not applicable (Info, confidence High)
-  Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this processor is not one of them. Confidence high: the processor's model is read from the firmware.
+  Nothing to set: the AMD driver and power plan settings that keep games on one core chiplet apply only to some AMD Ryzen 9 processors, and this processor is not one of them. Confidence high: the processor's model is read from the firmware.
   Evidence:
     - inventory cpu.name: AMD Ryzen 7 9700X 8-Core Processor
 

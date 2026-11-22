@@ -127,7 +127,7 @@ fn d1_reports_a_stale_bios_fact_and_states_the_facts_age() {
     assert!(
         stale
             .summary
-            .contains("Perfy cannot say whether a newer one exists"),
+            .contains("Perfy cannot say whether a newer release exists"),
         "{}",
         stale.summary
     );
@@ -142,7 +142,13 @@ fn d1_reports_a_stale_bios_fact_and_states_the_facts_age() {
         today(),
     );
     assert_eq!(current.state, State::Ok);
-    assert!(current.summary.contains("days old"), "{}", current.summary);
+    assert!(
+        current
+            .summary
+            .contains("(recorded on 2026-09-20, 14 days ago)"),
+        "{}",
+        current.summary
+    );
     let older = with(
         AMD_BOARD,
         &[("bios.version", "1.A50"), ("bios.date", "2025-02-14")],
@@ -156,7 +162,7 @@ fn d1_reports_a_stale_bios_fact_and_states_the_facts_age() {
     assert!(
         behind
             .summary
-            .contains("a fact of 2026-09-20 (14 days old)"),
+            .contains("the newest release for this board in the facts file (recorded on 2026-09-20, 14 days ago)"),
         "{}",
         behind.summary
     );
@@ -283,7 +289,7 @@ fn the_soc_voltage_warns_only_on_a_sustained_excess_on_am5() {
         (State::Alert, Severity::Warning)
     );
     assert!(
-        sustained.actions[0].starts_with("Update the BIOS first"),
+        sustained.actions[0].starts_with("If BIOS update advises an update, do it first"),
         "{:?}",
         sustained.actions
     );

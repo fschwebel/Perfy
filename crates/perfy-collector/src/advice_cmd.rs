@@ -2897,7 +2897,8 @@ mod tests {
             item.summary
         );
         assert!(
-            item.summary.contains("were not checked for a stress tool"),
+            item.summary
+                .contains("were not checked for a running stress test"),
             "{}",
             item.summary
         );

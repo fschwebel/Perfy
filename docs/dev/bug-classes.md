@@ -15114,3 +15114,47 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     writer threads closing after their handle was dropped (`ipc` catalog and render-root tests,
     `thread-commit-fails`); the module audit test freeing one of the planted DLL's two references; `xtask`
     `leak` scratch folders never removed; `checklock` tests removing the folder while a lock was held (fixed).
+
+### BC-3080 A vendor's or platform's setting, part name or limit in a text that does not read the platform
+
+- **Class**: an Advice text names a setting, a part or a limit of one vendor or platform (AMD's SVM Mode and fTPM,
+  Intel VT-x and PTT, AM5's 1.30 V SoC voltage limit, the AM5 memory controller clock at 1:1) under a condition that
+  does not read the processor's vendor or socket, or the speed range in which the setting applies: another
+  platform, or a processor of unknown vendor, gets a step it cannot follow or a limit that is not its own.
+- **Seen in**: item 382 (2026-11-22, review T1-04, T1-07, T1-09, T1-17): the post-BIOS checks named SVM Mode on an
+  Intel PC; D1's flash steps named the AMD fTPM and SVM Mode when the vendor was not known; D2's card stated the
+  SoC voltage peak against AM5's 1.30 V limit on AM4 and pointed to an item AM4 never shows; D2's step to check a
+  1:1 memory controller clock was given at any speed, while above 6000 MT/s on AM5 (3600 MT/s on AM4) the BIOS runs
+  it at half the memory clock on purpose.
+- **Search**: `rg -n "SVM Mode|VT-x|fTPM|Intel PTT|UCLK|MEMCLK|1\.30 V|DOCP|EXPO|Smart Access Memory|amd3dvcache"
+  crates/perfy-analyze/src crates/perfy/src`, and for each text the condition that gives it (`rules::cpu_vendor`,
+  `rules::memory_profile`, `rules::is_am5`, `rules::smart_access_memory`, the target speed). Fine: the wording
+  check's example strings in `words.rs`, the memory profile names (from `memory_profile`), D3's title
+  (`smart_access_memory`), `workload_cpu`'s PL1 and PPT texts (vendor-gated, both names when the vendor is not known).
+- **Prevention**: `rules::virtualization_setting` gives the BIOS virtualization setting of the vendor, both names
+  when it is not known; `rules::memory_controller_step` gives the 1:1 step only up to the platform's speed.
+- **Regression test**: `perfy-analyze` `advice::watch::tests::post_bios_names_the_virtualization_setting_of_the_processors_vendor_once`,
+  `advice::rules::tests::d1_names_the_firmware_tpm_and_the_virtualization_setting_of_the_processors_vendor`,
+  `d2_states_the_soc_voltage_limit_only_on_am5` and `d2_asks_for_a_1_to_1_memory_controller_clock_only_up_to_6000_mts_on_am5`
+  (each fails before the fix: "SVM Mode" on Intel, "AMD fTPM" alone, the AM4 SoC note, the 1:1 step at 7200 MT/s).
+- **Instances**:
+  - 2026-11-22 (item 382): `watch::post_bios`, `rules::d1` flash steps, `rules::d2` SoC note and memory controller
+    step (fixed).
+
+### BC-3081 An age computed as a difference of dates, printed without a lower bound
+
+- **Class**: a text prints `today - date` as an age ("14 days old") without bounding it at 0: a fact recorded after
+  the day of the evaluation (the fixtures' injected date, or a wrong clock) or an inventory date in the future reads
+  "-2 days old".
+- **Seen in**: item 382 (2026-11-22, review T1-14): every D1 golden read "a fact of 2026-10-06 (-2 days old)", in
+  the outdated, the stale and the current summaries.
+- **Search**: `rg -n "days_since\(|micros_since\(" crates --glob '!*tests*'`, and for each one whose result reaches
+  a text, its bound. Fine: the window's ages ("computed 2 min ago", "As of ..., 1 s ago", the paused banner) clamp
+  with `.max(0)`; `workload_rules`' stale check only compares; D1's "the microcode fact is N days old" notes run only
+  for a fact older than 120 days.
+- **Prevention**: `rules::recorded` writes "recorded on <date>, N days ago" and no age when the fact is not older
+  than the day of the advice; D1's BIOS age evidence reads "dated after <day>" for a future BIOS date.
+- **Regression test**: `perfy-analyze` `advice::rules::tests::d1_never_states_a_negative_age_of_a_fact` (fails
+  before the fix with "(-2 days old)").
+- **Instances**:
+  - 2026-11-22 (item 382): D1's summaries through `age_text`, and its "BIOS age" evidence (fixed).

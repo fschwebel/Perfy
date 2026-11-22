@@ -2064,7 +2064,9 @@ fn d4_and_the_memory_need_keep_their_reads_when_the_cross_scan_could_spend_the_b
     let starved = evaluate(0);
     assert_eq!(starved.0, Verdict::InsufficientEvidence, "{}", starved.1);
     assert!(
-        starved.1.contains("were not checked for a stress tool"),
+        starved
+            .1
+            .contains("were not checked for a running stress test"),
         "{}",
         starved.1
     );

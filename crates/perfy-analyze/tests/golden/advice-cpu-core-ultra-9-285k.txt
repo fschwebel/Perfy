@@ -20,7 +20,7 @@ D13 Hybrid processor setup: ok (Info, cost free, confidence High)
     - derived inventory taken: 2026-10-04 12:00 UTC
 
 D5 Core placement for games: not applicable (Info, confidence High)
-  Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this processor is not one of them. Confidence high: the processor's model is read from the firmware.
+  Nothing to set: the AMD driver and power plan settings that keep games on one core chiplet apply only to some AMD Ryzen 9 processors, and this processor is not one of them. Confidence high: the processor's model is read from the firmware.
   Evidence:
     - inventory cpu.name: Intel(R) Core(TM) Ultra 9 285K
 
@@ -41,7 +41,7 @@ D1 BIOS update: insufficient evidence (Info, cost free)
   Missing:
     - fact newest BIOS for this board (no fact for this board in the facts file)
   Notes:
-    - No microcode fact covers this CPU: Intel's 2024 fix concerns 13th and 14th generation desktop processors with a base power of 65 W or more (K, KF, KS and non-K models); Perfy's table compares only its K and KF models (i5-13600K to i9-14900K), so check Intel's list if this processor is a KS or a 65 W non-K model.
+    - No microcode fact covers this CPU: Intel's 2024 fix concerns only 13th and 14th generation Core desktop processors with a base power of 65 W or more, and this processor is not one of them.
 
 D2 Memory profile (XMP): insufficient evidence (Info, cost free)
   No memory module is in the inventory.
@@ -57,4 +57,4 @@ D3 Resizable BAR: insufficient evidence (Info, cost free, confidence High)
   Missing:
     - inventory gpu.1.resizable_bar (known on or off) or gpu.1.bar_max
   Notes:
-    - GPU 0 (unknown device) is not evaluated: the inventory marks it as not discrete.
+    - The graphics adapter GPU 0 is not evaluated: Windows reports it as integrated graphics.

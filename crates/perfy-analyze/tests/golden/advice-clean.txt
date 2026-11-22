@@ -12,9 +12,9 @@ D2 Memory profile (EXPO): ok (Info, cost free, confidence High)
     - inventory memory.1.size: 32 GiB
     - inventory memory.1.configured_speed: 6000 MT/s
     - derived decoded memory.1.part_number: Kingston DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
-    - fact official memory speed of this CPU: 5600 MT/s with 2 DIMMs (AMD product page, as of 2026-10-03, a fixed specification)
+    - fact official memory speed of this CPU: 5600 MT/s with 2 modules (AMD product page, as of 2026-10-03, a fixed specification)
   Notes:
-    - 6000 MT/s is above the CPU's official 5600 MT/s with 2 DIMMs: running it is an overclock.
+    - 6000 MT/s is above the CPU's official 5600 MT/s with 2 modules: running it is an overclock.
 
 D3 Smart Access Memory (Resizable BAR): ok (Info, cost free, confidence High)
   Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM. Confidence high: the BAR size is read from the card's resources, and Windows reports which adapter is discrete.
@@ -26,7 +26,7 @@ D3 Smart Access Memory (Resizable BAR): ok (Info, cost free, confidence High)
     - inventory gpu.0.bar_max: 16 GiB
 
 D4 Commit pressure: ok (Info, cost free, confidence High)
-  The commit charge (the memory programs reserved) was at 90 % of the commit limit or more for 0 s; advice needs 60 s. Confidence high: the commit charge and the available memory are read from Windows every second.
+  The commit charge (the memory programs reserved) stayed below 90 % of the commit limit (the RAM plus the page file) over 168 h of memory data. Confidence high: the commit charge and the available memory are read from Windows every second.
   Evidence:
     - telemetry mem.commit: peak 37.3 GiB of a 76.6 GiB limit (48.6 %); 0 s at 90 % or more, 2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z
     - telemetry mem.available: minimum 17.6 GiB of 61.6 GiB RAM; 0 s below 10 % of RAM
@@ -58,7 +58,7 @@ D9 Memory slot population: ok (Info, cost free, confidence Medium)
     - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
 
 D5 X3D configuration: ok (Info, confidence Medium)
-  The 9950X3D configuration that lets Windows park the second CCD for games is in place. Confidence medium: the settings are read from Windows, and the requirements come from community guidance; Perfy's facts hold no AMD document for them.
+  The 9950X3D configuration that keeps games on the cores with V-Cache is in place: the Balanced power plan, the V-Cache service and driver, and Game Mode. With it, Windows parks the other core chiplet (CCD) while a game runs. Confidence medium: the settings are read from Windows, and the requirements come from community guidance; Perfy's facts hold no AMD document for them.
   Evidence:
     - inventory cpu.name: AMD Ryzen 9 9950X3D 16-Core Processor
     - inventory power.plan: 381b4222-f694-41f0-9685-ff5bb260df2e
@@ -67,8 +67,8 @@ D5 X3D configuration: ok (Info, confidence Medium)
     - inventory game_mode: on
     - derived inventory taken: 2026-10-04 12:00 UTC
   Notes:
-    - These requirements come from community guidance; Perfy's facts hold no AMD document for them (confidence Medium).
-    - Perfy lists on this card a change to the power plan, the V-Cache service or driver, or Game Mode made in the last 7 days.
+    - If the power plan, the V-Cache service or driver, or Game Mode changes, this card shows the change for 7 days.
+    - Perfy does not check the Xbox Game Bar; reports on these processors say the V-Cache driver uses it to detect games.
 
 D7 Network link: not applicable (Info, cost free, confidence High)
   The primary link is not Wi-Fi. Confidence high: the link type is read from Windows.
@@ -91,7 +91,7 @@ D14 Power limits: not applicable (Info, confidence High)
     - inventory cpu.name: AMD Ryzen 9 9950X3D 16-Core Processor
 
 D1 BIOS update: insufficient evidence (Info, cost free)
-  The installed BIOS is newer than the newest release in the facts file (1.A80 dated 2026-01-08, a fact of 2026-10-06, -2 days old): the fact is out of date, so Perfy cannot say whether a newer one exists.
+  The installed BIOS is newer than 1.A80 dated 2026-01-08, the newest release for this board in the facts file (recorded on 2026-10-06): the fact is out of date, so Perfy cannot say whether a newer release exists.
   Evidence:
     - inventory bios.version: 1.A93
     - inventory bios.date: 2026-09-03

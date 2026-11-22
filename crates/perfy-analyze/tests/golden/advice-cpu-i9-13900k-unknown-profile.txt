@@ -2,7 +2,7 @@ Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
 7 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
 
 D1 BIOS update: advised (Warning, cost free, confidence Medium)
-  Update the BIOS: the processor runs microcode 0x12B, older than 0x12F, the revision Intel released for 13th and 14th generation desktop processors to stop a voltage increase that can make them unstable over time. Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
+  The installed BIOS is not older than 1836 dated 2026-05-08, the newest release for this board in the facts file (recorded on 2026-10-06), but the processor runs microcode 0x12B, older than 0x12F, the revision Intel released for 13th and 14th generation desktop processors to stop a voltage increase that can make them unstable over time: update the BIOS once a newer release is published. Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
   Evidence:
     - inventory bios.version: 1836
     - inventory bios.date: 2026-05-08
@@ -21,9 +21,9 @@ D1 BIOS update: advised (Warning, cost free, confidence Medium)
     2. Read the release notes before flashing: BIOS updates are often one-way (many boards refuse to go back to an older version), and a release can reset or remove settings.
     3. If BitLocker protects a drive, before flashing keep the BitLocker recovery key at hand and suspend BitLocker for one reboot (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator PowerShell).
     4. Flash the BIOS. The flash may reset the firmware TPM (Intel PTT): the Windows Hello PIN may need to be set up again.
-    5. The flash loads BIOS defaults: re-enable XMP (see Memory profile), Re-Size BAR (see Resizable BAR) and Intel VT-x, which WSL2 and VBS/HVCI need, and restore the fan curves.
+    5. The flash loads BIOS defaults: after it, turn XMP (see Memory profile), Re-Size BAR (see Resizable BAR) and Intel VT-x back on if they were on, and restore the fan curves. WSL2, virtualization-based security (VBS) and Memory integrity (HVCI) need Intel VT-x.
   Notes:
-    - After the reboot Perfy compares the BIOS and microcode, VBS and HVCI, the GPU BAR size and the configured memory speed with their values before the flash, and says what the flash reset.
+    - After the reboot Perfy compares the microcode, VBS and HVCI, the Resizable BAR state, the memory speed and the integrated graphics with their values before the flash, and says what the flash reset.
 
 D2 Memory profile (XMP): advised (Info, cost free, confidence Medium)
   Memory runs at 4800 MT/s; the modules are rated 6000 MT/s (profile kind unknown). Confidence medium: the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers, which do not say which profile kind the kit has.
@@ -42,7 +42,7 @@ D2 Memory profile (XMP): advised (Info, cost free, confidence Medium)
   Actions:
     1. Enable the modules' rated profile (XMP) in the BIOS. The first boot may train memory for several minutes: do not power off.
     2. Run a dedicated memory stress test for several hours.
-    3. Perfy cannot read the System log yet: for the next 14 days, check Event Viewer (Windows Logs, System) for WHEA-Logger events 17, 18, 19 or 47, Kernel-Power 41 and BugCheck 1001; on any of them, roll back to JEDEC (profile disabled).
+    3. Perfy cannot read the System log yet: for the next 14 days, check Event Viewer (Windows Logs, System) for WHEA-Logger events 18, 19 or 47, Kernel-Power 41 or BugCheck 1001 that appear after the change; on any of them, roll back to JEDEC (profile disabled).
   Ceiling: Dual-channel memory moves at most 76.8 GB/s at 4800 MT/s and 96.0 GB/s at 6000 MT/s: up to 25 % more; programs that wait on memory gain at most that, local language models that run from system memory the most, games and builds less.
 
 D13 Hybrid processor setup: advised (Info, cost free, confidence High)
@@ -68,7 +68,7 @@ D12 Integrated graphics memory: ok (Info, cost free, confidence High)
     - inventory memory.1.size: 16 GiB
 
 D5 Core placement for games: not applicable (Info, confidence High)
-  Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this processor is not one of them. Confidence high: the processor's model is read from the firmware.
+  Nothing to set: the AMD driver and power plan settings that keep games on one core chiplet apply only to some AMD Ryzen 9 processors, and this processor is not one of them. Confidence high: the processor's model is read from the firmware.
   Evidence:
     - inventory cpu.name: 13th Gen Intel(R) Core(TM) i9-13900K
 
@@ -85,4 +85,4 @@ D3 Resizable BAR: insufficient evidence (Info, cost free, confidence High)
   Missing:
     - inventory gpu.1.resizable_bar (known on or off) or gpu.1.bar_max
   Notes:
-    - GPU 0 (unknown device) is not evaluated: the inventory marks it as not discrete.
+    - The graphics adapter GPU 0 is not evaluated: Windows reports it as integrated graphics.

@@ -17,7 +17,7 @@ D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
     - inventory cpu.pkg0.ccd1.kind: ccd
 
 D5 Core placement for games: not applicable (Info, confidence High)
-  Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this processor is not one of them. Confidence high: the processor's model is read from the firmware.
+  Nothing to set: the AMD driver and power plan settings that keep games on one core chiplet apply only to some AMD Ryzen 9 processors, and this processor is not one of them. Confidence high: the processor's model is read from the firmware.
   Evidence:
     - inventory cpu.name: AMD Ryzen 9 7950X 16-Core Processor
 
@@ -27,7 +27,7 @@ D14 Power limits: not applicable (Info, confidence High)
     - inventory cpu.vendor: AuthenticAMD
 
 D1 BIOS update: insufficient evidence (Info, cost free)
-  The installed BIOS is newer than the newest release in the facts file (1.A80 dated 2026-01-08, a fact of 2026-10-06, -2 days old): the fact is out of date, so Perfy cannot say whether a newer one exists.
+  The installed BIOS is newer than 1.A80 dated 2026-01-08, the newest release for this board in the facts file (recorded on 2026-10-06): the fact is out of date, so Perfy cannot say whether a newer release exists.
   Evidence:
     - inventory bios.version: 1.A93
     - inventory bios.date: 2026-09-03
@@ -54,4 +54,4 @@ D3 Resizable BAR: insufficient evidence (Info, cost free, confidence High)
   Missing:
     - inventory gpu.1.resizable_bar (known on or off) or gpu.1.bar_max
   Notes:
-    - GPU 0 (unknown device) is not evaluated: the inventory marks it as not discrete.
+    - The graphics adapter GPU 0 is not evaluated: Windows reports it as integrated graphics.

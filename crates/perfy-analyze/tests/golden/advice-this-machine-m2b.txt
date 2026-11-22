@@ -23,12 +23,13 @@ D8 PATH folder permissions: advised (Warning, cost free, confidence High)
 D3 Resizable BAR: ok (Info, cost free, confidence Medium)
   Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM. Confidence medium: the BAR size is read from the card's resources, but the discrete GPU is told apart by its memory size.
   Evidence:
+    - inventory gpu.0.device: 1002:13C0
     - inventory gpu.1.device: 1002:7550
     - inventory gpu.1.vram: 16188.5 MiB
     - inventory gpu.1.resizable_bar: on
     - inventory gpu.1.bar_max: 16 GiB
   Notes:
-    - GPU 0 (1002:13C0) is not evaluated: it has less dedicated VRAM, as integrated adapters do.
+    - The graphics adapter GPU 0 (1002:13C0) is not evaluated: it has less dedicated graphics memory, as integrated graphics do.
     - The discrete GPU is inferred as the adapter with the most dedicated VRAM (at least 4 GiB): Windows did not say which adapter is the discrete one.
 
 D1 BIOS update: insufficient evidence (Info, cost free)

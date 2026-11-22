@@ -495,7 +495,7 @@ fn a_recurring_unusual_peak_names_the_holder_and_advises_no_pagefile() {
     assert!(d4.contains("D4 Commit pressure: ok"), "{d4}");
     assert!(
         d4.contains(
-            "The commit charge (the memory programs reserved) reached 249.5 GiB while leakyapp.exe held 190.0 GiB: a stress test or a memory leak, so no page file change is advised."
+            "The commit charge (the memory programs reserved) reached 249.5 GiB while leakyapp.exe held 190.0 GiB: most likely a stress test or a memory leak, so no page file change is advised."
         ),
         "{d4}"
     );

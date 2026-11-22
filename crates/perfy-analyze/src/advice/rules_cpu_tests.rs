@@ -93,9 +93,10 @@ fn d1_advises_the_bios_with_intels_fix_below_it_as_a_warning() {
     );
     assert_eq!(
         item.summary,
-        "Update the BIOS: the processor runs microcode 0x12B, older than 0x12F, the revision Intel released for \
-         13th and 14th generation desktop processors to stop a voltage increase that can make them unstable over \
-         time."
+        "The installed BIOS is not older than 1836 dated 2026-05-08, the newest release for this board in the \
+         facts file (recorded on 2026-10-03, 1 day ago), but the processor runs microcode 0x12B, older than 0x12F, \
+         the revision Intel released for 13th and 14th generation desktop processors to stop a voltage increase \
+         that can make them unstable over time: update the BIOS once a newer release is published."
     );
     assert!(
         item.evidence
@@ -179,10 +180,9 @@ fn d1_on_a_laptop_processor_applies_no_desktop_fix_and_no_desktop_bios_steps() {
         "no microcode group: the BIOS decides"
     );
     assert!(
-        item.notes
-            .iter()
-            .any(|n| n
-                .contains("Intel's 2024 fix concerns 13th and 14th generation desktop processors")),
+        item.notes.iter().any(|n| n.contains(
+            "Intel's 2024 fix concerns only 13th and 14th generation Core desktop processors"
+        ) && n.contains("this processor is not one of them")),
         "{:?}",
         item.notes
     );
@@ -249,8 +249,8 @@ fn d5_does_not_apply_to_a_single_ccd_x3d_and_says_why() {
     );
     assert_eq!(
         full(&item),
-        "V-Cache is on every core of the Ryzen 7 9800X3D: Windows needs no CCD preference, so there is nothing to \
-         set. Confidence high: the processor's specification gives its only CCD 96 MiB of L3."
+        "V-Cache is on every core of the Ryzen 7 9800X3D: Windows needs no core preference, so there is nothing to \
+         set. Confidence high: the processor's specification gives its only core chiplet 96 MiB of L3."
     );
     let measured = snap(&[
         ("cpu.name", "AMD Ryzen 7 9800X3D 8-Core Processor"),
@@ -259,7 +259,9 @@ fn d5_does_not_apply_to_a_single_ccd_x3d_and_says_why() {
     let item = d5(Inv(Some(&measured)), &[], Timestamp::from_secs(NOW));
     assert_eq!(item.state, State::NotApplicable);
     assert!(
-        full(&item).ends_with("Confidence high: the only CCD has 96 MiB of L3, read from Windows."),
+        full(&item).ends_with(
+            "Confidence high: its only core chiplet has 96 MiB of L3, read from Windows."
+        ),
         "{}",
         item.summary
     );
@@ -278,13 +280,13 @@ fn d5_does_not_apply_to_v_cache_on_both_ccds() {
     assert_eq!(item.state, State::NotApplicable);
     assert_eq!(
         full(&item),
-        "V-Cache is on both CCDs of the Ryzen 9 9950X3D2: Windows needs no CCD preference, so there is nothing to \
-         set. Confidence high: each CCD has 96 MiB of L3, read from Windows."
+        "V-Cache is on both core chiplets (CCDs) of the Ryzen 9 9950X3D2: Windows needs no preference between \
+         them, so there is nothing to set. Confidence high: each core chiplet has 96 MiB of L3, read from Windows."
     );
     let table = snap(&[("cpu.name", "AMD Ryzen 9 9950X3D2 16-Core Processor")]);
     let item = d5(Inv(Some(&table)), &[], Timestamp::from_secs(NOW));
     assert!(
-        full(&item).ends_with("gives each CCD 96 MiB of L3."),
+        full(&item).ends_with("gives each core chiplet 96 MiB of L3."),
         "{}",
         full(&item)
     );

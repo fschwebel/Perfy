@@ -171,6 +171,39 @@ pub(super) fn facts_why(compared: &str, caveats: bool) -> String {
 /// D1's comparison, for its certainty reason.
 const D1_COMPARED: &str = "the BIOS date is read from the firmware and the microcode from Windows, and both are \
      compared with the releases in the facts file";
+
+/// D1's certainty reason from what was compared (382/T1-16): both, the BIOS alone (`micro_read`: the microcode was read,
+/// but no fact covers it), or the microcode alone.
+fn d1_compared(bios: bool, micro: bool, micro_read: bool) -> String {
+    match (bios, micro) {
+        (true, true) | (false, false) => D1_COMPARED.to_owned(),
+        (true, false) => format!(
+            "the BIOS date is read from the firmware and compared with the releases in the facts file; {}",
+            if micro_read {
+                "no microcode fact covers this processor"
+            } else {
+                "the microcode was not read"
+            }
+        ),
+        (false, true) => "the microcode is read from Windows and compared with the first fixed revision in the facts \
+                          file; the BIOS could not be compared with a known release"
+            .to_owned(),
+    }
+}
+
+/// The BIOS setting that turns on the processor's virtualization, by vendor (BC-3080): AMD's SVM Mode, Intel VT-x,
+/// or both names when the vendor is not known.
+pub(super) fn virtualization_setting(inv: Inv<'_>) -> &'static str {
+    match cpu_vendor(inv) {
+        Some(CpuVendor::Amd) => "SVM Mode",
+        Some(CpuVendor::Intel) => "Intel VT-x",
+        None => "SVM Mode (AMD) or Intel VT-x (Intel)",
+    }
+}
+
+/// What needs the virtualization setting, in the names Windows Security uses (382/T1-17).
+const NEEDS_VIRTUALIZATION: &str =
+    "WSL2, virtualization-based security (VBS) and Memory integrity (HVCI)";
 /// D2's readings, for its certainty reason.
 const D2_READ: &str = "the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers";
 /// D4's readings, for its certainty reason.
@@ -372,9 +405,15 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
     let mut notes = Vec::new();
     let mut caveats = false;
     if let Some(d) = date {
+        // BC-3081: a BIOS dated after the day of the advice (a wrong clock or a wrong date) has no age.
+        let days = today.days_since(d);
         g.evidence.push(Evidence::derived(
             "BIOS age",
-            format!("{} days on {today}", today.days_since(d)),
+            if days < 0 {
+                format!("dated after {today}")
+            } else {
+                format!("{days} days on {today}")
+            },
         ));
     } else if inv.get("bios.date").is_some() {
         g.missing.push("a parsable inventory bios.date".to_owned());
@@ -387,21 +426,20 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
     let fact = bios_fact(&mut g, oem_match, board, facts, today);
     let subject = fact.as_ref().map_or("board", |f| f.subject);
     let mut bios_unconfirmed = None;
-    let mut bios_current_as_of = None;
     // 250 (AR-10): the installed BIOS is newer than the newest release in the facts: the fact is stale.
-    let mut bios_stale = None;
-    // 250 (AR-10): the fact that decides the verdict, with its age, for the summary.
-    let mut fact_age = String::new();
+    let mut bios_stale = false;
+    // 250 (AR-10), 382/T1-14: the fact that decides the verdict, with its age, for the summary: "1.A93 dated 2026-09-03,
+    // the newest release for this board in the facts file (recorded on 2026-10-03, 1 day ago)".
+    let mut newest = String::new();
     let bios_behind = match (date, fact) {
         (Some(d), Some(f)) => {
             caveats |= f.caveat;
-            fact_age = format!(
-                "the facts file's newest release for this {} is {} dated {}, a fact of {} ({} old)",
-                f.subject,
+            newest = format!(
+                "{} dated {}, the newest release for this {} in the facts file ({})",
                 f.version,
                 f.date,
-                f.as_of,
-                age_text(today.days_since(f.as_of))
+                f.subject,
+                recorded(f.as_of, today)
             );
             let lower_bound = Evidence::fact(
                 &format!("BIOS release known for this {}", f.subject),
@@ -421,7 +459,7 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                 Some(true)
             } else if d > f.date && !f.listed_installed {
                 g.evidence.push(lower_bound);
-                bios_stale = Some((f.version.to_owned(), f.date, f.as_of));
+                bios_stale = true;
                 None
             } else if f.confirms_current {
                 g.evidence.push(Evidence::fact(
@@ -431,7 +469,6 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                         f.version, f.date, f.as_of, f.source
                     ),
                 ));
-                bios_current_as_of = Some(f.as_of);
                 Some(false)
             } else {
                 g.evidence.push(lower_bound);
@@ -450,9 +487,14 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
     // a lower bound like the facts file's AMD fixes, unverified until a facts review: Info, not Warning).
     let intel_group = intel_microcode_group(&mut g, inv, &mut notes);
     let mut intel_found = None;
+    // 382/T1-15: the fix the running microcode was compared with, named in the summary; 382/T1-16: whether a fact was used.
+    let mut fix_found = None;
+    let mut fix_included = None;
+    let mut micro_compared = false;
     let micro_behind = match (micro, intel_group) {
         (Some(m), Some(group)) => {
             let f = group.fix();
+            micro_compared = true;
             caveats |= f.caveat.is_some();
             g.evidence.push(Evidence::fact(
                 "first fixed microcode for this CPU",
@@ -472,6 +514,7 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                 ));
                 Some(true)
             } else if f.confirms_current_on(today) {
+                fix_included = Some(f.value.advisory.clone());
                 Some(false)
             } else {
                 notes.push(format!(
@@ -485,6 +528,7 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
         }
         (Some(m), None) => match facts.microcode.iter().find(|f| f.value.comparable(m)) {
             Some(f) => {
+                micro_compared = true;
                 caveats |= f.caveat.is_some();
                 g.evidence.push(Evidence::fact(
                     "first fixed microcode for this CPU",
@@ -495,9 +539,15 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                         f.lower_bound_provenance()
                     ),
                 ));
+                let fix = fix_name(&f.value.advisory);
                 if m < f.value.revision {
+                    fix_found = Some(format!(
+                        "the processor runs microcode 0x{m:X}, older than 0x{:X}, the first revision with {fix}",
+                        f.value.revision
+                    ));
                     Some(true)
                 } else if f.confirms_current_on(today) {
+                    fix_included = Some(fix);
                     Some(false)
                 } else {
                     notes.push(format!(
@@ -511,15 +561,24 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
             }
             None => {
                 // 250: the note says which models the fact covers: Intel's list includes the KS and the 65 W non-K
-                // models, which Perfy's table does not compare.
-                notes.push(if cpu_vendor(inv) == Some(CpuVendor::Intel) {
+                // models, which Perfy's table does not compare. 382/T1-02: that check only for a 13th or 14th generation
+                // desktop model; any other Intel processor is outside the fix.
+                notes.push(if cpu_vendor(inv) != Some(CpuVendor::Intel) {
+                    "No microcode fact covers this CPU's family, model and stepping.".to_owned()
+                } else if inv
+                    .get("cpu.name")
+                    .is_some_and(cpus::raptor_lake_desktop_name)
+                {
                     "No microcode fact covers this CPU: Intel's 2024 fix concerns 13th and 14th generation \
                      desktop processors with a base power of 65 W or more (K, KF, KS and non-K models); Perfy's \
                      table compares only its K and KF models (i5-13600K to i9-14900K), so check Intel's list if this \
                      processor is a KS or a 65 W non-K model."
                         .to_owned()
                 } else {
-                    "No microcode fact covers this CPU's family, model and stepping.".to_owned()
+                    "No microcode fact covers this CPU: Intel's 2024 fix concerns only 13th and 14th generation \
+                     Core desktop processors with a base power of 65 W or more, and this processor is not one of \
+                     them."
+                        .to_owned()
                 });
                 None
             }
@@ -532,14 +591,15 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
             None
         }
     };
+    let micro_text = intel_found.or(fix_found);
     let mut item = Item::new(RuleId::D1, Check::DayZero, State::InsufficientEvidence, "");
     if bios_behind == Some(true) || micro_behind == Some(true) {
         let mut found = Vec::new();
         if bios_behind == Some(true) {
-            found.push("the BIOS is older than a release known in the facts file".to_owned());
+            found.push(format!("the BIOS is older than {newest}"));
         }
         if micro_behind == Some(true) {
-            found.push(intel_found.clone().unwrap_or_else(|| {
+            found.push(micro_text.clone().unwrap_or_else(|| {
                 "the running microcode is below the first fixed revision".to_owned()
             }));
         }
@@ -552,21 +612,30 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
         } else {
             Severity::Info
         };
-        let intel = cpu_vendor(inv) == Some(CpuVendor::Intel);
         // 249 (AR-07): the shared laptop test, on every vendor (an AMD laptop got the desktop steps before).
         let laptop = is_laptop(inv);
         if laptop {
             note_laptop(&mut g, inv);
         }
         item.confidence = Some(confidence_of(caveats));
-        item.why = Some(facts_why(D1_COMPARED, caveats));
-        // 250 (AR-10): the fact's age when the BIOS comparison decides the verdict.
-        let age = if bios_behind == Some(true) && !fact_age.is_empty() {
-            format!(" ({fact_age})")
-        } else {
-            String::new()
+        item.why = Some(facts_why(
+            &d1_compared(!newest.is_empty(), micro_compared, micro.is_some()),
+            caveats,
+        ));
+        // 382/T1-01: the installed BIOS is the newest release the facts file knows, or newer: a release with the fixed
+        // microcode is not known to exist, so the summary asks for one once it is published (the steps stay: the
+        // first one confirms the newest release at the vendor).
+        let newest_installed = match (bios_behind, bios_stale) {
+            (Some(false), _) => Some(format!("The installed BIOS is not older than {newest}")),
+            (_, true) => Some(format!("The installed BIOS is newer than {newest}")),
+            _ => None,
         };
-        item.summary = format!("Update the BIOS: {}{age}.", found.join(", and "));
+        item.summary = match (newest_installed, &micro_text) {
+            (Some(installed), Some(micro)) if micro_behind == Some(true) => format!(
+                "{installed}, but {micro}: update the BIOS once a newer release is published."
+            ),
+            _ => format!("Update the BIOS: {}.", found.join(", and ")),
+        };
         item.actions = vec![
             confirm_action(oem_match, subject),
             // 250: flashes are often one-way.
@@ -596,30 +665,32 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                     .to_owned(),
             );
         }
+        // 382/T1-17 (BC-3080): the names of the processor's vendor, both when it is not known.
+        let virtualization = virtualization_setting(inv);
         item.actions.extend([
-            if intel {
-                "Flash the BIOS. The flash may reset the firmware TPM (Intel PTT): the Windows Hello PIN may need \
-                 to be set up again."
-            } else {
-                "Flash the BIOS. The flash may reset the AMD fTPM: the Windows Hello PIN may need to be set up again."
-            }
-            .to_owned(),
+            format!(
+                "Flash the BIOS. The flash may reset the firmware TPM ({}): the Windows Hello PIN may need to be set \
+                 up again.",
+                match cpu_vendor(inv) {
+                    Some(CpuVendor::Amd) => "AMD fTPM",
+                    Some(CpuVendor::Intel) => "Intel PTT",
+                    None => "AMD fTPM or Intel PTT",
+                }
+            ),
             if laptop {
                 // 221c, 249: a laptop's BIOS has no memory profile, Re-Size BAR or fan-curve settings to restore.
                 format!(
-                    "The flash may load BIOS defaults: check that {}, which WSL2 and VBS/HVCI need, is still enabled.",
-                    if intel { "Intel VT-x" } else { "SVM Mode" }
+                    "The flash may load BIOS defaults: check that {virtualization} is still on; \
+                     {NEEDS_VIRTUALIZATION} need it."
                 )
-            } else if intel {
-                "The flash loads BIOS defaults: re-enable XMP (see Memory profile), Re-Size BAR (see Resizable \
-                 BAR) and Intel VT-x, which WSL2 and VBS/HVCI need, and restore the fan curves."
-                    .to_owned()
             } else {
                 // PG-10: the pointer names the card's title, "Smart Access Memory" only with an AMD graphics card.
+                // 382/T1-17: "back on if they were on": the memory profile or Re-Size BAR may be advised, so never on.
                 format!(
-                    "The flash loads BIOS defaults: re-enable {} (see Memory profile), Re-Size BAR (see {}) and \
-                     SVM Mode (needed by WSL2 and VBS/HVCI), and restore the fan curves.",
-                    // #113 (BC-2881): EXPO only on DDR5; XMP or DOCP on AM4.
+                    "The flash loads BIOS defaults: after it, turn {} (see Memory profile), Re-Size BAR (see {}) and \
+                     {virtualization} back on if they were on, and restore the fan curves. {NEEDS_VIRTUALIZATION} \
+                     need {virtualization}.",
+                    // #113 (BC-2881): XMP on Intel, EXPO only on DDR5, XMP or DOCP on AM4.
                     memory_profile(inv).map_or("the memory profile", MemoryProfile::name),
                     if smart_access_memory(inv) {
                         "Smart Access Memory"
@@ -629,31 +700,30 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                 )
             },
         ]);
+        // 382/T1-19: what the post-BIOS check compares, with the names its card uses.
         notes.push(
-            "After the reboot Perfy compares the BIOS and microcode, VBS and HVCI, the GPU BAR size and the \
-             configured memory speed with their values before the flash, and says what the flash reset."
+            "After the reboot Perfy compares the microcode, VBS and HVCI, the Resizable BAR state, the memory speed \
+             and the integrated graphics with their values before the flash, and says what the flash reset."
                 .to_owned(),
         );
         if !g.missing.is_empty() {
             notes.push(NOT_READ.to_owned());
         }
-    } else if let Some((version, date, as_of)) = bios_stale {
+    } else if bios_stale {
         // 250 (AR-10): a fact contradicted by the inventory is stale: never "current".
         item.summary = format!(
-            "The installed BIOS is newer than the newest release in the facts file ({version} dated {date}, a fact \
-             of {as_of}, {} old): the fact is out of date, so Perfy cannot say whether a newer one exists.",
-            age_text(today.days_since(as_of))
+            "The installed BIOS is newer than {newest}: the fact is out of date, so Perfy cannot say whether a newer \
+             release exists."
         );
         item.actions = vec![check_action(oem_match, subject)];
-    } else if let Some(as_of) = bios_current_as_of {
+    } else if bios_behind == Some(false) {
         item.state = State::Ok;
         item.confidence = Some(confidence_of(caveats));
-        item.why = Some(facts_why(D1_COMPARED, caveats));
-        item.summary = format!(
-            "The BIOS is not older than the newest release in the facts file: current as of {as_of} (the fact is {} \
-             old).",
-            age_text(today.days_since(as_of))
-        );
+        item.why = Some(facts_why(
+            &d1_compared(true, micro_compared, micro.is_some()),
+            caveats,
+        ));
+        item.summary = format!("The BIOS is not older than {newest}.");
         if !g.missing.is_empty() {
             notes.push(NOT_READ.to_owned());
         }
@@ -663,6 +733,11 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
               {CURRENT_DAYS} days: Perfy cannot confirm it is current."
         );
         item.actions = vec![check_action(oem_match, subject)];
+    } else if let Some(fix) = fix_included.filter(|_| micro_behind == Some(false)) {
+        // 382/T1-03: the microcode passed; only the BIOS has nothing to be compared with.
+        item.summary = format!(
+            "The microcode includes {fix}, but the BIOS cannot be compared with a known release."
+        );
     } else {
         item.summary = "The BIOS and microcode cannot be compared with known releases.".to_owned();
     }
@@ -832,11 +907,32 @@ fn oem_vendor(m: OemMatch<'_>) -> Option<Vendor> {
     }
 }
 
+/// "recorded on 2026-10-03, 1 day ago": when a fact was recorded, with its age; no age when the fact is not older than
+/// the day of the advice (382/T1-14, BC-3081: a fact recorded after that day read "-2 days old").
+fn recorded(as_of: Date, today: Date) -> String {
+    let days = today.days_since(as_of);
+    if days > 0 {
+        format!("recorded on {as_of}, {} ago", age_text(days))
+    } else {
+        format!("recorded on {as_of}")
+    }
+}
+
+/// The fix a microcode fact names, in a sentence (382/T1-15): "AMD's security fix AMD-SB-7033 (EntrySign)" for an AMD
+/// security bulletin, else "the fix <advisory>".
+fn fix_name(advisory: &str) -> String {
+    if advisory.starts_with("AMD-SB-") {
+        format!("AMD's security fix {advisory}")
+    } else {
+        format!("the fix {advisory}")
+    }
+}
+
 /// The first D1 action: where to confirm the newest BIOS.
 fn confirm_action(m: OemMatch<'_>, subject: &str) -> String {
     match oem_vendor(m) {
         Some(v) if subject == "system" => format!(
-            "Confirm the newest BIOS for this system with {} or on {}'s support page (Perfy has no network \
+            "Confirm the newest BIOS for this system with {}, or on {}'s support page (Perfy has no network \
              access; the facts file can be outdated).",
             v.update_tool(),
             v.name()
@@ -851,7 +947,7 @@ fn confirm_action(m: OemMatch<'_>, subject: &str) -> String {
 fn check_action(m: OemMatch<'_>, subject: &str) -> String {
     match oem_vendor(m) {
         Some(v) if subject == "system" => format!(
-            "Check for a newer BIOS with {} or on {}'s support page (Perfy has no network access).",
+            "Check for a newer BIOS with {}, or on {}'s support page (Perfy has no network access).",
             v.update_tool(),
             v.name()
         ),
@@ -962,10 +1058,16 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
         };
         g.evidence.push(Evidence::fact(
             "official memory speed of this CPU",
-            format!("{mts} MT/s with {n} DIMMs ({})", f.provenance()),
+            format!("{mts} MT/s with {n} modules ({})", f.provenance()),
         ));
         mts
     });
+    // 382/T1-22: "modules" in every text; with three modules not every channel holds two.
+    let per_channel = if n == 3 {
+        "two on one channel"
+    } else {
+        "two per channel"
+    };
     // With two modules per channel the rated profile is not advised: the target is the official speed, which
     // needs a fact.
     let target = match (two_per_channel, official_mts) {
@@ -973,10 +1075,11 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
         (true, Some(o)) => rated.min(o),
         (true, None) => {
             g.missing.push(format!(
-                "fact official memory speed of this CPU with {n} DIMMs (two per channel)"
+                "fact official memory speed of this CPU with {n} modules ({per_channel})"
             ));
             item.summary = format!(
-                "{n} modules run two per channel; the CPU's official speed for this configuration is not known."
+                "With {n} modules, at least one channel holds two; the CPU's official speed for this configuration \
+                 is not known."
             );
             return g.finish(item);
         }
@@ -986,12 +1089,12 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
     {
         notes.push(if two_per_channel {
             format!(
-                "With {n} DIMMs (two per channel) the CPU's official speed is {o} MT/s; Perfy does not advise \
-                 the modules' rated {rated} MT/s on this configuration."
+                "With {n} modules ({per_channel}) the CPU's official speed is {o} MT/s; Perfy does not advise the \
+                 modules' rated {rated} MT/s on this configuration."
             )
         } else {
             format!(
-                "{rated} MT/s is above the CPU's official {o} MT/s with {n} DIMMs: running it is an overclock."
+                "{rated} MT/s is above the CPU's official {o} MT/s with {n} modules: running it is an overclock."
             )
         });
     }
@@ -1004,16 +1107,26 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
                 "Memory runs at {configured} MT/s, its rated speed ({}).",
                 profile.name()
             )
-        } else if configured >= target {
+        } else if configured > target {
+            // 382/T1-05: above the official speed with two modules per channel, below the rating: never "the official
+            // speed" (whether this stays a passed check is an open rule decision).
             format!(
-                "Memory runs at {configured} MT/s, the CPU's official speed with {n} DIMMs (rated {rated} MT/s, \
+                "Memory runs at {configured} MT/s, above the CPU's official {target} MT/s with {n} modules \
+                 ({per_channel}) and below their rated {rated} MT/s ({}).",
+                profile.name()
+            )
+        } else if configured == target {
+            format!(
+                "Memory runs at {configured} MT/s, the CPU's official speed with {n} modules (rated {rated} MT/s, \
                  {}).",
                 profile.name()
             )
         } else {
+            // 382/T1-23: the cause of the lower speed is not read: a BIOS on Auto or a manual setting.
             format!(
-                "Memory runs at {configured} MT/s, below its JEDEC rating of {rated} MT/s; no overclocking \
-                 profile exists, so the platform sets this speed."
+                "Memory runs at {configured} MT/s, below the modules' JEDEC rating of {rated} MT/s; they have no \
+                 overclocking profile to enable, and a BIOS on Auto usually runs such modules at the processor's \
+                 official speed."
             )
         };
         item.notes = notes;
@@ -1087,14 +1200,16 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
     }
     let first = if target < rated {
         format!(
-            "Set the memory speed to {target} MT/s in the BIOS, the CPU's official speed with {n} DIMMs. The first \
+            "Set the memory speed to {target} MT/s in the BIOS, the CPU's official speed with {n} modules. The first \
              boot may train memory for several minutes: do not power off."
         )
     } else if mixed {
+        // 382/T1-24: the way back when the hand-set speed does not train or does not pass the stress test.
         format!(
             "Set the memory speed by hand to {target} MT/s in the BIOS (the slower kit's rated speed), with the \
              timings and voltage on Auto, rather than enabling one kit's profile. The first boot may train memory \
-             for several minutes: do not power off."
+             for several minutes: do not power off. If the PC does not finish memory training or the stress test \
+             fails, set the memory speed back to Auto (JEDEC)."
         )
     } else {
         format!(
@@ -1117,10 +1232,8 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
     item.actions.push(first);
     // UCLK and MEMCLK are AMD's clocks; an Intel memory controller has no such setting step here (CS-C6).
     if !intel {
-        item.actions.push(
-            "Confirm in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1)."
-                .to_owned(),
-        );
+        item.actions
+            .push(memory_controller_step(memory_profile(inv), target));
     }
     item.actions.extend([
         "Run a dedicated memory stress test for several hours.".to_owned(),
@@ -1131,20 +1244,44 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
                  back to {rollback}."
             )
         } else {
+            // 382/T1-08: WHEA-Logger event 17 is a corrected PCI Express error (Advanced Error Reporting), not a memory
+            // error, and is left out.
             format!(
                 "Perfy cannot read the System log yet: for the next {STABILITY_DAYS} days, check Event Viewer \
-                 (Windows Logs, \
-                 System) for WHEA-Logger events 17, 18, 19 or 47, Kernel-Power 41 and BugCheck 1001; on any of them, \
-                 roll back to {rollback}."
+                 (Windows Logs, System) for WHEA-Logger events 18, 19 or 47, Kernel-Power 41 or BugCheck 1001 that \
+                 appear after the change; on any of them, roll back to {rollback}."
             )
         },
     ]);
-    // The SoC voltage is read through the Ryzen Master SDK: AMD only.
-    if !intel {
+    // The SoC voltage is read through the Ryzen Master SDK; 382/T1-09 (BC-3080): its 1.30 V limit is AMD's AM5
+    // guidance, and the SoC voltage item is shown on AM5 only.
+    if is_am5(inv) {
         notes.push(soc_note(soc));
     }
     item.notes = notes;
     g.finish(item)
+}
+
+/// D2's step on the memory controller clock of an AMD platform (382/T1-07): up to the speed at which the memory
+/// controller usually runs at the memory clock (6000 MT/s on AM5, 3600 MT/s on AM4), a check of 1:1; above it, Auto,
+/// since the BIOS runs it at half the memory clock (2:1) on purpose and forcing 1:1 may not start.
+fn memory_controller_step(platform: Option<MemoryProfile>, target: u32) -> String {
+    match platform {
+        Some(MemoryProfile::Expo) if target > 6000 => format!(
+            "At {target} MT/s, leave the memory controller clock (UCLK) on Auto: above 6000 MT/s many processors \
+             cannot run it at the memory clock (1:1), and the BIOS then runs it at half the memory clock (2:1)."
+        ),
+        Some(MemoryProfile::Expo) => "Check in the BIOS that the memory controller runs at the memory clock (UCLK \
+                                      equal to MEMCLK, 1:1); if it shows 2:1, set UCLK DIV1 MODE to UCLK equal to \
+                                      MEMCLK."
+            .to_owned(),
+        Some(MemoryProfile::XmpOrDocp) if target > 3600 => format!(
+            "At {target} MT/s, leave the memory controller and Infinity Fabric clocks on Auto: above 3600 MT/s many \
+             AM4 processors cannot run them at the memory clock (1:1)."
+        ),
+        _ => "Check in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1)."
+            .to_owned(),
+    }
 }
 
 /// D2: the SoC voltage limit, in volts (advisor.md D2).
@@ -1274,7 +1411,14 @@ pub fn soc_alert(inv: Inv<'_>, soc: Option<&SocVoltageSummary>) -> Option<Item> 
     } else {
         ConfidenceClass::Medium
     });
-    item.why = Some(if sustained {
+    item.why = Some(if status == SocStatus::Back {
+        // 382/T1-28: the reason of "Nothing to do" is the last day, not the earlier excess.
+        format!(
+            "the SoC voltage is read from the processor through the Ryzen Master SDK, and every reading of the last \
+             {} h is within the limit",
+            super::inputs::SOC_RECENT_HOURS
+        )
+    } else if sustained {
         "the SoC voltage is read from the processor through the Ryzen Master SDK, and it stayed above the limit"
             .to_owned()
     } else {
@@ -1319,17 +1463,31 @@ pub fn soc_alert(inv: Inv<'_>, soc: Option<&SocVoltageSummary>) -> Option<Item> 
         return Some(item);
     }
     if !sustained {
+        // 382/T1-27: the rule is 10 s in a row, in that many separate minutes; not 10 s in total.
+        let runs = if soc.sustained_minutes == 0 {
+            format!("but never for {SOC_SUSTAINED_SECONDS} s or more in a row")
+        } else {
+            format!(
+                "but for {SOC_SUSTAINED_SECONDS} s or more in a row in only {}",
+                plural(
+                    usize::try_from(soc.sustained_minutes).unwrap_or(usize::MAX),
+                    "minute",
+                    "separate minutes"
+                )
+            )
+        };
         item.summary = format!(
-            "The SoC voltage read {}, above the {SOC_LIMIT_V:.2} V limit, but it did not stay above it for \
-             {SOC_SUSTAINED_SECONDS} s in {SOC_SUSTAINED_MINUTES} separate minutes: a brief reading, shown as \
-             information. Perfy warns when it stays above the limit.",
+            "The SoC voltage read {}, above the {SOC_LIMIT_V:.2} V limit, {runs}: a brief reading. Perfy warns when \
+             it stays above the limit that long in {SOC_SUSTAINED_MINUTES} separate minutes.",
             soc_peak_when_text(soc)
         );
         return Some(item);
     }
+    // 382/T1-25: why the limit matters, after the measurement.
     item.summary = format!(
         "The SoC voltage peaked at {}, above the {SOC_LIMIT_V:.2} V limit of AMD's AM5 guidance, and stayed above it \
-         for {SOC_SUSTAINED_SECONDS} s or more in {}.",
+         for {SOC_SUSTAINED_SECONDS} s or more in a row in {}: AMD set this limit in 2023 after processors were \
+         damaged at higher SoC voltages.",
         soc_peak_when_text(soc),
         plural(
             usize::try_from(soc.sustained_minutes).unwrap_or(usize::MAX),
@@ -1337,13 +1495,14 @@ pub fn soc_alert(inv: Inv<'_>, soc: Option<&SocVoltageSummary>) -> Option<Item> 
             "separate minutes"
         )
     );
-    // DEC-209: the BIOS update first (its AGESA caps the SoC voltage), a manual change only after it.
+    // DEC-209: the BIOS update first (its AGESA caps the SoC voltage), a manual change only after it. 382/T1-26: the
+    // update only when BIOS update advises one.
     item.actions = vec![
-        "Update the BIOS first (see BIOS update): AM5 BIOS releases since AGESA 1.0.0.7b keep the SoC voltage at or \
-         below 1.30 V with a memory profile."
+        "If BIOS update advises an update, do it first: AM5 BIOS releases since AGESA 1.0.0.7b keep the SoC voltage \
+         at or below 1.30 V with a memory profile."
             .to_owned(),
-        "If it still stays above 1.30 V after the update, lower the SoC voltage in the BIOS, or set the memory to \
-         JEDEC or the CPU's official speed."
+        "If it still stays above 1.30 V, after the update when there was one, lower the SoC voltage in the BIOS, or \
+         set the memory to JEDEC or the CPU's official speed."
             .to_owned(),
     ];
     Some(item)
@@ -1363,6 +1522,45 @@ fn is_am5(inv: Inv<'_>) -> bool {
 }
 
 // --- D3 Resizable BAR -------------------------------------------------------------------------------------
+
+/// The name Windows gives graphics adapter `i` (`gpu.<i>.name`), when written.
+fn gpu_name<'a>(inv: Inv<'a>, i: &str) -> Option<&'a str> {
+    inv.get(&format!("gpu.{i}.name"))
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+}
+
+/// Graphics adapter `i` as the texts name it (382/T1-31, 382/T1-32): its name, else "GPU <i>" with its PCI id.
+fn gpu_label(inv: Inv<'_>, i: &str) -> String {
+    match (gpu_name(inv, i), inv.get(&format!("gpu.{i}.device"))) {
+        (Some(n), _) => n.to_owned(),
+        (None, Some(d)) => format!("GPU {i} ({d})"),
+        (None, None) => format!("GPU {i}"),
+    }
+}
+
+/// A BAR or memory size: MiB below 1 GiB (`256 MiB`), else GiB with one decimal (`16.0 GiB`).
+fn size_text(b: u64) -> String {
+    if b < GIB {
+        format!("{} MiB", b / MIB)
+    } else {
+        gib_text(b)
+    }
+}
+
+/// The D3 sentence on BitLocker in the MBR2GPT step (382/T1-10): MBR2GPT converts a disk with BitLocker only while
+/// protection is suspended, and BitLocker's protectors are made again after the switch to UEFI (Microsoft's MBR2GPT
+/// documentation). Definite when `bitlocker.c` reads on, conditional when it is not read, none when it reads off.
+fn mbr2gpt_bitlocker(inv: Inv<'_>) -> String {
+    const STEPS: &str = "keep its recovery key at hand and suspend BitLocker before the conversion; after the switch \
+                         to UEFI, delete its protectors and add them again to turn it back on (Microsoft's MBR2GPT \
+                         documentation).";
+    match inv.get("bitlocker.c").map(str::trim) {
+        Some("on") => format!(" BitLocker protects the system drive: {STEPS}"),
+        Some(_) => String::new(),
+        None => format!(" If BitLocker protects the system drive, {STEPS}"),
+    }
+}
 
 pub fn d3(inv: Inv<'_>, changes: &[ChangeEvent]) -> Item {
     let mut g = Gather::new(inv);
@@ -1400,15 +1598,16 @@ pub fn d3(inv: Inv<'_>, changes: &[ChangeEvent]) -> Item {
     };
     for i in &gpus {
         if !candidates.contains(&i) {
-            let device = inv
-                .get(&format!("gpu.{i}.device"))
-                .unwrap_or("unknown device");
+            // 382/T1-32: the adapter by its name; its index and PCI id stay in the evidence.
+            g.note(&format!("gpu.{i}.device"));
             item.notes.push(format!(
-                "GPU {i} ({device}) is not evaluated: {}.",
-                if explicit {
-                    "the inventory marks it as not discrete"
-                } else {
-                    "it has less dedicated VRAM, as integrated adapters do"
+                "The graphics adapter {} is not evaluated: {}.",
+                gpu_label(inv, i),
+                match (explicit, inv.get(&format!("gpu.{i}.kind"))) {
+                    (true, Some("integrated")) => "Windows reports it as integrated graphics",
+                    (true, _) => "Windows does not report it as a discrete card",
+                    (false, _) =>
+                        "it has less dedicated graphics memory, as integrated graphics do",
                 }
             ));
         }
@@ -1435,6 +1634,7 @@ pub fn d3(inv: Inv<'_>, changes: &[ChangeEvent]) -> Item {
     let mut unknown = Vec::new();
     let history = super::devices::Family::new("gpu", inv.0, changes);
     for i in &candidates {
+        g.note(&format!("gpu.{i}.name"));
         g.note(&format!("gpu.{i}.device"));
         g.note(&format!("gpu.{i}.kind"));
         g.note(&format!("gpu.{i}.vram"));
@@ -1491,17 +1691,43 @@ pub fn d3(inv: Inv<'_>, changes: &[ChangeEvent]) -> Item {
                 .and_then(GpuVendor::of_device)
                 == Some(GpuVendor::Amd)
         });
-        item.summary = if cpu_vendor(inv) == Some(CpuVendor::Amd) && amd_cards {
-            format!(
-                "Resizable BAR (Smart Access Memory) is off on GPU {}: the largest BAR does not map the VRAM.",
-                off.join(", ")
-            )
+        let name = if cpu_vendor(inv) == Some(CpuVendor::Amd) && amd_cards {
+            "Resizable BAR (Smart Access Memory)"
         } else {
-            format!(
-                "Resizable BAR is off on GPU {}: the largest BAR does not map the VRAM.",
-                off.join(", ")
-            )
+            "Resizable BAR"
         };
+        // 382/T1-31: the cards by their names, and what the BAR means in measured sizes when one card is named.
+        let cards: Vec<String> = off
+            .iter()
+            .map(|i| match gpu_name(inv, i) {
+                Some(n) => format!("the {n}"),
+                None => gpu_label(inv, i),
+            })
+            .collect();
+        let size = |key: String| inv.get(&key).and_then(value::bytes);
+        item.summary = match (off.as_slice(), cards.as_slice()) {
+            ([i], [card]) => match (
+                size(format!("gpu.{i}.bar_max")),
+                size(format!("gpu.{i}.vram")),
+            ) {
+                (Some(bar), Some(vram)) if bar < vram => format!(
+                    "{name} is off on {card}: the processor reaches only {} of its {} of graphics memory at a time, \
+                     through a window called the BAR.",
+                    size_text(bar),
+                    size_text(vram)
+                ),
+                _ => format!(
+                    "{name} is off on {card}: the processor reaches its graphics memory only through a window called \
+                     the BAR, smaller than that memory."
+                ),
+            },
+            _ => format!(
+                "{name} is off on {}: the processor reaches their graphics memory only through a window called the \
+                 BAR, smaller than that memory.",
+                super::devices::and_list(&cards)
+            ),
+        };
+        g.note("bitlocker.c");
         item.actions = Vec::new();
         // 249 (AR-07): a laptop's firmware rarely has a Re-Size BAR setting.
         if is_laptop(inv) {
@@ -1522,11 +1748,14 @@ pub fn d3(inv: Inv<'_>, changes: &[ChangeEvent]) -> Item {
              do, older ones often not, and some need a card firmware update): Windows does not report it, so Perfy \
              cannot tell."
                 .to_owned(),
-            "Check that Windows starts in UEFI mode: System Information (msinfo32) must show BIOS Mode UEFI. \
-             Re-Size BAR needs CSM (legacy boot support) off, and a Windows installed in Legacy mode on an MBR disk \
-             no longer starts once CSM is off: convert the system disk first with MBR2GPT (mbr2gpt /validate \
-             /allowFullOS, then mbr2gpt /convert /allowFullOS in an administrator prompt, after a backup)."
-                .to_owned(),
+            format!(
+                "Check that Windows starts in UEFI mode: System Information (msinfo32) must show BIOS Mode UEFI. \
+                 Re-Size BAR needs CSM (legacy boot support) off, and a Windows installed in Legacy mode on an MBR \
+                 disk no longer starts once CSM is off: convert the system disk first with MBR2GPT (mbr2gpt \
+                 /validate /allowFullOS, then mbr2gpt /convert /allowFullOS in an administrator prompt, after a \
+                 backup).{}",
+                mbr2gpt_bitlocker(inv)
+            ),
             "Enable Re-Size BAR (with Above 4G Decoding, CSM off) in the BIOS, after the BIOS update (see BIOS \
              update) when it is advised."
                 .to_owned(),
@@ -1582,6 +1811,9 @@ pub const RAM_SHORT_SECONDS: u64 = 60;
 pub const RAM_SHORT_DAYS: usize = 2;
 /// D4's model step: local AI on this share of the labelled high seconds or more [P].
 pub const D4_AI_LABEL_SHARE: f64 = 0.5;
+/// D4's page file dialog, as the steps name it (item 373; 382/T1-37: the optional step names it too).
+const PAGEFILE_DIALOG: &str = "Win+R, SystemPropertiesPerformance, Advanced, Virtual memory, Change: clear \
+     Automatically manage paging file size for all drives, select C:, Custom size";
 /// D4's missing input while it concludes on pressure (245).
 const EXHAUSTION_NOT_READ: &str = "System log: Resource-Exhaustion-Detector events (a program refused memory) are not \
      read, so whether anything failed is not known";
@@ -1680,9 +1912,10 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         g.missing.push(format!(
             "process rows of the commit peaks of {days} (not read: the bound of process-row reads of one evaluation)"
         ));
+        // 382/T1-41: the commit limit in plain words, and "stress test" as everywhere else.
         item.summary = format!(
-            "{} was at 90 % of the commit limit or more for {}, but the peaks of {days} were not checked for a \
-             stress tool: whether this recurs is not known.",
+            "{} was at 90 % of the commit limit (the RAM plus the page file) or more for {}, but the peaks of {days} \
+             were not checked for a running stress test: whether this recurs is not known.",
             capitalise(D4_CHARGE),
             duration(m.commit_high_seconds)
         );
@@ -1704,9 +1937,9 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         ));
         // Review F07 of 373: exact seconds here, as minutes rounded down hid what was checked ("1 min, but 1 min").
         item.summary = format!(
-            "{} was at 90 % of the commit limit or more for {} s, but {} s of that time {} not checked for a \
-             stress tool: whether it stayed there for {COMMIT_HIGH_MIN_SECONDS} s outside a stress test is not \
-             known.",
+            "{} was at 90 % of the commit limit (the RAM plus the page file) or more for {} s, but {} s of that time \
+             {} not checked for a running stress test: whether it stayed there for {COMMIT_HIGH_MIN_SECONDS} s \
+             outside a stress test is not known.",
             capitalise(D4_CHARGE),
             m.commit_high_seconds,
             m.commit_high_not_checked,
@@ -1740,23 +1973,47 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             item.state = State::Ok;
             item.confidence = Some(ConfidenceClass::High);
             item.why = Some(D4_READ.to_owned());
+            // 382/T1-34: the days at 90 % are counted, not inferred from the typical peak; no claim about the future.
+            let days = match m.detail.high_days.iter().filter(|(_, n)| *n > 0).count() {
+                0 => String::new(),
+                1 => " on one day only".to_owned(),
+                n => format!(" on {n} days"),
+            };
+            let basis = if m.peak_days > 1 {
+                format!(
+                    "its typical peak is {:.1} % of the limit (the second-highest of {} daily peaks)",
+                    ratio * 100.0,
+                    m.peak_days
+                )
+            } else {
+                format!("its peak is {:.1} % of the limit", ratio * 100.0)
+            };
             item.summary = format!(
-                "{} was at 90 % of the commit limit or more for {}, but its typical peak is {:.1} % of the limit \
-                 (the second-highest of {} daily peaks): this does not recur.",
+                "{} was at 90 % of the commit limit or more for {}{days}, but {basis}: Perfy advises a change only \
+                 when the typical peak reaches 90 %.",
                 capitalise(D4_CHARGE),
                 duration(m.commit_high_seconds),
-                ratio * 100.0,
-                m.peak_days
             );
         } else if m.seconds >= COMMIT_COVERAGE_MIN_SECONDS {
             item.state = State::Ok;
             item.confidence = Some(ConfidenceClass::High);
             item.why = Some(D4_READ.to_owned());
-            item.summary = format!(
-                "{} was at 90 % of the commit limit or more for {} s; advice needs {COMMIT_HIGH_MIN_SECONDS} s.",
-                capitalise(D4_CHARGE),
-                m.commit_high_seconds
-            );
+            // 382/T1-33: the window of the measurement, and no "for 0 s".
+            item.summary = if m.commit_high_seconds == 0 {
+                format!(
+                    "{} stayed below 90 % of the commit limit (the RAM plus the page file) over {} of memory data.",
+                    capitalise(D4_CHARGE),
+                    duration(m.seconds)
+                )
+            } else {
+                format!(
+                    "{} was at 90 % of the commit limit (the RAM plus the page file) or more for {} s over {} of \
+                     memory data; advice needs {COMMIT_HIGH_MIN_SECONDS} s.",
+                    capitalise(D4_CHARGE),
+                    m.commit_high_seconds,
+                    duration(m.seconds)
+                )
+            };
         } else {
             g.missing.push(format!(
                 "telemetry: {} s of memory data (at least {COMMIT_COVERAGE_MIN_SECONDS} s)",
@@ -1776,14 +2033,16 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         item.why = Some(D4_DIAGNOSIS.to_owned());
         item.summary = match &m.peak_holder {
             Some(h) => format!(
-                "{} reached {} while {} held {}: a stress test or a memory leak, so no page file change is advised.",
+                "{} reached {} while {} held {}: most likely a stress test or a memory leak, so no page file change \
+                 is advised.",
                 capitalise(D4_CHARGE),
                 gib_text(m.commit_peak_bytes),
                 h.image,
                 gib_text(h.bytes)
             ),
             None => format!(
-                "{} reached {} with {} of RAM: a stress test or a memory leak, so no page file change is advised.",
+                "{} reached {} with {} of RAM: most likely a stress test or a memory leak, so no page file change is \
+                 advised.",
                 capitalise(D4_CHARGE),
                 gib_text(m.commit_peak_bytes),
                 gib_text(m.ram_bytes)
@@ -1875,29 +2134,32 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
                  {D4_EPISODE_MIN_SECONDS} s in one episode."
             )
         } else if d.limit_growths > 0 {
+            // 382/T1-11: Perfy does not read whether a program was refused memory (the missing input says so).
             format!(
-                "Windows enlarged the page file {} when {D4_CHARGE} reached the commit limit (the limit rose to {}); \
-                 nothing failed as far as Perfy can see.",
+                "Windows enlarged the page file {} when {D4_CHARGE} reached the commit limit (the limit rose to {}), \
+                 as it is designed to; Perfy does not read whether a program was refused memory.",
                 times(u64::from(d.limit_growths)),
                 gib_text(d.limit_high_max_bytes)
             )
         } else {
             format!(
-                "{reached}. Windows manages the page file and can enlarge it, and the charge never stayed at {:.0} % \
-                 of an unchanged limit for {FLAT_AT_LIMIT_SECONDS} s: nothing failed as far as Perfy can see.",
+                "{reached}. Windows manages the page file and could still enlarge it: the charge never stayed at \
+                 {:.0} % of an unchanged limit for {FLAT_AT_LIMIT_SECONDS} s.",
                 FLAT_AT_LIMIT_RATIO * 100.0
             )
         };
         if system_managed && !flat && d.limit_growths > 0 {
+            // 382/T1-37: the largest page file used, computed; one statement per sentence; the dialog's path.
             item.actions.push(format!(
-                "Optional: a custom page file size with an initial size of at least {} may avoid the short waits \
-                 while Windows enlarges it; keep the maximum at {} or more, never below the largest page file \
-                 Windows used here (the limit reached {} with {} of RAM), so that the limit can still grow as far \
-                 as it did.",
+                "Optional: a custom page file size may avoid the short waits while Windows enlarges it. Give it an \
+                 initial size of at least {} and a maximum of at least {}: Windows used up to about {} of page file \
+                 here, and this maximum lets the limit grow as far again. {PAGEFILE_DIALOG}, enter {} as the initial \
+                 size and {} as the maximum (the dialog counts in MB), then Set, OK, and restart.",
                 size(initial_mib),
                 size(maximum_mib),
-                gib_text(d.limit_high_max_bytes),
-                gib_text(m.ram_bytes)
+                gib_text(d.limit_high_max_bytes.saturating_sub(m.ram_bytes)),
+                initial_mib,
+                maximum_mib
             ));
         }
         item.notes.extend(low_line);
@@ -1954,16 +2216,18 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     }
     if m.peak_days_not_checked > 0 {
         item.notes.push(format!(
-            "The peaks of {} were not checked for a stress tool (the bound of process-row reads of one \
+            "The peaks of {} were not checked for a running stress test (the bound of process-row reads of one \
              evaluation): the size comes from the other days and may be too small.",
             plural(m.peak_days_not_checked as usize, "day", "days")
         ));
     }
     if let Some(s) = &m.stress {
+        // 382/T1-12: the charge of the second and the tool's own share, told apart.
         item.notes.push(format!(
-            "Seconds with a stress tool running were left out ({} reached {} of the commit charge).",
+            "Seconds while a stress test ran were left out: the commit charge reached {} while {} held {}.",
+            gib_text(s.commit_bytes),
             s.tool.image,
-            gib_text(s.commit_bytes)
+            gib_text(s.tool.bytes)
         ));
     }
     let fixed_enough = mode == Some("custom")
@@ -1980,13 +2244,13 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     } else {
         // LUI-61: GiB to read, with the MiB value the Windows dialog takes (it labels it MB). Item 373: the dialog's
         // path and the numbers to type in the action; DEC-204's bound and its assumption in a note.
+        // 382/T1-36: "turn it on on" was a doubled word in the branch no fixture reached.
         item.actions.push(format!(
-            "{} a custom size: initial at least {} GiB, maximum at least {} GiB. Win+R, SystemPropertiesPerformance, \
-             Advanced, Virtual memory, Change: clear Automatically manage paging file size for all drives, select \
-             C:, Custom size, enter {} as the initial size and {} as the maximum (the dialog counts in MB), then \
-             Set, OK, and restart. Free, and reversible in the same dialog.",
+            "{} a custom size: initial at least {} GiB, maximum at least {} GiB. {PAGEFILE_DIALOG}, enter {} as the \
+             initial size and {} as the maximum (the dialog counts in MB), then Set, OK, and restart. Free, and \
+             reversible in the same dialog.",
             if mode == Some("none") {
-                "The page file is off: turn it on on C: with"
+                "The page file is off. Turn it on for C: with"
             } else {
                 "Give the page file on C:"
             },
@@ -1997,8 +2261,8 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         ));
         item.notes.push(format!(
             "The sizes: the initial size is how far the typical peak went above the RAM, plus 25 % (between {} GiB \
-             and the size of the RAM), assuming the peaks of the last {MEMORY_DAYS} days recur; the maximum is never \
-             below the largest page file Windows used here.",
+             and the size of the RAM), assuming the peaks of the last {MEMORY_DAYS} days recur; the maximum is twice \
+             the initial size, at most the size of the RAM, and never below the largest page file Windows used here.",
             PAGEFILE_MIN / GIB
         ));
     }
@@ -2014,14 +2278,20 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         ),
         Some("absent") => match used.map(|u| u.vm_seconds > 0) {
             Some(false) => {}
+            // 382/T1-39: the file caps WSL2 only, and only once WSL restarts.
             seen => item.actions.push(format!(
-                "{}: without a %USERPROFILE%\\.wslconfig file, WSL2 may take up to half of the RAM. Cap it there with \
-                 a [wsl2] section holding a memory= line.",
+                "{}: without a %USERPROFILE%\\.wslconfig file, WSL2 may take up to half of the RAM. To cap it, create \
+                 that file with a [wsl2] section and a memory= line, then run wsl --shutdown.{}",
                 if seen == Some(true) {
                     // Review F02 of 373: the VM seconds are those of the workload labels' window, not D4's 7 days.
                     format!("A WSL2 or Hyper-V virtual machine ran in the last {WORKLOAD_DAYS} days")
                 } else {
                     "If you use WSL2".to_owned()
+                },
+                if seen == Some(true) {
+                    " A Hyper-V virtual machine keeps the memory set in Hyper-V Manager."
+                } else {
+                    ""
                 }
             )),
         },
@@ -2037,7 +2307,7 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     if let Some(why) = d4_ai(m) {
         item.actions.push(format!(
             "{why}: unload the models you are not using (Ollama keep_alive, LM Studio unload), as a model kept in \
-             graphics memory likely holds system commit too."
+             graphics memory likely reserves system memory too."
         ));
     }
     if let Some(first) = item.actions.first_mut() {
@@ -2115,12 +2385,19 @@ fn d4_ai(m: &MemorySummary) -> Option<String> {
         .into_iter()
         .find(|(i, _)| crate::workload::is_inference_runtime(i))
     {
-        return Some(format!("{image} held commit in these seconds"));
+        return Some(format!(
+            "{image} held part of the commit charge while it was at 90 % of the limit or more"
+        ));
     }
     a.labels()
         .into_iter()
         .find(|(w, s)| *w == Some(crate::workload::Workload::Ai) && *s >= D4_AI_LABEL_SHARE)
-        .map(|(_, s)| format!("Local AI ran in {} of these seconds", super::words::pct(s)))
+        .map(|(_, s)| {
+            format!(
+                "Local AI ran in {} of the seconds at 90 % of the limit or more",
+                super::words::pct(s)
+            )
+        })
 }
 
 // --- D5 X3D configuration ---------------------------------------------------------------------------------
@@ -2173,8 +2450,9 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
         item.confidence = Some(ConfidenceClass::High);
         item.why = Some("the processor's model is read from the firmware".to_owned());
         item.family_title = Some(NO_VCACHE_TITLE);
-        item.summary = "Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this \
-                        processor is not one of them."
+        // 382/T1-42: which settings, without suggesting that core placement concerns AMD only (D13 on Intel hybrids).
+        item.summary = "Nothing to set: the AMD driver and power plan settings that keep games on one core chiplet \
+                        apply only to some AMD Ryzen 9 processors, and this processor is not one of them."
             .to_owned();
         return g.finish(item);
     };
@@ -2203,19 +2481,21 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
             },
         );
         let only = layout == Some(VCache::OnlyCcd);
-        let where_ = if only { "every core" } else { "both CCDs" };
+        // 382/T1-43: "CCD" defined where it is used.
         let why = match per_ccd {
             Some((mib, true)) if only => {
-                format!("the only CCD has {mib} MiB of L3, read from Windows")
+                format!("its only core chiplet has {mib} MiB of L3, read from Windows")
             }
-            Some((mib, true)) => format!("each CCD has {mib} MiB of L3, read from Windows"),
+            Some((mib, true)) => {
+                format!("each core chiplet has {mib} MiB of L3, read from Windows")
+            }
             Some((mib, false)) if only => {
-                format!("the processor's specification gives its only CCD {mib} MiB of L3")
+                format!("the processor's specification gives its only core chiplet {mib} MiB of L3")
             }
             Some((mib, false)) => {
-                format!("the processor's specification gives each CCD {mib} MiB of L3")
+                format!("the processor's specification gives each core chiplet {mib} MiB of L3")
             }
-            None => "the processor's specification gives V-Cache to every CCD".to_owned(),
+            None => "the processor's specification gives V-Cache to every core chiplet".to_owned(),
         };
         if let Some(m) = row {
             g.evidence
@@ -2223,9 +2503,16 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
         }
         item.state = State::NotApplicable;
         item.confidence = Some(ConfidenceClass::High);
-        item.summary = format!(
-            "V-Cache is on {where_} of {name}: Windows needs no CCD preference, so there is nothing to set."
-        );
+        item.summary = if only {
+            format!(
+                "V-Cache is on every core of {name}: Windows needs no core preference, so there is nothing to set."
+            )
+        } else {
+            format!(
+                "V-Cache is on both core chiplets (CCDs) of {name}: Windows needs no preference between them, so there \
+                 is nothing to set."
+            )
+        };
         item.why = Some(why);
         return g.finish(item);
     }
@@ -2233,7 +2520,10 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
         g.missing.push(format!(
             "the CCD layout of {token} (not in the CPU facts table, and no L3 size per CCD in the inventory)"
         ));
-        item.summary = "The X3D model is not in the table.".to_owned();
+        // 382/T1-48: both sources that could tell the layout, named.
+        item.summary = "This processor is not in Perfy's CPU table, and Windows did not report the L3 cache size of \
+                        each core chiplet: which cores have V-Cache is not known."
+            .to_owned();
         return g.finish(item);
     }
     let plan = g.need("power.plan");
@@ -2241,7 +2531,7 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
     let driver = g.need("x3d.driver");
     let game_mode = g.need("game_mode");
     let service_start = g.note("x3d.service_start");
-    g.note("game_bar");
+    let game_bar = g.note("game_bar");
     if !g.missing.is_empty() {
         item.summary = "The X3D configuration is not fully in the inventory.".to_owned();
         return g.finish(item);
@@ -2250,22 +2540,37 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
     if !plan.is_some_and(|p| {
         p.eq_ignore_ascii_case("balanced") || p.eq_ignore_ascii_case(BALANCED_GUID)
     }) {
-        // 250: the active plan is named (a custom copy of Balanced reads as another plan).
+        // 250: the active plan is named (a custom copy of Balanced reads as another plan). 382/T1-44: `custom` is any plan
+        // Perfy does not name, not a plan of that name.
         wrong.push(format!(
-            "Select the Balanced power plan (the active plan is {}): the V-Cache driver parks the second CCD for \
-             games under it.",
-            plan.map_or("not known".to_owned(), |p| format!("\"{}\"", p.trim()))
+            "Select the Balanced power plan (the active plan is {}): the V-Cache driver parks the core chiplet \
+             without V-Cache for games only with this plan.",
+            match plan.map(str::trim) {
+                Some(p) if p.eq_ignore_ascii_case("custom") => "a custom plan, not Balanced itself".to_owned(),
+                Some(p) => format!("\"{p}\""),
+                None => "not known".to_owned(),
+            }
         ));
     }
-    if service != Some("running") {
+    // 382/T1-13: a service that is not installed comes with the chipset package, which also installs the driver; a
+    // disabled service cannot be started before its start type changes.
+    let service_absent = service.is_some_and(|s| s.eq_ignore_ascii_case("absent"));
+    if service_absent {
+        wrong.push(
+            "Install the AMD chipset driver package from AMD's support site: it installs the amd3dvcacheSvc service \
+             and the AMD 3D V-Cache Performance Optimizer driver."
+                .to_owned(),
+        );
+    } else if service != Some("running") {
         // LUI-45: the start type is in the inventory; an Automatic service only needs to be started.
         wrong.push(if service_start == Some("automatic") {
             "Start the amd3dvcacheSvc service (its start type is already Automatic).".to_owned()
         } else {
-            "Start the amd3dvcacheSvc service and set it to Automatic.".to_owned()
+            "Set the amd3dvcacheSvc service to Automatic in Services (services.msc), then start it."
+                .to_owned()
         });
     }
-    if driver.is_none_or(|d| d.eq_ignore_ascii_case("absent")) {
+    if !service_absent && driver.is_none_or(|d| d.eq_ignore_ascii_case("absent")) {
         wrong.push(
             "Install the AMD 3D V-Cache Performance Optimizer driver (chipset package).".to_owned(),
         );
@@ -2279,12 +2584,8 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
          no AMD document for them"
             .to_owned(),
     );
-    // 250: no claim that no AMD document exists: the facts list does not record such a search.
-    item.notes.push(
-        "These requirements come from community guidance; Perfy's facts hold no AMD document for them (confidence \
-         Medium)."
-            .to_owned(),
-    );
+    // 250: no claim that no AMD document exists: the facts list does not record such a search. 382/T1-46: the certainty
+    // sentence says it; no note repeats it.
     if let Some((_, sizes)) = &measured {
         let mib: Vec<String> = sizes
             .iter()
@@ -2298,20 +2599,38 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
     if wrong.is_empty() {
         item.state = State::Ok;
         item.summary = format!(
-            "The {token} configuration that lets Windows park the second CCD for games is in place."
+            "The {token} configuration that keeps games on the cores with V-Cache is in place: the Balanced power \
+             plan, the V-Cache service and driver, and Game Mode. With it, Windows parks the other core chiplet (CCD) \
+             while a game runs."
         );
         item.notes.push(format!(
-            "Perfy lists on this card a change to the power plan, the V-Cache service or driver, or Game Mode made in the last {} days.",
-            ALERT_DAYS
+            "If the power plan, the V-Cache service or driver, or Game Mode changes, this card shows the change for \
+             {ALERT_DAYS} days."
         ));
     } else {
         item.state = State::Advised;
         // 250: Info, not Warning: the requirements rest on community guidance.
         item.severity = Severity::Info;
         item.summary = format!(
-            "The {token} configuration that lets Windows park the second CCD for games is incomplete."
+            "The {token} configuration that keeps games on the cores with V-Cache is incomplete; with it, Windows \
+             parks the other core chiplet (CCD) while a game runs."
         );
         item.actions = wrong;
+    }
+    // 382/T1-45: the Xbox Game Bar is not among the settings checked (the agent does not read it yet); whether to require
+    // it is an open rule decision.
+    match game_bar.map(str::trim) {
+        Some("present") => {}
+        Some("absent") => item.notes.push(
+            "The Xbox Game Bar is not installed; reports on these processors say the V-Cache driver uses it to \
+             detect games, and this check does not require it."
+                .to_owned(),
+        ),
+        _ => item.notes.push(
+            "Perfy does not check the Xbox Game Bar; reports on these processors say the V-Cache driver uses it to \
+             detect games."
+                .to_owned(),
+        ),
     }
     // BC-590: the change history is inside this card; a change that was undone is information only.
     let history = watch::x3d_history(changes, now);

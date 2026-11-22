@@ -159,6 +159,8 @@ pub fn post_bios(
     let mut item = Item::new(RuleId::D1, Check::PostBios, State::Ok, "");
     item.evidence.push(change_evidence(bios));
     let mut regressions = Vec::new();
+    // 382/T1-20: the settings that regressed, counted in the summary apart from the steps (one step can cover two).
+    let mut regressed: Vec<&str> = Vec::new();
     let mut unchecked = Vec::new();
 
     let (m0, m1) = (
@@ -179,6 +181,8 @@ pub fn post_bios(
         _ => unchecked.push("the microcode".to_owned()),
     }
 
+    // 382/T1-04 (BC-3080): the virtualization setting of the processor's vendor, and one step for both features.
+    let mut stopped = Vec::new();
     for (key, what) in [("vbs.state", "VBS"), ("hvci.state", "HVCI")] {
         let (before, after) = (value_before(current, changes, key, at), now(key));
         if before.is_none() && after.is_none() {
@@ -194,10 +198,26 @@ pub fn post_bios(
             ),
         ));
         if running(before.as_deref()) && !running(after.as_deref()) {
-            regressions.push(format!(
-                "{what} no longer runs: enable SVM Mode in the BIOS (VBS and HVCI need it)."
-            ));
+            stopped.push(what);
+            regressed.push(what);
         }
+    }
+    if !stopped.is_empty() {
+        let setting = super::rules::virtualization_setting(super::rules::Inv(current));
+        regressions.push(match stopped.as_slice() {
+            ["VBS"] => format!(
+                "Virtualization-based security (VBS) no longer runs: turn {setting} on in the BIOS, which it needs, and \
+                 check that Secure Boot is still on."
+            ),
+            ["HVCI"] => format!(
+                "Memory integrity (HVCI) no longer runs: turn {setting} on in the BIOS, which it needs, and check that \
+                 Secure Boot is still on."
+            ),
+            _ => format!(
+                "Virtualization-based security (VBS) and Memory integrity (HVCI) no longer run: turn {setting} on in the \
+                 BIOS, which they need, and check that Secure Boot is still on."
+            ),
+        });
     }
 
     // Each GPU is compared with itself, paired by identity (#85): a GPU listed before the change and not now (the
@@ -241,9 +261,13 @@ pub fn post_bios(
             &gpus.key(&n.index, "resizable_bar"),
             format!("on before{}, off now", moved(b, n, "gpu")),
         ));
-        let text = "Resizable BAR is off again: re-enable Re-Size BAR in the BIOS.".to_owned();
+        // 382/T1-21: the BIOS defaults can also turn Above 4G Decoding off and CSM on, and many BIOSes hide Re-Size BAR
+        // until Above 4G Decoding is on.
+        let text =
+            "Resizable BAR is off again: in the BIOS, turn Above 4G Decoding and Re-Size BAR on and CSM off.".to_owned();
         if !regressions.contains(&text) {
             regressions.push(text);
+            regressed.push("the Resizable BAR state");
         }
     }
     item.notes
@@ -289,6 +313,9 @@ pub fn post_bios(
             if !regressions.contains(&text) {
                 regressions.push(text);
             }
+            if !regressed.contains(&"the memory speed") {
+                regressed.push("the memory speed");
+            }
         }
     }
     item.notes
@@ -312,18 +339,24 @@ pub fn post_bios(
         ));
     }
     let date = Date::of(at);
-    // 250 (AR-11): what was compared and what was not, named in the summary.
+    // 250 (AR-11): what was compared and what was not, named in the summary; 382/T1-20: the integrated graphics when
+    // one was listed before the change.
+    let igpu_before = gpus_then
+        .iter()
+        .any(|d| gpus.value(&d.index, "kind", When::Before(at)) == Some("integrated"));
     let all = [
         "the microcode",
         "VBS",
         "HVCI",
         "the Resizable BAR state",
         "the memory speed",
+        "the integrated graphics",
     ];
     let compared: Vec<&str> = all
         .iter()
         .copied()
         .filter(|w| !unchecked.iter().any(|u| u == w))
+        .filter(|w| *w != "the integrated graphics" || igpu_before)
         .collect();
     let scope = if compared.is_empty() {
         " Nothing could be compared.".to_owned()
@@ -335,10 +368,22 @@ pub fn post_bios(
     } else {
         item.state = State::Alert;
         item.severity = Severity::Warning;
-        item.summary = format!(
-            "{} after the BIOS change on {date}.{scope}",
-            plural(regressions.len(), "setting regressed", "settings regressed")
-        );
+        // 382/T1-20: integrated graphics no longer listed may be a choice: told apart from a regressed setting.
+        let igpu = "the integrated graphics are no longer listed";
+        item.summary = match (regressed.len(), igpu_gone.is_empty()) {
+            (0, _) => format!(
+                "The integrated graphics are no longer listed after the BIOS change on {date}: the flash may have \
+                 turned them off.{scope}"
+            ),
+            (n, true) => format!(
+                "{} after the BIOS change on {date}.{scope}",
+                plural(n, "setting regressed", "settings regressed")
+            ),
+            (n, false) => format!(
+                "{} after the BIOS change on {date}, and {igpu}.{scope}",
+                plural(n, "setting regressed", "settings regressed")
+            ),
+        };
         item.actions = regressions;
     }
     if !unchecked.is_empty() {
@@ -505,14 +550,14 @@ pub fn stability_watch(
     let until = Date::of(start).add_days(STABILITY_DAYS);
     let mut item = Item::new(RuleId::D2, Check::StabilityWatch, State::Ok, "");
     item.evidence.push(change.evidence);
+    // 382/T1-29: no double negative; DDR4 platforms are watched too.
     item.notes.push(
-        "No event is not proof of stability: non-ECC DDR5 memory errors are not reported to Windows, so the \
-         stress test stays necessary."
+        "The absence of error events does not prove stability: errors in non-ECC memory are not reported to \
+         Windows, so the stress test is still needed."
             .to_owned(),
     );
-    item.notes.push(
-        "The Application log is advisory only (any user can write it) and is not used.".to_owned(),
-    );
+    item.notes
+        .push("Perfy does not use the Application log: any program can write to it.".to_owned());
     // 250 (AR-11, DEC-207): a watch without its data source is not shown (D2's step names the events to look for
     // instead, H1-08).
     let log = system_log?;
@@ -556,11 +601,26 @@ pub fn stability_watch(
                 Date::of(start)
             ));
         }
+        // 382/T1-30: a speed already lowered since the change is kept, not rolled back again.
+        let lowered = change.field == "configured_speed"
+            && match (
+                now_value.and_then(super::value::mts),
+                change.new.as_deref().and_then(super::value::mts),
+            ) {
+                (Some(is), Some(set)) => is < set,
+                _ => false,
+            };
         item.actions = vec![
-            format!(
-                "Roll back the memory configuration: the CPU's official speed or JEDEC (disable {}).",
-                profile_name(current).unwrap_or("the memory profile")
-            ),
+            match now_value.filter(|_| lowered) {
+                Some(speed) => format!(
+                    "Keep the memory at {speed} or at the CPU's official speed until a stress test passes at a \
+                     higher speed."
+                ),
+                None => format!(
+                    "Roll back the memory configuration: the CPU's official speed or JEDEC (disable {}).",
+                    profile_name(current).unwrap_or("the memory profile")
+                ),
+            },
             "Run the memory stress test again before trying a higher speed.".to_owned(),
         ];
     } else if now < end {
@@ -682,7 +742,8 @@ pub fn x3d_merge_history<'a>(
                 if new == "stopped" {
                     format!("The V-Cache service was stopped on {at}")
                 } else {
-                    format!("The V-Cache service left the running state on {at} (now {new})")
+                    // 382/T1-49: the value set at that change, not the one now.
+                    format!("The V-Cache service left the running state on {at} (it became {new})")
                 },
                 "is running again",
                 "is still not running",
@@ -699,7 +760,12 @@ pub fn x3d_merge_history<'a>(
             ),
             _ => (
                 format!("The power plan changed from {old} to {new} on {at}"),
-                "is Balanced again",
+                // 382/T1-49: "again" only when the plan was Balanced before the change.
+                if x3d_value_is_good(&c.key, c.old.as_deref()) {
+                    "is Balanced again"
+                } else {
+                    "is Balanced"
+                },
                 "is still not Balanced",
             ),
         };
@@ -712,10 +778,15 @@ pub fn x3d_merge_history<'a>(
 }
 
 /// A watched inventory key as the user reads it (advisor.md §12.7): "The memory speed" for a module's configured
-/// speed, "The setting" otherwise.
+/// speed, "The memory voltage" and "The module's part number" for the other fields that start the watch
+/// (382/T1-30: a part number is not a setting).
 fn setting_name(key: &str) -> &'static str {
     if key.ends_with(".configured_speed") {
         "The memory speed"
+    } else if key.ends_with(".configured_voltage") {
+        "The memory voltage"
+    } else if key.ends_with(".part_number") {
+        "The module's part number"
     } else {
         "The setting"
     }

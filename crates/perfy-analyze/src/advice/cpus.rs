@@ -814,6 +814,30 @@ pub fn name_vendor(cpu_name: &str) -> Option<CpuVendor> {
     }
 }
 
+/// Whether `cpu_name` names a 13th or 14th generation Core i5, i7 or i9 desktop model of 65 W or more by its model
+/// number (`i7-13700`, `i5-14400F`, `i9-14900KS`): five digits starting 13 or 14, then no suffix or F, K, KF or KS.
+/// The laptop (H, HX, P, U) and 35 W (T) models are left out, as are the i3 models (60 W), so that D1 tells only
+/// these processors to check Intel's list of its 2024 microcode fix (382/T1-02).
+pub fn raptor_lake_desktop_name(cpu_name: &str) -> bool {
+    cpu_name.to_ascii_uppercase().split_whitespace().any(|raw| {
+        let word = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+        let Some(model) = ["I5-", "I7-", "I9-"]
+            .iter()
+            .find_map(|p| word.strip_prefix(p))
+        else {
+            return false;
+        };
+        let digits = model.bytes().take_while(u8::is_ascii_digit).count();
+        model
+            .split_at_checked(digits)
+            .is_some_and(|(number, suffix)| {
+                digits == 5
+                    && (number.starts_with("13") || number.starts_with("14"))
+                    && matches!(suffix, "" | "F" | "K" | "KF" | "KS")
+            })
+    })
+}
+
 /// The row of `cpu_name` (`AMD Ryzen 7 9800X3D 8-Core Processor`, `13th Gen Intel(R) Core(TM) i9-13900KF`,
 /// `Intel(R) Core(TM) Ultra 9 285K`, `Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz`): the vendor named in the
 /// text, then a word equal to a row's token of that vendor (Intel words without their `i3-` to `i9-` prefix, and with

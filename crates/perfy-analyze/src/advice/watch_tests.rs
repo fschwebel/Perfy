@@ -108,6 +108,30 @@ fn post_bios_alerts_when_vbs_stops() {
     assert!(item.actions.iter().any(|a| a.contains("SVM Mode")));
 }
 
+/// 382/T1-04 (BC-3080): the step named SVM Mode, an AMD setting, on an Intel processor, and gave one step per
+/// feature when VBS and HVCI both stopped.
+#[test]
+fn post_bios_names_the_virtualization_setting_of_the_processors_vendor_once() {
+    let s = snap(&[
+        ("bios.version", "1.A93"),
+        ("cpu.vendor", "GenuineIntel"),
+        ("hvci.state", "off"),
+        ("vbs.state", "off"),
+    ]);
+    let changes = [
+        change(1, "bios.version", Some("1.A50"), Some("1.A93")),
+        change(1, "hvci.state", Some("running"), Some("off")),
+        change(1, "vbs.state", Some("running"), Some("off")),
+    ];
+    let item = post_bios_at(Some(&s), &changes).expect("a BIOS change");
+    assert_eq!(item.actions.len(), 1, "{:?}", item.actions);
+    assert!(
+        item.actions[0].contains("Intel VT-x") && !item.actions[0].contains("SVM"),
+        "{}",
+        item.actions[0]
+    );
+}
+
 #[test]
 fn no_bios_change_gives_no_post_bios_item() {
     assert!(post_bios_at(Some(&after_flash()), &[]).is_none());
@@ -314,6 +338,94 @@ fn a_watch_alert_says_when_the_configuration_changed_since() {
         item.notes
             .iter()
             .any(|n| n.contains("The memory speed is now 4800 MT/s"))
+    );
+}
+
+/// 382/T1-30: the memory already runs below the speed set at the change, yet the first step asked to roll it back.
+#[test]
+fn a_watch_alert_does_not_ask_to_roll_back_a_speed_already_lowered() {
+    let s = snap(&[("memory.0.configured_speed", "4800 MT/s")]);
+    let log = [event(1, LogProvider::BugCheck, 1001)];
+    let item = stability_watch(Some(&s), &expo_on(3), Some(&log), Timestamp::from_secs(NOW))
+        .expect("watch");
+    assert!(
+        item.actions
+            .first()
+            .is_some_and(|a| a.starts_with("Keep the memory at 4800 MT/s")),
+        "{:?}",
+        item.actions
+    );
+    let raised = snap(&[("memory.0.configured_speed", "6000 MT/s")]);
+    let item = stability_watch(
+        Some(&raised),
+        &expo_on(3),
+        Some(&log),
+        Timestamp::from_secs(NOW),
+    )
+    .expect("watch");
+    assert!(
+        item.actions
+            .first()
+            .is_some_and(|a| a.starts_with("Roll back the memory configuration")),
+        "{:?}",
+        item.actions
+    );
+}
+
+/// 382/T1-49: a change of the power plan to Balanced read "is Balanced again" although the plan was not Balanced
+/// before, and "(now paused)" named the value set at the change next to "is running again".
+#[test]
+fn x3d_history_notes_say_again_only_for_a_value_that_was_good_before() {
+    let notes = |changes: &[ChangeEvent], now: &'static str| {
+        let history = x3d_history(changes, Timestamp::from_secs(NOW));
+        let mut item = Item::new(RuleId::D5, Check::DayZero, State::Ok, "");
+        x3d_merge_history(&mut item, &history, |_| Some(now));
+        item.notes.join("\n")
+    };
+    let to_balanced = notes(
+        &[change(
+            1,
+            "power.plan",
+            Some("High performance"),
+            Some("Balanced"),
+        )],
+        "Balanced",
+    );
+    assert!(!to_balanced.contains("again"), "{to_balanced}");
+    let back = notes(
+        &[change(
+            1,
+            "power.plan",
+            Some("Balanced"),
+            Some("High performance"),
+        )],
+        "Balanced",
+    );
+    assert!(back.contains("is Balanced again"), "{back}");
+    let paused = notes(
+        &[change(1, "x3d.service", Some("running"), Some("paused"))],
+        "running",
+    );
+    assert!(
+        !paused.contains("(now paused)") && paused.contains("is running again"),
+        "{paused}"
+    );
+}
+
+/// 382/T1-20: with only the integrated graphics no longer listed, the summary said a setting regressed, and the
+/// list of what was compared left them out.
+#[test]
+fn post_bios_tells_integrated_graphics_no_longer_listed_apart_from_a_regression() {
+    let (now, changes) = igpu_turned_off("on");
+    let item = post_bios_at(Some(&now), &changes).expect("a BIOS change");
+    assert!(
+        !item.summary.contains("regressed")
+            && item
+                .summary
+                .starts_with("The integrated graphics are no longer listed")
+            && item.summary.contains("the integrated graphics."),
+        "{}",
+        item.summary
     );
 }
 

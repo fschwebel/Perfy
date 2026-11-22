@@ -33,10 +33,10 @@ D4 Commit pressure: advised (Warning, cost free, confidence Medium)
     - System log: Resource-Exhaustion-Detector events (a program refused memory) are not read, so whether anything failed is not known
   Actions:
     1. Give the page file on C: a custom size: initial at least 19 GiB, maximum at least 38 GiB. Win+R, SystemPropertiesPerformance, Advanced, Virtual memory, Change: clear Automatically manage paging file size for all drives, select C:, Custom size, enter 19456 as the initial size and 38912 as the maximum (the dialog counts in MB), then Set, OK, and restart. Free, and reversible in the same dialog.
-    2. If you use WSL2: without a %USERPROFILE%\.wslconfig file, WSL2 may take up to half of the RAM. Cap it there with a [wsl2] section holding a memory= line.
+    2. If you use WSL2: without a %USERPROFILE%\.wslconfig file, WSL2 may take up to half of the RAM. To cap it, create that file with a [wsl2] section and a memory= line, then run wsl --shutdown.
   Notes:
     - Advised: the charge was at 90 % of the limit or more for 60 s or more on 1 day; longest episode 10 min.
-    - The sizes: the initial size is how far the typical peak went above the RAM, plus 25 % (between 4 GiB and the size of the RAM), assuming the peaks of the last 7 days recur; the maximum is never below the largest page file Windows used here.
+    - The sizes: the initial size is how far the typical peak went above the RAM, plus 25 % (between 4 GiB and the size of the RAM), assuming the peaks of the last 7 days recur; the maximum is twice the initial size, at most the size of the RAM, and never below the largest page file Windows used here.
     - More RAM: not advised for this, since the RAM was not found short.
 
 D8 PATH folder permissions: advised (Warning, cost free, confidence High)

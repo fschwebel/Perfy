@@ -78,9 +78,11 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   action names the command). Perfy runs no BitLocker command: the staged helper `prepare-bios-update.ps1` and a
   doctor check of BitLocker left suspended were dropped from V1 (DEC-148 item 1; SG6-04), and the advice text is the
   only step (BC-2400).
-- Safety, fTPM: the flash may reset the AMD fTPM; the Windows Hello PIN may need to be set up again.
-- Post-flash checklist for the user: re-enable EXPO, Re-Size BAR and SVM Mode (needed by WSL2 and VBS/HVCI); restore
-  fan curves.
+- Safety, fTPM: the flash may reset the firmware TPM (AMD fTPM); the Windows Hello PIN may need to be set up again.
+- Post-flash checklist for the user: turn EXPO, Re-Size BAR and SVM Mode back on if they were on (382: the memory
+  profile or Re-Size BAR may itself be advised, so never "re-enable"); restore fan curves. WSL2,
+  virtualization-based security (VBS) and Memory integrity (HVCI) need SVM Mode (Intel VT-x on Intel; both names, with
+  both firmware TPM names, when the processor's vendor is not known, `rules::virtualization_setting`, BC-3080).
 - Laptops (249, AR-07): on a PC the shared laptop test names (`rules::is_laptop`: a lid, a system battery that is
   not a UPS, a portable chassis form, or a laptop row of the CPU table; [cpu-support.md](cpu-support.md) §1.2), the
   steps leave out the desktop settings (memory profile, Re-Size BAR, fan curves), add "keep the laptop on AC power
@@ -88,18 +90,39 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 - Severity (250): one rule for both vendors: a running microcode below a fix (a security fix such as EntrySign, or a
   stability fix for processors that can be damaged such as Intel's 2024 fix) is a Warning; an unverified fact
   lowers the confidence, not the severity; a BIOS that is only older than a release is Info. The Intel note for a
-  13th or 14th generation processor outside the table says which models Intel's fix covers (K, KF, KS and 65 W
-  non-K models) and that the table compares the K and KF models only.
+  13th or 14th generation desktop processor outside the table (`cpus::raptor_lake_desktop_name`: an i5, i7 or i9
+  model number 13xxx or 14xxx with no suffix or F, K, KF or KS) says which models Intel's fix covers (K, KF, KS and
+  65 W non-K models) and that the table compares the K and KF models only; any other Intel processor without a
+  microcode fact (12th generation, Core Ultra, laptop, 35 W and i3 models) reads "Intel's 2024 fix concerns only
+  13th and 14th generation Core desktop processors with a base power of 65 W or more, and this processor is not one
+  of them" (382).
 - Steps (250): "read the release notes before flashing: BIOS updates are often one-way" after the confirm step;
   the BitLocker step only when a `bitlocker.<letter>` value is `on`, none when every volume is off, and a
   conditional step ("If BitLocker protects a drive, ...") when the state is not read. The summary of an outdated
-  BIOS names the fact and its age ("a fact of 2026-09-20 (14 days old)"), as does the current verdict.
-- After the reboot Perfy checks: BIOS and microcode changed; VBS and HVCI still running; BAR size; configured memory
-  speed. Any regression raises an alert. 250 (AR-11): the summary names what was compared ("Compared: the microcode,
-  VBS, HVCI, the Resizable BAR state, the memory speed") and a note what was not; integrated graphics listed before
-  the change and not now are a candidate regression (the BIOS defaults can turn them off), an alert at medium
-  confidence with the step to turn them on again if that was not deliberate; the check expires 14 days after the
-  BIOS change (`watch::POST_BIOS_DAYS`).
+  BIOS names the release, its date and when the fact was recorded, in the BIOS clause ("the BIOS is older than 1.A90
+  dated 2026-08-01, the newest release for this board in the facts file (recorded on 2026-09-20, 14 days ago)"), as
+  do the current and the stale verdicts; a fact not older than the day of the advice gets no age (382, BC-3081: it
+  read "-2 days old"). An AMD microcode below its fix names both revisions and the fix ("the processor runs
+  microcode 0xB404027, older than 0xB404032, the first revision with AMD's security fix AMD-SB-7033 (EntrySign)").
+- Newest BIOS, old microcode (382): when the installed BIOS is not older than the newest release of the facts file
+  (or newer than it) and the running microcode is below the fix, the item stays advised (Warning) and the summary
+  says so: "The installed BIOS is not older than <release>, ..., but the processor runs microcode ...: update the
+  BIOS once a newer release is published." The steps are unchanged; the first one confirms the newest release at the
+  vendor. With a microcode that includes the fix and no BIOS fact, the insufficient-evidence summary says that the
+  microcode includes the fix and that the BIOS cannot be compared with a known release. The certainty reason names
+  what was compared: both, the BIOS alone ("no microcode fact covers this processor" or "the microcode was not
+  read"), or the microcode alone.
+- After the reboot Perfy checks: BIOS and microcode changed; VBS and HVCI still running; the Resizable BAR state;
+  configured memory speed; the integrated graphics. Any regression raises an alert. 250 (AR-11): the summary names
+  what was compared ("Compared: the microcode, VBS, HVCI, the Resizable BAR state, the memory speed, the integrated
+  graphics", the last only when integrated graphics were listed before the change, 382) and a note what was not;
+  integrated graphics listed before the change and not now are a candidate regression (the BIOS defaults can turn
+  them off), an alert at medium confidence with the step to turn them on again if that was not deliberate; the
+  summary tells them apart from a regressed setting ("The integrated graphics are no longer listed after the BIOS
+  change on <date>: the flash may have turned them off.", 382); the check expires 14 days after the BIOS change
+  (`watch::POST_BIOS_DAYS`). 382: VBS and HVCI that stopped get one step, which names the virtualization setting of
+  the processor's vendor and Secure Boot; the Resizable BAR step names Above 4G Decoding, Re-Size BAR and CSM, as
+  D3's step does.
 - Intel (CS-C2, decision CS-D6 option a, [cpu-support.md](cpu-support.md) §7.2): a processor whose CPU facts row
   (§6.4) is in the 13th and 14th generation desktop group (i5-13600K to i9-14900K), with `cpu.model` 0xB7 or 0xBF
   when written, is compared with Intel's 2024 fix of the voltage increase, revision 0x12F, a lower bound like the AMD
@@ -110,8 +133,8 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   review, `cpus::INTEL_FACTS_CONFIRMED`, which D14 still reads). A model of the table on another CPUID
   model, a 12th generation or Core Ultra part, and an Intel part outside the table get a note instead. On an Intel
   processor (`cpu.vendor` `GenuineIntel`, else the name) the flash steps say "firmware TPM (Intel PTT)", "XMP" and
-  "Intel VT-x" instead of "AMD fTPM", "EXPO" and "SVM Mode", and Re-Size BAR points to "Resizable BAR"; AMD
-  texts are unchanged.
+  "Intel VT-x" instead of "firmware TPM (AMD fTPM)", "EXPO" and "SVM Mode", and Re-Size BAR points to "Resizable
+  BAR"; AMD texts are unchanged.
 - Family titles and names (CS-C6, next step 60): an item may carry a title for the processor's family
   (`Item::family_title`; the window, the wire and the report use `Item::title`). On Intel: D2 "Memory profile (XMP)",
   a kit with both profiles enabled as XMP, no UCLK step and no SoC-voltage note (both AMD); D3 "Resizable BAR" with
@@ -134,8 +157,12 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 - Safety: the first boot may train memory for several minutes; do not power off. Run a dedicated memory stress test
   for several hours, then the 14-day stability watch (§5) runs automatically. While the System log is not read (no
   source yet), the step instead tells the user which events to look for in Event Viewer over 14 days (H1-08,
-  BC-1013).
-- The user confirms UCLK = MEMCLK (1:1) in the BIOS; the public SDK exposes FCLK only.
+  BC-1013): WHEA-Logger 18, 19 or 47, Kernel-Power 41 or BugCheck 1001 that appear after the change (382: WHEA-Logger
+  17 is a corrected PCI Express error, not a memory error, and is not named).
+- The user checks UCLK = MEMCLK (1:1) in the BIOS up to 6000 MT/s on AM5 (with the setting to change, UCLK DIV1 MODE,
+  when it shows 2:1) and up to 3600 MT/s on AM4; above these speeds the step says to leave the memory controller clock
+  on Auto, since the BIOS runs it at half the memory clock (2:1) on purpose and a forced 1:1 may not start (382). The
+  public SDK exposes FCLK only.
 - SoC voltage (250, DEC-209, superseding DEC-181's option A for the trigger; its sane-hour rule stays): the Warning
   needs a sustained excess, a run of `SOC_SUSTAINED_SECONDS` (10 [P]) consecutive 1 s samples above 1.30 V plus the
   series' 1 mV resolution (`SOC_SUSTAINED_ABOVE_MV`), in at least `SOC_SUSTAINED_MINUTES` (2) separate minutes (a
@@ -150,13 +177,20 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   item "D2 SoC voltage" with the peak's date; when the last 24 h has samples and all stayed at or below 1.30 V, the
   item is information ("... Nothing to do.", state ok), not a standing Warning (BC-590); with no sample in the last
   24 h the Warning stays. A summary that cannot be a reading (not finite, zero or negative, above 5 V) is no data.
-  The D2 card always says what was measured ("SoC voltage peak 1.03 V over 30 days, below the 1.30 V limit.") or
-  "SoC voltage not recorded yet (Ryzen Master SDK).".
+  On AM5 the D2 card says what was measured ("SoC voltage peak 1.03 V over 30 days, below the 1.30 V limit.") or
+  "SoC voltage not recorded yet (Ryzen Master SDK)."; elsewhere it has no SoC voltage note, since the limit is AM5
+  guidance and the SoC voltage item is AM5 only (382, BC-3080). The alert summary says why the limit matters (AMD set
+  it in 2023 after processors were damaged at higher SoC voltages), the brief reading says that the 10 s are in a row,
+  and the first step updates the BIOS only when BIOS update advises it (382).
 - Rollback: 5600 MT/s or JEDEC.
 - Laptops (249, AR-07): the first step says that the laptop's firmware may not offer a memory profile or speed
   setting and to check the maker's manual; confidence medium.
 - Two kits (249, AR-09): when the modules' part numbers differ, the first step sets the speed by hand to the slower
-  kit's rated speed, timings and voltage on Auto, instead of enabling one kit's profile, and a note names the kits.
+  kit's rated speed, timings and voltage on Auto, instead of enabling one kit's profile, and a note names the kits;
+  the step ends with the way back (memory speed on Auto) when training or the stress test fails (382).
+- Passed above the official speed (382): with two modules per channel, a speed above the CPU's official one and below
+  the rating reads "above the CPU's official 3600 MT/s with 4 modules (two per channel) and below their rated 6000
+  MT/s", never "the CPU's official speed"; the item stays ok. The texts say "modules", never "DIMMs".
 
 ### D3 Smart Access Memory
 
@@ -167,8 +201,14 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   steps check both before the BIOS setting: the card's specification (most cards since 2020 support it); BIOS Mode
   UEFI in System Information, since Re-Size BAR needs CSM off and a Windows installed in Legacy mode on an MBR disk no
   longer starts then (convert first with MBR2GPT, `/validate` then `/convert` with `/allowFullOS`, after a backup).
-  The last step says to turn it off again if a game runs worse. Confidence medium; an evidence line names the
-  preconditions not read.
+  MBR2GPT converts a disk with BitLocker only while protection is suspended, and BitLocker's protectors are made again
+  after the switch to UEFI (Microsoft's MBR2GPT documentation): the step says so when `bitlocker.c` reads on, as a
+  condition when it is not read, and not when it reads off (382). The last step says to turn it off again if a game
+  runs worse. Confidence medium; an evidence line names the preconditions not read.
+- Names and sizes (382): the summary names the card by `gpu.<i>.name` (else "GPU <i>" with its PCI id) and, for one
+  card, the BAR and graphics memory sizes ("the processor reaches only 256 MiB of its 16.0 GiB of graphics memory at
+  a time, through a window called the BAR"); the note on an adapter not evaluated names it the same way and says
+  why ("Windows reports it as integrated graphics").
 - Names (PG-10): "Smart Access Memory" is AMD's name for Resizable BAR with an AMD processor and an AMD graphics
   card. The card's title is "Smart Access Memory (Resizable BAR)", the summary says "Resizable BAR (Smart Access
   Memory) is off" and D1's flash step points to "see Smart Access Memory" only when the processor (`cpu.vendor`,
@@ -202,14 +242,16 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   (`pagefile.mode` `automatic` or `system managed`) with commit at 98 % or more of an unchanged limit for 10
   consecutive seconds (Windows did not, or could not, enlarge it). Otherwise D4 is information (state ok, severity
   Info): with a page file Windows manages whose limit rose, "Windows enlarged the page file N times when the commit
-  charge (the memory programs reserved) reached the commit limit (the limit rose to X GiB); nothing failed as far
-  as Perfy can see", with one optional step (a
+  charge (the memory programs reserved) reached the commit limit (the limit rose to X GiB), as it is designed to;
+  Perfy does not read whether a program was refused memory", with one optional step (a
   custom initial size to avoid the waits while Windows enlarges it, its maximum never below the largest page file
-  Windows used); without a rise, the same "nothing failed"; without recurrence, the days and the longest episode
-  against the thresholds. A rise counts once per run of consecutive rising seconds after a second at 90 %. The
+  Windows used, which the step gives, and the dialog's path); without a rise, "Windows manages the page file and
+  could still enlarge it: the charge never stayed at 98 % of an unchanged limit for 10 s" (382: no "nothing
+  failed", since the Resource-Exhaustion-Detector events are not read); without recurrence, the days and the longest
+  episode against the thresholds. A rise counts once per run of consecutive rising seconds after a second at 90 %. The
   Resource-Exhaustion-Detector events of the System log are not read, which the item names as a missing input.
-- Confidence (245): the readings are measured ("ok, the pressure does not recur" stays high), what they mean for the
-  page file is inferred, so advice, the growth information and "a stress test or a leak" are at most medium.
+- Confidence (245): the readings are measured (the ok verdicts on the readings alone stay high), what they mean for
+  the page file is inferred, so advice, the growth information and "a stress test or a leak" are at most medium.
 - The RAM (245): "the RAM was short too" needs 60 s or more below 10 % available on 2 days or more; less is a
   measured note ("Available memory fell below 10 % of the RAM for 7 s in all, 3 times, longest 4 s"), the low
   seconds in runs of consecutive seconds (a missed sample does not split a run).
@@ -244,11 +286,13 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   paragraph names the error. One extreme day cannot size the advice (BC-950).
 - Above the cap: when 1.25 × (typical peak − RAM) exceeds the RAM, D4 advises no pagefile. It says the commit peak
   is unusual and names the process with the most private bytes in that second ("The commit charge (the memory
-  programs reserved) reached 249.5 GiB while occt.exe held 190.0 GiB: a stress test or a memory leak, so no page
-  file change is advised."): information, not a fix.
+  programs reserved) reached 249.5 GiB while occt.exe held 190.0 GiB: most likely a stress test or a memory leak, so
+  no page file change is advised."): information, not a fix.
 - Only stress-tool seconds at 90 % of the limit (the typical peak and the other seconds are below): D4 is ok and
-  says that a stress test pressed commit; nothing is advised. Pressure on one day only (typical peak below 90 %
-  of the limit) is ok too: it does not recur.
+  says that a stress test pressed commit; nothing is advised. A typical peak below 90 % of the limit is ok too: the
+  summary counts the days that reached 90 % and says that a change needs the typical peak at 90 % (382: no claim
+  that the pressure does not recur). Without any second at 90 %, the summary says that the charge stayed below it
+  over the hours of memory data.
 - Cap WSL memory: WSL2 runs without a `.wslconfig`, so its default cap is 50 % of RAM.
 - Unload idle LLMs (Ollama `keep_alive`, LM Studio unload); models resident in VRAM likely raise system commit, since
   every WDDM allocation has a committed backing store. Only when the cause names an inference runtime
@@ -263,24 +307,32 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 
 ### D5 X3D setup
 
-- CCD0 (LP 0-15, 96 MiB L3) carries the V-Cache. The configuration that lets Windows park CCD1 for games (Balanced
-  plan, Game Mode, V-Cache driver) is in place. These requirements come from community guidance; no AMD document was
-  found (confidence Medium).
+- CCD0 (LP 0-15, 96 MiB L3) carries the V-Cache. The configuration that keeps games on the cores with V-Cache
+  (Balanced plan, the V-Cache service and driver, Game Mode) is in place; with it, Windows parks the other core
+  chiplet (CCD) while a game runs. These requirements come from community guidance; no AMD document was found
+  (confidence Medium, said by the certainty sentence only since 382). The Xbox Game Bar is not checked (the agent does
+  not read `game_bar` yet): a note says so, or that it is not installed when `game_bar` reads absent (382).
 - Alert when the power plan changes, the service stops, the driver is removed or Game Mode is turned off.
 - 250: the incomplete configuration is Info, not Warning (community guidance); the plan step names the active plan
-  (a custom copy of Balanced reads as another plan); the evidence gives the L3 per CCD in MiB; the note says that
-  Perfy's facts hold no AMD document, not that none exists.
+  (a custom copy of Balanced reads as another plan; `custom` reads "a custom plan, not Balanced itself", 382); the
+  evidence gives the L3 per CCD in MiB; the certainty sentence says that Perfy's facts hold no AMD document, not that
+  none exists.
+- Steps (382): a service that is not installed (`x3d.service` `absent`) gets one step, to install AMD's chipset
+  driver package, which installs the service and the driver; a stopped service whose start type is not Automatic is
+  set to Automatic in Services, then started. A power plan change back to Balanced reads "is Balanced", "again" only
+  when the plan was Balanced before the change.
 - Scope (CS-C2): the V-Cache layout comes from the inventory's L3 size per CCD (`cpu.pkg0.ccdC.l3_bytes`: one CCD of
   at least 64 MiB, two equal CCDs of at least 64 MiB, or two different with the larger at least 64 MiB), else from
   the CPU facts table (§6.4). V-Cache on the only CCD (5800X3D, 7800X3D, 9800X3D, ...) or on both CCDs (9950X3D2) is
-  not applicable and says why: "V-Cache is on every core of the Ryzen 7 9800X3D: Windows needs no CCD preference,
-  so there is nothing to set. Confidence high: the only CCD has 96 MiB of L3, read from Windows." An X3D name with
-  neither gives insufficient evidence (the layout is missing). Only one V-Cache CCD of two runs the configuration
+  not applicable and says why: "V-Cache is on every core of the Ryzen 7 9800X3D: Windows needs no core preference,
+  so there is nothing to set. Confidence high: its only core chiplet has 96 MiB of L3, read from Windows." An X3D
+  name with neither gives insufficient evidence ("This processor is not in Perfy's CPU table, and Windows did not
+  report the L3 cache size of each core chiplet: which cores have V-Cache is not known."). Only one V-Cache CCD of two runs the configuration
   check, with this machine's texts unchanged.
 - No V-Cache (CS-C6, cpu-support.md §7.1, §8.3): a processor whose name has no X3D model is not applicable under the
-  title "Core placement for games" ("Nothing to check: this configuration concerns only some AMD Ryzen 9
-  processors, and this processor is not one of them."): no text names V-Cache or X3D on such a processor, Intel
-  included.
+  title "Core placement for games" ("Nothing to set: the AMD driver and power plan settings that keep games on one
+  core chiplet apply only to some AMD Ryzen 9 processors, and this processor is not one of them.", 382): no text
+  names V-Cache or X3D on such a processor, Intel included.
 
 ### D6 SMR HDD and SATA link
 
@@ -613,7 +665,8 @@ GPU's `off` replaced by the discrete GPU's `on`) is not cited.
   which starts no watch by itself (#85); a module that moved and changed at once is compared at its old and its new
   index.
 - Reads the **System log only**: WHEA-Logger 17/18/19/47, Kernel-Power 41, BugCheck 1001. Any of these raises an
-  alert with the rollback path.
+  alert with the rollback path; when the memory speed is already lower than the one set at the change, the first
+  step keeps it there until a stress test passes at a higher speed (382).
 - The Application Error 1000 rate against the 14 days before is advisory only: the Application log can be written by
   any interactive user and by AppContainer apps, so it needs System-log corroboration and never triggers advice alone.
   Perfy never takes status from its own Application-log events.

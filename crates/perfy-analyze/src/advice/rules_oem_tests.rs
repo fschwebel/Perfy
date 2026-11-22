@@ -104,8 +104,9 @@ fn the_dell_advice_names_the_system_and_the_vendor_tool() {
         (
             true,
             Some(
-                "Confirm the newest BIOS for this system with Dell Command | Update or on Dell's support page \
-                 (Perfy has no network access; the facts file can be outdated)."
+                "Confirm the newest BIOS for this system with Dell SupportAssist (consumer models) or Dell \
+                 Command | Update (business models), or on Dell's support page (Perfy has no network access; the \
+                 facts file can be outdated)."
             )
         )
     );
@@ -119,8 +120,8 @@ fn an_hp_system_is_matched_by_its_platform_id_and_a_current_bios_is_ok() {
         (item.state, item.summary.as_str()),
         (
             State::Ok,
-            "The BIOS is not older than the newest release in the facts file: current as of 2026-10-06 (the fact is \
-             1 day old)."
+            "The BIOS is not older than 01.25.00 dated 2026-06-12, the newest release for this system in the facts \
+             file (recorded on 2026-10-06, 1 day ago)."
         )
     );
 }
@@ -160,7 +161,7 @@ fn a_current_lenovo_bios_cannot_be_confirmed_from_a_fact_older_than_120_days() {
         (
             State::InsufficientEvidence,
             vec![
-                "Check for a newer BIOS with Lenovo Vantage or Lenovo System Update or on Lenovo's support \
+                "Check for a newer BIOS with Lenovo Vantage or Lenovo System Update, or on Lenovo's support \
                  page (Perfy has no network access)."
                     .to_owned()
             ]

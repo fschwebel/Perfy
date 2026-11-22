@@ -2,7 +2,7 @@ Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
 14 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
 
 D1 BIOS update: advised (Warning, cost free, confidence Medium)
-  Update the BIOS: the BIOS is older than a release known in the facts file, and the running microcode is below the first fixed revision (the facts file's newest release for this board is 1.A80 dated 2026-01-08, a fact of 2026-10-06 (-2 days old)). Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
+  Update the BIOS: the BIOS is older than 1.A80 dated 2026-01-08, the newest release for this board in the facts file (recorded on 2026-10-06), and the processor runs microcode 0xB404027, older than 0xB404032, the first revision with AMD's security fix AMD-SB-7033 (EntrySign). Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
   Evidence:
     - inventory bios.version: 1.A50
     - inventory bios.date: 2025-02-14
@@ -16,10 +16,10 @@ D1 BIOS update: advised (Warning, cost free, confidence Medium)
     1. Confirm the newest BIOS for this board on the board vendor's support page (Perfy has no network access; the facts file can be outdated).
     2. Read the release notes before flashing: BIOS updates are often one-way (many boards refuse to go back to an older version), and a release can reset or remove settings.
     3. If BitLocker protects a drive, before flashing keep the BitLocker recovery key at hand and suspend BitLocker for one reboot (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator PowerShell).
-    4. Flash the BIOS. The flash may reset the AMD fTPM: the Windows Hello PIN may need to be set up again.
-    5. The flash loads BIOS defaults: re-enable EXPO (see Memory profile), Re-Size BAR (see Smart Access Memory) and SVM Mode (needed by WSL2 and VBS/HVCI), and restore the fan curves.
+    4. Flash the BIOS. The flash may reset the firmware TPM (AMD fTPM): the Windows Hello PIN may need to be set up again.
+    5. The flash loads BIOS defaults: after it, turn EXPO (see Memory profile), Re-Size BAR (see Smart Access Memory) and SVM Mode back on if they were on, and restore the fan curves. WSL2, virtualization-based security (VBS) and Memory integrity (HVCI) need SVM Mode.
   Notes:
-    - After the reboot Perfy compares the BIOS and microcode, VBS and HVCI, the GPU BAR size and the configured memory speed with their values before the flash, and says what the flash reset.
+    - After the reboot Perfy compares the microcode, VBS and HVCI, the Resizable BAR state, the memory speed and the integrated graphics with their values before the flash, and says what the flash reset.
 
 D2 Memory profile (EXPO): advised (Info, cost free, confidence High)
   Memory runs at 4800 MT/s; the modules are rated 6000 MT/s (EXPO). Confidence high: the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers.
@@ -36,16 +36,16 @@ D2 Memory profile (EXPO): advised (Info, cost free, confidence High)
     - inventory memory.1.speed: 4800 MT/s
     - inventory memory.1.configured_voltage: 1100 mV
     - derived decoded memory.1.part_number: G.Skill DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
-    - fact official memory speed of this CPU: 5600 MT/s with 2 DIMMs (AMD product page, as of 2026-10-03, a fixed specification)
+    - fact official memory speed of this CPU: 5600 MT/s with 2 modules (AMD product page, as of 2026-10-03, a fixed specification)
   After: D1
   Actions:
     1. Enable the EXPO profile in the BIOS. The first boot may train memory for several minutes: do not power off.
-    2. Confirm in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1).
+    2. Check in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1); if it shows 2:1, set UCLK DIV1 MODE to UCLK equal to MEMCLK.
     3. Run a dedicated memory stress test for several hours.
-    4. Perfy cannot read the System log yet: for the next 14 days, check Event Viewer (Windows Logs, System) for WHEA-Logger events 17, 18, 19 or 47, Kernel-Power 41 and BugCheck 1001; on any of them, roll back to 5600 MT/s or JEDEC (profile disabled).
+    4. Perfy cannot read the System log yet: for the next 14 days, check Event Viewer (Windows Logs, System) for WHEA-Logger events 18, 19 or 47, Kernel-Power 41 or BugCheck 1001 that appear after the change; on any of them, roll back to 5600 MT/s or JEDEC (profile disabled).
   Ceiling: Dual-channel memory moves at most 76.8 GB/s at 4800 MT/s and 96.0 GB/s at 6000 MT/s: up to 25 % more; programs that wait on memory gain at most that, local language models that run from system memory the most, games and builds less.
   Notes:
-    - 6000 MT/s is above the CPU's official 5600 MT/s with 2 DIMMs: running it is an overclock.
+    - 6000 MT/s is above the CPU's official 5600 MT/s with 2 modules: running it is an overclock.
     - SoC voltage not recorded yet (Ryzen Master SDK).
 
 D8 PATH folder permissions: advised (Warning, cost free, confidence High)
@@ -70,13 +70,14 @@ D8 PATH folder permissions: advised (Warning, cost free, confidence High)
 D3 Smart Access Memory (Resizable BAR): ok (Info, cost free, confidence High)
   Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM. Confidence high: the BAR size is read from the card's resources, and Windows reports which adapter is discrete.
   Evidence:
+    - inventory gpu.0.device: 1002:13C0
     - inventory gpu.1.device: 1002:7550
     - inventory gpu.1.kind: discrete
     - inventory gpu.1.vram: 16188.5 MiB
     - inventory gpu.1.resizable_bar: on
     - inventory gpu.1.bar_max: 16 GiB
   Notes:
-    - GPU 0 (1002:13C0) is not evaluated: the inventory marks it as not discrete.
+    - The graphics adapter GPU 0 (1002:13C0) is not evaluated: Windows reports it as integrated graphics.
 
 D9 Memory slot population: ok (Info, cost free, confidence Medium)
   The two modules run dual channel (channels A and B) in the slots the board prefers for two modules (DIMMA2 and DIMMB2). Confidence medium: the slots and their channels are read from the firmware, and the board's slot preference from the facts file; that preference comes with a caveat (see the notes).

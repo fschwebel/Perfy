@@ -16,9 +16,9 @@ D2 Memory profile (EXPO): advised (Info, cost free, confidence Medium)
     - derived decoded memory.1.part_number: G.Skill DDR5-6000 CL28, kit of 2 x 16 GB (profile kind unknown)
   Actions:
     1. Enable the modules' rated profile (EXPO or XMP) in the BIOS. The first boot may train memory for several minutes: do not power off.
-    2. Confirm in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1).
+    2. Check in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1); if it shows 2:1, set UCLK DIV1 MODE to UCLK equal to MEMCLK.
     3. Run a dedicated memory stress test for several hours.
-    4. Perfy cannot read the System log yet: for the next 14 days, check Event Viewer (Windows Logs, System) for WHEA-Logger events 17, 18, 19 or 47, Kernel-Power 41 and BugCheck 1001; on any of them, roll back to JEDEC (profile disabled).
+    4. Perfy cannot read the System log yet: for the next 14 days, check Event Viewer (Windows Logs, System) for WHEA-Logger events 18, 19 or 47, Kernel-Power 41 or BugCheck 1001 that appear after the change; on any of them, roll back to JEDEC (profile disabled).
   Ceiling: Dual-channel memory moves at most 76.8 GB/s at 4800 MT/s and 96.0 GB/s at 6000 MT/s: up to 25 % more; programs that wait on memory gain at most that, local language models that run from system memory the most, games and builds less.
   Notes:
     - SoC voltage not recorded yet (Ryzen Master SDK).
@@ -38,7 +38,7 @@ D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
     - inventory cpu.pkg0.ccd0.kind: cores
 
 D5 Core placement for games: not applicable (Info, confidence High)
-  Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this processor is not one of them. Confidence high: the processor's model is read from the firmware.
+  Nothing to set: the AMD driver and power plan settings that keep games on one core chiplet apply only to some AMD Ryzen 9 processors, and this processor is not one of them. Confidence high: the processor's model is read from the firmware.
   Evidence:
     - inventory cpu.name: AMD Ryzen 7 7700X 8-Core Processor
 
@@ -48,7 +48,7 @@ D14 Power limits: not applicable (Info, confidence High)
     - inventory cpu.vendor: AuthenticAMD
 
 D1 BIOS update: insufficient evidence (Info, cost free)
-  The installed BIOS is newer than the newest release in the facts file (1.A80 dated 2026-01-08, a fact of 2026-10-06, -2 days old): the fact is out of date, so Perfy cannot say whether a newer one exists.
+  The installed BIOS is newer than 1.A80 dated 2026-01-08, the newest release for this board in the facts file (recorded on 2026-10-06): the fact is out of date, so Perfy cannot say whether a newer release exists.
   Evidence:
     - inventory bios.version: 1.A93
     - inventory bios.date: 2026-09-03
@@ -69,4 +69,4 @@ D3 Resizable BAR: insufficient evidence (Info, cost free, confidence High)
   Missing:
     - inventory gpu.1.resizable_bar (known on or off) or gpu.1.bar_max
   Notes:
-    - GPU 0 (unknown device) is not evaluated: the inventory marks it as not discrete.
+    - The graphics adapter GPU 0 is not evaluated: Windows reports it as integrated graphics.

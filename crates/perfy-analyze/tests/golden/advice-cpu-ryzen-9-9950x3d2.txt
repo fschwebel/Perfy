@@ -17,7 +17,7 @@ D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
     - inventory cpu.pkg0.ccd1.kind: ccd
 
 D5 X3D configuration: not applicable (Info, confidence High)
-  V-Cache is on both CCDs of the Ryzen 9 9950X3D2: Windows needs no CCD preference, so there is nothing to set. Confidence high: each CCD has 96 MiB of L3, read from Windows.
+  V-Cache is on both core chiplets (CCDs) of the Ryzen 9 9950X3D2: Windows needs no preference between them, so there is nothing to set. Confidence high: each core chiplet has 96 MiB of L3, read from Windows.
   Evidence:
     - inventory cpu.name: AMD Ryzen 9 9950X3D2 16-Core Processor
     - inventory cpu.pkg0.ccd0.l3_bytes: 100663296
@@ -30,7 +30,7 @@ D14 Power limits: not applicable (Info, confidence High)
     - inventory cpu.vendor: AuthenticAMD
 
 D1 BIOS update: insufficient evidence (Info, cost free)
-  The installed BIOS is newer than the newest release in the facts file (1.A80 dated 2026-01-08, a fact of 2026-10-06, -2 days old): the fact is out of date, so Perfy cannot say whether a newer one exists.
+  The installed BIOS is newer than 1.A80 dated 2026-01-08, the newest release for this board in the facts file (recorded on 2026-10-06): the fact is out of date, so Perfy cannot say whether a newer release exists.
   Evidence:
     - inventory bios.version: 1.A93
     - inventory bios.date: 2026-09-03
@@ -56,4 +56,4 @@ D3 Resizable BAR: insufficient evidence (Info, cost free, confidence High)
   Missing:
     - inventory gpu.1.resizable_bar (known on or off) or gpu.1.bar_max
   Notes:
-    - GPU 0 (unknown device) is not evaluated: the inventory marks it as not discrete.
+    - The graphics adapter GPU 0 is not evaluated: Windows reports it as integrated graphics.

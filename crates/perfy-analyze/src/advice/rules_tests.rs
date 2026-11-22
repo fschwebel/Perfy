@@ -368,6 +368,166 @@ fn d1_without_inventory_names_the_missing_keys() {
     );
 }
 
+/// 382/T1-01: the installed BIOS is the newest release of the facts and the microcode is below the fix: the
+/// summary said "Update the BIOS" as if a newer release were known.
+#[test]
+fn d1_with_the_newest_known_bios_and_an_old_microcode_asks_for_a_release_once_one_is_published() {
+    let s = bios("2026-09-03", "0x0B404027");
+    let item = d1(Inv(Some(&s)), &pinned(), today());
+    assert_eq!(
+        (item.state, item.severity),
+        (State::Advised, Severity::Warning)
+    );
+    assert!(
+        !item.summary.starts_with("Update the BIOS:")
+            && item
+                .summary
+                .contains("not older than 1.A93 dated 2026-09-03")
+            && item.summary.contains("once a newer release is published"),
+        "{}",
+        item.summary
+    );
+}
+
+/// The inventory of an Intel processor `name` with a current BIOS of the pinned board and a microcode no fact covers.
+fn intel_bios(name: &str) -> Snapshot {
+    snap(&[
+        ("bios.version", "1.A93"),
+        ("bios.date", "2026-09-03"),
+        ("board.product", "MPG X870E CARBON WIFI (MS-7E49)"),
+        ("cpu.microcode", "0x35"),
+        ("cpu.name", name),
+        ("cpu.vendor", "GenuineIntel"),
+    ])
+}
+
+/// 382/T1-02: the note on Intel's 2024 fix told the owner of a 12th generation processor to check whether the fix
+/// concerns it; only a 13th or 14th generation desktop model outside the table gets that check.
+#[test]
+fn d1_names_intels_2024_fix_as_a_check_only_for_13th_and_14th_generation_desktop_models() {
+    let note = |name: &str| {
+        d1(Inv(Some(&intel_bios(name))), &pinned(), today())
+            .notes
+            .join("\n")
+    };
+    for other in [
+        "12th Gen Intel(R) Core(TM) i5-12400F",
+        "Intel(R) Core(TM) Ultra 9 285K",
+        "13th Gen Intel(R) Core(TM) i7-1360P",
+    ] {
+        let n = note(other);
+        assert!(
+            n.contains("this processor is not one of them") && !n.contains("check Intel's list"),
+            "{other}: {n}"
+        );
+    }
+    let n = note("13th Gen Intel(R) Core(TM) i7-13700");
+    assert!(n.contains("check Intel's list"), "{n}");
+}
+
+/// 382/T1-03: the microcode passed its fact and only the BIOS had none: the summary said neither could be compared.
+#[test]
+fn d1_says_the_microcode_passed_when_only_the_bios_has_no_fact() {
+    let s = bios("2025-02-14", "0x0B404032");
+    let mut facts = pinned();
+    facts.bios.clear();
+    let item = d1(Inv(Some(&s)), &facts, today());
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert!(
+        item.summary.starts_with("The microcode includes"),
+        "{}",
+        item.summary
+    );
+}
+
+/// 382/T1-14 (BC-3081): a fact recorded after the day of the advice gave "(-2 days old)"; an age is never negative.
+#[test]
+fn d1_never_states_a_negative_age_of_a_fact() {
+    let before_as_of = Date::new(2026, 10, 1).expect("valid");
+    for (date, microcode) in [
+        ("2025-02-14", "0x0B404027"),
+        ("2026-09-03", "0x0B404032"),
+        ("2026-09-20", "0x0B404032"),
+    ] {
+        let item = d1(Inv(Some(&bios(date, microcode))), &pinned(), before_as_of);
+        assert!(
+            !item.summary.contains("(-") && !item.summary.contains(" -"),
+            "{date}: {}",
+            item.summary
+        );
+    }
+    // The BIOS age evidence of a BIOS dated after the day of the advice.
+    let item = d1(
+        Inv(Some(&bios("2026-10-02", "0x0B404032"))),
+        &pinned(),
+        before_as_of,
+    );
+    assert!(
+        has_evidence(&item, "dated after 2026-10-01") && !has_evidence(&item, "-1 days"),
+        "{:?}",
+        item.evidence
+    );
+}
+
+/// 382/T1-15: the AMD microcode clause named "the first fixed revision" without the revisions or the fix.
+#[test]
+fn d1_names_the_running_and_the_fixed_amd_microcode() {
+    let item = d1(
+        Inv(Some(&bios("2025-02-14", "0x0B404027"))),
+        &pinned(),
+        today(),
+    );
+    assert!(
+        item.summary
+            .contains("runs microcode 0xB404027, older than 0xB404032"),
+        "{}",
+        item.summary
+    );
+}
+
+/// 382/T1-16: the certainty reason said that the BIOS and the microcode were both compared when no microcode fact
+/// covers the processor.
+#[test]
+fn d1_certainty_names_only_what_was_compared() {
+    let item = d1(
+        Inv(Some(&intel_bios("12th Gen Intel(R) Core(TM) i5-12400F"))),
+        &pinned(),
+        today(),
+    );
+    assert_eq!(item.state, State::Ok);
+    let why = item.why.unwrap_or_default();
+    assert!(
+        !why.contains("both") && why.contains("no microcode fact covers this processor"),
+        "{why}"
+    );
+}
+
+/// 382/T1-04, 382/T1-17 (BC-3080): an AMD setting or AMD's name of a part on another vendor's processor; a processor of
+/// unknown vendor gets both names.
+#[test]
+fn d1_names_the_firmware_tpm_and_the_virtualization_setting_of_the_processors_vendor() {
+    let mut pairs = vec![
+        ("bios.version", "1.A50"),
+        ("bios.date", "2025-02-14"),
+        ("board.product", "MPG X870E CARBON WIFI (MS-7E49)"),
+        ("cpu.microcode", "0x0B404027"),
+    ];
+    let unknown = d1(Inv(Some(&snap(&pairs))), &pinned(), today());
+    let steps = unknown.actions.join("\n");
+    assert!(
+        steps.contains("SVM Mode") && steps.contains("Intel VT-x") && steps.contains("Intel PTT"),
+        "{steps}"
+    );
+    pairs.push(("cpu.vendor", "AuthenticAMD"));
+    let amd = d1(Inv(Some(&snap(&pairs))), &pinned(), today())
+        .actions
+        .join("\n");
+    assert!(
+        amd.contains("SVM Mode") && !amd.contains("VT-x") && !amd.contains("PTT"),
+        "{amd}"
+    );
+}
+
 // --- D2 ---
 
 fn dimms(part: &str, configured: &str, count: usize) -> Snapshot {
@@ -597,8 +757,8 @@ fn d2_decodes_jedec_laptop_modules_and_advises_no_profile() {
     assert!(item.missing.is_empty(), "{:?}", item.missing);
     assert_eq!(
         item.summary,
-        "Memory runs at 2400 MT/s, below its JEDEC rating of 2666 MT/s; no overclocking profile exists, so the \
-         platform sets this speed."
+        "Memory runs at 2400 MT/s, below the modules' JEDEC rating of 2666 MT/s; they have no overclocking \
+         profile to enable, and a BIOS on Auto usually runs such modules at the processor's official speed."
     );
     for want in [
         "Lexar DDR4-3200 CL22, 8 GB module (JEDEC)",
@@ -672,6 +832,121 @@ fn d2_with_four_dimms_needs_the_official_speed_fact() {
     assert_eq!(item.state, State::InsufficientEvidence);
 }
 
+/// 382/T1-05: four modules at 4800 MT/s, above the 9950X3D's official 3600 MT/s with two per channel, were called
+/// "the CPU's official speed".
+#[test]
+fn d2_never_calls_a_speed_above_the_official_one_the_official_speed() {
+    let s = dimms("F5-6000J3040G32GX2-FX5", "4800 MT/s", 4);
+    let item = d2(
+        Inv(Some(&s)),
+        &PlatformFacts::builtin(),
+        today(),
+        &Telemetry::default(),
+    );
+    assert_eq!(item.state, State::Ok);
+    assert!(
+        item.summary
+            .contains("above the CPU's official 3600 MT/s with 4 modules"),
+        "{}",
+        item.summary
+    );
+}
+
+/// Two modules of `part` (`size` each) in a PC with processor `cpu`, running at `configured`.
+fn kit(cpu: &str, part: &str, size: &str, configured: &str) -> Snapshot {
+    let mut pairs = vec![("cpu.name".to_owned(), cpu.to_owned())];
+    for i in 0..2 {
+        for (field, value) in [
+            ("part_number", part),
+            ("size", size),
+            ("configured_speed", configured),
+        ] {
+            pairs.push((format!("memory.{i}.{field}"), value.to_owned()));
+        }
+    }
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    snap(&refs)
+}
+
+/// 382/T1-07: the step to check that the memory controller runs at the memory clock (1:1) was given at any speed;
+/// on AM5 above 6000 MT/s the BIOS runs it at half the memory clock on purpose.
+#[test]
+fn d2_asks_for_a_1_to_1_memory_controller_clock_only_up_to_6000_mts_on_am5() {
+    let steps = |part: &str| {
+        d2(
+            Inv(Some(&kit(
+                "AMD Ryzen 7 7700X 8-Core Processor",
+                part,
+                "16 GiB",
+                "4800 MT/s",
+            ))),
+            &PlatformFacts::builtin(),
+            today(),
+            &Telemetry::default(),
+        )
+        .actions
+    };
+    let check_1_to_1 = |a: &String| {
+        a.starts_with("Confirm in the BIOS that the memory controller")
+            || a.starts_with("Check in the BIOS that the memory controller")
+    };
+    let fast = steps("F5-7200J3445G16GX2-TZ5RK");
+    assert!(
+        !fast.iter().any(check_1_to_1) && fast.iter().any(|a| a.contains("(UCLK) on Auto")),
+        "{fast:?}"
+    );
+    let sweet = steps("F5-6000J3038F16GX2-TZ5N");
+    assert!(sweet.iter().any(check_1_to_1), "{sweet:?}");
+}
+
+/// 382/T1-08: WHEA-Logger event 17 is a corrected PCI Express error, not a memory error; the step told the user to
+/// roll the memory back on it.
+#[test]
+fn d2_does_not_name_a_pci_express_error_as_a_reason_to_roll_back() {
+    let s = dimms("F5-6000J3040G32GX2-FX5", "4800 MT/s", 2);
+    let step = d2(
+        Inv(Some(&s)),
+        &PlatformFacts::builtin(),
+        today(),
+        &Telemetry::default(),
+    )
+    .actions
+    .last()
+    .cloned()
+    .unwrap_or_default();
+    assert!(
+        step.contains("WHEA-Logger events 18, 19 or 47") && !step.contains("17"),
+        "{step}"
+    );
+}
+
+/// 382/T1-09 (BC-3080): the 1.30 V SoC limit is AMD's AM5 guidance; an AM4 card stated a peak against it and pointed
+/// to an item that AM4 never shows.
+#[test]
+fn d2_states_the_soc_voltage_limit_only_on_am5() {
+    let s = kit(
+        "AMD Ryzen 7 5800X3D 8-Core Processor",
+        "F4-3600C16D-32GTZNC",
+        "16 GiB",
+        "2133 MT/s",
+    );
+    let item = d2(
+        Inv(Some(&s)),
+        &PlatformFacts::builtin(),
+        today(),
+        &with_soc(Some(&soc(1.1))),
+    );
+    assert_eq!(item.state, State::Advised);
+    assert!(
+        !item.notes.iter().any(|n| n.contains("SoC voltage")),
+        "{:?}",
+        item.notes
+    );
+}
+
 // --- D3 ---
 
 fn gpus(dgpu_bar: &str, dgpu_state: &str) -> Snapshot {
@@ -721,6 +996,71 @@ fn d3_uses_the_explicit_kind_when_the_inventory_has_it() {
     let item = d3(Inv(Some(&s)), &[]);
     assert_eq!(item.state, State::NotApplicable);
     assert_eq!(item.confidence, Some(ConfidenceClass::High));
+}
+
+/// [`gpus`] with the Resizable BAR off, the adapters' names and `extra` keys.
+fn named_gpus(extra: &[(&str, &str)]) -> Snapshot {
+    let mut pairs = vec![
+        ("gpu.count", "2"),
+        ("gpu.0.device", "1002:13C0"),
+        ("gpu.0.name", "AMD Radeon(TM) Graphics"),
+        ("gpu.0.vram", "2021.8 MiB"),
+        ("gpu.0.bar_max", "256 MiB"),
+        ("gpu.0.resizable_bar", "off"),
+        ("gpu.1.device", "1002:7550"),
+        ("gpu.1.name", "AMD Radeon RX 9070 XT"),
+        ("gpu.1.vram", "16 GiB"),
+        ("gpu.1.bar_max", "256 MiB"),
+        ("gpu.1.resizable_bar", "off"),
+    ];
+    pairs.extend_from_slice(extra);
+    snap(&pairs)
+}
+
+/// 382/T1-31, 382/T1-32: the adapters were named "GPU 1" and "GPU 0 (1002:13C0)", indices and ids the user does not see,
+/// and the summary gave neither the BAR size nor the graphics memory it should map.
+#[test]
+fn d3_names_the_adapters_and_the_part_of_the_graphics_memory_the_processor_reaches() {
+    let item = d3(Inv(Some(&named_gpus(&[]))), &[]);
+    assert_eq!(item.state, State::Advised);
+    assert!(
+        item.summary.contains("the AMD Radeon RX 9070 XT")
+            && item.summary.contains("256 MiB of its 16.0 GiB"),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.starts_with("The graphics adapter AMD Radeon(TM) Graphics is not evaluated")),
+        "{:?}",
+        item.notes
+    );
+}
+
+/// 382/T1-10: converting the system disk with MBR2GPT needs BitLocker suspended, and BitLocker's protectors made
+/// again after the switch to UEFI; the step did not say so.
+#[test]
+fn d3_names_bitlocker_in_the_mbr2gpt_step_unless_the_system_drive_is_known_unprotected() {
+    let step = |extra: &[(&str, &str)]| {
+        d3(Inv(Some(&named_gpus(extra))), &[])
+            .actions
+            .into_iter()
+            .find(|a| a.contains("mbr2gpt"))
+            .unwrap_or_default()
+    };
+    assert!(
+        step(&[]).contains("If BitLocker protects the system drive"),
+        "{}",
+        step(&[])
+    );
+    let on = step(&[("bitlocker.c", "on")]);
+    assert!(
+        on.contains("BitLocker protects the system drive: keep its recovery key"),
+        "{on}"
+    );
+    let off = step(&[("bitlocker.c", "off")]);
+    assert!(!off.contains("BitLocker"), "{off}");
 }
 
 #[test]
@@ -1053,7 +1393,8 @@ fn d4_with_peaks_not_checked_does_not_say_that_the_pressure_does_not_recur() {
         let item = d4(Inv(Some(&s)), &t);
         assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
         assert!(
-            item.summary.contains("were not checked for a stress tool")
+            item.summary
+                .contains("were not checked for a running stress test")
                 && !item.summary.contains("does not recur"),
             "{}",
             item.summary
@@ -1082,7 +1423,7 @@ fn d4_with_a_checked_typical_peak_at_the_limit_still_advises_and_names_the_days_
     assert!(
         item.notes
             .iter()
-            .any(|n| n.contains("The peaks of 2 days were not checked for a stress tool")),
+            .any(|n| n.contains("The peaks of 2 days were not checked for a running stress test")),
         "{:?}",
         item.notes
     );
@@ -1103,7 +1444,7 @@ fn d4_with_one_checked_day_and_days_not_checked_gives_insufficient_evidence() {
     assert!(item.actions.is_empty(), "{:?}", item.actions);
     assert!(
         item.summary
-            .contains("the peaks of 2 days were not checked for a stress tool"),
+            .contains("the peaks of 2 days were not checked for a running stress test"),
         "{}",
         item.summary
     );
@@ -1133,7 +1474,7 @@ fn d4_needs_its_60_s_of_pressure_from_seconds_checked_for_a_stress_tool() {
         if state == State::InsufficientEvidence {
             assert!(
                 item.summary.contains(&format!(
-                    "{not_checked} s of that time were not checked for a stress tool"
+                    "{not_checked} s of that time were not checked for a running stress test"
                 )) && item.actions.is_empty(),
                 "{}",
                 item.summary
@@ -1189,7 +1530,10 @@ fn d4_names_the_holder_and_advises_no_pagefile_above_the_cap() {
     assert_eq!(item.state, State::Ok);
     assert!(item.actions.is_empty(), "{:?}", item.actions);
     assert!(
-        item.summary.starts_with("The commit charge (the memory programs reserved) reached 249.5 GiB while occt.exe held 190.0 GiB: a stress test or a memory leak, so no page file change is advised."),
+        item.summary.starts_with(
+            "The commit charge (the memory programs reserved) reached 249.5 GiB while occt.exe held 190.0 GiB: most \
+             likely a stress test or a memory leak, so no page file change is advised."
+        ),
         "{}",
         item.summary
     );
@@ -1219,7 +1563,95 @@ fn d4_does_not_fire_on_pressure_that_one_day_only_shows() {
     });
     let item = d4(Inv(Some(&s)), &t);
     assert_eq!(item.state, State::Ok);
-    assert!(item.summary.contains("does not recur"), "{}", item.summary);
+    assert!(
+        item.summary.contains(
+            "on 3 days, but its typical peak is 48.6 % of the limit (the second-highest of 3 daily peaks): Perfy \
+             advises a change only when the typical peak reaches 90 %."
+        ) && !item.summary.contains("does not recur"),
+        "{}",
+        item.summary
+    );
+}
+
+/// 382/T1-11: Perfy reads no Resource-Exhaustion-Detector event, so its information summaries cannot say that
+/// nothing failed.
+#[test]
+fn d4_never_says_that_nothing_failed() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    for growths in [0, 3] {
+        let t = memory_with(|m| {
+            m.detail.flat_at_limit_seconds = 3;
+            m.detail.limit_growths = growths;
+            m.detail.limit_high_max_bytes = 92 * GIB_B;
+        });
+        let item = d4(Inv(Some(&s)), &t);
+        assert_eq!(item.state, State::Ok);
+        assert!(
+            !item.summary.contains("nothing failed"),
+            "{growths}: {}",
+            item.summary
+        );
+    }
+}
+
+/// 382/T1-12: the note gave the whole commit charge of the stress-test second as the stress tool's share.
+#[test]
+fn d4_tells_the_stress_tools_share_apart_from_the_commit_charge() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let mut t = memory(81_940_000_000, 3_600, 0);
+    if let Some(m) = t.memory.as_mut() {
+        m.stress = Some(StressCommit {
+            commit_bytes: 120 * GIB_B,
+            high_seconds: 100,
+            tool: holder("occt.exe", 50),
+        });
+    }
+    let item = d4(Inv(Some(&s)), &t);
+    assert_eq!(item.state, State::Advised);
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.contains("the commit charge reached 120.0 GiB while occt.exe held 50.0 GiB")),
+        "{:?}",
+        item.notes
+    );
+}
+
+/// 382/T1-33: a week without a second at 90 % read "was at 90 % of the commit limit or more for 0 s".
+#[test]
+fn d4_without_a_high_second_says_the_charge_stayed_below_90_percent() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let item = d4(Inv(Some(&s)), &memory(40_000_000_000, 0, 0));
+    assert_eq!(item.state, State::Ok);
+    assert!(
+        item.summary
+            .contains("stayed below 90 % of the commit limit")
+            && !item.summary.contains("0 s"),
+        "{}",
+        item.summary
+    );
+}
+
+/// 382/T1-36: with the page file off the step read "turn it on on C:", a doubled word no fixture reached.
+#[test]
+fn d4_steps_with_the_page_file_off_pass_the_wording_check() {
+    let s = snap(&[("pagefile.mode", "none"), ("wsl.config", "absent")]);
+    let item = d4(Inv(Some(&s)), &memory(81_940_000_000, 3_600, 0));
+    assert_eq!(item.state, State::Advised);
+    assert!(
+        item.actions
+            .iter()
+            .any(|a| a.starts_with("The page file is off")),
+        "{:?}",
+        item.actions
+    );
+    for text in item.actions.iter().chain(&item.notes) {
+        assert!(
+            crate::advice::words::problems(text).is_empty(),
+            "{text}: {:?}",
+            crate::advice::words::problems(text)
+        );
+    }
 }
 
 #[test]
@@ -1281,7 +1713,8 @@ fn d4_with_a_system_managed_page_file_that_grew_is_information() {
     assert!(
         item.summary.starts_with(
             "Windows enlarged the page file 3 times when the commit charge (the memory programs reserved) reached the \
-             commit limit (the limit rose to 92.0 GiB); nothing failed as far as Perfy can see."
+             commit limit (the limit rose to 92.0 GiB), as it is designed to; Perfy does not read whether a program \
+             was refused memory."
         ),
         "{}",
         item.summary
@@ -1289,11 +1722,11 @@ fn d4_with_a_system_managed_page_file_that_grew_is_information() {
     // 92 GiB of limit with 61.6 GiB of RAM: a page file of 31 GiB at least, below 2 x the 19 GiB initial size.
     assert_eq!(item.actions.len(), 1, "{:?}", item.actions);
     assert!(
-        item.actions[0].starts_with("Optional: a custom page file size with an initial size of at least 19 GiB")
-            && item.actions[0].contains(
-                "keep the maximum at 38 GiB (38\u{202F}912 MiB) or more, never below the largest page file Windows \
-                 used here (the limit reached 92.0 GiB with 61.6 GiB of RAM)"
-            ),
+        item.actions[0].starts_with(
+            "Optional: a custom page file size may avoid the short waits while Windows enlarges it. Give it an \
+             initial size of at least 19 GiB (19\u{202F}456 MiB) and a maximum of at least 38 GiB (38\u{202F}912 \
+             MiB): Windows used up to about 30.4 GiB of page file here"
+        ) && item.actions[0].contains("enter 19456 as the initial size and 38912 as the maximum"),
         "{}",
         item.actions[0]
     );
@@ -1459,14 +1892,17 @@ fn d4_names_local_models_only_when_its_cause_does() {
     let runtime = with(&[("ollama.exe", 2_000.0), ("game.exe", 1_000.0)], &[]);
     assert!(
         unload(&runtime)
-            .is_some_and(|a| a.starts_with("ollama.exe held commit in these seconds: unload")),
+            .is_some_and(|a| a.starts_with(
+                "ollama.exe held part of the commit charge while it was at 90 % of the limit or more: unload"
+            )),
         "{:?}",
         runtime.actions
     );
     let labelled = with(&[], &[(Some(Workload::Ai), 2_880), (None, 720)]);
     assert!(
-        unload(&labelled)
-            .is_some_and(|a| a.starts_with("Local AI ran in 80 % of these seconds: unload")),
+        unload(&labelled).is_some_and(|a| a.starts_with(
+            "Local AI ran in 80 % of the seconds at 90 % of the limit or more: unload"
+        )),
         "{:?}",
         labelled.actions
     );
@@ -1669,7 +2105,81 @@ fn d5_words_the_service_action_from_its_start_type() {
     );
     assert_eq!(
         with_start("manual"),
-        ["Start the amd3dvcacheSvc service and set it to Automatic."]
+        ["Set the amd3dvcacheSvc service to Automatic in Services (services.msc), then start it."]
+    );
+}
+
+/// The 9950X3D with the Balanced plan and Game Mode on, and `extra` X3D keys.
+fn x3d_with(extra: &[(&str, &str)]) -> Item {
+    let mut pairs = vec![
+        ("cpu.name", "AMD Ryzen 9 9950X3D 16-Core Processor"),
+        ("game_mode", "on"),
+    ];
+    if !extra.iter().any(|(k, _)| *k == "power.plan") {
+        pairs.push(("power.plan", "Balanced"));
+    }
+    pairs.extend_from_slice(extra);
+    d5(Inv(Some(&snap(&pairs))), &[], Timestamp::from_secs(NOW))
+}
+
+/// 382/T1-13: a service that is not installed was to be started before the step that installs it, and a disabled
+/// service cannot be started before its start type changes.
+#[test]
+fn d5_installs_a_missing_service_first_and_sets_a_disabled_one_to_automatic_before_starting_it() {
+    let absent = x3d_with(&[("x3d.service", "absent"), ("x3d.driver", "absent")]);
+    assert_eq!(absent.actions.len(), 1, "{:?}", absent.actions);
+    assert!(
+        absent.actions[0].starts_with("Install the AMD chipset driver package")
+            && absent.actions[0].contains("amd3dvcacheSvc"),
+        "{:?}",
+        absent.actions
+    );
+    let disabled = x3d_with(&[
+        ("x3d.service", "stopped"),
+        ("x3d.service_start", "disabled"),
+        ("x3d.driver", "1.0.0.12"),
+    ]);
+    assert!(
+        disabled.actions.first().is_some_and(|a| a
+            .starts_with("Set the amd3dvcacheSvc service to Automatic")
+            && a.contains("then start it")),
+        "{:?}",
+        disabled.actions
+    );
+}
+
+/// 382/T1-44: `power.plan` reads "custom" for any plan Perfy does not name; quoted, it read as a plan named custom.
+#[test]
+fn d5_names_a_custom_power_plan_as_such() {
+    let item = x3d_with(&[
+        ("power.plan", "custom"),
+        ("x3d.service", "running"),
+        ("x3d.driver", "1.0.0.12"),
+    ]);
+    assert!(
+        item.actions
+            .first()
+            .is_some_and(|a| a.contains("a custom plan") && !a.contains("\"custom\"")),
+        "{:?}",
+        item.actions
+    );
+}
+
+/// 382/T1-45, 382/T1-46: the Xbox Game Bar is read as evidence but not checked; the passed card said the whole
+/// configuration was in place, and a note repeated the certainty sentence.
+#[test]
+fn d5_says_the_xbox_game_bar_is_not_checked_and_does_not_repeat_its_certainty() {
+    let item = x3d_with(&[("x3d.service", "running"), ("x3d.driver", "1.0.0.12")]);
+    assert_eq!(item.state, State::Ok);
+    assert!(
+        item.notes.iter().any(|n| n.contains("Xbox Game Bar")),
+        "{:?}",
+        item.notes
+    );
+    assert!(
+        !item.notes.iter().any(|n| n.contains("community guidance")),
+        "{:?}",
+        item.notes
     );
 }
 

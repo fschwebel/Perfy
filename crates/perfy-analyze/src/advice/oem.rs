@@ -60,10 +60,13 @@ impl Vendor {
         }
     }
 
-    /// The vendor's update tool, named in the advice.
+    /// The vendor's update tool, named in the advice. Dell (382/T1-18): Dell Command | Update is for its business models;
+    /// its consumer models ship SupportAssist (the names of the OEM update tool item, D10).
     pub fn update_tool(self) -> &'static str {
         match self {
-            Vendor::Dell => "Dell Command | Update",
+            Vendor::Dell => {
+                "Dell SupportAssist (consumer models) or Dell Command | Update (business models)"
+            }
             Vendor::Hp => "HP Support Assistant or HP Image Assistant",
             Vendor::Lenovo => "Lenovo Vantage or Lenovo System Update",
         }
