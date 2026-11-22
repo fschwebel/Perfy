@@ -58,14 +58,27 @@ fn a_model_in_vram_generating_is_bound_by_vram_bandwidth_without_a_warning() {
     assert!(!limiter(l).is_warning());
 }
 
-/// #83: the same generation with the load on no PDH engine (Vulkan compute; captured window,
-/// overall utilisation .97): the second is active, the workload is AI and the GPU is
-/// on. With `g` from the engines alone it was IDLE (111 of 119 s of the capture).
+/// #83: the same generation with the load on no PDH engine (Vulkan compute; captured window, the vendor
+/// library's overall utilisation .97): the second is active, the workload is AI and the GPU is on. With `g` from
+/// the engines alone it was IDLE (111 of 119 s of the capture). REL-F05 keeps it: the vendor library's reading
+/// counts in `g`, PDH's busiest engine (.008 here) does not.
 #[test]
 fn a_gpu_only_llm_invisible_to_the_engine_counters_is_not_idle() {
     let (labels, _) = run(&ai::in_vram_engines_invisible());
     let l = at(&labels, 60);
     assert_ne!(l.state, State::Idle, "{l:?}");
+    assert_eq!(l.workload, Some(Workload::Ai));
+    assert!(l.is_on(ResourceId::gpu(0)), "{l:?}");
+    let idle = labels.iter().filter(|l| l.state == State::Idle).count();
+    assert_eq!(idle, 0, "{idle} idle seconds");
+}
+
+/// REL-F05: the #83 load on PDH's Other engine class, without a vendor library, is the GPU's load too: Other counts
+/// in `g` (only the video codec and copy engines are left out).
+#[test]
+fn a_gpu_only_llm_on_the_other_engine_class_is_not_idle() {
+    let (labels, _) = run(&ai::in_vram_load_on_other());
+    let l = at(&labels, 60);
     assert_eq!(l.workload, Some(Workload::Ai));
     assert!(l.is_on(ResourceId::gpu(0)), "{l:?}");
     let idle = labels.iter().filter(|l| l.state == State::Idle).count();

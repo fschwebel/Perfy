@@ -43,9 +43,12 @@
 //!   second. `gpu.temp.hotspot` (ADLX) was read before. The other ADLX values (clocks, edge and memory
 //!   temperature, fan, voltage) have no classifier signal.
 //! - Overall GPU utilisation (#83): `gpu.util` is read from every source that offers it (ADLX, NVML, PDH)
-//!   and the highest value of the second is kept: a source whose counters miss the load (PDH engines read
-//!   0 under Vulkan compute) must not mask a source that sees it. [`GpuSignals::busy`] combines it with
-//!   the 3D and Compute engines.
+//!   and the highest value of the second is kept ([`GpuSignals::util`]): a source whose counters miss the load
+//!   (PDH engines read 0 under Vulkan compute) must not mask a source that sees it. The vendor libraries'
+//!   readings ([`VENDOR_UTIL_SOURCES`]) are also kept apart ([`GpuSignals::util_vendor`]): they leave the video
+//!   codec and copy engines out, PDH's overall reading (the busiest engine of any class) does not, so only they
+//!   count in the load `g` beside the engine classes (REL-F05, [`GpuSignals::load`]). [`GpuSignals::busy`] (the idle
+//!   gate) reads the overall value of every source.
 //! - Several processor packages (#184, #193, cpu-support.md §1.1): each package-level series is read per package.
 //!   With one package the classifier gets its values exactly as before. With several it gets each package's own
 //!   readings ([`PackageSignals`]), which the tag rules judge against that package's own limits, and as the single
@@ -94,6 +97,10 @@ const RMSDK_SOURCE: &str = "rmsdk";
 /// (item 309, DEC-223): the broker's helpers and the agent's GPU sources. Their 1 s series are held by the mapper
 /// ([`CARRY_US`]).
 pub const WRITTEN_ONCE: [&str; 5] = ["rmsdk", "pawnio", "adlx", "adl", "nvml"];
+/// The sources whose `gpu.util` is the vendor library's reading ([`GpuSignals::util_vendor`], REL-F05): ADLX
+/// `GPUUsage` and NVML `utilization.gpu`, which count the graphics and compute work without the video codec and copy
+/// engines. Any other source of `gpu.util` (PDH: the busiest engine of any class) counts in the overall value only.
+pub const VENDOR_UTIL_SOURCES: [&str; 2] = ["adlx", "nvml"];
 /// How long after its second the mapper holds the last value of a series of [`WRITTEN_ONCE`] through the seconds
 /// that have no sample of it: two periods of 1 s and the providers' slack of 0.8 s, the longest such a provider
 /// leaves a 1 s series out (PawnIO's measurement carried over one cycle skipped on a busy bus; a reading of any of
@@ -271,7 +278,10 @@ enum GpuField {
     BoardPower,
     MemActivity,
     VramUsed,
+    /// `gpu.util` of every source other than [`VENDOR_UTIL_SOURCES`] (PDH's busiest engine).
     Util,
+    /// `gpu.util` of [`VENDOR_UTIL_SOURCES`] (REL-F05).
+    UtilVendor,
     // The two processes with the most GPU memory on the adapter (AI.1): PID, local and non-local bytes.
     FirstPid,
     FirstLocal,
@@ -284,7 +294,7 @@ enum GpuField {
     PowerLimit,
     HotspotLimit,
 }
-const GPU_FIELDS: usize = 20;
+const GPU_FIELDS: usize = GpuField::HotspotLimit as usize + 1;
 /// The adapter's own measured fields, before the per-process ones and the limits.
 const GPU_ADAPTER_FIELDS: usize = GpuField::FirstPid as usize;
 
@@ -625,6 +635,14 @@ impl Layout {
             }
             let preferred = f == Field::Cpu(CpuField::Tctl) && key.source.as_str() == RMSDK_SOURCE;
             let carried = WRITTEN_ONCE.contains(&key.source.as_str());
+            // REL-F05: the vendor libraries' overall reading has its own field (it counts in `g`, PDH's does not).
+            let f = if f == Field::Gpu(GpuField::Util)
+                && VENDOR_UTIL_SOURCES.contains(&key.source.as_str())
+            {
+                Field::Gpu(GpuField::UtilVendor)
+            } else {
+                f
+            };
             layout.slots.insert(
                 id,
                 Slot {
@@ -1200,7 +1218,10 @@ impl Values {
         if let Some(c) = cell {
             // #83: several sources offer `gpu.util` for one adapter and one of them can miss the load
             // entirely; the highest reading of the second counts, in any feed order (offline = online).
-            if slot.field == Field::Gpu(GpuField::Util) {
+            if matches!(
+                slot.field,
+                Field::Gpu(GpuField::Util | GpuField::UtilVendor)
+            ) {
                 *c = match (*c, value) {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (a, b) => a.or(b),
@@ -1637,7 +1658,12 @@ impl Mapper {
                 util_copy: get(GpuField::Copy),
                 util_video_codec: get(GpuField::VideoCodec),
                 util_other: get(GpuField::Other),
-                util: get(GpuField::Util),
+                // #83: the highest reading of every source; REL-F05: the vendor libraries' also on their own.
+                util: match (get(GpuField::Util), get(GpuField::UtilVendor)) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                },
+                util_vendor: get(GpuField::UtilVendor),
                 local_bytes: get(GpuField::Dedicated)
                     .or_else(|| get(GpuField::VramUsed))
                     .filter(|b| *b >= 0.0)

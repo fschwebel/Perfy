@@ -3,7 +3,7 @@ state Limited, dominant GPU 0, reason highest score, confidence 1.00 (High), wor
 idle gate: active
   [x] busy 0.25 >= 0.1
   [x] foreground thread 0.60 >= 0.5
-  [x] g 0.98 >= 0.15
+  [x] GPU activity 0.98 >= 0.15
   [x] presents 120 fps >= 10
   [ ] Disk 0 busy or throughput
   [ ] Disk 1 busy or throughput
@@ -27,7 +27,7 @@ resources:
     c = 0.680; ramp 0.9..0.98 [PAL] -> 0.000
   Memory bandwidth: raw 0.000, S~ 0.000, off, coverage 1.00, onsets 0
   GPU 0: raw 1.000, S~ 1.000, on, coverage 1.00, onsets 3
-    g = max(overall, 3D, Compute) = 0.980; ramp 0.85..0.97 [MS] -> 1.000
+    g = max(3D, Compute, Other, ADLX or NVML) = 0.980; ramp 0.85..0.97 [MS] -> 1.000
     rb = GPU busy / F = 0.964; ramp 0.8..0.95 [P] -> 1.000
   VRAM 0: raw 0.000, S~ 0.000, off, coverage 1.00, onsets 0
     v [spill] = 0.127; ramp 0.9..0.98 [P] -> 0.000

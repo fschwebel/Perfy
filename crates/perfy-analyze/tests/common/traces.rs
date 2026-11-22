@@ -6,7 +6,7 @@
 
 use super::*;
 use perfy_analyze::SecondInput;
-use perfy_analyze::signals::{ProcessGpu, SdkSignals};
+use perfy_analyze::signals::{ProcessGpu, SdkSignals, ThreadSample};
 
 pub const GAME: u32 = 500;
 
@@ -481,6 +481,10 @@ pub fn vr_second(t: i64, util_3d: f64, codec: f64) -> SecondInput {
     if let Some(g) = i.gpus.first_mut() {
         g.util_3d = Some(util_3d);
         g.util_video_codec = Some(codec);
+        // As the sources read it (REL-F05): PDH's overall value is the busiest engine, the encoder's included;
+        // the vendor library's counts the graphics work only.
+        g.util = Some(util_3d.max(codec));
+        g.util_vendor = Some(util_3d);
     }
     // PresentMon sees the 60 Hz desktop mirror.
     i.frames = Some(frames(1200, 16.67, 4.0, 5.0));
@@ -493,6 +497,29 @@ pub fn f13() -> Vec<SecondInput> {
 
 pub fn f13b() -> Vec<SecondInput> {
     trace(60, |t| vr_second(t, 0.6, 0.98))
+}
+
+/// F13c (REL-F21): a GPU-bound headset game whose render thread spins at .97 while it waits for the GPU, as F3b's
+/// does on the desktop. VR has no frame verdict, so CPU_1T and the GPU are both ON at S = 1.
+pub fn vr_spinning_second(t: i64) -> SecondInput {
+    let mut i = vr_second(t, 0.97, 0.1);
+    i.cpu.max_lp_busy = Some(0.99);
+    if let Some(game) = i
+        .processes
+        .as_mut()
+        .and_then(|ps| ps.iter_mut().find(|p| p.key.pid == 1200))
+    {
+        game.top_thread = Some(ThreadSample {
+            tid: 12_001,
+            busy: 0.97,
+        });
+        game.saturated_threads = 1;
+    }
+    i
+}
+
+pub fn f13c() -> Vec<SecondInput> {
+    trace(60, vr_spinning_second)
 }
 
 pub fn f14() -> Vec<SecondInput> {

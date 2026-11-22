@@ -218,36 +218,61 @@ pub fn runner_drops_out() -> Vec<SecondInput> {
 
 /// #83, the captured S4 window set aside in calibration run A: a model of 13.9 GB in
 /// VRAM generating on Vulkan compute. The PDH engine counters see nothing (3D .008, Compute 0, also for
-/// the process), the overall utilisation reads .97, memory activity .77, the package CPU 4.7 % busy. The
-/// stored labels were IDLE in 111 of 119 s: the idle gate read only the engines, and the thinned process
-/// rows hid the runtime from the AI rule.
+/// the process; PDH's busiest engine .008), the vendor library's overall utilisation (ADLX) reads .97, memory
+/// activity .77, the package CPU 4.7 % busy. The stored labels were IDLE in 111 of 119 s: the idle gate read only
+/// the engines, and the thinned process rows hid the runtime from the AI rule.
 pub fn in_vram_engines_invisible() -> Vec<SecondInput> {
     trace(90, |t| {
-        let mut i = base(t);
-        i.cpu.busy = Some(0.047);
-        i.cpu.busy_core = Some(0.08);
-        add(
-            &mut i,
-            [on_dgpu(
-                ollama(1.0, 1),
-                ProcessGpu {
-                    util_3d: 0.008,
-                    util_compute: 0.0,
-                    local_bytes: 12 * GB,
-                    nonlocal_bytes: GB / 5,
-                    ..ProcessGpu::default()
-                },
-            )],
-        );
+        let mut i = engines_invisible_second(t);
         if let Some(g) = i.gpus.first_mut() {
-            g.util_3d = Some(0.008);
-            g.util_compute = Some(0.0);
             g.util = Some(0.97);
-            g.mem_activity = Some(0.77);
-            g.local_bytes = Some(12 * GB + DWM_VRAM);
+            g.util_vendor = Some(0.97);
         }
         i
     })
+}
+
+/// The #83 load as a driver could show it without a vendor library (REL-F05): on PDH's Other engine class, .97,
+/// which PDH's busiest engine repeats; no ADLX or NVML reading.
+pub fn in_vram_load_on_other() -> Vec<SecondInput> {
+    trace(90, |t| {
+        let mut i = engines_invisible_second(t);
+        if let Some(g) = i.gpus.first_mut() {
+            g.util_other = Some(0.97);
+            g.util = Some(0.97);
+            g.util_vendor = None;
+        }
+        i
+    })
+}
+
+/// A second of the #83 capture without its overall readings: the engine counters, the runtime and its memory.
+fn engines_invisible_second(t: i64) -> SecondInput {
+    let mut i = base(t);
+    i.cpu.busy = Some(0.047);
+    i.cpu.busy_core = Some(0.08);
+    add(
+        &mut i,
+        [on_dgpu(
+            ollama(1.0, 1),
+            ProcessGpu {
+                util_3d: 0.008,
+                util_compute: 0.0,
+                local_bytes: 12 * GB,
+                nonlocal_bytes: GB / 5,
+                ..ProcessGpu::default()
+            },
+        )],
+    );
+    if let Some(g) = i.gpus.first_mut() {
+        g.util_3d = Some(0.008);
+        g.util_compute = Some(0.0);
+        g.util = Some(0.008);
+        g.util_vendor = None;
+        g.mem_activity = Some(0.77);
+        g.local_bytes = Some(12 * GB + DWM_VRAM);
+    }
+    i
 }
 
 /// #84, the captured S4c window: a deliberate partial offload. The runtime holds
@@ -274,7 +299,10 @@ pub fn partial_offload_host_buffers() -> Vec<SecondInput> {
             )],
         );
         if let Some(g) = i.gpus.first_mut() {
+            // The capture's overall utilisation, kept as the vendor library's reading, as #83's (the same runtime
+            // on Vulkan compute).
             g.util = Some(0.46);
+            g.util_vendor = Some(0.46);
             g.mem_activity = Some(0.11);
             g.local_bytes = Some((14.6 * GB as f64) as u64);
         }
@@ -286,6 +314,7 @@ pub fn all() -> Vec<(&'static str, Vec<SecondInput>)> {
     vec![
         ("in_vram_generating", in_vram_generating()),
         ("in_vram_engines_invisible", in_vram_engines_invisible()),
+        ("in_vram_load_on_other", in_vram_load_on_other()),
         ("offload_1_3x", offload_1_3x()),
         (
             "partial_offload_host_buffers",

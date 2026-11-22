@@ -131,6 +131,7 @@ pub fn base(t: i64) -> SecondInput {
         util_video_codec: Some(0.0),
         util_other: Some(0.0),
         util: Some(0.03),
+        util_vendor: Some(0.03),
         local_bytes: Some(2 * GIB),
         evicted_bytes_total: Some(0),
         board_power_w: Some(30.0),

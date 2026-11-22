@@ -222,7 +222,8 @@ pub struct MemSignals {
     pub vm_cap_bytes: Option<u64>,
 }
 
-/// Per-adapter GPU signals (§5.3), engine utilisation 0-1 per class.
+/// Per-adapter GPU signals (§5.3), engine utilisation 0-1 per class (PDH `GPU Engine`, each class its busiest
+/// engine).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct GpuSignals {
     /// Index into [`crate::Inventory::gpus`].
@@ -230,13 +231,24 @@ pub struct GpuSignals {
     pub util_3d: Option<f64>,
     pub util_compute: Option<f64>,
     pub util_copy: Option<f64>,
-    /// Video Codec, Encode, Decode and JPEG engines.
+    /// Video Codec, Encode and Decode engines.
     pub util_video_codec: Option<f64>,
+    /// Every other engine (on this desktop's card `Security 1`, `Timer 0` and `Video JPEG 0`).
     pub util_other: Option<f64>,
-    /// Overall utilisation (`gpu.util`: ADLX, NVML, PDH), 0-1. An engine counter can miss a busy adapter
-    /// entirely (a Vulkan compute load reads 0 on the PDH 3D and Compute engines while the adapter is at
-    /// 97 %; #83), so activity is the highest of the overall and engine readings ([`GpuSignals::busy`]).
+    /// Overall utilisation, the highest reading of the second among the sources of `gpu.util`, 0-1: PDH's busiest
+    /// engine of any class (the Task Manager rule, video codec and copy engines included) and the vendor library's
+    /// reading ([`GpuSignals::util_vendor`]). How active the adapter is ([`GpuSignals::busy`]); the load `g` takes it
+    /// only in a second without any engine class reading ([`GpuSignals::load`]).
     pub util: Option<f64>,
+    /// The vendor library's overall utilisation, 0-1: `gpu.util` of the agent's `adlx` (`GPUUsage`) or `nvml`
+    /// (`utilization.gpu`) source, the higher when both ([`crate::mapper::VENDOR_UTIL_SOURCES`]). It counts the
+    /// graphics and compute work and leaves the video codec and copy engines out: ADLX read 0.04 to 0.08 on the
+    /// RX 9070 XT of this desktop while PDH's Video Codec engine read 0.85 to 0.91 for a hardware HEVC encode and 3D
+    /// 0.013 (2026-11-22), and NVIDIA defines NVML's value as the share of time with a kernel running, the encoder and
+    /// decoder having their own counters. It is the only reading of a load that no PDH engine sees (#83: ADLX read
+    /// 0.97 under a Vulkan compute LLM while PDH's busiest engine read 0.008, as recorded with that fix), so it
+    /// counts in `g`.
+    pub util_vendor: Option<f64>,
     /// Local (dedicated) memory in use on the adapter, bytes.
     pub local_bytes: Option<u64>,
     /// D3DKMT `TotalBytesEvicted` of the adapter (cumulative), bytes.
@@ -257,19 +269,54 @@ pub struct GpuSignals {
 }
 
 impl GpuSignals {
-    /// `g`: how busy the adapter is, the highest of the overall utilisation and the 3D and Compute engine
-    /// readings that are present; `None` when none is (never zero load). #83: the engine counters alone
-    /// called a GPU-only LLM idle (Vulkan compute is on neither PDH engine), which also thinned its
-    /// process rows, so no rule downstream could see it.
+    /// How active the adapter is, for the idle gate (§8 a): the highest of the overall utilisation (every source,
+    /// so every engine, the video codec and copy engines included) and the 3D and Compute readings that are present;
+    /// `None` when none is (never zero load). A hardware encode or decode alone keeps the second ACTIVE, so that the
+    /// workload rules see it (RENDER's hardware-encode route, MEDIA). #83: the engine counters alone called a
+    /// GPU-only LLM idle (Vulkan compute is on neither PDH engine), which also thinned its process rows, so no rule
+    /// downstream could see it.
     pub fn busy(&self) -> Option<f64> {
-        let mut out: Option<f64> = None;
-        for v in [self.util, self.util_3d, self.util_compute] {
-            if let Some(v) = ratio(v) {
-                out = Some(out.map_or(v, |o: f64| o.max(v)));
-            }
-        }
-        out
+        highest([self.util, self.util_3d, self.util_compute])
     }
+
+    /// `g`: how much graphics and compute work loads the adapter (§5.3), for the GPU score and MEM_BW rule (i). In a
+    /// second with an engine class reading (any of the five), the highest of the 3D, Compute and Other engines and
+    /// the vendor library's overall reading ([`GpuSignals::util_vendor`]): the video codec and copy engines are
+    /// left out, and so is PDH's overall reading, their maximum with the others (REL-F05: a saturated encoder read as
+    /// a GPU limit). Without any class reading (an older row, an adapter only the vendor library reads), the overall
+    /// reading of every source. `None` when nothing is present (never zero load).
+    pub fn load(&self) -> Option<f64> {
+        if self.has_engine_classes() {
+            highest([
+                self.util_3d,
+                self.util_compute,
+                self.util_other,
+                self.util_vendor,
+            ])
+        } else {
+            highest([self.util, self.util_vendor])
+        }
+    }
+
+    /// Whether the second has a reading of any engine class (3D, Compute, Copy, Video Codec, Other): PDH reads them
+    /// with its overall value, so with them that value is the classes' maximum and adds nothing but the video codec
+    /// and copy engines.
+    pub fn has_engine_classes(&self) -> bool {
+        [
+            self.util_3d,
+            self.util_compute,
+            self.util_copy,
+            self.util_video_codec,
+            self.util_other,
+        ]
+        .into_iter()
+        .any(|c| ratio(c).is_some())
+    }
+}
+
+/// The highest of the readings that are present (each through [`ratio`]); `None` when none is.
+fn highest<const N: usize>(readings: [Option<f64>; N]) -> Option<f64> {
+    readings.into_iter().filter_map(ratio).reduce(f64::max)
 }
 
 /// PresentMon per-second medians of the presenting process (§7.2).
@@ -638,6 +685,60 @@ mod tests {
         ] {
             assert_eq!(clock_mhz(v), want, "{v:?}");
         }
+    }
+
+    /// REL-F05: while an engine class reads, `g` leaves the video codec and copy engines and PDH's overall value out
+    /// and counts the vendor library's overall reading; without any class reading the overall value is `g`. The
+    /// idle gate's activity keeps every engine.
+    #[test]
+    fn the_gpu_load_leaves_the_codec_and_copy_engines_out() {
+        let encode = GpuSignals {
+            util_3d: Some(0.03),
+            util_compute: Some(0.0),
+            util_copy: Some(0.01),
+            util_video_codec: Some(0.98),
+            util_other: Some(0.0),
+            util: Some(0.98),
+            util_vendor: Some(0.06),
+            ..GpuSignals::default()
+        };
+        assert_eq!(encode.load(), Some(0.06));
+        assert_eq!(encode.busy(), Some(0.98), "the idle gate sees the encoder");
+        let copy = GpuSignals {
+            util_copy: Some(0.98),
+            util_video_codec: Some(0.0),
+            util: Some(0.98),
+            ..GpuSignals::default()
+        };
+        assert_eq!(copy.load(), None, "no 3D, Compute, Other or vendor reading");
+        let other = GpuSignals {
+            util_3d: Some(0.008),
+            util_other: Some(0.97),
+            util: Some(0.97),
+            ..GpuSignals::default()
+        };
+        assert_eq!(other.load(), Some(0.97));
+        let vendor = GpuSignals {
+            util_3d: Some(0.008),
+            util_compute: Some(0.0),
+            util: Some(0.97),
+            util_vendor: Some(0.97),
+            ..GpuSignals::default()
+        };
+        assert_eq!(vendor.load(), Some(0.97), "#83");
+        let overall = GpuSignals {
+            util: Some(0.9),
+            ..GpuSignals::default()
+        };
+        assert_eq!(overall.load(), Some(0.9));
+        let nan_class = GpuSignals {
+            util_3d: Some(f64::NAN),
+            util: Some(0.5),
+            ..GpuSignals::default()
+        };
+        assert_eq!(nan_class.load(), Some(0.5), "a NaN class is no reading");
+        assert_eq!(GpuSignals::default().load(), None);
+        assert_eq!(GpuSignals::default().busy(), None);
     }
 
     #[test]

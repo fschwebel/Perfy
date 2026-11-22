@@ -16034,3 +16034,78 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   hold: "a GPU of the 24 GB VRAM class ...").
 - **Instances**:
   - 2026-11-22 (item 405): GAME.vram and RENDER.vram (held until a measurement supports the onset).
+### BC-3142 A load read from an overall value that counts units the load does not use
+
+- **Class**: a resource's load is taken from an overall reading that aggregates every unit of the device (PDH's
+  `gpu.util`, the busiest GPU engine of any class, the Task Manager rule), so work on a unit that does not limit what
+  the measure stands for (the Video Codec or Copy engine, for the GPU's graphics and compute work) reads as that load:
+  a saturated hardware encoder read as a GPU limit.
+- **Seen in**: item 404 (2026-11-22, REL-F05 of the Advice reliability report; W6-F11, W4-06): since #83, `g` was the
+  highest of the overall reading of every source and the 3D and Compute engines. Measured on this desktop the same
+  day: a hardware HEVC encode at .85-.91 of the Video Codec engine, with 3D at .013 and ADLX at .04-.08, stored GPU
+  scores up to .47 (ON from an engine reading of about .92). Fixture F13b hid it: its trace set no overall reading,
+  while PDH's always equals the busiest engine (a BC-139 divergence).
+- **Search**: the uses of the overall GPU utilisation and of `GpuSignals::busy` as a load (`rg -n "\.busy\(\)|\.util\b"
+  crates/perfy-analyze/src crates/perfy-collector/src xtask/src`) and the readers of `gpu.util` outside the classifier
+  (`rg -n "\"gpu\.util\"" crates`). Kept: the idle gate (activity: every engine counts, so a hardware encode alone
+  keeps the second ACTIVE for the RENDER and MEDIA rules), the UI's GPU load figure (a reading shown as Task Manager
+  shows it).
+- **Prevention**: the load `g` is `GpuSignals::load` (3D, Compute, Other and the vendor library's overall reading,
+  ADLX or NVML, which leave the codec and copy engines out; PDH's overall value only in a second without engine class
+  readings); a new use of an overall reading as a load says which units it counts.
+- **Regression test**: `perfy-analyze` `tests/gpu_load.rs` (`a_saturated_encoder_with_3d_idle_is_not_gpu_bound`,
+  `a_copy_only_load_is_not_gpu_bound`, `a_partial_offload_beside_an_encoder_is_still_mem_bw`), `fixtures`
+  `f13b_encoder_bound` (its trace now carries PDH's overall .98), `mapper_tests`
+  `the_vendor_librarys_overall_reading_is_kept_apart_from_pdhs` and `signals`
+  `the_gpu_load_leaves_the_codec_and_copy_engines_out`; each fails with the former `g`. `ai_inference`
+  `a_gpu_only_llm_invisible_to_the_engine_counters_is_not_idle` and `a_gpu_only_llm_on_the_other_engine_class_is_not_idle`
+  keep #83.
+- **Instances**:
+  - 2026-11-22 (item 404): the GPU score's `g` and MEM_BW rule (i)'s dGPU test (fixed, classifier version 17).
+    Open, outside item 404's files: `Inventory::render_gpu` (`perfy-analyze` `inventory.rs`) picks the busiest
+    discrete card by `GpuSignals::busy` when the presenting process holds no known memory, so with two discrete
+    cards one that only encodes can be taken for the card the frames are drawn on (`GpuSignals::load` would not);
+    `xtask/src/calibrate.rs` signal `g` calibrates the idle gate's `IDLE_GPU` with the gate's measure, which did not
+    change, but its comment still calls it "g as the classifier computes it".
+
+### BC-3143 A tie order that relies on a correction some seconds cannot have
+
+- **Class**: a fixed precedence (the tie order: CPU_1T before GPU) is right only because another rule corrects it
+  where its evidence exists (the frame verdict excludes a render thread that spins while it waits for the GPU), and
+  the seconds without that evidence inherit the precedence without the correction: a GPU-bound headset game read
+  CPU_1T, since a VR second has no frame verdict.
+- **Seen in**: item 404 (2026-11-22, REL-F21 of the Advice reliability report, W6-F20).
+- **Search**: the seconds where CPU_1T and the GPU can tie without a frame verdict (`frames_applicable` false or no
+  usable frame data in `pipeline.rs`): VR (fixed); a GAME second without PresentMon data; a GPU compute program
+  whose host thread spin-waits for the GPU (an AI runtime or a GPU render, `w = 1`) *(unverified)*.
+- **Prevention**: a tie order that depends on the frame verdict names the seconds that have none; VR uses
+  `label::tie_rank_vr` (CPU_1T after the GPU, CPU_ALL kept before it).
+- **Regression test**: `perfy-analyze` `fixtures` `f13c_vr_tie_with_a_spinning_render_thread_is_gpu` (fails before
+  the fix: CPU_1T dominant, `TIE_BREAK`), `f13c_the_same_tie_outside_vr_keeps_cpu_1t`, and `label`
+  `a_vr_tie_between_the_gpu_and_cpu_1t_goes_to_the_gpu`, `the_vr_tie_order_moves_only_cpu_1t`.
+- **Instances**:
+  - 2026-11-22 (item 404): VR seconds (fixed, classifier version 17). Open: GAME seconds without frame data and GPU
+    compute seconds with a spin-waiting host thread keep the default order, as analytics.md §7.1 decides ("the scores
+    and the tie order decide as before"); changing it is a design choice outside REL-F21.
+
+### BC-3144 A plausible range narrower than a valid reading of its source
+
+- **Class**: the catalogue's plausible range of a share (-5 % to 105 %, `P_SHARE`) assumes a counter that cannot
+  exceed one engine's time, but PDH's `Video Codec Engine` of the RX 9070 XT reads up to about 200 % (one engine
+  node, one process: about 196 % under a saturated HEVC encode, as if two codec units were counted in it), so the GPU
+  provider flags the reading IMPLAUSIBLE (DEC-125) and the classifier gets no `gpu.util.video_codec` and no PDH
+  `gpu.util` in exactly the seconds the encoder is saturated: `encoder_bound`, RENDER's hardware-encode route and
+  MEDIA's codec rule cannot see them.
+- **Seen in**: item 404 measurement (2026-11-22): `perfy export` of a 4K HEVC encode with ffmpeg's AMF encoder on
+  this desktop: both series absent for 13 s while the other engine classes and ADLX's reading were stored; a
+  real-time encode at about 45 % of the encoder's top rate (PDH .85-.91) was stored normally; `Get-Counter` on the
+  encode's own instance (`eng_7_engtype_Video Codec Engine`) read 195.5-196.6 %.
+- **Search**: `rg -n "plausible_range\(\"gpu\.util\"\)" crates/perfy-collect/src` (the GPU provider checks every
+  engine class against `gpu.util`'s range) and the `P_SHARE` rows of `perfy-model` `metrics.rs`.
+- **Prevention**: a range check of a counter documents the most its source reports for a valid reading on the
+  measured hardware.
+- **Regression test**: none yet (open).
+- **Instances**:
+  - 2026-11-22 (item 404): open, outside item 404's files (`perfy-collect` `providers/gpu.rs` `clamp_ratio`,
+    `perfy-model` `metrics.rs`): the engine's scale (two units in one node, up to 200 %) needs a decision, a
+    per-engine maximum or a normalisation by the provider, and the same check on other cards.

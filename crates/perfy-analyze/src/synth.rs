@@ -6,7 +6,8 @@
 //! signals without a catalogued series (throttle status, ...) are dropped (the GPU power and hotspot limits have
 //! theirs since #79; the PresentMon frame
 //! signals have their `frame.*` series since M8; the agent's session facts, board power and memory activity
-//! theirs since DEC-100 item 5; per-process GPU memory the `gpu.proc.*` series of the two processes holding the
+//! theirs since DEC-100 item 5; the vendor library's overall GPU utilisation ADLX's `gpu.util` since REL-F05, beside
+//! PDH's, which carries the overall value; per-process GPU memory the `gpu.proc.*` series of the two processes holding the
 //! most of it on each adapter since AI.1, so a third holder is dropped). Game Mode is stored as the user's setting: an input with
 //! Game Mode active is written as the setting on, which the mapper reads as "unknown", and only an input with
 //! Game Mode off maps back to itself. Per-processor busy values are chosen so that `u`, `u_core` and the
@@ -155,7 +156,8 @@ impl Machine {
 
     /// The series this machine stores for the classifier: every [`crate::mapper::READS`] pair on its entities
     /// (Wi-Fi signal on the Wi-Fi interface only, NVMe health on the NVMe disk only, the IntelMSR series on an
-    /// Intel machine only).
+    /// Intel machine only), and last ADLX's `gpu.util` of each GPU ([`VENDOR_UTIL_SOURCE`]), so that the existing
+    /// series keep their positions.
     pub fn series(&self) -> Vec<SeriesDesc> {
         let mut out = Vec::new();
         for (metric, form) in crate::mapper::READS {
@@ -199,6 +201,11 @@ impl Machine {
                 if let Ok(d) = metrics::desc(metric, e, source) {
                     out.push(d);
                 }
+            }
+        }
+        for e in gpu_entities() {
+            if let Ok(d) = metrics::desc("gpu.util", e, VENDOR_UTIL_SOURCE) {
+                out.push(d);
             }
         }
         out
@@ -279,6 +286,10 @@ pub fn net_entities() -> [EntityKey; 2] {
             .unwrap_or_else(|_| EntityKey::system()),
     ]
 }
+
+/// The source of the vendor library's `gpu.util` on the reference machine's AMD GPUs (ADLX): it carries
+/// [`crate::signals::GpuSignals::util_vendor`], PDH's `gpu.util` the overall value (REL-F05).
+pub const VENDOR_UTIL_SOURCE: &str = "adlx";
 
 /// The source of a metric on an entity form: the first catalogue row of that form (the NVMe source for a
 /// disk metric the HDD would read from ATA is good enough for fixtures).
@@ -682,6 +693,15 @@ impl Synth {
             sys(),
             i.session.interactive.map(flag),
         );
+        // REL-F05: the vendor library's overall reading, in ADLX's `gpu.util` (the last series of the machine).
+        for (a, e) in gpu_entities().into_iter().enumerate() {
+            let value = i.gpu(a).and_then(|g| g.util_vendor);
+            if let Ok(d) = metrics::desc("gpu.util", e, VENDOR_UTIL_SOURCE)
+                && keys.contains(&d.key)
+            {
+                out.push((d.key, value.filter(|v| v.is_finite())));
+            }
+        }
         out
     }
 }

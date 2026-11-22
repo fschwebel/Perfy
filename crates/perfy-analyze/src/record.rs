@@ -77,8 +77,15 @@ use perfy_model::time::Timestamp;
 /// only (`score::NonLocalBaseline`; the AI state restarts at a gap in the input), so a game or a runtime that
 /// already spilled when the collector started is judged once its non-local memory drops for good: the VRAM
 /// score, so the state and dominant resource, and the `spill`, `offload` and dependent tags of GAME, RENDER and AI
-/// seconds can change. The relabel of DEC-153 recomputes the stored seconds.
-pub const CLASSIFIER_VERSION: u32 = 16;
+/// seconds can change. The relabel of DEC-153 recomputes the stored seconds. 17 (404, REL-F05, REL-F21): `g` leaves
+/// the video codec and copy engines out (`GpuSignals::load`: the highest of the 3D, Compute and Other engines and the
+/// vendor library's overall reading, ADLX or NVML; PDH's overall reading, the busiest engine of any class, only in a
+/// second without an engine class reading), in the GPU score and in MEM_BW rule (i), so a saturated encoder or copy
+/// engine no longer turns the GPU ON; and a tie of a VR second between the GPU and CPU_1T goes to the GPU
+/// (`label::tie_rank_vr`). The GPU score, so the state and the dominant resource, of seconds of every workload can
+/// change, and the dominant resource of VR seconds; the idle gate and the workload rules read what they read before.
+/// The relabel of DEC-153 recomputes the stored seconds.
+pub const CLASSIFIER_VERSION: u32 = 17;
 /// Source of the label series.
 pub const SOURCE: &str = "analytics";
 

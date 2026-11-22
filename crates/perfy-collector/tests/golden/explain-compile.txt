@@ -5,7 +5,7 @@ state Limited, dominant CPU (all cores), reason highest score, confidence 0.80 (
 idle gate: active
   [x] busy 0.99 >= 0.1
   [ ] foreground thread 0.00 >= 0.5
-  [ ] g 0.00 >= 0.15: missing
+  [ ] GPU activity 0.00 >= 0.15: missing
   [ ] Memory S 0.00 > 0
 workload rule: Build: compiler/linker trees hold 0.99 of CPU time >= 0.5 [P]
 resources:
@@ -27,7 +27,7 @@ resources:
   Memory bandwidth: raw 0.000, S~ 0.000, off, coverage 0.80, onsets 0
     missing: dGPU utilisation
   GPU 0: raw -, S~ -, off, coverage 0.00, onsets 0
-    g = max(overall, 3D, Compute) = -; ramp 0.85..0.97 [MS] -> -
+    g = overall (no engine class) = -; ramp 0.85..0.97 [MS] -> -
     rb = GPU busy / F = -; ramp 0.8..0.95 [P] -> -
     missing: utilisation, ADLX
   VRAM 0: raw 0.000, S~ 0.000, off, coverage 0.37, onsets 0

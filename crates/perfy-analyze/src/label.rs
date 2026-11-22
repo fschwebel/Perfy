@@ -348,6 +348,40 @@ pub const fn tie_rank(kind: ResourceKind) -> u8 {
     }
 }
 
+/// Tie order of a VR second (§7.3, REL-F21): VRAM > MEM > DISK > COMMIT > MEM_BW > CPU_ALL > GPU > CPU_1T > NET, the
+/// order of [`tie_rank`] with CPU_1T moved after the GPU. A VR second has no frame verdict (the headset's frames are
+/// not PresentMon's), so a render thread that spins while it waits for the GPU scores CPU_1T as high as the GPU (F3b
+/// on the desktop, where the frame verdict excludes it) and the order of [`tie_rank`] made CPU_1T the dominant of a
+/// GPU-bound headset game. CPU_ALL keeps its place before the GPU; CPU_1T is suppressed whenever CPU_ALL is ON, so
+/// the order of the two never decides.
+pub const fn tie_rank_vr(kind: ResourceKind) -> u8 {
+    match kind {
+        ResourceKind::CpuAll => 5,
+        ResourceKind::Gpu => 6,
+        ResourceKind::Cpu1T => 7,
+        other => tie_rank(other),
+    }
+}
+
+/// The tie order that resolves a second's ties (§7.1, §7.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TieOrder {
+    /// Every second but a VR one: [`tie_rank`].
+    Default,
+    /// A VR second: [`tie_rank_vr`].
+    Vr,
+}
+
+impl TieOrder {
+    /// The rank of a resource kind in this order; lower wins.
+    pub const fn rank(self, kind: ResourceKind) -> u8 {
+        match self {
+            TieOrder::Default => tie_rank(kind),
+            TieOrder::Vr => tie_rank_vr(kind),
+        }
+    }
+}
+
 /// Ties: ON resources within this distance of the highest S̃ (§7.1).
 pub const TIE_WINDOW: f64 = 0.05;
 
@@ -405,10 +439,10 @@ pub struct DominantChoice {
     pub excluded_higher: Vec<ResourceId>,
 }
 
-/// Dominant = highest S̃ among eligible ON resources; ties within .05 resolve by the tie order. Falls back to
-/// the excluded resources only if every ON resource is excluded (which the causality rules make impossible
+/// Dominant = highest S̃ among eligible ON resources; ties within .05 resolve by the tie order `order`. Falls back
+/// to the excluded resources only if every ON resource is excluded (which the causality rules make impossible
 /// unless the causing resource is itself excluded).
-pub fn choose_dominant(on: &[OnResource]) -> Option<DominantChoice> {
+pub fn choose_dominant(on: &[OnResource], order: TieOrder) -> Option<DominantChoice> {
     let eligible: Vec<&OnResource> = on.iter().filter(|r| !r.excluded).collect();
     let pool: Vec<&OnResource> = if eligible.is_empty() {
         on.iter().collect()
@@ -422,8 +456,9 @@ pub fn choose_dominant(on: &[OnResource]) -> Option<DominantChoice> {
         .filter(|r| r.smoothed >= best - TIE_WINDOW)
         .collect();
     window.sort_by(|a, b| {
-        tie_rank(a.resource.kind)
-            .cmp(&tie_rank(b.resource.kind))
+        order
+            .rank(a.resource.kind)
+            .cmp(&order.rank(b.resource.kind))
             .then(a.resource.index.cmp(&b.resource.index))
     });
     let dom = *window.first()?;
@@ -817,10 +852,13 @@ mod tests {
 
     #[test]
     fn highest_score_wins() {
-        let c = choose_dominant(&[
-            on(ResourceId::CPU_ALL, 0.7, false),
-            on(ResourceId::gpu(0), 1.0, false),
-        ])
+        let c = choose_dominant(
+            &[
+                on(ResourceId::CPU_ALL, 0.7, false),
+                on(ResourceId::gpu(0), 1.0, false),
+            ],
+            TieOrder::Default,
+        )
         .expect("one ON");
         assert_eq!(c.dominant, ResourceId::gpu(0));
         assert_eq!(c.reason, LabelReason::DominantMax);
@@ -828,25 +866,93 @@ mod tests {
 
     #[test]
     fn ties_resolve_by_the_tie_order() {
-        let c = choose_dominant(&[
-            on(ResourceId::gpu(0), 1.0, false),
-            on(ResourceId::vram(0), 0.96, false),
-        ])
+        let c = choose_dominant(
+            &[
+                on(ResourceId::gpu(0), 1.0, false),
+                on(ResourceId::vram(0), 0.96, false),
+            ],
+            TieOrder::Default,
+        )
         .expect("two ON");
         assert_eq!(c.dominant, ResourceId::vram(0));
         assert_eq!(c.reason, LabelReason::TieBreak);
     }
 
+    /// REL-F21: in a VR second a tie between the GPU and CPU_1T goes to the GPU; elsewhere CPU_1T keeps it.
+    #[test]
+    fn a_vr_tie_between_the_gpu_and_cpu_1t_goes_to_the_gpu() {
+        let tie = [
+            on(ResourceId::CPU_1T, 1.0, false),
+            on(ResourceId::gpu(0), 0.96, false),
+        ];
+        let vr = choose_dominant(&tie, TieOrder::Vr).expect("two ON");
+        assert_eq!(vr.dominant, ResourceId::gpu(0));
+        assert_eq!(vr.reason, LabelReason::TieBreak);
+        assert_eq!(vr.tied_with, [ResourceId::CPU_1T]);
+        let desktop = choose_dominant(&tie, TieOrder::Default).expect("two ON");
+        assert_eq!(desktop.dominant, ResourceId::CPU_1T);
+    }
+
+    /// REL-F21 changes only the place of CPU_1T: in VR, CPU_ALL still wins a tie with the GPU, a score above the tie
+    /// window still wins, and every other pair keeps the default order.
+    #[test]
+    fn the_vr_tie_order_moves_only_cpu_1t() {
+        let tie = [
+            on(ResourceId::gpu(0), 1.0, false),
+            on(ResourceId::CPU_ALL, 0.97, false),
+        ];
+        let c = choose_dominant(&tie, TieOrder::Vr).expect("two ON");
+        assert_eq!(c.dominant, ResourceId::CPU_ALL);
+        let clear = [
+            on(ResourceId::CPU_1T, 1.0, false),
+            on(ResourceId::gpu(0), 0.9, false),
+        ];
+        let c = choose_dominant(&clear, TieOrder::Vr).expect("two ON");
+        assert_eq!(c.dominant, ResourceId::CPU_1T, "outside the tie window");
+        assert_eq!(c.reason, LabelReason::DominantMax);
+        // Every pair without CPU_1T keeps its default order; CPU_1T now comes after the GPU (and CPU_ALL, which
+        // suppresses it whenever it is ON) and keeps its place against the others.
+        let others = [
+            ResourceKind::Vram,
+            ResourceKind::Mem,
+            ResourceKind::Disk,
+            ResourceKind::Commit,
+            ResourceKind::MemBw,
+            ResourceKind::CpuAll,
+            ResourceKind::Gpu,
+            ResourceKind::Net,
+        ];
+        for a in others {
+            for b in others {
+                assert_eq!(
+                    tie_rank(a).cmp(&tie_rank(b)),
+                    tie_rank_vr(a).cmp(&tie_rank_vr(b)),
+                    "{a:?} against {b:?}"
+                );
+            }
+            let after = matches!(a, ResourceKind::CpuAll | ResourceKind::Gpu)
+                || tie_rank(a) < tie_rank(ResourceKind::Cpu1T);
+            assert_eq!(
+                tie_rank_vr(a) < tie_rank_vr(ResourceKind::Cpu1T),
+                after,
+                "{a:?}"
+            );
+        }
+    }
+
     #[test]
     fn excluded_resources_stay_out_and_report_suppression() {
-        let c = choose_dominant(&[
-            on(ResourceId::CPU_ALL, 1.0, true),
-            on(ResourceId::MEM_BW, 0.9, false),
-        ])
+        let c = choose_dominant(
+            &[
+                on(ResourceId::CPU_ALL, 1.0, true),
+                on(ResourceId::MEM_BW, 0.9, false),
+            ],
+            TieOrder::Default,
+        )
         .expect("two ON");
         assert_eq!(c.dominant, ResourceId::MEM_BW);
         assert_eq!(c.reason, LabelReason::Suppressed);
-        assert_eq!(choose_dominant(&[]), None);
+        assert_eq!(choose_dominant(&[], TieOrder::Default), None);
     }
 
     #[test]

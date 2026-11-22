@@ -19,7 +19,7 @@
 
 use crate::inventory::{ClassifierConfig, Inventory};
 use crate::label::{
-    CappedTest, Confidence, LabelReason, Mark, OnResource, SpinWindow, State, Tag, Tags,
+    CappedTest, Confidence, LabelReason, Mark, OnResource, SpinWindow, State, Tag, Tags, TieOrder,
     capped_test, choose_dominant, confidence, frame_excluded, frame_verdict, spin_headroom,
 };
 use crate::score::{
@@ -943,7 +943,9 @@ impl Classifier {
                     excluded: excluded(r),
                 })
                 .collect();
-            match choose_dominant(&candidates) {
+            // REL-F21: a VR second has no frame verdict, so its ties go to the GPU before CPU_1T (§7.3).
+            let order = if vr { TieOrder::Vr } else { TieOrder::Default };
+            match choose_dominant(&candidates, order) {
                 Some(choice) => {
                     let mut reason = choice.reason;
                     if quantised_override == Some(choice.dominant)
@@ -953,8 +955,9 @@ impl Classifier {
                     }
                     if !choice.tied_with.is_empty() {
                         dominant_note.push(format!(
-                            "tie within {} with {}, resolved by the tie order",
+                            "tie within {} with {}, resolved by the {}tie order",
                             crate::label::TIE_WINDOW,
+                            if vr { "VR " } else { "" },
                             choice
                                 .tied_with
                                 .iter()
@@ -1602,9 +1605,11 @@ fn idle_gate(
         format!("foreground thread {:.2} >= {IDLE_THREAD}", t.unwrap_or(0.0)),
         t.map(|t| t >= IDLE_THREAD),
     );
+    // The adapter's activity, every engine counted (`GpuSignals::busy`): a hardware encode or decode alone keeps the
+    // second ACTIVE, although it does not load the GPU score's `g` (REL-F05).
     let g = input.gpus.iter().filter_map(|g| g.busy()).reduce(f64::max);
     add(
-        format!("g {:.2} >= {IDLE_GPU}", g.unwrap_or(0.0)),
+        format!("GPU activity {:.2} >= {IDLE_GPU}", g.unwrap_or(0.0)),
         g.map(|g| g >= IDLE_GPU),
     );
     if let Some(fr) = input.frames {

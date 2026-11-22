@@ -658,7 +658,8 @@ pub fn commit(input: &SecondInput) -> Score {
 /// utilisation .2, `u_core` .1.
 pub const MEM_BW_WEIGHTS: [f64; 4] = [0.4, 0.3, 0.2, 0.1];
 
-/// MEM_BW rule (i) dGPU 3D + Compute ceiling, the VRAM share of one process, and saturated-thread minima.
+/// MEM_BW rule (i) dGPU load ceiling (`g`, [`GpuSignals::load`]), the VRAM share of one process, and saturated-thread
+/// minima.
 pub const MEM_BW_OFFLOAD_VRAM_SHARE: f64 = 0.85;
 pub const MEM_BW_OFFLOAD_THREADS: u32 = 4;
 pub const MEM_BW_OFFLOAD_MAX_GPU: f64 = 0.6;
@@ -687,21 +688,22 @@ pub fn mem_bw_rules(input: &SecondInput, ctx: &ScoreContext) -> MemBwRules {
         && info.dedicated_bytes > 0
     {
         let gpu = input.gpu(d);
-        // #83: the adapter's busyness, overall utilisation included; the engine sum alone read a
-        // GPU-only inference as an idle GPU.
-        let busy = gpu.and_then(|g| g.busy());
+        // #83: the adapter's load, the vendor library's overall reading included; the engine sum alone read a
+        // GPU-only inference as an idle GPU. REL-F05: the load `g`, without the video codec and copy engines, so
+        // that a recording beside the model does not read as the GPU computing.
+        let load = gpu.and_then(|g| g.load());
         for p in procs {
             let share = p.gpu_on(d).local_bytes as f64 / info.dedicated_bytes as f64;
             if share >= MEM_BW_OFFLOAD_VRAM_SHARE
                 && p.saturated_threads >= MEM_BW_OFFLOAD_THREADS
-                && busy.is_some_and(|b| b < MEM_BW_OFFLOAD_MAX_GPU)
+                && load.is_some_and(|b| b < MEM_BW_OFFLOAD_MAX_GPU)
             {
                 out.offload_now = true;
                 out.detail.push(format!(
-                    "(i) {} holds {share:.2} of VRAM, {} saturated threads, dGPU busy {:.2}",
+                    "(i) {} holds {share:.2} of VRAM, {} saturated threads, dGPU g {:.2}",
                     p.image,
                     p.saturated_threads,
-                    busy.unwrap_or(0.0)
+                    load.unwrap_or(0.0)
                 ));
             }
         }
@@ -760,20 +762,25 @@ pub fn mem_bw(
     sc.coverage.add(
         "dGPU utilisation",
         w_gpu,
-        dgpu.is_some_and(|g| g.busy().is_some()),
+        dgpu.is_some_and(|g| g.load().is_some()),
     );
     sc.coverage
         .add("u_core", w_core, input.cpu.busy_core.is_some());
     sc
 }
 
-/// GPU = max(ramp(g, .85, .97), ramp(rb, .80, .95)), g = max(overall, 3D, Compute) ([`GpuSignals::busy`]),
-/// rb = GPU busy / F.
+/// GPU = max(ramp(g, .85, .97), ramp(rb, .80, .95)), rb = GPU busy / F. `g` ([`GpuSignals::load`], REL-F05): the
+/// highest of the 3D, Compute and Other engines and the vendor library's overall reading (ADLX, NVML), never the
+/// video codec or copy engines; the overall reading of every source only in a second without an engine class reading.
 pub fn gpu(g: &GpuSignals, ctx: &ScoreContext) -> Score {
     let mut sc = Score::new(ResourceId::gpu(g.adapter));
-    let util = g.busy();
+    let util = g.load();
     sc.term(
-        "g = max(overall, 3D, Compute)",
+        if g.has_engine_classes() {
+            "g = max(3D, Compute, Other, ADLX or NVML)"
+        } else {
+            "g = overall (no engine class)"
+        },
         util,
         0.85,
         0.97,

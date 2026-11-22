@@ -445,17 +445,58 @@ fn f13_vr_gpu_bound_is_not_capped() {
     assert_eq!(at(&labels, 30).dominant, Some(ResourceId::gpu(0)));
 }
 
-// F13b — encoder-bound VR streaming; synthetic until a session shows it.
+// F13b — encoder-bound VR streaming; synthetic until a session shows it. REL-F05: PDH's overall value is the encoder's
+// .98 (its busiest engine), which made the GPU ON before; the GPU's load is its 3D .6.
 #[test]
 fn f13b_encoder_bound() {
     let (labels, _) = run(&traces::f13b());
     let l = at(&labels, 30);
     assert!(l.tags.contains(Tag::EncoderBound), "{}", l.tags);
-    assert!(!l.is_on(ResourceId::gpu(0)));
+    assert!(labels.iter().all(|l| !l.is_on(ResourceId::gpu(0))), "{l:?}");
     assert!(
         !at(&labels, 3).tags.contains(Tag::EncoderBound),
         "needs 5 s"
     );
+}
+
+// F13c — a GPU-bound headset game with a spinning render thread (REL-F21); synthetic until a VR session shows it.
+// Without a frame verdict in VR, CPU_1T ties with the GPU; the VR tie order gives the second to the GPU.
+#[test]
+fn f13c_vr_tie_with_a_spinning_render_thread_is_gpu() {
+    let (labels, _) = run(&traces::f13c());
+    let l = at(&labels, 30);
+    assert_eq!(l.workload, Some(Workload::Vr));
+    assert!(l.is_on(ResourceId::CPU_1T), "{l:?}");
+    assert_eq!(l.dominant, Some(ResourceId::gpu(0)), "{l:?}");
+    assert_eq!(l.reason, Some(LabelReason::TieBreak));
+    assert!(class(l.confidence) <= ConfidenceClass::Medium);
+}
+
+// F13c's seconds outside VR: the same tie on the desktop without frame data keeps the default order, CPU_1T first.
+#[test]
+fn f13c_the_same_tie_outside_vr_keeps_cpu_1t() {
+    let desktop: Vec<SecondInput> = traces::f13c()
+        .into_iter()
+        .map(|mut i| {
+            i.frames = None;
+            if let Some(ps) = i.processes.as_mut() {
+                ps.retain(|p| p.key.pid != 1201);
+            }
+            if let Some(game) = i
+                .processes
+                .as_mut()
+                .and_then(|ps| ps.iter_mut().find(|p| p.key.pid == 1200))
+            {
+                game.image = "app.exe".into();
+            }
+            i
+        })
+        .collect();
+    let (labels, _) = run(&desktop);
+    let l = at(&labels, 30);
+    assert_ne!(l.workload, Some(Workload::Vr));
+    assert!(l.is_on(ResourceId::gpu(0)), "{l:?}");
+    assert_eq!(l.dominant, Some(ResourceId::CPU_1T), "{l:?}");
 }
 
 // F14 — CPU inference with one thread per core; synthetic until an S4-like CPU-only run is recorded.

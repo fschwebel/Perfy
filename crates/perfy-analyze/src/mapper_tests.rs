@@ -1755,8 +1755,60 @@ fn the_overall_gpu_utilisation_is_the_highest_of_its_sources() {
         let input = m.second(Timestamp::from_secs(0), &samples, None);
         let g = input.gpus.first().expect("one adapter");
         assert_eq!(g.util, Some(0.97));
+        assert_eq!(g.util_vendor, Some(0.97));
         assert_eq!(g.busy(), Some(0.97));
+        assert_eq!(g.load(), Some(0.97));
     }
+}
+
+/// REL-F05: the vendor libraries' `gpu.util` (ADLX, NVML) is kept apart from PDH's, whose overall value is the busiest
+/// engine of any class: with the engine classes of a hardware encode (Video Codec .98, 3D .03) the load `g` is the
+/// vendor library's .06, not PDH's .98, which stays the overall value. Before the fix every source fed one value and
+/// `g` was .98.
+#[test]
+fn the_vendor_librarys_overall_reading_is_kept_apart_from_pdhs() {
+    let gpu = synth::gpu_entities()[0].clone();
+    let key = |metric: &str, source: &str| SeriesKey {
+        metric: MetricName::new(metric).expect("name"),
+        entity: gpu.clone(),
+        source: SourceName::new(source).expect("source"),
+    };
+    for vendor in ["adlx", "nvml"] {
+        let keys = vec![
+            key("gpu.util.3d", "pdh"),
+            key("gpu.util.compute", "pdh"),
+            key("gpu.util.copy", "pdh"),
+            key("gpu.util.video_codec", "pdh"),
+            key("gpu.util.other", "pdh"),
+            key("gpu.util", "pdh"),
+            key("gpu.util", vendor),
+        ];
+        let samples: Vec<(SeriesId, Option<f64>)> = [0.03, 0.0, 0.01, 0.98, 0.0, 0.98, 0.06]
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (SeriesId(i as u32), Some(v)))
+            .collect();
+        let mut m = Mapper::new(layout(&keys));
+        let input = m.second(Timestamp::from_secs(0), &samples, None);
+        let g = input.gpus.first().expect("one adapter");
+        assert_eq!(g.util, Some(0.98), "{vendor}");
+        assert_eq!(g.util_vendor, Some(0.06), "{vendor}");
+        assert_eq!(g.load(), Some(0.06), "{vendor}");
+        assert_eq!(
+            g.busy(),
+            Some(0.98),
+            "{vendor}: the idle gate sees the encoder"
+        );
+    }
+    // PDH's overall value alone (no engine class, no vendor library) is `g`.
+    let keys = vec![key("gpu.util", "pdh")];
+    let mut m = Mapper::new(layout(&keys));
+    let input = m.second(Timestamp::from_secs(0), &[(SeriesId(0), Some(0.9))], None);
+    let g = input.gpus.first().expect("one adapter");
+    assert_eq!(
+        (g.util, g.util_vendor, g.load()),
+        (Some(0.9), None, Some(0.9))
+    );
 }
 
 /// TCTL (BC-2740): `cpu.tctl` arrives from rmsdk and pawnio on the same package. A source without a value in a

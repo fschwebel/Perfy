@@ -271,7 +271,7 @@ physical disk (here C: NVMe, D: SMR HDD), NET per active interface (Wi-Fi primar
 | MEM | `P · (.6 + .4 · ramp(h, 250, 2500))` with `P = ramp(1 - a, .90, .95)` | [PAL] (available < 10 % / 5 %), [P] |
 | COMMIT | `ramp(c, .90, .98)` | [PAL] (% committed > 80/90 %), [P] |
 | MEM_BW | inferred, ON when rule (i) or (ii) of §5.4 holds; confidence ≤ Medium | [P] |
-| GPU | `max(ramp(g, .85, .97), ramp(rb, .80, .95))`, `g = max(overall, 3D, Compute)` (overall: `gpu.util`, the highest reading of its sources; an engine counter can miss a load entirely, #83), `rb = GPU busy / F` | [MS] for g, [P] |
+| GPU | `max(ramp(g, .85, .97), ramp(rb, .80, .95))`, `g = max(3D, Compute, Other, vendor)` (vendor: the `gpu.util` of ADLX or NVML, which an engine counter can miss entirely, #83; never the Video Codec or Copy engines, REL-F05; §5.3), `rb = GPU busy / F` | [MS] for g, [P] |
 | VRAM | `[spill] · max(ramp(v, .90, .98), ramp(s, .02, .10))` | [P] |
 | DISK (HDD) | `max([Q ≥ 1] · ramp(b, .80, .97), [Q > 1] · ramp(L, 15, Lc))`, `Lc` = 25 ms for I/O ≤ 64 KiB, else 35 ms | [PAL], [G] |
 | DISK (NVMe) | `max([Q ≥ 1] · ramp(L, 2, 10), ramp(throughput / C_obs, .80, .95))`, busy ignored | [MS] |
@@ -305,9 +305,23 @@ uses `Lc` = 35 ms. A disk of unknown class is scored with the HDD formula.
 ### 5.3 GPU and VRAM
 
 - Utilisation is stored per engine class (3D, Compute, Copy, VideoCodec, Other; VideoCodec covers engine names
-  `Video Codec*`, `Video Encode*`, `Video Decode*`, `Video JPEG*`), per adapter and per process. `g` is the highest
-  of the overall utilisation (`gpu.util`, itself the highest reading of its sources) and the 3D and Compute engines,
-  so encoder saturation never reads as GPU-bound, and a load on no PDH engine class (Vulkan compute, #83) still does.
+  `Video Codec*`, `Video Encode*` and `Video Decode*`; `Video JPEG*`, `Security*`, `Timer*` and the rest are Other),
+  per adapter and per process. The overall utilisation `gpu.util` has up to three sources: PDH's is the busiest
+  engine of any class (the Task Manager rule, so the Video Codec and Copy engines too), ADLX's `GPUUsage` and NVML's
+  `utilization.gpu` count the graphics and compute work only. Measured on the RX 9070 XT of this desktop
+  (2026-11-22, a hardware HEVC encode with ffmpeg's AMF encoder): PDH Video Codec .85-.91 and 3D .013 against ADLX
+  .04-.08; with the encoder saturated, PDH's `Video Codec Engine` read about 196 % on the encode's own instance
+  (above the plausible 105 %, so neither that class nor PDH's overall reading reached the classifier; BC-3144) and
+  ADLX .06. NVIDIA defines NVML's value as the share of the sample period with a kernel running; the encoder and
+  decoder have their own calls ([NVML API reference, `nvmlUtilization_t`](https://docs.nvidia.com/deploy/archive/R550/nvml-api/structnvmlUtilization__t.html)).
+  Whether ADLX counts a copy engine is not measured *(unverified)*.
+- `g` (`GpuSignals::load`, REL-F05) is the highest of the 3D, Compute and Other engines and the vendor library's
+  overall reading (ADLX or NVML, `GpuSignals::util_vendor`), so a saturated encoder or copy engine never reads as
+  GPU-bound, and a load on no PDH engine class (Vulkan compute, #83: ADLX .97 while PDH's busiest engine read .008)
+  still does. PDH's overall reading counts only in a second without any engine class reading (an older row), where
+  `g` is the overall reading of every source. Before version 17 `g` was the highest of the overall reading of every
+  source and the 3D and Compute engines, so a hardware encode scored the GPU (stored GPU score up to .47 in the
+  measurement above; ON from an engine reading of about .92). The idle gate keeps its own measure (§8 a).
 - `rb` uses PresentMon data of the presenting GAME process only; during VR the VR app's frame data is ignored (§7.3).
   `rb`, the HAGS bias and the PresentMon coverage terms belong to the render GPU (§4, PG-06), as do the
   quantised-but-limited override and the frame verdict's exclusions (§7.2); the MEM_BW offload rule (i) and the
@@ -332,7 +346,8 @@ Windows has no DRAM bandwidth counter. MEM_BW is always labelled "inferred", its
 turns ON when either holds:
 
 - (i) partial offload, for ≥ 10 s: one process holds ≥ 85 % of dedicated VRAM, AND it has ≥ 4 threads ≥ 0.9 busy, AND
-  dGPU 3D + Compute < 0.6;
+  the dGPU's `g` < 0.6 (§5.3: since version 17 without the Video Codec and Copy engines, so a recording beside the
+  model does not hide the offload);
 - (ii) CPU inference: an AI-class process has ≥ 8 saturated threads and `u_core ≥ 0.9`.
 
 In both cases CPU_ALL and CPU_1T are marked `caused_by=MEM_BW`. While rule (i) holds, MEM_BW itself is marked
@@ -440,7 +455,8 @@ SMU), so they are recorded for Explain but create no tag.
 - Dominant = highest S̃ among ON resources that are neither suppressed nor marked `caused_by` a resource that is ON.
   Suppressed and caused resources stay in the ON-mask.
 - Ties within .05 resolve in this order: VRAM > MEM > DISK > COMMIT > MEM_BW > CPU_1T > CPU_ALL > GPU > NET. The
-  COMMIT and MEM_BW positions are provisional (§14, item 5).
+  COMMIT and MEM_BW positions are provisional (§14, item 5). A VR second uses the order of §7.3, with CPU_1T after
+  the GPU.
 - **Frame verdict** (BC-311, LUI-12; DEC-36: GPU busy versus frame time separates CPU-bound from GPU-bound frames).
   With usable frame data (§5.3: the GAME's presenting process, never VR), the frames decide between the CPU and the
   discrete GPU: GPU-bound when `GPU busy / F ≥ .9` and `C / F ≤ .75` (or quantised with G > T), CPU-bound when
@@ -490,7 +506,12 @@ While the workload is VR (confidence at most Medium):
 - the VR app's PresentMon metrics are ignored for CAPPED, for CPU_1T corroboration and for `rb` (PresentMon sees only
   the 60 Hz desktop mirror, and ASW halving hides GPU limits);
 - desktop CAPPED cannot occur; the reason is `VR_NO_FRAMES` when no usable frame data exists;
-- GPU (VR) when 3D ≥ 0.95; `encoder_bound` and `air_link` as in §6.
+- GPU (VR) when 3D ≥ 0.95; `encoder_bound` and `air_link` as in §6;
+- ties within .05 resolve in this order (REL-F21, version 17, `label::tie_rank_vr`): VRAM > MEM > DISK > COMMIT >
+  MEM_BW > CPU_ALL > GPU > CPU_1T > NET. Without a frame verdict, a render thread that spins while it waits for the
+  GPU scores CPU_1T as high as the GPU (F3b on the desktop), and the order of §7.1 made CPU_1T the dominant of a
+  GPU-bound headset game (F13c). CPU_ALL keeps its place before the GPU; CPU_1T is suppressed whenever CPU_ALL is
+  ON, so their order never decides.
 
 If the M8 VR spike succeeds (an `ovrInit_Invisible` client reads `AswIsActive`, `AdaptiveGpuPerformanceScale`,
 `AppDroppedFrameCount`, `CompositorDroppedFrameCount`, `AppGpuElapsedTime` while another app runs), GPU (VR) also holds
@@ -500,7 +521,11 @@ spike report records why and these rules stay as above.
 ## 8. Pipeline (per second)
 
 a) **Idle gate.** The second is ACTIVE if any holds: busy ≥ .10; `t ≥ .5` counting only threads with `w = 1`;
-   `g ≥ .15`; an app presents ≥ 10 fps; a disk has `b ≥ .2` or ≥ 50 MB/s; a network has `u_net ≥ .1`; MEM S > 0.
+   the GPU activity ≥ .15 (`GpuSignals::busy`: the highest of the overall reading of every source and the 3D and
+   Compute engines, so every engine counts, the Video Codec and Copy engines too, and a hardware encode or decode
+   alone keeps the second ACTIVE for the workload rules; it was `g` before version 17, Explain's line
+   `GPU activity`); an app presents ≥ 10 fps; a disk has `b ≥ .2` or ≥ 50 MB/s; a network has `u_net ≥ .1`; MEM
+   S > 0.
    Otherwise it is IDLE and gets no labels. Process data is kept every second while ACTIVE and every 10 s while IDLE.
    A second without CPU busy time and without a process section (a collection stall: only `emi`, `nvme` and `power`
    reached the store) cannot be told IDLE, since a missing signal never counts as zero load (§1): unless another
@@ -632,7 +657,7 @@ Stored form (M6b, `perfy_analyze::record`): the record is a set of series of the
 1 s), source `analytics`, catalogued as the `label.*` rows of [metrics.md](metrics.md), written for every second,
 IDLE included: `label.state`, `label.workload` (missing while IDLE), `label.reason` (missing without a reason),
 `label.confidence`, `label.headroom`, `label.tags` (the bitset as an integer, bit = tag code) and
-`label.version` (`perfy_analyze::record::CLASSIFIER_VERSION`, 16 since 368 (the VRAM `s` baseline and the `offload` tag's `shared_p` baseline are lowered over the process's whole run by every level it holds for 30 s, not set over its first 30 s only, so the VRAM score, state, dominant resource and the `spill` and `offload` tags of seconds with a top GPU process can change; BC-3067); 15 since 322 (DEC-224: S̃ centred on its second and the hysteresis without time holds, so the state, roles, dominant resource and tags of seconds of every workload can change; the same raise covers 309, DEC-223: a written-once 1 s reading held across its gap, so that a contended second keeps its `ppt_limit`, `tdc_limit` or `edc_limit` tag and its thermal run); 14 since 308 (a drive whose inventory model holds a whitespace run its entity key collapses gets its class and the tags that need one, so its DISK score, state and dominant resource can change; labels of machines without such a drive unchanged; BC-2952); 13 since 249 (tags only: the `smr_cliff` write run continues through busy seconds that still write at 1 MB/s or more, and a hit needs reads below 5 MB/s; AR-08); 12 since #202 (VR by a compositor's dGPU 3D or Compute share for wired headsets, and the `vr` mapping counted on it; DEC-196); 11 since #200 (VR by SteamVR's server and Virtual Desktop's streamer as well as Meta's runtime, AI by `lms`, `msty-local`, `sd-cli`, `whisper-cli` and `whisper-server`; workload-coverage.md §6-§7); 10 since DEC-172 (the BUILD list of §4, the RENDER workload and its tags, RENDER runs of `perfy run --workload render`, rendering programs out of the GAME fallback) and LV-03 (a second the idle gate cannot judge is unlabelled, LV-SR-01, LV-SR-03 and RND-SR-01 included; §8 a); 9 since TCTL (FPS-F01, tags only: the Tctl of a second is the Ryzen Master SDK's when it has one, else PawnIO's, and a source without a value does not erase the other's reading, BC-2740); 8 since PG-06 (with two or more discrete GPUs the frame-related rules read the card the frames are drawn on, `Inventory::render_gpu`, and the AI rules the card the model is on; and PG-05, tags only: no V-Cache CCD among groups whose kind is not `ccd`, so no `x3d_misplaced` on AMD parts with two core types; labels with one discrete GPU and one core type unchanged); 7 since AI-GPU-IDLE (#83: `g` includes the overall GPU utilisation), AI-OFFLOAD-SPILL (#84: host buffers of a CPU/GPU split are not a spill below full VRAM) and GPU-POWER-CAP (#79: the GPU `power` and `thermal` tags from the agent's measured limits, else the per-model priors); 6 since CPU-SUPPORT A6 and A7, COOLING-REF and the classifier review's fixes N3C-F04 to N3C-F08, tags only; 5 since SPIN-CAP; 4 since X3D-PLACEMENT; 3 since GAME-FOCUS and GAME-LOWFPS; 2 since the AI rules and D24; 1 before) on `sys`; per resource, on its entity (CPU_ALL and CPU_1T on the CPU
+`label.version` (`perfy_analyze::record::CLASSIFIER_VERSION`, 17 since 404 (REL-F05: `g` is the highest of the 3D, Compute and Other engines and the vendor library's overall reading, without the Video Codec and Copy engines, in the GPU score and MEM_BW rule (i), so the GPU score, state and dominant resource of seconds of every workload can change; REL-F21: a VR tie between the GPU and CPU_1T goes to the GPU, so the dominant resource of VR seconds can change; the idle gate and the workload rules are unchanged); 16 since 368 (the VRAM `s` baseline and the `offload` tag's `shared_p` baseline are lowered over the process's whole run by every level it holds for 30 s, not set over its first 30 s only, so the VRAM score, state, dominant resource and the `spill` and `offload` tags of seconds with a top GPU process can change; BC-3067); 15 since 322 (DEC-224: S̃ centred on its second and the hysteresis without time holds, so the state, roles, dominant resource and tags of seconds of every workload can change; the same raise covers 309, DEC-223: a written-once 1 s reading held across its gap, so that a contended second keeps its `ppt_limit`, `tdc_limit` or `edc_limit` tag and its thermal run); 14 since 308 (a drive whose inventory model holds a whitespace run its entity key collapses gets its class and the tags that need one, so its DISK score, state and dominant resource can change; labels of machines without such a drive unchanged; BC-2952); 13 since 249 (tags only: the `smr_cliff` write run continues through busy seconds that still write at 1 MB/s or more, and a hit needs reads below 5 MB/s; AR-08); 12 since #202 (VR by a compositor's dGPU 3D or Compute share for wired headsets, and the `vr` mapping counted on it; DEC-196); 11 since #200 (VR by SteamVR's server and Virtual Desktop's streamer as well as Meta's runtime, AI by `lms`, `msty-local`, `sd-cli`, `whisper-cli` and `whisper-server`; workload-coverage.md §6-§7); 10 since DEC-172 (the BUILD list of §4, the RENDER workload and its tags, RENDER runs of `perfy run --workload render`, rendering programs out of the GAME fallback) and LV-03 (a second the idle gate cannot judge is unlabelled, LV-SR-01, LV-SR-03 and RND-SR-01 included; §8 a); 9 since TCTL (FPS-F01, tags only: the Tctl of a second is the Ryzen Master SDK's when it has one, else PawnIO's, and a source without a value does not erase the other's reading, BC-2740); 8 since PG-06 (with two or more discrete GPUs the frame-related rules read the card the frames are drawn on, `Inventory::render_gpu`, and the AI rules the card the model is on; and PG-05, tags only: no V-Cache CCD among groups whose kind is not `ccd`, so no `x3d_misplaced` on AMD parts with two core types; labels with one discrete GPU and one core type unchanged); 7 since AI-GPU-IDLE (#83: `g` includes the overall GPU utilisation), AI-OFFLOAD-SPILL (#84: host buffers of a CPU/GPU split are not a spill below full VRAM) and GPU-POWER-CAP (#79: the GPU `power` and `thermal` tags from the agent's measured limits, else the per-model priors); 6 since CPU-SUPPORT A6 and A7, COOLING-REF and the classifier review's fixes N3C-F04 to N3C-F08, tags only; 5 since SPIN-CAP; 4 since X3D-PLACEMENT; 3 since GAME-FOCUS and GAME-LOWFPS; 2 since the AI rules and D24; 1 before) on `sys`; per resource, on its entity (CPU_ALL and CPU_1T on the CPU
 package, MEM, COMMIT and MEM_BW on `mem`, GPU and VRAM on the GPU, DISK on the disk, NET on the interface),
 `label.score.<kind>` (S̃ at 0.1 %, the ratio resolution, instead of a u8) and `label.role.<kind>` (0 OFF, 1 ON,
 2 ON but suppressed or `caused_by` another ON resource, 3 dominant; the dominant resource and the ON-mask are
@@ -986,7 +1011,8 @@ reason (where each fixture comes from: [../dev/testing.md](../dev/testing.md) §
 | F11 | LLM partial offload: Ollama-like process holds .95 of VRAM, 12 threads at 1.0, dGPU Compute .35 | MEM_BW (inferred, ≤ Medium); workload AI |
 | F12 | foreground video at 60 fps | workload MEDIA; no PresentMon target, no CAPPED; excluded from GAME statistics |
 | F13 | VR: mirror presents at 16.67 ms, 3D .97, VideoCodec .5 | GPU (VR), not CAPPED; confidence ≤ Medium |
-| F13b | VR: VideoCodec .98, 3D .6 | `encoder_bound`; no GPU-purchase advice |
+| F13b | VR: VideoCodec .98, 3D .6; PDH's overall reading .98 (the encoder, its busiest engine), ADLX .6 | `encoder_bound`; GPU never ON (REL-F05: it was ON from PDH's .98 before version 17); no GPU-purchase advice |
+| F13c | VR: F13 with the game's render thread spinning at .97 (k = 1), CPU busy .2 | CPU_1T and GPU both ON at S̃ 1; GPU dominant, `TIE_BREAK`, by the VR tie order (REL-F21: CPU_1T before version 17); the same tie outside VR stays CPU_1T |
 | F14 | 16 threads at 1.0, one per core (LPs 0, 2, …, 30), u = .5, AI process | never CPU_1T; CPU_ALL + `thread_pool`, with MEM_BW (inferred) ON and dominant through rule (ii) |
 | F15 | one background service thread at 1.0 for 1 h on an idle desktop | IDLE + `bg_spinner`; 0 episodes |
 | F16 | i9-13900K layout (P-cores, four E-core clusters): a game presenting in the foreground with P-cores .15 and E-cores .65 busy, 120 s | GAME + `ecore_misplaced` from 30 s; none without the group facts ([cpu-support.md](cpu-support.md) §8.3, `tests/cpu_support.rs`) |
@@ -1094,7 +1120,10 @@ Verification:
 - One real session per workload class (PA-1): Quest Link game → VR; 60 Hz vsync game → GAME / CAPPED; Ollama model
   > 16 GB → AI; `perfy run -- cargo build -r` → BUILD natively and VM inside WSL2; 4K60 video → MEDIA.
 - M10 records which engine (3D or Compute 0) carries Ollama ROCm and LM Studio Vulkan inference, and checks that ADLX
-  GPU usage agrees.
+  GPU usage agrees. Known so far: LM Studio's Vulkan inference is on no PDH engine, ADLX reads it (#83, 2026-10-16);
+  ADLX leaves the video codec engine out (2026-11-22, §5.3). Not reproduced on 2026-11-22: the Vulkan loader of this
+  desktop failed (an ICD manifest path that no longer exists), so which engine a Vulkan compute load reaches with the
+  current driver is open; `g` counts the vendor library's reading and the Other class either way.
 
 Open items and resolved inconsistencies:
 

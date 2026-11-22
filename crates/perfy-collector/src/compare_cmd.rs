@@ -69,9 +69,12 @@ fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
 /// reading held across its gap, for the CPU limit tags and the thermal run) changes the state and the dominant
 /// resource of seconds in every workload, and v16 (368, BC-3067: the VRAM `s` and `offload` baselines over the
 /// process's whole run) can change the VRAM score, so the state and the dominant resource, of seconds in every
-/// workload with a top GPU process.
+/// workload with a top GPU process, and v17 (404, REL-F05: `g` without the Video Codec and Copy engines, in the GPU
+/// score and MEM_BW rule (i); REL-F21: a VR tie between the GPU and CPU_1T goes to the GPU) can change the GPU score,
+/// so the state and the dominant resource, of seconds in every workload; the idle gate and the workload rules read
+/// what they read before.
 /// A raise needs its row here (`every_classifier_version_has_its_row`).
-const LABEL_CHANGES: [(u32, &[Workload]); 15] = [
+const LABEL_CHANGES: [(u32, &[Workload]); 16] = [
     (2, &[Workload::Ai, Workload::Other]),
     (3, &[Workload::Game, Workload::Other]),
     (4, &[]),
@@ -169,6 +172,19 @@ const LABEL_CHANGES: [(u32, &[Workload]); 15] = [
     ),
     (
         16,
+        &[
+            Workload::Vr,
+            Workload::Game,
+            Workload::Build,
+            Workload::Render,
+            Workload::Ai,
+            Workload::Vm,
+            Workload::Media,
+            Workload::Other,
+        ],
+    ),
+    (
+        17,
         &[
             Workload::Vr,
             Workload::Game,
