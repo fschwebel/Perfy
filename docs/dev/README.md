@@ -41,7 +41,7 @@ flowchart LR
     nvidia["<b>NVIDIA driver</b><br/>[External system]<br/>NVML library"]
     pawnio["<b>PawnIO</b><br/>[External system]<br/>Signed driver and modules:<br/>Super I/O, SMBus, SMN reads"]
     pm["<b>PresentMon</b><br/>[External system]<br/>Frame timing of one game through ETW"]
-    kraken["<b>NZXT Kraken</b><br/>[External device]<br/>AIO cooler on USB HID"]
+    cooler["<b>AIO cooler</b><br/>[External device]<br/>A supported liquid cooler on USB HID"]
 
     user -- "Views pages, marks runs, exports reports<br/>[window and command line]" --> perfy
     perfy -- "Reads counters and system state<br/>[Win32, NT APIs]" --> win
@@ -49,7 +49,7 @@ flowchart LR
     perfy -- "Reads GPU sensors<br/>[nvml.dll, verified before load]" --> nvidia
     perfy -- "Reads board, DIMM and CCD sensors<br/>[allow-listed module calls]" --> pawnio
     perfy -- "Starts one capture child per game<br/>[process, CSV on stdout]" --> pm
-    perfy -- "Reads pump and liquid status<br/>[HID input reports; nothing is sent]" --> kraken
+    perfy -- "Reads pump and liquid status<br/>[HID input reports; nothing is sent]" --> cooler
 
     classDef person fill:#08427b,stroke:#052e56,color:#ffffff
     classDef system fill:#1168bd,stroke:#0b4884,color:#ffffff
@@ -58,11 +58,11 @@ flowchart LR
     class user person
     class perfy system
     class win external
-    class amd,nvidia,pawnio,pm,kraken externalOptional
+    class amd,nvidia,pawnio,pm,cooler externalOptional
 ```
 
 Key: dark blue = person, blue = the system described, grey = systems that Perfy reads from; dashed border =
-optional. AMD, NVIDIA, PawnIO and the Kraken come from their vendors; PresentMon is bundled, pinned and hash-checked,
+optional. AMD, NVIDIA, PawnIO and the cooler come from their vendors; PresentMon is bundled, pinned and hash-checked,
 and its installer feature (Frame timing) can be left out. Perfy works entirely offline: it uses no network service,
 and its collector, broker and agent import no network DLL.
 

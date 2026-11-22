@@ -132,7 +132,7 @@ flowchart TB
     end
     subgraph OTHERS["From their publishers, used when present"]
         gpu["<b>Graphics driver</b><br/>AMD (ADLX, ADL) or NVIDIA (NVML)"]
-        kraken["<b>NZXT Kraken</b><br/>AIO cooler on USB"]
+        cooler["<b>AIO cooler</b><br/>A supported liquid cooler on USB"]
         rm["<b>AMD Ryzen Master Monitoring SDK</b><br/>CPU temperature, power limits,<br/>per-core voltages and clocks"]
         pawn["<b>PawnIO</b><br/>Motherboard sensors and fans;<br/>on AMD CPUs, CCD and memory temperatures"]
     end
@@ -140,7 +140,7 @@ flowchart TB
     ui -- "pages, reports, exports" --> coll
     agent -- "sensor values every second" --> coll
     agent -- "reads" --> gpu
-    agent -- "reads" --> kraken
+    agent -- "reads" --> cooler
     coll -- "writes and reads" --> db
     coll -- "starts for the game in front" --> pm
     coll -- "asks for readings" --> broker
@@ -154,7 +154,7 @@ flowchart TB
     class ui,agent,coll,db perfy
     class pm perfyOptional
     class broker systemOptional
-    class gpu,kraken,rm,pawn otherOptional
+    class gpu,cooler,rm,pawn otherOptional
 ```
 
 Key: solid border = always installed with Perfy, dashed border = optional. Blue = Perfy's own parts, orange = the
