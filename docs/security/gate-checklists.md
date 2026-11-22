@@ -663,7 +663,7 @@ before the first PawnIO run (DEC-105 Q4); the installed broker gets `PawnioDir` 
 - [ ] **SG6-01** Full `security-audit` of the repository; the threat model is refreshed; every earlier finding is
   closed or accepted in writing. *Verify:* SG6 report. *Source:* approved plan §4.8.
 - [ ] **SG6-02** The sanitize module is fuzzed (at least 10^6 cases); CSV, Markdown, CLI and log injection tests
-  pass; Application-log signals are advisory only (System log for WHEA-Logger 17/18/19/47, Kernel-Power 41, BugCheck
+  pass; Application-log signals are advisory only (System log for WHEA-Logger 18/19/47, Kernel-Power 41, BugCheck
   1001). *Verify:* `slow` tier results; advice rule tests. *Source:* ADV-10, ADV threat-model checklist.
 - [ ] **SG6-03** All decoder campaigns are rerun (wire, config subset, CustomActionData, SID parser, PresentMon
   rows). *Verify:* `slow` tier results. *Source:* V9, MSI-C18.

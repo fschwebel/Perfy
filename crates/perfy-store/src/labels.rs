@@ -125,6 +125,13 @@ fn share_ok(s: f64) -> bool {
     s.is_finite() && (0.0..=1.0).contains(&s)
 }
 
+/// A frame rate a session summary may hold: finite, from 0 to below 10^6 frames per second. Checked on write
+/// ([`SessionRow::valid`]) and on read ([`decode_summary`], R398-F05), so that a row written outside this build
+/// cannot put an absurd rate into a text.
+fn fps_ok(f: f64) -> bool {
+    f.is_finite() && (0.0..1e6).contains(&f)
+}
+
 impl EpisodeRow {
     /// Whether the row can be stored: a non-empty range, finite values in range, bounded lists and texts.
     pub fn valid(&self) -> bool {
@@ -141,7 +148,7 @@ impl EpisodeRow {
 impl SessionRow {
     /// Whether the row can be stored (as [`EpisodeRow::valid`]).
     pub fn valid(&self) -> bool {
-        let fps_ok = |f: Option<f64>| f.is_none_or(|f| f.is_finite() && (0.0..1e6).contains(&f));
+        let fps_ok = |f: Option<f64>| f.is_none_or(fps_ok);
         self.end > self.start
             && self.seconds > 0
             && self.workload > 0
@@ -200,7 +207,10 @@ fn get_shares(r: &mut Reader<'_>) -> Result<Vec<(String, f64)>, DecodeError> {
     for _ in 0..n {
         let name = get_text(r, "image name")?;
         let share = r.varint()? as f64 / SHARE_PER_ONE;
-        out.push((name, share));
+        // BC-3133: a share above 1, which `share_ok` refuses on write, is left out on read.
+        if share_ok(share) {
+            out.push((name, share));
+        }
     }
     Ok(out)
 }
@@ -306,8 +316,11 @@ pub(crate) fn decode_summary(row: &mut SessionRow, data: &[u8]) -> Result<(), De
     for _ in 0..n {
         let kind = r.u8()?;
         let entity = get_text(&mut r, "entity key")?;
-        row.peaks
-            .push((kind, entity, r.varint()? as f64 / SHARE_PER_ONE));
+        let peak = r.varint()? as f64 / SHARE_PER_ONE;
+        // BC-3133: checked on read as on write.
+        if share_ok(peak) {
+            row.peaks.push((kind, entity, peak));
+        }
     }
     if version >= MEANS_VERSION {
         let n = r.count("means", MAX_LIST as u64)?;
@@ -319,7 +332,10 @@ pub(crate) fn decode_summary(row: &mut SessionRow, data: &[u8]) -> Result<(), De
             if on == 0 {
                 return Err(DecodeError::Invalid("a mean over no ON second"));
             }
-            row.means.push((kind, entity, mean, on));
+            // BC-3133: checked on read as on write.
+            if share_ok(mean) {
+                row.means.push((kind, entity, mean, on));
+            }
         }
     }
     row.top = get_shares(&mut r)?;
@@ -332,11 +348,14 @@ pub(crate) fn decode_summary(row: &mut SessionRow, data: &[u8]) -> Result<(), De
     if flags & !known != 0 {
         return Err(DecodeError::Invalid("frame rate flags"));
     }
+    // R398-F05, BC-3133: a rate outside `fps_ok` reads as not measured; the field is still consumed, so the rest of
+    // the row decodes as written.
+    let rate = |raw: u64| Some(raw as f64 / FPS_PER_ONE).filter(|f| fps_ok(*f));
     if flags & FLAG_FPS_P50 != 0 {
-        row.fps_p50 = Some(r.varint()? as f64 / FPS_PER_ONE);
+        row.fps_p50 = rate(r.varint()?);
     }
     if flags & FLAG_FPS_P1 != 0 {
-        row.fps_p1 = Some(r.varint()? as f64 / FPS_PER_ONE);
+        row.fps_p1 = rate(r.varint()?);
     }
     if flags & FLAG_GAME != 0 {
         let game = get_text(&mut r, "game image")?;
@@ -347,12 +366,19 @@ pub(crate) fn decode_summary(row: &mut SessionRow, data: &[u8]) -> Result<(), De
     }
     if flags & FLAG_FPS_CAPPED != 0 {
         let n = seconds(&mut r)?;
-        let p50 = if n > 0 {
-            Some(r.varint()? as f64 / FPS_PER_ONE)
+        if n > 0 {
+            // A median out of range leaves the whole capped figure unmeasured: a count without its median is
+            // not a valid figure (`SessionRow::valid`).
+            row.fps_capped = rate(r.varint()?).map(|p50| CappedFps {
+                seconds: n,
+                p50: Some(p50),
+            });
         } else {
-            None
-        };
-        row.fps_capped = Some(CappedFps { seconds: n, p50 });
+            row.fps_capped = Some(CappedFps {
+                seconds: 0,
+                p50: None,
+            });
+        }
     }
     r.finish()
 }

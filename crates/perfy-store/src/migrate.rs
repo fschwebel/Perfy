@@ -13,8 +13,10 @@
 //!   written again at the current version ([`reencode`]); a blob already at the current version is left as it
 //!   is, so a second run changes nothing. The values are the decoded values (the quantized LSBs do not change),
 //!   so the migrated store reads exactly as before. Covered: stage rows, raw chunks and ticks, rollups, process
-//!   blocks and session summaries; the other blobs (inventory, label rollups, episode top images, event
-//!   payloads) have one version only. Quarantined rows are left as they are.
+//!   blocks and session summaries. Label rollups have two versions and are not rewritten: a version 1 row stays
+//!   until the daily job or the relabel writes its day again (storage-format.md section 6.2, R398-F01). The
+//!   other blobs (inventory, episode top images, event payloads) have one version only. Quarantined rows are
+//!   left as they are.
 //!
 //! The rewrite runs table by table in transactions of at most [`BATCH`] rows on a connection of this build's
 //! schema ([`db::open`], which refuses a file of another schema), in passes bounded by a [`Budget`]

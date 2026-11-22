@@ -368,6 +368,69 @@ fn a_count_without_a_median_is_written_as_none_capped() {
     );
 }
 
+/// R398-F05: frame rates that `valid` refuses on write, in a row written outside this build, read as not measured,
+/// and the rest of the row (the game after them) still decodes.
+#[test]
+fn frame_rates_out_of_range_read_as_not_measured() {
+    let row = SessionRow {
+        fps_p50: Some(5e6),
+        fps_p1: Some(2e6),
+        fps_capped: Some(CappedFps {
+            seconds: 120,
+            p50: Some(3e6),
+        }),
+        ..golden_game_session()
+    };
+    assert!(!row.valid());
+    let mut back = columns_of(&row);
+    decode_summary(&mut back, &encode_summary(&row)).expect("decode");
+    assert_eq!(
+        (back.fps_p50, back.fps_p1, back.fps_capped, back.game),
+        (None, None, None, golden_game_session().game)
+    );
+}
+
+/// BC-3133: shares above 1 (peaks, means, top images), which `valid` refuses on write, are left out on read; the
+/// entries in range and the rest of the row are kept.
+#[test]
+fn shares_out_of_range_are_left_out_on_read() {
+    let row = SessionRow {
+        peaks: vec![(0x10, "cpu/pkg0".into(), 0.995), (0x30, "mem".into(), 1.5)],
+        means: vec![
+            (0x10, "cpu/pkg0".into(), 0.8125, 240),
+            (0x31, "gpu".into(), 2.0, 10),
+        ],
+        top: vec![("cl.exe".into(), 0.85), ("other.exe".into(), 3.0)],
+        ..golden_session()
+    };
+    assert!(!row.valid());
+    let mut back = columns_of(&row);
+    decode_summary(&mut back, &encode_summary(&row)).expect("decode");
+    assert_eq!(back, golden_session());
+}
+
+/// BC-3133: an episode's confidence needs no check on read: the table's CHECK constraint refuses a value outside 0
+/// to 1, and the store opens only a file of its own schema.
+#[test]
+fn an_episode_confidence_out_of_range_is_refused_by_the_table() {
+    let dir = TestDir::new("labels-confidence");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&GroupId(1)][0];
+    assert!(w.record_episode(episode(0, 30)));
+    w.accept(&frame(
+        GroupId(1),
+        BASE,
+        &[(s, Some(1.0), SampleFlags::NONE)],
+    ))
+    .expect("frame");
+    w.stage().expect("stage");
+    assert!(
+        w.connection()
+            .execute("UPDATE episode SET confidence = 7.5", [])
+            .is_err()
+    );
+}
+
 /// D-15: a database written before version 4 (its sessions hold version 3 summaries) opens and its sessions read,
 /// their capped frame rate not measured (`None`), never zero.
 #[test]

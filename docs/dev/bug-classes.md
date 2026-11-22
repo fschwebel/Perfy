@@ -15644,3 +15644,23 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `annotations_and_runs_read_as_on_the_advice_page_in_both_themes`, `timeline::built_tests`
     `the_events_lane_words_annotations_and_runs_as_the_lists_do`, `ui_compare`
     `an_annotation_anchor_reads_as_a_note_in_both_themes`.
+
+### BC-3133 A stored value range-checked on write only
+
+- **Class**: a writer refuses a value outside its range (`SessionRow::valid`: frame rates finite and below 10^6,
+  shares from 0 to 1), but the reader decodes whatever the blob holds, so a row written outside this build (an older
+  or newer writer with another rule, a damaged or crafted file) reaches the analysis and a text with an absurd value.
+- **Seen in**: item 398 (2026-11-22, review R398-F05): `perfy-store` `labels::decode_summary` read the frame rates
+  (`fps_p50`, `fps_p1` and the capped median of item 391) and the peak and mean shares, and `get_shares` the top
+  images' shares, without the checks `valid` applies on write.
+- **Search**: the decoders of `perfy-store` (`rg -n "fn decode_|fn get_" crates/perfy-store/src`) against the
+  `valid` checks of the same rows, and the columns read with `r.get`. Values a table's CHECK constraint bounds
+  (an episode's confidence, `confidence BETWEEN 0 AND 1`) need no read check: the store opens only a file of its own
+  schema. The other blobs' decoders refuse a malformed value with an error (label rollups, stage rows, rollups).
+- **Regression test**: `perfy-store` `labels::tests::frame_rates_out_of_range_read_as_not_measured` and
+  `labels::tests::shares_out_of_range_are_left_out_on_read` (both fail before the fix: the absurd values were read),
+  and `labels::tests::an_episode_confidence_out_of_range_is_refused_by_the_table` (keeps the constraint the reasoning
+  rests on).
+- **Instances**:
+  - 2026-11-22 (item 398): `decode_summary` (frame rates, peaks, means) and `get_shares` (fixed: a rate out of range
+    reads as not measured, a share out of range is left out).
